@@ -363,6 +363,12 @@ class GmmConfigs:
     # bits(col j + N/2): each row's values in whole 32-bit words, so a row
     # gather (the SparseCore combine) moves only that row. Same bf16 values.
     pack_out: bool = False
+    # Multi-expert visits compute each sub-expert's output one mxu-wide column
+    # chunk at a time (gmm1: one chunk, then its activation; packed gmm2: the
+    # two chunks whose columns share output words) and store it before the
+    # next, with each lhs block quantized once per sub-expert. Same ops on the
+    # same values as the whole-tile form; fewer values live at once.
+    chunk_epilogue: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -500,8 +506,14 @@ def pack_halves(v: jax.Array) -> jax.Array:
     bf16 -> f32 appends 16 zero bits, so the f32 word holds the bf16 bits in
     its high half; only 32-bit ops are used."""
     h = v.shape[-1] // 2
-    hi = lax.bitcast_convert_type(v[..., :h].astype(jnp.float32), jnp.uint32)
-    lo = lax.bitcast_convert_type(v[..., h:].astype(jnp.float32), jnp.uint32)
+    return pack_pair(v[..., :h], v[..., h:])
+
+
+def pack_pair(a: jax.Array, b: jax.Array) -> jax.Array:
+    """bf16 a, b [..., w] -> uint32 [..., w]: word j = bits(a[j]) << 16 | bits(b[j])
+    (pack_halves of a and b side by side)."""
+    hi = lax.bitcast_convert_type(a.astype(jnp.float32), jnp.uint32)
+    lo = lax.bitcast_convert_type(b.astype(jnp.float32), jnp.uint32)
     return jnp.bitwise_or(
         jnp.bitwise_and(hi, jnp.uint32(0xFFFF0000)), jnp.right_shift(lo, jnp.uint32(16))
     )
@@ -961,6 +973,7 @@ def inner_kernel(
     if cfgs.experts_per_visit > 1:
         _multi_expert_visit(
             _matmul,
+            tiled_lhs_ref,
             tiled_rhs_ref,
             tiled_out_ref,
             partial_out_ref,
@@ -1004,6 +1017,7 @@ def sub_expert_window(lo, hi, *, sublane: int, bucket_base: int, tile_m: int):
 
 def _multi_expert_visit(
     matmul,
+    tiled_lhs_ref,
     tiled_rhs_ref,
     tiled_out_ref,
     partial_out_ref,
@@ -1066,6 +1080,24 @@ def _multi_expert_visit(
                     lo, hi, sublane=sublane, bucket_base=bucket_base, tile_m=tile_m
                 )
                 start = pl.multiple_of(start, sublane)
+                if cfgs.chunk_epilogue:
+                    _chunked_sub_expert(
+                        tiled_lhs_ref,
+                        rhs_s,
+                        tiled_out_2d_ref,
+                        cfgs=cfgs,
+                        bucket_m=bucket_m,
+                        start=start,
+                        lo=lo,
+                        hi=hi,
+                        m_offset=m_offset,
+                        m_start_local=m_start_local,
+                        gstart=gstart,
+                        gend=gend,
+                        total=total,
+                        dyn_zero=dyn_zero,
+                    )
+                    return
                 acc = matmul(True, True, bucket_m, rhs_ref=rhs_s, row_start=start)
                 if cfgs.rhs_cfgs.has_bias:
                     acc += rhs_s.get_bias().astype(acc.dtype)
@@ -1105,9 +1137,30 @@ def _multi_expert_visit(
         return carry
 
     lax.fori_loop(0, e, sub_expert, 0)
+    _visit_carry(
+        tiled_out_ref,
+        partial_out_ref,
+        gm_id=gm_id,
+        m_start_local=m_start_local,
+        m_end_local=m_end_local,
+        cfgs=cfgs,
+    )
 
-    # Partial-sublane carry as in the one-expert last-k epilogue, applied only
-    # to the rows below this tile's first row (the previous tile's rows).
+
+def _visit_carry(
+    tiled_out_ref,
+    partial_out_ref,
+    *,
+    gm_id,
+    m_start_local,
+    m_end_local,
+    cfgs: GmmConfigs,
+):
+    """Partial-sublane carry of a multi-expert visit, as in the one-expert
+    last-k epilogue, applied only to the rows below this tile's first row (the
+    previous tile's rows); then this tile's last partial group is kept for the
+    next tile."""
+    sublane = cfgs.dims.size_lhs_sublane
     partial_out_zeros = jnp.zeros_like(partial_out_ref)
     first_group = tiled_out_ref[0]
     group_rows = lax.broadcasted_iota(jnp.int32, first_group.shape, 0)
@@ -1123,6 +1176,319 @@ def _multi_expert_visit(
         partial_out_zeros,
         tiled_out_ref[last_row],
     )
+
+
+def _fused_mlp_visit(
+    tiled_lhs_ref,
+    tiled_rhs1_ref,
+    tiled_rhs2_ref,
+    act_ref,
+    tiled_out_ref,
+    partial1_ref,
+    partial2_ref,
+    metadata_ref,
+    *,
+    cfgs1: GmmConfigs,
+    cfgs2: GmmConfigs,
+    exact_zeros: bool = True,
+    window_rows: int = 0,
+):
+    """One fused expert-MLP pipeline step over a block of E experts with both
+    stages of a sub-expert in one bucket branch (gmm_mlp_v2 chunk_epilogue=2).
+
+    For each sub-expert, gmm1 (_chunked_sub_expert, its window's rows returned
+    as a value) and then gmm2 (_chunked_sub_expert on that value) run on the
+    same row window: the activation stays in registers, with no act_ref store,
+    merge or reload between the stages, and the compiler can overlap gmm1's
+    last chunks with gmm2's first weight pushes. The two stages' windows are
+    the same (one m tiling, one bucket base, one sublane block). gmm2's lhs
+    rows outside the sub-expert's rows [lo, hi) hold gmm1's results for those
+    rows with this sub-expert's weights instead of _multi_expert_visit's
+    merged act_ref rows, but each output row depends only on its own lhs row
+    and only rows in [lo, hi) are taken from gmm2's result, so every stored
+    output row equals _multi_expert_visit's. act_ref and partial1_ref are not
+    used. Same output bits; with exact_zeros=False (_chunked_sub_expert's) the
+    same values except the sign of a zero.
+
+    window_rows W (a multiple of the bucket base, below tile_m; 0 = tile_m):
+    a sub-expert's rows are taken in pieces of at most W rows, each its own
+    row window from the sublane block at or below its first row, so the
+    bucket branches only go up to W rows (W / bucket_base branches instead of
+    tile_m / bucket_base, less code for the same row bucket). The weights stay
+    in VMEM across the pieces. A piece's rows below its first row are the
+    previous piece's and are kept by the merge, so every row is computed and
+    stored as with one window.
+    """
+    gm_id = pl.program_id(1)
+    sublane = cfgs1.dims.size_lhs_sublane
+    m_start = metadata_ref.gm_id_to_m_offset[gm_id]
+    m_end = metadata_ref.gm_id_to_m_offset[gm_id + 1]
+    m_offset = m_start - m_start % sublane
+    m_start_local = m_start - m_offset
+    m_end_local = m_end - m_offset
+    e = cfgs1.experts_per_visit
+    sub = e + 1
+    bucket_base = cfgs1.tiles.bucket_base
+    tile_m = cfgs1.tiles.tile_m
+    win = window_rows or tile_m
+    if win > tile_m or win % bucket_base or win % sublane:
+        raise ValueError(
+            f"window_rows {win} needs a multiple of {bucket_base} and {sublane}"
+            f" up to {tile_m}"
+        )
+    num_buckets = win // bucket_base
+    total = metadata_ref.gm_id_to_m_offset[pl.num_programs(1)]
+    dyn_zero1 = jnp.where(gm_id < 0, 1.0, 0.0).astype(cfgs1.out_dtype)
+    dyn_zero2 = jnp.where(gm_id < 0, 1.0, 0.0).astype(cfgs2.out_dtype)
+    del act_ref, partial1_ref
+    out_2d_ref = tiled_out_ref.reshape(-1, tiled_out_ref.shape[-1])
+
+    def gbound(j):
+        return metadata_ref.gm_id_to_sub_bounds[gm_id * sub + j]
+
+    def sub_expert(s, carry):
+        gstart = gbound(s)
+        gend = gbound(s + 1)
+        lo = jnp.clip(gstart - m_offset, m_start_local, m_end_local)
+        hi = jnp.clip(gend - m_offset, m_start_local, m_end_local)
+        rhs1_s = tiled_rhs1_ref.select(s)
+        rhs2_s = tiled_rhs2_ref.select(s)
+        run_piece(lo, hi, gstart, gend, rhs1_s, rhs2_s)
+        return carry
+
+    def run_piece(lo_all, hi_all, gstart, gend, rhs1_s, rhs2_s):
+        if win == tile_m:
+            run_window(lo_all, hi_all, gstart, gend, rhs1_s, rhs2_s)
+            return
+        first = (lo_all // sublane) * sublane
+        pieces = jnp.where(hi_all > lo_all, pl.cdiv(hi_all - first, win), 0)
+
+        def piece(k, carry):
+            lo = jnp.maximum(lo_all, first + k * win)
+            hi = jnp.minimum(hi_all, first + (k + 1) * win)
+            run_window(lo, hi, gstart, gend, rhs1_s, rhs2_s)
+            return carry
+
+        lax.fori_loop(0, pieces, piece, 0)
+
+    def run_window(lo, hi, gstart, gend, rhs1_s, rhs2_s):
+        def run_sub(bucket_idx):
+            bucket_m = bucket_base * (bucket_idx + 1)
+
+            @jax.named_scope(f"bm{bucket_m}_mlp")
+            def body():
+                _, start = sub_expert_window(
+                    lo, hi, sublane=sublane, bucket_base=bucket_base, tile_m=tile_m
+                )
+                start = pl.multiple_of(start, sublane)
+                common = dict(
+                    bucket_m=bucket_m,
+                    start=start,
+                    lo=lo,
+                    hi=hi,
+                    m_offset=m_offset,
+                    m_start_local=m_start_local,
+                    gstart=gstart,
+                    gend=gend,
+                    total=total,
+                    exact_zeros=exact_zeros,
+                )
+                act = _chunked_sub_expert(
+                    tiled_lhs_ref,
+                    rhs1_s,
+                    None,
+                    cfgs=cfgs1,
+                    dyn_zero=dyn_zero1,
+                    return_values=True,
+                    **common,
+                )
+                _chunked_sub_expert(
+                    None,
+                    rhs2_s,
+                    out_2d_ref,
+                    cfgs=cfgs2,
+                    dyn_zero=dyn_zero2,
+                    lhs_rows=act,
+                    **common,
+                )
+
+            body()
+
+        @pl.when(hi > lo)
+        def _():
+            bucket_idx, _ = sub_expert_window(
+                lo, hi, sublane=sublane, bucket_base=bucket_base, tile_m=tile_m
+            )
+            lax.switch(
+                jnp.minimum(bucket_idx, num_buckets - 1),
+                [functools.partial(run_sub, i) for i in range(num_buckets)],
+            )
+
+    lax.fori_loop(0, e, sub_expert, 0)
+    _visit_carry(
+        tiled_out_ref,
+        partial2_ref,
+        gm_id=gm_id,
+        m_start_local=m_start_local,
+        m_end_local=m_end_local,
+        cfgs=cfgs2,
+    )
+
+
+def _chunked_sub_expert(
+    tiled_lhs_ref,
+    rhs_ref,
+    tiled_out_2d_ref,
+    *,
+    cfgs: GmmConfigs,
+    bucket_m: int,
+    start,
+    lo,
+    hi,
+    m_offset,
+    m_start_local,
+    gstart,
+    gend,
+    total,
+    dyn_zero,
+    lhs_rows=None,
+    return_values: bool = False,
+    exact_zeros: bool = True,
+):
+    """One sub-expert of a multi-expert visit under GmmConfigs.chunk_epilogue.
+
+    Rows [start, start + bucket_m) against this sub-expert's weights, one
+    mxu-wide output column chunk at a time: each chunk runs the whole-tile
+    form's quantized matmul ops (per lhs k block: matmul, cast to the
+    accumulator dtype, lhs block scale, rhs scale, accumulate from zero), then
+    that form's epilogue on its columns (activation, sign rule, packing, merge
+    into the output tile), and is stored before the next chunk. gmm1's chunk
+    holds one lane tile of gate and one of up columns, so its activation gives
+    one lane tile of output; a packed output word pairs columns j and
+    j + N/2, so packed chunks go in pairs. The lhs blocks are quantized once
+    for all chunks (as hoist_lhs_quant). Every element sees the same ops on the
+    same values as in _multi_expert_visit's whole-tile body.
+
+    lhs_rows: the window's lhs rows as a value (read from tiled_lhs_ref when
+    None). return_values: return the window's output rows (after the
+    activation and the sign rule, unpacked, not merged) instead of storing
+    them; tiled_out_2d_ref is then unused.
+
+    exact_zeros=False drops the two ops whose only effect is the sign of a
+    zero (and the subnormal / NaN canonicalization of an add): each chunk's
+    accumulation starts from its first block's product instead of +0, and the
+    sign rule's +0 is not added. Every stored value then equals the exact
+    form's, except that a zero may keep a negative sign.
+    """
+    info = pltpu.get_tpu_info()
+    mxu = info.mxu_column_size
+    sublane = cfgs.dims.size_lhs_sublane
+    tile_m = cfgs.tiles.tile_m
+    tile_k = cfgs.tiles.tile_k
+    acc_dtype = cfgs.acc_dtype
+    out_dtype = cfgs.out_dtype
+    lhs_q_dtype = cast(jnp.dtype, cfgs.lhs_cfgs.quant_dtype)
+    qbs = cfgs.lhs_cfgs.quant_block_size
+    rhs_qbs = cfgs.rhs_cfgs.quant_block_size
+    fused = isinstance(rhs_ref, FusedWeightsRef)
+    rhs_n = cfgs.tiles.tile_n * (2 if fused else 1)
+    pet = jnp.float32 if jnp.issubdtype(lhs_q_dtype, jnp.floating) else jnp.int32
+
+    if lhs_rows is None:
+        tiled_lhs = tiled_lhs_ref.reshape(-1, lhs_tile_cols(cfgs))[
+            pl.ds(start, bucket_m)
+        ]
+    else:
+        tiled_lhs = lhs_rows
+    packed_scale = None
+    if cfgs.lhs_cfgs.packed_fp8:
+        tiled_lhs, packed_scale = unpack_fp8_rows(
+            tiled_lhs, cfgs.dims.size_k, lhs_q_dtype
+        )
+    blocks = []
+    for k0 in range(0, tile_k, qbs):
+        k1 = min(tile_k, k0 + qbs)
+        if packed_scale is not None:
+            b = k0 // qbs
+            q, scale = tiled_lhs[:, k0:k1], packed_scale[:, b : b + 1]
+        else:
+            q, scale = quantize_lhs_block(tiled_lhs[:, k0:k1], lhs_q_dtype)
+        blocks.append((k0, k1, q, scale.astype(acc_dtype)))
+
+    def rhs_block(k0, k1, n0, n1):
+        if fused:
+            c0, c1 = n0 // 2, n1 // 2
+            return interleave_lane(
+                rhs_ref.gate.weight[k0:k1, c0:c1], rhs_ref.up.weight[k0:k1, c0:c1]
+            )
+        return rhs_ref.weight[k0:k1, n0:n1]
+
+    scales = {}
+
+    def rhs_scale(b_id, n0, n1):
+        if (b_id, n0) not in scales:
+            sc = rhs_ref.get_scale(replicate_size=bucket_m)[b_id, :, n0:n1]
+            scales[(b_id, n0)] = sc.astype(acc_dtype)
+        return scales[(b_id, n0)]
+
+    def chunk_acc(n0, n1):
+        acc_n = jnp.zeros((bucket_m, n1 - n0), dtype=acc_dtype) if exact_zeros else None
+        for k0, k1, q, scale in blocks:
+            w = rhs_block(k0, k1, n0, n1)
+            if not info.is_matmul_supported(lhs_q_dtype, w.dtype):
+                w = w.astype(lhs_q_dtype)
+            block_acc = jnp.matmul(q, w, preferred_element_type=pet).astype(acc_dtype)
+            block_acc *= scale
+            if cfgs.rhs_cfgs.should_dequantize_after_matmul:
+                block_acc *= rhs_scale(k0 // rhs_qbs, n0, n1)
+            acc_n = block_acc if acc_n is None else acc_n + block_acc
+        assert acc_n is not None  # at least one lhs block
+        return acc_n
+
+    def sign_rule(val):
+        if not exact_zeros:
+            return val
+        grow = m_offset + start + lax.broadcasted_iota(jnp.int32, val.shape, 0)
+        norm_a = (grow - (gstart // sublane) * sublane) % tile_m < sublane
+        norm_b = jnp.logical_and(
+            grow >= (gend // sublane) * sublane,
+            jnp.logical_and(gend % sublane != 0, gend != total),
+        )
+        return jnp.where(jnp.logical_or(norm_a, norm_b), val + dyn_zero, val)
+
+    def store(c0, val):
+        w = val.shape[1]
+        rows = start + lax.broadcasted_iota(jnp.int32, val.shape, 0)
+        mine = jnp.logical_and(lo <= rows, rows < hi)
+        keep = jnp.logical_and(rows < lo, lo > m_start_local)
+        window = (pl.ds(start, bucket_m), pl.ds(c0, w))
+        old = tiled_out_2d_ref[window]
+        tiled_out_2d_ref[window] = jnp.where(
+            mine, val, jnp.where(keep, old, jnp.zeros_like(old))
+        )
+
+    if return_values:
+        vals = [
+            sign_rule(
+                apply_act_fn(chunk_acc(n0, n0 + mxu), cfgs.fuse_act).astype(out_dtype)
+            )
+            for n0 in range(0, rhs_n, mxu)
+        ]
+        return jnp.concatenate(vals, axis=1)
+    if cfgs.pack_out:
+        half = rhs_n // 2
+        for n0 in range(0, half, mxu):
+            a = sign_rule(chunk_acc(n0, n0 + mxu).astype(out_dtype))
+            b = sign_rule(chunk_acc(half + n0, half + n0 + mxu).astype(out_dtype))
+            store(n0, pack_pair(a, b))
+    else:
+        for n0 in range(0, rhs_n, mxu):
+            acc = apply_act_fn(chunk_acc(n0, n0 + mxu), cfgs.fuse_act)
+            store(
+                n0 // 2 if cfgs.fuse_act is not None else n0,
+                sign_rule(acc.astype(out_dtype)),
+            )
+    return None
 
 
 def fill_metadata(
@@ -1489,6 +1855,8 @@ def fused_mlp_kernel_main(
     cfgs1: GmmConfigs,
     cfgs2: GmmConfigs,
     out_row_offset: bool = False,
+    visit_fused: int = 0,
+    window_rows: int = 0,
 ):
     """Fused expert MLP (gmm1 + activation + gmm2) in one pipeline: each step
     loads one expert's w1 and w2 and runs both GMMs on that visit's rows.
@@ -1520,6 +1888,22 @@ def fused_mlp_kernel_main(
     sub = cfgs1.dims.size_lhs_sublane
 
     def body(tiled_lhs_ref, tiled_rhs1_ref, tiled_rhs2_ref, tiled_out_ref, p1, a1, act, p2, a2, md):
+        if visit_fused:
+            _fused_mlp_visit(
+                tiled_lhs_ref,
+                tiled_rhs1_ref,
+                tiled_rhs2_ref,
+                act,
+                tiled_out_ref,
+                p1,
+                p2,
+                md,
+                cfgs1=cfgs1,
+                cfgs2=cfgs2,
+                exact_zeros=visit_fused == 2,
+                window_rows=window_rows,
+            )
+            return
         inner_kernel(tiled_lhs_ref, tiled_rhs1_ref, act, p1, a1, md, cfgs=cfgs1)
         inner_kernel(act, tiled_rhs2_ref, tiled_out_ref, p2, a2, md, cfgs=cfgs2)
 
@@ -1538,12 +1922,13 @@ def fused_mlp_kernel_main(
 
 
 def _fused_mlp_kernel_out_alias(gs_ref, goff_ref, lhs_ref, rhs1_ref, rhs2_ref, out_alias_ref, out_ref, *scratch,
-                                cfgs1, cfgs2):
+                                cfgs1, cfgs2, visit_fused=0, window_rows=0):
     """fused_mlp_kernel_main writing into an aliased output buffer at a row offset
     (gmm_mlp_v2 out_buffer / out_row_offset); out_alias_ref is out_ref's buffer."""
     del out_alias_ref
     fused_mlp_kernel_main(gs_ref, goff_ref, lhs_ref, rhs1_ref, rhs2_ref, out_ref, *scratch,
-                          cfgs1=cfgs1, cfgs2=cfgs2, out_row_offset=True)
+                          cfgs1=cfgs1, cfgs2=cfgs2, out_row_offset=True,
+                          visit_fused=visit_fused, window_rows=window_rows)
 
 
 def gmm_mlp_v2(
@@ -1564,6 +1949,8 @@ def gmm_mlp_v2(
     lhs_packed_dtype: jnp.dtype | None = None,
     out_buffer: jax.Array | None = None,
     out_row_offset: jax.Array | int | None = None,
+    chunk_epilogue: int = 0,
+    window_rows: int = 0,
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, w1, fuse_act), w2) as one kernel (fused expert MLP),
     bitwise equal to the two calls with zero_initialize=False and the same
@@ -1577,7 +1964,17 @@ def gmm_mlp_v2(
     traced or static multiple of the lhs sublane block; lhs rows are still read
     from row 0. Rows outside the visited groups' rows keep out_buffer's values.
     Used to assemble one output from expert-range chunks (fused_moe_gmm chunked
-    dispatch). Each row is computed by the same ops as without the offset."""
+    dispatch). Each row is computed by the same ops as without the offset.
+
+    chunk_epilogue: 1 = both stages' visits compute and store one output
+    column chunk at a time where make_gmm_configs allows it
+    (GmmConfigs.chunk_epilogue); 2 = that, and both stages of a sub-expert in
+    one bucket branch (_fused_mlp_visit) when both stages take it; 0 = off.
+    Same output bits. 3 = 2 with _fused_mlp_visit's exact_zeros=False: the
+    same values except that a zero may keep a negative sign.
+
+    window_rows: _fused_mlp_visit's (modes 2 and 3 only; 0 = one window per
+    sub-expert). Same output bits."""
     tile_info1 = calculate_tiling if tile_info1 is None else tile_info1
     tile_info2 = calculate_tiling if tile_info2 is None else tile_info2
     size_m = lhs.shape[0]
@@ -1589,7 +1986,8 @@ def gmm_mlp_v2(
     inter = w1.shape[2] // 2
     common = dict(vmem_limit_bytes=vmem_limit_bytes, acc_dtype=None, maybe_quantize_lhs=True,
                   zero_initialize=False, rhs_quant_dtype=rhs_quant_dtype,
-                  experts_per_visit=experts_per_visit)
+                  experts_per_visit=experts_per_visit,
+                  chunk_epilogue=chunk_epilogue > 0)
     cfgs1 = make_gmm_configs(lhs_desc, w1, w1_scale, None, group_sizes, group_offset, tile_info=tile_info1,
                              out_dtype=lhs_desc.dtype, fuse_act=fuse_act,
                              lhs_packed_fp8=lhs_packed_dtype is not None, **common)
@@ -1649,8 +2047,16 @@ def gmm_mlp_v2(
         WeightsRef(weight=w1, scale=w1_scale, bias=None),
         WeightsRef(weight=w2, scale=w2_scale, bias=None),
     ]
-    kernel = functools.partial(fused_mlp_kernel_main, cfgs1=cfgs1, cfgs2=cfgs2)
+    both = cfgs1.chunk_epilogue and cfgs2.chunk_epilogue
+    visit_fused = chunk_epilogue if chunk_epilogue >= 2 and both else 0
+    window_rows = window_rows if visit_fused else 0
+    kernel = functools.partial(
+        fused_mlp_kernel_main, cfgs1=cfgs1, cfgs2=cfgs2, visit_fused=visit_fused,
+        window_rows=window_rows,
+    )
     name = "gmm_mlp_v2-" + get_scope_name(cfgs1) + "+" + get_scope_name(cfgs2)
+    name += {0: "", 2: "+vf", 3: "+vfz"}[visit_fused]
+    name += f"-w{window_rows}" if window_rows else ""
     aliases = {}
     if (out_buffer is None) != (out_row_offset is None):
         raise ValueError("gmm_mlp_v2: out_buffer and out_row_offset go together")
@@ -1666,7 +2072,13 @@ def gmm_mlp_v2(
         in_specs.append(hbm)
         args.append(out_buffer)
         aliases = {len(jax.tree.leaves(args)) - 1: 0}
-        kernel = functools.partial(_fused_mlp_kernel_out_alias, cfgs1=cfgs1, cfgs2=cfgs2)
+        kernel = functools.partial(
+            _fused_mlp_kernel_out_alias,
+            cfgs1=cfgs1,
+            cfgs2=cfgs2,
+            visit_fused=visit_fused,
+            window_rows=window_rows,
+        )
         name += "+oo"
     out = pl.pallas_call(
         kernel,
@@ -1913,6 +2325,7 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
     window += f"-ev{cfgs.experts_per_visit}" if cfgs.experts_per_visit > 1 else ""
     window += "-po" if cfgs.pack_out else ""
     window += "-lp" if cfgs.lhs_cfgs.packed_fp8 else ""
+    window += "-ce" if cfgs.chunk_epilogue else ""
     return (
         f"gmm_v2-g_{dims.size_group}-m_{dims.size_m}-k_{dims.size_k}-act_{cfgs.fuse_act}"
         f"-n_{dims.size_n}{window}-tm_{tiles.tile_m}-tk_{tiles.tile_k}-tn_{tiles.tile_n}"
@@ -1943,11 +2356,14 @@ def make_gmm_configs(
     experts_per_visit: int = 1,
     pack_out: bool = False,
     lhs_packed_fp8: bool = False,
+    chunk_epilogue: bool = False,
 ):
     """Fills the GMM config for the GMM kernel.
 
     lhs_packed_fp8: `lhs` describes the logical rows ([size_m, size_k] in the
     activation dtype) whose packed fp8 carrier (pack_fp8_rows) the kernel reads.
+    chunk_epilogue: GmmConfigs.chunk_epilogue where chunk_epilogue_applies
+    holds for the resulting configuration; elsewhere the whole-tile form.
     """
 
     packing_factor = get_packing_factor(rhs.dtype, rhs_quant_dtype)
@@ -2097,7 +2513,7 @@ def make_gmm_configs(
             f"N tile and no zero init ({dims=}, {tiles=}, {out_dtype=})"
         )
 
-    return GmmConfigs(
+    cfgs = GmmConfigs(
         dims=dims,
         tiles=tiles,
         lhs_cfgs=lhs_cfgs,
@@ -2112,6 +2528,37 @@ def make_gmm_configs(
         rhs_split=rhs_split,
         experts_per_visit=experts_per_visit,
         pack_out=pack_out,
+    )
+    if chunk_epilogue and chunk_epilogue_applies(cfgs):
+        cfgs = dataclasses.replace(cfgs, chunk_epilogue=True)
+    return cfgs
+
+
+def chunk_epilogue_applies(cfgs: GmmConfigs) -> bool:
+    """Whether GmmConfigs.chunk_epilogue can serve cfgs: a multi-expert visit
+    with one k tile, an lhs quantized in the kernel (or packed fp8), the rhs
+    scale applied after the matmul or absent, no bias, no column split or
+    window, output chunks of whole mxu-wide column blocks (an activation's
+    gate and up halves one lane tile each), and packed output halves made of
+    whole chunks."""
+    info = pltpu.get_tpu_info()
+    mxu, lanes = info.mxu_column_size, info.num_lanes
+    rhs_n = cfgs.tiles.tile_n * (2 if cfgs.fuse_act is not None else 1)
+    return (
+        cfgs.experts_per_visit > 1
+        and cfgs.lhs_cfgs.should_quantize
+        and not cfgs.rhs_cfgs.should_dequantize_before_matmul
+        and get_packing_factor(cfgs.rhs_cfgs.dtype, cfgs.rhs_cfgs.quant_dtype) == 1
+        and not cfgs.rhs_cfgs.has_bias
+        and cfgs.rhs_split == 1
+        and cfgs.n_window is None
+        and cfgs.trace_scopes == 0
+        and cfgs.tiles.tile_k >= cfgs.dims.size_k
+        and cfgs.dims.size_k % cfgs.tiles.tile_k == 0
+        and rhs_n % mxu == 0
+        and rhs_n >= cfgs.dims.size_n
+        and (cfgs.fuse_act is None or mxu == 2 * lanes)
+        and (not cfgs.pack_out or (rhs_n // 2) % mxu == 0)
     )
 
 
