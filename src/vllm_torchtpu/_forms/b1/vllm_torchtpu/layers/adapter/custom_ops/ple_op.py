@@ -12,6 +12,7 @@ from vllm_torchtpu.kernels.qwen4_exp.ple import (
     resident_lookup_raw,
     short_conv,
 )
+from vllm_torchtpu.kernels.qwen4_exp.ple_prefill import ple_gate
 from vllm_torchtpu.kernels.qwen4_exp.pool import (
     pooled_short_conv,
     pooled_short_conv_speculative,
@@ -57,6 +58,19 @@ def build_decode_op():
     @op.register_fake
     def fake(raw_embeddings, scale):
         return torch.empty_like(raw_embeddings, dtype=torch.bfloat16)
+
+    return op
+
+
+@functools.cache
+def build_prefill_gate_op(eps: float, tm: int):
+    """VLLM_TPU_PLE_PREFILL_GATE: (gated, normed) of (hidden, key, value, weights)."""
+    fn = functools.partial(ple_gate, eps=eps, tm=tm)
+    op = pallas.jax_op(f"qwen4_exp::ple_prefill_gate_t{tm}", fn)
+
+    @op.register_fake
+    def fake(hidden, key, value, weights):
+        return torch.empty_like(hidden), torch.empty_like(hidden)
 
     return op
 

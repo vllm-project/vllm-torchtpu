@@ -290,6 +290,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
     VLLM_TPU_PLE_CHANNEL_SHARD: str = "0"
     VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT: bool = False
+    VLLM_TPU_PLE_PREFILL_CONV: bool = False
+    VLLM_TPU_PLE_PREFILL_GATE: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -1598,6 +1600,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kv_transfer_config (same admission or refusal as without it) and without the flag; every
     # other refusal stays. STEP bench cars only, never a served car. Default off. Hashed.
     "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT": env_bool("VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT"),
+    # q38 prefstage0: on steps of at least 1024 tokens the PLE short conv builds
+    # its taps from static row shifts (kernels/qwen4_exp/ple_prefill.py,
+    # conv_pre_static) and patches each request's first state_len tokens with
+    # the stock equations, in place of two per-token row gathers a tap. Live
+    # tokens' outputs equal the stock function's. Hashed.
+    "VLLM_TPU_PLE_PREFILL_CONV": env_bool("VLLM_TPU_PLE_PREFILL_CONV"),
+    # q38 prefstage0: on steps of at least 1024 tokens the PLE gated values and
+    # the conv norm run as one Pallas pass per HC stream (ple_prefill.ple_gate)
+    # instead of the upstream torch code's f32 [T, hc, H] chain; bf16 rounding
+    # after each torch op, Mosaic's reductions. Hashed.
+    "VLLM_TPU_PLE_PREFILL_GATE": env_bool("VLLM_TPU_PLE_PREFILL_GATE"),
     # Register the DeepSeek-V4 tokenizer that honors continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; the DSv4
     # eval config turns it on, since a prefilled assistant turn needs it.
