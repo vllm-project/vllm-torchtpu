@@ -10,6 +10,11 @@ from vllm_torchtpu.kernels.qwen4_exp.history_rows import (
     gather_history_rows,
     history_row_kernel_enabled,
 )
+from vllm_torchtpu.kernels.qwen4_exp.ple_prefill import (
+    conv_tiles,
+    prefill_conv_enabled,
+    short_conv_pre,
+)
 
 
 def compact_rows(table, ids, *, head_dim: int):
@@ -149,21 +154,43 @@ def short_conv(
             return gather_history_rows(history, slot * state_len + pos)
         return history[slot, pos]
 
-    accum = jnp.zeros((token_count, channels), jnp.float32)
-    for tap in range(weight.shape[-1]):
-        distance = state_len - tap * dilation
-        position = relative - distance
-        # A one-tap convolution has no historical state and only distance 0.
-        past = (
-            history_at(safe_slots[req], jnp.clip(position + state_len, 0, state_len - 1))
-            if state_len
-            else jnp.zeros_like(x)
+    tiles = (
+        conv_tiles(token_count, channels, state_len)
+        if state_len and prefill_conv_enabled()
+        else None
+    )
+    if tiles is not None:
+        # VLLM_TPU_PLE_PREFILL_CONV: static-shift taps, history rows patched in.
+        pre = short_conv_pre(
+            x,
+            weight,
+            history_at,
+            starts,
+            safe_slots,
+            has_initial_states,
+            dilation=dilation,
+            tiles=tiles,
         )
-        past = jnp.where(has_initial_states[req, None], past, 0)
-        current = x[jnp.clip(t - distance, 0, token_count - 1)]
-        value = jnp.where((position >= 0)[:, None], current, past)
-        accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(jnp.float32)
-    pre = _bf16(accum)
+    else:
+        accum = jnp.zeros((token_count, channels), jnp.float32)
+        for tap in range(weight.shape[-1]):
+            distance = state_len - tap * dilation
+            position = relative - distance
+            # A one-tap convolution has no historical state and only distance 0.
+            past = (
+                history_at(
+                    safe_slots[req], jnp.clip(position + state_len, 0, state_len - 1)
+                )
+                if state_len
+                else jnp.zeros_like(x)
+            )
+            past = jnp.where(has_initial_states[req, None], past, 0)
+            current = x[jnp.clip(t - distance, 0, token_count - 1)]
+            value = jnp.where((position >= 0)[:, None], current, past)
+            accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(
+                jnp.float32
+            )
+        pre = _bf16(accum)
     output = _bf16(jax.nn.silu(pre.astype(jnp.float32)))
     output = jnp.where(valid[:, None], output, 0)
 

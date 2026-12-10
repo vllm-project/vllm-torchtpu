@@ -10,9 +10,11 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.transformers_utils.configs.qwen4_exp import Qwen4ExpTextConfig
 
+from vllm_torchtpu.kernels.qwen4_exp.ple_prefill import gate_tile, prefill_gate_enabled
 from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
     build_pooled_short_conv_op,
     build_pooled_speculative_short_conv_op,
+    build_prefill_gate_op,
     build_short_conv_op,
 )
 
@@ -219,14 +221,33 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         else:
             raw = self.storage.lookup_raw(self._lookup_ids(inputs, valid_tokens))
         raw = self.parallel.combine(raw, num_tokens)
-        gated = self.gated_values(
-            hidden_states,
-            self.storage.decode(raw),
-            num_tokens if sequence_parallel else None,
+        gate_rows = (
+            gate_tile(num_tokens, hidden_states.shape[-1], self.hidden_size)
+            if prefill_gate_enabled() and not sequence_parallel and self._cs is None
+            else 0
         )
+        if gate_rows:
+            # VLLM_TPU_PLE_PREFILL_GATE: the gate, the gated values and their conv
+            # norm in one kernel pass; the projections stay XLA matmuls.
+            embeddings = self.storage.decode(raw)
+            key, _ = self.key_proj(embeddings)
+            value, _ = self.value_proj(embeddings)
+            weights = torch.stack(
+                [self.norm_query.weight, self.norm_key.weight, self.norm_conv.weight]
+            )
+            gated, normed = build_prefill_gate_op(
+                float(self.norm_conv.variance_epsilon), gate_rows
+            )(hidden_states, key, value, weights)
+        else:
+            gated = self.gated_values(
+                hidden_states,
+                self.storage.decode(raw),
+                num_tokens if sequence_parallel else None,
+            )
+            normed = self.norm_conv(gated)
         if self._cs is not None:
             conv = self._channel_shard_conv(
-                self.norm_conv(gated),
+                normed,
                 inputs.query_start_loc,
                 state_indices,
                 has_initial_states,
@@ -235,7 +256,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             )
         elif speculative is None:
             conv = self._conv(
-                self.norm_conv(gated),
+                normed,
                 self.conv1d.weight[:, 0],
                 self.cache_owners[0],
                 inputs.query_start_loc,
@@ -246,7 +267,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             assert self._speculative_conv is not None, "bind the pool first"
             read_ids, ckpt_ids, windowed = speculative
             conv = self._speculative_conv(
-                self.norm_conv(gated),
+                normed,
                 self.conv1d.weight[:, 0],
                 self.cache_owners[0],
                 inputs.query_start_loc,
