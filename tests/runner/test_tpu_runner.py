@@ -76,6 +76,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
+from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
@@ -5072,6 +5073,152 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     assert seen["mask"].tolist() == [False, True, True] + [False] * 5
     [(source, _)] = runner._unfenced_h2d_sources
     assert source is seen["mask"]
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
+    spec = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    cleaned = []
+    seen = []
+
+    def execute_model(so):
+        raise RuntimeError("warmup step failed")
+
+    class Hooks(ModelHooks):
+        def warmup_failure_is_fatal(self, runner, exc, *, will_retry=False):
+            seen.append(exc)
+            return fatal
+
+    runner = SimpleNamespace(
+        max_model_len=40960,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
+        model_hooks=Hooks(),
+        requests=_warmup_requests(),
+    )
+    if fatal:
+        with pytest.raises(RuntimeError, match="warmup step failed"):
+            TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+    else:
+        assert not TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+    assert len(seen) == 1 and isinstance(seen[0], RuntimeError)
+    assert len(cleaned) == 1  # torn down either way
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    cleaned = []
+    seen = []
+
+    def execute_model(so):
+        raise RuntimeError("batched warmup step failed")
+
+    class Hooks(ModelHooks):
+        def warmup_failure_is_fatal(self, runner, exc, *, will_retry=False):
+            seen.append(exc)
+            return fatal
+
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
+        model_hooks=Hooks(),
+        requests=_warmup_requests(),
+    )
+    if fatal:
+        with pytest.raises(RuntimeError, match="batched warmup step failed"):
+            TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
+    else:
+        TPUModelRunner._warmup_spec_batch(runner, 2, 16, short=True, mixed=True)
+    assert len(seen) == 1 and isinstance(seen[0], RuntimeError)
+    assert len(cleaned) == 1  # torn down either way
+
+
+def test_spec_warmup_failure_is_not_fatal_by_default():
+    assert ModelHooks().warmup_failure_is_fatal(object(), RuntimeError()) is False
+
+
+@pytest.mark.parametrize("fatal_on", ["never", "last", "always"])
+def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
+    """`_warmup_spec_decode` retries a failed one-request warmup once: the
+    hook hears will_retry=True on the first attempt and False on the retry,
+    so a model that is fatal only on the last attempt keeps the retry."""
+    import contextlib
+
+    spec = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    seen = []
+
+    def execute_model(so):
+        raise RuntimeError("warmup step failed")
+
+    class Hooks(ModelHooks):
+        def warmup_failure_is_fatal(self, runner, exc, *, will_retry=False):
+            seen.append(will_retry)
+            return fatal_on == "always" or (fatal_on == "last" and not will_retry)
+
+    monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True)
+    runner = SimpleNamespace(
+        enforce_eager=False,
+        _is_async_drafter=True,
+        input_batch=SimpleNamespace(num_reqs=0),
+        num_xla_graphs=0,
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        num_tokens_paddings=[256],
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        max_model_len=40960,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        model_hooks=Hooks(),
+        requests=_warmup_requests(),
+    )
+    runner._warmup_one_spec_request = TPUModelRunner._warmup_one_spec_request.__get__(
+        runner
+    )
+    if fatal_on == "never":
+        TPUModelRunner._warmup_spec_decode(runner)
+        # Greedy and sampling, each a first attempt and its retry.
+        assert seen == [True, False, True, False]
+    else:
+        with pytest.raises(RuntimeError, match="warmup step failed"):
+            TPUModelRunner._warmup_spec_decode(runner)
+        assert seen == ([True] if fatal_on == "always" else [True, False])
 
 
 # A K=7 drafter at max_num_seqs 48: the served token

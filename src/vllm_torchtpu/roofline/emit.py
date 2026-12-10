@@ -19,20 +19,30 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, TypedDict, Unpack
 
-from .chips import CHIPS, JAX_VERSION, chip_catalog, topologies_for_chip
+from .chips import (
+    CHIPS,
+    JAX_VERSION,
+    chip_catalog,
+    get_solver_assumptions,
+    topologies_for_chip,
+)
 from .constants import (
     DEFAULT_CHIPS_PER_HOST,
     DEFAULT_CORES_PER_CHIP,
+    DEFAULT_HBM_RESERVE_GB,
     PERCENT_SCALE,
+    SLO_VERDICT_ESTIMATE_MEETS,
     SLO_VERDICT_RANK,
     SLO_VERDICT_RULED_OUT,
     SOLVE_SCHEMA,
     UNIT_GIGA,
+    UNIT_MICRO,
 )
 from .families import (
     build_bound_families_by_concurrency,
     ordered_candidates_by_concurrency,
 )
+from .occupancy import ExpertActivationModel
 from .schema import (
     CeilingRow,
     HfConfigDiffPayload,
@@ -103,6 +113,145 @@ def slice_per_concurrency[T: (ParetoPoint, PoolFloorRecord)](
     return tuple(sliced)
 
 
+def _filter_eligible(points: Sequence[ParetoPoint]) -> list[ParetoPoint]:
+    """Return non-ruled-out points, preferring ``estimate_meets`` when present."""
+    eligible = [
+        point
+        for point in points
+        if effective_slo_verdict(point) != SLO_VERDICT_RULED_OUT
+    ]
+    meets = [
+        point
+        for point in eligible
+        if effective_slo_verdict(point) == SLO_VERDICT_ESTIMATE_MEETS
+    ]
+    return meets if meets else eligible
+
+
+def _supplied_entry(
+    name: str,
+    flag: str,
+    kind: str,
+    value: object,
+    unit: str,
+) -> dict[str, object]:
+    """Build one structured supplied-override provenance record."""
+    return {"name": name, "flag": flag, "kind": kind, "value": value, "unit": unit}
+
+
+def _is_hbm_utilization_supplied(plan: ServingPlan) -> bool:
+    """Return True when HBM limit came from an explicit --hbm-utilization cap."""
+    if plan.hbm_limit_source is not None:
+        return plan.hbm_limit_source == "utilization"
+    return plan.hbm_utilization < 1.0
+
+
+def _build_provenance_payload(
+    plan: ServingPlan,
+    *,
+    dtypes: Dtypes | None = None,
+) -> ProvenancePayload:
+    """Build provenance block recording active calibrations and supplied overrides."""
+    active_calibrations: list[str] = []
+    supplied_values: list[dict[str, object]] = []
+    if plan.collective_latency_s > 0.0:
+        supplied_values.append(
+            _supplied_entry(
+                "collective_latency_us",
+                "--collective-latency-us",
+                "calibration",
+                plan.collective_latency_s / UNIT_MICRO,
+                "us",
+            )
+        )
+        active_calibrations.append("collective_latency_s")
+    if _is_hbm_utilization_supplied(plan):
+        supplied_values.append(
+            _supplied_entry(
+                "hbm_utilization",
+                "--hbm-utilization",
+                "constraint",
+                plan.hbm_utilization,
+                "ratio",
+            )
+        )
+    elif plan.hbm_reserve_gb != DEFAULT_HBM_RESERVE_GB:
+        supplied_values.append(
+            _supplied_entry(
+                "hbm_reserve_gb",
+                "--hbm-reserve-gb",
+                "constraint",
+                plan.hbm_reserve_gb,
+                "GB",
+            )
+        )
+    if plan.activation_model.regime != ExpertActivationModel().regime:
+        is_cal = plan.activation_model.prunes_on_envelope
+        supplied_values.append(
+            _supplied_entry(
+                "moe_activation",
+                "--moe-activation",
+                "calibration" if is_cal else "constraint",
+                plan.activation_model.regime,
+                "mode",
+            )
+        )
+        if is_cal:
+            active_calibrations.append("moe_activation")
+    if dtypes is not None:
+        for source, entry_name, flag_name, dtype_value in (
+            (
+                dtypes.w_dense_source,
+                "weight_dtype",
+                "--weight-dtype",
+                dtypes.w_dense_dtype,
+            ),
+            (
+                dtypes.w_expert_source,
+                "expert_weight_dtype",
+                "--expert-weight-dtype",
+                dtypes.w_expert_dtype,
+            ),
+            (
+                dtypes.w_aux_source,
+                "aux_dtype",
+                "--aux-dtype",
+                dtypes.w_aux_dtype,
+            ),
+            (dtypes.kv_source, "kv_dtype", "--kv-dtype", dtypes.kv_dtype),
+            (dtypes.state_source, "state_dtype", "--state-dtype", dtypes.state_dtype),
+        ):
+            if source == "flag":
+                supplied_values.append(
+                    _supplied_entry(
+                        entry_name,
+                        flag_name,
+                        "constraint",
+                        dtype_value,
+                        "dtype",
+                    )
+                )
+    provenance: ProvenancePayload = {
+        "calibrated": bool(active_calibrations),
+        "supplied_values": supplied_values,
+        "ranking_basis": (
+            "modeled serial_estimate_s estimate ordering with ceiling tie-break for "
+            "candidates and top_k; active TPOT floor ordering for bound families"
+        ),
+        "basis": (
+            "Analytical step floors and uncalibrated serial-phase roofline "
+            "estimates; est_* values are modeled estimates, bound_* values are "
+            "physical lower bounds, envelope_* values track the active MoE "
+            "activation envelope, and floor_throughput_per_chip / "
+            "floor_output_throughput_per_chip are the ceilings"
+        ),
+        "hf_config_diffs": _serialize_hf_config_diffs(dtypes),
+    }
+    if _is_hbm_utilization_supplied(plan):
+        provenance["hbm_utilization"] = plan.hbm_utilization
+    return provenance
+
+
 def _non_dominated_2d_ids(peers: Sequence[ParetoPoint]) -> set[int]:
     """Return object ids of 2D non-dominated points in O(N log N) time."""
     if not peers:
@@ -144,29 +293,23 @@ def _opposite_sort_by(sort_by: SortBy) -> SortBy:
     return "throughput" if sort_by == "interactivity" else "interactivity"
 
 
-def _rank_sort_key(point: ParetoPoint, sort_by: SortBy) -> tuple[float, float, int]:
-    """Return descending objective tuple with chip-count tie-breaker."""
-    primary, secondary = _metric_pair(point, sort_by)
-    return (-primary, -secondary, point.total_chips)
-
-
 def top_layouts(
     plan: ServingPlan,
     top_k: int | None = None,
 ) -> tuple[ParetoPoint, ...]:
-    """Return distinct layouts ordered by plan.sort_by, optionally cut to ``top_k``."""
+    """Return distinct layouts ordered by verdict, metric, and ceiling."""
     if top_k is not None and top_k <= 0:
         return ()
-    slo_cands = [point_item for point_item in plan.candidates if point_item.slo_met]
-    if not slo_cands:
+    eligible_cands = _filter_eligible(plan.candidates)
+    if not eligible_cands:
         return ()
     best: dict[tuple[str, PoolStructKey | None, PoolStructKey | None], ParetoPoint] = {}
-    for point in slo_cands:
+    for point in eligible_cands:
         key = _point_struct_key(point)
         current_best = best.get(key)
-        if current_best is None or _rank_sort_key(point, plan.sort_by) < _rank_sort_key(
-            current_best, plan.sort_by
-        ):
+        if current_best is None or candidate_sort_key(
+            point, plan.sort_by
+        ) < candidate_sort_key(current_best, plan.sort_by):
             best[key] = point
     ranked = sorted(
         best.values(),
@@ -223,12 +366,31 @@ def top_layout_roles(
             rank0_also_opposite = True
     dominance_pool: tuple[ParetoPoint, ...] = (*top_pts, *eligible_frontier)
     non_dom_ids = _non_dominated_2d_ids(dominance_pool)
+    lowest_bound = min(
+        (point_item.bound_tpot_ms for point_item in top_pts), default=0.0
+    )
+    bound_idx = next(
+        (
+            i
+            for i, point_item in enumerate(top_pts)
+            if point_item.bound_tpot_ms == lowest_bound
+        ),
+        -1,
+    )
+    if any(
+        top_pts[i].bound_tpot_ms == lowest_bound
+        for i in (0, fastest_idx)
+        if 0 <= i < len(top_pts)
+    ):
+        bound_idx = -1
     out: list[tuple[ParetoPoint, str, float]] = []
     for idx, point in enumerate(top_pts):
         if idx == 0:
             role = f"{primary_role}+{opp_role}" if rank0_also_opposite else primary_role
         elif idx == fastest_idx:
             role = opp_role
+        elif idx == bound_idx:
+            role = "min_tpot_bound"
         elif id(point) not in non_dom_ids:
             role = "off_frontier_alt"
         else:
@@ -367,30 +529,40 @@ def _serialize_hf_config_diffs(dtypes: Dtypes | None) -> list[HfConfigDiffPayloa
     ]
 
 
-def _is_hbm_utilization_supplied(plan: ServingPlan) -> bool:
-    """Return True when HBM limit came from an explicit --hbm-utilization cap."""
-    if plan.hbm_limit_source is not None:
-        return plan.hbm_limit_source == "utilization"
-    return plan.hbm_utilization < 1.0
-
-
-def _build_provenance_payload(
+def _build_solver_assumptions(
     plan: ServingPlan,
-    *,
-    dtypes: Dtypes | None = None,
-) -> ProvenancePayload:
-    """Build analytical provenance block including active HBM utilization."""
-    provenance: ProvenancePayload = {
-        "calibrated": False,
-        "basis": (
-            "Analytical step floors and uncalibrated serial-phase "
-            "estimates; modeled, not measured"
-        ),
-        "hf_config_diffs": _serialize_hf_config_diffs(dtypes),
+    chip: ChipSpec,
+) -> list[dict[str, object]]:
+    """Return active solver assumptions populated from ``plan`` and ``chip``."""
+    active_values: dict[str, object] = {
+        "hbm_reserve_gb": plan.hbm_reserve_gb,
+        "prefill_chunk_tokens": plan.scenario.prefill_chunk,
+        "collective_latency_us": plan.collective_latency_s / UNIT_MICRO,
+        "ep_uniform_routing": plan.activation_model.regime,
     }
+    rows = get_solver_assumptions(chip)
+    if plan.mode == "disagg":
+        rows = [row for row in rows if row.get("name") != "prefill_chunk_tokens"]
+    for row in rows:
+        name = row.get("name")
+        if isinstance(name, str) and name in active_values:
+            row["value"] = active_values[name]
     if _is_hbm_utilization_supplied(plan):
-        provenance["hbm_utilization"] = plan.hbm_utilization
-    return provenance
+        rows.append(
+            {
+                "name": "hbm_utilization",
+                "flag": "--hbm-utilization",
+                "kind": "constraint",
+                "value": plan.hbm_utilization,
+                "unit": "ratio",
+                "description": (
+                    "Active HBM capacity utilization fraction applied to physical "
+                    "per-core memory."
+                ),
+                "source": "cli",
+            }
+        )
+    return rows
 
 
 def _build_layer1_envelope(
@@ -583,16 +755,10 @@ def build_solve_payload(
     )
     concurrency_top_k: dict[str, list[TopKEntry]] = {}
     for concurrency, concurrency_points in ordered_by_conc.items():
-        eligible_conc = tuple(
-            point
-            for point in concurrency_points
-            if effective_slo_verdict(point) != SLO_VERDICT_RULED_OUT and point.slo_met
-        )
+        eligible_conc = tuple(_filter_eligible(concurrency_points))
+        eligible_ids = {id(point) for point in eligible_conc}
         ruled_conc = [
-            point
-            for point in concurrency_points
-            if effective_slo_verdict(point) == SLO_VERDICT_RULED_OUT
-            or not point.slo_met
+            point for point in concurrency_points if id(point) not in eligible_ids
         ]
         conc_non_dom_ids = _non_dominated_2d_ids(eligible_conc)
         conc_frontier = [
@@ -647,6 +813,10 @@ def build_solve_payload(
         ]
     payload["concurrency_top_k"] = concurrency_top_k
     payload["bound_families_by_concurrency"] = build_bound_families_by_concurrency(plan)
+    payload["solver_assumptions"] = _build_solver_assumptions(plan, chip)
+    payload["activation_regime"] = plan.activation_model.regime
+    payload["spec_tokens"] = plan.spec_tokens
+    payload["mtp_layers"] = plan.mtp_layers
     if dtypes is not None:
         dtypes_dict: dict[str, object] = dict(dataclass_to_dict(dtypes).items())
         dtypes_dict["hf_config_diffs"] = diff_entries
@@ -675,6 +845,8 @@ def emit_ceiling_rows(
             "request_rate_qps": point.request_rate_qps,
             "est_ttft_ms": point.est_ttft_ms,
             "est_tpot_ms": point.est_tpot_ms,
+            "bound_ttft_ms": point.bound_ttft_ms,
+            "bound_tpot_ms": point.bound_tpot_ms,
             "concurrency": point.concurrency,
             "total_chips": point.total_chips,
             "decode_instances": point.decode_pool.instances,
@@ -683,7 +855,15 @@ def emit_ceiling_rows(
             ),
             "mode": point.mode,
             "binding_unit": point.binding,
+            "min_decode_seqs": point.min_decode_seqs,
+            "floor_throughput_per_chip": point.floor_throughput_per_chip,
+            "floor_output_throughput_per_chip": point.floor_output_throughput_per_chip,
+            "floor_output_throughput_per_slice": (
+                point.floor_output_throughput_per_slice
+            ),
+            "floor_request_rate_qps": point.floor_request_rate_qps,
             "slo_met": point.slo_met,
+            "slo_verdict": effective_slo_verdict(point),
             "is_pareto": point.is_pareto,
             "decode_topology": point.decode_pool.topology,
             "decode_parallelism": format_parallelism(
