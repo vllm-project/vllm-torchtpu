@@ -662,6 +662,12 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         )
         return True
 
+    def vocab_parallel_q(self) -> bool:
+        """DSparkProposer opt-in (TPU_MINIMAX_M3_DSPARK_VP_Q): keep
+        probabilistic drafting and q on the vocab shards even when the
+        verifier reads q."""
+        return bool(envs.TPU_MINIMAX_M3_DSPARK_VP_Q)
+
     def enable_fused_markov(self, k: int) -> bool:
         """DSparkProposer opt-in (TPU_DSPARK_MARKOV_KERNEL), after the shard
         path is on: arm one Pallas call for the K-step greedy chain. Collective

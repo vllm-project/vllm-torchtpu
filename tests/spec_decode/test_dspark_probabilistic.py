@@ -150,7 +150,7 @@ def _shard_run(full, tp, width, args):
         try:
             outs[r] = dspark._probabilistic_markov_shard(
                 _FakeDraftShard(full, r, tp, width), *args
-            )
+            )[0]
         except BaseException as e:  # noqa: BLE001
             errors.append(e)
             barrier.abort()
@@ -241,3 +241,100 @@ def test_take_draft_probs_warmup_shapes_stay_in_range(
         assert seen["rows"] == num_rows
     else:
         assert out is None
+
+
+@pytest.mark.parametrize("tp,width", [(2, 4), (3, 3)], ids=["even", "padded"])
+def test_shard_q_equals_gathered_q(tp, width):
+    """keep_q: the ranks' q shards, concatenated and trimmed to V, are the
+    gathered path's q logits."""
+    import threading
+    from unittest import mock
+
+    full = _FakeDraft()
+    rows = 16
+    hidden = torch.randn(rows * BLOCK, H, generator=torch.Generator().manual_seed(5))
+    prev = torch.arange(rows) % V
+    temps = torch.tensor([0.7, 1.0, 1.3, 0.9] * (rows // 4))
+    args = (hidden, prev, rows, BLOCK, 0, temps, torch.tensor(3, dtype=torch.int32))
+    _, expect_q = _probabilistic_markov(full, *args)
+    slots, barrier, local = {}, threading.Barrier(tp), threading.local()
+
+    def gather(x, dim=-1):
+        slots[local.rank] = x.clone()
+        barrier.wait()
+        out = torch.cat([slots[r] for r in range(tp)], dim=dim)
+        barrier.wait()
+        return out
+
+    qs = [None] * tp
+
+    def run(r):
+        local.rank = r
+        _, qs[r] = dspark._probabilistic_markov_shard(
+            _FakeDraftShard(full, r, tp, width), *args, keep_q=True
+        )
+
+    with mock.patch("vllm.distributed.tensor_model_parallel_all_gather", gather):
+        ts = [threading.Thread(target=run, args=(r,)) for r in range(tp)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    got = torch.cat(qs, dim=-1)[..., :V]
+    assert torch.equal(got, expect_q)
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_q_rows_a2a_gives_rank_row_block(tp):
+    """The all-to-all path hands rank r exactly rows [r*rows/tp, ...) of the
+    full q softmax; the gathered path gives every row."""
+    import threading
+    from unittest import mock
+
+    width = 4
+    vocab = tp * width - 1  # a padded last shard
+    full_logits = torch.randn(12, tp * width).to(torch.bfloat16)
+    full_logits[:, vocab:] = float("-inf")
+    index = torch.tensor([3, 0, 7, 7, 11, 2, 5, 1], dtype=torch.int32)
+    expect = torch.softmax(full_logits[index.long(), :vocab].float(), -1)
+    rows = index.shape[0]
+    slots, barrier, local = {}, threading.Barrier(tp), threading.local()
+
+    def a2a(x, out_split, in_split, group):
+        slots[local.rank] = x.clone()  # [tp, rows/tp, width]: block d -> rank d
+        barrier.wait()
+        out = torch.stack([slots[s][local.rank] for s in range(tp)], 0)
+        barrier.wait()
+        return out
+
+    def gather(x, dim=-1):
+        slots[("g", local.rank)] = x.clone()
+        barrier.wait()
+        out = torch.cat([slots[("g", r)] for r in range(tp)], dim=dim)
+        barrier.wait()
+        return out
+
+    f_a2a = getattr(dspark._draft_probs_rows_a2a, "_torchdynamo_orig_callable", dspark._draft_probs_rows_a2a)
+    f_g = getattr(dspark._draft_probs_rows_gathered, "_torchdynamo_orig_callable", dspark._draft_probs_rows_gathered)
+    outs, gouts = [None] * tp, [None] * tp
+
+    def run(r):
+        local.rank = r
+        shard = full_logits[:, r * width : (r + 1) * width]
+        outs[r] = f_a2a(shard, index, tp, vocab)
+        gouts[r] = f_g(shard, index, vocab)
+
+    with mock.patch(
+        "torch.distributed._functional_collectives.all_to_all_single", a2a
+    ), mock.patch(
+        "vllm.distributed.get_tp_group", lambda: SimpleNamespace(device_group=None)
+    ), mock.patch("vllm.distributed.tensor_model_parallel_all_gather", gather):
+        ts = [threading.Thread(target=run, args=(r,)) for r in range(tp)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    per = rows // tp
+    for r in range(tp):
+        assert torch.equal(outs[r], expect[r * per : (r + 1) * per])
+        assert torch.equal(gouts[r], expect)
