@@ -80,17 +80,17 @@ def _vllm_config(
     )
 
 
-@pytest.fixture(autouse=True)
-def _layer_model_config(monkeypatch):
-    """Layers built with __new__ skip __init__, which sets model_config. They
-    get a GDN model outside the Qwen3.5 MoE architectures (the shared kernel
-    and contiguous b and a halves) unless the test sets its own."""
-    monkeypatch.setattr(
-        VllmGatedDeltaNetAttention,
-        "model_config",
-        SimpleNamespace(architecture="Qwen3NextForCausalLM"),
-        raising=False,
-    )
+def _gdn_layer():
+    """A GDN layer built without __init__, for the tests that run forward.
+
+    Each test sets the projections and head sizes that `_project_inputs`
+    reads. This sets the attribute `split_ba` reads, `disable_tp_for_ba_proj`,
+    to the value `__init__` gives it on TPU (False), where `split_ba` returns
+    the two chunk views of `ba`.
+    """
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.disable_tp_for_ba_proj = False
+    return attn
 
 
 def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
@@ -809,7 +809,7 @@ class TestVllmGatedDeltaNetAttention:
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context"
     )
     def test_forward_cuda_lora(self, mock_get_forward_context):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -898,7 +898,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_uses_canonical_projection_for_interleaved_checkpoint(
         self, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -996,7 +996,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_uses_compact_mamba_state_indices(self, mock_get_forward_context):
         """Compact mamba: when attn_metadata.mamba_state_indices is set, the op
         passes it through verbatim and ignores block_tables[:, 0]."""
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1051,12 +1051,6 @@ class TestVllmGatedDeltaNetAttention:
         core_args = attn.gdn_op.call_args[0]
         assert torch.all(core_args[9] == torch.tensor([3, 1], dtype=torch.int32))
 
-    # The Qwen3.5 MoE architectures hand the other GDN ops chunk views of b and
-    # a; the PCP prefill runs the shared kernel, so it still gets contiguous
-    # halves.
-    @pytest.mark.parametrize(
-        "architecture", [None, "Qwen3_5MoeForConditionalGeneration"]
-    )
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context"
     )
@@ -1065,17 +1059,15 @@ class TestVllmGatedDeltaNetAttention:
         return_value=1,
     )
     def test_forward_uses_native_gdn_pcp_op_for_pcp_prefill(
-        self, _mock_rank, mock_get_forward_context, architecture
+        self, _mock_rank, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 1
         attn.head_v_dim = 16
         attn.num_v_heads = 4
         attn.tp_size = 1
         attn.prefix = "test_layer"
         attn.gqa_interleaved_layout = True
-        if architecture is not None:
-            attn.model_config = SimpleNamespace(architecture=architecture)
 
         attn.conv1d = MagicMock()
         attn.conv1d.weight = torch.randn(1)
@@ -1196,7 +1188,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_non_pcp_spec_verify_still_requires_slot_offsets(
         self, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 1
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1348,7 +1340,7 @@ class TestVllmGatedDeltaNetAttention:
     def test_forward_pcp_prefill_requires_initialized_pcp_op(
         self, mock_get_forward_context
     ):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1410,7 +1402,7 @@ class TestVllmGatedDeltaNetAttention:
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context"
     )
     def test_forward_cuda_non_lora_no_gqa(self, mock_get_forward_context):
-        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn = _gdn_layer()
         attn.num_spec = 0
         attn.head_v_dim = 16
         attn.num_v_heads = 4
@@ -1712,7 +1704,7 @@ def test_spec_declares_no_prefill_checkpoint_block_when_gated_off(
 
 
 def _pooled_forward_attn(kv_cache):
-    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn = _gdn_layer()
     attn.num_spec = 0
     attn.head_v_dim = 16
     attn.num_v_heads = 4
