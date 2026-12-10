@@ -83,21 +83,22 @@ if [ -z "${CANARY_LEG}" ]; then
 fi
 
 # Common eligibility checks for publishing immutable CI marker tags (pinned
-# vLLM, non-merge-queue, non-tag, non-canary, real commit SHA, and no custom
-# image or vLLM overrides).
+# vLLM, non-merge-queue, non-tag, non-canary, real commit SHA, canonical CI
+# pipeline, and no custom image or vLLM overrides).
 is_canonical_ci_image_build() {
   [[ -z "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]] || return 1
   [[ -z "${BUILDKITE_TAG:-}" ]] || return 1
   [[ -z "${CI_IMAGE:-}" ]] || return 1
   [[ -z "${CANARY_LEG}" && "${TORCHTPU_NIGHTLY:-0}" != "1" ]] || return 1
   [[ -z "${VLLM_COMMIT_HASH_OVERRIDE:-}" ]] || return 1
-  [[ "${COMMIT_HASH}" != "latest" && "${COMMIT_HASH}" != "HEAD" ]] || return 1
+  [[ "${COMMIT_HASH}" =~ ^[0-9a-f]{7,40}$ ]] || return 1
   case "${CI_SUITE:-}" in
     vllm-canary | integration) return 1 ;;
   esac
-  case "${BUILDKITE_PIPELINE_SLUG:-}" in
-    vllm-torchtpu-canary-* | vllm-torchtpu-integration | vllm-torchtpu-dev) return 1 ;;
-  esac
+  if [[ -n "${BUILDKITE_PIPELINE_SLUG:-}" \
+      && "${BUILDKITE_PIPELINE_SLUG}" != "vllm-torchtpu-ci" ]]; then
+    return 1
+  fi
   return 0
 }
 
@@ -106,11 +107,22 @@ is_true_main_build() {
   is_canonical_ci_image_build || return 1
   [[ "${BUILDKITE_BRANCH:-}" == "main" ]] || return 1
   [[ -z "${BUILDKITE_PULL_REQUEST:-}" || "${BUILDKITE_PULL_REQUEST}" == "false" ]] || return 1
-  if command -v git >/dev/null 2>&1 \
-      && git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
-    if ! git merge-base --is-ancestor -- "${COMMIT_HASH}" origin/main >/dev/null 2>&1; then
-      echo "WARNING: Commit ${COMMIT_HASH} is not an ancestor of origin/main; skipping main marker tag." >&2
-      return 1
+  if [[ -e .git ]] && command -v git >/dev/null 2>&1 \
+      && git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null 2>&1; then
+    if ! git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+      # Refresh origin/main once in case a reused or shallow agent checkout has
+      # a stale or truncated remote-tracking ref.
+      if git remote get-url origin >/dev/null 2>&1; then
+        local fetch_args=(--quiet)
+        if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
+          fetch_args+=(--depth=20)
+        fi
+        git fetch "${fetch_args[@]}" origin +refs/heads/main:refs/remotes/origin/main >/dev/null 2>&1 || true
+      fi
+      if ! git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+        echo "WARNING: Commit ${COMMIT_HASH} is not an ancestor of origin/main; skipping main marker tag." >&2
+        return 1
+      fi
     fi
   fi
   return 0
@@ -120,7 +132,7 @@ is_true_main_build() {
 # carrying the exact opt-in `run-ubench-eval` label.
 is_opt_in_pr_eval_build() {
   is_canonical_ci_image_build || return 1
-  [[ "${BUILDKITE_PULL_REQUEST:-}" =~ ^[0-9]+$ ]] || return 1
+  [[ "${BUILDKITE_PULL_REQUEST:-}" =~ ^[1-9][0-9]*$ ]] || return 1
 
   # Fail closed on missing or fork PR repositories.
   local pr_repo="${BUILDKITE_PULL_REQUEST_REPO:-}"
@@ -139,14 +151,14 @@ is_opt_in_pr_eval_build() {
 
   local raw_labels="${BUILDKITE_PULL_REQUEST_LABELS:-}"
   local label
-  local IFS=$',\n'
-  for label in ${raw_labels}; do
+  local nl=$'\n'
+  while IFS= read -r label; do
     label="${label#"${label%%[![:space:]]*}"}"
     label="${label%"${label##*[![:space:]]}"}"
     if [[ "${label}" == "run-ubench-eval" ]]; then
       return 0
     fi
-  done
+  done <<< "${raw_labels//,/${nl}}"
   return 1
 }
 
@@ -174,7 +186,7 @@ publish_ci_marker_tag() {
     if command -v buildkite-agent >/dev/null 2>&1; then
       buildkite-agent annotate \
         --style warning \
-        --context "ubench-marker-tag" \
+        --context "ubench-marker-tag${IMAGE_SUFFIX}" \
         "Failed to publish CI marker tag \`${marker_tag}\` from \`${BASE_IMAGE_TAG}\`; continuing build." \
         || true
     fi
