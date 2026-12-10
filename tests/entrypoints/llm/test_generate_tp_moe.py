@@ -25,6 +25,7 @@ import os
 
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
@@ -233,12 +234,13 @@ def test_qwen35_moe_generate_with_fp8_overlap_across_threshold(
     the small one, so both traces produce tokens.
     """
     tp_size = QWEN35_OVERLAP_TP_SIZE
-    if not (tpu_info.get_tpu_type() or "").startswith("tpu7x"):
+    # Count chips first, since get_chip_version() reports TPU7x when it cannot tell.
+    if _get_local_tpu_chip_count() < tp_size:
+        pytest.skip(f"needs {tp_size} TPU chips")
+    if tpu_info.get_chip_version() is not pltpu.ChipVersion.TPU_7X:
         # About 17.5 GB of FP8 weights a chip at TP2 leaves no KV cache room
         # on a 32 GB v6e chip.
         pytest.skip("Qwen3.5-35B-A3B-FP8 at TP2 needs v7x HBM")
-    if _get_local_tpu_chip_count() < tp_size:
-        pytest.skip(f"needs {tp_size} TPU chips")
     monkeypatch.setenv("TPU_ATTN_MOE_OVERLAP", "1")
     monkeypatch.setenv("TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", "1")
     # collective_rpc sends a function to the worker.
