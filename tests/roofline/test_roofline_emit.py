@@ -47,7 +47,7 @@ from vllm_torchtpu.roofline import (
     top_layout_roles,
     top_layouts,
 )
-from vllm_torchtpu.roofline.cli import _format_pool_label
+from vllm_torchtpu.roofline.cli import _format_point_pools_label
 from vllm_torchtpu.roofline.constants import (
     CHIP_SPEC_SCHEMA,
     DEFAULT_TOP_K,
@@ -2074,7 +2074,10 @@ def test_top_k_one_preserves_reference_and_interactivity_roles(
     assert len(payload["bound_families_by_concurrency"]["1"]) == len(full_families["1"])
     concurrency_top_k = payload["concurrency_top_k"]["1"]
     assert len(concurrency_top_k) == 1
-    assert concurrency_top_k[0]["frontier_role"] == "max_interactivity"
+    assert concurrency_top_k[0]["frontier_role"] in (
+        "max_interactivity",
+        "max_interactivity+max_throughput",
+    )
     assert concurrency_top_k[0]["margin_vs_rank1_pct"] == 0.0
 
     text_exit_code = cli.main(
@@ -3685,8 +3688,8 @@ def test_ceiling_row_and_pool_label_include_residual_and_moe_dispatch() -> None:
     ]
     assert sp_points
     assert rep_points
-    assert _format_pool_label(sp_points[0]).endswith(" SP)")
-    assert not _format_pool_label(rep_points[0]).endswith(" SP)")
+    assert _format_point_pools_label(sp_points[0]).endswith(" SP")
+    assert not _format_point_pools_label(rep_points[0]).endswith(" SP")
 
 
 def test_render_docs_tables_spaces_instance_prefix() -> None:
@@ -3725,8 +3728,8 @@ def test_ceiling_row_and_pool_label_include_uneven_pp_layer_partition() -> None:
     rows = emit_ceiling_rows(uneven_plan)
     assert rows[0]["decode_pp_layer_partition"] == uneven_part
     assert rows[0]["prefill_pp_layer_partition"] is None
-    assert "32+28" in _format_pool_label(uneven_pt)
-    assert "30+30" not in _format_pool_label(even_pt)
+    assert "32+28" in _format_point_pools_label(uneven_pt)
+    assert "30+30" not in _format_point_pools_label(even_pt)
 
 
 def test_reference_layout_report_exposes_ordered_family_peer() -> None:

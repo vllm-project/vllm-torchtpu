@@ -567,12 +567,6 @@ def _parse_single_pool_spec(pool_text: str) -> tuple[dict[str, int], str | None]
     return axis_values, topology
 
 
-def _parse_single_pool_layout(pool_text: str) -> dict[str, int]:
-    """Parse one pool layout string (e.g. '4x TP8 x EP8') into axes."""
-    axis_values, _ = _parse_single_pool_spec(pool_text)
-    return axis_values
-
-
 def _parse_disagg_layout_parts(
     layout_text: str, pool_parts: Sequence[str]
 ) -> tuple[str, str]:
@@ -699,6 +693,9 @@ def _candidate_matches_layout(
             requested_topology=topo_map.get("prefill"),
         )
     return candidate.prefill_pool is None
+
+
+candidate_matches_layout = _candidate_matches_layout
 
 
 def _pool_axis_key(pool: PoolMeshPlan | None) -> _PoolAxisKey | None:

@@ -1663,7 +1663,7 @@ def test_dtypes_from_hf_config_tpu_serving_bound_and_hf_config_diffs() -> None:
         aux_dtype=None,
         kv_dtype="bf16",
         state_dtype="fp32",
-        act=None,
+        act_dtype=None,
     )
     restored = cli.resolve_dtypes_from_args(
         restored_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
@@ -1680,7 +1680,7 @@ def test_dtypes_from_hf_config_tpu_serving_bound_and_hf_config_diffs() -> None:
         aux_dtype=None,
         kv_dtype="int8",
         state_dtype=None,
-        act=None,
+        act_dtype=None,
     )
     int8_override = cli.resolve_dtypes_from_args(
         int8_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
