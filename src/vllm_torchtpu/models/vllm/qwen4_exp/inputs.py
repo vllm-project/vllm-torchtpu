@@ -130,6 +130,47 @@ def merge_recent_ngram_context(
     return torch.where(usable, gathered, history)
 
 
+def pack_recent_record(tokens, context, lengths):
+    """VLLM_TPU_GLUE_CUTS=ngrampack: one record row per batch row: ``tokens``
+    [rows, ngram - 1 + spec window] (the chunk's n-gram context, then its first
+    tokens), its context length and its chunk length, as one [rows, tokens + 2]
+    tensor in ``tokens``' dtype (one gather or scatter moves a whole row)."""
+    return torch.cat(
+        [tokens, context[:, None].to(tokens.dtype), lengths[:, None].to(tokens.dtype)],
+        dim=1,
+    )
+
+
+def merge_recent_ngram_context_packed(history, recent, previous_rows, context):
+    """``merge_recent_ngram_context`` on a packed record (``pack_recent_record``):
+    one row gather instead of three. Same values."""
+    width = history.shape[1]
+    record = recent[previous_rows.clamp(min=0)]
+    num_tokens = record.shape[1] - 2
+    tokens = record[:, :num_tokens]
+    base = record[:, num_tokens].to(context.dtype)
+    lengths = record[:, num_tokens + 1].to(context.dtype)
+    columns = torch.arange(width, device=history.device, dtype=context.dtype)
+    positions = context[:, None] - width + columns[None]
+    index = positions - base[:, None] + width
+    usable = (
+        (previous_rows >= 0)[:, None]
+        & (positions >= 0)
+        & (index >= 0)
+        & (index < width + lengths[:, None])
+    )
+    gathered = torch.gather(tokens, 1, index.clamp(0, num_tokens - 1))
+    return torch.where(usable, gathered, history)
+
+
+def merge_recent_record(history, recent, previous_rows, context):
+    """``merge_recent_ngram_context`` for either record form: a (tokens, context,
+    lengths) tuple or a packed tensor."""
+    if isinstance(recent, torch.Tensor):
+        return merge_recent_ngram_context_packed(history, recent, previous_rows, context)
+    return merge_recent_ngram_context(history, *recent, previous_rows, context)
+
+
 def fused_step_inputs(
     starts,
     seq_lens,
@@ -260,38 +301,41 @@ def _fused_step_inputs_narrow(
             store, row_ids, context, eos_token_id, ngram_size
         )
     if spec_window:
-        prev_tokens, prev_context, prev_lengths = previous
-        history = merge_recent_ngram_context(
-            history,
-            prev_tokens,
-            prev_context,
-            prev_lengths,
-            scalars[2 : 2 + rows],
-            context,
-        )
-        tokens, recent_context, recent_lengths = current
+        history = merge_recent_record(history, previous, scalars[2 : 2 + rows], context)
+        packed = isinstance(current, torch.Tensor)  # VLLM_TPU_GLUE_CUTS=ngrampack
         offsets = torch.arange(spec_window, dtype=index_dtype, device=ids.device)
         chunk = ids[
             (starts[:-1, None].to(index_dtype) + offsets).clamp(0, ids.shape[0] - 1)
         ]
-        target = torch.where(valid_rows, row_range + row_start, tokens.shape[0] - 1)
+        rec0 = current if packed else current[0]
+        target = torch.where(valid_rows, row_range + row_start, rec0.shape[0] - 1)
+        new_tokens = torch.cat([history, chunk.to(history.dtype)], dim=1)
+        new_lengths = lengths_now.clamp(max=spec_window)
         # index_put, not index_copy: index_copy takes int64 indices only.
-        updates = (
-            (tokens, torch.cat([history, chunk.to(history.dtype)], dim=1)),
-            (recent_context, context),
-            (recent_lengths, lengths_now.clamp(max=spec_window)),
-        )
+        if packed:
+            updates = (
+                (current, pack_recent_record(
+                    new_tokens.to(current.dtype), context, new_lengths
+                )),
+            )
+        else:
+            updates = (
+                (current[0], new_tokens),
+                (current[1], context),
+                (current[2], new_lengths),
+            )
         if functional:
             record = tuple(
                 rec.index_put((target,), new.to(rec.dtype)) for rec, new in updates
             )
+            if packed:
+                (record,) = record
         else:
             for rec, new in updates:
                 rec.index_put_((target,), new.to(rec.dtype))
     valid_tokens = (
         torch.arange(ids.shape[0], dtype=starts.dtype, device=ids.device) < starts[-1]
     )
-    out = (context.to(torch.int64), history.to(torch.int64), slots, valid_tokens)
     out = (context.to(torch.int64), history.to(torch.int64), slots, valid_tokens)
     if functional:
         out += (record if spec_window else None,)
@@ -423,6 +467,11 @@ class Qwen4ExpAdapter:
         VLLM_TPU_GLUE_CUTS=inputs32 (uploads, window and records), else int64."""
         return torch.int32 if glue_cut("inputs32") else torch.int64
 
+    def _packed_record(self):
+        """VLLM_TPU_GLUE_CUTS=ngrampack (with inputs32): the speculative n-gram
+        record as one packed int32 tensor (``pack_recent_record``)."""
+        return glue_cut("ngrampack") and self._index_dtype() == torch.int32
+
     def _recent_buffers(self, device):
         """(previous step's record, this step's record)."""
         if not self._recent:
@@ -431,6 +480,12 @@ class Qwen4ExpAdapter:
             rows = self.runner.max_num_reqs + 1
             width = self.config.ngram_size - 1 + self.spec_window
             dt = self._index_dtype()
+            if self._packed_record():
+                self._recent = [
+                    torch.zeros((rows, width + 2), dtype=dt, device=device)
+                    for _ in range(2)
+                ]
+                return self._recent[0], self._recent[1]
             self._recent = [
                 (
                     torch.zeros((rows, width), dtype=dt, device=device),
@@ -456,13 +511,12 @@ class Qwen4ExpAdapter:
         previous, current = self._recent_buffers(runner.device)
         if current_override is not None:
             current = current_override
-        history = merge_recent_ngram_context(
+        history = merge_recent_record(
             history,
-            *previous,
+            previous,
             stage_h2d_upload(runner, previous_np),
             context,
         )
-        tokens, recent_context, lengths = current
         # Record this chunk for the next step: corrected context, then its
         # first spec_window tokens (all a verify window can accept).
         ids = snapshot.input_ids.to(torch.int64)
@@ -474,9 +528,21 @@ class Qwen4ExpAdapter:
         target = torch.where(
             live,
             torch.arange(rows, device=ids.device) + snapshot.row_start,
-            tokens.shape[0] - 1,
+            (current if isinstance(current, torch.Tensor) else current[0]).shape[0] - 1,
         )
         lengths_now = (starts[1:] - starts[:-1]).to(torch.int64)
+        if isinstance(current, torch.Tensor):  # VLLM_TPU_GLUE_CUTS=ngrampack
+            current.index_copy_(
+                0,
+                target,
+                pack_recent_record(
+                    torch.cat([history, chunk], dim=1).to(current.dtype),
+                    context,
+                    lengths_now.clamp(max=self.spec_window),
+                ),
+            )
+            return history
+        tokens, recent_context, lengths = current
         tokens.index_copy_(
             0, target, torch.cat([history, chunk], dim=1).to(tokens.dtype)
         )
@@ -737,7 +803,12 @@ class Qwen4ExpAdapter:
         if check and snapshot.num_requests:
             # Reference first, on copies of this step's record: the eager path
             # as it would run without the flag.
-            clones = tuple(t.clone() for t in current) if current is not None else None
+            if current is None:
+                clones = None
+            elif isinstance(current, torch.Tensor):
+                clones = current.clone()
+            else:
+                clones = tuple(t.clone() for t in current)
             reference = (self._prepare_inputs_eager(snapshot, clones), clones)
         seq_lens = ctx.seq_lens - 1 if check == "fault" else ctx.seq_lens
         functional = envs.VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL
@@ -794,7 +865,9 @@ class Qwen4ExpAdapter:
         bad = bad + (context[:n] != ref["context_lens"][:n]).sum()
         bad = bad + (slots[:n] != ref["state_slots"][:n]).sum()
         bad = bad + (valid_tokens != ref["valid_tokens"]).sum()
-        if current is not None:
+        if isinstance(current, torch.Tensor):
+            bad = bad + (current != ref_current).any(dim=1).sum()
+        elif current is not None:
             for got, want in zip(current, ref_current):
                 bad = bad + (got != want).reshape(got.shape[0], -1).any(dim=1).sum()
         if getattr(self, "_fused_check_bad", None) is None:

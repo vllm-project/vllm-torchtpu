@@ -410,6 +410,8 @@ def test_ple_rollback_selects_last_accepted_window():
 def test_ngram_context_reads_device_verified_tokens():
     from vllm_torchtpu.models.vllm.qwen4_exp.inputs import (
         merge_recent_ngram_context,
+        merge_recent_record,
+        pack_recent_record,
     )
 
     # Previous step: request at row 1 had context 10 (tokens 8, 9 before it)
@@ -429,6 +431,16 @@ def test_ngram_context_reads_device_verified_tokens():
         )
         assert merged[0].tolist() == expected
         assert merged[1].tolist() == [2, 3]  # no previous record: host value
+        # VLLM_TPU_GLUE_CUTS=ngrampack: the packed int32 record gives the same.
+        packed = merge_recent_record(
+            host.to(torch.int32),
+            pack_recent_record(
+                tokens.to(torch.int32), recent_context, lengths
+            ),
+            torch.tensor([1, -1], dtype=torch.int32),
+            context.to(torch.int32),
+        )
+        assert packed.tolist() == merged.tolist()
 
 
 @pytest.mark.usefixtures("cpu_vllm_config")

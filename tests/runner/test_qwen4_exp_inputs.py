@@ -357,9 +357,9 @@ def test_ngram_window_matches_full_store(spec):
 @pytest.mark.parametrize("window", ["", "1"])
 @pytest.mark.parametrize("pooled", [False, True])
 @pytest.mark.parametrize("spec", [0, 3])
-@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize("cuts", ["", "inputs32", "inputs32,ngrampack"])
 def test_fused_prepare_inputs_matches_eager(
-    monkeypatch, spec, pooled, window, check, functional, narrow
+    monkeypatch, spec, pooled, window, check, functional, cuts
 ):
     """VLLM_TPU_QWEN4_FUSED_PREP: the one-program input preparation returns the
     eager path's kwargs and leaves the same speculative records, step after step,
@@ -394,10 +394,9 @@ def test_fused_prepare_inputs_matches_eager(
     r_fused.input_batch.token_ids_cpu_tensor.copy_(
         r_eager.input_batch.token_ids_cpu_tensor
     )
-    # VLLM_TPU_GLUE_CUTS=inputs32: int32 uploads, window and records.
-    monkeypatch.setattr(
-        envs, "VLLM_TPU_GLUE_CUTS", "inputs32" if narrow else "", raising=False
-    )
+    # VLLM_TPU_GLUE_CUTS=inputs32: int32 uploads, window and records; ngrampack:
+    # the records as one packed tensor.
+    monkeypatch.setattr(envs, "VLLM_TPU_GLUE_CUTS", cuts, raising=False)
     monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_NGRAM_WINDOW", window, raising=False)
     monkeypatch.setattr(envs, "VLLM_TPU_QWEN4_FUSED_PREP_CHECK", check, raising=False)
     monkeypatch.setattr(
@@ -453,8 +452,12 @@ def test_fused_prepare_inputs_matches_eager(
             assert torch.equal(eager[key], fused[key]), (step, key)
             assert eager[key].dtype == fused[key].dtype, (step, key)
         if spec:
-            want = torch.int32 if narrow else torch.int64
-            for got, ref in zip(a_fused._recent[1], a_eager._recent[1]):
+            want = torch.int32 if cuts else torch.int64
+            got, ref = a_fused._recent[1], a_eager._recent[1]
+            assert isinstance(got, torch.Tensor) == ("ngrampack" in cuts), step
+            if isinstance(got, torch.Tensor):
+                got, ref = (got,), (ref,)
+            for got, ref in zip(got, ref):
                 assert torch.equal(got, ref), step
                 assert got.dtype == ref.dtype == want, step
     if check:
