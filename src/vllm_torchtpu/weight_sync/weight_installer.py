@@ -220,6 +220,10 @@ def stage_converted_weights(
     primary key. Any additional tied-parameter alias present in
     ``converted_weights`` is sliced, validated for shape/dtype, and verified to
     equal the primary parameter's shard (raising ``ValueError`` on mismatch).
+
+    After copying the staged tensors in, the installer must run the model's
+    post-load hooks (vLLM's ``finalize_model_weights``): some layers derive
+    tensors from their parameters there, e.g. the TPU RMSNorm FP32 weights.
     """
     manifest = validate_manifest(manifest_json)
     validate_stripes(manifest, coords)
