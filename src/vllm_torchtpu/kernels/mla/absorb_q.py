@@ -97,14 +97,16 @@ def head_block_tokens(
     itemsize: int,
     vmem: int,
     sublanes: int,
+    per_token_extra: int = 0,
 ) -> int:
     """The largest power-of-two token block of `absorb_q_head` whose VMEM fits
     `vmem` beside the single-buffered W_UK: per token, the double-buffered
     input row and both outputs, and the stacked copy of each output the
-    kernel builds before its relayout. 256 tokens at 32 heads, 128 at 64
-    (heads x nope 192 x rank 512, bf16, 56 MiB)."""
+    kernel builds before its relayout, plus `per_token_extra` bytes. 256
+    tokens at 32 heads, 128 at 64 (heads x nope 192 x rank 512, bf16, 56 MiB)."""
     w_uk = heads * nope * rank
     per_token = heads * (2 * width + 3 * rank + 3 * HEAD_TAIL_LANES)
+    per_token += -(-per_token_extra // itemsize)
     fit = (vmem // itemsize - w_uk) // per_token
     # Token blocks are a multiple of the sublane count.
     if fit < sublanes:
@@ -167,6 +169,125 @@ def absorb_q_head(q2d: jax.Array, w_uk_t: jax.Array) -> tuple[jax.Array, jax.Arr
             vmem_limit_bytes=vmem_limit,
         ),
     )(q2d, w_uk_t)
+
+
+def _rope_tail(x: jax.Array, c: jax.Array, s: jax.Array, rope: int) -> jax.Array:
+    """NeoX rope of the last `rope` lanes of `x` (`[N, HEAD_TAIL_LANES]`, a
+    raw q head's tail), returned as `[q_pe | 0]` in `x.dtype`. `c` / `s` are
+    f32 rows broadcastable to `x`, `[.., cos, cos]` / `[.., -sin, sin]` on
+    those lanes (`mla_q_rope_table`). Each product is rounded to `x.dtype`
+    before the add, as XLA evaluates the bf16 rope (the same arithmetic as the
+    sparse MLA kernel's `rope_q_block`)."""
+    lanes, half = x.shape[-1], rope // 2
+    xf = x.astype(jnp.float32)
+    lane = jax.lax.broadcasted_iota(jnp.int32, xf.shape, xf.ndim - 1)
+    # rot(x) = [x2, x1] on the rope lanes: x2 is `half` lanes up, x1 down.
+    rot = jnp.where(
+        lane < lanes - half,
+        pltpu.roll(xf, lanes - half, xf.ndim - 1),
+        pltpu.roll(xf, half, xf.ndim - 1),
+    )
+    a = (xf * c).astype(x.dtype).astype(jnp.float32)
+    b = (rot * s).astype(x.dtype).astype(jnp.float32)
+    r = pltpu.roll(a + b, rope, xf.ndim - 1)
+    return jnp.where(lane < rope, r, 0.0).astype(x.dtype)
+
+
+def _head_rope_kernel(q_ref, w_ref, tab_ref, o_ref, pe_ref):
+    heads, nope, _ = w_ref.shape
+    width = q_ref.shape[1] // heads
+    rope = pe_ref.shape[2]
+    out = [
+        jnp.dot(
+            q_ref[:, h * width : h * width + nope],
+            w_ref[h],
+            preferred_element_type=jnp.float32,
+        ).astype(o_ref.dtype)
+        for h in range(heads)
+    ]
+    o_ref[...] = pltpu.einshape("htd->thd", jnp.stack(out))
+    c = tab_ref[:, :HEAD_TAIL_LANES]
+    s = tab_ref[:, HEAD_TAIL_LANES:]
+    pe = [
+        _rope_tail(
+            q_ref[:, (h + 1) * width - HEAD_TAIL_LANES : (h + 1) * width], c, s, rope
+        )
+        for h in range(heads)
+    ]
+    pe_ref[...] = pltpu.einshape("htd->thd", jnp.stack(pe))[:, :, :rope]
+
+
+def absorb_q_rope(
+    q2d: jax.Array, w_uk_t: jax.Array, rope_tab: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """`absorb_q_head`'s absorption, plus q_pe roped in the same pass: one
+    read of the q projection's output and no `[T, H, nope + rope]` view of it.
+
+    Args:
+      q2d: `[T, H * (nope + rope)]`, each head's nope lanes first, rope in
+        NeoX half-split order; `T >= MIN_TOKENS`.
+      w_uk_t: `[H, nope, R]`.
+      rope_tab: f32 `[T, 2 * HEAD_TAIL_LANES]`, `mla_q_rope_table` flattened
+        (C lanes, then S lanes, per token).
+
+    Returns:
+      `[T, H, R]`, the same bits as `absorb_q` of the nope slice, and `[T, H,
+      rope]`, the same bits as XLA's bf16 NeoX rope of the rope slice.
+    """
+    tokens = q2d.shape[0]
+    heads, nope, rank = w_uk_t.shape
+    width = q2d.shape[1] // heads
+    rope = width - nope
+    if (
+        width * heads != q2d.shape[1]
+        or width % HEAD_TAIL_LANES
+        or rope % 2
+        or not 0 < rope <= HEAD_TAIL_LANES // 2
+        or rope_tab.shape != (tokens, 2 * HEAD_TAIL_LANES)
+    ):
+        raise ValueError(
+            f"absorb_q_rope: q {q2d.shape}, w_uk_t {w_uk_t.shape}, rope table "
+            f"{rope_tab.shape} are not [T, H * (nope + rope)] with a "
+            f"{HEAD_TAIL_LANES}-aligned head, an even rope <= "
+            f"{HEAD_TAIL_LANES // 2} and a [T, {2 * HEAD_TAIL_LANES}] table"
+        )
+    assert tokens >= MIN_TOKENS, tokens
+    info = pltpu.get_tpu_info()
+    vmem_limit = info.vmem_capacity_bytes * 7 // 8
+    block = head_block_tokens(
+        tokens,
+        heads,
+        width,
+        nope,
+        rank,
+        q2d.dtype.itemsize,
+        vmem_limit,
+        info.num_sublanes,
+        per_token_extra=2 * rope_tab.shape[1] * rope_tab.dtype.itemsize,
+    )
+    return pl.pallas_call(
+        _head_rope_kernel,
+        grid=(pl.cdiv(tokens, block),),
+        in_specs=[
+            pl.BlockSpec((block, q2d.shape[1]), lambda i: (i, 0)),
+            pl.BlockSpec(
+                w_uk_t.shape, lambda i: (0, 0, 0), pipeline_mode=pl.Buffered(1)
+            ),
+            pl.BlockSpec((block, rope_tab.shape[1]), lambda i: (i, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((block, heads, rank), lambda i: (i, 0, 0)),
+            pl.BlockSpec((block, heads, rope), lambda i: (i, 0, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((tokens, heads, rank), q2d.dtype),
+            jax.ShapeDtypeStruct((tokens, heads, rope), q2d.dtype),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=vmem_limit,
+        ),
+    )(q2d, w_uk_t, rope_tab)
 
 
 def absorb_q_full(q: jax.Array, w_uk_t: jax.Array) -> tuple[jax.Array, jax.Array]:

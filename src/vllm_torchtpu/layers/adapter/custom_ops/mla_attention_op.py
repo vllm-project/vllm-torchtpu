@@ -76,6 +76,7 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
 from vllm_torchtpu.kernels.mla.absorb_q import (
     HEAD_TAIL_LANES,
     absorb_q,
+    absorb_q_rope,
 )
 from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
@@ -274,6 +275,23 @@ _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP = pallas.jax_op(
 _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
     _fake_standalone_prequant_fused_qb_absorb
 )
+
+
+
+def _fake_absorb_q_rope(
+    q2d: torch.Tensor, w_uk_t: torch.Tensor, rope_tab: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del rope_tab
+    heads, nope, rank = w_uk_t.shape
+    tokens = q2d.shape[0]
+    rope = q2d.shape[1] // heads - nope
+    return q2d.new_empty((tokens, heads, rank)), q2d.new_empty((tokens, heads, rope))
+
+
+# TPU_MLA_ABSORB_Q_FROM_HEAD without query replication: the q absorption and the
+# q_pe rope in one read of the q_b output.
+_ABSORB_Q_ROPE_OP = pallas.jax_op("pallas::mla_absorb_q_rope", absorb_q_rope)
+_ABSORB_Q_ROPE_OP.register_fake(_fake_absorb_q_rope)
 
 _DECODE_QB_PAIRS_OPS: dict[tuple[Any, ...], Any] = {}
 
@@ -4253,7 +4271,39 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and vllm_compilation_backends.model_tag == "backbone"
             and q.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
         )
-        if absorb_full_q:
+        # TPU_MLA_ABSORB_Q_FROM_HEAD without query replication (no prologue):
+        # absorb_q_rope reads q as q_b wrote it, absorbing q_nope and roping
+        # q_pe in one pass, so nothing views q as [T, H, 256] (a relayout copy
+        # of all of q) and the separate q rope / q_pe concat go. The same
+        # buckets as absorb_full_q.
+        w_uk_t_rope = (
+            _w_uk_t_for_absorb(self.mla_attn, False)
+            if (
+                not fused_qb
+                and not fold_q_rope
+                and envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+                and not self.dcp_q_replicate
+                and self.is_sparse
+                and getattr(self, "_rope_neox_permuted", False)
+                and llama_4_scaling is None
+                and self.qk_rope_head_dim * 2 == HEAD_TAIL_LANES
+                and self.qk_head_dim % HEAD_TAIL_LANES == 0
+                and q.device.type == "tpu"
+                and vllm_compilation_backends.model_tag == "backbone"
+                and q.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+            )
+            else None
+        )
+        if w_uk_t_rope is not None:
+            q = q.reshape(q.shape[0], -1)
+            ql_nope_absorbed, q_pe = _ABSORB_Q_ROPE_OP(
+                q,
+                w_uk_t_rope.to(q.dtype),
+                mla_q_rope_table(self.rotary_emb, positions, q).flatten(1),
+            )
+            # Only dtype and token count are read from q_nope from here on.
+            q_nope = q_pe
+        elif absorb_full_q:
             q = q.reshape(q.shape[0], -1)
             # Only dtype and token count are read from these (the sparse DCP
             # path takes q_dcp_replicated); no per-head view of q exists.
@@ -4287,6 +4337,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
             q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
+        elif w_uk_t_rope is not None:
+            # q_pe is already roped; k_pe exactly as below (its own query).
+            k_pe_dtype = k_pe.dtype
+            _, k_pe = rope_half_split(self.rotary_emb, positions, k_pe, k_pe)
+            k_pe = k_pe.to(dtype=k_pe_dtype)
         elif self.rotary_emb is not None:
             q_pe_dtype = q_pe.dtype
             k_pe_dtype = k_pe.dtype

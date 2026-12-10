@@ -31,6 +31,7 @@ from vllm_torchtpu.kernels.mla.absorb_q import (
     absorb_q,
     absorb_q_full,
     absorb_q_head,
+    absorb_q_rope,
     head_block_tokens,
 )
 
@@ -125,6 +126,120 @@ def test_head_block_is_the_largest_that_fits_vmem(heads, tokens, want):
 def test_head_block_refuses_a_head_count_with_no_room():
     with pytest.raises(ValueError, match="under 8"):
         head_block_tokens(4096, 1024, 256, 192, 512, 2, 56 * 1024 * 1024, 8)
+
+
+def _rope_case(tokens, heads, dtype, rank=512):
+    """q [T, H * 256] (nope 192 | NeoX rope 64 per head), W_UK, and a real rope
+    table: the bf16 cache rows (cos | sin) and `mla_q_rope_table` of them,
+    flattened to [T, 256] (C lanes, then S lanes)."""
+    head_dim, nope, rope = 256, 192, 64
+    k1, k2, k3 = jax.random.split(jax.random.key(tokens + heads), 3)
+    q = jax.random.normal(k1, (tokens, heads * head_dim)).astype(dtype)
+    w = (jax.random.normal(k2, (heads, nope, rank)) * 0.05).astype(dtype)
+    pos = jax.random.randint(k3, (tokens,), 0, 1 << 20)
+    inv = 1.0 / (8e6 ** (jnp.arange(0, rope, 2) / rope))
+    ang = pos[:, None].astype(jnp.float32) * inv[None, :]
+    cos = jnp.cos(ang).astype(jnp.bfloat16)
+    sin = jnp.sin(ang).astype(jnp.bfloat16)
+    c = jnp.concatenate([cos] * 4, -1).astype(jnp.float32)
+    s = jnp.concatenate([-sin, sin, -sin, sin], -1).astype(jnp.float32)
+    return q, w, cos.astype(dtype), sin.astype(dtype), jnp.concatenate([c, s], -1)
+
+
+def _xla_rope(q, heads, cos, sin):
+    """The wrapper's q rope as XLA runs it (`rope_reference` in
+    test_mla_decode_prologue.py): o1 = x1*cos - x2*sin, o2 = x2*cos + x1*sin in
+    q's dtype on each head's last 64 lanes, concatenated."""
+    x = q.reshape(q.shape[0], heads, -1)[..., -64:]
+    x1, x2 = x[..., :32], x[..., 32:]
+    cos, sin = cos[:, None], sin[:, None]
+    return jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("tokens", [256, 300, 4096])
+def test_rope_matches_slice_and_xla_rope(tokens, heads):
+    """`absorb_q_rope` on the q_b output gives absorb_q's bits on the nope
+    slice and XLA's bf16 rope bits on the rope slice (what the DCP-1 wrapper
+    ran before), with a partial last block at 300."""
+    q, w, cos, sin, tab = _rope_case(tokens, heads, jnp.bfloat16)
+    absorbed, q_pe = absorb_q_rope(q, w, tab)
+    q_nope = q.reshape(tokens, heads, 256)[..., :192]
+    np.testing.assert_array_equal(
+        _bits16(absorbed), _bits16(jax.jit(absorb_q)(q_nope, w))
+    )
+    np.testing.assert_array_equal(
+        _bits16(q_pe), _bits16(jax.jit(_xla_rope, static_argnums=1)(q, heads, cos, sin))
+    )
+
+
+@pytest.mark.tpu_test
+def test_rope_positive_control_single_rounding_differs():
+    """The bitwise check above can fail: rounding the f32 sum once (excess
+    precision) instead of each product moves q_pe bits."""
+    from vllm_torchtpu.kernels.mla import absorb_q as module
+
+    def rope_tail_f32(x, c, s, rope):
+        lanes, half = x.shape[-1], rope // 2
+        xf = x.astype(jnp.float32)
+        lane = jax.lax.broadcasted_iota(jnp.int32, xf.shape, xf.ndim - 1)
+        rot = jnp.where(
+            lane < lanes - half,
+            pltpu.roll(xf, lanes - half, xf.ndim - 1),
+            pltpu.roll(xf, half, xf.ndim - 1),
+        )
+        r = pltpu.roll(xf * c + rot * s, rope, xf.ndim - 1)
+        return jnp.where(lane < rope, r, 0.0).astype(x.dtype)
+
+    tokens, heads = 4096, 64
+    q, w, cos, sin, tab = _rope_case(tokens, heads, jnp.bfloat16)
+    with mock.patch.object(module, "_rope_tail", rope_tail_f32):
+        _, q_pe = absorb_q_rope(q, w, tab)
+    want = _bits16(jax.jit(_xla_rope, static_argnums=1)(q, heads, cos, sin))
+    assert (_bits16(q_pe) != want).any()
+
+
+@pytest.mark.parametrize(("heads", "block"), [(32, 256), (64, 128)])
+def test_rope_kernel_on_host(monkeypatch, heads, block):
+    """In interpret mode on the host (f32: the host's dot takes no bf16 x bf16
+    = f32): absorb_q_head's token block, the per-head matmul, and the NeoX rope
+    of each head's last 64 lanes, with a partial last block at 300 tokens."""
+    grids = []
+    pallas_call = pl.pallas_call
+
+    def interpreted(*args, **kwargs):
+        grids.append(kwargs["grid"])
+        return pallas_call(*args, **kwargs, interpret=pltpu.InterpretParams())
+
+    monkeypatch.setattr(pl, "pallas_call", interpreted)
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    tokens = 300
+    q, w, cos, sin, tab = _rope_case(tokens, heads, jnp.float32, rank=128)
+    absorbed, q_pe = absorb_q_rope(q, w, tab)
+    assert grids == [(-(-tokens // block),)]
+    q_nope = q.reshape(tokens, heads, 256)[..., :192]
+    want = jnp.einsum("thd,hdr->thr", q_nope, w, precision=jax.lax.Precision.HIGHEST)
+    np.testing.assert_allclose(
+        np.asarray(absorbed), np.asarray(want), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(q_pe),
+        np.asarray(_xla_rope(q, heads, cos, sin)),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_rope_rejects_a_table_of_the_wrong_shape():
+    q = jnp.zeros((256, 4 * 256), jnp.float32)
+    w = jnp.zeros((4, 192, 512), jnp.float32)
+    with pytest.raises(ValueError):
+        absorb_q_rope(q, w, jnp.zeros((256, 128), jnp.float32))
 
 
 def _full_q_case(tokens, heads, dtype, rank=512):
