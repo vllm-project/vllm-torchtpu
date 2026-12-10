@@ -278,6 +278,16 @@ class DSparkProposer(DFlashProposer):
         warmup: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not self._needs_sampling_inputs(chunk, warmup):
+            if self.probabilistic and self._dp_lockstep_sharded():
+                # EP-DP lockstep pairs the draft's collectives across ranks,
+                # which needs the identical program on every rank (see
+                # TPUModelRunner._tpu_pin_drafts_to_rank0). A rank drafting
+                # greedily or replaying a padding chunk runs the program a
+                # sampling rank runs and keeps its greedy tokens.
+                draft_tokens, hidden, _ = self._dflash_forward_and_sample(
+                    input_ids, positions, block_size, return_logits=True
+                )
+                return draft_tokens, hidden
             # Greedy drafting (config, or an all-greedy batch): same tokens
             # and aux (hidden states, or confidence) as before, no q to keep.
             return super()._run_draft_forward(

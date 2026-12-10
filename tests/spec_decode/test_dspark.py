@@ -264,6 +264,26 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
     assert p.gather_draft_probs(["r0"], np.array([0]), 4) is None
 
 
+def test_lockstep_greedy_batch_runs_the_sampling_ranks_draft_program():
+    # Under EP-DP lockstep an all-greedy batch drafts its greedy tokens with
+    # the logits variant, the program a sampling rank runs, and keeps no q.
+    p = _probabilistic_proposer(num_reqs=2, all_greedy=True)
+    p._dp_lockstep_sharded = lambda: True
+    greedy_tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    p._dflash_forward_and_sample = mock.MagicMock(
+        return_value=(greedy_tokens, None, torch.zeros(1))
+    )
+    p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
+    chunk = SimpleNamespace(start_index=0, num_reqs=2)
+    ids = torch.zeros(2 * p.block_size, dtype=torch.int32)
+    p._prepare_draft_sampling(chunk, ids, p.block_size)
+    out, _ = p._run_draft_forward(ids, ids, p.block_size, chunk)
+    out = p._finish_draft_forward(out, chunk)
+    assert out is greedy_tokens
+    assert p._dflash_forward_and_sample.call_args.kwargs == {"return_logits": True}
+    assert p._draft_probs is None
+
+
 def test_run_draft_forward_stays_greedy_for_greedy_batches():
     p = _probabilistic_proposer(num_reqs=2, all_greedy=True)
     greedy_tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
@@ -318,16 +338,24 @@ def test_probabilistic_hbm_reserve_counts_q_noise_and_gathered_q(
 
 
 @pytest.mark.parametrize(
-    "sync,graphs", [(True, ["greedy", "logits", "sample"]), (False, ["greedy"])]
+    "sync,lockstep,graphs",
+    [
+        (True, False, ["greedy", "logits", "sample"]),
+        (False, False, ["greedy"]),
+        (False, True, ["logits"]),
+    ],
 )
 def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
-    monkeypatch, sync, graphs
+    monkeypatch, sync, lockstep, graphs
 ):
     # Precompile (sync) runs the greedy graph, its logits variant and the
-    # sampling program, or the first sampled step compiles while serving;
-    # the lockstep replay (not sync) runs the greedy graph only.
+    # sampling program, or the first sampled step compiles while serving.
+    # A padding replay (not sync) runs the greedy graph, or under EP-DP
+    # lockstep the logits variant a sampling rank runs, so the ranks'
+    # programs match.
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
+    p._dp_lockstep_sharded = lambda: lockstep
     p.runner.mesh = None
     p.runner._dp_num_tokens_across_dp = lambda num_tokens: None
     p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
