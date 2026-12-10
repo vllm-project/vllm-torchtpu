@@ -96,7 +96,9 @@ def test_half_step_reads_checkpoint_zero_for_carried_requests():
 class _ConvOwner(torch.nn.Module):
     def __init__(self):
         super().__init__()
-        self.conv1d = torch.nn.Conv1d(6, 6, 4, groups=6, bias=False)
+        self.conv1d = torch.nn.Conv1d(
+            6, 6, 4, groups=6, bias=False, dtype=torch.bfloat16
+        )
 
 
 @pytest.mark.parametrize("kmajor", [False, True])
@@ -109,7 +111,7 @@ def test_conv_weight_layout_follows_the_option(monkeypatch, kmajor):
     got = _Layer._pooled_conv_weight(layer)
     if kmajor:
         assert got.dtype == torch.float32 and got.shape == (4, 1, 6)
-        torch.testing.assert_close(got, want.permute(2, 1, 0))
+        torch.testing.assert_close(got, want.permute(2, 1, 0).float())
     else:
         assert got is layer.conv1d.weight
         assert not hasattr(layer, "conv_weight_kmajor")
