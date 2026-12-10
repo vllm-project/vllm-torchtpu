@@ -22,8 +22,11 @@ kernel's layout:
   `bitcast(uint32)` packs along the pool's second-minor (sublane) axis, so a
   pool row `(..., packing, lanes)` yields one word per lane.
 * The recurrent (SSM) state starts at granule 0. An fp32 state is stored as
-  is; a bf16 state packs row pairs per word (row 2r in the low half, row
-  2r + 1 in the high half of lane l), the way a ref bitcast packs it.
+  is when d_v <= 128; a wider fp32 state (d_v a multiple of 128) is stored
+  head-major and panel-major, `(num_v_heads, d_v // 128, d_k, 128)`, so each
+  DMA moves whole 128-lane panels. A bf16 state packs row pairs per word
+  (row 2r in the low half, row 2r + 1 in the high half of lane l), the way a
+  ref bitcast packs it.
 * The fp32 conv state starts at the granule right after the recurrent
   state; see `GDNConfig.conv_hbm_offset`.
 

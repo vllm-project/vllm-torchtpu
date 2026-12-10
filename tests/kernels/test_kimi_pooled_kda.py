@@ -13,13 +13,15 @@
 # limitations under the License.
 """Pooled (unified-KV-pool) KDA path against the dense two-cache path.
 
-Phase 1.1 of KIMI_LINEAR_POOLED_APC_PLAN.md: the pooled op gathers each
-request's conv/SSM regions out of its pool block into dense batch-local
-buffers, runs the fused conv1d + GDN v3 kernel, and scatters the updated
-states back. The dense reference is the same fused core with identity
+Phase 1.1 of KIMI_LINEAR_POOLED_APC_PLAN.md: with value heads up to 128
+wide, the pooled op gathers each request's conv/SSM regions out of its pool
+block into dense batch-local buffers, runs the fused conv1d + GDN v3 kernel,
+and scatters the updated states back. Wider value heads (OLMo 3.5) run the
+same kernel in place on the pool, with the recurrent state stored head-major
+and panel-major. The dense reference is the same fused core with identity
 indices over null-slot-prepended buffers: identical values into the same
 kernel, so the paths agree up to any reassociation XLA applies around the
-gather-fed buffers (the conv state update is pure data movement and stays
+state buffers (the conv state update is pure data movement and stays
 bitwise exact).
 """
 
@@ -426,8 +428,7 @@ def test_pooled_kda_fp8_pool_keeps_fp32_conv(conv_shard_heads, geo):
     """An fp8 KV pool changes the pool's packing, not the KDA state. Conv
     stays fp32 in the rows that block sizing and the Raiden manifest reserve
     for it, so it round-trips the pool bit for bit; OLMo's value heads, wider
-    than a pool row, go through the lane-merge gather and scatter on the fp8
-    pool's typed view."""
+    than 128, run in place on the fp8 pool's uint32 view."""
     _check_pooled_matches_dense(
         [1, 5, 3], [9, 5, 11], 1, conv_shard_heads, jnp.float8_e4m3fn, geo
     )
@@ -618,6 +619,31 @@ def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads():
         )
 
 
+def test_pooled_kda_rejects_speculative_decoding_with_wide_value_heads():
+    """The in-place path for value heads wider than 128 has no speculative
+    decoding support yet; it raises before it touches the pool."""
+    inputs = _inputs(np.random.default_rng(0), [2, 2], [2, 2], OLMO)
+    pool = jnp.zeros(
+        (OLMO.num_blocks, OLMO.block_size, *OLMO.pool_row()), dtype=jnp.bfloat16
+    )
+    distribution = jnp.asarray([2, 2, 2], dtype=jnp.int32)
+    with pytest.raises(NotImplementedError, match="Speculative decoding"):
+        _pooled_kda_core(
+            **inputs,
+            pool=pool,
+            state_indices=jnp.asarray([1, 3], dtype=jnp.int32),
+            distribution=distribution,
+            window_distribution=distribution,
+            slot_read_offsets=jnp.zeros(OLMO.num_blocks, dtype=jnp.int32),
+            ckpt_indices=jnp.asarray([[1, 2], [3, 4]], dtype=jnp.int32),
+            lower_bound=LOWER_BOUND,
+            eps=EPS,
+            pool_block_tokens=OLMO.pool_block_tokens(),
+            num_spec_tokens=1,
+            beta_scale=OLMO.beta_scale,
+        )
+
+
 @pytest.mark.parametrize("row", [(512,), (1, 1, 2, 256)], ids=["3d", "6d"])
 def test_pooled_kda_rejects_unknown_pool_rank(row):
     """Only the 4-D MLA and 5-D RPA pools say how many tokens a row holds."""
@@ -724,8 +750,9 @@ def test_pooled_kda_manager_block_split(geo):
     A backend with a fixed kernel block size splits each manager block into
     `split` consecutive pool blocks of `geo.split_rows` rows (a single row
     for Kimi), so manager block m is kernel blocks [m*split, (m+1)*split)
-    and the op must remap the manager ids through gather_region's split
-    branch (state_indices * split + kb). The split pool is a byte-identical
+    and the op must remap the manager ids (gather_region's split branch,
+    state_indices * split + kb, for Kimi; a free manager-block reshape of the
+    pool for the in-place OLMo path). The split pool is a byte-identical
     reshape of the split=1 pool, so both paths must agree.
     """
     query_lens, seq_lens, decode_end = [1, 5, 3], [9, 5, 11], 1
@@ -769,8 +796,8 @@ def test_pooled_kda_manager_block_split(geo):
         atol=4e-3,
     )
 
-    # Unpack both pools through the same gather_region machinery the op
-    # uses — raw byte views of the f32 region hit NaN bit patterns that
+    # Unpack both pools through the same layout helpers the op's byte layout
+    # matches — raw byte views of the f32 region hit NaN bit patterns that
     # poison allclose. Conv is pure data movement (bitwise); the ssm state
     # went through the same arithmetic in a different XLA graph, so compare
     # numerically.
@@ -805,8 +832,8 @@ def test_pooled_kda_multistep_state_evolution(geo):
 
     One request: two prefill chunks followed by three decode steps. The dense
     path threads its buffers; the pooled path threads only the pool, so every
-    step's state goes through the gather/scatter seam. Outputs are compared
-    per step and the final states at the end.
+    step's state goes through the pool (gather/scatter for Kimi, in place for
+    OLMo). Outputs are compared per step and the final states at the end.
     """
     rng = np.random.default_rng(0)
     steps = [
