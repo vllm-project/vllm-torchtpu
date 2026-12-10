@@ -1177,6 +1177,11 @@ class Qwen4ExpBackbone(nn.Module):
             else:
                 pending, hidden = None, output
         if not last_stage:
+            no_residual = (
+                shared_envs.VLLM_TPU_QWEN4_PP_NO_RESIDUAL  # experimental-env-read: pp
+            )
+            if no_residual:
+                return IntermediateTensors({"hidden_states": hidden})
             return IntermediateTensors(
                 {"hidden_states": hidden, "residual": torch.zeros_like(hidden)}
             )

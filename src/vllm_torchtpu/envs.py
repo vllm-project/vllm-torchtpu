@@ -392,6 +392,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DECODE_RPA_FETCH: str = ""
     TPU_QWEN4_HC_DECODE_UP_T: bool = False
     TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
+    VLLM_TPU_QWEN4_PP_NO_RESIDUAL: bool = False
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
@@ -2466,6 +2467,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Minimum token rows to engage HC wide decode kernel (0 = default MIN_TOKENS).
     "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS": env_nonnegative_int(
         "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS", 0
+    ),
+    # qwen4_exp pipeline stages before the last return their hidden states
+    # without a residual: the forward writes no [T, hc * hidden] zero residual
+    # (zeros_like), and the hand-off (pp_ring / pp_wave end_forward) sends the
+    # hidden states as they are instead of adding that zero residual. Default off.
+    "VLLM_TPU_QWEN4_PP_NO_RESIDUAL": env_bool(
+        "VLLM_TPU_QWEN4_PP_NO_RESIDUAL", default=False
     ),
     # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
