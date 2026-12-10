@@ -38,15 +38,17 @@ K = 3
 class _Sampler:
     """Records the (num_tokens, num_reqs) of each warmup call, read off the
     tensors the sweep built for it, and the (topk_candidates,
-    apply_topk_topp) of each non-greedy one, with the shape of its
-    draft_probs (None without)."""
+    apply_topk_topp) of each non-greedy one, with the shape and dtype of
+    its draft_probs (None without)."""
 
     synthetic_mode = False
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
         self.variants: list[tuple[int, bool]] = []
-        self.draft_probs: list[tuple[int, tuple[int, ...] | None]] = []
+        self.draft_probs: list[
+            tuple[int, tuple[tuple[int, ...], torch.dtype] | None]
+        ] = []
 
     def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
         self.calls.append((draft_token_ids.shape[0], num_draft_tokens.shape[0]))
@@ -56,18 +58,21 @@ class _Sampler:
             )
             q = kwargs.get("draft_probs")
             self.draft_probs.append(
-                (draft_token_ids.shape[0], None if q is None else tuple(q.shape))
+                (
+                    draft_token_ids.shape[0],
+                    None if q is None else (tuple(q.shape), q.dtype),
+                )
             )
         return draft_token_ids
 
 
-def _drafter(probabilistic):
-    """None, or a DSpark drafter that samples its drafts, whose verify then
-    also takes q (draft_probs)."""
-    if not probabilistic:
+def _drafter(probabilistic: bool | None):
+    """No drafter (None), or a DSpark drafter that drafts greedily or samples
+    its drafts; only a sampling one's verify also takes q (draft_probs)."""
+    if probabilistic is None:
         return None
     drafter = object.__new__(DSparkProposer)
-    drafter.probabilistic = True
+    drafter.probabilistic = probabilistic
     return drafter
 
 
@@ -151,7 +156,9 @@ def test_flag_starts_each_local_rank_at_its_share_of_the_sweep(monkeypatch, rank
     assert _sweep(monkeypatch, "1", rank=rank) == PAIRS[start:] + PAIRS[:start]
 
 
-@pytest.mark.parametrize("probabilistic", [False, True])
+@pytest.mark.parametrize(
+    "probabilistic", [None, False, True], ids=["no_drafter", "greedy", "sampled"]
+)
 @pytest.mark.parametrize("blocks", [0, 2])
 def test_non_greedy_warmups_are_the_random_sampler_variants(
     monkeypatch, blocks, probabilistic
@@ -159,7 +166,8 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
     """Each shape warms the non-greedy verify path once per
     random_sampler_variants entry, the list _precompile_sample_from_logits
     warms too, so a new variant reaches both precompiles. A probabilistic
-    drafter warms each variant again with a [num_tokens, vocab] q."""
+    drafter warms each variant again with a [num_tokens, vocab] float32 q,
+    the q gather_draft_probs returns; a greedy one does not."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
@@ -170,7 +178,7 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
     passes = 2 if probabilistic else 1
     assert runner.rejection_sampler.variants == variants * passes * len(PAIRS)
     expected_q = [
-        (n, (n, runner.vocab_size) if q_pass else None)
+        (n, ((n, runner.vocab_size), torch.float32) if q_pass else None)
         for n, _ in PAIRS
         for q_pass in range(passes)
         for _ in variants
@@ -194,7 +202,7 @@ def _no_collectives(*args, **kwargs):
     raise AssertionError("eager collective in the rejection-sampler sweep")
 
 
-@pytest.mark.parametrize("probabilistic", [False, True])
+@pytest.mark.parametrize("probabilistic", [None, True])
 @pytest.mark.parametrize("optional_paths", [False, True])
 @pytest.mark.parametrize("synthetic", [False, True])
 def test_rotated_sweep_holds_no_collective(
