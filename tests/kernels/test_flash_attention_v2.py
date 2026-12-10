@@ -135,6 +135,15 @@ def _require_tpu_v7x() -> None:
                 ),
             },
         ),
+        # Native IO folds==2 (D256, 16H, > 7 KV tiles) must stay in v7x VMEM
+        (
+            256,
+            16,
+            16,
+            (512, 1024, 1024),
+            "normal",
+            {"causal": False, "tuning": TuningConfig(io_layout="native")},
+        ),
         # GQA + window + soft_cap + sink
         (
             128,
@@ -264,3 +273,27 @@ def test_is_supported_by_flash_attention_v2():
     assert not is_supported_by_flash_attention_v2(
         num_heads=16, num_kv_heads=0, head_dim=64, q_dtype=jnp.bfloat16
     )
+
+
+def test_native_folds2_vmem_budget_leaves_compiler_headroom():
+    from vllm_torchtpu.kernels.flash_attention.v2.config import (
+        BF16_BYTES,
+        EXPLICIT_VMEM_BYTES,
+        KV_ROWS,
+        KV_STREAMS,
+        NATIVE_FOLDS2_VMEM_MARGIN_BYTES,
+        IOPlan,
+    )
+
+    plan = IOPlan.create(
+        8192,
+        16,
+        TuningConfig(io_layout="native"),
+        q_staging_bytes=512 * 16 * 256 * BF16_BYTES,
+        kv_tile_bytes=KV_STREAMS * KV_ROWS * 16 * 256 * BF16_BYTES,
+        output_staging_bytes=512 * 16 * 256 * BF16_BYTES,
+        vmem_budget_bytes=EXPLICIT_VMEM_BYTES - NATIVE_FOLDS2_VMEM_MARGIN_BYTES,
+    )
+    # 34 MiB fixed + staging + output; 54 MiB budget caps KV at 5 slots (20 MiB)
+    # so even causal ~6.4 MiB register spills fit within v7x's 63.94 MiB VMEM.
+    assert plan.kv.slot_count == 5

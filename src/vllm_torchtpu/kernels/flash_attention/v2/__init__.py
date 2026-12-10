@@ -21,9 +21,12 @@ Changes from the upstream source:
   accumulator refs per MXU instead of 64 raw MRB address slots, and narrows
   accumulator/RHS register types for JAX 0.12 strict type-checking.
 - ``config.py``: validates ``kv_lookahead`` before comparing ``kv_ring_buffers``
-  against it in ``TuningConfig.__post_init__``, and defines ``MXU_ACC_SLOTS``.
+  against it in ``TuningConfig.__post_init__``, defines ``MXU_ACC_SLOTS``, and
+  reserves ``NATIVE_FOLDS2_VMEM_MARGIN_BYTES`` (8 MiB) for ``folds == 2`` native
+  IO so 16-head ``128 < head_dim <= 256`` rings stay within v7x VMEM.
 - ``api.py``: makes ``tuning`` required in the private ``_flash_attention`` and
-  ``_flash_attention_native`` entrypoints, and adds
+  ``_flash_attention_native`` entrypoints, passes the ``folds == 2`` VMEM budget
+  margin in ``_flash_attention_native``, and adds
   ``is_supported_by_flash_attention_v2`` so callers share the kernel envelope.
 """
 
