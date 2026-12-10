@@ -892,6 +892,44 @@ class TestTpuPlatform:
         assert "only with --attention-backend CUSTOM on TPU7x" in padded
         assert "Use --attention-backend CUSTOM" not in padded
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_kv_layout_padded_log_with_blocker_does_not_suggest_custom(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """On TPU7x with a hard blocker (a --block-size of 64), CUSTOM would
+        keep HEAD_ALONG_SUBLANE pages too, so the FLASH_ATTN log does not
+        point to it."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        logged = []
+        monkeypatch.setattr(
+            tpu_platform.logger,
+            "info_once",
+            lambda msg, *a, **k: logged.append(msg % a),
+        )
+        vllm_config.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
+        vllm_config.model_config.get_head_size = lambda: 128
+        vllm_config.model_config.use_mla = False
+        vllm_config.model_config.get_num_kv_heads = (
+            lambda parallel_config, arch_config=None: 1
+        )
+        vllm_config.cache_config.cache_dtype = "fp8"
+        vllm_config.cache_config.user_specified_block_size = True
+        vllm_config.cache_config.block_size = 64
+        vllm_config.parallel_config.tensor_parallel_size = 8
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.cache_config.kv_cache_layout == "LBNHC"
+        (padded,) = [m for m in logged if "are padded" in m]
+        assert "would not choose SEQ_ALONG_LANE pages on its own" in padded
+        assert "Use --attention-backend CUSTOM" not in padded
+
     @staticmethod
     def _spec_layout_config(**overrides):
         """MTP K=3 at TP8 on a dense (non-hybrid) BF16 model with hd256
@@ -1100,13 +1138,15 @@ class TestTpuPlatform:
 
     @pytest.mark.parametrize("subpage_packing", [True, False])
     @pytest.mark.parametrize(
-        "head_sizes,layer_kv_heads,padded_heads",
+        "head_sizes,layer_kv_heads,padded_heads,packs",
         [
             # Sliding-window and global layers both pad (Gemma 4 at TP8).
-            ((256, 512), (1, 1), 1),
+            # FP8 pages of 1024 and 2048 bytes per token: packing pools them.
+            ((256, 512), (1, 1), 1, True),
             # Only the global layer pads: the whole-model count, max(4, 1),
-            # is even (Gemma-4-26B at TP2).
-            ((256, 512), (4, 1), 1),
+            # is even (Gemma-4-26B at TP2). Both pages come out at 2048
+            # bytes per token, so packing has nothing to pool.
+            ((256, 512), (4, 1), 1, False),
         ],
     )
     def test_seq_along_lane_reason_keeps_subpage_packing(
@@ -1116,10 +1156,11 @@ class TestTpuPlatform:
         head_sizes,
         layer_kv_heads,
         padded_heads,
+        packs,
     ):
-        """Two attention page geometries: sub-page packing pools them on
+        """Two attention page sizes: sub-page packing pools them on
         HEAD_ALONG_SUBLANE pages, and SEQ_ALONG_LANE pages would turn it off,
-        so "unpadded" applies only where packing is off anyway."""
+        so "unpadded" applies only where packing would not run anyway."""
         from vllm_torchtpu.layers.adapter.attention import (
             PallasBatchedRPAAttentionBackend,
         )
@@ -1137,15 +1178,52 @@ class TestTpuPlatform:
             layer_kv_heads=layer_kv_heads,
         )
         assert tpu_platform._padded_kv_heads_per_rank(config) == padded_heads
-        expected = None if subpage_packing else "unpadded"
+        served = subpage_packing and packs
+        assert tpu_platform._subpage_packing_would_serve(config) is served
+        expected = None if served else "unpadded"
         assert tpu_platform._seq_along_lane_reason(config) == expected
+        # What the padded-pages log says when CUSTOM keeps those pages.
+        remedy = tpu_platform._padded_pages_remedy(
+            config, PallasBatchedRPAAttentionBackend
+        )
+        assert ("sub-page packing" in remedy) is served
+
+    @pytest.mark.parametrize(
+        "model,tp,padded_heads,page_sizes",
+        [
+            # Every layer has one KV head per rank at hd128: 2 -> 4 heads.
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8", 8, 1, {512}),
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8", 2, None, {512}),
+            # Hybrid: the GDN layers carry no per-layer attention overrides,
+            # so every layer reads the attention layers' heads.
+            ("Qwen/Qwen3.5-35B-A3B-FP8", 8, 1, {1024}),
+            # Sliding layers 4 heads per rank at hd256, global layers 1 at
+            # hd512: only the global pages pad, and both sizes match.
+            ("RedHatAI/gemma-4-26B-A4B-it-FP8-Dynamic", 2, 1, {2048}),
+            ("RedHatAI/gemma-4-26B-A4B-it-FP8-Dynamic", 8, 1, {1024, 2048}),
+        ],
+    )
+    def test_padded_heads_and_page_sizes_on_real_configs(
+        self, model, tp, padded_heads, page_sizes
+    ):
+        """The per-layer reads go through vLLM's own ModelConfig and its
+        per-layer arch configs, not a stub."""
+        from vllm.config import ModelConfig
+
+        config = SimpleNamespace(
+            model_config=ModelConfig(model=model, skip_tokenizer_init=True),
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+            cache_config=SimpleNamespace(cache_dtype="fp8"),
+        )
+        assert tpu_platform._padded_kv_heads_per_rank(config) == padded_heads
+        assert tpu_platform._head_along_sublane_page_sizes(config) == page_sizes
 
     def test_move_seq_along_lane_first_reorders_stably(self):
         assert tpu_platform._move_seq_along_lane_first(["LBNHC", "LBHNC"]) == [
             "LBHNC",
             "LBNHC",
         ]
-        # Each group keeps its own order, which sorted() would not.
+        # Each group keeps its own order, which an alphabetical sort would not.
         assert tpu_platform._move_seq_along_lane_first(
             ["LBNHC", "BLNHC", "LBHNC", "BLHNC"]
         ) == ["LBHNC", "BLHNC", "LBNHC", "BLNHC"]

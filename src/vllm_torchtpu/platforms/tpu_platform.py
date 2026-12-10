@@ -786,18 +786,50 @@ def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
     return min(padded) if padded else None
 
 
+def _head_along_sublane_page_sizes(vllm_config: VllmConfig) -> set[int]:
+    """Bytes per token of each attention layer geometry's HEAD_ALONG_SUBLANE
+    page, at the resolved KV cache dtype.
+
+    `PallasAttentionBackend.get_kv_cache_shape` reads no config, so this works
+    before the layout is resolved. Every layer shares one block size, so
+    comparing per-token sizes compares page sizes.
+    """
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
+
+    model_config = vllm_config.model_config
+    assert model_config is not None
+    cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
+    return {
+        PallasAttentionBackend.get_kv_cache_page_size_bytes(
+            1, heads, head_size, cache_dtype
+        )
+        for heads, head_size in _attention_layer_geometries(
+            model_config, vllm_config.parallel_config
+        )
+    }
+
+
 def _subpage_packing_would_serve(vllm_config: VllmConfig) -> bool:
     """Whether batched RPA's sub-page packing would pool this model's
     attention pages on HEAD_ALONG_SUBLANE pages.
 
-    True for a pure-attention model whose layers have more than one page
-    geometry (Gemma 4's sliding-window and global layers), when nothing else
-    turns packing off. SEQ_ALONG_LANE pages turn packing off, and nothing
-    measures whether unpadded heads outweigh that.
+    Decided as the KV cache spec normalizer decides it: the layers' page sizes
+    must differ and each divide the largest (`subpage_page_sizes_packable`),
+    and nothing else may turn packing off. Gemma-4-26B at TP8 qualifies; at
+    TP2 its sliding and global pages come out the same size, so it does not.
+    The normalizer also needs both sliding-window and full-attention layers;
+    the arch config has no per-layer window, and layers whose geometry
+    differs are those two kinds in the models that reach here. SEQ_ALONG_LANE
+    pages turn packing off, and nothing measures whether unpadded heads
+    outweigh that.
     """
     from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
-    from vllm_torchtpu.kv_cache_spec_normalizer import _subpage_packing_blocker
+    from vllm_torchtpu.kv_cache_spec_normalizer import (
+        _subpage_packing_blocker,
+        subpage_page_sizes_packable,
+    )
     from vllm_torchtpu.layers.adapter.attention import (
         PallasBatchedRPAAttentionBackend,
     )
@@ -805,8 +837,7 @@ def _subpage_packing_would_serve(vllm_config: VllmConfig) -> bool:
     model_config = vllm_config.model_config
     if model_config is None or model_config.is_hybrid:
         return False
-    geometries = _attention_layer_geometries(model_config, vllm_config.parallel_config)
-    if len(geometries) <= 1:
+    if not subpage_page_sizes_packable(_head_along_sublane_page_sizes(vllm_config)):
         return False
     blocker = _subpage_packing_blocker(
         vllm_config, PallasBatchedRPAAttentionBackend, layout=VllmKVCacheLayout.LBNHC
@@ -906,11 +937,18 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
     )
 
     if backend is not PallasBatchedRPAAttentionBackend:
-        if _is_tpu7x():
+        # Suggest CUSTOM only where CUSTOM would switch.
+        if _seq_along_lane_reason(vllm_config) is not None:
             return "Use --attention-backend CUSTOM for unpadded SEQ_ALONG_LANE pages."
+        if not _is_tpu7x():
+            return (
+                "SEQ_ALONG_LANE pages are chosen on their own only with "
+                "--attention-backend CUSTOM on TPU7x."
+            )
         return (
-            "SEQ_ALONG_LANE pages are chosen on their own only with "
-            "--attention-backend CUSTOM on TPU7x."
+            "--attention-backend CUSTOM would not choose SEQ_ALONG_LANE pages "
+            "on its own for this config either; with CUSTOM, "
+            "VLLM_KV_CACHE_LAYOUT=HND selects them where the kernel supports them."
         )
     if _subpage_packing_would_serve(vllm_config):
         return (
@@ -918,9 +956,8 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
             "page sizes; VLLM_KV_CACHE_LAYOUT=HND trades that for unpadded pages."
         )
     return (
-        "SEQ_ALONG_LANE pages are chosen on their own only for configs measured "
-        "on them; VLLM_KV_CACHE_LAYOUT=HND selects them where the kernel "
-        "supports them."
+        "SEQ_ALONG_LANE pages were not chosen for this config; "
+        "VLLM_KV_CACHE_LAYOUT=HND selects them where the kernel supports them."
     )
 
 

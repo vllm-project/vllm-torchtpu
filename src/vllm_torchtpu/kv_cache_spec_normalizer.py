@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -163,6 +163,13 @@ def packed_attention_block_sizes(
     return block_sizes
 
 
+def subpage_page_sizes_packable(page_sizes: Collection[int]) -> bool:
+    """Whether sub-page packing can pool attention pages of these byte sizes
+    into one pool: two or more distinct sizes, each dividing the largest."""
+    sizes = set(page_sizes)
+    return len(sizes) > 1 and all(max(sizes) % size == 0 for size in sizes)
+
+
 def _subpage_packing_blocker(
     vllm_config: VllmConfig,
     attention_backend: type[PallasAttentionBackend],
@@ -311,7 +318,8 @@ def _resolve_subpage_packing_block_size(
         geometries[key] = _unpinned_attention_spec(
             module, kv_cache_dtype, attention_backend, block_size
         )
-    if len({s.page_size_bytes for s in geometries.values()}) <= 1:
+    page_sizes = {s.page_size_bytes for s in geometries.values()}
+    if len(page_sizes) <= 1:
         return None
 
     specs = list(geometries.values())
@@ -320,10 +328,8 @@ def _resolve_subpage_packing_block_size(
         {str(i): s for i, s in enumerate(specs)}
     ):
         reason = "uniform-type attention layers"
-    if reason is None:
-        max_page = max(s.page_size_bytes for s in specs)
-        if any(max_page % s.page_size_bytes for s in specs):
-            reason = "page sizes that are not integer multiples"
+    if reason is None and not subpage_page_sizes_packable(page_sizes):
+        reason = "page sizes that are not integer multiples"
     if reason is None:
         base = _subpage_base_block_size(
             specs, vllm_config, attention_backend, block_size
