@@ -53,7 +53,6 @@ def resolve_decode_only_buckets(
     num_reqs_max_model_len: int,
     num_reqs_most_model_len: int | None,
     reorder_batch_threshold: int | None,
-    enforce_eager: bool,
     has_pcp: bool,
     has_kv_cache_bundle: bool,
     pipeline_parallel_size: int = 1,
@@ -76,9 +75,7 @@ def resolve_decode_only_buckets(
         )
 
     disable_reason: str | None = None
-    if enforce_eager:
-        disable_reason = "enforce_eager is enabled"
-    elif envs.TPU_KERNEL_ITER_MODE:
+    if envs.TPU_KERNEL_ITER_MODE:
         disable_reason = "TPU_KERNEL_ITER_MODE=1 splits RPA ops out of compiled graphs"
     elif has_pcp:
         disable_reason = "prefill context parallelism uses the PCP streaming kernel"

@@ -8652,6 +8652,10 @@ class TPUModelRunner(GPUModelRunner):
             )
             self._pp_handoff.warmup()
         if self.enforce_eager:
+            if envs.TPU_RPA_DECODE_ONLY_GRAPH:
+                logger.warning_once(
+                    "TPU_RPA_DECODE_ONLY_GRAPH=1 disabled: enforce_eager is enabled."
+                )
             return
         if self.lora_config is not None:
             lora_manager = self.lora_manager
@@ -8921,7 +8925,6 @@ class TPUModelRunner(GPUModelRunner):
             num_reqs_max_model_len=self.num_reqs_max_model_len,
             num_reqs_most_model_len=self.num_reqs_most_model_len,
             reorder_batch_threshold=self.reorder_batch_threshold,
-            enforce_eager=self.enforce_eager,
             has_pcp=self.pcp_manager is not None,
             has_kv_cache_bundle=self._kv_cache_bundle is not None,
             pipeline_parallel_size=self.parallel_config.pipeline_parallel_size,

@@ -607,7 +607,7 @@ def test_missing_guard_field_cannot_accept_a_bucket(field):
         unsupported_reason(env, 2048)
 
 
-def _trace_first_compiles_after_every_trace(cache_root):
+def _trace_first_compiles_after_every_trace(cache_root, expect_warm=False):
     os.environ.update(
         TPU_PARALLEL_PRECOMPILE="1",
         TPU_PRECOMPILE_BIGGEST_FIRST="1",
@@ -625,7 +625,7 @@ def _trace_first_compiles_after_every_trace(cache_root):
         with shape_variants.trace_only() as deferred:
             for num_tokens in buckets:
                 if tracked.needs_retrace(num_tokens):
-                    shape_variants.retrace(model, config)
+                    shape_variants.retrace(model, config, num_tokens)
                     retraces += 1
                 # The warmup forward runs the placeholder: right shape, zeros.
                 out = run(model, config, num_tokens)
@@ -636,8 +636,12 @@ def _trace_first_compiles_after_every_trace(cache_root):
         assert backend.compiled == []
         deferred.compile()
 
-    # One compile per bucket, biggest first, each with its own trace's structure.
-    assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
+    if expect_warm:
+        # Cross-trace cache merge persisted every trace's compiled buckets.
+        assert backend.compiled == []
+    else:
+        # One compile per bucket, biggest first, each with its own trace's structure.
+        assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
     CALLS.clear()
     for num_tokens in buckets:
         assert run(model, config, num_tokens).shape[0] == num_tokens
@@ -646,8 +650,10 @@ def _trace_first_compiles_after_every_trace(cache_root):
 
 def test_trace_first_compiles_every_bucket_once_after_all_traces(tmp_path):
     """TPU_PRECOMPILE_TRACE_FIRST: the same executables as the serial ladder,
-    built in one pass once every bucket group has been traced."""
-    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path)))
+    built in one pass once every bucket group has been traced, and reloaded on
+    a warm start without recompiling."""
+    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path), False))
+    in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path), True))
 
 
 def _trace_first_compiles_every_subgraph_across_traces(cache_root):

@@ -562,7 +562,6 @@ def _resolve(monkeypatch, *, has_decode_only: bool = True, **overrides):
         num_reqs_max_model_len=64,
         num_reqs_most_model_len=None,
         reorder_batch_threshold=1,
-        enforce_eager=False,
         has_pcp=False,
         has_kv_cache_bundle=False,
         pipeline_parallel_size=1,
@@ -612,7 +611,6 @@ def test_mega_aot_raises(monkeypatch):
 @pytest.mark.parametrize(
     ("overrides", "has_decode_only"),
     [
-        ({"enforce_eager": True}, True),
         ({"has_pcp": True}, True),
         ({"has_kv_cache_bundle": True}, True),
         ({}, False),
@@ -628,6 +626,75 @@ def test_self_disable_logs_warning(monkeypatch, overrides, has_decode_only):
     )
     assert _resolve(monkeypatch, has_decode_only=has_decode_only, **overrides) == []
     assert len(warnings) == 1
+
+
+def test_capture_model_eager_logs_rpa_decode_only_warning(monkeypatch):
+    """capture_model logs the self-disable warning before returning in eager mode."""
+    monkeypatch.setenv("TPU_RPA_DECODE_ONLY_GRAPH", "1")
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        tpu_runner.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append(msg % args if args else msg),
+    )
+    runner = SimpleNamespace(
+        enforce_eager=True,
+        _add_pipeline_chunk_buckets=lambda: None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        _pp_handoff=None,
+    )
+    TPUModelRunner.capture_model(cast(Any, runner))
+    assert len(warnings) == 1
+    assert "enforce_eager" in warnings[0]
+
+
+@pytest.mark.parametrize("has_decode_only_graph", [False, True])
+@pytest.mark.parametrize("most_model_len", [None, 64])
+def test_warmup_handoff_forwards_rpa_decode_only_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+    has_decode_only_graph: bool,
+    most_model_len: int | None,
+):
+    """_warmup_handoff_forwards runs mixed and decode-only hand-off passes."""
+    monkeypatch.setattr(tpu_runner, "synchronize_device", lambda: None)
+    recorded: list[tuple[int, bool, bool, bool]] = []
+
+    def _dummy_run(
+        num_tokens: int,
+        num_reqs: int,
+        num_blocks: int,
+        *,
+        use_max_model_len: bool,
+        through_handoff: bool = False,
+        rpa_decode_only: bool = False,
+    ) -> None:
+        del num_reqs, num_blocks
+        recorded.append(
+            (num_tokens, use_max_model_len, through_handoff, rpa_decode_only)
+        )
+
+    runner = SimpleNamespace(
+        _pp_handoff=object(),
+        _has_rpa_decode_only_graph=has_decode_only_graph,
+        num_tokens_paddings=[16, 32, 64],
+        num_reqs_max_model_len=8,
+        max_num_blocks_per_req=4,
+        most_model_len=most_model_len,
+        num_reqs_most_model_len=16 if most_model_len is not None else None,
+        num_blocks_per_most_len_req=2 if most_model_len is not None else None,
+        _dummy_run=_dummy_run,
+    )
+    TPUModelRunner._warmup_handoff_forwards(cast(Any, runner), decode_buckets=[16, 32])
+
+    expected: list[tuple[int, bool, bool, bool]] = []
+    decode_set = {16, 32} if has_decode_only_graph else set()
+    for n in (16, 32, 64):
+        variants = (False, True) if n in decode_set else (False,)
+        for rpa_decode_only in variants:
+            expected.append((n, True, True, rpa_decode_only))
+            if most_model_len is not None:
+                expected.append((n, False, True, rpa_decode_only))
+    assert recorded == expected
 
 
 @pytest.mark.parametrize(
