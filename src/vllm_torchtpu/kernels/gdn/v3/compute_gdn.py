@@ -516,9 +516,9 @@ def recurrent_gdn(
 
 def recurrent_gdn_decode_seq(
     has_init: jax.Array,
-    q: jax.Array,  # [n_kq, 1, d_k]
-    k: jax.Array,  # [n_kq, 1, d_k]
-    v: jax.Array,  # [n_v, 1, d_v]
+    q: jax.Array,  # [n_kq, d_k]
+    k: jax.Array,  # [n_kq, d_k]
+    v: jax.Array,  # [n_v, d_v]
     b: jax.Array,  # [1, aligned_n_v]
     a: jax.Array,  # [1, aligned_n_v]
     recurrent_in_ref: jax.Ref,  # [n_v, d_k // packing, d_v] uint32
@@ -544,12 +544,12 @@ def recurrent_gdn_decode_seq(
     )
     qk_dot = jnp.sum(
         q_c.astype(jnp.float32) * k_c.astype(jnp.float32), axis=-1, keepdims=True
-    )  # [n_kq, 1, 1]
+    )  # [n_kq, 1]
     dims = (((2,), (1,)), ((0,), (0,)))
 
     out_rows = []
     for kh in range(cfg.num_kq_heads):
-        k_row, q_row = k_c[kh], q_c[kh]  # [1, d_k]
+        k_row, q_row = k_c[kh : kh + 1], q_c[kh : kh + 1]  # [1, d_k]
         kq = jnp.concat([k_row, q_row], axis=0)[None]  # [1, 2, d_k]
         # k as a column, broadcast along d_v.
         k_col = jnp.broadcast_to(k_row, (cfg.v_head_dim, cfg.kq_head_dim)).T
@@ -564,8 +564,8 @@ def recurrent_gdn_decode_seq(
                 dimension_numbers=dims,
                 preferred_element_type=jnp.float32,
             ).astype(compute)[0]  # [2, d_v]
-            v_new = beta[:, h : h + 1] * (v_c[h] - kq_proj[:1])
-            out_rows.append((kq_proj[1:] + qk_dot[kh] * v_new).astype(compute))
+            v_new = beta[:, h : h + 1] * (v_c[h : h + 1] - kq_proj[:1])
+            out_rows.append((kq_proj[1:] + qk_dot[kh : kh + 1] * v_new).astype(compute))
             state = state_updated + k_col * v_new
             recurrent_out_ref[h] = pltpu.bitcast(
                 state.astype(cfg.dtypes.recurrent_state), jnp.uint32
