@@ -1848,6 +1848,27 @@ def _render_funnel_section(payload: Mapping[str, object]) -> list[str]:
     ]
 
 
+def _render_crossover_stat_html(payload: Mapping[str, object]) -> str:
+    """Render prefix-hit regime stat box when crossover sweep data exists."""
+    win_range = _as_sequence(payload.get("winner_prefix_hit_range"))
+    if len(win_range) != PREFIX_RANGE_PAIR_LEN:
+        return ""
+    cross_rate = payload.get("prefix_hit_crossover_rate")
+    range_txt = f"[{_as_float(win_range[0]):.2f}, {_as_float(win_range[1]):.2f}]"
+    cross_txt = (
+        f"crossover={_as_float(cross_rate):.2f}" if cross_rate is not None else "stable"
+    )
+    return (
+        '      <div class="stat-box">'
+        '        <div class="stat-label">Prefix-Hit Regime [est]</div>'
+        '        <div class="stat-value" style="font-size:15px;">'
+        f"{_escape(range_txt)} "
+        '<span style="font-size:12px; font-weight:normal; color:#64748b;">'
+        f"({_escape(cross_txt)})</span></div>"
+        "      </div>"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _EnvelopeCardContext:
     """Inputs controlling status badge and survival range in envelope card."""
@@ -2279,6 +2300,7 @@ def _render_physical_envelope_card(
         surv_meta = "N/A"
     ref_status = _resolve_reference_status(payload)
 
+    crossover_html = _render_crossover_stat_html(payload)
     return "\n".join(
         [
             '  <section id="physical-envelope" class="card">',
@@ -2311,6 +2333,7 @@ def _render_physical_envelope_card(
             '        <div class="stat-value" style="font-size:14px;'
             f'overflow-wrap:anywhere;">{_escape(ref_status)}</div>',
             "      </div>",
+            crossover_html,
             "    </div>",
             "  </section>",
         ]
