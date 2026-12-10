@@ -1410,6 +1410,7 @@ def _chunked_sub_expert(
             if cfgs.rhs_cfgs.should_dequantize_after_matmul:
                 block_acc *= rhs_scale(k0 // rhs_qbs, n0, n1)
             acc_n = block_acc if acc_n is None else acc_n + block_acc
+        assert acc_n is not None  # at least one lhs block
         return acc_n
 
     def sign_rule(val):
