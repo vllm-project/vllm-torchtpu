@@ -82,8 +82,12 @@ def _served_layouts(merged):
 
 
 def test_route_accepts_a_merged_tp1_producer_and_refuses_pcp_or_another_key_size(
-    monkeypatch, b1
+    monkeypatch,
 ):
+    # The package module: route_geometry_for reads the model config through
+    # pd_staging's relative imports.
+    from vllm_torchtpu.models.vllm.qwen4_exp import pd_staging as b1
+
     monkeypatch.setenv("QWEN4_EXP_PD_ROUTED_DST", "8:4:512")
     cfg, merged = _served_layouts(True)
     _, plain = _served_layouts(False)

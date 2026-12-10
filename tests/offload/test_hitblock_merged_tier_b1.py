@@ -157,11 +157,15 @@ def test_merged_keys_round_trip_through_the_class_row_views(monkeypatch, merged)
     from vllm_torchtpu.models.vllm.qwen4_exp.offload import pool_regions
     from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
 
-    cfg, layout, stages, kvc, _ = _plan(monkeypatch)
+    cfg, layout, stages, kvc, plan_spec = _plan(monkeypatch)
     nb = stages[0].num_blocks
     rows = nb + layout.compressed_region_pages(nb)
     assert rows > nb
-    rank = next(r for r, s in enumerate(stages) if pool_regions(s) == 2)
+    # A stage whose two pool regions both hold a QSA layer's main KV (and so
+    # its keys region).
+    main_class = next(c for c in plan_spec.tier_plan.classes if c.name == "main")
+    rank = next(r for r, regions in enumerate(main_class.worker_regions) if len(regions) == 2)
+    assert pool_regions(stages[rank]) == 2
     gen = torch.Generator().manual_seed(3)
     regions = [
         torch.randint(0, 256, (rows, 3200, 1, 4, 256), generator=gen, dtype=torch.uint8).view(
