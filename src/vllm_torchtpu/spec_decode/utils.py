@@ -504,26 +504,46 @@ def shard_draft_eh_proj(
     """Swap each MTP layer's replicated ``eh_proj`` for `ColumnParallelEhProj`.
 
     Applies only to a bias-free ``nn.Linear`` whose output width divides by
-    ``tp_size`` (> 1). Returns the number of layers changed (0 = untouched).
+    ``tp_size`` (> 1). Each layer it leaves unchanged gets a warning with the
+    reason. Returns the number of layers changed (0 = untouched).
     """
+
+    def skip(reason: str, *args) -> None:
+        logger.warning_once(
+            "TPU_MTP_EH_PROJ_TP=1 leaves a draft eh_proj replicated: " + reason,
+            *args,
+        )
+
     if tp_size <= 1:
+        skip("TP size is %d.", tp_size)
         return 0
     inner = getattr(draft_model, "model", None)
     layers = getattr(inner, "layers", None)
     if layers is None:
+        skip("the draft model has no model.layers.")
         return 0
-    items = layers.values() if isinstance(layers, torch.nn.ModuleDict) else layers
+    items = (
+        layers.items() if isinstance(layers, torch.nn.ModuleDict) else enumerate(layers)
+    )
     changed = 0
-    for layer in items:
+    for name, layer in items:
         eh = getattr(layer, "eh_proj", None)
-        if (
-            type(eh) is not torch.nn.Linear
-            or eh.bias is not None
-            or eh.out_features % tp_size != 0
-        ):
+        if eh is None:
             continue
-        layer.eh_proj = ColumnParallelEhProj(eh.weight, tp_rank, tp_size)
-        changed += 1
+        if type(eh) is not torch.nn.Linear:
+            skip("layer %s eh_proj is a %s, not nn.Linear.", name, type(eh).__name__)
+        elif eh.bias is not None:
+            skip("layer %s eh_proj has a bias.", name)
+        elif eh.out_features % tp_size != 0:
+            skip(
+                "layer %s eh_proj width %d is not divisible by TP size %d.",
+                name,
+                eh.out_features,
+                tp_size,
+            )
+        else:
+            layer.eh_proj = ColumnParallelEhProj(eh.weight, tp_rank, tp_size)
+            changed += 1
     return changed
 
 

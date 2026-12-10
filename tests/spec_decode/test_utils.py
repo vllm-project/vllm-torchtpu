@@ -224,16 +224,32 @@ def test_column_parallel_eh_proj_matches_replicated(monkeypatch, tp, rows, lead3
     x = torch.randint(-4, 5, shape, generator=g).float()
     expected = full(x).detach()
     mods = [utils.ColumnParallelEhProj(full.weight, r, tp) for r in range(tp)]
-    # all-gather(dim=0) concatenates every rank's local [rows, H/tp] block.
-    flat = x.reshape(-1, 2 * hidden)
-    locals_ = [torch.nn.functional.linear(flat, m.weight) for m in mods]
-    monkeypatch.setattr(
-        vd, "tensor_model_parallel_all_gather", lambda t, dim=0: torch.cat(locals_, 0)
-    )
-    for r, m in enumerate(mods):
+
+    # The ranks run one after another here, so the fake all-gather works in two
+    # passes. Pass 1 records the tensor each rank's forward passes in. Pass 2
+    # returns the dim-0 concatenation of those tensors, as the real all-gather
+    # does. A forward that gathers the wrong tensor or along another dim fails.
+    sent: dict[int, torch.Tensor] = {}
+    rank = 0
+
+    def record(t, dim=0):
+        assert dim == 0
+        sent[rank] = t.clone()
+        return t.new_zeros((tp * t.shape[0], *t.shape[1:]))
+
+    def gather(t, dim=0):
+        assert dim == 0
+        assert torch.equal(t, sent[rank])
+        return torch.cat([sent[r] for r in range(tp)], 0)
+
+    monkeypatch.setattr(vd, "tensor_model_parallel_all_gather", record)
+    for rank, m in enumerate(mods):
+        m(x)
+    monkeypatch.setattr(vd, "tensor_model_parallel_all_gather", gather)
+    for rank, m in enumerate(mods):
         out = m(x)
         assert out.shape == expected.shape
-        assert torch.equal(out, expected), r
+        assert torch.equal(out, expected), rank
 
 
 def test_shard_draft_eh_proj_swaps_only_plain_linear():
