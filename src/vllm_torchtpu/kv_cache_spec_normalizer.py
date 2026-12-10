@@ -166,8 +166,13 @@ def packed_attention_block_sizes(
 def _subpage_packing_blocker(
     vllm_config: VllmConfig,
     attention_backend: type[PallasAttentionBackend],
+    layout: VllmKVCacheLayout | None = None,
 ) -> str | None:
-    """Return why sub-page packing is off for `vllm_config`, or None."""
+    """Return why sub-page packing is off for `vllm_config`, or None.
+
+    `layout` stands in for the resolved KV cache layout, for a caller that
+    asks before the layout is resolved.
+    """
     parallel_config = vllm_config.parallel_config
     if not attention_backend.supports_subpage_packing():
         return f"the {attention_backend.get_name()} backend on this TPU generation"
@@ -182,7 +187,11 @@ def _subpage_packing_blocker(
         or parallel_config.decode_context_parallel_size > 1
     ):
         return "PCP/DCP > 1"
-    resolved_layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    resolved_layout = (
+        layout
+        if layout is not None
+        else vllm_config.cache_config.get_resolved_kv_cache_layout()
+    )
     if resolved_layout != VllmKVCacheLayout.LBNHC:
         return f"the {resolved_layout.value} KV cache layout"
     return None
