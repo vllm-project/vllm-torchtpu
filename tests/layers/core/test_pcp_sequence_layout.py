@@ -30,15 +30,14 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order,
 )
 from vllm_torchtpu.layers.core.pcp_sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     PcpSequenceLayoutEligibility,
     PcpSequenceLayoutMode,
     PcpSequenceLayoutPlanner,
     ensure_host_token_buffer_capacity,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
+    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     AllSequenceLayoutPlanner,
-    SequenceLayoutDescriptor,
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
@@ -470,9 +469,9 @@ def test_partial_plan_ignores_padded_request_aligned_gathers():
         torch.testing.assert_close(local_gathers, expected_gathers)
 
 
-def _carry_plan(descriptor: SequenceLayoutDescriptor) -> SequenceLayoutPlan:
+def _carry_plan() -> SequenceLayoutPlan:
     return SequenceLayoutPlan(
-        descriptor=descriptor,
+        descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
         token_slice=slice(0, 3),
         global_num_tokens=3,
         global_padded_num_tokens=3,
@@ -483,7 +482,7 @@ def _carry_plan(descriptor: SequenceLayoutDescriptor) -> SequenceLayoutPlan:
     )
 
 
-def test_default_plan_skips_pcp_carry_collective():
+def test_default_plan_returns_no_pcp_draft_layout():
     plan = AllSequenceLayoutPlanner().prepare_dummy(
         num_tokens=3,
         num_reqs=3,
@@ -493,7 +492,7 @@ def test_default_plan_skips_pcp_carry_collective():
 
 
 def test_pcp_plan_masks_non_owner_before_request_aligned_reduce(monkeypatch):
-    plan = _carry_plan(PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
+    plan = _carry_plan()
     draft_layout = _pcp_draft_layout_from_sequence_layout_plan(plan)
     assert draft_layout is not None
     local_tensor = torch.tensor([[99.0], [20.0], [7.0]])

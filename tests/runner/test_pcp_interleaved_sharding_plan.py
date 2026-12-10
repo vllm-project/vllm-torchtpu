@@ -30,10 +30,10 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order,
     pcp_local_token_counts,
 )
-from vllm_torchtpu.layers.core.pcp_sequence_layout import (
+from vllm_torchtpu.layers.core.sequence_layout import (
+    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
 )
-from vllm_torchtpu.layers.core.sequence_layout import DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,

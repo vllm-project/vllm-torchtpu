@@ -37,7 +37,6 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
-from vllm_torchtpu.layers.core.sequence_layout import DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -2445,17 +2444,12 @@ class Eagle3Proposer:
         if runner.pcp_manager is not None:
             sequence_layout_descriptor = runner.pcp_manager.sequence_layout_descriptor
         else:
-            planner = getattr(runner, "sequence_layout_planner", None)
-            if planner is not None:
-                sequence_layout_descriptor = planner.prepare_dummy(
-                    num_tokens=bucket,
-                    num_reqs=num_reqs,
-                    kv_cache_initialized=(
-                        getattr(runner, "kv_cache_config", None) is not None
-                    ),
-                ).descriptor
-            else:
-                sequence_layout_descriptor = DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            assert runner.sequence_layout_planner is not None
+            sequence_layout_descriptor = runner.sequence_layout_planner.prepare_dummy(
+                num_tokens=bucket,
+                num_reqs=num_reqs,
+                kv_cache_initialized=runner.kv_cache_config is not None,
+            ).descriptor
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,

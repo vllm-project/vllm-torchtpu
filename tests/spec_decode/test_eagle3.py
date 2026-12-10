@@ -23,10 +23,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
-from vllm_torchtpu.layers.core.pcp_sequence_layout import (
+from vllm_torchtpu.layers.core.sequence_layout import (
+    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+    AllSequenceLayoutPlanner,
 )
-from vllm_torchtpu.layers.core.sequence_layout import DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
@@ -1210,6 +1211,8 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
         pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1340,6 +1343,8 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
         pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1405,6 +1410,8 @@ def test_run_dp_dummy_draft_mtp_replays_no_combine(monkeypatch):
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
         pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     # A real Qwen3_5MoeMTP has no combine_hidden_states attribute at all;
@@ -1456,6 +1463,8 @@ def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
         pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1522,6 +1531,8 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
             if pcp_streaming
             else None
         ),
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1593,13 +1604,6 @@ def test_build_dp_dummy_draft_propagates_legacy_planner_descriptor(kv_cache_conf
     assert (
         dummy.chunk.attn_ctx.sequence_layout_descriptor
         == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
-
-    del proposer.runner.sequence_layout_planner
-    fallback_dummy = proposer._build_dp_dummy_draft()
-    assert (
-        fallback_dummy.chunk.attn_ctx.sequence_layout_descriptor
-        == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
 
 
@@ -2442,6 +2446,8 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
         num_reqs_most_model_len=None,
         _hidden_states_dtype=torch.float32,
         pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
         _dp_step_num_chunks=2,
         _dp_target_bucket=2,

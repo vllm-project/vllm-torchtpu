@@ -37,9 +37,6 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutPlan,
     _first_ge,
 )
-from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
-    pack_interleaved_pcp_chunk,
-)
 
 
 def _get_pcp_streaming_q_block_size() -> int:
@@ -652,6 +649,10 @@ def prepare_pcp_sequence_layout(
     assert local_counts is not None
     assert local_padded_tokens is not None
     assert padded_total_num_scheduled_tokens is not None
+
+    from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+        pack_interleaved_pcp_chunk,
+    )
 
     if reserve_host_buffers is None:
         reserve_host_buffers = ensure_host_token_buffer_capacity

@@ -84,6 +84,7 @@ class KVSaveNanCheck:
         ready_event.record()
 
         if local_to_request_major_token_indices is None:
+            # Identity mapping always matches hidden_shape[0].
             token_indices = np.arange(hidden_shape[0])
         else:
             token_indices = local_to_request_major_token_indices
