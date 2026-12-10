@@ -81,21 +81,84 @@ def _largest_divisor(x: int, cap: int) -> int:
 
 
 _GATHER_PAGE_CHUNK = 128
+_GATHER_PAGE_SUBTILE = 8  # tokens per lane gather: one sublane each
 
 
-def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
-    logical = logical_ref[...]  # i32[block_tokens, topk]
-    out = jnp.zeros_like(logical)
-    for c in range(num_chunks):
-        window_chunk = windows_ref[
-            :, c * _GATHER_PAGE_CHUNK : (c + 1) * _GATHER_PAGE_CHUNK
-        ]  # i32[block_tokens, 128]
-        local = logical - c * _GATHER_PAGE_CHUNK
-        gathered = jnp.take_along_axis(
-            window_chunk, jnp.clip(local, 0, _GATHER_PAGE_CHUNK - 1), axis=1
+def _gather_page_ids_kernel(
+    seq_ids_ref,  # SMEM i32[padded_tokens] token -> sequence
+    num_chunks_ref,  # SMEM i32[padded_tokens // 8] page chunks a subtile reads
+    table_ref,  # VMEM i32[max_num_seqs * chunks, 8, 128] page-table chunks
+    logical_ref,  # i32[block_tokens, topk] logical page within the sequence
+    out_ref,  # i32[block_tokens, topk] physical page
+    *,
+    block_tokens: int,
+    chunks_per_seq: int,
+):
+    """Looks up each slot's physical page, 8 tokens at a time.
+
+    A subtile visits only the page-table chunks its top-k reaches, not the
+    whole row: the lane gather per chunk is what bounds this kernel.
+    """
+    sub = _GATHER_PAGE_SUBTILE
+    first_subtile = pl.program_id(0) * (block_tokens // sub)
+    row_iota = lax.broadcasted_iota(jnp.int32, (sub, _GATHER_PAGE_CHUNK), 0)
+
+    def subtile(i, carry):
+        t0 = (first_subtile + i) * sub
+        num_chunks = num_chunks_ref[first_subtile + i]
+        seqs = [seq_ids_ref[t0 + r] for r in range(sub)]
+        uniform = functools.reduce(
+            jnp.logical_and, [seqs[0] == seqs[r] for r in range(1, sub)]
         )
-        out = jnp.where((local >= 0) & (local < _GATHER_PAGE_CHUNK), gathered, out)
-    out_ref[...] = out
+        rows = pl.ds(pl.multiple_of(i * sub, sub), sub)
+
+        def lookup(window):
+            # Loaded per branch: values live across both branches spill.
+            logical = logical_ref[rows, :]
+            chunk_ids = logical >> (_GATHER_PAGE_CHUNK.bit_length() - 1)
+            lanes = logical & (_GATHER_PAGE_CHUNK - 1)
+
+            def chunk(c, acc):
+                gathered = jnp.take_along_axis(window(c), lanes, axis=1)
+                return jnp.where(chunk_ids == c, gathered, acc)
+
+            def chunk_run(first, size):
+                def body(j, acc):
+                    for u in range(size):
+                        acc = chunk(first + j * size + u, acc)
+                    return acc
+
+                return body
+
+            # Unrolled runs of 4, then 2, then 1: exactly num_chunks chunks.
+            acc = lax.fori_loop(
+                0, num_chunks // 4, chunk_run(0, 4), jnp.zeros_like(logical)
+            )
+            acc = lax.fori_loop(
+                0, num_chunks % 4 // 2, chunk_run(num_chunks // 4 * 4, 2), acc
+            )
+            out_ref[rows, :] = lax.fori_loop(
+                0, num_chunks % 2, chunk_run(num_chunks - 1, 1), acc
+            )
+
+        @pl.when(uniform)
+        def _():
+            lookup(lambda c: table_ref[seqs[0] * chunks_per_seq + c])
+
+        @pl.when(jnp.logical_not(uniform))
+        def _():
+            def window(c):
+                w = table_ref[seqs[0] * chunks_per_seq + c]
+                for r in range(1, sub):
+                    row = table_ref[seqs[r] * chunks_per_seq + c]
+                    w = jnp.where(row_iota == r, row, w)
+                return w
+
+            lookup(window)
+
+        return carry
+
+    lax.fori_loop(0, block_tokens // sub, subtile, 0)
 
 
 def gather_page_ids(
@@ -104,45 +167,60 @@ def gather_page_ids(
     seq_ids_segment: jax.Array,  # i32[num_tokens]  (token -> seq id)
     max_num_seqs: int,
     *,
-    block_tokens: int = 8,
+    block_tokens: int = 128,
 ) -> jax.Array:
     """Gathers physical page ids for the CSA top-k tokens."""
+    sub = _GATHER_PAGE_SUBTILE
     num_tokens, topk = seq_page_ids.shape
     pages_per_seq = page_indices.shape[0] // max_num_seqs
-    num_chunks = cdiv(pages_per_seq, _GATHER_PAGE_CHUNK)
-    padded_pps = num_chunks * _GATHER_PAGE_CHUNK
+    chunks_per_seq = cdiv(pages_per_seq, _GATHER_PAGE_CHUNK)
+    padded_pps = chunks_per_seq * _GATHER_PAGE_CHUNK
 
     page_table = page_indices.reshape(max_num_seqs, pages_per_seq)
     if padded_pps != pages_per_seq:
         page_table = jnp.pad(page_table, ((0, 0), (0, padded_pps - pages_per_seq)))
-    # Per-token page-table window. This is a whole-row gather.
-    windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
+    # Each 128-page chunk on all 8 sublanes, so a lookup source is one load.
+    table = jnp.broadcast_to(
+        page_table.reshape(max_num_seqs * chunks_per_seq, 1, _GATHER_PAGE_CHUNK),
+        (max_num_seqs * chunks_per_seq, sub, _GATHER_PAGE_CHUNK),
+    )
     logical = jnp.clip(seq_page_ids, 0, pages_per_seq - 1)
+    seq_ids = seq_ids_segment.astype(jnp.int32)
 
+    block_tokens = min(block_tokens, align_to(num_tokens, sub))
     padded_tokens = align_to(num_tokens, block_tokens)
     if padded_tokens != num_tokens:
         pad = padded_tokens - num_tokens
-        windows = jnp.pad(windows, ((0, pad), (0, 0)))
         logical = jnp.pad(logical, ((0, pad), (0, 0)))
+        seq_ids = jnp.pad(seq_ids, (0, pad))
+    max_page = jnp.max(logical.reshape(padded_tokens // sub, sub * topk), axis=1)
+    num_chunks = max_page // _GATHER_PAGE_CHUNK + 1
 
+    table_bytes = table.size * 4
+    block_bytes = block_tokens * topk * 4
     out = pl.pallas_call(
-        functools.partial(_gather_page_ids_kernel, num_chunks=num_chunks),
+        functools.partial(
+            _gather_page_ids_kernel,
+            block_tokens=block_tokens,
+            chunks_per_seq=chunks_per_seq,
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
+            num_scalar_prefetch=2,
             in_specs=[
-                pl.BlockSpec((block_tokens, padded_pps), lambda t: (t, 0)),
-                pl.BlockSpec((block_tokens, topk), lambda t: (t, 0)),
+                pl.BlockSpec(table.shape, lambda t, *_: (0, 0, 0)),
+                pl.BlockSpec((block_tokens, topk), lambda t, *_: (t, 0)),
             ],
-            out_specs=pl.BlockSpec((block_tokens, topk), lambda t: (t, 0)),
+            out_specs=pl.BlockSpec((block_tokens, topk), lambda t, *_: (t, 0)),
             grid=(padded_tokens // block_tokens,),
         ),
         out_shape=jax.ShapeDtypeStruct((padded_tokens, topk), jnp.int32),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
+            vmem_limit_bytes=2 * (table_bytes + 2 * block_bytes) + (8 << 20),
         ),
         name="gather_page_ids",
-    )(windows, logical)
+    )(seq_ids, num_chunks, table, logical)
     return out[:num_tokens]
 
 
