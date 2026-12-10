@@ -577,17 +577,54 @@ def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.A
     )  # [num_pages * S, Bq]
     if scale_cols is None:
         return jnp.max(s.reshape(num_pages, page_size, q_split.shape[0]), axis=1)
+    scaled = [
+        s[j * page_size : (j + 1) * page_size] * scale_cols[:, j : j + 1]
+        for j in range(num_pages)
+    ]
+    if num_pages % _SUBLANES or page_size % _SUBLANES:
+        return jnp.concatenate(
+            [jnp.max(x, axis=0, keepdims=True) for x in scaled], axis=0
+        )
+    # Each page's rows folded to one vreg row block, then eight pages' blocks
+    # reduced together across sublanes (`_sublane_maxima`).
+    parts = [
+        jnp.max(x.reshape(page_size // _SUBLANES, _SUBLANES, x.shape[1]), axis=0)
+        for x in scaled
+    ]
     return jnp.concatenate(
         [
-            jnp.max(
-                s[j * page_size : (j + 1) * page_size] * scale_cols[:, j : j + 1],
-                axis=0,
-                keepdims=True,
-            )
-            for j in range(num_pages)
+            _sublane_maxima(parts[g : g + _SUBLANES])
+            for g in range(0, num_pages, _SUBLANES)
         ],
         axis=0,
     )
+
+
+_SUBLANES = 8
+
+
+def _sublane_maxima(parts: list[jax.Array]) -> jax.Array:
+    """Eight ``[8, N]`` blocks -> ``[8, N]`` whose row ``i`` is the max over
+    the rows of ``parts[i]``: three rounds that each halve every block's rows
+    and pack two blocks into one (a select, a sublane roll and a max per
+    pair), in place of a sublane reduction per block and a select per row."""
+    row = jax.lax.broadcasted_iota(jnp.int32, parts[0].shape, 0)
+    for half in (4, 2, 1):
+        first = (row // half) % 2 == 0
+        packed = []
+        for i in range(len(parts) // 2):
+            a, b = parts[i], parts[i + len(parts) // 2]
+            keep = jnp.where(first, a, b)
+            other = jnp.where(first, b, a)
+            # Row r of `keep` meets the row `half` away in its own block.
+            moved = jnp.where(
+                first,
+                pltpu.roll(other, _SUBLANES - half, 0),
+                pltpu.roll(other, half, 0),
+            )
+            packed.append(jnp.maximum(keep, moved))
+        parts = packed
+    return parts[0]
 
 
 def _chunk_maxima_unpaired(q, page_keys, num_pages, scale_cols=None) -> jax.Array:
@@ -1473,9 +1510,9 @@ def _class_scores(
     tile_pages = lookup(seq_pages, tile_seq)
     pages_per_tile = visible_lens is not None and kernel == "v3" and not token_major
     if pages_per_tile:
-        last_row = jnp.minimum(
-            tile_row0 + block_q, lookup(cu_q_lens[1:], tile_seq)
-        ) - (1 + lookup(cu_q_lens[:-1], tile_seq))
+        q_start = lookup(cu_q_lens[:-1], tile_seq)
+        q_end = lookup(cu_q_lens[1:], tile_seq)
+        last_row = jnp.minimum(tile_row0 + block_q, q_end) - 1 - q_start
         tile_pages = jnp.minimum(
             tile_pages, -(-visible_lens(tile_seq, last_row) // page_size)
         )
