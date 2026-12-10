@@ -263,18 +263,23 @@ class DraftsProgram:
             if str(c["dtype"]) == "uint32"
         }
         self.meta_caps = side.get("meta_caps")
-        # Tokens a KV page holds in the part's writes (its write set's
-        # page_tokens; the engine's block size when the set states none).
-        pages = {
-            int(w["page_tokens"])
+        # Tokens one MTP block-table entry spans in the part's writes: the
+        # write set's entry_tokens, else page_tokens x dcp_world (a DCP
+        # member's page holds page_tokens rows of each dcp_world x
+        # page_tokens span, the engine's VLLM_TPU_QSA_MTP_KV_DCP block); None
+        # when the set states neither (the engine's block size).
+        spans = {
+            int(w["entry_tokens"])
+            if "entry_tokens" in w
+            else int(w["page_tokens"]) * int(w.get("dcp_world", 1))
             for w in side.get("write_set") or []
-            if "page_tokens" in w
+            if "entry_tokens" in w or "page_tokens" in w
         }
-        if len(pages) > 1:
+        if len(spans) > 1:
             raise W0DraftsError(
-                f"the part's write set names page sizes {sorted(pages)}"
+                f"the part's write set names entry spans {sorted(spans)}"
             )
-        self.page_tokens = pages.pop() if pages else None
+        self.page_tokens = spans.pop() if spans else None
 
     @classmethod
     def load(

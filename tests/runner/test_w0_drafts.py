@@ -668,3 +668,24 @@ def test_a_call_writing_past_the_pool_falls_back_to_the_stock_drafter(tmp_path):
     assert w.propose_drafts(runner, "SO", ["N"], [], True) is None
     assert ran == [] and w.drafts_guarded == {"pool": 1, "steps": 1}
     assert w.drafts_calls == 0 and w.served_step is None
+
+
+def test_entry_span_from_the_write_set(tmp_path):
+    """The page check's entry span: entry_tokens when the write set states it,
+    else page_tokens x dcp_world (the MTP_KV_DCP block), else page_tokens; two
+    spans refuse."""
+    module = tmp_path / "K1.mlirbc"
+    module.write_bytes(b"")
+    part0 = SimpleNamespace(ranks=list(range(8)))
+
+    def span(*writes):
+        side = _side()
+        side["write_set"] = list(writes)
+        return wd.DraftsProgram(side, str(module), part0, None).page_tokens
+
+    assert span({"page_tokens": 512, "dcp_world": 4}) == 2048
+    assert span({"page_tokens": 512, "dcp_world": 4, "entry_tokens": 2048}) == 2048
+    assert span({"page_tokens": 512}) == 512
+    assert span() is None
+    with pytest.raises(wd.W0DraftsError, match="entry spans"):
+        span({"page_tokens": 512, "dcp_world": 4}, {"page_tokens": 512})
