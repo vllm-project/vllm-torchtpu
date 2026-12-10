@@ -239,8 +239,8 @@ _PHYS_PAD_FLAG = 1 << 16  # `bounds` bit: the sub-block holds a -1 slot
 
 
 def _physical_rows_kernel(
-    bounds_ref,  # SMEM i32[num_sub_blocks]: chunk count | _PHYS_PAD_FLAG
-    seq_ref,  # SMEM i32[padded_tokens]: token -> sequence
+    bounds_ref,  # SMEM i32[call_tokens // 8]: chunk count | _PHYS_PAD_FLAG
+    seq_ref,  # SMEM i32[call_tokens]: token -> sequence
     # VMEM i32[max_num_seqs * num_chunks, 1, 128]: the page table, one
     # 128-word chunk per row (a leading index loads it whole)
     table_ref,
@@ -248,7 +248,7 @@ def _physical_rows_kernel(
     out_ref,  # VMEM i32[block_tokens * topk // 128, 128]: physical rows
     win_ref,  # VMEM i32[8, 128]: one table chunk per sub-block token
     *,
-    first_block: int,
+    first_token: int,
     block_tokens: int,
     topk: int,
     page_size: int,
@@ -268,13 +268,14 @@ def _physical_rows_kernel(
     sub-blocks that hold one. Token t's slots [128 j, 128 j + 128) go to row
     `t * topk // 128 + j`: the native gather's flat index list.
     """
-    b = first_block + pl.program_id(0)
+    b = pl.program_id(0)
     groups = topk // 128
     subs = block_tokens // _PHYS_SUB_TOKENS
     for sb in range(subs):
         bound = bounds_ref[b * subs + sb]
-        t0 = b * block_tokens + sb * _PHYS_SUB_TOKENS
-        seqs = [seq_ref[t0 + i] for i in range(_PHYS_SUB_TOKENS)]
+        t = b * block_tokens + sb * _PHYS_SUB_TOKENS  # within the call
+        t0 = first_token + t
+        seqs = [seq_ref[t + i] for i in range(_PHYS_SUB_TOKENS)]
         idx = topk_ref[pl.ds(sb * _PHYS_SUB_TOKENS, _PHYS_SUB_TOKENS), :]
         seq_page, offset = _floor_divmod_const(idx, page_size)
         logical = jnp.clip(seq_page, 0, pages_per_seq - 1)
@@ -320,7 +321,11 @@ def _physical_rows_kernel(
 
 
 def linear_physical_rows_supported(
-    cache_layout: str, topk: int, has_page_table: bool, is_dcp_mode: bool
+    cache_layout: str,
+    topk: int,
+    has_page_table: bool,
+    is_dcp_mode: bool,
+    topk_cap: int | None,
 ) -> bool:
     """Whether `sparse_ragged_paged_attention`'s uncapped path translates the
     top-k with `prepare_physical_rows` (the native SparseCore gather takes its
@@ -329,6 +334,7 @@ def linear_physical_rows_supported(
         cache_layout == SPARSECORE_CACHE_LAYOUT
         and has_page_table
         and not is_dcp_mode
+        and topk_cap is None
         and topk % 128 == 0
     )
 
@@ -401,7 +407,7 @@ def prepare_physical_rows(
         out = pl.pallas_call(
             functools.partial(
                 _physical_rows_kernel,
-                first_block=start // block_tokens,
+                first_token=start,
                 block_tokens=block_tokens,
                 topk=topk,
                 page_size=page_size,
@@ -413,7 +419,11 @@ def prepare_physical_rows(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
                 in_specs=[
-                    pl.BlockSpec(table.shape, lambda t, *_: (0, 0, 0)),
+                    pl.BlockSpec(
+                        table.shape,
+                        lambda t, *_: (0, 0, 0),
+                        pipeline_mode=pl.Buffered(buffer_count=1),
+                    ),
                     pl.BlockSpec(
                         (block_tokens, topk),
                         lambda t, *_, first=start // block_tokens: (first + t, 0),
@@ -431,7 +441,12 @@ def prepare_physical_rows(
                 disable_bounds_checks=True,
             ),
             name="physical_rows",
-        )(bounds, seq_ids, table, topk_indices)
+        )(
+            bounds[start // _PHYS_SUB_TOKENS : (start + span) // _PHYS_SUB_TOKENS],
+            seq_ids[start : start + span],
+            table,
+            topk_indices,
+        )
         rows.append(out if span == tokens else out[: tokens * groups])
     return tuple(rows)
 
@@ -5167,7 +5182,7 @@ def sparse_ragged_paged_attention(
         )
     else:
         linear_rows = linear_physical_rows_supported(
-            cache_layout, topk, page_indices is not None, is_dcp_mode
+            cache_layout, topk, page_indices is not None, is_dcp_mode, topk_cap
         )
         kv_lens, physical_indices = prepare_gather_indices(
             topk_indices,
@@ -5479,10 +5494,6 @@ def prepare_gather_indices(
         kv_lens = jnp.where(
             jnp.arange(num_tokens, dtype=jnp.int32) < num_valid_tokens, kv_lens, 0
         )
-    is_padding = topk_indices == -1
-    flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
-        num_tokens, topk
-    )
     if page_indices is not None:
         num_page_indices = page_indices.shape[0]
         if num_page_indices % max_num_seqs != 0:
@@ -5490,17 +5501,22 @@ def prepare_gather_indices(
                 f"page_indices size ({num_page_indices}) must be divisible by "
                 f"the sequence count ({max_num_seqs})"
             )
-        if linear_chunk_tokens:
-            physical_rows = prepare_physical_rows(
-                topk_indices,
-                live_slots,
-                page_indices,
-                cu_q_lens,
-                chunk_tokens=linear_chunk_tokens,
-                page_size=page_size,
-                total_num_pages=total_num_pages,
-            )
-            return kv_lens, physical_rows
+    if linear_chunk_tokens:
+        physical_rows = prepare_physical_rows(
+            topk_indices,
+            live_slots,
+            page_indices,
+            cu_q_lens,
+            chunk_tokens=linear_chunk_tokens,
+            page_size=page_size,
+            total_num_pages=total_num_pages,
+        )
+        return kv_lens, physical_rows
+    is_padding = topk_indices == -1
+    flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
+        num_tokens, topk
+    )
+    if page_indices is not None:
         tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
         seq_ids_segment = jnp.repeat(
             jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
