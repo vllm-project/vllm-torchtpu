@@ -494,6 +494,10 @@ class RaidenOffloadingManager(OffloadingManager):
         # host-tier class that registers finer rows (the compressed keys'
         # leading bytes) sets the rows a page holds.
         device_row_stride: int = 1,
+        # Device row of scheduler block 0's data in the registered views
+        # (merged compressed keys: the key rows after the scheduler pages);
+        # block b's data is then row device_row_offset + b * device_row_stride.
+        device_row_offset: int = 0,
         # Keep the store time of every key the store holds (host-tier class
         # telemetry: occupancy, stores, evictions, the oldest entry).
         track_held: bool = False,
@@ -515,7 +519,7 @@ class RaidenOffloadingManager(OffloadingManager):
         assert kernel_physical_blocks_capacity == (
             offload_logical_blocks_capacity * device_block_size_factor
         )
-        if device_row_stride != 1 and device_block_size_factor != 1:
+        if (device_row_stride != 1 or device_row_offset) and device_block_size_factor != 1:
             raise ValueError(
                 "TPURaidenOffloadingConnector: finer device rows need one kernel "
                 f"block per scheduler block, got factor {device_block_size_factor}"
@@ -523,6 +527,7 @@ class RaidenOffloadingManager(OffloadingManager):
         self._capacity_keys = offload_logical_blocks_capacity
         self._device_block_size_factor = device_block_size_factor
         self._device_row_stride = device_row_stride
+        self._device_row_offset = device_row_offset
         self._key_namespace = key_namespace
         # Cross-instance sharing: publishing blocks to the global registry
         # requires a peer-reachable store_server_ip.
@@ -713,7 +718,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # keep and report the scheduler's IDs.
         f = self._device_block_size_factor
         stride = self._device_row_stride
-        return [(b * f + i) * stride for b in device_block_ids for i in range(f)]
+        # Instance dict: a manager assembled without __init__ has no offset.
+        offset = self.__dict__.get("_device_row_offset", 0)
+        return [offset + (b * f + i) * stride for b in device_block_ids for i in range(f)]
 
     # -- pin bookkeeping -------------------------------------------------
 
@@ -3270,7 +3277,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 "spec was built"
             )
         key_row_bytes = None
-        if envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
+        merged_keys = self._merged_key_rows(vllm_config, worker_configs)
+        if envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS and merged_keys is None:
+            # Merged keys have no padded keys pages to trim: their class keeps
+            # key-sized rows whatever this flag says.
             key_row_bytes = self._compressed_key_live_bytes(vllm_config)
         plan = build_tier_plan(
             worker_configs,
@@ -3279,6 +3289,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             budget,
             envs.VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO,
             key_row_bytes=key_row_bytes,
+            merged_keys=merged_keys,
         )
         check_served_plan(plan)
         if self.tier_x2:
@@ -3327,6 +3338,30 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
     def tier_x2_pool_group(self, tier_class: TierClass) -> str:
         """TIER-X2: the pool group a shard's store and its store nodes share."""
         return f"{self.kv_pool_group}-{tier_class.name}"
+
+    @staticmethod
+    def _merged_key_rows(vllm_config: VllmConfig, worker_configs) -> tuple[int, int] | None:
+        """``(key block bytes, scheduler pages)`` under merged compressed keys
+        (QWEN4_EXP_MERGE_COMPRESSED_K), else None."""
+        from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import (
+            pooled_cache_specs,
+        )
+
+        layout, _ = pooled_cache_specs(vllm_config)
+        if not layout.merged_compressed:
+            return None
+        if layout.merged_key_span != 1:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: host tier classes take merged keys "
+                f"of one page a main-KV ID, got span {layout.merged_key_span}"
+            )
+        pages = {cfg.num_blocks for cfg in worker_configs}
+        if len(pages) != 1:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: merged keys need one scheduler page "
+                f"count on every worker, got {sorted(pages)}"
+            )
+        return layout.page_bytes // layout.compressed_columns_per_page, pages.pop()
 
     @staticmethod
     def _compressed_key_live_bytes(vllm_config: VllmConfig) -> int:
@@ -3407,7 +3442,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                         if self.tier_x2
                         else self.key_namespace
                     ),
-                    device_row_stride=tier_class.rows_per_page,
+                    device_row_stride=tier_class.device_row_stride,
+                    device_row_offset=tier_class.row_offset,
                     track_held=True,
                     store=None if stores is None else stores[tier_class.index],
                     store_types=store_types,

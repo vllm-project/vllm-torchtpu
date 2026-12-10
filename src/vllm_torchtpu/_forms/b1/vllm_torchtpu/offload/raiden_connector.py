@@ -267,6 +267,23 @@ def _cgroup_memory(
     return {"current": None, "peak": None, "max": None, "source": "none"}
 
 
+def _merged_pool_layout(vllm_config):
+    """The Qwen4Exp pool layout when it merges compressed keys into the main-KV
+    carriers (QWEN4_EXP_MERGE_COMPRESSED_K), else None."""
+    from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp
+
+    if vllm_config is None or not is_qwen4_exp(vllm_config):
+        return None
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import (
+        merge_compressed_k_enabled,
+        pooled_cache_specs,
+    )
+
+    if not merge_compressed_k_enabled():
+        return None
+    return pooled_cache_specs(vllm_config)[0]
+
+
 def _planned_region_storages(
     kv_cache_config: KVCacheConfig,
     kv_caches: Mapping[str, torch.Tensor | list[torch.Tensor]],
@@ -599,6 +616,7 @@ class _VictimAsync:
         sched = self.sched
         manager = sched._raiden_manager
         min_age, groups = sched._victim_min_age, sched._victim_groups
+        chunk_tokens = sched.__dict__.get("_victim_chunk_tokens") or {}
         freed_at = self.tap.freed_at
         for pool in list(self.pools.values()):
             queue = pool.free_block_queue
@@ -621,7 +639,14 @@ class _VictimAsync:
                     continue
                 group = get_group_id(block_hash)
                 freed = freed_at.get(block.block_id)
-                if group not in groups or freed is None or step - freed < min_age:
+                if (
+                    group not in groups
+                    or freed is None
+                    or step - freed < min_age
+                    or victim.partial_block(
+                        getattr(block, "block_hash_num_tokens", None), chunk_tokens.get(group)
+                    )
+                ):
                     # Not stored when an allocation evicts it either
                     # (victim.select_victims): left where it is.
                     block = block.next_free_block
@@ -819,6 +844,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # ago has no write pending on any stage.
         self._victim_min_age = pp + 2
         self._victim_groups = {g.group_idx for g in self.config.kv_group_configs}
+        # Chunk sizes only matter under a finer hash unit (partial blocks).
+        self._victim_chunk_tokens = {
+            g.group_idx: g.tokens_per_chunk
+            for g in self.config.kv_group_configs
+            if getattr(g, "hashes_per_chunk", 1) > 1
+        }
         self._victim_tap = victim.VictimTap()
         victim.patch_block_pool_victims()
         victim.activate(self._victim_tap)
@@ -1001,7 +1032,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         block before its bytes reach the host."""
         tap = self._victim_tap
         keep, counts = victim.select_victims(
-            tap.take(), self._victim_ref(), self._victim_min_age, self._victim_groups
+            tap.take(),
+            self._victim_ref(),
+            self._victim_min_age,
+            self._victim_groups,
+            self.__dict__.get("_victim_chunk_tokens"),
         )
         tel = self.telemetry
         for name, n in counts.items():
@@ -1534,18 +1569,29 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 f"plans {expected}"
             )
 
+        # Merged compressed keys (QWEN4_EXP_MERGE_COMPRESSED_K): every carrier
+        # holds its keys region after the scheduler's pages, so it has
+        # `rows` > num_blocks whole pages; the views span all of them.
+        rows = num_blocks
+        merged = _merged_pool_layout(getattr(self, "_vllm_config", None))
+        if merged is not None:
+            rows = num_blocks + merged.compressed_region_pages(num_blocks)
         pool_tensors: list[CanonicalKVCacheTensor] = []
         for storage, device in pool_storages.values():
             storage_bytes = storage.nbytes()
-            assert storage_bytes % num_blocks == 0, (
+            assert storage_bytes % rows == 0, (
                 "KV pool storage must hold whole scheduler blocks: "
-                f"storage_bytes={storage_bytes}, num_blocks={num_blocks}"
+                f"storage_bytes={storage_bytes}, num_blocks={num_blocks}, rows={rows}"
             )
-            page_size_bytes = storage_bytes // num_blocks
+            page_size_bytes = storage_bytes // rows
+            assert merged is None or page_size_bytes == merged.page_bytes, (
+                page_size_bytes,
+                merged.page_bytes,
+            )
             int8_view = (
                 torch.empty(0, dtype=torch.int8, device=device)
                 .set_(storage)
-                .view(num_blocks, page_size_bytes)
+                .view(rows, page_size_bytes)
             )
             pool_tensors.append(
                 CanonicalKVCacheTensor(

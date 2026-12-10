@@ -69,6 +69,10 @@ class Victim:
     block_hash: Any  # vllm BlockHashWithGroupId
     freed_step: int | None
     extra_hashes: int = 0
+    # Tokens the primary hash covers (``KVCacheBlock.block_hash_num_tokens``); a
+    # prompt-tail partial block under a finer --prefix-match-unit covers fewer
+    # than its group's block.
+    num_tokens: int | None = None
 
 
 @dataclass
@@ -106,7 +110,13 @@ class VictimTap:
     def on_evict(self, pool, block) -> None:
         extra = len(getattr(pool, "cached_block_hashes_by_block", {}).get(block.block_id, ()))
         self.pending.append(
-            Victim(block.block_id, block.block_hash, self.freed_at.get(block.block_id), extra)
+            Victim(
+                block.block_id,
+                block.block_hash,
+                self.freed_at.get(block.block_id),
+                extra,
+                getattr(block, "block_hash_num_tokens", None),
+            )
         )
 
     def take(self) -> list[Victim]:
@@ -218,14 +228,26 @@ def patch_scheduler_outputs() -> None:
     Scheduler._q38_victim_output_patch = True
 
 
+def partial_block(num_tokens: int | None, chunk_tokens: int | None) -> bool:
+    """Whether a cached block's hash covers part of its group's chunk: a prompt-tail
+    partial entry (vLLM's fine-grained hits, --prefix-match-unit below the block). The
+    tier keys whole chunks by their last hash, so no lookup ever reads such an entry."""
+    return bool(chunk_tokens) and num_tokens is not None and num_tokens % chunk_tokens != 0
+
+
 def select_victims(
-    victims: list[Victim], step: int, min_age: int, offload_groups: set[int]
+    victims: list[Victim],
+    step: int,
+    min_age: int,
+    offload_groups: set[int],
+    chunk_tokens: dict[int, int] | None = None,
 ) -> tuple[list[tuple[Any, int]], Counter]:
     """(offload key, device block id) for each victim worth storing, and counts of the rest.
 
     Kept: a primary hash in an offloaded KV cache group, freed at least ``min_age`` steps before ``step``. A
     block with no free stamp is treated as young (its free path bypassed the hook; never store blind). Extra
-    hashes of a multi-hash block are counted, not stored (one source block per key).
+    hashes of a multi-hash block are counted, not stored (one source block per key). With ``chunk_tokens``
+    (group -> tokens a tier key covers), a partial block (``partial_block``) is counted, not stored.
     """
     from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
     from vllm.v1.kv_offload.base import make_offload_key
@@ -239,6 +261,9 @@ def select_victims(
         group = get_group_id(v.block_hash)
         if group not in offload_groups:
             counts["victim_not_offloaded"] += 1
+            continue
+        if chunk_tokens and partial_block(v.num_tokens, chunk_tokens.get(group)):
+            counts["victim_partial"] += 1
             continue
         if v.freed_step is None:
             counts["victim_unstamped"] += 1

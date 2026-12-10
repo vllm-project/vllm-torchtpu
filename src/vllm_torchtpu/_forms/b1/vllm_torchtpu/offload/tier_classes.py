@@ -22,6 +22,13 @@ translation lives in the class manager's call into Raiden
 (``RaidenOffloadingManager._expand_device_blocks``); keys, host slots and the IDs this
 module reports are the scheduler's.
 
+With merged compressed keys (``QWEN4_EXP_MERGE_COMPRESSED_K=1``) there is no keys group:
+block ``b``'s keys are the ``b``-th key block of a region after the ``N`` scheduler pages
+of each main-KV carrier. The ``keys`` class then holds the main-KV groups too, over the
+main class's regions, registered as views of key-sized rows, and block ``b``'s keys are
+device row ``N * page / key + b`` (``row_offset`` + ``b``). A main-KV key goes to both
+classes, and a lookup hits only where both hold it, as for the shards below.
+
 Scheduler side, ``TieredOffloadingManager`` routes each key to its class by group. A
 store or load job is split into one child job a class, under the parent's job ID in each
 class manager. The rules of a split job:
@@ -140,10 +147,22 @@ class TierClass:
     # TIER-X2: the class this shard was cut from (``shard_plan``); None for a whole
     # class.
     shard_of: str | None = None
+    # Merged compressed keys: block b's data is device row ``row_offset + b``
+    # (``device_row``); 0 elsewhere, where it is row ``b * rows_per_page``.
+    row_offset: int = 0
 
     @property
     def per_checkpoint(self) -> bool:
         return self.kind in STATE_KINDS
+
+    @property
+    def device_row_stride(self) -> int:
+        """Device rows between consecutive scheduler blocks' data."""
+        return 1 if self.row_offset else self.rows_per_page
+
+    def device_row(self, block: int) -> int:
+        """The registered device row holding scheduler block ``block``'s data."""
+        return self.row_offset + block * self.device_row_stride
 
     @property
     def workers(self) -> tuple[int, ...]:
@@ -215,6 +234,7 @@ def build_tier_plan(
     budget: int,
     ratio: float,
     key_row_bytes: int | None = None,
+    merged_keys: tuple[int, int] | None = None,
 ) -> TierPlan:
     """Splits the offloaded groups into classes and sizes them.
 
@@ -222,7 +242,10 @@ def build_tier_plan(
 
     ``group_kind(spec, layer_names)`` names what a group holds. ``key_row_bytes``, when
     set, is the live bytes of a compressed-key page: the ``keys`` class then keeps that
-    many bytes a region instead of the page.
+    many bytes a region instead of the page. ``merged_keys`` = ``(key bytes, scheduler
+    pages N)`` for merged compressed keys: each ``main`` class gets a ``keys`` class
+    over the same groups and regions whose block ``b`` is key row ``N * page / key +
+    b`` of each region.
     """
     if not worker_configs:
         raise ValueError("host tier classes: no per-worker KV cache configs recorded")
@@ -260,8 +283,21 @@ def build_tier_plan(
     ordered = sorted(
         buckets.items(), key=lambda item: (KIND_ORDER.index(item[0][0]), min(item[1]))
     )
+    if merged_keys is not None:
+        if any(kind == "keys" for kind, _ in buckets):
+            raise ValueError(
+                "host tier classes: merged compressed keys leave no keys group, "
+                "but the plan has one"
+            )
+        key_bytes, scheduler_pages = merged_keys
+        if key_bytes <= 0 or page % key_bytes or scheduler_pages <= 0:
+            raise ValueError(
+                f"host tier classes: merged key blocks of {key_bytes} B do not tile "
+                f"a {page} B page (scheduler pages {scheduler_pages})"
+            )
     classes: list[TierClass] = []
-    for index, ((kind, signature), groups) in enumerate(ordered):
+    for (kind, signature), groups in ordered:
+        index = len(classes)
         name = kind
         if sum(1 for (other, _) in buckets if other == kind) > 1:
             of_kind = sorted(g for g, k in kinds.items() if k == kind)
@@ -287,6 +323,20 @@ def build_tier_plan(
                 rows_per_page=rows_per_page,
             )
         )
+        if kind == "main" and merged_keys is not None:
+            key_bytes, scheduler_pages = merged_keys
+            classes.append(
+                TierClass(
+                    name="keys" + name[len("main"):],
+                    index=len(classes),
+                    kind="keys",
+                    groups=tuple(groups),
+                    worker_regions=signature,
+                    row_bytes=key_bytes,
+                    rows_per_page=page // key_bytes,
+                    row_offset=scheduler_pages * (page // key_bytes),
+                )
+            )
     token = sum(
         len(c.groups) * c.bytes_per_entry for c in classes if not c.per_checkpoint
     )
@@ -350,6 +400,7 @@ def shard_plan(plan: TierPlan) -> TierPlan:
                     row_bytes=tier_class.row_bytes,
                     rows_per_page=tier_class.rows_per_page,
                     shard_of=tier_class.name,
+                    row_offset=tier_class.row_offset,
                 )
             )
     return TierPlan(

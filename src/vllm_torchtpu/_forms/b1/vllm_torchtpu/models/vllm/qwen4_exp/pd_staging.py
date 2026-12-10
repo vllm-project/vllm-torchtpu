@@ -1024,15 +1024,31 @@ def route_geometry_for(cfg, src_layout, decode_layout, rank) -> "pd_route.RouteG
     row = ROW_SUBLANES * ROW_LANES
     if src_layout.token_bytes != row or decode_layout.token_bytes != row:
         raise ValueError("routed staging needs 1,024-byte rows on both legs")
-    if getattr(src_layout, "merged_compressed", False) or int(getattr(src_layout, "main_dcp", 1)) > 1:
-        # pd_route models a plain TP1 producer: one main-KV page per ID and
-        # unmerged compressed keys. Merged keys (QWEN4_EXP_MERGE_COMPRESSED_K /
-        # QWEN4_EXP_PD_PRODUCER_MERGED) and a PCP producer's split main KV
-        # (QWEN4_EXP_PD_PRODUCER_PCP > 1) are refused rather than mis-routed.
+    if int(getattr(src_layout, "main_dcp", 1)) > 1:
+        # pd_route models a TP1 producer: one main-KV page per ID. A PCP
+        # producer's split main KV (QWEN4_EXP_PD_PRODUCER_PCP > 1) is refused
+        # rather than mis-routed.
         raise ValueError(
-            "QWEN4_EXP_PD_ROUTED_DST supports a plain TP1 producer only "
-            "(no merged compressed keys, no PCP split main KV)"
+            "QWEN4_EXP_PD_ROUTED_DST supports a plain TP1 producer only (no PCP split main KV)"
         )
+    if getattr(src_layout, "merged_compressed", False):
+        # Merged keys (QWEN4_EXP_MERGE_COMPRESSED_K / QWEN4_EXP_PD_PRODUCER_MERGED):
+        # block b's keys are block b of their own pool (pd_manifest), so a
+        # routed compressed span reads one whole key block where it reads an
+        # unmerged page's leading pairs. Both must be the same bytes.
+        key_stride = (
+            src_layout.merged_key_span
+            * src_layout.page_bytes
+            // src_layout.compressed_columns_per_page
+        )
+        ratio = int(cfg.model_config.hf_text_config.indexer_compress_ratio)
+        pair_rows = src_layout.block_size // (2 * ratio)
+        if src_layout.merged_key_span != 1 or key_stride != pair_rows * row:
+            raise ValueError(
+                "QWEN4_EXP_PD_ROUTED_DST with merged producer keys needs one key "
+                f"block per main-KV ID of {pair_rows} pair rows, got span "
+                f"{src_layout.merged_key_span} and {key_stride} B"
+            )
     src_gdn = gdn_geometry(cfg, 1, src_layout.token_bytes)
     dst_gdn = gdn_geometry(cfg, tp, decode_layout.token_bytes)
     return pd_route.RouteGeometry(
@@ -2370,11 +2386,13 @@ class StagedConsumer:
         self.src_split_keys = self.src_merged and (
             os.environ.get("QWEN4_EXP_PD_PRODUCER_SPLIT_KEYS", "0") == "1"
         )
-        if draft_kv and (self.src_pcp > 1 or self.src_merged):
-            # F2 models a plain TP1 pipeline producer's draft owners only.
+        if draft_kv and self.src_pcp > 1:
+            # F2 models a TP1 pipeline producer's draft owners only. Merged
+            # keys are covered: the draft's keys ride its main-KV IDs like a
+            # target layer's (a "<draft>.self_attn.compressed_k" key pool).
             raise ValueError(
                 "QWEN4_EXP_PD_DRAFT_KV=1 supports a plain TP1 pipeline producer only "
-                "(not QWEN4_EXP_PD_PRODUCER_PCP > 1 or QWEN4_EXP_PD_PRODUCER_MERGED=1)"
+                "(not QWEN4_EXP_PD_PRODUCER_PCP > 1)"
             )
         layout_kwargs = dict(
             tp=src_tp,
@@ -2454,12 +2472,21 @@ class StagedConsumer:
         # Merged producer keys: one block of `key_stride` bytes per main-KV ID.
         # Each lands at the start of its own staging page, so its block id is
         # the page id: raiden bounds every block id by every pool's num_blocks.
+        # Routed, a key pool stages like an unmerged compressed owner: dense
+        # compact pages of pair rows (pd_route.compressed_src_rows), the same
+        # rows its producer span writes (route_geometry_for checks the size).
         self._key_pools: dict[str, int] = {}
         key_entries = []
         if self.src_merged:
             span = self.src_layout.merged_key_span
             key_stride = span * self.src_layout.page_bytes // self.src_layout.compressed_columns_per_page
             self.key_stride = key_stride
+            key_page_bytes = page_bytes if self.route else self.src_layout.page_bytes
+            key_regions = (
+                page_regions(".compressed_k", page_bytes, None)
+                if self.route
+                else (RegionSpec("keys", 0, self.src_layout.page_bytes, key_stride, 1),)
+            )
             for group in self.src_groups:
                 for name in group.layer_names:
                     if owner_kind(name) != "main":
@@ -2478,11 +2505,9 @@ class StagedConsumer:
                                 layer_name=pool_name,
                                 storage_index=0,
                                 base_offset_bytes=0,
-                                block_stride_bytes=self.src_layout.page_bytes,
+                                block_stride_bytes=key_page_bytes,
                                 num_blocks=self.pages,
-                                regions=(
-                                    RegionSpec("keys", 0, self.src_layout.page_bytes, key_stride, 1),
-                                ),
+                                regions=key_regions,
                                 dtype_tag="qwen4-whole-fp8-page-v1",
                             )
                         )
