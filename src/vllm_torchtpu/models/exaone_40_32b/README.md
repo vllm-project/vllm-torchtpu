@@ -14,8 +14,9 @@ of their inputs.
 - `model.py`: the model class this directory registers. It is vLLM's
   `Exaone4ForCausalLM` unchanged: every block runs on a shared TPU path.
 - `variants.py`, `plans.py`: the supported variant and parallel plans, as plain
-  data. Each plan is pinned by `validation/plan_snapshots/<plan>.json`, so a
-  change to a served layout shows up as a snapshot diff.
+  data. Each plan is pinned by `validation/plan_snapshots/<plan>.json`
+  (`tests/models/exaone_40_32b/` checks they match), so a change to a served
+  layout shows up as a snapshot diff.
 - `kernels/`: model-owned kernels (none yet).
 - `experimental/`: work in progress. Nothing outside it imports it.
 
