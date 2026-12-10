@@ -218,6 +218,7 @@ def _ring_w0():
     w.ring_c = w0_tables.RingCounter()
     w.ring_counts = w0_step.RingCounts()
     w.ring_viol = torch.zeros(1, dtype=torch.int32)
+    w.ring_host = []
     w.fold = SimpleNamespace(inputs=FOLD_INPUTS)
     w.fold_shapes = {n: (R,) for n in ("gdn_word", "gdn_fold", "gdn_tfold")}
     w.fold_shapes.update(
@@ -741,3 +742,31 @@ def test_fold_export_is_read_against_the_ring_step(tmp_path):
         and "gdn_word: [32]" in msg
         and "no pool input" in msg
     )
+
+
+def _flags_ref(c, n, rpt, cap, open_slots=2, c_fold=3):
+    """Note 1's rule tile by tile, as written."""
+    fold = np.zeros(cap, np.int32)
+    for t0 in range(0, n, rpt):
+        tile = range(t0, min(t0 + rpt, n))
+        top = sorted(tile, key=lambda i: (-int(c[i]), i))[:open_slots]
+        for i in tile:
+            fold[i] = int(i in top or int(c[i]) >= c_fold)
+    return fold
+
+
+def test_host_flags_and_places_equal_the_rule_tile_by_tile():
+    rng = np.random.default_rng(7)
+    for _ in range(300):
+        n = int(rng.integers(0, 65))
+        c = rng.integers(0, 4, size=64).tolist()
+        f = w0_tables.ring_flags(c, n, RPT, 64)
+        assert f.tolist() == _flags_ref(c, n, RPT, 64).tolist(), (n, c)
+        t = w0_tables.ring_tfold(f, n, RPT, 64)
+        assert w0_tables.tfold_faults(f, t, n, RPT) == []
+        op = w0_tables.ring_operand(c, n, RING, 64)
+        assert op[0].tolist() == f.tolist() and op[1].tolist() == t.tolist()
+        assert op[2].tolist() == c[:n] + [0] * (64 - n)
+        for t0 in range(0, 64, RPT):
+            places = [i - t0 for i in range(t0, min(t0 + RPT, n)) if f[i]]
+            assert t[t0 : t0 + RPT].tolist() == places + [RPT] * (RPT - len(places))

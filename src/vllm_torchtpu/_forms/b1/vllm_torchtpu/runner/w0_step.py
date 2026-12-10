@@ -1263,13 +1263,14 @@ class RingCounts:
     update_missed: int = 0
 
     def add_step(self, fold, n: int, rpt: int, open_slots: int) -> None:
-        f = [int(x) for x in fold[:n]]
+        f = np.asarray(fold[:n]).tolist()
         tiles = [sum(f[t : t + rpt]) for t in range(0, n, rpt)]
-        past = sum(max(0, k - open_slots) for k in tiles)
+        total = sum(tiles)
+        past = sum(k - open_slots for k in tiles if k > open_slots)
         taken = sum(k > open_slots for k in tiles)
         self.steps += 1
-        self.folds += sum(f)
-        self.folds_max = max(self.folds_max, sum(f))
+        self.folds += total
+        self.folds_max = max(self.folds_max, total)
         self.past_open += past
         self.past_open_max = max(self.past_open_max, past)
         self.tiles_taken += taken
@@ -1722,6 +1723,7 @@ class W0:
     ring_c: Any = None
     fold_op: Any = None
     fold_static: dict = {}
+    ring_groups_checked: bool = False
     ring_viol: Any = None
     ring_counts: Any = None
     # The program's request slots and rows (slots x the window: the token
@@ -2335,6 +2337,7 @@ class W0:
         self.ring_c = w0_tables.RingCounter()
         self.ring_counts = RingCounts()
         self.ring_viol = torch.zeros(1, dtype=torch.int32, device=device)
+        self.ring_host = collections.deque(maxlen=4)
         self.fold = program.fold_export
         self.fold_op, self.fold_name = build_fold_op(
             self.fold, self.mesh, self.axis, binding.tp
@@ -2934,7 +2937,11 @@ class W0:
             return {}
         if d.ring is None:
             raise RuntimeError(f"{ENV}: a ring step without its host operand")
-        return {"ring": torch.from_numpy(d.ring).to(self._runner.device)}
+        # The host array outlives its copy: the last few stay referenced.
+        self.ring_host.append(d.ring)
+        return {
+            "ring": torch.from_numpy(d.ring).to(self._runner.device, non_blocking=True)
+        }
 
     def _ring_ids(self) -> frozenset:
         """The program GDN layers' state-index tensors of this step (the
@@ -2944,14 +2951,20 @@ class W0:
 
         md = get_forward_context().attn_metadata
         ids = frozenset(id(md[p].mamba_state_indices) for p in self.gdn_prefixes)
-        shared = [
-            p for p in self.stock_gdn_prefixes if id(md[p].mamba_state_indices) in ids
-        ]
-        if shared:
-            raise RuntimeError(
-                f"{ENV}: stock GDN layer(s) {shared} share a read-offset group with "
-                "a program layer; their word must stay plain r (P6)"
-            )
+        if not self.ring_groups_checked:
+            # The engine's groups are fixed for the process: checked on the
+            # first ring step.
+            shared = [
+                p
+                for p in self.stock_gdn_prefixes
+                if id(md[p].mamba_state_indices) in ids
+            ]
+            if shared:
+                raise RuntimeError(
+                    f"{ENV}: stock GDN layer(s) {shared} share a read-offset group "
+                    "with a program layer; their word must stay plain r (P6)"
+                )
+            self.ring_groups_checked = True
         return ids
 
     def _ring_served(self, d: Pending, kw: dict) -> None:
