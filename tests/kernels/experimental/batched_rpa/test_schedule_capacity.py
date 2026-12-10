@@ -585,8 +585,9 @@ def test_schedule_capacity_plans_the_calls_tuned_tiles_and_lanes(
     monkeypatch, tuned_tiles, decode_batch_size, tokens
 ):
     """A layer whose kernel runs with tuned_tiles or another
-    decode_batch_size gets other tiles and lanes than the defaults, so the
-    runner sizes its check with schedule_capacity given the same options.
+    decode_batch_size gets other tiles and lanes than the defaults, so a
+    caller that sizes a check with schedule_capacity must give it the same
+    options.
     At 1,024 sequences of 1M-token block tables, where the HBM schedule of
     either mode is at the cap, schedule_capacity given the call's options
     and token count returns the traced call's tiles and exactly its HBM
@@ -664,10 +665,10 @@ def test_schedule_capacity_plans_the_calls_tuned_tiles_and_lanes(
 
 def test_a_tuned_plan_holds_for_calls_of_no_more_tokens(monkeypatch):
     """With the tuned tiles, schedule_capacity clamps the MIXED query tile
-    to total_q_tokens, so its count holds for calls of no more tokens. The
-    review's shape on TPU7x: 6 q / 1 KV head of 256, an fp8 cache in pages
-    of 128. Traced calls of 512 and 1,024 tokens take query tiles of 512
-    and 768 (KV tile 768). A plan at 1,024 tokens counts every row of
+    to total_q_tokens, so its count holds for calls of no more tokens. On
+    TPU7x, with 6 q / 1 KV head of 256, bf16 queries and an fp8 cache in
+    pages of 128, traced calls of 512 and 1,024 tokens take query tiles of
+    512 and 768 (KV tile 768). A plan at 1,024 tokens counts every row of
     either call as that call schedules it. A plan at 512 tokens counts 3
     pairs for 1,000 tokens behind 1, which the 1,024-token call schedules
     in 4, so it does not hold for that call. A plan at 0 tokens has one MXU
