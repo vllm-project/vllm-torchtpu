@@ -305,7 +305,7 @@ def test_timeout_mode_renders_deterministic_error(
         [
             "--timeout",
             "--timeout-minutes",
-            "300",
+            "280",
             "--run-id",
             "987654321",
             "--config-id",
@@ -324,7 +324,7 @@ def test_timeout_mode_renders_deterministic_error(
     assert "| Error Code | `POLL_TIMEOUT` |" in written
     assert "`987654321`" in written
     assert "`qwen3_5_397b_a17b_fp8_disagg_eval`" in written
-    assert "300-minute" in written
+    assert "280-minute" in written
 
 
 @pytest.mark.parametrize(
@@ -442,6 +442,72 @@ def test_disallowed_public_links_rejected_without_echoing_url(
 )
 def test_allowlisted_public_urls_accepted(good_url: str) -> None:
     assert formatter.is_allowed_public_url(good_url) is True
+
+
+@pytest.mark.parametrize(
+    ("field", "raw_value", "expected_line"),
+    [
+        ("config_id", "cfg|injected|col", "| Config | `cfg\\|injected\\|col` |"),
+        ("run_id", "run`code`id", "| Run ID | `run'code'id` |"),
+        (
+            "hardware_family",
+            "tpu7x\n| Evil | Row |",
+            "| Hardware Family | `tpu7x \\| Evil \\| Row \\|` |",
+        ),
+        ("commit_sha", "abc\rdef\r\nghi", "| Commit | `abc def ghi` |"),
+        (
+            "error_code",
+            "ERR|`x`\r\n\tmore",
+            "| Error Code | `ERR\\|'x' more` |",
+        ),
+        (
+            "detail",
+            "line1\r\nline2 | `code`",
+            "> Error: line1 line2 \\| 'code'",
+        ),
+    ],
+)
+def test_render_markdown_sanitizes_table_cells(
+    field: str,
+    raw_value: str,
+    expected_line: str,
+) -> None:
+    payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+    detail: str | None = None
+    if field == "detail":
+        detail = raw_value
+    else:
+        payload[field] = raw_value
+
+    rendered = formatter.render_markdown(
+        formatter.parse_summary(payload),
+        detail=detail,
+    )
+    assert expected_line in rendered.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("raw_label", "expected_label"),
+    [
+        ("Commit [main]", "Commit \\[main\\]"),
+        (
+            "Click](https://evil.example)[here",
+            "Click\\](https://evil.example)\\[here",
+        ),
+        ("Commit\nLine2", "Commit Line2"),
+        ("Run\r[1]\r\n\t[2]", "Run \\[1\\] \\[2\\]"),
+    ],
+)
+def test_render_markdown_sanitizes_link_labels(
+    raw_label: str,
+    expected_label: str,
+) -> None:
+    payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+    url = f"{_REPO_URL}/commit/61fafa7d90ce8383854f16c5b4ca84f61395b160"
+    payload["public_links"] = [{"label": raw_label, "url": url}]
+
+    rendered = formatter.render_markdown(formatter.parse_summary(payload))
+    assert f"- [{expected_label}]({url})" in rendered.splitlines()
 
 
 @pytest.mark.parametrize(
@@ -694,3 +760,51 @@ def test_ubench_eval_workflow_input_validation_ignores_cwd_calendar_dir(
     assert invalid.returncode == 1
     assert "must be a valid YYYYMMDD calendar date" in invalid.stderr
     assert "Traceback" not in invalid.stderr
+
+
+def test_ubench_eval_workflow_poll_timeout_matches_budget(
+    tmp_path: pathlib.Path,
+) -> None:
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    job = workflow["jobs"]["ubench-eval"]
+    poll_step = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Poll evaluation summary and render verdict"
+    )
+    poll_env = poll_step["env"]
+    assert "TIMEOUT_MINUTES" not in poll_env
+
+    poll_budget_seconds = int(poll_env["POLL_BUDGET_SECONDS"])
+    assert poll_budget_seconds > 0
+    assert poll_budget_seconds % 60 == 0
+    assert poll_budget_seconds // 60 < job["timeout-minutes"]
+    assert '--timeout-minutes "$(( POLL_BUDGET_SECONDS / 60 ))"' in poll_step["run"]
+
+    step_summary = tmp_path / "step_summary.md"
+    static_env = {
+        key: str(value)
+        for key, value in poll_env.items()
+        if not str(value).startswith("${{")
+    }
+    env = {
+        **os.environ,
+        **static_env,
+        "CONFIG_ID": "qwen3_5_35b_a3b_fp8_eval",
+        "RUN_ID": "19482710421",
+        "STATUS_BASE_URL": "https://example.invalid/ubench-eval",
+        "POLL_BUDGET_SECONDS": "0",
+        "GITHUB_STEP_SUMMARY": str(step_summary),
+    }
+    result = subprocess.run(
+        ["bash", "-c", str(poll_step["run"])],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    written = step_summary.read_text(encoding="utf-8")
+    assert "| Error Code | `POLL_TIMEOUT` |" in written
+    assert "within the 0-minute poll budget." in written

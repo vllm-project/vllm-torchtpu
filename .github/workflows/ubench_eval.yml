@@ -132,7 +132,6 @@ jobs:
           POLL_INTERVAL_SECONDS: "60"
           # Leave 20m headroom inside timeout-minutes=300 so --timeout always renders a summary.
           POLL_BUDGET_SECONDS: "16800"
-          TIMEOUT_MINUTES: "300"
         run: |
           set -euo pipefail
 
@@ -176,7 +175,7 @@ jobs:
           else
             python3 scripts/vllm/benchmarking/format_ubench_eval_summary.py \
               --timeout \
-              --timeout-minutes "${TIMEOUT_MINUTES}" \
+              --timeout-minutes "$(( POLL_BUDGET_SECONDS / 60 ))" \
               --run-id "${RUN_ID}" \
               --config-id "${CONFIG_ID}"
           fi
