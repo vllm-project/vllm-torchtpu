@@ -54,7 +54,6 @@ def _loop(table, num_steps=2):
     loop.mtp = mtp
     loop.num_steps = num_steps
     loop.topk_indices_buffer = table
-    loop.vocab_parallel_argmax = None
     loop.first_step = 1
     loop.index_share = False
     loop.step0_from_fusion = False
@@ -262,9 +261,10 @@ def test_proposer_rows_that_do_not_fit_leave_the_table_alone(monkeypatch):
     assert torch.equal(table, before) and not prog.calls
 
 
-def test_fused_loop_takes_the_vocab_parallel_argmax(monkeypatch):
-    """With vocab_parallel_argmax set, each step's token is that reduction of
-    the draft's (shard) logits, not their plain argmax."""
+def test_fused_loop_takes_the_draft_shard_argmax(monkeypatch):
+    """With a logit shard recorded on the draft, each step's token is the
+    vocab-parallel reduction of the draft's (shard) logits, not their plain
+    argmax; nothing is set on the program itself."""
     import vllm_torchtpu.spec_decode.utils as su
 
     seen = []
@@ -275,9 +275,9 @@ def test_fused_loop_takes_the_vocab_parallel_argmax(monkeypatch):
 
     monkeypatch.setattr(su, "vocab_parallel_argmax", fake_vpa)
     table = torch.zeros(8, 8, dtype=torch.int32)
-    loop, _ = _loop(table)
+    loop, mtp = _loop(table)
     loop.topk_indices_buffer = None
-    loop.vocab_parallel_argmax = "INFO"
+    mtp._tpu_logit_shard = "INFO"
     toks = loop(
         torch.zeros(2, dtype=torch.int32),
         torch.zeros(2, dtype=torch.int32),
@@ -287,7 +287,7 @@ def test_fused_loop_takes_the_vocab_parallel_argmax(monkeypatch):
     )
     assert [t.tolist() for t in toks] == [[42, 42], [42, 42]]
     assert len(seen) == 2 and all(info == "INFO" for _, info in seen)
-    loop.vocab_parallel_argmax = None
+    del mtp._tpu_logit_shard
     toks = loop(
         torch.zeros(2, dtype=torch.int32),
         torch.zeros(2, dtype=torch.int32),
@@ -551,7 +551,6 @@ def _first_step_loop(table, num_steps, index_share):
     loop.mtp = mtp
     loop.num_steps = num_steps
     loop.topk_indices_buffer = None
-    loop.vocab_parallel_argmax = None
     loop.first_step = 0
     loop.index_share = index_share
     loop.step0_from_fusion = False

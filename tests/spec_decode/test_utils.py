@@ -247,6 +247,54 @@ def test_install_vocab_parallel_draft_argmax_on_mtp_draft():
     assert info == utils.VocabParallelArgmax(9680 * 3, 9680, 16)
     logits = torch.randn(2, 3)
     assert draft.model.logits_processor._gather_logits(logits) is logits
+    # Recorded on the draft, where every draft argmax reads it.
+    assert utils.draft_logit_shard(draft) == info
+
+
+def test_install_records_the_shard_offset_as_a_device_scalar():
+    draft = _make_mtp_draft(num_layers=1)
+    draft.model.logits_processor.scale = 1.0
+    head = _fake_sharded_head(9680 * 3, 9680 * 4, 16)
+    for sh in utils.iter_mtp_shared_heads(draft):
+        sh.head = head
+    info = utils.install_vocab_parallel_draft_argmax(draft, "cpu")
+    shard = utils.draft_logit_shard(draft)
+    assert isinstance(info.org_vocab_start, int)
+    assert isinstance(shard.org_vocab_start, torch.Tensor)
+    assert int(shard.org_vocab_start) == info.org_vocab_start
+
+
+def test_draft_token_argmax_takes_the_recorded_shard(monkeypatch):
+    seen = []
+
+    def fake_vpa(logits, info):
+        seen.append(info)
+        return torch.full((logits.shape[0],), 7, dtype=torch.int32)
+
+    monkeypatch.setattr(utils, "vocab_parallel_argmax", fake_vpa)
+    draft = SimpleNamespace(
+        _tpu_logit_shard="SHARD",
+        logits_processor=SimpleNamespace(org_vocab_size=16),
+    )
+    out = utils.draft_token_argmax(draft, torch.randn(3, 4))
+    assert out.tolist() == [7, 7, 7] and seen == ["SHARD"]
+
+
+def test_draft_token_argmax_refuses_a_plain_argmax_of_a_shard():
+    """A draft whose logits are narrower than its vocabulary with no shard
+    recorded fails loudly instead of drafting each rank's own slice; full
+    logits take the plain argmax."""
+    draft = SimpleNamespace(logits_processor=SimpleNamespace(org_vocab_size=16))
+    with pytest.raises(RuntimeError, match="no logit shard is recorded"):
+        utils.draft_token_argmax(draft, torch.randn(3, 4))
+    logits = torch.randn(3, 16)
+    out = utils.draft_token_argmax(draft, logits)
+    assert out.dtype == torch.int32
+    assert out.tolist() == logits.argmax(dim=-1).tolist()
+    # A DeepSeek-style MTP draft keeps its LogitsProcessor on .model.
+    inner = SimpleNamespace(model=draft)
+    with pytest.raises(RuntimeError):
+        utils.draft_token_argmax(inner, torch.randn(3, 4))
 
 
 def test_install_vocab_parallel_draft_argmax_skips_unsharded_head():

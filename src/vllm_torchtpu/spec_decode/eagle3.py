@@ -52,13 +52,12 @@ from vllm_torchtpu.spec_decode.utils import (
     _force_draft_tp1,
     disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
+    draft_token_argmax,
     install_vocab_parallel_draft_argmax,
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
     shard_draft_eh_proj,
-    vocab_parallel_argmax,
-    with_device_vocab_start,
 )
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
@@ -504,25 +503,15 @@ class Eagle3Proposer:
             and (self._mtp_fused_loop is None or self._mtp_fused_indexshare)
             and getattr(self.draft_model, "draft_id_to_target_id", None) is None
         ):
+            # Before any draft program's first call: they trace lazily. The
+            # shard offset is recorded as a device tensor, not a Python int:
+            # an int is baked into the graph, so every rank would trace its
+            # own program and peer replay (TPU_PRECOMPILE_PEER_REPLAY) would
+            # refuse every other rank's artifact.
             self._vocab_parallel_argmax = install_vocab_parallel_draft_argmax(
-                self.draft_model
+                self.draft_model, self.runner.device
             )
             logger.info("Draft vocab-parallel argmax: %s", self._vocab_parallel_argmax)
-            if (
-                self._mtp_fused_loop is not None
-                and self._vocab_parallel_argmax is not None
-            ):
-                # Before its first call: the program traces lazily. The shard
-                # offset goes in as a device tensor, not a Python int: an int
-                # is baked into the graph, so every rank traced its own
-                # program and peer replay (TPU_PRECOMPILE_PEER_REPLAY) refused
-                # every other rank's artifact -- each rank compiled every
-                # bucket itself.
-                # pyrefly: ignore[bad-argument-type]
-                self._mtp_fused_loop.vocab_parallel_argmax = with_device_vocab_start(
-                    self._vocab_parallel_argmax, self.runner.device
-                )
-                self._share_fused_argmax()
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -1194,24 +1183,6 @@ class Eagle3Proposer:
             K - 1,
             {T: sorted(sizes) for T, (_, sizes) in sorted(fold.items())},
         )
-
-    def _share_fused_argmax(self) -> None:
-        """Gives every fused draft program the fused loop's shard argmax.
-
-        With TPU_SAMPLER_VOCAB_PARALLEL the draft's compute_logits returns
-        this rank's logit shard, so a program left with a plain argmax drafts
-        the best id of rank 0's shard on rank 0 and a different id on every
-        other rank. Runs before the programs' first call: they trace lazily.
-        """
-        assert self._mtp_fused_loop is not None
-        programs = [self._mtp_fused_draft, self._mtp_fused_draft_rows]
-        programs += [program for program, _ in self._mtp_fused_draft_fold.values()]
-        for program in programs:
-            if program is not None:
-                # pyrefly: ignore[bad-argument-type]
-                program.vocab_parallel_argmax = (
-                    self._mtp_fused_loop.vocab_parallel_argmax
-                )
 
     def _fused_draft_fold_pairs(self, loop_sizes: list[int]) -> dict[int, set[int]]:
         """The step-0 row counts T of decode-only two-pass steps, each with
@@ -2159,13 +2130,8 @@ class Eagle3Proposer:
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
-            if self._vocab_parallel_argmax is not None:
-                return vocab_parallel_argmax(
-                    self.draft_model.compute_logits(hidden),
-                    self._vocab_parallel_argmax,
-                )
-            return (
-                self.draft_model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
+            return draft_token_argmax(
+                self.draft_model, self.draft_model.compute_logits(hidden)
             )
         draft_id = self.draft_model.logits_processor(
             self.draft_model.lm_head, hidden
