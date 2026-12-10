@@ -1190,6 +1190,7 @@ def _fused_mlp_visit(
     *,
     cfgs1: GmmConfigs,
     cfgs2: GmmConfigs,
+    exact_zeros: bool = True,
 ):
     """One fused expert-MLP pipeline step over a block of E experts with both
     stages of a sub-expert in one bucket branch (gmm_mlp_v2 chunk_epilogue=2).
@@ -1205,7 +1206,8 @@ def _fused_mlp_visit(
     merged act_ref rows, but each output row depends only on its own lhs row
     and only rows in [lo, hi) are taken from gmm2's result, so every stored
     output row equals _multi_expert_visit's. act_ref and partial1_ref are not
-    used. Same output bits.
+    used. Same output bits; with exact_zeros=False (_chunked_sub_expert's) the
+    same values except the sign of a zero.
     """
     gm_id = pl.program_id(1)
     sublane = cfgs1.dims.size_lhs_sublane
@@ -1255,6 +1257,7 @@ def _fused_mlp_visit(
                     gstart=gstart,
                     gend=gend,
                     total=total,
+                    exact_zeros=exact_zeros,
                 )
                 act = _chunked_sub_expert(
                     tiled_lhs_ref,
@@ -1318,6 +1321,7 @@ def _chunked_sub_expert(
     dyn_zero,
     lhs_rows=None,
     return_values: bool = False,
+    exact_zeros: bool = True,
 ):
     """One sub-expert of a multi-expert visit under GmmConfigs.chunk_epilogue.
 
@@ -1337,6 +1341,12 @@ def _chunked_sub_expert(
     None). return_values: return the window's output rows (after the
     activation and the sign rule, unpacked, not merged) instead of storing
     them; tiled_out_2d_ref is then unused.
+
+    exact_zeros=False drops the two ops whose only effect is the sign of a
+    zero (and the subnormal / NaN canonicalization of an add): each chunk's
+    accumulation starts from its first block's product instead of +0, and the
+    sign rule's +0 is not added. Every stored value then equals the exact
+    form's, except that a zero may keep a negative sign.
     """
     info = pltpu.get_tpu_info()
     mxu = info.mxu_column_size
@@ -1390,7 +1400,7 @@ def _chunked_sub_expert(
         return scales[(b_id, n0)]
 
     def chunk_acc(n0, n1):
-        acc_n = jnp.zeros((bucket_m, n1 - n0), dtype=acc_dtype)
+        acc_n = jnp.zeros((bucket_m, n1 - n0), dtype=acc_dtype) if exact_zeros else None
         for k0, k1, q, scale in blocks:
             w = rhs_block(k0, k1, n0, n1)
             if not info.is_matmul_supported(lhs_q_dtype, w.dtype):
@@ -1399,10 +1409,12 @@ def _chunked_sub_expert(
             block_acc *= scale
             if cfgs.rhs_cfgs.should_dequantize_after_matmul:
                 block_acc *= rhs_scale(k0 // rhs_qbs, n0, n1)
-            acc_n += block_acc
+            acc_n = block_acc if acc_n is None else acc_n + block_acc
         return acc_n
 
     def sign_rule(val):
+        if not exact_zeros:
+            return val
         grow = m_offset + start + lax.broadcasted_iota(jnp.int32, val.shape, 0)
         norm_a = (grow - (gstart // sublane) * sublane) % tile_m < sublane
         norm_b = jnp.logical_and(
@@ -1810,7 +1822,7 @@ def fused_mlp_kernel_main(
     cfgs1: GmmConfigs,
     cfgs2: GmmConfigs,
     out_row_offset: bool = False,
-    visit_fused: bool = False,
+    visit_fused: int = 0,
 ):
     """Fused expert MLP (gmm1 + activation + gmm2) in one pipeline: each step
     loads one expert's w1 and w2 and runs both GMMs on that visit's rows.
@@ -1854,6 +1866,7 @@ def fused_mlp_kernel_main(
                 md,
                 cfgs1=cfgs1,
                 cfgs2=cfgs2,
+                exact_zeros=visit_fused == 2,
             )
             return
         inner_kernel(tiled_lhs_ref, tiled_rhs1_ref, act, p1, a1, md, cfgs=cfgs1)
@@ -1874,7 +1887,7 @@ def fused_mlp_kernel_main(
 
 
 def _fused_mlp_kernel_out_alias(gs_ref, goff_ref, lhs_ref, rhs1_ref, rhs2_ref, out_alias_ref, out_ref, *scratch,
-                                cfgs1, cfgs2, visit_fused=False):
+                                cfgs1, cfgs2, visit_fused=0):
     """fused_mlp_kernel_main writing into an aliased output buffer at a row offset
     (gmm_mlp_v2 out_buffer / out_row_offset); out_alias_ref is out_ref's buffer."""
     del out_alias_ref
@@ -1921,7 +1934,8 @@ def gmm_mlp_v2(
     column chunk at a time where make_gmm_configs allows it
     (GmmConfigs.chunk_epilogue); 2 = that, and both stages of a sub-expert in
     one bucket branch (_fused_mlp_visit) when both stages take it; 0 = off.
-    Same output bits."""
+    Same output bits. 3 = 2 with _fused_mlp_visit's exact_zeros=False: the
+    same values except that a zero may keep a negative sign."""
     tile_info1 = calculate_tiling if tile_info1 is None else tile_info1
     tile_info2 = calculate_tiling if tile_info2 is None else tile_info2
     size_m = lhs.shape[0]
@@ -1994,12 +2008,13 @@ def gmm_mlp_v2(
         WeightsRef(weight=w1, scale=w1_scale, bias=None),
         WeightsRef(weight=w2, scale=w2_scale, bias=None),
     ]
-    visit_fused = chunk_epilogue >= 2 and cfgs1.chunk_epilogue and cfgs2.chunk_epilogue
+    both = cfgs1.chunk_epilogue and cfgs2.chunk_epilogue
+    visit_fused = chunk_epilogue if chunk_epilogue >= 2 and both else 0
     kernel = functools.partial(
         fused_mlp_kernel_main, cfgs1=cfgs1, cfgs2=cfgs2, visit_fused=visit_fused
     )
     name = "gmm_mlp_v2-" + get_scope_name(cfgs1) + "+" + get_scope_name(cfgs2)
-    name += "+vf" if visit_fused else ""
+    name += {0: "", 2: "+vf", 3: "+vfz"}[visit_fused]
     aliases = {}
     if (out_buffer is None) != (out_row_offset is None):
         raise ValueError("gmm_mlp_v2: out_buffer and out_row_offset go together")

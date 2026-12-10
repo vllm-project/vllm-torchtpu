@@ -596,7 +596,9 @@ def test_moe_kernel_knobs_are_in_the_compile_cache_key():
         assert name in envs.environment_variables, name
 
 
-@pytest.mark.parametrize("value,expected", [(None, 0), ("0", 0), ("1", 1), ("2", 2)])
+@pytest.mark.parametrize(
+    "value,expected", [(None, 0), ("0", 0), ("1", 1), ("2", 2), ("3", 3)]
+)
 def test_chunk_epilogue_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
     """mlp_wrapper passes TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE to gmm_mlp_v2 as
     chunk_epilogue (only when set), and an explicit argument wins."""
@@ -952,7 +954,7 @@ def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket):
     packed output), alone and as two expert-range calls into one buffer:
     chunk_epilogue 1 and 2 give bitwise the routed rows of chunk_epilogue 0,
     including on zero, negative-zero and subnormal rows and on experts whose
-    weights are all +0 or all -0."""
+    weights are all +0 or all -0; 3 gives them up to the sign of zeros."""
     _require_tpu()
     from vllm_torchtpu.kernels.megablox.gmm_v2 import pack_fp8_rows
 
@@ -1010,11 +1012,22 @@ def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket):
             [np.asarray(out)[:n0], np.asarray(out)[off : off + rows - n0]]
         )
 
+    def zeros_positive(u):
+        # packed bf16 halves with -0 (0x8000) mapped to +0
+        hi, lo = u >> 16, u & 0xFFFF
+        hi = np.where(hi == 0x8000, 0, hi)
+        lo = np.where(lo == 0x8000, 0, lo)
+        return (hi << 16) | lo
+
     for run in (one, two):
         ref = run(0)
         for ce in (1, 2):
             got = run(ce)
             assert np.array_equal(got, ref), (run.__name__, ce, int((got != ref).sum()))
+        # 3: the same values, a zero's sign aside
+        got = run(3)
+        same = np.array_equal(zeros_positive(got), zeros_positive(ref))
+        assert same, (run.__name__, 3)
     # The comparison must be able to fail: another routing changes rows.
     moved = np.asarray(
         fused_moe_gmm.mlp_wrapper(

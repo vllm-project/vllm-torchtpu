@@ -2327,9 +2327,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one mxu-wide column chunk at a time, with each lhs block quantized once
     # (gmm_mlp_v2 chunk_epilogue=1); "2" also runs both GMMs of a sub-expert in
     # one row-bucket branch (chunk_epilogue=2); "0" off. Read at trace time by
-    # fused_moe_gmm.mlp_wrapper. Bitwise the same output.
+    # fused_moe_gmm.mlp_wrapper. Bitwise the same output. "3" is "2" without
+    # the ops that only normalize the sign of a zero: the same values except
+    # that a zero may keep a negative sign.
     "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE": env_with_choices(
-        "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", "0", ["0", "1", "2"]
+        "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", "0", ["0", "1", "2", "3"]
     ),
     # Serve eligible tensor-parallel MoE layers (sigmoid + correction-bias
     # top-k with renormalization, one shared expert, FP8 per-channel weights)
