@@ -95,10 +95,7 @@ is_canonical_ci_image_build() {
   case "${CI_SUITE:-}" in
     vllm-canary | integration) return 1 ;;
   esac
-  if [[ -n "${BUILDKITE_PIPELINE_SLUG:-}" \
-      && "${BUILDKITE_PIPELINE_SLUG}" != "vllm-torchtpu-ci" ]]; then
-    return 1
-  fi
+  [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "vllm-torchtpu-ci" ]] || return 1
   return 0
 }
 

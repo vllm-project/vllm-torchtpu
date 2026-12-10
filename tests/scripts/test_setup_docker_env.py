@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _COPIED_FILES = (
@@ -229,7 +229,7 @@ class TestSetupDockerEnv(unittest.TestCase):
         buildx_inspect_rc: int = 1,
         buildx_rc: int = 0,
         annotate_rc: int = 0,
-        extra_env: dict[str, str] | None = None,
+        extra_env: Mapping[str, str | None] | None = None,
         setup_repo: Callable[[pathlib.Path], dict[str, str]] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -264,15 +264,20 @@ class TestSetupDockerEnv(unittest.TestCase):
             _write_stub(bin_dir, "curl", _CURL_BODY)
 
             log_path = tmp_path / "calls.jsonl"
-            env = {
+            env: dict[str, str] = {
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "HOME": str(tmp_path),
                 "TEST_CALL_LOG": str(log_path),
                 "BUILDKITE_COMMIT": "deadbeef",
+                "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
                 "ACCESS_TOKEN": "fake-token",
                 **repo_env,
-                **(extra_env or {}),
             }
+            for key, value in (extra_env or {}).items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
             script = repo_dir / ".buildkite" / "scripts" / "setup_docker_env.sh"
             proc = subprocess.run(
                 ["bash", str(script), target],
@@ -802,6 +807,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                     bare_origin.mkdir()
                     seed_repo.mkdir()
                     run_git(bare_origin, "init", "-q", "--bare")
+                    run_git(bare_origin, "symbolic-ref", "HEAD", "refs/heads/main")
                     ancestor_sha, main_tip_sha, non_ancestor_sha = (
                         _init_git_repo_with_origin_main(seed_repo)
                     )
@@ -809,7 +815,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                     run_git(seed_repo, "push", "-q", "origin", "main")
                     run_git(seed_repo, "push", "-q", "origin", "side")
 
-                    clone_args = ["clone", "-q"]
+                    clone_args = ["clone", "-q", "-b", "main"]
                     if is_shallow:
                         clone_args.extend(["--depth", "1"])
                     clone_args.extend([f"file://{bare_origin}", str(repo_dir / "git")])
@@ -842,6 +848,42 @@ class TestSetupDockerEnv(unittest.TestCase):
                         "non_ancestor": non_ancestor_sha,
                     }
                     sha = commits[kind]
+                    self.assertTrue(
+                        run_git(
+                            repo_dir,
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            "refs/remotes/origin/main^{commit}",
+                        )
+                    )
+                    self.assertEqual(
+                        run_git(repo_dir, "rev-parse", "--is-shallow-repository"),
+                        "true" if is_shallow else "false",
+                    )
+                    pre_check = subprocess.run(
+                        [
+                            "git",
+                            "merge-base",
+                            "--is-ancestor",
+                            "--",
+                            sha,
+                            "refs/remotes/origin/main",
+                        ],
+                        cwd=repo_dir,
+                        env=git_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(
+                        pre_check.returncode,
+                        0,
+                        msg=(
+                            "Expected commit not to be an ancestor of "
+                            "origin/main before refresh"
+                        ),
+                    )
                     holder["sha"] = sha
                     return {"BUILDKITE_COMMIT": sha}
 
@@ -1012,6 +1054,26 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "leading_zero_pr_number",
                 {"BUILDKITE_PULL_REQUEST": "04321"},
             ),
+            (
+                "vllm_commit_override_on_opt_in_pr",
+                {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"},
+            ),
+            (
+                "merge_queue_on_opt_in_pr",
+                {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"},
+            ),
+            (
+                "unset_pipeline_slug_on_opt_in_pr",
+                {"BUILDKITE_PIPELINE_SLUG": None},
+            ),
+            (
+                "non_canonical_pipeline_slug_on_opt_in_pr",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev"},
+            ),
+            (
+                "non_hex_commit_on_opt_in_pr",
+                {"BUILDKITE_COMMIT": "HEAD"},
+            ),
         )
         for name, overrides in skip_cases:
             with self.subTest(case=name):
@@ -1089,6 +1151,24 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "dev",
                 0,
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-coverage"},
+            ),
+            (
+                "mq_canary_pipeline_slug",
+                "dev",
+                0,
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci-mq-canary"},
+            ),
+            (
+                "unset_pipeline_slug",
+                "dev",
+                0,
+                {"BUILDKITE_PIPELINE_SLUG": None},
+            ),
+            (
+                "empty_pipeline_slug",
+                "dev",
+                0,
+                {"BUILDKITE_PIPELINE_SLUG": ""},
             ),
             ("legacy_torchtpu_nightly", "dev", 0, {"TORCHTPU_NIGHTLY": "1"}),
             ("unresolved_head_commit", "dev", 0, {"BUILDKITE_COMMIT": "HEAD"}),
