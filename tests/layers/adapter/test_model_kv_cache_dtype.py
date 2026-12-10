@@ -94,6 +94,22 @@ def test_registered_dtype_only_for_its_architectures():
         register("int4_x", "uint8", "ArchB")
 
 
+def test_registration_needs_an_architecture():
+    with pytest.raises(ValueError, match="names no architecture"):
+        register("int4_x", "float8_e4m3fn")
+    assert not kv_cache_dtypes.is_registered("int4_x")
+
+
+def test_registering_again_adds_architectures():
+    register("int4_x", "float8_e4m3fn", "ArchA")
+    register("int4_x", "float8_e4m3fn", "ArchB")
+    assert kv_cache_dtypes.supported("int4_x", ["ArchA"])
+    assert kv_cache_dtypes.supported("int4_x", ["ArchB"])
+    assert not kv_cache_dtypes.supported("int4_x", ["ArchC"])
+    _check_and_update_config(_config("int4_x", "ArchA"))
+    _check_and_update_config(_config("int4_x", "ArchB"))
+
+
 def test_unlisted_name_is_registered_with_vllm():
     register("int4_x", "float8_e4m3fn", "ArchA")
     assert vllm_cache.is_known_kv_cache_dtype("int4_x")

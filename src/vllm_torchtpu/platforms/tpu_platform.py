@@ -35,8 +35,8 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
-    model_features,
     kv_cache_dtypes,
+    model_features,
     patch_registry,
     rope_in_graph_flag,
 )
