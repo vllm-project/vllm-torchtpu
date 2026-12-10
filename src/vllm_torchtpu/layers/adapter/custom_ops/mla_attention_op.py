@@ -630,15 +630,17 @@ def _streamidx_block_sizes(
     page_size: int = 0,
     chunk_tokens: int | None = None,
     smem_cap: int | None = None,
+    mixed_bq: int | None = None,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """(num_kv_pages_per_block, num_queries_per_block) for a padded token bucket.
 
     MIXED-pass query blocks hold one sequence each, so an MTP request
     (q_len = gamma + 1) in a 128-row block scores ~124 padding rows. Buckets up
     to `small_bucket_tokens` take the small-bucket sizes instead; larger
-    buckets take `mixed_bkvp` (TPU_STREAMIDX_MIXED_KV_PAGES) kv pages per MIXED
-    block when it is set, or auto-widen `bkv_p` when 1M-context page counts
-    would otherwise exceed the 1 MiB SMEM metadata step budget.
+    buckets take `mixed_bkvp` (TPU_STREAMIDX_MIXED_KV_PAGES) kv pages and
+    `mixed_bq` (TPU_STREAMIDX_MIXED_BQ) queries per MIXED block when set, or
+    auto-widen `bkv_p` when 1M-context page counts would otherwise exceed the
+    1 MiB SMEM metadata step budget.
     """
     is_large_bucket = small_bucket_bq is None or num_tokens > small_bucket_tokens
     if is_large_bucket:
@@ -647,6 +649,8 @@ def _streamidx_block_sizes(
         else:
             kv_pages = STREAMIDX_KV_PAGES_PER_BLOCK
         q_per_block = STREAMIDX_QUERIES_PER_BLOCK
+        if mixed_bq is not None:
+            q_per_block = q_per_block[:2] + (mixed_bq,)
         explicit_mix = mixed_bkvp is not None
     else:
         assert small_bucket_bq is not None
@@ -715,6 +719,7 @@ def _indexer_block_sizes(
     seq_lens: jax.Array,
     page_indices: jax.Array,
     chunk_tokens: int | None,
+    mixed_bq: int | None = None,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     page_size = (
         cache_kv.shape[3]
@@ -730,6 +735,7 @@ def _indexer_block_sizes(
         pages_per_seq=page_indices.shape[0] // seq_lens.shape[0],
         page_size=page_size,
         chunk_tokens=chunk_tokens,
+        mixed_bq=mixed_bq,
     )
 
 
@@ -1338,6 +1344,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         skip_empty_decode = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE
         skip_empty_decode_chunked = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED
         mixed_bkvp = envs.TPU_STREAMIDX_MIXED_KV_PAGES
+        mixed_bq = envs.TPU_STREAMIDX_MIXED_BQ
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
@@ -1407,6 +1414,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 seq_lens,
                 page_indices,
                 chunk_tokens,
+                mixed_bq,
             )
             topk_indices = streamindex_topk(
                 q,
@@ -1443,8 +1451,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
 
         # The kernel and fake capture only the values keyed here (this tree's
         # streamidx knobs: small-bucket block sizes, skip-empty decode, mixed
-        # KV pages); the cache geometry and token counts come from the
-        # argument shapes.
+        # KV pages and q block); the cache geometry and token counts come
+        # from the argument shapes.
         jax_op = get_shared_jax_op(
             "streamidx_topk",
             (
@@ -1454,6 +1462,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 skip_empty_decode,
                 skip_empty_decode_chunked,
                 mixed_bkvp,
+                mixed_bq,
                 decode_pack,
                 decode_ring,
                 shared_meta,
@@ -1525,6 +1534,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         skip_empty_decode = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE
         skip_empty_decode_chunked = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED
         mixed_bkvp = envs.TPU_STREAMIDX_MIXED_KV_PAGES
+        mixed_bq = envs.TPU_STREAMIDX_MIXED_BQ
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
@@ -1610,6 +1620,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 seq_lens,
                 page_indices,
                 chunk_tokens,
+                mixed_bq,
             )
             overlap = {}
             if qb_overlap:
@@ -1997,6 +2008,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         skip_empty_decode = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE
         skip_empty_decode_chunked = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED
         mixed_bkvp = envs.TPU_STREAMIDX_MIXED_KV_PAGES
+        mixed_bq = envs.TPU_STREAMIDX_MIXED_BQ
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
@@ -2078,6 +2090,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 seq_lens,
                 page_indices,
                 chunk_tokens,
+                mixed_bq,
             )
             large = _dcp_indexer_a2a_for_bucket(q.shape[0], True, a2a_min_tokens)
             if _indexer_lane_split_takes(
