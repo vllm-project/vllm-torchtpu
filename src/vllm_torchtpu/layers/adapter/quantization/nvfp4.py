@@ -262,6 +262,17 @@ class VllmNvfp4Config(ModelOptNvFp4Config, VllmQuantConfig):
     def get_name(cls) -> QuantizationMethods:
         return NVFP4
 
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> VllmNvfp4Config:
+        quant_config = cast("VllmNvfp4Config", super().from_config(config))
+        # Checkpoints exported through transformers also list every unquantized
+        # module by full name in modules_to_not_convert.
+        not_converted = config.get("modules_to_not_convert") or []
+        quant_config.exclude_modules = list(
+            dict.fromkeys([*quant_config.exclude_modules, *not_converted])
+        )
+        return quant_config
+
     def apply_vllm_mapper(self, hf_to_vllm_mapper: WeightsMapper) -> None:
         super().apply_vllm_mapper(hf_to_vllm_mapper)
         map_online_fp8(self, hf_to_vllm_mapper)
@@ -283,18 +294,18 @@ class VllmNvfp4Config(ModelOptNvFp4Config, VllmQuantConfig):
         if isinstance(layer, LinearBase):
             if self.is_layer_excluded(prefix):
                 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                    VllmUnquantizedLinearMethod,
+                    VllmUnquantizedConfig,
                 )
 
-                return VllmUnquantizedLinearMethod()
+                return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             return VllmNvfp4LinearMethod(self, self.get_linear_config(layer))
         if isinstance(layer, RoutedExperts):
             if self.is_layer_excluded(prefix):
                 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                    VllmUnquantizedFusedMoEMethod,
+                    VllmUnquantizedConfig,
                 )
 
-                return VllmUnquantizedFusedMoEMethod(self.get_moe_config(layer))
+                return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             return VllmNvfp4MoEMethod(self, self.get_moe_config(layer))
         return None
 
@@ -311,6 +322,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    # False for layers whose model calls gmm_v2 itself: an admitted fused EP op
+    # would requantize the experts to its block size and never run.
+    allow_fused_ep: bool = True
 
     def __init__(self, quant_config: VllmNvfp4Config, moe_config):
         # Skip ModelOptNvFp4FusedMoE.__init__ (it selects a GPU experts backend).
@@ -393,7 +407,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             "TPU NVFP4 MoE expects gated (act_and_mul) experts with a "
             "[gate; up] w13 layout and a per-w1/w3 global scale [E, 2]."
         )
-        self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        self._use_adaptive_fused_moe = (
+            self.allow_fused_ep and envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        )
         activation_str = self._set_tpu_activation(layer)
 
         # --- fuse E4M3 block scale * FP32 per-tensor global -> FP32 block scale.
@@ -424,8 +440,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             op, requant_block = adaptive_moe.prebuild_adaptive_nvfp4(
                 layer, activation_str, configured_block
             )
-        else:
+        elif self.allow_fused_ep:
             op, requant_block = _prebuild_w4a8(layer, activation_str, configured_block)
+        else:
+            op, requant_block = None, configured_block
         weights, mode = _prepare_moe_weights(
             layer, w13_scale_f, w2_scale_f, requant_block
         )
@@ -546,6 +564,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 layer._tpu_fused_w2_scale,
                 router_logits,
                 score_bias_operand(layer),
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
 
         # Quantization-independent routing decision (simulation override ->
@@ -581,7 +600,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             "activation": activation_str,
         }
         if enable_pipelined_collective_and_compute():
-            return pipelined_fused_moe_gmm(**kwargs)
+            return pipelined_fused_moe_gmm(
+                **kwargs,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
 
         return fused_moe_gmm(**kwargs)
 
@@ -692,42 +714,56 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
 
         self.kernel = _NullInputQuantKernel()
 
-        # input_scale / weight_scale_2 are per-tensor (no output_dim); vLLM's
-        # fused QKV/MergedColumn stacked loader cannot place the per-projection
-        # scalars and asserts. Load them with a scalar filler (we collapse to a
-        # single global scale in process_weights_after_loading anyway).
-        def scalar_weight_loader(param, loaded_weight, *args, **kwargs):
-            assert loaded_weight.numel() == 1
-            param.data.fill_(loaded_weight.item())
-
+        # Upstream KNvfp4Static and _DROP_INPUT_SCALE register weight_scale_2
+        # and input_scale as PerTensorScaleParameter using weight_loader_v2,
+        # which places each fused shard's scalar into its own slot.
         if not hasattr(layer, "input_scale"):
             layer.register_parameter(
                 "input_scale",
                 PerTensorScaleParameter(
                     data=torch.full((len(output_partition_sizes),), torch.nan),
-                    weight_loader=scalar_weight_loader,
+                    weight_loader=extra_weight_attrs.get("weight_loader"),
                 ),
             )
 
-        for name in ("input_scale", "weight_scale_2"):
-            if hasattr(layer, name):
-                getattr(layer, name).weight_loader = scalar_weight_loader
+        # Upstream allocates weight_scale_2 uninitialized. NaN marks a shard
+        # whose global scale the checkpoint never supplied.
+        if hasattr(layer, "weight_scale_2"):
+            layer.weight_scale_2.data.fill_(float("nan"))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         assert isinstance(layer, LinearBase)
         layer = cast("TpuLinear", layer)
         # Fuse E4M3 block scale * FP32 per-tensor global -> FP32 block scale.
-        # weight_scale_2 is the per-tensor global, replicated across the fused
-        # output partitions; parallel q/k/v share one value. Assert agreement
-        # and take it.
-        global_scale = layer.weight_scale_2.data.flatten()
-        assert bool((global_scale == global_scale[0]).all()), (
-            "Fused NVFP4 projections must share one global scale."
-        )
-        global_scale = global_scale[0].to(torch.float32)
-        weight_scale = (
-            layer.weight_scale.data.to(torch.float32) * global_scale
-        )  # [N, K/group]
+        # weight_scale_2 has one global scale per fused shard. The kernel takes
+        # one FP32 scale per block, so each shard's rows are scaled by that
+        # shard's own global scale and the shards need not agree.
+        global_scale = layer.weight_scale_2.data.flatten().to(torch.float32)
+        if bool(torch.isnan(global_scale).any()):
+            raise ValueError(
+                f"NVFP4 weight_scale_2 was not loaded for every shard of "
+                f"{type(layer).__name__} ({global_scale.numel()} shards)."
+            )
+        weight_scale = layer.weight_scale.data.to(torch.float32)  # [N, K/group]
+        if global_scale.numel() == 1:
+            weight_scale = weight_scale * global_scale
+        else:
+            shard_rows = layer.logical_widths
+            assert len(shard_rows) == global_scale.numel(), (
+                f"{global_scale.numel()} global scales for "
+                f"{len(shard_rows)} output partitions"
+            )
+            assert sum(shard_rows) == weight_scale.shape[0], (
+                f"logical widths {shard_rows} do not cover "
+                f"{weight_scale.shape[0]} weight rows"
+            )
+            row_scale = (
+                global_scale.cpu()
+                .repeat_interleave(torch.tensor(shard_rows, device="cpu"))
+                .unsqueeze(1)
+                .to(weight_scale.device)
+            )  # [N, 1]
+            weight_scale = weight_scale * row_scale
         # gmm_v2 rhs scale layout for a single group: [1, num_blocks, 1, N].
         scale_4d = fresh_buffer(
             _to_kernel_scale(weight_scale).unsqueeze(0)

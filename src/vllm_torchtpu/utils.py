@@ -235,11 +235,13 @@ class HbmReserves(NamedTuple):
                        H2D staging pool.
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
+      routed_experts:  what the routed-experts capture tables take.
     """
 
     kv_connector: int
     lora_slot_write: int
     pp_handoff: int
+    routed_experts: int
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -438,6 +440,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
     substitute: the result is a dtype view, and a model loaded that way halted
     at its first warmup step in torch_tpu's `tt_jit_execute_as_strided`
     programs.
+
+    TODO(dongruizi): a plain clone once the pinned torch_tpu has the fix for
+    https://github.com/google-pytorch/torch_tpu/issues/7425.
     """
     out = torch.clone(t, memory_format=torch.contiguous_format)
     if out.device.type == "tpu":
@@ -446,3 +451,13 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
         else:
             out = out + 0
     return out
+
+
+class HostScheduleModel:
+    """Mixin for models that read ``AttentionMetadata.host_schedule``.
+
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
+    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
+    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
+    subclasses ``HostScheduleModel``.
+    """

@@ -35,6 +35,7 @@ from vllm.model_executor.layers.attention import (
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.deepseek_v4.attention import (
     DeepseekV4Attention,
@@ -64,6 +65,7 @@ from vllm.v1.worker.utils import (
 
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.block_major_pool import (
+    BlockMajorPoolBindable,
     BlockMajorPoolLayout,
     unified_block_major_enabled,
 )
@@ -73,6 +75,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
+    LayerKVCache,
     build_kernel_block_size_by_group_id,
     can_share_attention_cache,
     format_kv_cache_layout_summary,
@@ -80,6 +83,7 @@ from vllm_torchtpu.kv_cache_materializer import (
     materialize_shared_attention_cache,
 )
 from vllm_torchtpu.kv_cache_spec_normalizer import (
+    _is_deepseek_v32_indexer_spec,
     normalize_kv_cache_specs_for_tpu,
     resolve_subpage_packing_block_size,
 )
@@ -89,6 +93,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
 )
+from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -96,6 +101,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
+from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -287,6 +293,9 @@ class KVCacheManager:
 
     def __init__(self, runner: TPUModelRunner) -> None:
         self.runner = runner
+        # The runner's optional model adapter (set in load_model); when set it
+        # owns the KV cache spec and allocation.
+        self.model_adapter: ModelAdapter | None = None
         self.ds_v4 = DsV4KVCacheAllocator(runner)
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
@@ -299,6 +308,8 @@ class KVCacheManager:
             KVCacheSpec: A dictionary mapping layer names to their KV cache
             format. Layers that do not need KV cache are not included.
         """
+        if self.model_adapter is not None:
+            return self.model_adapter.get_kv_cache_spec()
         layers = get_layers_from_vllm_config(
             self.runner.vllm_config,
             (AttentionLayerBase, MambaBase),  # type: ignore[type-abstract]
@@ -307,8 +318,11 @@ class KVCacheManager:
         block_size = self.runner.vllm_config.cache_config.block_size
         cache_dtype_str = self.runner.vllm_config.cache_config.cache_dtype
 
+        # Model-owned caches are attention pages too: an owned-only model with
+        # groups of different shapes needs its native regions padded below.
         has_attention = any(
-            isinstance(m, (Attention, MLAAttention)) for m in layers.values()
+            isinstance(m, (Attention, MLAAttention, TpuOwnedKVCache))
+            for m in layers.values()
         )
         has_mamba = any(isinstance(m, MambaBase) for m in layers.values())
         if (
@@ -357,7 +371,7 @@ class KVCacheManager:
             if has_mamba:
                 self._update_mamba_page_size_padded(layers, block_size)
 
-        # Compact-mamba sizing (above) gave the GDN layers their own slot
+        # Compact-mamba sizing (above) gave the GDN/KDA layers their own slot
         # arrays, indexed by the runner's per-request slot ids: their scheduler
         # blocks are never read.
         runner_owns_mamba_slots = (
@@ -373,6 +387,10 @@ class KVCacheManager:
         # Sparse MLA layers sized from their allocated (nope, rope) specs,
         # which the normalizer's dense MLA page formula does not model.
         sparse_mla_layers: set[str] = set()
+        # Per-block shapes of model-owned caches that allocate their own exact
+        # shape (`TpuOwnedKVCache.kv_cache_shape`); their specs are exact as
+        # given and are budgeted from these shapes.
+        owned_block_shapes: dict[str, tuple[int, ...]] = {}
         for layer_name, attn_module in layers.items():
             # Linear Attention path
             if isinstance(attn_module, MambaBase):
@@ -549,6 +567,35 @@ class KVCacheManager:
                 kv_cache_spec[layer_name] = attn_module.get_kv_cache_spec(
                     self.runner.vllm_config
                 )
+            elif isinstance(attn_module, TpuOwnedKVCache):
+                if has_mamba:
+                    # Mamba page padding and the attention budget check count
+                    # only vLLM attention pages, and the unified pool would
+                    # give this cache the first attention group's geometry.
+                    raise NotImplementedError(
+                        f"{layer_name}: a TpuOwnedKVCache is not supported in a "
+                        "model with Mamba layers"
+                    )
+                spec = attn_module.get_kv_cache_spec(self.runner.vllm_config)
+                if spec is not None:
+                    kv_cache_spec[layer_name] = spec
+                    owned_block_shape = attn_module.kv_cache_shape(1)
+                    if owned_block_shape is not None:
+                        owned_block_shapes[layer_name] = self._checked_owned_shape(
+                            layer_name, spec, tuple(owned_block_shape)
+                        )
+                    elif _is_deepseek_v32_indexer_spec(spec):
+                        # The normalizer would budget this page with the DSA
+                        # indexer backend, the allocator with the MLA one.
+                        # TODO(#3936): remove this guard once
+                        # VllmTPUIndexerCache is a TpuOwnedKVCache that gives
+                        # its shape through kv_cache_shape(), so one path
+                        # shapes every model-owned cache.
+                        raise ValueError(
+                            f"{layer_name}: an integer MLAAttentionSpec on a "
+                            "TpuOwnedKVCache needs kv_cache_shape(), so its "
+                            "budget and its allocation agree"
+                        )
             else:
                 continue
 
@@ -601,10 +648,12 @@ class KVCacheManager:
             kv_cache_spec,
             self.runner.kv_cache_dtype,
             enable_unified_kv_layout=self.runner._unified_kv_layout,
-            exempt_layers=ds_v4_layers | sparse_mla_layers,
+            exempt_layers=ds_v4_layers | sparse_mla_layers | set(owned_block_shapes),
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
         )
+        # After normalization: vLLM groups layers by their normalized specs.
+        self._check_owned_groups(kv_cache_spec, owned_block_shapes)
         if (
             hma_enabled
             and has_attention
@@ -615,15 +664,75 @@ class KVCacheManager:
         ):
             assert backend_cls is not None
             kv_cache_spec = self._pad_native_attention_regions(
-                kv_cache_spec, cast("type[_TpuKVCacheBackend]", backend_cls)
+                kv_cache_spec,
+                cast("type[_TpuKVCacheBackend]", backend_cls),
+                owned_block_shapes,
             )
         return kv_cache_spec
+
+    def _checked_owned_shape(
+        self, layer_name: str, spec: KVCacheSpec, shape: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        """Validate a `TpuOwnedKVCache.kv_cache_shape` against its spec.
+
+        Only MLA-family specs honor an owned shape at allocation, the unified
+        pool does not honor it, the leading dimension is the block axis (so
+        `kv_cache_shape(1)` starts with 1), and the spec's page must hold
+        exactly one block of the shape (vLLM budgets HBM from the page size).
+        """
+        if len(shape) < 2 or shape[0] != 1:
+            raise ValueError(
+                f"{layer_name}: kv_cache_shape(1) must be (1, ...) with the "
+                f"block axis first, got {shape}"
+            )
+        if not isinstance(spec, MLAAttentionSpec):
+            raise ValueError(
+                f"{layer_name}: kv_cache_shape() is supported only with an "
+                f"MLAAttentionSpec, got {type(spec).__name__}"
+            )
+        if self.runner._unified_kv_layout:
+            raise ValueError(
+                f"{layer_name}: kv_cache_shape() is not supported with the "
+                "unified KV block pool"
+            )
+        shape_bytes = math.prod(shape) * spec.dtype.itemsize
+        if shape_bytes != spec.page_size_bytes:
+            raise ValueError(
+                f"{layer_name}: kv_cache_shape(1) {shape} holds {shape_bytes} "
+                f"bytes but its spec's page holds {spec.page_size_bytes}"
+            )
+        return shape
+
+    @staticmethod
+    def _check_owned_groups(
+        kv_cache_spec: dict[str, KVCacheSpec],
+        owned_block_shapes: dict[str, tuple[int, ...]],
+    ) -> None:
+        """Layers with equal specs share a KV cache group, so any layer whose
+        spec equals an owned layer's spec must own the same shape (on every
+        path, not only where native regions are padded)."""
+        for owner, shape in owned_block_shapes.items():
+            for name, spec in kv_cache_spec.items():
+                if spec == kv_cache_spec[owner] and (
+                    owned_block_shapes.get(name) != shape
+                ):
+                    raise ValueError(
+                        f"{name} has the same KV cache spec as the model-owned "
+                        f"cache {owner} (shape {shape}) but owns "
+                        f"{owned_block_shapes.get(name)}; layers sharing a group "
+                        "must own the same shape"
+                    )
 
     def _pad_native_attention_regions(
         self,
         kv_cache_specs: dict[str, KVCacheSpec],
         backend_cls: type[_TpuKVCacheBackend],
+        owned_block_shapes: dict[str, tuple[int, ...]] | None = None,
     ) -> dict[str, KVCacheSpec]:
+        """`owned_block_shapes`: per-block shapes of model-owned caches
+        (`TpuOwnedKVCache.kv_cache_shape`), budgeted as allocated rather than
+        through the backend's shape for their spec."""
+        owned_block_shapes = owned_block_shapes or {}
         if can_share_attention_cache(list(kv_cache_specs.values()), backend_cls):
             return kv_cache_specs
         # Layouts that cannot share a packed pool need separate native arrays;
@@ -644,9 +753,31 @@ class KVCacheManager:
                 if isinstance(spec, MLAAttentionSpec)
                 else backend_cls
             )
-            shape = tuple(
-                backend.get_kv_cache_shape(
-                    1, spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+            owned = {
+                owned_block_shapes[n]
+                for n in group.layer_names
+                if n in owned_block_shapes
+            }
+            if owned and (
+                len(owned) > 1
+                or any(n not in owned_block_shapes for n in group.layer_names)
+            ):
+                raise ValueError(
+                    "every layer of a KV cache group with a model-owned cache "
+                    f"must own the same shape; group {group.layer_names} has "
+                    f"owned shapes {sorted(owned)}"
+                )
+            shape = (
+                next(iter(owned))
+                if owned
+                else tuple(
+                    backend.get_kv_cache_shape(
+                        1,
+                        spec.block_size,
+                        spec.num_kv_heads,
+                        spec.head_size,
+                        spec.dtype,
+                    )
                 )
             )
             native_pages[shape, spec.dtype] = math.prod(shape) * spec.dtype.itemsize
@@ -1061,7 +1192,8 @@ class KVCacheManager:
         if kv_cache_memory_bytes := self.runner.cache_config.kv_cache_memory_bytes:
             return kv_cache_memory_bytes
         budget = utils.compute_hbm_budget(
-            [self.runner.device], self.runner.cache_config.gpu_memory_utilization
+            [self.runner.device],
+            self.runner.cache_config.resolved_gpu_memory_utilization,
         )
         return utils.min_across_ep_dp(
             self.runner.vllm_config.parallel_config,
@@ -1498,13 +1630,7 @@ class KVCacheManager:
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            kv_connector.register_kv_caches(kv_caches)
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        self._register_kv_connector(kv_caches)
 
         # For hybrid models with spec decoding on the unified pool, keep a
         # per-block device buffer of mamba read offsets (num_accepted - 1
@@ -1553,14 +1679,15 @@ class KVCacheManager:
     def _bind_block_major_pool_layers(self, layout: BlockMajorPoolLayout) -> None:
         """Binds each unified-pool layer to its region index within the merged pool.
 
-        Full-attention and GDN layers remap their block IDs before invoking the
-        underlying kernels; any other layer type lacks region-offset remapping
-        and is rejected to prevent cross-region aliasing.
+        Full-attention layers (through their Pallas impl) and GDN layers
+        (`GatedDeltaNetAttention`) that subclass `BlockMajorPoolBindable` (the
+        shared GDN op, and copies of the GDN op that live in a model
+        directory) remap their block IDs before
+        invoking the underlying kernels; any other layer type lacks
+        region-offset remapping and is rejected to prevent cross-region
+        aliasing.
         """
         from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
-        from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
-            VllmGatedDeltaNetAttention,
-        )
 
         pool_index = dict(layout.pool_index_by_layer)
         for name, target in self.runner.shared_kv_cache_layers.items():
@@ -1570,9 +1697,22 @@ class KVCacheManager:
         )
         for name, index in pool_index.items():
             layer = layers[name]
-            if isinstance(layer, VllmGatedDeltaNetAttention):
+            # A GDN layer that remaps its own block IDs (the shared GDN op, or
+            # a model directory's copy of it) opts in by subclassing
+            # BlockMajorPoolBindable and binds itself. It must still be a
+            # GatedDeltaNetAttention, so the non-unified and export paths that
+            # key on the GDN type keep working.
+            if isinstance(layer, BlockMajorPoolBindable):
+                if not isinstance(layer, GatedDeltaNetAttention):
+                    raise TypeError(
+                        f"{type(layer).__name__} ({name}) subclasses "
+                        "BlockMajorPoolBindable but is not a GatedDeltaNetAttention"
+                    )
                 layer.set_block_major_pool(index, layout)
-            elif isinstance(layer.impl, PallasAttentionBackendImpl):
+            # A Mamba layer has no `impl`: only BlockMajorPoolBindable binds it.
+            elif not isinstance(layer, MambaBase) and isinstance(
+                layer.impl, PallasAttentionBackendImpl
+            ):
                 layer.impl.set_block_major_pool(index, layout)
             else:
                 raise NotImplementedError(
@@ -1581,6 +1721,58 @@ class KVCacheManager:
                     "the block-major unified pool"
                 )
 
+    def _check_adapter_runner_state(self) -> None:
+        """Fail at init if a model adapter skipped runner state the step reads.
+
+        The adapter may store its own (e.g. deep-copied) config, so this only
+        checks that one is set, not that it is the scheduler's object.
+        """
+        runner = self.runner
+        missing = [
+            name
+            for name, ok in (
+                ("kv_cache_config", runner.kv_cache_config is not None),
+                ("attn_groups", bool(runner.attn_groups)),
+                ("kv_caches", bool(runner.kv_caches)),
+            )
+            if not ok
+        ]
+        if missing:
+            raise RuntimeError(
+                f"model adapter initialize_kv_cache did not set runner.{missing}"
+            )
+
+    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache] | None) -> None:
+        """Register the live caches with the KV connector, if there is one.
+
+        TPUConnector reads runner.kv_caches lazily and doesn't need
+        set_host_xfer_buffer_ops; only connectors that expose it get it.
+        """
+        if not has_kv_transfer_group():
+            return
+        if kv_caches is None:
+            raise NotImplementedError(
+                "The model cache must expose its live named buffers for KV transfer"
+            )
+        kv_connector = get_kv_transfer_group()
+        kv_connector.register_kv_caches(kv_caches)
+        # TPURaidenConnector takes the named caches from register_kv_caches
+        # and admits its Raiden pools in register_runner; it has no
+        # set_host_xfer_buffer_ops, so only call that on connectors that
+        # expose it.
+        if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
+            kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+        if hasattr(kv_connector, "register_runner"):
+            kv_connector.register_runner(self.runner)
+
+    def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
+        """Dummy slot mapping, not used anywhere in the TPU code flow. But
+        needed for upstream `_build_attention_metadata` call."""
+        self.runner.empty_slot_mappings = {
+            gid: torch.empty(0, device=self.runner.device)
+            for gid in range(len(kv_cache_config.kv_cache_groups))
+        }
+
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -1588,6 +1780,16 @@ class KVCacheManager:
             kv_cache_config: Configuration for the KV cache, including the KV
             cache size of each layer
         """
+        if self.model_adapter is not None:
+            # The manager keeps the bookkeeping that needs only the config and
+            # the runner paddings; the adapter owns the cache itself.
+            self._set_empty_slot_mappings(kv_cache_config)
+            caches = self.model_adapter.initialize_kv_cache(kv_cache_config)
+            self._check_adapter_runner_state()
+            self._register_kv_connector(caches)
+            if not self.runner.enforce_eager:
+                self.runner._precompile_substitute_placeholder_token()
+            return
         assert kv_cache_config.num_blocks is not None, (
             "KVCacheConfig.num_blocks must be resolved by the scheduler"
         )
@@ -1597,14 +1799,9 @@ class KVCacheManager:
         self.runner.kv_cache_config = kv_cache_config
         self._maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
 
-        # Dummy slot mapping, not used anywhere in the TPU code flow. But needed
-        #  for upstream `_build_attention_metadata` call.
-        self.runner.empty_slot_mappings = {
-            gid: torch.empty(0, device=self.runner.device)
-            for gid in range(len(self.runner.kv_cache_config.kv_cache_groups))
-        }
+        self._set_empty_slot_mappings(kv_cache_config)
         if self.runner._unified_kv_layout:
-            # The unified pool stores GDN state in the scheduler's blocks.
+            # The unified pool stores GDN/KDA state in the scheduler's blocks.
             check_runner_slot_groups(kv_cache_config, runner_owns_slots=False)
             self._initialize_unified_kv_cache(kv_cache_config)
             return
@@ -2015,12 +2212,34 @@ class KVCacheManager:
                         if isinstance(attn_module, DeepseekV32IndexerCache)
                         else PallasMLAttentionBackend
                     )
-                    kv_cache_shape = mla_backend_cls.get_kv_cache_shape(
-                        num_blocks,
-                        kv_cache_spec.block_size,
-                        kv_cache_spec.num_kv_heads,
-                        kv_cache_spec.head_size,
-                        kv_cache_spec.dtype,
+                    owned_shape = (
+                        attn_module.kv_cache_shape(num_blocks)
+                        if isinstance(attn_module, TpuOwnedKVCache)
+                        else None
+                    )
+                    if owned_shape is not None:
+                        assert isinstance(attn_module, TpuOwnedKVCache)
+                        one_block = attn_module.kv_cache_shape(1)
+                        block_shape = None if one_block is None else tuple(one_block)
+                        if block_shape is None or tuple(owned_shape) != (
+                            num_blocks,
+                            *block_shape[1:],
+                        ):
+                            raise ValueError(
+                                f"{layer_name}: kv_cache_shape({num_blocks})="
+                                f"{tuple(owned_shape)}, expected leading dim "
+                                f"{num_blocks} and block shape {block_shape}"
+                            )
+                    kv_cache_shape = (
+                        owned_shape
+                        if owned_shape is not None
+                        else mla_backend_cls.get_kv_cache_shape(
+                            num_blocks,
+                            kv_cache_spec.block_size,
+                            kv_cache_spec.num_kv_heads,
+                            kv_cache_spec.head_size,
+                            kv_cache_spec.dtype,
+                        )
                     )
                     dtype = kv_cache_spec.dtype
                     kv_caches[layer_name] = allocate_attention_region(
@@ -2128,19 +2347,9 @@ class KVCacheManager:
                 continue
                 # xs.mark_sharding(cache, self.mesh, (None, "x", None, None))
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            # Register KV caches with connector. TPURaidenOffloadingConnector
-            # deduplicates strided views by underlying storage, registering only the
-            # single canonical bundle.
-            kv_connector.register_kv_caches(kv_caches)
-            # TPUConnector reads runner.kv_caches lazily and doesn't need
-            # set_host_xfer_buffer_ops; only call it on connectors that
-            # expose it.
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        # TPURaidenOffloadingConnector deduplicates strided views by underlying
+        # storage, registering only the single canonical bundle.
+        self._register_kv_connector(cast("dict[str, LayerKVCache]", kv_caches))
 
         # Initialize the compact-mamba slot allocator now that the true mamba
         # block count is known. When compact sizing was skipped, mamba shares

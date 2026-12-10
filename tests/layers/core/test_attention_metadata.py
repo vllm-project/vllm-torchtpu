@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -25,6 +26,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
+    HostScheduleSnapshot,
     _gather_prefill_ckpt_ids,
     stage_block_table_uploads,
     stage_h2d_upload,
@@ -154,6 +156,43 @@ class TestAttentionMetadataBuilderPlumbing:
         assert meta.sequence_layout_kind == SequenceLayoutKind.PARTIAL.value
         assert meta.sequence_layout_protocol == PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL
         assert meta.sequence_layout_version == 7
+
+    def test_build_carries_host_schedule_dropped_in_pytree_and_replace(self):
+        runner = self._make_runner_mock()
+        builder = self._make_builder(runner)
+
+        snapshot = HostScheduleSnapshot(
+            query_start_loc=(0, 2, 4, 4, 4),
+            seq_lens=(24, 16, 0, 0),
+            prompt_lens=(20, 16, 0, 0),
+            replay_starts=(8, 0, 0, 0),
+        )
+        runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+            num_reqs=2,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.tensor([24, 16, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2, 4, 4, 4], dtype=torch.int32),
+            request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+            host_schedule=snapshot,
+        )
+
+        meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+        assert meta.host_schedule == snapshot
+
+        # Dropped across JAX pytree flatten/unflatten so host tuples never enter traces.
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        restored = jax.tree_util.tree_unflatten(treedef, leaves)
+        assert restored.host_schedule is None
+
+        # init=False ensures dataclasses.replace() (e.g. Eagle3 draft loops) does not
+        # carry a stale target snapshot into replaced metadata.
+        replaced = dataclasses.replace(
+            meta,
+            seq_lens=torch.tensor([25, 17, 0, 0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+        )
+        assert replaced.host_schedule is None
 
     def test_build_mamba_state_indices_from_current_block_table_entry(self):
         runner = self._make_runner_mock(max_num_blocks_per_req=4)
@@ -700,6 +739,81 @@ class TestAttentionMetadataBuilderPlumbing:
         )
         stage_block_table_uploads(runner, ctx_preinit, 4)
         assert ctx_preinit.staged_block_tables is None
+
+    @pytest.mark.parametrize("staged", [True, False])
+    def test_pcp_manager_block_tables_depend_on_uses_pcp_metadata(self, staged):
+        """Interleaved PCP reads `attn_metadata.block_tables` (and unified-pool
+        Mamba gathers state indices from it), whereas head-tail PCP reads
+        `pcp_metadata` and leaves `attn_metadata.block_tables` zero-filled."""
+        from vllm_torchtpu.runner.pcp import PcpManager
+        from vllm_torchtpu.runner.pcp.head_tail_sharding_plan import (
+            HeadTailPcpShardingPlan,
+        )
+        from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+            InterleavedPcpShardingPlan,
+        )
+
+        def run_walk(pcp_manager):
+            runner = self._make_runner_mock(num_groups=2, max_num_blocks_per_req=4)
+            runner._unified_kv_layout = True
+            runner.pcp_manager = pcp_manager
+            attn = self._make_builder(runner, kv_cache_group_id=0)
+            mamba = self._make_mamba_builder(runner, kv_cache_group_id=1)
+            self._make_attn_groups(runner, [attn, mamba])
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=2,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([1, 17, 0, 0], dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            )
+            runner._attn_metadata_builder_ctx = ctx
+            if staged:
+                stage_block_table_uploads(runner, ctx, 4)
+            return runner, [
+                b.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+                for b in (attn, mamba)
+            ]
+
+        interleaved_mgr = PcpManager(
+            InterleavedPcpShardingPlan(
+                pcp_size=4,
+                pcp_rank=0,
+                interleave_size=4,
+                max_num_batched_tokens=16384,
+            )
+        )
+        runner_ilv, (attn_ilv, mamba_ilv) = run_walk(interleaved_mgr)
+        expected_bt0 = torch.zeros((4, 4), dtype=torch.int32)
+        expected_bt0[:2] = runner_ilv.input_batch.block_table[
+            0
+        ].get_cpu_tensor.return_value[:2]
+        assert attn_ilv.pcp_metadata is None
+        assert mamba_ilv.pcp_metadata is None
+        assert torch.equal(attn_ilv.block_tables.view(4, 4), expected_bt0)
+        # Group 1 block table starts at 100: row 0 col 0 -> 100, row 1 col 1 -> 105.
+        assert torch.equal(
+            mamba_ilv.mamba_state_indices,
+            torch.tensor([100, 105, 0, 0], dtype=torch.int32),
+        )
+
+        headtail_plan = HeadTailPcpShardingPlan(
+            pcp_size=2,
+            pcp_rank=0,
+            dcp_size=8,
+            page_size=16,
+            workspace_tokens=4096,
+            max_num_batched_tokens=4096,
+            max_num_seqs=4,
+        )
+        headtail_plan.prepare_dummy(num_tokens=16, num_reqs=2, max_num_tokens=64)
+        _, (attn_ht, mamba_ht) = run_walk(PcpManager(headtail_plan))
+        assert attn_ht.pcp_metadata is not None
+        assert torch.equal(attn_ht.block_tables, torch.zeros_like(attn_ht.block_tables))
+        assert torch.equal(
+            mamba_ht.block_tables, torch.zeros_like(mamba_ht.block_tables)
+        )
 
 
 class TestPrefillCheckpointIds:
