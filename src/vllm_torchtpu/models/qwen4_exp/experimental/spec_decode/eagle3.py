@@ -893,7 +893,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
     def _build_mtp_fused_loop(self) -> None:
         """Compile an MTP draft's loop steps 1..K-1 as one program, so the
         host dispatches once per propose for them instead of twice per step.
-        Opt-in with `VLLM_TPU_FUSED_DRAFT_LOOP=1`; off, the per-step loop runs.
+        Only when the plan sets `VLLM_TPU_FUSED_DRAFT_LOOP` (every served
+        agentx profile does); off, the per-step loop runs.
 
         Only for the plain case: IndexShare restores top-k rows between steps
         on the host, a draft->target id map would need its gather in the
@@ -903,7 +904,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         """
         draft_model = self.draft_model
         if (
-            draft_model is None
+            not plan.value("VLLM_TPU_FUSED_DRAFT_LOOP")
+            or draft_model is None
             or self.speculative_config.method != "mtp"
             or self._share_mtp_indices
             or not self.advance_draft_positions
