@@ -205,7 +205,7 @@ def paired_scale_exponent_range() -> tuple[int, int]:
     return lowest - PAIRED_SCALE_SHIFT, highest - PAIRED_SCALE_SHIFT
 
 
-def _push_chunk_in_fp8(chunk_id: int) -> bool:
+def push_chunk_in_fp8(chunk_id: int) -> bool:
     """Whether an MXU-wide rhs column chunk with paired scales is pushed in
     PAIRED_SCALE_PUSH_DTYPE; the others stay bf16.
 
@@ -592,7 +592,7 @@ def inner_kernel(
                     block_rhs = tiled_rhs[start_k:end_k, start_n:end_n]
                     if (
                         cfgs.rhs_cfgs.has_paired_scale
-                        and _push_chunk_in_fp8(start_n // mxu_size)
+                        and push_chunk_in_fp8(start_n // mxu_size)
                         and tpu_info.is_matmul_supported(
                             tiled_lhs.dtype, PAIRED_SCALE_PUSH_DTYPE
                         )

@@ -24,6 +24,10 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     dense_expert_moe,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2_decode_mlp import (
+    decode_mlp_supported,
+    gmm_v2_decode_mlp,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -76,6 +80,9 @@ _COUNTING_SORT = envs.TPU_MOE_COUNTING_SORT
 # sort's inverse-permutation scatter costs more than the sorts it replaces,
 # and the counting sort's rank contraction does too at 256+ local experts.
 _SINGLE_SORT_MAX_ROWS = 2048
+# Batches up to this many tokens run both expert matmuls in one decode kernel:
+# no local expert then holds more rows than two of its row windows.
+_DECODE_MLP_MAX_TOKENS = 32
 # Rows per block of the counting sort's rank contraction: the triangular
 # matmul is B x B, so this trades that against the number of blocks.
 _COUNTING_SORT_BLOCK = 512
@@ -530,35 +537,46 @@ def moe_gmm(
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
-
-    gmm1_res = gmm_wrapper(
-        x,
-        w1,
-        w1_scale,
-        w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
-        w2,
-        w2_scale,
-        w2_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
+    if (
+        num_tokens <= _DECODE_MLP_MAX_TOKENS
+        and w1_bias is None
+        and w2_bias is None
+        and rhs_quant_dtype is None
+        and decode_mlp_supported(x, w1, w1_scale, w2, w2_scale)
+    ):
+        logger.info_once("Selected gmm_v2_decode_mlp for decode MoE experts")
+        gmm2_res = gmm_v2_decode_mlp(
+            x, w1, w1_scale, w2, w2_scale, group_sizes, fuse_act=activation
+        )
+    else:
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
