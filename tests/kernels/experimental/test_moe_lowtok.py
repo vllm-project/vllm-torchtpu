@@ -18,7 +18,6 @@ and check indexing and arithmetic, not TPU resource capacity.
 """
 
 import functools
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -38,6 +37,15 @@ def _needs(backend):
         pytest.skip(f"requires {backend}")
 
 
+@pytest.fixture(autouse=True)
+def tpu7x(monkeypatch):
+    """Admission and the VMEM budget read the chip; off a TPU they see a
+    TPU7x (FP8 x FP8 matmul, 64 MiB of VMEM)."""
+    if jax.default_backend() != "tpu":
+        info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+        monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+
+
 @pytest.fixture
 def interpret(monkeypatch):
     _needs("cpu")
@@ -45,11 +53,6 @@ def interpret(monkeypatch):
         kernel.pl,
         "pallas_call",
         functools.partial(kernel.pl.pallas_call, interpret=True),
-    )
-    monkeypatch.setattr(
-        kernel.pltpu,
-        "get_tpu_info",
-        lambda: SimpleNamespace(vmem_capacity_bytes=64 * 1024**2),
     )
     kernel.moe_lowtok.clear_cache()
     yield
@@ -462,6 +465,24 @@ def _shapes(m, h, i, e):
     )
 
 
+@pytest.mark.parametrize("chip", ["TPU_V5E", "TPU_V5P", "TPU_V6E", "TPU_7X"])
+def test_a_chip_without_an_fp8_matmul_is_refused(monkeypatch, chip):
+    """The kernel multiplies FP8 activations by FP8 weights. TPU v6e has FP8
+    throughput, but not a float8_e4m3fn x float8_e4m3fn matmul, so it is
+    refused with the chips that have no FP8 at all."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion[chip], 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    admitted = kernel.can_use_moe_lowtok(
+        *_shapes(16, 512, 256, 8),
+        None,
+        None,
+        activation="silu",
+        rhs_quant_dtype=None,
+    )
+    assert admitted == info.is_matmul_supported(FP8, FP8)
+    assert admitted == (chip == "TPU_7X")
+
+
 def test_64_experts_of_hidden_4096_and_intermediate_1024_are_supported():
     assert kernel.can_use_moe_lowtok(
         *_shapes(256, 4096, 1024, 64),
@@ -474,7 +495,21 @@ def test_64_experts_of_hidden_4096_and_intermediate_1024_are_supported():
 
 @pytest.mark.parametrize(
     "unsupported",
-    ["experts", "inter", "activation", "bias", "scale", "bf16", "packed", "padded"],
+    [
+        "experts",
+        "inter",
+        "activation",
+        "bias",
+        "scale",
+        "bf16",
+        "packed",
+        "padded",
+        "zero_rows",
+        "zero_hidden",
+        "zero_inter",
+        "zero_experts",
+        "hidden_lanes",
+    ],
 )
 def test_unsupported_layouts_are_refused(unsupported):
     x, w1, w2, s1, s2 = _shapes(16, 512, 256, 8)
@@ -483,6 +518,15 @@ def test_unsupported_layouts_are_refused(unsupported):
         x, w1, w2, s1, s2 = _shapes(16, 512, 256, 129)
     elif unsupported == "inter":
         x, w1, w2, s1, s2 = _shapes(16, 512, 128, 8)
+    elif unsupported.startswith("zero_"):
+        # One dimension of (rows, hidden, intermediate, experts) is 0.
+        dims = ["zero_rows", "zero_hidden", "zero_inter", "zero_experts"]
+        shape = [16, 512, 256, 8]
+        shape[dims.index(unsupported)] = 0
+        x, w1, w2, s1, s2 = _shapes(*shape)
+    elif unsupported == "hidden_lanes":
+        # The buffers the kernel sizes by the hidden width are 128-lane tiles.
+        x, w1, w2, s1, s2 = _shapes(16, 576, 256, 8)
     elif unsupported == "activation":
         activation = "gelu"
     elif unsupported == "bias":

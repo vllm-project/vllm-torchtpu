@@ -60,22 +60,25 @@ _FP8_MAX = 448.0
 
 
 def can_use_moe_lowtok(hidden, w1, w2, s1, s2, b1, b2, *, activation, rhs_quant_dtype):
-    """Check arithmetic and layout support, rows included (at most
-    MOE_LOWTOK_MAX_TOKENS). The chip is not checked: the kernel computes with
-    FP8 activations (W8A8), so it is armed only where the chip has native FP8."""
+    """Check chip, arithmetic and layout support, rows included (at most
+    MOE_LOWTOK_MAX_TOKENS). Every dimension must be positive and the hidden
+    width a multiple of the 128-lane tile the kernel sizes its buffers by.
+    The kernel multiplies FP8 activations by FP8 weights (W8A8), so the chip
+    must support an FP8 x FP8 matmul; the chip is read last, after the shape
+    checks."""
     if activation != "silu" or rhs_quant_dtype is not None:
         return False
     if b1 is not None or b2 is not None or s1 is None or s2 is None:
         return False
     if hidden.ndim != 2 or w1.ndim != 3 or w2.ndim != 3:
         return False
-    if hidden.shape[0] > MOE_LOWTOK_MAX_TOKENS:
-        return False
-    h = hidden.shape[1]
+    m, h = hidden.shape
     e, i, out = w2.shape
-    if not 0 < e <= _MAX_LOCAL_EXPERTS or out != h or w1.shape != (e, h, 2 * i):
+    if min(m, h, i, e) <= 0 or m > MOE_LOWTOK_MAX_TOKENS:
         return False
-    if (2 * i) % 512:
+    if e > _MAX_LOCAL_EXPERTS or out != h or w1.shape != (e, h, 2 * i):
+        return False
+    if h % _LANE or (2 * i) % 512:
         return False
     if (
         hidden.dtype != jnp.bfloat16
@@ -83,7 +86,9 @@ def can_use_moe_lowtok(hidden, w1, w2, s1, s2, b1, b2, *, activation, rhs_quant_
         or w2.dtype != jnp.float8_e4m3fn
     ):
         return False
-    return s1.shape == (e, 1, 1, 2 * i) and s2.shape == (e, 1, 1, h)
+    if s1.shape != (e, 1, 1, 2 * i) or s2.shape != (e, 1, 1, h):
+        return False
+    return pltpu.get_tpu_info().is_matmul_supported(_FP8, _FP8)
 
 
 def _vmem_budget(rows, hidden, inter, w13_parts, lanes):
