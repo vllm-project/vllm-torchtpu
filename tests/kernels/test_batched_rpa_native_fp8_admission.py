@@ -16,7 +16,8 @@ VMEM model counts for them, and that the kernels run what they admit.
 
 SPLIT keeps a residual half scaled by `_SPLIT_LO`, which only e4m3 has the
 range for, so SPLIT with an e5m2 KV cache is refused. Native fp8 needs fp8
-matmuls on the MXU, so a chip without them is refused. A SPLIT operand
+matmuls on the MXU in the KV dtype, so a chip without them is refused, and so
+is v6e with an e4m3 KV cache (it has e5m2 fp8 matmuls only). A SPLIT operand
 doubles the decode matmul's LHS rows and score tile, which the decode VMEM
 model counts. Each operand an admitted mode turns on enters its decode matmul
 in the KV dtype, e4m3 or e5m2, and each operand a prefill mode turns on enters
@@ -102,12 +103,9 @@ def test_static_and_prefill_operands_refuse_an_e5m2_kv_cache(name, modes):
     assert getattr(serve(jnp.float8_e4m3fn), name) == modes
 
 
-@pytest.mark.parametrize("name", ["native_fp8", "native_fp8_prefill"])
-@pytest.mark.parametrize(
-    ("chip", "admitted"),
-    [(pltpu.ChipVersion.TPU_7X, True), (pltpu.ChipVersion.TPU_V5E, False)],
-)
-def test_native_fp8_needs_fp8_matmuls_on_the_mxu(monkeypatch, chip, admitted, name):
+def _trace_native_fp8(monkeypatch, chip, name, dtype_kv):
+    """Trace the wrapper on `chip`'s info with a `dtype_kv` cache and the
+    `name` modes' PV operand ROW."""
     info = pltpu.get_tpu_info_for_chip(chip, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     monkeypatch.setattr(
@@ -119,41 +117,119 @@ def test_native_fp8_needs_fp8_matmuls_on_the_mxu(monkeypatch, chip, admitted, na
         128,
         1,
         256,
-        jnp.float8_e4m3fn,
+        dtype_kv,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
     )
 
     def spec(shape, dtype):
         return jax.ShapeDtypeStruct(shape, dtype)
 
-    def trace():
-        # The wrapper is jitted: trace afresh for this chip's info.
-        jax.clear_caches()
-        jax.make_jaxpr(
-            lambda *a: wrapper.ragged_paged_attention(
-                *a,
-                sm_scale=1 / 16,
-                k_scale=1.0,
-                v_scale=1.0,
-                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
-                decode_query_size=4,
-                **{name: configs.NativeFp8(pv=_ROW)},
-            )
-        )(
-            spec((tokens, 4, 256), jnp.bfloat16),
-            spec((tokens, 1, 256), jnp.bfloat16),
-            spec((tokens, 1, 256), jnp.bfloat16),
-            spec(kv_shape, jnp.float8_e4m3fn),
-            spec((num_seqs,), jnp.int32),
-            spec((num_seqs * pages_per_seq,), jnp.int32),
-            spec((num_seqs + 1,), jnp.int32),
-            spec((3,), jnp.int32),
+    # The wrapper is jitted: trace afresh for this chip's info.
+    jax.clear_caches()
+    jax.make_jaxpr(
+        lambda *a: wrapper.ragged_paged_attention(
+            *a,
+            sm_scale=1 / 16,
+            k_scale=1.0,
+            v_scale=1.0,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            decode_query_size=4,
+            **{name: configs.NativeFp8(pv=_ROW)},
         )
+    )(
+        spec((tokens, 4, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec((tokens, 1, 256), jnp.bfloat16),
+        spec(kv_shape, dtype_kv),
+        spec((num_seqs,), jnp.int32),
+        spec((num_seqs * pages_per_seq,), jnp.int32),
+        spec((num_seqs + 1,), jnp.int32),
+        spec((3,), jnp.int32),
+    )
+
+
+@pytest.mark.parametrize("name", ["native_fp8", "native_fp8_prefill"])
+@pytest.mark.parametrize(
+    ("chip", "admitted"),
+    [(pltpu.ChipVersion.TPU_7X, True), (pltpu.ChipVersion.TPU_V5E, False)],
+)
+def test_native_fp8_needs_fp8_matmuls_on_the_mxu(monkeypatch, chip, admitted, name):
+    def trace():
+        _trace_native_fp8(monkeypatch, chip, name, jnp.float8_e4m3fn)
 
     if admitted:
         trace()
     else:
         with pytest.raises(ValueError, match=f"{name}=.*fp8 on the MXU"):
+            trace()
+
+
+def test_v6e_has_e5m2_but_not_e4m3_fp8_matmuls():
+    """jax's chip info: v6e reports fp8 throughput (the same as its bf16)
+    but supports fp8 matmuls of e5m2 x e5m2 only, not e4m3 x e4m3; TPU7x
+    supports both."""
+    v6e = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V6E, 1)
+    tpu7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    assert v6e.fp8_ops_per_second == v6e.bf16_ops_per_second > 0
+    e4m3, e5m2 = jnp.float8_e4m3fn, jnp.float8_e5m2
+    assert not v6e.is_matmul_supported(e4m3, e4m3)
+    assert v6e.is_matmul_supported(e5m2, e5m2)
+    assert tpu7x.is_matmul_supported(e4m3, e4m3)
+    assert tpu7x.is_matmul_supported(e5m2, e5m2)
+
+
+@pytest.mark.parametrize(
+    ("name", "chip", "dtype_kv", "admitted"),
+    [
+        pytest.param(
+            "native_fp8",
+            pltpu.ChipVersion.TPU_V6E,
+            jnp.float8_e4m3fn,
+            False,
+            id="native_fp8-v6e-e4m3",
+        ),
+        pytest.param(
+            "native_fp8_prefill",
+            pltpu.ChipVersion.TPU_V6E,
+            jnp.float8_e4m3fn,
+            False,
+            id="native_fp8_prefill-v6e-e4m3",
+        ),
+        pytest.param(
+            "native_fp8",
+            pltpu.ChipVersion.TPU_V6E,
+            jnp.float8_e5m2,
+            True,
+            id="native_fp8-v6e-e5m2",
+        ),
+        pytest.param(
+            "native_fp8",
+            pltpu.ChipVersion.TPU_7X,
+            jnp.float8_e5m2,
+            True,
+            id="native_fp8-tpu7x-e5m2",
+        ),
+    ],
+)
+def test_native_fp8_needs_the_kv_dtypes_matmul_on_the_mxu(
+    monkeypatch, name, chip, dtype_kv, admitted
+):
+    """A native operand enters its matmul in the KV dtype against KV in that
+    dtype, so fp8 compute alone does not admit it: v6e, which has fp8
+    matmuls of e5m2 only, refuses either mode with an e4m3 KV cache and runs
+    the decode modes with an e5m2 one. (The prefill modes refuse an e5m2
+    cache on any chip.)"""
+
+    def trace():
+        _trace_native_fp8(monkeypatch, chip, name, dtype_kv)
+
+    if admitted:
+        trace()
+    else:
+        dtype = jnp.dtype(dtype_kv)
+        with pytest.raises(
+            ValueError, match=f"{name}=.* runs {dtype} x {dtype} matmuls .* not support"
+        ):
             trace()
 
 

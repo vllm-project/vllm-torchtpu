@@ -478,6 +478,9 @@ def _capacity_runner():
     runner._attention_call_tokens = TPUModelRunner._attention_call_tokens.__get__(
         runner
     )
+    runner._draft_attention_calls = TPUModelRunner._draft_attention_calls.__get__(
+        runner
+    )
     return runner
 
 
@@ -1102,9 +1105,12 @@ def test_the_drafters_own_calls_are_counted_in_their_own_mode(
     target = runner._attention_schedule_capacity()
     calls = runner._draft_attention_calls()
     assert len(calls) == 1
-    call_what, mode, call_q, call_extra, call_causal, (pairs, bq, bkv) = calls[0]
+    call_what, mode, call_q, call_extra, capped, call_causal, tiles = calls[0]
+    pairs, bq, bkv = tiles
     want_mode = "decode" if kind == "eagle" or stage else "mixed"
     assert (call_what, mode, call_q, call_extra) == (what, want_mode, q, extra)
+    # Only the DFlash drafter clamps its rows' KV at max_model_len.
+    assert capped == (kind == "dflash")
     assert call_causal == causal[1]
     if kind == "dflash":
         # Every draft bucket's sequence count was sized.
@@ -1147,9 +1153,10 @@ def test_the_drafters_calls_are_sized_at_their_own_sequence_counts(monkeypatch):
     holds blocks, so its capacity is sized at each of those counts (here 1,
     2, 4 and 8 rows of 16 queries) and takes the fewest pairs and smallest
     tiles. The later steps of an Eagle draft run at the bucket's own count
-    (8), and a one-token Eagle draft has none. Nothing is counted for a
-    drafter whose layers do not run the batched kernel, nor where no call
-    can need more pairs than its schedule holds."""
+    (8), and a one-token Eagle draft has none; a two-token one has one, a
+    token past the request. Nothing is counted for a drafter whose layers
+    do not run the batched kernel, nor where no call can need more pairs
+    than its schedule holds."""
     sized = _attention_layers(monkeypatch, [True, True, False])
     runner = _capacity_runner()
     runner._attention_schedule_capacity = (
@@ -1157,7 +1164,7 @@ def test_the_drafters_calls_are_sized_at_their_own_sequence_counts(monkeypatch):
     )
     runner.drafter = _dflash_drafter("decode", block=16, max_rows=8)
     calls = TPUModelRunner._draft_attention_calls(runner)
-    assert calls == [("draft forward", "decode", 16, 16, True, (101, 256, 256))]
+    assert calls == [("draft forward", "decode", 16, 16, True, True, (101, 256, 256))]
     assert {(m, n) for m, n, _, _ in sized} == {
         (m, n) for m in ("DECODE", "MIXED") for n in (1, 2, 4, 8)
     }
@@ -1167,11 +1174,16 @@ def test_the_drafters_calls_are_sized_at_their_own_sequence_counts(monkeypatch):
     runner._draft_attention_capacity = {}
     runner.drafter = _eagle_drafter(4)
     assert TPUModelRunner._draft_attention_calls(runner) == [
-        ("later draft steps", "decode", 1, 3, True, (108, 256, 256))
+        ("later draft steps", "decode", 1, 3, False, True, (108, 256, 256))
     ]
     runner._draft_attention_capacity = {}
     runner.drafter = _eagle_drafter(4, advance=False)
     assert TPUModelRunner._draft_attention_calls(runner)[0][3] == 0
+    runner._draft_attention_capacity = {}
+    runner.drafter = _eagle_drafter(2)
+    assert TPUModelRunner._draft_attention_calls(runner) == [
+        ("later draft steps", "decode", 1, 1, False, True, (108, 256, 256))
+    ]
     runner._draft_attention_capacity = {}
     runner.drafter = _eagle_drafter(1)
     assert TPUModelRunner._draft_attention_calls(runner) == []
@@ -1190,3 +1202,101 @@ def test_the_drafters_calls_are_sized_at_their_own_sequence_counts(monkeypatch):
     runner._draft_attention_capacity = {}
     runner.drafter = _dflash_drafter("decode", block=16, max_rows=8)
     assert TPUModelRunner._draft_attention_calls(runner) == []
+
+
+def _per_seqs_capacity(monkeypatch, pairs):
+    """Stub the kernel's sizing: (``pairs(num_seqs)``, 8, 256) for DECODE and
+    (``pairs(num_seqs)``, 256, 256) for MIXED, so a call's tiles are fixed and
+    its schedule depends only on its sequence count."""
+
+    def schedule_capacity(*, mode, num_seqs, **kwargs):
+        bq = 8 if mode.name == "DECODE" else 256
+        return (pairs(num_seqs), bq, 256)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+
+
+@pytest.mark.parametrize(
+    ("kind", "pages", "rows"),
+    [("eagle", 2079, 7), ("dflash", 2079, 7), ("eagle", 2048, 8)],
+    ids=["eagle", "dflash", "eagle-table-of-max-model-len"],
+)
+def test_the_later_eagle_steps_are_counted_past_max_model_len(
+    monkeypatch, kind, pages, rows
+):
+    """A step can end a request one token short of max_model_len (262,144
+    here, 1,024 KV tiles of 256). The later steps of a 4-token Eagle draft
+    then reach two tokens past it, into a 1,025th KV tile, since the Eagle
+    loop does not clamp its seq_lens: with a schedule of 1,024 pairs a row,
+    the runner refuses the step, and runs it with one row fewer. A DFlash
+    draft forward clamps its seq_lens at max_model_len, so its rows stay in
+    1,024 tiles and the same step runs; its 7 rows are not a draft bucket's
+    row count (the bucket of 32 tokens holds 8 rows of 4), and the padding
+    row follows them in the kernel's schedule, so it is not counted. With a
+    block table of exactly max_model_len, 8 rows over the whole table fill
+    the schedule, so the Eagle call is counted only because its rows can
+    reach past the table. Every step passes the target step's own count."""
+    _attention_layers(monkeypatch, [True, True])
+    _per_seqs_capacity(monkeypatch, lambda num_seqs: rows * 1024)
+    runner = _capacity_runner()
+    runner.input_batch.block_table[0].max_num_blocks_per_req = pages
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    if kind == "eagle":
+        runner.drafter, verify = _eagle_drafter(4), 5
+    else:
+        runner.drafter, verify = _dflash_drafter("decode", block=4, max_rows=8), 4
+    assert runner.max_model_len == 1024 * 256
+    assert runner._draft_attention_calls()
+    q_lens = np.full(rows, verify, dtype=np.int32)
+    runner.seq_lens_np = np.full(rows, runner.max_model_len - 1, dtype=np.int32)
+    # The target step counts 1,024 KV tiles per row.
+    target = runner._attention_schedule_capacity(binding_only=True)
+    assert target["decode"] == (rows * 1024, 8, 256)
+    assert schedule_pairs(q_lens, runner.seq_lens_np, 8, 256) == rows * 1024
+    if kind == "dflash":
+        TPUModelRunner._check_attention_schedule(runner, rows, q_lens, rows)
+        return
+    with pytest.raises(
+        RuntimeError,
+        match=f"decode attention in its later draft steps needs {rows * 1025} .* "
+        f"holds {rows * 1024} .* fewer long-context requests per step: a "
+        "smaller --max-num-seqs or a shorter --max-model-len",
+    ):
+        TPUModelRunner._check_attention_schedule(runner, rows, q_lens, rows)
+    runner.seq_lens_np = runner.seq_lens_np[1:]
+    TPUModelRunner._check_attention_schedule(runner, rows - 1, q_lens[1:], rows - 1)
+
+
+def test_a_drafter_call_is_counted_where_no_target_step_can_overflow(monkeypatch):
+    """The target bucket's 8 sequences leave its schedule room for any step
+    (30,000 pairs against the 24,960 the most a step can need), so the
+    target count is skipped. A DFlash draft forward also runs at buckets of
+    more sequences (up to 32 rows of 4 queries), whose schedule holds fewer
+    pairs (7,168 here), and its count still runs: 8 rows a token short of
+    max_model_len need 8,192 pairs and are refused, with advice that fits a
+    drafter call; 7 rows run."""
+    _attention_layers(monkeypatch, [True, True])
+    _per_seqs_capacity(monkeypatch, lambda num_seqs: 30000 if num_seqs <= 8 else 7168)
+    runner = _capacity_runner()
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    runner.drafter = _dflash_drafter("decode", block=4, max_rows=32)
+    assert runner._attention_schedule_capacity(binding_only=True) is None
+    assert runner._draft_attention_calls() == [
+        ("draft forward", "decode", 4, 4, True, True, (7168, 8, 256))
+    ]
+    rows = runner.num_reqs_max_model_len
+    q_lens = np.full(rows, 4, dtype=np.int32)
+    runner.seq_lens_np = np.full(rows, runner.max_model_len - 1, dtype=np.int32)
+    with pytest.raises(
+        RuntimeError,
+        match=r"decode attention in its draft forward needs 8192 .* holds 7168 "
+        r".* a smaller --max-num-seqs \(which also drops the draft forward's "
+        r"largest buckets\) or a shorter --max-model-len",
+    ):
+        TPUModelRunner._check_attention_schedule(runner, rows, q_lens, rows)
+    runner.seq_lens_np = runner.seq_lens_np[1:]
+    TPUModelRunner._check_attention_schedule(runner, rows - 1, q_lens[1:], rows - 1)
