@@ -123,25 +123,33 @@ def test_prefill_conv_bitwise_on_tpu(monkeypatch, name):
 
 
 def _stock_gate(hidden, key, value, weights):
-    """The torch gated_values + norm_conv equations on [T, hc, H], compiled by XLA."""
+    """The torch gated_values + norm_conv equations on [T, hc, H], compiled by XLA, with
+    a barrier at every bf16 value the served stage-0 forward materializes (fusions
+    3305, 3765, 3279, 3329, 3278 of fp 2314946319390554801), so XLA cannot carry
+    excess precision across them."""
     tokens = hidden.shape[0]
     f32 = jnp.float32
     w = weights.astype(f32)
+    keep = jax.lax.optimization_barrier
 
     def norm(x, wv):
         xf = x.astype(f32).reshape(tokens, HC, H)
         variance = jnp.mean(xf * xf, -1, keepdims=True)
         n = (xf * jax.lax.rsqrt(variance + EPS)).reshape(tokens, C)
-        return (n * (1.0 + wv)).astype(jnp.bfloat16)
+        return keep((n * (1.0 + wv)).astype(jnp.bfloat16))
 
     k = norm(key, w[1]).reshape(tokens, HC, H)
     q = norm(hidden, w[0]).reshape(tokens, HC, H)
-    dot = (k * q).astype(f32).sum(-1, keepdims=True).astype(jnp.bfloat16)
-    gate = dot / jnp.asarray(math.sqrt(H), jnp.bfloat16)
-    gate = jnp.sqrt(
-        jnp.maximum(jnp.abs(gate), jnp.asarray(1e-6, jnp.bfloat16))
-    ) * jnp.sign(gate)
-    gated = (jax.nn.sigmoid(gate) * value[:, None]).reshape(tokens, C)
+    product = keep(k * q)
+    dot = keep(product.astype(f32).sum(-1, keepdims=True).astype(jnp.bfloat16))
+    # As the served graph has it (fused_computation.3765): the division by
+    # sqrt(H) is a multiply by a bf16 constant, the gate ops run in bf16, the
+    # sigmoid in f32.
+    gate = dot * jnp.asarray(1.0 / math.sqrt(H), jnp.bfloat16)
+    floor = jnp.asarray(1e-6, jnp.bfloat16)
+    gate = jnp.sqrt(jnp.maximum(jnp.abs(gate), floor)) * jnp.sign(gate)
+    sig = keep(jax.nn.sigmoid(gate.astype(f32)).astype(jnp.bfloat16))
+    gated = keep((sig * value[:, None]).reshape(tokens, C))
     return gated, norm(gated, w[2])
 
 
@@ -186,7 +194,7 @@ def test_prefill_gate_near_stock_on_tpu(tokens):
     print("PLEPF " + json.dumps(rec), flush=True)
     assert np.all(np.isfinite(np.asarray(got[0], np.float32)))
     assert rec["gated"]["rows_differing"] < 0.3 and rec["gated"]["max_steps"] <= 64
-    assert rec["normed"]["max_steps"] <= 8
+    assert rec["normed"]["max_steps"] <= 4
 
 
 def _apply_inputs(name, seed=1):

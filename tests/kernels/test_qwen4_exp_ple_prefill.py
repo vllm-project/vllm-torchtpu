@@ -172,7 +172,8 @@ def _ulps(a, b):
 
 def _jnp_gate(hidden, key, value, weights, hc, hidden_size, eps):
     """``gated_values`` and ``norm_conv`` as jnp ops on [T, hc, H], with each torch
-    op's bf16 cast."""
+    op's bf16 cast and the division by sqrt(H) as the served graph has it, a
+    multiply by its bf16 reciprocal."""
     tokens = hidden.shape[0]
     w = weights.astype(jnp.float32)
 
@@ -187,7 +188,8 @@ def _jnp_gate(hidden, key, value, weights, hc, hidden_size, eps):
     q = norm(hidden, w[0]).reshape(tokens, hc, hidden_size)
     product = (k.astype(f32) * q.astype(f32)).astype(jnp.bfloat16)
     dot = jnp.sum(product.astype(f32), -1, keepdims=True).astype(jnp.bfloat16)
-    gate = (dot.astype(f32) / math.sqrt(hidden_size)).astype(jnp.bfloat16)
+    inv_root = float(np.asarray(1.0 / math.sqrt(hidden_size), dtype=jnp.bfloat16))
+    gate = (dot.astype(f32) * inv_root).astype(jnp.bfloat16)
     floor = float(np.asarray(1e-6, dtype=jnp.bfloat16))
     magnitude = jnp.maximum(jnp.abs(gate.astype(f32)), floor).astype(jnp.bfloat16)
     root = jnp.sqrt(magnitude.astype(f32)).astype(jnp.bfloat16)
@@ -246,10 +248,11 @@ def test_prefill_gate_matches_jnp(hidden_size):
 
 def test_prefill_gate_near_torch():
     """Against the upstream torch code run eagerly. Fused XLA drops the bf16 casts
-    between ops that eager torch keeps, so a row whose bf16 dot or gate rounds the
-    other way has its stream's gated values one sigmoid step off (a few bf16 steps,
-    more where the gate's sign flips near zero); the conv norm divides that scale
-    out."""
+    between ops that eager torch keeps, and eager torch divides by sqrt(H) where
+    the served graph multiplies by its bf16 reciprocal, so a row whose bf16 dot or
+    gate rounds the other way has its stream's gated values one sigmoid step off
+    (a few bf16 steps, more where the gate's sign flips near zero); the conv norm
+    divides that scale out."""
     hc, eps, hidden_size = 4, 1e-6, 2560
     hidden, key, value, weights = _gate_inputs(hidden_size, hc)
     gated, normed = _run_gate(hidden, key, value, weights, eps, 128)

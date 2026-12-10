@@ -194,14 +194,17 @@ def ple_gate(hidden, key, value, norm_weights, *, eps: float, tm: int):
     ``norm_weights`` stacks the query, key and conv norm weights, [3, hc * H].
     One grid step is ``tm`` tokens of one HC stream: its query and key norms,
     their dot, the gate, the stream's gated values and their conv norm. bf16
-    rounding follows the torch ops: each norm's output, the key-query
-    product, the dot, each gate op, the sigmoid and the gated value.
+    rounding follows the served graph: each norm's output, the key-query
+    product, the dot, each gate op, the sigmoid and the gated value. The
+    division by sqrt(H) is a multiply by its bf16 reciprocal, as torch_tpu
+    lowers ``dot / math.sqrt(hidden_size)``.
     """
     token_count, channels = hidden.shape
     hidden_size = value.shape[-1]
     streams = channels // hidden_size
     assert channels == streams * hidden_size and token_count % tm == 0
     weights = norm_weights.astype(jnp.float32)
+    inv_root = float(ml_dtypes.bfloat16(1.0 / math.sqrt(hidden_size)))
 
     def norm(x, w):
         variance = jnp.mean(x * x, axis=-1, keepdims=True)
@@ -217,7 +220,7 @@ def ple_gate(hidden, key, value, norm_weights, *, eps: float, tm: int):
         dot = jnp.sum(product.astype(jnp.float32), axis=-1, keepdims=True).astype(
             jnp.bfloat16
         )
-        gate = (dot.astype(jnp.float32) / math.sqrt(hidden_size)).astype(jnp.bfloat16)
+        gate = (dot.astype(jnp.float32) * inv_root).astype(jnp.bfloat16)
         magnitude = jnp.maximum(jnp.abs(gate.astype(jnp.float32)), _GATE_FLOOR).astype(
             jnp.bfloat16
         )
