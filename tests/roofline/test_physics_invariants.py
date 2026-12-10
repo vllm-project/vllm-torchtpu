@@ -128,7 +128,7 @@ _CONTINUITY_REL_TOL: float = 1e-3
 _TINY_THINK_TIME_S: float = 1e-6
 _TINY_HIT_EPS: float = 1e-6
 _ONE_GB: float = 1.0
-_MAX_GOLDEN_JSON_BYTES: int = 512_000
+_MAX_GOLDEN_BYTES_PER_SCENARIO: int = 2500
 _GOLDEN_SAMPLE_CASES: tuple[tuple[str, str, str, int, str, str], ...] = (
     ("qwen3_5_397b_fp8", "qwen3_5_397b_fp8.json", "2x2x1", 4, "mixed", "chat-8k1k"),
     (
@@ -141,6 +141,14 @@ _GOLDEN_SAMPLE_CASES: tuple[tuple[str, str, str, int, str, str], ...] = (
     ),
     ("glm_5_2_fp8", "glm_5_2_fp8.json", "2x2x2", 8, "mixed", "reasoning-1k8k"),
     ("glm_5_2_nvfp4", "glm_5_2_nvfp4.json", "2x2x4", 16, "disagg", "chat-8k1k"),
+    (
+        "deepseek_v4_1_flash",
+        "deepseek_v4_1_flash.json",
+        "2x2x2",
+        8,
+        "mixed",
+        "coding-agent",
+    ),
 )
 _TEST_RESERVE_GB: float = 24.0
 _DEFAULT_MAX_CHIPS: int = 8
@@ -1674,16 +1682,18 @@ def test_spec_zero_weights_dspark_single_pass_vector() -> None:
 
 
 def test_golden_scenario_grid_metadata() -> None:
-    """Golden grid stays compact (<500 KB), complete (72/72), and non-empty."""
+    """Golden grid stays compact (<=2500 B/scenario), complete, and non-empty."""
     golden_path = Path(__file__).resolve().parent / "golden" / "scenarios.json"
     assert golden_path.exists()
-    assert golden_path.stat().st_size < _MAX_GOLDEN_JSON_BYTES
     data = json.loads(golden_path.read_text(encoding="utf-8"))
     expected_count = (
         len(regen_golden.GOLDEN_CHECKPOINTS)
         * len(regen_golden.GOLDEN_SLICES)
         * len(regen_golden.GOLDEN_MODES)
         * len(regen_golden.GOLDEN_PRESETS)
+    )
+    assert golden_path.stat().st_size <= (
+        expected_count * _MAX_GOLDEN_BYTES_PER_SCENARIO
     )
     assert data["scenario_count"] == expected_count
     assert len(data["scenarios"]) == expected_count

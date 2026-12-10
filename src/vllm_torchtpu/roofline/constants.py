@@ -322,6 +322,14 @@ SUPPORTED_MODELS: Mapping[str, ModelSpec] = MappingProxyType(
             architectures=("GlmMoeDsaForCausalLM",),
             allowed_layer_kinds=frozenset({"mla", "dsa"}),
         ),
+        "deepseek_v41": ModelSpec(
+            canonical_id="deepseek_v41",
+            hf_repos=("deepseek-ai/DeepSeek-V4.1-Flash",),
+            model_types=("deepseek_v41", "deepseek_v41_text"),
+            architectures=("DeepseekV41ForCausalLM",),
+            allowed_layer_kinds=frozenset({"csa2", "mla", "dsa"}),
+            allowed_primitives=frozenset({"csa2", "engram", "inline_dspark"}),
+        ),
     }
 )
 
