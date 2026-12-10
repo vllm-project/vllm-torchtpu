@@ -182,6 +182,41 @@ def get_packing_factor(storage_dtype: jnp.dtype, quant_dtype: jnp.dtype | None) 
     return packing_factor
 
 
+# Paired scales: int32 words [size_group, num_blocks, 1, size_n], each holding
+# bf16(scale * 2**PAIRED_SCALE_SHIFT) in both halves, so one stride-0 32-bit
+# load broadcasts a block's scale over the packed bf16 rows with no conversion.
+# The shift is undone on the f32 accumulator. Every dequantized E2M1 weight
+# is then exact in PAIRED_SCALE_PUSH_DTYPE, which halves the MXU weight pushes
+# of the chunks pushed in it; the rest are pushed in bf16 to balance the VPU
+# dequant against the pushes.
+PAIRED_SCALE_SHIFT = 10
+PAIRED_SCALE_PUSH_DTYPE = jnp.float8_e5m2
+
+
+def paired_scale_exponent_range() -> tuple[int, int]:
+    """Block-scale exponents E (scale = 2**E) a paired scale admits: the
+    E2M1 multiples 2**(E + PAIRED_SCALE_SHIFT) * {0.5, ..., 6} are exact in
+    PAIRED_SCALE_PUSH_DTYPE."""
+    push = jnp.finfo(PAIRED_SCALE_PUSH_DTYPE)
+    e2m1 = jnp.finfo(jnp.float4_e2m1fn)
+    assert e2m1.nmant <= push.nmant
+    lowest = (push.minexp - push.nmant) - (e2m1.minexp - e2m1.nmant)
+    highest = math.floor(math.log2(float(push.max) / float(e2m1.max)))
+    return lowest - PAIRED_SCALE_SHIFT, highest - PAIRED_SCALE_SHIFT
+
+
+def _push_chunk_in_fp8(chunk_id: int) -> bool:
+    """Whether an MXU-wide rhs column chunk with paired scales is pushed in
+    PAIRED_SCALE_PUSH_DTYPE; the others stay bf16.
+
+    An fp8 chunk takes half the MXU pushes of a bf16 one and one more VPU
+    pack per two dequantized vregs. On tpu7x at decode (few rows per expert)
+    all-bf16 is bound by the pushes and all-fp8 by the VPU; 11 of 16 chunks
+    measured fastest of the fractions 6/16 to 16/16.
+    """
+    return chunk_id % 3 != 2
+
+
 # Define data classes.
 
 
@@ -218,6 +253,13 @@ class WeightsRef(RhsRef):
 
     def get_scale(self, replicate_size: int | None = None) -> jax.Array:
         assert self.scale is not None
+        if self.scale.dtype == jnp.int32:
+            # Paired bf16 scales: one stride-0 word load gives 2x the rows.
+            words = pltpu.get_tpu_info().num_sublanes
+            scale = pltpu.bitcast(self.scale[:, pl.ds(0, words, 0), :], jnp.bfloat16)
+            if replicate_size is not None:
+                scale = jnp.concatenate([scale] * (replicate_size // (2 * words)), 1)
+            return scale
         if self.scale.dtype == jnp.float8_e4m3fn:
             # Compact E4M3 scales: convert the dense [blocks, tn] block first.
             scale = self.scale[...].astype(jnp.float32)[:, None, :]
@@ -303,6 +345,7 @@ class InputConfigs:
     has_scale: bool = False
     has_global_scale: bool = False
     has_compact_scale: bool = False
+    has_paired_scale: bool = False
 
     @property
     def should_unpack(self) -> bool:
@@ -546,9 +589,18 @@ def inner_kernel(
                 for start_k in range(0, cfgs.tiles.tile_k, rhs_qbs):
                     end_k = min(cfgs.tiles.tile_k, start_k + rhs_qbs)
 
+                    block_rhs = tiled_rhs[start_k:end_k, start_n:end_n]
+                    if (
+                        cfgs.rhs_cfgs.has_paired_scale
+                        and _push_chunk_in_fp8(start_n // mxu_size)
+                        and tpu_info.is_matmul_supported(
+                            tiled_lhs.dtype, PAIRED_SCALE_PUSH_DTYPE
+                        )
+                    ):
+                        block_rhs = block_rhs.astype(PAIRED_SCALE_PUSH_DTYPE)
                     block_acc = jnp.matmul(
                         tiled_lhs[:, start_k:end_k],
-                        tiled_rhs[start_k:end_k, start_n:end_n],
+                        block_rhs,
                         preferred_element_type=jnp.float32,
                     ).astype(acc_ref.dtype)
 
@@ -635,6 +687,8 @@ def inner_kernel(
         acc_m = acc.shape[0]
 
         if is_last_k_step:
+            if cfgs.rhs_cfgs.has_paired_scale:
+                acc = acc.astype(jnp.float32) * (2.0**-PAIRED_SCALE_SHIFT)
             if cfgs.rhs_cfgs.has_global_scale:
                 # A per-output-channel scale commutes with the K reduction.
                 acc = acc.astype(jnp.float32) * tiled_rhs_ref.get_global_scale()
@@ -1306,6 +1360,7 @@ def make_gmm_configs(
             and rhs_scale.ndim == 3
             and rhs_scale.dtype == jnp.uint8
         ),
+        has_paired_scale=rhs_scale is not None and rhs_scale.dtype == jnp.int32,
     )
 
     lhs_q_dtype = None
@@ -1422,7 +1477,10 @@ def gmm_v2(
         rhs_scale: [size_group, num_blocks, 1, out_size], or compact uint8
             E4M3 bits [size_group, num_blocks, out_size]. Compact scales stay
             one byte in HBM, and each tile is dequantized with them in BF16
-            (E2M1 x E4M3 products are exact in BF16).
+            (E2M1 x E4M3 products are exact in BF16). Or paired int32 scale
+            words [size_group, num_blocks, 1, out_size] for float4_e2m1fn
+            rhs (see PAIRED_SCALE_SHIFT): block exponents must lie in
+            paired_scale_exponent_range().
         rhs_bias: The rhs bias of shape [size_group, 1, out_size].
         group_offset: Optional. The group offset of shape [1,].
         tile_info: The tile sizes or tile function to use.
@@ -1509,6 +1567,18 @@ def gmm_v2(
             f"but quant block size {cfgs.rhs_cfgs.quant_block_size} is not below "
             f"the MXU column size {pltpu.get_tpu_info().mxu_column_size}"
         )
+    if cfgs.rhs_cfgs.has_paired_scale and not (
+        cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+        and cfgs.rhs_cfgs.should_dequantize_before_matmul
+        and not cfgs.lhs_cfgs.should_quantize
+    ):
+        raise NotImplementedError(
+            "Paired bf16 scales are exact in "
+            f"{jnp.dtype(PAIRED_SCALE_PUSH_DTYPE).name} only for float4_e2m1fn "
+            "weights dequantized before an unquantized matmul; got "
+            f"{cfgs.rhs_cfgs.quant_dtype}, quant block size "
+            f"{cfgs.rhs_cfgs.quant_block_size}"
+        )
     if rhs_global_scale is not None:
         global_shape = (dims.size_group, 1, dims.size_n)
         if (
@@ -1521,7 +1591,7 @@ def gmm_v2(
             )
         rhs_global_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_scale is not None:
-        if not cfgs.rhs_cfgs.has_compact_scale:
+        if not (cfgs.rhs_cfgs.has_compact_scale or cfgs.rhs_cfgs.has_paired_scale):
             rhs_scale = rhs_scale.astype(jnp.float32)
         rhs_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_bias is not None:

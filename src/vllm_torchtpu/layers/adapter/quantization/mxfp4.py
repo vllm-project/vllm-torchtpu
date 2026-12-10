@@ -65,6 +65,10 @@ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEM
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    PAIRED_SCALE_SHIFT,
+    paired_scale_exponent_range,
+)
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
@@ -81,6 +85,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantConfig
 from vllm_torchtpu.layers.core.quant_methods import MXFP4, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import (
+    E8M0_MIN_EXP,
     dequantize_mxfp4_packed,
     dequantize_tensor,
     e8m0_to_fp32_bits,
@@ -766,11 +771,25 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         return super()._forward_monolithic_tpu(layer, x, router_logits, input_ids)
 
 
-def kmajor_e8m0_scale(scale_u8: torch.Tensor) -> torch.Tensor:
-    """E8M0 block scales `[..., N, K/32]` -> exact FP32 `[..., K/32, 1, N]`,
-    the gmm_v2 rhs scale layout."""
-    scale = e8m0_to_fp32_bits(scale_u8).transpose(-1, -2).contiguous()
-    return fresh_buffer(scale.unsqueeze(-2))
+def kmajor_paired_e8m0_scale(scale_u8: torch.Tensor) -> torch.Tensor:
+    """E8M0 block scales `[..., N, K/32]` -> gmm_v2's paired int32 scale words
+    `[..., K/32, 1, N]`: bf16(scale * 2**PAIRED_SCALE_SHIFT) in both halves.
+
+    Every byte must decode to an exponent in `paired_scale_exponent_range()`,
+    where the kernel's narrowed weight pushes stay exact.
+    """
+    lowest, highest = paired_scale_exponent_range()
+    exponents = scale_u8.to(torch.int32)
+    lo, hi = (int(e) + E8M0_MIN_EXP for e in torch.aminmax(exponents))
+    if lo < lowest or hi > highest:
+        raise NotImplementedError(
+            f"MXFP4 block scales span 2**{lo}..2**{hi}; gmm_v2's paired scales "
+            f"hold 2**{lowest}..2**{highest}"
+        )
+    # bf16 and E8M0 share the exponent bias, and bf16 has 7 mantissa bits.
+    bf16_bits = (exponents + PAIRED_SCALE_SHIFT) << 7
+    words = (bf16_bits | (bf16_bits << 16)).transpose(-1, -2).contiguous()
+    return fresh_buffer(words.unsqueeze(-2))
 
 
 class VllmSplitMxfp4MoEMethod(VllmMxfp4MoEMethod):
@@ -780,9 +799,9 @@ class VllmSplitMxfp4MoEMethod(VllmMxfp4MoEMethod):
     contiguous halves) and serves the checkpoint's own E2M1 codes and block-32
     E8M0 scales: the codes
     are unpacked to native fp4 in gmm_v2's K-major layout and each scale byte
-    becomes its exact FP32 power of two, so nothing is requantized (a coarser
-    requantization block rounds every block whose scale is below its group's
-    maximum). Runs the layer's own activation.
+    becomes its exact power of two as a paired bf16 scale word, so nothing is
+    requantized (a coarser requantization block rounds every block whose scale
+    is below its group's maximum). Runs the layer's own activation.
     """
 
     def _resolve_tpu_activation(self, layer) -> str:
@@ -810,8 +829,8 @@ class VllmSplitMxfp4MoEMethod(VllmMxfp4MoEMethod):
 
         w13 = load_kmajor_fp4(fresh_buffer(layer.w13_weight.data))
         w2 = load_kmajor_fp4(fresh_buffer(layer.w2_weight.data))
-        w13_scale = kmajor_e8m0_scale(layer.w13_weight_scale.data)
-        w2_scale = kmajor_e8m0_scale(layer.w2_weight_scale.data)
+        w13_scale = kmajor_paired_e8m0_scale(layer.w13_weight_scale.data)
+        w2_scale = kmajor_paired_e8m0_scale(layer.w2_weight_scale.data)
         layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
         layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)

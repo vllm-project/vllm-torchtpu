@@ -30,6 +30,7 @@ from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SwigluStepAndMul
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    PAIRED_SCALE_SHIFT,
     Dimensions,
     InputConfigs,
     TileSizes,
@@ -37,6 +38,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     calculate_tiling,
     gmm_v2,
     interleave_lane,
+    paired_scale_exponent_range,
     silu_and_mul_bf16,
     situ_and_mul,
 )
@@ -807,6 +809,66 @@ def test_gmm_v2_nvfp4_global_scale_fused_silu_matches_reference():
     )
 
 
+def make_mxfp4_rhs(key, num_groups: int, size_k: int, size_n: int):
+    """Native E2M1 [G, K, N] weights and block-32 scale exponents [G, K/32, 1, N]
+    spanning the whole range paired scales admit."""
+    weight_key, scale_key = jax.random.split(key)
+    codes = jax.random.randint(weight_key, (num_groups, size_k, size_n), 0, 16)
+    weights = jnp.asarray(_E2M1_VALUES, jnp.float32)[codes].astype(jnp.float4_e2m1fn)
+    lowest, highest = paired_scale_exponent_range()
+    exponents = jax.random.randint(
+        scale_key, (num_groups, size_k // 32, 1, size_n), lowest, highest + 1
+    )
+    return weights, exponents
+
+
+def paired_scale_words(exponents: jax.Array) -> jax.Array:
+    """int32 words holding bf16(2**exponent * 2**PAIRED_SCALE_SHIFT) twice."""
+    bf16_bits = (exponents + 127 + PAIRED_SCALE_SHIFT) << 7
+    return bf16_bits | (bf16_bits << 16)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("fuse_act", [None, "silu"])
+@pytest.mark.parametrize(
+    "tile_info",
+    [
+        calculate_tiling,
+        TileSizes(tile_m=128, tile_k=512, tile_n=256, bucket_base=128),
+    ],
+    ids=["auto_tiles", "split_k_and_n"],
+)
+def test_gmm_v2_paired_scales_match_f32_scales(fuse_act, tile_info):
+    """Paired bf16 scales, with part of each tile pushed in fp8, match the
+    f32-scale path to f32 rounding: every dequantized weight is exact in both,
+    only the order the MXU sums a mixed-dtype tile in may differ."""
+    _require_tpu()
+
+    batch_size, num_groups, size_k, size_n = 256, 4, 1024, 1024
+    rhs_key, lhs_key = jax.random.split(jax.random.key(17))
+    weights, exponents = make_mxfp4_rhs(rhs_key, num_groups, size_k, size_n)
+    lhs = jax.random.uniform(lhs_key, (batch_size, size_k), jnp.bfloat16, -1, 1)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+
+    def run(rhs_scale):
+        return gmm_v2(
+            lhs,
+            weights,
+            group_sizes,
+            rhs_scale=rhs_scale,
+            maybe_quantize_lhs=False,
+            fuse_act=fuse_act,
+            tile_info=tile_info,
+            preferred_element_type=jnp.float32,
+        )
+
+    expected = run(jnp.exp2(exponents.astype(jnp.float32)))
+    actual = run(paired_scale_words(exponents))
+
+    scale_of_outputs = float(jnp.max(jnp.abs(expected)))
+    _assert_allclose(actual, expected, atol=1e-5 * scale_of_outputs, rtol=1e-5)
+
+
 def _validation_tpu_info(monkeypatch, mxu_column_size: int = 256) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
@@ -929,3 +991,17 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+def test_gmm_v2_rejects_paired_scales_on_dequant_after_matmul(monkeypatch):
+    _validation_tpu_info(monkeypatch, mxu_column_size=16)
+    weights, exponents = make_mxfp4_rhs(jax.random.key(18), 2, 512, 256)
+    with pytest.raises(NotImplementedError, match="Paired bf16 scales are exact"):
+        gmm_v2(
+            jnp.zeros((16, 512), jnp.bfloat16),
+            weights,
+            jnp.full((2,), 8, dtype=jnp.int32),
+            rhs_scale=paired_scale_words(exponents),
+            maybe_quantize_lhs=False,
+            tile_info=TileSizes(tile_m=16, tile_k=512, tile_n=256, bucket_base=16),
+        )

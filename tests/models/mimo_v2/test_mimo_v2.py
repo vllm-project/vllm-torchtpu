@@ -153,26 +153,44 @@ def test_fused_qkv_rejects_a_scale_grid_of_the_wrong_size():
 
 
 def test_mxfp4_experts_keep_the_checkpoint_codes_and_scales():
-    """The split MXFP4 load path (K-major native fp4 + exact FP32 block scales)
+    """The split MXFP4 load path (K-major native fp4 + paired bf16 block scales)
     decodes a known pattern: low nibble first, one E8M0 scale per 32 values."""
-    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import kmajor_e8m0_scale
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import PAIRED_SCALE_SHIFT
+    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+        kmajor_paired_e8m0_scale,
+    )
     from vllm_torchtpu.layers.core.fused_moe_gmm import unpack_fp4_to_e2m1
 
     codes = torch.arange(16, dtype=torch.uint8)
     packed = (codes[0::2] | (codes[1::2] << 4)).repeat(4).reshape(1, 1, 32)
     packed = torch.cat([packed, packed.flip(-1)], dim=1)  # [E=1, N=2, K/2=32]
-    scale = torch.tensor([[[127, 129], [0, 254]]], dtype=torch.uint8)  # [1, 2, 2]
+    scale = torch.tensor([[[127, 129], [102, 130]]], dtype=torch.uint8)  # [1, 2, 2]
     e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
     want = dequantize_mxfp4_packed(packed, scale, axis=-1, out_dtype=torch.float32)
     one_block = torch.cat([e2m1, -e2m1]).repeat(2)
     torch.testing.assert_close(want[0, 0], torch.cat([one_block, 4 * one_block]))
 
     fp4 = unpack_fp4_to_e2m1(jnp.asarray(packed.numpy()))  # [1, K=64, N=2]
-    kernel_scale = kmajor_e8m0_scale(scale)  # [1, K/32, 1, N]
-    assert kernel_scale.shape == (1, 2, 1, 2)
+    words = kmajor_paired_e8m0_scale(scale).numpy()  # [1, K/32, 1, N]
+    assert words.shape == (1, 2, 1, 2) and words.dtype == np.int32
+    halves = words.view(np.uint32)
+    np.testing.assert_array_equal(halves >> 16, halves & 0xFFFF)
+    kernel_scale = (halves << 16).view(np.float32) * 2.0**-PAIRED_SCALE_SHIFT
     got = np.asarray(fp4.astype(jnp.float32)).reshape(1, 2, 32, 2)
-    got = got * kernel_scale.numpy()
+    got = got * kernel_scale
     np.testing.assert_array_equal(got.reshape(1, 64, 2), want.transpose(1, 2).numpy())
+
+
+@pytest.mark.parametrize("byte", [101, 131])
+def test_mxfp4_experts_reject_scales_outside_the_paired_range(byte):
+    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+        kmajor_paired_e8m0_scale,
+    )
+
+    scale = torch.full((1, 2, 2), 127, dtype=torch.uint8)
+    scale[0, 1, 0] = byte
+    with pytest.raises(NotImplementedError, match="paired scales hold"):
+        kmajor_paired_e8m0_scale(scale)
 
 
 def test_fp8_config_takes_mxfp4_experts_with_plain_silu():
