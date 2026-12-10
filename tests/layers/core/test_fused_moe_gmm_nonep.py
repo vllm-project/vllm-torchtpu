@@ -592,6 +592,119 @@ def test_moe_kernel_knobs_are_in_the_compile_cache_key():
 
     for name in ("TPU_MOE_NONEP_GATHER", "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "TPU_SC_COMBINE_DENSE"):
         assert name in envs.environment_variables, name
+    for name in ("TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE",):
+        assert name in envs.environment_variables, name
+
+
+@pytest.mark.parametrize("value,expected", [(None, 0), ("0", 0), ("1", 1), ("2", 2)])
+def test_chunk_epilogue_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
+    """mlp_wrapper passes TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE to gmm_mlp_v2 as
+    chunk_epilogue (only when set), and an explicit argument wins."""
+    from vllm_torchtpu import envs
+
+    if value is None:
+        monkeypatch.delenv("TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", raising=False)
+    else:
+        monkeypatch.setenv("TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", value)
+    seen = []
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "gmm_mlp_v2",
+        lambda *a, **kw: seen.append(kw.get("chunk_epilogue", 0)),
+    )
+    got = envs.TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE
+    assert got == (value or "0")
+    fused_moe_gmm.mlp_wrapper(None, None, None, None, None, None, fuse_act="silu")
+    fused_moe_gmm.mlp_wrapper(
+        None, None, None, None, None, None, fuse_act="silu", chunk_epilogue=0
+    )
+    assert seen == [expected, 0]
+
+
+def test_chunk_epilogue_applies_to_the_served_fused_stages_only(monkeypatch):
+    """GmmConfigs.chunk_epilogue is set on both served stages (gmm1 fused SiLU
+    on packed fp8 rows, gmm2 packed output) with two experts a visit, and left
+    off where the chunked body does not apply (one expert a visit, a bias, an
+    unquantized lhs)."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.megablox import gmm_v2 as G
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    m = 65536
+    gs = jax.ShapeDtypeStruct((EXPERTS,), jnp.int32)
+    lhs1 = jax.ShapeDtypeStruct((m, HIDDEN), jnp.bfloat16)
+    lhs2 = jax.ShapeDtypeStruct((m, INTER), jnp.bfloat16)
+    w1 = jax.ShapeDtypeStruct((EXPERTS, HIDDEN, 2 * INTER), jnp.float8_e4m3fn)
+    w2 = jax.ShapeDtypeStruct((EXPERTS, INTER, HIDDEN), jnp.float8_e4m3fn)
+    s1 = jax.ShapeDtypeStruct((EXPERTS, 1, 1, 2 * INTER), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((EXPERTS, 1, 1, HIDDEN), jnp.float32)
+    off = jnp.array([0], jnp.int32)
+    tiling = fused_moe_gmm.tiling_with_bucket(0, 64)
+    common = dict(
+        tile_info=tiling,
+        vmem_limit_bytes=60 << 20,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=False,
+        chunk_epilogue=True,
+    )
+
+    def cfgs(lhs, w, s, **kw):
+        return G.make_gmm_configs(
+            lhs, w, s, kw.pop("bias", None), gs, off, **{**common, **kw}
+        )
+
+    c1 = cfgs(
+        lhs1,
+        w1,
+        s1,
+        out_dtype=jnp.bfloat16,
+        fuse_act="silu",
+        experts_per_visit=2,
+        lhs_packed_fp8=True,
+    )
+    c2 = cfgs(lhs2, w2, s2, out_dtype=jnp.bfloat16, experts_per_visit=2, pack_out=True)
+    assert c1.chunk_epilogue and c2.chunk_epilogue
+    assert "-ce-" in G.get_scope_name(c1) and "-ce-" in G.get_scope_name(c2)
+    assert not cfgs(
+        lhs2, w2, s2, out_dtype=jnp.bfloat16, experts_per_visit=1
+    ).chunk_epilogue
+    assert not cfgs(
+        lhs2,
+        w2,
+        s2,
+        out_dtype=jnp.bfloat16,
+        experts_per_visit=2,
+        bias=jax.ShapeDtypeStruct((EXPERTS, 1, HIDDEN), jnp.float32),
+    ).chunk_epilogue
+    assert not cfgs(
+        lhs2,
+        w2,
+        s2,
+        out_dtype=jnp.bfloat16,
+        experts_per_visit=2,
+        maybe_quantize_lhs=False,
+    ).chunk_epilogue
+    off_cfg = cfgs(
+        lhs2, w2, s2, out_dtype=jnp.bfloat16, experts_per_visit=2, chunk_epilogue=False
+    )
+    assert not off_cfg.chunk_epilogue and "-ce-" not in G.get_scope_name(off_cfg)
+
+
+def test_pack_pair_is_pack_halves_of_the_two_halves():
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import pack_halves, pack_pair
+
+    bits = (
+        np.random.default_rng(3)
+        .integers(0, 1 << 16, (32, 512), dtype=np.uint32)
+        .astype(np.uint16)
+    )
+    v = jnp.asarray(bits.view(jnp.bfloat16))
+    np.testing.assert_array_equal(
+        np.asarray(pack_pair(v[:, :256], v[:, 256:])), np.asarray(pack_halves(v))
+    )
 
 
 def test_dense_combine_mode_is_read_and_checked(monkeypatch):
@@ -829,6 +942,86 @@ def test_gmm_v2_experts_per_visit_is_bitwise_on_tpu(tokens, epv):
                 for e in (1, epv)]
         a, b = (np.asarray(o).view(np.uint16) for o in outs)
         assert np.array_equal(a, b), (act, int((a != b).sum()))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [3200, 6400])
+@pytest.mark.parametrize("bucket", [64, 32])
+def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket):
+    """The served fused expert MLP (packed fp8 rows, two experts a visit,
+    packed output), alone and as two expert-range calls into one buffer:
+    chunk_epilogue 1 and 2 give bitwise the routed rows of chunk_epilogue 0,
+    including on zero, negative-zero and subnormal rows and on experts whose
+    weights are all +0 or all -0."""
+    _require_tpu()
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import pack_fp8_rows
+
+    rng = np.random.default_rng(tokens + bucket)
+    rows = tokens * TOPK
+    sizes = rng.multinomial(rows, rng.dirichlet(np.ones(EXPERTS)))
+    sizes[rng.integers(0, EXPERTS, 8)] = 0
+    sizes[0] += rows - sizes.sum()
+    gs = jnp.asarray(sizes, jnp.int32)
+    k1, k2 = jax.random.split(jax.random.key(tokens), 2)
+    w1, s1 = _fp8_per_channel(k1, (EXPERTS, HIDDEN, 2 * INTER))
+    w2, s2 = _fp8_per_channel(k2, (EXPERTS, INTER, HIDDEN))
+    w1 = w1.at[7].set(jnp.zeros((HIDDEN, 2 * INTER), jnp.float8_e4m3fn))
+    w2 = w2.at[5].set(-jnp.zeros((INTER, HIDDEN), jnp.float8_e4m3fn))
+    x = rng.standard_normal((rows, HIDDEN), dtype=np.float32) / 4
+    x[:64] = 0.0
+    x[64:128] = -0.0
+    x[128:192] = np.where(rng.random((64, HIDDEN)) < 0.5, 1e-39, -1e-39)
+    x[192:] = np.where(rng.random(x[192:].shape) < 0.05, -0.0, x[192:])
+    lhs = pack_fp8_rows(jnp.asarray(x, jnp.bfloat16), jnp.float8_e4m3fn)
+    kw = dict(
+        fuse_act="silu",
+        bucket=bucket,
+        experts_per_visit=2,
+        pack_out=True,
+        lhs_packed_dtype=jnp.bfloat16,
+    )
+
+    def one(ce):
+        return np.asarray(
+            fused_moe_gmm.mlp_wrapper(lhs, w1, s1, w2, s2, gs, chunk_epilogue=ce, **kw)
+        )[:rows]
+
+    def two(ce):
+        half = jnp.arange(EXPERTS) < EXPERTS // 2
+        g0, g1 = jnp.where(half, gs, 0), jnp.where(half, 0, gs)
+        off = int((int(g0.sum()) + 15) // 16 * 16)
+        out = fused_moe_gmm.mlp_wrapper(
+            lhs, w1, s1, w2, s2, g0, chunk_epilogue=ce, **kw
+        )
+        out = fused_moe_gmm.mlp_wrapper(
+            lhs,
+            w1,
+            s1,
+            w2,
+            s2,
+            g1,
+            out_buffer=out,
+            out_row_offset=off,
+            chunk_epilogue=ce,
+            **kw,
+        )
+        n0 = int(g0.sum())
+        return np.concatenate(
+            [np.asarray(out)[:n0], np.asarray(out)[off : off + rows - n0]]
+        )
+
+    for run in (one, two):
+        ref = run(0)
+        for ce in (1, 2):
+            got = run(ce)
+            assert np.array_equal(got, ref), (run.__name__, ce, int((got != ref).sum()))
+    # The comparison must be able to fail: another routing changes rows.
+    moved = np.asarray(
+        fused_moe_gmm.mlp_wrapper(
+            lhs, w1, s1, w2, s2, jnp.roll(gs, 1), chunk_epilogue=2, **kw
+        )
+    )[:rows]
+    assert (moved != one(0)).any()
 
 
 @pytest.mark.parametrize("scopes,level,on", [(0, 2, False), (1, 2, False), (2, 2, True), (3, 2, True)])

@@ -311,11 +311,16 @@ def mlp_wrapper(
     lhs_packed_dtype=None,
     out_buffer=None,
     out_row_offset=None,
+    chunk_epilogue=None,
 ):
     """Both non-EP GMMs as one fused expert-MLP kernel (gmm_v2.gmm_mlp_v2,
     TPU_MOE_NONEP_FUSED_MLP): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
     fuse_act), w2) with the same tiling. Raises ValueError where the two GMMs'
-    tilings cannot share one pipeline (the caller falls back)."""
+    tilings cannot share one pipeline (the caller falls back).
+    chunk_epilogue: gmm_mlp_v2's (0, 1 or 2); None reads
+    TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE."""
+    if chunk_epilogue is None:
+        chunk_epilogue = envs.TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE
     tile_info = (
         tiling_with_bucket(tile_m, bucket) if bucket
         else tiling_with_tile_m(tile_m) if tile_m else None
@@ -330,6 +335,7 @@ def mlp_wrapper(
         experts_per_visit=experts_per_visit,
         **({"lhs_packed_dtype": lhs_packed_dtype} if lhs_packed_dtype is not None else {}),
         **({"out_buffer": out_buffer, "out_row_offset": out_row_offset} if out_buffer is not None else {}),
+        **({"chunk_epilogue": int(chunk_epilogue)} if int(chunk_epilogue) else {}),
     )
 
 

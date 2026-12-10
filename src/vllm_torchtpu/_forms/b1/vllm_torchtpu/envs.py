@@ -135,6 +135,7 @@ if TYPE_CHECKING:
     TPU_SC_COMBINE_DENSE: str = ""
     TPU_MOE_NONEP_COMBINE_PACKED: bool = False
     TPU_MOE_NONEP_GMM_BUCKET: str = "0"
+    TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE: str = "0"
     USE_MOE_TP_DECODE_KERNEL: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
@@ -2320,6 +2321,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Rows are independent, so the output is bitwise the same.
     "TPU_MOE_NONEP_GMM_BUCKET": env_with_choices(
         "TPU_MOE_NONEP_GMM_BUCKET", "0", ["0", "32", "64"]
+    ),
+    # The fused expert MLP's multi-expert visits (TPU_MOE_NONEP_FUSED_MLP with
+    # experts per visit > 1): "1" computes and stores each sub-expert's output
+    # one mxu-wide column chunk at a time, with each lhs block quantized once
+    # (gmm_mlp_v2 chunk_epilogue=1); "2" also runs both GMMs of a sub-expert in
+    # one row-bucket branch (chunk_epilogue=2); "0" off. Read at trace time by
+    # fused_moe_gmm.mlp_wrapper. Bitwise the same output.
+    "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE": env_with_choices(
+        "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", "0", ["0", "1", "2"]
     ),
     # Serve eligible tensor-parallel MoE layers (sigmoid + correction-bias
     # top-k with renormalization, one shared expert, FP8 per-channel weights)
