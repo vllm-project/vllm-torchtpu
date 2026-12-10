@@ -27,6 +27,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
+from vllm_torchtpu.spec_decode import eagle3 as eagle3_module
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
@@ -181,6 +182,91 @@ def test_draft_tp_invalid_raises(draft_tp):
     # Only replicated (1) or fully sharded (== target tp) are supported.
     with pytest.raises(ValueError):
         _make_proposer(draft_tp=draft_tp, target_tp=8)
+
+
+# Each case sets the proposer state that makes TPU_MTP_EH_PROJ_TP=1 a no-op:
+# (draft TP size, target TP size, draft TP matches target, PCP enabled, reason
+# text in the warning). The constructor accepts only draft TP 1 or the target
+# TP, so the mismatch case sets _draft_tp_matches_target directly.
+_EH_PROJ_TP_SKIP_CASES = {
+    "replicated": (1, 8, False, False, "the draft model is replicated"),
+    "draft_tp_mismatch": (8, 8, False, False, "differs from the target TP size"),
+    "pcp": (8, 8, True, True, "PCP is enabled"),
+}
+
+
+@pytest.mark.parametrize(
+    "draft_tp,target_tp,tp_matches,pcp_enabled,reason",
+    list(_EH_PROJ_TP_SKIP_CASES.values()),
+    ids=list(_EH_PROJ_TP_SKIP_CASES),
+)
+def test_maybe_shard_draft_eh_proj_skips_with_warning(
+    draft_tp, target_tp, tp_matches, pcp_enabled, reason
+):
+    proposer = _make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
+    proposer._draft_tp_matches_target = tp_matches
+    proposer.runner._pcp_enabled = pcp_enabled
+    eh_proj = torch.nn.Linear(4, 2, bias=False)
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(layers={"0": SimpleNamespace(eh_proj=eh_proj)})
+    )
+    with (
+        mock.patch("vllm_torchtpu.spec_decode.eagle3.logger") as logger,
+        mock.patch("vllm_torchtpu.spec_decode.eagle3.get_tp_group") as get_tp_group,
+        mock.patch(
+            "vllm_torchtpu.spec_decode.eagle3.shard_draft_eh_proj"
+        ) as shard_draft_eh_proj,
+    ):
+        proposer._maybe_shard_draft_eh_proj()
+
+    shard_draft_eh_proj.assert_not_called()
+    get_tp_group.assert_not_called()
+    logger.warning_once.assert_called_once()
+    fmt, logged_reason = logger.warning_once.call_args.args
+    assert "TPU_MTP_EH_PROJ_TP=1 has no effect" in fmt
+    assert reason in logged_reason
+    assert proposer.draft_model.model.layers["0"].eh_proj is eh_proj
+
+
+def test_maybe_shard_draft_eh_proj_passes_tp_rank_and_size():
+    proposer = _make_proposer(draft_tp=4, target_tp=4, method="mtp")
+    draft = object()
+    proposer.draft_model = draft
+    fake_tp = SimpleNamespace(rank_in_group=3, world_size=4)
+    with (
+        mock.patch("vllm_torchtpu.spec_decode.eagle3.logger") as logger,
+        mock.patch(
+            "vllm_torchtpu.spec_decode.eagle3.get_tp_group", return_value=fake_tp
+        ),
+        mock.patch(
+            "vllm_torchtpu.spec_decode.eagle3.shard_draft_eh_proj", return_value=1
+        ) as shard_draft_eh_proj,
+    ):
+        proposer._maybe_shard_draft_eh_proj()
+
+    shard_draft_eh_proj.assert_called_once_with(draft, 3, 4)
+    logger.warning_once.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_load_model_calls_eh_proj_gate_only_when_enabled(enabled, monkeypatch):
+    proposer = _make_proposer(draft_tp=8, target_tp=8, method="mtp")
+    draft, target = _make_vocab_models()
+
+    def load_draft_model(_target):
+        proposer.draft_model = draft
+
+    proposer._load_draft_model = load_draft_model
+    gate = mock.MagicMock()
+    proposer._maybe_shard_draft_eh_proj = gate
+    monkeypatch.setattr(eagle3_module.envs, "TPU_MTP_EH_PROJ_TP", enabled)
+
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.eagle3.get_layers_from_vllm_config", return_value={}
+    ):
+        proposer.load_model(target)
+
+    assert gate.call_count == int(enabled)
 
 
 class TestDpLockstepSharded:
