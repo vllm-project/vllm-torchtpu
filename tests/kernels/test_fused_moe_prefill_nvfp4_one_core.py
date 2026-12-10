@@ -861,6 +861,23 @@ def test_one_core_input_validation(monkeypatch: pytest.MonkeyPatch):
         mod.fused_moe_prefill_nvfp4(
             x, w1, w2, s1, s2, None, None, None, None, None, tw, ids, axis_name=None
         )
+    with pytest.raises(ValueError, match="pass i_chunk too"):
+        mod.fused_moe_prefill_nvfp4(
+            x,
+            w1,
+            w2,
+            s1,
+            s2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            tw,
+            ids,
+            axis_name=None,
+            i_step=256,
+        )
 
 
 # ==============================================================================
@@ -1445,9 +1462,11 @@ def test_tpu_lowering_glm52_tp1_one_core(
     hlo = tr.lower(lowering_platforms=("tpu",)).as_text()
     assert tr.out_info.shape == (tokens, 6144) and tr.out_info.dtype == BF16
     tile = 256 if tokens >= 4096 else 128
+    # W4A8: whole-expert ring steps in two slots; W4A16: one chunk per step.
+    ring = {"w4a8": "nb2-nc2048-ic512-st2048", "w4a16": "nb4-nc2048-ic512"}[act_mode]
     tag = (
         f"fused_moe_prefill_nvfp4-t_{tokens}-e_256-i_2048-is_0-m_{tile}"
-        f"-{act_mode}-nb2-nc2048-ic512" + ("-st2048" if act_mode == "w4a8" else "")
+        f"-{act_mode}-{ring}"
     )
     assert tag in hlo
     # The expert kernel, then the local combine in one call over all the tokens:

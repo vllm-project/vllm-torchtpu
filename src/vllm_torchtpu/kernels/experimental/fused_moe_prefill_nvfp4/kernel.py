@@ -118,12 +118,11 @@ STAGE_A_NVFP4: dict[str, Any] = dict(
 
 # One-core (TP1, whole experts) settings: Stage-A tiling at W4A8 over 512-column
 # I-chunks (TP4's per-rank slice), shared expert outside the kernel, local combine.
-# The one-core wrappers' ring step: `_one_core_i_step`.
+# The one-core wrappers pick the ring (``i_step``, ``nb``) with `_one_core_ring`.
 ONE_CORE_NVFP4: dict[str, Any] = dict(
     STAGE_A_NVFP4,
     act_mode="w4a8",
     i_chunk=512,
-    nb=2,
 )
 # Rows of zeros the one-core build writes at slab row ``routes`` (one BF16
 # sublane tile); invalid routes point there, since NaN * 0 == NaN.
@@ -1608,9 +1607,13 @@ def fused_moe_prefill_nvfp4(
     the module docstring, item 6): pass ``shared_* = None`` (the shared expert
     stays with the caller) and the routed experts' full ``[E, H, 2I]`` /
     ``[E, I, H]`` weights; the result is the routed sum only. ``i_step`` (default
-    ``i_chunk``) is the I columns one ring step streams, whole ``i_chunk``s.
+    ``i_chunk``) is the I columns one ring step streams, whole ``i_chunk``s; the
+    one-core build contracts down in 256-column strips, so ``w2_n_chunk`` applies
+    to the other builds only.
     """
     one_core = i_chunk is not None
+    if i_step is not None and not one_core:
+        raise ValueError("i_step sets the one-core ring step: pass i_chunk too")
     if axis_name is None and (
         scatter
         or core_major
@@ -1859,11 +1862,33 @@ def fused_moe_prefill_nvfp4_stage_a(*args, **kwargs):
     return fused_moe_prefill_nvfp4(*args, **merged)
 
 
-def _one_core_i_step(act_mode: ActMode, i: int, i_chunk: int) -> int:
-    """The one-core wrappers' default ring step: the whole expert at W4A8 (two
-    ring slots fit beside the FP8 activation ring), one I-chunk at W4A16, whose
-    BF16 activation ring leaves no room for whole-expert slots."""
-    return i if act_mode == "w4a8" else i_chunk
+def _one_core_ring(x, w1, w2, w1_scale, w2_scale, *, act_mode, i_chunk, nb):
+    """The one-core wrappers' default ring: the whole expert per step in two
+    slots where that fits the VMEM admission budget (W4A8 at GLM-5.2 shapes),
+    else one I-chunk per step in ``nb`` slots. Returns ``(i_step, nb)``."""
+    if w2.ndim != 3 or x.ndim != 2:
+        return i_chunk, nb
+    experts, i, h = w2.shape[0], w2.shape[1], x.shape[1]
+    b13 = _scale_blocks(w1_scale, experts, 2 * i)
+    b2 = _scale_blocks(w2_scale, experts, h)
+    if b13 is not None and b2 is not None and i % b2 == 0 and h % b13 == 0:
+        whole = _vmem_plan(
+            tile_rows=_STATIC_MAX_TILE_ROWS,
+            h=h,
+            i=i,
+            i_s=0,
+            b13=b13,
+            b2=b2,
+            act_mode=act_mode,
+            nb=2,
+            w2_n_chunk=_DEFAULT_W2_N_CHUNK,
+            info=pltpu.get_tpu_info(),
+            i_chunk=i_chunk,
+            i_step=i,
+        )
+        if whole is not None:
+            return i, 2
+    return i_chunk, nb
 
 
 def fused_moe_prefill_nvfp4_one_core(
@@ -1871,12 +1896,20 @@ def fused_moe_prefill_nvfp4_one_core(
 ):
     """The routed experts of one MoE layer on one core (TP1, whole experts):
     ``fused_moe_prefill_nvfp4`` with ``ONE_CORE_NVFP4`` defaults, no shared
-    expert and a local combine; ``i_step`` defaults to ``_one_core_i_step``. No
-    mesh or ``shard_map`` is needed."""
+    expert and a local combine; without ``i_step`` the ring is
+    ``_one_core_ring``'s. No mesh or ``shard_map`` is needed."""
     merged = {**ONE_CORE_NVFP4, **kwargs}
-    merged.setdefault(
-        "i_step", _one_core_i_step(merged["act_mode"], w2.shape[1], merged["i_chunk"])
-    )
+    if "i_step" not in kwargs:
+        merged["i_step"], merged["nb"] = _one_core_ring(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            act_mode=merged["act_mode"],
+            i_chunk=merged["i_chunk"],
+            nb=merged["nb"],
+        )
     return fused_moe_prefill_nvfp4(
         x,
         w1,
@@ -1911,7 +1944,11 @@ def fused_moe_prefill_nvfp4_one_core_unsupported_reason(
     i_step: int | None = None,
 ) -> str | None:
     """``fused_moe_prefill_nvfp4_unsupported_reason`` for the one-core build
-    (``i_step`` default: ``_one_core_i_step``, as the one-core wrapper)."""
+    (without ``i_step``, ``_one_core_ring``'s ring, as the one-core wrapper)."""
+    if i_step is None:
+        i_step, nb = _one_core_ring(
+            x, w1, w2, w1_scale, w2_scale, act_mode=act_mode, i_chunk=i_chunk, nb=nb
+        )
     return fused_moe_prefill_nvfp4_unsupported_reason(
         x,
         w1,
@@ -1928,9 +1965,5 @@ def fused_moe_prefill_nvfp4_one_core_unsupported_reason(
         nb=nb,
         w2_n_chunk=w2_n_chunk,
         i_chunk=i_chunk,
-        i_step=(
-            _one_core_i_step(act_mode, w2.shape[1], i_chunk)
-            if i_step is None
-            else i_step
-        ),
+        i_step=i_step,
     )
