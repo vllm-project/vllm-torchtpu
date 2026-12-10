@@ -50,6 +50,7 @@ def as_pair(ret):
 
 
 def assert_same(ours, upstream, msg):
+    assert isinstance(ours, tuple) == isinstance(upstream, tuple), msg
     out, bias = as_pair(ours)
     want_out, want_bias = as_pair(upstream)
     torch.testing.assert_close(out, want_out, msg=msg)
