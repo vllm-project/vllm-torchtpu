@@ -18,8 +18,8 @@ is quantized per row to FP8 E4M3, multiplied by the K-major FP8 weight
 ``w_q`` [k, n] on the MXU with float32 accumulation, and scaled by the row
 scale and the per-column ``w_s`` [n]. At a few rows the call is bound by
 reading the weight from HBM; this kernel reads it in contiguous row tiles
-through a VMEM ring with ``_NBUF`` copies in flight, starts those copies
-before anything else, and quantizes ``x`` while they land.
+through a VMEM ring with ``_NBUF`` copies in flight, started right after the
+small activation and scale copies, and quantizes ``x`` while they land.
 """
 
 import functools
@@ -97,15 +97,14 @@ def _kernel(
             w_hbm.at[pl.ds(j * rows, rows), :], wbuf.at[slot], sem.at[slot]
         )
 
-    for j in range(min(_NBUF, n_tiles)):
-        weight_copy(j).start()
     x_copy = pltpu.make_async_copy(x_hbm, x_v, io_sem.at[0])
     ws_copy = pltpu.make_async_copy(ws_hbm, ws_v, io_sem.at[1])
     x_copy.start()
     ws_copy.start()
+    for j in range(min(_NBUF, n_tiles)):
+        weight_copy(j).start()
     x_copy.wait()
     xq_v[...], xs_v[...] = _quantize_rows(x_v[...])
-    ws_copy.wait()
     # Unrolled: slots and lane offsets are static.
     for j in range(n_tiles):
         weight_copy(j).wait()
@@ -121,6 +120,8 @@ def _kernel(
             acc[...] += y
         if j + _NBUF < n_tiles:
             weight_copy(j + _NBUF).start()
+    # The scale is first read here: its copy lands under the weight stream.
+    ws_copy.wait()
     o_v[...] = (acc[...] * xs_v[...] * ws_v[...]).astype(o_v.dtype)
     out_copy = pltpu.make_async_copy(o_v, o_hbm, io_sem.at[2])
     out_copy.start()
@@ -160,8 +161,9 @@ def _build(m: int, k: int, n: int):
 def fp8_stream_matmul(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> jax.Array:
     """``xla_quantized_matmul(x, w_q, w_s)`` for a call ``supports`` accepts.
 
-    The weight is pinned to HBM: XLA would otherwise copy a weight that fits
-    VMEM into it in full before the kernel starts.
+    The weight and its scale are pinned to HBM, where the kernel copies them
+    from: XLA would otherwise copy them into VMEM before the kernel starts, in
+    full for a weight that fits, and as an exposed copy for the scale.
     """
     if not supports(x, w_q, w_s):
         raise ValueError(
@@ -170,5 +172,7 @@ def fp8_stream_matmul(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> jax.Array
         )
     m, k = x.shape
     n = w_q.shape[1]
-    w_q = pltpu.with_memory_space_constraint(w_q, pltpu.MemorySpace.HBM)
-    return _build(m, k, n)(x, w_s.reshape(1, n).astype(jnp.float32), w_q)
+    hbm = pltpu.MemorySpace.HBM
+    w_q = pltpu.with_memory_space_constraint(w_q, hbm)
+    w_s = pltpu.with_memory_space_constraint(w_s.reshape(1, n).astype(jnp.float32), hbm)
+    return _build(m, k, n)(x, w_s, w_q)
