@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -36,9 +36,13 @@ def fill_lookback_token_ids(
     num_reqs: int,
     *,
     start_index: int = 0,
-    replay_starts: Mapping[str, int] | None = None,
-) -> None:
+    replay_starts: Sequence[int] | None = None,
+) -> bool:
     """Fill ``staging_np`` (``int32[max_num_reqs, depth]``) with lookback IDs.
+
+    Mirrors ``GPUModelRunner._prepare_lookback_token_ids`` from upstream vLLM
+    v0.33.0 (``vllm/v1/worker/gpu_model_runner.py``), adapted for chunked TPU
+    execution and bounded replay.
 
     Each active request row ``i`` (corresponding to batch row
     ``start_index + i``) receives the ``depth`` token IDs immediately preceding
@@ -46,29 +50,32 @@ def fill_lookback_token_ids(
     (column ``k`` holds position ``start - (k + 1)``), padded with
     ``LOOKBACK_PAD_TOKEN_ID`` (``-1``) outside ``[0, limit)``.
 
-    Normally ``limit`` is ``num_prompt_tokens`` so generated tokens are left to
-    the model's device-side cache. On the first step of a bounded replay
-    (``num_computed_tokens == replay_starts[req_id]``), ``limit`` is raised to
-    ``num_tokens_no_spec`` so pre-replay tokens evicted on preemption remain
-    visible; subsequent chunks of the replay have already repopulated the
-    device cache and return to ``num_prompt_tokens``.
+    ``limit`` is ``max(num_prompt_tokens, replay_start)`` on every step (with
+    ``replay_starts`` supplied by ``BoundedReplayTracker.build_replay_starts``):
+    positions below ``replay_start`` were not written by bounded replay and
+    stay visible from host lookback even across multi-chunk replays, while
+    generated positions at or above ``max(num_prompt_tokens, replay_start)``
+    are filled with ``-1`` so the model reads them from device-side cache.
+
+    Returns ``True`` if at least one staged entry is a valid token ID and
+    ``False`` when the entire staging array is ``LOOKBACK_PAD_TOKEN_ID``.
     """
-    staging_np.fill(LOOKBACK_PAD_TOKEN_ID)
     if num_reqs <= 0:
-        return
+        staging_np.fill(LOOKBACK_PAD_TOKEN_ID)
+        return False
     depth = staging_np.shape[1]
     end_idx = start_index + num_reqs
     starts = input_batch.num_computed_tokens_cpu[start_index:end_idx, None]
     lookback_positions = starts - np.arange(1, depth + 1)
     limits = input_batch.num_prompt_tokens[start_index:end_idx, None]
-    if replay_starts:
-        chunk_req_ids = input_batch.req_ids[start_index:end_idx]
-        limits = limits.copy()
-        for row, req_id in enumerate(chunk_req_ids):
-            batch_row = start_index + row
-            if replay_starts.get(req_id, 0) == int(starts[row, 0]):
-                limits[row, 0] = int(input_batch.num_tokens_no_spec[batch_row])
+    if replay_starts is not None:
+        replay_arr = np.asarray(replay_starts[:num_reqs], dtype=limits.dtype)[:, None]
+        limits = np.maximum(limits, replay_arr)
     valid_mask = (lookback_positions >= 0) & (lookback_positions < limits)
+    if not valid_mask.any():
+        staging_np.fill(LOOKBACK_PAD_TOKEN_ID)
+        return False
+    staging_np.fill(LOOKBACK_PAD_TOKEN_ID)
     batch_rows = np.arange(start_index, end_idx)[:, None]
     gathered_token_ids = input_batch.token_ids_cpu[
         batch_rows, np.clip(lookback_positions, 0, None)
@@ -76,6 +83,7 @@ def fill_lookback_token_ids(
     staging_np[:num_reqs] = np.where(
         valid_mask, gathered_token_ids, LOOKBACK_PAD_TOKEN_ID
     )
+    return True
 
 
 def shift_lookback_token_ids(
@@ -235,17 +243,20 @@ class TokenLookbackBuffer:
         num_reqs: int,
         *,
         start_index: int = 0,
-        replay_starts: Mapping[str, int] | None = None,
+        replay_starts: Sequence[int] | None = None,
         num_rejected: torch.Tensor | None = None,
         rejected_seq_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        fill_lookback_token_ids(
+        has_valid = fill_lookback_token_ids(
             self.cpu.numpy(),
             input_batch,
             num_reqs,
             start_index=start_index,
             replay_starts=replay_starts,
         )
+        if not has_valid:
+            self.current = self.dummy
+            return self.current
         staged = self.cpu.to(self.device, non_blocking=True)
         if self.extra_spec_cols > 0:
             if rejected_seq_idx is not None and num_rejected is not None:
