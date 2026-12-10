@@ -13,6 +13,7 @@
 # limitations under the License.
 """Opt-in host-side telemetry for multi-turn agentic serving on TPU."""
 
+from vllm_torchtpu.telemetry.lru import BoundedLRU
 from vllm_torchtpu.telemetry.padding_metrics import (
     TpuPaddingCounterTracker,
     TpuPaddingService,
@@ -23,10 +24,23 @@ from vllm_torchtpu.telemetry.padding_metrics import (
     register_tpu_padding_collector,
     reset_padding_service,
 )
+from vllm_torchtpu.telemetry.token_breakdown import (
+    CATEGORIES,
+    SPAN_ATTRIBUTE_KEYS,
+    SessionTurnTracker,
+    TokenBreakdown,
+    compute_chained_block_hashes,
+)
 
 __all__ = [
+    "CATEGORIES",
+    "SPAN_ATTRIBUTE_KEYS",
+    "BoundedLRU",
+    "SessionTurnTracker",
+    "TokenBreakdown",
     "TpuPaddingCounterTracker",
     "TpuPaddingService",
+    "compute_chained_block_hashes",
     "finish_tpu_padding_warmup",
     "get_padding_service",
     "install_tpu_padding_metrics",
