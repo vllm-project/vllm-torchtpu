@@ -66,10 +66,10 @@ _BLOCK_SIZE = 128
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
 # Native IO in flash_attention/v2 pads query heads up to a multiple of 16 and
-# computes each padded head. Under tensor-parallel vision encoders with few
-# heads per rank (e.g., TP=8 with 2 heads/rank), that padding multiplies work;
-# keep "auto" restricted to head counts where v2 is verified faster than v1.
-_MIN_V2_AUTO_HEADS = 16
+# computes each padded head. On TPU v7x (D64/D128 non-causal), v2 regresses vs
+# v1 at 2H (0.42x-0.80x) and on single-image 4H (0.66x-0.67x), and beats v1 on
+# both single-image (1.03x-1.06x) and packed (2.69x-2.92x) workloads from 8H.
+_MIN_V2_AUTO_HEADS = 8
 
 # `--additional-config` key ("auto" | "v1" | "v2", default "auto"): select the
 # vision encoder attention backend for TpuMMEncoderAttention.
