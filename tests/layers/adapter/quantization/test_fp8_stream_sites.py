@@ -78,3 +78,25 @@ def test_stream_kernel_follows_row_limit(
 def test_site_selection(monkeypatch, sites, prefix, expected):
     monkeypatch.setenv("TPU_FP8_STREAM_MATMUL_SITES", sites)
     assert fp8._fp8_stream_site_selected(prefix) is expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("rows,expect_fused", [(16, True), (32, True), (64, False)])
+def test_gated_mlp_streams_only_decode_rows(monkeypatch, rows, expect_fused):
+    calls = []
+
+    def fake_fused(x, w1, s1, w2, s2):
+        calls.append(x.shape)
+        return jnp.zeros((x.shape[0], w2.shape[1]), x.dtype)
+
+    monkeypatch.setattr(linear_common.fp8_stream, "fp8_stream_gated_mlp", fake_fused)
+    inter = 128
+    w1 = jnp.ones((_K, 2 * inter), jnp.float8_e4m3fn)
+    s1 = jnp.full((2 * inter,), 1e-3, jnp.float32)
+    w2 = jnp.ones((inter, _K), jnp.float8_e4m3fn)
+    s2 = jnp.full((_K,), 1e-3, jnp.float32)
+    out = linear_common._quantized_gated_mlp_jax(
+        jnp.ones((rows, _K), jnp.bfloat16), w1, s1, w2, s2
+    )
+    assert out.shape == (rows, _K)
+    assert bool(calls) is expect_fused

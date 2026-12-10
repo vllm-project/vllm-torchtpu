@@ -22,7 +22,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2, silu_and_mul_bf16
 from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.logger import init_logger
@@ -190,6 +190,62 @@ def quantized_matmul(
     x_2d = x.reshape(-1, x.shape[-1])
     out_2d = _get_quantized_matmul_op()(x_2d, w_q, w_s, w8a16_max_rows, stream_max_rows)
     return out_2d.reshape(orig_out_shape)
+
+
+def _quantized_gated_mlp_jax(
+    x: jax.Array, w1: jax.Array, s1: jax.Array, w2: jax.Array, s2: jax.Array
+) -> jax.Array:
+    """`down(SiluAndMul(gate_up(x)))` for per-channel FP8 linears: one
+    `fp8_stream_gated_mlp` call at decode row counts, XLA otherwise."""
+    if x.shape[0] <= fp8_stream.MAX_ROWS and fp8_stream.supports_gated_mlp(
+        x, w1, s1, w2, s2
+    ):
+        return fp8_stream.fp8_stream_gated_mlp(x, w1, s1, w2, s2)
+    h = xla_quantized_matmul(x, w1, s1)
+    inter = h.shape[1] // 2
+    return xla_quantized_matmul(silu_and_mul_bf16(h[:, :inter], h[:, inter:]), w2, s2)
+
+
+_quantized_gated_mlp_op: Callable | None = None
+
+
+def get_quantized_gated_mlp_op() -> Callable:
+    """The cached torch op; build it outside Dynamo (load time), it takes a Lock."""
+    global _quantized_gated_mlp_op
+    if _quantized_gated_mlp_op is not None:
+        return _quantized_gated_mlp_op
+    with _quantized_matmul_kernel_op_lock:
+        if _quantized_gated_mlp_op is not None:
+            return _quantized_gated_mlp_op
+        op = pallas.jax_op("pallas::quantized_gated_mlp", _quantized_gated_mlp_jax)
+
+        def _fake(x, w1, s1, w2, s2):
+            del w1, s1, s2
+            return torch.empty(x.shape[0], w2.shape[1], dtype=x.dtype, device=x.device)
+
+        op.register_fake(_fake)
+        _quantized_gated_mlp_op = op
+        return op
+
+
+def quantized_gated_mlp(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    s1: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+) -> torch.Tensor:
+    """Torch entry of `_quantized_gated_mlp_jax`: `w1` [k, 2 * inter] is the merged
+    gate|up weight and `w2` [inter, n] the down weight, both K-major FP8 with
+    1-D per-column scales. Returns the down projection before any all-reduce."""
+    op = _quantized_gated_mlp_op
+    if op is None:
+        raise RuntimeError(
+            "quantized_gated_mlp op not built: call get_quantized_gated_mlp_op() "
+            "at load"
+        )
+    x_2d = x.reshape(-1, x.shape[-1])
+    return op(x_2d, w1, s1, w2, s2).reshape(*x.shape[:-1], w2.shape[1])
 
 
 def _quantized_matmul_fp4_jax(

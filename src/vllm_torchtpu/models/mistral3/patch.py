@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral 3: cut the large-bucket residual all-reduces of the decoder layer.
+"""Mistral 3: cut the large-bucket residual all-reduces of the decoder layer,
+and fuse a weight-streaming FP8 MLP into one call.
 
 On a large token bucket each decoder layer's two residual all-reduces
 (`o_proj`, `down_proj`) are offloaded to the SparseCore while the TensorCore
@@ -45,16 +46,34 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import get_current_vllm_config
-from vllm.distributed import tensor_model_parallel_reduce_scatter
-from vllm.model_executor.models.mistral import MistralAttention, MistralDecoderLayer
+from vllm.distributed import (
+    tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
+)
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.models.mistral import (
+    MistralAttention,
+    MistralDecoderLayer,
+    MistralMLP,
+)
 
 from vllm_torchtpu import env_override, envs
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     ordered_after,
     register_ordered_after_op,
+)
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    get_quantized_gated_mlp_op,
+    quantized_gated_mlp,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 from vllm_torchtpu.logger import init_logger
@@ -104,10 +123,12 @@ def _use_chunked_overlap(layer: MistralDecoderLayer, hidden: torch.Tensor) -> bo
     # The FP8 linear method's own w8a16_max_rows is read from this same env var
     # (quantization/configs.py); a per-layer value would need reading here.
     w8a16_max_rows = envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
+    stream_max_rows = fp8_stream.MAX_ROWS if envs.TPU_FP8_STREAM_MATMUL_SITES else 0
     return (
         num_tokens % _NUM_CHUNKS == 0
         and chunk_rows * hidden.shape[-1] * hidden.element_size() >= min_bytes
         and not chunk_rows <= w8a16_max_rows < num_tokens
+        and not chunk_rows <= stream_max_rows < num_tokens
     )
 
 
@@ -129,6 +150,42 @@ def _attention_output(
         attn_scale = attn._get_llama_4_attn_scale(positions)
         q = (q * attn_scale).to(q.dtype)
     return attn.attn(q, k, v)
+
+
+def _streams_whole_mlp(mlp: MistralMLP) -> bool:
+    """Whether both MLP linears are weight-streaming FP8 sites
+    (TPU_FP8_STREAM_MATMUL_SITES) with K-major per-channel bf16-activation
+    weights, no W8A16 opt-in and no bias, so the MLP can run as one fused call."""
+    linears = (mlp.gate_up_proj, mlp.down_proj)
+    return (
+        isinstance(mlp.act_fn, SiluAndMul)
+        # A LoRA wrapper adds its delta in its own forward, which this path skips.
+        and isinstance(mlp.gate_up_proj, MergedColumnParallelLinear)
+        and isinstance(mlp.down_proj, RowParallelLinear)
+        and all(
+            getattr(linear.quant_method, "stream_max_rows", 0) > 0
+            and getattr(linear.quant_method, "w8a16_max_rows", 0) == 0
+            and linear.params_dtype == torch.bfloat16
+            and linear.bias is None
+            and not getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
+            and linear.weight_scale.dim() == 1
+            for linear in linears
+        )
+    )
+
+
+def _mlp_forward(mlp: MistralMLP, x: torch.Tensor) -> torch.Tensor:
+    """`MistralMLP.forward`, with the gate_up, SiluAndMul and down of a
+    weight-streaming MLP in one op (one weight stream at decode)."""
+    if not _streams_whole_mlp(mlp):
+        return mlp(x)
+    gate_up, down = mlp.gate_up_proj, mlp.down_proj
+    out = quantized_gated_mlp(
+        x, gate_up.weight, gate_up.weight_scale, down.weight, down.weight_scale
+    )
+    if down.reduce_results and down.tp_size > 1:
+        out = tensor_model_parallel_all_reduce(out)
+    return out
 
 
 def _chunked_forward(
@@ -172,7 +229,7 @@ def _chunked_forward(
         h, residuals[i] = layer.post_attention_layernorm(
             attn.o_proj(a)[0], residuals[i]
         )
-        outputs.append(layer.mlp(h))
+        outputs.append(_mlp_forward(layer.mlp, h))
     return torch.cat(outputs), torch.cat(residuals)
 
 
@@ -405,4 +462,10 @@ def maybe_patch_mistral3(model_config: ModelConfig | None = None) -> bool | None
         "Applied TPU patch: Mistral 3 sequence parallelism / chunked residual "
         "all-reduce overlap."
     )
+    if envs.TPU_FP8_STREAM_MATMUL_SITES:
+        get_quantized_gated_mlp_op()  # build now: Dynamo cannot trace its Lock
+        logger.info(
+            "Mistral 3: an MLP whose gate_up and down are both "
+            "TPU_FP8_STREAM_MATMUL_SITES runs as one fused weight-streaming call."
+        )
     return None

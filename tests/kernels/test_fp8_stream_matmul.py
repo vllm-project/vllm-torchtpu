@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.megablox.gmm_v2 import silu_and_mul_bf16
 from vllm_torchtpu.kernels.quantized_matmul import fp8_stream, util
 
 
@@ -75,3 +76,20 @@ def test_matches_xla_quantized_matmul(m, k, n):
     # The FP8 MXU accumulation is not float32-exact on either path; the
     # kernel must stay as close to the float64 product as XLA's fusion.
     assert err <= max(2 * ref_err, 1e-2), (err, ref_err)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("m", [1, 16, 32])
+@pytest.mark.parametrize("h,inter,n", [(12288, 3584, 12288), (512, 256, 384)])
+def test_gated_mlp_matches_unfused_streams(m, h, inter, n):
+    x, w1, s1 = _operands(m, h, 2 * inter, seed=m)
+    _, w2, s2 = _operands(m, inter, n, seed=m + 1)
+    out = jax.jit(fp8_stream.fp8_stream_gated_mlp)(x, w1, s1, w2, s2)
+    gate_up = jax.jit(fp8_stream.fp8_stream_matmul)(x, w1, s1)
+    act = silu_and_mul_bf16(gate_up[:, :inter], gate_up[:, inter:])
+    ref = jax.jit(fp8_stream.fp8_stream_matmul)(act, w2, s2)
+    assert out.shape == (m, n) and out.dtype == jnp.bfloat16
+    # Same arithmetic as the two calls; only the requantized activation may
+    # flip FP8 codes where the fused epilogue rounds differently.
+    err = np.abs(np.asarray(out, np.float32) - np.asarray(ref, np.float32)).max()
+    assert err <= 5e-2 * np.abs(np.asarray(ref, np.float32)).max()
