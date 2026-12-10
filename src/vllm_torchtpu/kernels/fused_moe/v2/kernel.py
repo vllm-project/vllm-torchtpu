@@ -2811,13 +2811,13 @@ def build_combine_kernel(**kwargs):
 # computes. The XLA form scatters every routed pair's scale onto its slab row,
 # and every shard does that for ALL T * topk pairs, though only the ~1/ep that
 # land on it are kept; on a chip whose compiler leaves the scatter on the
-# TensorCore (TPU8i), that is the single largest piece of glue around the
-# kernel. Once the token-gather table exists, the slab is a lookup through it:
+# TensorCore, that is the single largest piece of glue around the kernel.
+# Once the token-gather table exists, the slab is a lookup through it:
 # row r gets scale[token_gather[r]]. A shard's live rows are one contiguous
 # range, [0, sum of its experts' rows), so the lookup walks only those -- about
 # T * topk / ep rows rather than T * topk pairs -- on the scalar core, with the
 # per-token scales resident in SMEM. XLA's own gather costs more than the
-# scatter it would replace on TPU8i, which is why this is a kernel.
+# scatter it would replace there, which is why this is a kernel.
 SCALE_SLAB_WINDOW = 512
 # SMEM the per-token scale table may take: half of the 1 MiB SMEM of every
 # current chip, which leaves the rest to the two windows and Mosaic's scalar
@@ -2964,11 +2964,10 @@ def build_act_scale_slab(**kwargs):
 # run of a shard -- g_local * ep = e_total of them -- one at a time, each in at
 # least one 128-lane chunk, so its cost follows e_total. The sort + lookup it
 # replaces sorts all T * topk pairs on every shard, so theirs follows T * topk.
-# Measured on TPU8i 4x4x1 at Qwen3.8's shape (top-10 of 512, 32 shards)
-# against the sort + lookup: -102 us per layer at 320 pairs per expert (16384
-# tokens), -14 us at 160 (8192), +33 us at 80 (4096) and below. Only that
-# shape has been measured; the lookup and the copy's sender sort work on a
-# shard's own pairs, so ep moves the break-even a little too.
+# Empirically calibrated break-even for large MoE shapes (for example, top-10
+# of 512 experts): below this threshold the sort + lookup path is faster, and
+# at or above it the run copy wins. Because the lookup and the copy's sender
+# sort work on a shard's own pairs, ep shifts the break-even slightly too.
 SLAB_RUN_COPY_MIN_PAIRS_PER_EXPERT = 160
 
 

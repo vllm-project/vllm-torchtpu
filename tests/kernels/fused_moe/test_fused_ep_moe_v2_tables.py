@@ -463,7 +463,7 @@ def test_slab_scatter_set_builds_the_add_tables(
         ("TPU_8T", False),  # 2 x 16
         ("TPU_V6E", False),  # 2 x 16
         ("TPU_V5P", False),  # 4 x 16: four SparseCores, all full
-        ("TPU_8I", True),  # 1 x 4: the scatters stay on the TensorCore
+        ("TPU_8I", True),  # <= 4 SparseCore subcores: scatters stay on TensorCore
         ("TPU_V5E", False),  # no SparseCore: the set is unmeasured, keep the add
     ],
 )
@@ -476,7 +476,7 @@ def test_slab_tables_follow_the_sparse_core(chip, on_tensorcore):
 @pytest.mark.parametrize(
     "smem,tokens,fits",
     [
-        (None, 131072, True),  # TPU8i's record: 1 MiB, so the full 512 KiB
+        (None, 131072, True),  # 1 MiB chip SMEM record -> 512 KiB budget
         (None, 131073, False),
         (512 * 1024, 65536, True),  # half the SMEM, so half the budget
         (512 * 1024, 65537, False),
@@ -655,9 +655,9 @@ def test_slab_run_copy_pays_at_qwen38s_measured_steps(tokens, pays):
 @pytest.mark.parametrize(
     "t_local,vmem,fits",
     [
-        (256, None, True),  # Qwen3.8's 8,192-token step on TPU8i
-        (512, None, True),  # and its 16,384-token step
-        (1 << 16, None, False),  # ~2M tokens: past TPU8i's VMEM budget
+        (256, None, True),  # 8,192-token step at EP=32
+        (512, None, True),  # 16,384-token step at EP=32
+        (1 << 16, None, False),  # ~2M tokens: exceeds chip VMEM budget
         (512, 1 << 20, False),  # the 16,384-token step on a 1 MiB VMEM
     ],
 )
@@ -926,8 +926,7 @@ def test_steps_below_the_cutoff_never_ask_the_gate():
 @pytest.mark.parametrize(
     "chip,expert,weight_format,taller",
     [
-        # 192 MiB of VMEM: Qwen3.8's FP8 expert keeps its three weight slots
-        # (prefetch distance 2) at 256 rows.
+        # Fits with three weight slots (prefetch distance 2) at 256 rows.
         ("TPU_8I", (16, 8192, 2048), "fp8", True),
         # A wider expert drops to two slots at 256 rows.
         ("TPU_8I", (16, 8192, 2304), "fp8", False),
