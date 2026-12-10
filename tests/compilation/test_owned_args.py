@@ -46,11 +46,18 @@ def test_owned_alias_reaches_an_in_place_program():
     assert out.tolist() == [101, 10, 202, 20]
 
 
-@pytest.mark.tpu_test
-def test_owned_alias_compiled_writes_stamped_buffer(device):
-    """Compiled path: the first call (as in precompile) passes an unstamped
-    buffer; a later mark_dynamic buffer of the same shape is updated in place,
-    returned, and does not compile again."""
+# The compiled-path tests open the TPU, so each runs in a spawned child: a
+# device held by the pytest process would lock out every later test in the
+# same session that starts an engine process.
+def _tpu_device() -> torch.device:
+    pytest.importorskip("torch_tpu")
+    return torch.device("tpu")
+
+
+def _verify_compiled_writes_stamped_buffer() -> None:
+    """Child-process body of
+    `test_owned_alias_compiled_writes_stamped_buffer`."""
+    device = _tpu_device()
     x_np = np.array([-1, 10, -1, 20, -1, 30], dtype=np.int32)
     cur_np = np.array([0, 2, 1, 3, 4, 5], dtype=np.int64)
     pre_np = np.array([1, 0, -1, -1, -1, -1], dtype=np.int64)
@@ -79,10 +86,19 @@ def test_owned_alias_compiled_writes_stamped_buffer(device):
 
 
 @pytest.mark.tpu_test
-def test_owned_alias_compiled_copies_stamped_view(device):
-    """Compiled path: a stamped view is passed as a buffer of its own
-    (`fresh_buffer`), so the program writes the copy and never the view's
-    larger base buffer."""
+@pytest.mark.spawns_tpu_workers
+def test_owned_alias_compiled_writes_stamped_buffer():
+    """Compiled path: the first call (as in precompile) passes an unstamped
+    buffer; a later mark_dynamic buffer of the same shape is updated in place,
+    returned, and does not compile again."""
+    from tests.distributed.tpu_test_utils import run_in_isolated_process
+
+    run_in_isolated_process(_verify_compiled_writes_stamped_buffer, timeout=300)
+
+
+def _verify_compiled_copies_stamped_view() -> None:
+    """Child-process body of `test_owned_alias_compiled_copies_stamped_view`."""
+    device = _tpu_device()
     big_np = np.array([7, -1, 10, -1, 20, -1, 30, 7], dtype=np.int32)
     cur_np = np.array([0, 2, 1, 3, 4, 5], dtype=np.int64)
     pre_np = np.array([1, 0, -1, -1, -1, -1], dtype=np.int64)
@@ -104,6 +120,17 @@ def test_owned_alias_compiled_copies_stamped_view(device):
     assert out.shape == view.shape and out.is_contiguous()
     np.testing.assert_array_equal(out.cpu().numpy(), ref)
     np.testing.assert_array_equal(big.cpu().numpy(), big_np)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_owned_alias_compiled_copies_stamped_view():
+    """Compiled path: a stamped view is passed as a buffer of its own
+    (`fresh_buffer`), so the program writes the copy and never the view's
+    larger base buffer."""
+    from tests.distributed.tpu_test_utils import run_in_isolated_process
+
+    run_in_isolated_process(_verify_compiled_copies_stamped_view, timeout=300)
 
 
 def test_static_shape_args_owned_passes_stamp_free_owned_args():
