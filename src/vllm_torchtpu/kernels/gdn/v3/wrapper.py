@@ -25,6 +25,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     compute_gdn,
     compute_kda,
     config,
+    decode,
     memory_ref,
     metadata,
     tiling,
@@ -449,7 +450,9 @@ def fused_conv1d_gdn(
         kernel_conv_weight_dtype: Dtype conv_weight and conv_bias are cast to
             before the kernel.
         decode_tile_size: Tile size along sequence dimension for decode sequences.
-            Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
+            Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set, and by
+            single-token decode that `decode.supports`, which streams states
+            through `decode.call_decode_kernel` instead of tiles.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
             sequences. Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
 
@@ -726,6 +729,23 @@ def fused_conv1d_gdn(
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
         )
+
+        if mode == config.GDNMode.BATCHED and in_act is None and decode.supports(cfg):
+            return decode.call_decode_kernel(
+                qkv,
+                b,
+                a,
+                in_states,
+                weights,
+                decode.compute_decode_metadata(
+                    seq_lens=seq_lens,
+                    query_start_loc=query_start_loc,
+                    read_offsets=read_offsets,
+                    end_seq=distribution[0],
+                    ckpt_indices=ckpt_indices,
+                ),
+                cfg,
+            )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.

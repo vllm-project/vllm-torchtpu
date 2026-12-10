@@ -40,6 +40,30 @@ def granule_view(
     return ref.bitcast(jnp.uint32).reshape(*leading_shape, -1, 1, width)
 
 
+def state_granule_width(ref: jax.Ref, is_shared: bool) -> int:
+    """Number of 32-bit words per DMA granule (see `granule_view`).
+
+    fp32 VMEM is tiled (8, 128), and Mosaic only reshapes a VMEM ref if
+    its last (lane) axis stays intact. That gives three cases:
+
+      * Unified pool: 128 words (one lane row). Region offsets are in lane
+        rows, and `ref` is the KV pool, not the state. The wrapper requires
+        d_v == 128 for the unified pool.
+      * Dense, last axis of exactly 128 words: one row per granule.
+      * Dense, last axis > 128 words: the whole row, since one row already
+        spans several tiles. This covers an fp32 recurrent state with
+        d_v > 128 (e.g. OLMo 3.5's 512) and the fp32 conv state of every
+        dense model, whose last axis is the conv width (q + k + v channels).
+        The wrapper rejects a bf16 recurrent state with d_v > 128.
+    """
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    if is_shared:
+        return num_lanes
+    if ref.shape[-1] > num_lanes:
+        return ref.shape[-1]
+    return num_lanes
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class ConvWeightsRef:
@@ -295,27 +319,8 @@ class _GranuleStateRef(BaseBufferedRef):
     offset: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     def _granule_width(self, ref: jax.Ref) -> int:
-        """Number of 32-bit words per DMA granule (see `granule_view`).
-
-        fp32 VMEM is tiled (8, 128), and Mosaic only reshapes a VMEM ref if
-        its last (lane) axis stays intact. That gives three cases:
-
-          * Unified pool: 128 words (one lane row). Region offsets are in lane
-            rows, and `ref` is the KV pool, not the state. The wrapper requires
-            d_v == 128 for the unified pool.
-          * Dense, last axis of exactly 128 words: one row per granule.
-          * Dense, last axis > 128 words: the whole row, since one row already
-            spans several tiles. This covers an fp32 recurrent state with
-            d_v > 128 (e.g. OLMo 3.5's 512) and the fp32 conv state of every
-            dense model, whose last axis is the conv width (q + k + v channels).
-            The wrapper rejects a bf16 recurrent state with d_v > 128.
-        """
-        num_lanes = pltpu.get_tpu_info().num_lanes
-        if self.cfg.is_shared:
-            return num_lanes
-        if ref.shape[-1] > num_lanes:
-            return ref.shape[-1]
-        return num_lanes
+        """Number of 32-bit words per DMA granule; see `state_granule_width`."""
+        return state_granule_width(ref, self.cfg.is_shared)
 
     def _ckpt_state_idx(self, s_idx, ckpt):
         """Source block holding checkpoint `ckpt` of sequence `s_idx`.

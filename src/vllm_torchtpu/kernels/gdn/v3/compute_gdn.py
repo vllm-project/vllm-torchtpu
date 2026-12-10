@@ -14,6 +14,7 @@
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import config
 
@@ -511,3 +512,62 @@ def recurrent_gdn(
             state_list.append(state)
 
     return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+
+
+def recurrent_gdn_decode_seq(
+    has_init: jax.Array,
+    q: jax.Array,  # [n_kq, 1, d_k]
+    k: jax.Array,  # [n_kq, 1, d_k]
+    v: jax.Array,  # [n_v, 1, d_v]
+    b: jax.Array,  # [1, aligned_n_v]
+    a: jax.Array,  # [1, aligned_n_v]
+    recurrent_in_ref: jax.Ref,  # [n_v, d_k // packing, d_v] uint32
+    recurrent_out_ref: jax.Ref,  # [n_v, d_k // packing, d_v] uint32
+    a_log: jax.Array,  # [1, aligned_n_v]
+    dt_bias: jax.Array,  # [1, aligned_n_v]
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """One decode token of one sequence: `recurrent_gdn` with chunk == window == 1
+    and one real token, so nothing is masked.
+
+    Each value head's state is loaded, decayed, projected, updated and stored
+    on its own, so it stays in registers. Returns the output, [n_v, d_v].
+    """
+    compute = cfg.dtypes.compute
+    q_c = l2_norm(q.astype(compute)) * cfg.kq_head_dim**-0.5
+    k_c = l2_norm(k.astype(compute))
+    v_c = v.astype(compute)
+    beta = jax.nn.sigmoid(b.astype(compute))
+    gating = jnp.exp(
+        -jnp.exp(a_log.astype(compute))
+        * jax.nn.softplus(a.astype(compute) + dt_bias.astype(compute))
+    )
+    qk_dot = jnp.sum(
+        q_c.astype(jnp.float32) * k_c.astype(jnp.float32), axis=-1, keepdims=True
+    )  # [n_kq, 1, 1]
+    dims = (((2,), (1,)), ((0,), (0,)))
+
+    out_rows = []
+    for kh in range(cfg.num_kq_heads):
+        k_row, q_row = k_c[kh], q_c[kh]  # [1, d_k]
+        kq = jnp.concat([k_row, q_row], axis=0)[None]  # [1, 2, d_k]
+        # k as a column, broadcast along d_v.
+        k_col = jnp.broadcast_to(k_row, (cfg.v_head_dim, cfg.kq_head_dim)).T
+        for j in range(cfg.v_per_kq_head):
+            h = kh * cfg.v_per_kq_head + j
+            state = pltpu.bitcast(recurrent_in_ref[h], cfg.dtypes.recurrent_state)
+            state = jnp.where(has_init, state.astype(jnp.float32), 0)
+            state_updated = state * gating[:, h : h + 1]
+            kq_proj = jax.lax.dot_general(
+                kq,
+                state_updated[None],
+                dimension_numbers=dims,
+                preferred_element_type=jnp.float32,
+            ).astype(compute)[0]  # [2, d_v]
+            v_new = beta[:, h : h + 1] * (v_c[h] - kq_proj[:1])
+            out_rows.append((kq_proj[1:] + qk_dot[kh] * v_new).astype(compute))
+            state = state_updated + k_col * v_new
+            recurrent_out_ref[h] = pltpu.bitcast(
+                state.astype(cfg.dtypes.recurrent_state), jnp.uint32
+            )
+    return jnp.concat(out_rows, axis=0)
