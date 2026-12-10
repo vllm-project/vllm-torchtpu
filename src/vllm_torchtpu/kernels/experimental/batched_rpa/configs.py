@@ -244,7 +244,10 @@ def worst_case_schedule_chunks(cfgs: "RpaConfigs") -> int:
     (NEW_TOKENS_ONLY), which visits only the blocks of the sequence's new
     tokens (under context parallelism those are global positions, so they
     can span more blocks than the rank-local block table holds), and except
-    under a sliding window, which bounds the blocks of every q block."""
+    under a causal sliding window, which bounds the blocks of every q block.
+    A non-causal window bounds only the first of them: a non-causal q block
+    visits every KV block from its window's start to the sequence's end
+    (schedule.py's get_end_k_idx), so it counts the whole block table."""
     # A sequence without new tokens has no q block (schedule.py's seq_loop),
     # so a call of total_q_tokens tokens has at most that many sequences
     # with one, whatever num_seqs its bucket pads to.
