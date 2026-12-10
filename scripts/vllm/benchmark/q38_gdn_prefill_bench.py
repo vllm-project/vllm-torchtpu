@@ -20,8 +20,9 @@ reverse order), so a variant's spread over rounds gives the A-A spread.
 Numerics: each variant's final states and last output after the K chained calls
 against the first variant's (bit-equal share, max |diff|, relative L2), and on a parity
 case (two sequences of --parity-tokens, one resuming from a state, one fresh, partial
-last tiles) against a token-by-token f32 reference, as the largest ratio to the kernel tests'
-tolerances (rtol = atol = 2e-2 output and conv state, 3e-2 recurrent).
+last tiles) against a token-by-token f32 reference, as the largest ratio to the kernel
+tests' tolerances (rtol = atol = 2e-2 output and conv state, 3e-2 recurrent). --profile
+DIR adds each variant's kernel device time per call from a trace of two loops.
 
     python scripts/vllm/benchmark/q38_gdn_prefill_bench.py --out /tmp/q38gdn \
         --variant base --variant stack:VLLM_TPU_GDN_PREFILL_TINV_MODE=doubling,...
@@ -237,6 +238,40 @@ def compare(a, b):
     )
 
 
+def device_times(path, match="fused_conv1d_gdn"):
+    """Per-call device time of the kernel op and the other ops of the program,
+    from the trace's TensorCore "XLA Ops" lines."""
+    import glob
+
+    from jax.profiler import ProfileData
+
+    files = sorted(glob.glob(os.path.join(path, "**", "*.xplane.pb"), recursive=True))
+    if not files:
+        return {"error": "no xplane"}
+    prof = ProfileData.from_file(files[0])
+    kernel, other = [], {}
+    for plane in prof.planes:
+        if not plane.name.startswith("/device:TPU:") or "SparseCore" in plane.name:
+            continue
+        for ln in plane.lines:
+            if ln.name != "XLA Ops":
+                continue
+            for e in ln.events:
+                name = e.name.split(" = ")[0].lstrip("%")
+                if name.startswith(match):
+                    kernel.append(e.duration_ns / 1e3)
+                else:
+                    other[name] = other.get(name, 0.0) + e.duration_ns / 1e3
+    top = sorted(other.items(), key=lambda kv: -kv[1])[:6]
+    return dict(
+        kernel_calls=len(kernel),
+        kernel_us_median=statistics.median(kernel) if kernel else None,
+        kernel_us_min=min(kernel) if kernel else None,
+        other_us_total=round(sum(other.values()), 1),
+        other_top=[(k, round(v, 1)) for k, v in top],
+    )
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True)
@@ -366,8 +401,13 @@ def main():
     if args.profile:
         for t in tags:
             d = os.path.join(args.profile, t)
-            with jax.profiler.trace(d):
-                time_loop(fns[t])
+            cs, rs = jnp.copy(case["conv_state"]), jnp.copy(case["rec_state"])
+            jax.block_until_ready(fns[t](cs, rs))
+            jax.profiler.start_trace(d)
+            for _ in range(2):
+                jax.block_until_ready(fns[t](cs, rs))
+            jax.profiler.stop_trace()
+            emit(dict(tag=t, device=device_times(d)))
     print("Q38GDN_BENCH_DONE", flush=True)
 
 
