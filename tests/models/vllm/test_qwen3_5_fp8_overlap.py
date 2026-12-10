@@ -1106,12 +1106,7 @@ class _FakeLinearAttn(nn.Module):
 
 
 class _FakeFullAttn(nn.Module):
-    """Fake full attention module consuming hidden_states and positions.
-
-    Positions are reduced, not broadcast against the hidden rows: a broadcast
-    would unify the two token-count symbols in every trace and hide a model
-    that unifies them in only some traces.
-    """
+    """Fake full attention module consuming hidden_states and positions."""
 
     def __init__(self, d: int) -> None:
         """Initialize weight parameter."""
@@ -1121,8 +1116,10 @@ class _FakeFullAttn(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
-        """Combine projected hidden states with a positions-derived scalar."""
-        return (hidden_states @ self.w) + positions.sum().to(hidden_states.dtype)
+        """Add (3, N) positions to the projected rows, as mrope rotary does."""
+        return (hidden_states @ self.w) + positions.sum(0).unsqueeze(-1).to(
+            hidden_states.dtype
+        )
 
 
 class _FakeMLP(nn.Module):
@@ -1238,16 +1235,21 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
         captured.append((gm, split_gm, outputs))
         return gm
 
+    # Compiled as serving compiles it, forward with (3, N) positions. Dynamo
+    # names each token symbol after its argument, and the names decide which
+    # symbol survives unification. Serving keeps the positions symbol, which
+    # the traces first use at different layers unless both run the layer-0
+    # check.
     compiled = torch.compile(
-        model, backend=custom_backend, fullgraph=True, dynamic=False
+        model.forward, backend=custom_backend, fullgraph=True, dynamic=False
     )
 
     cache_dir = str(tmp_path / "aot_cache")
     with shape_variants.warmup() as session:
         ids_small = torch.randint(0, vocab_size, (small_tokens,), dtype=torch.int64)
-        pos_small = torch.arange(small_tokens, dtype=torch.int32)
+        pos_small = torch.arange(small_tokens, dtype=torch.int32).repeat(3, 1)
         mark_dynamic(ids_small, 0)
-        mark_dynamic(pos_small, 0)
+        mark_dynamic(pos_small, 1)
         out_small = compiled(ids_small, pos_small)
         assert out_small.shape == (small_tokens, d)
 
@@ -1266,12 +1268,12 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
 
         reset_dynamo()
         compiled2 = torch.compile(
-            model, backend=custom_backend, fullgraph=True, dynamic=False
+            model.forward, backend=custom_backend, fullgraph=True, dynamic=False
         )
         ids_large = torch.randint(0, vocab_size, (large_tokens,), dtype=torch.int64)
-        pos_large = torch.arange(large_tokens, dtype=torch.int32)
+        pos_large = torch.arange(large_tokens, dtype=torch.int32).repeat(3, 1)
         mark_dynamic(ids_large, 0)
-        mark_dynamic(pos_large, 0)
+        mark_dynamic(pos_large, 1)
         out_large = compiled2(ids_large, pos_large)
         assert out_large.shape == (large_tokens, d)
 
