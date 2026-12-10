@@ -7001,6 +7001,11 @@ class TPUModelRunner(GPUModelRunner):
                     self.max_num_reqs, self.num_reqs_max_model_len
                 ),
             ),
+            draft_probs=(
+                self.drafter.probabilistic_hbm_reserve_bytes()
+                if isinstance(self.drafter, DSparkProposer)
+                else 0
+            ),
         )
 
     def _initialize_pallas_kernels(self):

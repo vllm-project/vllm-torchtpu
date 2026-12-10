@@ -323,6 +323,29 @@ class DSparkProposer(DFlashProposer):
             self._record_draft_probs(chunk, draft_probs)
         return draft_tokens_chunk
 
+    def probabilistic_hbm_reserve_bytes(self) -> int:
+        """HBM probabilistic drafting allocates that profile_run, which never
+        drafts, does not see; 0 for greedy drafting.
+
+        Counted at the largest draft bucket: one chunk's q `[rows, K, vocab]`
+        and its noise `[K, rows, vocab]`, plus the q a verify chunk gathers,
+        `[padded_logits_length, vocab]` at the longest verify bucket (as
+        `TPUModelRunner._precompile_rejection_sampler` sweeps). All float32.
+        """
+        if not self.probabilistic:
+            return 0
+        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+        runner = self.runner
+        K = self.speculative_config.num_speculative_tokens
+        rows = max(self.draft_forward_buckets()) // self.block_size
+        paddings = runner.num_tokens_paddings
+        verify_rows = _get_padded_token_len(
+            paddings, min(runner.max_num_reqs * (K + 1), paddings[-1])
+        )
+        vocab_size = self.vllm_config.model_config.get_vocab_size()
+        return torch.float32.itemsize * vocab_size * (2 * rows * K + verify_rows)
+
     def _draft_sampling_inputs(
         self, rows: int, chunk: DraftChunkInputs | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
