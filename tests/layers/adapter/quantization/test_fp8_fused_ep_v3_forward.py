@@ -155,6 +155,194 @@ def _layer(sequence_parallel_flag):
     )
 
 
+# The DP4 x TP2 decode leg of the entry p01-dp4tp2-4p3d-c600.yaml: fused EP v3,
+# tpu_collectives.small_all_reduce on, padded-row skipping, and in this tree a
+# sequence-parallel row threshold of 0, so every step is sliced over TP and the
+# step gate (32 rows per rank at this layout) decides the MoE path per bucket.
+DP4_TP2_EP_RANKS = tuple(range(8))
+DP4_TP2_DP_RANKS = (1, 3, 5, 7)
+DP4_TP2_TP_RANKS = (4, 5)
+# The leg's compile sizes up to 128 tokens, as rows per rank of a sliced step.
+DP4_TP2_ROWS_PER_RANK = (4, 8, 12, 16, 24, 32, 36, 40, 48, 56, 64)
+
+
+class _Group:
+    """A model-parallel group whose collectives give the real ones' shapes: an
+    all-gather stacks the ranks' blocks, a reduce-scatter sums them. Its
+    all-reduce takes the TPU communicator's route through the small
+    collectives (``TpuDeviceCommunicator.all_reduce``)."""
+
+    def __init__(self, ranks):
+        self.ranks = list(ranks)
+        self.world_size = len(self.ranks)
+
+    def all_gather(self, x, dim=0):
+        return torch.cat([x] * self.world_size, dim=dim)
+
+    def reduce_scatter(self, x, dim=0):
+        return torch.stack(x.chunk(self.world_size, dim=dim)).sum(0)
+
+    def all_reduce(self, x):
+        return small_all_reduce_op.all_reduce_or(x, self.ranks, lambda t: t * 1)
+
+
+def _read(t, out):
+    """A zero that reads ``t``, added to ``out``: what a kernel operand or a
+    retained buffer contributes to a graph's inputs."""
+    value = t.reshape(-1)[0].to(out.dtype)
+    return out + (value - value)
+
+
+def _not_at_this_layout(*_args):
+    raise AssertionError("a small-collectives kernel ran at DP4 x TP2")
+
+
+@pytest.fixture
+def dp4_tp2_leg(monkeypatch):
+    """The FP8 method's forward on that leg, as the loaders and prebuilds leave
+    it, with only the kernels, the router and the collectives standing in:
+    each stand-in reads every tensor the real one takes. Returns
+    (method, layer, step), where step runs the attention output projection's
+    TP all-reduce and the MoE layer, the parts of one compiled piece that can
+    read the small collectives' rank buffer."""
+    import vllm.distributed.parallel_state as parallel_state
+
+    from vllm_torchtpu.distributed import pcp, tpu_communicator
+
+    for name, value in (
+        ("USE_MOE_FUSED_EP_KERNEL", True),
+        ("TPU_MOE_SKIP_PADDED_TOKENS", True),
+        ("TPU_MOE_SEQUENCE_PARALLEL", True),
+    ):
+        monkeypatch.setitem(vars(envs), name, value)
+    monkeypatch.setattr(sequence_parallel, "parallel_layout", lambda *_a: (4, 2))
+    monkeypatch.setattr(sequence_parallel, "_ACTIVE", True)
+
+    def kernel(*operands):
+        out = operands[0] * 1
+        for operand in operands[1:]:
+            out = _read(operand, out)
+        return out
+
+    for name, value in (
+        ("_OP", kernel),
+        ("_TP_SIZE", 2),
+        ("_EP_SIZE", 8),
+        ("_SKIP_PADDED_TOKENS", True),
+        ("_RANK_BUFFER", torch.tensor([5], dtype=torch.int32)),
+        ("_EXPERT_ORDER", torch.tensor([1, 0, 3, 2, 5, 4, 7, 6])),
+    ):
+        monkeypatch.setattr(fused_moe_ep_v3, name, value)
+    for name, value in (
+        ("_RANK", torch.tensor([5], dtype=torch.int32)),
+        ("_MESH_RANKS", DP4_TP2_EP_RANKS),
+        ("_CORES", 8),
+        ("_DP_COMBINE", False),
+        ("_AR_OP", _not_at_this_layout),
+        ("_RS_OP", _not_at_this_layout),
+    ):
+        monkeypatch.setattr(small_all_reduce_op, name, value)
+    ep, dp, tp = (
+        _Group(DP4_TP2_EP_RANKS),
+        _Group(DP4_TP2_DP_RANKS),
+        _Group(DP4_TP2_TP_RANKS),
+    )
+    monkeypatch.setattr(tpu_communicator, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(tpu_communicator, "get_dp_group", lambda: dp)
+    monkeypatch.setattr(tpu_communicator, "get_tp_group", lambda: tp)
+    communicator = object.__new__(tpu_communicator.TpuDeviceCommunicator)
+    coordinator = SimpleNamespace(
+        dispatch_router_logits=communicator.dispatch_router_logits,
+        combine=communicator.combine,
+    )
+    monkeypatch.setattr(parallel_state, "get_ep_group", lambda: coordinator)
+    monkeypatch.setattr(parallel_state, "get_dp_group", lambda: dp)
+    monkeypatch.setattr(pcp, "get_pcp_group", lambda: None)
+
+    def route(layer, x, logits):
+        weights, ids = torch.topk(logits.float(), 2)
+        return weights.softmax(-1), ids.to(torch.int32)
+
+    def grouped(**kwargs):
+        out = kwargs["hidden_states"] * 1
+        for name in ("w1", "w2", "w1_scale", "w2_scale", "topk_weights", "topk_ids"):
+            out = _read(kwargs[name], out)
+        return _read(kwargs["experts_start"], out)
+
+    monkeypatch.setattr(fp8.moe_routing, "route", route)
+    monkeypatch.setattr(fp8, "fused_moe_gmm", grouped)
+    method = object.__new__(fp8.VllmFp8MoEMethodTPU)
+    method._tpu_activation_str = "silu"
+    method._tpu_fused_ep_eligible = True
+    method._use_adaptive_fused_moe = False
+    method._moe_lowtok_scores_op = None
+    method._gmm_primary_experts = None
+    layer = _layer(True)
+    padding = token_padding.TokenPaddingState.create(512, "cpu")
+
+    def step(h, x, logits):
+        h = tp.all_reduce(h)
+        return h, method.apply_monolithic(layer, x, logits)
+
+    with token_padding.use_padding_state(padding):
+        yield method, layer, step
+
+
+def test_dp4_tp2_warmup_buckets_hand_over_with_the_small_collectives_armed(
+    dp4_tp2_leg,
+):
+    """At DP4 x TP2 with the small collectives armed, a bucket of fewer than
+    32 rows per rank takes vLLM's dispatch and combine and a larger one fused
+    EP v3, so the warmup traces each side once and hands buckets between the
+    two traces. It does so only if both traces lift the same buffers: the
+    fused side reads the small collectives' rank buffer (``retain``), and at
+    this layout neither the EP combine nor the TP all-reduce does, so the
+    other side must read it too. Each bucket is traced by Dynamo inside the
+    warmup and the warmup's own hand-over check takes the other side's graph."""
+    import torch._dynamo
+
+    from vllm_torchtpu.compilation import shape_variants
+
+    _, _, step = dp4_tp2_leg
+    graphs = []
+
+    def capture(graph, example_inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(step, backend=capture, fullgraph=True)
+        with shape_variants.warmup():
+            for rows in DP4_TP2_ROWS_PER_RANK:
+                h = torch.zeros(rows, 8, dtype=torch.bfloat16)
+                x = torch.zeros(rows, 8, dtype=torch.bfloat16)
+                logits = torch.zeros(rows, 8)
+                for t in (h, x, logits):
+                    torch._dynamo.maybe_mark_dynamic(t, 0)
+                compiled(h, x, logits)
+    finally:
+        torch._dynamo.reset()
+
+    def ops(graph):
+        return {
+            getattr(node.target, "__name__", str(node.target))
+            for node in graph.graph.nodes
+            if node.op in ("call_function", "call_method")
+        }
+
+    # One trace per side of the step gate: the fused kernel reorders the
+    # experts' logits, the other side gathers the rows over the EP group.
+    assert len(graphs) == 2, [sorted(ops(g)) for g in graphs]
+    assert ["index_select" in ops(g) for g in graphs] == [False, True]
+    assert ["cat" in ops(g) for g in graphs] == [True, False]
+    session = shape_variants.BucketExecutables()
+    session.put(None, "piece", graphs[0], graphs[0].forward)
+    assert session.get(None, "piece", graphs[1]) is not None
+    session.put(None, "piece", graphs[1], graphs[1].forward)
+    assert session.get(None, "piece", graphs[0]) is not None
+
+
 def test_the_fused_kernel_graph_keeps_the_copy_tables(monkeypatch, v3):
     """A layer with few-token copy tables: its other compiled shapes take the
     scores op, which reads the four tables, so a fused-kernel step's graph

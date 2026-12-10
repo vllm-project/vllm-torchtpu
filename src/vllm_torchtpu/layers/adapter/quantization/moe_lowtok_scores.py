@@ -58,6 +58,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
 )
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    _get_topk_weights_dtype,
     fused_moe_func,
     resolve_onehot_permute_threshold,
     set_lowtok_max_tokens,
@@ -298,13 +299,11 @@ def _moe_scores_fn(
     """The scores op's body. Above the row cap the grouped fallback bounds the
     layer's local slots at ``owned`` for the copy-aware op, else at
     ``num_primary_experts`` (``expert_placement.primary_experts``). The
-    kernel's routing weights are float32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32
-    and in x's dtype otherwise, the dtype fused_moe_func gives its top-k
-    weights."""
+    kernel's routing weights take fused_moe_gmm's top-k weight dtype (float32
+    under TPU_MOE_TOPK_WEIGHTS_FLOAT32, else x's dtype), the rule
+    fused_moe_func applies to its top-k weights."""
     if x.shape[0] <= _ARMED_MAX_TOKENS:
-        topk_weights_dtype = (
-            jnp.float32 if envs.TPU_MOE_TOPK_WEIGHTS_FLOAT32 else x.dtype
-        )
+        topk_weights_dtype = _get_topk_weights_dtype(x.dtype)
         if has_copies:
             return moe_lowtok(
                 x,
