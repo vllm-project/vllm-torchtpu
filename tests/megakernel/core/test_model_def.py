@@ -1403,9 +1403,14 @@ def test_derive_and_registry_edge_cases(isolated_model_registry):
     play = _PinnedGateModel.pool_layout(g_sig, R=8)
     gdn_inst = derive.instantiate_spec_module(gdn, pool_layout=play, g=g_sig)
     assert isinstance(gdn_inst, GDNModule) and gdn_inst.pool_layout is play
+    # The default silu gate forwards the pool layout too.
+    g_silu = dataclasses.replace(g_sig, gdn_gate="silu")
+    gdn_silu = derive.instantiate_spec_module(gdn, pool_layout=play, g=g_silu)
+    assert isinstance(gdn_silu, GDNModule) and gdn_silu.pool_layout is play
 
-    # Top-level keys beat text_config and Mapping None does not hide them;
-    # custom FromHF gdn_gate wins over default gdn_gate; invalid rope_partial fails.
+    # Top-level keys beat text_config; a top-level None does not hide a
+    # text_config value; custom FromHF gdn_gate wins over default gdn_gate;
+    # invalid rope_partial fails.
     class _CustomKeysModel(ModelDef):
         geometry = base_geom
         schedule = Schedule(
@@ -1430,6 +1435,16 @@ def test_derive_and_registry_edge_cases(isolated_model_registry):
         8,
         "sigmoid",
     )
+    # A top-level None doesn't hide a text_config value in the merged config
+    # that `hf_config_for_geometry` returns.
+    none_top = {
+        **base_cfg,
+        "vocab_size": None,
+        "text_config": {**base_cfg, "vocab_size": 64000},
+    }
+    g_none = _CustomKeysModel.derive_geometry(none_top)
+    out_cfg = derive.hf_config_for_geometry(_CustomKeysModel, g_none, none_top)
+    assert out_cfg["vocab_size"] == 64000
     with pytest.raises(MegakernelConfigError, match="ROT"):
         _CustomKeysModel.derive_geometry({**base_cfg, "custom_rot": 0.0})
 
