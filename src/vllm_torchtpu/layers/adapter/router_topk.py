@@ -23,6 +23,7 @@ from torch_tpu._internal import pallas
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.router_topk import (
+    router_select_routed,
     router_topk,
     router_topk_biased,
     router_topk_values,
@@ -52,6 +53,10 @@ def _fake_router_topk_biased(scores: torch.Tensor, bias: torch.Tensor, topk: int
 
 _op_biased = pallas.jax_op("pallas::moe_router_topk_biased", router_topk_biased)
 _op_biased.register_fake(_fake_router_topk_biased)
+
+
+_op_routed = pallas.jax_op("pallas::moe_router_select_routed", router_select_routed)
+_op_routed.register_fake(lambda x, gate, bias, topk: _fake_router_topk(x, topk))
 
 
 # Read at import, outside the compiled forward (as moe_routing._ROUTER_TOPK).
@@ -102,3 +107,12 @@ def rowmax_select_values(
             f" {values.shape}"
         )
     return _values_op(scores.float(), values.float(), topk)
+
+
+def rowmax_select_routed(
+    x: torch.Tensor, gate: torch.Tensor, bias: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`rowmax_select_values` of ``sigmoid(x @ gate.T) + bias`` returning the
+    unbiased scores, with the router matmul in the same kernel
+    (TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS)."""
+    return _op_routed(x, gate, bias.float().reshape(-1), topk)

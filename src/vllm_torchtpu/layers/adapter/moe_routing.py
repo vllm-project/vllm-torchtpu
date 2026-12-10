@@ -17,9 +17,11 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.router_topk import ROUTED_MAX_ROWS
 from vllm_torchtpu.layers.adapter.router_topk import (
     rowmax_select,
     rowmax_select_biased,
+    rowmax_select_routed,
     rowmax_select_values,
 )
 from vllm_torchtpu.logger import init_logger
@@ -36,6 +38,29 @@ if _ROUTER_TOPK_VALUES:
     logger.warning(
         "TPU_MOE_ROUTER_TOPK_VALUES=1 on: biased top-k returns the routing"
         " weights from the router kernel (no XLA gather)"
+    )
+
+
+# A routed-experts layer attribute (set outside parameters) holding, for the
+# call in progress, the router's input rows [T, hidden] and its bias-free gate
+# weight [experts, hidden]. A model sets it on the calls
+# `router_matmul_topk_applies` holds (models/minimax_m3/moe.py); select_experts
+# then computes the logits in the top-k kernel instead of reading
+# router_logits.
+ROUTER_OPERANDS = "_router_operands"
+_ROUTER_MATMUL_TOPK_MAX_ROWS = min(
+    envs.TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS, ROUTED_MAX_ROWS
+)
+
+
+def router_matmul_topk_applies(num_tokens: int) -> bool:
+    """Whether a call of ``num_tokens`` rows computes its router logits in
+    the top-k kernel (TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS, rowmax top-k)."""
+    # The flag test comes first: with it off, no guard on the traced count.
+    return (
+        _ROUTER_MATMUL_TOPK_MAX_ROWS > 0
+        and _ROUTER_TOPK == "rowmax"
+        and num_tokens <= _ROUTER_MATMUL_TOPK_MAX_ROWS
     )
 
 
@@ -325,12 +350,23 @@ def select_experts(
             _get_topk_weights_dtype(hidden_states.dtype)
         ), topk_ids.to(torch.int32)
 
-    scores = _apply_scoring_fn(scoring_fn, router_logits.float())
     e_score_correction_bias = (
         layer.e_score_correction_bias if layer is not None else None
     )
+    router_operands = layer.__dict__.get(ROUTER_OPERANDS) if layer is not None else None
 
-    if e_score_correction_bias is not None:
+    if router_operands is not None:
+        if scoring_fn != "sigmoid" or e_score_correction_bias is None:
+            raise ValueError(
+                "TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS needs sigmoid scores and "
+                f"a correction bias, got {scoring_fn!r}"
+            )
+        # The logits come from the operands; router_logits goes unread.
+        topk_weights, topk_ids = rowmax_select_routed(
+            *router_operands, e_score_correction_bias, topk
+        )
+    elif e_score_correction_bias is not None:
+        scores = _apply_scoring_fn(scoring_fn, router_logits.float())
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         # Precedence when several router flags are on: the fused-bias kernel
         # takes the calls it qualifies for (TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS,
@@ -356,6 +392,7 @@ def select_experts(
                 _, topk_ids = _topk(scores_for_choice, topk)
                 topk_weights = scores.gather(-1, topk_ids.long())
     else:
+        scores = _apply_scoring_fn(scoring_fn, router_logits.float())
         topk_weights, topk_ids = _topk(scores, topk)
 
     if renormalize:

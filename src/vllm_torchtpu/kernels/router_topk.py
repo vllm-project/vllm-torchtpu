@@ -24,6 +24,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 # Clamp floor. Below any real routing score (softmax, sigmoid and sqrtsoftplus
 # are all >= 0) and strictly above the dtype minimum used to mask a selected
@@ -302,3 +303,74 @@ def router_topk_values(
 ) -> tuple[jax.Array, jax.Array]:
     """``select_values`` with a jax_op-compatible signature."""
     return select_values(scores, values, topk)
+
+
+def _routed_select_kernel(x_ref, g_ref, b_ref, w_ref, i_ref, *, topk: int, n: int):
+    """The router logits transposed, ``gate @ x.T`` [experts, rows], then
+    sigmoid and `_select_biased_kernel_t`'s biased top-k on them. The gate
+    is rounded to bf16 here, as XLA's f32 matmul at default precision rounds
+    its operands."""
+    logits = jax.lax.dot_general(
+        g_ref[...].astype(jnp.bfloat16),
+        x_ref[...].astype(jnp.bfloat16),
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    s = jax.nn.sigmoid(logits)
+    x = s + b_ref[...]
+    x = jnp.where(x > NEG, x, NEG)
+    masked = jnp.finfo(x.dtype).min
+    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    for j in range(topk):
+        m = jnp.max(x, axis=0, keepdims=True)
+        idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=0, keepdims=True)
+        hit = iota == idx
+        w_ref[j : j + 1, :] = jnp.sum(jnp.where(hit, s, 0.0), axis=0, keepdims=True)
+        i_ref[j : j + 1, :] = idx
+        x = jnp.where(hit, masked, x)
+
+
+# Most rows `select_routed` takes: its operands sit whole in VMEM.
+ROUTED_MAX_ROWS = 512
+_ROUTED_VMEM_LIMIT = 16 * 1024 * 1024
+
+
+def select_routed(
+    x: jax.Array,
+    gate: jax.Array,
+    bias: jax.Array,
+    topk: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """A sigmoid router with a choice bias in one kernel: ``scores =
+    sigmoid(x @ gate.T)`` over ``x`` [rows, hidden] and ``gate`` [experts,
+    hidden], then the top-k experts of ``scores + bias`` (ties to the lowest
+    id) and their unbiased scores, as `select_values(scores + bias, scores)`
+    returns them. One block over operands in VMEM: decode-sized calls."""
+    rows, _ = x.shape
+    n = gate.shape[0]
+    if rows > ROUTED_MAX_ROWS:
+        raise ValueError(
+            f"select_routed takes up to {ROUTED_MAX_ROWS} rows, got {rows}"
+        )
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    w, i = pl.pallas_call(
+        functools.partial(_routed_select_kernel, topk=topk, n=n),
+        in_specs=[vmem, vmem, vmem],
+        out_specs=[vmem, vmem],
+        out_shape=[
+            jax.ShapeDtypeStruct((topk, rows), jnp.float32),
+            jax.ShapeDtypeStruct((topk, rows), jnp.int32),
+        ],
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_ROUTED_VMEM_LIMIT),
+        interpret=interpret,
+        name="router_routed_select",
+    )(x, gate, bias.astype(jnp.float32).reshape(n, 1))
+    return w.T, i.T
+
+
+def router_select_routed(
+    x: jax.Array, gate: jax.Array, bias: jax.Array, topk: int
+) -> tuple[jax.Array, jax.Array]:
+    """``select_routed`` with a jax_op-compatible signature."""
+    return select_routed(x, gate, bias, topk)

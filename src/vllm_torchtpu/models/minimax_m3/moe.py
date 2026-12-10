@@ -27,7 +27,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox import tc_combine
-from vllm_torchtpu.layers.adapter import moe_permute
+from vllm_torchtpu.layers.adapter import moe_permute, moe_routing
 
 # A bf16 copy of the router weight, registered on the gate by
 # models/minimax_m3/mega_moe.py (TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16) on the
@@ -204,6 +204,8 @@ class MiniMaxM3MoE(nn.Module):
         if self._shared_in_combine(hidden_states.shape[0]):
             return self._forward_shared_in_combine(hidden_states, router_logits, rows)
         if rows is None:
+            if self._router_in_topk(hidden_states.shape[0]):
+                return self._forward_router_in_topk(hidden_states, router_logits)
             return self.experts(hidden_states=hidden_states, router_logits=router_logits)
         # The shared expert runs inside the MoE runner on hidden_states; hand
         # it the e4m3 rows for the duration of this call.
@@ -222,6 +224,42 @@ class MiniMaxM3MoE(nn.Module):
         if w16 is None:
             return self.gate(x)[0]
         return torch.nn.functional.linear(x.to(torch.float32), w16.to(torch.float32))
+
+    def _router_in_topk(self, num_tokens: int) -> bool:
+        """TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS on a call whose router reads
+        the f32 gate weight (not the ROUTER_BF16 copy) and whose experts route
+        these very rows: no DP, PCP or sequence-parallel gather in the runner
+        between the router and the routing."""
+        cfg = self.experts.moe_config
+        par = cfg.moe_parallel_config
+        return (
+            self.gate._buffers.get(ROUTER_BF16) is None
+            and par.dp_size == 1
+            and par.pcp_size == 1
+            and not cfg.is_sequence_parallel
+            and moe_routing.router_matmul_topk_applies(num_tokens)
+        )
+
+    def _forward_router_in_topk(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> torch.Tensor:
+        """The experts with the routing computing the router logits from
+        their operands inside the top-k kernel (moe_routing.ROUTER_OPERANDS);
+        ``router_logits`` stays the runner's argument and goes unread, so its
+        matmul is dead code. The gate weight's view is taken right after
+        `_router_logits`, before the runner reads any other module tensor, so
+        the subgraph's inputs keep the first-use order of the unfused trace
+        of the larger buckets (compilation.shape_variants hands buckets
+        between the two)."""
+        gate = self.gate.weight.view(self.gate.weight.shape)
+        routed = self.experts.routed_experts
+        routed.__dict__[moe_routing.ROUTER_OPERANDS] = (hidden_states, gate)
+        try:
+            return self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
+        finally:
+            routed.__dict__.pop(moe_routing.ROUTER_OPERANDS, None)
 
     def _join_pieces(
         self, pieces: list[Rows]

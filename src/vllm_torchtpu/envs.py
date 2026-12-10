@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTER_TOPK_VALUES: bool = False
     TPU_ROUTER_TOPK_TRANSPOSED_MIN_ROWS: int = 0
     TPU_ROUTER_TOPK_FUSED_BIAS_MIN_ROWS: int = 0
+    TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS: int = 0
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
     USE_MOE_FUSED_EP_KERNEL: bool = False
@@ -2053,6 +2054,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # routing weights need no separate XLA gather (a ~1.1 us op per MoE layer
     # at decode). Same values. Off by default.
     "TPU_MOE_ROUTER_TOPK_VALUES": env_bool("TPU_MOE_ROUTER_TOPK_VALUES"),
+    # Calls of up to this many rows whose model hands the router's operands to
+    # the routing (moe_routing.ROUTER_OPERANDS: a bias-free linear router with
+    # sigmoid scores and a choice bias) compute the router logits inside the
+    # biased top-k kernel (kernels/router_topk.select_routed): one call in
+    # place of the router matmul, the score fusions and the top-k kernel.
+    # Same picks up to the matmul's accumulation order. Capped at the kernel's
+    # 512 rows (kernels/router_topk.ROUTED_MAX_ROWS). 0 (default) keeps the
+    # unfused path.
+    "TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS": env_int(
+        "TPU_MOE_ROUTER_MATMUL_TOPK_MAX_ROWS", 0
+    ),
     # Keep FusedMoE top-k routing weights in float32 precision instead of casting
     # to the activation dtype (e.g. bfloat16) in fused_moe_gmm. Improves numerical
     # parity with training frameworks (e.g. MaxText) in RL and distillation workloads.
