@@ -844,3 +844,261 @@ def test_w4a16_requantize_to_fp4():
     torch.testing.assert_close(
         layer.w13_weight_scale.cpu(), w13_scale_expected_transposed.cpu()
     )
+
+
+def _pack_signed_int4_carrier(q_kmajor: torch.Tensor) -> torch.Tensor:
+    u8 = q_kmajor.to(torch.uint8)
+    low = u8[..., 0::2] & 0x0F
+    high = (u8[..., 1::2] & 0x0F) << 4
+    return (low | high).contiguous().view(torch.float4_e2m1fn_x2)
+
+
+def _setup_routing_moe_w4_layer(
+    *,
+    num_experts: int,
+    hidden_size: int,
+    inter_local: int,
+    group_size: int,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    use_ep: bool = False,
+):
+    moe_config = MagicMock()
+    moe_config.tp_size = tp_size
+    moe_config.tp_rank = tp_rank
+    moe_config.experts_per_token = 2
+    moe_config.activation = FakeActivation("silu")
+    moe_config.moe_parallel_config = MagicMock(use_ep=use_ep)
+    moe_config.is_act_and_mul = True
+
+    layer = FakeRoutedExperts()
+    layer.activation = FakeActivation("silu")
+    layer.moe_config = moe_config
+    layer.renormalize = True
+    layer._map_global_expert_id_to_local_expert_id = lambda e: e
+
+    weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=group_size)
+    method = VllmCompressedTensorsW4A16MoEMethod(weight_quant, None, moe_config)
+    method.create_weights(
+        layer,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size_per_partition=inter_local,
+        params_dtype=torch.bfloat16,
+    )
+    return method, layer
+
+
+def test_routing_moe_int4_zero_requant():
+    """Verify zero-requant INT4 packing into Tokamax routing_moe carrier layout."""
+    from vllm_torchtpu.routing_moe_contract import RoutingMoEQuantMethod
+
+    torch.manual_seed(42)
+    num_experts, hidden_size, group_size = 4, 256, 128
+    inter_global, tp_size, tp_rank = 512, 2, 1
+    inter_local = inter_global // tp_size
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        group_size=group_size,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+    )
+    assert isinstance(method, RoutingMoEQuantMethod)
+    assert method.routing_moe_scale_ndim == 4
+    assert method.routing_moe_weight_quant_dtype is None
+    assert method.routing_moe_acc_dtype is None
+    method.enable_routing_moe_weight_carrier()
+    assert method.routing_moe_weight_quant_dtype == "int4"
+    assert method.routing_moe_acc_dtype == "float32"
+
+    loader = layer.w13_weight_packed.weight_loader
+    ref_w13_q, ref_w13_s, ref_w2_q, ref_w2_s = [], [], [], []
+    n0, n1 = tp_rank * inter_local, (tp_rank + 1) * inter_local
+    g0, g1 = n0 // group_size, n1 // group_size
+
+    for e in range(num_experts):
+        w1_f = torch.randn(inter_global, hidden_size)
+        w3_f = torch.randn(inter_global, hidden_size)
+        w2_f = torch.randn(hidden_size, inter_global)
+
+        p1, s1, _ = quantize_and_pack_shard_w4(w1_f, group_size=group_size)
+        p3, s3, _ = quantize_and_pack_shard_w4(w3_f, group_size=group_size)
+        p2, s2, _ = quantize_and_pack_shard_w4(w2_f, group_size=group_size)
+        s1, s3, s2 = s1.float(), s3.float(), s2.float()
+
+        loader(layer.w13_weight_packed, p1, "w13_weight_packed", "w1", e)
+        loader(layer.w13_weight_packed, p3, "w13_weight_packed", "w3", e)
+        loader(layer.w13_weight_scale, s1, "w13_weight_scale", "w1", e)
+        loader(layer.w13_weight_scale, s3, "w13_weight_scale", "w3", e)
+        loader(layer.w2_weight_packed, p2, "w2_weight_packed", "w2", e)
+        loader(layer.w2_weight_scale, s2, "w2_weight_scale", "w2", e)
+
+        q1 = (
+            torch.round(
+                w1_f[n0:n1].reshape(inter_local, -1, group_size)
+                / s1[n0:n1].unsqueeze(-1)
+            )
+            .clamp(-8, 7)
+            .reshape(inter_local, hidden_size)
+            .to(torch.int8)
+        )
+        q3 = (
+            torch.round(
+                w3_f[n0:n1].reshape(inter_local, -1, group_size)
+                / s3[n0:n1].unsqueeze(-1)
+            )
+            .clamp(-8, 7)
+            .reshape(inter_local, hidden_size)
+            .to(torch.int8)
+        )
+        ref_w13_q.append(torch.cat([q1, q3], dim=0))
+        ref_w13_s.append(torch.cat([s1[n0:n1], s3[n0:n1]], dim=0))
+
+        q2 = (
+            torch.round(
+                w2_f[:, n0:n1].reshape(hidden_size, -1, group_size)
+                / s2[:, g0:g1].unsqueeze(-1)
+            )
+            .clamp(-8, 7)
+            .reshape(hidden_size, inter_local)
+            .to(torch.int8)
+        )
+        ref_w2_q.append(q2)
+        ref_w2_s.append(s2[:, g0:g1])
+
+    method.process_weights_after_loading(layer)
+
+    assert not hasattr(layer, "w13_weight_packed")
+    assert not hasattr(layer, "w2_weight_packed")
+    assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+    assert layer.w2_weight.dtype == torch.float4_e2m1fn_x2
+    assert layer.w13_weight.shape == (num_experts, hidden_size, inter_local)
+    assert layer.w2_weight.shape == (num_experts, inter_local, hidden_size // 2)
+    assert layer.w13_weight_scale_inv.dtype == torch.float32
+    assert layer.w2_weight_scale_inv.dtype == torch.float32
+    assert layer.w13_weight_scale_inv.shape == (
+        num_experts,
+        hidden_size // group_size,
+        1,
+        2 * inter_local,
+    )
+    assert layer.w2_weight_scale_inv.shape == (
+        num_experts,
+        inter_local // group_size,
+        1,
+        hidden_size,
+    )
+
+    ref_w13_carrier = _pack_signed_int4_carrier(
+        torch.stack(ref_w13_q, dim=0).transpose(1, 2).contiguous()
+    )
+    ref_w13_scale = (
+        torch.stack(ref_w13_s, dim=0).transpose(1, 2).contiguous().unsqueeze(2)
+    )
+    ref_w2_carrier = _pack_signed_int4_carrier(
+        torch.stack(ref_w2_q, dim=0).transpose(1, 2).contiguous()
+    )
+    ref_w2_scale = (
+        torch.stack(ref_w2_s, dim=0).transpose(1, 2).contiguous().unsqueeze(2)
+    )
+    assert torch.equal(
+        layer.w13_weight.view(torch.uint8), ref_w13_carrier.view(torch.uint8)
+    )
+    assert torch.equal(
+        layer.w2_weight.view(torch.uint8), ref_w2_carrier.view(torch.uint8)
+    )
+    torch.testing.assert_close(
+        layer.w13_weight_scale_inv, ref_w13_scale, atol=0, rtol=0
+    )
+    torch.testing.assert_close(layer.w2_weight_scale_inv, ref_w2_scale, atol=0, rtol=0)
+
+    with pytest.raises(RuntimeError, match="external routing_moe"):
+        method.apply_monolithic(
+            layer,
+            torch.zeros(2, hidden_size, dtype=torch.bfloat16),
+            torch.zeros(2, num_experts),
+        )
+
+
+def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
+    """TPU_USE_ROUTING_MOE=1 runs W4A8 INT4 through routing_moe instead of gmm_v2."""
+    from vllm_torchtpu.layers.adapter import routing_moe as routing_moe_bridge
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a16 as w4a16_mod,
+    )
+
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2,
+        hidden_size=256,
+        inter_local=256,
+        group_size=128,
+        use_ep=True,
+    )
+    loader = layer.w13_weight_packed.weight_loader
+    for e in range(2):
+        p1, s1, _ = quantize_and_pack_shard_w4(torch.randn(256, 256), group_size=128)
+        p3, s3, _ = quantize_and_pack_shard_w4(torch.randn(256, 256), group_size=128)
+        p2, s2, _ = quantize_and_pack_shard_w4(torch.randn(256, 256), group_size=128)
+        loader(layer.w13_weight_packed, p1, "w13_weight_packed", "w1", e)
+        loader(layer.w13_weight_packed, p3, "w13_weight_packed", "w3", e)
+        loader(layer.w13_weight_scale, s1.float(), "w13_weight_scale", "w1", e)
+        loader(layer.w13_weight_scale, s3.float(), "w13_weight_scale", "w3", e)
+        loader(layer.w2_weight_packed, p2, "w2_weight_packed", "w2", e)
+        loader(layer.w2_weight_scale, s2.float(), "w2_weight_scale", "w2", e)
+
+    prebuild_calls = []
+    forward_calls = []
+
+    def _fake_prebuild(lyr, *, activation, weight_quant_dtype=None, acc_dtype=None):
+        prebuild_calls.append((lyr, activation, weight_quant_dtype, acc_dtype))
+        return "armed_op"
+
+    def _fake_routing_moe(owner, lyr, x, topk_w, topk_ids):
+        forward_calls.append((owner, lyr, x.shape, topk_w.shape, topk_ids.shape))
+        return x
+
+    with (
+        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        patch.object(routing_moe_bridge, "check_routing_moe_supported"),
+        patch.object(
+            routing_moe_bridge, "prebuild_routing_moe", side_effect=_fake_prebuild
+        ),
+        patch.object(routing_moe_bridge, "routing_moe", side_effect=_fake_routing_moe),
+        patch.object(
+            w4a16_mod,
+            "fused_moe_gmm",
+            side_effect=AssertionError("gmm_v2 should not run"),
+        ),
+    ):
+        method.process_weights_after_loading(layer)
+        assert method.supports_internal_mk is True
+        assert prebuild_calls == [(layer, "silu", "int4", "float32")]
+
+        x = torch.zeros(3, 256, dtype=torch.bfloat16)
+        out = method.apply_monolithic(layer, x, torch.randn(3, 2))
+        assert out is x
+        assert len(forward_calls) == 1
+
+
+def test_cpu_weight_loader_forwards_global_expert_id_under_ep():
+    """Non-main weights forward global_expert_id to orig_loader under EP."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.utils import (  # noqa: E501
+        get_cpu_weight_loader_hook,
+    )
+
+    layer = FakeRoutedExperts()
+    layer._map_global_expert_id_to_local_expert_id = lambda e: e - 4 if e >= 4 else -1
+    seen = []
+
+    def _orig_loader(param, loaded, name, shard_id, expert_id):
+        seen.append((name, shard_id, expert_id))
+        return True
+
+    hook = get_cpu_weight_loader_hook(layer, _orig_loader, tp_size=1, tp_rank=0)
+    param = torch.nn.Parameter(torch.empty(4, 2), requires_grad=False)
+    assert hook(param, torch.zeros(2), "w13_weight_shape", "w1", 5) is True
+    assert seen == [("w13_weight_shape", "w1", 5)]
+    assert hook(param, torch.zeros(2), "w13_weight_shape", "w1", 1) is False
