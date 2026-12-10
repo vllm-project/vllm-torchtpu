@@ -312,15 +312,19 @@ def mlp_wrapper(
     out_buffer=None,
     out_row_offset=None,
     chunk_epilogue=None,
+    window_rows=None,
 ):
     """Both non-EP GMMs as one fused expert-MLP kernel (gmm_v2.gmm_mlp_v2,
     TPU_MOE_NONEP_FUSED_MLP): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
     fuse_act), w2) with the same tiling. Raises ValueError where the two GMMs'
     tilings cannot share one pipeline (the caller falls back).
     chunk_epilogue: gmm_mlp_v2's (0 to 3); None reads
-    TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE."""
+    TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE. window_rows: gmm_mlp_v2's; None reads
+    TPU_MOE_NONEP_GMM_WINDOW_ROWS."""
     if chunk_epilogue is None:
         chunk_epilogue = envs.TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE
+    if window_rows is None:
+        window_rows = int(envs.TPU_MOE_NONEP_GMM_WINDOW_ROWS)
     if int(chunk_epilogue):
         logger.info_once(
             "Fused expert MLP chunk epilogue mode %s.", chunk_epilogue, scope="process"
@@ -340,6 +344,7 @@ def mlp_wrapper(
         **({"lhs_packed_dtype": lhs_packed_dtype} if lhs_packed_dtype is not None else {}),
         **({"out_buffer": out_buffer, "out_row_offset": out_row_offset} if out_buffer is not None else {}),
         **({"chunk_epilogue": int(chunk_epilogue)} if int(chunk_epilogue) else {}),
+        **({"window_rows": int(window_rows)} if int(window_rows) else {}),
     )
 
 

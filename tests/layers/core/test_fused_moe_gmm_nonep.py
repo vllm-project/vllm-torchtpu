@@ -590,9 +590,13 @@ def test_moe_kernel_knobs_are_in_the_compile_cache_key():
     would let an arm reuse another arm's compiled program."""
     from vllm_torchtpu import envs
 
-    for name in ("TPU_MOE_NONEP_GATHER", "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "TPU_SC_COMBINE_DENSE"):
+    for name in (
+        "TPU_MOE_NONEP_GATHER",
+        "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT",
+        "TPU_SC_COMBINE_DENSE",
+    ):
         assert name in envs.environment_variables, name
-    for name in ("TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE",):
+    for name in ("TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", "TPU_MOE_NONEP_GMM_WINDOW_ROWS"):
         assert name in envs.environment_variables, name
 
 
@@ -619,6 +623,29 @@ def test_chunk_epilogue_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
     fused_moe_gmm.mlp_wrapper(None, None, None, None, None, None, fuse_act="silu")
     fused_moe_gmm.mlp_wrapper(
         None, None, None, None, None, None, fuse_act="silu", chunk_epilogue=0
+    )
+    assert seen == [expected, 0]
+
+
+@pytest.mark.parametrize(
+    "value,expected", [(None, 0), ("0", 0), ("128", 128), ("256", 256)]
+)
+def test_window_rows_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
+    """mlp_wrapper passes TPU_MOE_NONEP_GMM_WINDOW_ROWS to gmm_mlp_v2 as
+    window_rows (only when set), and an explicit argument wins."""
+    if value is None:
+        monkeypatch.delenv("TPU_MOE_NONEP_GMM_WINDOW_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("TPU_MOE_NONEP_GMM_WINDOW_ROWS", value)
+    seen = []
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "gmm_mlp_v2",
+        lambda *a, **kw: seen.append(kw.get("window_rows", 0)),
+    )
+    fused_moe_gmm.mlp_wrapper(None, None, None, None, None, None, fuse_act="silu")
+    fused_moe_gmm.mlp_wrapper(
+        None, None, None, None, None, None, fuse_act="silu", window_rows=0
     )
     assert seen == [expected, 0]
 
@@ -948,17 +975,19 @@ def test_gmm_v2_experts_per_visit_is_bitwise_on_tpu(tokens, epv):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [3200, 6400])
-@pytest.mark.parametrize("bucket", [64, 32])
-def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket):
+@pytest.mark.parametrize("bucket,window", [(64, 0), (32, 256), (64, 128)])
+def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket, window):
     """The served fused expert MLP (packed fp8 rows, two experts a visit,
     packed output), alone and as two expert-range calls into one buffer:
-    chunk_epilogue 1 and 2 give bitwise the routed rows of chunk_epilogue 0,
+    chunk_epilogue 1 and 2 (2 also with 32-row buckets in windows of at most
+    256 rows, or 64-row buckets in windows of 128) give bitwise the routed
+    rows of chunk_epilogue 0,
     including on zero, negative-zero and subnormal rows and on experts whose
     weights are all +0 or all -0; 3 gives them up to the sign of zeros."""
     _require_tpu()
     from vllm_torchtpu.kernels.megablox.gmm_v2 import pack_fp8_rows
 
-    rng = np.random.default_rng(tokens + bucket)
+    rng = np.random.default_rng(tokens + bucket + window)
     rows = tokens * TOPK
     sizes = rng.multinomial(rows, rng.dirichlet(np.ones(EXPERTS)))
     sizes[rng.integers(0, EXPERTS, 8)] = 0
@@ -975,20 +1004,28 @@ def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket):
     x[128:192] = np.where(rng.random((64, HIDDEN)) < 0.5, 1e-39, -1e-39)
     x[192:] = np.where(rng.random(x[192:].shape) < 0.05, -0.0, x[192:])
     lhs = pack_fp8_rows(jnp.asarray(x, jnp.bfloat16), jnp.float8_e4m3fn)
-    kw = dict(
+    base_kw = dict(
         fuse_act="silu",
-        bucket=bucket,
         experts_per_visit=2,
         pack_out=True,
         lhs_packed_dtype=jnp.bfloat16,
     )
 
+    def kw_of(ce):
+        # the reference (mode 0) at the served 64-row bucket; rows do not depend on it
+        if ce == 0:
+            return dict(base_kw, bucket=64)
+        return dict(base_kw, bucket=bucket, window_rows=window)
+
     def one(ce):
         return np.asarray(
-            fused_moe_gmm.mlp_wrapper(lhs, w1, s1, w2, s2, gs, chunk_epilogue=ce, **kw)
+            fused_moe_gmm.mlp_wrapper(
+                lhs, w1, s1, w2, s2, gs, chunk_epilogue=ce, **kw_of(ce)
+            )
         )[:rows]
 
     def two(ce):
+        kw = kw_of(ce)
         half = jnp.arange(EXPERTS) < EXPERTS // 2
         g0, g1 = jnp.where(half, gs, 0), jnp.where(half, 0, gs)
         off = int((int(g0.sum()) + 15) // 16 * 16)
@@ -1021,7 +1058,7 @@ def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket):
 
     for run in (one, two):
         ref = run(0)
-        for ce in (1, 2):
+        for ce in (1, 2) if window == 0 else (2,):
             got = run(ce)
             assert np.array_equal(got, ref), (run.__name__, ce, int((got != ref).sum()))
         # 3: the same values, a zero's sign aside
@@ -1031,7 +1068,7 @@ def test_gmm_mlp_v2_chunk_epilogue_is_bitwise_on_tpu(tokens, bucket):
     # The comparison must be able to fail: another routing changes rows.
     moved = np.asarray(
         fused_moe_gmm.mlp_wrapper(
-            lhs, w1, s1, w2, s2, jnp.roll(gs, 1), chunk_epilogue=2, **kw
+            lhs, w1, s1, w2, s2, jnp.roll(gs, 1), chunk_epilogue=2, **kw_of(2)
         )
     )[:rows]
     assert (moved != one(0)).any()

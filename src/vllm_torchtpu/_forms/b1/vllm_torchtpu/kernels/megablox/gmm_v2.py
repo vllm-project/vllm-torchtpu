@@ -1191,6 +1191,7 @@ def _fused_mlp_visit(
     cfgs1: GmmConfigs,
     cfgs2: GmmConfigs,
     exact_zeros: bool = True,
+    window_rows: int = 0,
 ):
     """One fused expert-MLP pipeline step over a block of E experts with both
     stages of a sub-expert in one bucket branch (gmm_mlp_v2 chunk_epilogue=2).
@@ -1208,6 +1209,15 @@ def _fused_mlp_visit(
     output row equals _multi_expert_visit's. act_ref and partial1_ref are not
     used. Same output bits; with exact_zeros=False (_chunked_sub_expert's) the
     same values except the sign of a zero.
+
+    window_rows W (a multiple of the bucket base, below tile_m; 0 = tile_m):
+    a sub-expert's rows are taken in pieces of at most W rows, each its own
+    row window from the sublane block at or below its first row, so the
+    bucket branches only go up to W rows (W / bucket_base branches instead of
+    tile_m / bucket_base, less code for the same row bucket). The weights stay
+    in VMEM across the pieces. A piece's rows below its first row are the
+    previous piece's and are kept by the merge, so every row is computed and
+    stored as with one window.
     """
     gm_id = pl.program_id(1)
     sublane = cfgs1.dims.size_lhs_sublane
@@ -1220,7 +1230,13 @@ def _fused_mlp_visit(
     sub = e + 1
     bucket_base = cfgs1.tiles.bucket_base
     tile_m = cfgs1.tiles.tile_m
-    num_buckets = tile_m // bucket_base
+    win = window_rows or tile_m
+    if win > tile_m or win % bucket_base or win % sublane:
+        raise ValueError(
+            f"window_rows {win} needs a multiple of {bucket_base} and {sublane}"
+            f" up to {tile_m}"
+        )
+    num_buckets = win // bucket_base
     total = metadata_ref.gm_id_to_m_offset[pl.num_programs(1)]
     dyn_zero1 = jnp.where(gm_id < 0, 1.0, 0.0).astype(cfgs1.out_dtype)
     dyn_zero2 = jnp.where(gm_id < 0, 1.0, 0.0).astype(cfgs2.out_dtype)
@@ -1237,7 +1253,25 @@ def _fused_mlp_visit(
         hi = jnp.clip(gend - m_offset, m_start_local, m_end_local)
         rhs1_s = tiled_rhs1_ref.select(s)
         rhs2_s = tiled_rhs2_ref.select(s)
+        run_piece(lo, hi, gstart, gend, rhs1_s, rhs2_s)
+        return carry
 
+    def run_piece(lo_all, hi_all, gstart, gend, rhs1_s, rhs2_s):
+        if win == tile_m:
+            run_window(lo_all, hi_all, gstart, gend, rhs1_s, rhs2_s)
+            return
+        first = (lo_all // sublane) * sublane
+        pieces = jnp.where(hi_all > lo_all, pl.cdiv(hi_all - first, win), 0)
+
+        def piece(k, carry):
+            lo = jnp.maximum(lo_all, first + k * win)
+            hi = jnp.minimum(hi_all, first + (k + 1) * win)
+            run_window(lo, hi, gstart, gend, rhs1_s, rhs2_s)
+            return carry
+
+        lax.fori_loop(0, pieces, piece, 0)
+
+    def run_window(lo, hi, gstart, gend, rhs1_s, rhs2_s):
         def run_sub(bucket_idx):
             bucket_m = bucket_base * (bucket_idx + 1)
 
@@ -1286,11 +1320,9 @@ def _fused_mlp_visit(
                 lo, hi, sublane=sublane, bucket_base=bucket_base, tile_m=tile_m
             )
             lax.switch(
-                bucket_idx,
+                jnp.minimum(bucket_idx, num_buckets - 1),
                 [functools.partial(run_sub, i) for i in range(num_buckets)],
             )
-
-        return carry
 
     lax.fori_loop(0, e, sub_expert, 0)
     _visit_carry(
@@ -1824,6 +1856,7 @@ def fused_mlp_kernel_main(
     cfgs2: GmmConfigs,
     out_row_offset: bool = False,
     visit_fused: int = 0,
+    window_rows: int = 0,
 ):
     """Fused expert MLP (gmm1 + activation + gmm2) in one pipeline: each step
     loads one expert's w1 and w2 and runs both GMMs on that visit's rows.
@@ -1868,6 +1901,7 @@ def fused_mlp_kernel_main(
                 cfgs1=cfgs1,
                 cfgs2=cfgs2,
                 exact_zeros=visit_fused == 2,
+                window_rows=window_rows,
             )
             return
         inner_kernel(tiled_lhs_ref, tiled_rhs1_ref, act, p1, a1, md, cfgs=cfgs1)
@@ -1888,13 +1922,13 @@ def fused_mlp_kernel_main(
 
 
 def _fused_mlp_kernel_out_alias(gs_ref, goff_ref, lhs_ref, rhs1_ref, rhs2_ref, out_alias_ref, out_ref, *scratch,
-                                cfgs1, cfgs2, visit_fused=0):
+                                cfgs1, cfgs2, visit_fused=0, window_rows=0):
     """fused_mlp_kernel_main writing into an aliased output buffer at a row offset
     (gmm_mlp_v2 out_buffer / out_row_offset); out_alias_ref is out_ref's buffer."""
     del out_alias_ref
     fused_mlp_kernel_main(gs_ref, goff_ref, lhs_ref, rhs1_ref, rhs2_ref, out_ref, *scratch,
                           cfgs1=cfgs1, cfgs2=cfgs2, out_row_offset=True,
-                          visit_fused=visit_fused)
+                          visit_fused=visit_fused, window_rows=window_rows)
 
 
 def gmm_mlp_v2(
@@ -1916,6 +1950,7 @@ def gmm_mlp_v2(
     out_buffer: jax.Array | None = None,
     out_row_offset: jax.Array | int | None = None,
     chunk_epilogue: int = 0,
+    window_rows: int = 0,
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, w1, fuse_act), w2) as one kernel (fused expert MLP),
     bitwise equal to the two calls with zero_initialize=False and the same
@@ -1936,7 +1971,10 @@ def gmm_mlp_v2(
     (GmmConfigs.chunk_epilogue); 2 = that, and both stages of a sub-expert in
     one bucket branch (_fused_mlp_visit) when both stages take it; 0 = off.
     Same output bits. 3 = 2 with _fused_mlp_visit's exact_zeros=False: the
-    same values except that a zero may keep a negative sign."""
+    same values except that a zero may keep a negative sign.
+
+    window_rows: _fused_mlp_visit's (modes 2 and 3 only; 0 = one window per
+    sub-expert). Same output bits."""
     tile_info1 = calculate_tiling if tile_info1 is None else tile_info1
     tile_info2 = calculate_tiling if tile_info2 is None else tile_info2
     size_m = lhs.shape[0]
@@ -2011,11 +2049,14 @@ def gmm_mlp_v2(
     ]
     both = cfgs1.chunk_epilogue and cfgs2.chunk_epilogue
     visit_fused = chunk_epilogue if chunk_epilogue >= 2 and both else 0
+    window_rows = window_rows if visit_fused else 0
     kernel = functools.partial(
-        fused_mlp_kernel_main, cfgs1=cfgs1, cfgs2=cfgs2, visit_fused=visit_fused
+        fused_mlp_kernel_main, cfgs1=cfgs1, cfgs2=cfgs2, visit_fused=visit_fused,
+        window_rows=window_rows,
     )
     name = "gmm_mlp_v2-" + get_scope_name(cfgs1) + "+" + get_scope_name(cfgs2)
     name += {0: "", 2: "+vf", 3: "+vfz"}[visit_fused]
+    name += f"-w{window_rows}" if window_rows else ""
     aliases = {}
     if (out_buffer is None) != (out_row_offset is None):
         raise ValueError("gmm_mlp_v2: out_buffer and out_row_offset go together")
@@ -2032,7 +2073,11 @@ def gmm_mlp_v2(
         args.append(out_buffer)
         aliases = {len(jax.tree.leaves(args)) - 1: 0}
         kernel = functools.partial(
-            _fused_mlp_kernel_out_alias, cfgs1=cfgs1, cfgs2=cfgs2, visit_fused=visit_fused
+            _fused_mlp_kernel_out_alias,
+            cfgs1=cfgs1,
+            cfgs2=cfgs2,
+            visit_fused=visit_fused,
+            window_rows=window_rows,
         )
         name += "+oo"
     out = pl.pallas_call(

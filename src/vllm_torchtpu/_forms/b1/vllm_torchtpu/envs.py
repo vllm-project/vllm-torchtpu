@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     TPU_MOE_NONEP_COMBINE_PACKED: bool = False
     TPU_MOE_NONEP_GMM_BUCKET: str = "0"
     TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE: str = "0"
+    TPU_MOE_NONEP_GMM_WINDOW_ROWS: str = "0"
     USE_MOE_TP_DECODE_KERNEL: bool = False
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
@@ -2332,6 +2333,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # that a zero may keep a negative sign.
     "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE": env_with_choices(
         "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", "0", ["0", "1", "2", "3"]
+    ),
+    # With TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE 2 or 3: a sub-expert's rows are taken
+    # in row windows of at most this many rows (gmm_mlp_v2 window_rows), so the
+    # row-bucket branches stop there; with TPU_MOE_NONEP_GMM_BUCKET=32 and 256
+    # the kernel keeps 8 branches. "0" = one window per sub-expert. Read at
+    # trace time by fused_moe_gmm.mlp_wrapper. Bitwise the same output.
+    "TPU_MOE_NONEP_GMM_WINDOW_ROWS": env_with_choices(
+        "TPU_MOE_NONEP_GMM_WINDOW_ROWS", "0", ["0", "128", "256"]
     ),
     # Serve eligible tensor-parallel MoE layers (sigmoid + correction-bias
     # top-k with renormalization, one shared expert, FP8 per-channel weights)
