@@ -29,9 +29,11 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     fused_moe_decode,
+    fused_moe_decode_from_logits,
     plan_weight_ring,
     vmem_bytes,
 )
+from vllm_torchtpu.kernels.router_topk import router_topk
 from vllm_torchtpu.layers.adapter import fused_moe_decode as adapter
 
 N, H, INTER, INTER_S, E, TOPK = 8, 1024, 256, 128, 64, 10
@@ -325,7 +327,8 @@ def test_matches_decomposed_layer(setup_n, m, padded, ep, path):
 @pytest.mark.parametrize("i_block", [None, 128])
 def test_fold_is_bitwise_the_unfolded_call(setup_n, m, ep, glm, i_block):
     """fold=True builds the route-weight table, active mask and shared gate in
-    the kernel; every output bit must match the XLA-built inputs' call."""
+    the kernel. Ungated, every output bit matches the XLA-built inputs' call;
+    gated, the in-kernel gate dot may differ from XLA's in its last bit."""
     n_ranks, setup = setup_n
     if n_ranks == 1 and ep:
         pytest.skip("EP requires multiple ranks")
@@ -333,7 +336,92 @@ def test_fold_is_bitwise_the_unfolded_call(setup_n, m, ep, glm, i_block):
     path = functools.partial(_fused, ep=ep, glm=glm, i_block=i_block, n_ranks=n_ranks)
     unfolded = run(path)
     folded = run(functools.partial(path, fold=True))
-    assert np.array_equal(folded, unfolded)
+    if glm:
+        assert np.array_equal(folded, unfolded)
+    else:
+        assert _max_rel(folded[0], unfolded[0]) < 1e-2
+
+
+def _xla_router(logits, dtype):
+    """moe_routing.select_experts with the rowmax top-k: softmax, top-TOPK
+    (ties to the lowest id), renormalized, rounded to `dtype`; a NaN row (a
+    padded token) gets weight 0."""
+    scores = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+    tw, ti = router_topk(scores, TOPK)
+    tw = tw / jnp.maximum(tw.sum(-1, keepdims=True), 1e-20)
+    tw = jnp.where(jnp.isnan(logits[:, :1]), 0.0, tw)
+    return tw.astype(dtype), ti
+
+
+@pytest.mark.parametrize("m", [8, 32, 128])
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("ties", [False, True])
+def test_router_in_kernel_matches_xla_router(setup_n, m, ep, ties):
+    """fused_moe_decode_from_logits routes in the kernel: the same experts as
+    the XLA router, route weights equal up to the last bit of the softmax, so
+    the output matches the folded call fed the XLA router's routes. Padded
+    rows (NaN logits) route nowhere. Must-fail control: a reference with the
+    lowest-ranked route of every row dropped. ties: integer logits, so many
+    experts tie and the lowest id must win, as in the XLA router."""
+    n_ranks, setup = setup_n
+    if n_ranks == 1 and ep:
+        pytest.skip("EP requires multiple ranks")
+    if ties and m != 32:
+        pytest.skip("one tie case per mode")
+    mesh, sh, rank, weights, shared_gate_weight = setup
+    rng = np.random.default_rng(500 + m)
+    n_global = n_ranks * E if ep else E
+    x = rng.normal(size=(m, H)).astype(np.float32)
+    logits = (rng.normal(size=(m, n_global)) * 2).astype(np.float32)
+    if ties:
+        logits = np.round(logits)
+    logits[m - 3 :] = np.nan
+    args = (
+        rank,
+        jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (n_ranks, 1)), sh),
+        *weights,
+        shared_gate_weight,
+        jax.device_put(jnp.tile(jnp.asarray(logits, jnp.bfloat16), (n_ranks, 1)), sh),
+    )
+    specs = (P("d"),) * 10 + (P(), P("d"))
+
+    def run(fn):
+        out = jax.jit(
+            jax.shard_map(
+                fn, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+            )
+        )(*args)
+        return np.asarray(out.astype(jnp.float32)).reshape(n_ranks, m, H)
+
+    def in_kernel(rank, x, *rest):
+        *w, gate, lg = rest
+        rank = jnp.concatenate([rank, rank * E], axis=1).reshape(-1)
+        return fused_moe_decode_from_logits(
+            rank,
+            x,
+            *w,
+            gate,
+            lg,
+            topk=TOPK,
+            renormalize=True,
+            n_ranks=n_ranks,
+            expert_start="rank" if ep else None,
+        )
+
+    def xla_routed(rank, x, *rest, drop_last=False):
+        *w, gate, lg = rest
+        tw, ti = _xla_router(lg, x.dtype)
+        if drop_last:
+            tw = tw.at[:, -1].set(0)
+        return _fused(rank, x, *w, gate, tw, ti, ep=ep, n_ranks=n_ranks, fold=True)
+
+    got = run(in_kernel)
+    ref = run(xla_routed)
+    assert np.isfinite(got).all()
+    assert all(np.array_equal(got[0], got[r]) for r in range(n_ranks)), "ranks disagree"
+    assert _max_rel(got[0], ref[0]) < 1e-2
+    broken = run(functools.partial(xla_routed, drop_last=True))
+    assert _max_rel(got[0, : m - 3], broken[0, : m - 3]) > 1e-2
 
 
 @pytest.mark.multichip

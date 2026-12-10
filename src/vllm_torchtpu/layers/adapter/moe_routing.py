@@ -78,6 +78,29 @@ if _strategy_name:
     )
 
 
+def selects_by_softmax_rowmax(layer) -> bool:
+    """Whether ``select_experts`` routes ``layer`` with a plain softmax and the
+    rowmax top-k, nothing else: no simulation, custom or hash router, scoring
+    function other than softmax, correction bias, grouping, routing scale or
+    top-k capture. A kernel that reproduces exactly that may route the layer."""
+    grouped = (
+        layer.use_grouped_topk
+        and layer.num_expert_group > 1
+        and layer.topk_group < layer.num_expert_group
+    )
+    return not (
+        _SIMULATION_STRATEGY is not None
+        or _ROUTER_TOPK != "rowmax"
+        or layer.custom_routing_function is not None
+        or layer.scoring_func != "softmax"
+        or layer.e_score_correction_bias is not None
+        or grouped
+        or getattr(layer, "hash_indices_table", None) is not None
+        or float(layer.routed_scaling_factor) != 1.0
+        or layer.capture_fn is not None
+    )
+
+
 def is_uniform_random_simulation() -> bool:
     """Whether ``VLLM_MOE_ROUTING_SIMULATION_STRATEGY`` is ``uniform_random``."""
     return _SIMULATION_STRATEGY is not None and _strategy_name == _UNIFORM_RANDOM
