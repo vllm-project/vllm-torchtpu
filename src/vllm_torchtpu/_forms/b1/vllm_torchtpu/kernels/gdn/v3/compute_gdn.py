@@ -33,6 +33,40 @@ def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
             raise ValueError(f"Unsupported dtype: {dtype}")
 
 
+def _chunk_dot(lhs: jax.Array, rhs: jax.Array, dims, bf16: bool) -> jax.Array:
+    """Batched MXU dot of the chunked path with f32 accumulation; bf16 casts
+    the operands first (ChunkedOpts.bf16_dots)."""
+    if bf16:
+        lhs = lhs.astype(jnp.bfloat16)
+        rhs = rhs.astype(jnp.bfloat16)
+    return jax.lax.dot_general(
+        lhs, rhs, dimension_numbers=dims, preferred_element_type=jnp.float32
+    )
+
+
+def invert_unit_lower_doubling(
+    t: jax.Array, identity: jax.Array, bf16: bool = False
+) -> jax.Array:
+    """Inverse of the unit lower triangular [heads, chunk, chunk] `t`.
+
+    With L = I - t (strictly lower, nilpotent of index chunk), t^-1 is the
+    product (I + L)(I + L^2)(I + L^4)... up to the factor with L^(2^k),
+    2^k >= chunk, which is the identity. Each factor costs one squaring and
+    one product on the MXU.
+    """
+    chunk = t.shape[-1]
+    lower = identity - t
+    acc = identity + lower
+    power = lower
+    dims = (((2,), (1,)), ((0,), (0,)))
+    k = 2
+    while k < chunk:
+        power = _chunk_dot(power, power, dims, bf16).astype(t.dtype)
+        acc = acc + _chunk_dot(acc, power, dims, bf16).astype(t.dtype)
+        k *= 2
+    return acc
+
+
 # NOTE: Fork of recurrent_scan_v2.py but applied various optimizations.
 def invert_triangular_matrix(t: jax.Array, block_size=16) -> jax.Array:
     """Compute invert matrix of a given triauglar matrix."""
@@ -151,21 +185,100 @@ def chunked_gdn_per_seq(
     # [num_v_heads, chunk, chunk]
     gating_map_masked = jnp.where(strictly_lower_mask, gating_map, 0)
 
+    gates = dict(
+        beta_large=beta_large,
+        gating_map=gating_map,
+        gating_map_masked=gating_map_masked,
+        gating_backward=gating_backward,
+        gating_forward=gating_forward,
+        gating_last=gating_last,
+        identity_mask=identity_mask,
+        lower_mask=lower_mask,
+    )
+
+    opts = cfg.chunked_opts or config.ChunkedOpts()
+    group = opts.head_group
+    vpk = cfg.v_per_kq_head
+    if group <= 0 or group >= cfg.num_v_heads or group % vpk or cfg.num_v_heads % group:
+        return _chunked_gdn_heads(
+            q_large, k_large, q_repeat, k_repeat, v_large, state_prev, gates, opts, cfg
+        )
+
+    # Head groups run one after another, so the live intermediates of the
+    # chunk are those of one group.
+    outs, states = [], []
+    for h0 in range(0, cfg.num_v_heads, group):
+        h1 = h0 + group
+        sub = {k: v[h0:h1] for k, v in gates.items()}
+        out, state = _chunked_gdn_heads(
+            q_large[h0 // vpk : h1 // vpk],
+            k_large[h0 // vpk : h1 // vpk],
+            q_repeat[h0:h1],
+            k_repeat[h0:h1],
+            v_large[h0:h1],
+            state_prev[h0:h1],
+            sub,
+            opts,
+            cfg,
+        )
+        outs.append(out)
+        states.append(state)
+    return jnp.concatenate(outs, axis=0), jnp.concatenate(states, axis=0)
+
+
+def _chunked_gdn_heads(
+    q_large: jax.Array,  # [kq_heads, chunk, kq_head_dim]
+    k_large: jax.Array,  # [kq_heads, chunk, kq_head_dim]
+    q_repeat: jax.Array,  # [v_heads, chunk, kq_head_dim]
+    k_repeat: jax.Array,  # [v_heads, chunk, kq_head_dim]
+    v_large: jax.Array,  # [v_heads, chunk, v_head_dim]
+    state_prev: jax.Array,  # [v_heads, kq_head_dim, v_head_dim]
+    gates: dict,
+    opts: config.ChunkedOpts,
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """The chunk's dots and state update for a slice of value heads (and
+    their kq heads)."""
+    bf16 = opts.bf16_dots
+    beta_large = gates["beta_large"]
+    gating_map = gates["gating_map"]
+    gating_backward = gates["gating_backward"]
+    gating_forward = gates["gating_forward"]
+    gating_last = gates["gating_last"]
+
+    if opts.stub == "chunked":
+        # Attribution stand-in: the state passes through, the output is v.
+        return v_large.astype(jnp.float32), state_prev
+
     # [num_v_heads, chunk, kq_head_dim]
     k_beta_repeat = k_repeat * beta_large
 
     # [num_v_heads, chunk, chunk]
-    beta_k_k_t = jax.lax.dot(
-        k_beta_repeat,
-        k_repeat,
-        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    ).astype(cfg.dtypes.compute)
-    gating_beta_k_k_t = gating_map_masked * beta_k_k_t
-    t = jnp.where(identity_mask, 1, gating_beta_k_k_t)
+    if opts.shared_kkt:
+        # (beta k) k^T = diag(beta) (k k^T): one dot per kq head, the rows
+        # scaled per value head.
+        kk_t = _chunk_dot(k_large, k_large, (((2,), (2,)), ((0,), (0,))), bf16)
+        beta_k_k_t = jnp.repeat(
+            kk_t.astype(cfg.dtypes.compute), cfg.v_per_kq_head, axis=0
+        )
+        beta_k_k_t = beta_k_k_t * beta_large
+    else:
+        beta_k_k_t = _chunk_dot(
+            k_beta_repeat, k_repeat, (((2,), (2,)), ((0,), (0,))), bf16
+        ).astype(cfg.dtypes.compute)
+    gating_beta_k_k_t = gates["gating_map_masked"] * beta_k_k_t
+    t = jnp.where(gates["identity_mask"], 1, gating_beta_k_k_t)
 
     # [num_v_heads, chunk, chunk]
-    t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
+    if opts.stub == "tinv":
+        t_inv = t
+    elif opts.tinv_doubling:
+        identity = jnp.where(gates["identity_mask"], 1.0, 0.0).astype(
+            cfg.dtypes.compute
+        )
+        t_inv = invert_unit_lower_doubling(t, identity, bf16)
+    else:
+        t_inv = invert_triangular_matrix(t, block_size=cfg.triangular_block_size)
 
     # [num_v_heads, chunk, v_head_dim]
     v_beta_large = v_large * beta_large
@@ -176,11 +289,8 @@ def chunked_gdn_per_seq(
     # along lane dim is free - making this optimization strictly beneficial.
     # [num_v_heads, chunk, v_head_dim + kq_head_dim]
     merged_v_k = jnp.concat([v_beta_large, k_beta_gating], axis=-1)
-    merged_uw = jax.lax.dot(
-        t_inv,
-        merged_v_k,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
+    merged_uw = _chunk_dot(
+        t_inv, merged_v_k, (((2,), (1,)), ((0,), (0,))), bf16
     ).astype(cfg.dtypes.compute)
 
     # [num_v_heads, chunk, v_head_dim]
@@ -193,11 +303,8 @@ def chunked_gdn_per_seq(
     # [num_v_heads, 2 * chunk, kq_head_dim]
     merged_w_q = jnp.concat([w, q_large_gating], axis=1)
     # [num_v_heads, 2 * chunk, v_head_dim]
-    merged_ws_out_updated = jax.lax.dot(
-        merged_w_q,
-        state_prev,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
+    merged_ws_out_updated = _chunk_dot(
+        merged_w_q, state_prev, (((2,), (1,)), ((0,), (0,))), bf16
     )
 
     # NOTE: Splitting along non sublane/lane dim is free.
@@ -211,37 +318,24 @@ def chunked_gdn_per_seq(
     k_repeat_gating = k_repeat * gating_backward
 
     # [num_v_heads, kq_head_dim, v_head_dim]
-    state_new = jax.lax.dot(
-        k_repeat_gating,
-        u_ws,
-        dimension_numbers=(((1,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
+    state_new = _chunk_dot(k_repeat_gating, u_ws, (((1,), (1,)), ((0,), (0,))), bf16)
 
     # [num_v_heads, kq_head_dim, v_head_dim]
     state_updated = state_prev * gating_last
     state = state_updated + state_new
 
     # [num_kq_heads, chunk, chunk]
-    out_qk = jax.lax.dot(
-        q_large,
-        k_large,
-        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    ).astype(cfg.dtypes.compute)
+    out_qk = _chunk_dot(q_large, k_large, (((2,), (2,)), ((0,), (0,))), bf16).astype(
+        cfg.dtypes.compute
+    )
     # NOTE: must perform repeat after matmul to reduce required compute.
     # [num_v_heads, chunk, chunk]
     out_qk = jnp.repeat(out_qk, cfg.v_per_kq_head, axis=0)
     out_qk *= gating_map
-    out_qk = jnp.where(lower_mask, out_qk, 0)
+    out_qk = jnp.where(gates["lower_mask"], out_qk, 0)
 
     # [num_v_heads, chunk, v_head_dim]
-    out_new = jax.lax.dot(
-        out_qk,
-        u_ws,
-        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-        preferred_element_type=jnp.float32,
-    )
+    out_new = _chunk_dot(out_qk, u_ws, (((2,), (1,)), ((0,), (0,))), bf16)
     out = out_updated + out_new
 
     return out, state

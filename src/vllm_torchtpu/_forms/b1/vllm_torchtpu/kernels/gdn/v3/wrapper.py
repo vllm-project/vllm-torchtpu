@@ -256,15 +256,46 @@ def inner_kernel(
     if weights_ref.conv.bias is not None:
         conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
 
-    qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
-        real_sizes=real_sizes,
-        lhs=qkv_in_compact,
-        conv_weight=conv_weight,
-        conv_bias=conv_bias,
-        cfg=cfg,
+    opts = cfg.chunked_opts or config.ChunkedOpts()
+    lazy_state = (
+        opts.lazy_conv_state
+        and carry_conv_scratch_ref is not None
+        and cfg.window_size == 1
+        and cfg.seq_tile_size == 1
     )
+    if opts.stub == "conv":
+        # Attribution stand-in: no taps, the tail rows are the state.
+        qkv_out_compact = qkv_in_compact[:, cfg.prev_kernel_size :]
+        new_conv_state = jnp.stack(
+            [qkv_in_compact[:, -cfg.prev_kernel_size :]] * cfg.window_size, axis=1
+        )
+    elif lazy_state:
+        qkv_out_compact = compute_conv1d.causal_conv1d_out(
+            qkv_in_compact, conv_weight, conv_bias, cfg
+        )
+        new_conv_state = None
+        _lazy_conv_state(
+            lhs=qkv_in_compact[0],
+            real_sizes=real_sizes,
+            conv_state_out_slot_ref=conv_state_out_slot_ref,
+            carry_conv_scratch_ref=carry_conv_scratch_ref,
+            metadata_ref=metadata_ref,
+            p_id=p_id,
+            cfg=cfg,
+        )
+    else:
+        qkv_out_compact, new_conv_state = compute_conv1d.causal_conv1d(
+            real_sizes=real_sizes,
+            lhs=qkv_in_compact,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            cfg=cfg,
+        )
 
-    if cfg.state_plan is None:
+    if new_conv_state is None:
+        # The lazy path stored the conv state and the carry.
+        pass
+    elif cfg.state_plan is None:
         conv_state_out_slot_ref[...] = new_conv_state
     else:
         # External source tiles: encode each window position's checkpoint
@@ -284,7 +315,7 @@ def inner_kernel(
                     pl.when(metadata_ref.p_id_is_last_tile[p_id, idx])(
                         functools.partial(vmem_ldst.store_state_region, *args)
                     )
-    if carry_conv_scratch_ref is not None:
+    if carry_conv_scratch_ref is not None and new_conv_state is not None:
         # The next tile resumes from the state after this tile's last token,
         # which is the final checkpoint.
         carry_conv_scratch_ref[...] = new_conv_state[:, -1]
@@ -429,6 +460,50 @@ def inner_kernel(
 
     if carry_recurrent_scratch_ref is not None:
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
+
+
+def _store_conv_state_tile(conv_state_out_slot_ref, cfg, state):
+    """Stores one sequence's conv state ([prev_kernel_size, 1, dim]) as
+    window position 0 of slot 0, through the plan's region view when pooled."""
+    if cfg.state_plan is None:
+        conv_state_out_slot_ref[0, 0] = state
+    else:
+        vmem_ldst.store_state_region(
+            conv_state_out_slot_ref.at[0, 0], cfg.state_plan.conv, state
+        )
+
+
+def _lazy_conv_state(
+    *,
+    lhs: jax.Array,  # [prev_kernel_size + chunk, 1, dim] f32
+    real_sizes: jax.Array,  # [1]
+    conv_state_out_slot_ref: jax.Ref,
+    carry_conv_scratch_ref: jax.Ref,
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    cfg: config.GDNConfig,
+) -> None:
+    """Conv state of a PER_SEQ chunked tile from its compact rows: the static
+    tail on a full tile, the per-row masked select only on a partial tile.
+
+    Only a sequence's last tile is partial (compute_per_seq_metadata), so the
+    carry, which only a later tile of the same sequence reads, is the tail.
+    """
+    chunk, kprev = cfg.chunk_size, cfg.prev_kernel_size
+    rs = real_sizes[0]
+    is_last = metadata_ref.p_id_is_last_tile[p_id, 0]
+    tail = lhs[chunk : chunk + kprev]
+    carry_conv_scratch_ref[0] = tail
+
+    @pl.when(jnp.logical_and(is_last, rs == chunk))
+    def _full():
+        _store_conv_state_tile(conv_state_out_slot_ref, cfg, tail)
+
+    @pl.when(rs < chunk)
+    def _partial():
+        _store_conv_state_tile(
+            conv_state_out_slot_ref, cfg, compute_conv1d.conv_state_rows(lhs, rs, cfg)
+        )
 
 
 def _dense_inner_kernel(
@@ -1315,6 +1390,10 @@ def fused_conv1d_gdn(
             and cfg.chunk_size % 8 == 0
         ):
             cfg = dataclasses.replace(cfg, dense_conv=True)
+        if mode == config.GDNMode.PER_SEQ and not cfg.use_recurrent and not cfg.is_kda:
+            chunked_opts = config.ChunkedOpts.from_env()
+            if chunked_opts is not None:
+                cfg = dataclasses.replace(cfg, chunked_opts=chunked_opts)
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.
