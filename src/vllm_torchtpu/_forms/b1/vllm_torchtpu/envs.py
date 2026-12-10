@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     TPU_QWEN4_HC_PREFILL_FOLD: bool = False
     TPU_QWEN4_HC_PREFILL_DOWN_ASM: bool = False
     TPU_QWEN4_HC_PREFILL_COMPARE: bool = False
+    VLLM_TPU_QWEN4_PP_NO_RESIDUAL: bool = False
     VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT: bool = False
     QWEN4_EXP_PREFILL_SP: bool = False
     QWEN4_EXP_PD_STAGING_BYTES: int = 8 << 30
@@ -1887,6 +1888,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Not bitwise against the served mix (one norm rounding, tanh sigmoid).
     # Default off: unset leaves every program unchanged.
     "TPU_QWEN4_HC_PREFILL_COMPARE": env_bool("TPU_QWEN4_HC_PREFILL_COMPARE"),
+    # qwen4_exp pipeline stages before the last return their hidden states
+    # without a residual: the forward writes no [T, hc * hidden] zero residual
+    # (zeros_like), and the hand-off (pp_ring / pp_wave end_forward) sends the
+    # hidden states as they are instead of adding that zero residual in a
+    # program of its own each forward. The values sent are equal; only the
+    # sign of an exact zero can differ (-0 + 0 is +0). Default off.
+    "VLLM_TPU_QWEN4_PP_NO_RESIDUAL": env_bool("VLLM_TPU_QWEN4_PP_NO_RESIDUAL"),
     # Pooled GDN: skip zero-filling the [T, n_v, d_v] output before the
     # decode (BATCHED) and prefill (PER_SEQ) kernels write it. Rows no request
     # owns (bucket padding) are then left unwritten; the decoder layer masks
