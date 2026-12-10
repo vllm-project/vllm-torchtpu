@@ -184,3 +184,16 @@ def test_victims_skip_partial_blocks():
         [entry(1, 3 * BLOCK), entry(2, 3 * BLOCK + 1280)], 10, 2, {4}
     )
     assert [b for _, b in keep] == [1, 2] and "victim_partial" not in counts
+
+
+def test_merged_keys_refuse_a_finer_hit_unit():
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.vllm.qwen4_exp.config import check_merged_hit_unit
+
+    merged = SimpleNamespace(merged_compressed=True, block_size=BLOCK)
+    with pytest.raises(ValueError, match="refuses --prefix-match-unit=640"):
+        check_merged_hit_unit(merged, UNIT)
+    check_merged_hit_unit(merged, None)
+    check_merged_hit_unit(merged, BLOCK)
+    check_merged_hit_unit(SimpleNamespace(merged_compressed=False, block_size=BLOCK), UNIT)

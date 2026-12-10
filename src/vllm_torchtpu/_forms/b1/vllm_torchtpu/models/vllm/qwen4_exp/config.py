@@ -564,6 +564,19 @@ def pooled_pool_blocks(
     return blocks
 
 
+def check_merged_hit_unit(layout, unit: int | None) -> None:
+    """Refuses merged compressed keys with prefix hits inside a block.
+
+    A hit inside a block copy-on-writes the shared tail's main-KV page; with
+    QWEN4_EXP_MERGE_COMPRESSED_K the block's keys sit in another page's key
+    region, which that page copy leaves behind."""
+    if layout.merged_compressed and unit not in (None, layout.block_size):
+        raise ValueError(
+            f"QWEN4_EXP_MERGE_COMPRESSED_K=1 refuses --prefix-match-unit={unit} "
+            f"below the {layout.block_size}-token block"
+        )
+
+
 class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config):
@@ -611,6 +624,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
             from .pool_layout import pooled_cache_specs
 
             layout, specs = pooled_cache_specs(vllm_config)
+            check_merged_hit_unit(layout, vllm_config.cache_config.prefix_match_unit)
             vllm_config.cache_config.block_size = layout.block_size
             # Upstream reserves this override for prefix caching. The model's
             # native pool specs carry the physical state-page span themselves.
