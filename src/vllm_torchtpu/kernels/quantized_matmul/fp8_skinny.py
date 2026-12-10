@@ -100,7 +100,11 @@ def supports_weight(k: int, n: int) -> bool:
 
 
 def _pick_config(k: int, n: int) -> tuple[str, int, int]:
-    """``TUNED[(k, n)]``, else an 'n' tiling of the widest tile giving 3+ tiles."""
+    """``TUNED[(k, n)]``, else an 'n' tiling of the widest tile giving 3+ tiles.
+
+    When no tile from 2048 down to 128 columns gives 3 or more tiles, the
+    setting is ``("n", n, 1)``: one tile of all ``n`` columns and one copy.
+    """
     if (k, n) in TUNED:
         return TUNED[(k, n)]
     for t in (2048, 1024, 512, 256, 128):

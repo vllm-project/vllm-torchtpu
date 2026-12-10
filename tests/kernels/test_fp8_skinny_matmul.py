@@ -149,8 +149,14 @@ def test_quantize_bit_identical_to_quantize_tensor(config):
     )
 
 
+def _set_device_kind(monkeypatch, kind):
+    """Makes `_on_tuned_generation` see `kind` as the local device kind."""
+    monkeypatch.setattr(fp8_skinny, "local_device_kind", lambda: kind)
+    fp8_skinny._on_tuned_generation.cache_clear()
+
+
 def test_supports(monkeypatch):
-    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: True)
+    _set_device_kind(monkeypatch, "TPU7x")
     wq, ws = S((1024, 6144), F8), S((6144,), F32)
     x = S((16, 1024), BF16)
     assert fp8_skinny.supports(x, wq, ws)
@@ -158,7 +164,7 @@ def test_supports(monkeypatch):
     assert not fp8_skinny.supports(S((0, 1024), BF16), wq, ws)  # at least 1 row
     assert not fp8_skinny.supports(S((16, 2048), BF16), wq, ws)  # k mismatch
     assert not fp8_skinny.supports(S((16, 1024), F32), wq, ws)  # bf16 only
-    assert not fp8_skinny.supports(S((1, 16, 1024), BF16), wq, ws)  # flatten first
+    assert not fp8_skinny.supports(S((16, 1024, 1), BF16), wq, ws)  # 2-D x only
     # correct, but untuned: stays on XLA
     assert not fp8_skinny.supports(
         S((16, 512), BF16), S((512, 640), F8), S((640,), F32)
@@ -172,9 +178,11 @@ def test_supports(monkeypatch):
     assert fp8_skinny.supports_weight(1024, 6144)
     assert not fp8_skinny.supports_weight(512, 640)
     assert fp8_skinny.padded_n(2624) == 2688 and fp8_skinny.padded_n(6144) == 6144
-    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: False)
+    _set_device_kind(monkeypatch, "TPU v6 lite")
     assert not fp8_skinny.supports(x, wq, ws)  # TUNED is measured on v7x only
     assert not fp8_skinny.supports_weight(1024, 6144)
+    # The cached result must not reach later tests, which see the real device.
+    fp8_skinny._on_tuned_generation.cache_clear()
 
 
 # (x, weight, scale, part of the error message, keyword arguments): inputs outside
@@ -217,6 +225,21 @@ BAD_INPUTS = [
         S((6144,), F32),
         "tile -1024",
         {"config": ("n", -1024, 3)},
+    ),
+    # A tile that does not divide n = 6144, and one that is not a multiple of 128.
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "tile 1000",
+        {"config": ("n", 1000, 3)},
+    ),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "tile 64",
+        {"config": ("n", 64, 3)},
     ),
 ]
 
