@@ -237,8 +237,10 @@ def decode_kernel(
         x = jax.nn.silu(qkv_conv)[0, 0]  # [1, dim]
 
         def heads(offset, num, size):
-            return jnp.stack(
-                [x[:, offset + i * size : offset + (i + 1) * size] for i in range(num)]
+            # Heads on sublanes: [num, size].
+            return jnp.concatenate(
+                [x[:, offset + i * size : offset + (i + 1) * size] for i in range(num)],
+                axis=0,
             )
 
         out = compute_gdn.recurrent_gdn_decode_seq(
