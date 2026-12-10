@@ -221,7 +221,8 @@ def decode_kernel(
     v_offset = 2 * k_offset
 
     def compute_seq(s, ring_in, ring_out):
-        row = meta.row[s]
+        """Sequence s's new states into its write slot; returns (row, output)."""
+        row = jnp.minimum(meta.row[s], out_ref.shape[0] - 1)
         has_init = meta.reads_state[s] > 0
         prev_conv = jnp.where(has_init, conv_in[ring_in, 0].astype(jnp.float32), 0)
         lhs = jnp.concat([prev_conv, qkv_ref[row][None]], axis=0)[None]
@@ -253,7 +254,7 @@ def decode_kernel(
             dt_bias=dt_bias,
             cfg=seq_cfg,
         )
-        out_ref[row] = out.astype(out_ref.dtype)
+        return row, out.astype(out_ref.dtype)
 
     def body(g, carry):
         @pl.when(g + depth < num_groups)
@@ -266,12 +267,20 @@ def decode_kernel(
         def _():
             group_dmas(g - num_out, False, "wait")
 
-        for i in range(group):
-            s = g * group + i
+        # One block for the whole group, so the sequences' independent
+        # dependency chains interleave. An inactive sequence computes on a
+        # stale ring slot that is never written back, and stores no output.
+        results = [
+            compute_seq(
+                g * group + i, (g % num_in) * group + i, (g % num_out) * group + i
+            )
+            for i in range(group)
+        ]
+        for i, (row, out) in enumerate(results):
 
-            @pl.when(meta.active[s] > 0)
+            @pl.when(meta.active[g * group + i] > 0)
             def _():
-                compute_seq(s, (g % num_in) * group + i, (g % num_out) * group + i)
+                out_ref[row] = out
 
         group_dmas(g, False, "start")
         return carry
