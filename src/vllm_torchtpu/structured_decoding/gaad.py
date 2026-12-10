@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Grammar-as-a-Draft (GaaD): grammar-forced tokens in speculative draft rows.
+"""Grammar-as-a-Drafter (GaaD): grammar-forced tokens in speculative draft rows.
 
 Where a structured-output request's grammar admits exactly one continuation
 string, the tokens of that string are known before the model runs. GaaD plans
@@ -22,7 +22,8 @@ accepts a ``GRAMMAR`` slot without comparing it with the target, and a rejected
 Each row is planned in ``Scheduler.schedule()``, before the step is dispatched,
 from the grammar state after the previous step's tokens and from the drafter's
 proposal for this step. Both are on the host only with async scheduling off, so
-GaaD requires async scheduling to be off (``check_config``).
+TPU turns unrequested async scheduling off for GaaD and rejects explicit
+``async_scheduling=True`` (``_tpu_async_scheduling_incompatibility``).
 
 GaaD is on when ``--additional-config`` has a ``gaad`` entry, for example
 ``{"gaad": {"draft_tokens": 3}}``. A row has ``num_speculative_tokens`` slots.
@@ -103,11 +104,6 @@ def check_config(vllm_config: VllmConfig) -> None:
         raise ValueError(
             'additional_config["gaad"]["draft_tokens"] must be an integer from '
             f"1 to num_speculative_tokens ({k}), got {draft_tokens!r}."
-        )
-    if vllm_config.scheduler_config.async_scheduling:
-        raise ValueError(
-            "GaaD plans each draft row from the previous step's tokens on the "
-            "host and requires async_scheduling=False (pass --no-async-scheduling)."
         )
 
 
