@@ -1091,6 +1091,17 @@ def sparse_mla_attention(
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
+            **(
+                {"packed_gather": True}
+                if envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE
+                and not use_tq
+                and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+                and topk_idx.shape[0]
+                > envs.bucket_gate_edge(
+                    envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS
+                )
+                else {}
+            ),
         )
 
         lkv_dim = ql_nope.shape[-1]
