@@ -47,8 +47,11 @@ def test_max_tokens_env(monkeypatch):
 def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
     calls = []
 
-    def kernel(rank, x, *args, expert_start, **kwargs):
-        calls.append(("kernel", expert_start))
+    def kernel(rank, x, *args, expert_start, fold, **kwargs):
+        # The folded kernel reads the first expert from the rank row.
+        assert fold
+        assert list(rank) == [3, 192]
+        calls.append(("kernel", 192 if expert_start == "rank" else expert_start))
         return x
 
     def gmm(*args, topk, **kwargs):
@@ -326,12 +329,14 @@ def test_build_op_ungated_matches_layer_below_and_above_cap(
         n_ranks,
         expert_start,
         routed_scale,
+        fold,
     ):
         assert sg_ is None
         assert ti_.dtype == jnp.int32
         assert n_ranks == 1
         assert routed_scale == 2.5
-        es = jnp.zeros((), jnp.int32) if expert_start is None else expert_start
+        assert fold
+        es = rank_idx[1] if expert_start == "rank" else jnp.zeros((), jnp.int32)
         scalar = (
             1.0 * jnp.sum(rank_idx.astype(jnp.float32))
             + 2.0 * jnp.sum(es.astype(jnp.float32))
