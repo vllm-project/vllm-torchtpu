@@ -13,11 +13,12 @@
 # limitations under the License.
 """VLLM_TPU_MK_DRAFT: the MK draft programs are compiled only at the kernel's rows.
 
-za9e c4 a TPU run: the fused loop chose the MK step for every compile range and built
-the draft kernel at 8192 rows (1872 MiB VMEM). za9g: a token-count branch inside the
-traced loop froze the graph at the first bucket (ShapeSpecializationError at 8192).
-The MK choice is now a construction-time attribute of a separate program whose
-compile sizes stop at the kernel's rows; the caller picks it per step in Python.
+Invariants: the MK draft compile sizes are capped at `MkDraft.max_rows` (choosing the
+MK step for every compile range builds the draft kernel at 8192 rows, 1872 MiB VMEM),
+and the traced loop has no token-count branch (such a branch freezes the graph at the
+first bucket, ShapeSpecializationError at 8192). The MK choice is a construction-time
+attribute of a separate program whose compile sizes stop at the kernel's rows; the
+caller picks it per step in Python.
 """
 
 from __future__ import annotations
