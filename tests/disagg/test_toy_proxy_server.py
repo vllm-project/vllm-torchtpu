@@ -356,3 +356,22 @@ def test_first_chunk_wait_raises_when_receive_fails() -> None:
                 timeout=5,
             )
         )
+
+
+def test_first_chunk_wait_prefers_disconnect_when_both_arrive_together() -> None:
+    async def yields_at_once():
+        yield b"a"
+
+    async def client_gone():
+        return {"type": "http.disconnect"}
+
+    first = asyncio.run(
+        asyncio.wait_for(
+            _toy_proxy_server._first_chunk_or_disconnect(
+                _request(client_gone), yields_at_once()
+            ),
+            timeout=5,
+        )
+    )
+
+    assert first is None

@@ -542,7 +542,10 @@ async def stream_from_decode(
                 raise
             await _backoff_before_retry(attempt, "DECODE", request_id, e)
         except (httpx.TransportError, httpx.HTTPStatusError) as e:
-            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500:
+            if (
+                isinstance(e, httpx.HTTPStatusError)
+                and 400 <= e.response.status_code < 500
+            ):
                 # Decode rejected the request: the client gets its status.
                 raise
             if yielded_any:
@@ -587,9 +590,10 @@ async def _first_chunk_or_disconnect(
         if not chunk_task.done():
             chunk_task.cancel()
         await asyncio.gather(chunk_task, gone_task, return_exceptions=True)
-    if chunk_task.cancelled():
-        # A failed receive is an error, not a client that left.
-        if not gone_task.cancelled() and (error := gone_task.exception()):
+    if not gone_task.cancelled():
+        # The receive finished, even if the first chunk came in the same round:
+        # the client left (some servers report that only once), or it failed.
+        if error := gone_task.exception():
             raise error
         return None
     return chunk_task.result()
