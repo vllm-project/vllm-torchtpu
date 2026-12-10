@@ -5023,20 +5023,17 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
     extract glue a shape the precompile warmed. The real spec-decode warmup
     pairs large token buckets with one request only (a serving run compiled
     tt_jit_sub / tt_jit_index mid-serving)."""
+    from runner_input_test_utils import _fresh_metadata_manager
+
     runner = _glue_runner()
     K = runner.speculative_config.num_speculative_tokens
     pads = runner.num_tokens_paddings
     warmed_subtract, warmed_extract = _record_glue(monkeypatch)
     TPUModelRunner._precompile_async_spec_glue(runner)
 
-    manager_runner = MagicMock()
-    manager_runner.device = torch.device("cpu")
-    manager_runner.arange_np = np.arange(pads[-1] + 1, dtype=np.int32)
-    manager_runner.num_tokens_paddings = pads
-    manager_runner.input_ids_cpu = torch.zeros(pads[-1], dtype=torch.int32)
-    manager_runner._unfenced_h2d_sources = []
-    manager_runner._registered_h2d_sources = set()
-    manager = SpeculativeDecodingManager(manager_runner)
+    manager = _fresh_metadata_manager(
+        torch.device("cpu"), torch.zeros(pads[-1], dtype=torch.int32), pads
+    )
 
     rows = runner._async_spec_source_rows()
     chunk_reqs = runner.num_reqs_max_model_len

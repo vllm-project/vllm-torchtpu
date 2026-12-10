@@ -19,6 +19,7 @@ import pytest
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from tests.runner.runner_input_test_utils import _fresh_metadata_manager
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -288,17 +289,6 @@ def test_propose_draft_token_ids_ngram_dispatches_correctly():
     assert result is None
     assert manager._draft_token_ids == [[5], [6]]
     mock_drafter.propose.assert_called_once_with(4, [[1], [2]], "NTS", "TIDS")
-
-
-def _fresh_metadata_manager(device, input_ids):
-    mock_runner = MagicMock()
-    mock_runner.device = device
-    mock_runner.arange_np = np.arange(100, dtype=np.int32)
-    mock_runner.num_tokens_paddings = [8, 16, 32, 64]
-    mock_runner.input_ids_cpu = input_ids
-    mock_runner._unfenced_h2d_sources = []
-    mock_runner._registered_h2d_sources = set()
-    return SpeculativeDecodingManager(mock_runner)
 
 
 @pytest.mark.tpu_test

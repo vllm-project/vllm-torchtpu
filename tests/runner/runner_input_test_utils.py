@@ -28,6 +28,9 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampl
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
 from vllm_torchtpu.runner import bounded_replay, min_tokens, repetition_penalty
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    SpeculativeDecodingManager,
+)
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
@@ -514,3 +517,18 @@ def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
         for name, value in {**defaults, **attrs}.items():
             setattr(layer, name, value)
     return layer
+
+
+def _fresh_metadata_manager(device, input_ids, num_tokens_paddings=(8, 16, 32, 64)):
+    """A `SpeculativeDecodingManager` on a mock runner that has every field
+    `get_spec_decode_metadata` reads, including the staging lists of
+    `stage_h2d_upload`. `input_ids` becomes the runner's `input_ids_cpu`;
+    `arange_np` covers the largest of the `num_tokens_paddings` buckets."""
+    mock_runner = MagicMock()
+    mock_runner.device = device
+    mock_runner.arange_np = np.arange(num_tokens_paddings[-1] + 1, dtype=np.int32)
+    mock_runner.num_tokens_paddings = list(num_tokens_paddings)
+    mock_runner.input_ids_cpu = input_ids
+    mock_runner._unfenced_h2d_sources = []
+    mock_runner._registered_h2d_sources = set()
+    return SpeculativeDecodingManager(mock_runner)
