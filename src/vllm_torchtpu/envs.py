@@ -325,6 +325,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
     TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING: bool = False
+    TPU_RAIDEN_CONSUMER_GLM_BOUNDED_STAGING: bool = False
     TPU_SCHED_KV_PREFETCH_WAITING: int = 0
     TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
@@ -2634,6 +2635,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # refuses to boot.
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING": env_bool(
         "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING"
+    ),
+    # Bounded host staging for the GLM pools of a Raiden GLM kv_consumer
+    # (decode) under any GLM lowering, not just the DCP identity transfer:
+    # every lowering lands a request in at most
+    # ceil(max_model_len / (block_size * dcp)) destination pages per GLM pool
+    # (prefix-aware clips skip whole pages), so each GLM storage gets an
+    # arena of TPU_RAIDEN_POOL_STAGING_LEASES x that many pages instead of
+    # the full host mirror of its device pool (~35 GiB per rank on a GLM-5.2
+    # TP8/DCP8 decode receiving from a PP8 prefill). Producers ignore it.
+    "TPU_RAIDEN_CONSUMER_GLM_BOUNDED_STAGING": env_bool(
+        "TPU_RAIDEN_CONSUMER_GLM_BOUNDED_STAGING"
     ),
     # Decode KV prefetch past a full running set (core/kv_prefetch_scheduler.py):
     # up to this many waiting requests start their remote KV pull while every

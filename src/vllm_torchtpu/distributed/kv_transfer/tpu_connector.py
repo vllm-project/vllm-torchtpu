@@ -7734,6 +7734,23 @@ class TPURaidenConnectorWorker:
             return 0
         return self._max_request_blocks()
 
+    def _glm_consumer_bounded_staging(self) -> bool:
+        """TPU_RAIDEN_CONSUMER_GLM_BOUNDED_STAGING on a Raiden GLM kv_consumer.
+
+        Every GLM lowering (replicated rows, DCP rows, DCP identity) lands a
+        request at destination page p of each GLM pool, one page per
+        scheduler block of block_size * dcp tokens, and a prefix-aware clip
+        skips whole pages (`_stage3_cache_skip_bytes`), so one transfer
+        touches at most ceil(max_model_len / (block_size * dcp)) pages of a
+        GLM pool on the consumer whatever the producer's layout: the same
+        hint the identity transfer already uses.
+        """
+        return (
+            bool(tpu_envs.TPU_RAIDEN_CONSUMER_GLM_BOUNDED_STAGING)
+            and not self.is_producer
+            and _use_raiden_glm_admission()
+        )
+
     def _raiden_staging_blocks_per_pool(
         self, manifest: Any, kv_cache_groups: Any
     ) -> list[int]:
@@ -7751,7 +7768,9 @@ class TPURaidenConnectorWorker:
         address the same block). Under the GLM DCP identity transfer
         (lower_glm_dcp_identity_spans) a request ships one page per scheduler
         block of block_size * dcp tokens from every GLM pool, so those pools
-        report the pages of a max-length request at that block size. Under
+        report the pages of a max-length request at that block size, as do a
+        kv_consumer's GLM pools under any GLM lowering with
+        TPU_RAIDEN_CONSUMER_GLM_BOUNDED_STAGING. Under
         TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING a GLM pool (mla.nope /
         mla.rope / dsa.idx, with any stage or layer suffix) on a pipeline
         producer stage reports the pages of a max-length request
@@ -7767,7 +7786,9 @@ class TPURaidenConnectorWorker:
                 group_of_layer[str(layer_name)] = index
         fa_pages = int(self._max_request_blocks())
         glm_pages = self._glm_producer_staging_pages()
-        if not glm_pages and _raiden_glm_dcp_identity():
+        if not glm_pages and (
+            _raiden_glm_dcp_identity() or self._glm_consumer_bounded_staging()
+        ):
             dcp_size = int(
                 self.vllm_config.parallel_config.decode_context_parallel_size
             )
