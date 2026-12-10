@@ -1173,7 +1173,8 @@ class TPUModelRunner(GPUModelRunner):
             tuple[int, int], tuple[dict[str, tuple[int, int, int]], bool]
         ] = {}
         # Per bucket shape and page size: what _draft_attention_calls
-        # returns for it.
+        # returns for it. Cleared with the capacity above: the draft
+        # forward's buckets follow both buckets' request counts.
         self._draft_attention_capacity: dict[
             tuple[int, int, int],
             list[tuple[str, str, int, int, bool, bool, tuple[int, int, int]]],
@@ -10303,6 +10304,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
             self.num_blocks_per_most_len_req = pages
         self._attention_capacity.clear()
+        self._draft_attention_capacity.clear()
         self._decode_device_cache_key = None
         if skipped_gids:
             logger.info_once(

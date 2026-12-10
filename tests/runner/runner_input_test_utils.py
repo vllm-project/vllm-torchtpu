@@ -191,6 +191,7 @@ def _make_runner(
     # The real schedule check; the stub registers no attention layer, so no
     # kernel bounds the step.
     runner._attention_capacity = {}
+    runner._draft_attention_capacity = {}
     runner._attention_runs_batched_kernel = None
     runner._attention_schedule_capacity = types.MethodType(
         TPUModelRunner._attention_schedule_capacity, runner
