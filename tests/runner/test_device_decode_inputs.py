@@ -399,7 +399,7 @@ def assert_equal(got, want):
     assert torch.equal(got, want)
 
 
-def check_equivalence(runner, stock, inputs, metadata, num_reqs):
+def check_equivalence(stock, inputs, metadata, num_reqs):
     assert_equal(inputs.input_ids, stock["input_ids"])
     assert_live_equal(inputs.positions, stock["positions"], num_reqs)
     assert_live_equal(inputs.seq_lens, stock["seq_lens"], num_reqs)
@@ -456,7 +456,7 @@ def test_inputs_equal_the_stock_upload(geometry_name, num_reqs):
     inputs, metadata, _, _, _ = run_device(
         runner, slots, num_reqs, stock["prefill_ckpt_offsets"]
     )
-    check_equivalence(runner, stock, inputs, metadata, num_reqs)
+    check_equivalence(stock, inputs, metadata, num_reqs)
 
 
 @pytest.mark.parametrize("geometry_name", ["attention", "unified", "compact"])
@@ -473,7 +473,7 @@ def test_input_tokens_equal_the_async_substitution(geometry_name):
     inputs, metadata, _, _, _ = run_device(
         runner, slots, 100, stock["prefill_ckpt_offsets"]
     )
-    check_equivalence(runner, stock, inputs, metadata, 100)
+    check_equivalence(stock, inputs, metadata, 100)
 
 
 def test_fewer_metadata_rows_than_logits_rows():
@@ -492,7 +492,7 @@ def test_fewer_metadata_rows_than_logits_rows():
         128,
         100,
     )
-    check_equivalence(runner, stock, inputs, metadata, 100)
+    check_equivalence(stock, inputs, metadata, 100)
 
 
 @pytest.mark.parametrize("geometry_name", list(GEOMETRIES))

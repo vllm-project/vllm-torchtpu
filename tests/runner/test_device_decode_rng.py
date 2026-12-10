@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """device_decode.rng draws vLLM Model Runner V2's sampling uniforms
-(`murmur3_uniform32` in vllm/v1/worker/gpu/sample/gumbel.py, v0.33.0) bit for
+(`murmur3_uniform32` in vllm/v1/worker/gpu/sample/gumbel.py, v0.34.0) bit for
 bit, and a draw depends only on its (seed, position, token id) key."""
 
 import struct
@@ -43,7 +43,8 @@ POSITIONS = [0, 1, 543, 544, 10239, 2**24 + 1, 2**31 - 1]
 
 # (seed, pos, token, murmur3_hash32, murmur3_uniform32 bits), computed by
 # MRV2's own murmur3_hash32 and murmur3_uniform32, run on the Triton CPU
-# interpreter (TRITON_INTERPRET=1) from vLLM v0.33.0's gumbel.py.
+# interpreter (TRITON_INTERPRET=1) from vLLM v0.33.0's gumbel.py. v0.34.0
+# leaves both functions, and the positions MRV2 passes them, unchanged.
 KNOWN_ANSWERS = [
     (0, 0, 0, 0x8134CDF8, 0x3F0134CE),
     (1, 0, 0, 0x92228D1B, 0x3F12228D),
