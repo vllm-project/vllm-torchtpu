@@ -414,6 +414,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
+    TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2954,6 +2955,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32")
     ),
+    # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
+    # weights and q/k tables are stacked into one tensor per shape, read by row
+    # (`norm_hoist.stack`): one graph input instead of one per layer. Same values.
+    "TPU_MINIMAX_M3_NORM_STACK": env_bool("TPU_MINIMAX_M3_NORM_STACK", default=False),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
     # dense XLA ranking (`msa_dcp.merge_head_candidates`). 32 moves DCP 2

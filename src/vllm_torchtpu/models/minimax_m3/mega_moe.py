@@ -501,7 +501,7 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
     norm = layer.post_attention_layernorm
     # Operands in the order the served path first reads them (module docstring).
     rank = pallas_all_reduce.armed_rank(get_tp_group().ranks)
-    norm_w = getattr(norm, norm_hoist._WEIGHT, None)
+    norm_w = norm_hoist.hoisted_weight(norm)
     if norm_w is None:
         norm_w = norm.weight
     gu, dn = shared.gate_up_proj, shared.down_proj
@@ -519,7 +519,7 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
     if nxt is not None:
         # The next layer's tensors in the order its served input norm + qkv_proj first read them.
         nn2 = nxt.input_layernorm
-        nw2 = getattr(nn2, norm_hoist._WEIGHT, None)
+        nw2 = norm_hoist.hoisted_weight(nn2)
         lin = nxt.self_attn.qkv_proj
         nxt_ops = (nn2.weight if nw2 is None else nw2, lin.weight, lin.weight_scale)
     return layer.__dict__[OP_ATTR](

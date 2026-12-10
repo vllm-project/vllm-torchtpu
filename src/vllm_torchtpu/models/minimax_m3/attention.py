@@ -590,7 +590,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
             self.rotary_emb,
             self.norm_rope_op,
-            getattr(self, norm_hoist.QK_TABLE, None),
+            norm_hoist.qk_table(self),
         )
         num_tokens = qkv.shape[0]
         if not self.q_head_major:
