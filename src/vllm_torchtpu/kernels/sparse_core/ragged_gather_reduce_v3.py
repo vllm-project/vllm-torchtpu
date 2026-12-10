@@ -462,8 +462,10 @@ def ragged_gather_reduce(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
             needs_layout_passes=False,
-            # libtpu >= 0.0.51 defaults SparseCore custom kernels to O2, which
-            # disables inner-loop unrolling/pipelining in the column loops.
+            # libtpu >= 0.0.51 defaults SparseCore custom kernels to O2
+            # (https://github.com/jax-ml/jax/issues/43276), disabling inner-loop
+            # unrolling/pipelining in the column loops. Remove once SparseCore
+            # defaults back to O3.
             opt_level=mosaic.OptLevel.O3,
         ),
         scratch_types=(

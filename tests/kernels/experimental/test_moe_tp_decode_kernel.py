@@ -85,9 +85,10 @@ OUTLIER = 2.0**20
 # activations, i.e. the kernel's FP8 activations and bf16 roundings: measured
 # rel-L2 0.044 to 0.046 and cos >= 0.9989 on these inputs.
 TOLERANCE = dict(rel_l2=0.06, cos=0.998)
-# Kernel vs _expected, the same arithmetic in plain JAX ops: measured rel-L2
-# 0 to 5e-5 (a few elements one bf16 ulp apart); one scale per row of the
-# routed x instead of per 512 columns gives 0.19 on the outlier case.
+# Kernel vs _expected, the same arithmetic in plain JAX ops: jitted _expected
+# matches bit-for-bit (measured rel-L2 = 0.0) under
+# --xla_allow_excess_precision=false; one scale per row of the routed x
+# instead of per 512 columns gives 0.19 on the outlier case.
 EXPECTED_REL_L2 = 1e-3
 
 
@@ -379,27 +380,13 @@ def _expected_inputs(x, scores, bias, *, num_experts, topk, x_block):
     return coef, blocks
 
 
-@functools.partial(
-    jax.jit, static_argnames=("num_experts", "inter", "shared_inter", "x_block")
-)
-def _expected_rank(
-    x,
-    coef,
-    blocks,
-    w13,
-    w2,
-    s13,
-    s2,
-    sw13,
-    ss13,
-    sw2,
-    ss2,
-    *,
-    num_experts,
-    inter,
-    shared_inter,
-    x_block,
-):
+@jax.jit
+def _expected_rank(x, coef, blocks, rank_weights):
+    w13, w2, s13, s2, sw13, ss13, sw2, ss2 = rank_weights
+    num_experts = w13.shape[0]
+    inter = w13.shape[2] // 2
+    shared_inter = sw13.shape[1] // 2
+    x_block = x.shape[1] // len(blocks)
     routed = jnp.zeros(x.shape, F32)
     for e in range(num_experts):
         acc = jnp.zeros((x.shape[0], 2 * inter), BF16)
@@ -440,16 +427,7 @@ def _expected(x, scores, bias, n_valid, ranks, c, *, x_block=Q_BLOCK):
     )
     total = None
     for rank_weights in ranks:
-        partial = _expected_rank(
-            x,
-            coef,
-            blocks,
-            *rank_weights,
-            num_experts=c["e"],
-            inter=c["i"],
-            shared_inter=c["fs"],
-            x_block=x_block,
-        )
+        partial = _expected_rank(x, coef, blocks, rank_weights)
         total = partial if total is None else total + partial
     return np.asarray(total.astype(BF16)[:n_valid]).astype(np.float32)
 

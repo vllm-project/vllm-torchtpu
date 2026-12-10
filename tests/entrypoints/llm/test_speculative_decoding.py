@@ -887,10 +887,11 @@ def test_qwen35_mtp_logprobs_greedy(
             assert set(spec_entry.keys()) == expected_keys, (pos, spec_entry)
             for tid in expected_keys:
                 # Sampled tokens sit near the top logit (1 bf16 ULP = 0.125);
-                # arbitrary deep-tail IDs (e.g. logprob ~ -15) combine bf16
-                # rounding on both the tail logit and logsumexp across verify
-                # vs. plain decode matmuls.
-                tol = 0.125 if tid == token_id else 0.75
+                # arbitrary deep-tail IDs (e.g. logprob ~ -10 to -15) combine
+                # bf16 rounding on both the tail logit and logsumexp across
+                # verify vs. plain decode matmuls (observed max 0.56 on
+                # bs1-async and 0.87 on bs4-sync across 3x runs on libtpu 0.0.53).
+                tol = 0.125 if tid == token_id else 1.0
                 assert abs(ref_entry[tid].logprob - spec_entry[tid].logprob) <= tol, (
                     pos,
                     tid,
