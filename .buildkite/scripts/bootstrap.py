@@ -1237,7 +1237,7 @@ def upload_stages(
     """Upload `stages[0]`'s lane files and, if more stages remain, `wait` + uploader.
 
     The `wait` step gates `rest` on every step uploaded in `stages[0]` (including
-    the Docker image build in `pipeline_build.yml`, all
+    Docker image builds in `pipeline_build.yml`, all
     `pipeline_cpu.yml` checks and the test wheels of `pipeline_build_wheels.yml`);
     a retried uploader skips lanes it already uploaded.
     A file in TPU_GENERATION_FILES goes up once per generation the build's
