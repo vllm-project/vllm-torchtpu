@@ -58,6 +58,10 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
     return bonus_logits_indices, dummy_logits
 
 
+def _argmax(dummy_logits, bonus_logits_indices, target_logits_indices):
+    return bonus_logits_indices, target_logits_indices
+
+
 def _runner():
     runner = SimpleNamespace(
         _is_async_drafter=True,
@@ -69,7 +73,7 @@ def _runner():
         vocab_size=4,
         _hidden_states_dtype=torch.float32,
         device="cpu",
-        spec_bonus_and_target_logits=_logits,
+        spec_bonus_and_target_logits=_argmax,
         spec_gather_bonus_and_target_logits=_logits,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         # The greedy top-token verify and top-k candidate warmups are off.
@@ -256,7 +260,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
 
     # Each shape compiles the random path with and without top-k/top-p, plus
     # the top-k candidate variant when that path is on.
-    shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
+    shapes = len(sampler_graphs["_greedy_rejection_sample_from_argmax"])
     assert shapes > 0
     assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == shapes * (
         3 if optional_paths else 2

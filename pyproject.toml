@@ -68,7 +68,9 @@ dependencies = [
     "jax==0.12.1",
     "jaxlib==0.12.1",
     # tpu-sync-torch requires libtpu>=0.0.47, and torch_tpu==0.2.0 rejects
-    # 4-part libtpu version strings (e.g. 0.0.53.1) at startup. The workarounds
+    # 4-part libtpu version strings (e.g. 0.0.53.3) at startup (fixed in
+    # https://github.com/google-pytorch/torch_tpu/pull/5902; switch to
+    # libtpu==0.0.53.3 once torch_tpu>=0.2.1 or >=0.3.0 lands). The workarounds
     # in src/vllm_torchtpu/env_override.py (SC-offload threshold gate) and the
     # per-config LIBTPU_INIT_ARGS additions under
     # scripts/vllm/benchmarking/configs/ were tuned against an earlier libtpu;
