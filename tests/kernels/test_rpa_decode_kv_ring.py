@@ -11,10 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RPA v3's DECODE kernel fetches each sequence's KV block DECODE_KV_SLOTS - 1
-sequences ahead through a ring of slots. Checked against the reference, outputs
-and the updated cache, for fewer sequences than slots, a few laps of the ring,
-and context lengths on and around page boundaries."""
+"""RPA v3's DECODE kernel computes DECODE_SEQS_PER_STEP sequences per step and
+fetches each step's KV blocks DECODE_KV_SLOTS - 1 steps ahead through a ring of
+slots. Checked against the reference, outputs and the updated cache, for fewer
+sequences than one step or the ring holds, a last step with fewer sequences, a
+few laps of the ring, and context lengths on and around page boundaries, paired
+across compute chunk sizes."""
 
 import jax
 import jax.numpy as jnp
@@ -25,16 +27,21 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as K
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("num_seqs", [1, 2, K.DECODE_KV_SLOTS, 7])
-def test_decode_kv_ring_matches_reference(num_seqs):
+@pytest.mark.parametrize(
+    "num_seqs", [1, 2, 3, K.DECODE_KV_SLOTS * K.DECODE_SEQS_PER_STEP, 7, 13]
+)
+# A compute chunk smaller than the block keeps the double buffer.
+@pytest.mark.parametrize("bkv_csz_div", [1, 2])
+def test_decode_kv_ring_matches_reference(num_seqs, bkv_csz_div):
     if jax.default_backend() != "tpu":
         pytest.skip("Requires TPU backend.")
     rng = np.random.default_rng(num_seqs)
     dtype = jnp.bfloat16
     num_q_heads, num_kv_heads, head_dim = 12, 1, 128
     page_size, pages_per_seq = 128, 8
-    kv_lens = [1, 128, 129, 1000, 1024, 513, 255][:num_seqs]
-    total_pages = 64
+    kv_lens = [1, 128, 129, 1000, 1024, 513, 255, 900, 7, 640, 384, 1023, 2]
+    kv_lens = kv_lens[:num_seqs]
+    total_pages = 128
     sm_scale = head_dim**-0.5
 
     def r(*shape):
@@ -57,7 +64,7 @@ def test_decode_kv_ring_matches_reference(num_seqs):
 
     # One block covers a sequence, which is what selects the ring.
     max_kv = pages_per_seq * page_size
-    ring_blocks = {"d_block_sizes": (1, max_kv, 1, max_kv)}
+    ring_blocks = {"d_block_sizes": (1, max_kv, 1, max_kv // bkv_csz_div)}
 
     def run(fn, **kwargs):
         out, new_cache = fn(
