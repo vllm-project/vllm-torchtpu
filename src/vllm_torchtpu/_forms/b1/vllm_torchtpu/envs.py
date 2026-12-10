@@ -480,6 +480,7 @@ if TYPE_CHECKING:
     VLLM_TPU_HOST_PHASES: int = 0
     VLLM_TPU_ENVS_FREEZE: bool = False
     VLLM_TPU_HOST_LEAN: bool = False
+    VLLM_TPU_DECHOST_SPIN_US: int = 0
     VLLM_TPU_HOST_SWITCH_US: int = 0
     VLLM_TPU_HOST_AB_PERIOD_MS: int = 0
     VLLM_TPU_HOSTADMIT_PROBE: str = ""
@@ -3275,6 +3276,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sampling arrays (runner/vocab_shard_verify.step_eligible). 0 (default) =
     # off.
     "VLLM_TPU_HOST_LEAN": env_bool("VLLM_TPU_HOST_LEAN", default=False),
+    # Diagnostic: every rank busy-waits this many microseconds on each scheduled
+    # step, after the batch's state update and before its input preparation
+    # (host phase dechost_spin). Measures how much of a host-time change the
+    # decode period takes up; the device work and its order are unchanged.
+    # 0 (default) = off.
+    "VLLM_TPU_DECHOST_SPIN_US": env_nonnegative_int("VLLM_TPU_DECHOST_SPIN_US", 0),
     # q38 SV-KNOB GIL-SW (core/host_knobs.py): the interpreter's thread switch
     # interval in microseconds for the engine core and the workers (0 = off;
     # 1..100000), and its in-process A/B windows in ms (0 = off; must divide

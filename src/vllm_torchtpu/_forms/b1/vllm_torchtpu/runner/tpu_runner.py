@@ -4677,6 +4677,9 @@ class TPUModelRunner(GPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
+        if envs.VLLM_TPU_DECHOST_SPIN_US:
+            _dechost_spin(envs.VLLM_TPU_DECHOST_SPIN_US)
+            host_phases.mark("dechost_spin")
         num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
             scheduler_output
         )
@@ -10413,6 +10416,13 @@ def _w0_ring_args(runner: Any, groups: list[torch.Tensor]) -> tuple | None:
             f"groups are the program's {len(ids)} GDN layers' state indices"
         )
     return tab, viol, mask
+
+
+def _dechost_spin(us: int) -> None:
+    """Holds the calling thread busy for ``us`` microseconds (VLLM_TPU_DECHOST_SPIN_US)."""
+    end = time.perf_counter_ns() + us * 1000
+    while time.perf_counter_ns() < end:
+        pass
 
 
 @torch.no_grad()
