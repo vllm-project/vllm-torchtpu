@@ -125,6 +125,10 @@ _EQUAL_FORMAT_FLAGS: dict[str, dict[str, str]] = {
         "expert_weight_dtype": "nvfp4",
         "aux_dtype": "bf16",
     },
+    "qwen3_8_flash_next_fp8.json": {
+        "weight_dtype": "bf16",
+        "aux_dtype": "bf16",
+    },
     _W8A16_CONFIG_NAME: {
         "weight_dtype": "fp8",
         "expert_weight_dtype": "fp8",

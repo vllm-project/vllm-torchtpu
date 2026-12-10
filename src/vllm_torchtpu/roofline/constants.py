@@ -341,6 +341,17 @@ SUPPORTED_MODELS: Mapping[str, ModelSpec] = MappingProxyType(
             allowed_layer_kinds=frozenset({"gqa"}),
             allowed_primitives=frozenset({"msa"}),
         ),
+        "qwen4_exp": ModelSpec(
+            canonical_id="qwen4_exp",
+            hf_repos=("Qwen/Qwen3.8-Flash-Next-FP8",),
+            model_types=("qwen4_exp", "qwen4_exp_text"),
+            architectures=(
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+            ),
+            allowed_layer_kinds=frozenset({"gqa", "gdn"}),
+            allowed_primitives=frozenset({"qsa", "ple_ngram", "mtp_block"}),
+        ),
     }
 )
 
