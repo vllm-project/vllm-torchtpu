@@ -76,6 +76,46 @@ ROUTING_MOE_OP_ATTR = "_routing_moe_op"
 ROUTING_MOE_EP_SHARD_IDX_ATTR = "routing_moe_ep_shard_idx"
 
 
+_ACC_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
+
+
+def _resolve_weight_quant_dtype(name: str | None) -> jnp.dtype | None:
+    if name is None:
+        return None
+    if not name.strip():
+        raise ValueError(f"Unsupported weight_quant_dtype {name!r}.")
+    dtype = jnp.dtype(name)
+    if not (jnp.issubdtype(dtype, jnp.floating) or jnp.issubdtype(dtype, jnp.integer)):
+        raise ValueError(
+            f"Unsupported weight_quant_dtype {name!r}; expected a numeric dtype."
+        )
+    return dtype
+
+
+def _resolve_acc_dtype(name: str | None) -> jnp.dtype | None:
+    if name is None:
+        return None
+    if not name.strip():
+        raise ValueError(f"Unsupported acc_dtype {name!r}.")
+    dtype = jnp.dtype(name)
+    if dtype not in _ACC_DTYPES:
+        raise ValueError(
+            f"Unsupported acc_dtype {name!r}; expected bfloat16 or float32."
+        )
+    return dtype
+
+
+def _bitcast_weight(weight: jax.Array, quant_dtype: jnp.dtype | None) -> jax.Array:
+    if quant_dtype is None or weight.dtype == quant_dtype:
+        return weight
+    if jax.dtypes.itemsize_bits(weight.dtype) != jax.dtypes.itemsize_bits(quant_dtype):
+        raise ValueError(
+            f"Weight dtype {weight.dtype} and weight_quant_dtype {quant_dtype} "
+            "must have the same bitwidth."
+        )
+    return jax.lax.bitcast_convert_type(weight, quant_dtype)
+
+
 def routing_moe_supported(owner: Any) -> bool:
     """Whether prebuild_routing_moe armed this layer's quant method."""
     return getattr(owner, ROUTING_MOE_OP_ATTR, None) is not None
@@ -94,6 +134,13 @@ def unsupported_reason(layer) -> str | None:
     if layer.moe_config.skip_final_all_reduce:
         return "the model reduces the MoE output itself"
     return None
+
+
+def check_routing_moe_supported(layer) -> None:
+    """Raises ValueError if routing_moe cannot run this layer."""
+    reason = unsupported_reason(layer)
+    if reason is not None:
+        raise _refusal(reason)
 
 
 def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
@@ -145,7 +192,13 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
     )
 
 
-def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
+def _moe_fn(
+    mesh,
+    spec,
+    moe_plan,
+    mesh_expert_order: tuple[int, ...] | None,
+    weight_quant_dtype: jnp.dtype | None = None,
+):
     """The JAX function _build_op exports, on global operands laid out by
     spec's partition specs."""
     ep = mesh.shape[EP_AXIS_NAME]
@@ -169,8 +222,8 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
             x,
             topk_weights,
             topk_ids,
-            w1,
-            w2,
+            _bitcast_weight(w1, weight_quant_dtype),
+            _bitcast_weight(w2, weight_quant_dtype),
             w1_scale,
             w2_scale,
             None,
@@ -188,13 +241,20 @@ def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
     return moe
 
 
-def _moe_plan(remote_scatter: bool, vmem_fraction: float | None):
-    """The kernel's plan: remote scatter and the routing_gmm VMEM budget when
-    asked for, None to leave every choice to tokamax."""
+def _moe_plan(
+    remote_scatter: bool,
+    vmem_fraction: float | None,
+    acc_dtype: jnp.dtype | None = None,
+):
+    """The kernel's plan: remote scatter, the routing_gmm VMEM budget, and the
+    accumulator dtype when asked for, None to leave every choice to tokamax."""
     gmm_plan = (
         None
-        if vmem_fraction is None
-        else tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=vmem_fraction)
+        if vmem_fraction is None and acc_dtype is None
+        else tk_gmm_plan.RoutingGmmPlan(
+            vmem_usage_fraction=vmem_fraction,
+            acc_dtype=acc_dtype,
+        )
     )
     if not remote_scatter and gmm_plan is None:
         return None
@@ -211,8 +271,10 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
     vmem_fraction: float | None,
+    weight_quant_dtype: jnp.dtype | None = None,
+    acc_dtype: jnp.dtype | None = None,
 ):
-    moe_plan = _moe_plan(remote_scatter, vmem_fraction)
+    moe_plan = _moe_plan(remote_scatter, vmem_fraction, acc_dtype)
     spec = _moe_spec(mesh, activation, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
@@ -225,9 +287,14 @@ def _build_op(
         if vmem_fraction is None
         else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
     )
+    name = f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}"
+    if weight_quant_dtype is not None:
+        name = f"{name}_{weight_quant_dtype.name}"
+    if acc_dtype is not None:
+        name = f"{name}_acc_{acc_dtype.name}"
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}",
-        _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
+        name,
+        _moe_fn(mesh, spec, moe_plan, mesh_expert_order, weight_quant_dtype),
         mesh=mesh,
         input_partition_specs=(
             spec.act_pspec,  # x
@@ -258,7 +325,13 @@ def _refusal(reason: str) -> ValueError:
     )
 
 
-def prebuild_routing_moe(layer, activation: str) -> Any | None:
+def prebuild_routing_moe(
+    layer,
+    activation: str,
+    *,
+    weight_quant_dtype: str | None = None,
+    acc_dtype: str | None = None,
+) -> Any | None:
     """Build the routing MoE op for one layer, or None if TPU_USE_ROUTING_MOE is
     off. Raises for a layer it can't run rather than falling back to another
     backend.
@@ -268,9 +341,9 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     """
     if not envs.TPU_USE_ROUTING_MOE:
         return None
-    reason = unsupported_reason(layer)
-    if reason is not None:
-        raise _refusal(reason)
+    resolved_w_dtype = _resolve_weight_quant_dtype(weight_quant_dtype)
+    resolved_acc_dtype = _resolve_acc_dtype(acc_dtype)
+    check_routing_moe_supported(layer)
     mesh = build_ep_mesh()
     order = ep_rank_order()
     if mesh is None or order is None:
@@ -321,6 +394,8 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         remote_scatter,
         use_sp,
         vmem_fraction,
+        weight_quant_dtype=resolved_w_dtype,
+        acc_dtype=resolved_acc_dtype,
     )
 
 
