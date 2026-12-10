@@ -1171,6 +1171,25 @@ def test_retention_guard_skips_eviction_that_cannot_cover_the_shortfall():
     assert not ret._conv_lru and ret.alloc_none_evicted["no_blocks"] == 10
 
 
+def test_retention_guard_counts_only_blocks_a_release_would_free():
+    # 100 free and 50 retained, but a request also holds the blocks of the 6
+    # newest entries: releasing every pin frees only 20 blocks. 130 needed is
+    # out of reach, so nothing is evicted; 120 needed is covered by the 4
+    # oldest entries, which go, and the request is admitted.
+    kvm, ret = _guarded(free=100, need=130)
+    for key in list(ret._conv_lru)[4:]:
+        for b in ret._conv_lru[key].blocks:
+            b.ref_cnt = 2
+    assert ret.num_pinned_blocks() == 50 and ret._num_releasable_blocks() == 20
+    ret.begin_step()
+    assert kvm.allocate_slots(_waiting_req(), 640) is None
+    assert len(ret._conv_lru) == 10 and ret.alloc_none_evicted["no_blocks"] == 0
+    kvm.need = 120
+    assert kvm.allocate_slots(_waiting_req(), 640) == "blocks"
+    assert list(ret._conv_lru) == [("c", i) for i in range(4, 10)]
+    assert ret.alloc_none_evicted["no_blocks"] == 4
+
+
 def _running_pin(ret, rid: str, n: int) -> list:
     blocks = [SimpleNamespace(ref_cnt=1, is_null=False) for _ in range(n)]
     ret._pinned[rid] = (blocks, 640)
@@ -1200,6 +1219,25 @@ def test_pool_guard_releases_running_pins():
     assert ret.num_pinned_blocks() == 5
     assert len(kvm.pool.get_new_blocks(105)) == 105
     assert not ret._pinned and ret.num_pinned_blocks() == 0
+
+
+def test_guards_release_fork_checkpoints_before_lookup_junctions():
+    # Two running requests hold a fork-checkpoint pin and a lookup-junction
+    # pin each, and one a snapshot pin. A shortage of 3 blocks releases both
+    # fork checkpoints, then the older request's junction; the newer
+    # request's junction and the snapshot stay.
+    kvm, ret = _guarded(free=100, need=1, n_convs=0)
+    _running_pin(ret, "a", 1)
+    for rid in ("a", "b"):
+        ret._fork_pinned[rid] = ([SimpleNamespace(ref_cnt=1, is_null=False)], 512)
+        ret._junction_pinned[rid] = (
+            [SimpleNamespace(ref_cnt=1, is_null=False)],
+            128,
+        )
+    assert ret.num_pinned_blocks() == 5
+    assert len(kvm.pool.get_new_blocks(103)) == 103
+    assert not ret._fork_pinned and list(ret._junction_pinned) == ["b"]
+    assert list(ret._pinned) == ["a"] and ret.num_pinned_blocks() == 2
 
 
 def test_running_pins_count_against_the_cap():
@@ -1604,20 +1642,195 @@ def test_tracked_block_is_the_block_vllm_keyed(
     assert hit == expected_position and hit_blocks[0][-1] is block
 
 
-def test_a_passed_vllm_junction_moves_to_the_fork_checkpoint():
+# 128: the chunk after the junction ends a block later; 512: it starts at the
+# junction (``cur_spb == start``) and runs to the fork checkpoint.
+@pytest.mark.parametrize("budget", [128, 512], ids=["one_block", "to_fork"])
+def test_a_passed_vllm_junction_moves_to_the_fork_checkpoint(budget):
     """vLLM sets ``shared_prefix_boundary`` from a lookup (here at 128 tokens,
     where an attention-only shared prefix ends). Once the prefill has passed
     it, retention moves it to the fork checkpoint, so vLLM's cache_blocks
-    keeps that state under retention interval 0."""
+    keeps that state under retention interval 0. The junction's own state,
+    which vLLM kept when the chunk ended there, stays pinned through decode
+    and is kept as a fork anchor too, after the fork checkpoint's."""
     mgr = _fine_manager(drop=False)
     ret = _retention(mgr)
     req = _fine_request("t0", range(1000, 1600))
     tail = _tail(600, drop=False, bs=_FINE_BS, hb=_FINE_HB)
     assert (tail.full, tail.fork) == (576, 512)
     req.shared_prefix_boundary = 128
-    stops, ends = _prefill(mgr, ret, req)
+    stops, ends = _prefill(mgr, ret, req, budget)
     assert 128 in ends and tail.fork in ends
+    if budget == 512:
+        assert ends.index(tail.fork) == ends.index(128) + 1
     assert req.shared_prefix_boundary >= tail.fork
+    assert ret._lookup_junction == {"t0": 128}
     assert {128, tail.fork} <= _cached_mamba_states(mgr, req)
-    _decode_and_free(mgr, ret, req, 2 * _FINE_BS)
-    assert [e.hit for e in ret._fork_lru.values()] == [tail.fork]
+    # The first decode step pins both junction states ...
+    req.append_output_token_ids(5000)
+    mgr.new_step_starts()
+    assert mgr.allocate_slots(req, 1) is not None
+    req.num_computed_tokens += 1
+    ret.pin_running([req])
+    assert ret._junction_pinned["t0"][1] == 128
+    assert ret._fork_pinned["t0"][1] == tail.fork
+    _decode_and_free(mgr, ret, req, 0)
+    # ... and both are fork anchors after the request is freed, the junction
+    # as the newer one.
+    anchors = [(e.hit, e.blocks) for e in ret._fork_lru.values()]
+    assert [hit for hit, _ in anchors] == [tail.fork, 128]
+    assert all(b.ref_cnt == 1 for _, blocks in anchors for b in blocks)
+    assert not ret._lookup_junction and not ret._junction_pinned
+
+
+# Three siblings: a 374-token shared prefix, then 82 tokens of their own (456
+# tokens each). The first leaves no Mamba state inside the prefix, so vLLM's
+# lookup for the second finds the shared attention blocks without a state
+# and sets the junction at 320, the end of the last shared Mamba block.
+_SHARED = list(range(1000, 1374))
+
+
+def _sibling_tokens(sibling: int) -> list:
+    return _SHARED + list(range(400_000 + 10_000 * sibling, 400_082 + 10_000 * sibling))
+
+
+def _run_sibling(mgr, ret, sibling: int, decode_tokens: int = 1) -> int:
+    """Look up, prefill, decode and free a sibling as the scheduler does,
+    with the junction vLLM's lookup sets. Returns that junction."""
+    req = _fine_request(f"s{sibling}", _sibling_tokens(sibling))
+    mgr.new_step_starts()
+    _, hit, junction = mgr.get_computed_blocks(req)
+    assert hit == 0
+    req.shared_prefix_boundary = junction
+    _prefill(mgr, ret, req)
+    _decode_and_free(mgr, ret, req, decode_tokens)
+    return junction
+
+
+def test_a_siblings_shared_prefix_hit_lasts_as_long_as_its_attention_blocks():
+    """vLLM keeps the second sibling's state at the junction it set from the
+    lookup, and the prefill frees it long before the attention blocks. After
+    the second sibling finishes, pressure evicts the oldest cached free
+    blocks one at a time: the third sibling hits the shared prefix as long as
+    its attention blocks are cached, because retention keeps that state as a
+    fork anchor (it is never the block pressure evicts first)."""
+    mgr = _fine_manager(drop=False)
+    ret = _retention(mgr)
+    assert _run_sibling(mgr, ret, 0) == 0
+    junction = _run_sibling(mgr, ret, 1)
+    assert junction == 320
+    pool = mgr.block_pool
+    attn = mgr.coordinator.single_type_managers[0]
+    evictions = 0
+    while True:
+        third = _fine_request("s2", _sibling_tokens(2))
+        mgr.new_step_starts()
+        hit = mgr.get_computed_blocks(third)[1]
+        _, attention_hit = type(attn).find_longest_cache_hit(
+            third.block_hashes,
+            junction,
+            [0],
+            pool,
+            attn.kv_cache_spec,
+            False,
+            attn.cache_hit_alignment_tokens,
+        )
+        if attention_hit < junction:
+            break
+        assert hit == junction, (evictions, hit)
+        position, _ = _first_cached_free_block(pool)
+        pool.free_blocks(pool.get_new_blocks(position + 1))
+        evictions += 1
+    # Pressure did reach the shared prefix's attention blocks.
+    assert evictions >= 5
+
+
+def _held_only_by_retention(mgr, running_ids) -> list:
+    """Referenced blocks that neither a running request nor a pending vLLM
+    copy-on-write holds: the references retention holds."""
+    held = set()
+    for manager in mgr.coordinator.single_type_managers:
+        for rid in running_ids:
+            held.update(id(b) for b in manager.req_to_blocks.get(rid, ()))
+        for pair in getattr(manager, "_pending_cow_copies", ()):
+            held.update(id(b) for b in pair)
+    return [
+        b
+        for b in mgr.block_pool.blocks
+        if b.ref_cnt > 0 and not b.is_null and id(b) not in held
+    ]
+
+
+def _decode_step_and_pin(mgr, ret, req, token: int) -> None:
+    req.append_output_token_ids(token)
+    mgr.new_step_starts()
+    assert mgr.allocate_slots(req, 1) is not None
+    req.num_computed_tokens += 1
+    ret.pin_running([req])
+
+
+@pytest.mark.parametrize("cap", [1, 2, 3])
+def test_fork_pins_count_against_and_make_room_under_the_cap(cap):
+    """Another conversation's entries fill the cap, then a fork candidate
+    decodes. Its fork checkpoint's pin is counted by ``num_pinned_blocks()``
+    and makes room under the cap like its boundary state's pin: the blocks
+    retention holds always match the count and never exceed the cap. With a
+    cap of 1 the boundary state takes the only pin; from 2 on, the fork
+    checkpoint is pinned too."""
+    mgr = _fine_manager(drop=False)
+    ret = _retention(mgr, max_pinned_blocks=cap)
+    other = _fine_request("B", range(50_000, 50_300))
+    _prefill(mgr, ret, other)
+    _decode_and_free(mgr, ret, other, 2)
+    assert ret.num_pinned_blocks() == min(cap, 2)
+    tail = _tail(600, drop=False, bs=_FINE_BS, hb=_FINE_HB)
+    req = _fine_request("A", range(1000, 1600))
+    _prefill(mgr, ret, req)
+    for i in range(6):
+        _decode_step_and_pin(mgr, ret, req, 5000 + i)
+        held = _held_only_by_retention(mgr, ["A"])
+        assert ret.num_pinned_blocks() == len(held) <= cap, (i, len(held))
+    assert len(held) == cap
+    assert len(ret._pinned["A"][0]) == 1
+    fork_pins = ret._fork_pinned.get("A")
+    if cap == 1:
+        assert fork_pins is None
+    else:
+        assert fork_pins[1] == tail.fork and len(fork_pins[0]) == 1
+
+
+@pytest.mark.parametrize("cap", [1, 2, 3])
+def test_lookup_junction_is_pinned_before_the_fork_checkpoint(cap):
+    """The second sibling has two fork junctions: vLLM's lookup junction (320)
+    and its own fork checkpoint (384). Its boundary state takes the first pin;
+    with room for one more, the lookup junction has it, and only a third pin
+    covers the fork checkpoint. Every pin is counted and stays under the cap.
+    After the request is freed, the junction is the newer fork anchor, so the
+    cap evicts the fork checkpoint first."""
+    mgr = _fine_manager(drop=False)
+    ret = _retention(mgr, max_pinned_blocks=cap)
+    _run_sibling(mgr, ret, 0)
+    req = _fine_request("s1", _sibling_tokens(1))
+    mgr.new_step_starts()
+    _, _, junction = mgr.get_computed_blocks(req)
+    req.shared_prefix_boundary = junction
+    _prefill(mgr, ret, req)
+    for i in range(3):
+        _decode_step_and_pin(mgr, ret, req, 5000 + i)
+        held = _held_only_by_retention(mgr, ["s1"])
+        assert ret.num_pinned_blocks() == len(held) <= cap, (i, len(held))
+    pinned = {
+        name: pins["s1"][1]
+        for name, pins in (
+            ("own", ret._pinned),
+            ("junction", ret._junction_pinned),
+            ("fork", ret._fork_pinned),
+        )
+        if "s1" in pins
+    }
+    assert pinned == {1: {"own": 448}, 2: {"own": 448, "junction": 320}}.get(
+        cap, {"own": 448, "junction": 320, "fork": 384}
+    )
+    _decode_and_free(mgr, ret, req, 0)
+    hits = [e.hit for e in ret._fork_lru.values()]
+    assert hits == ([320] if cap == 1 else [384, 320])
+    assert ret.num_pinned_blocks() <= cap

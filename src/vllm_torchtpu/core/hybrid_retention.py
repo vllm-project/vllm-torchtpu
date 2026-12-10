@@ -45,11 +45,15 @@ multi-turn think-time within a strictly bounded HBM pin budget:
    checkpoint, vLLM's shared-prefix boundary snapshots the junction only when
    a second request reaches it, so that second request still recomputes the
    prefix. A fork candidate is decided once, at the request's first prefill
-   chunk, from ``start <= 0`` (cold prefill), never from the request id. Every
-   checkpoint position comes from vLLM's
+   chunk, from ``start <= 0`` (cold prefill), never from the request id. When
+   vLLM's lookup set a junction below the fork checkpoint (a prefix shared
+   with an earlier request), the chunk stops there and vLLM keeps that
+   state; once the prefill has passed it, the junction moves to the fork
+   checkpoint, and the passed junction is recorded so its state is kept too.
+   Every checkpoint position comes from vLLM's
    ``get_mamba_prefill_checkpoint_position``, with the Mamba manager's EAGLE
    block drop and the block pool's hash lookahead (``prompt_tail``).
-2. Pin running (full boundary + partial tail + fork junction). Once a decoding
+2. Pin running (full boundary + partial tail + fork junctions). Once a decoding
    request has released its full boundary snapshot or its CoW partial-tail
    snapshot (ref_cnt 0), take a reference on it. The Mamba groups use
    ``HybridRetentionMambaManager``, a ``MambaManager`` registered through
@@ -71,7 +75,10 @@ multi-turn think-time within a strictly bounded HBM pin budget:
    prior turn's CoW partial-tail block), and shared root/fork junctions are
    retained in ``_fork_lru`` so sibling branches never evict each other's
    common prefix. "Same conversation" means "extends the retained prefix"
-   (chained block-hash match), and fork anchors are keyed by block hash.
+   (chained block-hash match), and fork anchors are keyed by block hash. A
+   request whose lookup junction was recorded keeps two anchors: its fork
+   checkpoint and, stored after it, vLLM's junction; when the cap or a
+   shortage takes one of the two, the fork checkpoint goes first.
    Total pinned Mamba blocks, the running requests' pins included, are
    strictly capped by ``max_pinned_blocks`` (``_MAX_PINNED_BLOCKS``, 360, by
    default; 0 keeps nothing), and guards on ``block_pool.get_new_blocks`` /
@@ -400,6 +407,12 @@ class HybridStateRetention:
         self._pinned: dict[str, tuple[list[Any], int]] = {}
         # request_id -> (pinned pre-final/fork blocks, fork hit length)
         self._fork_pinned: dict[str, tuple[list[Any], int]] = {}
+        # request_id -> (pinned blocks at vLLM's lookup junction, its length)
+        self._junction_pinned: dict[str, tuple[list[Any], int]] = {}
+        # request_id -> the junction vLLM set from the request's prefix lookup,
+        # recorded when prepare_prefill_split moved it to the fork checkpoint
+        # after the prefill passed it (dropped when the request is freed).
+        self._lookup_junction: dict[str, int] = {}
         # request_ids that pinned their full boundary block and are still
         # waiting for their CoW partial-tail block to be created/released.
         self._pending_partial: set[str] = set()
@@ -682,6 +695,7 @@ class HybridStateRetention:
         return [
             *(e.blocks for e in self._conv_lru.values()),
             *(e.blocks for e in self._fork_lru.values()),
+            *(blocks for blocks, _ in self._junction_pinned.values()),
             *(blocks for blocks, _ in self._pinned.values()),
             *(blocks for blocks, _ in self._fork_pinned.values()),
         ]
@@ -689,7 +703,7 @@ class HybridStateRetention:
     def num_pinned_blocks(self) -> int:
         """Return total number of physical Mamba blocks retention currently
         holds a reference on: ``_conv_lru``, ``_fork_lru`` and the running
-        requests' pins (``_pinned``, ``_fork_pinned``)."""
+        requests' pins (``_pinned``, ``_fork_pinned``, ``_junction_pinned``)."""
         return sum(len(blocks) for blocks in self._pinned_block_lists())
 
     def _num_releasable_blocks(self) -> int:
@@ -711,9 +725,11 @@ class HybridStateRetention:
         return self._release_one_running_pin()
 
     def _release_one_running_pin(self) -> bool:
-        """Releases the oldest running request's fork pin, or else its
-        snapshot pin; that request is not pinned again."""
-        for pins in (self._fork_pinned, self._pinned):
+        """Releases the oldest running request's fork-checkpoint pin, or with
+        none left the oldest lookup-junction pin, or else the oldest snapshot
+        pin; that request is not pinned again. vLLM's lookup junction is a
+        prefix other requests share, so it outlasts the fork checkpoints."""
+        for pins in (self._fork_pinned, self._junction_pinned, self._pinned):
             if pins:
                 rid = next(iter(pins))
                 blocks, _ = pins.pop(rid)
@@ -849,9 +865,22 @@ class HybridStateRetention:
             pre_full = tail.fork
             # A junction vLLM set below pre_full is moved once the prefill has
             # passed it: cache_blocks retains only the junction it is given.
+            # The passed junction is recorded first. vLLM set it where the
+            # lookup found a prefix other requests share, so its state (kept
+            # when the chunk ended there) is kept as a fork anchor next to the
+            # fork checkpoint's (_probe_lookup_junction). Retention itself
+            # only sets pre_full or full_boundary, both above start here.
             if start < pre_full and (
                 cur_spb == 0 or cur_spb <= start or cur_spb > pre_full
             ):
+                if 0 < cur_spb <= start:
+                    rid = str(getattr(request, "request_id", "") or "")
+                    if (
+                        rid not in self._lookup_junction
+                        and len(self._lookup_junction) >= _MAX_FORK_DECISIONS
+                    ):
+                        self._lookup_junction.pop(next(iter(self._lookup_junction)))
+                    self._lookup_junction[rid] = cur_spb
                 request.shared_prefix_boundary = pre_full
                 cur_spb = pre_full
 
@@ -1044,6 +1073,25 @@ class HybridStateRetention:
         fork_states, fork_hit = self._probe(request, fork_target)
         if fork_states and fork_hit == fork_target:
             return fork_states, fork_hit
+        return [], 0
+
+    def _probe_lookup_junction(self, request: Any) -> tuple[list[Any], int]:
+        """Probe the junction vLLM set from ``request``'s prefix lookup, which
+        ``prepare_prefill_split`` recorded before moving it to the fork
+        checkpoint (``_lookup_junction``), block-floored as
+        ``_probe_fork_states`` floors ``shared_prefix_boundary``. Requests
+        sharing that prefix resume there, so it is kept as a fork anchor next
+        to the fork checkpoint."""
+        if not self.smart_fork:
+            return [], 0
+        rid = str(getattr(request, "request_id", "") or "")
+        bs = self._mamba_block_size()
+        target = (self._lookup_junction.get(rid, 0) // bs) * bs
+        if target < bs:
+            return [], 0
+        states, hit = self._probe(request, target)
+        if states and hit == target:
+            return states, hit
         return [], 0
 
     def _is_own_boundary(self, request: Any, hit: int) -> bool:
@@ -1518,7 +1566,9 @@ class HybridStateRetention:
         """Pin released boundary, partial-tail, and fork-junction snapshots of
         decoding requests. Call once per schedule() before allocation. The
         pins count against ``max_pinned_blocks``: retained entries are evicted
-        to make room, and a request that finds none is not pinned."""
+        to make room, and a request that finds none is not pinned. Of the two
+        fork junctions, vLLM's lookup junction is pinned before the fork
+        checkpoint."""
         if not self.enabled:
             return
         self._maybe_log_telemetry()
@@ -1574,10 +1624,19 @@ class HybridStateRetention:
                 if not was_pinned:
                     self._n_pinned += 1
 
-            # Also pin released pre-final fork / shared_prefix_boundary blocks
-            # in _fork_pinned so they survive decode until on_request_freed.
-            if self.smart_fork and rid not in self._fork_pinned:
-                fork_states, fork_hit = self._probe_fork_states(request)
+            # Also pin released fork-junction blocks so they survive decode
+            # until on_request_freed: the junction vLLM set from the lookup in
+            # _junction_pinned, then the pre-final fork /
+            # shared_prefix_boundary block in _fork_pinned. Each pin makes
+            # room under the cap; when only one fits, the lookup junction
+            # (a prefix other requests already share) has it.
+            for fork_pins, probe in (
+                (self._junction_pinned, self._probe_lookup_junction),
+                (self._fork_pinned, self._probe_fork_states),
+            ):
+                if rid in fork_pins:
+                    continue
+                fork_states, fork_hit = probe(request)
                 if fork_states and fork_hit >= bs:
                     fork_touch = [
                         b
@@ -1586,7 +1645,8 @@ class HybridStateRetention:
                     ]
                     if fork_touch and self._make_room(len(fork_touch)):
                         self.block_pool.touch(fork_touch)
-                        self._fork_pinned[rid] = (fork_touch, fork_hit)
+                        fork_pins[rid] = (fork_touch, fork_hit)
+                        cur_ids.update(id(b) for b in fork_touch)
 
             tail = self.prompt_tail(prompt)
             expects_partial = (
@@ -1647,10 +1707,13 @@ class HybridStateRetention:
         queue = self.block_pool.free_block_queue
         pinned = self._pinned.pop(rid, None)
         fork_pinned = self._fork_pinned.pop(rid, None)
+        junction_pinned = self._junction_pinned.pop(rid, None)
         probed_states, probed_hit, full_blocks, full_hit = (
             self._probe_own_states_with_full(request)
         )
         fork_states, fork_hit = self._probe_fork_states(request)
+        junction_states, junction_hit = self._probe_lookup_junction(request)
+        self._lookup_junction.pop(rid, None)
         self._tracked_blocks.pop(rid, None)
 
         if fork_pinned is not None:
@@ -1658,6 +1721,11 @@ class HybridStateRetention:
             self.block_pool.free_blocks(f_blocks)
             if not fork_states:
                 fork_states, fork_hit = f_blocks, f_hit
+        if junction_pinned is not None:
+            j_blocks, j_hit = list(junction_pinned[0]), junction_pinned[1]
+            self.block_pool.free_blocks(j_blocks)
+            if not junction_states:
+                junction_states, junction_hit = j_blocks, j_hit
 
         if pinned is not None:
             states, hit = list(pinned[0]), pinned[1]
@@ -1710,6 +1778,14 @@ class HybridStateRetention:
             distinct_fork = [b for b in fork_states if id(b) not in state_ids]
             if distinct_fork:
                 self._store_in_fork_lru(request, distinct_fork, fork_hit)
+        # vLLM's lookup junction is stored after the fork checkpoint, as the
+        # newer of the two anchors, so over the cap the fork checkpoint is
+        # evicted first.
+        if junction_states and junction_hit > 0:
+            taken = state_ids | {id(b) for b in fork_states}
+            distinct_junction = [b for b in junction_states if id(b) not in taken]
+            if distinct_junction:
+                self._store_in_fork_lru(request, distinct_junction, junction_hit)
 
         if hit > 0:
             # Longest snapshot anywhere in the sequence: with dense retention
