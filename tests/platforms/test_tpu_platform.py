@@ -1204,6 +1204,137 @@ class TestTpuPlatform:
         ):
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @staticmethod
+    def _attention_dp_with_dcp(vllm_config, monkeypatch, connector):
+        """TP4 with DCP2 and DP2 on one host, a layout the DCP admission
+        admits for 2 KV heads, with the KV transfer config `connector`."""
+        # check_and_update_config writes these for DP > 1; monkeypatch
+        # restores them after the test.
+        for name in (
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_DP_MASTER_ADDR",
+            "TORCH_TPU_DP_MASTER_PORT",
+        ):
+            monkeypatch.setenv(name, "")
+            monkeypatch.delenv(name)
+        vllm_config.model_config.get_total_num_kv_heads = lambda: 2
+        vllm_config.model_config.use_mla = False
+        pc = vllm_config.parallel_config
+        pc.tensor_parallel_size = 4
+        pc.decode_context_parallel_size = 2
+        pc.data_parallel_size = 2
+        # Every DP replica is local, and a falsy master ip takes the
+        # single-host DP env setup's "localhost" fallback.
+        pc.data_parallel_size_local = 2
+        pc.data_parallel_master_ip = ""
+        vllm_config.cache_config.block_size = 16
+        vllm_config.kv_transfer_config = (
+            None if connector is None else KVTransferConfig(**connector)
+        )
+
+    @pytest.mark.parametrize(
+        "connector",
+        [
+            {"kv_connector": "TPURaidenConnector", "kv_role": "kv_consumer"},
+            {
+                "kv_connector": "TPUMultiConnector",
+                "kv_role": "kv_producer",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {
+                            "kv_connector": "TPURaidenConnector",
+                            "kv_role": "kv_producer",
+                        },
+                        {
+                            "kv_connector": "TPURaidenOffloadingConnector",
+                            "kv_role": "kv_both",
+                        },
+                    ]
+                },
+            },
+            # TPUConnector is the deprecated alias of TPURaidenConnector.
+            {"kv_connector": "TPUConnector", "kv_role": "kv_consumer"},
+            {
+                "kv_connector": "TPUMultiConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {
+                            "kv_connector": "TPURaidenOffloadingConnector",
+                            "kv_role": "kv_both",
+                        },
+                        {"kv_connector": "TPUConnector", "kv_role": "kv_consumer"},
+                    ]
+                },
+            },
+        ],
+        ids=[
+            "raiden",
+            "raiden_in_a_multi_connector",
+            "tpu_connector_alias",
+            "tpu_connector_alias_in_a_multi_connector",
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_attention_dp_with_dcp_is_refused_where_a_connector_runs_raiden(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        raiden_pd_env,
+        monkeypatch,
+        connector,
+    ):
+        """check_and_update_config runs Raiden's P/D check for a Raiden
+        connector on its own or as a TPUMultiConnector child, and that check
+        refuses DCP with attention-DP: the connector worker would name the
+        layout dp{N}[tp{T}]_decode without the DCP axis. Under raiden_pd_env's
+        GLM admission, no other Raiden rule refuses this layout."""
+        self._attention_dp_with_dcp(vllm_config, monkeypatch, connector)
+        with pytest.raises(ValueError, match="TPURaidenConnector runs the Raiden"):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "connector",
+        [
+            None,
+            {"kv_connector": "TPURaidenOffloadingConnector", "kv_role": "kv_both"},
+            {
+                "kv_connector": "TPUMultiConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {
+                            "kv_connector": "TPURaidenOffloadingConnector",
+                            "kv_role": "kv_both",
+                        }
+                    ]
+                },
+            },
+        ],
+        ids=["no_kv_transfer", "offload", "offload_in_a_multi_connector"],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_attention_dp_with_dcp_is_admitted_without_a_raiden_connector(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        raiden_pd_env,
+        monkeypatch,
+        connector,
+    ):
+        """None of these connectors runs the Raiden layout naming, so the
+        platform does not run Raiden's P/D check for them."""
+        self._attention_dp_with_dcp(vllm_config, monkeypatch, connector)
+        TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize(
         ("compile_sizes", "shapes_type", "expected_type"),
         [
