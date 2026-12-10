@@ -1098,47 +1098,34 @@ def build_expert_kernel_nvfp4(
                                 out_chunk, par, out32, half, rows, n0, width
                             )
 
-            def compute_chunk(rows, wslot, first):
-                # One I-chunk of a routed tile: its down projection is added
-                # into the F32 accumulator (stored, for the tile's first chunk).
+            def compute_chunk(rows, wslot, first, last):
+                # One I-chunk of a routed tile (``first`` / ``last`` static): its
+                # down projection starts the F32 accumulator, is added into it,
+                # or, for the tile's last chunk, completes the sum and packs it
+                # to BF16 straight into out_vmem[p]. Static, so each product
+                # streams into its consumer instead of being held whole across
+                # a branch.
                 mid, mid_scale = routed_mid(rows, wslot, ic)
+                half = lane_blocks // 2
+                out32 = None
+                if last and out_by_pairs:
+                    # out_vmem[p] as packed BF16 pair rows (p is traced here).
+                    par_rows = tile_rows * half
+                    out32 = (
+                        out_vmem.bitcast(jnp.uint32)
+                        .reshape(2 * par_rows, _LANES)
+                        .at[pl.ds(pl.multiple_of(p * par_rows, par_rows), par_rows)]
+                    )
                 for n0 in range(0, h, n_chunk):
                     width = min(n_chunk, h - n0)
                     out_chunk = routed_down(mid, mid_scale, wslot, b2_ring, n0, width)
                     tile_cols = (pl.ds(0, rows), pl.ds(n0, width))
-
-                    @pl.when(first)
-                    def _(*, tile_cols=tile_cols, out_chunk=out_chunk):
+                    if not first:
+                        out_chunk = acc_vmem[tile_cols] + out_chunk
+                    if last:
+                        store_out_chunk(out_chunk, p, out32, half, rows, n0, width)
+                    else:
                         acc_vmem[tile_cols] = out_chunk
-
-                    @pl.when(jnp.logical_not(first))
-                    def _(*, tile_cols=tile_cols, out_chunk=out_chunk):
-                        acc_vmem[tile_cols] = acc_vmem[tile_cols] + out_chunk
-
-            def store_acc(rows):
-                # The summed chunks, packed to BF16 pairs into out_vmem[p].
-                half = lane_blocks // 2
-                for par in range(2):
-
-                    @pl.when(p == par)
-                    def _(par=par):
-                        out32 = (
-                            out_vmem.at[par]
-                            .bitcast(jnp.uint32)
-                            .reshape(tile_rows * half, _LANES)
-                            if out_by_pairs
-                            else None
-                        )
-                        for n0 in range(0, h, _PAIR_COLS):
-                            store_out_chunk(
-                                acc_vmem[pl.ds(0, rows), pl.ds(n0, _PAIR_COLS)],
-                                par,
-                                out32,
-                                half,
-                                rows,
-                                n0,
-                                _PAIR_COLS,
-                            )
 
             def compute_shared(rows):
                 # Shared-expert quantization and rounding contract:
@@ -1228,7 +1215,7 @@ def build_expert_kernel_nvfp4(
                 def _():
                     compute_routed(rows)
 
-            def chunk_step(c, cur):
+            def chunk_step(c, cur, first, last):
                 # Chunk step k = g * n_steps + c: wait for its ring slot, prefetch
                 # the step nb - 1 ahead (the cursor) into the slot step k - 1 used,
                 # then compute chunk c at the tile's rung.
@@ -1243,13 +1230,12 @@ def build_expert_kernel_nvfp4(
 
                 more = vp < n_visit
                 vq, tq, cq = next_chunk(vp, tp, cp)
-                first = c == 0
                 for r, rows in enumerate(rungs):
                     below = rungs[r - 1] if r else 0
 
                     @pl.when(jnp.logical_and(live > below, live <= rows))
                     def _(rows=rows):
-                        compute_chunk(rows, wslot, first)
+                        compute_chunk(rows, wslot, first, last)
 
                 return (
                     jnp.where(more, vq, vp),
@@ -1269,13 +1255,18 @@ def build_expert_kernel_nvfp4(
                                 act_scale_vmem[aslot], start, rows
                             )
 
-                cursor = lax.fori_loop(0, n_steps, chunk_step, tuple(cursor))
-                for r, rows in enumerate(rungs):
-                    below = rungs[r - 1] if r else 0
-
-                    @pl.when(jnp.logical_and(live > below, live <= rows))
-                    def _(rows=rows):
-                        store_acc(rows)
+                # The first and last chunk steps are peeled (static first /
+                # last); the ones between run as a loop.
+                cursor = chunk_step(0, tuple(cursor), True, n_steps == 1)
+                if n_steps > 2:
+                    cursor = lax.fori_loop(
+                        1,
+                        n_steps - 1,
+                        lambda c, cur: chunk_step(c, cur, False, False),
+                        cursor,
+                    )
+                if n_steps > 1:
+                    cursor = chunk_step(n_steps - 1, cursor, False, True)
 
             else:
                 for r, rows in enumerate(rungs):
