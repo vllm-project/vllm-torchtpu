@@ -62,8 +62,9 @@ out = fused_moe_prefill_nvfp4_one_core(
 `w2` rows and their scales), and an `F32 [tile_rows, H]` VMEM accumulator sums
 the chunks before the BF16 slab rows are written. At `i_chunk = I / 4` each
 chunk is one TP4 rank's slice, with the same per-row intermediate requant. The
-shared expert stays with the caller (`shared_* = None`), invalid routes read a
-zero row the kernel writes, and `axis_name=None` sums each token locally.
+shared expert stays with the caller (`shared_* = None`), invalid routes read the
+zero rows the kernel writes (`_ZERO_ROWS`, in turn), and `axis_name=None` sums
+each token locally.
 
 ## Activation Modes
 
