@@ -166,6 +166,75 @@ def get_pipeline_stage() -> tuple[int, int]:
     return int(group.rank_in_group), int(group.world_size)
 
 
+def validate_rank_aligned_grid(
+    outer_name: str,
+    outer_ranks: tuple[int, ...],
+    outer_rank_in_group: int,
+    inner_name: str,
+    inner_ranks: tuple[int, ...] | None = None,
+    inner_rank_in_group: int = 0,
+    *,
+    stage: int = 0,
+    stages: int = 1,
+) -> None:
+    """Check two process groups tile the world as a rank-aligned 2D grid.
+
+    ``get_pallas_mesh`` numbers mesh positions by PyTorch rank, so an
+    ``(outer, inner)`` mesh only describes the vLLM groups when, within this
+    worker's pipeline stage, ``global_rank == stage_start + outer_rank *
+    inner_size + inner_rank``. The outer group is then a column of that grid
+    and the inner group a row. If they are not, the mesh still builds and the
+    kernels still run -- they collect over the wrong partners.
+
+    Args:
+      outer_name: name of the outer (slow) axis, for error messages.
+      outer_ranks: the outer group's ranks, in group order.
+      outer_rank_in_group: this worker's position in the outer group.
+      inner_name: name of the inner (fast) axis, for error messages.
+      inner_ranks: the inner group's ranks, or None for an inner axis of 1.
+      inner_rank_in_group: this worker's position in the inner group.
+      stage: this worker's pipeline stage.
+      stages: the number of pipeline stages.
+
+    Raises:
+      NotImplementedError: the grid does not cover the torch.distributed world.
+      RuntimeError: a group does not follow the rank-aligned grid.
+    """
+    outer_ranks = tuple(int(rank) for rank in outer_ranks)
+    outer_size = len(outer_ranks)
+    inner_size = 1 if inner_ranks is None else len(inner_ranks)
+    world_size = int(torch.distributed.get_world_size())
+    stage_size = outer_size * inner_size
+    if stage_size * stages != world_size:
+        raise NotImplementedError(
+            f"{outer_name} world_size={outer_size} x {inner_name}={inner_size} "
+            f"does not cover the torch.distributed world={world_size}."
+        )
+    stage_start = stage * stage_size
+    expected_outer_ranks = tuple(
+        range(stage_start + inner_rank_in_group, stage_start + stage_size, inner_size)
+    )
+    if outer_ranks != expected_outer_ranks:
+        raise RuntimeError(
+            f"{outer_name} group must follow ranks 0..N-1 reshaped as "
+            f"{outer_name} x {inner_name}: expected={expected_outer_ranks}, "
+            f"actual={outer_ranks}."
+        )
+    if inner_ranks is not None:
+        inner_ranks = tuple(int(rank) for rank in inner_ranks)
+        first = stage_start + outer_rank_in_group * inner_size
+        expected_inner_ranks = tuple(range(first, first + inner_size))
+        if (
+            inner_ranks != expected_inner_ranks
+            or int(torch.distributed.get_rank()) != first + inner_rank_in_group
+        ):
+            raise RuntimeError(
+                f"{inner_name} group coordinates disagree with the rank-aligned "
+                f"{outer_name} x {inner_name} mesh: "
+                f"expected={expected_inner_ranks}, actual={inner_ranks}."
+            )
+
+
 def get_stage_mesh(
     axis_names: tuple[str, ...],
     mesh_shape: tuple[int, ...],
