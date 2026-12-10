@@ -24,6 +24,7 @@ them):
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
@@ -89,10 +90,14 @@ class QwenAsyncTPUCopyState(AsyncTPUCopyState):
         chunks_tpu: list[torch.Tensor],
         chunk_real_lens: list[int],
         logprobs: list[LogprobsChunk] | None = None,
+        w0_report: Any = None,
     ) -> "QwenAsyncTPUCopyState":
         """`AsyncTPUCopyState.from_device_chunks`, copying into the pinned
         ring with VLLM_TPU_PINNED_TOKEN_COPY."""
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
+        if w0_report is not None:
+            # Issued before the ready event below, which then covers it.
+            w0_report.start_copy()
         pinned = bool(envs.VLLM_TPU_PINNED_TOKEN_COPY)
         if pinned:
             chunks_cpu = [
@@ -122,6 +127,7 @@ class QwenAsyncTPUCopyState(AsyncTPUCopyState):
             logprobs=logprobs or None,
             _logprobs_tpu=logprobs_tpu,
             pinned=pinned,
+            w0_report=w0_report,
             l6_lists=_l6_ab.ACTIVE and _l6_ab.on("toklists"),
         )
 
@@ -149,6 +155,9 @@ class QwenAsyncTPUModelRunnerOutput(AsyncTPUModelRunnerOutput):
             return super()._get_sampled_output()
 
         self.copy_state.wait()
+        if self.copy_state.w0_report is not None:
+            # pyrefly: ignore[missing-attribute]
+            self._model_runner_output.w0 = self.copy_state.w0_report.finish()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []

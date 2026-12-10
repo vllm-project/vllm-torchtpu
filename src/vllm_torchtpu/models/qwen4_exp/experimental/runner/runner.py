@@ -674,8 +674,11 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_CANDIDATE_VERIFY_SEED: the drafter chunk of the verify
         # chunk being sampled (sample_tokens).
         self._verify_seed_chunk = None
-        # VLLM_TPU_MEGAKERNEL: the Qwen3.8 megakernel driver (load_model).
+        # VLLM_TPU_MEGAKERNEL / VLLM_TPU_W0: the Qwen3.8 megakernel driver.
         self._megakernel: Any = None
+        self._w0_e_step = False
+        self._w0_decides = False
+        self._w0_reports = False
         # Set once capture_model has warmed every program (see there).
         self.warmup_done = False
 
@@ -759,6 +762,15 @@ class Qwen38Runner(TPUModelRunner):
         )
 
         self._megakernel = megakernel_runtime.maybe_create(self)
+        if (
+            self._megakernel is None
+            and shared_envs.VLLM_TPU_W0  # experimental-env-read: opt-in W0 mode
+        ):
+            from vllm_torchtpu.runner import w0_step
+
+            self._megakernel = w0_step.maybe_create(self)
+        self._w0_decides = bool(getattr(self._megakernel, "decides_steps", False))
+        self._w0_reports = bool(getattr(self._megakernel, "reports", False))
         # #2651: the padding mask skips its upload when its rows are unchanged
         # (same mask tensor, so whatever captured it still reads it).
         # VLLM_TPU_TOKEN_PADDING_REUSE in the served reference.
@@ -788,6 +800,11 @@ class Qwen38Runner(TPUModelRunner):
         # and self-checks; the served reference's worker set it right after
         # capture_model).
         self.warmup_done = True
+
+    def _warmup_spec_decode(self) -> None:
+        super()._warmup_spec_decode()
+        if getattr(self, "_w0_decides", False) and self._megakernel is not None:
+            self._megakernel.warmup(self)
 
     def forward_model(
         self,
@@ -3600,6 +3617,9 @@ class Qwen38Runner(TPUModelRunner):
         )
         if readmitted is not None:
             scheduler_output, num_decode_reqs, num_windowed_reqs = readmitted
+        if getattr(self, "_w0_decides", False):
+            # q38 W0: classify on host values; eligible steps raise to the full bucket.
+            self._megakernel.decide(self, scheduler_output, target_num_chunks)
         if self._pp_handoff is not None and not self._pp_is_first:
             # Post this step's receives first, so the previous stage can send
             # while this one prepares its inputs.
@@ -4960,12 +4980,18 @@ class Qwen38Runner(TPUModelRunner):
 
         next_tokens_tpu = None
         copy_state = None
+        w0_report = (
+            self._megakernel.take_report(self)
+            if getattr(self, "_w0_reports", False)
+            else None
+        )
         if combined_selected_tokens:
             with self._stage_timing.stage("sampled_token_d2h"):
                 copy_state = QwenAsyncTPUCopyState.from_device_chunks(
                     combined_selected_tokens,
                     combined_selected_tokens_real_lens,
                     logprobs=logprobs_chunks,
+                    w0_report=w0_report,
                 )
 
         # The previous step's sampled-token copy completes only behind this
@@ -5274,6 +5300,9 @@ class Qwen38Runner(TPUModelRunner):
             # Read by SrptPrefillScheduler.update_from_output.
             # pyrefly: ignore[missing-attribute]
             model_runner_output.other_rank_decoding = self._dp_step_other_decode
+            if w0_report is not None and copy_state is None:
+                # pyrefly: ignore[missing-attribute]
+                model_runner_output.w0 = w0_report.finish()
 
             async_output = async_output_types.QwenAsyncTPUModelRunnerOutput(
                 model_runner_output=model_runner_output,

@@ -286,6 +286,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_newreq_blkarr",
         "patch_preproc_in_wait",
         "patch_defer_fin",
+        "patch_w0_core",
         "patch_fanin_late",
         "patch_admit_off",
         "patch_spin_until_readable",

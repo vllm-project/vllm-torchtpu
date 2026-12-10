@@ -196,6 +196,11 @@ PATCHES = (
         "vllm_torchtpu.core.defer_fin:patch_defer_fin",
         ("engine_core",),
     ),
+    # W0 serve mode's engine-core side (inert unless VLLM_TPU_W0 names serve).
+    Patch(
+        "vllm_torchtpu.core.w0_core:patch_w0_core",
+        ("engine_core",),
+    ),
     Patch(
         "vllm_torchtpu.core.fanin_late:patch_fanin_late",
         ("engine_core",),

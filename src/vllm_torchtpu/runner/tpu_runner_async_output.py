@@ -240,6 +240,8 @@ class AsyncTPUCopyState:
     _wait_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
+    # W0 serve mode: rank 0's report on the step (runner/w0_step.py).
+    w0_report: Any = None
     # q38 L6-H2 TOKEN-LISTS-ONCE (lever toklists): the issuing step's lever
     # state, fixed on the main thread when the copy is issued, so both consumers
     # of this copy take the same path.
@@ -253,8 +255,12 @@ class AsyncTPUCopyState:
         chunk_real_lens: list[int],
         logprobs: list[LogprobsChunk] | None = None,
         logprobs_max_cols: int | None = None,
+        w0_report: Any = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
+        if w0_report is not None:
+            # Issued before the ready event below, which then covers it.
+            w0_report.start_copy()
         pinned = envs.VLLM_TPU_PINNED_TOKEN_COPY
         if pinned:
             chunks_cpu = [
@@ -285,6 +291,7 @@ class AsyncTPUCopyState:
             logprobs=logprobs or None,
             logprobs_max_cols=logprobs_max_cols if logprobs else None,
             _logprobs_tpu=logprobs_tpu,
+            w0_report=w0_report,
             l6_lists=_l6_ab.ACTIVE and _l6_ab.on("toklists"),
         )
 
@@ -403,6 +410,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             return self._model_runner_output
 
         self.copy_state.wait()
+        if self.copy_state.w0_report is not None:
+            # pyrefly: ignore[missing-attribute]
+            self._model_runner_output.w0 = self.copy_state.w0_report.finish()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []

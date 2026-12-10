@@ -435,6 +435,15 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_AB_CONFIRM: int = 16
     VLLM_TPU_L6_AB_DIR: str = ""
     VLLM_TPU_L6_CHECK_STEPS: int = 0
+    VLLM_TPU_W0: str = ""
+    VLLM_TPU_W0_PROGRAM: str = ""
+    TPU_MK_PROGRAM_ROOT: str = ""
+    VLLM_TPU_W0_DRY_BOUND_MS: float = 1000.0
+    VLLM_TPU_W0_PLANT_COMPILE_FAILURE: int = -1
+    VLLM_TPU_W0_MARKER_DIR: str = "/tmp/vllm_tpu_w0_markers"
+    VLLM_TPU_W0_PLANT_FAULT: str = ""
+    VLLM_TPU_W0_MIN_LIVE: int = 33
+    VLLM_TPU_W0_SERVE_UNWALKED: bool = False
 
 
 def env_with_choices(
@@ -2638,6 +2647,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Bound every L6 lever's CHECK mode to the first N worker steps (0 =
     # unbounded).
     "VLLM_TPU_L6_CHECK_STEPS": env_nonnegative_int("VLLM_TPU_L6_CHECK_STEPS", 0),
+    # q38 W0 (runner/w0_step.py): whole-step decode megakernel ("shadow" or
+    # "serve", optional comma-separated key=value pairs). Unset, empty, or 0: off.
+    "VLLM_TPU_W0": lambda: os.getenv("VLLM_TPU_W0", "").strip(),
+    # q38 W0: JSON manifest describing the external StepServe artifact to bind;
+    # unset binds TestDoubleProgram.
+    "VLLM_TPU_W0_PROGRAM": lambda: os.getenv("VLLM_TPU_W0_PROGRAM", "").strip(),
+    # q38 W0: root directory used to resolve relative paths in VLLM_TPU_W0_PROGRAM.
+    "TPU_MK_PROGRAM_ROOT": lambda: os.getenv("TPU_MK_PROGRAM_ROOT", "").strip(),
+    # q38 W0: wall-time bound in ms for a serving shadow step's dry run.
+    "VLLM_TPU_W0_DRY_BOUND_MS": env_float("VLLM_TPU_W0_DRY_BOUND_MS", 1000.0),
+    # q38 W0 test switch: TP rank whose compile raises a planted failure (-1: off).
+    "VLLM_TPU_W0_PLANT_COMPILE_FAILURE": env_int(
+        "VLLM_TPU_W0_PLANT_COMPILE_FAILURE", -1
+    ),
+    # q38 W0 serve mode: directory holding per-rank persistent failure markers.
+    "VLLM_TPU_W0_MARKER_DIR": lambda: os.getenv(
+        "VLLM_TPU_W0_MARKER_DIR", "/tmp/vllm_tpu_w0_markers"
+    ).strip(),
+    # q38 W0 serve-mode test switch: "<rank>:<class>:<served step>".
+    "VLLM_TPU_W0_PLANT_FAULT": lambda: os.getenv("VLLM_TPU_W0_PLANT_FAULT", "").strip(),
+    # q38 W0: minimum live request count routed to W0 (1..64; default 33).
+    "VLLM_TPU_W0_MIN_LIVE": env_int("VLLM_TPU_W0_MIN_LIVE", 33),
+    # q38 W0: allow serving a program whose snapshot has not passed the walk.
+    "VLLM_TPU_W0_SERVE_UNWALKED": lambda: (
+        os.getenv("VLLM_TPU_W0_SERVE_UNWALKED", "") not in ("", "0")
+    ),
 }
 
 
