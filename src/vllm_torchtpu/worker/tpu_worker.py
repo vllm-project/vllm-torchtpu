@@ -744,6 +744,11 @@ class TPUWorker(WorkerBase):
                     ", or lowering --max-num-batched-tokens or --max-num-seqs, "
                     "or dropping compile_sizes above --max-num-batched-tokens"
                 )
+            if reserves.draft_probs > 0:
+                fix += (
+                    ', or drafting greedily (draft_sample_method="greedy" in '
+                    "--speculative-config), or lowering --max-num-seqs"
+                )
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
