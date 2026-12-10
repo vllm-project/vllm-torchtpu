@@ -52,19 +52,59 @@ def invert_unit_lower_doubling(
     With L = I - t (strictly lower, nilpotent of index chunk), t^-1 is the
     product (I + L)(I + L^2)(I + L^4)... up to the factor with L^(2^k),
     2^k >= chunk, which is the identity. Each factor costs one squaring and
-    one product on the MXU.
+    one product on the MXU; the squaring that makes the next power and the
+    product with the current one share their weight, [P; acc] @ P. With an
+    even head count, heads run in pairs side by side in lanes, each dot
+    taking the pair's block-diagonal weight, so a [chunk, chunk] operand
+    fills the lanes; the zero blocks add exact zeros.
     """
-    chunk = t.shape[-1]
-    lower = identity - t
-    acc = identity + lower
-    power = lower
+    heads, chunk, _ = t.shape
     dims = (((2,), (1,)), ((0,), (0,)))
+    if heads % 2:
+        lower = identity - t
+        acc = identity + lower
+        power = _chunk_dot(lower, lower, dims, bf16).astype(t.dtype)
+        k = 2
+        while 2 * k < chunk:
+            both = _chunk_dot(
+                jnp.concatenate([power, acc], axis=1), power, dims, bf16
+            ).astype(t.dtype)
+            acc = acc + both[:, chunk:]
+            power = both[:, :chunk]
+            k *= 2
+        return acc + _chunk_dot(acc, power, dims, bf16).astype(t.dtype)
+
+    def pack(x):
+        pairs = x.reshape(heads // 2, 2, chunk, chunk)
+        return jnp.concatenate([pairs[:, 0], pairs[:, 1]], axis=-1)
+
+    lane = jax.lax.broadcasted_iota(jnp.int32, (1, 1, 2 * chunk), 2)
+    left = lane < chunk
+    weight_dtype = jnp.bfloat16 if bf16 else t.dtype
+
+    def block_diag(x):
+        x = x.astype(weight_dtype)
+        zero = jnp.zeros((), weight_dtype)
+        return jnp.concatenate(
+            [jnp.where(left, x, zero), jnp.where(left, zero, x)], axis=1
+        )
+
+    identity2 = pack(identity)
+    lower = identity2 - pack(t)
+    acc = identity2 + lower
+    power = _chunk_dot(lower, block_diag(lower), dims, bf16).astype(t.dtype)
     k = 2
-    while k < chunk:
-        power = _chunk_dot(power, power, dims, bf16).astype(t.dtype)
-        acc = acc + _chunk_dot(acc, power, dims, bf16).astype(t.dtype)
+    while 2 * k < chunk:
+        both = _chunk_dot(
+            jnp.concatenate([power, acc], axis=1), block_diag(power), dims, bf16
+        ).astype(t.dtype)
+        acc = acc + both[:, chunk:]
+        power = both[:, :chunk]
         k *= 2
-    return acc
+    acc = acc + _chunk_dot(acc, block_diag(power), dims, bf16).astype(t.dtype)
+    return jnp.stack([acc[..., :chunk], acc[..., chunk:]], axis=1).reshape(
+        heads, chunk, chunk
+    )
 
 
 # NOTE: Fork of recurrent_scan_v2.py but applied various optimizations.

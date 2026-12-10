@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_PREFILL_LAZY_CONV_STATE: bool = False
     VLLM_TPU_GDN_PREFILL_DOT_PRECISION: str = ""
     VLLM_TPU_GDN_PREFILL_HEAD_GROUP: int = 0
+    VLLM_TPU_GDN_PREFILL_MXU_CONV: bool = False
     VLLM_TPU_GDN_BENCH_STUB: str = ""
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     VLLM_TPU_QSA_DECODE_QUERY_BLOCK: int = 0
@@ -901,6 +902,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_PREFILL_HEAD_GROUP": env_nonnegative_int(
         "VLLM_TPU_GDN_PREFILL_HEAD_GROUP", 0
     ),
+    # With VLLM_TPU_GDN_PREFILL_BF16_QKV_2D: the PER_SEQ chunked tile gathers
+    # its conv taps from the DMA'd bf16 rows with one one-hot MXU product (the
+    # row shifts of the four taps, the 16-row DMA offset and the conv state
+    # rows), so heads are lane ranges of token-dense rows; no unpack branches,
+    # compact staging or strided head loads.
+    "VLLM_TPU_GDN_PREFILL_MXU_CONV": env_bool("VLLM_TPU_GDN_PREFILL_MXU_CONV"),
     # Attribution stand-ins of the PER_SEQ chunked tile for the GDN prefill
     # microbench (config.ChunkedOpts.stub); never served.
     "VLLM_TPU_GDN_BENCH_STUB": env_with_choices(

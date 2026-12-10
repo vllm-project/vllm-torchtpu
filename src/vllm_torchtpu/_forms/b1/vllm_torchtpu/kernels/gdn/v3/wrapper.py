@@ -185,6 +185,33 @@ def inner_kernel(
         )
         return
 
+    opts = cfg.chunked_opts or config.ChunkedOpts()
+    if (
+        opts.mxu_conv
+        and cfg.qkv_2d
+        and cfg.mode == config.GDNMode.PER_SEQ
+        and not cfg.use_recurrent
+        and cfg.seq_tile_size == 1
+        and cfg.window_size == 1
+    ):
+        _mxu_conv_inner_kernel(
+            qkv_slot_ref=qkv_slot_ref,
+            b_slot_ref=b_slot_ref,
+            a_slot_ref=a_slot_ref,
+            conv_state_in_slot_ref=conv_state_in_slot_ref,
+            recurrent_in_slot_ref=recurrent_in_slot_ref,
+            out_slot_ref=out_slot_ref,
+            conv_state_out_slot_ref=conv_state_out_slot_ref,
+            recurrent_out_slot_ref=recurrent_out_slot_ref,
+            metadata_ref=metadata_ref,
+            weights_ref=weights_ref,
+            carry_conv_scratch_ref=carry_conv_scratch_ref,
+            carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+            cfg=cfg,
+            p_id=p_id,
+        )
+        return
+
     if cfg.dense_conv:
         _dense_inner_kernel(
             qkv_slot_ref=qkv_slot_ref,
@@ -256,7 +283,6 @@ def inner_kernel(
     if weights_ref.conv.bias is not None:
         conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
 
-    opts = cfg.chunked_opts or config.ChunkedOpts()
     lazy_state = (
         opts.lazy_conv_state
         and carry_conv_scratch_ref is not None
@@ -606,6 +632,169 @@ def _dense_inner_kernel(
 
     # Heads are lane ranges of the activated rows, q | k | v as
     # load_activation_as_large reads them.
+    dk, dv = cfg.kq_head_dim, cfg.v_head_dim
+    k_off = cfg.num_kq_heads * dk
+    v_off = 2 * k_off
+
+    def heads(offset, num, width):
+        return jnp.stack(
+            [act[:, offset + h * width : offset + (h + 1) * width] for h in range(num)],
+            axis=0,
+        )[None]
+
+    q_large = heads(0, cfg.num_kq_heads, dk)
+    k_large = heads(k_off, cfg.num_kq_heads, dk)
+    v_large = heads(v_off, cfg.num_v_heads, dv)
+    b_large = jnp.expand_dims(vmem_ldst.load_compact_to_large(b_slot_ref), axis=1)
+    a_large = jnp.expand_dims(vmem_ldst.load_compact_to_large(a_slot_ref), axis=1)
+
+    out, new_recurrent_state = compute_gdn.chunked_gdn(
+        q_large=q_large,
+        k_large=k_large,
+        v_large=v_large,
+        b_large=b_large,
+        a_large=a_large,
+        state_prev=prev_recurrent,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        cfg=cfg,
+        real_sizes=real_sizes,
+    )
+
+    out_slot_ref[...] = out.astype(out_slot_ref.dtype)
+    if cfg.state_plan is None:
+        recurrent_out_slot_ref[...] = new_recurrent_state.astype(
+            recurrent_out_slot_ref.dtype
+        )
+    else:
+        pl.when(metadata_ref.p_id_is_last_tile[p_id, 0])(
+            functools.partial(
+                vmem_ldst.store_state_region,
+                recurrent_out_slot_ref.at[0, 0],
+                cfg.state_plan.recurrent,
+                new_recurrent_state[0, 0],
+            )
+        )
+    carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
+
+
+def _mxu_conv_inner_kernel(
+    *,
+    qkv_slot_ref: jax.Ref,  # [1, aligned_chunk + 16, dim] bf16
+    b_slot_ref: jax.Ref,
+    a_slot_ref: jax.Ref,
+    conv_state_in_slot_ref: jax.Ref,
+    recurrent_in_slot_ref: jax.Ref,
+    out_slot_ref: jax.Ref,
+    conv_state_out_slot_ref: jax.Ref,
+    recurrent_out_slot_ref: jax.Ref,
+    metadata_ref: memory_ref.MetadataRef,
+    weights_ref: memory_ref.WeightRefs,
+    carry_conv_scratch_ref: jax.Ref,
+    carry_recurrent_scratch_ref: jax.Ref,
+    cfg: config.GDNConfig,
+    p_id: jax.Array,
+) -> None:
+    """PER_SEQ chunked tile over 2D bf16 rows whose conv taps come from one
+    one-hot MXU product (VLLM_TPU_GDN_PREFILL_MXU_CONV).
+
+    The rows the taps read are the conv state rows (carry or loaded state)
+    and the tile's rows, which sit `r_base % 16` rows into their 16-row
+    aligned DMA window. A [4 * chunk + 16, 16 + window] one-hot matrix picks,
+    for tap k and output row t, input row t + k - prev_kernel_size of
+    concat(conv state, chunk), and in its last block the conv state the tile
+    leaves; times the bf16 rows it gives those rows exactly in f32. The
+    arithmetic after that is the compact path's, op for op: the conv
+    accumulates from zero in tap order, then the bias, then SiLU. Heads are
+    lane ranges of the activated rows, as in `_dense_inner_kernel`.
+
+    Rows the tile does not own are zeroed before the product, so stale VMEM
+    in the window cannot reach the selected rows through a 0 * inf term.
+    """
+    chunk, kprev, dim = cfg.chunk_size, cfg.prev_kernel_size, cfg.dim_size
+    align = config.QKV_2D_ROW_ALIGN
+    window_rows = qkv_slot_ref.shape[1]
+    head_rows = align  # conv state rows, padded to one bf16 row tile
+    ext_rows = head_rows + window_rows
+
+    real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
+        metadata_ref=metadata_ref,
+        p_id=p_id,
+        conv_state_in_slot_ref=conv_state_in_slot_ref,
+        recurrent_in_slot_ref=recurrent_in_slot_ref,
+        carry_conv_scratch_ref=carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
+        cfg=cfg,
+    )
+    rs = real_sizes[0]
+    r_prefix = jax.lax.rem(metadata_ref.p_id_to_r_base[p_id, 0], align)
+
+    # The conv state rows are bf16 values carried in f32, so the cast is exact.
+    prev = jnp.concatenate(
+        [prev_conv[0, k] for k in range(kprev)]
+        + [jnp.zeros((head_rows - kprev, dim), jnp.float32)],
+        axis=0,
+    ).astype(jnp.bfloat16)
+    row = jax.lax.broadcasted_iota(jnp.int32, (window_rows, 1), 0)
+    owned = jnp.logical_and(row >= r_prefix, row < r_prefix + rs)
+    window = jnp.where(owned, qkv_slot_ref[0], jnp.zeros((), jnp.bfloat16))
+    ext = jnp.concatenate([prev, window], axis=0)
+
+    # Source row in `ext` of input row m of concat(conv state, chunk) shifted
+    # by -kprev: m < 0 is conv state row m + kprev, m >= 0 chunk row m.
+    def src(m):
+        return jnp.where(m >= 0, head_rows + r_prefix + m, m + kprev)
+
+    sel_rows = kprev + 1  # tap blocks
+    t = jax.lax.broadcasted_iota(jnp.int32, (sel_rows * chunk + align, 1), 0)
+    tap = t // chunk
+    m = jnp.where(
+        tap < sel_rows,
+        t - tap * chunk + tap - kprev,
+        rs - kprev + (t - sel_rows * chunk),
+    )
+    target = src(m)
+    col = jax.lax.broadcasted_iota(jnp.int32, (sel_rows * chunk + align, ext_rows), 1)
+    onehot = jnp.where(col == target, 1.0, 0.0).astype(jnp.bfloat16)
+    taps = jax.lax.dot_general(
+        onehot,
+        ext,
+        dimension_numbers=(((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+
+    conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
+    conv_bias = None
+    if weights_ref.conv.bias is not None:
+        conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
+    y = jnp.zeros((chunk, dim), jnp.float32)
+    for k in range(cfg.kernel_size):
+        y += taps[k * chunk : (k + 1) * chunk] * conv_weight[k]
+    if conv_bias is not None:
+        y += conv_bias.reshape(1, dim)
+
+    # Conv state: the prev_kernel_size rows ending at the tile's last real
+    # token, from the product's last block.
+    state3 = taps[sel_rows * chunk : sel_rows * chunk + kprev].reshape(kprev, 1, dim)
+    if cfg.state_plan is None:
+        conv_state_out_slot_ref[0, 0] = state3
+    else:
+        pl.when(metadata_ref.p_id_is_last_tile[p_id, 0])(
+            functools.partial(
+                vmem_ldst.store_state_region,
+                conv_state_out_slot_ref.at[0, 0],
+                cfg.state_plan.conv,
+                state3,
+            )
+        )
+    carry_conv_scratch_ref[0] = state3
+
+    act = jax.nn.silu(y)
+
+    padding_size = cfg.aligned_num_v_heads - cfg.num_v_heads
+    a_log = jnp.pad(weights_ref.gdn.a_log[...], ((0, padding_size)))
+    dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], ((0, padding_size)))
+
     dk, dv = cfg.kq_head_dim, cfg.v_head_dim
     k_off = cfg.num_kq_heads * dk
     v_off = 2 * k_off

@@ -235,6 +235,9 @@ class ChunkedOpts:
     bf16_dots: bool = False
     # > 0: value heads in groups of this many, one group after another.
     head_group: int = 0
+    # 2D bf16 rows only: conv taps gathered by one one-hot MXU product
+    # (wrapper._mxu_conv_inner_kernel).
+    mxu_conv: bool = False
     # Attribution stand-ins, never served: "chunked" (no chunk algebra, the
     # state passes through), "conv" (no conv taps), "tinv" (T in place of
     # T^-1). Wrong numerics by design.
@@ -250,6 +253,7 @@ class ChunkedOpts:
             lazy_conv_state=envs.VLLM_TPU_GDN_PREFILL_LAZY_CONV_STATE,
             bf16_dots=envs.VLLM_TPU_GDN_PREFILL_DOT_PRECISION == "bf16",
             head_group=envs.VLLM_TPU_GDN_PREFILL_HEAD_GROUP,
+            mxu_conv=envs.VLLM_TPU_GDN_PREFILL_MXU_CONV,
             stub=envs.VLLM_TPU_GDN_BENCH_STUB,
         )
         return None if opts == cls() else opts
@@ -536,7 +540,7 @@ class GDNConfig:
             scratches["act_scratch_ref"] = pltpu.VMEM(
                 (8 + self.qkv_2d_aligned_chunk, self.dim_size), jnp.float32
             )
-        elif self.qkv_2d:
+        elif self.qkv_2d and not (self.chunked_opts and self.chunked_opts.mxu_conv):
             # f32 rows of the chunk, cast from the 2D bf16 tile; also where
             # the post-conv activations are staged for the head loads.
             scratches["act_scratch_ref"] = pltpu.VMEM(
