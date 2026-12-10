@@ -46,6 +46,8 @@ _COPIED_FILES = (
     "bench_metrics.py",
     "bq_utils.py",
     "check_regression.py",
+    "baseline_policy.py",
+    "roofline_gate.py",
     "publish_perf_dashboard.py",
 )
 

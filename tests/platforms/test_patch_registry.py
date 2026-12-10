@@ -257,6 +257,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
         for stage in get_args(reg.Stage)
     }
+    assert stages["plugin_load"] == ["_patch_vllm_gqa_dcp_limit"]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
@@ -281,6 +282,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_patch_gemma4_dense_sequence_parallel",
+        "maybe_patch_bailing_moe_v3",
     ]
     gemma4_patch_entry = next(
         p

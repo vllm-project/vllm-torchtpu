@@ -506,6 +506,25 @@ class TestTpuPlatform:
             with pytest.raises(NotImplementedError, match=message):
                 TpuPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({"fast_compiled_call": 1}, "must be a bool"),
+            ({"fast_call": True}, "unknown keys"),
+            ("on", "must be a JSON object"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_compile_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """Before any worker arms the options: under a multiprocess executor
+        the workers are spawned only after this check."""
+        vllm_config.additional_config = {"tpu_compile": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
     @pytest.mark.parametrize("layout", ["HND", "NHD"])
     @pytest.mark.parametrize(
         "swa_head_dim,global_head_dim,refused_under_hnd",
@@ -1776,10 +1795,14 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
     for (target, name), original in zip(targets, originals):
         monkeypatch.setattr(target, name, original)
     other_model = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="llama"), model="llama"
+        hf_config=SimpleNamespace(model_type="llama"),
+        model="llama",
+        architecture="LlamaForCausalLM",
     )
     qwen_model = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="qwen3_vl"), model="Qwen/Qwen3-VL-4B"
+        hf_config=SimpleNamespace(model_type="qwen3_vl"),
+        model="Qwen/Qwen3-VL-4B",
+        architecture="Qwen3VLForConditionalGeneration",
     )
     reg.apply("platform_activation", model_config=other_model)
     assert [getattr(target, name) for target, name in targets] == originals
@@ -2105,6 +2128,33 @@ def test_peer_replay_requires_the_compile_cache(
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", disable_cache)
     if raises:
         with pytest.raises(ValueError, match="VLLM_DISABLE_COMPILE_CACHE"):
+            _validate_peer_replay_config()
+    else:
+        _validate_peer_replay_config()
+
+
+@pytest.mark.parametrize(
+    "parallel, peer_replay, mega_aot, raises",
+    [
+        ("1", "1", "1", True),
+        ("1", "1", "0", False),
+        ("1", "0", "1", False),
+        ("0", "1", "1", False),
+    ],
+)
+def test_peer_replay_rejects_the_mega_aot_artifact(
+    monkeypatch, parallel, peer_replay, mega_aot, raises
+):
+    """A rank warm-started from the mega AOT artifact builds its piecewise
+    backends without compile_all_ranges, so it would never join the
+    agreement a peer compiling a rank-dependent graph waits in: peer replay
+    with VLLM_USE_MEGA_AOT_ARTIFACT=1 fails at startup instead of hanging."""
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", parallel)
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", peer_replay)
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", mega_aot)
+    if raises:
+        with pytest.raises(ValueError, match="VLLM_USE_MEGA_AOT_ARTIFACT"):
             _validate_peer_replay_config()
     else:
         _validate_peer_replay_config()

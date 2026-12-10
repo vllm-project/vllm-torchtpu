@@ -560,6 +560,7 @@ def fused_conv1d_gdn(
     tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
     num_sublanes = tpu_info.num_sublanes
+    mxu_column_size = int(tpu_info.mxu_column_size)
     # The unified pool addresses its state regions in lane-row granules
     # (`_GranuleStateRef._granule_width`), which a wider value head would
     # straddle.
@@ -722,6 +723,8 @@ def fused_conv1d_gdn(
                 conv_state=conv_dtype,
             ),
             is_shared=is_shared,
+            num_lanes=num_lanes,
+            mxu_column_size=mxu_column_size,
         )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
