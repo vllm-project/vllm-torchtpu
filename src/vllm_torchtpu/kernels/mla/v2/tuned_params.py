@@ -1342,6 +1342,53 @@ tuned_params_mapping: dict[TuningKey, TunableParams] = {
         decode_batch_size=1,
         q_split=2,
     ),
+    # Mistral-Small-4-119B-2603 at TP8 on a tpu7x 2x2x1: 4 local heads, kv_lora
+    # 256, BF16 latent cache, 128-token pages, 32 sequences of up to 64 pages.
+    # The batched_decode key has no page or sequence fields: those entries were
+    # tuned only at this page size and sequence count.
+    **{
+        TuningKey(
+            case="mixed",
+            max_num_tokens=tokens,
+            actual_num_q_heads=4,
+            actual_lkv_dim=256,
+            actual_r_dim=64,
+            q_dtype="bfloat16",
+            kv_dtype="bfloat16",
+            page_size_per_kv_packing=64,
+            kv_packing=2,
+            max_num_seqs=32,
+            pages_per_seq=64,
+        ): TunableParams(
+            num_kv_pages_per_block=kv_pages,
+            num_queries_per_block=queries,
+            vmem_limit_bytes=62914560,
+        )
+        for tokens, queries, kv_pages in (
+            (256, 256, 8),
+            (512, 512, 2),
+            (1024, 512, 2),
+            (2048, 512, 2),
+            (4096, 512, 2),
+            (8192, 1024, 4),
+        )
+    },
+    **{
+        TuningKey(
+            case="batched_decode",
+            max_num_tokens=tokens,
+            actual_num_q_heads=4,
+            actual_lkv_dim=64,  # attention_interface passes qk_nope_head_dim here
+            actual_r_dim=64,
+            kv_dtype="bfloat16",
+        ): TunableParams(
+            decode_batch_size=8,
+            num_kv_pages_per_block=16,
+            num_queries_per_block=1,
+            vmem_limit_bytes=62914560,
+        )
+        for tokens in (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
+    },
 }
 
 
