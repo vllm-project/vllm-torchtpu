@@ -426,7 +426,6 @@ def test_fused_qb_absorb_matches_prequant_and_head_bit_for_bit(
     )
 
 
-
 def _fused_qb_case(tokens, heads=16, k_dim=256, rank=256):
     from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 

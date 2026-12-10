@@ -4450,6 +4450,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         self._absorb_q_rope_w_uk(q_c.shape[0], llama_4_scaling)
                         if (
                             w_uk_t_standalone is None
+                            and envs.TPU_PREFILL_FUSED_QB_ABSORB
                             and q_c is not None
                             and q_c_fp8 is None
                             and q_c.device.type == "tpu"
