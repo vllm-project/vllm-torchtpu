@@ -404,7 +404,12 @@ def synchronize_tensors(
 
 
 def record_tpu_event() -> torch.Event:
-    """Create and record a TPU stream event for all work submitted so far."""
+    """Create and record a TPU stream event for all work submitted so far.
+
+    Callers must flush or enqueue any deferred writes they need fenced before
+    recording (for example via ``synchronize_tensors(..., wait=False)``), since
+    recording an event only fences work already submitted to the TPU stream.
+    """
     from torch.tpu import Event
 
     event = Event()
