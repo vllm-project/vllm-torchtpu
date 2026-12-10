@@ -13,9 +13,11 @@
 # limitations under the License.
 """TPU_MINIMAX_M3_MSA_DECODE_OPT=pair+rows (paired decode tiles with the page
 table streamed into an SMEM row ring, `_pair_loop` ``rows``) gives the bits
-of the served unpaired decode call, with the served 4-bit levers (max-free,
-MXU mask, K1, K16 defaults), one call over both KV heads and the work-list
-kernel, on tables large enough for the row windows and on small ones."""
+of the unpaired decode call run with the paired calls' K16 levers (the
+served 4-bit levers: max-free, MXU mask, K1, K16 defaults, plus
+`_PAIR_FP4_LEVERS`), one call over both KV heads and the work-list kernel,
+on tables large enough for the row windows and on small ones; and stays
+within bf16 rounding of the served unpaired call without those levers."""
 
 import jax
 import jax.numpy as jnp
@@ -193,3 +195,26 @@ def test_pair_rows_body_sizes_same_bits(served, reqs):
     served.setattr(msa_attention_lse, "_PAIR_BODY", 4)
     got = _run(args, 16, served, "pair+rows")
     _same(ref, got)
+
+
+def test_pair_rows_close_to_unpaired_without_pair_levers(served):
+    """`_PAIR_FP4_LEVERS` ("pv1": p @ v one dot a page) only reorders f32 sums:
+    the paired call stays within bf16 rounding of the served unpaired call
+    without it, its lse within a few f32 ulps. Interpret mode may sum in the
+    same order, so this guards the structure; the kernel bench's f64 oracle
+    covers the TPU's sums."""
+    args = _inputs(np.random.default_rng(11), 2, 16, 4, 640, 40)
+    served.delenv(msa_attention_lse.DECODE_OPT_ENV, raising=False)
+    served.setenv(msa_attention_lse.K16_ENV, "1")
+    jax.clear_caches()
+    q, kv, sel, local, limit, table, sc = args
+    ref = msa_attention_lse.msa_sparse_attention_lse_heads(
+        q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+        scale_cache=sc, interpret=True, head_major=True, pages_per_step=32,
+    )  # fmt: skip
+    got = _run(args, 32, served, "pair+rows")
+    (out_r, lse_r), (out_g, lse_g) = ref, got
+    out_r = np.asarray(out_r, np.float32)
+    out_g = np.asarray(out_g, np.float32)
+    np.testing.assert_allclose(out_g, out_r, rtol=2e-2, atol=2e-2 * np.abs(out_r).max())
+    np.testing.assert_allclose(np.asarray(lse_g), np.asarray(lse_r), rtol=1e-5)

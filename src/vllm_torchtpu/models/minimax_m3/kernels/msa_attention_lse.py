@@ -169,7 +169,8 @@ _PAIR_BODY = 4
 # (K16 "pv1"): the dots start as each page's p is ready instead of after the
 # whole group's (kernel bench, T96 / T192 / wide unions: -2.0 / -2.1 / -4.2%
 # a call; f32 sums in page order). Like every K16 body lever, it applies to
-# max-free bodies without "pv8" only.
+# max-free bodies without "pv8" only, and TPU_MINIMAX_M3_MSA_PREFILL_K16 does
+# not turn it off on paired calls.
 _PAIR_FP4_LEVERS = frozenset({"k16:pv1"})
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
