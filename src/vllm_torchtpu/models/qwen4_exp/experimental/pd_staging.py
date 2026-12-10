@@ -884,20 +884,24 @@ def compressed_rows_np(
     start=0,
     src_first=0,
     dst_offset=0,
+    src_page_rows=None,
     rank=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``compressed_rows`` as int64 arrays, vectorized.
 
-    ``rank``: a DCP-split destination owner (VLLM_TPU_QSA_COMPRESSED_DCP); only
-    the rank's own pairs land, at their split rows (``owned_pairs``,
-    ``pair_dst_np``).
+    ``src_page_rows`` (default ``src_block``): rows of a source page when one
+    source page holds the keys of ``src_block`` tokens in fewer rows (merged
+    producer keys). ``rank``: a DCP-split destination owner
+    (VLLM_TPU_QSA_COMPRESSED_DCP); only the rank's own pairs land, at their
+    split rows (``owned_pairs``, ``pair_dst_np``).
     """
     span = 2 * ratio
     if start % span:
         raise ValueError(f"A repack must start on a compressed pair ({span} tokens)")
     t = pair_tokens_np(num_tokens, ratio, start, dst_block, rank)
     sp = np.asarray(src_pages, dtype=np.int64)
-    src = sp[t // src_block - src_first] * src_block + (t % src_block) // span
+    page_rows = src_block if src_page_rows is None else src_page_rows
+    src = sp[t // src_block - src_first] * page_rows + (t % src_block) // span
     return src, pair_dst_np(t, dst_pages, dst_block, span, dst_offset, rank)
 
 
@@ -970,6 +974,23 @@ def route_geometry_for(
         raise ValueError("routed staging needs 1,024-byte rows on both legs")
     if int(getattr(src_layout, "main_dcp", 1)) > 1:
         raise ValueError("QWEN4_EXP_PD_ROUTED_DST supports a TP1 producer only")
+    if getattr(src_layout, "merged_compressed", False):
+        # Merged keys (QWEN4_EXP_MERGE_COMPRESSED_K / QWEN4_EXP_PD_PRODUCER_MERGED):
+        # block b's keys occupy one key block in their own pool (pd_manifest), so
+        # a routed compressed span must match one unmerged page's leading pairs.
+        key_stride = (
+            src_layout.merged_key_span
+            * src_layout.page_bytes
+            // src_layout.compressed_columns_per_page
+        )
+        ratio = int(cfg.model_config.hf_text_config.indexer_compress_ratio)
+        pair_rows = src_layout.block_size // (2 * ratio)
+        if src_layout.merged_key_span != 1 or key_stride != pair_rows * row:
+            raise ValueError(
+                "QWEN4_EXP_PD_ROUTED_DST with merged producer keys needs one key "
+                f"block per main-KV ID of {pair_rows} pair rows, got span "
+                f"{src_layout.merged_key_span} and {key_stride} B"
+            )
     src_gdn = gdn_geometry(cfg, 1, src_layout.token_bytes)
     dst_gdn = gdn_geometry(cfg, tp, decode_layout.token_bytes)
     return pd_route.RouteGeometry(
@@ -2578,6 +2599,10 @@ class StagedConsumer:
     # QWEN4_EXP_PD_DRAFT_KV (q38 F2), set by __init__; off for a consumer
     # assembled without it.
     draft_kv = False
+    # QWEN4_EXP_PD_PRODUCER_MERGED, set by __init__; off for a consumer
+    # assembled without it.
+    src_merged = False
+    _key_pools: "dict[str, int]" = types.MappingProxyType({})
     # The repack program shape (QWEN4_EXP_PD_REPACK_SHAPE) and the GDN split
     # (repack_chunks split_gdn), set by __init__; the default fixed chunks for
     # a consumer assembled without it.
@@ -2649,8 +2674,10 @@ class StagedConsumer:
             BINDING_ALIASED_RAW,
             PoolEntry,
             PoolManifest,
+            RegionSpec,
         )
 
+        from . import envs
         from .pd import TransferExtent, build_transfer_groups
         from .pool_layout import pooled_cache_specs
 
@@ -2673,11 +2700,16 @@ class StagedConsumer:
         layout_cfg, src_tp, src_dcp, src_pack, src_draft_cacheable = producer_geometry(
             cfg
         )
+        # QWEN4_EXP_PD_PRODUCER_MERGED=1: the producer runs
+        # QWEN4_EXP_MERGE_COMPRESSED_K=1, so its keys ride the main-KV IDs in
+        # their own pools ("<layer>.self_attn.compressed_k" on the main group).
+        self.src_merged = bool(envs.QWEN4_EXP_PD_PRODUCER_MERGED)
         layout_kwargs = dict(
             tp=src_tp,
             main_dcp=src_dcp,
             pack_compressed=src_pack,
             pack_main=False,
+            merge_compressed=self.src_merged,
         )
         if not src_draft_cacheable:
             layout_kwargs["draft_prefix_cacheable"] = False
@@ -2733,6 +2765,43 @@ class StagedConsumer:
         # declares the same region so both pool layouts agree. Routed staging
         # pages are dense: every byte of a page is live.
         compressed_live = None if self.route else compressed_live_bytes(self.src_layout)
+        # Merged producer keys: one block of ``key_stride`` bytes per main-KV
+        # ID, staged at the start of its own staging page (or dense compact
+        # pages when routed).
+        self._key_pools: dict[str, int] = {}
+        key_entries = []
+        if self.src_merged:
+            span = self.src_layout.merged_key_span
+            key_stride = (
+                span
+                * self.src_layout.page_bytes
+                // self.src_layout.compressed_columns_per_page
+            )
+            self.key_stride = key_stride
+            key_page_bytes = page_bytes if self.route else self.src_layout.page_bytes
+            key_regions = (
+                page_regions(".compressed_k", page_bytes, None)
+                if self.route
+                else (RegionSpec("keys", 0, self.src_layout.page_bytes, key_stride, 1),)
+            )
+            for group in self.src_groups:
+                for name in group.layer_names:
+                    if owner_kind(name) != "main":
+                        continue
+                    key = name + ".compressed_k"
+                    self._key_pools[key] = group.group_index
+                    key_entries.append(
+                        PoolEntry(
+                            tag=pool_tag(group.group_index, key),
+                            layer_name=key,
+                            storage_index=0,
+                            base_offset_bytes=0,
+                            block_stride_bytes=key_page_bytes,
+                            num_blocks=self.pages,
+                            regions=key_regions,
+                            dtype_tag="qwen4-whole-fp8-page-v1",
+                        )
+                    )
         self.manifest = PoolManifest(
             BINDING_ALIASED_RAW,
             [self.staging],
@@ -2749,11 +2818,13 @@ class StagedConsumer:
                 )
                 for group in self.src_groups
                 for name in group.layer_names
-            ],
+            ]
+            + key_entries,
         )
         self._src_owner = {
             n: g.group_index for g in self.src_groups for n in g.layer_names
         }
+        self._src_owner.update(self._key_pools)
         self._dst_owner = {
             n: g.group_index for g in self.dst_groups for n in g.layer_names
         }
@@ -2822,8 +2893,6 @@ class StagedConsumer:
             if self._gdn_names
             else None
         )
-        from . import envs
-
         self._repack_shape = parse_repack_shape(envs.QWEN4_EXP_PD_REPACK_SHAPE)
         # A first program that holds every GDN owner lands all GDN state; the
         # load's later programs run a repack built without GDN state, which
@@ -3337,16 +3406,20 @@ class StagedConsumer:
         )
         for name, (gi, offset) in self._dst_compressed.items():
             split = self._split_rank(name)
+            merged = name in self._key_pools
             s, d = compressed_rows_np(
                 num_tokens,
                 self.ratio,
                 src_pages[name],
-                self.src_block,
+                # Merged: one staging page per main-KV ID, whose keys
+                # (span pages of tokens) start at the page's first row.
+                self.src_block * (self.src_layout.merged_key_span if merged else 1),
                 dst_tables[gi],
                 self.dst_block,
                 start=skip_tokens,
                 src_first=first[self._src_owner[name]],
                 dst_offset=offset,
+                src_page_rows=self.src_block if merged else None,
                 rank=split,
             )
             s, d = gap.split(
@@ -4145,6 +4218,8 @@ class StagedConsumer:
         the pairs this rank owns by the kernel's rule, owner ``(t // B) % D``,
         row ``table[t // (D * B)] * B + slot offset + (t % B) // (2 * ratio)``
         (``pooled_qsa.compressed_pairs``)."""
+        if self.src_merged:
+            return []
         pages = self.reservations[uuid]
         skip, first = self.skips.get(uuid, (0, None))
         names = [

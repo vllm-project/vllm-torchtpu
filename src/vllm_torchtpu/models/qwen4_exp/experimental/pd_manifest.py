@@ -17,6 +17,7 @@ This describes logical byte extents. Admission must still measure the TPU
 layout and compare peer fingerprints before registering these descriptors.
 """
 
+import dataclasses
 import importlib.metadata
 import math
 import os
@@ -55,6 +56,9 @@ def compressed_live_bytes(layout) -> int | None:
     page); the rest is padding a transfer need not carry.
     """
     if layout is None or getattr(layout, "compressed_slots", 1) != 1:
+        return None
+    if getattr(layout, "merged_compressed", False):
+        # Merged keys are whole blocks of their own pool (no padding to trim).
         return None
     live = (
         layout.block_size // layout.kernel_block_size
@@ -102,6 +106,9 @@ def qwen_staging_hints(
         "ple": 1,
         "gdn": 1,
     }
+    main_tags = {
+        str(p.tag) for p in pools if str(p.layer_name).endswith(".self_attn")
+    }
     # storage -> {group: pages}; a group's layers sit on distinct storages
     by_storage: dict[int, dict[str, int]] = {}
     for pool in pools:
@@ -114,6 +121,14 @@ def qwen_staging_hints(
             if str(pool.tag).startswith("qwen4.")
             else str(pool.tag)
         )
+        if (
+            kind == "compressed"
+            and str(pool.tag).removesuffix(".compressed_k") in main_tags
+            and pool.base_offset_bytes == 0
+        ):
+            # Merged keys in the key-page form ride the main-KV group's IDs but
+            # lease key-region pages of their own.
+            group = str(pool.tag)
         groups = by_storage.setdefault(int(pool.storage_index), {})
         groups[group] = max(groups.get(group, 0), per_kind[kind])
     hint = max(sum(groups.values()) for groups in by_storage.values())
@@ -144,8 +159,64 @@ def _leading_page_region(pool) -> bool:
     )
 
 
+def _group_of(groups, name: str) -> int:
+    for group in groups:
+        if name in group.layer_names:
+            return group.group_index
+    raise ManifestError(f"Qwen PD owner {name} has no group")
+
+
+def merged_key_owner(name: str, owners) -> str | None:
+    """The main-KV owner whose carrier region holds merged keys ``name``."""
+    if name.endswith(".compressed_k") and name not in owners:
+        main = name.removesuffix(".compressed_k")
+        if main in owners:
+            return main
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class MergedKeyPages:
+    """Where merged compressed keys sit for a key-page pool.
+
+    With ``build_transfer_manifest(..., key_pages=True)``, main-KV block ``b``'s
+    keys are bytes ``[offset, offset + key_bytes)`` of carrier page
+    ``scheduler_pages + b // columns``.
+    """
+
+    scheduler_pages: int
+    columns: int
+    key_bytes: int
+
+    def locate(self, block: int) -> tuple[int, int]:
+        """Return ``(carrier page, byte offset)`` of ``block``'s keys."""
+        return (
+            self.scheduler_pages + block // self.columns,
+            (block % self.columns) * self.key_bytes,
+        )
+
+
+def merged_key_pages(num_blocks: int, layout) -> MergedKeyPages:
+    """Key-page geometry of a merged layout over ``num_blocks`` scheduler pages."""
+    if layout.merged_key_span != 1:
+        raise ManifestError("Qwen PD key pages need one page of keys a main-KV ID")
+    columns = layout.compressed_columns_per_page
+    return MergedKeyPages(num_blocks, columns, layout.page_bytes // columns)
+
+
+def is_key_page_pool(pool, owners) -> bool:
+    """Whether ``pool`` is a merged-key pool listing whole carrier pages (offset 0)."""
+    return merged_key_owner(str(pool.layer_name), owners) is not None and (
+        pool.base_offset_bytes == 0
+    )
+
+
 def build_transfer_manifest(
-    config: KVCacheConfig, materialized: MaterializedKVCache, layout=None
+    config: KVCacheConfig,
+    materialized: MaterializedKVCache,
+    layout=None,
+    *,
+    key_pages: bool = False,
 ) -> PoolManifest:
     """Bind every scheduler group to full pages in the actual FP8 carrier.
 
@@ -153,6 +224,11 @@ def build_transfer_manifest(
     therefore identify the group and layer; transport must filter by group.
     Copying entire pages preserves all overlaid state bytes without a dtype
     conversion. This first path requires matching layer-major peer layouts.
+
+    ``key_pages`` (merged compressed keys, routed TP1 producer): each layer's
+    key pool lists whole pages of its carrier (the scheduler pages and the key
+    region after them), and a transfer names the region page and byte offset
+    of each block's keys (``MergedKeyPages``).
     """
     if materialized.bm_pool_layout is not None:
         raise NotImplementedError("Qwen PD initially requires layer-major pools")
@@ -171,6 +247,11 @@ def build_transfer_manifest(
     pools = []
     referenced = set()
     compressed_live = compressed_live_bytes(layout)
+    merged = bool(getattr(layout, "merged_compressed", False))
+    region_pages = layout.compressed_region_pages(config.num_blocks) if merged else 0
+    # Key pages: every pool of a carrier spans its N + R pages so tpu_sync can
+    # stage the storage in bounded whole-page leases.
+    pool_blocks = config.num_blocks + (region_pages if key_pages else 0)
     for group in groups:
         page_bytes = config.kv_cache_groups[
             group.group_index
@@ -197,7 +278,8 @@ def build_transfer_manifest(
                 raw.dtype != torch.float8_e4m3fn
                 or raw.storage_offset() != 0
                 or not raw.is_contiguous()
-                or raw.numel() * raw.element_size() != config.num_blocks * page_bytes
+                or raw.numel() * raw.element_size()
+                != (config.num_blocks + region_pages) * page_bytes
             ):
                 raise ManifestError(f"Qwen PD owner {name} has incompatible FP8 pages")
             pools.append(
@@ -207,8 +289,46 @@ def build_transfer_manifest(
                     storage_index=index,
                     base_offset_bytes=0,
                     block_stride_bytes=page_bytes,
-                    num_blocks=config.num_blocks,
+                    num_blocks=pool_blocks,
                     regions=page_regions(name, page_bytes, compressed_live),
+                    dtype_tag="qwen4-whole-fp8-page-v1",
+                )
+            )
+    if merged:
+        # QWEN4_EXP_MERGE_COMPRESSED_K: each QSA layer's compressed keys live
+        # after the scheduler pages of its main-KV carrier; expose them as
+        # their own pool indexed by the main-KV group's block IDs.
+        span = layout.merged_key_span
+        key_stride = span * layout.page_bytes // layout.compressed_columns_per_page
+        if key_pages and span != 1:
+            raise ManifestError("Qwen PD key pages serve a TP1 producer without PCP")
+        main_pools = [p for p in pools if p.layer_name.endswith(".self_attn")]
+        for main in main_pools:
+            name = main.layer_name + ".compressed_k"
+            tag = pool_tag(_group_of(groups, main.layer_name), name)
+            if key_pages:
+                pools.append(
+                    PoolEntry(
+                        tag=tag,
+                        layer_name=name,
+                        storage_index=main.storage_index,
+                        base_offset_bytes=0,
+                        block_stride_bytes=main.block_stride_bytes,
+                        num_blocks=pool_blocks,
+                        regions=main.regions,
+                        dtype_tag="qwen4-whole-fp8-page-v1",
+                    )
+                )
+                continue
+            pools.append(
+                PoolEntry(
+                    tag=tag,
+                    layer_name=name,
+                    storage_index=main.storage_index,
+                    base_offset_bytes=config.num_blocks * main.block_stride_bytes,
+                    block_stride_bytes=key_stride,
+                    num_blocks=config.num_blocks,
+                    regions=(RegionSpec("page", 0, key_stride, key_stride, 1),),
                     dtype_tag="qwen4-whole-fp8-page-v1",
                 )
             )
@@ -261,15 +381,27 @@ def measure_transfer_layout(
         if any(dim % tile for dim, tile in zip(shape[-2:], tiles[0])):
             raise ManifestError("Qwen PD carrier would have native tile padding")
         row_bytes = math.prod(shape[1:])
+        token_row = row_bytes // shape[1]
         pools = [p for p in manifest.pools if p.storage_index == index]
         if not pools:
             raise ManifestError("Qwen PD layout has an unreferenced carrier")
         for pool in pools:
+            # Whole pages from offset 0; merged compressed keys
+            # (QWEN4_EXP_MERGE_COMPRESSED_K) add whole-row blocks in the region
+            # after them. Either way a pool stays inside its carrier.
+            whole = (
+                pool.base_offset_bytes == 0 and pool.block_stride_bytes % row_bytes == 0
+            )
+            keys = (
+                pool.layer_name.endswith(".compressed_k")
+                and pool.block_stride_bytes % token_row == 0
+                and pool.base_offset_bytes % row_bytes == 0
+            )
             if (
-                pool.base_offset_bytes != 0
-                or pool.block_stride_bytes <= 0
-                or pool.block_stride_bytes % row_bytes != 0
-                or pool.num_blocks * pool.block_stride_bytes > raw.nbytes
+                pool.block_stride_bytes <= 0
+                or not (whole or keys)
+                or pool.base_offset_bytes + pool.num_blocks * pool.block_stride_bytes
+                > raw.nbytes
                 or not _leading_page_region(pool)
             ):
                 raise ManifestError("Qwen PD pages do not partition the native carrier")
