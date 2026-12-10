@@ -545,6 +545,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PLE_OWNED_GATHER_PCT": env_nonnegative_int(
         "VLLM_TPU_PLE_OWNED_GATHER_PCT", 0
     ),
+    "VLLM_TPU_PLE_PREFILL_CONV": env_bool("VLLM_TPU_PLE_PREFILL_CONV"),
     "VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS": env_bool("VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS"),
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND"),
     "VLLM_TPU_PLE_WRDEFER": env_with_choices(

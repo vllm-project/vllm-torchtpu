@@ -24,6 +24,7 @@ import jax.numpy as jnp
 
 from .. import envs
 from .history_rows import gather_history_rows, history_row_kernel_enabled
+from .ple_prefill import conv_tiles, prefill_conv_enabled, short_conv_pre
 
 
 def compact_rows(table, ids, *, head_dim: int):
@@ -271,69 +272,97 @@ def short_conv(
             return gather_history_rows(history, slot * state_len + pos)
         return history[slot, pos]
 
-    accum = jnp.zeros((token_count, channels), jnp.float32)
-    onehot = bool(past_matmul) and request_owned_history and state_len > 0
-    if onehot:
-        owned = has_initial_states & (slots >= 0)
-        table = jnp.where(owned[:, None, None], history, jnp.zeros((), history.dtype))
-        table = table.reshape(-1, channels)
-        uses = request_rows(has_initial_states, req) & (request_rows(slots, req) >= 0)
-    for tap in range(weight.shape[-1]):
-        distance = state_len - tap * dilation
-        position = relative - distance
-        # x[t - distance]: a static shift. Rows t < distance (zero here) have
-        # position < 0 and take history or zero below.
-        current = jnp.pad(x, ((distance, 0), (0, 0)))[:token_count]
+    tiles = (
+        conv_tiles(token_count, channels, state_len)
+        if state_len and prefill_conv_enabled()
+        else None
+    )
+    if tiles is not None:
+        # VLLM_TPU_PLE_PREFILL_CONV: static-shift taps, history rows patched in.
+        pre = short_conv_pre(
+            x,
+            weight,
+            history_at,
+            starts,
+            safe_slots,
+            has_initial_states,
+            dilation=dilation,
+            tiles=tiles,
+        )
+    else:
+        accum = jnp.zeros((token_count, channels), jnp.float32)
+        onehot = bool(past_matmul) and request_owned_history and state_len > 0
         if onehot:
-            column = request_rows(safe_slots, req) * state_len + jnp.clip(
-                position + state_len, 0, state_len - 1
+            owned = has_initial_states & (slots >= 0)
+            table = jnp.where(
+                owned[:, None, None], history, jnp.zeros((), history.dtype)
             )
-            column = jnp.where(uses & (position < 0), column, -1)
-            select = (column[:, None] == jnp.arange(table.shape[0])[None, :]).astype(
-                table.dtype
+            table = table.reshape(-1, channels)
+            uses = request_rows(has_initial_states, req) & (
+                request_rows(slots, req) >= 0
             )
-            past = jnp.dot(select, table, preferred_element_type=jnp.float32).astype(
-                x.dtype
-            )
-            past = jnp.where(request_rows(has_initial_states, req)[:, None], past, 0)
-            value = jnp.where((position >= 0)[:, None], current, past)
-        elif fast_history and distance == 0:
-            # Packed positions are nonnegative, so distance 0 reads no history.
-            value = current
-        elif (
-            fast_history
-            and state_len
-            and distance > 0
-            and requests * distance < token_count
-        ):
-            # History supplies only rows with relative < distance: gather
-            # O(R*distance*C) elements instead of one history row per token.
-            # Inactive scatter destinations are out of bounds and dropped.
-            offsets = jnp.arange(distance, dtype=jnp.int32)
-            past = history_at(safe_slots[:, None], state_len - distance + offsets)
-            past = jnp.where(has_initial_states[:, None, None], past, 0)
-            destinations = starts[:-1, None] + offsets
-            lengths = starts[1:] - starts[:-1]
-            active = (offsets < lengths[:, None]) & (slots[:, None] >= 0)
-            destinations = jnp.where(active, destinations, token_count)
-            value = jnp.where((position >= 0)[:, None], current, 0)
-            value = value.at[destinations.reshape(-1)].set(
-                past.reshape(-1, channels), mode="drop"
-            )
-        else:
-            # A one-tap convolution has no historical state and only distance 0.
-            past = (
-                history_at(
-                    request_rows(safe_slots, req),
-                    jnp.clip(position + state_len, 0, state_len - 1),
+        for tap in range(weight.shape[-1]):
+            distance = state_len - tap * dilation
+            position = relative - distance
+            # x[t - distance]: a static shift. Rows t < distance (zero here) have
+            # position < 0 and take history or zero below.
+            current = jnp.pad(x, ((distance, 0), (0, 0)))[:token_count]
+            if onehot:
+                column = request_rows(safe_slots, req) * state_len + jnp.clip(
+                    position + state_len, 0, state_len - 1
                 )
-                if state_len
-                else jnp.zeros_like(x)
+                column = jnp.where(uses & (position < 0), column, -1)
+                select = (
+                    column[:, None] == jnp.arange(table.shape[0])[None, :]
+                ).astype(table.dtype)
+                past = jnp.dot(
+                    select, table, preferred_element_type=jnp.float32
+                ).astype(x.dtype)
+                past = jnp.where(
+                    request_rows(has_initial_states, req)[:, None], past, 0
+                )
+                value = jnp.where((position >= 0)[:, None], current, past)
+            elif fast_history and distance == 0:
+                # Packed positions are nonnegative, so distance 0 reads no history.
+                value = current
+            elif (
+                fast_history
+                and state_len
+                and distance > 0
+                and requests * distance < token_count
+            ):
+                # History supplies only rows with relative < distance: gather
+                # O(R*distance*C) elements instead of one history row per token.
+                # Inactive scatter destinations are out of bounds and dropped.
+                offsets = jnp.arange(distance, dtype=jnp.int32)
+                past = history_at(safe_slots[:, None], state_len - distance + offsets)
+                past = jnp.where(has_initial_states[:, None, None], past, 0)
+                destinations = starts[:-1, None] + offsets
+                lengths = starts[1:] - starts[:-1]
+                active = (offsets < lengths[:, None]) & (slots[:, None] >= 0)
+                destinations = jnp.where(active, destinations, token_count)
+                value = jnp.where((position >= 0)[:, None], current, 0)
+                value = value.at[destinations.reshape(-1)].set(
+                    past.reshape(-1, channels), mode="drop"
+                )
+            else:
+                # A one-tap convolution has no historical state and only distance 0.
+                past = (
+                    history_at(
+                        request_rows(safe_slots, req),
+                        jnp.clip(position + state_len, 0, state_len - 1),
+                    )
+                    if state_len
+                    else jnp.zeros_like(x)
+                )
+                past = jnp.where(
+                    request_rows(has_initial_states, req)[:, None], past, 0
+                )
+                value = jnp.where((position >= 0)[:, None], current, past)
+            accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(
+                jnp.float32
             )
-            past = jnp.where(request_rows(has_initial_states, req)[:, None], past, 0)
-            value = jnp.where((position >= 0)[:, None], current, past)
-        accum = accum + value.astype(jnp.float32) * weight[:, tap].astype(jnp.float32)
-    pre = _bf16(accum)
+        pre = _bf16(accum)
     output = _bf16(jax.nn.silu(pre.astype(jnp.float32)))
     output = jnp.where(valid[:, None], output, 0)
 
