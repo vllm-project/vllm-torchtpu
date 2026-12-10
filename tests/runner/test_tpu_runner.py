@@ -3532,3 +3532,25 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         TPUModelRunner.sample_tokens(runner, None)
 
     assert seen_u_dtypes == [torch.float32, torch.float32]
+
+
+def test_forward_model_dummy_run_passes_zero_lookback_reqs():
+    seen_num_reqs: list[int] = []
+    runner = SimpleNamespace(
+        _is_deepseek_v41=True,
+        _in_dummy_run=False,
+        lookback_token_ids=object(),
+        input_batch=SimpleNamespace(num_reqs=3),
+        _prepare_lookback_token_ids=lambda n: (
+            seen_num_reqs.append(n) or torch.full((4, 2), -1, dtype=torch.int32)
+        ),
+        model=MagicMock(return_value=torch.zeros((4, 8))),
+    )
+    ids = torch.zeros(4, dtype=torch.int32)
+    pos = torch.zeros(4, dtype=torch.int32)
+
+    TPUModelRunner.forward_model(runner, ids, pos)
+    runner._in_dummy_run = True
+    TPUModelRunner.forward_model(runner, ids, pos)
+
+    assert seen_num_reqs == [3, 0]

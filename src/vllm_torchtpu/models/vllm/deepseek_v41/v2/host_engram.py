@@ -91,10 +91,21 @@ def next_prompt_inputs(runner, num_reqs: int, current: HostEngramInputs):
 
     Adapted from vllm-project/vllm-torchtpu PR #2256, v2/host_engram.py.
     """
-    if not current.all_prompt or num_reqs == 0:
+    if not current.all_prompt or num_reqs <= 0:
+        return None
+    token_capacity = current.input_ids.numel()
+    if (
+        current.positions.numel() < token_capacity
+        or current.query_start_loc.numel() < num_reqs + 1
+        or current.lookback_token_ids.shape[0] < num_reqs
+    ):
+        return None
+    num_prompt_tokens = runner.input_batch.num_prompt_tokens
+    token_ids_cpu = runner.input_batch.token_ids_cpu
+    if len(num_prompt_tokens) < num_reqs or len(token_ids_cpu) < num_reqs:
         return None
     candidate = current.snapshot(
-        current.input_ids.numel(),
+        token_capacity,
         current.lookback_token_ids.shape[0],
         current.query_start_loc.numel(),
     )
@@ -102,13 +113,15 @@ def next_prompt_inputs(runner, num_reqs: int, current: HostEngramInputs):
     for row in range(num_reqs):
         begin, end = (int(value) for value in current.query_start_loc[row : row + 2])
         count = end - begin
-        if count <= 0:
+        if begin < 0 or count <= 0 or end > token_capacity:
             return None
         start = int(current.positions[begin]) + count
         stop = start + count
-        if stop > int(runner.input_batch.num_prompt_tokens[row]):
+        if start < 0 or stop > int(num_prompt_tokens[row]):
             return None
-        prompt = torch.as_tensor(runner.input_batch.token_ids_cpu[row])
+        prompt = torch.as_tensor(token_ids_cpu[row])
+        if stop > prompt.numel():
+            return None
         candidate.input_ids[begin:end].copy_(prompt[start:stop])
         candidate.positions[begin:end] = torch.arange(
             start, stop, dtype=current.positions.dtype
@@ -164,6 +177,18 @@ def _resolve_decode_lookback_cpu(
     return lookback
 
 
+def _zero_host_engram_inputs(runner) -> HostEngramInputs:
+    """Host hash inputs matching an idle/empty dummy forward step."""
+    return HostEngramInputs(
+        input_ids=torch.zeros_like(runner.input_ids_cpu),
+        positions=torch.zeros_like(runner.positions_cpu),
+        query_start_loc=torch.zeros_like(runner.query_start_loc_cpu),
+        lookback_token_ids=torch.full_like(runner.lookback_token_ids.cpu, -1),
+        all_prompt=False,
+        host_ready=True,
+    )
+
+
 def capture_host_engram_inputs(runner, num_reqs: int) -> HostEngramInputs | None:
     """Snapshot the runner's host hash inputs, or None if they do not apply."""
     from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
@@ -172,11 +197,28 @@ def capture_host_engram_inputs(runner, num_reqs: int) -> HostEngramInputs | None
     if plan is None or plan.kind is not SequenceLayoutKind.ALL:
         return None
     ctx = getattr(runner, "_attn_metadata_builder_ctx", None)
+    ctx_qsl_cpu = getattr(ctx, "query_start_loc_cpu", None)
+    is_empty_qsl = (
+        isinstance(ctx_qsl_cpu, (tuple, list))
+        and len(ctx_qsl_cpu) > 0
+        and int(ctx_qsl_cpu[-1]) == 0
+    )
+    if getattr(runner, "_in_dummy_run", False) is True:
+        # Idle DP lockstep dummy runs publish all-zero host metadata and own
+        # zero requests: hash matching zeros on CPU to avoid a blocking D2H
+        # hash download while never reading stale input_batch state or
+        # scheduling next-prompt prefetching. Warmup/profiling dummy runs
+        # leave query_start_loc_cpu unset and stay on the device path.
+        return _zero_host_engram_inputs(runner) if is_empty_qsl else None
+    if is_empty_qsl:
+        return _zero_host_engram_inputs(runner)
     start_index = int(getattr(ctx, "start_index", getattr(plan, "start_index", 0)))
     chunk_num_reqs = min(
         num_reqs,
         int(getattr(ctx, "num_reqs", getattr(plan, "num_reqs", num_reqs))),
     )
+    if chunk_num_reqs <= 0:
+        return _zero_host_engram_inputs(runner)
     batch = runner.input_batch
     seq_lens = runner.seq_lens_np[:chunk_num_reqs]
     prompt_lens = batch.num_prompt_tokens[start_index : start_index + chunk_num_reqs]

@@ -512,3 +512,72 @@ def test_prediction_excludes_decode_and_short_tail(prompt_inputs):
     )
     assert module.next_prompt_inputs(runner, 2, decode) is None
     assert not current.matches(decode)
+
+
+def test_next_prompt_returns_none_when_query_span_exceeds_token_buffer(prompt_inputs):
+    module, _, _ = prompt_inputs
+    # Reproduces DP idle dummy batch (bucket 288) inheriting stale query_start_loc
+    # from a prior 2048-token prefill chunk.
+    stale_current = module.HostEngramInputs(
+        input_ids=torch.zeros(288, dtype=torch.int32),
+        positions=torch.zeros(288, dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 2048, 2048], dtype=torch.int32),
+        lookback_token_ids=torch.full((2, 2), -1, dtype=torch.int32),
+        all_prompt=True,
+    )
+    runner = types.SimpleNamespace(
+        input_batch=types.SimpleNamespace(
+            num_prompt_tokens=[4096],
+            token_ids_cpu=torch.arange(4096, dtype=torch.int32).unsqueeze(0),
+        )
+    )
+    assert module.next_prompt_inputs(runner, 1, stale_current) is None
+
+
+def test_next_prompt_guards_out_of_bounds_metadata(prompt_inputs):
+    module, current, runner = prompt_inputs
+    assert module.next_prompt_inputs(runner, 0, current) is None
+    assert module.next_prompt_inputs(runner, -1, current) is None
+    # Query table too short for num_reqs.
+    short_qsl = module.HostEngramInputs(
+        current.input_ids,
+        current.positions,
+        torch.tensor([0, 2]),
+        current.lookback_token_ids,
+        True,
+    )
+    assert module.next_prompt_inputs(runner, 2, short_qsl) is None
+    # input_batch shorter than num_reqs.
+    shrunk_runner = types.SimpleNamespace(
+        input_batch=types.SimpleNamespace(
+            num_prompt_tokens=[8],
+            token_ids_cpu=torch.tensor([list(range(10, 18))]),
+        )
+    )
+    assert module.next_prompt_inputs(shrunk_runner, 2, current) is None
+    # Prompt buffer shorter than num_prompt_tokens[row].
+    short_prompt_runner = types.SimpleNamespace(
+        input_batch=types.SimpleNamespace(
+            num_prompt_tokens=[16, 8],
+            token_ids_cpu=torch.tensor([list(range(10, 13)), list(range(28, 31))]),
+        )
+    )
+    assert module.next_prompt_inputs(short_prompt_runner, 2, current) is None
+    # Negative query span start.
+    neg_qsl = module.HostEngramInputs(
+        current.input_ids,
+        current.positions,
+        torch.tensor([-1, 2, 4, 4]),
+        current.lookback_token_ids,
+        True,
+    )
+    assert module.next_prompt_inputs(runner, 2, neg_qsl) is None
+    # Negative predicted start position.
+    neg_pos = module.HostEngramInputs(
+        current.input_ids,
+        torch.tensor([-5, 1, 2, 3, 0]),
+        current.query_start_loc,
+        current.lookback_token_ids,
+        True,
+    )
+    assert module.next_prompt_inputs(runner, 2, neg_pos) is None

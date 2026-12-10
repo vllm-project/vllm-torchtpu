@@ -249,3 +249,65 @@ def test_host_dp_slot_uses_snapshot_without_device_scalar_read(monkeypatch):
 
     monkeypatch.setattr(host_engram, "upstream_engram_gathered_num_tokens", device_read)
     assert host_engram.engram_gathered_num_tokens() == 2048
+
+
+@pytest.mark.cpu_test
+def test_capture_dummy_run_ignores_stale_prompt_and_disables_prefetch():
+    # Previous real step was a 2048-token prefill chunk with more prompt left.
+    runner = types.SimpleNamespace(
+        _last_sequence_layout_plan=types.SimpleNamespace(kind=SequenceLayoutKind.ALL),
+        _attn_metadata_builder_ctx=types.SimpleNamespace(
+            start_index=0,
+            num_reqs=4,
+            query_start_loc_cpu=(0, 0, 0, 0, 0),
+        ),
+        _in_dummy_run=True,
+        input_batch=types.SimpleNamespace(
+            num_prompt_tokens=np.array([4096]),
+            token_ids_cpu=np.arange(4096, dtype=np.int32).reshape(1, 4096),
+        ),
+        seq_lens_np=np.array([2048]),
+        input_ids_cpu=torch.full((16,), 42, dtype=torch.int32),
+        positions_cpu=torch.arange(16, dtype=torch.int64),
+        query_start_loc_cpu=torch.tensor(
+            [0, 2048, 2048, 2048, 2048], dtype=torch.int32
+        ),
+        lookback_token_ids=types.SimpleNamespace(
+            cpu=torch.full((4, DEPTH), 7, dtype=torch.int32)
+        ),
+    )
+
+    # Idle DP lockstep dummy run: hashes clean zeros on CPU with no next_prompt.
+    captured = capture_host_engram_inputs(runner, 1)
+    assert captured is not None
+    assert captured.all_prompt is False
+    assert captured.can_hash_on_host is True
+    assert captured.next_prompt is None
+    assert torch.all(captured.input_ids == 0)
+    assert torch.all(captured.positions == 0)
+    assert torch.all(captured.query_start_loc == 0)
+    assert torch.all(captured.lookback_token_ids == -1)
+
+    # Profiling / non-lockstep dummy run (no query_start_loc_cpu): stay on device.
+    runner._attn_metadata_builder_ctx.query_start_loc_cpu = None
+    assert capture_host_engram_inputs(runner, 1) is None
+
+    # All-zero query_start_loc_cpu outside _dummy_run also avoids stale prompt state.
+    runner._in_dummy_run = False
+    runner._attn_metadata_builder_ctx.query_start_loc_cpu = (0, 0, 0, 0, 0)
+    empty_qsl = capture_host_engram_inputs(runner, 1)
+    assert empty_qsl is not None
+    assert empty_qsl.all_prompt is False
+    assert empty_qsl.can_hash_on_host is True
+    assert empty_qsl.next_prompt is None
+
+    # Zero-request capture outside _dummy_run also avoids stale prompt prefetch.
+    runner._attn_metadata_builder_ctx.query_start_loc_cpu = None
+    zero_req = capture_host_engram_inputs(runner, 0)
+    assert zero_req is not None
+    assert zero_req.all_prompt is False
+    assert zero_req.can_hash_on_host is True
+    assert zero_req.next_prompt is None
+    assert torch.all(zero_req.input_ids == 0)
+    assert torch.all(zero_req.query_start_loc == 0)
+    assert torch.all(zero_req.lookback_token_ids == -1)
