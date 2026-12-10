@@ -28,17 +28,19 @@ expert weights, matching the exact weight buffers of ``moe_tp_decode_nvfp4``:
      ``TP8`` (``expert_start = None``) over one 8-rank chunked
      ``reduce-scatter + all-gather`` combine.
   6. One core (``i_chunk``, default ``None`` = items 1-5 unchanged): for a stage
-     that holds whole experts (TP1, ``I = 2048``), each routed tile loops over
-     ``I / i_chunk`` chunks. A ring slot holds one chunk (gate columns
-     ``[c*Ic, (c+1)*Ic)``, up columns ``[I + c*Ic, ...)``, ``w2`` rows
-     ``[c*Ic, (c+1)*Ic)`` and their scales), the weight prefetch runs ``nb - 1``
-     chunk steps ahead, and an ``F32 [tile_rows, H]`` VMEM accumulator sums the
-     chunks' down projections before the BF16 pair pack. Chunk ``c`` at
-     ``i_chunk = I / 4`` is exactly TP4 rank ``c``'s slice, with the same per-row
-     intermediate requant (W4A8). The shared expert stays outside the kernel
-     (``shared_* = None``); invalid routes read a zero row the kernel writes.
-     ``axis_name=None`` sums each token's rows locally, with no cross-core
-     reduction and no mesh.
+     that holds whole experts (TP1, ``I = 2048``), each routed tile streams its
+     expert through the ring in steps of ``i_step`` I columns (whole I-chunks;
+     ``fused_moe_prefill_nvfp4_one_core``: the whole expert, two slots). A step
+     contracts in 256-column strips (128 gate + 128 up columns per MXU pass for
+     gate/up) with the K-blocks innermost, so each strip's F32 accumulator stays
+     in vregs; the tile's FP8 LHS and row scales are built once into VMEM. Each
+     I-chunk (``i_chunk = I / 4`` is exactly TP4 rank ``c``'s slice) keeps its own
+     per-row intermediate requant (W4A8), and the chunks' down projections are
+     summed in I order: in vregs within a step, through an ``F32 [tile_rows, H]``
+     VMEM accumulator across steps, before the BF16 pair pack. The shared expert
+     stays outside the kernel (``shared_* = None``); invalid routes read a zero
+     row the kernel writes. ``axis_name=None`` sums each token's rows locally,
+     with no cross-core reduction and no mesh.
 """
 
 import functools
@@ -74,7 +76,11 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.fused_moe.v2 import host as v2_host
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     DN,
+    _absmax_rows,
+    _apply_act,
     _intermediate_rows,
+    _quant_apply,
+    _row_scale,
     _tile_row_scales,
 )
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
@@ -90,6 +96,9 @@ _PACK4 = 8
 _H_ALIGN = 512
 _PAIR_COLS = 2 * _LANES
 _DEFAULT_W2_N_CHUNK = 2048
+# Output columns per MXU pass in the one-core build (one 256-wide MXU tile): a
+# strip's F32 accumulator stays in vregs across its contraction loop.
+_STRIP = 256
 _STATIC_MAX_TILE_ROWS = 256
 _VMEM_ADMISSION_FRACTION = 0.875
 _REF_BITCAST_JAX_VERSION = "0.9.1"
@@ -109,10 +118,12 @@ STAGE_A_NVFP4: dict[str, Any] = dict(
 
 # One-core (TP1, whole experts) settings: Stage-A tiling at W4A8 over 512-column
 # I-chunks (TP4's per-rank slice), shared expert outside the kernel, local combine.
+# The one-core wrappers' ring step: `_one_core_i_step`.
 ONE_CORE_NVFP4: dict[str, Any] = dict(
     STAGE_A_NVFP4,
     act_mode="w4a8",
     i_chunk=512,
+    nb=2,
 )
 # Rows of zeros the one-core build writes at slab row ``routes`` (one BF16
 # sublane tile); invalid routes point there, since NaN * 0 == NaN.
@@ -195,12 +206,14 @@ def _scratch_vmem_bytes(
     nb: int,
     info,
     i_chunk: int | None = None,
+    i_step: int | None = None,
 ) -> int:
     """Exact static Pallas VMEM scratch bytes declared in ``grid_spec``.
 
-    With ``i_chunk`` (the one-core build) the ring slots hold one I-chunk, the
-    shared expert is not resident, and an ``F32 [tile_rows, h]`` accumulator is
-    added.
+    With ``i_chunk`` (the one-core build) the ring slots hold ``i_step`` (default
+    ``i_chunk``) I columns, the shared expert is not resident, the tile's LHS and
+    the step's intermediate are VMEM-resident, and an ``F32 [tile_rows, h]``
+    accumulator is added when a tile takes more than one ring step.
     """
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     n_act = _LOOKAHEAD + 1
@@ -215,14 +228,22 @@ def _scratch_vmem_bytes(
         + t((2, tile_rows, lane_blocks, _LANES), BF16)
     )
     if i_chunk is not None:
-        b2_chunk = b2 * i_chunk // i
+        ic = i_step or i_chunk
+        b2_step = b2 * ic // i
         return (
             common
-            + t((nb, h // _PACK4, 2 * i_chunk), jnp.uint32)
-            + t((nb, i_chunk // _PACK4, h), jnp.uint32)
-            + t((nb, b13, 1, 2 * i_chunk), F32)
-            + t((nb, b2_chunk, 1, h), F32)
-            + t((tile_rows, h), F32)
+            + t((nb, h // _PACK4, 2 * ic), jnp.uint32)
+            + t((nb, ic // _PACK4, h), jnp.uint32)
+            + t((nb, b13, 1, 2 * ic), F32)
+            + t((nb, b2_step, 1, h), F32)
+            + t((tile_rows, h), act_dtype)
+            + t((tile_rows, ic), act_dtype)
+            + (t((tile_rows, h), F32) if ic < i else 0)
+            + (
+                t((tile_rows, i_chunk), BF16) + t((tile_rows, 1), F32)
+                if has_act_scale
+                else 0
+            )
         )
     return (
         common
@@ -250,11 +271,14 @@ def _vmem_plan(
     w2_n_chunk: int,
     info,
     i_chunk: int | None = None,
+    i_step: int | None = None,
 ) -> int | None:
     """Estimated VMEM bytes (scratch + peak body live values), or ``None``.
 
-    With ``i_chunk`` the gate/up and down live values are one chunk wide and
-    there is no shared-expert visit.
+    With ``i_chunk`` the gate/up and down live values are one ``_STRIP``-column
+    strip and there is no shared-expert visit. The served one-core build (GLM-5.2,
+    W4A8, whole-expert steps, tile 256) plans 55.5 MiB against the 56 MiB budget:
+    scratch added to it needs a matching cut.
     """
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     has_act_scale = act_mode == "w4a8"
@@ -270,22 +294,26 @@ def _vmem_plan(
         nb=nb,
         info=info,
         i_chunk=i_chunk,
+        i_step=i_step,
     )
 
     qb1 = h // b13
     bk2 = i // b2
     n_chunk = min(h, w2_n_chunk)
-    i_live = i if i_chunk is None else i_chunk
-    gate_up_live = (
-        t((tile_rows, h), act_dtype)
-        + t((qb1, 2 * i_live), act_dtype)
-        + 2 * t((tile_rows, 2 * i_live), F32)
-    )
-    down_live = (
-        t((tile_rows, i_live), act_dtype)
-        + t((bk2, n_chunk), act_dtype)
-        + 2 * t((tile_rows, n_chunk), F32)
-    )
+    if i_chunk is None:
+        gate_up_live = (
+            t((tile_rows, h), act_dtype)
+            + t((qb1, 2 * i), act_dtype)
+            + 2 * t((tile_rows, 2 * i), F32)
+        )
+        down_live = (
+            t((tile_rows, i), act_dtype)
+            + t((bk2, n_chunk), act_dtype)
+            + 2 * t((tile_rows, n_chunk), F32)
+        )
+    else:
+        gate_up_live = t((qb1, _STRIP), act_dtype) + 2 * t((tile_rows, _STRIP), F32)
+        down_live = t((bk2, _STRIP), act_dtype) + 2 * t((tile_rows, _STRIP), F32)
     shared_live = (
         t((tile_rows, h), BF16)
         + t((tile_rows, h), FP8)
@@ -317,12 +345,14 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
     nb: int = 4,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     i_chunk: int | None = None,
+    i_step: int | None = None,
 ) -> str | None:
     """Return a human-readable refusal reason, or ``None`` if admitted.
 
     ``i_chunk`` selects the one-core build: the shared expert must be absent
     (all ``shared_*`` and ``shared_gate_weight`` ``None``) and ``I`` must split
-    into whole chunks of whole ``w2`` scale blocks.
+    into whole chunks of whole ``w2`` scale blocks, and into ring steps of
+    ``i_step`` (default ``i_chunk``) columns of whole chunks.
     """
     info = pltpu.get_tpu_info()
     if info.num_cores != 1 or not info.is_matmul_supported(FP8, FP8):
@@ -431,6 +461,10 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
         return f"w2 quantization block {bk2} < {min_block} or unaligned"
     if i_chunk is not None and i_chunk % bk2 != 0:
         return f"i_chunk={i_chunk} does not hold whole w2 scale blocks of {bk2}"
+    if i_step is not None and (
+        i_chunk is None or i_step <= 0 or i_step % i_chunk != 0 or i % i_step != 0
+    ):
+        return f"i_step={i_step} does not split i={i} into whole i_chunks of {i_chunk}"
 
     if x.dtype != BF16:
         return f"activation dtype {x.dtype} != bfloat16"
@@ -468,6 +502,7 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
         w2_n_chunk=w2_n_chunk,
         info=info,
         i_chunk=i_chunk,
+        i_step=i_step,
     )
     if plan is None:
         budget_mib = info.vmem_capacity_bytes * _VMEM_ADMISSION_FRACTION / (1 << 20)
@@ -475,6 +510,7 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
             f"exceeds VMEM admission budget ({budget_mib:.1f} MiB) at "
             f"tile_rows={_STATIC_MAX_TILE_ROWS}, i={i}, nb={nb}"
             + ("" if i_chunk is None else f", i_chunk={i_chunk}")
+            + ("" if i_step is None else f", i_step={i_step}")
         )
     return None
 
@@ -497,6 +533,7 @@ def can_use_fused_moe_prefill_nvfp4(
     nb: int = 4,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     i_chunk: int | None = None,
+    i_step: int | None = None,
 ) -> bool:
     """Static trace-time admission check (independent of token count ``T``)."""
     return (
@@ -517,6 +554,7 @@ def can_use_fused_moe_prefill_nvfp4(
             nb=nb,
             w2_n_chunk=w2_n_chunk,
             i_chunk=i_chunk,
+            i_step=i_step,
         )
         is None
     )
@@ -539,6 +577,7 @@ def build_expert_kernel_nvfp4(
     rung_rows: int | None = None,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     i_chunk: int | None = None,
+    i_step: int | None = None,
 ):
     """Build the per-rank NVFP4 routed + online-FP8 shared expert Pallas call.
 
@@ -584,9 +623,16 @@ def build_expert_kernel_nvfp4(
     rows1_u32 = qb1 // _PACK4
     rows2_u32 = bk2 // _PACK4
     n_chunk = min(h, w2_n_chunk)
-    # Ring geometry: one whole expert per slot, or one I-chunk per slot.
-    ic = i_chunk if chunked else i
-    assert ic is not None
+    # Ring geometry: one whole expert per slot, or (one-core build) `ic` I columns.
+    # rq: one I-chunk, the per-row requant group; ic: the I columns a ring step
+    # holds (whole I-chunks).
+    rq = i_chunk if chunked else i
+    assert rq is not None
+    ic = (i_step or rq) if chunked else i
+    if chunked and (ic % rq != 0 or i % ic != 0):
+        raise ValueError(
+            f"i_step={i_step} must split i={i} into whole i_chunks of {rq}"
+        )
     n_steps = i // ic
     b2_ring = b2 // n_steps
 
@@ -638,8 +684,15 @@ def build_expert_kernel_nvfp4(
         ) = refs[k0 : k0 + 10]
         k0 += 10
         if chunked:
-            acc_vmem = refs[k0]
-            k0 += 1
+            lhs_vmem, mid_vmem = refs[k0 : k0 + 2]
+            k0 += 2
+            acc_vmem = act_mid_vmem = row_scale_vmem = None
+            if n_steps > 1:
+                acc_vmem = refs[k0]
+                k0 += 1
+            if has_act_scale:
+                act_mid_vmem, row_scale_vmem = refs[k0 : k0 + 2]
+                k0 += 2
         else:
             (
                 shared_w1_vmem,
@@ -1083,22 +1136,138 @@ def build_expert_kernel_nvfp4(
                                 out_chunk, par, out32, half, rows, n0, width
                             )
 
+            def chunk_mid(rows, wslot):
+                # Gate/up of the step's I-chunks in strips of _STRIP output
+                # columns (half gate, half up), each strip's F32 accumulator
+                # summed over the K-blocks in vregs; then SiLU x up and the
+                # per-row FP8 requant of each I-chunk, element for element as
+                # `_intermediate_rows` (keep the two in step: its QCHUNK
+                # grouping is a row max, so strips give the same scale).
+                # Returns each I-chunk's row scale.
+                half_w = _STRIP // 2
+                act_scale = row_scale_vmem[pl.ds(0, rows)] if has_act_scale else None
+                scales = []
+                for q in range(ic // rq):
+                    amax = None
+                    for j in range(rq // half_w):
+                        gcol = q * rq + j * half_w
+                        ucol = ic + gcol
+                        acc = None
+                        for b in range(b13):
+                            wrows = pl.ds(b * rows1_u32, rows1_u32)
+                            wb1 = pltpu.bitcast(
+                                jnp.concatenate(
+                                    [
+                                        w1_ring[wslot, wrows, pl.ds(gcol, half_w)],
+                                        w1_ring[wslot, wrows, pl.ds(ucol, half_w)],
+                                    ],
+                                    axis=1,
+                                ),
+                                FP4,
+                            ).astype(act_dtype)
+                            part = lax.dot_general(
+                                lhs_vmem[pl.ds(0, rows), pl.ds(b * qb1, qb1)],
+                                wb1,
+                                DN,
+                                preferred_element_type=F32,
+                            )
+                            scale = jnp.concatenate(
+                                [
+                                    w1_scale_ring[wslot, b, :, pl.ds(gcol, half_w)],
+                                    w1_scale_ring[wslot, b, :, pl.ds(ucol, half_w)],
+                                ],
+                                axis=1,
+                            )
+                            scaled = part * scale
+                            acc = scaled if acc is None else acc + scaled
+                        assert acc is not None
+                        gate, up = acc[:, :half_w], acc[:, half_w:]
+                        if act_scale is not None:
+                            gate, up = gate * act_scale, up * act_scale
+                        mid = _apply_act(gate, up, "silu").astype(BF16)
+                        if not has_act_scale:
+                            mid_vmem[pl.ds(0, rows), pl.ds(gcol, half_w)] = mid
+                            continue
+                        act_mid_vmem[pl.ds(0, rows), pl.ds(j * half_w, half_w)] = mid
+                        m = _absmax_rows(mid)
+                        amax = m if amax is None else jnp.maximum(amax, m)
+                    if not has_act_scale:
+                        scales.append(None)
+                        continue
+                    mid_scale, mid_sinv, usable = _row_scale(amax)
+                    mid_vmem[pl.ds(0, rows), pl.ds(q * rq, rq)] = _quant_apply(
+                        act_mid_vmem[pl.ds(0, rows)], mid_sinv.astype(BF16), usable
+                    )
+                    scales.append(mid_scale)
+                return scales
+
+            def down_strip(rows, wslot, mid_scales, n0, out):
+                # Output columns [n0, n0 + _STRIP) of the step's down
+                # projection: each I-chunk's product (its w2 scale blocks
+                # summed in order, then its row scale) added in I order onto
+                # `out` (None: the first product starts the sum).
+                blocks = rq // bk2
+                for q, mid_scale in enumerate(mid_scales):
+                    acc2 = None
+                    for c in range(blocks):
+                        k = q * blocks + c
+                        wb2 = pltpu.bitcast(
+                            w2_ring[
+                                wslot,
+                                pl.ds(k * rows2_u32, rows2_u32),
+                                pl.ds(n0, _STRIP),
+                            ],
+                            FP4,
+                        ).astype(act_dtype)
+                        part2 = lax.dot_general(
+                            mid_vmem[pl.ds(0, rows), pl.ds(k * bk2, bk2)],
+                            wb2,
+                            DN,
+                            preferred_element_type=F32,
+                        )
+                        s_part = part2 * w2_scale_ring[wslot, k, :, pl.ds(n0, _STRIP)]
+                        acc2 = s_part if acc2 is None else acc2 + s_part
+                    assert acc2 is not None
+                    if mid_scale is not None:
+                        acc2 = acc2 * mid_scale
+                    out = acc2 if out is None else out + acc2
+                return out
+
+            def chunk_down(rows, wslot, mid_scales, first):
+                # A tile of several ring steps: the F32 accumulator is read and
+                # written once a step (stored, for the tile's first step).
+                for n0 in range(0, h, _STRIP):
+                    tile_cols = (pl.ds(0, rows), pl.ds(n0, _STRIP))
+                    prev = None if first else acc_vmem[tile_cols]
+                    acc_vmem[tile_cols] = down_strip(rows, wslot, mid_scales, n0, prev)
+
+            def whole_down(rows, wslot, mid_scales):
+                # One ring step holds the whole expert: each strip's sum stays in
+                # vregs and is packed straight to BF16 pairs in out_vmem[p].
+                half = lane_blocks // 2
+                out32 = (
+                    out_vmem.at[p].bitcast(jnp.uint32).reshape(tile_rows * half, _LANES)
+                    if out_by_pairs
+                    else None
+                )
+                for n0 in range(0, h, _STRIP):
+                    out = down_strip(rows, wslot, mid_scales, n0, None)
+                    store_out_chunk(out, p, out32, half, rows, n0, _STRIP)
+
             def compute_chunk(rows, wslot, first):
-                # One I-chunk of a routed tile: its down projection is added
-                # into the F32 accumulator (stored, for the tile's first chunk).
-                mid, mid_scale = routed_mid(rows, wslot, ic)
-                for n0 in range(0, h, n_chunk):
-                    width = min(n_chunk, h - n0)
-                    out_chunk = routed_down(mid, mid_scale, wslot, b2_ring, n0, width)
-                    tile_cols = (pl.ds(0, rows), pl.ds(n0, width))
+                # One ring step of a routed tile at `rows` rows.
+                mid_scales = chunk_mid(rows, wslot)
+                if n_steps == 1:
+                    whole_down(rows, wslot, mid_scales)
+                    return
 
-                    @pl.when(first)
-                    def _(*, tile_cols=tile_cols, out_chunk=out_chunk):
-                        acc_vmem[tile_cols] = out_chunk
+                @pl.when(first)
+                def _():
+                    chunk_down(rows, wslot, mid_scales, True)
 
-                    @pl.when(jnp.logical_not(first))
-                    def _(*, tile_cols=tile_cols, out_chunk=out_chunk):
-                        acc_vmem[tile_cols] = acc_vmem[tile_cols] + out_chunk
+                @pl.when(jnp.logical_not(first))
+                def _():
+                    chunk_down(rows, wslot, mid_scales, False)
 
             def store_acc(rows):
                 # The summed chunks, packed to BF16 pairs into out_vmem[p].
@@ -1243,8 +1412,21 @@ def build_expert_kernel_nvfp4(
                 )
 
             if chunked:
-                cursor = lax.fori_loop(0, n_steps, chunk_step, tuple(cursor))
+                # The tile's FP8 LHS and row scales, built once for its chunks.
                 for r, rows in enumerate(rungs):
+                    below = rungs[r - 1] if r else 0
+
+                    @pl.when(jnp.logical_and(live > below, live <= rows))
+                    def _(rows=rows):
+                        lhs_vmem[pl.ds(0, rows)] = build_lhs(rows)
+                        if has_act_scale:
+                            assert act_scale_vmem is not None
+                            row_scale_vmem[pl.ds(0, rows)] = _tile_row_scales(
+                                act_scale_vmem[aslot], start, rows
+                            )
+
+                cursor = lax.fori_loop(0, n_steps, chunk_step, tuple(cursor))
+                for r, rows in enumerate(rungs if n_steps > 1 else ()):
                     below = rungs[r - 1] if r else 0
 
                     @pl.when(jnp.logical_and(live > below, live <= rows))
@@ -1298,7 +1480,18 @@ def build_expert_kernel_nvfp4(
         pltpu.SemaphoreType.DMA((nb,)),
     ]
     if chunked:
-        scratch.append(pltpu.VMEM((tile_rows, h), F32))
+        # Keep in step with _scratch_vmem_bytes and the ref unpacking above.
+        scratch += [
+            pltpu.VMEM((tile_rows, h), act_dtype),
+            pltpu.VMEM((tile_rows, ic), act_dtype),
+        ]
+        if n_steps > 1:
+            scratch.append(pltpu.VMEM((tile_rows, h), F32))
+        if has_act_scale:
+            scratch += [
+                pltpu.VMEM((tile_rows, rq), BF16),
+                pltpu.VMEM((tile_rows, 1), F32),
+            ]
     else:
         scratch += [
             pltpu.VMEM((h, 2 * i_s), FP8),
@@ -1311,6 +1504,7 @@ def build_expert_kernel_nvfp4(
         f"{act_mode}-nb{nb}-nc{n_chunk}"
         + ("" if rung_rows is None else f"-r{rung_rows}")
         + ("" if i_chunk is None else f"-ic{i_chunk}")
+        + ("" if ic == rq else f"-st{ic}")
     )
     call = pl.pallas_call(
         kernel,
@@ -1397,6 +1591,7 @@ def fused_moe_prefill_nvfp4(
     rs_table=None,
     cs_table=None,
     i_chunk: int | None = None,
+    i_step: int | None = None,
 ):
     """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR/RS).
 
@@ -1412,7 +1607,8 @@ def fused_moe_prefill_nvfp4(
     collective). ``i_chunk`` selects the one-core build for whole experts (see
     the module docstring, item 6): pass ``shared_* = None`` (the shared expert
     stays with the caller) and the routed experts' full ``[E, H, 2I]`` /
-    ``[E, I, H]`` weights; the result is the routed sum only.
+    ``[E, I, H]`` weights; the result is the routed sum only. ``i_step`` (default
+    ``i_chunk``) is the I columns one ring step streams, whole ``i_chunk``s.
     """
     one_core = i_chunk is not None
     if axis_name is None and (
@@ -1515,7 +1711,7 @@ def fused_moe_prefill_nvfp4(
         nb=nb,
         rung_rows=rung_rows,
         w2_n_chunk=w2_n_chunk,
-        **({} if i_chunk is None else {"i_chunk": i_chunk}),
+        **({} if i_chunk is None else {"i_chunk": i_chunk, "i_step": i_step}),
     )
 
     x_clean = None
@@ -1663,13 +1859,24 @@ def fused_moe_prefill_nvfp4_stage_a(*args, **kwargs):
     return fused_moe_prefill_nvfp4(*args, **merged)
 
 
+def _one_core_i_step(act_mode: ActMode, i: int, i_chunk: int) -> int:
+    """The one-core wrappers' default ring step: the whole expert at W4A8 (two
+    ring slots fit beside the FP8 activation ring), one I-chunk at W4A16, whose
+    BF16 activation ring leaves no room for whole-expert slots."""
+    return i if act_mode == "w4a8" else i_chunk
+
+
 def fused_moe_prefill_nvfp4_one_core(
     x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, **kwargs
 ):
     """The routed experts of one MoE layer on one core (TP1, whole experts):
     ``fused_moe_prefill_nvfp4`` with ``ONE_CORE_NVFP4`` defaults, no shared
-    expert and a local combine. No mesh or ``shard_map`` is needed."""
+    expert and a local combine; ``i_step`` defaults to ``_one_core_i_step``. No
+    mesh or ``shard_map`` is needed."""
     merged = {**ONE_CORE_NVFP4, **kwargs}
+    merged.setdefault(
+        "i_step", _one_core_i_step(merged["act_mode"], w2.shape[1], merged["i_chunk"])
+    )
     return fused_moe_prefill_nvfp4(
         x,
         w1,
@@ -1701,8 +1908,10 @@ def fused_moe_prefill_nvfp4_one_core_unsupported_reason(
     nb: int = ONE_CORE_NVFP4["nb"],
     w2_n_chunk: int = ONE_CORE_NVFP4["w2_n_chunk"],
     i_chunk: int = ONE_CORE_NVFP4["i_chunk"],
+    i_step: int | None = None,
 ) -> str | None:
-    """``fused_moe_prefill_nvfp4_unsupported_reason`` for the one-core build."""
+    """``fused_moe_prefill_nvfp4_unsupported_reason`` for the one-core build
+    (``i_step`` default: ``_one_core_i_step``, as the one-core wrapper)."""
     return fused_moe_prefill_nvfp4_unsupported_reason(
         x,
         w1,
@@ -1719,4 +1928,9 @@ def fused_moe_prefill_nvfp4_one_core_unsupported_reason(
         nb=nb,
         w2_n_chunk=w2_n_chunk,
         i_chunk=i_chunk,
+        i_step=(
+            _one_core_i_step(act_mode, w2.shape[1], i_chunk)
+            if i_step is None
+            else i_step
+        ),
     )

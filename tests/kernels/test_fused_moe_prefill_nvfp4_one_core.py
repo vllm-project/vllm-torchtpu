@@ -74,6 +74,8 @@ ROUTED_SCALE = 2.5
 # 2 chunks of 512 (chunk = w2 scale block, GLM-5.2's case).
 SHAPE_A = dict(h=1024, e=16, i=512, topk=4, qb1=512, bk2=128, ic=128)
 SHAPE_B = dict(h=1024, e=16, i=1024, topk=4, qb1=512, bk2=512, ic=512)
+# Two w2 scale blocks per I-chunk.
+SHAPE_C = dict(h=1024, e=16, i=1024, topk=4, qb1=512, bk2=256, ic=512)
 # GLM-5.2 at TP1 (abstract shapes only).
 GLM52_TP1 = dict(h=6144, e=256, i=2048, topk=8, qb1=512, bk2=512, ic=512)
 SHARED_IS = 128  # zero shared expert given to the shipped kernel references
@@ -550,6 +552,7 @@ def _run_one_core(
     tile_min=4096,
     w2_n_chunk=2048,
     routed_scale=ROUTED_SCALE,
+    **kwargs,
 ):
     return np.asarray(
         mod.fused_moe_prefill_nvfp4_one_core(
@@ -565,6 +568,7 @@ def _run_one_core(
             routed_scale=routed_scale,
             tile_min=tile_min,
             w2_n_chunk=w2_n_chunk,
+            **kwargs,
         ).astype(F32)
     )
 
@@ -763,16 +767,20 @@ def _sds(tokens: int, cfg: dict[str, int], ic: int | None = None):
 def test_one_core_admission_and_vmem_plan(monkeypatch: pytest.MonkeyPatch):
     _install_mock_tpu7x(monkeypatch)
     x, w1, w2, s1, s2, tw, ids = _sds(4096, GLM52_TP1)
-    for act_mode in ("w4a8", "w4a16"):
-        assert (
-            mod.fused_moe_prefill_nvfp4_one_core_unsupported_reason(
-                x, w1, w2, s1, s2, tw, ids, act_mode=act_mode
-            )
-            is None
-        )
-    # The VMEM plan matches the design's model (I6-DESIGN section 4, Ic 512, tile 256).
+    reason = mod.fused_moe_prefill_nvfp4_one_core_unsupported_reason
+    # The served build (W4A8, the whole expert per ring step, two slots) fits.
+    assert reason(x, w1, w2, s1, s2, tw, ids) is None
+    # W4A16 defaults to one-chunk steps: a whole-expert BF16 activation ring
+    # does not fit.
+    assert reason(x, w1, w2, s1, s2, tw, ids, act_mode="w4a16") is None
+    assert "VMEM" in reason(x, w1, w2, s1, s2, tw, ids, act_mode="w4a16", i_step=2048)
+    # The VMEM plan (tile 256): whole-expert steps, and one I-chunk per step.
     info = _tpu7x()
-    for act_mode, mib in (("w4a8", 43.39), ("w4a16", 47.50)):
+    for act_mode, nb, i_step, mib in (
+        ("w4a8", 2, 2048, 55.51),
+        ("w4a8", 4, None, 40.89),
+        ("w4a16", 4, None, 45.25),
+    ):
         plan = nvfp4_kernel._vmem_plan(
             tile_rows=256,
             h=6144,
@@ -781,15 +789,15 @@ def test_one_core_admission_and_vmem_plan(monkeypatch: pytest.MonkeyPatch):
             b13=12,
             b2=4,
             act_mode=act_mode,
-            nb=4,
+            nb=nb,
             w2_n_chunk=2048,
             info=info,
             i_chunk=512,
+            i_step=i_step,
         )
         assert plan is not None and abs(plan / (1 << 20) - mib) < 0.01, plan
-    reason = mod.fused_moe_prefill_nvfp4_one_core_unsupported_reason
-    # Ic 1024 at W4A8 needs 65.0 MiB > the 56.0 MiB budget.
-    assert "VMEM" in reason(x, w1, w2, s1, s2, tw, ids, i_chunk=1024)
+    # Ring steps must be whole I-chunks that split I.
+    assert "i_step" in reason(x, w1, w2, s1, s2, tw, ids, i_step=768)
     # Chunks must split I and hold whole w2 scale blocks (512 here).
     assert "i_chunk" in reason(x, w1, w2, s1, s2, tw, ids, i_chunk=384)
     assert "whole w2 scale blocks" in reason(x, w1, w2, s1, s2, tw, ids, i_chunk=256)
@@ -875,7 +883,9 @@ def test_replay_harness_matches_same_quant_math(replay: _Replay, act_mode: str):
 
 
 @pytest.mark.parametrize("act_mode", ["w4a8", "w4a16"])
-@pytest.mark.parametrize("cfg", [SHAPE_A, SHAPE_B], ids=["A_ic128x4", "B_ic512x2"])
+@pytest.mark.parametrize(
+    "cfg", [SHAPE_A, SHAPE_B, SHAPE_C], ids=["A_ic128x4", "B_ic512x2", "C_bk256"]
+)
 def test_each_chunk_bitwise_equals_shipped_tp_slice(
     replay: _Replay, cfg, act_mode: str
 ):
@@ -914,6 +924,31 @@ def test_each_chunk_bitwise_equals_shipped_tp_slice(
         # The one-core build's zero rows; rows it never writes stay NaN.
         assert np.all(var_slab[routes : routes + nvfp4_kernel._ZERO_ROWS] == 0)
         assert np.isnan(var_slab[n_valid:routes]).all()
+
+
+@pytest.mark.parametrize("act_mode", ["w4a8", "w4a16"])
+@pytest.mark.parametrize("routing", ["uniform", "hot"])
+def test_ring_step_width_is_bitwise_invariant(
+    replay: _Replay, act_mode: str, routing: str
+):
+    """Whole-expert ring steps (the W4A8 default), two-chunk steps and
+    one-chunk steps (the F32 VMEM accumulator path) give the same output, bit
+    for bit: every step width sums the chunks' down projections in I order."""
+    cfg = SHAPE_A
+    ic, i = cfg["ic"], cfg["i"]
+    w1, w2, s1, s2 = _weights(cfg, seed=9)
+    x, tw, ids = _routing(1000, cfg, routing, seed=10)
+    outs = {}
+    for i_step in (i, 2 * ic, ic):
+        outs[i_step] = _run_one_core(
+            x, tw, ids, w1, w2, s1, s2, ic=ic, act_mode=act_mode, nb=2, i_step=i_step
+        )
+        name = replay.calls[-1]["name"]
+        assert ("-st" in name) == (i_step != ic), name
+    assert i // ic > 2
+    assert np.isfinite(outs[i]).all()
+    np.testing.assert_array_equal(outs[i], outs[2 * ic])
+    np.testing.assert_array_equal(outs[i], outs[ic])
 
 
 REF_CASES = [
@@ -1412,7 +1447,7 @@ def test_tpu_lowering_glm52_tp1_one_core(
     tile = 256 if tokens >= 4096 else 128
     tag = (
         f"fused_moe_prefill_nvfp4-t_{tokens}-e_256-i_2048-is_0-m_{tile}"
-        f"-{act_mode}-nb4-nc2048-ic512"
+        f"-{act_mode}-nb2-nc2048-ic512" + ("-st2048" if act_mode == "w4a8" else "")
     )
     assert tag in hlo
     # The expert kernel, then the local combine in one call over all the tokens:

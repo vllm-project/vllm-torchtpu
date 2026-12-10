@@ -53,17 +53,22 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
 out = fused_moe_prefill_nvfp4_one_core(
     x, w1, w2, w1_scale, w2_scale,  # whole experts: [E, H, 2*I] / [E, I, H]
     topk_weights, topk_ids,
-    routed_scale=2.5,               # ONE_CORE_NVFP4: act_mode="w4a8", i_chunk=512
+    routed_scale=2.5,               # ONE_CORE_NVFP4: w4a8, i_chunk=512, nb=2
 )  # -> [T, H] bf16, routed experts only, summed on this core (no mesh)
 ```
 
-`i_chunk` (default `None` = the build above) splits each routed tile into
-`I / i_chunk` chunk steps: a ring slot holds one chunk (gate columns, up columns,
-`w2` rows and their scales), and an `F32 [tile_rows, H]` VMEM accumulator sums
-the chunks before the BF16 slab rows are written. At `i_chunk = I / 4` each
-chunk is one TP4 rank's slice, with the same per-row intermediate requant. The
-shared expert stays with the caller (`shared_* = None`), invalid routes read a
-zero row the kernel writes, and `axis_name=None` sums each token locally.
+`i_chunk` (default `None` = the build above) splits each routed tile's `I` into
+chunks that each keep their own per-row intermediate requant; at
+`i_chunk = I / 4` each chunk is one TP4 rank's slice. `i_step` (default
+`i_chunk`; the one-core wrapper: the whole expert at W4A8, one chunk at W4A16)
+is what one ring slot holds:
+whole chunks' gate columns, up columns, `w2` rows and their scales. A step
+contracts in 256-column strips with the K-blocks innermost, so each strip's
+`F32` accumulator stays in vregs, and sums its chunks' down projections in `I`
+order; an `F32 [tile_rows, H]` VMEM accumulator carries the sum across steps
+only when a tile takes more than one. The shared expert stays with the caller
+(`shared_* = None`), invalid routes read a zero row the kernel writes, and
+`axis_name=None` sums each token locally.
 
 ## Activation Modes
 
