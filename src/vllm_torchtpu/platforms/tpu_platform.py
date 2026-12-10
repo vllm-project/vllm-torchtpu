@@ -35,6 +35,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    model_features,
     patch_registry,
     rope_in_graph_flag,
 )
@@ -436,7 +437,9 @@ def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> Non
 
     Peer replay hands a compiled range to the host's other ranks through the
     compile cache (TpuCompilerAdaptor saves and replays the cache artifact),
-    so with VLLM_DISABLE_COMPILE_CACHE=1 there is nothing to replay.
+    so with VLLM_DISABLE_COMPILE_CACHE=1 there is nothing to replay; with
+    VLLM_USE_MEGA_AOT_ARTIFACT=1 a warm rank would skip the rank-dependent
+    compile agreement (see below).
     `additional_config.peer_replay_scheduler` selects `'static'` (default) or
     `'claims'` and requires both `TPU_PARALLEL_PRECOMPILE=1` and
     `TPU_PRECOMPILE_PEER_REPLAY=1`.
@@ -467,6 +470,20 @@ def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> Non
             "VLLM_DISABLE_COMPILE_CACHE=1. Unset VLLM_DISABLE_COMPILE_CACHE "
             "(point VLLM_CACHE_ROOT at a temporary directory for a cold start "
             "with nothing kept across runs) or set TPU_PRECOMPILE_PEER_REPLAY=0."
+        )
+    # The ranks agree after compiling a rank-dependent graph (agree_all_ranks
+    # in compile_all_ranges). A rank whose ranges are in vLLM's compile cache
+    # still runs compile_all_ranges (each range loads there) and so joins
+    # that collective; only a mega AOT warm start builds the piecewise
+    # backends from the artifact without it, which would leave its cold peers
+    # waiting in the collective.
+    if vllm_envs.VLLM_USE_MEGA_AOT_ARTIFACT:
+        raise ValueError(
+            "TPU_PRECOMPILE_PEER_REPLAY=1 does not work with "
+            "VLLM_USE_MEGA_AOT_ARTIFACT=1: a rank that loads the mega artifact "
+            "skips compile_all_ranges, so a peer compiling a rank-dependent "
+            "graph would wait for it forever. Set VLLM_USE_MEGA_AOT_ARTIFACT=0 "
+            "(the TPU default) or TPU_PRECOMPILE_PEER_REPLAY=0."
         )
 
 
@@ -1151,6 +1168,9 @@ class TpuPlatform(Platform):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
+        # Before the activation patches: some install only for the features
+        # the served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
@@ -2059,15 +2079,8 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
 
 
-# Text model types whose MoE block reads `tpu_moe_remote_scatter`.
-_MOE_REMOTE_SCATTER_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
-
-
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
-    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it.
-
-    Routing MoE layers (TPU_USE_ROUTING_MOE) read it for any model.
-    """
+    """Warns when `tpu_moe_remote_scatter` is set without `TPU_USE_ROUTING_MOE`."""
     if not additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
     ):
@@ -2075,12 +2088,11 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
-    if model_type not in _MOE_REMOTE_SCATTER_MODEL_TYPES:
-        logger.warning_once(
-            "tpu_moe_remote_scatter has no effect on model_type=%s "
-            "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
-            model_type,
-        )
+    logger.warning_once(
+        "tpu_moe_remote_scatter has no effect on model_type=%s "
+        "without TPU_USE_ROUTING_MOE=1.",
+        model_type,
+    )
 
 
 def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
