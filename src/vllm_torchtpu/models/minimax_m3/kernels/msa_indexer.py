@@ -1637,6 +1637,15 @@ def _class_scores(
         k20 = k20_opt() if popt.unpair or v3_fp8_q else ()
         if "fb" in k20:
             dopt = dopt._replace(full=True)
+        if v3_fp8_q:
+            # The fp8 prefill tiles' per-token scale and page max over each
+            # chunk's f32 product bind the vector slots; the LP list scheduler
+            # packs them with fewer spills (same instructions, same outputs).
+            params = pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                disable_bounds_checks=True,
+                flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
+            )
         defer_scratch = []
         if dopt.defer:
             out_specs = pl.BlockSpec(out_shape.shape, lambda w, *_: (0, 0))
