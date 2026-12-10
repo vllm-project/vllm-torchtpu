@@ -13,6 +13,8 @@
 # limitations under the License.
 """RPA v3 default block sizes: a sliding window caps the KV block (CPU)."""
 
+import functools
+
 import jax.numpy as jnp
 import pytest
 
@@ -50,3 +52,18 @@ def test_tpu7x_decode_computes_the_kv_block_in_chunks(monkeypatch, max_num_pages
     assert bs["bkv_sz"] % bs["bkv_csz"] == 0
     if bs["bkv_sz"] % 2048 == 0:
         assert bs["bkv_csz"] == 2048
+
+
+@pytest.mark.parametrize("page_size", [16, 128])
+def test_only_one_block_sliding_window_decode_prefetches_a_ring(page_size):
+    window = 128
+    one_block = rpa.align_to(window + page_size, page_size)
+    ring = functools.partial(rpa.kv_buffer_count, sliding_window=window)
+    assert ring(rpa.RpaCase.DECODE, page_size=page_size, bkv_sz=one_block) > 2
+    # A window that can straddle two blocks, a block larger than the window
+    # needs, other stages, or no window.
+    assert ring(rpa.RpaCase.DECODE, page_size=page_size, bkv_sz=8 * one_block) == 2
+    assert ring(rpa.RpaCase.DECODE, page_size=page_size, bkv_sz=window) == 2
+    assert ring(rpa.RpaCase.MIXED, page_size=page_size, bkv_sz=one_block) == 2
+    assert ring(rpa.RpaCase.PREFILL, page_size=page_size, bkv_sz=one_block) == 2
+    assert rpa.kv_buffer_count(rpa.RpaCase.DECODE, None, page_size, one_block) == 2
