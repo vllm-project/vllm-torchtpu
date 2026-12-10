@@ -17,6 +17,7 @@ import importlib
 import operator
 import os
 import re
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -38,6 +39,7 @@ from tests.compilation.test_graph_fingerprint import (
     install_group_stand_ins,
 )
 from vllm_torchtpu.env_override import _TPU_VMEM_BYTES_PER_TENSOR_CORE
+from vllm_torchtpu.tpu_info import get_num_chips
 
 
 @pytest.fixture
@@ -1254,7 +1256,7 @@ def test_deserialize_entry_does_not_copy_the_entry():
     assert _deserialize_entry(Entry())(2, 3, 7) == 12
 
 
-def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16):
+def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16, device: str = "cpu"):
     """A Dynamo-style graph doing sequence-parallel size arithmetic.
 
     Each rank takes `s // tp` rows, then an all-gather writes them into a
@@ -1268,7 +1270,7 @@ def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16):
         shape_env.create_symbol(size, ConstantSource("s72")), hint=size
     )
     with FakeTensorMode(shape_env=shape_env):
-        x_val = torch.empty(s_val, hidden)
+        x_val = torch.empty(s_val, hidden, device=device)
 
     g = fx.Graph()
     s = g.placeholder("s72")
@@ -1279,7 +1281,9 @@ def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16):
     shards = g.call_method("reshape", (x, tp, rows, hidden))
     shard = g.call_function(operator.getitem, (shards, 0))
     total = g.call_function(operator.mul, (rows, tp))
-    buf = g.call_function(torch.empty, ([total, hidden],), {"dtype": torch.float32})
+    buf = g.call_function(
+        torch.empty, ([total, hidden],), {"dtype": torch.float32, "device": device}
+    )
     gathered = g.call_method("copy_", (buf, g.call_method("repeat", (shard, tp, 1))))
     g.output(g.call_method("narrow", (gathered, 0, 0, s)))
     return fx.GraphModule(torch.nn.Module(), g)
@@ -1342,6 +1346,38 @@ def _compile_single_size(graph, args, size, entry_point, tmp_path):
         return fn
     handle = ("key", str(tmp_path / "missing"), False)
     return compiler.load(handle, graph, args, 0, Range(size, size))
+
+
+def _verify_sp_chunk_graph_on_tpu(size: int) -> None:
+    if get_num_chips() == 0:
+        pytest.skip("TPU hardware required")
+
+    from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+    graph = _sp_chunk_graph(size, device="tpu")
+    args = create_concrete_args(graph, size)
+    fn, _ = TpuCompilerAdaptor().compile(graph, args, {}, Range(size, size))
+
+    x = torch.randn(size, 16)
+    expected = _sp_chunk_graph(size)(size, x)
+    torch.testing.assert_close(fn(size, x.to("tpu")).cpu(), expected)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_sp_chunk_graph_compiles_on_tpu(tmp_path, monkeypatch):
+    """The real TpuBackend lowers and runs the `s // tp * tp` arithmetic of a
+    single-size compile, which fx_to_mlir refuses while the size is symbolic."""
+    from tests.distributed.tpu_test_utils import run_in_isolated_process
+
+    # Compile in the child: no persistent torch_tpu cache or AOTAutograd cache
+    # may serve the program.
+    monkeypatch.setenv("TORCH_TPU_TIER2_COMPILATION_CACHE", "disabled")
+    monkeypatch.delenv("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", raising=False)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.setenv("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
+
+    run_in_isolated_process(partial(_verify_sp_chunk_graph_on_tpu, 512), timeout=180)
 
 
 class TestSingleSizeCompile:
