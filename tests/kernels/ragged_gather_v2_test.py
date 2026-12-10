@@ -27,6 +27,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
     choose_num_row_subchunks,
     ragged_gather_v2,
 )
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 jax.config.parse_flags_with_absl()
 
@@ -47,11 +48,11 @@ class SubchunkChoiceCpuTest(parameterized.TestCase):
         (3072, 1),
         (4096, 1),
         (4608, 1),
-        (5120, 2),
+        (5120, 4),
         (6144, 4),
-        (7680, 1),
+        (7680, 4),
         (8192, 4),
-        (15872, 1),
+        (15872, 4),
         (16384, 4),
         (4500, 4),
         (6000, 4),
@@ -61,16 +62,17 @@ class SubchunkChoiceCpuTest(parameterized.TestCase):
             choose_num_row_subchunks(out_size, _BASE_BLOCK, generation=7), expected
         )
 
-    @parameterized.parameters(*range(1, 65))
-    def test_block_multiples_are_never_padded(self, num_blocks):
+    @parameterized.parameters(*range(1, 10))
+    def test_measured_block_multiples_are_never_padded(self, num_blocks):
         out_size = num_blocks * _BASE_BLOCK
         subchunks = choose_num_row_subchunks(out_size, _BASE_BLOCK, generation=7)
-        self.assertIn(subchunks, (1, 2, 4))
+        self.assertEqual(subchunks, 1)
         self.assertEqual(_padded_rows(out_size, subchunks), out_size)
 
-    def test_small_outputs_pad_under_one_base_block_and_valid_sweep(self):
+    def test_small_outputs_pad_under_one_base_block_and_large_keep_four(self):
         # Outputs in 1..8*base_block use 1 subchunk on v7x, so padding never
-        # reaches a full base block; every size up to 16384 picks in {1, 2, 4}.
+        # reaches a full base block. Above 8*base_block, only exact 9-block
+        # multiples (4608) use 1 subchunk; all other sizes keep 4 subchunks.
         for out_size in range(1, 8 * _BASE_BLOCK + 1):
             subchunks = choose_num_row_subchunks(out_size, _BASE_BLOCK, generation=7)
             self.assertEqual(subchunks, 1)
@@ -78,12 +80,13 @@ class SubchunkChoiceCpuTest(parameterized.TestCase):
             self.assertGreaterEqual(pad, 0)
             self.assertLess(pad, _BASE_BLOCK)
         for out_size in range(8 * _BASE_BLOCK + 1, 16385):
-            self.assertIn(
+            expected = 1 if out_size == 9 * _BASE_BLOCK else 4
+            self.assertEqual(
                 choose_num_row_subchunks(out_size, _BASE_BLOCK, generation=7),
-                (1, 2, 4),
+                expected,
             )
 
-    @parameterized.parameters((5, 512), (6, 256))
+    @parameterized.parameters((5, 512), (6, 256), (8, 512))
     def test_non_v7x_generations_preserve_min_four_subchunks(
         self, generation, base_block
     ):
@@ -94,9 +97,9 @@ class SubchunkChoiceCpuTest(parameterized.TestCase):
                 expected,
             )
 
-    @parameterized.parameters(2560, 3072, 3584)
+    @parameterized.parameters(2560, 3072, 3584, 4608)
     def test_decode_sizes_avoid_four_subchunk_padding(self, out_size):
-        # Multiples of base_block <= 8 blocks avoid the 4-block alignment pad.
+        # Measured multiples of base_block <= 9 blocks avoid the 4-block pad.
         four_subchunk_cap = min(4, -(-out_size // _BASE_BLOCK))
         self.assertGreater(_padded_rows(out_size, four_subchunk_cap), out_size)
         subchunks = choose_num_row_subchunks(out_size, _BASE_BLOCK, generation=7)
@@ -140,19 +143,20 @@ class GatherTest(jtu.JaxTestCase):
         self.assertArraysEqual(actual, desired)
 
     @parameterized.product(
-        # 512 is one v7x base block (16 lanes x 32 subcores); 3072 = 6 blocks
-        # uses one subchunk with no padding on v7x; 4608 / 5120 / 6144 / 7680 =
-        # 9 / 10 / 12 / 15 blocks use 1 / 2 / 4 / 1 subchunks; 4500 is not a
-        # multiple of the base block and must be padded. `partial_end` exercises
-        # EP partial gathers where only `[0:end]` rows are active.
+        # On v7x (base_block=512 = 16 lanes x 32 subcores): 512 / 3072 / 4608
+        # (1 / 6 / 9 blocks) use 1 subchunk with no padding; 6144 (12 blocks)
+        # uses 4 subchunks with no padding; 4500 / 5120 / 7680 use 4 subchunks
+        # and must be padded. `partial_end` exercises EP partial gathers where
+        # only `[0:end]` rows are active.
         out_size=[512, 3072, 4500, 4608, 5120, 6144, 7680],
         hidden_size=[512, 7168],
         partial_end=[False, True],
     )
     def test_sc_gather_subchunk_choices(self, out_size, hidden_size, partial_end):
         tpu_info = pltpu.get_tpu_info()
-        sc_info = tpu_info.sparse_core
-        assert sc_info is not None
+        sc_info = get_sparse_core_info(tpu_info)
+        if sc_info is None:
+            self.skipTest("no supported SparseCore on this TPU")
         base_block = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
         expected_rows = _padded_rows(
             out_size,

@@ -216,24 +216,19 @@ def choose_num_row_subchunks(
     """Return the number of SIMD-lane row subchunks gathered per subcore.
 
     The output is padded to a multiple of ``base_block_size * subchunks``.
-    On TPU v7/v7x (``generation == 7``), outputs of at most 8 base blocks use a
-    single subchunk so EP decode gathers avoid padding past the next base block
-    and avoid over-gathering past ``end``; larger exact-block multiples pick the
-    largest divisor in ``(4, 2, 1)`` so ``out_pad_size == 0`` while keeping
-    multi-subchunk pipelining (e.g. ``2`` for 10 blocks, ``4`` for 12/16,
-    ``1`` for odd multiples like 9 or 15); non-multiples above 8 base blocks
-    keep 4 subchunks. Other SparseCore generations keep
+    On TPU v7/v7x (``generation == 7``), outputs of at most 8 base blocks
+    (and exact 9-block multiples, e.g. 4608 rows on v7x) use a single
+    subchunk so EP decode gathers avoid padding past the next base block and
+    avoid over-gathering past ``end``. Larger outputs and non-multiples above
+    8 base blocks keep ``min(4, num_base_blocks)`` to preserve 4-subchunk
+    pipelining. Other SparseCore generations keep
     ``max(1, min(4, num_base_blocks))``.
     """
     num_base_blocks = max(1, (out_size + base_block_size - 1) // base_block_size)
     if generation != 7:
         return min(4, num_base_blocks)
-    if num_base_blocks <= 8:
+    if num_base_blocks <= 8 or out_size == 9 * base_block_size:
         return 1
-    if out_size % base_block_size == 0:
-        for candidate in (4, 2, 1):
-            if num_base_blocks % candidate == 0:
-                return candidate
     return min(4, num_base_blocks)
 
 
