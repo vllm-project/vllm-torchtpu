@@ -1510,8 +1510,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with collections in the step records. Independent of TPU_GC_POLICY.
     "TPU_GC_TRACE": env_bool("TPU_GC_TRACE", default=False),
     # SrptPrefillScheduler: consecutive steps a running prefill chunk may go
-    # without getting one KV block of tokens before it moves ahead of the
-    # other prefill chunks and is no longer held (0 disables hold-back).
+    # without getting one KV block of tokens (or all the room the step's
+    # decodes leave, when less; a step decodes fill does not count) before it
+    # moves ahead of the other prefill chunks and is no longer held (0
+    # disables hold-back).
     # Prefixed with VLLM_ so vLLM's Ray worker env propagation
     # copies it automatically to DP/Ray engine-core actors.
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS": env_nonnegative_int(

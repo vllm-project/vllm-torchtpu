@@ -487,6 +487,47 @@ def test_progress_is_measured_in_kv_cache_blocks(shared_model_config):
     assert req_long.num_computed_tokens == computed
 
 
+def test_prefill_next_to_decodes_in_a_one_block_step_is_not_stalled(
+    shared_model_config,
+):
+    """A load-chosen step budget can be one KV block: a prefill running next
+    to decodes then gets the rest, less than a block, every step. That is
+    progress, so it stays holdable for a shorter waiting request."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config, max_num_batched_tokens=BLOCK_SIZE
+    )
+    scheduler.max_consecutive_holds = 2
+    for i in range(2):
+        scheduler.add_request(_make_real_request(f"d{i}", 4, hasher, seed=10 + i))
+    assert set(scheduler.schedule().num_scheduled_tokens) == {"d0", "d1"}
+    req_long = _make_real_request("long", 128, hasher, seed=1)
+    scheduler.add_request(req_long)
+    for _ in range(4):
+        out = scheduler.schedule()
+        assert out.num_scheduled_tokens == {"d0": 1, "d1": 1, "long": BLOCK_SIZE - 2}
+    assert not scheduler._is_stalled(req_long)
+    scheduler.add_request(_make_real_request("short", 8, hasher, seed=2))
+    out = scheduler.schedule()
+    assert "short" in out.num_scheduled_tokens
+    assert "long" not in out.num_scheduled_tokens
+
+
+def test_prefill_room_counts_drafting_slots(shared_model_config, monkeypatch):
+    """Under speculative decoding each scheduled request also takes its
+    drafting slots of the input budget (DSpark: K - 1), the prefill too."""
+    scheduler, _ = _build_real_scheduler(
+        shared_model_config, max_num_batched_tokens=256
+    )
+    monkeypatch.setattr(
+        scheduler.vllm_config,
+        "speculative_config",
+        SimpleNamespace(max_num_new_slots_for_drafting=4),
+    )
+    # Two decodes of 1 + 5 tokens: 256 - 12 tokens, less 3 x 4 drafting slots.
+    room = scheduler._prefill_room({"d0": 6, "d1": 6, "p": 9}, ["d0", "d1", "gone"])
+    assert room == 256 - 12 - 3 * 4
+
+
 def test_prefill_crowded_out_by_shorter_running_prefill_is_promoted(
     shared_model_config,
 ):

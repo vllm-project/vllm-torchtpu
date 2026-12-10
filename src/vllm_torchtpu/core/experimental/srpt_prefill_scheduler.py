@@ -34,10 +34,11 @@ admitted backs off exponentially for that target.
 
 Anti-starvation: a running prefill chunk that goes
 ``VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS`` steps in a row without getting at least
-one KV block of tokens in a step, whether it was held or crowded out by shorter
-prefills, is stalled: it moves ahead of the other prefill chunks and is not
-held until it gets a block. Decodes still go first, so a stalled chunk can
-still wait while decodes fill the budget.
+one KV block of tokens in a step (or all the budget the step's decodes leave,
+when that is less), whether it was held or crowded out by shorter prefills, is
+stalled: it moves ahead of the other prefill chunks and is not held until it
+gets a block. Decodes still go first, so a stalled chunk can still wait while
+decodes fill the budget; such a step does not count.
 
 Under KV pressure upstream preempts ``running[-1]``, which is the longest
 non-stalled prefill chunk, so a long prompt can be preempted repeatedly.
@@ -218,6 +219,7 @@ class SrptPrefillScheduler(AsyncScheduler):
             prefilling = [r for r in self.running if r.is_prefill_chunk]
             held, target = self._select_chunks_to_hold()
 
+        decoding = [r.request_id for r in self.running if not r.is_prefill_chunk]
         held_ids = {r.request_id for r in held}
         self.running[:] = [r for r in self.running if r.request_id not in held_ids]
         self.max_num_running_reqs -= len(held)
@@ -231,11 +233,18 @@ class SrptPrefillScheduler(AsyncScheduler):
 
         # One KV cache block of the main attention group; not self.block_size,
         # which for hybrid models is the LCM of all group block sizes and can
-        # exceed a whole chunk.
-        progress_tokens = self.cache_config.block_size
+        # exceed a whole chunk. A step whose budget left after decodes is under
+        # a block (a load-chosen budget can be one block) asks only for that.
+        scheduled = output.num_scheduled_tokens
+        progress_tokens = min(
+            self.cache_config.block_size, self._prefill_room(scheduled, decoding)
+        )
         for r in prefilling:
+            if progress_tokens <= 0 and r.is_prefill_chunk:
+                # Decodes took the whole step: no prefill could have run.
+                continue
             if (
-                output.num_scheduled_tokens.get(r.request_id, 0) >= progress_tokens
+                scheduled.get(r.request_id, 0) >= progress_tokens
                 or not r.is_prefill_chunk
             ):
                 self._stalled_steps.pop(r.request_id, None)
@@ -246,6 +255,23 @@ class SrptPrefillScheduler(AsyncScheduler):
         if target is not None:
             self._record_hold_outcome(target)
         return output
+
+    def _prefill_room(self, scheduled: dict[str, int], decoding: list[str]) -> int:
+        """Tokens one prefill chunk could get in a step after the decodes it
+        scheduled, counted against both budgets as Scheduler.schedule() does
+        (each scheduled request also takes its drafting slots of the input
+        budget). Read while this step's budgets are in place."""
+        spec = self.vllm_config.speculative_config
+        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        ran = [rid for rid in decoding if rid in scheduled]
+        tokens = sum(scheduled[rid] for rid in ran)
+        token_room = self.max_num_scheduled_tokens - tokens
+        input_room = (
+            self.scheduler_config.max_num_batched_tokens
+            - tokens
+            - (len(ran) + 1) * draft_slots
+        )
+        return min(token_room, input_room)
 
     @staticmethod
     def _remaining(request: Request) -> int:
