@@ -762,7 +762,7 @@ def test_a_tuned_plan_holds_for_calls_of_no_more_tokens(monkeypatch):
 )
 def test_schedule_capacity_plans_the_calls_native_fp8_modes(monkeypatch, native_fp8):
     """A SPLIT native fp8 operand doubles the DECODE matmuls' LHS, so the
-    DECODE kernel takes a smaller KV tile, and the runner sizes its check
+    DECODE kernel takes a smaller KV tile, and a caller sizes its check
     with schedule_capacity given the same modes. At 16 q / 1 KV head of 256
     with an fp8 HND cache, 4-token verify windows and 1,024 sequences of
     1M-token block tables on TPU7x, where the HBM schedule of either mode
