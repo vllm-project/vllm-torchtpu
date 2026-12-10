@@ -283,18 +283,31 @@ def test_run_draft_forward_stays_greedy_for_greedy_batches():
 
 
 @pytest.mark.parametrize("probabilistic", [True, False])
-def test_probabilistic_hbm_reserve_counts_q_noise_and_gathered_q(probabilistic):
+@pytest.mark.parametrize(
+    "max_num_reqs,q_rows,verify_rows",
+    [
+        # One chunk. Largest draft bucket: 8 requests * 3-token blocks pad to
+        # 32 tokens, so 32 // 3 = 10 rows. Longest verify chunk:
+        # 8 * (K + 1) = 32 logits.
+        (8, 10, 32),
+        # Two 8-request chunks of 10 rows each, plus the copy that
+        # concatenates them. Longest verify chunk: 16 * (K + 1) = 64 logits.
+        (16, 2 * 10 * 2, 64),
+    ],
+)
+def test_probabilistic_hbm_reserve_counts_q_noise_and_gathered_q(
+    probabilistic, max_num_reqs, q_rows, verify_rows
+):
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
     p.probabilistic = probabilistic
     runner = p.runner
     runner.num_tokens_paddings = [16, 32, 64]
-    runner.max_num_reqs = 8
+    runner.max_num_reqs = max_num_reqs
     runner.num_reqs_max_model_len = 8
     runner.num_reqs_most_model_len = None
-    # Largest draft bucket: 8 requests * 3-token blocks pad to 32 tokens, so
-    # 32 // 3 = 10 rows. Longest verify chunk: 8 * (K + 1) = 32 logits.
-    expected = 4 * V * (10 * K + K * 10 + 32) if probabilistic else 0
+    # q for every chunk, one chunk's noise (10 rows), one verify chunk's q.
+    expected = 4 * V * (K * q_rows + K * 10 + verify_rows) if probabilistic else 0
     assert p.probabilistic_hbm_reserve_bytes() == expected
 
 

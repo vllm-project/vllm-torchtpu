@@ -51,6 +51,7 @@ from typing import Literal, NamedTuple, overload
 import numpy as np
 import torch
 from vllm.config import VllmConfig
+from vllm.utils.math_utils import cdiv
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
@@ -327,10 +328,14 @@ class DSparkProposer(DFlashProposer):
         """HBM probabilistic drafting allocates that profile_run, which never
         drafts, does not see; 0 for greedy drafting.
 
-        Counted at the largest draft bucket: one chunk's q `[rows, K, vocab]`
-        and its noise `[K, rows, vocab]`, plus the q a verify chunk gathers,
-        `[padded_logits_length, vocab]` at the longest verify bucket (as
-        `TPUModelRunner._precompile_rejection_sampler` sweeps). All float32.
+        Counted at the largest draft bucket, for as many draft chunks as a
+        step can hold (a max-model-len chunk holds the fewest requests): each
+        chunk's q `[rows, K, vocab]`, kept from propose to the next verify,
+        and with more than one chunk the copy `gather_draft_probs`
+        concatenates. Then one chunk's noise `[K, rows, vocab]`, and the q a
+        verify chunk gathers, `[padded_logits_length, vocab]` at the longest
+        verify bucket (as `TPUModelRunner._precompile_rejection_sampler`
+        sweeps). All float32.
         """
         if not self.probabilistic:
             return 0
@@ -339,12 +344,14 @@ class DSparkProposer(DFlashProposer):
         runner = self.runner
         K = self.speculative_config.num_speculative_tokens
         rows = max(self.draft_forward_buckets()) // self.block_size
+        max_chunks = cdiv(runner.max_num_reqs, runner.num_reqs_max_model_len)
+        q_rows = max_chunks * rows * (2 if max_chunks > 1 else 1)
         paddings = runner.num_tokens_paddings
         verify_rows = _get_padded_token_len(
             paddings, min(runner.max_num_reqs * (K + 1), paddings[-1])
         )
         vocab_size = self.vllm_config.model_config.get_vocab_size()
-        return torch.float32.itemsize * vocab_size * (2 * rows * K + verify_rows)
+        return torch.float32.itemsize * vocab_size * (K * (q_rows + rows) + verify_rows)
 
     def _draft_sampling_inputs(
         self, rows: int, chunk: DraftChunkInputs | None
