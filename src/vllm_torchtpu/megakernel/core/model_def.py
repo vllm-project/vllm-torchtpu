@@ -20,7 +20,7 @@ from typing import Any, ClassVar
 
 import jax
 
-from . import derive, pool, validate
+from . import derive, pool, profile, validate
 from .decls import (
     FrozenDict,
     KVCacheDecl,
@@ -164,7 +164,7 @@ class ModelDef:
     ) -> list[KVCacheDecl | RecurrentCacheDecl]:
         """Return the per-layer cache declaration sequence for `hf_config_or_geom`."""
         g = cls.derive_geometry(hf_config_or_geom)
-        return cls.resolve_schedule(g).layer_cache_decls(g)
+        return cls.resolve_schedule(hf_config_or_geom).layer_cache_decls(g)
 
     @classmethod
     def pool_layout(cls, hf_config_or_geom: Any = None, *, R: int) -> PoolLayout:
@@ -177,14 +177,14 @@ class ModelDef:
                     f"ModelDef {mname!r}: pool_layout_override not callable"
                 )
             return cls.pool_layout_override(g, R=R)
-        return pool.derive_pool_layout(cls.layer_cache_decls(g), R=R)
+        return pool.derive_pool_layout(cls.layer_cache_decls(hf_config_or_geom), R=R)
 
     @classmethod
     def pool_backend(cls, hf_config_or_geom: Any = None, *, R: int) -> PoolBackend:
         """Create the `PoolBackend` for `hf_config_or_geom`."""
         g = cls.derive_geometry(hf_config_or_geom)
         return pool.make_pool_backend(
-            cls.pool_layout(g, R=R),
+            cls.pool_layout(hf_config_or_geom, R=R),
             check=g.check,
             rec_chunk=GDNModule.chunk_rows,
         )
@@ -278,7 +278,11 @@ def register_model(
 
     def _decorator(cls: type[ModelDef]) -> type[ModelDef]:
         if name in _MODEL_REGISTRY and not replace:
-            if _MODEL_REGISTRY[name] is cls:
+            if (
+                _MODEL_REGISTRY[name] is cls
+                and cls.hf_architectures == archs
+                and cls.hf_model_type == mtypes
+            ):
                 return cls
             prev_cls = _MODEL_REGISTRY[name].__name__
             raise MegakernelConfigError(
@@ -300,15 +304,27 @@ def register_model(
                         f"{kind} {k!r} is already registered to {prev.name!r}"
                     )
         validate.validate_model_def(cls, name, archs, mtypes, ModelDef)
+        profiles = FrozenDict(cls.profiles or {})
+        snap_reg = profile._REGISTRY.copy()
+        snap_def = profile._MODEL_DEFAULTS.copy()
+        try:
+            for prof in sorted(profiles.values(), key=lambda p: not p.model_default):
+                register_profile(prof, replace=replace)
+        except Exception:
+            profile._REGISTRY.clear()
+            profile._REGISTRY.update(snap_reg)
+            profile._MODEL_DEFAULTS.clear()
+            profile._MODEL_DEFAULTS.update(snap_def)
+            raise
         if replace:
             old_cls = _MODEL_REGISTRY.get(name)
+            for k in [rk for rk, rv in _MODEL_REGISTRY.items() if rv is cls]:
+                del _MODEL_REGISTRY[k]
             for reg in (_ARCH_REGISTRY, _MODEL_TYPE_REGISTRY):
                 for k in [rk for rk, rv in reg.items() if rv in (cls, old_cls)]:
                     del reg[k]
         cls.name, cls.hf_architectures, cls.hf_model_type = name, archs, mtypes
-        cls.profiles = FrozenDict(cls.profiles or {})
-        for prof in cls.profiles.values():
-            register_profile(prof, replace=replace)
+        cls.profiles = profiles
         _MODEL_REGISTRY[name] = cls
         for a in archs:
             _ARCH_REGISTRY[a] = cls
@@ -338,15 +354,17 @@ def find_model(target: Any) -> type[ModelDef] | None:
             or _MODEL_TYPE_REGISTRY.get(key)
         )
     if target is not None:
-        cands: list[str] = []
         archs = _sub_cfg(target, "architectures") or ()
         if isinstance(archs, Sequence) and not isinstance(archs, (str, bytes)):
-            cands.extend(str(a) for a in archs if a)
+            for a in archs:
+                if a and (found := _ARCH_REGISTRY.get(str(a).strip())) is not None:
+                    return found
         for root in (target, _sub_cfg(target, "text_config")):
-            if root is not None and (mt := _sub_cfg(root, "model_type")):
-                cands.append(str(mt))
-        for cand in cands:
-            if (found := find_model(cand)) is not None:
+            if (
+                root is not None
+                and (mt := _sub_cfg(root, "model_type"))
+                and (found := _MODEL_TYPE_REGISTRY.get(str(mt).strip())) is not None
+            ):
                 return found
     return None
 

@@ -86,11 +86,13 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         make_step,
         unfold,
     )
-    from .model_def import (
+    from .geometry import (
         FromHF,
         LMHead,
-        ModelDef,
         ModelGeometry,
+    )
+    from .model_def import (
+        ModelDef,
         find_model,
         get_model,
         list_models,
@@ -262,11 +264,11 @@ _LAZY: dict[str, str] = {
     "make_step": ".kernel",
     "unfold": ".kernel",
     "Every": ".schedule",
-    "FromHF": ".model_def",
+    "FromHF": ".geometry",
     "FromHFLayerTypes": ".schedule",
-    "LMHead": ".model_def",
+    "LMHead": ".geometry",
     "ModelDef": ".model_def",
-    "ModelGeometry": ".model_def",
+    "ModelGeometry": ".geometry",
     "ResolvedSchedule": ".schedule",
     "Schedule": ".schedule",
     "find_model": ".model_def",

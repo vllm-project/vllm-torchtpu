@@ -1349,3 +1349,171 @@ def test_derive_regressions_sigmoid_moe_overrides_shrink_rope_and_experts(
         _NamedInBodyModel.to_model_spec(base_cfg, R=8).layer_type.name
         == "namedinbody_layer"
     )
+
+
+def test_derive_and_registry_edge_cases(isolated_model_registry):
+    """Cover gate mismatch, pool_layout forwarding, merge order, schedule, registry."""
+    base_cfg: dict[str, Any] = {
+        "hidden_size": 1024,
+        "num_hidden_layers": 4,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 500_000.0,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "k_heads": 8,
+        "v_heads": 16,
+        "k_dim": 128,
+        "v_dim": 128,
+        "conv_kernel": 4,
+        "num_experts": 128,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+    }
+    attn = GQA.bind("self_attn")
+    alt_attn = GQA.bind("alt_attn")
+    gdn = GDN.bind("linear_attn")
+    gdn_sig = GDN.bind("linear_attn", gate="sigmoid")
+    moe = MoE.bind("mlp")
+    in_norm = Norm.bind("input_layernorm", zero_centered=True)
+    post_norm = Norm.bind("post_attention_layernorm", zero_centered=True)
+    final_norm_b = Norm.bind("model.norm", zero_centered=True)
+    base_geom = FromHF(
+        hidden="hidden_size",
+        layers="num_hidden_layers",
+        eps="rms_norm_eps",
+        gdn_gate=("custom_gate", "silu"),
+        rope_partial=("custom_rot", 1.0),
+    )
+
+    class _PinnedGateModel(ModelDef):
+        geometry = base_geom
+        schedule = Schedule(
+            mixer=Every(n=2, last=attn, rest=gdn_sig),
+            ffn=moe,
+            pre_norm=in_norm,
+            post_norm=post_norm,
+        )
+        final_norm = final_norm_b
+
+    g_sig = _PinnedGateModel.derive_geometry(base_cfg)
+    assert g_sig.gdn_gate == "sigmoid"
+    with pytest.raises(MegakernelConfigError, match="gdn_gate"):
+        _PinnedGateModel.to_model_spec(dataclasses.replace(g_sig, gdn_gate="silu"), R=8)
+    play = _PinnedGateModel.pool_layout(g_sig, R=8)
+    gdn_inst = derive.instantiate_spec_module(gdn, pool_layout=play, g=g_sig)
+    assert isinstance(gdn_inst, GDNModule) and gdn_inst.pool_layout is play
+
+    # Top-level keys beat text_config and Mapping None does not hide them;
+    # custom FromHF gdn_gate wins over default gdn_gate; invalid rope_partial fails.
+    class _CustomKeysModel(ModelDef):
+        geometry = base_geom
+        schedule = Schedule(
+            mixer=Every(n=2, last=attn, rest=gdn),
+            ffn=moe,
+            pre_norm=in_norm,
+            post_norm=post_norm,
+        )
+        final_norm = final_norm_b
+
+    merged_in = {
+        **base_cfg,
+        "hidden_size": 2048,
+        "gdn_gate": "silu",
+        "custom_gate": "sigmoid",
+        "text_config": {**base_cfg, "hidden_size": 1024, "num_attention_heads": None},
+    }
+    g_merged = _CustomKeysModel.derive_geometry(merged_in)
+    assert (g_merged.H, g_merged.HD, g_merged.NH, g_merged.gdn_gate) == (
+        2048,
+        256,
+        8,
+        "sigmoid",
+    )
+    with pytest.raises(MegakernelConfigError, match="ROT"):
+        _CustomKeysModel.derive_geometry({**base_cfg, "custom_rot": 0.0})
+
+    # to_model_spec keeps the real hf_config schedule for FromHFLayerTypes slots.
+    class _MultiAttModel(ModelDef):
+        geometry = base_geom
+        schedule = Schedule(
+            mixer=FromHFLayerTypes(
+                "layer_types",
+                {"lin": gdn, "att": attn, "att_alt": alt_attn},
+            ),
+            ffn=FromHFLayerTypes("ffn_types", {"moe": moe}),
+            pre_norm=in_norm,
+            post_norm=post_norm,
+        )
+        final_norm = final_norm_b
+
+    hom_cfg = {
+        **base_cfg,
+        "layer_types": ["lin", "att", "lin", "att"],
+        "ffn_types": ["moe"] * 4,
+    }
+    assert _MultiAttModel.to_model_spec(hom_cfg, R=8).config.L == 4
+    assert _MultiAttModel.pool_layout(hom_cfg, R=8).num_pools == 2
+    het_cfg = {**hom_cfg, "layer_types": ["lin", "att", "lin", "att_alt"]}
+    with pytest.raises(MegakernelConfigError, match="layer 3.*alt_attn"):
+        _MultiAttModel.to_model_spec(het_cfg, R=8)
+
+    # Profile registration is order-independent and atomic; replace drops old name.
+    p_def_plain = Profile(
+        name="ord-def-plain",
+        model="ord_model",
+        numerics="exact",
+        fused_pool_io=False,
+        model_default=True,
+    )
+    p_exact_plain = Profile(
+        name="ord-exact-plain",
+        model="ord_model",
+        numerics="exact",
+        fused_pool_io=False,
+    )
+    p_def_fused = Profile(
+        name="ord-def-fused",
+        model="ord_model",
+        numerics="exact",
+        fused_pool_io=True,
+        model_default=True,
+    )
+
+    @register_model(
+        name="ord_model",
+        hf_architectures=("OrdForCausalLM",),
+        hf_model_type="ord_type",
+    )
+    class _OrdModel(_CustomKeysModel):
+        profiles = {"default": p_def_fused}
+
+    assert find_model({"model_type": "ord_model"}) is None
+    with pytest.raises(MegakernelConfigError, match="already registered"):
+        register_model(name="ord_model", hf_architectures=("OtherArch",))(_OrdModel)
+
+    p_new = Profile(name="ord-partial", model="ord_model", numerics="approx")
+    with pytest.raises(ValueError, match="numerics='exact'"):
+
+        @register_model(
+            name="ord_model",
+            hf_architectures=("OrdV2Arch",),
+            replace=True,
+        )
+        class _BrokenReplace(_CustomKeysModel):
+            profiles = {"ok": p_new, "bad": p_exact_plain}
+
+    assert get_model("ord_model") is _OrdModel
+    assert get_model("OrdForCausalLM") is _OrdModel
+    assert get_model("ord_type") is _OrdModel
+    assert "ord-partial" not in profile._REGISTRY
+
+    @register_model(name="ord_model", replace=True)
+    class _OrdModelPlain(_CustomKeysModel):
+        profiles = {"exact": p_exact_plain, "default": p_def_plain}
+
+    assert get_model("ord_model") is _OrdModelPlain
+    register_model(name="ord_orig")(_CustomKeysModel)
+    register_model(name="ord_renamed", replace=True)(_CustomKeysModel)
+    assert find_model("ord_orig") is None
+    assert get_model("ord_renamed") is _CustomKeysModel
