@@ -284,7 +284,7 @@ def _fp8_linear_pallas_jax(
     n_out = w_q.shape[1]
     kw, ks = (w_q, w_s) if w_kernel is None else (w_kernel, s_kernel)
     if fp8_skinny.supports(x, kw, ks):
-        return fp8_skinny.fp8_skinny_matmul(x, kw, ks, n_logical=n_out)
+        return fp8_skinny.fp8_skinny_matmul(x, kw, ks)[:, :n_out]
     return xla_quantized_matmul(x, w_q, w_s)
 
 

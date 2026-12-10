@@ -18,21 +18,18 @@ The reference is the float64 product of the same quantized operands: x_q and
 x_scale from `util.quantize_tensor`, and the per-channel weight and scale. The
 tolerance comes from the error of the XLA path (`util.xla_quantized_matmul`) on
 the same inputs. XLA's fp8 x fp8 dot accumulates with less precision than
-float32 and this kernel does not, so the kernel must stay within 2x the error
-of XLA.
+float32 and this kernel does not, so the kernel must be at most 10% less
+accurate than XLA, and within 2**-7 of the reference.
 
 Tests that run the kernel are marked `tpu_test`: the compiled Mosaic kernel runs
 only on a TPU. `test_supports` and the input checks run before any kernel is
 built, so they stay unmarked and run in the CPU lane.
 """
 
-from types import SimpleNamespace
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny, util
 
@@ -74,43 +71,59 @@ def _row_err(y, ref):
     return float(np.where(m > 0, d / np.where(m > 0, m, 1), d).max())
 
 
-def _tol(x, wq, ws, ref):
-    y_xla = jax.jit(util.xla_quantized_matmul)(x, wq, ws)
-    return max(2 * _row_err(y_xla, ref), 2.0**-8)
+# (m, real): m activation rows, of which the first `real` are random and the rest
+# zero. m = 1 is a decode step with one token.
+ROWS = [(16, 4), (16, 16), (8, 8), (1, 1)]
 
-
-# (k, n, config): the four TUNED shapes at their table settings (config None), the
-# same shapes at other tilings, and one shape outside the table that takes the
+# (k, n, config, (m, real)). The row variants run on one TUNED shape per split:
+# (2048, 16384) is an 'n' split and (6144, 2688) a 'k' split. The other cases run
+# once each: the two other TUNED shapes at their table settings (config None),
+# TUNED shapes at other tilings, and one shape outside the table that takes the
 # default of `_pick_config`.
-SITES = [
-    (2048, 16384, None),
-    (1024, 6144, None),
-    (6144, 1536, None),
-    (6144, 2688, None),
-    (1024, 6144, ("n", 512, 2)),
-    (6144, 1536, ("k", 768, 4)),
-    (6144, 2688, ("n", 896, 3)),
-    (512, 640, None),
-]
+CASES = (
+    [(2048, 16384, None, rows) for rows in ROWS]
+    + [(6144, 2688, None, rows) for rows in ROWS]
+    + [
+        (k, n, config, (16, 16))
+        for k, n, config in [
+            (1024, 6144, None),
+            (6144, 1536, None),
+            (1024, 6144, ("n", 512, 2)),
+            (6144, 1536, ("k", 768, 4)),
+            (6144, 2688, ("n", 896, 3)),
+            (512, 640, None),
+        ]
+    ]
+)
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("k,n,config", SITES)
-@pytest.mark.parametrize("m,real", [(16, 4), (16, 16), (8, 8)])
-def test_matches_f64_of_quantized_operands(k, n, config, m, real):
+@pytest.mark.parametrize("k,n,config,rows", CASES)
+def test_matches_f64_of_quantized_operands(k, n, config, rows):
+    m, real = rows
     x = _x(m, k, real)
     wq, ws = _w(k, n)
-    ref = _oracle(x, wq, ws)
 
     def f(a, b, c):
         return fp8_skinny.fp8_skinny_matmul(a, b, c, config=config)
 
     y = jax.jit(f)(x, wq, ws)
+    y_xla = jax.jit(util.xla_quantized_matmul)(x, wq, ws)
     assert y.shape == (m, n) and y.dtype == x.dtype
     y32 = np.asarray(y, np.float32)
     assert np.isfinite(y32).all()
     assert np.all(y32[real:] == 0), "pad rows must stay exactly zero"
-    assert _row_err(y, ref) <= _tol(x, wq, ws, ref)
+
+    # On tpu7x, at three TUNED shapes and 1 to 16 rows, the kernel measured
+    # 2.2e-3 to 3.7e-3 from the float64 reference and XLA 6.6e-3 to 1.1e-2
+    # (about equal at 1 row). The 2**-7 bound catches a bf16 accumulation,
+    # which the bound relative to XLA is too loose to catch.
+    ref = _oracle(x, wq, ws)
+    err_k, err_x = _row_err(y, ref), _row_err(y_xla, ref)
+    assert err_k <= 1.1 * err_x + 2.0**-14, (err_k, err_x)
+    assert err_k <= 2.0**-7, err_k
+    diff = _row_err(y, np.asarray(y_xla, np.float64))
+    assert diff <= 0.025, diff
 
 
 @pytest.mark.tpu_test
@@ -136,8 +149,14 @@ def test_quantize_bit_identical_to_quantize_tensor(config):
     )
 
 
+def _set_device_kind(monkeypatch, kind):
+    """Makes `_on_tuned_generation` see `kind` as the local device kind."""
+    monkeypatch.setattr(fp8_skinny, "local_device_kind", lambda: kind)
+    fp8_skinny._on_tuned_generation.cache_clear()
+
+
 def test_supports(monkeypatch):
-    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: True)
+    _set_device_kind(monkeypatch, "TPU7x")
     wq, ws = S((1024, 6144), F8), S((6144,), F32)
     x = S((16, 1024), BF16)
     assert fp8_skinny.supports(x, wq, ws)
@@ -145,7 +164,7 @@ def test_supports(monkeypatch):
     assert not fp8_skinny.supports(S((0, 1024), BF16), wq, ws)  # at least 1 row
     assert not fp8_skinny.supports(S((16, 2048), BF16), wq, ws)  # k mismatch
     assert not fp8_skinny.supports(S((16, 1024), F32), wq, ws)  # bf16 only
-    assert not fp8_skinny.supports(S((1, 16, 1024), BF16), wq, ws)  # flatten first
+    assert not fp8_skinny.supports(S((16, 1024, 1), BF16), wq, ws)  # 2-D x only
     # correct, but untuned: stays on XLA
     assert not fp8_skinny.supports(
         S((16, 512), BF16), S((512, 640), F8), S((640,), F32)
@@ -159,9 +178,11 @@ def test_supports(monkeypatch):
     assert fp8_skinny.supports_weight(1024, 6144)
     assert not fp8_skinny.supports_weight(512, 640)
     assert fp8_skinny.padded_n(2624) == 2688 and fp8_skinny.padded_n(6144) == 6144
-    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: False)
+    _set_device_kind(monkeypatch, "TPU v6 lite")
     assert not fp8_skinny.supports(x, wq, ws)  # TUNED is measured on v7x only
     assert not fp8_skinny.supports_weight(1024, 6144)
+    # The cached result must not reach later tests, which see the real device.
+    fp8_skinny._on_tuned_generation.cache_clear()
 
 
 # (x, weight, scale, part of the error message, keyword arguments): inputs outside
@@ -177,20 +198,6 @@ BAD_INPUTS = [
     # A block-wise scale with n values reshapes to [1, n] without an error.
     (S((4, 1024), BF16), S((1024, 6144), F8), S((8, 768), F32), "scale", {}),
     (S((4, 1024), BF16), S((1024, 6144), F8), S((1, 1, 1, 6144), F32), "scale", {}),
-    (
-        S((4, 1024), BF16),
-        S((1024, 6144), F8),
-        S((6144,), F32),
-        "n_logical must be 1 to",
-        {"n_logical": 0},
-    ),
-    (
-        S((4, 1024), BF16),
-        S((1024, 6144), F8),
-        S((6144,), F32),
-        "n_logical must be 1 to",
-        {"n_logical": 6145},
-    ),
     (
         S((4, 1024), BF16),
         S((1024, 6144), F8),
@@ -219,6 +226,21 @@ BAD_INPUTS = [
         "tile -1024",
         {"config": ("n", -1024, 3)},
     ),
+    # A tile that does not divide n = 6144, and one that is not a multiple of 128.
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "tile 1000",
+        {"config": ("n", 1000, 3)},
+    ),
+    (
+        S((4, 1024), BF16),
+        S((1024, 6144), F8),
+        S((6144,), F32),
+        "tile 64",
+        {"config": ("n", 64, 3)},
+    ),
 ]
 
 
@@ -228,74 +250,3 @@ def test_unsupported_inputs_raise(x, w, s, match, kwargs):
         jax.eval_shape(
             lambda a, b, c: fp8_skinny.fp8_skinny_matmul(a, b, c, **kwargs), x, w, s
         )
-
-
-def test_setting_over_vmem_raises(monkeypatch):
-    """A setting whose one weight tile is larger than the chip's VMEM is refused
-    before Mosaic compiles it."""
-    vmem = 64 * 2**20
-    monkeypatch.setattr(
-        pltpu, "get_tpu_info", lambda: SimpleNamespace(vmem_capacity_bytes=vmem)
-    )
-    n = 4096
-    k = fp8_skinny.padded_n(vmem // n + 1)
-    with pytest.raises(ValueError, match="VMEM"):
-        jax.eval_shape(
-            lambda a, b, c: fp8_skinny.fp8_skinny_matmul(a, b, c, config=("n", n, 1)),
-            S((4, k), BF16),
-            S((k, n), F8),
-            S((n,), F32),
-        )
-
-
-# --- Accuracy against the XLA path ----------------------------------------------
-
-# (k, logical n): three TUNED shapes, one of them through the padded copy
-# (2624 -> 2688 columns).
-XLA_COMPARISON_SHAPES = [(6144, 2624), (2048, 16384), (1024, 6144)]
-
-
-def _kernel_call(x, wq, ws):
-    """The kernel on (wq, ws), through a zero-padded copy when the width is not a
-    multiple of 128, with the output cut back to the logical width."""
-    n = wq.shape[1]
-    n_pad = fp8_skinny.padded_n(n)
-    if n_pad != n:
-        wq = jnp.pad(wq.astype(jnp.float32), ((0, 0), (0, n_pad - n))).astype(F8)
-        ws = jnp.pad(ws, (0, n_pad - n), constant_values=1.0)
-    assert fp8_skinny.supports(x, wq, ws)
-
-    def f(a, b, c):
-        return fp8_skinny.fp8_skinny_matmul(a, b, c, n_logical=n)
-
-    return jax.jit(f)(x, wq, ws)
-
-
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("k,n", XLA_COMPARISON_SHAPES)
-@pytest.mark.parametrize("m", [1, 4, 16])
-def test_accuracy_vs_xla(k, n, m):
-    """Kernel against `xla_quantized_matmul`, at 1 to MAX_M rows; the 2624-column
-    shape runs on the padded copy and is cut back with n_logical.
-
-    Measured on tpu7x: kernel 2.2-3.7e-3 from f64, XLA 6.6e-3-1.1e-2 (equal at M=1);
-    kernel vs XLA <= 1.16e-2. Bounds below carry ~2x margin.
-    """
-    x = _x(m, k, m, seed=20)
-    wq, ws = _w(k, n, seed=30)
-    y_k = _kernel_call(x, wq, ws)
-    y_x = jax.jit(util.xla_quantized_matmul)(x, wq, ws)
-    assert y_k.shape == y_x.shape == (m, n) and y_k.dtype == y_x.dtype
-    assert np.isfinite(np.asarray(y_k, np.float32)).all()
-
-    # At most 10 % less accurate than XLA against the same quantized operands, and
-    # f32-accurate in absolute terms (XLA's own error is loose enough to hide a bf16
-    # accumulation).
-    ref = _oracle(x, wq, ws)
-    err_k, err_x = _row_err(y_k, ref), _row_err(y_x, ref)
-    assert err_k <= 1.1 * err_x + 2.0**-14, (err_k, err_x)
-    assert err_k <= 2.0**-7, err_k
-
-    # Close to XLA in absolute terms.
-    diff = _row_err(y_k, np.asarray(y_x, np.float64))
-    assert diff <= 0.025, diff

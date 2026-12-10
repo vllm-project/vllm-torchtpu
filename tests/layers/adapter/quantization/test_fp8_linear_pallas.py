@@ -370,7 +370,7 @@ def test_small_rows_call_the_kernel(k, n, m):
         sk = jnp.pad(s, (0, n_pad - n), constant_values=1.0)
         y = jax.jit(_fp8_linear_pallas_jax)(x, w, s, wk, sk)
     assert fp8_skinny.supports(x, wk, sk)
-    want = jax.jit(lambda a, b, c: fp8_skinny.fp8_skinny_matmul(a, b, c, n_logical=n))(
+    want = jax.jit(lambda a, b, c: fp8_skinny.fp8_skinny_matmul(a, b, c)[:, :n])(
         x, wk, sk
     )
     assert y.shape == (m, n)

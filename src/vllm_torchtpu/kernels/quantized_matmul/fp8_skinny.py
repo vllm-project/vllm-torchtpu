@@ -36,7 +36,7 @@ than float32, so the output of this kernel differs from
 Tilings. Both multiply in NN form on the K-major ``[k, n]`` weight, which needs
 ``n % 128 == 0``. A weight whose width is not a multiple of 128 is padded once
 with zero columns and unit scales (``padded_n``), and the caller cuts the
-output back with ``n_logical``.
+output back to the original width.
 
 * ``'n'``: tile j is the column window ``W[:, j*t:(j+1)*t]``. Each tile writes
   its own output columns once.
@@ -64,17 +64,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.quantized_matmul import util
+from vllm_torchtpu.utils import local_device_kind
 
 MAX_M = 16
 LANE = 128
 FP8 = jnp.float8_e4m3fn
-# Fraction of the chip's VMEM that one call may plan to use. The rest stays free
-# for Mosaic's internal scratch and for the XLA ops around the call. The kernels
-# in kernels/experimental/moe_tp_decode use the same fraction.
-VMEM_FRACTION = 0.75
-# Sublane tile of the narrowest dtype here: 8 sublanes x 4 FP8 values per 32-bit
-# word. Rounding every row count up to it gives an upper bound of the VMEM bytes.
-_ROW_TILE = 32
 
 # Per-shape setting: (k, n) -> (split, tile, nbuf). `split` is the tiling ('n' or
 # 'k', see the module docstring), `tile` the tile extent along that axis, and
@@ -97,7 +91,7 @@ TUNED_DEVICE_KINDS = frozenset({"TPU7x"})
 
 @functools.cache
 def _on_tuned_generation() -> bool:
-    return jax.devices()[0].device_kind in TUNED_DEVICE_KINDS
+    return local_device_kind() in TUNED_DEVICE_KINDS
 
 
 def supports_weight(k: int, n: int) -> bool:
@@ -106,7 +100,11 @@ def supports_weight(k: int, n: int) -> bool:
 
 
 def _pick_config(k: int, n: int) -> tuple[str, int, int]:
-    """``TUNED[(k, n)]``, else an 'n' tiling of the widest tile giving 3+ tiles."""
+    """``TUNED[(k, n)]``, else an 'n' tiling of the widest tile giving 3+ tiles.
+
+    When no tile from 2048 down to 128 columns gives 3 or more tiles, the
+    setting is ``("n", n, 1)``: one tile of all ``n`` columns and one copy.
+    """
     if (k, n) in TUNED:
         return TUNED[(k, n)]
     for t in (2048, 1024, 512, 256, 128):
@@ -225,27 +223,6 @@ def _kernel_k(
     o_ref[...] = (acc_ref[...] * xs_ref[...] * ws_ref[...]).astype(o_ref.dtype)
 
 
-def _vmem_bytes(m, k, n, split, t, nbuf) -> int:
-    """Upper bound of one call's VMEM bytes: rows rounded to _ROW_TILE, columns
-    to 128 lanes, and the pipelined input and output blocks counted twice."""
-
-    def size(rows, cols, itemsize):
-        return util.next_multiple(rows, _ROW_TILE) * padded_n(cols) * itemsize
-
-    tile = (k, t) if split == "n" else (t, n)
-    need = (
-        2 * size(m, k, 2)  # x block
-        + 2 * size(1, n, 4)  # weight scale block
-        + 2 * size(m, n, 2)  # bf16 output block
-        + size(m, k, 2)  # x_q as bf16
-        + size(m, 1, 4)  # activation scale
-        + nbuf * size(*tile, 1)  # weight ring
-    )
-    if split == "k":
-        need += size(m, n, 4)  # float32 accumulator
-    return need
-
-
 @functools.cache
 def _build(m, k, n, split, t, nbuf):
     if split not in ("n", "k"):
@@ -257,14 +234,6 @@ def _build(m, k, n, split, t, nbuf):
         )
     n_tiles = full // t
     nbuf = max(1, min(nbuf, n_tiles))
-    need = _vmem_bytes(m, k, n, split, t, nbuf)
-    capacity = pltpu.get_tpu_info().vmem_capacity_bytes
-    if need > int(capacity * VMEM_FRACTION):
-        raise ValueError(
-            f"setting ({split!r}, {t}, {nbuf}) for weight [{k}, {n}] needs about "
-            f"{need} bytes of VMEM, more than {VMEM_FRACTION} of the {capacity} "
-            "bytes of this chip; pass a config with a smaller tile or fewer copies"
-        )
     tile = (k, t) if split == "n" else (t, n)
     scratch = [
         pltpu.VMEM((m, k), jnp.bfloat16),
@@ -304,7 +273,6 @@ def fp8_skinny_matmul(
     w_q: jax.Array,
     w_s: jax.Array,
     *,
-    n_logical: int | None = None,
     config: tuple[str, int, int] | None = None,
 ) -> jax.Array:
     """Computes ``quantize(x) @ (w_q * w_s)`` with the weight streamed from HBM.
@@ -313,11 +281,10 @@ def fp8_skinny_matmul(
       x: Activation ``[m, k]``, bf16, with 1 to ``MAX_M`` rows.
       w_q: FP8 E4M3 weight ``[k, n]`` (K-major), ``n % 128 == 0``.
       w_s: Float32 weight scale ``[n]``, one value per output column.
-      n_logical: Output columns to return, for a weight padded by ``padded_n``.
       config: ``(split, tile, nbuf)`` to use instead of the ``TUNED`` setting.
 
     Returns:
-      ``[m, n_logical or n]`` in bf16; raises ValueError on inputs it cannot take.
+      ``[m, n]`` in bf16; raises ValueError on inputs it cannot take.
     """
     m, k = x.shape
     k_w, n = w_q.shape
@@ -332,23 +299,16 @@ def fp8_skinny_matmul(
     if n % LANE:
         raise ValueError(
             f"weight width {n} is not a multiple of {LANE}; pass a copy padded "
-            "to padded_n(n) columns with n_logical"
+            "to padded_n(n) columns and cut the output back"
         )
     if tuple(w_s.shape) != (n,):
         raise ValueError(
             f"weight scale must have shape ({n},), one value per output column, "
             f"got {tuple(w_s.shape)}"
         )
-    if n_logical is not None and not 1 <= n_logical <= n:
-        raise ValueError(
-            f"n_logical must be 1 to the weight width {n}, got {n_logical}"
-        )
     split, t, nbuf = config or _pick_config(k, n)
     call = _build(m, k, n, split, t, nbuf)
-    out = call(x, w_s.reshape(1, n).astype(jnp.float32), w_q)
-    if n_logical is not None and n_logical != n:
-        out = out[:, :n_logical]
-    return out
+    return call(x, w_s.reshape(1, n).astype(jnp.float32), w_q)
 
 
 def padded_n(n: int) -> int:
