@@ -260,6 +260,31 @@ def validate_raiden_pd_config(
         )
 
     parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is not None and kv_transfer_config is not None:
+        # raiden_qwen35_admission_topology, which the connector worker names
+        # its layout with, names tp{T}dcp{D}_decode only for dp == 1; with
+        # attention-DP it returns dp{N}[tp{T}]_decode without reading DCP, so
+        # the producer and consumer would disagree on the page owner.
+        # (TPURaidenConnectorWorker._raiden_glm_admission_topology refuses a
+        # consumer with both DP and TP above 1, so DCP above 1 cannot reach it
+        # there.) The rule holds whatever the role and admission. It leaves
+        # PCP > 1 alone: pcp_validation.py refuses DCP with PCP on the default
+        # PCP path, and under the PCP manager every Raiden admission topology
+        # refuses a PCP > 1 consumer, and a PCP > 1 producer with DP > 1, so
+        # no name drops the DCP axis.
+        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        dp_size = int(parallel_config.data_parallel_size or 1)
+        pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
+        if dcp_size > 1 and dp_size > 1 and pcp_size == 1:
+            raise ValueError(
+                f"data_parallel_size={dp_size} with "
+                f"decode_context_parallel_size={dcp_size} on a KV "
+                f"{kv_transfer_config.kv_role}: TPURaidenConnector runs the "
+                "Raiden connector worker, which names this layout "
+                "dp{N}[tp{T}]_decode without the DCP axis, so the peers would "
+                "disagree on page ownership. Use dp 1 (tp{T}dcp{D}_decode) "
+                "until the connector names the dp x tp x dcp layout."
+            )
     if (
         admission == "TPU_RAIDEN_QWEN35_ADMISSION"
         and parallel_config is not None
