@@ -13,14 +13,19 @@
 # limitations under the License.
 """Tests for Deepseek V4 StreamIndex Top-K kernel."""
 
+import contextlib
 import functools
+import json
+import os
+import subprocess
+import sys
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.experimental.pallas import tpu as pltpu
+from jax._src import mesh as mesh_lib
 
 # `convert_cache_to_seq_along_lane` is not re-exported by the package's
 # `__init__`, and the package attribute `streamindex_topk` is the jitted
@@ -1507,11 +1512,18 @@ class TestChunkedPipelining:
             # max_num_seqs (35) < chunk_tokens (128): only chunk 0 runs the
             # static_q_len == 1 decode passes; chunks 1..3 skip them.
             (34, 478, 128),
+            # max_num_seqs (128) == chunk_tokens (128): exact multiple, so only
+            # chunk 0 runs the static_q_len == 1 decode passes; chunks 1..3 skip them.
+            (127, 385, 128),
             # max_num_seqs (141) > chunk_tokens (128): chunks 0 and 1 run the
             # static_q_len == 1 decode passes; chunks 2..3 skip them.
             (140, 372, 128),
         ],
-        ids=["seqs_within_first_chunk", "seqs_spanning_two_chunks"],
+        ids=[
+            "seqs_within_first_chunk",
+            "seqs_exact_chunk_multiple",
+            "seqs_spanning_two_chunks",
+        ],
     )
     def test_mixed_decode_prefill_skips_dead_decode_chunks(
         self, num_decodes, prefill_len, chunk_tokens, kv_layout
@@ -1550,46 +1562,55 @@ class TestChunkedPipelining:
         )
 
 
-def test_early_exit_hoists_schedule_metadata_outside_cond(monkeypatch):
+def _tpu_trace_context():
+    if jax.default_backend() == "tpu":
+        return contextlib.nullcontext()
+    return jax.sharding.use_abstract_mesh(
+        mesh_lib.AbstractMesh(
+            (),
+            (),
+            abstract_device=mesh_lib.AbstractDevice(
+                device_kind="TPU7x", num_cores=1, platform="tpu"
+            ),
+        )
+    )
+
+
+def test_early_exit_hoists_schedule_metadata_outside_cond():
     """With `enable_early_exit=True`, per-pass schedule metadata and
     effective row lengths are hoisted outside the `jax.lax.cond` branches
     so multi-layer callers can CSE them across layers."""
-    if jax.default_backend() != "tpu":
-        monkeypatch.setattr(
-            pltpu,
-            "get_tpu_info",
-            lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
-        )
     T_list, S_list = (1, 1, 1, 1), (512, 512, 512, 512)
     inputs = _chunk_inputs(T_list, _fragmented_pages(4), 128, 4, 128)
     kwargs = _chunk_call_kwargs(inputs, T_list, S_list, 128, 1, 8, 2, _HAS, None)
 
-    closed_jaxpr = jax.make_jaxpr(
-        lambda q, w, kv, sl, pi, cu, dist: streamindex_topk(
-            q=q,
-            indexer_weights=w,
-            cache_kv=kv,
-            seq_lens=sl,
-            page_indices=pi,
-            cu_q_lens=cu,
-            distribution=dist,
-            k=kwargs["k"],
-            compression_ratio=kwargs["compression_ratio"],
-            num_kv_pages_per_block=kwargs["num_kv_pages_per_block"],
-            num_queries_per_block=kwargs["num_queries_per_block"],
-            enable_early_exit=True,
-            kv_layout=_HAS,
-            chunk_tokens=None,
+    with _tpu_trace_context():
+        closed_jaxpr = jax.make_jaxpr(
+            lambda q, w, kv, sl, pi, cu, dist: streamindex_topk(
+                q=q,
+                indexer_weights=w,
+                cache_kv=kv,
+                seq_lens=sl,
+                page_indices=pi,
+                cu_q_lens=cu,
+                distribution=dist,
+                k=kwargs["k"],
+                compression_ratio=kwargs["compression_ratio"],
+                num_kv_pages_per_block=kwargs["num_kv_pages_per_block"],
+                num_queries_per_block=kwargs["num_queries_per_block"],
+                enable_early_exit=True,
+                kv_layout=_HAS,
+                chunk_tokens=None,
+            )
+        )(
+            kwargs["q"],
+            kwargs["indexer_weights"],
+            kwargs["cache_kv"],
+            kwargs["seq_lens"],
+            kwargs["page_indices"],
+            kwargs["cu_q_lens"],
+            kwargs["distribution"],
         )
-    )(
-        kwargs["q"],
-        kwargs["indexer_weights"],
-        kwargs["cache_kv"],
-        kwargs["seq_lens"],
-        kwargs["page_indices"],
-        kwargs["cu_q_lens"],
-        kwargs["distribution"],
-    )
 
     jit_eqn = next(e for e in closed_jaxpr.jaxpr.eqns if e.primitive.name == "jit")
     inner_jaxpr = jit_eqn.params["jaxpr"].jaxpr
@@ -1604,6 +1625,106 @@ def test_early_exit_hoists_schedule_metadata_outside_cond(monkeypatch):
         assert "gather" not in branch_prims
 
 
+def test_early_exit_chunked_keeps_pass_schedules_inside_cond():
+    """With `enable_early_exit=True` and `num_chunks > 1`, step-level
+    `eff_row_lengths` stays hoisted outside `jax.lax.cond`, while pass schedules
+    stay inside the scoring branch so XLA does not see hoisted unannotated ops
+    inside chunked scheduling groups."""
+    T_list, S_list = (128, 128), (512, 512)
+    inputs = _chunk_inputs(T_list, _fragmented_pages(2), 128, 4, 128)
+    kwargs = _chunk_call_kwargs(inputs, T_list, S_list, 128, 1, 8, 2, _HAS, 128)
+
+    with _tpu_trace_context():
+        closed_jaxpr = jax.make_jaxpr(
+            lambda q, w, kv, sl, pi, cu, dist: streamindex_topk(
+                q=q,
+                indexer_weights=w,
+                cache_kv=kv,
+                seq_lens=sl,
+                page_indices=pi,
+                cu_q_lens=cu,
+                distribution=dist,
+                k=kwargs["k"],
+                compression_ratio=kwargs["compression_ratio"],
+                num_kv_pages_per_block=kwargs["num_kv_pages_per_block"],
+                num_queries_per_block=kwargs["num_queries_per_block"],
+                enable_early_exit=True,
+                kv_layout=_HAS,
+                chunk_tokens=128,
+            )
+        )(
+            kwargs["q"],
+            kwargs["indexer_weights"],
+            kwargs["cache_kv"],
+            kwargs["seq_lens"],
+            kwargs["page_indices"],
+            kwargs["cu_q_lens"],
+            kwargs["distribution"],
+        )
+
+    jit_eqn = next(e for e in closed_jaxpr.jaxpr.eqns if e.primitive.name == "jit")
+    inner_jaxpr = jit_eqn.params["jaxpr"].jaxpr
+    outer_prims = {e.primitive.name for e in inner_jaxpr.eqns}
+    assert {"gather", "cond"} <= outer_prims
+    assert "scatter-add" not in outer_prims
+    assert "cummax" not in outer_prims
+
+    cond_eqn = next(e for e in inner_jaxpr.eqns if e.primitive.name == "cond")
+    scoring_branch, fast_branch = cond_eqn.params["branches"]
+    scoring_prims = {e.primitive.name for e in scoring_branch.jaxpr.eqns}
+    fast_prims = {e.primitive.name for e in fast_branch.jaxpr.eqns}
+    # Pass schedules stay inside the scoring branch (branch 0).
+    assert {"scatter-add", "cummax"} <= scoring_prims
+    # Fast-path branch (branch 1) reuses hoisted `eff_row_lengths` only.
+    assert "scatter-add" not in fast_prims
+    assert "cummax" not in fast_prims
+    assert "gather" not in fast_prims
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_layout", [_HAS, _SAL], ids=["has", "sal"])
+def test_chunked_early_exit_fast_and_scoring_paths(kv_layout):
+    """Chunked `streamindex_topk(..., enable_early_exit=True, chunk_tokens=128)`
+    compiles cleanly and matches the non-early-exit chunked kernel on both the
+    scoring path (`max(seq_lens) > k`) and the fast path (`max(seq_lens) <= k`)."""
+    T_list = (1,) * 34 + (222,)
+    B = len(T_list)
+    k = 256
+    inputs = _chunk_inputs(T_list, _fragmented_pages(B), 128, 4, 128)
+
+    scoring_common = (inputs, T_list, (512,) * B, k, 1, 8, 2, kv_layout)
+    scoring_kwargs = {
+        **_chunk_call_kwargs(*scoring_common, 128),
+        "enable_early_exit": True,
+    }
+    lowered = streamindex_topk.lower(**scoring_kwargs)
+    assert "_scheduling_group_id" in lowered.as_text()
+    lowered.compile()
+
+    actual_scoring = np.array(streamindex_topk(**scoring_kwargs))
+    expected_scoring = np.array(
+        streamindex_topk(**_chunk_call_kwargs(*scoring_common, 128))
+    )
+    _verify_padding_at_end(actual_scoring)
+    np.testing.assert_array_equal(
+        np.sort(actual_scoring, axis=-1),
+        np.sort(expected_scoring, axis=-1),
+    )
+
+    fast_common = (inputs, T_list, (256,) * B, k, 1, 8, 2, kv_layout)
+    fast_kwargs = {
+        **_chunk_call_kwargs(*fast_common, 128),
+        "enable_early_exit": True,
+    }
+    actual_fast = np.array(streamindex_topk(**fast_kwargs))
+    expected_fast = np.array(streamindex_topk(**_chunk_call_kwargs(*fast_common, 128)))
+    _verify_padding_at_end(actual_fast)
+    np.testing.assert_array_equal(
+        np.sort(actual_fast, axis=-1),
+        np.sort(expected_fast, axis=-1),
+    )
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("kv_layout", [_HAS, _SAL], ids=["has", "sal"])
 def test_asymmetric_bkv_pages_tuple_narrows_scores_width_without_uniform_pass(
@@ -1612,13 +1733,11 @@ def test_asymmetric_bkv_pages_tuple_narrows_scores_width_without_uniform_pass(
     """With `num_kv_pages_per_block=(32, 64, 32)` and `uniform_q_len=None`,
     only the decode (`32`) and mixed (`32`) passes exist, so `num_sublanes_total`
     narrows from `align_to(20, 64) == 64` to `align_to(20, 32) == 32` while
-    matching the naive reference."""
+    matching the un-narrowed `(64, 64, 64)` baseline across all 20 pages."""
     page_size, pages_per_seq, H_I, D, comp_ratio = 128, 20, 4, 128, 1
     T_list = (1, 7)
-    S_list = (2048, 2048)
-    # k == S avoids boundary score ties between bf16 MXU and fp32 NumPy while
-    # still exercising causal masking on rows 1..6 and full selection on 0, 7.
-    k = 2048
+    S_list = (2560, 2560)
+    k = 512
     inputs = _chunk_inputs(
         T_list, _fragmented_pages(len(T_list), pages_per_seq), page_size, H_I, D
     )
@@ -1632,30 +1751,45 @@ def test_asymmetric_bkv_pages_tuple_narrows_scores_width_without_uniform_pass(
         (32, 64, 32),
         kv_layout,
         None,
+        return_scores=True,
+    )
+    baseline_kwargs = _chunk_call_kwargs(
+        inputs,
+        T_list,
+        S_list,
+        k,
+        comp_ratio,
+        (1, 128, 8),
+        (64, 64, 64),
+        kv_layout,
+        None,
+        return_scores=True,
     )
 
     jpr = str(jax.make_jaxpr(lambda: streamindex_topk(**kwargs))())
     assert "ShapedArray(int32[8,32,128])" in jpr
     assert "ShapedArray(int32[8,64,128])" not in jpr
 
-    actual = np.array(streamindex_topk(**kwargs))
-    expected = streamindex_topk_ref(
-        q=inputs.q,
-        weights=inputs.weights,
-        kv=inputs.dequantized_kv,
-        block_table=inputs.block_table,
-        T_list=list(T_list),
-        S_list=list(S_list),
-        cu_q_lens=np.concatenate([[0], np.cumsum(T_list)]).astype(np.int32),
-        k=k,
-        comp_ratio=comp_ratio,
-        H_I=H_I,
-        H_KV=1,
-    )
-    _verify_padding_at_end(actual)
+    baseline_jpr = str(jax.make_jaxpr(lambda: streamindex_topk(**baseline_kwargs))())
+    assert "ShapedArray(int32[8,64,128])" in baseline_jpr
+
+    actual_idx, actual_scores = streamindex_topk(**kwargs)
+    expected_idx, expected_scores = streamindex_topk(**baseline_kwargs)
+    actual_idx = np.array(actual_idx)
+    expected_idx = np.array(expected_idx)
+    actual_scores = np.array(actual_scores)
+    expected_scores = np.array(expected_scores)
+
+    _verify_padding_at_end(actual_idx)
+    order_a = np.argsort(actual_idx, axis=-1)
+    order_e = np.argsort(expected_idx, axis=-1)
     np.testing.assert_array_equal(
-        np.sort(actual, axis=-1),
-        np.sort(expected, axis=-1),
+        np.take_along_axis(actual_idx, order_a, axis=-1),
+        np.take_along_axis(expected_idx, order_e, axis=-1),
+    )
+    np.testing.assert_array_equal(
+        np.take_along_axis(actual_scores, order_a, axis=-1),
+        np.take_along_axis(expected_scores, order_e, axis=-1),
     )
 
 
@@ -1895,12 +2029,6 @@ def test_multi_layer_jax_op_torch_compile_cses_hoisted_schedule_metadata(tmp_pat
     """Multiple per-layer `pallas.jax_op` wrappers compiled in one
     `torch.compile(backend="tpu")` graph inline into a single HLO module and
     CSE the hoisted schedule metadata across layers."""
-    import json
-    import os
-    import subprocess
-    import sys
-
-    pytest.importorskip("torch_tpu")
 
     def _run_probe(num_layers: int) -> dict[str, int]:
         dump_dir = tmp_path / f"hlo_l{num_layers}"

@@ -1302,8 +1302,6 @@ def streamindex_topk(
         seq_lens,
         page_indices,
         cu_q_lens,
-        start_seq_idx,
-        end_seq_idx,
         static_q_len,
         num_kv_pages_per_block,
         num_queries_per_block,
@@ -1311,12 +1309,12 @@ def streamindex_topk(
         seq_batch_size,
         out_dtype,
         pass_meta,
+        start_end,
         case=MlaCase.MIXED,
         chunk_token_start=None,
         chunk_tokens=None,
         scheduling_group_id=None,
         chunk_idx=0,
-        start_end=None,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
         # Only support batching for decode sequences.
@@ -1348,9 +1346,6 @@ def streamindex_topk(
 
         scratch_shapes = []
 
-        if start_end is None:
-            chunk_start = 0 if chunk_token_start is None else chunk_token_start
-            start_end = jnp.array([start_seq_idx, end_seq_idx, chunk_start], jnp.int32)
         scalar_prefetches = (
             seq_lens,
             page_indices,
@@ -1539,9 +1534,9 @@ def streamindex_topk(
         assert scores is not None
         return scores
 
-    # Hoist all per-step metadata and schedule computations outside `_common_path`
-    # and `_fast_path` so XLA CSEs them across all indexer layers even when
-    # `enable_early_exit=True` wraps the kernel call in `jax.lax.cond`.
+    # Hoist step-level metadata (and single-chunk pass schedules below) outside
+    # `_common_path` and `_fast_path` so XLA CSEs them across all indexer layers
+    # even when `enable_early_exit=True` wraps the kernel call in `jax.lax.cond`.
     # Raw f32 bits, not f32. The SparseCore top-k compares bits, and this is
     # the dtype it wants to read, so nothing has to reformat HBM scores.
     out_dtype = jnp.int32
@@ -1584,11 +1579,12 @@ def streamindex_topk(
         if num_chunks == 1
         else min(num_chunks, cdiv(max_num_seqs, chunk_len))
     )
-    passes = tuple(
-        (
-            spec,
-            _pass_metadata(spec, chunk_starts, chunk_len, decode_chunks),
-            tuple(
+
+    def _build_passes():
+        result = []
+        for spec in _pass_specs(decode_batch_end):
+            pass_meta = _pass_metadata(spec, chunk_starts, chunk_len, decode_chunks)
+            start_ends = tuple(
                 jnp.array(
                     [
                         spec["start_seq_idx"],
@@ -1598,12 +1594,24 @@ def streamindex_topk(
                     jnp.int32,
                 )
                 for cs in chunk_starts
-            ),
-        )
-        for spec in _pass_specs(decode_batch_end)
-    )
+            )
+            kernel_spec = {
+                key: val
+                for key, val in spec.items()
+                if key not in ("start_seq_idx", "end_seq_idx")
+            }
+            result.append((kernel_spec, pass_meta, start_ends))
+        return tuple(result)
+
+    # Only single-chunk calls hoist pass schedules outside `_common_path`:
+    # chunked calls annotate scheduling groups (SC top-k of chunk g overlapping
+    # scoring of g + 1), and schedules hoisted out of `lax.cond` can leave
+    # unannotated ops inside a group, which XLA rejects ("annotation groups with
+    # gaps").
+    hoisted_passes = _build_passes() if num_chunks == 1 else None
 
     def _common_path(_):
+        passes = hoisted_passes if hoisted_passes is not None else _build_passes()
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
