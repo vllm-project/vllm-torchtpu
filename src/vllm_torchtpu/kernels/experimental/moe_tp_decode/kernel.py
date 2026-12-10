@@ -21,9 +21,10 @@ inside the kernel, so no XLA all-reduce follows:
 
   1. all_reduce.prologue (barrier signal to every rank);
   2. the shared expert's weight DMAs start;
-  3. routing: top-k of scores + bias (router_topk's clamp and lowest-column
-     tie rule), weights = the picked unbiased scores over their sum clamped
-     to 1e-20, rounded to bf16; rows >= n_valid get weight 0;
+  3. routing: top-k of scores + bias (router_topk.topk_passes: its clamp and
+     lowest-column tie rule), weights = the picked unbiased scores over their
+     sum clamped to 1e-20, rounded to bf16 (to the caller's top-k weight
+     dtype); rows >= n_valid get weight 0;
   4. the experts any row picked go VMEM -> SMEM and are compacted by a
      branch-free scan; the first _NUM_BUFFERS of them then start their weight
      DMAs, and the shared expert's weights are waited for;
@@ -52,14 +53,13 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import router_topk
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
 FP8 = jnp.float8_e4m3fn
 FP8_MAX = float(jnp.finfo(FP8).max)
 ROW_BUCKETS = (16, 32, 64)
-# router_topk's clamp floor, above the finfo.min that masks a pick.
-ROUTER_NEG = -3.0e38
 # moe_routing: weights / clamp(sum, min=1e-20).
 SUM_FLOOR = 1e-20
 PAIR = 128
@@ -179,29 +179,28 @@ def can_use_moe_tp_decode(
     return _vmem_plan(m, h, i, num_experts, shared_inter, info, spec) is not None
 
 
-def _route(scores, bias, n_valid, *, topk):
-    """Routing weights [rows, E] f32: router_topk.select on scores + bias
+def _route(scores, bias, n_valid, *, topk, topk_weights_dtype):
+    """Routing weights [rows, E] f32: router_topk.topk_passes on scores + bias
     (clamp, max, lowest attaining column, finfo.min mask), the unbiased scores
     of the picks over their pick-order sum clamped to 1e-20 (NaN stays NaN),
-    rounded through bf16; unpicked columns and rows >= n_valid are 0."""
+    rounded through bf16 when topk_weights_dtype is bf16 (float32 keeps them;
+    router_topk.round_topk_weights); unpicked columns and rows >= n_valid
+    are 0."""
     rows, n = scores.shape
     lane = lax.broadcasted_iota(jnp.int32, (rows, n), 1)
-    masked = float(jnp.finfo(jnp.float32).min)
-    x = scores + bias
-    x = jnp.where(x > ROUTER_NEG, x, ROUTER_NEG)
+    picks, chosen = router_topk.topk_passes(scores + bias, topk)
     wsum = jnp.zeros((rows, 1), jnp.float32)
-    for _ in range(topk):
-        m = jnp.max(x, axis=1, keepdims=True)
-        idx = jnp.min(jnp.where(x == m, lane, n - 1), axis=1, keepdims=True)
-        pick = lane == idx
+    for _, idx in picks:
         # Exactly one nonzero term: the unbiased score of this pick.
-        wsum = wsum + jnp.sum(jnp.where(pick, scores, 0.0), axis=1, keepdims=True)
-        x = jnp.where(pick, masked, x)
-    chosen = x == masked  # unpicked values are >= ROUTER_NEG > masked
+        wsum = wsum + jnp.sum(
+            jnp.where(lane == idx, scores, 0.0), axis=1, keepdims=True
+        )
     denom = jnp.where(wsum < SUM_FLOOR, SUM_FLOOR, wsum)
-    w = (jnp.where(chosen, scores, 0.0) / denom).astype(jnp.bfloat16)
+    w = router_topk.round_topk_weights(
+        jnp.where(chosen, scores, 0.0) / denom, topk_weights_dtype
+    )
     valid = lax.broadcasted_iota(jnp.int32, (rows, n), 0) < n_valid
-    return jnp.where(jnp.logical_and(chosen, valid), w.astype(jnp.float32), 0.0)
+    return jnp.where(jnp.logical_and(chosen, valid), w, 0.0)
 
 
 def _quantize_blocks(x, q_ref, scale_ref):
@@ -285,6 +284,7 @@ def _kernel(
     *ar_scr,
     local_experts,
     topk,
+    topk_weights_dtype,
     routed_scale,
     ar_spec,
 ):
@@ -305,7 +305,13 @@ def _kernel(
     for copy in shared_copies:
         copy.start()
 
-    wtab_ref[...] = _route(scores_ref[...], bias_ref[...], n_valid, topk=topk)
+    wtab_ref[...] = _route(
+        scores_ref[...],
+        bias_ref[...],
+        n_valid,
+        topk=topk,
+        topk_weights_dtype=topk_weights_dtype,
+    )
     hit = jnp.any(wtab_ref[...] != 0, axis=0, keepdims=True)
     hits_v_ref[...] = jnp.where(hit, 1, 0).astype(jnp.int32)
     hit_copy = pltpu.make_async_copy(hits_v_ref, hits_s_ref, hit_sem.at[0])
@@ -453,7 +459,10 @@ def _kernel(
     )
 
 
-@functools.partial(jax.jit, static_argnames=("routed_scale", "topk", "n_ranks"))
+@functools.partial(
+    jax.jit,
+    static_argnames=("routed_scale", "topk", "n_ranks", "topk_weights_dtype"),
+)
 def moe_tp_decode(
     x,
     scores,
@@ -472,6 +481,7 @@ def moe_tp_decode(
     routed_scale: float,
     topk: int,
     n_ranks: int,
+    topk_weights_dtype=jnp.bfloat16,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP ranks.
 
@@ -490,6 +500,9 @@ def moe_tp_decode(
       routed_scale: routed_scaling_factor, exact in bf16.
       topk: experts per token.
       n_ranks: TP ranks.
+      topk_weights_dtype: the routing weights' dtype, bf16 (the default: they
+        are rounded through bf16, as the bridge's usual TP path rounds them to
+        the activation dtype before fused_moe_func) or f32 (not rounded).
 
     Returns:
       bf16(sum over ranks of each rank's shared + routed_scale * routed),
@@ -513,7 +526,8 @@ def moe_tp_decode(
     _, limit = plan
     nb = _NUM_BUFFERS
     # Lane-dense routing table. Padded experts never win: their biased score
-    # is -inf, clamped to ROUTER_NEG, and every real column has a lower index.
+    # is -inf, clamped to router_topk.NEG, and every real column has a lower
+    # index.
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
     scores = scores.astype(jnp.float32)
     bias = bias.astype(jnp.float32)
@@ -533,6 +547,7 @@ def moe_tp_decode(
             _kernel,
             local_experts=experts,
             topk=topk,
+            topk_weights_dtype=topk_weights_dtype,
             routed_scale=float(routed_scale),
             ar_spec=ar_spec,
         ),
