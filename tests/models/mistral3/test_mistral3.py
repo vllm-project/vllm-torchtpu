@@ -17,6 +17,7 @@ RoPE and the TP8 plan, on CPU."""
 
 import json
 import math
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,6 +41,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.models import register_model_directories
 
 # A module import, not the class: see the note in models/mistral3/model.py.
@@ -334,3 +336,235 @@ def test_chunked_trace_lifts_the_one_chunk_trace_inputs(tiny_text_model, first_l
         with set_current_vllm_config(vllm_config), torch.no_grad():
             compiled(positions, hidden, residual)
     assert lifted[2] == lifted[1]
+
+
+class _FakeTpGroup:
+    """Reduce-scatter and all-gather over `world` threads, one per TP rank."""
+
+    def __init__(self, world: int):
+        self.world = world
+        self.barrier = threading.Barrier(world)
+        self.slots: list[torch.Tensor | None] = [None] * world
+        self.local = threading.local()
+
+    def _exchange(self, x: torch.Tensor) -> list[torch.Tensor]:
+        self.slots[self.local.rank] = x
+        self.barrier.wait()
+        got = [t for t in self.slots if t is not None]
+        self.barrier.wait()
+        return got
+
+    def reduce_scatter(self, x: torch.Tensor, dim: int) -> torch.Tensor:
+        assert dim == 0
+        total = torch.stack(self._exchange(x)).sum(0)
+        return total.chunk(self.world)[self.local.rank]
+
+    def all_gather(self, x: torch.Tensor, dim: int) -> torch.Tensor:
+        assert dim == 0
+        return torch.cat(self._exchange(x))
+
+
+def _shard_row_parallel(layer, world: int) -> None:
+    """Every rank holds the full column-parallel weights and 1/world of each
+    row-parallel one, so the partial sums add up to the unsharded layer's
+    (exactly, for world 2)."""
+    layer.self_attn.o_proj.tp_size = world
+    with torch.no_grad():
+        layer.self_attn.o_proj.weight.div_(world)
+        layer.mlp.down_proj.weight.div_(world)
+
+
+def _sp_rank_view(layer, rank: int, last: bool) -> SimpleNamespace:
+    """What `_sequence_parallel_forward` reads of rank `rank`'s layer."""
+    return SimpleNamespace(
+        self_attn=layer.self_attn,
+        mlp=layer.mlp,
+        input_layernorm=layer.input_layernorm,
+        post_attention_layernorm=layer.post_attention_layernorm,
+        _tpu_sp_last=last,
+        _tpu_sp_tp_rank=torch.tensor([rank], dtype=torch.int32),
+    )
+
+
+def _seeded_layer(model):
+    layer = model.model.layers[0].float()
+    layer.self_attn.attn = _MixTokens()
+    gen = torch.Generator().manual_seed(0)
+    for param in layer.parameters():  # the fixture loads no weights
+        param.data.copy_(torch.randn(param.shape, generator=gen) / 8)
+    return layer, gen
+
+
+@pytest.mark.parametrize("first_layer", [True, False])
+@pytest.mark.parametrize("last_layer", [True, False])
+def test_sequence_parallel_forward_matches_upstream(
+    tiny_text_model, monkeypatch, first_layer, last_layer
+):
+    model, config, vllm_config = tiny_text_model
+    world = 2
+    layer, gen = _seeded_layer(model)
+    tokens, h = 8, config.hidden_size
+    positions = torch.arange(tokens)
+    hidden = torch.randn(tokens, h, generator=gen)
+    residual = None if first_layer else torch.randn(tokens, h, generator=gen)
+    with set_current_vllm_config(vllm_config), torch.no_grad():
+        want = patch_module._orig_layer_forward(layer, positions, hidden, residual)
+
+    group = _FakeTpGroup(world)
+    monkeypatch.setattr(
+        patch_module, "tensor_model_parallel_reduce_scatter", group.reduce_scatter
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", group.all_gather
+    )
+    # The FP8 quantize + matmul ops are TPU-only; the bf16 linear stands in.
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "quantize_all_gather_linear",
+        lambda linear, x, n: linear(dense_sequence_parallel.all_gather_tokens(x, n))[0],
+    )
+    _shard_row_parallel(layer, world)
+    shard = tokens // world
+    results: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def run(rank: int) -> None:
+        group.local.rank = rank
+        rank_layer = _sp_rank_view(layer, rank, last_layer)
+        rows = slice(rank * shard, (rank + 1) * shard)
+        h_in = hidden if first_layer else hidden[rows]
+        r_in = None if first_layer else residual[rows]
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            results[rank] = patch_module._sequence_parallel_forward(
+                rank_layer, positions, h_in, r_in
+            )
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == list(range(world))
+    for i, w in enumerate(want):
+        if last_layer:
+            got = [results[r][i] for r in range(world)]
+            assert all(torch.equal(g, got[0]) for g in got)
+            got = got[0]
+        else:
+            got = torch.cat([results[r][i] for r in range(world)])
+        torch.testing.assert_close(got, w, rtol=1e-5, atol=1e-5)
+
+
+def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
+    tiny_text_model, monkeypatch
+):
+    """The sequence-parallel bucket's trace and the other buckets' traces must
+    lift the same graph inputs in the same order (see shape_variants)."""
+    model, config, vllm_config = tiny_text_model
+    world = 2
+    layer, _ = _seeded_layer(model)
+    _shard_row_parallel(layer, world)
+    layer._tpu_sp = True
+    layer._tpu_sp_last = True
+    layer.register_buffer(
+        "_tpu_sp_tp_rank", torch.tensor([0], dtype=torch.int32), persistent=False
+    )
+    # Single-process stand-ins with the collectives' shapes.
+    monkeypatch.setattr(
+        parallel_state._TP, "all_reduce", lambda x: x * world, raising=False
+    )
+    monkeypatch.setattr(
+        patch_module,
+        "tensor_model_parallel_reduce_scatter",
+        lambda x, dim: x.narrow(0, 0, x.shape[0] // world) * world,
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim: torch.cat([x] * world),
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel,
+        "quantize_all_gather_linear",
+        lambda linear, x, n: linear(dense_sequence_parallel.all_gather_tokens(x, n))[0],
+    )
+    lifted = {}
+
+    def capture(sp):
+        def backend(gm, example_inputs):
+            lifted[sp] = shape_variants.graph_signature(gm)
+            return gm.forward
+
+        return backend
+
+    tokens, h = 16, config.hidden_size
+    for sp in (False, True):
+        monkeypatch.setattr(
+            dense_sequence_parallel, "use_sequence_parallel", lambda n, tp, sp=sp: sp
+        )
+        torch._dynamo.reset()
+        positions = torch.arange(tokens)
+        hidden = torch.randn(tokens, h)
+        for t in (positions, hidden):
+            torch._dynamo.mark_dynamic(t, 0)
+        compiled = torch.compile(
+            lambda p, x: patch_module._forward(layer, p, x, None),
+            backend=capture(sp),
+            fullgraph=True,
+        )
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            compiled(positions, hidden)
+    assert lifted[True] == lifted[False]
+
+
+def test_unquantized_layer_does_not_run_sequence_parallel(tiny_text_model):
+    model, _, vllm_config = tiny_text_model
+    with set_current_vllm_config(vllm_config):
+        assert not patch_module._supports_sequence_parallel(model.model.layers[0])
+
+
+class _Fp8:
+    pass
+
+
+def _sp_candidate_layer() -> SimpleNamespace:
+    def proj():
+        return SimpleNamespace(
+            tp_size=8, bias=None, input_is_parallel=True, quant_method=_Fp8()
+        )
+
+    return SimpleNamespace(
+        ada_rms_norm_t_cond=None,
+        self_attn=SimpleNamespace(o_proj=proj(), qkv_proj=proj()),
+        mlp=SimpleNamespace(down_proj=proj(), gate_up_proj=proj()),
+    )
+
+
+@pytest.mark.parametrize(
+    "refusal, o_proj_bias, supported",
+    [
+        pytest.param(None, None, True, id="admitted"),
+        pytest.param("requant_block_size=128", None, False, id="fp8_refused"),
+        pytest.param(None, torch.zeros(4), False, id="o_proj_bias"),
+    ],
+)
+def test_supports_sequence_parallel(
+    tiny_text_model, monkeypatch, refusal, o_proj_bias, supported
+):
+    """An FP8 setting the pre-quantized matmul refuses, or a row-parallel bias
+    it would drop, keeps the all-reduce path rather than failing the load."""
+    _, _, vllm_config = tiny_text_model
+    monkeypatch.setattr(patch_module, "VllmFp8LinearMethodTPU", _Fp8)
+    seen = []
+
+    def validate(linear, *, min_tokens):
+        seen.append(min_tokens)
+        if refusal:
+            raise NotImplementedError(refusal)
+
+    monkeypatch.setattr(dense_sequence_parallel, "validate_fp8_linear_for_sp", validate)
+    layer = _sp_candidate_layer()
+    layer.self_attn.o_proj.bias = o_proj_bias
+    with set_current_vllm_config(vllm_config):
+        assert patch_module._supports_sequence_parallel(layer) is supported
+    if supported:
+        assert seen == [8 * dense_sequence_parallel.MIN_TOKENS_PER_RANK] * 2

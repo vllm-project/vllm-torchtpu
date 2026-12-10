@@ -1793,13 +1793,18 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             out = out + bias
         return out
 
-    def validate_prequantized_config(self, layer: LinearBase) -> None:
-        """Raises at layer init unless `layer` supports pre-quantized W8A8 FP8."""
+    def validate_prequantized_config(
+        self, layer: LinearBase, *, min_rows: int = 1
+    ) -> None:
+        """Raises at layer init unless `layer` supports pre-quantized W8A8 FP8
+        on every token bucket of at least `min_rows` rows."""
         # Static activation scales are ignored at runtime, matching `apply()`.
-        if self.w8a16_max_rows:
+        # `apply()` takes W8A16 up to w8a16_max_rows rows, W8A8 above.
+        if self.w8a16_max_rows >= min_rows:
             raise NotImplementedError(
-                f"{layer.prefix}: pre-quantized FP8 matmul requires "
-                f"w8a16_max_rows=0, got {self.w8a16_max_rows}"
+                f"{layer.prefix}: pre-quantized FP8 matmul on buckets of "
+                f">= {min_rows} rows requires w8a16_max_rows < {min_rows}, got "
+                f"{self.w8a16_max_rows}"
             )
         if self.online_fp8:
             policy = self.online_fp8_policy

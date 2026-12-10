@@ -185,11 +185,24 @@ def test_validate_fp8_linear_for_sp_admits_supported_configs() -> None:
         )
 
 
+def test_validate_fp8_linear_for_sp_admits_w8a16_below_min_tokens() -> None:
+    """W8A16 buckets are admitted when all lie below the smallest
+    sequence-parallel bucket, where `apply()` takes W8A8 as well."""
+    linear = _fp8_linear(quant_method=_fp8_method(w8a16_max_rows=1023))
+    dense_sequence_parallel.validate_fp8_linear_for_sp(linear, min_tokens=1024)
+    linear = _fp8_linear(quant_method=_fp8_method(w8a16_max_rows=1024))
+    with pytest.raises(NotImplementedError, match="w8a16_max_rows < 1024, got 1024"):
+        dense_sequence_parallel.validate_fp8_linear_for_sp(linear, min_tokens=1024)
+
+
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
         ({"quant_method": SimpleNamespace()}, "SimpleNamespace"),
-        ({"quant_method": _fp8_method(w8a16_max_rows=64)}, "w8a16_max_rows=0, got 64"),
+        (
+            {"quant_method": _fp8_method(w8a16_max_rows=64)},
+            "w8a16_max_rows < 1, got 64",
+        ),
         (
             {
                 "quant_method": _fp8_method(
@@ -478,7 +491,7 @@ def test_configure_layer_keeps_reduce_results() -> None:
         (
             {"gate_up_w8a16": True},
             NotImplementedError,
-            "gate_up_proj.*w8a16_max_rows=0, got 64",
+            "gate_up_proj.*w8a16_max_rows < 1, got 64",
         ),
         ({"gate_up_bias": True}, NotImplementedError, "gate_up_proj.*bias=None"),
         ({"bad_norm_type": True}, NotImplementedError, "RMSNorm"),

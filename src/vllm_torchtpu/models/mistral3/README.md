@@ -41,22 +41,29 @@ the per-tensor weights and requantizes them per output channel; activations
 are quantized dynamically, so the checkpoint's static activation scales are
 not used. YaRN RoPE uses the TPU rotary embedding path.
 
-`patch.py` changes one thing in vLLM's decoder layer, which every token
-bucket goes through: the layer runs its per-token ops (norms, projections,
-MLP, and the residual all-reduces) on row chunks, with attention on all rows.
-It uses two chunks where each chunk's all-reduce is still offloaded to the
-SparseCore (the 8192-token bucket at TP8 on tpu7x), so one chunk's all-reduce
-overlaps the other chunk's matmuls, and one chunk, the upstream arithmetic,
-everywhere else (decode buckets, TP1, or no SparseCore offload threshold in
-`LIBTPU_INIT_ARGS`). It patches vLLM's `MistralDecoderLayer.forward` rather
-than registering a subclass because vLLM builds the layer inside its own
-`MistralModel`, and a registered model class would replace the whole
+`patch.py` changes vLLM's decoder layer, which every token bucket goes
+through. On buckets of at least 128 tokens per TP rank (1024 and up at TP8),
+with the FP8 linears of the supported variant, the layer runs sequence
+parallel: each residual all-reduce becomes a reduce-scatter over the token
+axis, the residual adds, norms and FP8 activation quantization run on this
+rank's rows, and the FP8 rows are all-gathered into `qkv_proj` and
+`gate_up_proj` (the helpers in `layers/adapter/dense_sequence_parallel.py`,
+which Gemma 4 uses too). Otherwise it runs its per-token ops (norms,
+projections, MLP, and the residual all-reduces) on row chunks, with attention
+on all rows: two chunks where each chunk's all-reduce is still offloaded to
+the SparseCore (the 8192-token bucket at TP8 on tpu7x), so one chunk's
+all-reduce overlaps the other chunk's matmuls, and one chunk, the upstream
+arithmetic, everywhere else (decode buckets, TP1, or no SparseCore offload
+threshold in `LIBTPU_INIT_ARGS`). It patches vLLM's `MistralDecoderLayer`
+rather than registering a subclass because vLLM builds the layer inside its
+own `MistralModel`, and a registered model class would replace the whole
 architecture this directory otherwise leaves to vLLM.
 
 ## Directory layout
 
 - `model.py`: the served class.
-- `patch.py`: the chunked all-reduce overlap of the decoder layer.
+- `patch.py`: sequence parallelism and the chunked all-reduce overlap of the
+  decoder layer.
 - `variants.py`, `plans.py`, `validation/plan_snapshots/`: the supported
   variant and parallel plan as data, pinned by snapshots for review; no
   serving code reads them.

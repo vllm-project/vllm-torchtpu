@@ -39,15 +39,19 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 MIN_TOKENS_PER_RANK = 128
 
 
-def validate_fp8_linear_for_sp(linear: LinearBase) -> VllmFp8LinearMethodTPU:
-    """Validates at layer init that `linear` uses bias-free per-channel FP8."""
+def validate_fp8_linear_for_sp(
+    linear: LinearBase, *, min_tokens: int = 1
+) -> VllmFp8LinearMethodTPU:
+    """Validates at layer init that `linear` uses bias-free per-channel FP8 on
+    every bucket of at least `min_tokens` tokens (the smallest one the caller
+    runs sequence parallel)."""
     quant_method = linear.quant_method
     if not isinstance(quant_method, VllmFp8LinearMethodTPU):
         raise NotImplementedError(
             f"{linear.prefix}: tpu_dense_sequence_parallel requires "
             f"VllmFp8LinearMethodTPU, got {type(quant_method).__name__}"
         )
-    quant_method.validate_prequantized_config(linear)
+    quant_method.validate_prequantized_config(linear, min_rows=min_tokens)
     return quant_method
 
 

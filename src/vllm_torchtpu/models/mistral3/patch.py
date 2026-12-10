@@ -11,15 +11,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral 3: overlap the large-bucket residual all-reduces with compute.
+"""Mistral 3: cut the large-bucket residual all-reduces of the decoder layer.
 
 On a large token bucket each decoder layer's two residual all-reduces
 (`o_proj`, `down_proj`) are offloaded to the SparseCore while the TensorCore
 waits on them with no independent work. Every op of the layer except the
-attention kernel is per token, so the layer here runs those ops on
-`_NUM_CHUNKS` row chunks: chunk i's all-reduce has chunk i+1's matmuls, or the
-next sublayer of chunk i-1, to run beside it. Each row's arithmetic is
-unchanged.
+attention kernel is per token, so the layer here does one of two things:
+
+- Sequence parallelism, on buckets `dense_sequence_parallel.use_sequence_parallel`
+  admits when the layer's FP8 linears can take pre-quantized activations:
+  each all-reduce becomes a reduce-scatter over the token axis, the residual
+  adds, RMSNorms and FP8 activation quantization run on this rank's
+  `num_tokens // tp_size` rows, and the FP8 rows and their f32 scales are
+  all-gathered into `qkv_proj` / `gate_up_proj`. The first layer slices its
+  rows from the replicated embedding and the last layer all-gathers the
+  hidden states and residual back to `[num_tokens, H]` for the final norm.
+  Only the reduction order of the reduce-scatter differs from the
+  all-reduce.
+- Otherwise the per-token ops run on `_NUM_CHUNKS` row chunks: chunk i's
+  all-reduce has chunk i+1's matmuls, or the next sublayer of chunk i-1, to
+  run beside it. Each row's arithmetic is unchanged.
 
 `_attention_output` is adapted from upstream vLLM
 `vllm/model_executor/models/mistral.py` (`MistralAttention.forward` at
@@ -28,13 +39,18 @@ unchanged.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
+from vllm.config import get_current_vllm_config
+from vllm.distributed import tensor_model_parallel_reduce_scatter
 from vllm.model_executor.models.mistral import MistralAttention, MistralDecoderLayer
 
 from vllm_torchtpu import env_override, envs
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -42,6 +58,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_orig_layer_init = MistralDecoderLayer.__init__
 _orig_layer_forward = MistralDecoderLayer.forward
 
 _NUM_CHUNKS = 2
@@ -146,6 +163,119 @@ def _chunked_forward(
     return torch.cat(outputs), torch.cat(residuals)
 
 
+def _supports_sequence_parallel(layer: MistralDecoderLayer) -> bool:
+    """Whether the layer can run sequence parallel: TP > 1 without pipeline
+    stages, context parallelism, LoRA or a drafter (each would see this rank's
+    token shard; ngram reads none), bias-free row-parallel `o_proj` /
+    `down_proj`, and FP8 `qkv_proj` / `gate_up_proj` the pre-quantized matmul
+    takes on every sequence-parallel bucket. Otherwise the layer keeps the
+    all-reduce path, with the same results."""
+    vllm_config = get_current_vllm_config()
+    parallel_config = vllm_config.parallel_config
+    speculative_config = vllm_config.speculative_config
+    attn, mlp = layer.self_attn, layer.mlp
+    tp_size = attn.o_proj.tp_size
+    if (
+        tp_size <= 1
+        or layer.ada_rms_norm_t_cond is not None
+        or parallel_config.pipeline_parallel_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.decode_context_parallel_size > 1
+        or vllm_config.lora_config is not None
+        or (speculative_config is not None and speculative_config.method != "ngram")
+        or any(
+            proj.bias is not None or not proj.input_is_parallel
+            for proj in (attn.o_proj, mlp.down_proj)
+        )
+    ):
+        return False
+    min_tokens = tp_size * dense_sequence_parallel.MIN_TOKENS_PER_RANK
+    for linear in (attn.qkv_proj, mlp.gate_up_proj):
+        if not isinstance(linear.quant_method, VllmFp8LinearMethodTPU):
+            return False
+        try:
+            dense_sequence_parallel.validate_fp8_linear_for_sp(
+                linear, min_tokens=min_tokens
+            )
+        except NotImplementedError as e:
+            logger.warning_once(
+                "Mistral 3: no sequence parallelism, the residual all-reduces stay: %s",
+                e,
+            )
+            return False
+    return True
+
+
+def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) -> None:
+    _orig_layer_init(self, *args, **kwargs)
+    layer = cast("Any", self)
+    layer._tpu_sp = _supports_sequence_parallel(self)
+    if not layer._tpu_sp:
+        return
+    fp8_linear_op.register_fp8_linear_ops()
+    num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
+    layer._tpu_sp_last = self.layer_idx == num_layers - 1
+    if self.layer_idx == 0:
+        # A per-rank buffer, not a Python int, so every rank traces one graph.
+        self.register_buffer(
+            "_tpu_sp_tp_rank",
+            torch.tensor(
+                [self.self_attn.o_proj.tp_rank],
+                dtype=torch.int32,
+                device=self.input_layernorm.weight.device,
+            ),
+            persistent=False,
+        )
+        logger.info("Mistral 3: sequence-parallel decoder layers on large buckets.")
+
+
+def _sequence_parallel_forward(
+    layer: MistralDecoderLayer,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The upstream layer on this rank's token shard: `hidden_states` and
+    `residual` are shards, except the first layer's replicated embedding."""
+    attn = layer.self_attn
+    mlp = layer.mlp
+    num_tokens = positions.shape[0]
+    if residual is None:
+        residual = dense_sequence_parallel.slice_token_shard(
+            hidden_states,
+            num_tokens,
+            cast("torch.Tensor", layer._tpu_sp_tp_rank),
+            attn.o_proj.tp_size,
+        )
+        hidden_states = layer.input_layernorm(residual)
+    else:
+        hidden_states, residual = layer.input_layernorm(hidden_states, residual)
+    qkv = dense_sequence_parallel.quantize_all_gather_linear(
+        attn.qkv_proj, hidden_states, num_tokens
+    )
+    attn_out = _attention_output(attn, positions, qkv)
+    assert attn.o_proj.quant_method is not None
+    hidden_states = tensor_model_parallel_reduce_scatter(
+        attn.o_proj.quant_method.apply(attn.o_proj, attn_out, None), 0
+    )
+    hidden_states, residual = layer.post_attention_layernorm(hidden_states, residual)
+    gate_up = dense_sequence_parallel.quantize_all_gather_linear(
+        mlp.gate_up_proj, hidden_states, num_tokens
+    )
+    assert mlp.down_proj.quant_method is not None
+    hidden_states = tensor_model_parallel_reduce_scatter(
+        mlp.down_proj.quant_method.apply(mlp.down_proj, mlp.act_fn(gate_up), None), 0
+    )
+    if cast("Any", layer)._tpu_sp_last:
+        # One all-gather for both: the final norm adds them in f32 itself.
+        hidden_size = hidden_states.shape[-1]
+        both = dense_sequence_parallel.all_gather_tokens(
+            torch.cat([hidden_states, residual], dim=-1), num_tokens
+        )
+        hidden_states, residual = both.split(hidden_size, dim=-1)
+    return hidden_states, residual
+
+
 def _forward(
     self: MistralDecoderLayer,
     positions: torch.Tensor,
@@ -155,14 +285,33 @@ def _forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if self.ada_rms_norm_t_cond is not None:
         return _orig_layer_forward(self, positions, hidden_states, residual, t_cond)
+    layer = cast("Any", self)
+    if layer._tpu_sp:
+        num_tokens = positions.shape[0]
+        if dense_sequence_parallel.use_sequence_parallel(
+            num_tokens, self.self_attn.o_proj.tp_size
+        ):
+            return _sequence_parallel_forward(self, positions, hidden_states, residual)
+        if residual is None:
+            # Lifts the rank buffer where the sequence-parallel trace slices
+            # with it: shape_variants hands buckets only between traces with
+            # the same graph inputs.
+            hidden_states = dense_sequence_parallel.replicated_tokens(
+                hidden_states, num_tokens, layer._tpu_sp_tp_rank
+            )
+        return _chunked_forward(self, positions, hidden_states, residual, 1)
     num_chunks = _NUM_CHUNKS if _use_chunked_overlap(self, hidden_states) else 1
     return _chunked_forward(self, positions, hidden_states, residual, num_chunks)
 
 
 def maybe_patch_mistral3(model_config: ModelConfig | None = None) -> bool | None:
-    """Patches `MistralDecoderLayer.forward` for Mistral 3 text models."""
+    """Patches `MistralDecoderLayer` for Mistral 3 text models."""
     if model_config is None or model_config.hf_text_config.model_type != "ministral3":
         return False
+    MistralDecoderLayer.__init__ = _patched_layer_init
     MistralDecoderLayer.forward = _forward
-    logger.info("Applied TPU patch: Mistral 3 chunked residual all-reduce overlap.")
+    logger.info(
+        "Applied TPU patch: Mistral 3 sequence parallelism / chunked residual "
+        "all-reduce overlap."
+    )
     return None
