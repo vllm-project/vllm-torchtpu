@@ -462,18 +462,18 @@ def test_served_and_stock_steps_keep_the_word_and_the_host_model_equal(monkeypat
 
 
 def test_a_wrong_word_or_a_stale_fold_fails_the_ring_compare(monkeypatch):
-    """The device fill's ring tables against the host's: a word one depth off
-    at one request's page, and fold flags of the step before (a stale
-    operand), each fail by table; the range check counts the wrong depth."""
+    """The device fill's ring tables against the host's: a wrong depth in one
+    request's word, and fold flags of the step before (a stale operand), each
+    fail by table; the range check (P8) counts the wrong depth."""
     w, e = _run(monkeypatch, steps=30, seed=3)
     batch = list(e.live)[:12]
     counters = w.ring_c.counters(batch)
     depth = [e.model[r][0] for r in batch]
     read = [e.model[r][1] for r in batch]
-    e.join(0)
-    # Planted wrong word: request 2's page of the first program layer.
+    # Planted wrong word: request 2's depth 13 rows deeper at its page of the
+    # first program layer (past any 4c, c <= 3).
     page = 1000 * 1 + e.pages[batch[2]]
-    e.read[page] += 4
+    e.read[page] += 13 << 2
     e.tables.clear()
     hit, accepted, _ = e.step(batch)
     assert hit
@@ -501,8 +501,8 @@ def test_a_wrong_word_or_a_stale_fold_fails_the_ring_compare(monkeypatch):
         )
     ]
     assert "gdn_fold" in names and "gdn_tfold" in names
-    # The wrong depth reaches the range check at the update.
-    assert w.ring_viol.tolist() == [0]
+    # The wrong depth reached the range check at the step's update.
+    assert w.ring_viol.tolist() == [1]
 
 
 def test_a_refused_step_parks_no_ring_update_and_folds_before_stock(monkeypatch):
