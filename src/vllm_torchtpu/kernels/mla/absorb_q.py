@@ -28,6 +28,10 @@ into the attention kernel's layout.
 output itself, `[T, H * head_dim]`, handed over without any per-head view of q
 (tokens on sublanes, as q_b wrote it); below `MIN_TOKENS` it takes XLA's einsum
 on the per-head view instead.
+
+`absorb_q_rope` is `absorb_q_head`'s absorption for attention without query
+replication: it also ropes q_pe in the same pass and returns it roped, so the
+caller needs no per-head view of q at all.
 """
 
 import functools
@@ -158,32 +162,36 @@ def absorb_q_head(q2d: jax.Array, w_uk_t: jax.Array) -> tuple[jax.Array, jax.Arr
     )(q2d, w_uk_t)
 
 
-def _rope_tail(x: jax.Array, c: jax.Array, s: jax.Array, rope: int) -> jax.Array:
-    """NeoX rope of the last `rope` lanes of `x` (`[N, HEAD_TAIL_LANES]`, a
-    raw q head's tail), returned as `[q_pe | 0]` in `x.dtype`. `c` / `s` are
-    f32 rows broadcastable to `x`, `[.., cos, cos]` / `[.., -sin, sin]` on
-    those lanes (`mla_q_rope_table`). Each product is rounded to `x.dtype`
-    before the add, as XLA evaluates the bf16 rope (the same arithmetic as the
-    sparse MLA kernel's `rope_q_block`)."""
-    lanes, half = x.shape[-1], rope // 2
-    xf = x.astype(jnp.float32)
-    lane = jax.lax.broadcasted_iota(jnp.int32, xf.shape, xf.ndim - 1)
-    # rot(x) = [x2, x1] on the rope lanes: x2 is `half` lanes up, x1 down.
-    rot = jnp.where(
-        lane < lanes - half,
-        pltpu.roll(xf, lanes - half, xf.ndim - 1),
-        pltpu.roll(xf, half, xf.ndim - 1),
+def _rope_pair(
+    a: jax.Array, b: jax.Array, c: jax.Array, s: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """NeoX rope of two heads' q_pe, each in the last half of a raw q head's
+    tail (`a`, `b`: `[N, HEAD_TAIL_LANES]`), roped side by side in one vreg
+    column. Returns `[q_pe | 0]` of each, in `a.dtype`. `c` / `s` are f32 rows
+    broadcastable to `a`, `[cos, cos, cos, cos]` / `[-sin, sin, -sin, sin]`
+    (`mla_q_rope_table`). Each product is rounded to `a.dtype` before the add,
+    as XLA evaluates the bf16 rope (the arithmetic of the sparse MLA kernel's
+    `rope_q_block`)."""
+    lanes = a.shape[-1]
+    rope, half = lanes // 2, lanes // 4
+    lane = jax.lax.broadcasted_iota(jnp.int32, a.shape, a.ndim - 1)
+    roll = functools.partial(pltpu.roll, axis=a.ndim - 1)
+    lo = lane < rope
+    x = jnp.where(lo, roll(a.astype(jnp.float32), rope), b.astype(jnp.float32))
+    # rot(x) = [x2, x1] within each head's rope lanes.
+    rot = jnp.where(lane % rope < half, roll(x, lanes - half), roll(x, half))
+    r = (x * c).astype(a.dtype).astype(jnp.float32) + (rot * s).astype(
+        a.dtype
+    ).astype(jnp.float32)
+    return (
+        jnp.where(lo, r, 0.0).astype(a.dtype),
+        jnp.where(lo, roll(r, rope), 0.0).astype(a.dtype),
     )
-    a = (xf * c).astype(x.dtype).astype(jnp.float32)
-    b = (rot * s).astype(x.dtype).astype(jnp.float32)
-    r = pltpu.roll(a + b, rope, xf.ndim - 1)
-    return jnp.where(lane < rope, r, 0.0).astype(x.dtype)
 
 
 def _head_rope_kernel(q_ref, w_ref, tab_ref, o_ref, pe_ref):
     heads, nope, _ = w_ref.shape
     width = q_ref.shape[1] // heads
-    rope = pe_ref.shape[2]
     out = [
         jnp.dot(
             q_ref[:, h * width : h * width + nope],
@@ -195,13 +203,14 @@ def _head_rope_kernel(q_ref, w_ref, tab_ref, o_ref, pe_ref):
     o_ref[...] = pltpu.einshape("htd->thd", jnp.stack(out))
     c = tab_ref[:, :HEAD_TAIL_LANES]
     s = tab_ref[:, HEAD_TAIL_LANES:]
-    pe = [
-        _rope_tail(
-            q_ref[:, (h + 1) * width - HEAD_TAIL_LANES : (h + 1) * width], c, s, rope
-        )
-        for h in range(heads)
-    ]
-    pe_ref[...] = pltpu.einshape("htd->thd", jnp.stack(pe))[:, :, :rope]
+
+    def tail(h):
+        return q_ref[:, (h + 1) * width - HEAD_TAIL_LANES : (h + 1) * width]
+
+    pe = []
+    for h in range(0, heads, 2):
+        pe.extend(_rope_pair(tail(h), tail(h + 1), c, s))
+    pe_ref[...] = pltpu.einshape("htd->thd", jnp.stack(pe))[:, :, : pe_ref.shape[2]]
 
 
 def absorb_q_rope(
@@ -211,8 +220,9 @@ def absorb_q_rope(
     read of the q projection's output and no `[T, H, nope + rope]` view of it.
 
     Args:
-      q2d: `[T, H * (nope + rope)]`, each head's nope lanes first, rope in
-        NeoX half-split order; `T >= MIN_TOKENS`.
+      q2d: `[T, H * (nope + rope)]`, H even, each head's nope lanes first and
+        its `HEAD_TAIL_LANES // 2` rope lanes last, in NeoX half-split order;
+        `T >= MIN_TOKENS`.
       w_uk_t: `[H, nope, R]`.
       rope_tab: f32 `[T, 2 * HEAD_TAIL_LANES]`, `mla_q_rope_table` flattened
         (C lanes, then S lanes, per token).
@@ -228,15 +238,15 @@ def absorb_q_rope(
     if (
         width * heads != q2d.shape[1]
         or width % HEAD_TAIL_LANES
-        or rope % 2
-        or not 0 < rope <= HEAD_TAIL_LANES // 2
+        or heads % 2
+        or 2 * rope != HEAD_TAIL_LANES
         or rope_tab.shape != (tokens, 2 * HEAD_TAIL_LANES)
     ):
         raise ValueError(
             f"absorb_q_rope: q {q2d.shape}, w_uk_t {w_uk_t.shape}, rope table "
-            f"{rope_tab.shape} are not [T, H * (nope + rope)] with a "
-            f"{HEAD_TAIL_LANES}-aligned head, an even rope <= "
-            f"{HEAD_TAIL_LANES // 2} and a [T, {2 * HEAD_TAIL_LANES}] table"
+            f"{rope_tab.shape} are not an even head count of "
+            f"{HEAD_TAIL_LANES}-aligned heads, {HEAD_TAIL_LANES // 2} rope lanes "
+            f"each, and a [T, {2 * HEAD_TAIL_LANES}] table"
         )
     assert tokens >= MIN_TOKENS, tokens
     info = pltpu.get_tpu_info()
