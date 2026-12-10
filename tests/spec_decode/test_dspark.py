@@ -467,6 +467,43 @@ def test_probabilistic_keeps_q_when_the_verify_reads_it(
     assert p._vocab_parallel_markov is shards
 
 
+@pytest.mark.parametrize(
+    "method,one_row,opt_in,shards,keep_q",
+    [
+        ("synthetic", False, False, False, False),  # knob off: gathered
+        ("synthetic", False, True, True, True),  # full verify: q on shards
+        ("block", True, True, True, True),  # real verify: q on shards
+        ("synthetic", True, True, True, False),  # one-row: no q either way
+        ("synthetic", True, False, True, False),
+    ],
+)
+def test_vocab_parallel_q_opt_in(monkeypatch, method, one_row, opt_in, shards, keep_q):
+    """TPU_MINIMAX_M3_DSPARK_VP_Q (the draft's vocab_parallel_q()): with q read by the
+    verifier the draws and q stay on the vocab shards only when the draft
+    opts in; without the opt-in the old selection holds."""
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        draft_sample_method="probabilistic",
+        rejection_sample_method=method,
+    )
+    draft = _FakeShardDraft()
+    draft.markov_bias_shard = lambda e: e
+    draft.vocab_parallel_q = lambda: opt_in
+
+    def fake_load(self, target_model):
+        self.draft_model = draft
+        self._draft_replicated = False
+
+    monkeypatch.setattr(DFlashProposer, "load_model", fake_load)
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.dspark.envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY",
+        one_row,
+    )
+    p.load_model(None)
+    assert p._vocab_parallel_markov is shards
+    assert p._keep_q is keep_q
+
+
 def test_precompile_draft_probs_warms_each_draft_bucket(monkeypatch):
     p = _make_proposer(
         {"dspark_noise_token_id": 7, **_LAYER_IDS},

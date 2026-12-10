@@ -81,6 +81,7 @@ class RejectionSampler:
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
         apply_top_k: bool = True,
+        draft_probs_split: bool = False,
     ) -> torch.Tensor:
         return self.forward(
             draft_token_ids=draft_token_ids,
@@ -100,6 +101,7 @@ class RejectionSampler:
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
             draft_probs=draft_probs,
+            draft_probs_split=draft_probs_split,
             apply_top_k=apply_top_k,
         )
 
@@ -122,6 +124,7 @@ class RejectionSampler:
         target_argmax: torch.Tensor | None = None,
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
+        draft_probs_split: bool = False,
         apply_top_k: bool = True,
     ) -> torch.Tensor:
         """Performs rejection sampling for speculative decoding.
@@ -185,7 +188,22 @@ class RejectionSampler:
             # Checked eagerly: a mismatched q otherwise fails inside the
             # compiled graph with an opaque tracing error, or, e.g. [rows, 1],
             # broadcasts in p - q and returns wrong tokens.
-            if draft_probs is not None and draft_probs.shape != target_logits.shape:
+            # draft_probs_split (block verify under TPU_SPEC_VERIFY_ROW_SPLIT):
+            # q holds only this rank's block of the rows, full vocabulary.
+            split_args = self._row_split_args(target_logits, draft_probs)
+            if draft_probs_split:
+                if not split_args:
+                    raise ValueError(
+                        "draft_probs_split needs the verify rows split over "
+                        "the TP ranks."
+                    )
+                expect = (target_logits.shape[0] // split_args[1], target_logits.shape[1])
+                if tuple(draft_probs.shape) != expect:
+                    raise ValueError(
+                        f"split draft_probs shape {tuple(draft_probs.shape)} is "
+                        f"not this rank's row block {expect}."
+                    )
+            elif draft_probs is not None and draft_probs.shape != target_logits.shape:
                 raise ValueError(
                     f"draft_probs shape {tuple(draft_probs.shape)} does not "
                     f"match target_logits shape {tuple(target_logits.shape)}."
@@ -216,7 +234,9 @@ class RejectionSampler:
                 apply_topk_topp,
                 draft_probs,
                 apply_top_k,
-                *self._row_split_args(target_logits, draft_probs),
+                *split_args,
+                # Only when set: the unsplit-q argument list is unchanged.
+                *((True,) if split_args and draft_probs_split else ()),
             )
         if draft_probs is not None:
             # As upstream, greedy verification is an argmax match; q plays no
@@ -668,6 +688,7 @@ def _random_rejection_sample_with_segment_impl(
     apply_top_k: bool = True,
     row_split_rank: torch.Tensor | None = None,
     row_split_tp: int = 1,
+    draft_probs_split: bool = False,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -716,6 +737,7 @@ def _random_rejection_sample_with_segment_impl(
             apply_topk_topp,
             apply_top_k,
             draft_probs,
+            draft_probs_split,
         )
     if synthetic_mode:
         # The schedule alone decides acceptance.
@@ -958,6 +980,7 @@ def _split_verify_rows(
     apply_topk_topp: bool,
     apply_top_k: bool,
     draft_probs: torch.Tensor | None = None,
+    draft_probs_split: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Per verify row ``[rows]``: the target argmax (int32), the recovered
     token (int32), the target probability of the row's draft (f32) and, with
@@ -988,6 +1011,7 @@ def _split_verify_rows(
         apply_topk_topp,
         apply_top_k,
         draft_probs,
+        draft_probs_split,
     )
     gathered = tp_all_gather(words, dim=0)  # [rows, 3 or 4], rows in rank order
     return (
@@ -1011,6 +1035,7 @@ def _verify_rows_block(
     apply_topk_topp: bool,
     apply_top_k: bool,
     draft_probs: torch.Tensor | None = None,
+    draft_probs_split: bool = False,
 ) -> torch.Tensor:
     """int32 ``[rows / tp, 3]``: block ``rank``'s per-row (argmax, recovered
     token, draft probability bits), the rank-local half of
@@ -1027,7 +1052,11 @@ def _verify_rows_block(
         if recover_u.ndim > 1
         else _rank_rows(recover_u, rank, per_rank)
     )
-    q = None if draft_probs is None else _rank_vocab_rows(draft_probs, rank, per_rank)
+    # draft_probs_split: q already holds only this rank's block of the rows.
+    if draft_probs is None or draft_probs_split:
+        q = draft_probs
+    else:
+        q = _rank_vocab_rows(draft_probs, rank, per_rank)
     argmax = torch.argmax(logits, dim=-1).to(torch.int32)
     probs = _target_probs(
         logits, temps, row_top_k, row_top_p, topk_candidates, apply_topk_topp,

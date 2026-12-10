@@ -5886,6 +5886,9 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = _verify_rows_uniform(
                 md, tuple(target_logits.shape), target_logits.device, sampling_generator
             )
+        draft_probs, draft_probs_split = self._verify_draft_probs(
+            md, target_logits, cur_start_idx, cur_end_idx
+        )
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -5894,9 +5897,8 @@ class TPUModelRunner(GPUModelRunner):
             segment_ids=md.segment_ids,
             group_indices=md.group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
-            draft_probs=self._verify_draft_probs(
-                md, target_logits, cur_start_idx, cur_end_idx
-            ),
+            draft_probs=draft_probs,
+            draft_probs_split=draft_probs_split,
             temperatures=req_temperatures[md.segment_ids],
             top_k=req_top_k[md.segment_ids],
             top_p=req_top_p[md.segment_ids],
@@ -5914,27 +5916,37 @@ class TPUModelRunner(GPUModelRunner):
         target_logits: torch.Tensor,
         cur_start_idx: int,
         cur_end_idx: int,
-    ) -> torch.Tensor | None:
-        """q of a probabilistic drafter for this chunk's draft rows, shaped
-        like ``target_logits``; None for greedy drafting (one-hot q)."""
+    ) -> tuple[torch.Tensor | None, bool]:
+        """q of a probabilistic drafter for this chunk's draft rows and
+        whether it holds only this rank's row block: shaped like
+        ``target_logits``, or its row block when q comes from the vocab
+        shards and the block verify splits the rows over the TP ranks.
+        (None, False) for greedy drafting (one-hot q)."""
         take = getattr(getattr(self, "drafter", None), "take_draft_probs", None)
         if take is None or not getattr(self.drafter, "probabilistic", False):
-            return None
+            return None, False
         assert md.draft_token_ids is not None
+        assert self.rejection_sampler is not None
         num_reqs = cur_end_idx - cur_start_idx
+        split_tp = 0
+        if getattr(self.drafter, "_vocab_parallel_markov", False):
+            # The sampler's own split decision for a block verify with q.
+            split = self.rejection_sampler._row_split_args(target_logits, target_logits)
+            split_tp = int(split[1]) if split else 0
         q = take(
             list(self.input_batch.req_ids[cur_start_idx:cur_end_idx]),
             [int(n) for n in md.draft_lengths_cpu[:num_reqs]],
             target_logits.shape[0],
+            split_tp,
         )
         if q is None:
-            return None
+            return None, False
         vocab = target_logits.shape[-1]
         if q.shape[-1] < vocab:
             q = torch.nn.functional.pad(q, (0, vocab - q.shape[-1]))
         elif q.shape[-1] > vocab:
             q = q[:, :vocab]
-        return q
+        return q, split_tp > 0
 
     def _keyed_real_verify(self) -> bool:
         """TPU_SAMPLER_KEYED_RNG on a non-greedy real verify: no draft
@@ -8235,14 +8247,21 @@ class TPUModelRunner(GPUModelRunner):
                 ).to(self.device)
                 # A probabilistic drafter's verify takes its q
                 # (`_verify_draft_probs`), a separate program per bucket.
-                warm_draft_probs = None
-                if getattr(getattr(self, "drafter", None), "probabilistic", False):
+                warm_draft_probs, warm_split = None, False
+                drafter = getattr(self, "drafter", None)
+                if getattr(drafter, "probabilistic", False):
                     from vllm_torchtpu.spec_decode.dspark import draft_probs_softmax
 
+                    shape = tuple(target_logits_ng.shape)
+                    if getattr(drafter, "_vocab_parallel_markov", False):
+                        split = self.rejection_sampler._row_split_args(
+                            target_logits_ng, target_logits_ng
+                        )
+                        if split:
+                            warm_split = True
+                            shape = (shape[0] // int(split[1]), shape[1])
                     warm_draft_probs = draft_probs_softmax(
-                        torch.zeros(
-                            target_logits_ng.shape, dtype=torch.bfloat16
-                        ).to(self.device)
+                        torch.zeros(shape, dtype=torch.bfloat16).to(self.device)
                     )
                     # The q gather itself (`take_draft_probs`), keyed on the
                     # draft bucket of this bucket's request counts.
@@ -8272,6 +8291,7 @@ class TPUModelRunner(GPUModelRunner):
                     recover_u=warm_recover_u,
                     do_sampling=True,
                     draft_probs=warm_draft_probs,
+                    draft_probs_split=warm_split,
                 )
                 synchronize_tensors(out)
                 # Same path without top-k/top-p (no request sets them).
@@ -8290,6 +8310,7 @@ class TPUModelRunner(GPUModelRunner):
                     recover_u=warm_recover_u,
                     do_sampling=True,
                     draft_probs=warm_draft_probs,
+                    draft_probs_split=warm_split,
                     apply_topk_topp=False,
                 )
                 synchronize_tensors(out)
@@ -8309,6 +8330,7 @@ class TPUModelRunner(GPUModelRunner):
                     recover_u=warm_recover_u,
                     do_sampling=True,
                     draft_probs=warm_draft_probs,
+                    draft_probs_split=warm_split,
                     apply_top_k=False,
                 )
                 synchronize_tensors(out)
@@ -8329,6 +8351,7 @@ class TPUModelRunner(GPUModelRunner):
                         do_sampling=True,
                         topk_candidates=blocks,
                         draft_probs=warm_draft_probs,
+                        draft_probs_split=warm_split,
                     )
                     synchronize_tensors(out)
                 if envs.TPU_SAMPLER_KEYED_RNG:

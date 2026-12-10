@@ -201,6 +201,115 @@ def test_row_split_with_q_matches_unsplit(monkeypatch, synthetic, tp, seed):
     assert torch.equal(gathered[:, 1], with_q.to(torch.int32))
 
 
+def _split_run_q_block(batch, tp, shift=0):
+    """`_split_run` with each rank handed only its row block of q
+    (``draft_probs_split``, what the vocab-parallel q all-to-all delivers).
+    ``shift``: rank r gets block (r + shift) % tp (fault control)."""
+    words = {}
+    q = batch["draft_probs"]
+    per = q.shape[0] // tp
+
+    def record(x, dim=0):
+        words[current["rank"]] = x.clone()
+        return torch.cat([x] * tp, dim=dim)
+
+    def gather(x, dim=0):
+        return torch.cat([words[r] for r in range(tp)], dim=dim)
+
+    current = {}
+    outs = []
+    for stub in (record, gather):
+        outs = []
+        with mock.patch.object(pallas_all_reduce, "tp_all_gather", stub):
+            for r in range(tp):
+                current["rank"] = r
+                b = (r + shift) % tp
+                outs.append(
+                    rs._random_rejection_sample_with_segment_impl(
+                        **dict(batch, draft_probs=q[b * per : (b + 1) * per]),
+                        row_split_rank=torch.tensor([r], dtype=torch.int32),
+                        row_split_tp=tp,
+                        draft_probs_split=True,
+                    )
+                )
+    return outs, words
+
+
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_split_q_block_matches_unsplit(monkeypatch, synthetic, tp, seed):
+    """Standard (non-block) verify with q already split by rows
+    (``draft_probs_split``, the TPU_MINIMAX_M3_DSPARK_VP_Q all-to-all): every rank returns
+    the unsplit tokens, and the per-row words (incl. q(x)) are bit for bit
+    those of the full-q split."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _with_q(_batch(seed, synthetic), seed)
+    expected = rs._random_rejection_sample_with_segment_impl(**batch)
+    outs, words = _split_run_q_block(batch, tp)
+    for out in outs:
+        assert torch.equal(out, expected)
+    _, full_words = _split_run(batch, tp)
+    for r in range(tp):
+        assert torch.equal(words[r], full_words[r])
+
+
+def test_split_q_block_fault_is_caught(monkeypatch):
+    """Fault control: handing each rank another rank's q block changes the
+    per-row q(x) words."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _with_q(_batch(0, True), 0)
+    _, good = _split_run_q_block(batch, 2)
+    _, bad = _split_run_q_block(batch, 2, shift=1)
+    assert any(not torch.equal(good[r][:, 3], bad[r][:, 3]) for r in range(2))
+
+
+def _forward(sampler, batch, **kw):
+    return sampler(
+        draft_token_ids=batch["draft_token_ids"],
+        num_draft_tokens=batch["num_draft_tokens"],
+        target_logits=batch["target_logits"],
+        bonus_token_ids=batch["bonus_token_ids"],
+        segment_ids=batch["segment_ids"],
+        group_indices=batch["group_indices"],
+        max_draft_tokens=batch["max_draft_tokens"],
+        temperatures=batch["temperatures"],
+        top_k=batch["top_k"],
+        top_p=batch["top_p"],
+        accept_u=batch["accept_u"],
+        recover_u=batch["recover_u"],
+        do_sampling=True,
+        **kw,
+    )
+
+
+def test_forward_split_q_passes_flag_and_checks_shape(monkeypatch):
+    """forward(draft_probs_split=True) on the standard verify hands the flag
+    to the compiled sampler after the split; a full-row q or no row split is
+    refused instead of verifying with the wrong rows of q."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _with_q(_batch(0, synthetic=False), 0)
+    sampler = rs.RejectionSampler()
+    rank = torch.tensor([1], dtype=torch.int32)
+    sampler.verify_row_split = (rank, 2)
+    seen = {}
+
+    def fake(*args):
+        seen["args"] = args
+        return torch.zeros(1)
+
+    q = batch["draft_probs"]
+    with mock.patch.object(rs, "_random_rejection_sample_with_segment", fake):
+        _forward(sampler, batch, draft_probs=q[6:], draft_probs_split=True)
+        assert seen["args"][-3] is rank and seen["args"][-2] == 2
+        assert seen["args"][-1] is True
+        with pytest.raises(ValueError, match="row block"):
+            _forward(sampler, batch, draft_probs=q, draft_probs_split=True)
+        sampler.verify_row_split = None
+        with pytest.raises(ValueError, match="split over"):
+            _forward(sampler, batch, draft_probs=q[6:], draft_probs_split=True)
+
+
 @pytest.mark.parametrize("fault", ["rank", "order"])
 def test_row_split_fault_is_caught(monkeypatch, fault):
     """Positive control: a rank sampling the wrong block, or blocks gathered

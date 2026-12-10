@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE: bool = False
     TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT: bool = False
+    TPU_MINIMAX_M3_DSPARK_VP_Q: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_DSPARK_DRAFT_AR_MLP: bool = True
@@ -1092,6 +1093,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # concatenated at load (instead of one matmul per layer). Same products.
     "TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT": env_bool(
         "TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT", default=False
+    ),
+    # MiniMax-M3 DSpark probabilistic drafting when the verifier reads q
+    # (real verify, or synthetic acceptance on the full verify,
+    # TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY=0): draw on each rank's vocab shard
+    # and keep q's logits there; each verify row's q reaches the rank that
+    # verifies it by one all-to-all under TPU_SPEC_VERIFY_ROW_SPLIT (else an
+    # all-gather of the selected rows). Same draws and same q as the gathered
+    # path; no full-vocab gather of the draft logits. Default off.
+    "TPU_MINIMAX_M3_DSPARK_VP_Q": env_bool(
+        "TPU_MINIMAX_M3_DSPARK_VP_Q", default=False
     ),
     # A DCP-sharded draft attention layer whose KV head spans two ranks
     # merges the two partials in one Pallas exchange
