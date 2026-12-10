@@ -157,6 +157,14 @@ _GOLDEN_SAMPLE_CASES: tuple[tuple[str, str, str, int, str, str], ...] = (
         "disagg",
         "chat-8k1k",
     ),
+    (
+        "qwen3_8_flash_next_fp8",
+        "qwen3_8_flash_next_fp8.json",
+        "2x2x4",
+        16,
+        "mixed",
+        "reasoning-1k8k",
+    ),
 )
 _TEST_RESERVE_GB: float = 24.0
 _DEFAULT_MAX_CHIPS: int = 8
