@@ -99,6 +99,16 @@ def _packed_gather_kwargs(
     return {}
 
 
+def _uncapped_body_levers(value: str) -> tuple[str, ...]:
+    """TPU_SPARSE_MLA_UNCAPPED_BODY -> the uncapped body's lever tuple ("1" =
+    `UNCAPPED_BODY_LEVERS`, else a comma list; empty / "0" = off)."""
+    if not value or value == "0":
+        return ()
+    if value == "1":
+        return sparse_mla_kernel.UNCAPPED_BODY_LEVERS
+    return tuple(v.strip() for v in value.split(",") if v.strip())
+
+
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
     if not envs.TPU_MLA_SPARSE_SPLIT_Q:
@@ -1109,6 +1119,15 @@ def sparse_mla_attention(
             **split_kwargs,
             **packed_rope_kwargs,
             **_packed_gather_kwargs(use_tq, cache_layout, topk_idx.shape[0]),
+            **(
+                {}
+                if use_tq
+                else {
+                    "uncapped_body_levers": _uncapped_body_levers(
+                        envs.TPU_SPARSE_MLA_UNCAPPED_BODY
+                    )
+                }
+            ),
         )
 
         lkv_dim = ql_nope.shape[-1]

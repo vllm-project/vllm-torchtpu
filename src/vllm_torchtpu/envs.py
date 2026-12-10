@@ -296,6 +296,7 @@ if TYPE_CHECKING:
     TPU_QB_OVERLAP_HONORS_SKIP_TOPK: bool = False
     TPU_SPARSE_MLA_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE: bool = False
+    TPU_SPARSE_MLA_UNCAPPED_BODY: str = ""
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS: int = 128
     TPU_SPARSE_MLA_TQ_PIPELINE: bool = False
     TPU_SPARSE_MLA_TQ_FUSE_QK: bool = False
@@ -1377,6 +1378,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS": env_nonnegative_int(
         "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS", 128
     ),
+    # Uncapped non-DCP sparse MLA chunks (the PP prefill leg's): attention-body
+    # levers -- "1" = the bitwise-identical set (kernels/mla/sparse/kernel.py
+    # UNCAPPED_BODY_LEVERS: per-row zeroing on the packed NOPE words in place
+    # of the fp8 kv_len mask, byte-transpose NOPE unpack, NOPE-only PV, no
+    # forced MXU/VPU dependency, two tokens per softmax), or a comma list of
+    # those lever names. Empty = off.
+    "TPU_SPARSE_MLA_UNCAPPED_BODY": env_str("TPU_SPARSE_MLA_UNCAPPED_BODY", ""),
     # TurboQuant (turboquant_4bit_nc) sparse MLA on prefill / mixed buckets
     # (more than FUSED_PREP_MAX_TOKENS tokens): each attention grid step runs
     # its tokens as one unrolled software pipeline (token b's 4-bit unpack, QK

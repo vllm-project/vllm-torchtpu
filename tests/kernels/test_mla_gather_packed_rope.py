@@ -282,7 +282,7 @@ def uncapped_chunk(seed):
     }
 
 
-def attend_uncapped(chunk, *, packed):
+def attend_uncapped(chunk, *, packed, levers=()):
     """`sparse_attention_chunk` over a pre-gathered uncapped chunk."""
     tokens = UNCAPPED_TOKENS
     q, q_pe, _ = _queries(0, tokens, q_rope=False)
@@ -313,17 +313,28 @@ def attend_uncapped(chunk, *, packed):
             q_pe=q_pe,
             pre_gathered=(nope, rope_buf, None),
             packed_gather=packed,
+            row_levers=levers,
         )
 
     out = run(q, q_pe, nope, rope_buf, jnp.asarray(chunk["kv_lens"]))
     return np.asarray(out.astype(jnp.float32))
 
 
-def test_uncapped_packed_rope_rows_attend_bit_identically(interpret_on_cpu):
-    """The PP prefill leg's uncapped non-DCP chunks take packed rows too."""
+UNCAPPED_LEVERS = {
+    "none": (),
+    "body": ("tr", "zu", "pv512", "noinf"),
+    "body_pair": sparse_mla.UNCAPPED_BODY_LEVERS,
+}
+
+
+@pytest.mark.parametrize("levers", sorted(UNCAPPED_LEVERS))
+@pytest.mark.parametrize("packed", [False, True])
+def test_uncapped_rows_attend_bit_identically(interpret_on_cpu, packed, levers):
+    """The PP prefill leg's uncapped non-DCP chunks: packed rope rows and the
+    body levers each give the padded plain body's output bit for bit."""
     chunk = uncapped_chunk(seed=20261210)
     out0 = attend_uncapped(chunk, packed=False)
-    out1 = attend_uncapped(chunk, packed=True)
+    out1 = attend_uncapped(chunk, packed=packed, levers=UNCAPPED_LEVERS[levers])
     assert np.isfinite(out0).all()
     np.testing.assert_array_equal(out1, out0)
 

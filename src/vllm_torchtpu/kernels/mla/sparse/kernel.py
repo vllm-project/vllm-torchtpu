@@ -1694,6 +1694,10 @@ DECODE_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "quad", "fxskip", "lrows", 
 # "q128" is not among them: at 32 q heads it slowed the capped-overflow
 # fix-up path by ~5 % for a null gain on the body (t4-mla-mixed probe 05).
 MIXED_KERNEL_V2_LEVERS = ("fxskip", "pair")
+# Body levers of the uncapped non-DCP body (`uncapped_body_levers`): the
+# bitwise-identical `MIXED_BODY_LEVERS` that need neither the capped fix-up
+# nor the in-kernel q rope.
+UNCAPPED_BODY_LEVERS = ("tr", "zu", "pv512", "noinf", "pair")
 # Buckets up to this many tokens keep the plain live body: at 64 tokens the
 # levers measured within noise to +2.5 % (partly filled bucket).
 MIXED_BODY_MAX_SKIP_TOKENS = 64
@@ -2047,13 +2051,16 @@ def _attention_kernel(
     # result is the same. Steps wider than every width run the full body.
     assert not live_widths or group_tab_ref is not None
     assert not row_widths or group_tab_ref is None
-    # Body levers (`body_levers`, live-group mode only; `MIXED_BODY_LEVERS`):
+    # Body levers (`body_levers`; live-group mode, the row-widths body, or the
+    # uncapped non-DCP body; `MIXED_BODY_LEVERS`):
     #   "tr"     unpack the NOPE words with four stride-4 row loads and a 4x4
     #            byte transpose on 32-bit words, then a native bitcast to fp8,
     #            instead of the u8 reshape relayout (same bytes, same layout).
     #   "zu"     zero keys past kv_len on the 32-bit NOPE words (per row) only;
     #            ROPE rows past kv_len are left as gathered -- they reach only
-    #            QK scores that the kv_len mask replaces, while PV reads NOPE.
+    #            QK scores that the kv_len mask replaces, while PV reads NOPE
+    #            ("pv512" with split q; without split q PV's rope columns are
+    #            computed and the caller drops them).
     #   "pv512"  PV contracts against the NOPE columns only (the output keeps
     #            just those), instead of all head_dim columns.
     #   "noinf"  drop the artificial prev_out -> q dependency.
@@ -2073,7 +2080,12 @@ def _attention_kernel(
     #            sublanes, PV with a transposed-LHS contraction; the lse
     #            arrives lane-dense (not bit-exact: reduction order).
     # Every stage-A lever except "xqk" is bitwise-identical.
-    assert not body_levers or group_tab_ref is not None or row_widths
+    assert (
+        not body_levers
+        or group_tab_ref is not None
+        or row_widths
+        or capped_windows is None
+    )
     assert set(body_levers) <= set(MIXED_BODY_LEVERS) | {
         "nofill",
         "quad",
@@ -4168,6 +4180,7 @@ def prepare_outputs(
         "mixed_fused_prep",
         "decode_row_widths",
         "decode_body_levers",
+        "uncapped_body_levers",
         "send_world",
         "send_exchange",
         "out_pieces",
@@ -4237,6 +4250,7 @@ def sparse_ragged_paged_attention(
     send_world: int = 0,
     out_pieces: int = 0,
     decode_body_levers: tuple[str, ...] = (),
+    uncapped_body_levers: tuple[str, ...] = (),
     out_pieces_fault: str | None = None,
     out_pieces_gather_first: bool = False,
     send_exchange: tuple | None = None,
@@ -4446,6 +4460,13 @@ def sparse_ragged_paged_attention(
         eight keys per row, and the attention kernel restores the tail in VMEM
         (`native_sc_gather.expand_packed_rope`). Half the gathered rope bytes
         cross HBM; every score is unchanged. Other chunks keep the padded rows.
+      uncapped_body_levers: TPU_SPARSE_MLA_UNCAPPED_BODY. On uncapped
+        non-DCP chunks of more than `small_chunk_tokens` tokens, the
+        attention body's levers (`UNCAPPED_BODY_LEVERS`, see
+        `MIXED_BODY_LEVERS`): the NOPE words zeroed past kv_len in place of
+        the fp8 tile mask, their byte-transpose unpack, a NOPE-only PV, no
+        forced MXU/VPU dependency, two tokens per softmax. Bit for bit the
+        plain body's output.
       gather_window_cache: TPU_PREFILL_GATHER_WINDOW_CACHE. On live-group
         chunks with the fused prep (`mixed_fused_prep`) and no `kv_write`,
         each chunk's gather copies the request's newest
@@ -4688,6 +4709,12 @@ def sparse_ragged_paged_attention(
         )
     if "quad" in decode_body_levers and "pair" in decode_body_levers:
         raise ValueError("decode_body_levers: 'pair' and 'quad' are alternatives")
+    if not set(uncapped_body_levers) <= set(UNCAPPED_BODY_LEVERS):
+        raise ValueError(
+            f"uncapped_body_levers {uncapped_body_levers} not in {UNCAPPED_BODY_LEVERS}"
+        )
+    if "zu" in uncapped_body_levers and "pv512" not in uncapped_body_levers:
+        raise ValueError("uncapped_body_levers: 'zu' needs 'pv512'")
     if "zu" in decode_body_levers and "pv512" not in decode_body_levers:
         # "zu" leaves ROPE rows past kv_len as gathered; only a NOPE-only PV
         # keeps them out of the output.
@@ -5056,6 +5083,11 @@ def sparse_ragged_paged_attention(
             row_levers=(
                 decode_body_levers
                 if group_tab is None and fused_prep and decode_row_widths
+                else uncapped_body_levers
+                if sparsecore_layout
+                and topk_cap is None
+                and not is_dcp_mode
+                and uniform_chunk > small_chunk_tokens
                 else ()
             ),
             q_rope_table=q_rope_table,
@@ -5786,8 +5818,13 @@ def sparse_attention_chunk(
             turboquant_pipeline=turboquant and turboquant_pipeline,
             turboquant_fuse_qk=turboquant and turboquant_fuse_qk,
         )
-        if live_views is None and row_levers and row_widths and capped_windows:
-            # Decode body levers on the row-widths body.
+        if (
+            live_views is None
+            and row_levers
+            and (row_widths if capped_windows else not is_dcp_mode)
+        ):
+            # Decode body levers on the row-widths body, or the uncapped
+            # non-DCP body's levers.
             kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
         if live_views is not None:
             group_body = functools.partial(
@@ -6028,6 +6065,9 @@ def sparse_attention_chunk(
         small_chunk_tokens,
         small_chunk_batch_size,
     )
+    if kernel_batch_size % 2 and capped_windows is None:
+        # "pair" stacks a grid step's tokens two by two.
+        row_levers = tuple(v for v in row_levers if v != "pair")
     assert chunk_size % kernel_batch_size == 0
     # The kernel grid walks [start_pos, batch_end) in `kernel_batch_size`
     # steps, so `batch_end - start_pos` MUST be a multiple of
