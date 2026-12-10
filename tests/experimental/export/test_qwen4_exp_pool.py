@@ -556,3 +556,63 @@ def test_apply_default_mk_env_does_not_trigger_overlap_fp8_validation_error(
     assert envs.TPU_ATTN_MOE_OVERLAP is False
     assert envs.TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER is False
     assert qwen3_5_patch.maybe_patch_qwen3_5_attn_moe_overlap(None) is None
+
+
+def test_qwen4_exp_registers_and_rebinds_module_rank_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from vllm_torchtpu.experimental.export import (
+        api,
+        checkpoint,
+        qwen4_exp_adapter,
+    )
+
+    mod_name = "vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter"
+    fake_mod = ModuleType(mod_name)
+    rank_tensor = torch.tensor([[3]], dtype=torch.int32)
+    fake_mod._RANK_BUFFER = rank_tensor  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod_name, fake_mod)
+
+    class Qwen4ExpForCausalLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.hc_count = 4
+            self.model.layers = torch.nn.ModuleList([])
+
+    model = Qwen4ExpForCausalLM()
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="qwen3.8-flash-test",
+        num_partitions=8,
+        hidden_size=8,
+        vocab_size=16,
+        num_layers=1,
+        block_size=128,
+        num_blocks=64,
+        max_num_seqs=8,
+        max_model_len=1024,
+        token_buckets=(4,),
+        req_buckets=(8,),
+    )
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        model, cfg, SimpleNamespace(), enable_megakernel=False
+    )
+
+    local = checkpoint.local_tensors(adapter.model)
+    rank_names = [k for k, v in local.items() if v is rank_tensor]
+    assert len(rank_names) == 1
+    buf_name = rank_names[0]
+
+    params = adapter.abstract_params()
+    assert buf_name in params
+    assert params[buf_name].shape == (1, 1)
+    assert params[buf_name].dtype == "i32"
+    assert params[buf_name].sharding == ["model", None]
+
+    placeholder = torch.zeros((1, 1), dtype=torch.int32)
+    with qwen4_exp_adapter._bind_all_weights(adapter.model, {buf_name: placeholder}):
+        assert fake_mod._RANK_BUFFER is placeholder
+    assert fake_mod._RANK_BUFFER is rank_tensor
