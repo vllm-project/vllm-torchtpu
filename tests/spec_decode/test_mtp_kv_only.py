@@ -484,6 +484,55 @@ class _ToyKvOnly:
         self.world.kv_only_rows_seen.append(len(placed))
         return hidden_states, hidden_states * FUSE
 
+    def cache_layer_names(self):
+        return DRAFT_LAYER, DRAFT_LAYER
+
+
+class _ToyFoldDraft:
+    """The fused draft with the KV-only pass inside (`kv_rows`): under the
+    pass-2 metadata of the forward context it writes every row with the rows
+    metadata it is handed, fuses them, gathers the drafting rows and runs the
+    steps of the fused rows program."""
+
+    def __init__(self, world, proposer, num_steps):
+        self.world = world
+        self.steps = _ToyFusedDraft(world, proposer, num_steps, from_fusion=True)
+        self.calls = 0
+
+    def __call__(
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        seq_lens,
+        *,
+        gather_indices,
+        rows_seq_lens,
+        rows_query_start_loc,
+        rows_idx_seq_lens,
+        rows_idx_query_start_loc,
+    ):
+        self.calls += 1
+        step_md = self.world.md
+        self.world.md = {
+            name: dataclasses.replace(
+                md, seq_lens=rows_seq_lens, query_start_loc=rows_query_start_loc
+            )
+            for name, md in step_md.items()
+        }
+        try:
+            placed = self.world.write(input_ids, positions, hidden_states)
+        finally:
+            self.world.md = step_md
+        self.world.kv_only_rows_seen.append(len(placed))
+        fused = hidden_states * FUSE
+        return self.steps(
+            input_ids.index_select(0, gather_indices),
+            positions.index_select(0, gather_indices),
+            fused.index_select(0, gather_indices),
+            seq_lens,
+        )
+
 
 class _Req:
     def __init__(self, tokens, num_computed):
@@ -644,6 +693,9 @@ def _run(
     fused_rows: bool = False,
     mk_trim: bool = False,
     own_paddings: bool = True,
+    fold: bool = False,
+    fold_warm: bool = False,
+    fold_sizes: frozenset = frozenset({4}),
 ):
     import torch._dynamo
 
@@ -728,6 +780,14 @@ def _run(
         proposer._mtp_fused_draft_rows = fused_rows_program
         proposer._mtp_fused_draft_rows_warm = False
         proposer._mtp_fused_rows_on = fused_rows
+    fold_program = _ToyFoldDraft(world, proposer, K)
+    proposer._mtp_fused_draft_fold = {}
+    proposer._mtp_fused_draft_fold_warm = set()
+    if fold:
+        # Chunk 0 (16 rows, 3 requests at p = 4) has a fold program.
+        proposer._mtp_fused_draft_fold = {16: (fold_program, fold_sizes)}
+        if fold_warm:
+            proposer._mtp_fused_draft_fold_warm = {16}
 
     @contextlib.contextmanager
     def fake_forward_context(attn_metadata, *_a, **_k):
@@ -748,6 +808,7 @@ def _run(
         fused_calls=fused_loop.calls,
         fused_draft_calls=fused_draft_program.calls,
         fused_rows_calls=fused_rows_program.calls,
+        fold_calls=fold_program.calls,
     )
 
 
@@ -985,3 +1046,127 @@ def test_draft_row_paddings():
     assert proposer._draft_row_paddings() == [32, 64, 128]
     proposer.runner._mk_engine = SimpleNamespace()
     assert proposer._draft_row_paddings() == [32, 64, 128]
+
+
+@pytest.mark.parametrize("fold_warm", [False, True], ids=["first", "warm"])
+@pytest.mark.parametrize("num_chunks", [1, 2])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_fold_matches_the_single_pass(monkeypatch, mode, num_chunks, fold_warm):
+    """A two-pass chunk drafted by the fold program (KV-only pass, gather and
+    steps 0..K-1 in one call) drafts and writes what the single full pass
+    does. Its first call also runs the split programs once, so a chunk the
+    fold does not take finds them traced; after that only the fold runs."""
+    opts = dict(mode=mode, num_chunks=num_chunks)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    new = _run(
+        monkeypatch,
+        two_pass=True,
+        fused_draft=True,
+        fused_rows=True,
+        fold=True,
+        fold_warm=fold_warm,
+        **opts,
+    )
+    if fold_warm:
+        assert new.fold_calls == 1
+        assert new.kv_only_calls == 0 and new.fused_rows_calls == 0
+        assert new.world.kv_only_rows_seen == [15]
+    else:
+        # Split once (KV-only, rows program traced then compiled), then the
+        # fold traced then compiled.
+        assert new.fold_calls == 2
+        assert new.kv_only_calls == 1 and new.fused_rows_calls == 2
+        assert new.world.kv_only_rows_seen == [15, 15, 15]
+    assert new.fused_draft_calls == 0
+    assert new.drafts == ref.drafts
+    assert torch.equal(new.world.kv, ref.world.kv)
+    assert torch.equal(new.world.idx, ref.world.idx)
+    num_last = len(_CHUNK0 if num_chunks == 1 else _CHUNK1)
+    assert torch.equal(new.world.topk_buf[:num_last], ref.world.topk_buf[:num_last])
+
+
+def test_fold_control_pass2_metadata_misplaces_the_rows(monkeypatch):
+    """Fault injection: a fold that writes the rows with the forward context's
+    metadata (pass 2's, one query per request) instead of the rows metadata
+    it is handed places them wrongly, which the toy's metadata check refuses,
+    so the equality above rests on the proposer passing the target's step-0
+    seq_lens and query_start_loc."""
+    real_call = _ToyFoldDraft.__call__
+
+    def context_md(self, input_ids, positions, hidden_states, seq_lens, **kw):
+        (md,) = {id(m): m for m in self.world.md.values()}.values()
+        kw["rows_seq_lens"] = md.seq_lens
+        kw["rows_query_start_loc"] = md.query_start_loc
+        return real_call(self, input_ids, positions, hidden_states, seq_lens, **kw)
+
+    monkeypatch.setattr(_ToyFoldDraft, "__call__", context_md)
+    with pytest.raises(AssertionError):
+        _run(
+            monkeypatch,
+            two_pass=True,
+            fused_draft=True,
+            fused_rows=True,
+            fold=True,
+            fold_warm=True,
+            mode="sync",
+            num_chunks=1,
+        )
+
+
+def test_fold_off_or_other_shapes_run_the_split_programs(monkeypatch):
+    """`_mtp_fused_fold_on` False (a bench arm), or a chunk whose p has no
+    fold program at its T, runs the KV-only and fused rows programs."""
+    opts = dict(mode="sync", num_chunks=1)
+    ref = _run(monkeypatch, two_pass=False, **opts)
+    monkeypatch.setattr(e3.Eagle3Proposer, "_mtp_fused_fold_on", False)
+    off = _run(
+        monkeypatch, two_pass=True, fused_draft=True, fused_rows=True, fold=True, **opts
+    )
+    monkeypatch.setattr(e3.Eagle3Proposer, "_mtp_fused_fold_on", True)
+    assert off.fold_calls == 0 and off.kv_only_calls == 1
+    assert off.fused_rows_calls == 2
+    assert off.drafts == ref.drafts
+    other = _run(
+        monkeypatch,
+        two_pass=True,
+        fused_draft=True,
+        fused_rows=True,
+        fold=True,
+        fold_sizes=frozenset({8}),
+        **opts,
+    )
+    assert other.fold_calls == 0 and other.kv_only_calls == 1
+    assert other.drafts == ref.drafts
+
+
+def test_fused_draft_fold_pairs():
+    """Decode-only steps: R requests verify R * (K + 1) rows (padded to a
+    token bucket T) and draft on `_loop_bucket(R)` rows; only T above the
+    largest loop bucket takes the two-pass step 0."""
+    proposer = _make_proposer()
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[16, 32, 64, 128],
+        _mk_engine=SimpleNamespace(dropped_paddings=[4, 8]),
+        max_num_reqs=16,
+        num_reqs_paddings=[16],
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+    )
+    proposer._dp_lockstep_sharded = lambda: False
+    proposer._mtp_kv_only_min_tokens = proposer._max_loop_bucket() + 1
+    assert proposer._mtp_kv_only_min_tokens == 17
+    loop_sizes = proposer._loop_bucket_sizes()
+    assert loop_sizes == [4, 8, 16]
+    # R 1..4: T 16, below the gate; R 5..8: T 32 at p 8; R 9..16: T 64 at p 16.
+    assert proposer._fused_draft_fold_pairs(loop_sizes) == {32: {8}, 64: {16}}
+    # The 32-row megakernel key: every step pads to 32, p follows R.
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[32, 64, 128],
+        _mk_engine=SimpleNamespace(dropped_paddings=[1, 2, 4, 8, 16]),
+        max_num_reqs=8,
+        num_reqs_paddings=[8],
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+    )
+    proposer._mtp_kv_only_min_tokens = proposer._max_loop_bucket() + 1
+    loop_sizes = proposer._loop_bucket_sizes()
+    assert proposer._fused_draft_fold_pairs(loop_sizes) == {32: {1, 2, 4, 8}}

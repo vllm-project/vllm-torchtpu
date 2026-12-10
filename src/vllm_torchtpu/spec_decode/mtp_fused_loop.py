@@ -49,6 +49,14 @@ step 0, whose indexer writes the chunk's top-k rows to the front of the table,
 on for steps 1..K-1, which read those rows in the same program. No save,
 restore or install of the rows is needed.
 
+With ``kv_rows`` (the KV-only pass's writer, ``mtp_kv_only._KvOnlyWriteOp``)
+the program also runs the KV-only pass: it fuses every row of the chunk, writes
+their MLA KV and indexer-K entries with the chunk's own step-0 metadata, and
+gathers the drafting rows of the fused rows itself, so a two-pass chunk drafts
+in one dispatch from its step-0 inputs. Its row count T is a static shape (the
+loop bucket p, from ``gather_indices``, is the one dynamic dim), so one program
+is built per T.
+
 This lives outside eagle3.py because that module uses postponed annotations,
 which ``support_torch_compile`` cannot read.
 """
@@ -82,6 +90,10 @@ class MtpDraftModel(Protocol):
 # be handed a program built for the wrong row count.
 SHARED_TOPK_DYNAMIC_ARG_DIMS = {"shared_topk_indices": 0}
 
+# With `kv_rows` the step-0 inputs hold all T rows of the chunk, a static shape
+# per program; the [p] gather indices carry the loop bucket.
+KV_ROWS_DYNAMIC_ARG_DIMS = {"gather_indices": 0}
+
 
 class _MtpFusedLoop(nn.Module):
     def __init__(
@@ -95,6 +107,7 @@ class _MtpFusedLoop(nn.Module):
         first_step: int = 1,
         index_share: bool = False,
         step0_from_fusion: bool = False,
+        kv_rows: Any = None,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
@@ -110,12 +123,11 @@ class _MtpFusedLoop(nn.Module):
         # first_step 0: `hidden_states` is step 0's layer input, which the
         # KV-only pass fused (mtp_kv_only.mtp_layer_fusion), so step 0 starts
         # at the decoder layer and skips the embedding and eh_proj.
-        self.step0_from_fusion = step0_from_fusion
-        # TPU_SAMPLER_VOCAB_PARALLEL: set (before the first call traces) when
-        # the draft's compute_logits returns this rank's logit shard; the
-        # step's token is then `vocab_parallel_argmax` of it, as in
-        # Eagle3Proposer._draft_propose_token. None: plain argmax.
-        self.vocab_parallel_argmax = None
+        self.step0_from_fusion = step0_from_fusion or kv_rows is not None
+        # The KV-only pass's writer, run in this program on every row before
+        # step 0 (see the module docstring). A plain attribute: the KV-only
+        # model owns it.
+        self.kv_rows = kv_rows
         # IndexShare only: the draft's top-k table -- the very tensor its MLA
         # layer reads while skip_topk is set. A plain attribute, not a
         # registered buffer: the draft owns it, and this module must not
@@ -138,16 +150,52 @@ class _MtpFusedLoop(nn.Module):
         shared_topk_indices: torch.Tensor | None = None,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        gather_indices: torch.Tensor | None = None,
+        rows_seq_lens: torch.Tensor | None = None,
+        rows_query_start_loc: torch.Tensor | None = None,
+        rows_idx_seq_lens: torch.Tensor | None = None,
+        rows_idx_query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """`positions` and `seq_lens` are those of step `first_step`.
         `shared_topk_indices` is the chunk's compacted step-0 top-k rows,
         [p, index_topk]; it is required exactly when the program was built
-        with a top-k buffer. Returns one [p] int32 draft token per step."""
+        with a top-k buffer. Returns one [p] int32 draft token per step.
+
+        With `kv_rows`, `input_ids`, `positions` and `hidden_states` are the
+        chunk's T step-0 rows, `gather_indices` [p] picks the drafting row of
+        each request, and the four `rows_*` tensors are the step-0 seq_lens
+        and query_start_loc of the MLA layer and of the indexer cache, which
+        the KV write uses; `seq_lens` stays step 0's one-query-per-request
+        seq_lens."""
         if (shared_topk_indices is None) != (self.topk_indices_buffer is None):
             raise ValueError(
                 "shared_topk_indices must be passed exactly when the fused MTP "
                 "loop was built with a topk_indices_buffer (IndexShare)."
             )
+        if self.kv_rows is not None:
+            assert gather_indices is not None
+            assert rows_seq_lens is not None and rows_query_start_loc is not None
+            assert rows_idx_seq_lens is not None
+            assert rows_idx_query_start_loc is not None
+            from vllm_torchtpu.spec_decode.mtp_kv_only import mtp_layer_fusion
+
+            layer, fused = mtp_layer_fusion(
+                self.mtp, input_ids, positions, hidden_states
+            )
+            self.kv_rows(
+                positions,
+                layer.mtp_block.input_layernorm(fused),
+                (
+                    rows_seq_lens,
+                    rows_query_start_loc,
+                    rows_idx_seq_lens,
+                    rows_idx_query_start_loc,
+                ),
+            )
+            positions = torch.index_select(
+                positions, positions.ndim - 1, gather_indices
+            )
+            hidden_states = torch.index_select(fused, 0, gather_indices)
         tokens = []
         for i in range(self.num_steps):
             step = self.first_step + i
@@ -183,15 +231,12 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            logits = self.mtp.compute_logits(last_hidden)
-            if self.vocab_parallel_argmax is not None:
-                from vllm_torchtpu.spec_decode.utils import vocab_parallel_argmax
+            # The draft's own logit shard decides the reduction
+            # (TPU_SAMPLER_VOCAB_PARALLEL), as in every draft argmax.
+            from vllm_torchtpu.spec_decode.utils import draft_token_argmax
 
-                input_ids = vocab_parallel_argmax(
-                    logits, self.vocab_parallel_argmax
-                ).clone()
-            else:
-                input_ids = logits.argmax(dim=-1).to(torch.int32).clone()
+            logits = self.mtp.compute_logits(last_hidden)
+            input_ids = draft_token_argmax(self.mtp, logits).clone()
             tokens.append(input_ids)
         return tuple(tokens)
 
@@ -207,6 +252,7 @@ def build_mtp_fused_loop(
     first_step: int = 1,
     index_share: bool = False,
     step0_from_fusion: bool = False,
+    kv_rows: Any = None,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
@@ -214,8 +260,12 @@ def build_mtp_fused_loop(
     program also takes the chunk's top-k rows, dynamic on the same dim. With
     `first_step` 0 it starts at draft step 0 (`index_share`: the draft's
     attention toggles skip_topk per step; `step0_from_fusion`: step 0 takes
-    the KV-only pass's fused rows as its layer input)."""
+    the KV-only pass's fused rows as its layer input; `kv_rows`: the program
+    runs the KV-only pass too, and only `gather_indices` is dynamic)."""
     dims = dict(dynamic_arg_dims)
+    if kv_rows is not None:
+        # T stays static; the loop bucket p comes from the gather indices.
+        dims = dict(KV_ROWS_DYNAMIC_ARG_DIMS)
     if topk_indices_buffer is not None:
         dims.update(SHARED_TOPK_DYNAMIC_ARG_DIMS)
     cls = support_torch_compile(dynamic_arg_dims=dims)(
@@ -230,4 +280,5 @@ def build_mtp_fused_loop(
         first_step=first_step,
         index_share=index_share,
         step0_from_fusion=step0_from_fusion,
+        kv_rows=kv_rows,
     )

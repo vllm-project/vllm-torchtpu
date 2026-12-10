@@ -52,13 +52,12 @@ from vllm_torchtpu.spec_decode.utils import (
     _force_draft_tp1,
     disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
+    draft_token_argmax,
     install_vocab_parallel_draft_argmax,
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
     shard_draft_eh_proj,
-    vocab_parallel_argmax,
-    with_device_vocab_start,
 )
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
@@ -269,11 +268,14 @@ class Eagle3Proposer:
 
     # Read at every propose. A bench arm turns one off to time, on the same
     # requests, the separate draft programs (`_mtp_fused_draft_on`), the fused
-    # draft program fusing its rows again (`_mtp_fused_rows_on`), or the
-    # drafter's rows padded to the runner's paddings alone, i.e. the decode
-    # megakernel's buckets (`_draft_own_paddings_on`, `_draft_row_paddings`).
+    # draft program fusing its rows again (`_mtp_fused_rows_on`), the KV-only
+    # pass as its own program ahead of the fused draft (`_mtp_fused_fold_on`),
+    # or the drafter's rows padded to the runner's paddings alone, i.e. the
+    # decode megakernel's buckets (`_draft_own_paddings_on`,
+    # `_draft_row_paddings`).
     _mtp_fused_draft_on = True
     _mtp_fused_rows_on = True
+    _mtp_fused_fold_on = True
     _draft_own_paddings_on = True
 
     def __init__(
@@ -374,6 +376,13 @@ class Eagle3Proposer:
         # fused (embedding and eh_proj not run again), and whether it has run.
         self._mtp_fused_draft_rows: torch.nn.Module | None = None
         self._mtp_fused_draft_rows_warm = False
+        # The fused draft that runs the KV-only pass too, one program per
+        # step-0 row count T (`_build_mtp_fused_draft`): T -> (program, the
+        # loop buckets p it takes at that T), and the T whose program has run.
+        self._mtp_fused_draft_fold: dict[
+            int, tuple[torch.nn.Module, frozenset[int]]
+        ] = {}
+        self._mtp_fused_draft_fold_warm: set[int] = set()
         self._int32_scalar_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         self._loop_attn_inputs_cache: dict[
             tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
@@ -494,30 +503,15 @@ class Eagle3Proposer:
             and (self._mtp_fused_loop is None or self._mtp_fused_indexshare)
             and getattr(self.draft_model, "draft_id_to_target_id", None) is None
         ):
+            # Before any draft program's first call: they trace lazily. The
+            # shard offset is recorded as a device tensor, not a Python int:
+            # an int is baked into the graph, so every rank would trace its
+            # own program and peer replay (TPU_PRECOMPILE_PEER_REPLAY) would
+            # refuse every other rank's artifact.
             self._vocab_parallel_argmax = install_vocab_parallel_draft_argmax(
-                self.draft_model
+                self.draft_model, self.runner.device
             )
             logger.info("Draft vocab-parallel argmax: %s", self._vocab_parallel_argmax)
-            if (
-                self._mtp_fused_loop is not None
-                and self._vocab_parallel_argmax is not None
-            ):
-                # Before its first call: the program traces lazily. The shard
-                # offset goes in as a device tensor, not a Python int: an int
-                # is baked into the graph, so every rank traced its own
-                # program and peer replay (TPU_PRECOMPILE_PEER_REPLAY) refused
-                # every other rank's artifact -- each rank compiled every
-                # bucket itself.
-                # pyrefly: ignore[bad-argument-type]
-                self._mtp_fused_loop.vocab_parallel_argmax = with_device_vocab_start(
-                    self._vocab_parallel_argmax, self.runner.device
-                )
-                for program in (self._mtp_fused_draft, self._mtp_fused_draft_rows):
-                    if program is not None:
-                        # pyrefly: ignore[bad-argument-type]
-                        program.vocab_parallel_argmax = (
-                            self._mtp_fused_loop.vocab_parallel_argmax
-                        )
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -1096,11 +1090,16 @@ class Eagle3Proposer:
         Built only where both programs it replaces are: the fused loop and the
         KV-only pass. A second program of the same kind starts step 0 from the
         rows pass 1 fused (`step0_from_fusion`), so the drafting rows' embedding
-        and eh_proj, with their two all-reduces, run once.
+        and eh_proj, with their two all-reduces, run once. For the (T, p) of
+        decode-only steps a third kind (`kv_rows`, one program per T) runs
+        the KV-only pass in the same program, so such a chunk drafts in one
+        dispatch (`_fused_draft_fold_pairs`).
         """
         self._mtp_fused_draft = None
         self._mtp_fused_draft_rows = None
         self._mtp_fused_draft_sizes = None
+        self._mtp_fused_draft_fold = {}
+        self._mtp_fused_draft_fold_warm = set()
         if self._mtp_fused_loop is None or self._mtp_kv_only_model is None:
             return
         assert self.draft_model is not None
@@ -1146,6 +1145,24 @@ class Eagle3Proposer:
                     index_share=indexshare,
                     step0_from_fusion=True,
                 )
+                fold: dict[int, tuple[torch.nn.Module, frozenset[int]]] = {}
+                for T, sizes in self._fused_draft_fold_pairs(loop_sizes).items():
+                    fold_compilation_config = copy.copy(fused_compilation_config)
+                    fold_compilation_config.compile_sizes = sorted(sizes)
+                    fold_vllm_config = copy.copy(fused_vllm_config)
+                    fold_vllm_config.compilation_config = fold_compilation_config
+                    with set_current_vllm_config(fold_vllm_config):
+                        program = build_mtp_fused_loop(
+                            vllm_config=fold_vllm_config,
+                            prefix=f"mtp_fused_draft_fold_t{T}_{suffix}",
+                            mtp=self.draft_model,
+                            num_steps=K,
+                            dynamic_arg_dims=draft_dims,
+                            first_step=0,
+                            index_share=indexshare,
+                            kv_rows=self._mtp_kv_only_model._write,
+                        )
+                    fold[T] = (program, frozenset(sizes))
         except Exception:
             logger.warning(
                 "Could not build the fused MTP draft program; a two-pass step 0 "
@@ -1155,14 +1172,44 @@ class Eagle3Proposer:
             self._mtp_fused_draft = None
             self._mtp_fused_draft_rows = None
             return
+        self._mtp_fused_draft_fold = fold
         self._mtp_fused_draft_warm = False
         self._mtp_fused_draft_rows_warm = False
         self._mtp_fused_draft_sizes = frozenset(loop_sizes)
         logger.info(
             "Applied TPU patch: MtpFusedDraft - a two-pass chunk's draft steps "
-            "0..%d and their LM heads run as one compiled program.",
+            "0..%d and their LM heads run as one compiled program; with the "
+            "KV-only pass inside at step-0 rows T -> loop buckets p %s.",
             K - 1,
+            {T: sorted(sizes) for T, (_, sizes) in sorted(fold.items())},
         )
+
+    def _fused_draft_fold_pairs(self, loop_sizes: list[int]) -> dict[int, set[int]]:
+        """The step-0 row counts T of decode-only two-pass steps, each with
+        the loop buckets p it pairs with: R requests verify R * (K + 1) rows,
+        padded to a token bucket, and draft on `_loop_bucket(R)` rows. Both
+        grow with R, so the pairs are few, and the spec-decode warmup visits
+        every one of them (`_spec_warmup_bucket_grid`). A chunk at any other
+        (T, p) runs the KV-only pass as its own program."""
+        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+        runner = self.runner
+        K = self.speculative_config.num_speculative_tokens
+        paddings = runner.num_tokens_paddings
+        max_reqs = min(
+            int(runner.scheduler_config.max_num_seqs), int(runner.max_num_reqs)
+        )
+        min_tokens = self._mtp_kv_only_min_tokens
+        pairs: dict[int, set[int]] = {}
+        for num_reqs in range(1, max_reqs + 1):
+            num_tokens = num_reqs * (K + 1)
+            if num_tokens > paddings[-1]:
+                break
+            T = _get_padded_token_len(paddings, num_tokens)
+            p = self._loop_bucket(num_reqs)
+            if min_tokens <= T and p < T and p in loop_sizes:
+                pairs.setdefault(T, set()).add(p)
+        return pairs
 
     def _fused_draft_fits(
         self, chunk: DraftChunkInputs, num_rows: int, is_default_layout: bool
@@ -1194,7 +1241,8 @@ class Eagle3Proposer:
         the fused draft program. Step 0 takes pass 1's fused rows as its
         layer input (`_mtp_fused_draft_rows`), as C's MTP pass fuses the KV
         rows and the drafting rows once; with `_mtp_fused_rows_on` off it
-        fuses its rows again (`_mtp_fused_draft`).
+        fuses its rows again (`_mtp_fused_draft`). At a (T, p) with a fold
+        program (`_mtp_fused_draft_fold`) pass 1 and the gather run inside it.
 
         The program runs under the pass-2 metadata (`_pass2_attn_metadata`,
         step 0's seq_lens) and bumps its seq_lens in place before each later
@@ -1204,7 +1252,6 @@ class Eagle3Proposer:
         """
         assert self._mtp_kv_only_model is not None
         assert self._mtp_fused_draft is not None
-        runner = self.runner
         target_md = self._target_draft_attn_metadata(chunk)
         assert target_md is not None
         loop_inputs = self._chunk_loop_inputs(chunk, num_rejected, chunk_index)
@@ -1215,6 +1262,131 @@ class Eagle3Proposer:
         if len(seq_lens_set) != 1:
             return None
         (seq_lens,) = seq_lens_set.values()
+        num_tokens = input_ids.shape[0]
+        num_rows = gather_indices.shape[0]
+        fold, fold_sizes = self._mtp_fused_draft_fold.get(num_tokens, (None, ()))
+        if (
+            fold is not None
+            and self._mtp_fused_fold_on
+            and self._mtp_fused_rows_on
+            and num_rows in fold_sizes
+        ):
+            if num_tokens not in self._mtp_fused_draft_fold_warm:
+                # Trace the split programs on this shape too: a chunk the fold
+                # does not take still finds them compiled in the warmup. They
+                # write the same entries the fold then writes; seq_lens is put
+                # back because their program advanced it.
+                seq_lens_step0 = seq_lens.clone()
+                self._run_mtp_fused_draft_split(
+                    target_md,
+                    attn_metadata,
+                    seq_lens,
+                    input_ids,
+                    positions,
+                    target_hidden_states,
+                    gather_indices,
+                )
+                seq_lens.copy_(seq_lens_step0)
+            return self._run_mtp_fused_draft_fold(
+                fold,
+                target_md,
+                attn_metadata,
+                seq_lens,
+                input_ids,
+                positions,
+                target_hidden_states,
+                gather_indices,
+            )
+        return self._run_mtp_fused_draft_split(
+            target_md,
+            attn_metadata,
+            seq_lens,
+            input_ids,
+            positions,
+            target_hidden_states,
+            gather_indices,
+        )
+
+    def _run_mtp_fused_draft_fold(
+        self,
+        fold: torch.nn.Module,
+        target_md: dict[str, AttentionMetadata],
+        attn_metadata: dict[str, AttentionMetadata],
+        seq_lens: torch.Tensor,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        gather_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """`_run_mtp_fused_draft` in one program (`kv_rows`): the KV write
+        reads the target's step-0 seq_lens and query_start_loc, passed in,
+        while the steps read the pass-2 metadata of the forward context."""
+        assert self._mtp_kv_only_model is not None
+        runner = self.runner
+        mla_name, idx_name = self._mtp_kv_only_model.cache_layer_names()
+        mla_md, idx_md = target_md[mla_name], target_md[idx_name]
+        num_tokens = input_ids.shape[0]
+        num_rows = gather_indices.shape[0]
+
+        def run(clone: bool) -> tuple[torch.Tensor, ...]:
+            def arg(t: torch.Tensor) -> torch.Tensor:
+                return t.clone() if clone else t
+
+            return fold(
+                arg(input_ids),
+                arg(positions),
+                arg(target_hidden_states),
+                seq_lens,
+                gather_indices=arg(gather_indices),
+                rows_seq_lens=mla_md.seq_lens,
+                rows_query_start_loc=mla_md.query_start_loc,
+                rows_idx_seq_lens=idx_md.seq_lens,
+                rows_idx_query_start_loc=idx_md.query_start_loc,
+            )
+
+        try:
+            with (
+                set_model_tag("eagle_head"),
+                set_forward_context(
+                    attn_metadata,
+                    self.draft_vllm_config,
+                    num_tokens=num_rows,
+                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_rows),
+                ),
+                set_vllm_model_wrapper_context(
+                    mesh=runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+                self._draft_moe_ctx(),
+            ):
+                if num_tokens not in self._mtp_fused_draft_fold_warm:
+                    # The first call traces and compiles; run it again
+                    # compiled. The repeat writes the same KV entries and
+                    # top-k rows; seq_lens is put back because the program
+                    # advanced it.
+                    seq_lens_step0 = seq_lens.clone()
+                    run(clone=True)
+                    seq_lens.copy_(seq_lens_step0)
+                    self._mtp_fused_draft_fold_warm.add(num_tokens)
+                return run(clone=False)
+        finally:
+            # The program leaves skip_topk at its last step's value.
+            self._mtp_set_skip_topk(False)
+
+    def _run_mtp_fused_draft_split(
+        self,
+        target_md: dict[str, AttentionMetadata],
+        attn_metadata: dict[str, AttentionMetadata],
+        seq_lens: torch.Tensor,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        gather_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """`_run_mtp_fused_draft` as the KV-only program, the row gather and
+        the fused draft program."""
+        assert self._mtp_kv_only_model is not None
+        assert self._mtp_fused_draft is not None
+        runner = self.runner
         num_tokens = input_ids.shape[0]
         with (
             set_model_tag("eagle_head"),
@@ -1958,13 +2130,8 @@ class Eagle3Proposer:
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
-            if self._vocab_parallel_argmax is not None:
-                return vocab_parallel_argmax(
-                    self.draft_model.compute_logits(hidden),
-                    self._vocab_parallel_argmax,
-                )
-            return (
-                self.draft_model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
+            return draft_token_argmax(
+                self.draft_model, self.draft_model.compute_logits(hidden)
             )
         draft_id = self.draft_model.logits_processor(
             self.draft_model.lm_head, hidden

@@ -494,6 +494,7 @@ class VocabParallelArgmax:
 
 def install_vocab_parallel_draft_argmax(
     draft_model: torch.nn.Module,
+    device: torch.device | str | None = None,
 ) -> VocabParallelArgmax | None:
     """Make the draft's compute_logits return this rank's logit shard.
 
@@ -502,6 +503,10 @@ def install_vocab_parallel_draft_argmax(
     identity -- the full-logit all-gather -- so `vocab_parallel_argmax` can
     reduce per shard. Only a draft whose logits feed nothing but an argmax may
     take this. Returns None (and changes nothing) when it does not apply.
+
+    The shard is recorded on the draft (`draft_logit_shard`), with its offset
+    as a `device` scalar when `device` is given, and every draft argmax reads
+    it from there (`draft_token_argmax`).
     """
     lp = resolve_draft_logits_processor(draft_model)
     heads = [sh.head for sh in iter_mtp_shared_heads(draft_model)]
@@ -526,12 +531,45 @@ def install_vocab_parallel_draft_argmax(
     slot = None
     if envs.TPU_MTP_ONEHOT_AR:
         slot = rank_slot(int(heads[0].tp_rank), tp_size, heads[0].weight.device)
-    return VocabParallelArgmax(
+    info = VocabParallelArgmax(
         org_vocab_start=int(shard.org_vocab_start_index),
         num_org_local=int(shard.org_vocab_end_index - shard.org_vocab_start_index),
         tp_size=tp_size,
         slot=slot,
     )
+    draft_model._tpu_logit_shard = (
+        info if device is None else with_device_vocab_start(info, device)
+    )
+    return info
+
+
+def draft_logit_shard(draft_model: Any) -> VocabParallelArgmax | None:
+    """This rank's logit shard of a draft whose compute_logits returns one
+    (`install_vocab_parallel_draft_argmax`), else None."""
+    return getattr(draft_model, "_tpu_logit_shard", None)
+
+
+def draft_token_argmax(draft_model: Any, logits: torch.Tensor) -> torch.Tensor:
+    """Each row's greedy draft id (int32) from `draft_model.compute_logits`.
+
+    Logits that are this rank's shard take the vocab-parallel argmax; full
+    logits take the plain argmax. A plain argmax of logits narrower than the
+    draft's vocabulary is refused while the program traces: it would draft the
+    best id of this rank's slice, a different id on every rank.
+    """
+    shard = draft_logit_shard(draft_model)
+    if shard is not None:
+        return vocab_parallel_argmax(logits, shard)
+    lp = resolve_draft_logits_processor(draft_model)
+    vocab = getattr(lp, "org_vocab_size", None)
+    if isinstance(vocab, int) and logits.shape[-1] < vocab:
+        raise RuntimeError(
+            f"draft logits are {logits.shape[-1]} wide against a {vocab}-id "
+            "vocabulary but no logit shard is recorded on the draft: a plain "
+            "argmax would draft each rank's own slice. Shard the logits with "
+            "install_vocab_parallel_draft_argmax, which records the shard."
+        )
+    return logits.argmax(dim=-1).to(torch.int32)
 
 
 def with_device_vocab_start(info: VocabParallelArgmax, device) -> VocabParallelArgmax:
