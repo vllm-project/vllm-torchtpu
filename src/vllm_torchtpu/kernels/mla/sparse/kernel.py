@@ -1849,6 +1849,7 @@ def _attention_kernel(
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
     turboquant_fuse_qk: bool = False,
+    vmem_io: bool = False,
 ):
     rope_scale = k_scale
     _, nope_tokens_per_row = _nope_words_and_packing(
@@ -2210,6 +2211,31 @@ def _attention_kernel(
 
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
     batch_end_seq_idx = batch_start_seq_idx + batch_size - 1
+    # `vmem_io`: q, q_pe and the output are VMEM operands, read and written
+    # in place -- staging them through the bq / bo tiles would copy them
+    # VMEM to VMEM with vector loads and stores, synchronously, every step.
+    assert not vmem_io or (
+        q_hbm_ref.ndim == 3
+        and not send
+        and not preserve_suffix
+        and not turboquant
+        and not (q128 and bq_pe_stage_ref is None and not pe_narrow)
+    )
+
+    def bq_rows(bq_sem_idx):
+        """The step's q rows: [bsz, num_q_heads, head_dim]."""
+        if vmem_io:
+            return q_hbm_ref.at[pl.ds(batch_start_seq_idx, batch_size)]
+        return bq_x2_ref.at[bq_sem_idx]
+
+    def bq_pe_rows(bq_sem_idx):
+        """The step's q_pe rows, as `bq_pe_x2_ref` holds one slot."""
+        if vmem_io:
+            row = batch_start_seq_idx
+            if bq_pe_stage_ref is not None:
+                row = pl.multiple_of(row, 8 * get_dtype_packing(q_pe_hbm_ref.dtype))
+            return q_pe_hbm_ref.at[pl.ds(row, batch_size)]
+        return bq_pe_x2_ref.at[bq_sem_idx]
 
     def get_batch_max_kv_len(seq_idx_start):
         max_kv = jnp.int32(0)
@@ -2546,40 +2572,42 @@ def _attention_kernel(
                 if bq_stage_ref is not None
                 else seq_idx_start
             )
-            _async_copy(
-                q_hbm_ref.at[pl.ds(q_row, batch_size)],
-                bq_vmem_ref,
-                sem,
-                wait,
-            )
-            if split_q and bq_pe_stage_ref is None and (q128 or pe_narrow):
-                # "q128": only lanes 128:256 of the raw head, the lanes
-                # `load_bq` reads, into the 128-lane q_pe buffer.
+            # `vmem_io`: q and q_pe are read in place (`bq_rows`, `bq_pe_rows`).
+            if not vmem_io:
                 _async_copy(
-                    q_pe_hbm_ref.at[
-                        pl.ds(seq_idx_start, batch_size),
-                        :,
-                        pl.ds(q_pe_hbm_ref.shape[-1] - 128, 128),
-                    ],
-                    bq_pe_x2_ref.at[bq_sem_idx, :],
+                    q_hbm_ref.at[pl.ds(q_row, batch_size)],
+                    bq_vmem_ref,
                     sem,
                     wait,
                 )
-            elif split_q:
-                # Same semaphore; the waits below mirror both starts.
-                pe_row = (
-                    pl.multiple_of(
-                        seq_idx_start, 8 * get_dtype_packing(bq_pe_stage_ref.dtype)
+                if split_q and bq_pe_stage_ref is None and (q128 or pe_narrow):
+                    # "q128": only lanes 128:256 of the raw head, the lanes
+                    # `load_bq` reads, into the 128-lane q_pe buffer.
+                    _async_copy(
+                        q_pe_hbm_ref.at[
+                            pl.ds(seq_idx_start, batch_size),
+                            :,
+                            pl.ds(q_pe_hbm_ref.shape[-1] - 128, 128),
+                        ],
+                        bq_pe_x2_ref.at[bq_sem_idx, :],
+                        sem,
+                        wait,
                     )
-                    if bq_pe_stage_ref is not None
-                    else seq_idx_start
-                )
-                _async_copy(
-                    q_pe_hbm_ref.at[pl.ds(pe_row, batch_size)],
-                    bq_pe_x2_ref.at[bq_sem_idx, :],
-                    sem,
-                    wait,
-                )
+                elif split_q:
+                    # Same semaphore; the waits below mirror both starts.
+                    pe_row = (
+                        pl.multiple_of(
+                            seq_idx_start, 8 * get_dtype_packing(bq_pe_stage_ref.dtype)
+                        )
+                        if bq_pe_stage_ref is not None
+                        else seq_idx_start
+                    )
+                    _async_copy(
+                        q_pe_hbm_ref.at[pl.ds(pe_row, batch_size)],
+                        bq_pe_x2_ref.at[bq_sem_idx, :],
+                        sem,
+                        wait,
+                    )
             if q_rope:
                 _async_copy(
                     tab_hbm_ref.at[pl.ds(seq_idx_start, batch_size)],
@@ -2588,8 +2616,9 @@ def _attention_kernel(
                     wait,
                 )
         else:
-            _async_copy(src=bq_vmem_ref, dst=bq_vmem_ref, sem=sem, wait=True)
-            if split_q:
+            if not vmem_io:
+                _async_copy(src=bq_vmem_ref, dst=bq_vmem_ref, sem=sem, wait=True)
+            if split_q and not vmem_io:
                 bq_pe_vmem_ref = bq_pe_x2_ref.at[bq_sem_idx, :]
                 _async_copy(src=bq_pe_vmem_ref, dst=bq_pe_vmem_ref, sem=sem, wait=True)
             if q_rope:
@@ -2599,8 +2628,10 @@ def _attention_kernel(
                 )
 
     def _send_bo_batch(seq_idx_start, bo_sem_idx, *, wait=False):
-        if xchg and not xchg_steps:
-            return  # The slabs leave by the exchange's remote pushes.
+        if (xchg and not xchg_steps) or vmem_io:
+            # The slabs leave by the exchange's remote pushes; `vmem_io` stores
+            # the output in place.
+            return
         sem = sems.at[2, bo_sem_idx]
         vmem_ref = bo_x2_ref.at[bo_sem_idx, :]
 
@@ -2725,14 +2756,14 @@ def _attention_kernel(
             if bq_pe_stage_ref is not None:
                 raw = bq_pe_stage_ref.at[batch_idx][...]
             elif q128 or pe_narrow:
-                raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
+                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
             else:
-                raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][:, 128:Q_ROPE_HEAD_DIM]
+                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][:, 128:Q_ROPE_HEAD_DIM]
             tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
             return rope_q_block(raw, tab, fault)
         if bq_pe_stage_ref is not None:
             return bq_pe_stage_ref.at[batch_idx][...]
-        q_pe_raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
+        q_pe_raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
         if q_pe_raw.shape[-1] < 128:
             return jnp.pad(q_pe_raw, ((0, 0), (0, 128 - q_pe_raw.shape[-1])))
         return q_pe_raw[:, :128]
@@ -2741,7 +2772,7 @@ def _attention_kernel(
         q = (
             bq_stage_ref.at[batch_idx][...]
             if bq_stage_ref is not None
-            else bq_x2_ref.at[bq_sem_idx, batch_idx][...]
+            else bq_rows(bq_sem_idx).at[batch_idx][...]
         )
         if q_rope:
             # The caller's rope + concat + zero pad, rebuilt in VMEM: lanes
@@ -2749,9 +2780,9 @@ def _attention_kernel(
             if bq_pe_stage_ref is not None:
                 raw = bq_pe_stage_ref.at[batch_idx][...]
             elif q128 or pe_narrow:
-                raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
+                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
             else:
-                raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][:, 128:Q_ROPE_HEAD_DIM]
+                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][:, 128:Q_ROPE_HEAD_DIM]
             tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
             q = jnp.concatenate([q, rope_q_block(raw, tab, fault)], -1)
         elif split_q:
@@ -2759,7 +2790,7 @@ def _attention_kernel(
             pe = (
                 bq_pe_stage_ref.at[batch_idx][...]
                 if bq_pe_stage_ref is not None
-                else bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
+                else bq_pe_rows(bq_sem_idx).at[batch_idx][...]
             )
             q = jnp.concatenate([q, pe], -1)
             if q.shape[-1] < head_dim:
@@ -2768,6 +2799,10 @@ def _attention_kernel(
 
     def store_out(bo_sem_idx, batch_idx, out):
         """Stores one token's [num_q_heads, >= o_dim] output into the bo tile."""
+        if vmem_io:
+            row = batch_start_seq_idx - out_row_offset + batch_idx
+            o_hbm_ref.at[row][...] = out[:, :o_dim]
+            return
         if not send:
             bo_x2_ref.at[bo_sem_idx, batch_idx][...] = out[:, :o_dim]
             return
@@ -3613,14 +3648,11 @@ def _attention_kernel(
             )
             pe_stride = bq_pe_x2_ref.shape[-1] // num_q_heads
             pe_off = pe_stride - 128
+            pe_rows = bq_pe_rows(bi_sem_idx)
             for h0 in range(0, num_q_heads, pe_head_step):
                 raw_htd = jnp.stack(
                     [
-                        bq_pe_x2_ref[
-                            bi_sem_idx,
-                            :,
-                            h * pe_stride + pe_off : (h + 1) * pe_stride,
-                        ]
+                        pe_rows[:, h * pe_stride + pe_off : (h + 1) * pe_stride]
                         for h in range(h0, h0 + pe_head_step)
                     ]
                 )
@@ -5738,6 +5770,33 @@ def sparse_attention_chunk(
                 q_pe_flat = True
             else:
                 q_pe_arg = q_pe_arg.reshape(q_arg.shape[0], num_q_heads, pe_stride)
+        # out_vmem + q_vmem: q, q_pe and the output are VMEM operands that the
+        # kernel reads and writes in place (see `_attention_kernel`).
+        vmem_io = bool(
+            out_vmem
+            and q_vmem
+            and q_arg.ndim == 3
+            and not send_world
+            and send_exchange is None
+            and not preserve_suffix
+            and out_piece is None
+            and not turboquant
+            # "q128" narrows a raw 256-lane q_pe through the staging tile.
+            and not (
+                "q128" in stage_levers
+                and split_q
+                and q_pe_arg.ndim == 3
+                and q_pe_arg.shape[-1] != 128
+            )
+        )
+        if vmem_io:
+            in_specs[0] = pl.BlockSpec(memory_space=pltpu.VMEM)  # q
+            if split_q:
+                in_specs[3] = pl.BlockSpec(memory_space=pltpu.VMEM)  # q_pe
+            if return_lse:
+                out_specs[0] = pl.BlockSpec(memory_space=pltpu.VMEM)  # o
+            else:
+                out_specs = pl.BlockSpec(memory_space=pltpu.VMEM)
         if split_q:
             # q_pe double buffer; the last scratch ref (but for bq_stage_ref / "pair").
             # "q128": only the 128 lanes `load_bq` reads.
@@ -5853,6 +5912,7 @@ def sparse_attention_chunk(
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
             turboquant_fuse_qk=turboquant and turboquant_fuse_qk,
+            vmem_io=vmem_io,
         )
         if live_views is None and row_levers and row_widths and capped_windows:
             # Decode body levers on the row-widths body.
@@ -5896,8 +5956,9 @@ def sparse_attention_chunk(
         piece_aliases = {lse_operand: 1}
         if out_carried is not None:
             piece_aliases[lse_operand + 1] = 0
-        # out_vmem: the refs stay typed as above (the kernel only DMAs them);
-        # the output arrays themselves are placed in VMEM.
+        # out_vmem: the refs stay typed as above (the kernel only DMAs them;
+        # under `vmem_io` q / q_pe / o are VMEM specs, read and written in
+        # place); the output arrays themselves are placed in VMEM.
         out_vmem_outputs = []
         if out_vmem:
             assert lse_shape is not None
