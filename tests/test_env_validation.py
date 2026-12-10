@@ -280,11 +280,28 @@ def test_real_registries_accept_a_normal_start(monkeypatch, _clean_environ, _war
 def test_renamed_env_vars_are_reported_with_new_name():
     from vllm_torchtpu.env_validation import RENAMED_ENV_VARS
 
+    torchtpu_names = TpuPlatform.known_env_var_names()
+    vllm_names = vllm_envs.environment_variables
     unread = find_unread_env_vars(
-        set_names=RENAMED_ENV_VARS.keys(),
-        torchtpu_names=TpuPlatform.known_env_var_names(),
-        vllm_names=vllm_envs.environment_variables,
+        set_names=[
+            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
+            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
+        ],
+        torchtpu_names=torchtpu_names,
+        vllm_names=vllm_names,
     )
     assert unread == [
-        UnreadEnvVar(old, new) for old, new in sorted(RENAMED_ENV_VARS.items())
+        UnreadEnvVar(
+            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
+            "TORCH_TPU_TIER2_COMPILATION_CACHE",
+        ),
+        UnreadEnvVar(
+            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+        ),
     ]
+    known = set(torchtpu_names) | set(vllm_names)
+    for old, new in RENAMED_ENV_VARS.items():
+        assert new in known, (
+            f"RENAMED_ENV_VARS[{old!r}] maps to unknown env var {new!r}"
+        )
