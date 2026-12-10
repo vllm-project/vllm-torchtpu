@@ -235,6 +235,12 @@ def build_transfer_manifest(
     pcp = get_pcp_world_size()
     pcp_rank = get_pcp_rank() if pcp > 1 else 0
     split_owners = set(getattr(layout, "main_dcp_owners", ())) if pcp > 1 else set()
+    # Key pages: every pool of a carrier spans its N + R pages, since tpu_sync
+    # stages a storage in bounded leases only when all its pools agree on the
+    # block count (and stride); one disagreeing pool keeps a full host mirror.
+    pool_blocks = config.num_blocks
+    if key_pages and getattr(layout, "merged_compressed", False):
+        pool_blocks += layout.compressed_region_pages(config.num_blocks)
     for group in groups:
         page_bytes = config.kv_cache_groups[
             group.group_index
@@ -284,7 +290,7 @@ def build_transfer_manifest(
                     storage_index=index,
                     base_offset_bytes=0,
                     block_stride_bytes=page_bytes,
-                    num_blocks=config.num_blocks,
+                    num_blocks=pool_blocks,
                     regions=page_regions(name, page_bytes, compressed_live),
                     dtype_tag="qwen4-whole-fp8-page-v1",
                 )
@@ -318,8 +324,7 @@ def build_transfer_manifest(
                         storage_index=main.storage_index,
                         base_offset_bytes=0,
                         block_stride_bytes=main.block_stride_bytes,
-                        num_blocks=config.num_blocks
-                        + layout.compressed_region_pages(config.num_blocks),
+                        num_blocks=pool_blocks,
                         regions=main.regions,
                         dtype_tag="qwen4-whole-fp8-page-v1",
                     )

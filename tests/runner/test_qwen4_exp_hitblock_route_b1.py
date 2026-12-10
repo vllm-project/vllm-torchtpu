@@ -336,6 +336,17 @@ def test_key_page_manifest_lists_whole_carrier_pages(monkeypatch):
     assert [(p.tag, p.storage_index) for p in pages.pools] == [
         (p.tag, p.storage_index) for p in blocks.pools
     ]
+    # tpu_sync stages a storage in bounded leases only when every pool on it
+    # has the same stride and block count (kv_cache_manager_base.cc
+    # ConfigurePoolStaging); the key-block form breaks both.
+    def bounded(manifest):
+        by_storage = {}
+        for p in manifest.pools:
+            by_storage.setdefault(p.storage_index, set()).add((p.block_stride_bytes, p.num_blocks))
+        return all(len(v) == 1 for v in by_storage.values())
+
+    assert bounded(pages) and not bounded(blocks)
+    assert {p.num_blocks for p in pages.pools} == {rows}
     geometry = pm.merged_key_pages(n, layout)
     assert geometry.locate(17) == (n + 2, 1 * layout.page_bytes // 8)
 
