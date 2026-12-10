@@ -607,3 +607,16 @@ class TestGetFinishedCount:
             match=r"TPURaidenConnector=2, TPURaidenOffloadingConnector=4",
         ):
             multi.get_finished_count()
+
+
+def test_remote_prefill_requests_stay_out_of_async_load_queue():
+    connector = TPUMultiConnector(
+        _make_vllm_config(children=("_DrainingRaidenChild", "_DrainingOffloadChild")),
+        KVConnectorRole.SCHEDULER,
+        MagicMock(),
+    )
+    req = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
+
+    # Upstream would route it to the async KV load queue via either child.
+    assert MultiConnector.may_load_async(connector, req)
+    assert connector.may_load_async(req) is False
