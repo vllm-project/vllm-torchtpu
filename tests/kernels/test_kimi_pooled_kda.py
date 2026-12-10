@@ -30,6 +30,11 @@ from types import SimpleNamespace
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from kernels.gdn.v3.gdn_pool_state_utils import (
+    WORDS_PER_GRANULE,
+    read_states,
+    write_states,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
@@ -236,6 +241,9 @@ def _pack_pool(
         dtype=pool_dtype,
     )
     idx = jnp.asarray(block_ids, dtype=jnp.int32)
+    if geo.head_v > WORDS_PER_GRANULE:
+        assert conv_shard_heads is None
+        return write_states(pool, ssm_init, conv_init, idx, split=1)
 
     chunks = _conv_shards(conv_init, conv_shard_heads, geo)
     capacity = geo.conv_region_rows * geo.lanes // len(chunks)
@@ -258,6 +266,16 @@ def _pack_pool(
 
 def _unpack_pool(pool, block_ids, split=1, conv_shard_heads=None, geo=KIMI):
     idx = jnp.asarray(block_ids, dtype=jnp.int32)
+    if geo.head_v > WORDS_PER_GRANULE:
+        assert conv_shard_heads is None
+        ssm, conv = read_states(
+            pool,
+            idx,
+            split=split,
+            recurrent_shape=(geo.num_heads, geo.head_k, geo.head_v),
+            conv_shape=(geo.kernel_size - 1, geo.conv_dim),
+        )
+        return conv, ssm
     layout = geo.layout
     num_seqs = len(block_ids)
     conv = pool_adapters.gather_region(
@@ -720,6 +738,12 @@ def test_pooled_kda_manager_block_split(geo):
     pool_block_tokens = geo.pool_block_tokens()
 
     pool = _pack_pool(conv_init, ssm_init, block_ids, geo=geo)
+    pool_shape = pool.shape
+    seed = np.asarray(pool.view(jnp.uint16))
+    split = geo.block_size // geo.split_rows
+    pool_split = pool.copy().reshape(
+        geo.num_blocks * split, geo.split_rows, *geo.pool_row()
+    )
     out_ref, pool_ref = _run_pooled(
         inputs,
         pool,
@@ -729,8 +753,6 @@ def test_pooled_kda_manager_block_split(geo):
         geo=geo,
     )
 
-    split = geo.block_size // geo.split_rows
-    pool_split = pool.reshape(geo.num_blocks * split, geo.split_rows, *geo.pool_row())
     out_split, pool_split_after = _run_pooled(
         inputs,
         pool_split,
@@ -768,8 +790,7 @@ def test_pooled_kda_manager_block_split(geo):
 
     # Kernel blocks outside the batch's manager blocks keep their seed
     # bytes exactly.
-    after = np.asarray(pool_split_after.view(jnp.uint16)).reshape(pool.shape)
-    seed = np.asarray(pool.view(jnp.uint16))
+    after = np.asarray(pool_split_after.view(jnp.uint16)).reshape(pool_shape)
     for block in range(geo.num_blocks):
         if block not in block_ids:
             np.testing.assert_array_equal(after[block], seed[block])

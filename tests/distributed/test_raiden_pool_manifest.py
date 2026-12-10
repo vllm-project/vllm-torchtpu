@@ -767,6 +767,33 @@ def test_unified_pool_rejects_invalid_gdn_spec(
         )
 
 
+def test_unified_pool_rejects_panel_major_wide_value_head():
+    layer = "model.layers.0.linear_attn"
+    pool = FakeTensor((2 * 1_048_576,), 1, dtype="torch.float8_e4m3fn")
+    groups = (
+        _pooled_gdn_group(
+            [layer],
+            shapes=((3, 1024), (1, 256, 512)),
+            dtypes=("torch.float32", "torch.float32"),
+            page_size_bytes=1_048_576,
+        ),
+    )
+    geometry = rpm.GdnHeadGeometry(
+        local_key_heads=1,
+        local_value_heads=1,
+        key_head_dim=256,
+        value_head_dim=512,
+        conv_kernel_size=4,
+    )
+    with pytest.raises(rpm.ManifestError, match="value_head_dim <= 128"):
+        rpm.build_qwen35_pool_manifest(
+            named_kv_caches={layer: [pool]},
+            kv_cache_groups=groups,
+            raw_tensors=(pool,),
+            gdn_geometry=geometry,
+        )
+
+
 def test_unified_pool_requires_a_complete_listed_raw_storage():
     layer = "model.layers.0.linear_attn"
     pool = FakeTensor((524_288,), 1, dtype="torch.float8_e4m3fn")

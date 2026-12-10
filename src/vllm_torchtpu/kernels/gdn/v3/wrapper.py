@@ -561,17 +561,23 @@ def fused_conv1d_gdn(
     num_lanes = tpu_info.num_lanes
     num_sublanes = tpu_info.num_sublanes
     mxu_column_size = int(tpu_info.mxu_column_size)
-    # The unified pool addresses its state regions in lane-row granules
-    # (`_GranuleStateRef._granule_width`), which a wider value head would
-    # straddle.
-    if is_shared and d_v != num_lanes:
+    # The unified pool addresses its state regions in lane-row granules. Wider
+    # fp32 value heads (multiples of `num_lanes`) are stored in head-major,
+    # panel-major `(num_v_heads, d_v // num_lanes, d_k, num_lanes)` order.
+    if is_shared and (d_v < num_lanes or d_v % num_lanes != 0):
         raise NotImplementedError(
-            f"The unified KV pool requires d_v == {num_lanes}; got d_v={d_v}."
+            "The unified KV pool requires d_v to be a positive multiple of "
+            f"{num_lanes}; got d_v={d_v}."
+        )
+    if is_shared and d_v > num_lanes and d_k % num_sublanes != 0:
+        raise NotImplementedError(
+            "Wide unified-pool recurrent states require d_k divisible by "
+            f"{num_sublanes}; got d_k={d_k}."
         )
     # A bf16 recurrent state is packed (d_k // 2, 2, d_v) before the uint32
-    # bitcast; the full-row granule for d_v > num_lanes is only exercised for
-    # fp32 states.
-    if not is_shared and jnp.dtype(recurrent_dtype) == jnp.bfloat16 and d_v > num_lanes:
+    # bitcast; wide value heads (d_v > num_lanes) are only supported for fp32
+    # states.
+    if jnp.dtype(recurrent_dtype) == jnp.bfloat16 and d_v > num_lanes:
         raise NotImplementedError(
             f"A bf16 recurrent state requires d_v <= {num_lanes}; got d_v={d_v}."
         )
