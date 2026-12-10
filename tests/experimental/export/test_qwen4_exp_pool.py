@@ -616,3 +616,60 @@ def test_qwen4_exp_registers_and_rebinds_module_rank_buffers(
     with qwen4_exp_adapter._bind_all_weights(adapter.model, {buf_name: placeholder}):
         assert fake_mod._RANK_BUFFER is placeholder
     assert fake_mod._RANK_BUFFER is rank_tensor
+
+
+def test_qwen4_exp_disables_dcp_and_xreq_prefetch_on_c32_plan() -> None:
+    """Export disables main-KV DCP and xreq_prefetch together so b64 fits SMEM."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.experimental.export import api, qwen4_exp_adapter
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen4_plan
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import (
+        options as mk_options,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+        qwen38_wholestep_call,
+    )
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer_type = "full_attention"
+            self.self_attn = SimpleNamespace(main_kv_dcp=2)
+            self.linear_attn = None
+            self.ple = None
+
+    class Qwen4ExpForCausalLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.hc_count = 4
+            self.model.layers = torch.nn.ModuleList([_FakeLayer()])
+
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="qwen3.8-flash-test",
+        num_partitions=8,
+        hidden_size=8,
+        vocab_size=16,
+        num_layers=1,
+        block_size=128,
+        num_blocks=64,
+        max_num_seqs=32,
+        max_model_len=262144,
+        token_buckets=(4, 64),
+        req_buckets=(8, 32),
+    )
+
+    with qwen4_plan.override(
+        VLLM_TPU_QSA_MAIN_KV_DCP=2,
+        VLLM_TPU_QSA_COMPRESSED_DCP=False,
+        VLLM_TPU_QSA_MTP_KV_DCP=False,
+        VLLM_TPU_MK_QSA_XREQ_PREFETCH=2,
+    ):
+        qwen4_exp_adapter.Qwen4ExpExportableLLM(
+            Qwen4ExpForCausalLM(), cfg, SimpleNamespace(), enable_megakernel=False
+        )
+        assert qwen4_plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
+        assert qwen4_plan.value("VLLM_TPU_MK_QSA_XREQ_PREFETCH") == 0
+        assert mk_options.VLLM_TPU_MK_QSA_XREQ_PREFETCH == 0
+        assert qwen38_wholestep_call.xreq_prefetch_for(64) == 0

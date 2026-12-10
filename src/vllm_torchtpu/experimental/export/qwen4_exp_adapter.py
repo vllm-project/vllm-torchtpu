@@ -382,6 +382,10 @@ class Qwen4ExpExportableLLM:
         # Exported artifacts use rvllm's standard 128-token main-KV block table
         # (1 entry = 128 tokens, non-DCP), so disable main-KV DCP consistently on
         # both the plan and all QSA layers (prefill, whole-step megakernel, MTP).
+        # Also disable xreq_prefetch: the default agentx-c32 plan sets it to 2
+        # assuming DCP-2 suppresses bit 0 above 48 rows; with DCP off, bit 0
+        # allocates a 3-bank qu_row SMEM buffer at b64 (+97.5 KiB) and overflows
+        # the 1 MiB SMEM budget at max_num_seqs=32.
         if layers:
             try:
                 from vllm_torchtpu.models.qwen4_exp.experimental import (
@@ -391,6 +395,7 @@ class Qwen4ExpExportableLLM:
                 qwen4_plan._features["VLLM_TPU_QSA_MAIN_KV_DCP"] = 0
                 qwen4_plan._features["VLLM_TPU_QSA_COMPRESSED_DCP"] = False
                 qwen4_plan._features["VLLM_TPU_QSA_MTP_KV_DCP"] = False
+                qwen4_plan._features["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] = 0
                 qwen4_plan.configure_kernels(import_all=False)
             except Exception:
                 pass
