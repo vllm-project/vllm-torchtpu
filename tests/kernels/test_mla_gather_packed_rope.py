@@ -254,6 +254,103 @@ def test_swapped_quads_change_the_output(interpret_on_cpu):
     assert not np.array_equal(out0, out1)
 
 
+UNCAPPED_TOKENS, UNCAPPED_TOPK = 32, 512
+
+
+def uncapped_chunk(seed):
+    """One uncapped (non-DCP, no `topk_cap`) chunk's gathered buffers.
+
+    Token-major, `UNCAPPED_TOPK` keys per token, padded rope rows. Keys past
+    kv_len hold NaN bytes, so a key reading its row neighbour's bytes shows."""
+    rng = np.random.default_rng(seed)
+    kv_lens = np.r_[
+        1, 63, 64, 65, 255, 256, 257, 511, 512, rng.integers(1, 513, 23)
+    ].astype(np.int32)
+    slots = UNCAPPED_TOKENS * UNCAPPED_TOPK
+    nope = np.full((slots, 4 * 128), NAN_BYTE, np.uint8)
+    rope = np.full((slots, 128), NAN_BYTE, np.uint8)
+    rope[:, 64:] = 0
+    for t, kv in enumerate(kv_lens):
+        first = t * UNCAPPED_TOPK
+        nope[first : first + kv] = _finite_bytes(rng, (kv, 512))
+        rope[first : first + kv, :64] = _finite_bytes(rng, (kv, 64))
+    nope_words = native_sc_cache_layout.pack_nope(nope.reshape(slots, 4, 128))
+    return {
+        "nope": nope_words.reshape(UNCAPPED_TOKENS, UNCAPPED_TOPK, 128),
+        "rope": native_sc_cache_layout.pack_selected_rope_for_tc(rope),
+        "kv_lens": kv_lens,
+    }
+
+
+def attend_uncapped(chunk, *, packed):
+    """`sparse_attention_chunk` over a pre-gathered uncapped chunk."""
+    tokens = UNCAPPED_TOKENS
+    q, q_pe, _ = _queries(0, tokens, q_rope=False)
+    rope_rows = regroup_rope(chunk["rope"]) if packed else chunk["rope"]
+    keys_per_row = UNCAPPED_TOPK * tokens // rope_rows.shape[0]
+    nope = jnp.asarray(chunk["nope"])
+    rope_buf = jnp.asarray(rope_rows).reshape(
+        tokens, UNCAPPED_TOPK // keys_per_row, 128
+    )
+    pages = jnp.zeros((1, 8, 128), jnp.uint32)
+
+    @jax.jit
+    def run(q, q_pe, nope, rope_buf, kv_lens):
+        return sparse_mla.sparse_attention_chunk(
+            q,
+            pages,
+            pages,
+            kv_lens,
+            None,
+            None,
+            start_pos=0,
+            end_pos=tokens,
+            token_end=jnp.int32(tokens),
+            sm_scale=0.0625,
+            k_scale=0.75,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            topk_override=UNCAPPED_TOPK,
+            q_pe=q_pe,
+            pre_gathered=(nope, rope_buf, None),
+            packed_gather=packed,
+        )
+
+    out = run(q, q_pe, nope, rope_buf, jnp.asarray(chunk["kv_lens"]))
+    return np.asarray(out.astype(jnp.float32))
+
+
+def test_uncapped_packed_rope_rows_attend_bit_identically(interpret_on_cpu):
+    """The PP prefill leg's uncapped non-DCP chunks take packed rows too."""
+    chunk = uncapped_chunk(seed=20261210)
+    out0 = attend_uncapped(chunk, packed=False)
+    out1 = attend_uncapped(chunk, packed=True)
+    assert np.isfinite(out0).all()
+    np.testing.assert_array_equal(out1, out0)
+
+
+def test_packed_gather_refuses_uncapped_dcp():
+    pages = jnp.zeros((1, 8, 128), jnp.uint32)
+    q = jnp.zeros((16, HEADS, NOPE), jnp.bfloat16)
+    with pytest.raises(ValueError, match="packed_gather"):
+        sparse_mla.sparse_attention_chunk(
+            q,
+            pages,
+            pages,
+            jnp.ones((16,), jnp.int32),
+            jnp.zeros((16, 256), jnp.int32),
+            None,
+            start_pos=0,
+            end_pos=16,
+            token_end=jnp.int32(16),
+            sm_scale=1.0,
+            k_scale=1.0,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            is_dcp_mode=True,
+            q_pe=jnp.zeros((16, HEADS, sparse_mla.Q_ROPE_DIM), jnp.bfloat16),
+            packed_gather=True,
+        )
+
+
 def test_expand_packed_rope_restores_the_padded_rows():
     rng = np.random.default_rng(3)
     rope = rng.integers(0, 2**32, (4 * native_sc_gather.QUADS_PER_ATOM, 128), np.uint32)

@@ -1361,10 +1361,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gather expands the rows back to the padded format the attention kernel
     # reads. Changes the cache layout: a disagg pair must agree on it.
     "TPU_SPARSE_MLA_PACKED_ROPE": env_bool("TPU_SPARSE_MLA_PACKED_ROPE", default=False),
-    # Live-group (mixed / prefill) DCP sparse MLA chunks: the SparseCore gather
-    # writes each key's 64 rope bytes without the 64-byte zero tail (eight keys
-    # per 128-word row) and the attention kernel restores the tail in VMEM, so
-    # the tail never crosses HBM. Same scores bit for bit. Either cache layout;
+    # Live-group (mixed / prefill) DCP sparse MLA chunks and uncapped non-DCP
+    # SparseCore chunks (the PP prefill leg): the SparseCore gather writes each
+    # key's 64 rope bytes without the 64-byte zero tail (eight keys per
+    # 128-word row) and the attention kernel restores the tail in VMEM, so the
+    # tail never crosses HBM. Same scores bit for bit. Either cache layout;
     # with TPU_SPARSE_MLA_PACKED_ROPE no rope zero byte is read or written.
     "TPU_SPARSE_MLA_GATHER_PACKED_ROPE": env_bool(
         "TPU_SPARSE_MLA_GATHER_PACKED_ROPE", default=False

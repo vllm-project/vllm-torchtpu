@@ -82,6 +82,23 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     return {"gather_and_attention_chunk_size": chunk}
 
 
+def _packed_gather_kwargs(
+    use_tq: bool, cache_layout: str, num_tokens: int
+) -> dict[str, bool]:
+    """`packed_gather` for a sparse MLA call (TPU_SPARSE_MLA_GATHER_PACKED_ROPE):
+    SparseCore layout without TurboQuant, buckets of at least
+    TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS tokens."""
+    if (
+        envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE
+        and not use_tq
+        and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+        and num_tokens
+        > envs.bucket_gate_edge(envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS)
+    ):
+        return {"packed_gather": True}
+    return {}
+
+
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
     if not envs.TPU_MLA_SPARSE_SPLIT_Q:
@@ -1091,6 +1108,7 @@ def sparse_mla_attention(
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
+            **_packed_gather_kwargs(use_tq, cache_layout, topk_idx.shape[0]),
         )
 
         lkv_dim = ql_nope.shape[-1]
@@ -1919,17 +1937,7 @@ def sparse_mla_attention_dcp(
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
-            **(
-                {"packed_gather": True}
-                if envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE
-                and not use_tq
-                and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
-                and topk_idx.shape[0]
-                > envs.bucket_gate_edge(
-                    envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS
-                )
-                else {}
-            ),
+            **_packed_gather_kwargs(use_tq, cache_layout, topk_idx.shape[0]),
             **(
                 {"gather_window_cache": True}
                 if envs.TPU_PREFILL_GATHER_WINDOW_CACHE and not decode_bucket
