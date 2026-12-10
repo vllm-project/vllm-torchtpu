@@ -36,7 +36,6 @@ def armed(monkeypatch):
     ar = Mock(name="all_reduce_op")
     monkeypatch.setattr(op, "_AR_OP", ar)
     monkeypatch.setattr(op, "_RANK", torch.tensor([3], dtype=torch.int32))
-    monkeypatch.setattr(op, "_CORES", CORES)
     monkeypatch.setattr(op, "_MESH_RANKS", MESH)
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     monkeypatch.setattr(op.shape_variants, "in_warmup", lambda: True)
@@ -92,7 +91,7 @@ def test_large_block_fallback_depends_on_the_rank_buffer(armed, monkeypatch):
     "x,ranks",
     [
         (_block(8, dtype=torch.float32), MESH),  # dtype
-        (_block(8, hidden=HIDDEN + 128), MESH),  # width does not split over cores
+        (_block(8, hidden=HIDDEN + 64), MESH),  # width is not whole lane tiles
         (_block(8).reshape(2, 4, HIDDEN), MESH),  # not 2-D
         (_block(8), (0, 1, 2, 3)),  # another group than the mesh
     ],
@@ -103,6 +102,13 @@ def test_ineligible_all_reduce_falls_back_untouched(armed, x, ranks):
     assert op.all_reduce_or(x, ranks, fallback) is fallback.return_value
     fallback.assert_called_once_with(x)
     armed.assert_not_called()
+
+
+def test_width_that_two_shot_cannot_split_takes_the_kernel(armed):
+    """4224 = 33 lane tiles does not split over 8 cores. The bridge still
+    takes it, and the kernel's form_for picks one-shot or XLA's all-reduce."""
+    x = _block(8, hidden=HIDDEN + 128)
+    assert op.all_reduce_or(x, MESH, _fallback) is armed.return_value
 
 
 @pytest.mark.parametrize("outside", ["not_compiling", "no_warmup"])
@@ -143,23 +149,62 @@ def test_prebuild_refuses_a_deployment_without_an_ep_group(monkeypatch):
         op.prebuild()
 
 
+def _stub_prebuild(monkeypatch, tp_ranks):
+    """Stubs the collectives and the TPU device that prebuild() uses, and
+    registers the module state that prebuild() writes with monkeypatch, so
+    the test restores it."""
+    import vllm.distributed.parallel_state as parallel_state
+
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_MAX_ROWS", 32)
+    monkeypatch.setattr(op, "_AR_OP", None)
+    monkeypatch.setattr(op, "_MESH", None)
+    monkeypatch.setattr(op, "_RANK", None)
+    monkeypatch.setattr(op, "_MESH_RANKS", ())
+    monkeypatch.setattr(op, "_OPS", {})
+    monkeypatch.setattr(op, "get_ep_group", lambda: Mock(ranks=list(MESH)))
+    monkeypatch.setattr(op, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(op, "_build_all_reduce", lambda mesh: Mock(name="op"))
+    monkeypatch.setattr(op.torch, "tensor", Mock())  # no TPU device on the host
+    monkeypatch.setattr(
+        parallel_state, "get_tp_group", lambda: Mock(ranks=list(tp_ranks))
+    )
+
+
+def test_prebuild_rebuilds_only_when_the_mesh_changes(monkeypatch):
+    """A second model whose expert-parallel mesh differs (DCP on puts it in
+    rank order) gets the op for its own mesh. A mesh that comes back reuses
+    its op, because torch registers an op name only once."""
+    _stub_prebuild(monkeypatch, tp_ranks=MESH)
+    device_order, rank_order = (
+        Mock(shape={op.EP_AXIS_NAME: CORES}),
+        Mock(shape={op.EP_AXIS_NAME: CORES}),
+    )
+    meshes = iter([device_order, device_order, rank_order, device_order])
+    monkeypatch.setattr(op, "build_ep_mesh", lambda: next(meshes))
+    built = []
+    monkeypatch.setattr(
+        op, "_build_all_reduce", lambda mesh: built.append(mesh) or Mock()
+    )
+
+    op.prebuild()
+    first = op._AR_OP
+    op.prebuild()
+    assert op._AR_OP is first and built == [device_order]
+    op.prebuild()
+    assert op._MESH is rank_order and op._AR_OP is not first
+    op.prebuild()
+    assert op._MESH is device_order and op._AR_OP is first
+    assert built == [device_order, rank_order]
+
+
 def test_prebuild_warns_when_the_tp_group_is_not_the_ep_group(monkeypatch):
     """With attention data parallelism the TP group is a part of the
     expert-parallel group, so the setting has no effect, and prebuild says so
     instead of logging the armed line."""
-    import vllm.distributed.parallel_state as parallel_state
-
-    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_MAX_ROWS", 32)
-    for name in ("_AR_OP", "_RANK", "_CORES", "_MESH_RANKS"):
-        monkeypatch.setattr(op, name, None if name == "_AR_OP" else getattr(op, name))
+    _stub_prebuild(monkeypatch, tp_ranks=[0, 1])
     monkeypatch.setattr(
         op, "build_ep_mesh", lambda: Mock(shape={op.EP_AXIS_NAME: CORES})
     )
-    monkeypatch.setattr(op, "get_ep_group", lambda: Mock(ranks=list(MESH)))
-    monkeypatch.setattr(op, "ep_mesh_index", lambda: 0)
-    monkeypatch.setattr(op, "_build_all_reduce", lambda mesh: Mock())
-    monkeypatch.setattr(op.torch, "tensor", Mock())  # no TPU device on the host
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: Mock(ranks=[0, 1]))
     logger = Mock()
     monkeypatch.setattr(op, "logger", logger)
     op.prebuild()

@@ -866,7 +866,6 @@ def _small_all_reduce_fork_hands_buckets_over(cache_root):
     config, backend = prepare(cache_root)
     small_all_reduce_op._AR_OP = torch.ops.tpu_shape_variants_test.small_all_reduce
     small_all_reduce_op._RANK = torch.tensor([0], dtype=torch.int32)
-    small_all_reduce_op._CORES = 1
     small_all_reduce_op._MESH_RANKS = (0,)
     small_all_reduce_op.envs.TPU_SMALL_ALL_REDUCE_MAX_ROWS = 96
     model = build(SmallAllReduceModel, config)
