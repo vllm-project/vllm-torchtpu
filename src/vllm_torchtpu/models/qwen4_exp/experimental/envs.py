@@ -845,6 +845,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_UNION_CAP": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_UNION_CAP", 12288
     ),
+    "VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK": lambda: int(
+        env_with_choices(
+            "VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK", "0", ["0", "16", "32"]
+        )()
+        or "0"
+    ),
     "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY": env_str(
         "VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY", "vmem"
     ),
