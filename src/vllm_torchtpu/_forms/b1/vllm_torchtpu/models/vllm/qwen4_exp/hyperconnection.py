@@ -80,27 +80,29 @@ class GatedResidual(common_hc.GatedResidual):
             )
 
             eps = self.hc_norm.variance_epsilon
-            self._prefill_inj_mix_op = build_prefill_inj_mix_op(
-                self.hc_count, self.hidden_size, eps, prefill_full_tile, partial, norm_impl,
-                **down_asm,
-            )
-            # Used by the preceding HC's combine_mix (attn -> mlp).
-            self._prefill_combine_mix_op = build_prefill_combine_mix_op(
-                self.hc_count, self.hidden_size, eps, prefill_full_tile, partial, norm_impl,
-                **down_asm,
-            )
-            if envs.TPU_QWEN4_HC_PREFILL_FOLD:
-                # Used by the previous layer's mlp combine_mix (mlp -> attn).
-                self._prefill_fold_mix_op = build_prefill_combine_mix_op(
-                    self.hc_count,
-                    self.hidden_size,
-                    eps,
-                    prefill_full_tile,
-                    partial,
-                    norm_impl,
-                    reread=True,
-                    **down_asm,
+            args = (self.hc_count, self.hidden_size, eps, prefill_full_tile, partial)
+            if envs.TPU_QWEN4_HC_PREFILL_COMPARE:
+                # hc_prefill_cmp.py's kernel; one combine op serves the
+                # attn -> mlp combine and the TPU_QWEN4_HC_PREFILL_FOLD fold.
+                self._prefill_inj_mix_op = build_prefill_inj_mix_op(*args, cmp=True)
+                self._prefill_combine_mix_op = build_prefill_combine_mix_op(
+                    *args, cmp=True
                 )
+                if envs.TPU_QWEN4_HC_PREFILL_FOLD:
+                    self._prefill_fold_mix_op = self._prefill_combine_mix_op
+            else:
+                self._prefill_inj_mix_op = build_prefill_inj_mix_op(
+                    *args, norm_impl, **down_asm
+                )
+                # Used by the preceding HC's combine_mix (attn -> mlp).
+                self._prefill_combine_mix_op = build_prefill_combine_mix_op(
+                    *args, norm_impl, **down_asm
+                )
+                if envs.TPU_QWEN4_HC_PREFILL_FOLD:
+                    # Used by the previous layer's mlp combine_mix (mlp -> attn).
+                    self._prefill_fold_mix_op = build_prefill_combine_mix_op(
+                        *args, norm_impl, reread=True, **down_asm
+                    )
         if (
             prefill_full_tile
             and self.hidden_size % 128 == 0
