@@ -120,66 +120,350 @@ def _tok_bits(chunk: int) -> int:
     return max(1, (chunk - 1).bit_length())
 
 
+# Pairs a plan tile holds: a chunk's pairs sort as [128, 128] tiles (`_plan_sort`).
+_TILE = 128
+_TILE_PAIRS = _TILE * _TILE
+_SIGN = jnp.iinfo(jnp.int32).min
+# Marks a segment start's distance to its rank (`_plan_move`): above any distance.
+_MOVES = 1 << 16
+
+
 def _plan(
     keys: jax.Array,
     local_page: jax.Array,
     local_limit: jax.Array,
     key_bound: int,
     heads: int,
+    interpret: bool = False,
 ):
     """Each chunk's (page, token) pairs sorted by page, the local pairs (the
     ones some token sees only in part) after all others: ``keys [N, C, K]``
     (page keys, ``-1`` none), ``local_page`` / ``local_limit [N, C]`` ->
-    ``info [N, C * K + _COPY_WORDS]`` (each sorted pair's ``token * heads``;
-    past the pairs, the dummy token ``C``), ``starts [N, C * K + _COPY_WORDS]``
-    (each page segment's first pair, a page's local pairs a segment of their
-    own; the chunk's pair count from its segment count on), ``page_keys``
-    (each segment's page key), ``meta [N, 3]`` (pairs, segments, local
-    segments) and the visible slots by row (`_limit_rows`). One unsigned sort
-    operand: nothing is gathered (an XLA gather of the limits by token cost
-    ~0.8 ms a call)."""
+    ``info [N * (C * K + _COPY_WORDS)]`` (each sorted pair's ``token *
+    heads``; past the pairs, the dummy token ``C``), ``starts`` (each page
+    segment's first pair, a page's local pairs a segment of their own; the
+    chunk's pair count from its segment count on), ``page_keys`` (each
+    segment's page key) of the same shape, chunk after chunk, ``meta [N * 3]``
+    (pairs, segments, local segments) and the visible slots by row
+    (`_limit_rows`). One kernel (`_plan_kernel`)."""
     n, c, k = keys.shape
     bits = _tok_bits(c)
     key_bits = max(1, (key_bound - 1).bit_length())
     if key_bits + bits + 1 > 31:
         raise ValueError(f"{key_bound} page keys x {c} tokens do not fit a 31-bit pair")
     width = c * k
-    tok = jnp.arange(c, dtype=jnp.int32)[None, :, None]
-    local = keys == local_page[..., None]
-    # Local pairs (a token's own page, seen in part) after every other pair:
-    # their blocks are the only ones that mask slots.
-    packed = (local.astype(jnp.int32) << (key_bits + bits)) | (keys << bits) | tok
-    # One operand (about half the time of two): the kernel looks a local
-    # pair's visible slots up by its token.
-    none = jnp.uint32(jnp.iinfo(jnp.uint32).max)
-    pairs = jax.lax.sort(
-        jnp.where(keys >= 0, packed.astype(jnp.uint32), none).reshape(n, width),
-        dimension=1,
-        is_stable=False,
+    if width % _COPY_WORDS:
+        raise ValueError(f"{c} tokens x top-{k}: want whole {_COPY_WORDS}-word copies")
+    # Whole (8, 128) tiles of keys; padded tokens and slots select nothing.
+    c_pad, k_pad = -c % _TILE, -k % 8
+    keys = jnp.pad(keys, ((0, 0), (0, c_pad), (0, k_pad)), constant_values=-1)
+    local_page = jnp.pad(local_page, ((0, 0), (0, c_pad)), constant_values=-1)
+    tiles = 1 << max(
+        0, (pl.cdiv(keys.shape[1] * keys.shape[2], _TILE_PAIRS) - 1).bit_length()
     )
-    valid = pairs != none
-    pairs = pairs.astype(jnp.int32)
-    segment = pairs >> bits  # local << key_bits | page key
-    key = segment & ((1 << key_bits) - 1)
-    info = jnp.where(valid, (pairs & ((1 << bits) - 1)) * heads, c * heads)
-    new = valid & jnp.concatenate(
-        [jnp.ones((n, 1), bool), segment[:, 1:] != segment[:, :-1]], axis=1
-    )
-    index = jnp.arange(width, dtype=jnp.int32)[None]
-    starts, page_keys = _page_starts(new, index, key, key_bound)
-    num_pairs = jnp.sum(valid, axis=1, dtype=jnp.int32)
-    num_pages = jnp.sum(new, axis=1, dtype=jnp.int32)
-    local_pages = jnp.sum(new & (segment >> key_bits == 1), axis=1, dtype=jnp.int32)
-    starts = jnp.where(index < num_pages[:, None], starts, num_pairs[:, None])
-    tail = ((0, 0), (0, _COPY_WORDS))
-    return (
-        jnp.pad(info, tail, constant_values=c * heads),
-        jnp.concatenate(
-            [starts, jnp.broadcast_to(num_pairs[:, None], (n, _COPY_WORDS))], axis=1
+    out_rows = (width + _COPY_WORDS) // _TILE
+    out = jax.ShapeDtypeStruct((n, out_rows, _TILE), jnp.int32)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    info, starts, page_keys, meta = pl.pallas_call(
+        functools.partial(
+            _plan_kernel,
+            chunk=c,
+            width=width,
+            key_bits=key_bits,
+            heads=heads,
+            tiles=tiles,
         ),
-        jnp.pad(page_keys, tail),
-        jnp.stack([num_pairs, num_pages, local_pages], axis=1),
+        in_specs=[vmem, vmem],
+        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
+        out_shape=[out, out, out, jax.ShapeDtypeStruct((3 * n,), jnp.int32)],
+        scratch_shapes=[pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.int32)],
+        interpret=interpret,
+        name="minimax_m3_msa_prefill_plan",
+    )(keys.transpose(0, 2, 1), local_page[:, None])
+    # [N, rows, 128] in (8, 128) tiles is the flat order: the reshapes are free.
+    return (
+        info.reshape(-1),
+        starts.reshape(-1),
+        page_keys.reshape(-1),
+        meta,
         _limit_rows(local_limit, heads),
+    )
+
+
+def _plan_kernel(
+    keys_ref,  # [N, K, C] page keys (-1 none), K a multiple of 8, C of 128
+    local_ref,  # [N, 1, C] each token's own page
+    info_ref,  # [N, C * K / 128 + 8, 128] (`_plan`)
+    starts_ref,
+    page_keys_ref,
+    meta_ref,  # [N * 3]
+    scratch,  # [N, G, 128, 128]
+    *,
+    chunk: int,
+    width: int,
+    key_bits: int,
+    heads: int,
+    tiles: int,
+):
+    """The plan of every chunk at once. The pairs are words ``(local << key
+    bits | key) << token bits | token`` in [128, 128] tiles; flat index ``i``
+    of a tile's word is ``lane * 128 + row`` (layout A) or, transposed, ``row
+    * 128 + lane`` (layout B, the outputs' order), so that every compare and
+    every move is between sublanes or between vregs, never across lanes."""
+    n, k, c = keys_ref.shape
+    bits = _tok_bits(chunk)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (8, _TILE), 1)
+    words = []
+    for g in range(k // 8):
+        for t in range(c // _TILE):
+            key = keys_ref[:, 8 * g : 8 * g + 8, _TILE * t : _TILE * (t + 1)]
+            local = key == local_ref[:, :, _TILE * t : _TILE * (t + 1)]
+            word = (local.astype(jnp.int32) << key_bits | key) << bits | (
+                _TILE * t + lanes
+            )
+            # word ^ sign sorts signed as word does unsigned; none sorts last.
+            words.append(jnp.where(key >= 0, word ^ _SIGN, _NONE))
+    fill = tiles * _TILE // 8 - len(words)
+    words += [jnp.full((n, 8, _TILE), _NONE, jnp.int32)] * fill
+    x = _plan_sort(
+        jnp.concatenate(words, axis=1).reshape(n, tiles, _TILE, _TILE), scratch
+    )
+
+    shape = (1, 1, _TILE, _TILE)
+    rows = jax.lax.broadcasted_iota(jnp.int32, shape, 2)
+    cols = jax.lax.broadcasted_iota(jnp.int32, shape, 3)
+    tile = jax.lax.broadcasted_iota(jnp.int32, (1, tiles, 1, 1), 1)
+    valid = x != _NONE
+    pair = x ^ _SIGN
+    segment = jax.lax.shift_right_logical(pair, bits)
+    # The previous pair in A: row r - 1; row 0: the last row of the lane
+    # before; a tile's first pair: the last of the tile before.
+    up = pltpu.roll(segment, 1, 2)
+    prev = jnp.where(rows == 0, pltpu.roll(up, 1, 3), up)
+    if tiles > 1:
+        prev = jnp.where(
+            (rows == 0) & (cols == 0),
+            jnp.concatenate([prev[:, -1:], prev[:, :-1]], 1),
+            prev,
+        )
+    first = (tile == 0) & (rows == 0) & (cols == 0)
+    new = valid & (first | (segment != prev))
+    local_new = new & (jax.lax.shift_right_logical(segment, key_bits) == 1)
+    shift = _plan_rank_shifts(new)
+    page_key = segment & ((1 << key_bits) - 1)
+    # Each segment start moves toward its rank, its distance bit by bit from
+    # the lowest (no two collide), along A's rows, then B's, then tiles.
+    # Values a roll brings round past the chunk's end come from its first
+    # d words, which never move d.
+    for b in range(min(7, (width - 1).bit_length())):
+        up_by = functools.partial(_plan_flat_up, d=1 << b)
+        shift, page_key = _plan_move(shift, page_key, 1 << b, up_by)
+    shift, page_key, pair, valid = (
+        _plan_transpose(v) for v in (shift, page_key, pair, valid.astype(jnp.int32))
+    )
+    for b in range(7, (width - 1).bit_length()):
+        if b < 14:
+            up_by = functools.partial(_plan_rows_up, m=1 << (b - 7))
+        else:
+            up_by = functools.partial(_plan_tiles_up, m=1 << (b - 14))
+        shift, page_key = _plan_move(shift, page_key, 1 << b, up_by)
+
+    flat_rows = tiles * _TILE
+    index = (tile * _TILE + rows) * _TILE + cols  # layout B
+    info = jnp.where(valid != 0, (pair & ((1 << bits) - 1)) * heads, chunk * heads)
+    out_rows = width // _TILE
+    tail = (info_ref.shape[1] - out_rows, _TILE)
+    for i in range(n):
+        num_pairs = jnp.sum(valid[i])
+        num_pages = jnp.sum(new[i].astype(jnp.int32))
+        meta_ref[3 * i] = num_pairs
+        meta_ref[3 * i + 1] = num_pages
+        meta_ref[3 * i + 2] = jnp.sum(local_new[i].astype(jnp.int32))
+        page = index[0] < num_pages
+        for ref, value, past in (
+            (info_ref, info[i], chunk * heads),
+            (
+                starts_ref,
+                jnp.where(page, index[0] + (shift[i] & (_MOVES - 1)), num_pairs),
+                num_pairs,
+            ),
+            (page_keys_ref, jnp.where(page, page_key[i], (1 << key_bits) - 1), 0),
+        ):
+            ref[i, :out_rows] = value.reshape(flat_rows, _TILE)[:out_rows]
+            ref[i, out_rows:] = jnp.full(tail, past, jnp.int32)
+
+
+def _plan_move(shift, value, d, up_by):
+    """One bit `d` of the moves: a start (`shift` holds its distance |
+    _MOVES; 0: no start) whose distance has it moves from flat index i + d
+    (``up_by``) to i."""
+    s_in, v_in = up_by(shift), up_by(value)
+    come = (s_in & d) != 0
+    shift = jnp.where(come, s_in, jnp.where((shift & d) != 0, 0, shift))
+    return shift, jnp.where(come, v_in, value)
+
+
+def _plan_next_tile(x):
+    """The next tile's ``x [N, G, ...]`` (the first's after the last)."""
+    return jnp.concatenate([x[:, 1:], x[:, :1]], 1) if x.shape[1] > 1 else x
+
+
+def _plan_flat_up(x, d):
+    """x at A's flat index i + d (d < 128): row r + d; past the last row the
+    next lane's, past the last lane the next tile's (only the last rows'
+    vregs move across lanes)."""
+    y = pltpu.roll(x, _TILE - d, 2)
+    rows = max(d, 8)
+    tail = y[:, :, _TILE - rows :]
+    shape = (1, 1, rows, _TILE)
+    cols = jax.lax.broadcasted_iota(jnp.int32, shape, 3)
+    across = pltpu.roll(tail, _TILE - 1, 3)
+    across = jnp.where(cols == _TILE - 1, _plan_next_tile(across), across)
+    wraps = jax.lax.broadcasted_iota(jnp.int32, shape, 2) >= rows - d
+    return jnp.concatenate(
+        [y[:, :, : _TILE - rows], jnp.where(wraps, across, tail)], axis=2
+    )
+
+
+def _plan_tiles_up(x, m):
+    """x at flat index i + 128^2 m: tile g + m."""
+    return jnp.concatenate([x[:, m:], x[:, :m]], 1)
+
+
+def _plan_rows_up(x, m):
+    """x at B's flat index i + 128 m (m < 128): row r + m, past the last row
+    the next tile's."""
+    y = pltpu.roll(x, _TILE - m, 2)
+    if x.shape[1] == 1:
+        return y
+    rows = jax.lax.broadcasted_iota(jnp.int32, (1, 1, _TILE, _TILE), 2)
+    return jnp.where(rows >= _TILE - m, _plan_next_tile(y), y)
+
+
+def _plan_rank_shifts(new):
+    """``new [N, G, 128, 128]`` (layout A) -> each segment start's flat index
+    minus its rank, | _MOVES (0 elsewhere): inclusive counts down each lane and over
+    the lanes and tiles before, on the MXU (0/1 and counts to 128 are exact
+    in bf16, the sums in f32)."""
+    n, tiles = new.shape[:2]
+    r = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _TILE), 0)
+    c = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _TILE), 1)
+    down = (c <= r).astype(jnp.bfloat16)
+    lanes_before = (r < c).astype(jnp.bfloat16)
+    index = c * _TILE + r
+    out = []
+    for i in range(n):
+        before = jnp.zeros((), jnp.int32)
+        for g in range(tiles):
+            in_lane = jax.lax.dot(
+                down, new[i, g].astype(jnp.bfloat16), preferred_element_type=jnp.float32
+            )
+            totals = jnp.broadcast_to(in_lane[_TILE - 1 :], (8, _TILE))
+            lane_offset = jax.lax.dot(
+                totals.astype(jnp.bfloat16),
+                lanes_before,
+                preferred_element_type=jnp.float32,
+            )[:1]
+            count = (in_lane + lane_offset).astype(jnp.int32) + before
+            out.append(
+                jnp.where(new[i, g], (index + g * _TILE_PAIRS - count + 1) | _MOVES, 0)
+            )
+            before = before + jnp.sum(new[i, g].astype(jnp.int32))
+    return jnp.stack(out).reshape(new.shape)
+
+
+def _plan_transpose(x):
+    """Each [128, 128] tile of ``x [N, G, 128, 128]`` transposed."""
+    n, tiles = x.shape[:2]
+    return jnp.stack([x[i, g].T for i in range(n) for g in range(tiles)]).reshape(
+        x.shape
+    )
+
+
+def _plan_exchange(x, m):
+    """Compare-exchange of rows r and r ^ m of every tile of ``x [N, G, 128,
+    128]``, the smaller value to the lower row."""
+    n, tiles = x.shape[:2]
+    if m >= 8:  # rows of other vregs
+        split = x.reshape(n, tiles, _TILE // (2 * m), 2, m, _TILE)
+        lo, hi = split[:, :, :, 0], split[:, :, :, 1]
+        keep = lo < hi
+        out = jnp.stack([jnp.where(keep, lo, hi), jnp.where(keep, hi, lo)], axis=3)
+        return out.reshape(x.shape)
+    v = x.reshape(n, tiles, _TILE // 8, 8, _TILE)
+    upper = (jax.lax.broadcasted_iota(jnp.int32, (8, _TILE), 0) & m) != 0
+    partner = jnp.where(upper, pltpu.roll(v, m, 3), pltpu.roll(v, 8 - m, 3))
+    return jnp.where((v < partner) ^ upper, v, partner).reshape(x.shape)
+
+
+def _plan_index(rows, cols, tile):
+    """The flat sort index of each element of layout A' (`_plan_sort`)."""
+    return (
+        jax.lax.shift_right_logical(rows, 3)
+        | (rows & 7) << 4
+        | jax.lax.shift_right_logical(cols, 3) << 7
+        | (cols & 7) << 11
+        | tile * _TILE_PAIRS
+    )
+
+
+def _plan_sort(x, scratch):
+    """Bitonic sort of every chunk of ``x [N, G, 128, 128]`` (int32), in
+    layout A. It sorts in A', whose flat index (`_plan_index`) keeps the
+    bits a bitonic sort compares most often on vregs, not sublanes: bits 0-3
+    on A's rows' vreg, 4-6 on their sublane, 7-10 on B's rows' vreg, 11-13
+    on their sublane, then the tile. A run that sorts descending is held
+    complemented (``~v``), so that every exchange is ascending."""
+    n, tiles = x.shape[:2]
+    size = tiles * _TILE_PAIRS
+    rows = jax.lax.broadcasted_iota(jnp.int32, (1, 1, _TILE, _TILE), 2)
+    cols = jax.lax.broadcasted_iota(jnp.int32, (1, 1, _TILE, _TILE), 3)
+    tile = jax.lax.broadcasted_iota(jnp.int32, (1, tiles, 1, 1), 1)
+    index = _plan_index(rows, cols, tile)
+
+    def descending(k):
+        """Where merge k's runs descend (no run before the first merge)."""
+        if k == 1 or k >= size:
+            return jnp.zeros(index.shape, bool)
+        return (index & k) != 0
+
+    def row_distance(bit):
+        """A stage's row distance in its layout: vreg rows, then sublanes."""
+        return 8 << bit if bit < 4 else 1 << (bit - 4)
+
+    k = 2
+    while k <= size:
+        x = jnp.where(descending(k // 2) != descending(k), ~x, x)
+        bit = (k // 2).bit_length() - 1
+        while bit >= 14:  # between tiles
+            m = 1 << (bit - 14)
+            split = x.reshape(n, tiles // (2 * m), 2, m, _TILE, _TILE)
+            lo, hi = split[:, :, 0], split[:, :, 1]
+            keep = lo < hi
+            x = jnp.stack([jnp.where(keep, lo, hi), jnp.where(keep, hi, lo)], 2)
+            x = x.reshape(n, tiles, _TILE, _TILE)
+            bit -= 1
+        if bit >= 7:  # A's lanes: B's rows
+            x = _plan_transpose(x)
+            while bit >= 7:
+                x = _plan_exchange(x, row_distance(bit - 7))
+                bit -= 1
+            x = _plan_transpose(x)
+        while bit >= 0:
+            x = _plan_exchange(x, row_distance(bit))
+            bit -= 1
+        k *= 2
+    # A' -> A: rows, then (in B) A's lanes, each from (vreg, sublane) order.
+    x = _plan_transpose(_plan_rows_in_order(x, scratch))
+    return _plan_transpose(_plan_rows_in_order(x, scratch))
+
+
+def _plan_rows_in_order(x, scratch):
+    """Row ``v + 16 s`` of each tile from row ``8 v + s`` (through VMEM:
+    sublane-strided loads)."""
+    scratch[...] = x
+    return jnp.concatenate(
+        [scratch[:, :, pl.ds(s, _TILE // 8, stride=8), :] for s in range(8)], axis=2
     )
 
 
@@ -192,27 +476,6 @@ def _limit_rows(local_limit, heads: int):
     words = jnp.repeat(local_limit, heads // _HEAD_ALIGN, axis=1)
     width = pl.cdiv((c + 1) * heads // _HEAD_ALIGN, _COPY_WORDS) * _COPY_WORDS
     return jnp.pad(words, ((0, 0), (0, width - words.shape[1])))
-
-
-def _page_starts(new, index, key, key_bound: int):
-    """Each page's first pair (``index`` where ``new``) and its key, in pair
-    order at the front of the row (past the pages: unspecified). A one-operand
-    sort takes about half the time of a two-operand one, so when both fit 31
-    bits they sort as one unsigned word ``index << key bits | key`` (never the
-    all-ones word that marks no page)."""
-    key_bits = max(1, (key_bound - 1).bit_length())
-    if _tok_bits(index.shape[-1]) + key_bits > 31:
-        return jax.lax.sort(
-            (jnp.where(new, index, _NONE), key),
-            dimension=1,
-            is_stable=False,
-            num_keys=1,
-        )
-    none = jnp.uint32(jnp.iinfo(jnp.uint32).max)
-    word = (index.astype(jnp.uint32) << key_bits) | key.astype(jnp.uint32)
-    word = jax.lax.sort(jnp.where(new, word, none), dimension=1, is_stable=False)
-    page_keys = word & ((1 << key_bits) - 1)
-    return (word >> key_bits).astype(jnp.int32), page_keys.astype(jnp.int32)
 
 
 def _dot(a, b, b_contract: int, interpret: bool, precision=None):
@@ -236,9 +499,9 @@ def _kernel(
     meta_ref,  # [N * 3] pairs, page segments, local segments of each chunk
     # In (HBM)
     q_hbm,  # [H, N * C, D] head-major queries ([N * C, H, D] token-major)
-    info_hbm,  # [N, C * K + _COPY_WORDS] (`_plan`)
-    starts_hbm,  # [N, C * K + _COPY_WORDS]
-    page_keys_hbm,  # [N, C * K + _COPY_WORDS]
+    info_hbm,  # [N * (C * K + _COPY_WORDS)] (`_plan`)
+    starts_hbm,  # [N * (C * K + _COPY_WORDS)]
+    page_keys_hbm,  # [N * (C * K + _COPY_WORDS)]
     limit_hbm,  # [N, C'] each token's visible slots of its own page (`_limit_rows`)
     kv_hbm,  # [pages, S / 8, 4, G * 2D] 4-bit cache
     scale_hbm,  # [pages, R, S] scales
@@ -292,10 +555,12 @@ def _kernel(
         copy.start()
 
     def list_copy(src, dst, i):
+        if len(src.shape) == 1:  # the plan's lists, chunk after chunk
+            at = pl.ds(chunk_id * dst.shape[0] + i * _COPY_WORDS, _COPY_WORDS)
+        else:
+            at = (chunk_id, pl.ds(i * _COPY_WORDS, _COPY_WORDS))
         return pltpu.make_async_copy(
-            src.at[chunk_id, pl.ds(i * _COPY_WORDS, _COPY_WORDS)],
-            dst.at[pl.ds(i * _COPY_WORDS, _COPY_WORDS)],
-            copy_sems.at[1],
+            src.at[at], dst.at[pl.ds(i * _COPY_WORDS, _COPY_WORDS)], copy_sems.at[1]
         )
 
     copies = []
@@ -727,6 +992,7 @@ def msa_sparse_attention_lse_pairs(
         local_limit.astype(jnp.int32).reshape(num_chunks, chunk),
         page_table_lib.num_keys(page_table),
         num_heads,
+        interpret=interpret,
     )
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
@@ -818,7 +1084,7 @@ def msa_sparse_attention_lse_pairs(
         name="minimax_m3_msa_prefill_pairs",
     )(
         page_table,
-        meta.reshape(-1),
+        meta,
         q,
         info,
         starts,
