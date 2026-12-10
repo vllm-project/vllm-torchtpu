@@ -18,7 +18,6 @@ and check indexing and arithmetic, not TPU resource capacity.
 """
 
 import functools
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -38,6 +37,15 @@ def _needs(backend):
         pytest.skip(f"requires {backend}")
 
 
+@pytest.fixture(autouse=True)
+def tpu7x(monkeypatch):
+    """Admission and the VMEM budget read the chip; off a TPU they see a
+    TPU7x (FP8 x FP8 matmul, 64 MiB of VMEM)."""
+    if jax.default_backend() != "tpu":
+        info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+        monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+
+
 @pytest.fixture
 def interpret(monkeypatch):
     _needs("cpu")
@@ -45,11 +53,6 @@ def interpret(monkeypatch):
         kernel.pl,
         "pallas_call",
         functools.partial(kernel.pl.pallas_call, interpret=True),
-    )
-    monkeypatch.setattr(
-        kernel.pltpu,
-        "get_tpu_info",
-        lambda: SimpleNamespace(vmem_capacity_bytes=64 * 1024**2),
     )
     kernel.moe_lowtok.clear_cache()
     yield
@@ -203,10 +206,50 @@ def test_scores_entry_zero_score_rows_select_nothing():
     _assert_close(np.delete(got, 2, 0), np.delete(want, 2, 0))
 
 
+def test_routing_table_sums_local_weights_without_a_top_k_one_hot():
+    """The routed-ids table is dense_expert_moe's: each local id's weight in
+    its column, remote ids (-1) and ids past the slots adding nothing (not
+    even a NaN weight on a remote id), built with the top-k axis unrolled
+    rather than reduced from a [tokens, topk, experts] one-hot."""
+    ids = jnp.asarray([[0, 5, -1, 2], [7, -1, -1, 9], [3, 1, 4, 6]], jnp.int32)
+    w = jnp.asarray(
+        [[0.5, 0.25, np.nan, 0.125], [0.75, 0.0, 1.0, 0.5], [0.1, 0.2, 0.3, 0.4]],
+        jnp.float32,
+    )
+    got = np.asarray(kernel.routing_table(ids, w, 8))
+    want = np.zeros((3, 8), np.float32)
+    for t, row in enumerate(np.asarray(ids)):
+        for k, e in enumerate(row):
+            if 0 <= e < 8:
+                want[t, e] += np.asarray(w)[t, k]
+    np.testing.assert_array_equal(got, want)
+    jaxpr = jax.make_jaxpr(kernel.routing_table, static_argnums=2)(ids, w, 8)
+    shapes = [v.aval.shape for eqn in jaxpr.eqns for v in eqn.outvars]
+    assert all(len(shape) <= 2 for shape in shapes), shapes
+    assert "dot_general" not in str(jaxpr)
+
+
 @pytest.mark.parametrize("tokens", [5, 33])
 def test_interpreted_ids_entry_matches_reference(interpret, tokens):
     ops = _ids_operands(tokens, tokens, 8, 512, 256, 4)
     _assert_close(_ids_call(*ops), _reference(*ops), 2.5e-2)
+
+
+def test_interpreted_nonfinite_expert_adds_nothing_to_rows_that_skip_it(interpret):
+    """A hit expert whose output is not finite adds nothing to the rows that
+    do not route to it: the down step skips rows whose routing weight is 0,
+    since NaN * 0 is NaN."""
+    x, ids, weights, w13, s13, w2, s2 = _ids_operands(41, 16, 8, 512, 256, 4)
+    ids = np.asarray(ids).copy()
+    # Rows 0..7 never route to expert 3; rows 8..15 route to it first.
+    ids[ids == 3] = -1
+    ids[8:, 0] = 3
+    ids = jnp.asarray(ids, jnp.int32)
+    poisoned = w13.at[3].set(jnp.nan)
+    got = np.asarray(_ids_call(x, ids, weights, poisoned, s13, w2, s2), np.float32)
+    assert np.isnan(got[8:]).all()
+    want = _reference(x, ids, weights, w13, s13, w2, s2)
+    _assert_close(got[:8], np.asarray(want, np.float32)[:8], 2.5e-2)
 
 
 @pytest.mark.parametrize("n_global", [512, 160])
@@ -225,13 +268,21 @@ def test_interpreted_scores_entry_matches_router_then_reference(interpret, n_glo
     _assert_close(got, _reference(x, local, w, *weights), 2.5e-2)
 
 
-def _logits_case(dtype, tokens=5, n_global=100):
+# The served shape: 64 local experts of 512, hidden 4096, intermediate 1024,
+# top-10, the shard starting at expert 128.
+SERVED = dict(experts=64, hidden=4096, inter=1024, topk=10, start=128, n_global=512)
+
+
+def _logits_case(dtype, tokens=5, n_global=100, served=False):
     """Router logits for the logits entry: a row count that is not a multiple
     of 8 and fewer experts than one 128-lane tile, so the wrapper pads rows and
     lanes; a padded engine row (all -inf) routes nowhere, and a row with two
     finite logits, both below zero, keeps its top-k on those two (a padded lane
-    that could win would take the other slots and their weight)."""
+    that could win would take the other slots and their weight). With
+    `served`, the served shape (SERVED) over 512 router lanes."""
     experts, hidden, inter, topk, start = 8, 512, 256, 4, 16
+    if served:
+        experts, hidden, inter, topk, start, n_global = SERVED.values()
     rng = np.random.default_rng(31 + n_global)
     x = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.bfloat16)
     logits = rng.standard_normal((tokens, n_global)) * 2
@@ -276,11 +327,17 @@ def test_interpreted_logits_entry_matches_router_then_reference(interpret, dtype
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens", [5, 448])
+@pytest.mark.parametrize(
+    "tokens, served",
+    [(5, False), (448, False), (448, True)],
+    ids=["5", "448", "448_served_shape"],
+)
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
-def test_logits_entry_matches_router_then_reference(dtype, tokens):
+def test_logits_entry_matches_router_then_reference(dtype, tokens, served):
     _needs("tpu")
-    x, logits, weights, topk, start, experts = _logits_case(dtype, tokens)
+    x, logits, weights, topk, start, experts = _logits_case(
+        dtype, tokens, served=served
+    )
     got = _logits_got(x, logits, weights, topk, start)
     assert np.all(got[2] == 0)
     _assert_close(got, _logits_want(x, logits, weights, topk, start, experts))
@@ -318,23 +375,29 @@ def _tied_router_input(rows, from_logits, seed):
     return jnp.asarray(x, jnp.bfloat16 if from_logits else jnp.float32)
 
 
-def _lowest_id_table(x, from_logits):
-    """The documented rule on the host: a stable sort keeps lower ids first."""
+def _lowest_id_table(x, from_logits, round_bf16=True):
+    """The documented rule on the host: a stable sort keeps lower ids first.
+    The weights are rounded through bf16 unless `round_bf16` is False."""
     c = np.asarray(jnp.asarray(x).astype(jnp.float32))
     ids = np.argsort(-c, axis=1, kind="stable")[:, :ROUTER_TOPK]
     top = np.take_along_axis(c, ids, axis=1).astype(np.float64)
     w = np.exp(top - top[:, :1]) if from_logits else top
     table = np.zeros(c.shape, np.float32)
     np.put_along_axis(table, ids, w / w.sum(axis=1, keepdims=True), axis=1)
+    if not round_bf16:
+        return ids, table
     return ids, np.asarray(jnp.asarray(table).astype(jnp.bfloat16), np.float32)
 
 
-def _select_topk_call(x, from_logits, interpret):
+def _select_topk_call(x, from_logits, interpret, topk_weights_dtype=jnp.bfloat16):
     rows = x.shape[0]
 
     def body(s_ref, o_ref):
         o_ref[...] = kernel.select_topk(
-            s_ref[...], ROUTER_TOPK, from_logits=from_logits
+            s_ref[...],
+            ROUTER_TOPK,
+            from_logits=from_logits,
+            topk_weights_dtype=topk_weights_dtype,
         )
 
     block = pl.BlockSpec((rows, ROUTER_EXPERTS), lambda i: (0, 0))
@@ -376,6 +439,76 @@ def test_select_topk_ties_go_to_the_lowest_id(rows, from_logits, interpreted):
     np.testing.assert_allclose(got, want, rtol=1e-2, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
+@pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
+def test_select_topk_rounds_the_weights_only_when_they_are_bf16(from_logits, dtype):
+    """The in-kernel router rounds its weights through bf16 for bf16 top-k
+    weights and keeps the renormalized float32 values for float32
+    (TPU_MOE_TOPK_WEIGHTS_FLOAT32), as fused_moe_func does with routed ids."""
+    _needs("cpu")
+    x = _tied_router_input(8, from_logits, seed=77 + from_logits)
+    _, want = _lowest_id_table(x, from_logits, round_bf16=dtype == jnp.bfloat16)
+    got = np.asarray(_select_topk_call(x, from_logits, True, dtype))
+    in_bf16 = np.asarray(jnp.asarray(got).astype(jnp.bfloat16).astype(jnp.float32))
+    np.testing.assert_array_equal(got != 0, want != 0)
+    if dtype == jnp.bfloat16:
+        np.testing.assert_array_equal(got, in_bf16)
+        np.testing.assert_allclose(got, want, rtol=1e-2, atol=0)
+    else:
+        assert not np.array_equal(got, in_bf16)
+        np.testing.assert_allclose(got, want, rtol=2e-6, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32], ids=["bf16", "f32"])
+@pytest.mark.parametrize("entry", ["scores", "logits", "copies"])
+def test_the_router_entries_pass_the_top_k_weight_dtype_to_the_router(
+    interpret, monkeypatch, entry, dtype
+):
+    """Each entry that routes in the kernel hands its static
+    topk_weights_dtype to the router; the routed-ids entry has no router."""
+    seen = []
+    select_topk = kernel.select_topk
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs["topk_weights_dtype"])
+        return select_topk(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "select_topk", recording)
+    if entry == "copies":
+        args = _copies_args()
+        call = functools.partial(
+            kernel.moe_lowtok,
+            topk=10,
+            ranks=8,
+            owned=64,
+            has_copies=True,
+            topk_weights_dtype=dtype,
+        )
+    else:
+        x, w13, w2, s13, s2 = _shapes(4, 512, 256, 8)
+        route_dtype = jnp.bfloat16 if entry == "logits" else jnp.float32
+        route = jax.ShapeDtypeStruct((4, 160), route_dtype)
+        args = (x, route, w13, s13, w2, s2, jax.ShapeDtypeStruct((), jnp.int32))
+        call = functools.partial(
+            kernel.moe_lowtok,
+            topk=4,
+            from_logits=entry == "logits",
+            topk_weights_dtype=dtype,
+        )
+    assert jax.eval_shape(call, *args).shape == (4, 512)
+    assert seen == [dtype]
+
+
+def test_the_kernel_refuses_a_top_k_weight_dtype_it_does_not_round_to(interpret):
+    x, w13, w2, s13, s2 = _shapes(4, 512, 256, 8)
+    scores = jax.ShapeDtypeStruct((4, 160), jnp.float32)
+    call = functools.partial(kernel.moe_lowtok, topk=4, topk_weights_dtype=jnp.float16)
+    with pytest.raises(ValueError, match="bfloat16 or float32, got float16"):
+        jax.eval_shape(
+            call, x, scores, w13, s13, w2, s2, jax.ShapeDtypeStruct((), jnp.int32)
+        )
+
+
 def _shapes(m, h, i, e):
     return (
         jax.ShapeDtypeStruct((m, h), jnp.bfloat16),
@@ -384,6 +517,24 @@ def _shapes(m, h, i, e):
         jax.ShapeDtypeStruct((e, 1, 1, 2 * i), jnp.float32),
         jax.ShapeDtypeStruct((e, 1, 1, h), jnp.float32),
     )
+
+
+@pytest.mark.parametrize("chip", ["TPU_V5E", "TPU_V5P", "TPU_V6E", "TPU_7X"])
+def test_a_chip_without_an_fp8_matmul_is_refused(monkeypatch, chip):
+    """The kernel multiplies FP8 activations by FP8 weights. TPU v6e has FP8
+    throughput, but not a float8_e4m3fn x float8_e4m3fn matmul, so it is
+    refused with the chips that have no FP8 at all."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion[chip], 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    admitted = kernel.can_use_moe_lowtok(
+        *_shapes(16, 512, 256, 8),
+        None,
+        None,
+        activation="silu",
+        rhs_quant_dtype=None,
+    )
+    assert admitted == info.is_matmul_supported(FP8, FP8)
+    assert admitted == (chip == "TPU_7X")
 
 
 def test_64_experts_of_hidden_4096_and_intermediate_1024_are_supported():
@@ -398,7 +549,21 @@ def test_64_experts_of_hidden_4096_and_intermediate_1024_are_supported():
 
 @pytest.mark.parametrize(
     "unsupported",
-    ["experts", "inter", "activation", "bias", "scale", "bf16", "packed", "padded"],
+    [
+        "experts",
+        "inter",
+        "activation",
+        "bias",
+        "scale",
+        "bf16",
+        "packed",
+        "padded",
+        "zero_rows",
+        "zero_hidden",
+        "zero_inter",
+        "zero_experts",
+        "hidden_lanes",
+    ],
 )
 def test_unsupported_layouts_are_refused(unsupported):
     x, w1, w2, s1, s2 = _shapes(16, 512, 256, 8)
@@ -407,6 +572,15 @@ def test_unsupported_layouts_are_refused(unsupported):
         x, w1, w2, s1, s2 = _shapes(16, 512, 256, 129)
     elif unsupported == "inter":
         x, w1, w2, s1, s2 = _shapes(16, 512, 128, 8)
+    elif unsupported.startswith("zero_"):
+        # One dimension of (rows, hidden, intermediate, experts) is 0.
+        dims = ["zero_rows", "zero_hidden", "zero_inter", "zero_experts"]
+        shape = [16, 512, 256, 8]
+        shape[dims.index(unsupported)] = 0
+        x, w1, w2, s1, s2 = _shapes(*shape)
+    elif unsupported == "hidden_lanes":
+        # The buffers the kernel sizes by the hidden width are 128-lane tiles.
+        x, w1, w2, s1, s2 = _shapes(16, 576, 256, 8)
     elif unsupported == "activation":
         activation = "gelu"
     elif unsupported == "bias":
@@ -645,20 +819,37 @@ def test_fused_moe_func_selects_kernel_and_matches_oracle(m):
     assert err < gmm_err + 0.005, (err, gmm_err)
 
 
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
-@pytest.mark.parametrize("tokens", [4, 16])
-@pytest.mark.parametrize("extra_slots", [4, 8])
-def test_scores_copies_entry_matches_reference_across_ranks(
-    tokens, extra_slots, from_logits
+def _fp8_weights(seed, experts, hidden, inter):
+    """FP8 expert weights and f32 per-channel scales like `_weights`, the
+    weights drawn with jax.random on the default device: the served shape
+    over all 512 experts is 6 GiB in FP8, too large for a float64 host copy."""
+    k13, k2 = jax.random.split(jax.random.key(seed))
+
+    def draw(key, shape):
+        w = jax.random.normal(key, shape, jnp.bfloat16) * 40
+        return jnp.clip(w, -448, 448).astype(FP8)
+
+    rng = np.random.default_rng(seed)
+    s13 = rng.random((experts, 1, 1, 2 * inter)) / (40 * np.sqrt(hidden))
+    s2 = rng.random((experts, 1, 1, hidden)) / (40 * np.sqrt(inter))
+    return (
+        draw(k13, (experts, hidden, 2 * inter)),
+        jnp.asarray(s13, jnp.float32),
+        draw(k2, (experts, inter, hidden)),
+        jnp.asarray(s2, jnp.float32),
+    )
+
+
+def _copies_case(
+    seed, tokens, ranks, owned, extra_slots, hidden, inter, topk, from_logits
 ):
-    """With hot-expert copy slots (e.g. 4 or 8 copies/rank = 32 or 64 total copies),
-    every hit expert is executed on exactly one of its holders (primary or copy)
-    and the sum across all 8 ranks matches the 512-expert reference. The router
-    input is the softmax scores, or the bf16 logits they come from."""
-    _needs("tpu")
-    rng = np.random.default_rng(tokens * 100 + extra_slots)
-    ranks, owned, hidden, inter, topk = 8, 64, 512, 256, 10
+    """The copy-aware entry on every rank of a placement where rank r holds
+    its `owned` primaries and copies of rank r + 1's first `extra_slots`,
+    summed over the ranks, and the reference over all ranks * owned experts.
+
+    The router input is the softmax scores, or the bf16 logits they come from.
+    Returns `(sum over ranks in bf16, reference)`."""
+    rng = np.random.default_rng(seed)
     n_global = ranks * owned
     slots = owned + extra_slots
     x = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.bfloat16)
@@ -671,7 +862,7 @@ def test_scores_copies_entry_matches_reference_across_ranks(
         exp = np.exp(logits)
         scores = jnp.asarray(exp / exp.sum(axis=1, keepdims=True), jnp.float32)
         router_input = scores
-    w13_all, s13_all, w2_all, s2_all = _weights(rng, n_global, hidden, inter)
+    w13_all, s13_all, w2_all, s2_all = _fp8_weights(seed, n_global, hidden, inter)
 
     prim = np.array([g // owned for g in range(n_global)], dtype=np.int32)
     copy = np.full(n_global, -1, dtype=np.int32)
@@ -685,7 +876,7 @@ def test_scores_copies_entry_matches_reference_across_ranks(
             order.append(g)
 
     hot, hprim, hcopy = (np.asarray(t) for t in kernel.hot_tables(prim, copy, order))
-    hot1h = kernel.hot_onehot(hot)
+    hot1h = kernel.hot_onehot(hot, n_global)
     prim_j = jnp.asarray(prim, jnp.int32)
     copy_j = jnp.asarray(copy, jnp.int32)
 
@@ -699,7 +890,7 @@ def test_scores_copies_entry_matches_reference_across_ranks(
                 hot,
                 hprim,
                 hcopy,
-                np.asarray(kernel.slot_table(gid, slots)),
+                np.asarray(kernel.slot_table(gid, slots, n_global)),
             ),
             jnp.int32,
         )
@@ -725,7 +916,56 @@ def test_scores_copies_entry_matches_reference_across_ranks(
 
     w, ids = _router(scores, topk)
     want = _reference(x, ids, w, w13_all, s13_all, w2_all, s2_all)
-    _assert_close(total_out.astype(jnp.bfloat16), want, 2.5e-2)
+    return total_out.astype(jnp.bfloat16), want
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("from_logits", [False, True], ids=["scores", "logits"])
+@pytest.mark.parametrize(
+    "extra_slots, tokens, served",
+    [(4, 4, False), (8, 4, False), (4, 16, False), (8, 16, False), (4, 448, True)],
+    ids=["4-4", "8-4", "4-16", "8-16", "4-448_served_shape"],
+)
+def test_scores_copies_entry_matches_reference_across_ranks(
+    tokens, extra_slots, served, from_logits
+):
+    """With hot-expert copy slots (e.g. 4 or 8 copies/rank = 32 or 64 total copies),
+    every hit expert is executed on exactly one of its holders (primary or copy)
+    and the sum across all 8 ranks matches the 512-expert reference. The router
+    input is the softmax scores, or the bf16 logits they come from. The served
+    case runs the served shape (SERVED: 64 primaries and 4 copies per rank,
+    hidden 4096, intermediate 1024) at 448 rows."""
+    _needs("tpu")
+    hidden, inter = (SERVED["hidden"], SERVED["inter"]) if served else (512, 256)
+    got, want = _copies_case(
+        tokens * 100 + extra_slots,
+        tokens,
+        8,
+        64,
+        extra_slots,
+        hidden,
+        inter,
+        10,
+        from_logits,
+    )
+    _assert_close(got, want, 2.5e-2)
+
+
+@pytest.mark.parametrize(
+    "ranks, owned, from_logits",
+    [(8, 20, True), (8, 20, False), (8, 64, True)],
+    ids=["160_experts_logits", "160_experts_scores", "512_experts_logits"],
+)
+def test_interpreted_copies_entry_matches_reference_across_ranks(
+    interpret, ranks, owned, from_logits
+):
+    """The copy-aware entry at a global expert count other than 512 (160: the
+    router's lanes are padded to 256 and the tables with them) and at 512:
+    each hit expert runs on one holder and the ranks sum to the reference."""
+    got, want = _copies_case(
+        ranks * owned, 4, ranks, owned, 4, 128, 256, 4, from_logits
+    )
+    _assert_close(got, want, 2.5e-2)
 
 
 def test_hot_order_refuses_an_expert_without_a_copy():
@@ -741,24 +981,57 @@ def test_hot_order_refuses_an_expert_without_a_copy():
         kernel.hot_tables(prim, copy, [70, 5, 3])
 
 
-def test_copy_tables_refuse_ids_outside_their_512_lanes():
-    gid = np.arange(64, dtype=np.int32)
-    assert np.asarray(kernel.slot_table(gid, 64))[63] == 63
-    with pytest.raises(ValueError, match=r"0\.\.511"):
-        kernel.slot_table(np.append(gid[:63], 512), 64)
+def test_hot_tables_refuse_to_leave_out_a_copied_expert():
+    """The kernel serves a copied expert only through the hot table, so an
+    order that leaves one out, or more copied experts than hot slots, is
+    refused rather than dropping that expert's output."""
+    prim = np.repeat(np.arange(8, dtype=np.int32), 64)
+    copy = np.full(512, -1, np.int32)
+    copy[[3, 70, 200]] = [1, 2, 4]
+    with pytest.raises(ValueError, match=r"leaves out copied experts \[200\]"):
+        kernel.hot_tables(prim, copy, [70, 3])
+    hot, _, _ = kernel.hot_tables(prim, copy, [200, 70, 3])
+    assert np.asarray(hot)[:4].tolist() == [200, 70, 3, -1]
+    # Without an order: every copied expert, in id order, up to the width.
+    copy[:] = -1
+    copy[64:192] = 0
+    hot, hprim, hcopy = kernel.hot_tables(prim, copy)
+    assert np.asarray(hot).tolist() == list(range(64, 192))
+    copy[192] = 0
+    with pytest.raises(ValueError, match="129 copied experts exceed the 128-entry"):
+        kernel.hot_tables(prim, copy)
+
+
+@pytest.mark.parametrize("n_global", [512, 384, 160])
+def test_copy_tables_take_the_global_expert_count(n_global):
+    """The slot table and the hot one-hot have one entry per global expert,
+    and refuse ids past the last; the packed tables are sized by the slot
+    table's length."""
+    last = n_global - 1
+    gid = np.arange(64, dtype=np.int32) + n_global - 64
+    slot = np.asarray(kernel.slot_table(gid, 64, n_global))
+    assert slot.shape == (n_global,) and slot[last] == 63 and slot[0] == -1
+    with pytest.raises(ValueError, match=rf"0\.\.{last}"):
+        kernel.slot_table(np.append(gid[:63], n_global), 64, n_global)
     with pytest.raises(ValueError, match="two local slots"):
-        kernel.slot_table(np.append(gid[:63], 0), 64)
+        kernel.slot_table(np.append(gid[:63], gid[0]), 64, n_global)
     hot = np.full(kernel.HOT_SLOTS, -1, np.int32)
-    hot[:2] = [511, 0]
-    assert np.asarray(kernel.hot_onehot(hot)).sum() == 2
-    hot[2] = 512
-    with pytest.raises(ValueError, match=r"-1 \(padding\) or in 0\.\.511"):
-        kernel.hot_onehot(hot)
+    hot[:2] = [last, 0]
+    onehot = np.asarray(kernel.hot_onehot(hot, n_global))
+    assert onehot.shape == (n_global, kernel.HOT_SLOTS) and onehot.sum() == 2
+    assert onehot[last, 0] == 1 and onehot[0, 1] == 1
+    hot[2] = n_global
+    with pytest.raises(ValueError, match=rf"-1 \(padding\) or in 0\.\.{last}"):
+        kernel.hot_onehot(hot, n_global)
+    tab = kernel.pack_tables(0, gid, hot, hot, hot, slot)
+    offsets = kernel.table_offsets(64, kernel.HOT_SLOTS, num_global_experts=n_global)
+    assert tab.shape == (offsets[-1],)
+    np.testing.assert_array_equal(tab[offsets[4] : offsets[4] + n_global], slot)
 
 
 def _copies_args(tokens=4, experts=68, route_cols=512, nc=kernel.HOT_SLOTS):
     x, w13, w2, s13, s2 = _shapes(tokens, 512, 256, experts)
-    length = kernel.table_offsets(experts, nc)[-1]
+    length = kernel.table_offsets(experts, nc, num_global_experts=route_cols)[-1]
     return (
         x,
         jax.ShapeDtypeStruct((tokens, route_cols), jnp.float32),
@@ -778,15 +1051,20 @@ def _copies_args(tokens=4, experts=68, route_cols=512, nc=kernel.HOT_SLOTS):
     "route_cols, ranks, owned, match",
     [
         (512, 8, 64, None),
-        (256, 8, 64, "serves 512 global experts"),
+        (256, 4, 64, None),
+        (160, 8, 20, None),
+        (256, 8, 64, "ranks x owned = 256 primaries"),
         (512, kernel.HOT_SLOTS + 1, 64, "0 < ranks <= 128"),
         (512, 8, 0, "0 < owned <= 68"),
-        (512, 4, 64, "ranks x owned = 512"),
+        (512, 4, 64, "ranks x owned = 512 primaries"),
     ],
 )
 def test_the_copies_entry_refuses_layouts_its_tables_cannot_index(
     interpret, route_cols, ranks, owned, match
 ):
+    """The copy-aware entry serves the router's width of global experts,
+    whatever it is, and refuses a placement its tables cannot index."""
+
     def call(*args):
         return kernel.moe_lowtok(
             *args, topk=10, ranks=ranks, owned=owned, has_copies=True
@@ -798,6 +1076,22 @@ def test_the_copies_entry_refuses_layouts_its_tables_cannot_index(
     else:
         with pytest.raises(ValueError, match=match):
             jax.eval_shape(call, *args)
+
+
+def test_the_copies_entry_refuses_tables_of_another_width(interpret):
+    """prim, copy and the hot one-hot have one row per global expert, the
+    router's width."""
+
+    def call(*args):
+        return kernel.moe_lowtok(*args, topk=10, ranks=8, owned=64, has_copies=True)
+
+    args = list(_copies_args())
+    jax.eval_shape(call, *args)
+    for i, shape in ((8, (384,)), (9, (384,)), (10, (384, kernel.HOT_SLOTS))):
+        bad = list(args)
+        bad[i] = jax.ShapeDtypeStruct(shape, args[i].dtype)
+        with pytest.raises(ValueError, match="for 512 global experts"):
+            jax.eval_shape(call, *bad)
 
 
 def test_the_ids_entry_refuses_a_routing_table_narrower_than_its_slots(interpret):

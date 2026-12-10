@@ -24,7 +24,11 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select
+from vllm_torchtpu.kernels.router_topk import (
+    MAX_BLOCK_ROWS,
+    round_topk_weights,
+    select,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -225,3 +229,15 @@ def test_ties_go_to_the_lowest_column(rows, experts, interpret):
 def test_grid_rounds_up_over_the_tuned_block(rows, grid):
     block = min(MAX_BLOCK_ROWS, rows)
     assert -(-rows // block) == grid
+
+
+def test_round_topk_weights_rounds_only_bf16_weights():
+    """bf16 top-k weights go through bf16; float32 ones are kept as they are;
+    no other dtype is a top-k weight dtype."""
+    w = jnp.asarray([[1 / 3, 0.1, 0.0]], jnp.float32)
+    np.testing.assert_array_equal(np.asarray(round_topk_weights(w, jnp.float32)), w)
+    rounded = np.asarray(round_topk_weights(w, jnp.bfloat16))
+    np.testing.assert_array_equal(rounded, w.astype(jnp.bfloat16).astype(jnp.float32))
+    assert not np.array_equal(rounded, np.asarray(w))
+    with pytest.raises(ValueError, match="bfloat16 or float32, not float16"):
+        round_topk_weights(w, jnp.float16)
