@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -55,6 +56,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._unfenced_h2d_sources = []
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
+        runner._block_table_uploads = OrderedDict()
         runner.attn_groups = []
         runner._unified_kv_layout = False
         runner.pcp_manager = None
@@ -547,6 +549,41 @@ class TestAttentionMetadataBuilderPlumbing:
         assert set(ctx.staged_block_tables) == {0}
         assert ctx.staged_mamba_products is None
         assert ctx.staged_block_tables[0].numel() == 4 * 4
+
+    @pytest.mark.parametrize("num_groups", [1, 3])
+    def test_unchanged_walk_reuses_its_block_table_upload(self, num_groups):
+        """A walk whose packed tables repeat the last upload of its layout
+        reuses that device copy and returns its buffer to the pool; a changed
+        block uploads again."""
+        runner = self._make_runner_mock(num_groups=num_groups)
+        self._make_attn_groups(
+            runner, [self._make_builder(runner, gid) for gid in range(num_groups)]
+        )
+
+        def walk():
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=2,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.ones(4, dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            )
+            stage_block_table_uploads(runner, ctx, 4)
+            return ctx.staged_block_tables
+
+        first = walk()
+        assert len(runner._unfenced_h2d_sources) == 1
+        again = walk()
+        assert len(runner._unfenced_h2d_sources) == 1
+        assert sum(len(v) for v in runner._free_h2d_sources.values()) == 1
+        for gid in first:
+            torch.testing.assert_close(again[gid], first[gid], rtol=0, atol=0)
+
+        runner.input_batch.block_table[0].get_cpu_tensor.return_value[1, 0] = 77
+        changed = walk()
+        assert len(runner._unfenced_h2d_sources) == 2
+        assert int(changed[0].view(4, 4)[1, 0]) == 77
 
     @pytest.mark.parametrize("num_groups", [1, 3])
     def test_each_staged_walk_owns_its_host_buffer(self, num_groups):

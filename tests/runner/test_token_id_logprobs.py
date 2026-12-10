@@ -14,6 +14,7 @@
 """CPU unit tests for `SamplingParams.logprob_token_ids` on TPU runner."""
 
 import contextlib
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import numpy as np
@@ -521,6 +522,7 @@ def test_stage_chunk_inputs_recycles_h2d_buffers(include_topk):
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
+        _block_table_uploads=OrderedDict(),
     )
     ids1, mask1, custom1 = token_id_logprobs.stage_chunk_inputs(
         runner,

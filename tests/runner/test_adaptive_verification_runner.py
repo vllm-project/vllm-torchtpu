@@ -15,6 +15,7 @@
 trimmed drafts, confidence bookkeeping, re-admitting drafts under DP lockstep,
 and the trimmed-step warmup plan."""
 
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest import mock
 
@@ -48,6 +49,7 @@ def _runner(device, req_ids, step_trimmed):
     runner._unfenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._block_table_uploads = OrderedDict()
     return runner
 
 

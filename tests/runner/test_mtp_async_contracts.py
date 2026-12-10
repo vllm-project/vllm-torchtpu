@@ -16,6 +16,7 @@
 No model weights are needed. Accelerator initialization is deferred to fixtures.
 """
 
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import numpy as np
@@ -177,6 +178,7 @@ def test_mamba_read_offset_follows_storage_owner(
     runner._unfenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._block_table_uploads = OrderedDict()
     runner._init_mamba_slot_pool(9)
     if layout == "compact":
         runner._mamba_copy_plan = []

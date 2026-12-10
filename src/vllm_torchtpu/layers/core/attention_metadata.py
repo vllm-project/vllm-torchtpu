@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import jax
+import numpy as np
 import torch
 from vllm.distributed import get_pcp_group
 from vllm.utils.math_utils import cdiv
@@ -421,6 +422,57 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     return host.to(runner.device, non_blocking=True)
 
 
+# How many walk layouts keep their last block-table upload (see
+# `_stage_block_table_upload`), least recently used dropped first: a full walk
+# and a drafter's targeted walk, for up to two chunks.
+_BLOCK_TABLE_UPLOAD_CACHE_MAX = 4
+
+
+def _stage_block_table_upload(
+    runner: Any,
+    ctx: AttentionMetadataBuilderContext,
+    flat: torch.Tensor,
+    num_reqs_padded: int,
+    gids: set[int] | None,
+) -> torch.Tensor:
+    """`stage_h2d_upload(runner, flat)` for a walk's packed block tables,
+    reusing the device copy of the same walk layout's last upload while `flat`
+    holds the same values (decode steps between block-boundary crossings and
+    batch changes).
+
+    A layout is the walk's groups, padded row count, first row and buffer size,
+    so full and targeted walks and each chunk keep their own entry. Downstream
+    only reads the staged tensor, so a reused upload holds what a fresh one
+    would. Dummy walks (`position_ids_override`) always upload.
+    """
+    if ctx.position_ids_override is not None:
+        return stage_h2d_upload(runner, flat)
+    key = (
+        None if gids is None else tuple(sorted(gids)),
+        num_reqs_padded,
+        ctx.start_index,
+        flat.numel(),
+        flat.dtype,
+    )
+    uploads = runner._block_table_uploads
+    packed = flat.numpy()
+    cached = uploads.get(key)
+    if cached is not None and np.array_equal(packed, cached[0]):
+        uploads.move_to_end(key)
+        if id(flat) in runner._registered_h2d_sources:
+            # Unused: back to the pool now; nothing reads it.
+            runner._free_h2d_sources.setdefault((flat.numel(), flat.dtype), []).append(
+                flat
+            )
+        return cached[1]
+    staged_dev = stage_h2d_upload(runner, flat)
+    uploads.pop(key, None)
+    if len(uploads) >= _BLOCK_TABLE_UPLOAD_CACHE_MAX:
+        uploads.popitem(last=False)
+    uploads[key] = (packed.copy(), staged_dev)
+    return staged_dev
+
+
 def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
     """Keep `host` alive until the runner's next input-staging fence has been
     synchronized, for a host tensor that code outside the runner may upload
@@ -803,7 +855,7 @@ def stage_block_table_uploads(
             offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = stage_h2d_upload(runner, flat)
+    staged_dev = _stage_block_table_upload(runner, ctx, flat, num_reqs_padded, gids)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

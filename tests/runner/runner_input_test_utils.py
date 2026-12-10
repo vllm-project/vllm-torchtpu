@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import types
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -170,6 +171,7 @@ def _make_runner(
     runner._fenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._block_table_uploads = OrderedDict()
     runner._wait_input_staging_fence = types.MethodType(
         TPUModelRunner._wait_input_staging_fence, runner
     )
@@ -402,6 +404,7 @@ def _make_sample_runner(
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
+        _block_table_uploads=OrderedDict(),
         _pre_async_results=None,
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,

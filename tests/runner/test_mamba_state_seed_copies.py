@@ -29,6 +29,7 @@ directly and cheaply.
 """
 
 import inspect
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import numpy as np
@@ -117,6 +118,7 @@ def _make_self(
         _pending_mamba_state_copies=[],
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        _block_table_uploads=OrderedDict(),
         input_batch=input_batch,
     )
     # Padding/expansion/source-selection helpers the collector calls on

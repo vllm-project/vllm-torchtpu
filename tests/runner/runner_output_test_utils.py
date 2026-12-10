@@ -16,6 +16,7 @@
 sampled tokens and logprobs, and references for the logprobs it returns."""
 
 import contextlib
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -91,6 +92,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
+        _block_table_uploads=OrderedDict(),
         _pre_async_results=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
@@ -314,6 +316,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
+        _block_table_uploads=OrderedDict(),
         query_start_loc_np=np.zeros(num_reqs + 1, dtype=np.int32),
         _last_sequence_layout_plan=None,
         position_ids=torch.zeros(bucket, dtype=torch.int32),

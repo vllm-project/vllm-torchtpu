@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for page-local prefix-cache copy-on-write block copies."""
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -41,6 +42,7 @@ def _runner_with_raw_tensors(raw_tensors):
     runner._install_spec_token_room_guard = lambda: None
     runner._unfenced_h2d_sources = []
     runner._registered_h2d_sources = set()
+    runner._block_table_uploads = OrderedDict()
     return runner
 
 
@@ -133,6 +135,7 @@ def _page_local_runner(raw_tensors, *, split, read_offsets=None):
         bm_pool_layout=None,
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        _block_table_uploads=OrderedDict(),
     )
     fake._copy_mamba_state_blocks = TPUModelRunner._copy_mamba_state_blocks.__get__(
         fake
