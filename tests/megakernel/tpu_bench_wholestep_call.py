@@ -200,8 +200,15 @@ def main():
     n_att = max(1, -(-L // 4))  # --L 45: layers 3..47 (VLLM_TPU_MK_WHOLE_L45)
     n_gdn = L - n_att
     n_qsa = n_att + int(a.tail)
+    # BENCH_MAIN_GROUPS=1: layers 2k and 2k + 1 share a main cache group, as the served
+    # model's paired QSA layers do (the stacked writer then merges their rows).
+    groups = os.environ.get("BENCH_MAIN_GROUPS", "") not in ("", "0")
     layers = [
-        QSALayerCache(compressed_slot=o % 2, main_slot=(o + 1) % 2)
+        QSALayerCache(
+            compressed_slot=o % 2,
+            main_slot=(o + 1) % 2,
+            main_group=f"g{o // 2}" if groups else "",
+        )
         for o in range(n_qsa)
     ]
     pps = a.max_groups * 4 // 128
