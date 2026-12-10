@@ -14,12 +14,12 @@
 """Counter-based sampling uniforms keyed by (seed, position, token id).
 
 Ported from the noise of vLLM's Model Runner V2 sampler, `murmur3_hash32` and
-`murmur3_uniform32` in vllm/v1/worker/gpu/sample/gumbel.py (v0.33.0), and
-bitwise equal to it. The hash is MurmurHash3_x86_32 with seed 0 of the 16-byte
-key (seed low word, seed high word, position, token id). The uniform adds the
-hash's two 16-bit halves, each exact in float32, so their sum is
-(hash + 0.5) * 2**-32 rounded once. A draw depends only on its key: not on the
-batch, its order or padding, the step history, or which path sampled it.
+`murmur3_uniform32` in vllm/v1/worker/gpu/sample/gumbel.py (v0.34.0, the same
+as in v0.33.0), and bitwise equal to it. The hash is MurmurHash3_x86_32 with
+seed 0 of the 16-byte key (seed low word, seed high word, position, token id).
+The uniform adds the hash's two 16-bit halves, each exact in float32, so their
+sum is (hash + 0.5) * 2**-32 rounded once. A draw depends only on its key: not
+on the batch, its order or padding, the step history, or which path sampled it.
 
 The hash runs on int32, whose multiplications wrap. Right shifts of int32 are
 arithmetic, so masks make them logical.
