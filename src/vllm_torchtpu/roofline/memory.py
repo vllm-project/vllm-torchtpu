@@ -74,6 +74,7 @@ class KvFitInput:
     prefix_hit_rate: float
     kv_working_set_turns: float
     fixed_kv_per_seq_bytes: float = 0.0
+    state_per_seq_bytes: float | None = None
 
 
 def pp_stage_layer_scale(num_layers: int, pp: int) -> float:
@@ -669,6 +670,7 @@ class _KvCapacityOptions(TypedDict, total=False):
 
     fixed_kv_per_seq_bytes: float | None
     chip: ChipSpec | None
+    state_bytes_override: float | None
 
 
 def kv_capacity_and_hit_rate(
@@ -682,9 +684,17 @@ def kv_capacity_and_hit_rate(
     """Compute KV token capacity and clamped prefix cache hit rate."""
     fixed_kv_per_seq_bytes = options.get("fixed_kv_per_seq_bytes")
     chip = options.get("chip")
-    state_bytes = hbm_breakdown_per_core_bytes(
-        geometry, dtypes, parallel, SeqKvLayout(resident_batch, 0), chip=chip
-    ).state
+    state_bytes_override = options.get("state_bytes_override")
+    if state_bytes_override is not None:
+        state_bytes = max(0.0, state_bytes_override)
+    elif kv_fit.state_per_seq_bytes is not None:
+        state_bytes = float(max(0, resident_batch)) * max(
+            0.0, kv_fit.state_per_seq_bytes
+        )
+    else:
+        state_bytes = hbm_breakdown_per_core_bytes(
+            geometry, dtypes, parallel, SeqKvLayout(resident_batch, 0), chip=chip
+        ).state
     fixed_seq_bytes = max(
         0.0,
         kv_fit.fixed_kv_per_seq_bytes

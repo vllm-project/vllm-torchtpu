@@ -301,6 +301,7 @@ class ChipSpec:
     supports_fp8_matmul: bool | None = None
     supports_int8_matmul: bool | None = None
     supports_int4_matmul: bool | None = None
+    dcn_bw_overridden: bool = False
 
     def matmul_peak_kind(
         self,
@@ -876,6 +877,7 @@ def _build_chip_from_jax(
         supports_fp8_matmul=eff_supports_fp8,
         supports_int8_matmul=eff_supports_int8,
         supports_int4_matmul=eff_supports_int4,
+        dcn_bw_overridden=overrides_cfg.dcn_bw is not None,
     )
 
 
@@ -1602,6 +1604,14 @@ def _build_spec_chip(
         supports_fp8_matmul=supports_fp8_matmul,
         supports_int8_matmul=supports_int8_matmul,
         supports_int4_matmul=supports_int4_matmul,
+        dcn_bw_overridden=(
+            raw.get("dcn_bw") is not None
+            or (
+                base_chip.dcn_bw_overridden
+                if base_chip is not None and not has_dcn_input
+                else False
+            )
+        ),
     )
 
 
