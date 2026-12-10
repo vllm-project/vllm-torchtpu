@@ -1071,10 +1071,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Indexer K-cache writer and layout mode for GLM-5.2 / DSv4 StreamIndex:
     #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE
     #     layout (132 B/token at head_dim=128). Falls back to "has"
-    #     (HEAD_ALONG_SUBLANE, 256 B/token) when block_size < 128, when
-    #     prefill_context_parallel_size > 1, or when Raiden GLM admission is
-    #     active with the default mode; an explicit "sal" with
-    #     prefill_context_parallel_size > 1 or Raiden GLM admission raises
+    #     (HEAD_ALONG_SUBLANE, 256 B/token) when block_size is not a positive
+    #     multiple of 128, when prefill_context_parallel_size > 1, or when
+    #     Raiden GLM admission is active with the default mode; an explicit "sal"
+    #     with prefill_context_parallel_size > 1 or Raiden GLM admission raises
     #     ValueError.
     #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout
     #     (256 B/token at head_dim=128).

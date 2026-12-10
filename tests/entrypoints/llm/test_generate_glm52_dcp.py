@@ -30,6 +30,8 @@ The weights are random, so only that it runs is checked, not what it says.
 Run with: pytest tests/entrypoints/llm/test_generate_glm52_dcp.py -v
 """
 
+from typing import Any
+
 import pytest
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
@@ -62,21 +64,7 @@ NUM_PROMPTS = 4
 MAX_TOKENS = 4
 
 
-def _mla_runtime_state(
-    model,
-) -> list[
-    tuple[
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        int,
-        bool | None,
-        tuple[int, ...] | None,
-        int | None,
-    ]
-]:
+def _mla_runtime_state(model) -> list[dict[str, Any]]:
     """Runtime MLA and indexer state per MLA layer."""
     from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
         VllmMultiHeadLatentAttentionWrapper,
@@ -100,17 +88,17 @@ def _mla_runtime_state(
             indexer_cache_tail = None
             indexer_head_dim = None
         state.append(
-            (
-                module.dcp_q_replicate,
-                module.is_sparse,
-                module.mla_attn.W_UK_T_dcp_qrep is not None,
-                module.skip_topk,
-                bool(impl.pcp_kv_gather),
-                int(impl.pcp_size),
-                indexer_pcp_kv_gather,
-                indexer_cache_tail,
-                indexer_head_dim,
-            )
+            {
+                "dcp_q_replicate": module.dcp_q_replicate,
+                "is_sparse": module.is_sparse,
+                "has_qrep_weights": module.mla_attn.W_UK_T_dcp_qrep is not None,
+                "skip_topk": module.skip_topk,
+                "mla_pcp_kv_gather": bool(impl.pcp_kv_gather),
+                "mla_pcp_size": int(impl.pcp_size),
+                "indexer_pcp_kv_gather": indexer_pcp_kv_gather,
+                "indexer_cache_tail": indexer_cache_tail,
+                "indexer_head_dim": indexer_head_dim,
+            }
         )
     return state
 
@@ -221,36 +209,28 @@ def test_glm52_dcp_generates(
     assert len(layers_per_rank) == world_size
     for layers in layers_per_rank:
         assert len(layers) == NUM_LAYERS
-        assert [layer[3] for layer in layers] == EXPECTED_SKIP_TOPK
-        for (
-            flag,
-            is_sparse,
-            has_qrep_weights,
-            skip_topk,
-            mla_pcp_kv_gather,
-            mla_pcp_size,
-            indexer_pcp_kv_gather,
-            indexer_cache_tail,
-            indexer_head_dim,
-        ) in layers:
-            assert flag == q_replicate
-            assert has_qrep_weights == (q_replicate and is_sparse)
-            assert mla_pcp_kv_gather == pcp_enabled
-            assert mla_pcp_size == pcp_size
-            if not skip_topk:
-                assert indexer_pcp_kv_gather == pcp_enabled
-                assert indexer_head_dim is not None
+        assert [layer["skip_topk"] for layer in layers] == EXPECTED_SKIP_TOPK
+        for layer in layers:
+            assert layer["dcp_q_replicate"] == q_replicate
+            assert layer["has_qrep_weights"] == (q_replicate and layer["is_sparse"])
+            assert layer["mla_pcp_kv_gather"] == pcp_enabled
+            assert layer["mla_pcp_size"] == pcp_size
+            if not layer["skip_topk"]:
+                assert layer["indexer_pcp_kv_gather"] == pcp_enabled
+                assert layer["indexer_cache_tail"] is not None
+                assert layer["indexer_head_dim"] is not None
+                # apply_model serializes tuples via msgpack into lists.
                 assert (
-                    indexer_cache_tail
+                    tuple(layer["indexer_cache_tail"])
                     == get_kv_cache_shape(
                         1,
                         BLOCK_SIZE,
-                        indexer_head_dim,
+                        layer["indexer_head_dim"],
                         kv_layout=expected_indexer_layout,
                     )[1:]
                 )
         if q_replicate:
-            assert any(layer[2] for layer in layers)
+            assert any(layer["has_qrep_weights"] for layer in layers)
 
     assert len(outputs) == NUM_PROMPTS
     for output in outputs:

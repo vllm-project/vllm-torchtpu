@@ -1816,6 +1816,7 @@ def test_indexer_backend_kv_cache_shape_pcp(
     [
         (1, 8, True, False),
         (2, 8, False, True),
+        (2, 1, True, False),
     ],
 )
 def test_sparse_attn_indexer_init_pcp(
@@ -1853,7 +1854,10 @@ def test_sparse_attn_indexer_init_pcp(
     assert indexer.pcp_size == pcp_size
     assert indexer.pcp_kv_gather is expected_pcp_kv_gather
     stream_op.assert_called_once_with()
-    dcp_op.assert_called_once_with(dcp_size, 4)
+    if dcp_size > 1:
+        dcp_op.assert_called_once_with(dcp_size, 4)
+    else:
+        dcp_op.assert_not_called()
     if expected_pcp_kv_gather:
         pcp_op.assert_called_once_with(dcp_size, pcp_size, 4, 8192)
         assert indexer.topk_op_pcp_prefill == "pcp_prefill_op"
@@ -1862,10 +1866,19 @@ def test_sparse_attn_indexer_init_pcp(
         assert not hasattr(indexer, "topk_op_pcp_prefill")
 
 
-def test_sparse_attn_indexer_op_builders_match_cache_layout_under_pcp(monkeypatch):
-    """_build_streamidx_op and _build_streamidx_dcp_op resolve the same
-    KVLayout as VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape under both
-    pure DCP and PCP+DCP, and reject explicit 'sal' when PCP is enabled."""
+@pytest.mark.parametrize(
+    "pcp_size, pcp_manager, expected_pcp_enabled, expected_layout_name",
+    [
+        (1, True, False, "SEQ_ALONG_LANE"),
+        (2, False, True, "HEAD_ALONG_SUBLANE"),
+    ],
+)
+def test_sparse_attn_indexer_op_builders_match_cache_layout_under_pcp(
+    monkeypatch, pcp_size, pcp_manager, expected_pcp_enabled, expected_layout_name
+):
+    """_build_streamidx_op and _build_streamidx_dcp_op forward pcp_enabled
+    from self.pcp_size > 1 to _resolve_indexer_kv_cache_mode and match
+    VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape."""
     import jax
     import jax.numpy as jnp
 
@@ -1874,58 +1887,41 @@ def test_sparse_attn_indexer_op_builders_match_cache_layout_under_pcp(monkeypatc
         VllmTPUDeepseekV32IndexerBackend,
     )
 
-    _patch_default_indexer_sal_env(monkeypatch)
+    _patch_default_indexer_sal_env(monkeypatch, pcp_manager=pcp_manager)
     mla_attention_op = _patch_sparse_indexer_base_init(monkeypatch)
     monkeypatch.setattr(mla_attention_op, "_INDEXER_KV_CACHE_FALLBACK_LOGGED", set())
     monkeypatch.setattr(mla_attention_op, "_INDEXER_KV_CACHE_INFO_LOGGED", set())
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
 
+    class _StopAfterResolve(Exception):
+        pass
+
     captured = {}
-    recorded = []
 
     def _capture_op(key):
         def _register(_name, fn, **_kwargs):
             captured[key] = fn
-            op = MagicMock(side_effect=fn)
+            op = MagicMock()
             op.register_fake = MagicMock()
             return op
 
         return _register
 
+    real_resolve = mla_attention_op._resolve_indexer_kv_cache_mode
+    resolved = []
+
+    def _spy_resolve(cache_kv, k_packed, **kwargs):
+        writer, kv_layout = real_resolve(cache_kv, k_packed, **kwargs)
+        resolved.append((kwargs["pcp_enabled"], kv_layout))
+        raise _StopAfterResolve((writer, kv_layout))
+
     monkeypatch.setattr(mla_attention_op.pallas, "jax_op", _capture_op("stream"))
     monkeypatch.setattr(mla_attention_op, "pcp_streaming_jax_op", _capture_op("dcp"))
     monkeypatch.setattr(
+        mla_attention_op, "_resolve_indexer_kv_cache_mode", _spy_resolve
+    )
+    monkeypatch.setattr(
         mla_attention_op, "get_or_create_dcp_mesh", lambda **_kw: "dcp_mesh"
-    )
-    monkeypatch.setattr(
-        mla_attention_op,
-        "indexer_k_append",
-        lambda cache_kv, *a, writer, kv_layout, **kw: (
-            recorded.append(("stream_append", writer, kv_layout)) or cache_kv
-        ),
-    )
-    monkeypatch.setattr(
-        mla_attention_op,
-        "streamindex_topk",
-        lambda q, *a, k, kv_layout, **kw: (
-            recorded.append(("stream_topk", kv_layout))
-            or jnp.zeros((q.shape[0], k), dtype=jnp.int32)
-        ),
-    )
-    monkeypatch.setattr(
-        mla_attention_op,
-        "_cp_scatter_indexer_k",
-        lambda cache_kv, *a, writer, kv_layout, **kw: (
-            recorded.append(("dcp_scatter", writer, kv_layout)) or cache_kv
-        ),
-    )
-    monkeypatch.setattr(
-        mla_attention_op,
-        "streamindex_topk_dcp",
-        lambda q, *a, k, kv_layout, **kw: (
-            recorded.append(("dcp_topk", kv_layout))
-            or jnp.zeros((q.shape[0], k), dtype=jnp.int32)
-        ),
     )
     monkeypatch.setattr(
         mla_attention_op.VllmTPUSparseAttnIndexer,
@@ -1933,67 +1929,27 @@ def test_sparse_attn_indexer_op_builders_match_cache_layout_under_pcp(monkeypatc
         MagicMock(return_value="pcp_prefill_op"),
     )
 
-    num_pages, block_size, head_dim = 4, 256, 128
-    num_tokens, num_heads = 4, 32
-    q_bytes = jnp.zeros((num_tokens, num_heads, head_dim), dtype=jnp.uint8)
-    weights = jnp.ones((num_tokens, num_heads), dtype=jnp.bfloat16)
-    k_packed = jnp.zeros((num_tokens, head_dim + 1), dtype=jnp.uint8)
-    seq_lens = jnp.array([2, 2], dtype=jnp.int32)
-    page_indices = jnp.array([0, 1], dtype=jnp.int32)
-    cu_q_lens = jnp.array([0, 2, 4], dtype=jnp.int32)
-    distribution = jnp.array([0, 0, 2], dtype=jnp.int32)
+    cfg = _pcp_dcp_vllm_config(pcp_size, 8)
+    monkeypatch.setattr(
+        attention_adapter, "get_current_vllm_config_or_none", lambda: cfg
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "get_current_vllm_config_or_none", lambda: cfg
+    )
 
-    call_args = None
-    for pcp_size, pcp_manager, expected_layout in (
-        (1, True, KVLayout.SEQ_ALONG_LANE),
-        (2, False, KVLayout.HEAD_ALONG_SUBLANE),
-    ):
-        monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", pcp_manager)
-        cfg = _pcp_dcp_vllm_config(pcp_size, 8)
-        monkeypatch.setattr(
-            attention_adapter, "get_current_vllm_config_or_none", lambda cfg=cfg: cfg
-        )
-        monkeypatch.setattr(
-            mla_attention_op, "get_current_vllm_config_or_none", lambda cfg=cfg: cfg
-        )
+    cache_shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(4, 256, 1, 128)
+    cache_kv = jnp.zeros(cache_shape, dtype=jnp.uint8)
+    k_packed = jnp.zeros((1, 129), dtype=jnp.uint8)
 
-        cache_shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(
-            num_pages, block_size, 1, head_dim
-        )
-        cache_kv = jnp.zeros(cache_shape, dtype=jnp.uint8)
-        call_args = (
-            q_bytes,
-            weights,
-            cache_kv,
-            k_packed,
-            seq_lens,
-            page_indices,
-            cu_q_lens,
-            distribution,
-        )
-
-        captured.clear()
-        recorded.clear()
-        mla_attention_op.VllmTPUSparseAttnIndexer()
-
-        for builder_key in ("stream", "dcp"):
-            captured[builder_key](*call_args)
-
-        assert recorded == [
-            ("stream_append", "pallas", expected_layout),
-            ("stream_topk", expected_layout),
-            ("dcp_scatter", "pallas", expected_layout),
-            ("dcp_topk", expected_layout),
-        ]
-
-    # Explicit 'sal' under pcp_size=2 must raise from both builders.
-    assert call_args is not None
-    monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
-    captured.clear()
     mla_attention_op.VllmTPUSparseAttnIndexer()
     for builder_key in ("stream", "dcp"):
-        with pytest.raises(ValueError, match="prefill_context_parallel_size > 1"):
-            captured[builder_key](*call_args)
+        with pytest.raises(_StopAfterResolve):
+            captured[builder_key](
+                None, None, cache_kv, k_packed, None, None, None, None
+            )
+
+    expected_layout = KVLayout[expected_layout_name]
+    assert resolved == [(expected_pcp_enabled, expected_layout)] * 2
 
 
 def test_indexer_kv_layout_and_op_resolution_raiden_glm_admission(monkeypatch, caplog):

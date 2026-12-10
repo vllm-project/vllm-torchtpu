@@ -2141,11 +2141,11 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> tuple[int, ...]:
         del num_kv_heads, cache_dtype_str
-        vllm_config = get_current_vllm_config_or_none()
-        pcp_enabled = (
-            vllm_config is not None
-            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+        parallel_config = getattr(
+            get_current_vllm_config_or_none(), "parallel_config", None
         )
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        pcp_enabled = isinstance(pcp_size, int) and pcp_size > 1
         kv_layout = indexer_kv_layout(block_size, pcp_enabled=pcp_enabled)
         return _get_indexer_kv_cache_shape(
             total_num_pages=num_blocks,
