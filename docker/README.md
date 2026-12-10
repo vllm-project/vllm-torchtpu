@@ -21,7 +21,7 @@
 | `nightly` | Most recent nightly from `main` | Development image: repository source checked out and installed in editable mode, plus test and benchmarking dependencies. For trying unreleased features. |
 | `nightly-YYYYMMDD-<commit>-<vllm-ref>` | One nightly build | A pinned nightly. The tag records the build date, `vllm-torchtpu` commit, and vLLM version it was built against. |
 
-Images are `linux/amd64`, based on `python:3.12-slim-bookworm`, and start a shell (`/bin/bash`) by default; you run `vllm` inside the container.
+Images are `linux/amd64`, based on `python:3.12-slim-trixie`, and start a shell (`/bin/bash`) by default; you run `vllm` inside the container.
 
 ## Supported hardware
 
