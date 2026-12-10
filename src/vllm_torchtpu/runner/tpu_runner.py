@@ -4139,7 +4139,12 @@ class TPUModelRunner(GPUModelRunner):
                 num_reqs,
                 start_index=start_index,
                 replay_starts=(
-                    self._bounded_replay.replay_starts
+                    self._bounded_replay.build_replay_starts(
+                        self.input_batch.req_ids,
+                        start_index,
+                        num_reqs,
+                        num_reqs,
+                    )
                     if self._bounded_replay is not None
                     else None
                 ),
@@ -6646,6 +6651,16 @@ class TPUModelRunner(GPUModelRunner):
         """Allocate reusable lookback buffers for ``TokenLookbackModel``."""
         # TPUModelRunner does not delegate to GPUModelRunner.load_model; H2D
         # uploads in _prepare_inputs share the runner's input staging fence.
+        if (
+            isinstance(self.model, utils.TokenLookbackModel)
+            and self.model.token_lookback_depth > 0
+            and (self._pcp_enabled or self.pcp_manager is not None)
+        ):
+            raise NotImplementedError(
+                "TokenLookbackModel is not supported with prefill context "
+                "parallelism (PCP): lookback staging uses global request "
+                "rows rather than rank-local PCP rows."
+            )
         self._token_lookback = token_lookback.TokenLookbackBuffer.from_model(
             self.model,
             max_num_reqs=self.max_num_reqs,

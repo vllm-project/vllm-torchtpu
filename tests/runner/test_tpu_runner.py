@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_input_test_utils import attention_layer_mock
+from runner_input_test_utils import _FakeTpuEvent, attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -3179,21 +3179,6 @@ class TestBuildAttentionMetadataForLayers:
 
         assert out == {}
         group.metadata_builders[0].build.assert_not_called()
-
-
-class _FakeTpuEvent:
-    instances: list["_FakeTpuEvent"] = []
-
-    def __init__(self):
-        self.recorded = False
-        self.synchronized = 0
-        _FakeTpuEvent.instances.append(self)
-
-    def record(self):
-        self.recorded = True
-
-    def synchronize(self):
-        self.synchronized += 1
 
 
 def _dummy_run_stand_in(monkeypatch, forward_model):

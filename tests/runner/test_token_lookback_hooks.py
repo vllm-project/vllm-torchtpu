@@ -21,13 +21,13 @@ import numpy as np
 import pytest
 import torch
 from runner_input_test_utils import (
+    _FakeTpuEvent,
     _make_runner,
+    _make_update_states_runner,
     _scheduler_output,
 )
 
 from vllm_torchtpu import utils
-from vllm_torchtpu.runner import min_tokens
-from vllm_torchtpu.runner.bounded_replay import BoundedReplayTracker
 from vllm_torchtpu.runner.token_lookback import (
     LOOKBACK_PAD_TOKEN_ID,
     TokenLookbackBuffer,
@@ -73,23 +73,6 @@ class _DummyPlainModel(torch.nn.Module):
         self.last_kwargs = dict(kwargs)
         assert input_ids is not None
         return input_ids.float()
-
-
-class _FakeTpuEvent:
-    """Minimal stand-in for torch.tpu.Event tracking record/synchronize."""
-
-    instances: list["_FakeTpuEvent"] = []
-
-    def __init__(self) -> None:
-        self.recorded = 0
-        self.synchronized = 0
-        self.instances.append(self)
-
-    def record(self) -> None:
-        self.recorded += 1
-
-    def synchronize(self) -> None:
-        self.synchronized += 1
 
 
 def _make_batch(
@@ -154,21 +137,6 @@ def _configure_dummy_run_stubs(
     runner.forward_model = forward_model
 
 
-def _make_update_states_runner() -> TPUModelRunner:
-    """Minimal TPUModelRunner shell for exercising `_update_states` directly."""
-    runner = object.__new__(TPUModelRunner)
-    runner._min_tokens = min_tokens.MinTokensTracker()
-    runner._bounded_replay = BoundedReplayTracker()
-    runner._mamba_state_pos = {}
-    runner._mamba_slot_by_req_id = {}
-    runner._free_mamba_slots = []
-    runner._mamba_offset_seeded = set()
-    runner._pre_async_results = None
-    runner.requests = {}
-    runner._install_spec_token_room_guard = lambda: None
-    return runner
-
-
 def test_token_lookback_model_mixin_defaults_to_zero() -> None:
     assert utils.TokenLookbackModel.token_lookback_depth == 0
 
@@ -202,6 +170,8 @@ def test_should_configure_lookback_staging_via_init_token_lookback(
         if spec_k > 0
         else None
     )
+    runner._pcp_enabled = False
+    runner.pcp_manager = None
 
     TPUModelRunner._init_token_lookback(runner)
     buf = runner._token_lookback
@@ -222,6 +192,35 @@ def test_should_configure_lookback_staging_via_init_token_lookback(
         assert buf is None
 
 
+@pytest.mark.parametrize(
+    ("pcp_enabled", "has_pcp_manager"),
+    [(True, False), (False, True), (True, True)],
+)
+def test_should_reject_token_lookback_when_pcp_enabled(
+    pcp_enabled: bool,
+    has_pcp_manager: bool,
+) -> None:
+    runner = object.__new__(TPUModelRunner)
+    runner.model = _DummyLookbackModel(depth=3)
+    runner.max_num_reqs = 16
+    runner.device = torch.device("cpu")
+    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner.speculative_config = None
+    runner._pcp_enabled = pcp_enabled
+    runner.pcp_manager = (
+        SimpleNamespace(local_reqs_per_req=2) if has_pcp_manager else None
+    )
+
+    with pytest.raises(NotImplementedError, match="PCP"):
+        TPUModelRunner._init_token_lookback(runner)
+
+    # Non-lookback models (and depth=0) remain unaffected under PCP.
+    for model in (_DummyPlainModel(), _DummyLookbackModel(depth=0)):
+        runner.model = model
+        TPUModelRunner._init_token_lookback(runner)
+        assert runner._token_lookback is None
+
+
 def test_should_fill_lookback_tokens_for_prefix_chunked_and_decode() -> None:
     staging = np.zeros((4, 3), dtype=np.int32)
     batch = _make_batch(
@@ -233,9 +232,8 @@ def test_should_fill_lookback_tokens_for_prefix_chunked_and_decode() -> None:
         ],
         num_computed=[0, 2, 4, 6],
         num_prompt=[6, 6, 6, 4],
-        num_tokens_no_spec=[6, 6, 6, 6],
     )
-    fill_lookback_token_ids(staging, batch, num_reqs=4)
+    assert fill_lookback_token_ids(staging, batch, num_reqs=4) is True
     assert staging.tolist() == [
         [-1, -1, -1],
         [21, 20, -1],
@@ -243,8 +241,19 @@ def test_should_fill_lookback_tokens_for_prefix_chunked_and_decode() -> None:
         [-1, -1, 43],
     ]
 
+    steady_decode = _make_batch(
+        token_rows=[
+            list(range(10, 20)),  # computed=8, prompt=4 -> [7, 6, 5] all >= 4
+            list(range(20, 30)),  # computed=9, prompt=4 -> [8, 7, 6] all >= 4
+        ],
+        num_computed=[8, 9],
+        num_prompt=[4, 4],
+    )
+    assert fill_lookback_token_ids(staging, steady_decode, num_reqs=2) is False
+    assert staging.tolist() == [[-1, -1, -1]] * 4
 
-def test_should_lift_lookback_limit_only_on_matching_bounded_replay_start() -> None:
+
+def test_should_lift_lookback_limit_to_replay_start_across_replay_steps() -> None:
     runner = _make_update_states_runner()
     sched_out = SimpleNamespace(
         finished_req_ids=set(),
@@ -252,21 +261,30 @@ def test_should_lift_lookback_limit_only_on_matching_bounded_replay_start() -> N
         kv_cache_block_copies=None,
         scheduled_new_reqs=[
             SimpleNamespace(
-                req_id="resumed_match",
+                req_id="resumed_step0",
                 replay_start=7,
                 num_computed_tokens=7,
                 sampling_params=None,
                 prompt_token_ids=[0] * 5,
-                prefill_token_ids=[0] * 9,
+                prefill_token_ids=[0] * 11,
                 prompt_len=5,
             ),
             SimpleNamespace(
-                req_id="resumed_stale",
+                req_id="resumed_step1",
                 replay_start=7,
                 num_computed_tokens=7,
                 sampling_params=None,
                 prompt_token_ids=[0] * 5,
-                prefill_token_ids=[0] * 9,
+                prefill_token_ids=[0] * 11,
+                prompt_len=5,
+            ),
+            SimpleNamespace(
+                req_id="resumed_past_depth",
+                replay_start=7,
+                num_computed_tokens=7,
+                sampling_params=None,
+                prompt_token_ids=[0] * 5,
+                prefill_token_ids=[0] * 11,
                 prompt_len=5,
             ),
         ],
@@ -281,63 +299,139 @@ def test_should_lift_lookback_limit_only_on_matching_bounded_replay_start() -> N
 
     batch = _make_batch(
         token_rows=[
-            [10, 11, 12, 13, 14, 15, 16, 17, 18],  # resumed_match: starts=7 == 7
-            [20, 21, 22, 23, 24, 25, 26, 27, 28],  # resumed_stale: starts=8 != 7
-            [30, 31, 32, 33, 34, 35, 36, 37, 38],  # plain_decode: no replay entry
+            list(range(10, 21)),  # resumed_step0: starts=7 == replay_start=7
+            list(range(20, 31)),  # resumed_step1: starts=8 > replay_start=7
+            list(range(30, 41)),  # resumed_past_depth: starts=10 >= replay_start+3
+            list(range(40, 51)),  # plain_decode: no replay entry
         ],
-        num_computed=[7, 8, 7],
-        num_prompt=[5, 5, 5],
-        num_tokens_no_spec=[9, 9, 9],
-        req_ids=["resumed_match", "resumed_stale", "plain_decode"],
+        num_computed=[7, 8, 10, 7],
+        num_prompt=[5, 5, 5, 5],
+        req_ids=[
+            "resumed_step0",
+            "resumed_step1",
+            "resumed_past_depth",
+            "plain_decode",
+        ],
     )
-    staging = np.zeros((4, 3), dtype=np.int32)
-    fill_lookback_token_ids(
-        staging,
-        batch,
-        num_reqs=3,
-        replay_starts=runner._bounded_replay.replay_starts,
+    staging = np.zeros((5, 3), dtype=np.int32)
+    replay_starts = runner._bounded_replay.build_replay_starts(batch.req_ids, 0, 4, 4)
+    assert (
+        fill_lookback_token_ids(
+            staging,
+            batch,
+            num_reqs=4,
+            replay_starts=replay_starts,
+        )
+        is True
     )
     assert staging.tolist() == [
-        [16, 15, 14],  # lifted to num_tokens_no_spec=9
-        [-1, -1, -1],  # starts=8 != replay_start=7 -> prompt-only limit=5
-        [-1, -1, 34],  # plain decode -> only pos 4 (< prompt=5) visible
+        [16, 15, 14],  # limit=max(5, 7)=7 -> pos [6, 5, 4] all visible
+        [-1, 26, 25],  # pos 7 written by replay (-1); pos 6, 5 (< 7) stay visible
+        [-1, -1, -1],  # starts=10 -> pos [9, 8, 7] all >= replay_start=7
+        [-1, -1, 44],  # plain decode -> only pos 4 (< prompt=5) visible
         [-1, -1, -1],  # inactive padded row
     ]
 
 
 def test_should_lift_lookback_on_bounded_replay_through_prepare_inputs() -> None:
-    """Runner-level _prepare_inputs threads _bounded_replay.replay_starts into
-    fill_lookback_token_ids so pre-replay generated tokens remain visible."""
+    """Runner-level _prepare_inputs threads BoundedReplayTracker.build_replay_starts
+    into fill_lookback_token_ids so pre-replay tokens stay visible across chunks."""
     runner = _make_runner(
-        num_computed_tokens=[7, 8, 7],
-        prompt_tokens=[5, 5, 5],
-        scheduled_tokens=[1, 1, 1],
+        num_computed_tokens=[7, 8, 10, 7],
+        prompt_tokens=[5, 5, 5, 5],
+        scheduled_tokens=[1, 1, 1, 1],
         token_paddings=[16],
         pcp_size=1,
-        max_num_reqs=4,
+        max_num_reqs=5,
     )
     runner.input_batch.token_ids_cpu = np.array(
         [
-            [10, 11, 12, 13, 14, 15, 16, 17, 18],  # req0: starts=7 == replay_start
-            [20, 21, 22, 23, 24, 25, 26, 27, 28],  # req1: starts=8 != replay_start
-            [30, 31, 32, 33, 34, 35, 36, 37, 38],  # req2: plain decode
+            list(range(10, 21)),  # req0: starts=7 == replay_start=7
+            list(range(20, 31)),  # req1: starts=8, next chunk of replay
+            list(range(30, 41)),  # req2: starts=10 >= replay_start + depth
+            list(range(40, 51)),  # req3: plain decode
         ],
         dtype=np.int32,
     )
-    runner.input_batch.num_tokens_no_spec = np.array([9, 9, 9], dtype=np.int32)
     runner._bounded_replay.replay_starts["req0"] = 7
     runner._bounded_replay.replay_starts["req1"] = 7
-    buf = TokenLookbackBuffer(max_num_reqs=4, depth=3, device=runner.device)
+    runner._bounded_replay.replay_starts["req2"] = 7
+    buf = TokenLookbackBuffer(max_num_reqs=5, depth=3, device=runner.device)
     runner._token_lookback = buf
 
-    TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1, 1]), 0, 3, 3)
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1, 1, 1]), 0, 4, 4)
     assert buf.current is not None
     assert buf.current.tolist() == [
         [16, 15, 14],
+        [-1, 26, 25],
         [-1, -1, -1],
-        [-1, -1, 34],
+        [-1, -1, 44],
         [-1, -1, -1],
     ]
+
+    # Non-zero start_index aligns build_replay_starts with [req1, req2, req3].
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output([1, 1, 1, 1]), 1, 4, 4)
+    assert buf.current is not None
+    assert buf.current.tolist() == [
+        [-1, 26, 25],
+        [-1, -1, -1],
+        [-1, -1, 44],
+        [-1, -1, -1],
+        [-1, -1, -1],
+    ]
+
+
+@pytest.mark.parametrize("extra_spec_cols", [0, 3])
+def test_should_return_dummy_without_upload_or_shift_on_steady_decode(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_spec_cols: int,
+) -> None:
+    """When every lookback position is -1 (steady decode), prepare() returns
+    the cached dummy device tensor without uploading or running shift/slice."""
+    buf = TokenLookbackBuffer(
+        max_num_reqs=4,
+        depth=3,
+        device=torch.device("cpu"),
+        extra_spec_cols=extra_spec_cols,
+    )
+    batch = _make_batch(
+        token_rows=[list(range(100, 120)), list(range(200, 220))],
+        num_computed=[12, 15],  # >= prompt(4) + depth(3) + extra_spec_cols(3)
+        num_prompt=[4, 4],
+    )
+
+    class _NoUploadCpuTensor:
+        def __init__(self, inner: torch.Tensor) -> None:
+            self._inner = inner
+
+        def numpy(self) -> np.ndarray:
+            return self._inner.numpy()
+
+        def to(self, *_args: object, **_kwargs: object) -> torch.Tensor:
+            pytest.fail("buf.cpu.to() should not run on all-pad fill")
+
+    monkeypatch.setattr(buf, "cpu", _NoUploadCpuTensor(buf.cpu))
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.token_lookback.compiled_shift_lookback_token_ids",
+        lambda *_a, **_kw: pytest.fail("compiled_shift should not run on all-pad fill"),
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.token_lookback.compiled_slice_lookback_token_ids",
+        lambda *_a, **_kw: pytest.fail("compiled_slice should not run on all-pad fill"),
+    )
+
+    out_plain = buf.prepare(batch, num_reqs=2)
+    assert out_plain is buf.dummy
+    assert buf.current is buf.dummy
+
+    out_with_spec = buf.prepare(
+        batch,
+        num_reqs=2,
+        num_rejected=torch.tensor([1, 2], dtype=torch.int32),
+        rejected_seq_idx=torch.tensor([0, 1], dtype=torch.int32),
+    )
+    assert out_with_spec is buf.dummy
+    assert buf.current is buf.dummy
 
 
 def test_should_shift_lookback_for_async_spec_rejections_through_prepare_inputs() -> (
