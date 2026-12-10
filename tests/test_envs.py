@@ -98,3 +98,19 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
     # The reader's error, which a section the platform refuses never reaches.
     with pytest.raises(ValueError, match=rf"\[{key!r}\] must be a bool"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "fused_ep_env",
+    [("USE_MOE_FUSED_EP_KERNEL", "1"), ("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")],
+)
+def test_startup_rejects_routing_moe_with_fused_ep(
+    monkeypatch, vllm_config, fused_ep_env
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
+    monkeypatch.setenv(*fused_ep_env)
+
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
+        TpuPlatform.check_and_update_config(vllm_config)

@@ -21,7 +21,7 @@ import gc
 import os
 import time
 import types
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import torch
@@ -38,8 +38,11 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
+    get_dp_group,
+    get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
     get_world_group,
     init_distributed_environment,
     model_parallel_is_initialized,
@@ -61,6 +64,9 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
 
 logger = init_logger(__name__)
 
@@ -180,6 +186,33 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
+def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
+    """Return local ``ShardingCoords`` for ``tp``, ``dp``, ``ep``, and ``moe_tp``."""
+    from vllm_torchtpu.weight_sync.weight_installer import resolve_sharding_coords
+
+    pc = worker.parallel_config
+    tp_size = int(get_tensor_model_parallel_world_size())
+    tp_rank = int(get_tensor_model_parallel_rank())
+    dp_size = int(worker._dp_size)
+    dp_rank = int(worker._dp_rank)
+    ep_group = None
+    if pc.enable_expert_parallel:
+        ep_group = get_ep_group()
+        # Under EP, expert sharding reads DP group position rather than the
+        # data_parallel_index label, which Ray slices may permute.
+        dp_group = get_dp_group()
+        dp_size = int(dp_group.world_size)
+        dp_rank = int(dp_group.rank_in_group)
+    return resolve_sharding_coords(
+        parallel_config=pc,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+        ep_group=ep_group,
+    )
+
+
 class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
@@ -199,8 +232,11 @@ class TPUWorker(WorkerBase):
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
 
-        from vllm_torchtpu import patch_registry
+        from vllm_torchtpu import model_features, patch_registry
 
+        # Before the worker patches: some install only for the features the
+        # served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
@@ -270,6 +306,8 @@ class TPUWorker(WorkerBase):
             logger.info(
                 "Profiling enabled. Traces will be saved to: %s", self.profile_dir
             )
+        self._dp_rank: int = 0
+        self._dp_size: int = 1
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -318,6 +356,8 @@ class TPUWorker(WorkerBase):
         # takes these at construction time.
         self.profile_rank = binding.rank
         self.profile_world_size = binding.world_size
+        self._dp_rank = int(binding.dp_rank)
+        self._dp_size = int(binding.dp_size)
         if dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
@@ -683,9 +723,21 @@ class TPUWorker(WorkerBase):
         # accounting misses those bytes, so subtract them from the KV-cache
         # budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
-        available = utils.min_across_ep_dp(
-            self.parallel_config, budget.available - sum(reserves)
-        )
+        local_available = budget.available - sum(reserves)
+        # A model adapter that owns its cache can report the bytes that cache
+        # takes (e.g. sized by profiling on a scratch pool). That number is
+        # the adapter's whole KV budget: it already accounts for what the
+        # adapter's configuration needs, so it replaces the measured one.
+        adapter = self.model_runner.model_adapter
+        sized = adapter.kv_cache_memory_budget() if adapter is not None else None
+        if sized is not None:
+            logger.info(
+                "KV cache budget from the model adapter: %.2f GiB (measured %.2f GiB)",
+                sized / utils.GBYTES,
+                local_available / utils.GBYTES,
+            )
+            local_available = sized
+        available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
@@ -1050,18 +1102,45 @@ class TPUWorker(WorkerBase):
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
-    def sync_weights(
+    def get_weight_mapping_manifest(self, *, expert_axis_grouped: bool = True) -> str:
+        """Return the serialized ``weight_mapping`` JSON manifest for this model."""
+        from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest
+
+        return generate_manifest(
+            self.get_model(),
+            parallel_config=self.parallel_config,
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+            expert_axis_grouped=expert_axis_grouped,
+        )
+
+    def apply_converted_weights(
         self,
-        updated_weights,
-        mappings: dict[str, tuple[str, tuple[str]]],
-        transpose_keys: dict[str, tuple[int]],
-        reshard_fn=None,
+        weights_path: str,
+        manifest_json: str | None = None,
     ) -> None:
-        return self.model_runner._sync_weights(
-            updated_weights=updated_weights,
-            mappings=mappings,
-            transpose_keys=transpose_keys,
-            reshard_fn=reshard_fn,
+        """Local test/debug RPC: load converted safetensors and install in place.
+
+        Guards against active megakernels and delegates manifest validation,
+        rank slicing, in-place copy, and per-parameter TPU synchronization to
+        :func:`vllm_torchtpu.weight_sync.weight_installer.install_converted_weights`.
+        """
+        from vllm_torchtpu.megakernel.adapter import guard_weight_update
+        from vllm_torchtpu.weight_sync.weight_installer import (
+            install_converted_weights,
+        )
+
+        guard_weight_update(self.model_runner)
+        manifest_str = (
+            manifest_json
+            if manifest_json is not None
+            else self.get_weight_mapping_manifest()
+        )
+        install_converted_weights(
+            self.get_model(),
+            weights_path,
+            manifest_str,
+            _resolve_sharding_coords(self),
         )
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:

@@ -30,8 +30,6 @@ from vllm.model_executor.models.qwen3_next import (
     Qwen3NextSparseMoeBlock,
 )
 
-from vllm_torchtpu.additional_config_flags import additional_config_bool
-from vllm_torchtpu.additional_config_sections import MOE_REMOTE_SCATTER_KEY
 from vllm_torchtpu.models.qwen4_exp.adapter.moe import build_moe
 from vllm_torchtpu.models.qwen4_exp.adapter.router import softmax_topk
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
@@ -127,17 +125,6 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 f"qwen4_exp.moe: a {axis_name.upper()} group of {expected_size} "
                 f"ranks in a job of {mesh.size} ranks"
             )
-        remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
-        if remote_scatter and (
-            ep_axis is None or tp_axis is not None or not sequence_parallel
-        ):
-            raise NotImplementedError(
-                f"qwen4_exp.moe: additional_config[{MOE_REMOTE_SCATTER_KEY!r}] "
-                "requires pure EP with sequence parallelism (--tensor-parallel-size "
-                "> 1 with --enable-expert-parallel and --enable-hc-sp); got "
-                f"ep_axis={ep_axis!r}, tp_axis={tp_axis!r}, "
-                f"sequence_parallel={sequence_parallel}"
-            )
         # Want to avoid build pattern but because the kernel relies on mesh and
         # mesh is built during model loading time, the kernel cannot be
         # registered at module level like other local only kernels.
@@ -148,7 +135,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             activation=config.hidden_act,
             sequence_parallel=sequence_parallel,
             scale_ndim=self._scale_ndim,
-            remote_scatter=remote_scatter,
+            moe_plan=None,
         )
 
     def _unsupported(self, hidden_size: int) -> str:
