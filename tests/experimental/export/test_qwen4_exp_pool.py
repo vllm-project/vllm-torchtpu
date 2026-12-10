@@ -539,3 +539,144 @@ def test_apply_default_mk_env_sets_export_alignment_defaults(
     assert os.environ["TPU_SAMPLER_TOPK_CANDIDATES"] == "128"
     assert os.environ["RAGGED_GATHER_REDUCE_VERSION"] == "v3"
     assert os.environ["ONEHOT_MOE_PERMUTE_THRESHOLD"] == "2048"
+
+
+def test_tail_fold_extra_user_inputs_and_prefill_ckpt_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.experimental.export import api, qwen4_exp_adapter
+
+    class _FakeAttn:
+        def __init__(self, prefix: str) -> None:
+            self.prefix = prefix
+            self.main_cache_name = f"{prefix}.main"
+            self.compressed_cache_name = f"{prefix}.comp"
+
+    class _FakeLinearAttn:
+        def __init__(self, prefix: str) -> None:
+            self.prefix = prefix
+
+    class _FakePle:
+        def __init__(self, prefix: str) -> None:
+            self.prefix = prefix
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self, layer_type: str, idx: int, has_ple: bool = False) -> None:
+            super().__init__()
+            self.layer_type = layer_type
+            self.self_attn = (
+                _FakeAttn(f"l{idx}.qsa") if layer_type == "full_attention" else None
+            )
+            self.linear_attn = (
+                _FakeLinearAttn(f"l{idx}.gdn")
+                if layer_type == "linear_attention"
+                else None
+            )
+            self.ple = _FakePle(f"l{idx}.ple") if has_ple else None
+
+    class Qwen4ExpForCausalLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.hc_count = 4
+            self.model.layers = torch.nn.ModuleList(
+                [_FakeLayer("linear_attention", i, has_ple=(i == 1)) for i in range(4)]
+                + [_FakeLayer("full_attention", 4 + i) for i in range(4)]
+            )
+
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="qwen3.8-flash-test",
+        hidden_size=8,
+        vocab_size=16,
+        num_layers=4,
+        block_size=128,
+        num_blocks=64,
+        max_num_seqs=4,
+        max_model_len=512,
+        token_buckets=(4, 128),
+        req_buckets=(4,),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+    )
+    adapter = qwen4_exp_adapter.Qwen4ExpExportableLLM(
+        Qwen4ExpForCausalLM(), cfg, SimpleNamespace(), enable_megakernel=False
+    )
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen4_plan
+
+    monkeypatch.setitem(qwen4_plan._features, "VLLM_TPU_MAMBA_TAIL_FOLD", False)
+    assert [n for n, _ in adapter.extra_user_inputs()] == [
+        "mamba_state_indices",
+        "mamba_ckpt_indices",
+        "mamba_slot_read_offsets",
+    ]
+    monkeypatch.setitem(qwen4_plan._features, "VLLM_TPU_MAMBA_TAIL_FOLD", True)
+    assert adapter.extra_user_inputs()[-2:] == [
+        ("mamba_prefill_ckpt_offsets", (4,)),
+        ("mamba_prefill_ckpt_indices", (4,)),
+    ]
+
+    qsl = torch.tensor([0, 150, 154, 154, 154], dtype=torch.int32)
+    kv_lens = torch.tensor([150, 104, 0, 0], dtype=torch.int32)
+    positions = torch.zeros((154,), dtype=torch.int32)
+    bt = torch.zeros((4 * 4,), dtype=torch.int32)
+    req_dist = torch.tensor([0, 2, 2, 0, 2, 2], dtype=torch.int32)
+    state_idx = torch.tensor([1, 2, 0, 0], dtype=torch.int32)
+    ckpt_idx = torch.tensor(
+        [[1, 3, 4, 5], [2, 6, 7, 8], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=torch.int32
+    )
+    read_off = torch.zeros((cfg.num_state_slots,), dtype=torch.int32)
+
+    # Without prefill checkpoint args, metadata keeps them as None.
+    md_plain = adapter._build_attn_metadata(
+        positions=positions,
+        block_tables=bt,
+        kv_lens=kv_lens,
+        query_start_loc=qsl,
+        req_dist=req_dist,
+        mamba_state_indices=state_idx,
+        mamba_ckpt_indices=ckpt_idx,
+        mamba_slot_read_offsets=read_off,
+    )
+    assert md_plain["l0.gdn"].mamba_prefill_ckpt_offsets is None
+    assert md_plain["l0.gdn"].mamba_prefill_ckpt_indices is None
+    assert md_plain["l1.ple"].mamba_prefill_ckpt_offsets is None
+    assert md_plain["l1.ple"].mamba_prefill_ckpt_indices is None
+
+    # Req 0 folds at offset 128 into slot 9; req 1 decodes (offset 0, slot 10);
+    # req 2/3 pass null/sentinel slots 0 and -1 with non-zero/zero offsets.
+    prefill_offsets = torch.tensor([128, 0, 128, 0], dtype=torch.int32)
+    prefill_slots = torch.tensor([9, 10, 0, -1], dtype=torch.int32)
+    md = adapter._build_attn_metadata(
+        positions=positions,
+        block_tables=bt,
+        kv_lens=kv_lens,
+        query_start_loc=qsl,
+        req_dist=req_dist,
+        mamba_state_indices=state_idx,
+        mamba_ckpt_indices=ckpt_idx,
+        mamba_slot_read_offsets=read_off,
+        mamba_prefill_ckpt_offsets=prefill_offsets,
+        mamba_prefill_ckpt_indices=prefill_slots,
+    )
+    expected_gdn0 = int(
+        adapter._layout.gdn_state_blocks(torch.tensor([9], dtype=torch.int32), 0)[0]
+    )
+    expected_ple = int(
+        adapter._layout.ple_block_ids(torch.tensor([9], dtype=torch.int32))[0]
+    )
+    assert md["l0.gdn"].mamba_prefill_ckpt_offsets.tolist() == [128, 0, 128, 0]
+    assert md["l0.gdn"].mamba_prefill_ckpt_indices.tolist() == [
+        expected_gdn0,
+        -1,
+        -1,
+        -1,
+    ]
+    assert md["l1.ple"].mamba_prefill_ckpt_offsets.tolist() == [128, 0, 128, 0]
+    assert md["l1.ple"].mamba_prefill_ckpt_indices.tolist() == [
+        expected_ple,
+        -1,
+        -1,
+        -1,
+    ]

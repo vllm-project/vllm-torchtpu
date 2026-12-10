@@ -111,6 +111,27 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_QSA_PREFILL_VPU": "2",
 }
 
+
+def _mamba_tail_fold_enabled() -> bool:
+    """True when ``VLLM_TPU_MAMBA_TAIL_FOLD`` is enabled."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan
+
+    return bool(plan.value("VLLM_TPU_MAMBA_TAIL_FOLD"))
+
+
+def _map_prefill_ckpt_blocks(
+    mapper: Callable[[torch.Tensor], torch.Tensor],
+    offsets: torch.Tensor,
+    slot_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Maps slot ids (> 0) to pool blocks, masking inactive rows to -1."""
+    idx = slot_ids.to(torch.int32)
+    live = (offsets.to(torch.int32) > 0) & (idx > 0)
+    safe = torch.where(live, idx, torch.zeros_like(idx))
+    mapped = mapper(safe)
+    return torch.where(live, mapped, torch.full_like(mapped, -1))
+
+
 _WHOLESTEP_MAX_ROWS = 64
 _T_VERIFY = 4
 
@@ -544,6 +565,11 @@ class Qwen4ExpExportableLLM:
                 ("mamba_ckpt_indices", (cfg.max_num_seqs, cfg.recurrent_window)),
                 ("mamba_slot_read_offsets", (cfg.num_state_slots,)),
             ]
+        if _mamba_tail_fold_enabled():
+            extras += [
+                ("mamba_prefill_ckpt_offsets", (cfg.max_num_seqs,)),
+                ("mamba_prefill_ckpt_indices", (cfg.max_num_seqs,)),
+            ]
         return extras
 
     def forward_extra_outputs(self) -> list[tuple[str, int]]:
@@ -732,6 +758,8 @@ class Qwen4ExpExportableLLM:
         mamba_state_indices: torch.Tensor,
         mamba_ckpt_indices: torch.Tensor | None,
         mamba_slot_read_offsets: torch.Tensor | None,
+        mamba_prefill_ckpt_offsets: torch.Tensor | None = None,
+        mamba_prefill_ckpt_indices: torch.Tensor | None = None,
     ) -> dict[str, AttentionMetadata]:
         cfg = self._export_config
         pages_per_seq = max(
@@ -755,6 +783,13 @@ class Qwen4ExpExportableLLM:
             else None
         )
         ple_read_offsets = gdn_read_offsets
+        has_prefill_ckpt = (
+            mamba_prefill_ckpt_offsets is not None
+            and mamba_prefill_ckpt_indices is not None
+        )
+        prefill_ckpt_offsets = (
+            mamba_prefill_ckpt_offsets.to(torch.int32) if has_prefill_ckpt else None
+        )
 
         backbone = self._model.model
         layers = list(backbone.layers)
@@ -783,6 +818,18 @@ class Qwen4ExpExportableLLM:
                 if mamba_ckpt_indices is not None
                 else None
             )
+            gdn_prefill_ck = (
+                _map_prefill_ckpt_blocks(
+                    lambda s, layer_idx=l_idx: self._layout.gdn_state_blocks(
+                        s, layer_idx
+                    ),
+                    mamba_prefill_ckpt_offsets,
+                    mamba_prefill_ckpt_indices,
+                )
+                if mamba_prefill_ckpt_offsets is not None
+                and mamba_prefill_ckpt_indices is not None
+                else None
+            )
             md[gdn.prefix] = AttentionMetadata(
                 input_positions=positions,
                 query_start_loc=qsl,
@@ -792,8 +839,21 @@ class Qwen4ExpExportableLLM:
                 mamba_state_indices=gdn_si,
                 mamba_ckpt_indices=gdn_ck,
                 mamba_slot_read_offsets=gdn_read_offsets,
+                mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
+                mamba_prefill_ckpt_indices=gdn_prefill_ck,
             )
 
+        ple_prefill_ck = (
+            _map_prefill_ckpt_blocks(
+                self._layout.ple_block_ids,
+                mamba_prefill_ckpt_offsets,
+                mamba_prefill_ckpt_indices,
+            )
+            if self._ple_layer_ids
+            and mamba_prefill_ckpt_offsets is not None
+            and mamba_prefill_ckpt_indices is not None
+            else None
+        )
         for idx in self._ple_layer_ids:
             ple = layers[idx].ple
             ple_si = self._layout.ple_block_ids(mamba_state_indices)
@@ -811,6 +871,8 @@ class Qwen4ExpExportableLLM:
                 mamba_state_indices=ple_si,
                 mamba_ckpt_indices=ple_ck,
                 mamba_slot_read_offsets=ple_read_offsets,
+                mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
+                mamba_prefill_ckpt_indices=ple_prefill_ck,
             )
 
         return md
@@ -869,6 +931,8 @@ class Qwen4ExpExportableLLM:
         mamba_state_indices: Any,
         mamba_ckpt_indices: Any = None,
         mamba_slot_read_offsets: Any = None,
+        mamba_prefill_ckpt_offsets: Any = None,
+        mamba_prefill_ckpt_indices: Any = None,
     ) -> tuple[Any, ...]:
         from vllm.forward_context import set_forward_context
 
@@ -895,6 +959,8 @@ class Qwen4ExpExportableLLM:
             mamba_state_indices=mamba_state_indices,
             mamba_ckpt_indices=mamba_ckpt_indices,
             mamba_slot_read_offsets=mamba_slot_read_offsets,
+            mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
+            mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
         )
         backbone = self._model.model
         with (
@@ -941,6 +1007,8 @@ class Qwen4ExpExportableLLM:
         mamba_state_indices: Any,
         mamba_ckpt_indices: Any = None,
         mamba_slot_read_offsets: Any = None,
+        mamba_prefill_ckpt_offsets: Any = None,
+        mamba_prefill_ckpt_indices: Any = None,
     ) -> tuple[Any, ...]:
         from vllm.forward_context import set_forward_context
 
@@ -992,6 +1060,8 @@ class Qwen4ExpExportableLLM:
             mamba_state_indices=mamba_state_indices,
             mamba_ckpt_indices=mamba_ckpt_indices,
             mamba_slot_read_offsets=mamba_slot_read_offsets,
+            mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
+            mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
         )
         backbone = self._model.model
         with (
