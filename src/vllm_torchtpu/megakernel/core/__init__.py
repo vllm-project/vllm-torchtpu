@@ -61,11 +61,13 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         Tiles,
         default_tiles,
     )
-    from .model_def import (
+    from .geometry import (
         FromHF,
         LMHead,
-        ModelDef,
         ModelGeometry,
+    )
+    from .model_def import (
+        ModelDef,
         find_model,
         get_model,
         list_models,
@@ -272,10 +274,10 @@ _LAZY: dict[str, str] = {
     "pack_spec_logical_weights": ".weights",
     "stream": ".dma",
     "vmem": ".dma",
-    "FromHF": ".model_def",
-    "LMHead": ".model_def",
+    "FromHF": ".geometry",
+    "LMHead": ".geometry",
     "ModelDef": ".model_def",
-    "ModelGeometry": ".model_def",
+    "ModelGeometry": ".geometry",
     "find_model": ".model_def",
     "get_model": ".model_def",
     "list_models": ".model_def",

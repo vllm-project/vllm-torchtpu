@@ -19,7 +19,7 @@ import dataclasses
 from collections.abc import Mapping
 from typing import Any
 
-from . import decls, schedule, validate
+from . import decls, pool, schedule, validate
 from .decls import REQUIRED, _sub_cfg
 from .errors import MegakernelConfigError
 from .geometry import ModelGeometry
@@ -42,9 +42,9 @@ def _hf_str_key(v: Any) -> str | None:
 
 def _merged_cfg(hf_config: Any, extras: Mapping[str, Any]) -> dict[str, Any]:
     base: dict[str, Any] = {}
-    for src in (hf_config, _sub_cfg(hf_config, "text_config")):
+    for src in (_sub_cfg(hf_config, "text_config"), hf_config):
         if isinstance(src, Mapping):
-            base.update(src)
+            base.update((k, v) for k, v in src.items() if v is not None)
         elif src is not None:
             base.update(_pub_vars(src))
     for k, v in extras.items():
@@ -72,11 +72,16 @@ def instantiate_spec_module(
     opts = {k: v for k, v in m.options.items() if v is not None}
     if issubclass(m.module_cls, GQAModule):
         return m.module_cls(pool_layout=pool_layout, prefix=m.prefix, **opts)
-    g_gate = getattr(g, "gdn_gate", None)
-    if issubclass(m.module_cls, GDNModule) and (
-        (g_gate is not None and g_gate != "silu") or "gate" in opts
-    ):
-        opts["gate"] = str(opts["gate"] if g_gate is None else g_gate)
+    if issubclass(m.module_cls, GDNModule):
+        g_gate = getattr(g, "gdn_gate", None)
+        if "gate" in opts and g_gate is not None and opts["gate"] != g_gate:
+            raise MegakernelConfigError(
+                f"GDNModule(gate={opts['gate']!r}) disagrees with "
+                f"geometry gdn_gate={g_gate!r}"
+            )
+        if g_gate is not None and g_gate != "silu":
+            opts["gate"] = str(g_gate)
+        return m.module_cls(pool_layout=pool_layout, prefix=m.prefix, **opts)
     if issubclass(m.module_cls, MoEModule) and g is not None:
         return m.module_cls(geometry=g, prefix=m.prefix, **opts)
     return m.module_cls(prefix=m.prefix, **opts)
@@ -134,17 +139,25 @@ def derive_model_geometry(
     gqa_b = cls._find_binding(GQAModule, sched)
     if gqa_b is None:
         raise MegakernelConfigError(f"ModelDef {mname!r} has no GQAModule in schedule")
-    gqa_g = gqa_b.resolve(merged)
-    NH, NKV, HD = int(gqa_g.NH), int(gqa_g.NKV), int(gqa_g.HD)
-    if "rot" in gqa_b.explicit_fields or "rope_partial" not in top:
-        ROT = int(gqa_g.ROT)
-    else:
-        ROT = int(round(HD * float(top["rope_partial"])))
+    gqa_cfg = (
+        {**merged, "partial_rotary_factor": top["rope_partial"]}
+        if "rope_partial" in top and "rot" not in gqa_b.explicit_fields
+        else merged
+    )
+    gqa_g = gqa_b.resolve(gqa_cfg)
+    NH, NKV, HD, ROT = int(gqa_g.NH), int(gqa_g.NKV), int(gqa_g.HD), int(gqa_g.ROT)
     theta = float(top["rope_theta"]) if "rope_theta" in top else float(gqa_g.theta)
 
     gdn_b = cls._find_binding(GDNModule, sched)
     if gdn_b is not None:
-        gdn_g = gdn_b.resolve(merged)
+        gdn_cfg = (
+            {**merged, "gdn_gate": top["gdn_gate"]}
+            if "gdn_gate" in top
+            and "gate" not in gdn_b.explicit_fields
+            and gdn_b.options.get("gate") is None
+            else merged
+        )
+        gdn_g = gdn_b.resolve(gdn_cfg)
         KH, VH, KD, VD = int(gdn_g.KH), int(gdn_g.VH), int(gdn_g.KD), int(gdn_g.VD)
         if "gdn_l2_eps" in gdn_b.explicit_fields or "gdn_l2_eps" not in top:
             gdn_l2_eps = float(gdn_g.gdn_l2_eps)
@@ -203,7 +216,7 @@ def derive_model_spec(
 ) -> ModelSpec:
     """Derive `ModelSpec` (`LayerType` + `SwitchSlot`s), failing closed on overrides."""
     g = cls.derive_geometry(hf_config_or_geom, moe_tp=moe_tp, e_slots=e_slots)
-    sched = cls.resolve_schedule(g)
+    sched = cls.resolve_schedule(hf_config_or_geom)
     mname = validate.model_label(cls)
     ovs = cls.schedule.overrides if isinstance(cls.schedule, Schedule) else {}
     validate.validate_norms(
@@ -262,7 +275,15 @@ def derive_model_spec(
                 f"ModelDef {mname!r}: layer {lyr} slot 'ffn' binding {got_d} "
                 "cannot be represented in ModelSpec"
             )
-    play = None if R is None else cls.pool_layout(g, R=R)
+    play = (
+        None
+        if R is None
+        else (
+            cls.pool_layout(g, R=R)
+            if cls.pool_layout_override is not None
+            else pool.derive_pool_layout(sched.layer_cache_decls(g), R=R)
+        )
+    )
     branches: list[Module] = []
     counts: list[int] = []
     for b in sched.mixer[:p]:
@@ -290,7 +311,11 @@ def derive_model_spec(
         name=mname,
         config=g,
         layer_type=LayerType(name=lt_name, slots=(mixer_slot, ffn_mod)),
-        cache_backend=None if R is None else cls.pool_backend(g, R=R),
+        cache_backend=None
+        if play is None
+        else pool.make_pool_backend(
+            play, check=g.check, rec_chunk=GDNModule.chunk_rows
+        ),
     )
 
 
