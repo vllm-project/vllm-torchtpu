@@ -93,9 +93,9 @@ from vllm.config import VllmConfig
 from vllm.utils.network_utils import is_valid_ipv6_address, join_host_port
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
@@ -120,6 +120,22 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+from vllm_torchtpu.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheLayerEntry,
+    SlidingWindowMLASpec,
+    get_sliding_window,
+    group_block_size,
+    group_layer_page_size_bytes,
+    group_named_specs,
+    group_representative_spec,
+    group_total_page_size_bytes,
+    is_full_attention_entry,
+    is_mamba_entry,
+    is_sliding_window_entry,
+    iter_leaf_entries,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
@@ -202,7 +218,6 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     """One worker's bytes per block, as vLLM's ``build_offloading_config``
     derives ``worker_kv_bytes_per_block`` from that worker's config."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-        _group_kv_bytes_per_block,
         get_offloading_group_ids,
     )
 
@@ -214,7 +229,7 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     ):
         return kv_cache_config.kv_cache_tensors[0].size // kv_cache_config.num_blocks
     return sum(
-        _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[group_id])
+        group_total_page_size_bytes(kv_cache_config.kv_cache_groups[group_id])
         for group_id in get_offloading_group_ids(kv_cache_config)
     )
 
@@ -259,7 +274,7 @@ def record_all_ranks_leaf_kv_cache_specs(
         leaf
         for cfg in kv_cache_configs
         for group in cfg.kv_cache_groups
-        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
+        for leaf in iter_leaf_kv_cache_specs(group)
     )
     return _all_ranks_leaf_kv_cache_specs
 
@@ -281,14 +296,21 @@ def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
-    """Yield the per-layer specs behind a KV cache group spec."""
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    """Yield per-layer entries behind a KV cache group or spec.
 
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        for leaf in kv_cache_spec.kv_cache_specs.values():
-            yield from iter_leaf_kv_cache_specs(leaf)
-    else:
-        yield kv_cache_spec
+    On vLLM RFC #42449 part 2 (`KVCacheGroup`), each leaf spec is paired with
+    its group's `manager_config` in a `KVCacheLayerConfig` so downstream
+    classifiers preserve full-attention vs. sliding-window policy.
+    """
+    yield from iter_leaf_entries(kv_cache_spec)
+
+
+def _is_mla_family_leaf(leaf: KVCacheLayerEntry) -> bool:
+    """Return True if `leaf` is an MLA or sliding-window MLA cache entry."""
+    spec = unwrap_layer_spec(leaf)
+    if isinstance(spec, MLAAttentionSpec):
+        return True
+    return SlidingWindowMLASpec is not None and isinstance(spec, SlidingWindowMLASpec)
 
 
 def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
@@ -299,6 +321,8 @@ def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
     them; `has_multi_shapes_kv_caches` takes the per-array path when the
     MLA-family layers do not.
     """
+    spec = unwrap_layer_spec(spec)
+    assert isinstance(spec, AttentionSpec)
     return (
         spec.block_size,
         spec.num_kv_heads,
@@ -328,13 +352,9 @@ def has_multi_shapes_kv_caches() -> bool:
 
     Raises RuntimeError when nothing was recorded.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
-
     leaves = _require_all_ranks_leaf_kv_cache_specs()
     geometries = {
-        _attention_geometry_key(leaf)
-        for leaf in leaves
-        if isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
+        _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
     }
     return len(geometries) > 1
 
@@ -1803,34 +1823,33 @@ def multi_shapes_leaf_block_shape(
 
     Raises NotImplementedError for a leaf the per-array path cannot register.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
-
-    if isinstance(leaf, SlidingWindowMLASpec):
+    spec = unwrap_layer_spec(leaf)
+    if is_sliding_window_entry(leaf) and _is_mla_family_leaf(leaf):
         return None
-    if isinstance(leaf, MLAAttentionSpec):
-        return (leaf.num_states, leaf.num_kv_heads, leaf.head_size)
-    if not isinstance(leaf, FullAttentionSpec):
+    if isinstance(spec, MLAAttentionSpec):
+        return (spec.num_states, spec.num_kv_heads, spec.head_size)
+    if not is_full_attention_entry(leaf) or not isinstance(spec, AttentionSpec):
         raise NotImplementedError(
             "TPURaidenOffloadingConnector: a multi-shape KV layout supports "
             "MLA-family and full-attention layers only; got "
             f"{type(leaf).__name__} (a sliding-window layer needs "
             "--disable-hybrid-kv-cache-manager to share the full-attention group)"
         )
-    if leaf.head_size_v != leaf.head_size:
+    if spec.head_size_v != spec.head_size:
         raise NotImplementedError(
             "TPURaidenOffloadingConnector: a full-attention leaf in a multi-shape "
-            f"KV layout needs equal K/V widths; got head_size={leaf.head_size}, "
-            f"head_size_v={leaf.head_size_v}"
+            f"KV layout needs equal K/V widths; got head_size={spec.head_size}, "
+            f"head_size_v={spec.head_size_v}"
         )
     _, page_shape = _attention_backend_page(
         vllm_config,
-        leaf,
-        selector_head_size=leaf.head_size,
+        spec,
+        selector_head_size=spec.head_size,
         use_mla=False,
-        has_sliding_window=leaf.sliding_window is not None,
-        kernel_block_size=leaf.block_size,
+        has_sliding_window=get_sliding_window(leaf) is not None,
+        kernel_block_size=spec.block_size,
     )
-    return (*page_shape, leaf.page_size_bytes)
+    return (*page_shape, spec.page_size_bytes)
 
 
 def _resolve_multi_shapes_kv_geometry(
@@ -1852,20 +1871,17 @@ def _resolve_multi_shapes_kv_geometry(
     holds, so full-attention leaves come here only next to MLA-family
     layers of two or more geometries.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
-
-    mla_family = (MLAAttentionSpec, SlidingWindowMLASpec)
     leaves = [
         leaf
         for group in kv_cache_config.kv_cache_groups
-        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
-        if isinstance(leaf, mla_family)
+        for leaf in iter_leaf_kv_cache_specs(group)
+        if _is_mla_family_leaf(leaf)
     ]
     leaves.extend(
         dict.fromkeys(
             leaf
             for leaf in _require_all_ranks_leaf_kv_cache_specs()
-            if not isinstance(leaf, mla_family)
+            if not _is_mla_family_leaf(leaf)
         )
     )
     # One entry per full-attention cache (MLA or K/V); validates every leaf.
@@ -1875,16 +1891,20 @@ def _resolve_multi_shapes_kv_geometry(
         shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
         if shape is not None:
             per_block_shapes.add(shape)
-            kv_dtypes.add(leaf.dtype)
+            leaf_spec = unwrap_layer_spec(leaf)
+            assert isinstance(leaf_spec, AttentionSpec)
+            kv_dtypes.add(leaf_spec.dtype)
 
     # Full-attention leaves (MLA ones included) anchor the block size.
-    anchors = [leaf for leaf in leaves if isinstance(leaf, FullAttentionSpec)]
+    anchors = [leaf for leaf in leaves if is_full_attention_entry(leaf)]
     if not anchors:
         raise ValueError(
             "TPURaidenOffloadingConnector: a multi-shape KV layout has no "
             "full-attention layer"
         )
-    anchor_block_sizes = sorted({leaf.block_size for leaf in anchors})
+    anchor_block_sizes = sorted(
+        {unwrap_layer_spec(leaf).block_size for leaf in anchors}
+    )
     if len(anchor_block_sizes) != 1:
         raise ValueError(
             "TPURaidenOffloadingConnector: full-attention layers of a multi-shape "
@@ -1906,12 +1926,10 @@ def multi_shapes_kv_leaf_counts(
     the offload namespace too. Read from the recorded per-layer specs, so
     the scheduler and the workers count alike.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
-
     leaves = Counter(
         leaf
         for leaf in _require_all_ranks_leaf_kv_cache_specs()
-        if not isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
+        if not _is_mla_family_leaf(leaf)
     )
     counts: Counter[tuple[int, ...]] = Counter()
     for leaf, count in leaves.items():
@@ -1935,23 +1953,23 @@ def resolve_attention_geometry(
       common row unit, allowing the dense sub-hash expansion to apply uniformly.
     Multi-kv-shape models are handled by `resolve_kernel_geometry`.
     """
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
     from vllm_torchtpu.kv_cache_materializer import compresses_rows
 
     groups = kv_cache_config.kv_cache_groups
     assert groups, "TPURaidenOffloadingConnector: no KV cache groups"
     # The geometry below is derived from the full `block_size`, while a
     # row-compressing spec's page stores block_size // tokens_per_state rows.
-    if any(compresses_rows(g.kv_cache_spec) for g in groups):
+    if any(compresses_rows(group_representative_spec(g)) for g in groups):
         raise NotImplementedError(
             "TPURaidenOffloadingConnector does not support attention specs whose "
             "page stores block_size // tokens_per_state rows"
         )
 
     if len(groups) == 1:
-        spec0 = groups[0].kv_cache_spec
-        assert isinstance(spec0, FullAttentionSpec), (
+        spec0 = group_representative_spec(groups[0])
+        assert is_full_attention_entry(groups[0]) and isinstance(
+            spec0, AttentionSpec
+        ), (
             "TPURaidenOffloadingConnector: single-group models must be full-attention; "
             f"got {type(spec0).__name__}"
         )
@@ -1966,9 +1984,9 @@ def resolve_attention_geometry(
             "block pool (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1)"
         )
         attn_specs = [
-            g.kv_cache_spec
+            rep
             for g in groups
-            if isinstance(g.kv_cache_spec, AttentionSpec)
+            if isinstance(rep := group_representative_spec(g), AttentionSpec)
         ]
         assert attn_specs, (
             "TPURaidenOffloadingConnector: hybrid model has no attention KV group"
@@ -1980,7 +1998,7 @@ def resolve_attention_geometry(
         ), "TPURaidenOffloadingConnector: attention groups disagree on geometry"
         # Ensure all groups share the unified pool's padded page size.
         assert all(
-            g.kv_cache_spec.page_size_bytes == spec0.page_size_bytes for g in groups
+            group_layer_page_size_bytes(g) == spec0.page_size_bytes for g in groups
         ), (
             "TPURaidenOffloadingConnector: unified pool groups must share one "
             "padded page size"
@@ -2031,21 +2049,17 @@ def resolve_kernel_geometry(
 
 def _iter_named_kv_leaves(
     kv_cache_config: KVCacheConfig,
-) -> Iterator[tuple[str, FullAttentionSpec]]:
+) -> Iterator[tuple[str, AttentionSpec]]:
     """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
     layer of `kv_cache_config`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
-
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        named = (
-            spec.kv_cache_specs.items()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else ((name, spec) for name in group.layer_names)
-        )
-        for name, leaf in named:
-            if isinstance(leaf, FullAttentionSpec) and not isinstance(
-                leaf, MLAAttentionSpec
+        if not is_full_attention_entry(group):
+            continue
+        for name, leaf in group_named_specs(group).items():
+            if (
+                isinstance(leaf, AttentionSpec)
+                and not isinstance(leaf, MLAAttentionSpec)
+                and (FullAttentionSpec is None or isinstance(leaf, FullAttentionSpec))
             ):
                 yield name, leaf
 
@@ -2797,14 +2811,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # for registration barriers, save fanout, and total host capacity sizing.
         self.world_size = parallel.world_size
 
-        # Ensure model-level hybrid flag and KV cache group specs agree before
-        # resolving attention kernel geometry.
-        from vllm.v1.kv_cache_interface import MambaSpec
-
         self.is_hybrid_model = vllm_config.model_config.is_hybrid
         has_mamba_group = any(
-            isinstance(g.kv_cache_spec, MambaSpec)
-            for g in kv_cache_config.kv_cache_groups
+            is_mamba_entry(g) for g in kv_cache_config.kv_cache_groups
         )
         assert self.is_hybrid_model == has_mamba_group, (
             "TPURaidenOffloadingConnector: model_config.is_hybrid="
@@ -2839,14 +2848,15 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # that are not prefix-cacheable), so pair them by group id.
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
-            if isinstance(group.kv_cache_spec, AttentionSpec):
+            if isinstance(group_representative_spec(group), AttentionSpec):
                 expected_cp_scale = parallel.pcp_size * parallel.dcp_size
+                local_block_size = group_block_size(group)
                 assert group_config.tokens_per_block == (
-                    group.kv_cache_spec.block_size * expected_cp_scale
+                    local_block_size * expected_cp_scale
                 ), (
                     "TPURaidenOffloadingConnector: offloading group tokens_per_block="
                     f"{group_config.tokens_per_block} != rank-local "
-                    f"block_size={group.kv_cache_spec.block_size} x "
+                    f"block_size={local_block_size} x "
                     f"cp={expected_cp_scale}; the CP-aware "
                     "OffloadingConfig build patch did not run"
                 )
