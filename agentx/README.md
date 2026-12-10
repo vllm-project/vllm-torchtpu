@@ -196,6 +196,7 @@ For Kimi-K3, use its own `--presharded` and `--dspark`, and drop `--dsa-config`.
 - Compare only runs with the same batch list, pool, table width, flags and repeat method. Batch list and pool move timing, and block layout changes synthetic keys and tokens: differences under about 0.4 ms at B16x4 are not resolved between runs that differ in pool or width unless tokens match.
 - `--reset-repeats` runs the same tokens every repeat, so repeats are comparable. Runs without it read differently. Do not mix the two.
 - Use `--save-tokens tokens.npz` and compare tokens for any change meant to be exact.
+- The decode mixes fill the caches with synthetic index keys, which misstate the cost of work that depends on the keys, such as the DSA top-k select. Also time such a change on real text: `--batches "" --mix <context>x<rows> --token-file "$REAL_TEXT_IDS_NPY"` with the row group's other flags, without `--reset-repeats`, comparing arms repeat by repeat. When the two disagree, the real-text rows decide.
 - `--fragment-pages` puts each row's pages in serving's free-list order. Check it for changes that may depend on page order.
 - Phase scopes move time between regions, so compare totals only between runs without scopes.
 - Step time alone does not settle a change. Its compile list and instruction layout can move other shapes, so re-time every shape the change touches.

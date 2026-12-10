@@ -309,7 +309,9 @@ def test_dcp16_b64x4_verify_passes_carry_the_parity(monkeypatch):
     monkeypatch.setattr(mla_dcp, "GROUP", 16)
     monkeypatch.setattr(dsa_select, "STOP", True)
     monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
-    config = dsa_select._config().replace(attention_dp=2, dcp_group=16)
+    config = dsa_select._config().replace(
+        attention_dp=2, dcp_group=16, dsa_select_window_gather=30
+    )
     monkeypatch.setattr(dsa_select, "_config", lambda: config)
     monkeypatch.setattr(dsa_decode, "_config", lambda: config)
     for rows, passes in ((64, 2), (32, 4)):
@@ -333,7 +335,9 @@ def test_dcp16_eight_row_verifies_take_the_listed_window_form(monkeypatch):
     monkeypatch.setattr(mla_dcp, "GROUP", 16)
     monkeypatch.setattr(dsa_select, "STOP", True)
     monkeypatch.setattr(dsa_select, "PACKED_UNROLL", 4)
-    dp2 = dsa_select._config().replace(attention_dp=2, dcp_group=16)
+    dp2 = dsa_select._config().replace(
+        attention_dp=2, dcp_group=16, dsa_select_window_gather=30
+    )
     monkeypatch.setattr(dsa_select, "_config", lambda: dp2)
     for sequence_rows in (4, 8):
         form = dsa_select.select_form(8, 2**16, 1, sequence_rows, seeded=True)
@@ -462,10 +466,12 @@ def test_two_sequences_of_eight_take_the_window_form(monkeypatch):
     monkeypatch.setattr(dsa_select, "PACK16", True)
     monkeypatch.setattr(dsa_select, "STOP", True)
     monkeypatch.setattr(dsa_select, "COUNT_UNROLL", 2)
+    config = dsa_select._config().replace(dsa_select_window_gather=30)
+    monkeypatch.setattr(dsa_select, "_config", lambda: config)
     # B2x8 and B4x4 at DCP32 take the seeded 16-rank window form.
     for sequence_rows in (8, 4):
         form = dsa_select.select_form(16, 4096, 1, sequence_rows)
-        gather = dsa_select._config().dsa_select_window_gather
+        gather = config.dsa_select_window_gather
         assert (form.bits, form.exchange, form.wire, form.window, form.gather) == (
             6,
             "flat",

@@ -832,14 +832,15 @@ class KernelConfig:
     # first round whose bin has at most 16 bits unresolved: when no member holds
     # more in a row's bin, every member finds the row's threshold from them and
     # the later digit rounds have nothing left to resolve. The same selection.
-    dsa_select_window_gather: int = 30
+    dsa_select_window_gather: int = 0
     # Attention DP2's plain and verify steps and the DCP32 verifies of
     # mla_dcp.SEEDED_SELECT_SHAPES:
     # that form's first round around each row's threshold key from the step
     # before (dsa_select.SelectForm.seeded, kept in the index cache's null block,
     # dsa_cache.select_seeds); when every row's threshold lands in a fine bin, the
-    # gathered keys go a round earlier. The same selection.
-    dsa_select_seeds: bool = True
+    # gathered keys go a round earlier. Needs dsa_select_window_gather. The same
+    # selection.
+    dsa_select_seeds: bool = False
     # Kimi-K3.1's window-form select at these attention DP2 shapes (requests, rows
     # per sequence): the marking bounds each row by its local tokens before the new
     # token's (its owner marks one token fewer) instead of clearing the new token's
