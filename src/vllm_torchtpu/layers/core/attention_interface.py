@@ -1284,8 +1284,10 @@ def sparse_mla_attention_dcp(
         # TPU_MLA_KV_WRITE_IN_GATHER, fused-prep decode buckets: the SparseCore
         # gather that feeds the kernel writes this step's tokens into both
         # caches first, so only their rows and packed bytes are built here.
+        # The kernel runs the fused prep only from 2 tokens; a 1-token bucket
+        # keeps the separate writer.
         kv_write = None
-        if envs.TPU_MLA_KV_WRITE_IN_GATHER and fused_prep and topk_cap:
+        if envs.TPU_MLA_KV_WRITE_IN_GATHER and fused_prep and topk_idx.shape[0] >= 2:
             kv_write = native_sc_gather.pack_write_rows(
                 kv_cache_utils.get_dcp_dst_rows(
                     kv_c_normed.shape[0],

@@ -454,13 +454,16 @@ def test_pack_lane_dense_matches_pack_tokens(token_bytes, value_bytes):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [4, 1])
 @pytest.mark.parametrize("kv_write_in_gather", [False, True])
-def test_dcp_kv_write_in_gather_plumbing(kv_write_in_gather: bool):
+def test_dcp_kv_write_in_gather_plumbing(kv_write_in_gather: bool, tokens: int):
     """With TPU_MLA_KV_WRITE_IN_GATHER on a fused-prep decode bucket, the DCP
     entry point skips the cache writer, hands the kernel this rank's packed
-    rows and returns the caches the kernel returns. Off, the writer runs and
-    the kernel gets no `kv_write`."""
-    dcp_size, tokens, topk = 2, 4, 1024
+    rows and returns the caches the kernel returns. Off, or on a 1-token
+    bucket (which the kernel's fused prep does not serve), the writer runs
+    and the kernel gets no `kv_write`."""
+    dcp_size, topk = 2, 1024
+    write_in_gather = kv_write_in_gather and tokens >= 2
     devices = jax.local_devices()
     if len(devices) < dcp_size:
         pytest.skip(f"needs {dcp_size} local devices, got {len(devices)}")
@@ -515,9 +518,9 @@ def test_dcp_kv_write_in_gather_plumbing(kv_write_in_gather: bool):
             interleave_size=4,
         )
 
-    assert writer.called != kv_write_in_gather
+    assert writer.called != write_in_gather
     (kv_write,) = recorded
-    if not kv_write_in_gather:
+    if not write_in_gather:
         assert kv_write is None
         assert not np.asarray(nope).any()
         return
