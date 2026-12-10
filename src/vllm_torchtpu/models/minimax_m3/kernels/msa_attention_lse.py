@@ -748,6 +748,7 @@ def _kernel(
     table_window_rows: int = 0,
     table_rows=None,
     carry_full_width: bool = False,
+    sorted_sets: bool = False,
     on_write=None,
     static_head: bool = False,
     rows_prefetched=None,
@@ -2063,6 +2064,7 @@ def _kernel(
         ),
         ahead=pair_ahead,
         body=pair_body,
+        sorted_sets=sorted_sets,
     )
 
 
@@ -2070,11 +2072,12 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None, ahead=2, body=2,
+    group_head, o_ref, rows=None, ahead=2, body=2, sorted_sets=False,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
-    step whose tiles hold one group each runs them `body` at a time (two
-    when the step's tiles do not divide by `body`), their softmax in one
+    step whose tiles hold one group each runs them `body` at a time (the
+    last two together when `body` leaves two over; two at a time for other
+    steps that do not divide by `body`), their softmax in one
     straight-line body at the widest tile's step width, so their dependency
     chains (MXU push / pop, reductions, exp) interleave instead of running
     back to back (one 8-token tile's body is latency bound, ~2.5 ops per
@@ -2197,20 +2200,29 @@ def _pair_loop(
 
     widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
-    def n_at_a_time(n):
+    def n_at_a_time(n, at=0):
+        """Bodies of `n` groups from the step's group `at` on."""
+
         def run(i, carry):
-            w = lo + n * i
+            w = lo + at + n * i
             for d in range(n):
                 start_if(w + ahead + d)
             for d in range(n):
                 wait(w + d)
             outs = tuple([] for _ in range(n))
-            gs = [group(w + d, mode="setup", sink=outs[d]) for d in range(n)]
+            gs = [
+                group(w + d, mode="setup", sink=None if sorted_sets else outs[d])
+                for d in range(n)
+            ]
             count = functools.reduce(jnp.maximum, [g.count for g in gs])
             block_q = o_ref.shape[1] // tiles_per_step
-            rows = pl.ds(pl.multiple_of(n * i * block_q, n * block_q), n * block_q)
+            rows = pl.ds(
+                pl.multiple_of((at + n * i) * block_q, n * block_q), n * block_q
+            )
 
             def store():
+                if sorted_sets:  # each tile stored its own rows
+                    return
                 o_ref[:, rows, :] = jnp.concatenate(
                     [out.pop() for out in outs], axis=1
                 ).astype(o_ref.dtype)
@@ -2240,11 +2252,15 @@ def _pair_loop(
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
     paired = hi - lo == tiles_per_step
-    n = body if tiles_per_step % body == 0 else 2
+    # An even step that `body` leaves 2 tiles of closes with a body of those 2.
+    n = body if tiles_per_step >= body and tiles_per_step % body in (0, 2) else 2
+    sets, rest = divmod(tiles_per_step, n)
 
     @pl.when(paired)
     def _pairs():
-        jax.lax.fori_loop(0, tiles_per_step // n, n_at_a_time(n), 0)
+        jax.lax.fori_loop(0, sets, n_at_a_time(n), 0)
+        if rest:
+            n_at_a_time(rest, n * sets)(0, 0)
 
     @pl.when(jnp.logical_not(paired))
     def _singles():
@@ -2314,6 +2330,7 @@ def _attention_call(
     carry_full_width=False,
     pair_rows=False,
     pair_ahead=_PAIR_AHEAD,
+    pair_sorted=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2524,6 +2541,7 @@ def _attention_call(
             pair_body=pair_body,
             table_window_rows=_PAIR_TABLE_WINDOW_ROWS if pair else 0,
             carry_full_width=carry_full_width,
+            sorted_sets=bool(pair) and pair_sorted,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -2584,12 +2602,14 @@ def _attention_call(
     )
 
 
-def _tiles_per_step(num_tiles: int, rows: int = 1, align: int = 1) -> int:
-    """The most tiles (up to `TILES_PER_STEP`) a grid step can take evenly;
-    with `align`, only counts whose `rows`-row tiles fill whole `align`-row
-    output windows (`_store_unaligned_rows`), or one tile."""
+def _tiles_per_step(
+    num_tiles: int, rows: int = 1, align: int = 1, most: int = TILES_PER_STEP
+) -> int:
+    """The most tiles (up to `most`) a grid step can take evenly; with
+    `align`, only counts whose `rows`-row tiles fill whole `align`-row output
+    windows (`_store_unaligned_rows`), or one tile."""
     # Tiles of 2 rows (K19 block_q 2) need 8 a step for 16-row windows.
-    most = max(TILES_PER_STEP, align // rows) if rows < 4 else TILES_PER_STEP
+    most = max(most, align // rows) if rows < 4 else most
     return next(
         n
         for n in range(most, 0, -1)
@@ -2797,7 +2817,7 @@ _WORK_KERNEL_DECODE_MAX_TILES = 6
 
 def _work_list_kernel(
     rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets,
-    union_sub: bool = False,
+    union_sub: bool = False, sort_steps: bool = False,
 ):
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
@@ -2891,6 +2911,12 @@ def _work_list_kernel(
         | jnp.where(w == start, msa_attention._FIRST_BIT, 0)
         | jnp.where(w + 1 == end, msa_attention._LAST_BIT, 0)
     )
+    if sort_steps:
+        meta, count = _sorted_step_groups(
+            meta, count, w, pages_col, groups_col, starts_col, tile_sub, real,
+            groups_per_tile=groups_per_tile, pages_per_step=pages_per_step,
+            tiles_per_step=tiles_per_step,
+        )  # fmt: skip
     o_ref[:, offsets[1] : offsets[1] + width] = meta
     o_ref[:, offsets[2] : offsets[2] + width] = count
     # Step b's first group: the groups of the tiles before b * tiles_per_step.
@@ -2901,13 +2927,56 @@ def _work_list_kernel(
     )
 
 
+def _sorted_step_groups(
+    meta, count, w, pages_col, groups_col, starts_col, tile_sub, real, *,
+    groups_per_tile, pages_per_step, tiles_per_step,
+):
+    """`_work_list_kernel`'s ``sort_steps``: in each grid step whose tiles hold
+    one group each, the groups (``meta``, ``count`` rows over group lanes `w`)
+    in descending page count (ties in tile order), so `_pair_loop`'s bodies
+    of tiles have similar widths. Other steps keep their order. Tiles on
+    sublanes (`pages_col`, `groups_col`, `starts_col` columns)."""
+    i32 = jnp.int32
+    tiles_p = pages_col.shape[0]
+    lane = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 1)
+    sub = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 0)
+    pages_row = jnp.sum(jnp.where(sub == lane, pages_col, 0), axis=0, keepdims=True)
+    step_col = tile_sub // tiles_per_step
+    step_row = jnp.sum(jnp.where(sub == lane, step_col, 0), axis=0, keepdims=True)
+    single = (groups_col == 1) | jnp.logical_not(real)  # [tiles_p, 1]
+    single_row = jnp.sum(
+        jnp.where((sub == lane) & single, 1, 0), axis=0, keepdims=True
+    )
+    same = step_row == step_col
+    # A step sorts when every tile of it holds one group.
+    whole = jnp.sum(jnp.where(same, 1 - single_row, 0), axis=1, keepdims=True) == 0
+    before = (pages_row > pages_col) | ((pages_row == pages_col) & (lane < sub))
+    rank = jnp.sum(jnp.where(same & before, 1, 0), axis=1, keepdims=True)
+    moved = whole & real  # [tiles_p, 1]
+    dest = starts_col - tile_sub % tiles_per_step + rank
+    at = moved & (dest == w)  # [tiles_p, width]: tile t's group lands on lane w
+    taken = jnp.max(jnp.where(at, 1, 0), axis=0, keepdims=True) > 0
+    tile = jnp.sum(jnp.where(at, tile_sub, 0), axis=0, keepdims=True)
+    pages = jnp.sum(jnp.where(at, pages_col, 0), axis=0, keepdims=True)
+    one = (
+        ((tile * groups_per_tile) << msa_attention._ROW_SHIFT)
+        | msa_attention._FIRST_BIT
+        | msa_attention._LAST_BIT
+    )
+    return (
+        jnp.where(taken, one, meta),
+        jnp.where(taken, jnp.minimum(pages, pages_per_step), count),
+    )
+
+
 # `_packed_work_kernel` serves calls of at most this many tiles (its union
 # stores are unrolled; c64 DCP 8 in one call: 4 heads x 32 16-token tiles).
 _WORK_KERNEL_MAX_TILES = 128
 
 
 def _packed_work_kernel(
-    selected, block_q, pages_per_step, tiles_per_step=None, interpret=False
+    selected, block_q, pages_per_step, tiles_per_step=None, interpret=False,
+    sort_steps=False,
 ):
     """`_packed_work` as one Pallas kernel (`_work_list_kernel`): ``selected
     [C, T, K]`` -> ``(packed [C, L], tiles_per_step, offsets)``."""
@@ -2926,6 +2995,7 @@ def _packed_work_kernel(
             pages_per_step=pages_per_step,
             tiles_per_step=tiles_per_step,
             offsets=offsets,
+            sort_steps=sort_steps,
         ),
         grid=(num_calls,),
         in_specs=[
@@ -3540,6 +3610,13 @@ WORK_LIST_KERNEL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL"
 ONE_CALL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL"
 # Decode batches: at most this many tokens per KV head (64 requests x 8).
 _DECODE_MAX_TOKENS = 512
+# `pair` decode calls whose work list comes from `_packed_work_kernel` order
+# each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
+# body of tiles runs at the width of similar tiles.
+_DECODE_SORT_SETS = True
+# Paired decode grid steps take up to this many tiles, so the sort has bodies
+# of similar tiles to make.
+DECODE_TILES_PER_STEP = 24
 
 
 def _chunked_call(
@@ -3662,6 +3739,8 @@ def _chunked_call(
             first_head, num_tokens=num_tokens, block_q=block_q,
             pages_per_step=pages_per_step, head_major=head_major,
             interpret=interpret, align=align,
+            sort_steps=decode_pair() and _DECODE_SORT_SETS,
+            most=DECODE_TILES_PER_STEP if decode_pair() else TILES_PER_STEP,
         )
     keys = selected.reshape(num_heads * num_chunks, step, selected.shape[2])
     offsets = None
@@ -3903,6 +3982,8 @@ def _one_call_heads(
     head_major,
     interpret=False,
     align=1,
+    sort_steps=False,
+    most=TILES_PER_STEP,
 ):
     """`_chunked_call` of a decode batch (one chunk) as one kernel call over
     every KV head's tiles (head-major ``q [G * Hg, T, D]``, ``selected [G, T,
@@ -3913,16 +3994,18 @@ def _one_call_heads(
     per-head call's and the outputs are the same bits."""
     num_heads, step, topk = selected.shape
     tiles = step // block_q
-    tiles_per_step = _tiles_per_step(tiles, block_q, align)
+    tiles_per_step = _tiles_per_step(tiles, block_q, align, most)
     keys = selected.reshape(1, num_heads * step, topk)
     offsets = None
     if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
         packed, tps, offsets = _packed_work_kernel(
             keys, block_q, pages_per_step, tiles_per_step=tiles_per_step,
-            interpret=interpret,
+            interpret=interpret, sort_steps=sort_steps,
         )
         assert tps == tiles_per_step
+        if sort_steps:
+            call = functools.partial(call, pair_sorted=True)
     else:
         packed, _ = _packed_work(
             keys, block_q, pages_per_step, tiles_per_step=tiles_per_step

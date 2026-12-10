@@ -218,3 +218,35 @@ def test_pair_rows_close_to_unpaired_without_pair_levers(served):
     out_g = np.asarray(out_g, np.float32)
     np.testing.assert_allclose(out_g, out_r, rtol=2e-2, atol=2e-2 * np.abs(out_r).max())
     np.testing.assert_allclose(np.asarray(lse_g), np.asarray(lse_r), rtol=1e-5)
+
+
+def test_sorted_step_groups_order_each_step_by_page_count():
+    """The decode work list with ``sort_steps``: each grid step's one-group
+    tiles in descending page count (ties in tile order), the same groups as
+    the unsorted list; steps keep their first group."""
+    rng = np.random.default_rng(7)
+    tiles, tps, pps = 24, 12, 16
+    sel = np.full((1, tiles * 8, TOPK), -1, np.int32)
+    for t in range(tiles):
+        n = rng.integers(1, pps + 1)
+        sel[0, t * 8 : (t + 1) * 8, :] = -1
+        sel[0, t * 8, : min(n, TOPK)] = rng.choice(4096, min(n, TOPK), replace=False)
+    args = (jnp.asarray(sel), 8, pps)
+    ref, _, off = msa_attention_lse._packed_work_kernel(
+        *args, tiles_per_step=tps, interpret=True
+    )
+    got, _, off2 = msa_attention_lse._packed_work_kernel(
+        *args, tiles_per_step=tps, interpret=True, sort_steps=True
+    )
+    assert off == off2
+    ref, got = np.asarray(ref)[0], np.asarray(got)[0]
+    meta = slice(off[1], off[1] + tiles)
+    count = slice(off[2], off[2] + tiles)
+    np.testing.assert_array_equal(ref[off[3] :], got[off[3] :])
+    for b in range(tiles // tps):
+        step = slice(b * tps, (b + 1) * tps)
+        c = got[count][step]
+        assert np.all(c[:-1] >= c[1:]), c
+        assert sorted(zip(ref[meta][step], ref[count][step])) == sorted(
+            zip(got[meta][step], got[count][step])
+        )
