@@ -1146,7 +1146,7 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
             num_sublanes = tpu_info.num_sublanes
             limit_w1 = config.GDNConfig.get_tiling_vmem_limit_bytes(1)
 
-            # 1. KDA n_v=32, C=128 exceeds the 51.20 MiB W=1 limit (57.11 MiB).
+            # 1. KDA n_v=32, C=128 exceeds the 51.20 MiB W=1 limit (54.97 MiB).
             num_heads_dense = 32
             chunk_128 = 128
             dim_32 = 2 * num_heads_dense * d_k + num_heads_dense * d_v
@@ -1158,9 +1158,9 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
             expected_kda_c128_bytes = (
                 # Double-buffered f32 inputs: qkv, b, a.
                 2 * chunk_128 * (dim_32 + aligned_v_32 + aligned_gate_32) * f32_bytes
-                # Double-buffered conv and recurrent states (2 slots/seq at W=1).
-                + 4 * (kernel_size - 1) * dim_32 * f32_bytes
-                + 4 * num_heads_dense * d_k * d_v * f32_bytes
+                # Shared (2, 2) conv and recurrent states (3 slots/seq at W=1).
+                + 3 * (kernel_size - 1) * dim_32 * f32_bytes
+                + 3 * num_heads_dense * d_k * d_v * f32_bytes
                 # Double-buffered bf16 output.
                 + 2 * chunk_128 * aligned_out_32 * bf16_bytes
                 # Prefill f32 conv and recurrent carry scratch.
@@ -1303,7 +1303,7 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
                     int(np.prod(a.window_ref.shape))
                     * jnp.dtype(a.window_ref.dtype).itemsize
                     for a in allocs
-                    if a.window_ref is not None
+                    if a is not None and a.window_ref is not None
                 )
                 scratch_bytes = sum(
                     int(np.prod(s.shape)) * jnp.dtype(s.dtype).itemsize

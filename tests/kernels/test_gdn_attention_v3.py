@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+import itertools
 import sys
 from unittest import mock
 
@@ -606,8 +608,8 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                         atol=1e-4,
                     )
 
-    def test_tile_sizes_with_split_state_slots_at_w1(self):
-        """W=1 decode tiles count 1 input and 1 output state slot per sequence."""
+    def test_tile_sizes_with_shared_state_slots_at_w1(self) -> None:
+        """W=1 fp32 decode tiles stay VMEM-bounded under 3-slot (2, 2) buffering."""
         d_k, d_v, kernel_size = 128, 128, 4
         bf16 = jnp.dtype(jnp.bfloat16)
         f32 = jnp.dtype(jnp.float32)
@@ -616,7 +618,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
         )
         with use_abstract_mesh(mesh):
             limit_w1 = config.GDNConfig.get_vmem_limit_bytes(1)
-            # One state slot per sequence would pick T=8 and T=4 here.
+            # Two state slots per sequence would pick T=8 and T=4 here.
             cases = [
                 ("dp4tp2_c128_b128_f32", 8, 32, 128, 128, (4, 128)),
                 ("dp8_c64_b64_f32", 16, 64, 64, 64, (2, 64)),
@@ -714,7 +716,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     int(np.prod(a.window_ref.shape))
                     * jnp.dtype(a.window_ref.dtype).itemsize
                     for a in allocs
-                    if a.window_ref is not None
+                    if a is not None and a.window_ref is not None
                 )
                 scratch_bytes = sum(
                     int(np.prod(s.shape)) * jnp.dtype(s.dtype).itemsize
@@ -730,19 +732,481 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
 
+    def test_w1_shared_buffer_restores_bf16_decode_tiles(self) -> None:
+        """W=1 (2, 2) buffering restores bf16 decode tiles and isolates slot math."""
+        d_k, d_v, kernel_size = 128, 128, 4
+        bf16 = jnp.dtype(jnp.bfloat16)
+        f32 = jnp.dtype(jnp.float32)
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with use_abstract_mesh(mesh):
+            limit_w1 = config.GDNConfig.get_vmem_limit_bytes(1)
+            limit_w2 = config.GDNConfig.get_vmem_limit_bytes(2)
+            limit_w4 = config.GDNConfig.get_vmem_limit_bytes(4)
+            cases = [
+                ("dp8_bf16_n64_w1", 16, 64, 64, 64, 1, bf16, limit_w1, (4, 64)),
+                ("dp8_bf16_n256_w1", 16, 64, 256, 256, 1, bf16, limit_w1, (4, 64)),
+                ("dp4tp2_bf16_n128_w1", 8, 32, 128, 128, 1, bf16, limit_w1, (8, 128)),
+                ("tp8_16v_bf16_n256_w1", 4, 16, 256, 256, 1, bf16, limit_w1, (16, 128)),
+                ("dp8_f32_n64_w1", 16, 64, 64, 64, 1, f32, limit_w1, (2, 64)),
+                ("dp4tp2_f32_n128_w1", 8, 32, 128, 128, 1, f32, limit_w1, (4, 128)),
+                ("dp8_bf16_n64_w2", 16, 64, 64, 64, 2, bf16, limit_w2, (2, 64)),
+                ("dp8_bf16_n128_w4", 16, 64, 128, 128, 4, bf16, limit_w4, (2, 64)),
+            ]
+            for label, n_kq, n_v, b, n, w, s_dtype, d_lim, expected in cases:
+                with self.subTest(label=label):
+                    got = tiling.get_tile_sizes(
+                        batch_size=b,
+                        num_seqs=n,
+                        padded_batch_size=b,
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                        conv_state_dim_size=2 * n_kq * d_k + n_v * d_v,
+                        act_out_dtype=bf16,
+                        recurrent_state_dtype=s_dtype,
+                        num_lanes=128,
+                        decode_vmem_limit_bytes=d_lim,
+                        mixed_vmem_limit_bytes=limit_w1,
+                        window_size=w,
+                    )
+                    self.assertEqual(got, expected, msg=label)
+
+            # Itemsize-difference isolation: only recurrent state buffers scale
+            # with rec_state_bytes, isolating total_state_slots_per_seq(w).
+            tile_b = 2
+            n_kq, n_v = 8, 32
+            dim_size = 2 * n_kq * d_k + n_v * d_v
+            f32_bytes = f32.itemsize
+            bf16_bytes = bf16.itemsize
+            for window_size in (1, 2, 4):
+                with self.subTest(slot_isolation_w=window_size):
+                    est_f32 = tiling.get_vmem_estimate_bytes(
+                        tile_b=tile_b,
+                        chunk_sz=window_size,
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                        act_out_bytes=bf16_bytes,
+                        rec_state_bytes=f32_bytes,
+                        num_lanes=128,
+                        conv_state_dim_size=dim_size,
+                        is_decode=True,
+                        window_size=window_size,
+                    )
+                    est_bf16 = tiling.get_vmem_estimate_bytes(
+                        tile_b=tile_b,
+                        chunk_sz=window_size,
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                        act_out_bytes=bf16_bytes,
+                        rec_state_bytes=bf16_bytes,
+                        num_lanes=128,
+                        conv_state_dim_size=dim_size,
+                        is_decode=True,
+                        window_size=window_size,
+                    )
+                    expected_slots = {1: 3, 2: 6, 4: 10}[window_size]
+                    expected_delta = (
+                        tile_b
+                        * expected_slots
+                        * n_v
+                        * d_v
+                        * d_k
+                        * (f32_bytes - bf16_bytes)
+                    )
+                    self.assertEqual(est_f32 - est_bf16, expected_delta)
+
+    def _assert_state_allocs_layout(
+        self,
+        allocs: tuple[object, ...],
+        window_size: int,
+        num_buffers: int,
+    ) -> None:
+        """Assert state BufferedRef types and window/semaphore shapes."""
+        _qkv, _b, _a, conv_in, rec_in, _out, conv_out, rec_out = allocs
+        if window_size == 1:
+            expected_slots = 2 * num_buffers - 1
+            self.assertIsNone(conv_out)
+            self.assertIsNone(rec_out)
+            for ref in (conv_in, rec_in):
+                self.assertEqual(ref.buffer_type, pltpu.BufferType.INPUT_OUTPUT)
+                self.assertEqual(ref.window_ref.shape[0], expected_slots)
+                self.assertEqual(ref.sem_recvs.shape, (expected_slots,))
+                self.assertEqual(ref.sem_sends.shape, (expected_slots,))
+                self.assertIsInstance(ref, memory_ref.StateBufferedRef)
+            return
+        for in_ref, out_ref in ((conv_in, conv_out), (rec_in, rec_out)):
+            self.assertIsNotNone(out_ref)
+            self.assertEqual(in_ref.buffer_type, pltpu.BufferType.INPUT)
+            self.assertEqual(out_ref.buffer_type, pltpu.BufferType.OUTPUT)
+            self.assertEqual(in_ref.window_ref.shape[0], num_buffers)
+            self.assertEqual(in_ref.window_ref.shape[2], 1)
+            self.assertEqual(out_ref.window_ref.shape[0], num_buffers)
+            self.assertEqual(out_ref.window_ref.shape[2], window_size)
+
+    def _assert_declared_vmem_matches_allocs(
+        self,
+        cfg: config.GDNConfig,
+        allocs: tuple[object, ...],
+        num_lanes: int,
+        num_sublanes: int,
+    ) -> None:
+        """Assert 0 B delta between declared VMEM bytes and create_allocs."""
+        alloc_bytes = sum(
+            int(np.prod(a.window_ref.shape)) * jnp.dtype(a.window_ref.dtype).itemsize
+            for a in allocs
+            if a is not None and a.window_ref is not None
+        )
+        scratch_bytes = sum(
+            int(np.prod(s.shape)) * jnp.dtype(s.dtype).itemsize
+            for s in cfg.get_scratch_shape_dict().values()
+            if s is not None
+        )
+        weights_bytes = weight_refs_vmem_bytes(cfg, num_lanes, num_sublanes)
+        declared = get_vmem_declared_bytes(
+            cfg,
+            conv_state_dim_size=cfg.dim_size,
+            num_lanes=num_lanes,
+            num_sublanes=num_sublanes,
+        )
+        self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
+
+    def test_create_allocs_layout_grid_across_window_sizes(self) -> None:
+        """Verify W==1 shared INPUT_OUTPUT refs, W>=2 split refs, and 0 B VMEM delta."""
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        f32 = jnp.dtype(jnp.float32)
+        bf16 = jnp.dtype(jnp.bfloat16)
+        d_k = d_v = 128
+        kernel_size = 4
+        dummy_meta = memory_ref.MetadataRef(
+            num_tiles=None,
+            p_id_to_s_idx=None,
+            p_id_to_r_base=None,
+            p_id_to_r_size=None,
+            p_id_is_first_tile=None,
+            p_id_is_last_tile=None,
+            s_idx_has_initial_state=None,
+            s_idx_to_state_indices=None,
+            s_idx_to_read_offset=None,
+            s_idx_to_ckpt_indices=None,
+        )
+        grid = [
+            (mode, window_size, attn_mode, num_buffers)
+            for mode, window_size, attn_mode, num_buffers in itertools.product(
+                (config.GDNMode.BATCHED, config.GDNMode.PER_SEQ),
+                (1, 2, 4),
+                (config.AttentionMode.GDN, config.AttentionMode.KDA),
+                (2, 3),
+            )
+            if not (mode == config.GDNMode.PER_SEQ and window_size > 1)
+        ]
+        with use_abstract_mesh(mesh):
+            tpu_info = pltpu.get_tpu_info()
+            num_lanes = tpu_info.num_lanes
+            num_sublanes = tpu_info.num_sublanes
+            for mode, window_size, attn_mode, num_buffers in grid:
+                n_kq = 4
+                n_v = 4 if attn_mode == config.AttentionMode.KDA else 8
+                dim_size = 2 * n_kq * d_k + n_v * d_v
+                cfg = config.GDNConfig(
+                    mode=mode,
+                    dtypes=config.Dtypes(
+                        act_in=f32,
+                        act_out=bf16,
+                        compute=f32,
+                        recurrent_state=bf16,
+                        conv_state=f32,
+                    ),
+                    batch_size=64,
+                    dim_size=dim_size,
+                    kernel_size=kernel_size,
+                    tile_size=4,
+                    num_kq_heads=n_kq,
+                    num_v_heads=n_v,
+                    kq_head_dim=d_k,
+                    v_head_dim=d_v,
+                    num_buffers=num_buffers,
+                    attention_mode=attn_mode,
+                    window_size=window_size,
+                )
+                with self.subTest(
+                    mode=mode, w=window_size, attn=attn_mode, num_buffers=num_buffers
+                ):
+                    allocs = memory_ref.create_allocs(
+                        metadata_ref=dummy_meta,
+                        qkv_ref=f32,
+                        b_ref=f32,
+                        a_ref=f32,
+                        out_ref=bf16,
+                        conv_state_ref=f32,
+                        recurrent_state_ref=bf16,
+                        cfg=cfg,
+                    )
+                    self._assert_state_allocs_layout(allocs, window_size, num_buffers)
+                    self._assert_declared_vmem_matches_allocs(
+                        cfg, allocs, num_lanes, num_sublanes
+                    )
+
+        for window_size, nb in itertools.product((1, 2, 4), (1, 2, 3)):
+            expected = (2 * nb - 1) if window_size == 1 else nb * (1 + window_size)
+            self.assertEqual(
+                tiling.total_state_slots_per_seq(window_size, nb),
+                expected,
+                msg=f"w={window_size}, nb={nb}",
+            )
+        with self.assertRaises(ValueError):
+            tiling.total_state_slots_per_seq(0, 2)
+        with self.assertRaises(ValueError):
+            tiling.total_state_slots_per_seq(1, 0)
+
+    def test_static_decode_tile_clamp_at_w1_and_w4(self) -> None:
+        """Verify default-off static clamp uses 3 slots at W=1 and keeps W>=2."""
+        d_k = d_v = 128
+        kernel_size = 4
+        default_tile = 4
+        bf16 = jnp.dtype(jnp.bfloat16)
+        f32 = jnp.dtype(jnp.float32)
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with use_abstract_mesh(mesh):
+            # Trace the real default-off wrapper path for DP8 bf16 W=1:
+            # 3-slot (2, 2) buffering clamps decode_tile_size=4 -> 3 (was 2).
+            n_kq_dp8, n_v_dp8 = 16, 64
+            dim_dp8 = 2 * n_kq_dp8 * d_k + n_v_dp8 * d_v
+            num_seqs_dp8 = 16
+            traced_args = (
+                jax.ShapeDtypeStruct((num_seqs_dp8, dim_dp8), bf16),
+                jax.ShapeDtypeStruct((num_seqs_dp8, n_v_dp8), bf16),
+                jax.ShapeDtypeStruct((num_seqs_dp8, n_v_dp8), bf16),
+                (
+                    jax.ShapeDtypeStruct((num_seqs_dp8, kernel_size - 1, dim_dp8), f32),
+                    jax.ShapeDtypeStruct((num_seqs_dp8, n_v_dp8, d_k, d_v), bf16),
+                ),
+                jax.ShapeDtypeStruct((dim_dp8, 1, kernel_size), bf16),
+                jax.ShapeDtypeStruct((n_v_dp8,), f32),
+                jax.ShapeDtypeStruct((n_v_dp8,), f32),
+                jax.ShapeDtypeStruct((num_seqs_dp8 + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((num_seqs_dp8,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((num_seqs_dp8,), jnp.int32),
+            )
+
+            def _trace_dp8_static(
+                inputs: tuple[jax.Array | tuple[jax.Array, jax.Array], ...],
+            ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
+                """Invoke fused_conv1d_gdn.__wrapped__ on DP8 bf16 W=1."""
+                (
+                    qkv,
+                    b,
+                    a,
+                    states,
+                    conv_weight,
+                    a_log,
+                    dt_bias,
+                    query_start_loc,
+                    state_indices,
+                    distribution,
+                    seq_lens,
+                ) = inputs
+                return wrapper.fused_conv1d_gdn.__wrapped__(
+                    qkv=qkv,
+                    b=b,
+                    a=a,
+                    states=states,
+                    conv_weight=conv_weight,
+                    conv_bias=None,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    query_start_loc=query_start_loc,
+                    state_indices=state_indices,
+                    distribution=distribution,
+                    seq_lens=seq_lens,
+                    n_kq=n_kq_dp8,
+                    n_v=n_v_dp8,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                    decode_tile_size=default_tile,
+                    batched_only=True,
+                    recurrent_dtype=bf16,
+                )
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False)
+                traced = jax.make_jaxpr(_trace_dp8_static)(traced_args)
+            kernel_names = [
+                eqn.params["name"]
+                for eqn in traced.jaxpr.eqns
+                if "pallas" in eqn.primitive.name
+            ]
+            self.assertEqual(kernel_names, ["fused_conv1d_gdn_batched_b3_c1"])
+
+            # Direct rule-over-grid check on tiling.clamp_static_decode_tile_size.
+            limits = {w: config.GDNConfig.get_vmem_limit_bytes(w) for w in (1, 2, 4)}
+            expected_map = {
+                ("dp8", bf16, 1): 3,
+                ("dp8", bf16, 2): 2,
+                ("dp8", bf16, 4): 1,
+                ("dp8", f32, 1): 2,
+                ("dp8", f32, 2): 1,
+                ("dp8", f32, 4): 1,
+                ("dp4tp2", bf16, 1): 4,
+                ("dp4tp2", bf16, 2): 4,
+                ("dp4tp2", bf16, 4): 2,
+                ("dp4tp2", f32, 1): 4,
+                ("dp4tp2", f32, 2): 2,
+                ("dp4tp2", f32, 4): 1,
+                ("tp8_16v", bf16, 1): 4,
+                ("tp8_16v", bf16, 2): 4,
+                ("tp8_16v", bf16, 4): 4,
+                ("tp8_16v", f32, 1): 4,
+                ("tp8_16v", f32, 2): 4,
+                ("tp8_16v", f32, 4): 2,
+            }
+            topologies = (
+                ("dp8", 16, 64),
+                ("dp4tp2", 8, 32),
+                ("tp8_16v", 4, 16),
+            )
+            for (topo, n_kq, n_v), s_dtype, w in itertools.product(
+                topologies, (bf16, f32), (1, 2, 4)
+            ):
+                dim_size = 2 * n_kq * d_k + n_v * d_v
+                spec = tiling.VmemTileSpec(
+                    tile_b=default_tile,
+                    chunk_sz=w,
+                    n_kq=n_kq,
+                    n_v=n_v,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                    act_out_bytes=bf16.itemsize,
+                    rec_state_bytes=s_dtype.itemsize,
+                    num_lanes=128,
+                    conv_state_dim_size=dim_size,
+                    is_decode=True,
+                    window_size=w,
+                )
+                got = tiling.clamp_static_decode_tile_size(
+                    spec=spec,
+                    decode_vmem_limit_bytes=limits[w],
+                )
+                self.assertEqual(
+                    got,
+                    expected_map[(topo, s_dtype, w)],
+                    msg=f"{topo} {s_dtype} W={w}",
+                )
+            self._assert_static_clamp_edge_cases(limits[1])
+
+    def _assert_static_clamp_edge_cases(self, limit_w1: int) -> None:
+        """Verify num_buffers, act_out_bytes, kernel_size=1, and KDA clamp edges."""
+        dp8_spec = tiling.VmemTileSpec(
+            tile_b=4,
+            chunk_sz=1,
+            n_kq=16,
+            n_v=64,
+            d_k=128,
+            d_v=128,
+            kernel_size=4,
+            act_out_bytes=2,
+            rec_state_bytes=2,
+            num_lanes=128,
+            conv_state_dim_size=2 * 16 * 128 + 64 * 128,
+            is_decode=True,
+            window_size=1,
+            num_buffers=2,
+        )
+        # (a) num_buffers=3 (5 slots/seq) clamps DP8 bf16 W=1 from 4->2 vs 3 at nb=2.
+        self.assertEqual(tiling.clamp_static_decode_tile_size(dp8_spec, limit_w1), 3)
+        self.assertEqual(
+            tiling.clamp_static_decode_tile_size(
+                dataclasses.replace(dp8_spec, num_buffers=3), limit_w1
+            ),
+            2,
+        )
+        # (b) act_out_bytes=4 (f32) clamps tight limit 2->1 vs act_out_bytes=2 (bf16).
+        tight_act_out_limit = 27_467_776
+        self.assertEqual(
+            tiling.clamp_static_decode_tile_size(dp8_spec, tight_act_out_limit), 2
+        )
+        self.assertEqual(
+            tiling.clamp_static_decode_tile_size(
+                dataclasses.replace(dp8_spec, act_out_bytes=4), tight_act_out_limit
+            ),
+            1,
+        )
+        # (c) kernel_size=1 has 0 conv-state bytes and never subtracts below 0.
+        dp8_k1 = dataclasses.replace(dp8_spec, kernel_size=1)
+        self.assertEqual(tiling.clamp_static_decode_tile_size(dp8_k1, limit_w1), 4)
+        tight_k1_floor = 25_698_302
+        self.assertEqual(
+            tiling.clamp_static_decode_tile_size(dp8_k1, tight_k1_floor), 1
+        )
+        self.assertEqual(
+            tiling.clamp_static_decode_tile_size(
+                dataclasses.replace(dp8_spec, kernel_size=0), tight_k1_floor
+            ),
+            1,
+        )
+        # (d) KDA's per-channel gate width clamps 2->1 where GDN fits T=2.
+        kda_gdn_base = tiling.VmemTileSpec(
+            tile_b=4,
+            chunk_sz=1,
+            n_kq=8,
+            n_v=32,
+            d_k=128,
+            d_v=128,
+            kernel_size=4,
+            act_out_bytes=2,
+            rec_state_bytes=2,
+            num_lanes=128,
+            conv_state_dim_size=2 * 8 * 128 + 32 * 128,
+            is_decode=True,
+            window_size=1,
+            attention_mode=config.AttentionMode.GDN,
+        )
+        tight_kda_limit = 13_737_984
+        self.assertEqual(
+            tiling.clamp_static_decode_tile_size(kda_gdn_base, tight_kda_limit), 2
+        )
+        self.assertEqual(
+            tiling.clamp_static_decode_tile_size(
+                dataclasses.replace(
+                    kda_gdn_base, attention_mode=config.AttentionMode.KDA
+                ),
+                tight_kda_limit,
+            ),
+            1,
+        )
+
 
 class GDNStatePipelineRaceTest(parameterized.TestCase):
     """CPU interpret-mode checks of the state DMA pipeline."""
 
-    def test_state_pipeline_has_no_dma_race(self):
+    def test_state_pipeline_has_no_dma_race(self) -> None:
         """Pallas interpret-mode vector-clock detector finds zero DMA races."""
         n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
         dim = 2 * n_kq * d_k + n_v * d_v
-        # 6 decode sequences, then 3 one-token prefill sequences (one PER_SEQ tile
-        # each), so both kernels reuse a slot two steps later.
-        num_decode = 6
-        num_seqs = 9
-        decode_tile = 2  # 3 pipeline steps: step 2 reuses step 0's slot.
+        # 8 decode sequences, then 4 one-token prefill sequences (one PER_SEQ tile
+        # each), so both kernels wrap all 3 slots and reuse slot 0 on step 3.
+        num_decode = 8
+        num_prefill = 4
+        num_seqs = num_decode + num_prefill
+        # 4 pipeline steps (p_id=0..3): step 3 reuses step 0's slot under 3-slot
+        # (2, 2) buffering.
+        decode_tile = 2
 
         rngs = iter(jax.random.split(jax.random.key(0), 9))
         qkv = jax.random.normal(next(rngs), (num_seqs, dim), dtype=jnp.bfloat16)
@@ -766,81 +1230,25 @@ class GDNStatePipelineRaceTest(parameterized.TestCase):
         distribution = jnp.array([num_decode, num_seqs, num_seqs], dtype=jnp.int32)
         seq_lens = jnp.full((num_seqs,), 11, dtype=jnp.int32)
 
-        # OSS jax 0.11.x has no InterpretParams.on_race, so read the detector's
-        # verdict before each pallas_call clears the shared state. Also resolve
-        # granule_view's BitcastTransform and ReshapeTransform in CPU interpret
-        # mode, which otherwise assumes NDIndexer-only DMA transforms. Delete the
-        # shim once JAX interpret mode resolves bitcast and reshape refs.
-        mosaic_interpret = sys.modules[pltpu.reset_tpu_interpret_mode_state.__module__]
-        interpret_utils = mosaic_interpret.interpret_utils
-        shared_memory = sys.modules[f"{mosaic_interpret.__package__}.shared_memory"]
-        races_per_call: list[bool] = []
-        orig_clear = mosaic_interpret._clear_shared_memory
-        orig_store = shared_memory.SharedMemory.store_buffer_content
-
-        def _record_and_clear():
-            races = getattr(mosaic_interpret, "races", None)
-            if races is not None:
-                races_per_call.append(bool(races.races_found))
-            orig_clear()
-
-        # granule_view = ref.bitcast(uint32).reshape(*lead, -1, 1, 128) over the
-        # 3 state dims. Resolve ref ranges on the lead axes only: drop the state
-        # dims at the first view and the granule dims after it, requiring a
-        # full-state block; Buffer._normalize_range re-expands the state dims.
-        def _resolve_to_range(transforms):
-            ret, viewed = (), False
-            for t in transforms:
-                if isinstance(t, indexing.NDIndexer):
-                    idx = tuple(
-                        interpret_utils._transform_slice_or_index(i) for i in t.indices
-                    )
-                    if viewed:
-                        full = tuple(slice(0, d, 1) for d in t.shape[-3:])
-                        assert idx[-3:] == full, f"partial-state ref: {idx}"
-                        idx = idx[:-3]
-                    ret = interpret_utils._compose_slice_or_index(ret, idx)
-                elif isinstance(
-                    t, (state_types.BitcastTransform, state_types.ReshapeTransform)
-                ):
-                    if not viewed:
-                        ret, viewed = ret[:-3], True
-                else:
-                    raise NotImplementedError(f"unsupported ref transform: {t}")
-            return ret
-
-        def _store_buffer_content(buf_self, key, rnge, value, *args, **kwargs):
-            # Bitcast DMAs move raw bits between equal-width dtypes only.
-            buff_dtype = buf_self.mem[key].dtype
-            assert value.itemsize == buff_dtype.itemsize, (value.dtype, buff_dtype)
-            return orig_store(
-                buf_self, key, rnge, value.view(buff_dtype), *args, **kwargs
-            )
-
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
         pltpu.reset_tpu_interpret_mode_state()
-        mosaic_interpret._clear_shared_memory = _record_and_clear
         try:
             with (
                 use_abstract_mesh(mesh),
-                mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
-                mock.patch.object(interpret_utils, "to_range", _resolve_to_range),
-                mock.patch.object(
-                    shared_memory.SharedMemory,
-                    "store_buffer_content",
-                    _store_buffer_content,
-                ),
+                pytest.MonkeyPatch.context() as mp,
                 pltpu.force_tpu_interpret_mode(
                     pltpu.InterpretParams(
                         detect_races=True,
+                        on_race="raise",
                         dma_execution_mode="eager",
                         skip_floating_point_ops=False,
                         vector_clock_size=128,
                     )
                 ),
             ):
+                self._patch_interpret_runtime(mp)
                 (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
                     qkv=qkv,
                     b=b,
@@ -865,14 +1273,282 @@ class GDNStatePipelineRaceTest(parameterized.TestCase):
                     mixed_tile_size=1,
                 )
                 jax.block_until_ready((conv_out, rec_out, out))
-            self.assertTrue(races_per_call)
-            self.assertFalse(
-                any(races_per_call),
-                f"DMA race detected across pallas_call phases: {races_per_call}",
-            )
+            self.assertEqual(out.shape, (num_seqs, n_v * d_v))
+            self.assertTrue(bool(jnp.all(jnp.isfinite(out))))
+            self.assertTrue(bool(jnp.all(jnp.isfinite(conv_out))))
+            self.assertTrue(bool(jnp.all(jnp.isfinite(rec_out))))
         finally:
-            mosaic_interpret._clear_shared_memory = orig_clear
             pltpu.reset_tpu_interpret_mode_state()
+
+    @staticmethod
+    def _compose_ranges(
+        base: tuple[slice | int, ...],
+        sub: tuple[slice | int, ...],
+    ) -> tuple[slice | int, ...]:
+        """Compose two normalized tuples of int/slice indices without private APIs."""
+        if not base:
+            return sub
+        out: list[slice | int] = []
+        sub_iter = iter(sub)
+        for elem in base:
+            if isinstance(elem, int):
+                out.append(elem)
+                continue
+            step = 1 if elem.step is None else elem.step
+            start = 0 if elem.start is None else elem.start
+            nxt = next(sub_iter)
+            if isinstance(nxt, slice):
+                n_step = 1 if nxt.step is None else nxt.step
+                n_start = 0 if nxt.start is None else nxt.start
+                out.append(
+                    slice(
+                        start + n_start * step,
+                        start + nxt.stop * step,
+                        step * n_step,
+                    )
+                )
+            else:
+                out.append(start + nxt * step)
+        out.extend(sub_iter)
+        return tuple(out)
+
+    @staticmethod
+    def _build_prefill_ckpt_race_fixture() -> dict[str, object]:
+        """Build decode + prefill-checkpoint inputs and eager CPU references."""
+        n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        num_decode, num_prefill = 8, 4
+        num_seqs = num_decode + num_prefill
+        num_blocks = num_seqs + 3
+        query_lens = [1] * num_decode + [2] * num_prefill
+        total_tokens = sum(query_lens)
+
+        rngs = iter(jax.random.split(jax.random.key(17), 9))
+        qkv = jax.random.normal(next(rngs), (total_tokens, dim), dtype=jnp.bfloat16)
+        b = jax.random.normal(next(rngs), (total_tokens, n_v), dtype=jnp.bfloat16)
+        a = jax.random.normal(next(rngs), (total_tokens, n_v), dtype=jnp.bfloat16)
+        conv_w = jax.random.normal(
+            next(rngs), (dim, 1, kernel_size), dtype=jnp.bfloat16
+        )
+        conv_b = jax.random.normal(next(rngs), (dim,), dtype=jnp.bfloat16)
+        a_log = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
+        dt_bias = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
+        init_conv = jax.random.normal(
+            next(rngs), (num_blocks, kernel_size - 1, dim), dtype=jnp.float32
+        )
+        init_rec = jax.random.normal(
+            next(rngs), (num_blocks, n_v, d_k, d_v), dtype=jnp.float32
+        )
+        q_loc = jnp.asarray(np.concatenate([[0], np.cumsum(query_lens)]), jnp.int32)
+        state_indices = jnp.arange(num_seqs, dtype=jnp.int32)
+        distribution = jnp.array([num_decode, num_seqs, num_seqs], dtype=jnp.int32)
+        seq_lens = jnp.full((num_seqs,), 12, dtype=jnp.int32)
+        common = {
+            "states": (init_conv, init_rec),
+            "conv_weight": conv_w,
+            "conv_bias": conv_b,
+            "a_log": a_log,
+            "dt_bias": dt_bias,
+            "state_indices": state_indices,
+            "distribution": distribution,
+            "seq_lens": seq_lens,
+            "n_kq": n_kq,
+            "n_v": n_v,
+            "d_k": d_k,
+            "d_v": d_v,
+            "kernel_size": kernel_size,
+        }
+        (conv_ref, rec_ref), out_ref = gdn_attention_ref(
+            qkv=qkv, b=b, a=a, query_start_loc=q_loc, **common
+        )
+        ckpt_tok_idx = jnp.array(
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14], dtype=jnp.int32
+        )
+        (ckpt_conv_ref, ckpt_rec_ref), _ = gdn_attention_ref(
+            qkv=qkv[ckpt_tok_idx],
+            b=b[ckpt_tok_idx],
+            a=a[ckpt_tok_idx],
+            query_start_loc=jnp.arange(num_seqs + 1, dtype=jnp.int32),
+            **common,
+        )
+        return {
+            "num_seqs": num_seqs,
+            "sentinel_conv": np.asarray(init_conv[14]),
+            "sentinel_rec": np.asarray(init_rec[14]),
+            "conv_ref": conv_ref,
+            "rec_ref": rec_ref,
+            "out_ref": out_ref,
+            "ckpt_conv_ref": ckpt_conv_ref,
+            "ckpt_rec_ref": ckpt_rec_ref,
+            "kernel_kwargs": {
+                **common,
+                "qkv": qkv,
+                "b": b,
+                "a": a,
+                "query_start_loc": q_loc,
+                "decode_tile_size": 2,
+                "mixed_tile_size": 1,
+                "prefill_ckpt_offsets": jnp.array([0] * 8 + [1, 1, 0, 0], jnp.int32),
+                "prefill_ckpt_indices": jnp.array(
+                    [-1] * 8 + [12, 13, -1, -1], jnp.int32
+                ),
+            },
+        }
+
+    @staticmethod
+    def _is_empty_range(rnge: tuple[slice | int, ...]) -> bool:
+        """Return True when any axis slice has zero length (0-byte DMA)."""
+        return any(
+            isinstance(r, slice)
+            and r.start is not None
+            and r.stop is not None
+            and r.start >= r.stop
+            for r in rnge
+        )
+
+    @classmethod
+    def _resolve_granule_range(
+        cls,
+        orig_to_range: object,
+        transforms: tuple[object, ...],
+    ) -> tuple[slice | int, ...]:
+        """Resolve granule_view bitcast/reshape transforms on lead axes."""
+        ret: tuple[slice | int, ...] = ()
+        viewed = False
+        for transform in transforms:
+            if isinstance(transform, indexing.NDIndexer):
+                idx = orig_to_range((transform,))
+                if viewed:
+                    full = tuple(slice(0, d, 1) for d in transform.shape[-3:])
+                    assert idx[-3:] == full, f"partial-state ref: {idx}"
+                    idx = idx[:-3]
+                ret = cls._compose_ranges(ret, idx)
+            elif isinstance(
+                transform,
+                (state_types.BitcastTransform, state_types.ReshapeTransform),
+            ):
+                if not viewed:
+                    ret, viewed = ret[:-3], True
+            else:
+                msg = f"unsupported ref transform: {transform}"
+                raise NotImplementedError(msg)
+        return ret
+
+    @classmethod
+    def _patch_interpret_runtime(cls, mp: pytest.MonkeyPatch) -> None:
+        """Install interpret-mode patches for granule_view and 0-byte DMAs."""
+        mosaic_interpret = sys.modules[pltpu.reset_tpu_interpret_mode_state.__module__]
+        interpret_utils = mosaic_interpret.interpret_utils
+        shared_memory = sys.modules[f"{mosaic_interpret.__package__}.shared_memory"]
+        race_mod = sys.modules[f"{mosaic_interpret.__package__}.race_detection_state"]
+        orig_to_range = interpret_utils.to_range
+        orig_store = shared_memory.SharedMemory.store_buffer_content
+        orig_check_write = race_mod.RaceDetectionState.check_write
+        orig_check_read = race_mod.RaceDetectionState.check_read
+
+        def _store_buffer_content(
+            buf_self: object,
+            key: object,
+            rnge: object,
+            value: np.ndarray,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            """View equal-width bitcast DMA payloads as destination buffer dtype."""
+            buff_dtype = buf_self.mem[key].dtype
+            assert value.itemsize == buff_dtype.itemsize, (value.dtype, buff_dtype)
+            return orig_store(
+                buf_self, key, rnge, value.view(buff_dtype), *args, **kwargs
+            )
+
+        def _wrap_race_check(orig_fn: object) -> object:
+            """Skip JAX interpret race checks on 0-byte empty DMA slices."""
+
+            def _checked(
+                state_self: object,
+                thread: object,
+                clock: object,
+                buffer_key: object,
+                rnge: tuple[slice | int, ...],
+                *args: object,
+                **kwargs: object,
+            ) -> None:
+                """Delegate to `orig_fn` only when the DMA range is non-empty."""
+                if cls._is_empty_range(rnge):
+                    return
+                orig_fn(state_self, thread, clock, buffer_key, rnge, *args, **kwargs)
+
+            return _checked
+
+        mp.setattr(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False)
+        mp.setattr(
+            interpret_utils,
+            "to_range",
+            lambda transforms: cls._resolve_granule_range(orig_to_range, transforms),
+        )
+        mp.setattr(
+            shared_memory.SharedMemory,
+            "store_buffer_content",
+            _store_buffer_content,
+        )
+        mp.setattr(
+            race_mod.RaceDetectionState,
+            "check_write",
+            _wrap_race_check(orig_check_write),
+        )
+        mp.setattr(
+            race_mod.RaceDetectionState,
+            "check_read",
+            _wrap_race_check(orig_check_read),
+        )
+
+    def test_state_pipeline_has_no_dma_race_with_prefill_checkpoints(
+        self,
+    ) -> None:
+        """Verify 0 DMA races and parity across decode and prefill checkpoints."""
+        fixture = self._build_prefill_ckpt_race_fixture()
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        pltpu.reset_tpu_interpret_mode_state()
+        try:
+            with (
+                use_abstract_mesh(mesh),
+                pytest.MonkeyPatch.context() as mp,
+                pltpu.force_tpu_interpret_mode(
+                    pltpu.InterpretParams(
+                        detect_races=True,
+                        on_race="raise",
+                        dma_execution_mode="eager",
+                        skip_floating_point_ops=False,
+                        vector_clock_size=128,
+                    )
+                ),
+            ):
+                self._patch_interpret_runtime(mp)
+                (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+                    **fixture["kernel_kwargs"]
+                )
+                jax.block_until_ready((conv_out, rec_out, out))
+        finally:
+            pltpu.reset_tpu_interpret_mode_state()
+
+        num_seqs = fixture["num_seqs"]
+        np.testing.assert_allclose(out, fixture["out_ref"], rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(
+            conv_out[:num_seqs], fixture["conv_ref"][:num_seqs], rtol=2e-2, atol=2e-2
+        )
+        np.testing.assert_allclose(
+            rec_out[:num_seqs], fixture["rec_ref"][:num_seqs], rtol=2e-2, atol=2e-2
+        )
+        np.testing.assert_allclose(
+            conv_out[12:14], fixture["ckpt_conv_ref"][8:10], rtol=2e-2, atol=2e-2
+        )
+        np.testing.assert_allclose(
+            rec_out[12:14], fixture["ckpt_rec_ref"][8:10], rtol=2e-2, atol=2e-2
+        )
+        np.testing.assert_array_equal(conv_out[14], fixture["sentinel_conv"])
+        np.testing.assert_array_equal(rec_out[14], fixture["sentinel_rec"])
 
 
 class GDNL2NormTest(parameterized.TestCase):

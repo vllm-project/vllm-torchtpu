@@ -431,11 +431,6 @@
       "concise_description": "Object of class `Ref` has no attribute `bitcast`"
     },
     {
-      "path": "src/vllm_torchtpu/kernels/gdn/v3/memory_ref.py",
-      "name": "bad-return",
-      "concise_description": "Returned type `tuple[BufferedRef, BufferedRef, BufferedRef, BufferedRef, BufferedRef, BufferedRef, BufferedRef, BufferedRef]` is not assignable to declared return type `tuple[InBufferedRef, InBufferedRef, InBufferedRef, StateInBufferedRef, StateInBufferedRef, OutBufferedRef, StateOutBufferedRef, StateOutBufferedRef]`"
-    },
-    {
       "path": "src/vllm_torchtpu/kernels/gdn/v3/vmem_ldst.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `Ref` has no attribute `reshape`"
