@@ -534,6 +534,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # (q38 r3 LANDOFF, runner/kvl_offthread.py): host only, every program and
     # input is the same.
     "VLLM_TPU_KVL_OFFTHREAD",
+    # Stage-3 consumer: native terminals held until this rank binds their
+    # source request ID (distributed/kv_transfer/tpu_connector.py): host only.
+    "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S",
     # Decode host-cycle diet (q38 SV-HOSTDIET, runner/hostdiet.py): host only,
     # every program and input is the same.
     "VLLM_TPU_HD_MARKS",
