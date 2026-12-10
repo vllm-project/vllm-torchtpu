@@ -255,10 +255,14 @@ def test_sample_draft_tokens_samples_the_temperature_scaled_logits():
 def test_sample_draft_tokens_mixed_rows_and_temperature_shape():
     logits = torch.tensor([[5.0, 0.0], [0.0, 5.0], [1.0, 1.0]])
     temperatures = torch.tensor([0.0, 1.0, 0.5])  # 1-D form
+    # A u close to 1 makes that entry win when the noise is honored, so each
+    # row's noise disagrees with its argmax.
     uniform = torch.full((3, 2), 0.5)
-    uniform[2, 0] = 1.0 - 1e-7  # row 2 samples token 0 under equal logits
+    uniform[0, 1] = 1.0 - 1e-7  # greedy row 0 ignores it
+    uniform[1, 0] = 1.0 - 1e-7  # row 1 samples token 0 against its logits
+    uniform[2, 1] = 1.0 - 1e-7  # row 2 samples token 1; argmax ties go to 0
     token_ids, probs = utils.sample_draft_tokens(logits, temperatures, uniform)
-    assert token_ids.tolist() == [0, 1, 0]
+    assert token_ids.tolist() == [0, 0, 1]
     # Greedy rows are scaled by 1 (not 0): finite, normalized probabilities.
     assert torch.isfinite(probs).all()
     torch.testing.assert_close(probs[2], torch.tensor([0.5, 0.5]))
