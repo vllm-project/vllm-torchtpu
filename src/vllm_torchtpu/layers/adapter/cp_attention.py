@@ -138,7 +138,7 @@ def _pallas_rpa_kernel_dcp(
         decode_query_size=decode_query_size,
         return_lse=True,
         kv_layout=kv_layout,
-        tuned_tiles=tuned_tiles,
+        tile_options=_batched_rpa_configs.TileOptions(tuned_tiles=tuned_tiles),
         skip_empty_mixed=skip_empty_mixed,
         **native_fp8_scope.kernel_kwargs(attention_modes),
     )

@@ -7493,10 +7493,10 @@ class TPUModelRunner(GPUModelRunner):
         model's layers differ in shape (Gemma 4 gives its full-attention
         layers `global_head_dim`), its model-wide head size and KV heads are
         the largest over all its layers, which need not be those layers'.
-        Each layer is also sized with its own tuned tiles, decode lanes and
-        native fp8 decode modes (off for a draft layer), which its kernel
-        runs with (the batched entry's tuned_tiles, decode_batch_size and
-        native_fp8), and with the most tokens a call of those layers
+        Each layer is also sized with its own tuned tiles and decode lanes,
+        which its kernel runs with (the batched entry's tile_options, from
+        batched_rpa_decode.tile_options), and with the most tokens a call of
+        those layers
         holds (_attention_call_tokens), to which the tuned tiles clamp the
         MIXED query tile.
         Layers of more than one shape or plan are each sized, and the
@@ -7585,9 +7585,9 @@ class TPUModelRunner(GPUModelRunner):
                         num_q_heads=q_heads,
                         num_kv_heads=kv_heads,
                         head_dim=head_dim,
-                        tuned_tiles=tuned_tiles,
-                        **batched_rpa_decode.kernel_kwargs(lanes),
-                        native_fp8=native_fp8,
+                        tile_options=batched_rpa_decode.tile_options(
+                            lanes, tuned_tiles
+                        ),
                         **shared,
                     ),
                     "mixed": rpa_batched.schedule_capacity(
@@ -7595,9 +7595,9 @@ class TPUModelRunner(GPUModelRunner):
                         num_q_heads=q_heads,
                         num_kv_heads=kv_heads,
                         head_dim=head_dim,
-                        tuned_tiles=tuned_tiles,
-                        **batched_rpa_decode.kernel_kwargs(lanes),
-                        native_fp8=native_fp8,
+                        tile_options=batched_rpa_decode.tile_options(
+                            lanes, tuned_tiles
+                        ),
                         **shared,
                     ),
                 }

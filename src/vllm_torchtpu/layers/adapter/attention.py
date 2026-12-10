@@ -601,12 +601,10 @@ def _pallas_rpa_kernel_batched(
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
-    kernel_kwargs = batched_rpa_decode.kernel_kwargs(decode_lanes)
+    kernel_kwargs = batched_rpa_decode.kernel_kwargs(decode_lanes, tuned_tiles)
     kernel_kwargs.update(native_fp8_scope.kernel_kwargs(attention_modes))
     if decode_query_size > 1:
         kernel_kwargs["decode_query_size"] = decode_query_size
-    if tuned_tiles:
-        kernel_kwargs["tuned_tiles"] = True
     if skip_empty_mixed:
         kernel_kwargs["skip_empty_mixed"] = True
     return _pallas_rpa_kernel_impl(

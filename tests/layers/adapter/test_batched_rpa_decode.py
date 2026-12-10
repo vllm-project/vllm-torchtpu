@@ -25,6 +25,7 @@ import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs
 from vllm_torchtpu.layers.adapter import attention, batched_rpa_decode, cp_attention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -99,7 +100,10 @@ def test_decode_lanes_reach_the_kernel(monkeypatch):
     rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, decode_lanes=4)
     assert isinstance(rpa_func, functools.partial)
     assert rpa_func.func is attention.ragged_paged_attention_batched
-    assert rpa_func.keywords == {"decode_batch_size": 4, "decode_query_size": 4}
+    assert rpa_func.keywords == {
+        "tile_options": configs.TileOptions(decode_batch_size=4),
+        "decode_query_size": 4,
+    }
 
 
 def test_no_lanes_keeps_the_kernel_default(monkeypatch):
@@ -114,9 +118,8 @@ def test_tuned_tiles_reach_the_kernel(monkeypatch):
         monkeypatch, decode_query_size=4, decode_lanes=4, tuned_tiles=True
     )
     assert rpa_func.keywords == {
-        "decode_batch_size": 4,
+        "tile_options": configs.TileOptions(decode_batch_size=4, tuned_tiles=True),
         "decode_query_size": 4,
-        "tuned_tiles": True,
     }
 
 
@@ -195,13 +198,14 @@ def test_dcp_kernels_take_the_tuned_tiles(monkeypatch):
     for kernel in tuned:
         kernel(*([None] * 11))
     # Both passes, the cache pass and the new-token pass, hand the tuned tiles
-    # (and not the skip) to the wrapper.
+    # (at the default 8 lanes, and not the skip) to the wrapper.
     scope = cp_attention._batched_rpa_configs.AttentionScope
+    tuned_options = configs.TileOptions(tuned_tiles=True)
     assert [
-        (c["attention_scope"], c["tuned_tiles"], c["skip_empty_mixed"]) for c in seen
+        (c["attention_scope"], c["tile_options"], c["skip_empty_mixed"]) for c in seen
     ] == [
-        (scope.CACHE_ONLY, True, False),
-        (scope.NEW_TOKENS_ONLY, True, False),
+        (scope.CACHE_ONLY, tuned_options, False),
+        (scope.NEW_TOKENS_ONLY, tuned_options, False),
     ]
 
 
@@ -239,9 +243,9 @@ def test_dcp_kernels_take_the_skip_on_its_own(monkeypatch):
     for kernel in skip:
         kernel(*([None] * 11))
     # Both passes hand the skip, and not the tuned tiles, to the wrapper.
-    assert [(c["skip_empty_mixed"], c["tuned_tiles"]) for c in seen] == [
-        (True, False),
-        (True, False),
+    assert [(c["skip_empty_mixed"], c["tile_options"]) for c in seen] == [
+        (True, configs.DEFAULT_TILE_OPTIONS),
+        (True, configs.DEFAULT_TILE_OPTIONS),
     ]
 
 
@@ -332,8 +336,8 @@ def _wrapper_kwargs(monkeypatch, entry_fn):
 @pytest.mark.parametrize(
     "setting, value, wrapper_kwarg",
     [
-        ("decode_lanes", 4, ("decode_batch_size", 4)),
-        ("tuned_tiles", True, ("tuned_tiles", True)),
+        ("decode_lanes", 4, ("tile_options", configs.TileOptions(decode_batch_size=4))),
+        ("tuned_tiles", True, ("tile_options", configs.TileOptions(tuned_tiles=True))),
         ("skip_empty_mixed", True, ("skip_empty_mixed", True)),
     ],
 )

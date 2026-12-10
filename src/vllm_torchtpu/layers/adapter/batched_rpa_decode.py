@@ -38,6 +38,8 @@ from typing import Any
 import jax.experimental.pallas.tpu as pltpu
 import torch
 
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs
+
 # (chip, kv heads per device, head_dim, fp8 KV cache) -> decode lanes.
 # pltpu.ChipVersion is the chip key, typed object as in the tuned prefill table.
 _DECODE_LANES: dict[tuple[object, int, int, bool], int] = {
@@ -64,6 +66,19 @@ def decode_lanes(
     return _DECODE_LANES.get((chip_version, num_kv_heads, head_dim, is_fp8))
 
 
-def kernel_kwargs(lanes: int | None) -> dict[str, Any]:
-    """Keyword arguments that give every batched RPA program ``lanes`` lanes."""
-    return {} if lanes is None else {"decode_batch_size": lanes}
+def tile_options(lanes: int | None, tuned_tiles: bool) -> configs.TileOptions:
+    """The batched RPA tile options of a layer with ``lanes`` decode lanes
+    (None: the wrapper's default) and the tuned tiles or not. The batched
+    kernel entry (`kernel_kwargs`) and the runner's schedule check both take
+    a layer's options from here, so the check plans the kernel's tiles."""
+    lanes = configs.DEFAULT_TILE_OPTIONS.decode_batch_size if lanes is None else lanes
+    return configs.TileOptions(decode_batch_size=lanes, tuned_tiles=tuned_tiles)
+
+
+def kernel_kwargs(lanes: int | None, tuned_tiles: bool = False) -> dict[str, Any]:
+    """Keyword arguments that give a batched RPA program ``lanes`` lanes and
+    the tuned tiles or not: none for the wrapper's defaults."""
+    options = tile_options(lanes, tuned_tiles)
+    if options == configs.DEFAULT_TILE_OPTIONS:
+        return {}
+    return {"tile_options": options}

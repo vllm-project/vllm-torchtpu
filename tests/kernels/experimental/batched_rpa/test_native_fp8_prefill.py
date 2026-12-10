@@ -156,7 +156,7 @@ def test_prefill_fp8_kv(mode, reqs):
         # The tile rules and call structure the Qwen3.5 rule turns on. The
         # prefill tile table has no entry for 4 q / 1 KV heads, so the
         # tuned rules' heuristic tiles run.
-        tuned_tiles=True,
+        tile_options=configs.TileOptions(tuned_tiles=True),
         skip_empty_mixed=True,
     )
     t = sum(n for _, n in reqs)

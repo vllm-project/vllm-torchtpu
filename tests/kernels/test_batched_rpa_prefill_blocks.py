@@ -87,7 +87,7 @@ def _blocks(
             serve,
             vmem_limit_bytes,
             decode_query_size=4,
-            tuned_tiles=tuned_tiles,
+            tile_options=configs.TileOptions(tuned_tiles=tuned_tiles),
         )
 
 
@@ -107,7 +107,7 @@ def test_tuned_shape_takes_the_table_tiles():
     assert pre2 != pre
 
 
-@pytest.mark.parametrize("kwargs", [{"num_q_heads": 16}, {"dtype_kv": jnp.bfloat16}])
+@pytest.mark.parametrize("kwargs", [{"num_q_heads": 16}, {"num_kv_heads": 1}])
 def test_other_shapes_keep_the_heuristic(kwargs):
     assert _blocks(**kwargs) == _heuristic(**kwargs)
 
