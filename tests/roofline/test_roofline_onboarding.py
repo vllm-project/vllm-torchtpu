@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import replace as dc_replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
@@ -45,6 +46,7 @@ from vllm_torchtpu.roofline import (
     count_layer_types,
     dtypes_from_hf_config,
     from_hf_config,
+    offloaded_host_table_params,
     param_counts,
     pass_costs,
     pp_stage_layer_scale,
@@ -54,6 +56,7 @@ from vllm_torchtpu.roofline import (
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+from vllm_torchtpu.roofline import geometry as geometry_mod
 from vllm_torchtpu.roofline.constants import (
     BF16_BYTES,
     FP8_BYTES,
@@ -63,6 +66,8 @@ from vllm_torchtpu.roofline.constants import (
     UNIT_GIGA,
 )
 from vllm_torchtpu.roofline.geometry import (
+    _MODEL_TYPE_TO_SPEC,
+    SUPPORTED_MODELS,
     UnsupportedArchitectureError,
     _from_hf_config_dry_run,
     resolve_model_identity,
@@ -727,13 +732,22 @@ def test_audit_hf_config_locked_fixtures_tier0_and_param_parity(
         router=1.0,
         lm_head=1.0,
     )
+    empty_kv = SeqKvLayout(seqs_per_dp=0, context=0)
     hbm_unit = hbm_breakdown_per_core_bytes(
         audit.geometry,
         unit_dtypes,
         Parallel(tp=1, pp=1, ep=1),
-        SeqKvLayout(seqs_per_dp=0, context=0),
+        empty_kv,
     )
-    assert abs(audit.param_counts.total_params - hbm_unit.weights) <= _UNIT_BYTE_TOL
+    offloaded_host_tables = offloaded_host_table_params(
+        audit.geometry, empty_kv.host_table_residency
+    )
+    assert (
+        abs(
+            (audit.param_counts.total_params - offloaded_host_tables) - hbm_unit.weights
+        )
+        <= _UNIT_BYTE_TOL
+    )
     assert (
         0.0
         < audit.param_counts.active_params_per_token
@@ -1170,8 +1184,20 @@ def test_param_counts_excludes_inactive_mtp_experts_when_main_has_zero_moe() -> 
     assert breakdown.active_params_per_token == pytest.approx(expected_active)
 
 
-def test_audit_hf_config_checks_sparse_attention_config() -> None:
+def test_audit_hf_config_checks_sparse_attention_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify audit_hf_config audits nested sparse_attention_config keys."""
+    patched_models = {}
+    for canonical_id, spec in SUPPORTED_MODELS.items():
+        updated = dc_replace(spec, allowed_primitives=spec.allowed_primitives | {"msa"})
+        patched_models[canonical_id] = updated
+        for mt in spec.model_types:
+            monkeypatch.setitem(_MODEL_TYPE_TO_SPEC, mt, updated)
+    monkeypatch.setattr(
+        geometry_mod, "SUPPORTED_MODELS", MappingProxyType(patched_models)
+    )
+
     cfg = copy.deepcopy(load_locked_config("qwen3_5_397b_fp8.json"))
     text_cfg = cfg["text_config"]
     assert isinstance(text_cfg, dict)
