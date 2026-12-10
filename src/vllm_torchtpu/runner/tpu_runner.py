@@ -8297,15 +8297,17 @@ class TPUModelRunner(GPUModelRunner):
         ``(padded_logits_length, padded_num_reqs)`` bucket the runtime can
         produce so the real call is a cache hit. Shared sync + async.
 
-        Both verify sub-branches are distinct ``dynamic=False`` graphs, so warm
-        each: greedy (``do_sampling=False`` ->
+        The verify sub-branches are distinct ``dynamic=False`` graphs, so warm
+        each: plain greedy (``do_sampling=False`` with ``target_argmax`` ->
         ``_greedy_rejection_sample_from_argmax``, prelude
-        ``spec_bonus_and_target_logits``) and non-greedy (``do_sampling=True``
-        -> ``_random_rejection_sample_with_segment``, prelude
-        ``spec_gather_bonus_and_target_logits``). Which one runs is decided per
-        step by ``input_batch.all_greedy`` and ``grammar_output``, so both are
-        reachable and must be pre-compiled here; the greedy + structured-output
-        combination reuses graphs warmed by these two passes.
+        ``spec_bonus_and_target_logits``), greedy with grammar/processors
+        (``do_sampling=False`` with ``target_logits`` ->
+        ``_greedy_rejection_sample_with_segment``, prelude
+        ``spec_gather_bonus_and_target_logits``), and non-greedy
+        (``do_sampling=True`` -> ``_random_rejection_sample_with_segment``).
+        Which one runs is decided per step by ``input_batch.all_greedy``,
+        ``grammar_output``, and chunk processors, so all are reachable and
+        must be pre-compiled here.
         """
         if not (self._is_async_drafter):
             return
@@ -8395,10 +8397,25 @@ class TPUModelRunner(GPUModelRunner):
                         bonus_logits_indices,
                         warm_accept_u,
                     )
-                # --- non-greedy verify path (do_sampling=True) ---
+                # --- non-greedy / masked-logits verify prelude ---
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
+                # Greedy verify with grammar / min_tokens / chunk processors
+                # passes masked target_logits with do_sampling=False.
+                out = self.rejection_sampler(
+                    draft_token_ids=draft_token_ids,
+                    num_draft_tokens=draft_lengths,
+                    target_logits=target_logits_ng,
+                    bonus_token_ids=bonus_token_ids,
+                    segment_ids=segment_ids,
+                    group_indices=group_indices,
+                    max_draft_tokens=k,
+                    accept_u=(
+                        warm_accept_u if self.rejection_sampler.synthetic_mode else None
+                    ),
+                )
+                synchronize_tensors(out)
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
                     dtype=self._hidden_states_dtype,

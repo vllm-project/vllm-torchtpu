@@ -59,6 +59,7 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
 
 
 def _argmax(dummy_logits, bonus_logits_indices, target_logits_indices):
+    # target_logits_indices has the same [num_tokens] shape as target_argmax.
     return bonus_logits_indices, target_logits_indices
 
 
@@ -95,10 +96,10 @@ def _sweep(monkeypatch, flag, rank=3):
         monkeypatch.setenv(FLAG, flag)
     runner, calls = _runner()
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    # Each warmup shape runs the greedy verify path and the non-greedy one with
-    # and without top-k/top-p.
-    assert calls[::3] == calls[1::3] == calls[2::3]
-    return calls[::3]
+    # Each warmup shape runs both greedy verify paths (target_argmax and
+    # masked target_logits) and the non-greedy path with and without top-k/top-p.
+    assert calls[::4] == calls[1::4] == calls[2::4] == calls[3::4]
+    return calls[::4]
 
 
 # The reachable (padded_logits_length, padded_num_reqs) pairs for these
@@ -262,6 +263,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
     # the top-k candidate variant when that path is on.
     shapes = len(sampler_graphs["_greedy_rejection_sample_from_argmax"])
     assert shapes > 0
+    assert len(sampler_graphs["_greedy_rejection_sample_with_segment"]) == shapes
     assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == shapes * (
         3 if optional_paths else 2
     )
