@@ -30,7 +30,8 @@ expert weights, matching the exact weight buffers of ``moe_tp_decode_nvfp4``:
   6. One core (``i_chunk``, default ``None`` = items 1-5 unchanged): for a stage
      that holds whole experts (TP1, ``I = 2048``), each routed tile streams its
      expert through the ring in steps of ``i_step`` I columns (whole I-chunks;
-     ``fused_moe_prefill_nvfp4_one_core``: the whole expert, two slots). A step
+     ``fused_moe_prefill_nvfp4_one_core``: the whole expert in two slots where
+     that fits the VMEM budget, else one chunk, ``_one_core_ring``). A step
      contracts in 256-column strips (128 gate + 128 up columns per MXU pass for
      gate/up) with the K-blocks innermost, so each strip's F32 accumulator stays
      in vregs; the tile's FP8 LHS and row scales are built once into VMEM. Each
@@ -1896,8 +1897,9 @@ def fused_moe_prefill_nvfp4_one_core(
 ):
     """The routed experts of one MoE layer on one core (TP1, whole experts):
     ``fused_moe_prefill_nvfp4`` with ``ONE_CORE_NVFP4`` defaults, no shared
-    expert and a local combine; without ``i_step`` the ring is
-    ``_one_core_ring``'s. No mesh or ``shard_map`` is needed."""
+    expert and a local combine; without ``i_step`` the ring (``i_step`` and
+    ``nb``, overriding a given ``nb``) is ``_one_core_ring``'s. No mesh or
+    ``shard_map`` is needed."""
     merged = {**ONE_CORE_NVFP4, **kwargs}
     if "i_step" not in kwargs:
         merged["i_step"], merged["nb"] = _one_core_ring(
@@ -1944,7 +1946,8 @@ def fused_moe_prefill_nvfp4_one_core_unsupported_reason(
     i_step: int | None = None,
 ) -> str | None:
     """``fused_moe_prefill_nvfp4_unsupported_reason`` for the one-core build
-    (without ``i_step``, ``_one_core_ring``'s ring, as the one-core wrapper)."""
+    (without ``i_step``, ``_one_core_ring``'s ring, ``nb`` included, as the
+    one-core wrapper)."""
     if i_step is None:
         i_step, nb = _one_core_ring(
             x, w1, w2, w1_scale, w2_scale, act_mode=act_mode, i_chunk=i_chunk, nb=nb
