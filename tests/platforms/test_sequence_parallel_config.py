@@ -326,13 +326,13 @@ def validate_moe_remote_scatter(configure_sp_moe):
 @pytest.mark.parametrize(
     ("enabled", "model_type", "warns"),
     [
-        (True, "qwen4_exp_text", False),
-        (True, "qwen4_moe_text", False),
+        (True, "qwen4_exp_text", True),
+        (True, "qwen4_moe_text", True),
         (True, "qwen3_5_text", True),
         (False, "qwen3_5_text", False),
     ],
 )
-def test_moe_remote_scatter_warns_once_on_models_that_ignore_it(
+def test_moe_remote_scatter_warns_once_without_routing_moe(
     monkeypatch: pytest.MonkeyPatch,
     validate_moe_remote_scatter,
     enabled: bool,
