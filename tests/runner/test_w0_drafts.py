@@ -490,6 +490,29 @@ def test_load_refuses_a_part_not_paired_or_keyed(tmp_path, monkeypatch):
         wd.DraftsProgram.load(str(path), part0)
 
 
+def test_load_refuses_a_config_naming_an_absolute_path(tmp_path, monkeypatch):
+    """A pod resolves the part's inputs under the workspace root alone, so a
+    stored config with a VM path (Compare's l3_spec / side_spec) refuses at
+    load, on the VM too, where the path exists."""
+    spec = tmp_path / "spec.json.pack"
+    spec.write_text("{}")
+    config = {"l3_spec": str(spec), "experts": {"dir": "tmp/x"}}
+    path = tmp_path / "K1.json"
+    path.write_text(json.dumps(_side(config=config)))
+    (tmp_path / "K1.mlirbc").write_bytes(b"")
+    ss = SimpleNamespace(export_key=lambda inputs: "K1")
+    monkeypatch.setattr(wd.importlib, "import_module", lambda name: ss)
+    monkeypatch.setattr(w0_program, "libtpu_flags", lambda: [])
+    part0 = SimpleNamespace(
+        spec=SimpleNamespace(export_key="K0"), ranks=list(range(8)), rank_order=()
+    )
+    with pytest.raises(wd.W0DraftsError, match=r"absolute paths at \['l3_spec'\]"):
+        wd.DraftsProgram.load(str(path), part0)
+    config["l3_spec"] = "tmp/v2-compare/x/spec.json.pack"
+    path.write_text(json.dumps(_side(config=config)))
+    assert wd.DraftsProgram.load(str(path), part0).key == "K1"
+
+
 def test_bind_lays_every_argument_bf16_weights_included(tmp_path):
     """The part's bind on CPU: the pool, the static packs, the embedding share
     in place, the scale pair, a bf16 weight from the packer as an ml_dtypes

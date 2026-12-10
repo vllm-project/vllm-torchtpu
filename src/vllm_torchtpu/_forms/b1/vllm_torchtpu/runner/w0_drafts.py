@@ -272,8 +272,12 @@ class DraftsProgram:
         ``root`` laid at ``rev`` (None: part 0's): its key from its own
         inputs, paired with the bound part 0 (``check_pairing``), its flags
         the process's, its process settings against the process's (a "run"
-        setting that differs refuses, as part 0's), its module present."""
+        setting that differs refuses, as part 0's), its module present, its
+        config naming no absolute path (as part 0's plan config: a pod
+        resolves the part's inputs under the workspace root alone)."""
         from vllm_torchtpu.runner.w0_program import (
+            ROOT_ENV,
+            absolute_paths,
             effective_flags,
             libtpu_flags,
             rev_of_root,
@@ -283,6 +287,12 @@ class DraftsProgram:
         with open(path) as fh:
             side = json.load(fh)
         bad = []
+        absolute = absolute_paths(side["inputs"].get("config") or {})
+        if absolute:
+            bad.append(
+                f"its config names absolute paths at {absolute}: its inputs are "
+                f"named relative to the workspace root ({ROOT_ENV})"
+            )
         if root is not None:
             laid = rev_of_root(root)
             if (
