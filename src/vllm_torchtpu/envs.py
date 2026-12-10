@@ -253,6 +253,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
     TPU_SC_TOPK_RUNTIME_P: bool = False
+    TPU_SC_TOPK_SAMPLED_BOUND: bool = True
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -2322,6 +2323,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SC_TOPK_COOP_V2's level loop and gather, even on shapes where that
     # path would apply. Bitwise identical. Off by default.
     "TPU_SC_TOPK_RUNTIME_P": env_bool("TPU_SC_TOPK_RUNTIME_P", default=False),
+    # With TPU_SC_TOPK_RUNTIME_P, rows split over P > 1 subcores: select on the
+    # keys at or above a bound sampled from each row, compacted in column order,
+    # instead of on the whole row (`sparsecore_topk` module docstring, 8). GLM-5.2
+    # PP8 prefill, 256 rows of 100K keys: 398 -> 263 us per call. Bitwise
+    # identical.
+    "TPU_SC_TOPK_SAMPLED_BOUND": env_bool("TPU_SC_TOPK_SAMPLED_BOUND", default=True),
     # sparsecore_topk_dcp: after each level's histogram exchange, every vector
     # subcore of the owner rank sums and picks the bucket of its share of the
     # owned rows (row i on subcore i % 16), instead of the owner subcore doing
