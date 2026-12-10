@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import (
     write_compressed_pairs,
     write_compressed_pairs_unique,
     write_main_cache,
+    write_main_rows,
 )
 from vllm_torchtpu.kernels.qwen4_exp.qsa import (
     _indexer_updates,
@@ -253,6 +254,19 @@ def _ring_ids(tables) -> Any:
     return jnp.concatenate([t[0] for t in tables])
 
 
+def _write_rows(pool, rows, page, offsets):
+    """`pool.at[page, offsets[None]].set(rows, mode="drop")` for `[groups, tokens]`
+    pages: distinct groups own distinct pages and a group's valid tokens distinct
+    rows. VLLM_TPU_GLUE_CUTS=mainrows: one row DMA per row (`write_main_rows`) instead
+    of the XLA scatter."""
+    if not glue_cut("mainrows"):
+        return pool.at[page, offsets[None]].set(rows, mode="drop")
+    return write_main_rows(
+        pool, rows.reshape(-1, *rows.shape[2:]), page.reshape(-1),
+        jnp.broadcast_to(offsets[None], page.shape).reshape(-1),
+    )
+
+
 def _stacked_ok(pool, layers, count: int) -> bool:
     """`_stacked_writes` gives the stock bytes for this step (else `_batched_writes`)."""
     if not envs.VLLM_TPU_MK_STACKED_QSA_WRITES or count % 128 == 0:
@@ -334,11 +348,11 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
                 mine = (jnp.arange(packing) // 2 == layers[i].main_slot)[:, None]
                 row = jnp.where(mine, main_slot_rows(packed[i], layers[i].main_slot), row)
             merged.append(row)
-        pool = pool.at[page, offsets[None]].set(jnp.stack(merged), mode="drop")
+        pool = _write_rows(pool, jnp.stack(merged), page, offsets)
     else:
         main = jnp.stack([t[1] for t in tables])
         page = jnp.where(main_valid[None], main[:, req, logical // span], len(pool))
-        pool = pool.at[page, offsets[None]].set(packed, mode="drop")
+        pool = _write_rows(pool, packed, page, offsets)
 
     raw = jnp.stack([r[2] for r in rows])
     ring_rows = math.ceil(compress_ratio / 8) * 8
