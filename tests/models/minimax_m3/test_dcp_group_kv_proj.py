@@ -217,3 +217,45 @@ def test_projected_rows_trace_without_kv_gather(monkeypatch, num_tokens, seqs):
 
     out = torch.compile(fn, backend="eager", fullgraph=True)(*args)
     assert out.shape[0] == num_tokens
+
+
+def test_projected_rows_keep_placeholders_across_buckets(monkeypatch):
+    """A decode bucket and a head-parallel bucket give the compiled region the
+    same inputs in the same order (tests/utils/placeholder_signature.py): the
+    warmup hands one trace's executable to the other."""
+    from tests.models.minimax_m3 import test_msa_index_reuse_fake_tracing as ft
+    from tests.utils.placeholder_signature import assert_same_placeholders
+    from vllm_torchtpu.distributed import dcp as dcp_mod
+    from vllm_torchtpu.models.minimax_m3.ops import msa as msa_ops
+
+    shape = dict(ft.SERVED["c64"], dcp=4, g=2, seqs=48)
+    for k, v in _TRACE_ENVS.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(dcp_mod, "get_dcp_group", lambda: ft._Group(shape["dcp"]))
+    op = msa_ops.get_msa_dcp_op(
+        ft.SCALE * 3.625, ft.TOPK, 0, 1, 4, shape["reps"], fp4=True, decode_rows=8
+    )
+    meta = ft._Metadata(
+        *[t.to("meta") for t in ft._meta(shape)], ft._empty((3,), ft.I32).to("meta")
+    )
+    caches = [ft._kv(shape).to("meta"), ft._index(shape).to("meta")]
+    extra = dict(
+        dcp_rank=ft._empty((1,), ft.I32).to("meta"),
+        scale_cache=ft._scale(shape).to("meta"),
+        hadamard=ft._empty((ft.HEAD_DIM, ft.HEAD_DIM), ft.BF16).to("meta"),
+    )
+    g, d = shape["g"], ft.HEAD_DIM
+
+    def make_args(t):
+        return [
+            ft._empty((t, shape["heads"], d), ft.BF16).to("meta"),
+            *(ft._empty((t, g, d), ft.BF16).to("meta") for _ in range(3)),
+            ft._empty((t, d), ft.BF16).to("meta"),
+        ]
+
+    def fn(q, k, v, iq, ik):
+        return op(q, k, v, iq, ik, *caches, meta, **extra)
+
+    assert_same_placeholders(
+        {"group_kv": fn}, make_args, (16, 96, 192, 384, 1024, 4096, 8192)
+    )
