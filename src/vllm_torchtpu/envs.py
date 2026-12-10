@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = ""
+    TPU_MINIMAX_M3_FP8_SPLIT_FUSED_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_INDEXER_SMALL_ONLY_ROWS: int = 0
     TPU_MINIMAX_M3_SP_MODE: str = "off"
@@ -1117,6 +1118,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # EXTRA_SERVER_ENV). "" (default) leaves only the QKV flag.
     "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": env_str(
         "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", ""
+    ),
+    # Split-e4m3 linears (token buckets inside TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS)
+    # as one Pallas kernel over VMEM operands that also takes the row scales
+    # and combines the two terms (models/minimax_m3/kernels/e4m3_dot.py
+    # `split_matmul`), instead of XLA's abs-max, term, dot and combine
+    # fusions; the bf16 split's values. Same "name[@lo-hi],..." list as
+    # TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS, taken before it where the call
+    # fits (rows a multiple of 32, a 32 MiB VMEM limit). Like any custom-call
+    # o_proj, a listed o_proj under TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate has
+    # its block copied out of the stacked weight on every call. "" (default)
+    # off.
+    "TPU_MINIMAX_M3_FP8_SPLIT_FUSED_LINEARS": env_str(
+        "TPU_MINIMAX_M3_FP8_SPLIT_FUSED_LINEARS", ""
     ),
     # MiniMax-M3 e4m3 linears on the bf16 path (token buckets outside
     # TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS' split and below the materialized

@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Decode linears over a whole e4m3 weight held in VMEM: the split-e4m3 terms
-of a few activation rows (`split_dot`, for `fp8_split`), and bf16 rows
-against the weight widened to bf16 in VMEM (`widen_matmul`).
+of a few activation rows (`split_dot`, for `fp8_split`; `split_matmul` also
+takes the row scales and combines the terms), and bf16 rows against the
+weight widened to bf16 in VMEM (`widen_matmul`).
 
 XLA compiles the decode qkv dot as one fusion that copies the whole weight
 from HBM into VMEM and only then runs the MXU over it. Asking for the weight
@@ -233,3 +234,140 @@ def widen_norm_matmul(
         ),
         name="minimax_m3_widen_norm_e4m3_matmul",
     )(r, inv_rms, weight, w, w_scale)
+
+
+# `split_matmul` forms the terms up to this many columns of K at a time
+# (bounding its f32 temporaries) and contracts up to this many output columns
+# at a time.
+_SPLIT_TERM_COLS = 512
+_SPLIT_OUT_COLS = 512
+# Smallest row abs-max `_pow2_row_scales` takes as is: below it amax / 448
+# is subnormal, where the XLA split's scale is not exact either.
+_MIN_AMAX = 2.0**-117
+
+
+def _step_cols(dim: int, most: int) -> int:
+    """The widest whole number of 128-lane columns, up to ``most``, that
+    divides ``dim`` (``dim`` itself when it is narrower than a lane tile)."""
+    for cols in range(min(most, dim) // 128 * 128, 0, -128):
+        if dim % cols == 0:
+            return cols
+    return dim
+
+
+def split_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
+    """VMEM limit of `split_matmul`: the bf16 rows, the weight, the column
+    scales, the bf16 result, the e4m3 ``[hi; lo]`` terms and one step's f32
+    temporaries."""
+    kc = _step_cols(k, _SPLIT_TERM_COLS)
+    nc = _step_cols(n, _SPLIT_OUT_COLS)
+    return (
+        rows * k * 2
+        + k * n
+        + n * 2 * 16
+        + rows * n * 2
+        + 2 * rows * k
+        + 4 * rows * kc * 4
+        + 3 * rows * nc * 4
+        + _WIDEN_MARGIN
+    )
+
+
+def split_matmul_applies(rows: int, k: int, n: int) -> bool:
+    """Whether `split_matmul` takes ``rows`` rows of ``k`` and an e4m3
+    ``[k, n]`` weight: whole e4m3 row tiles (32) for each stacked term, lane
+    aligned K and N, and the operands within `MAX_VMEM_LIMIT`."""
+    return (
+        rows % 32 == 0
+        and k % 128 == 0
+        and n % 128 == 0
+        and split_matmul_vmem_bytes(rows, k, n) <= MAX_VMEM_LIMIT
+    )
+
+
+def _pow2_row_scales(amax: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The smallest power of two ``s >= amax / 448`` and ``1 / s`` (f32), per
+    row of the positive row abs-max ``amax``, from its bits: with
+    ``amax = m * 2^e`` (m in [1, 2)) and 448 = 1.75 * 2^8, ``s = 2^(e - 8)``
+    if m <= 1.75, else ``2^(e - 7)``. Exact, as `fp8_split._pow2_scale`, for
+    ``amax >= _MIN_AMAX``; smaller rows (all but zero) take ``s = 2^-125``,
+    which keeps both ``s`` and ``1 / s`` normal."""
+    amax = jnp.maximum(amax, _MIN_AMAX)
+    bits = jax.lax.bitcast_convert_type(amax, jnp.int32)
+    up = ((bits & 0x7FFFFF) > 0x600000).astype(jnp.int32)
+    exp = (bits >> 23) - 8 + up
+    s = jax.lax.bitcast_convert_type(exp << 23, jnp.float32)
+    inv = jax.lax.bitcast_convert_type((254 - exp) << 23, jnp.float32)
+    return s, inv
+
+
+def _split_terms(x_ref, t_ref) -> jax.Array:
+    """`fp8_split.split_e4m3_terms` (bf16) of the rows ``x_ref`` into the e4m3
+    ``[hi; lo]`` scratch ``t_ref``; returns the row scales ``s`` [R, 1].
+    ``x / s`` and the residual are exact in f32, so the terms are the bf16
+    split's bits."""
+    rows, k = x_ref.shape
+    kc = _step_cols(k, _SPLIT_TERM_COLS)
+    # The abs-max is exact in x's dtype: an elementwise running max over the
+    # column steps, then one cross-lane reduce.
+    m = jnp.abs(x_ref[:, pl.ds(0, kc)])
+    for c0 in range(kc, k, kc):
+        m = jnp.maximum(m, jnp.abs(x_ref[:, pl.ds(c0, kc)]))
+    amax = jnp.max(m.astype(jnp.float32), axis=1, keepdims=True)
+    s, inv = _pow2_row_scales(jnp.where(amax > 0, amax, 1.0))
+    for c0 in range(0, k, kc):
+        cols = pl.ds(c0, kc)
+        xs = x_ref[:, cols].astype(jnp.float32) * inv
+        hi = xs.astype(jnp.float8_e4m3fn)
+        lo = (xs - hi.astype(jnp.float32)) * _SPLIT_LO
+        t_ref[pl.ds(0, rows), cols] = hi
+        t_ref[pl.ds(rows, rows), cols] = lo.astype(jnp.float8_e4m3fn)
+    return s
+
+
+def _split_block(t_ref, w, s, ws_ref, o_ref, c0: int) -> None:
+    """Output columns ``c0 :`` + w's width: as `fp8_split._combine`, one dot
+    over [hi; lo], (y_hi + y_lo / 16) * s in f32, rounded to the output dtype,
+    then the power-of-two column scale."""
+    rows = o_ref.shape[0]
+    nc = w.shape[1]
+    block = pl.ds(c0, nc)
+    y = jnp.dot(t_ref[...], w, preferred_element_type=jnp.float32)
+    out = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
+    o_ref[:, block] = out.astype(o_ref.dtype) * ws_ref[block].reshape(1, nc)
+
+
+def _split_kernel(x_ref, w_ref, ws_ref, o_ref, t_ref):
+    nc = _step_cols(o_ref.shape[1], _SPLIT_OUT_COLS)
+    s = _split_terms(x_ref, t_ref)
+    for c0 in range(0, o_ref.shape[1], nc):
+        _split_block(t_ref, w_ref[:, pl.ds(c0, nc)], s, ws_ref, o_ref, c0)
+
+
+@jax.jit
+def split_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+    """`fp8_split.split_e4m3_matmul` (bf16 split) of bf16 rows ``x [T, K]``,
+    an e4m3 ``w [K, N]`` and its power-of-two column scales ``w_scale [N]``
+    (x's dtype) as one kernel over VMEM operands: the row scales, the
+    ``[hi; lo]`` terms, the fp8 dot and the combine never leave VMEM."""
+    rows, k = x.shape
+    n = w.shape[1]
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _split_kernel,
+        in_specs=[vmem, vmem, vmem],
+        out_specs=vmem,
+        out_shape=jax.ShapeDtypeStruct((rows, n), x.dtype),
+        scratch_shapes=[pltpu.VMEM((2 * rows, k), jnp.float8_e4m3fn)],
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=split_matmul_vmem_bytes(rows, k, n)
+        ),
+        # `widen_matmul`'s fit on purpose: the fp8 dot over 2R rows is the
+        # bf16 dot's MXU time over R, and the fixed part covers the terms.
+        cost_estimate=pl.CostEstimate(
+            flops=_widen_est_flops(rows, k, n),
+            transcendentals=0,
+            bytes_accessed=k * n + (rows * k + rows * n) * 2,
+        ),
+        name="minimax_m3_split_e4m3_matmul",
+    )(x, w, w_scale)

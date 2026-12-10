@@ -137,56 +137,87 @@ def _linear_ranges(spec: str) -> list[tuple[str, int, int]]:
     return out
 
 
-def _kernel_plan(layer: torch.nn.Module) -> str:
+def _kernel_plan(layer: torch.nn.Module, fused: str = "") -> str:
     """The row ranges in which TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS gives this
     linear the VMEM-weight split dot, as ``lo-hi;...`` ("" for none). Rows
     are matched inside the op, where each token bucket's row count is static:
     comparing the traced row count against several ranges here would
-    specialize the dynamic token dimension."""
+    specialize the dynamic token dimension. ``fused``: the layer's
+    `_fused_plan`, which also gives it a planned op."""
     prefix = getattr(layer, "prefix", "")
     plan = [
         f"{lo}-{hi}"
         for name, lo, hi in _linear_ranges(envs.TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS)
         if prefix.endswith(name)
     ]
-    if plan and envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM and prefix.endswith("qkv_proj"):
+    qkv_vmem = envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM and prefix.endswith("qkv_proj")
+    if (plan or fused) and qkv_vmem:
         # A planned qkv_proj keeps the QKV flag's VMEM dot in its other buckets.
         plan.append(f"0-{1 << 30}")
     return ";".join(plan)
 
 
+def _fused_plan(layer: torch.nn.Module) -> str:
+    """The row ranges in which TPU_MINIMAX_M3_FP8_SPLIT_FUSED_LINEARS gives
+    this linear the fused split kernel, as `_kernel_plan` gives its plan."""
+    prefix = getattr(layer, "prefix", "")
+    return ";".join(
+        f"{lo}-{hi}"
+        for name, lo, hi in _linear_ranges(envs.TPU_MINIMAX_M3_FP8_SPLIT_FUSED_LINEARS)
+        if prefix.endswith(name)
+    )
+
+
+def _plan_holds(plan: str, rows: int) -> bool:
+    """Whether a ``lo-hi;...`` row plan holds a bucket of ``rows`` rows."""
+    for span in filter(None, plan.split(";")):
+        lo, _, hi = span.partition("-")
+        if int(lo) <= rows <= int(hi):
+            return True
+    return False
+
+
 def _planned_split_matmul(
-    x: jax.Array, w: jax.Array, w_scale: jax.Array, plan: str, bf16: bool
+    x: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+    plan: str,
+    bf16: bool,
+    fused: str = "",
 ) -> jax.Array:
-    """`split_e4m3_matmul` through the VMEM-weight split dot when a row range
-    of `plan` (`_kernel_plan`) holds this bucket and the call fits its VMEM
-    limit, else the XLA split (`bf16`: TPU_MINIMAX_M3_FP8_SPLIT_BF16). Same
-    e4m3 terms either way."""
+    """`split_e4m3_matmul` through the fused split kernel when `fused`
+    (`_fused_plan`) holds this bucket, else the VMEM-weight split dot when
+    `plan` (`_kernel_plan`) does, each where the call fits its VMEM limit,
+    else the XLA split (`bf16`: TPU_MINIMAX_M3_FP8_SPLIT_BF16). Same e4m3
+    terms on every path."""
     k, n = w.shape
     rows = math.prod(x.shape[:-1])
-    for span in plan.split(";"):
-        lo, _, hi = span.partition("-")
-        if (
-            int(lo) <= rows <= int(hi)
-            and e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
-        ):
-            return split_e4m3_dot_matmul(x, w, w_scale, e4m3_dot.split_dot)
+    if _plan_holds(fused, rows) and e4m3_dot.split_matmul_applies(rows, k, n):
+        out = e4m3_dot.split_matmul(x.reshape(rows, k), w, w_scale.astype(x.dtype))
+        return out.reshape(*x.shape[:-1], n)
+    if (
+        _plan_holds(plan, rows)
+        and e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
+    ):
+        return split_e4m3_dot_matmul(x, w, w_scale, e4m3_dot.split_dot)
     return split_e4m3_matmul(x, w, w_scale, bf16=bf16)
 
 
-# One op per distinct plan, built when the weights load: torch_tpu cannot
-# create a jax_op inside a traced forward.
-_PLANNED_OPS: dict[str, Any] = {}
-# Module attribute (set outside parameters) holding a linear's kernel plan.
+# One op per distinct (VMEM plan, fused plan), built when the weights load:
+# torch_tpu cannot create a jax_op inside a traced forward.
+_PLANNED_OPS: dict[tuple[str, str], Any] = {}
+# Module attribute (set outside parameters) holding a linear's
+# (`_kernel_plan`, `_fused_plan`) key into _PLANNED_OPS.
 _PLAN_ATTR = "_minimax_m3_split_plan"
 
 
-def _planned_op(plan: str):
-    if plan not in _PLANNED_OPS:
+def _planned_op(plan: str, fused: str = ""):
+    key = (plan, fused)
+    if key not in _PLANNED_OPS:
         bf16 = envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16
 
         def matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
-            return _planned_split_matmul(x, w, w_scale, plan, bf16)
+            return _planned_split_matmul(x, w, w_scale, plan, bf16, fused)
 
         op = pallas.jax_op(
             f"pallas::minimax_m3_split_e4m3_planned_{len(_PLANNED_OPS)}", matmul
@@ -196,8 +227,8 @@ def _planned_op(plan: str):
                 (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
             )
         )
-        _PLANNED_OPS[plan] = op
-    return _PLANNED_OPS[plan]
+        _PLANNED_OPS[key] = op
+    return _PLANNED_OPS[key]
 
 
 # Module attribute (set outside parameters) holding a linear's widening plan:
@@ -587,11 +618,16 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         if getattr(layer, sp_o_proj.PREPARE_ATTR, False):
             # Only o_proj modules marked by TPU_MINIMAX_M3_SP_A2A_OPROJ.
             sp_o_proj.prepare(layer)
-        plan = _kernel_plan(layer)
-        if plan:
-            _planned_op(plan)
-            layer.__dict__[_PLAN_ATTR] = plan
-            logger.info_once("MiniMax M3 split-e4m3 kernel plan %s", plan)
+        fused = _fused_plan(layer)
+        plan = _kernel_plan(layer, fused)
+        if plan or fused:
+            _planned_op(plan, fused)
+            layer.__dict__[_PLAN_ATTR] = (plan, fused)
+            logger.info_once(
+                "MiniMax M3 split-e4m3 kernel plan %s, fused kernel plan %s",
+                plan,
+                fused,
+            )
         widen = _widen_plan(layer)
         if widen:
             _widen_op(widen[0])
