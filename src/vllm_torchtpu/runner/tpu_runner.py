@@ -3834,7 +3834,7 @@ class TPUModelRunner(GPUModelRunner):
             pcp_plan = self.pcp_manager.sharding_plan
             layout_plan = (
                 self.pcp_manager.draft_layout()
-                if self._mtp_enabled or self.speculative_config is not None
+                if self.speculative_config is not None
                 else None
             )
             layout_descriptor = self.pcp_manager.sequence_layout_descriptor

@@ -2195,12 +2195,12 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 saved_topk_per_chunk.append(
                     self._mtp_compact_and_save(last_token_indices.clamp_min(0))
                 )
-            has_non_default_layout = chunk.pcp_draft_layout is not None
+            has_pcp_draft_layout = chunk.pcp_draft_layout is not None
             fused_token0 = None
             if (
                 self._draft_rows
                 and plan.value("VLLM_TPU_DRAFT_CARRY_FUSED")
-                and not has_non_default_layout
+                and not has_pcp_draft_layout
             ):
                 # Position carry + first draft token in one program.
                 hidden_carry, last_hidden_carry = hidden, last_hidden
@@ -3487,14 +3487,24 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 synchronize_tensors(out)
                 logger.info("  -- drafter combine num_tokens: %d", num_tokens)
 
+    def _seed_token_paddings(self) -> list[int]:
+        runner = self.runner
+        pcp_manager = getattr(runner, "pcp_manager", None)
+        if pcp_manager is not None:
+            pcp_size = pcp_manager.sharding_plan.pcp_size
+            return [t * pcp_size for t in runner.num_tokens_paddings]
+        return list(runner.num_tokens_paddings)
+
     def _precompile_draft_seed(self) -> None:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        # input_ids length = first-pass token bucket; index length = p =
-        # pad(num_reqs), bounded by the loop bucket pad(max_num_reqs). Mirror the
-        # bucket selection in _precompile_compute_logits so every sync first-pass
-        # (T, p) shape-key is a startup cache hit.
+        # input_ids length = first-pass token bucket (global length under
+        # PcpManager, where _prepare_inputs pads request_major_input_ids to
+        # local_padded * pcp_size); index length = p = pad(num_reqs), bounded
+        # by the loop bucket pad(max_num_reqs). Mirror the bucket selection in
+        # _precompile_compute_logits so every sync first-pass (T, p) shape-key
+        # is a startup cache hit.
         max_loop_bucket = _get_padded_token_len(
             runner.num_tokens_paddings, runner.max_num_reqs
         )
@@ -3503,7 +3513,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
         with runner._precompile_timed("drafter seed_input_ids"):
-            for T in runner.num_tokens_paddings:
+            for T in self._seed_token_paddings():
                 for p in idx_sizes:
                     if p > T:
                         continue
@@ -3522,7 +3532,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             return
         k = self.speculative_config.num_speculative_tokens
         with runner._precompile_timed("drafter fused async seed"):
-            for T in runner.num_tokens_paddings:
+            for T in self._seed_token_paddings():
                 for width in sorted(runner.num_reqs_paddings):
                     # Mixed chunks carry prefill tokens too, so T is not
                     # bounded by the verify width: warm every token bucket.

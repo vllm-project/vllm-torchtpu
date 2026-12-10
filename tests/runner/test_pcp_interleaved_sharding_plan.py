@@ -244,6 +244,19 @@ def _attach_interleaved_manager(
                 "tp_size": 4,
                 "use_mla": True,
                 "hf_text_config": SimpleNamespace(index_topk=2048),
+                "data_parallel_size": 2,
+            },
+            "NHD",
+            NotImplementedError,
+            "data parallelism",
+        ),
+        (
+            {
+                "pcp_size": 2,
+                "dcp_size": 8,
+                "tp_size": 4,
+                "use_mla": True,
+                "hf_text_config": SimpleNamespace(index_topk=2048),
                 "speculative_config": SimpleNamespace(
                     method="mtp", num_speculative_tokens=1
                 ),

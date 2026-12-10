@@ -106,3 +106,40 @@ def test_seed_extras_rows_follows_draft_rows_and_layout(
         pcp_draft_layout=None if default_layout else object(),
     )
     assert proposer._seed_extras_rows(chunk) == expected
+
+
+def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch):
+    import contextlib
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3.synchronize_tensors",
+        lambda *_args: None,
+    )
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_tokens_paddings=[16, 32],
+        num_reqs_paddings=[8, 16, 32],
+        max_num_reqs=32,
+        pcp_manager=SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=2)),
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    seen: list[tuple[int, int]] = []
+
+    def record_seed(ids, lti, nti):
+        assert lti.shape == nti.shape
+        seen.append((int(ids.shape[0]), int(lti.shape[0])))
+        return ids
+
+    proposer._draft_seed_input_ids = record_seed
+    proposer._precompile_draft_seed()
+
+    assert seen == [
+        (32, 8),
+        (32, 16),
+        (32, 32),
+        (64, 8),
+        (64, 16),
+        (64, 32),
+    ]

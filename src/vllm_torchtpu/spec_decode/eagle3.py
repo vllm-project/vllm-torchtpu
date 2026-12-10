@@ -2297,17 +2297,25 @@ class Eagle3Proposer:
 
     def _precompile_draft_seed(self) -> None:
         runner = self.runner
-        # input_ids length = first-pass token bucket; index length = p =
-        # pad(num_reqs), bounded by the loop bucket pad(max_num_reqs). Mirror the
-        # bucket selection in _precompile_compute_logits so every sync first-pass
-        # (T, p) shape-key is a startup cache hit.
+        # input_ids length = first-pass token bucket (global length under
+        # PcpManager, where _prepare_inputs pads request_major_input_ids to
+        # local_padded * pcp_size); index length = p = pad(num_reqs), bounded
+        # by the loop bucket pad(max_num_reqs). Mirror the bucket selection in
+        # _precompile_compute_logits so every sync first-pass (T, p) shape-key
+        # is a startup cache hit.
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
+        pcp_manager = getattr(runner, "pcp_manager", None)
+        seed_token_paddings = (
+            [t * pcp_manager.sharding_plan.pcp_size for t in runner.num_tokens_paddings]
+            if pcp_manager is not None
+            else runner.num_tokens_paddings
+        )
         with runner._precompile_timed("drafter seed_input_ids"):
-            for T in runner.num_tokens_paddings:
+            for T in seed_token_paddings:
                 for p in idx_sizes:
                     if p > T:
                         continue

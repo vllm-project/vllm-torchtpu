@@ -804,6 +804,53 @@ def test_propose_multi_chunk_pcp_mtp_localizes_and_aggregates_per_chunk(monkeypa
     assert np.asarray(draft_tokens).tolist() == [[101], [202], [303]]
 
 
+def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda *_args: None
+    )
+
+    def run_precompile(pcp_size: int | None) -> list[tuple[int, int]]:
+        proposer = make_proposer(draft_tp=1, method="mtp")
+        proposer.runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            num_tokens_paddings=[16, 32],
+            num_reqs_paddings=[8, 16, 32],
+            max_num_reqs=32,
+            pcp_manager=(
+                SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=pcp_size))
+                if pcp_size is not None
+                else None
+            ),
+            _precompile_timed=lambda _name: contextlib.nullcontext(),
+        )
+        seen: list[tuple[int, int]] = []
+
+        def record_seed(ids, lti, nti):
+            assert lti.shape == nti.shape
+            seen.append((int(ids.shape[0]), int(lti.shape[0])))
+            return ids
+
+        proposer._draft_seed_input_ids = record_seed
+        proposer._precompile_draft_seed()
+        return seen
+
+    assert run_precompile(pcp_size=None) == [
+        (16, 8),
+        (16, 16),
+        (32, 8),
+        (32, 16),
+        (32, 32),
+    ]
+    assert run_precompile(pcp_size=2) == [
+        (32, 8),
+        (32, 16),
+        (32, 32),
+        (64, 8),
+        (64, 16),
+        (64, 32),
+    ]
+
+
 @pytest.mark.tpu_test
 def test_prepare_draft_inputs_async_device(device):
     """Async device path derives the seed token, the seed *position*
