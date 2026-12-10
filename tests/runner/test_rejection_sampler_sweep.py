@@ -68,6 +68,7 @@ def _runner():
         max_num_reqs=192,
         vocab_size=4,
         _hidden_states_dtype=torch.float32,
+        _logits_dtype=None,
         device="cpu",
         spec_bonus_and_target_logits=_logits,
         spec_gather_bonus_and_target_logits=_logits,
@@ -79,6 +80,7 @@ def _runner():
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    runner._dummy_logits = functools.partial(TPUModelRunner._dummy_logits, runner)
     return runner, runner.rejection_sampler.calls
 
 
@@ -213,9 +215,11 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         vocab_size=2 * CANDIDATE_BLOCK if optional_paths else 16,
         _greedy_head_owner=object() if optional_paths else None,
         _hidden_states_dtype=torch.float32,
+        _logits_dtype=None,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
     )
+    runner._dummy_logits = functools.partial(TPUModelRunner._dummy_logits, runner)
     runner.spec_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None
     )
