@@ -336,7 +336,14 @@ def _kernel(
     def accumulate_bf16_shared(coeff):
         """The bf16 shared expert: bf16 hidden states against bf16 weights with
         FP32 accumulation, SiLU(gate) * up weighted by coeff [m, 1] in FP32,
-        rounded to bf16 for the down projection. No quantization."""
+        rounded to bf16 for the down projection. No quantization.
+
+        Same convention as the FP8 shared expert above (accumulate): gate_up
+        stays FP32 and the gate scales the intermediate, before the down
+        projection, where the stock linears above the cap round gate_up to
+        bf16 and gate the output. Buckets below and above the cap therefore
+        agree to rounding, not bit for bit, for either shared dtype; the
+        routed experts already differ between the kernel and gmm_v2."""
         width = shared_w2_vmem.shape[0]
         acc1 = jnp.matmul(
             x_ref[...], shared_w1_vmem[...], preferred_element_type=jnp.float32
