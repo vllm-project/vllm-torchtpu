@@ -44,8 +44,9 @@ LoRA, pipeline or context parallelism, prompt embeddings.
 - `quant.py`: the stacked expert tensors into vllm_torchtpu's NVFP4 and bf16
   MoE methods (w13 de-interleaved, per-expert `scale2`).
 - `ops/`: the attention (vectorized XLA over the paged KV cache, with the
-  `kernels/rel_bias.py` Pallas kernel), the short conv and the fp32-accumulate
-  matmul of the router and the head.
+  `kernels/rel_bias.py` Pallas kernel), the short conv (`kernels/short_conv.py`:
+  a tiled kernel, and for steps of up to 256 tokens one with the state moved
+  in place by DMA) and the fp32-accumulate matmul of the router and the head.
 
 ## Experimental levers
 
@@ -58,9 +59,10 @@ LoRA, pipeline or context parallelism, prompt embeddings.
   output: a profile could arm the kernel that way.
 
 Experimental work lives in `experimental/`, which nothing outside it imports.
-`experimental/variants.py` lists the variants of each slot (`attention`,
-`short_conv`: the `ops/` paths) and `experimental/profiles.py` the profiles
-(`baseline`, the default). Nothing reads a profile at launch yet: the
-baseline is what runs. Promote a profile by moving its variants into
-`variants.py`, adding its plan to `plans.py` and committing the plan's
-snapshot; `onboard check-model` must pass before review.
+`experimental/variants.py` lists the variants of each slot (`attention`:
+`xla`, `short_conv`: `pallas`, the `ops/` entry points) and
+`experimental/profiles.py` the profiles (`baseline`, the default). Nothing
+reads a profile at launch yet: the baseline is what runs. Promote a profile
+by moving its variants into `variants.py`, adding its plan to `plans.py` and
+committing the plan's snapshot; `onboard check-model` must pass before
+review.

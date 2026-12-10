@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Launch profiles, chosen with
-``--additional-config '{"model_plan": {"profile": "<name>"}}'``.
+"""Launch profiles: each picks one variant per slot of ``variants.VARIANTS``.
 
-Each profile picks one variant per slot of ``variants.VARIANTS``; the plan
-loader resolves the name, so no knob needs its own environment variable."""
+Meant to be chosen with
+``--additional-config '{"model_plan": {"profile": "<name>"}}'``; nothing
+reads them at launch yet, so the baseline is what runs."""
 
 DEFAULT_PROFILE = "baseline"
 
 PROFILES = {
-    "baseline": {"attention": "xla_reference", "short_conv": "xla_reference"},
+    "baseline": {"attention": "xla", "short_conv": "pallas"},
 }
