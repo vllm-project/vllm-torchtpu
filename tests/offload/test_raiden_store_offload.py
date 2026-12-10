@@ -513,6 +513,7 @@ class TestConstructionGuards(unittest.TestCase):
         vllm_config = MagicMock()
         vllm_config.kv_events_config.enable_kv_cache_events = True
         vllm_config.model_config.is_hybrid = False
+        vllm_config.additional_config = {}
         kv_cache_config = MagicMock()
         kv_cache_config.kv_cache_groups = []
         config = MagicMock()
@@ -2806,6 +2807,13 @@ class TestNamespace(unittest.TestCase):
         self.assertNotEqual(
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
+        # In-graph RoPE salts the namespace; the table mode keeps its keys.
+        self.assertEqual(
+            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=False)
+        )
+        self.assertNotEqual(
+            ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=True)
+        )
 
     def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
         from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
@@ -3340,7 +3348,12 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         )
 
     def _spec(
-        self, kv_cache_config, recorded_configs, world_size=4, speculative_config=None
+        self,
+        kv_cache_config,
+        recorded_configs,
+        world_size=4,
+        speculative_config=None,
+        additional_config=None,
     ):
         from vllm_torchtpu.offload import raiden_store as rs
 
@@ -3359,6 +3372,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 tokens_per_block=self.BLOCK_SIZE,
                 patch_geometry=False,
                 speculative_config=speculative_config,
+                additional_config=additional_config,
             )
 
     def test_vllm_planned_tensors_hold_every_leaf_page(self):
@@ -3606,6 +3620,23 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         self.assertNotEqual(
             base, self._spec(scheduler_config, [worker_config] * 4).key_namespace
         )
+
+    def test_rope_in_graph_reaches_the_namespace(self):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        worker_config = self._worker_config()
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+
+        def namespace(additional_config):
+            return self._spec(
+                scheduler_config,
+                [worker_config] * 4,
+                additional_config=additional_config,
+            ).key_namespace
+
+        table = namespace({})
+        self.assertEqual(table, namespace({"tpu_rope_in_graph": False}))
+        self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
 
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):
@@ -3870,6 +3901,7 @@ def _build_spec(
     tokens_per_block=64,
     patch_geometry=True,
     speculative_config=None,
+    additional_config=None,
 ):
     """A real TPURaidenStoreOffloadingSpec over stub configs. With
     `patch_geometry`, kernel geometry, the block-major contract, and the
@@ -3909,6 +3941,7 @@ def _build_spec(
     vllm_config.model_config.quantization = None
     vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
     vllm_config.speculative_config = speculative_config
+    vllm_config.additional_config = additional_config or {}
     vllm_config.parallel_config.data_parallel_rank = (
         (0 if dp_rank_local is None else dp_rank_local) if dp_rank is None else dp_rank
     )
@@ -4971,28 +5004,67 @@ class TestDenseDpIndex(unittest.TestCase):
         self.assertEqual(manager_kwargs["dp_rank"], 2)
         self.assertEqual(manager_kwargs["raiden_job_name"], "vllm-offload-engine-dp2")
 
-        store_kwargs: list[dict] = []
-
-        class RecordingKVCacheStore:
-            def __init__(self, **kwargs):
-                store_kwargs.append(kwargs)
-                self.raiden_id = object()
-                self.raiden_controller_address = "127.0.0.1:0"
-                self.store_server_address = ""
-
-        impl = SimpleNamespace(
-            KVCacheStore=RecordingKVCacheStore,
-            RaidenId=lambda *args: args,
-            BlockStatus=FakeBlockStatus,
-            RaidenBlockId=FakeRaidenBlockId,
-        )
-        with _fake_tpu_sync(impl):
-            # Replay the spec's exact manager kwargs into the real manager.
-            rs.RaidenOffloadingManager(**manager_kwargs)
-        (kwargs,) = store_kwargs
+        kwargs = _replay_store_kwargs(manager_kwargs)
         job_name, _, _, data_replica_idx = kwargs["raiden_id"]
         self.assertEqual(data_replica_idx, 2)
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
+
+
+class TestIpv6StoreServerIp(unittest.TestCase):
+    """`store_server_ip` reaches both call sites in the form each needs: the
+    workers' controller dial address and the store's controller bind ip.
+    IPv6 literals get brackets; IPv4, hostnames and already bracketed IPv6
+    stay as they are; an empty value falls back to loopback."""
+
+    def setUp(self):
+        _isolate_storage_env(self)
+
+    def test_every_address_form_at_the_dial_and_bind_call_sites(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        port = rs._DEFAULT_CONTROLLER_PORT
+        # store_server_ip -> (worker dial address, KVCacheStore bind ip)
+        cases = {
+            "fd00::5": (f"[fd00::5]:{port}", "[fd00::5]"),
+            "::1": (f"[::1]:{port}", "[::1]"),
+            "[::1]": (f"[::1]:{port}", "[::1]"),
+            "10.0.0.1": (f"10.0.0.1:{port}", "10.0.0.1"),
+            "head-0.svc": (f"head-0.svc:{port}", "head-0.svc"),
+            "": (f"127.0.0.1:{port}", "127.0.0.1"),
+        }
+        for store_server_ip, (dial, bind) in cases.items():
+            with self.subTest(store_server_ip=store_server_ip):
+                spec = _build_spec({"store_server_ip": store_server_ip})
+                manager_kwargs, worker_kwargs = _get_manager_and_worker(spec)
+                self.assertEqual(worker_kwargs["controller_address"], dial)
+                kwargs = _replay_store_kwargs(manager_kwargs)
+                self.assertEqual(kwargs["store_server_ip"], bind)
+
+
+def _replay_store_kwargs(manager_kwargs):
+    """Replay the spec's exact manager kwargs into the real manager over a
+    recording KVCacheStore, and return the kwargs the store was built with."""
+    from vllm_torchtpu.offload import raiden_store as rs
+
+    store_kwargs: list[dict] = []
+
+    class RecordingKVCacheStore:
+        def __init__(self, **kwargs):
+            store_kwargs.append(kwargs)
+            self.raiden_id = object()
+            self.raiden_controller_address = "127.0.0.1:0"
+            self.store_server_address = ""
+
+    impl = SimpleNamespace(
+        KVCacheStore=RecordingKVCacheStore,
+        RaidenId=lambda *args: args,
+        BlockStatus=FakeBlockStatus,
+        RaidenBlockId=FakeRaidenBlockId,
+    )
+    with _fake_tpu_sync(impl):
+        rs.RaidenOffloadingManager(**manager_kwargs)
+    (kwargs,) = store_kwargs
+    return kwargs
 
 
 def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):

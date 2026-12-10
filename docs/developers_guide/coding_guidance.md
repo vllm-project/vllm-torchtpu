@@ -89,7 +89,7 @@ plain wheel; this repo injects TPU behavior through vLLM's
 **torch** (`TPUModelRunner` subclasses the V1 `GPUModelRunner` kept in
 `runner/vllm_v1/`, see R-3.1, running under
 `torch.compile(backend="tpu", fullgraph=True)`); kernels are **JAX/Pallas**,
-bridged into torch as custom ops via `torch_tpu._internal.pallas.jax_op`.
+bridged into torch as custom ops via `torch.tpu.pallas.jax_op`.
 This is **one example** of the bridge pattern — there are many call sites
 (`layers/adapter/custom_ops/*_op.py`, `fused_moe.py`, `linear_common.py`, …),
 not a single entry point:
