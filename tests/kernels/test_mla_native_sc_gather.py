@@ -277,7 +277,7 @@ class NativeScGatherTest(absltest.TestCase):
             "repeated": np.full(count, 37, np.int32),
             "strided": (np.arange(count, dtype=np.int32) * 257) % cache_tokens,
         }
-        lives = (count, 5 * topk + 1000)
+        lives = (None, count, 5 * topk + 1000)
         for (name, flat), packed_out, live, (atoms, buffers) in itertools.product(
             patterns.items(), (False, True), lives, ((16, 4), (16, 8), (32, 4))
         ):
@@ -289,9 +289,9 @@ class NativeScGatherTest(absltest.TestCase):
                     atoms_per_batch=atoms,
                     packed_rope=True,
                     packed_out=packed_out,
-                    num_live_indices=jnp.int32(live),
-                    live_multiple=1,
                 )
+                if live is not None:
+                    kw.update(num_live_indices=jnp.int32(live), live_multiple=1)
                 indices = jnp.asarray(flat.reshape(query_tokens, topk))
                 want = native_sc_gather.dsa_gather_native_sc(
                     nope_i32, rope_i32, indices, **kw
@@ -299,7 +299,7 @@ class NativeScGatherTest(absltest.TestCase):
                 got = native_sc_gather.dsa_gather_native_sc(
                     nope_i32, rope_i32, indices, ring_buffers=buffers, **kw
                 )
-                rows = live // native_sc_gather.OCCURRENCES_PER_ATOM
+                rows = (live or count) // native_sc_gather.OCCURRENCES_PER_ATOM
                 rows *= native_sc_gather.OCCURRENCES_PER_ATOM
                 keys_per_rope_row = native_sc_gather.ROPE_PACKING * (
                     2 if packed_out else 1

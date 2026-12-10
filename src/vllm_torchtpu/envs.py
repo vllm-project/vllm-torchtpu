@@ -1354,6 +1354,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gather keeps this many 64-key atoms' row reads in flight per subcore
     # (`dsa_gather_native_sc(ring_buffers=)`) instead of the double-buffered
     # pipeline's one ahead. Same gathered rows. 0 = the pipelined gather.
+    # Taken only where it divides the atoms per batch (16): 2, 4 or 8; each
+    # buffer holds an atom's rows in subcore VMEM (32 KiB of NoPE).
     "TPU_SPARSE_MLA_GATHER_RING_BUFFERS": env_nonnegative_int(
         "TPU_SPARSE_MLA_GATHER_RING_BUFFERS", 4
     ),
