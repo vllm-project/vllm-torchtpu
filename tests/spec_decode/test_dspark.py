@@ -268,7 +268,7 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
         # yields logits; sampling runs after it.
         p._prepare_draft_sampling(chunk, ids, block_size)
         assert p._pending_sampling_inputs is not None
-        out = p._run_draft_forward(ids, ids, block_size, chunk)
+        out, _ = p._run_draft_forward(ids, ids, block_size, chunk)
         out = p._finish_draft_forward(out, chunk)
         assert out.shape == (rows, K)
         assert p._pending_sampling_inputs is None
@@ -403,6 +403,47 @@ def test_requests_past_the_buffer_keep_no_q():
     assert p._draft_probs_rows == {f"r{i}": i for i in range(9)}
     assert p.gather_draft_probs(["r9"], np.array([1]), 4) is None
     assert p.gather_draft_probs(["r8"], np.array([1]), 4) is not None
+
+
+def test_buckets_past_the_reserved_rows_draft_greedily(monkeypatch):
+    # initialize_kv_cache can raise the request caps after the HBM reserve
+    # counted 10-row chunks. A larger draft bucket then drafts greedily, in
+    # precompile and in a live step, so the reserve still covers what drafting holds.
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=24, K=K, V=V, max_num_reqs=24)
+    p.probabilistic_hbm_reserve_bytes()
+    p.runner.num_reqs_max_model_len = 24  # 72 draft tokens: a 64-token bucket
+    assert 64 in p.draft_forward_buckets()
+    p._dp_lockstep_sharded = lambda: False
+    p.runner.mesh = None
+    p.runner._dp_num_tokens_across_dp = lambda num_tokens: None
+    p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
+    monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
+    calls = []
+
+    def forward(input_ids, positions, block_size, *, return_logits=False):
+        calls.append("logits" if return_logits else "greedy")
+        tokens = torch.zeros((input_ids.shape[0] // block_size, K), dtype=torch.int64)
+        if return_logits:
+            return tokens, None, torch.zeros((input_ids.shape[0], V))
+        return tokens, None
+
+    p._dflash_forward_and_sample = forward
+    p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
+    no_write = mock.MagicMock(side_effect=AssertionError)
+    monkeypatch.setattr(dspark_module, "write_draft_probs_rows", no_write)
+    # 64 // 3 = 21 rows > 10: precompile warms only the greedy graph.
+    p._dummy_draft_forward(num_tokens=64, use_max_model_len=True, sync=True)
+    assert calls == ["greedy"]
+    # A live chunk at that bucket keeps no q.
+    chunk = SimpleNamespace(start_index=0, num_reqs=20)
+    ids = torch.zeros(21 * p.block_size, dtype=torch.int32)
+    p._prepare_draft_sampling(chunk, ids, p.block_size)
+    assert p._pending_sampling_inputs is None
+    out, _ = p._run_draft_forward(ids, ids, p.block_size, chunk)
+    p._finish_draft_forward(out, chunk)
+    assert calls == ["greedy", "greedy"]
+    assert p._draft_probs_rows == {}
 
 
 def test_warmup_draft_probs_gathers_at_the_verify_length():

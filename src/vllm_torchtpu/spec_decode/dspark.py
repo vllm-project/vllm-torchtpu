@@ -257,10 +257,16 @@ class DSparkProposer(DFlashProposer):
         return super().propose(*args, **kwargs)
 
     def _needs_sampling_inputs(
-        self, chunk: DraftChunkInputs | None, warmup: bool
+        self, chunk: DraftChunkInputs | None, warmup: bool, rows: int
     ) -> bool:
-        """Whether the next draft forward runs the probabilistic graph."""
+        """Whether the next draft forward, at `rows` draft rows, runs the
+        probabilistic graph."""
         if not self.probabilistic:
+            return False
+        if rows > self._max_draft_rows():
+            # Past the rows the HBM reserve counted (see `_max_draft_rows`):
+            # draft greedily, which keeps no q or noise; the drafts verify
+            # one-hot, which stays exact.
             return False
         if warmup:
             return True
@@ -274,9 +280,9 @@ class DSparkProposer(DFlashProposer):
         warmup: bool = False,
     ) -> None:
         self._pending_sampling_inputs = None
-        if not self._needs_sampling_inputs(chunk, warmup):
-            return
         rows = input_ids.shape[0] // block_size
+        if not self._needs_sampling_inputs(chunk, warmup, rows):
+            return
         self._pending_sampling_inputs = self._draft_sampling_inputs(rows, chunk)
 
     def _run_draft_forward(
@@ -287,7 +293,8 @@ class DSparkProposer(DFlashProposer):
         chunk: DraftChunkInputs | None,
         warmup: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not self._needs_sampling_inputs(chunk, warmup):
+        rows = input_ids.shape[0] // block_size
+        if not self._needs_sampling_inputs(chunk, warmup, rows):
             if self.probabilistic and self._dp_lockstep_sharded():
                 # EP-DP lockstep pairs the draft's collectives across ranks,
                 # which needs the identical program on every rank (see
@@ -327,7 +334,7 @@ class DSparkProposer(DFlashProposer):
         chunk: DraftChunkInputs | None,
         warmup: bool = False,
     ) -> torch.Tensor:
-        if not self._needs_sampling_inputs(chunk, warmup):
+        if not self._needs_sampling_inputs(chunk, warmup, draft_tokens_chunk.shape[0]):
             return draft_tokens_chunk
         pending = self._pending_sampling_inputs
         self._pending_sampling_inputs = None
@@ -343,10 +350,8 @@ class DSparkProposer(DFlashProposer):
         )
         if chunk is not None:
             self._record_draft_probs(chunk, draft_probs)
-        elif draft_probs.shape[0] <= self._draft_probs_buffer().shape[0]:
-            # A precompile forward: compile this bucket's buffer write. A
-            # bucket too large for the buffer (see `_max_draft_rows`) never
-            # writes, so it needs no program.
+        else:
+            # A precompile forward: compile this bucket's buffer write.
             self._write_draft_probs(0, draft_probs)
         return draft_tokens_chunk
 
@@ -389,9 +394,9 @@ class DSparkProposer(DFlashProposer):
         The HBM reserve reads it before the KV cache exists, and
         initialize_kv_cache can still raise the request caps the draft
         buckets come from (`_refresh_smem_request_caps`, e.g. under DCP).
-        Keeping the first value keeps the buffer at the size the reserve
-        counted; a chunk that would not fit then keeps no q and verifies
-        one-hot (see `_record_draft_probs`).
+        Keeping the first value keeps the q buffer, and each chunk's q and
+        noise, at the sizes the reserve counted: a draft bucket with more
+        rows drafts greedily (see `_needs_sampling_inputs`).
         """
         if self._max_draft_rows_seen is None:
             self._max_draft_rows_seen = (
