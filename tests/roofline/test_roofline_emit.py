@@ -3727,3 +3727,24 @@ def test_ceiling_row_and_pool_label_include_uneven_pp_layer_partition() -> None:
     assert rows[0]["prefill_pp_layer_partition"] is None
     assert "32+28" in _format_pool_label(uneven_pt)
     assert "30+30" not in _format_pool_label(even_pt)
+
+
+def test_reference_layout_report_exposes_ordered_family_peer() -> None:
+    """Verify reference_layout_report sets family_in_ordered_top_k and peer (M6)."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = make_scenario("m6-ordered-peer", concurrencies=(_CONCURRENCY_FOUR,))
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+    )
+    assert plan.recommended is not None
+    rec_label = format_parallelism(asdict(plan.recommended.decode_pool))
+    report = rf_pkg.reference_layout_report(plan, rec_label, "", top_k=_TOP_K_THREE)
+    assert report["found"] is True
+    assert report["family_in_ordered_top_k"] is True
+    assert isinstance(report["ordered_family_peer"], str)
+    assert rec_label in report["ordered_family_peer"]

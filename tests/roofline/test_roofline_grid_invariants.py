@@ -687,7 +687,9 @@ def test_clamped_prefill_floor_is_continuous_in_hit_rate(fixture_name: str) -> N
     """Check the prefill TTFT floor does not jump when the hit rate is clamped."""
     hit_rate = 0.9
     context = _mixed_context_with_hit(fixture_name, hit_rate)
-    options, _ = _find_prefill_options(context, [TOPOLOGIES["2x2x1"]])
+    options, _ = _find_prefill_options(
+        replace(context, mode="disagg"), [TOPOLOGIES["2x2x1"]]
+    )
     assert options
     failing: list[tuple[str, float, float]] = []
     for option in options:
@@ -839,7 +841,7 @@ def test_decode_pool_tpot_never_rises_with_think_time() -> None:
         ["--mode", "mixed", "--pairs"],
         ["--mode", "auto", "--pairs", "--max-instances", "1"],
         ["--mode", "disagg", "--pairs", "--max-instances", "1"],
-        ["--mode", "auto", "--max-instances", "4"],
+        ["--mode", "disagg", "--max-instances", "4"],
     ],
 )
 def test_flags_that_cannot_act_are_rejected_in_every_mode(
