@@ -105,6 +105,11 @@ def test_schedule_pairs_counts_every_kv_block_for_a_non_causal_layer():
     assert schedule_pairs([16384], [49152], 256, 256) == chunk_pairs(
         (0, 256, 256), 16384, 32768
     )
+    # With distinct tiles, q blocks are counted in bq and KV blocks in bkv:
+    # 32 q blocks of 512 tokens over all 192 KV blocks of 256, and 64 q
+    # blocks of 256 over all 48 KV blocks of 1,024.
+    assert schedule_pairs([16384], [49152], 512, 256, causal=False) == 32 * 192
+    assert schedule_pairs([16384], [49152], 256, 1024, causal=False) == 64 * 48
     # Sequences add up and empty ones add nothing; a one-block row, such as
     # a decode row, counts the same either way.
     assert schedule_pairs([4096, 0, 1], [4096, 100, 8193], 256, 256, causal=False) == (
