@@ -5939,7 +5939,7 @@ class TPUModelRunner(GPUModelRunner):
                         min_toks, cur_start_idx, draft_lengths.tolist()
                     )
             if all_greedy and grammar_output is None and not processors:
-                bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
+                bonus_token_ids, target_argmax = self.spec_bonus_and_target_logits(
                     logits, md.bonus_logits_indices, md.target_logits_indices
                 )
             else:
@@ -8382,7 +8382,7 @@ class TPUModelRunner(GPUModelRunner):
 
         Both verify sub-branches are distinct ``dynamic=False`` graphs, so warm
         each: greedy (``do_sampling=False`` ->
-        ``_greedy_rejection_sample_with_segment``, prelude
+        ``_greedy_rejection_sample_from_argmax``, prelude
         ``spec_bonus_and_target_logits``) and non-greedy (``do_sampling=True``
         -> ``_random_rejection_sample_with_segment``, prelude
         ``spec_gather_bonus_and_target_logits``). Which one runs is decided per
@@ -8431,13 +8431,13 @@ class TPUModelRunner(GPUModelRunner):
                     self.device
                 )
                 # --- greedy verify path (do_sampling=False) ---
-                bonus_token_ids, target_logits_warm = self.spec_bonus_and_target_logits(
+                bonus_token_ids, target_argmax_warm = self.spec_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
                 out = self.rejection_sampler(
                     draft_token_ids=draft_token_ids,
                     num_draft_tokens=draft_lengths,
-                    target_logits=target_logits_warm,
+                    target_logits=None,
                     bonus_token_ids=bonus_token_ids,
                     segment_ids=segment_ids,
                     group_indices=group_indices,
@@ -8445,6 +8445,7 @@ class TPUModelRunner(GPUModelRunner):
                     accept_u=(
                         warm_accept_u if self.rejection_sampler.synthetic_mode else None
                     ),
+                    target_argmax=target_argmax_warm,
                 )
                 synchronize_tensors(out)
                 # --- non-greedy verify path (do_sampling=True) ---
@@ -10661,18 +10662,18 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Spec-decode verify prelude: gather the bonus-token logits + argmax, and
-        # gather the target_logits rows for the rejection sampler, in ONE compiled
-        # region keyed on [num_tokens, num_reqs] shapes. Run raw (the
-        # logits[indices] gathers + argmax at the verify site), these are eager
-        # ops torch-tpu's DEFER_AND_FUSE fuses with the live per-step dispatch
-        # into per-context programs (the cold target-side recompiles). index_select
-        # is value-identical to logits[indices]. Same pattern as the draft wraps.
-        bonus_token_ids = torch.argmax(
-            torch.index_select(logits, 0, bonus_logits_indices), dim=-1
-        )
-        target_logits = torch.index_select(logits, 0, target_logits_indices)
-        return bonus_token_ids, target_logits
+        # Spec-decode greedy verify prelude: take argmax over logits once and
+        # select both bonus_token_ids and target_argmax in ONE compiled region
+        # keyed on [num_tokens, num_reqs] shapes. Returning target_argmax lets
+        # the greedy rejection sampler skip both the wide target_logits gather
+        # and a second argmax over it. Run raw, these are eager ops torch-tpu's
+        # DEFER_AND_FUSE fuses with the live per-step dispatch into per-context
+        # programs (the cold target-side recompiles). index_select is
+        # value-identical to tensor[indices]. Same pattern as the draft wraps.
+        argmax_ids = torch.argmax(logits, dim=-1)
+        bonus_token_ids = torch.index_select(argmax_ids, 0, bonus_logits_indices)
+        target_argmax = torch.index_select(argmax_ids, 0, target_logits_indices)
+        return bonus_token_ids, target_argmax
 
     @helper_compile("spec_bonus_and_target_tokens")
     def spec_bonus_and_target_tokens(
