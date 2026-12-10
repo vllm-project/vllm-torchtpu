@@ -452,18 +452,14 @@ def _flash_attention_native(
     return output[:tokens, :heads, :dim]
 
 
-def _is_bf16_dtype(dtype: object) -> bool:
-    return dtype == jnp.bfloat16 or str(dtype) in ("bfloat16", "torch.bfloat16")
-
-
 def _unsupported_reason(
     *,
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
-    q_dtype: object,
-    k_dtype: object,
-    v_dtype: object,
+    q_dtype: jax.typing.DTypeLike | None,
+    k_dtype: jax.typing.DTypeLike | None,
+    v_dtype: jax.typing.DTypeLike | None,
     kv_head_dim: int | None = None,
 ) -> tuple[type[Exception], str] | None:
     if not 0 < head_dim <= MAX_HEAD_DIM:
@@ -473,7 +469,7 @@ def _unsupported_reason(
         )
     if kv_head_dim is not None and kv_head_dim != head_dim:
         return (ValueError, "Q/K/V head dimensions must match")
-    if not all(_is_bf16_dtype(dt) for dt in (q_dtype, k_dtype, v_dtype)):
+    if any(dt != jnp.bfloat16 for dt in (q_dtype, k_dtype, v_dtype)):
         return (
             TypeError,
             f"Q/K/V must be BF16 (got {q_dtype}, {k_dtype}, {v_dtype})",
@@ -492,12 +488,12 @@ def is_supported_by_flash_attention_v2(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
-    q_dtype: object = jnp.bfloat16,
-    k_dtype: object | None = None,
-    v_dtype: object | None = None,
+    q_dtype: jax.typing.DTypeLike | None,
+    k_dtype: jax.typing.DTypeLike | None = None,
+    v_dtype: jax.typing.DTypeLike | None = None,
     kv_head_dim: int | None = None,
 ) -> bool:
-    """Return whether Q/K/V dtypes, head counts, and head_dim fit v2."""
+    """Return whether Q/K/V JAX dtypes, head counts, and head_dim fit v2."""
     return (
         _unsupported_reason(
             num_heads=num_heads,
@@ -549,7 +545,7 @@ def flash_attention(
     if q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:
         raise ValueError("Q/K/V must be rank 3; K and V must have identical shapes")
     query_heads, kv_heads = q.shape[1], k.shape[1]
-    if not is_supported_by_flash_attention_v2(
+    reason = _unsupported_reason(
         num_heads=query_heads,
         num_kv_heads=kv_heads,
         head_dim=q.shape[2],
@@ -557,17 +553,8 @@ def flash_attention(
         q_dtype=q.dtype,
         k_dtype=k.dtype,
         v_dtype=v.dtype,
-    ):
-        reason = _unsupported_reason(
-            num_heads=query_heads,
-            num_kv_heads=kv_heads,
-            head_dim=q.shape[2],
-            kv_head_dim=k.shape[2],
-            q_dtype=q.dtype,
-            k_dtype=k.dtype,
-            v_dtype=v.dtype,
-        )
-        assert reason is not None
+    )
+    if reason is not None:
         exc_type, message = reason
         raise exc_type(message)
     if cu_seqlens_q.shape != cu_seqlens_kv.shape or cu_seqlens_q.ndim != 1:
