@@ -309,9 +309,9 @@ class DsV41KVCacheAllocator:
 
         # `anchor_bytes` sums MLA NoPE + separate RoPE banks and Indexer pages,
         # so `anchor_bytes // real_page_size_bytes` overcounts usable overlay
-        # slots. Using `swa_slots` / `state_slots` computed from
-        # `_min_non_rope_rows_per_block`, pad `page_size_padded` below so
-        # vLLM's `get_kv_cache_groups` caps each SWA/State group to fit.
+        # slots. The padding step below uses `swa_slots` and `state_slots` from
+        # `_min_non_rope_rows_per_block` so vLLM's `get_kv_cache_groups` caps
+        # each SWA/State group to fit.
         anchor_bytes = sum(
             updated[name].page_size_bytes for name, _ in (*mla_specs, *idx_specs)
         )
@@ -391,6 +391,7 @@ class DsV41KVCacheAllocator:
         kv_caches: dict[str, Any],
     ) -> None:
         self._pending_bindings.clear()
+        self._zero_src_by_bucket.clear()
         num_blocks = kv_cache_config.num_blocks
         device = self.runner.device
         mla_layers, idx_layers, swa_groups, state_groups = self._classify_layers(
@@ -673,7 +674,7 @@ class DsV41KVCacheAllocator:
             )
             bucket_len = len(padded)
             src_t = self._zero_src_by_bucket.get(bucket_len)
-            if src_t is None or src_t.device != self.runner.device:
+            if src_t is None:
                 src_t = stage_h2d_upload(
                     self.runner, torch.zeros(bucket_len, dtype=torch.int32)
                 )

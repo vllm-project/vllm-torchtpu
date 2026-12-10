@@ -824,9 +824,11 @@ def test_should_keep_shared_pools_disjoint_and_preserve_cow_and_zero_blocks_when
     tpu_backing = torch.zeros((40, 8, 128), dtype=torch.int32)
     tpu_backing[1:].fill_(777)
     fake_tpu_pool = _FakeTpuPool(tpu_backing)
+    # Use an indexed device (`cpu:0`) so `src_t.device` (`cpu`, index=None)
+    # differs from `runner.device` by index, mirroring TPU (`tpu:0` vs `tpu`).
     tpu_zero = _ZeroBlockHarness(
         [fake_tpu_pool],
-        torch.device("cpu"),
+        torch.device("cpu:0"),
         max_num_reqs=4,
         kv_cache_config=SimpleNamespace(kv_cache_groups=[object()] * 6),
     )
