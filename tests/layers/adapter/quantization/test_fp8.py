@@ -821,28 +821,56 @@ def _runtime_params(layer):
     )
 
 
+def _compressed_tensors_channel_fp8_config():
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        VllmCompressedTensorsConfig,
+    )
+
+    return VllmCompressedTensorsConfig.from_config(
+        {
+            "config_groups": {
+                "group_0": {
+                    "weights": {"type": "float", "strategy": "channel"},
+                    "targets": ["Linear"],
+                }
+            },
+            "format": "float-quantized",
+            "quant_method": "compressed-tensors",
+        }
+    )
+
+
 _FP8_EXPERTS_CONFIGS = [
     pytest.param(
-        {"is_checkpoint_fp8_serialized": False},
+        lambda: VllmFp8Config(is_checkpoint_fp8_serialized=False),
         torch.bfloat16,
         id="online",
     ),
     pytest.param(
-        {"is_checkpoint_fp8_serialized": True, "weight_block_size": [128, 128]},
+        lambda: VllmFp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+        ),
         torch.float8_e4m3fn,
         id="serialized_block_quant",
     ),
     pytest.param(
-        {"is_checkpoint_fp8_serialized": True, "weight_block_size": None},
+        lambda: VllmFp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=None
+        ),
         torch.float8_e4m3fn,
         id="serialized_per_tensor",
+    ),
+    pytest.param(
+        _compressed_tensors_channel_fp8_config,
+        torch.float8_e4m3fn,
+        id="serialized_compressed_tensors_channel",
     ),
 ]
 
 
-@pytest.mark.parametrize("config_kwargs, _expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+@pytest.mark.parametrize("make_config, _expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
 def test_fp8_experts_dummy_load(
-    make_fp8_experts, monkeypatch, config_kwargs, _expected_eager_dtype
+    make_fp8_experts, monkeypatch, make_config, _expected_eager_dtype
 ):
     """A dummy load allocates on meta, then vLLM processes the layer on its own."""
     from vllm.config.load import LoadConfig
@@ -850,7 +878,7 @@ def test_fp8_experts_dummy_load(
 
     calls = _stub_moe_kernel_setup(monkeypatch)
     layer = make_fp8_experts(
-        VllmFp8Config(**config_kwargs),
+        make_config(),
         256,
         tp_size=1,
         tp_rank=0,
@@ -878,27 +906,25 @@ def test_fp8_experts_dummy_load(
         assert got is ref
 
 
-@pytest.mark.parametrize("config_kwargs, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+@pytest.mark.parametrize("make_config, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
 def test_fp8_experts_real_load_is_eager(
-    make_fp8_experts, config_kwargs, expected_eager_dtype
+    make_fp8_experts, make_config, expected_eager_dtype
 ):
     """A real checkpoint keeps eager allocation (processed after loading)."""
-    layer = make_fp8_experts(
-        VllmFp8Config(**config_kwargs), 256, tp_size=1, tp_rank=0
-    )
+    layer = make_fp8_experts(make_config(), 256, tp_size=1, tp_rank=0)
     assert not layer.quant_method.uses_meta_device
     assert not layer.w13_weight.is_meta
     assert layer.w13_weight.dtype == expected_eager_dtype
 
 
-@pytest.mark.parametrize("config_kwargs, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+@pytest.mark.parametrize("make_config, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
 def test_fp8_experts_load_eagerly_with_expert_placement(
-    make_fp8_experts, monkeypatch, config_kwargs, expected_eager_dtype
+    make_fp8_experts, monkeypatch, make_config, expected_eager_dtype
 ):
     """TPU_EXPERT_PLACEMENT needs the whole checkpoint before any processing."""
     monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "placement.json")
     layer = make_fp8_experts(
-        VllmFp8Config(**config_kwargs),
+        make_config(),
         256,
         tp_size=1,
         tp_rank=0,
