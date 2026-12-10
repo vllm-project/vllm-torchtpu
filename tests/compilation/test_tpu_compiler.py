@@ -17,6 +17,7 @@ import importlib
 import operator
 import os
 import re
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -38,6 +39,7 @@ from tests.compilation.test_graph_fingerprint import (
     install_group_stand_ins,
 )
 from vllm_torchtpu.env_override import _TPU_VMEM_BYTES_PER_TENSOR_CORE
+from vllm_torchtpu.tpu_info import get_num_chips
 
 
 @pytest.fixture
@@ -1254,7 +1256,7 @@ def test_deserialize_entry_does_not_copy_the_entry():
     assert _deserialize_entry(Entry())(2, 3, 7) == 12
 
 
-def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16):
+def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16, device: str = "cpu"):
     """A Dynamo-style graph doing sequence-parallel size arithmetic.
 
     Each rank takes `s // tp` rows, then an all-gather writes them into a
@@ -1268,7 +1270,7 @@ def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16):
         shape_env.create_symbol(size, ConstantSource("s72")), hint=size
     )
     with FakeTensorMode(shape_env=shape_env):
-        x_val = torch.empty(s_val, hidden)
+        x_val = torch.empty(s_val, hidden, device=device)
 
     g = fx.Graph()
     s = g.placeholder("s72")
@@ -1279,7 +1281,9 @@ def _sp_chunk_graph(size: int, tp: int = 8, hidden: int = 16):
     shards = g.call_method("reshape", (x, tp, rows, hidden))
     shard = g.call_function(operator.getitem, (shards, 0))
     total = g.call_function(operator.mul, (rows, tp))
-    buf = g.call_function(torch.empty, ([total, hidden],), {"dtype": torch.float32})
+    buf = g.call_function(
+        torch.empty, ([total, hidden],), {"dtype": torch.float32, "device": device}
+    )
     gathered = g.call_method("copy_", (buf, g.call_method("repeat", (shard, tp, 1))))
     g.output(g.call_method("narrow", (gathered, 0, 0, s)))
     return fx.GraphModule(torch.nn.Module(), g)
@@ -1302,26 +1306,117 @@ def _static_tpu_backend(graph, example_inputs):
     )(graph, example_inputs)
 
 
+def _sp_gather_graph(size: int, tp: int = 8, hidden: int = 16):
+    """The all-gather half of `_sp_chunk_graph`, as a piecewise split hands it on.
+
+    split_module turns a SymInt computed in an earlier piece into an input of
+    the next, so this piece's int placeholder is `s72 // tp`, not `s72`. It
+    takes the rank's `s72 // tp` rows of the hidden states and gathers them
+    into a `torch.empty` of `s72 // tp * tp` rows. As in `_sp_chunk_graph`,
+    nothing ties the row count to a concrete tensor dim (slicing only bounds
+    it), so the buffer size is static only if the row count is.
+    """
+    shape_env = ShapeEnv()
+    s_val = shape_env.create_symintnode(
+        shape_env.create_symbol(size, ConstantSource("s72")), hint=size
+    )
+    with FakeTensorMode(shape_env=shape_env):
+        x_val = torch.empty(s_val, hidden)
+
+    g = fx.Graph()
+    rows = g.placeholder("floordiv")
+    rows.meta["example_value"] = s_val // tp
+    x = g.placeholder("l_hidden_states_")
+    x.meta["example_value"] = x_val
+    shard = g.call_method("narrow", (x, 0, 0, rows))
+    total = g.call_function(operator.mul, (rows, tp))
+    buf = g.call_function(torch.empty, ([total, hidden],), {"dtype": torch.float32})
+    g.output(g.call_method("copy_", (buf, g.call_method("repeat", (shard, tp, 1)))))
+    return fx.GraphModule(torch.nn.Module(), g)
+
+
+def _compile_single_size(graph, args, size, entry_point, tmp_path):
+    """Compile `graph` for one size, through `compile` or through `load`,
+    which recompiles the same way when its artifact is missing."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    compiler = tpu_compiler.TpuCompilerAdaptor()
+    if entry_point == "compile":
+        fn, _ = compiler.compile(graph, args, {}, Range(size, size))
+        return fn
+    handle = ("key", str(tmp_path / "missing"), False)
+    return compiler.load(handle, graph, args, 0, Range(size, size))
+
+
+def _verify_sp_chunk_graph_on_tpu(size: int) -> None:
+    if get_num_chips() == 0:
+        pytest.skip("TPU hardware required")
+
+    from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+    graph = _sp_chunk_graph(size, device="tpu")
+    args = create_concrete_args(graph, size)
+    fn, _ = TpuCompilerAdaptor().compile(graph, args, {}, Range(size, size))
+
+    x = torch.randn(size, 16)
+    expected = _sp_chunk_graph(size)(size, x)
+    torch.testing.assert_close(fn(size, x.to("tpu")).cpu(), expected)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_sp_chunk_graph_compiles_on_tpu(tmp_path, monkeypatch):
+    """The real TpuBackend lowers and runs the `s // tp * tp` arithmetic of a
+    single-size compile, which fx_to_mlir refuses while the size is symbolic."""
+    from tests.distributed.tpu_test_utils import run_in_isolated_process
+
+    # Compile in the child: no persistent torch_tpu cache or AOTAutograd cache
+    # may serve the program.
+    monkeypatch.setenv("TORCH_TPU_TIER2_COMPILATION_CACHE", "disabled")
+    monkeypatch.delenv("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", raising=False)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.setenv("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
+
+    run_in_isolated_process(partial(_verify_sp_chunk_graph_on_tpu, 512), timeout=180)
+
+
 class TestSingleSizeCompile:
+    @pytest.mark.parametrize("entry_point", ["compile", "load"])
+    def test_derived_int_input_reaches_the_backend_as_its_value(
+        self, monkeypatch, tmp_path, entry_point
+    ):
+        """An int input derived from the token count is inlined as the value
+        vLLM computes for it at this size, `size // tp`, which is also what
+        the earlier piece passes at run time."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", _static_tpu_backend)
+        size, tp = 512, 8
+        graph = _sp_gather_graph(size, tp)
+        args = create_concrete_args(graph, size)
+        assert args[0] == size // tp
+        fn = _compile_single_size(graph, args, size, entry_point, tmp_path)
+
+        x = torch.randn(size, 16)
+        out = fn(size // tp, x)
+        assert out.shape == (size, 16)
+        torch.testing.assert_close(out, graph(size // tp, x))
+        rows = next(node for node in graph.graph.nodes if node.name == "floordiv")
+        assert len(rows.users) == 2
+
     @pytest.mark.parametrize("entry_point", ["compile", "load"])
     def test_token_count_reaches_the_backend_as_a_constant(
         self, monkeypatch, tmp_path, entry_point
     ):
         """vLLM hands a single-size compile concrete ints, but aot_autograd
-        turns int inputs back into SymInts. `load` recompiles the same way
-        when its artifact is missing."""
+        turns int inputs back into SymInts."""
         from vllm_torchtpu.compilation import tpu_compiler
 
         monkeypatch.setattr(tpu_compiler, "_tpu_backend", _static_tpu_backend)
         size = 512
         graph = _sp_chunk_graph(size)
         args = create_concrete_args(graph, size)
-        compiler = tpu_compiler.TpuCompilerAdaptor()
-        if entry_point == "compile":
-            fn, _ = compiler.compile(graph, args, {}, Range(size, size))
-        else:
-            handle = ("key", str(tmp_path / "missing"), False)
-            fn = compiler.load(handle, graph, args, 0, Range(size, size))
+        fn = _compile_single_size(graph, args, size, entry_point, tmp_path)
 
         x = torch.randn(size, 16)
         torch.testing.assert_close(fn(size, x), graph(size, x))
