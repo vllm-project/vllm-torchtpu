@@ -277,6 +277,56 @@ _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
 )
 
 
+def _standalone_fused_qb_absorb_rope_jax(
+    q_c: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+    rope_tab: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """`absorb_q_rope(xla_quantized_matmul(q_c, w_qb, s_qb), w_uk_t, rope_tab)`,
+    with q_b in the same kernel (fused_qb_absorb) where that kernel serves the
+    shapes: q is never written to HBM. Same bits either way."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        xla_prequantized_matmul,
+    )
+
+    q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+    w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+    if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16):
+        return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16, rope_tab=rope_tab)
+    q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, jnp.bfloat16)
+    return absorb_q_rope(q_proj, w_uk_bf16, rope_tab)
+
+
+def _fake_standalone_fused_qb_absorb_rope(
+    q_c: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+    rope_tab: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del s_qb, rope_tab
+    heads, nope, rank = w_uk_t.shape
+    rope = w_qb.shape[1] // heads - nope
+    t = q_c.shape[0]
+    return q_c.new_empty((t, heads, rank)), q_c.new_empty((t, heads, rope))
+
+
+_STANDALONE_FUSED_QB_ABSORB_ROPE_OP = pallas.jax_op(
+    "pallas::mla_standalone_fused_qb_absorb_rope",
+    _standalone_fused_qb_absorb_rope_jax,
+)
+_STANDALONE_FUSED_QB_ABSORB_ROPE_OP.register_fake(_fake_standalone_fused_qb_absorb_rope)
+
+
 def _fake_absorb_q_rope(
     q2d: torch.Tensor, w_uk_t: torch.Tensor, rope_tab: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3737,6 +3787,30 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
+    def _absorb_q_rope_w_uk(
+        self, tokens: int, llama_4_scaling: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        """TPU_MLA_ABSORB_Q_FROM_HEAD without query replication (no prologue):
+        the unscaled W_UK `absorb_q_rope` absorbs q against, or None where it
+        does not apply. The backbone's buckets from absorb_q.MIN_TOKENS, as
+        absorb_full_q; a plain RotaryEmbedding, whose bf16 q rope the kernel
+        reproduces bit for bit."""
+        if not (
+            envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+            and not self.dcp_q_replicate
+            and self.is_sparse
+            and getattr(self, "_rope_neox_permuted", False)
+            and rope_half_split_leading_supported(self.rotary_emb)
+            and llama_4_scaling is None
+            and self.num_heads % 2 == 0
+            and self.qk_rope_head_dim * 2 == HEAD_TAIL_LANES
+            and self.qk_head_dim % HEAD_TAIL_LANES == 0
+            and vllm_compilation_backends.model_tag == "backbone"
+            and tokens > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+        ):
+            return None
+        return _w_uk_t_for_absorb(self.mla_attn, False)
+
     def _want_fused_qb_flat_q(self) -> bool:
         return (
             bool(getattr(self, "is_sparse", False))
@@ -4019,6 +4093,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         output_gate = None
         early_topk = None
         ql_nope_absorbed = None
+        # q_pe came roped from absorb_q_rope (or its fused q_b form).
+        q_roped = False
         used_standalone_prequant_qb = False
         index_kw: dict[str, torch.Tensor] = {}
         # TPU_FUSED_NORM_QKVA: at decode buckets the input norm already ran
@@ -4205,6 +4281,20 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         )
                         else None
                     )
+                    w_uk_t_rope_qb = (
+                        self._absorb_q_rope_w_uk(q_c.shape[0], llama_4_scaling)
+                        if (
+                            w_uk_t_standalone is None
+                            and q_c is not None
+                            and q_c_fp8 is None
+                            and q_c.device.type == "tpu"
+                            and q_c.dtype == torch.bfloat16
+                            and q_c.dim() == 2
+                            and is_xla_fp8_projection(self.q_b_proj)
+                            and getattr(self.q_b_proj, PREQUANT_ATTR, None) is None
+                        )
+                        else None
+                    )
                     if w_uk_t_standalone is not None:
                         standalone_op = (
                             _STANDALONE_FUSED_QB_ABSORB_FLAT_OP
@@ -4217,6 +4307,18 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             cast(torch.Tensor, self.q_b_proj.weight_scale),
                             w_uk_t_standalone,
                         )
+                    elif w_uk_t_rope_qb is not None:
+                        assert q_c is not None
+                        ql_nope_absorbed, q = _STANDALONE_FUSED_QB_ABSORB_ROPE_OP(
+                            q_c,
+                            cast(torch.Tensor, self.q_b_proj.weight),
+                            cast(torch.Tensor, self.q_b_proj.weight_scale),
+                            w_uk_t_rope_qb,
+                            mla_q_rope_table(self.rotary_emb, positions, q_c).flatten(
+                                1
+                            ),
+                        )
+                        q_roped = True
                     else:
                         used_standalone_prequant_qb = True
                         ql_nope_absorbed, q = (
@@ -4252,8 +4354,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and getattr(self, "_rope_neox_permuted", False)
             and llama_4_scaling is None
         )
-        fused_qb = ql_nope_absorbed is not None and (
-            q.dim() == 3 or ql_nope_absorbed.dim() == 2
+        fused_qb = (
+            not q_roped
+            and ql_nope_absorbed is not None
+            and (q.dim() == 3 or ql_nope_absorbed.dim() == 2)
         )
         # TPU_MLA_ABSORB_FULL_Q (with the prologue): q stays [T, H * 256] as
         # q_b wrote it. Viewing it [T, H, 256] is a relayout of all of q, which
@@ -4273,36 +4377,24 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         # TPU_MLA_ABSORB_Q_FROM_HEAD without query replication (no prologue):
         # absorb_q_rope reads q as q_b wrote it, absorbing q_nope and roping
         # q_pe in one pass, so nothing views q as [T, H, 256] (a relayout copy
-        # of all of q) and the separate q rope / q_pe concat go. The same
-        # buckets as absorb_full_q.
+        # of all of q) and the separate q rope / q_pe concat go.
         w_uk_t_rope = (
-            _w_uk_t_for_absorb(self.mla_attn, False)
-            if (
-                not fused_qb
-                and not fold_q_rope
-                and envs.TPU_MLA_ABSORB_Q_FROM_HEAD
-                and not self.dcp_q_replicate
-                and self.is_sparse
-                and getattr(self, "_rope_neox_permuted", False)
-                and rope_half_split_leading_supported(self.rotary_emb)
-                and llama_4_scaling is None
-                and self.qk_rope_head_dim * 2 == HEAD_TAIL_LANES
-                and self.qk_head_dim % HEAD_TAIL_LANES == 0
-                and q.device.type == "tpu"
-                and vllm_compilation_backends.model_tag == "backbone"
-                and q.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
-            )
+            self._absorb_q_rope_w_uk(q.shape[0], llama_4_scaling)
+            if not (q_roped or fused_qb or fold_q_rope) and q.device.type == "tpu"
             else None
         )
         if w_uk_t_rope is not None:
             q = q.reshape(q.shape[0], -1)
-            ql_nope_absorbed, q_pe = _ABSORB_Q_ROPE_OP(
+            ql_nope_absorbed, q = _ABSORB_Q_ROPE_OP(
                 q,
                 w_uk_t_rope.to(q.dtype),
                 mla_q_rope_table(self.rotary_emb, positions, q).flatten(1),
             )
-            # Only dtype and token count are read from q_nope from here on.
-            q_nope = q_pe
+            q_roped = True
+        if q_roped:
+            # q is the roped q_pe [T, H, rope]; ql_nope_absorbed holds the
+            # absorbed q. Only dtype and token count are read from q_nope.
+            q_nope = q_pe = q
         elif absorb_full_q:
             q = q.reshape(q.shape[0], -1)
             # Only dtype and token count are read from these (the sparse DCP
@@ -4337,7 +4429,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
             q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
-        elif w_uk_t_rope is not None:
+        elif q_roped:
             # q_pe is already roped; k_pe exactly as below (its own query).
             k_pe_dtype = k_pe.dtype
             _, k_pe = rope_half_split(self.rotary_emb, positions, k_pe, k_pe)
