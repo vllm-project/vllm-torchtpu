@@ -429,28 +429,46 @@ def _ragged_paged_attention_kernel_loop(
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
 
-    def window_start_bkv_idx(first_q_pos, gap, writes_cache=True):
+    # Sliding-window decode starts a sequence's KV blocks at the page of its
+    # window instead of at token 0, so one block of window + one page holds
+    # the whole window (get_default_block_sizes) instead of two straddling it.
+    page_aligned_window = sliding_window is not None and case == RpaCase.DECODE
+
+    def kv_base(seq_idx):
+        """First token of the KV block with index 0 of sequence `seq_idx`."""
+        if not page_aligned_window:
+            return 0
+        assert sliding_window is not None
+        q_len = cu_q_lens_ref[seq_idx + 1] - cu_q_lens_ref[seq_idx]
+        gap = kv_lens_ref[seq_idx] - q_len
+        return jnp.maximum(gap - sliding_window, 0) // page_size * page_size
+
+    cur_kv_base = kv_base(seq_idx)
+
+    def window_start_bkv_idx(first_q_pos, gap, base, writes_cache=True):
         """First KV block a bq whose queries start at `first_q_pos` visits:
         the first its queries attend to or, for the bq that writes this step's
         new tokens to the cache (the last), the block of the first new token
         (position `gap`) if that is earlier, so that every new token lands in
-        the cache. A sequence's first bq never starts past `gap`.
+        the cache. A sequence's first bq never starts past `gap`. `base` is
+        the sequence's kv_base.
         """
         assert sliding_window is not None
         start = first_q_pos - sliding_window
         start = jnp.where(writes_cache, jnp.minimum(start, gap), start)
-        return jnp.maximum(start, 0) // bkv_sz
+        return (jnp.maximum(start, 0) - base) // bkv_sz
 
     if sliding_window is not None:
-        # TODO(jevinjiang): can skip by page_size instead of bkv_sz.
-        cur_seq_start_bkv_idx = window_start_bkv_idx(kv_q_gap, kv_q_gap)
+        cur_seq_start_bkv_idx = window_start_bkv_idx(kv_q_gap, kv_q_gap, cur_kv_base)
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
         next_q_start = cu_q_lens_ref[next_seq_idx]
         next_q_end = cu_q_lens_ref[next_seq_idx + 1]
         next_q_len = next_q_end - next_q_start
         next_kv_len = kv_lens_ref[next_seq_idx]
         next_kv_q_gap = next_kv_len - next_q_len
-        next_seq_start_bkv_idx = window_start_bkv_idx(next_kv_q_gap, next_kv_q_gap)
+        next_seq_start_bkv_idx = window_start_bkv_idx(
+            next_kv_q_gap, next_kv_q_gap, kv_base(next_seq_idx)
+        )
 
     def debug_print(msg, *args):
         if debug_mode:
@@ -598,8 +616,8 @@ def _ragged_paged_attention_kernel_loop(
             cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:]
         )
         kv_len = kv_lens_ref[seq_idx]
-        kv_len_start = bkv_idx * bkv_sz
-        kv_p_start = bkv_idx * bkv_p
+        kv_len_start = kv_base(seq_idx) + bkv_idx * bkv_sz
+        kv_p_start = kv_len_start // page_size
         q_start = cu_q_lens_ref[seq_idx]
         q_end = cu_q_lens_ref[seq_idx + 1]
         q_len = q_end - q_start
@@ -675,11 +693,12 @@ def _ragged_paged_attention_kernel_loop(
     def _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, *, wait=False):
         sem = sems.at[3, bkv_sem_idx]
         vmem_ref = bkv_x2_ref.at[bkv_sem_idx, :, :num_kv_heads_x2_per_kv_packing]
-        bkv_id = offset // bkv_sz
+        base = kv_base(seq_idx)
+        bkv_id = (offset - base) // bkv_sz
         kv_p_start = offset // page_size
         kv_p_end = cdiv(offset + update_sz, page_size)
         ignore = offset % page_size
-        p_ignore = kv_p_start - bkv_id * bkv_p
+        p_ignore = kv_p_start - (base // page_size + bkv_id * bkv_p)
         page_indices_offset = seq_idx * pages_per_seq + kv_p_start
 
         cache_hbm_shape = updated_kv_cache_hbm_ref.shape
@@ -948,6 +967,7 @@ def _ragged_paged_attention_kernel_loop(
                 next_bq_start_bkv_idx = window_start_bkv_idx(
                     kv_q_gap + (bq_idx + 1) * actual_bq_sz,
                     kv_q_gap,
+                    cur_kv_base,
                     writes_cache=bq_idx + 1 == num_bq - 1,
                 )
             next_bkv_idx = lax.select(is_last_bkv, next_bq_start_bkv_idx, next_bkv_idx)
@@ -977,13 +997,16 @@ def _ragged_paged_attention_kernel_loop(
             if sliding_window is not None:
                 # Recalculate the start_bkv_idx based on the processed_q_len.
                 start_bkv_idx = window_start_bkv_idx(
-                    processed_q_len, kv_q_gap, writes_cache=bq_idx == num_bq - 1
+                    processed_q_len,
+                    kv_q_gap,
+                    cur_kv_base,
+                    writes_cache=bq_idx == num_bq - 1,
                 )
             if use_causal_mask:
                 effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
             else:
                 effective_kv_len = kv_len
-            end_bkv_idx = cdiv(effective_kv_len, bkv_sz)
+            end_bkv_idx = cdiv(effective_kv_len - cur_kv_base, bkv_sz)
 
             # Prefetch next bq
             @pl.when(next_seq_idx < end_seq_idx)
@@ -1000,7 +1023,7 @@ def _ragged_paged_attention_kernel_loop(
                 next_seq_idx, _, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids(
                     seq_idx, bq_idx, bkv_idx, bkv_sem_idx, num_bkv=end_bkv_idx
                 )
-                processed_kv_len = bkv_idx * bkv_sz
+                processed_kv_len = cur_kv_base + bkv_idx * bkv_sz
 
                 # Prefetch next bkv
                 @pl.when(next_seq_idx < end_seq_idx)
@@ -1032,15 +1055,16 @@ def _ragged_paged_attention_kernel_loop(
 
                 # Flash attention with cur bkv and bq
                 effective_bkv_sz = jnp.minimum(
-                    effective_kv_len - bkv_idx * bkv_sz, bkv_sz
+                    effective_kv_len - processed_kv_len, bkv_sz
                 )
                 effective_bkv_sz = jnp.maximum(effective_bkv_sz, 0)
                 if sliding_window is not None:
                     # A block visited only to write new tokens to the cache,
                     # wholly before every query's window: no attention.
                     before_window = (
-                        bkv_idx + 1
-                    ) * bkv_sz <= processed_q_len - sliding_window + 1
+                        processed_kv_len + bkv_sz
+                        <= processed_q_len - sliding_window + 1
+                    )
                     effective_bkv_sz = jnp.where(before_window, 0, effective_bkv_sz)
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
@@ -1616,7 +1640,9 @@ def get_default_block_sizes(
 
     With a sliding window, the KV block is capped at the window (rounded up to
     a page): queries skip whole blocks before their window, so a block much
-    longer than the window reads KV no query attends to.
+    longer than the window reads KV no query attends to. Decode blocks start
+    at the window's first page, so they take one page more, which holds the
+    window wherever it starts in that page.
 
     Note the default block sizes are not necessarily optimal.
     """
@@ -1661,7 +1687,8 @@ def get_default_block_sizes(
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
 
     if sliding_window is not None:
-        bkv_sz = min(bkv_sz, align_to(sliding_window, page_size))
+        window_tokens = sliding_window + (page_size if case == RpaCase.DECODE else 0)
+        bkv_sz = min(bkv_sz, align_to(window_tokens, page_size))
         if bkv_sz % align_to(bkv_csz, page_size):
             # The compute chunks must tile the fetched block.
             bkv_csz = bkv_sz
