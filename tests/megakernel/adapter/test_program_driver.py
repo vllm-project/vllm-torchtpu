@@ -637,6 +637,16 @@ def test_bind_attaches_the_drafter_to_a_serving_program(
     assert isinstance(runner._megakernel, driver_mod.DeclinedDriver)
     assert drv.program.events[-1] == "detach"
     assert _attached(drv.program.events) == []
+    # A peer declines after this rank bound (here: a different bucket set):
+    # detached, never attached.
+    runner = _runner(drafter=drafter)
+    drv = _created(runner)
+    _vote_group(monkeypatch, [0], 7)
+    drv.bind_and_warmup(runner)
+    assert isinstance(runner._megakernel, driver_mod.DeclinedDriver)
+    assert "bind" in drv.program.events
+    assert drv.program.events[-1] == "detach"
+    assert _attached(drv.program.events) == []
 
 
 mk_stock_plugin = toy_plugin.mk_stock_plugin
