@@ -321,6 +321,10 @@ def mlp_wrapper(
     TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE."""
     if chunk_epilogue is None:
         chunk_epilogue = envs.TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE
+    if int(chunk_epilogue):
+        logger.info_once(
+            "Fused expert MLP chunk epilogue mode %s.", chunk_epilogue, scope="process"
+        )
     tile_info = (
         tiling_with_bucket(tile_m, bucket) if bucket
         else tiling_with_tile_m(tile_m) if tile_m else None
