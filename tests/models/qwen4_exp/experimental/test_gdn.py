@@ -19,6 +19,7 @@ import pytest
 from vllm_torchtpu.models.qwen4_exp.experimental import gdn
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3.input_layout import (
     Conv1DInput,
+    QKVColumns,
 )
 
 
@@ -46,6 +47,29 @@ def test_shape_policy_prepares_chunked_buckets_only(monkeypatch, tokens, capacit
         assert prepared.output_dtype == qkv.dtype
         assert prepared.values.shape == (tokens, 1, 384)
         np.testing.assert_array_equal(prepared.values, 1)
+
+
+def test_prepare_gdn_input_bf16_qkv_2d_and_qkv_cols(monkeypatch):
+    """Verify QKVColumns vs slicing branches in `prepare_gdn_input`."""
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
+    monkeypatch.setenv("VLLM_TPU_GDN_PREFILL_BF16_QKV_2D", "1")
+    # Prefill-sized, 16-aligned BF16 projection -> returns QKVColumns without copy.
+    proj_prefill = jnp.ones((32, 512), jnp.bfloat16)
+    out_prefill = gdn.prepare_gdn_input(proj_prefill, 8, mesh, qkv_cols=384)
+    assert isinstance(out_prefill, QKVColumns)
+    assert out_prefill.proj is proj_prefill and out_prefill.cols == 384
+
+    # Decode-sized bucket (tokens <= request_capacity) -> sliced to qkv_cols.
+    proj_decode = jnp.ones((16, 512), jnp.bfloat16)
+    out_decode = gdn.prepare_gdn_input(proj_decode, 16, mesh, qkv_cols=384)
+    assert not isinstance(out_decode, QKVColumns)
+    assert out_decode.shape == (16, 384)
+
+    # Unaligned token count -> sliced to qkv_cols.
+    proj_unaligned = jnp.ones((18, 512), jnp.bfloat16)
+    out_unaligned = gdn.prepare_gdn_input(proj_unaligned, 4, mesh, qkv_cols=384)
+    assert not isinstance(out_unaligned, QKVColumns)
+    assert out_unaligned.shape == (18, 384)
 
 
 @pytest.mark.tpu_test
@@ -129,3 +153,101 @@ def test_qwen_prepared_input_uses_real_torch_bridge_and_preserves_state():
             atol=0,
         )
         context += tokens
+
+
+@pytest.mark.parametrize(
+    "flag,num_rows,num_seqs,num_spec,expected",
+    [
+        ("0", 2048, 8, 0, True),
+        ("0", 128, 32, 3, True),
+        ("1", 128, 32, 3, True),  # decode/verify bucket: rows == seqs * (spec + 1)
+        ("1", 129, 32, 3, False),  # prefill-sized bucket: skips zero-fill
+        ("1", 2048, 8, 0, False),
+        ("1", 8, 8, 0, True),
+    ],
+)
+def test_pooled_gdn_zero_initialize_out(
+    monkeypatch, flag, num_rows, num_seqs, num_spec, expected
+):
+    from vllm_torchtpu.models.qwen4_exp.experimental.gdn_attention import (
+        pooled_gdn_zero_initialize_out,
+    )
+
+    monkeypatch.setenv("VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT", flag)
+    assert pooled_gdn_zero_initialize_out(num_rows, num_seqs, num_spec) is expected
+
+
+def test_pooled_gdn_op_window_log_and_factored_validation(monkeypatch):
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock, patch
+
+    import torch
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.ops import gdn_attention_op
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        set_vllm_model_wrapper_context,
+    )
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
+    vllm_config = NS(cache_config=NS(block_size=512))
+
+    def make_attn(cls, num_spec):
+        attn = cls.__new__(cls)
+        attn.prefix = "model.layers.0.linear_attn"
+        attn.num_k_heads, attn.num_v_heads, attn.tp_size = 2, 6, 1
+        attn.gqa_interleaved_layout = False
+        attn.head_k_dim = attn.head_v_dim = 128
+        attn.conv_kernel_size, attn.num_spec = 4, num_spec
+        attn._pooled_conv_state_dtype = torch.float32
+        attn.model_config = NS(dtype=torch.bfloat16, architecture="Qwen4ExpForCausalLM")
+        attn.cache_config = NS(
+            mamba_cache_dtype="float32", mamba_ssm_cache_dtype="float32"
+        )
+        return attn
+
+    captured = []
+
+    def fake_jax_op(name, fn, **kwargs):
+        captured.append((name, fn))
+        return MagicMock()
+
+    with (
+        patch.dict(gdn_attention_op._shared_gdn_ops, {}, clear=True),
+        set_vllm_model_wrapper_context(mesh=mesh, vllm_config=vllm_config),
+        patch.object(gdn_attention_op.pallas, "jax_op", side_effect=fake_jax_op),
+    ):
+        # Factored window without window log is refused.
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_LOG", "0")
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_FACTORED", "1")
+        with pytest.raises(ValueError, match="VLLM_TPU_GDN_WINDOW_FACTORED"):
+            make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 3)._build_pooled_gdn_op()
+
+        # Window log on base op (window_log_supported=False) or num_spec=0 is refused.
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_LOG", "1")
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_FACTORED", "0")
+        with pytest.raises(ValueError, match="VLLM_TPU_GDN_WINDOW_LOG"):
+            make_attn(
+                gdn_attention_op.VllmGatedDeltaNetAttention, 3
+            )._build_pooled_gdn_op()
+        with pytest.raises(ValueError, match="VLLM_TPU_GDN_WINDOW_LOG"):
+            make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 0)._build_pooled_gdn_op()
+
+        # Qwen4ExpGatedDeltaNetAttention with num_spec=3 builds distinct cached ops
+        # for window_log only vs window_log + window_factored, and forwards both flags.
+        make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 3)._build_pooled_gdn_op()
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_FACTORED", "1")
+        make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 3)._build_pooled_gdn_op()
+
+    assert len(captured) == 2
+    assert captured[0][0] != captured[1][0]
+    operands = [jnp.zeros((1, 1)) for _ in range(12)]
+    operands[5] = None
+    for (_, fn), expected_factored in zip(captured, (False, True)):
+        with patch.object(
+            gdn_attention_op,
+            "gdn_attention_pooled_core_tpu",
+            return_value=(operands[3], operands[0]),
+        ) as dispatch:
+            fn(*operands)
+        assert dispatch.call_args.kwargs["window_log"] is True
+        assert dispatch.call_args.kwargs["window_factored"] is expected_factored

@@ -260,3 +260,103 @@ def test_get_qsa_kv_cache_bytes_per_block_supports_1arg_and_2arg_vllm(monkeypatc
         ("1arg", ["g0"]),
         ("2arg", ["g0"], resolve_qsa_kv_cache_layout(cfg)),
     ]
+
+
+def test_validate_gdn_window_factored_requires_window_log(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental.config import (
+        validate_gdn_window_factored,
+    )
+
+    monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_FACTORED", "1")
+    monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_LOG", "0")
+    with pytest.raises(ValueError, match="VLLM_TPU_GDN_WINDOW_LOG=1"):
+        validate_gdn_window_factored()
+
+    monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_LOG", "1")
+    validate_gdn_window_factored()
+
+
+@pytest.mark.parametrize(
+    "spec_tokens,mk_env,add_cfg,dp,pcp,error",
+    [
+        (2, "", None, 1, 1, None),
+        (2, "0", None, 1, 1, None),
+        (2, "off", None, 1, 1, None),
+        (0, "", None, 1, 1, "needs a speculative config"),
+        (2, "1", None, 1, 1, "megakernel"),
+        (2, "", {"megakernel": {}}, 1, 1, "megakernel"),
+        (2, "", {"megakernel": {"enabled": False}}, 1, 1, None),
+        (2, "", None, 2, 1, "data parallel size 2 > 1"),
+        (2, "", None, 1, 2, "prefill context parallel size 2 > 1"),
+    ],
+)
+def test_validate_gdn_window_log_gates(
+    monkeypatch, spec_tokens, mk_env, add_cfg, dp, pcp, error
+):
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.config import (
+        validate_gdn_window_log,
+    )
+
+    monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", mk_env)
+    cfg = SimpleNamespace(
+        speculative_config=(
+            SimpleNamespace(num_speculative_tokens=spec_tokens)
+            if spec_tokens > 0
+            else None
+        ),
+        additional_config=add_cfg,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp,
+            prefill_context_parallel_size=pcp,
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=False,
+            prefix_cache_retention_interval=0,
+        ),
+    )
+    if error is None:
+        validate_gdn_window_log(cfg)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_gdn_window_log(cfg)
+
+
+@pytest.mark.parametrize(
+    "enable_pc,retention,error",
+    [
+        (False, None, None),
+        (False, 1024, None),
+        (True, 0, None),
+        (True, None, "prefix_cache_retention_interval"),
+        (True, 1024, "prefix_cache_retention_interval"),
+    ],
+)
+def test_validate_gdn_window_log_prefix_cache_retention(
+    monkeypatch, enable_pc, retention, error
+):
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.config import (
+        validate_gdn_window_log,
+    )
+
+    monkeypatch.setenv("VLLM_TPU_MEGAKERNEL", "0")
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        additional_config=None,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=enable_pc,
+            prefix_cache_retention_interval=retention,
+        ),
+    )
+    if error is None:
+        validate_gdn_window_log(cfg)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_gdn_window_log(cfg)

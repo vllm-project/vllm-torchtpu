@@ -632,6 +632,9 @@ def validate_config(cfg):
         )
     if cfg.speculative_config is not None:
         validate_mtp_config(cfg)
+    validate_gdn_window_factored()
+    if envs.VLLM_TPU_GDN_WINDOW_LOG:
+        validate_gdn_window_log(cfg)
     if cfg.kv_transfer_config is not None:
         raise ValueError(
             "Qwen4Exp TPU takes no KV connector (no PD transfer, no KV offload)"
@@ -720,3 +723,51 @@ def validate_mtp_config(cfg):
         raise ValueError("Qwen4Exp TPU MTP currently requires data_parallel_size=1")
     if getattr(cfg.cache_config, "mamba_cache_mode", "none") not in ("none", "align"):
         raise ValueError("Qwen4Exp MTP requires mamba_cache_mode 'none' or 'align'")
+
+
+def validate_gdn_window_factored() -> None:
+    """VLLM_TPU_GDN_WINDOW_FACTORED runs on the GDN window log only."""
+    if envs.VLLM_TPU_GDN_WINDOW_FACTORED and not envs.VLLM_TPU_GDN_WINDOW_LOG:
+        raise ValueError(
+            "VLLM_TPU_GDN_WINDOW_FACTORED refused: it runs on the GDN window log "
+            "(VLLM_TPU_GDN_WINDOW_LOG=1)"
+        )
+
+
+def validate_gdn_window_log(cfg) -> None:
+    """Validate VLLM_TPU_GDN_WINDOW_LOG constraints (MTP decode without megakernel)."""
+    from vllm_torchtpu import (  # experimental-env-read: deployment config
+        envs as shared_envs,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+        is_megakernel_requested,
+    )
+
+    reasons = []
+    if num_speculative_tokens(cfg) < 1:
+        reasons.append("it logs MTP draft positions and needs a speculative config")
+    if is_megakernel_requested(
+        shared_envs.VLLM_TPU_MEGAKERNEL, getattr(cfg, "additional_config", None)
+    ):
+        reasons.append(
+            "the megakernel reads read offsets as checkpoint indices and writes "
+            "full checkpoints"
+        )
+    p = cfg.parallel_config
+    if p.data_parallel_size > 1:
+        reasons.append(f"data parallel size {p.data_parallel_size} > 1")
+    if int(getattr(p, "prefill_context_parallel_size", 1) or 1) > 1:
+        reasons.append(
+            f"prefill context parallel size {p.prefill_context_parallel_size} > 1"
+        )
+    c = cfg.cache_config
+    if c.enable_prefix_caching and c.prefix_cache_retention_interval != 0:
+        reasons.append(
+            "prefix caching with "
+            f"prefix_cache_retention_interval={c.prefix_cache_retention_interval!r} "
+            "retains decode-filled GDN boundary states that the window log does "
+            "not write as checkpoints (set --prefix-cache-retention-interval=0 "
+            "or disable prefix caching)"
+        )
+    if reasons:
+        raise ValueError("VLLM_TPU_GDN_WINDOW_LOG refused: " + "; ".join(reasons))

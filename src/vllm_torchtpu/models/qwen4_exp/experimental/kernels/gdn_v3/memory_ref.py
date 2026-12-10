@@ -84,6 +84,23 @@ class SmemWrapper:
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
+class SlotRows:
+    """One layer's row of a per-sequence array stacked for every layer.
+
+    `data` is the [layers * width] stack, `row` an int32 [1] naming the row,
+    so every layer's call passes the same stack and indexes its own row.
+    """
+
+    data: Any
+    row: Any
+    width: int = dataclasses.field(metadata=dict(static=True))
+
+    def __getitem__(self, idx):
+        return self.data[self.row[0] * self.width + idx]
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class MetadataRef:
     num_tiles: Any
     p_id_to_s_idx: SmemWrapper
@@ -129,8 +146,8 @@ class MetadataRef:
         p_id_is_first_tile: jax.Array,
         p_id_is_last_tile: jax.Array,
         s_idx_has_initial_state: jax.Array,
-        s_idx_to_state_indices: jax.Array,
-        s_idx_to_read_offset: jax.Array,
+        s_idx_to_state_indices: jax.Array | SlotRows,
+        s_idx_to_read_offset: jax.Array | SlotRows,
         s_idx_to_ckpt_indices: jax.Array | None = None,
         p_id_to_state_override: jax.Array | None = None,
     ):
@@ -204,9 +221,36 @@ class BaseBufferedRef(pltpu.BufferedRef):
         )
 
 
+def qkv_2d_rows(
+    metadata_ref: MetadataRef, p_id: jax.Array, idx: int
+) -> tuple[jax.Array, jax.Array]:
+    """(first row, row count) of one sequence tile's aligned 2D bf16 DMA.
+
+    The rows `[r_base, r_base + r_size)` are widened to whole
+    `QKV_2D_ROW_ALIGN`-row tiles, so the tile's rows start `r_base % 16` rows
+    into the window. The end, `cdiv(r_base + r_size, 16) * 16`, stays within a
+    token count padded to a multiple of 16. Empty tiles move no rows.
+    """
+    align = config.QKV_2D_ROW_ALIGN
+    r_base = metadata_ref.p_id_to_r_base[p_id, idx]
+    r_size = metadata_ref.p_id_to_r_size[p_id, idx]
+    r_base_aligned = pl.multiple_of((r_base // align) * align, align)
+    r_prefix = r_base - r_base_aligned
+    dma_rows = pl.multiple_of(
+        jnp.where(r_size > 0, pl.cdiv(r_prefix + r_size, align) * align, 0), align
+    )
+    return r_base_aligned, dma_rows
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class InBufferedRef(BaseBufferedRef):
+    # (first lane, lanes) of a [tokens, 1, cols] source this ref streams, for
+    # two inputs packed into one array (GDNConfig.ba_packed); None: all.
+    lanes: tuple[int, int] | None = dataclasses.field(
+        default=None, metadata=dict(static=True)
+    )
+
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
         assert self.window_ref is not None
@@ -215,11 +259,30 @@ class InBufferedRef(BaseBufferedRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
+        if src_ref.ndim == 2:
+            # 2D bf16 qkv rows (GDNConfig.qkv_2d): one aligned DMA per tile.
+            # A wider source (QKVColumns: the whole qkvz projection) gives up
+            # its first dim_size columns, a lane-tile aligned strided DMA.
+            cols = (
+                ()
+                if src_ref.shape[-1] == self.cfg.dim_size
+                else (pl.ds(0, self.cfg.dim_size),)
+            )
+            for idx in range(self.cfg.seq_tile_size):
+                row0, dma_rows = qkv_2d_rows(self.metadata_ref, p_id, idx)
+                pltpu.make_async_copy(
+                    src_ref.at[(pl.ds(row0, dma_rows),) + cols],
+                    vmem_ref.at[idx, pl.ds(0, dma_rows)],
+                    sem,
+                ).start()
+            return
+
+        lanes = () if self.lanes is None else (slice(None), pl.ds(*self.lanes))
         for idx in range(self.cfg.seq_tile_size):
             r_base = self.metadata_ref.p_id_to_r_base[p_id, idx]
             dma_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
             pltpu.make_async_copy(
-                src_ref.at[pl.ds(r_base, dma_size)],
+                src_ref.at[(pl.ds(r_base, dma_size),) + lanes],
                 vmem_ref.at[idx, pl.ds(0, dma_size)],
                 sem,
             ).start()
@@ -231,6 +294,13 @@ class InBufferedRef(BaseBufferedRef):
         sem = self.sem_recvs.at[slot]
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
+
+        if src_ref.ndim == 2:
+            for idx in range(self.cfg.seq_tile_size):
+                _, dma_rows = qkv_2d_rows(self.metadata_ref, p_id, idx)
+                wait_ref = vmem_ref.at[idx, pl.ds(0, dma_rows)]
+                pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+            return
 
         dma_size = 0
         for idx in range(self.cfg.seq_tile_size):
@@ -279,9 +349,15 @@ class RowBlockInBufferedRef(BaseBufferedRef):
         start = raw_block_start(
             self.metadata_ref, p_id, self.rows, self.align, src_ref.shape[0]
         )
+        vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
+        cols = (
+            ()
+            if src_ref.shape[-1] == vmem_ref.shape[-1]
+            else (pl.ds(0, vmem_ref.shape[-1]),)
+        )
         return pltpu.make_async_copy(
-            src_ref.at[pl.ds(start, self.rows)],
-            cast(jax.Ref, self.window_ref.at[slot]),
+            src_ref.at[(pl.ds(start, self.rows),) + cols],
+            vmem_ref,
             cast(Any, self.sem_recvs).at[slot],
         )
 
@@ -423,7 +499,7 @@ class StateOutBufferedRef(BaseBufferedRef):
             # windowed sequences; the clamp is for PER_SEQ tiles, which hold
             # many tokens but keep only the final state.
             r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
+            num_ckpts = jnp.minimum(r_size, self.cfg.state_out_positions)
             dma_size = jnp.where(is_last_tile, num_ckpts, 0)
 
             pltpu.make_async_copy(
@@ -444,7 +520,7 @@ class StateOutBufferedRef(BaseBufferedRef):
         for idx in range(self.cfg.seq_tile_size):
             is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
             r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
+            num_ckpts = jnp.minimum(r_size, self.cfg.state_out_positions)
             dma_size += jnp.where(is_last_tile, num_ckpts, 0)
 
         # NOTE: With bounds checks disabled, the self-copy descriptor may
@@ -516,8 +592,12 @@ class ExternalStateInBufferedRef(StateInBufferedRef):
             should_read = jnp.logical_and(is_first_tile, has_initial_state)
             nblocks = jnp.where(should_read, self.region.nblocks, 0)
 
-            # Resume from the checkpoint of the last accepted token.
-            read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
+            # Resume from the checkpoint of the last accepted token. In LOG
+            # mode that is checkpoint 0 plus logged updates applied on load.
+            if self.cfg.is_window_log:
+                read_ckpt = 0
+            else:
+                read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
             state_idx = self._ckpt_state_idx(s_idx, read_ckpt)
 
             pltpu.make_async_copy(
@@ -659,9 +739,9 @@ class ExternalStateOutBufferedRef(StateOutBufferedRef):
             # windowed sequences; the clamp is for PER_SEQ tiles, which
             # hold many tokens but keep only the final state.
             r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
+            num_ckpts = jnp.minimum(r_size, self.cfg.state_out_positions)
 
-            for t in range(self.cfg.window_size):
+            for t in range(self.cfg.state_out_positions):
                 should_write = jnp.logical_and(is_last_tile, t < num_ckpts)
                 nblocks = jnp.where(should_write, self.region.nblocks, 0)
                 state_idx = self.metadata_ref.state_override(
@@ -685,7 +765,7 @@ class ExternalStateOutBufferedRef(StateOutBufferedRef):
         for idx in range(self.cfg.seq_tile_size):
             is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
             r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
+            num_ckpts = jnp.minimum(r_size, self.cfg.state_out_positions)
             dma_size += jnp.where(is_last_tile, num_ckpts, 0)
 
         # Each checkpoint's copy covers one full region tile; wait for that
@@ -700,7 +780,7 @@ def create_allocs(
     metadata_ref: MetadataRef,
     qkv_ref: jax.Array,
     b_ref: jax.Array,
-    a_ref: jax.Array,
+    a_ref: jax.Array | None,
     out_ref: jax.Array,
     conv_state_ref: jax.Array,
     recurrent_state_ref: jax.Array,
@@ -730,7 +810,14 @@ def create_allocs(
             f"windows, got window_size={cfg.window_size}."
         )
 
-    qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
+    if qkv_ref.ndim == 2 and not cfg.raw_qkv:
+        # 2D bf16 rows: the chunk plus one row tile of slack for a sequence
+        # tile that starts part-way into an aligned row tile.
+        assert cfg.qkv_2d and qkv_ref.dtype == jnp.bfloat16
+        qkv_rows = cfg.qkv_2d_aligned_chunk + config.QKV_2D_ROW_ALIGN
+        qkv_shape = (cfg.seq_tile_size, qkv_rows, cfg.dim_size)
+    else:
+        qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
     b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
     # Same shape as b under GDN; under KDA the gate is per-channel, so it is
     # d_k times wider (see GDNConfig.gate_dim).
@@ -771,7 +858,7 @@ def create_allocs(
     )
     if cfg.raw_qkv:
         qkv_alloc = raw_partial(
-            spec=block_spec_partial(block_shape=(cfg.raw_qkv_rows, qkv_ref.shape[-1])),
+            spec=block_spec_partial(block_shape=(cfg.raw_qkv_rows, cfg.dim_size)),
             dtype_or_type=qkv_ref,
             rows=cfg.raw_qkv_rows,
             align=cfg.raw_qkv_align,
@@ -779,6 +866,7 @@ def create_allocs(
     else:
         qkv_alloc = in_buffered_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
     if cfg.raw_ba:
+        assert a_ref is not None
         b_alloc, a_alloc = (
             raw_partial(
                 spec=block_spec_partial(block_shape=(cfg.raw_ba_rows, ref.shape[-1])),
@@ -788,7 +876,17 @@ def create_allocs(
             )
             for ref in (b_ref, a_ref)
         )
+    elif cfg.ba_packed:
+        # One [tokens, 1, b lanes + a lanes] array carries both.
+        assert a_ref is None and b_ref.shape[-1] == b_shape[-1] + a_shape[-1]
+        b_alloc = in_buffered_partial(
+            spec=b_spec, dtype_or_type=b_ref, lanes=(0, b_shape[-1])
+        )
+        a_alloc = in_buffered_partial(
+            spec=a_spec, dtype_or_type=b_ref, lanes=(b_shape[-1], a_shape[-1])
+        )
     else:
+        assert a_ref is not None
         b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
         a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
 
@@ -820,14 +918,14 @@ def create_allocs(
         )
         conv_out_shape = (
             cfg.seq_tile_size,
-            cfg.window_size,
+            cfg.state_out_positions,
             cfg.prev_kernel_size,
             1,
             cfg.dim_size,
         )
         recurrent_out_shape = (
             cfg.seq_tile_size,
-            cfg.window_size,
+            cfg.state_out_positions,
             cfg.num_v_heads,
             cfg.kq_head_dim,
             cfg.v_head_dim,
@@ -886,13 +984,13 @@ def create_allocs(
             )
             conv_out_shape = (
                 cfg.seq_tile_size,
-                cfg.window_size,
+                cfg.state_out_positions,
                 plan.conv.nblocks,
                 *conv_state_ref.shape[1:],
             )
             recurrent_out_shape = (
                 cfg.seq_tile_size,
-                cfg.window_size,
+                cfg.state_out_positions,
                 plan.recurrent.nblocks,
                 *recurrent_state_ref.shape[1:],
             )
@@ -914,14 +1012,14 @@ def create_allocs(
             )
             conv_out_shape = (
                 cfg.seq_tile_size,
-                cfg.window_size,
+                cfg.state_out_positions,
                 plan.conv.nblocks,
                 plan.conv.nrows,
                 *payload,
             )
             recurrent_out_shape = (
                 cfg.seq_tile_size,
-                cfg.window_size,
+                cfg.state_out_positions,
                 plan.recurrent.nblocks,
                 plan.recurrent.nrows,
                 *payload,
@@ -975,3 +1073,54 @@ def create_allocs(
         conv_out_alloc,
         recurrent_out_alloc,
     )
+
+
+def create_log_allocs(
+    metadata_ref: MetadataRef,
+    state_source_ref: jax.Array,
+    cfg: config.GDNConfig,
+    *,
+    with_outputs: bool,
+) -> tuple[tuple[pltpu.BufferedRef, ...], tuple[pltpu.BufferedRef, ...]]:
+    """Buffered refs streaming the draft log of checkpoint block 0 (LOG mode).
+
+    Both log regions (`StateSourcePlan.log` and `.log_conv`) are read the
+    way the state regions are: one tile per sequence from checkpoint block
+    0, gated by first-tile and has_initial_state. With `with_outputs` (the
+    BATCHED kernel, which writes the log) each is also written back to
+    checkpoint block 0 once per valid sequence.
+
+    Returns:
+        (input allocs, output allocs), each ordered (log, log_conv).
+    """
+    plan = cfg.state_plan
+    assert cfg.is_window_log and plan is not None
+    assert plan.log is not None and plan.log_conv is not None
+    assert not plan.whole_block_dma
+    payload = state_source_ref.shape[2:]
+    pipeline_mode = pl.Buffered(buffer_count=cfg.num_buffers, use_lookahead=False)
+    partial = dict(
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+        stride=plan.stride,
+        dtype_or_type=state_source_ref,
+    )
+    in_allocs, out_allocs = [], []
+    for region in (plan.log, plan.log_conv):
+        shape = (cfg.seq_tile_size, 1, region.nblocks, region.nrows, *payload)
+        spec = pl.BlockSpec(
+            block_shape=shape,
+            memory_space=pltpu.VMEM,
+            index_map=lambda i: (i,),
+            pipeline_mode=pipeline_mode,
+        )
+        in_allocs.append(
+            ExternalStateInBufferedRef.input(spec=spec, region=region, **partial)
+        )
+        if with_outputs:
+            out_allocs.append(
+                ExternalStateOutBufferedRef.output(spec=spec, region=region, **partial)
+            )
+    return tuple(in_allocs), tuple(out_allocs)
