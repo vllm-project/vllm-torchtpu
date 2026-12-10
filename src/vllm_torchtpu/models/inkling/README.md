@@ -33,6 +33,14 @@ Not supported: images and audio (towers not loaded), MTP / speculative
 decoding, prefix caching (the conv states live in per-request runner slots),
 LoRA, pipeline or context parallelism, prompt embeddings.
 
+## Known differences
+
+- vLLM's native Inkling chat renderer renders `reasoning_effort` "none" as
+  `Thinking effort level: 0.0`, while the checkpoint's `chat_template.jinja`
+  renders `0`; an independent float32 reference scores gsm8k strict-match
+  0.883 with the jinja rendering and 0.842 with the native one
+  (flexible-extract 0.958 vs 0.948).
+
 ## Layout
 
 - `config.py`: `TPUInklingConfig`, the config hook (also imported by
