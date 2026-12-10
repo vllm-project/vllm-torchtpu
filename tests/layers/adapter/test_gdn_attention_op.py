@@ -1800,6 +1800,62 @@ def test_split_pool_forward_rejects_prefill_checkpoints(mock_get_forward_context
     attn.gdn_op.assert_not_called()
 
 
+@pytest.mark.parametrize("projection", ["in_proj_qkv", "in_proj_qkvz"])
+@pytest.mark.parametrize("pool", ["split", "unified"])
+@patch("vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context")
+def test_forward_hands_the_gdn_op_chunk_views_of_b_and_a(
+    mock_get_forward_context, pool, projection
+):
+    """Both input projections hand the dense op (split pool) and the pooled
+    op (unified pool) the b and a halves of in_proj_ba's output as chunk
+    views: no copy of either half."""
+    attn = _gdn_layer()
+    attn.num_spec = 0
+    attn.prefix = "test_layer"
+    attn._pcp_streaming_configured = False
+    attn.num_k_heads, attn.num_v_heads, attn.tp_size = 2, 4, 1
+    attn.head_k_dim = attn.head_v_dim = 16
+    attn.value_dim = 64
+    attn.conv1d = SimpleNamespace(weight=torch.randn(1), bias=None)
+    attn.A_log = torch.randn(1)
+    attn.dt_bias = torch.randn(1)
+    if pool == "split":
+        attn.kv_cache = (torch.zeros(4, 3, 8), torch.zeros(4, 2, 2, 2))
+    else:
+        attn.kv_cache = (torch.zeros(4, 12, 2),)
+    attn.gdn_op = MagicMock(return_value=torch.zeros(2, 4, 16))
+    attn.gdn_pooled_op = MagicMock(return_value=torch.zeros(2, 4, 16))
+    attn._apply_output_projection = lambda out, _z, _num_tokens: out
+    # q and k (2 kq heads of 16), v (4 value heads of 16), then z.
+    if projection == "in_proj_qkv":
+        attn.in_proj_qkv = MagicMock(return_value=(torch.randn(2, 128), None))
+        attn.in_proj_z = MagicMock(return_value=(torch.randn(2, 64), None))
+    else:
+        attn.in_proj_qkvz = MagicMock(return_value=(torch.randn(2, 192), None))
+    ba = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    attn.in_proj_ba = MagicMock(return_value=(ba, None))
+    mock_get_forward_context.return_value = SimpleNamespace(
+        attn_metadata={"test_layer": _pooled_metadata(None, None)}
+    )
+
+    attn.forward(torch.randn(2, 64))
+
+    getattr(attn, projection).assert_called_once()
+    op, other_op = (
+        (attn.gdn_op, attn.gdn_pooled_op)
+        if pool == "split"
+        else (attn.gdn_pooled_op, attn.gdn_op)
+    )
+    other_op.assert_not_called()
+    b, a = op.call_args.args[1:3]
+    assert torch.equal(b, ba[:, :4]) and torch.equal(a, ba[:, 4:])
+    # Each half starts inside ba's own memory and is not contiguous, which a
+    # copy of the half would be.
+    for half, offset in ((b, 0), (a, 4)):
+        assert half.data_ptr() == ba.data_ptr() + offset * ba.element_size()
+        assert not half.is_contiguous()
+
+
 def test_pooled_op_threads_prefill_checkpoint_operands_to_the_core(
     cpu_vllm_config_context,
 ):
