@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import sys
 from unittest import mock
 
@@ -39,10 +40,95 @@ from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
 from vllm_torchtpu.kernels.gdn.v3 import (
     compute_gdn,
     config,
+    decode,
     memory_ref,
     tiling,
     wrapper,
 )
+
+
+@contextlib.contextmanager
+def _cpu_interpret_state_dmas(detect_races: bool = False):
+    """CPU interpret mode for the GDN v3 kernels' granule-view state DMAs.
+
+    Yields the race detector's verdict for each pallas_call (empty unless
+    `detect_races`).
+    """
+    # OSS jax 0.11.x has no InterpretParams.on_race, so read the detector's
+    # verdict before each pallas_call clears the shared state. Also resolve
+    # granule_view's BitcastTransform and ReshapeTransform in CPU interpret
+    # mode, which otherwise assumes NDIndexer-only DMA transforms. Delete the
+    # shim once JAX interpret mode resolves bitcast and reshape refs.
+    mosaic_interpret = sys.modules[pltpu.reset_tpu_interpret_mode_state.__module__]
+    interpret_utils = mosaic_interpret.interpret_utils
+    shared_memory = sys.modules[f"{mosaic_interpret.__package__}.shared_memory"]
+    races_per_call: list[bool] = []
+    orig_clear = mosaic_interpret._clear_shared_memory
+    orig_store = shared_memory.SharedMemory.store_buffer_content
+
+    def _record_and_clear():
+        races = getattr(mosaic_interpret, "races", None)
+        if races is not None:
+            races_per_call.append(bool(races.races_found))
+        orig_clear()
+
+    # granule_view = ref.bitcast(uint32).reshape(*lead, -1, 1, 128) over the
+    # 3 state dims. Resolve ref ranges on the lead axes only: drop the state
+    # dims at the first view and the granule dims after it, requiring a
+    # full-state block; Buffer._normalize_range re-expands the state dims.
+    def _resolve_to_range(transforms):
+        ret, viewed = (), False
+        for t in transforms:
+            if isinstance(t, indexing.NDIndexer):
+                idx = tuple(
+                    interpret_utils._transform_slice_or_index(i) for i in t.indices
+                )
+                if viewed:
+                    full = tuple(slice(0, d, 1) for d in t.shape[-3:])
+                    assert idx[-3:] == full, f"partial-state ref: {idx}"
+                    idx = idx[:-3]
+                ret = interpret_utils._compose_slice_or_index(ret, idx)
+            elif isinstance(
+                t, (state_types.BitcastTransform, state_types.ReshapeTransform)
+            ):
+                if not viewed:
+                    ret, viewed = ret[:-3], True
+            else:
+                raise NotImplementedError(f"unsupported ref transform: {t}")
+        return ret
+
+    def _store_buffer_content(buf_self, key, rnge, value, *args, **kwargs):
+        # Bitcast DMAs move raw bits between equal-width dtypes only.
+        buff_dtype = buf_self.mem[key].dtype
+        assert value.itemsize == buff_dtype.itemsize, (value.dtype, buff_dtype)
+        return orig_store(buf_self, key, rnge, value.view(buff_dtype), *args, **kwargs)
+
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    pltpu.reset_tpu_interpret_mode_state()
+    mosaic_interpret._clear_shared_memory = _record_and_clear
+    try:
+        with (
+            use_abstract_mesh(mesh),
+            mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
+            mock.patch.object(interpret_utils, "to_range", _resolve_to_range),
+            mock.patch.object(
+                shared_memory.SharedMemory,
+                "store_buffer_content",
+                _store_buffer_content,
+            ),
+            pltpu.force_tpu_interpret_mode(
+                pltpu.InterpretParams(
+                    detect_races=detect_races,
+                    dma_execution_mode="eager",
+                    skip_floating_point_ops=False,
+                    vector_clock_size=128,
+                )
+            ),
+        ):
+            yield races_per_call
+    finally:
+        mosaic_interpret._clear_shared_memory = orig_clear
+        pltpu.reset_tpu_interpret_mode_state()
 
 
 def _l2_normalize(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
@@ -734,7 +820,10 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
 class GDNStatePipelineRaceTest(parameterized.TestCase):
     """CPU interpret-mode checks of the state DMA pipeline."""
 
-    def test_state_pipeline_has_no_dma_race(self):
+    @parameterized.named_parameters(
+        ("streaming_decode", True), ("tile_pipeline", False)
+    )
+    def test_state_pipeline_has_no_dma_race(self, streaming: bool):
         """Pallas interpret-mode vector-clock detector finds zero DMA races."""
         n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
         dim = 2 * n_kq * d_k + n_v * d_v
@@ -766,113 +855,125 @@ class GDNStatePipelineRaceTest(parameterized.TestCase):
         distribution = jnp.array([num_decode, num_seqs, num_seqs], dtype=jnp.int32)
         seq_lens = jnp.full((num_seqs,), 11, dtype=jnp.int32)
 
-        # OSS jax 0.11.x has no InterpretParams.on_race, so read the detector's
-        # verdict before each pallas_call clears the shared state. Also resolve
-        # granule_view's BitcastTransform and ReshapeTransform in CPU interpret
-        # mode, which otherwise assumes NDIndexer-only DMA transforms. Delete the
-        # shim once JAX interpret mode resolves bitcast and reshape refs.
-        mosaic_interpret = sys.modules[pltpu.reset_tpu_interpret_mode_state.__module__]
-        interpret_utils = mosaic_interpret.interpret_utils
-        shared_memory = sys.modules[f"{mosaic_interpret.__package__}.shared_memory"]
-        races_per_call: list[bool] = []
-        orig_clear = mosaic_interpret._clear_shared_memory
-        orig_store = shared_memory.SharedMemory.store_buffer_content
-
-        def _record_and_clear():
-            races = getattr(mosaic_interpret, "races", None)
-            if races is not None:
-                races_per_call.append(bool(races.races_found))
-            orig_clear()
-
-        # granule_view = ref.bitcast(uint32).reshape(*lead, -1, 1, 128) over the
-        # 3 state dims. Resolve ref ranges on the lead axes only: drop the state
-        # dims at the first view and the granule dims after it, requiring a
-        # full-state block; Buffer._normalize_range re-expands the state dims.
-        def _resolve_to_range(transforms):
-            ret, viewed = (), False
-            for t in transforms:
-                if isinstance(t, indexing.NDIndexer):
-                    idx = tuple(
-                        interpret_utils._transform_slice_or_index(i) for i in t.indices
-                    )
-                    if viewed:
-                        full = tuple(slice(0, d, 1) for d in t.shape[-3:])
-                        assert idx[-3:] == full, f"partial-state ref: {idx}"
-                        idx = idx[:-3]
-                    ret = interpret_utils._compose_slice_or_index(ret, idx)
-                elif isinstance(
-                    t, (state_types.BitcastTransform, state_types.ReshapeTransform)
-                ):
-                    if not viewed:
-                        ret, viewed = ret[:-3], True
-                else:
-                    raise NotImplementedError(f"unsupported ref transform: {t}")
-            return ret
-
-        def _store_buffer_content(buf_self, key, rnge, value, *args, **kwargs):
-            # Bitcast DMAs move raw bits between equal-width dtypes only.
-            buff_dtype = buf_self.mem[key].dtype
-            assert value.itemsize == buff_dtype.itemsize, (value.dtype, buff_dtype)
-            return orig_store(
-                buf_self, key, rnge, value.view(buff_dtype), *args, **kwargs
+        # The path is chosen at trace time: drop the other path's trace.
+        wrapper.fused_conv1d_gdn.clear_cache()
+        with (
+            mock.patch.object(decode, "supports", return_value=streaming),
+            _cpu_interpret_state_dmas(detect_races=True) as races_per_call,
+        ):
+            (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
+                qkv=qkv,
+                b=b,
+                a=a,
+                states=(init_conv, init_rec),
+                conv_weight=conv_w,
+                conv_bias=conv_b,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                query_start_loc=q_loc,
+                state_indices=state_indices,
+                distribution=distribution,
+                seq_lens=seq_lens,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                decode_tile_size=decode_tile,
+                # CPU interpret mode does not support ref.reshape on the C > 1
+                # chunked prefill path; each 1-token prefill is one tile at C = 1.
+                mixed_tile_size=1,
             )
-
-        mesh = AbstractMesh(
-            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+            jax.block_until_ready((conv_out, rec_out, out))
+        self.assertTrue(races_per_call)
+        self.assertFalse(
+            any(races_per_call),
+            f"DMA race detected across pallas_call phases: {races_per_call}",
         )
-        pltpu.reset_tpu_interpret_mode_state()
-        mosaic_interpret._clear_shared_memory = _record_and_clear
-        try:
+
+
+class GDNStreamingDecodeTest(parameterized.TestCase):
+    """CPU interpret: the streaming decode kernel against the tile pipeline."""
+
+    @parameterized.named_parameters(
+        ("one_seq", 1, 4, False),
+        ("ragged_group_ring_reuse", 7, 16, False),
+        ("bucket_above_16", 19, 24, False),
+        ("empty_query_seq", 7, 16, True),
+    )
+    def test_matches_tile_pipeline(self, num_decode: int, batch: int, empty_seq: bool):
+        n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        num_slots = batch + 3
+        rngs = iter(jax.random.split(jax.random.key(num_decode), 10))
+        qkv = jax.random.normal(next(rngs), (batch, dim), dtype=jnp.bfloat16)
+        b = jax.random.normal(next(rngs), (batch, n_v), dtype=jnp.bfloat16)
+        a = jax.random.normal(next(rngs), (batch, n_v), dtype=jnp.bfloat16)
+        conv_w = jax.random.normal(next(rngs), (dim, 1, kernel_size), jnp.bfloat16)
+        a_log = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
+        dt_bias = jax.random.normal(next(rngs), (n_v,), dtype=jnp.bfloat16)
+        conv_state = jax.random.normal(
+            next(rngs), (num_slots, kernel_size - 1, dim), dtype=jnp.float32
+        )
+        rec_state = jax.random.normal(
+            next(rngs), (num_slots, n_v, d_k, d_v), dtype=jnp.float32
+        )
+        # Shuffled slots; padded sequences point at the null slot 0.
+        slots = jax.random.permutation(next(rngs), jnp.arange(1, num_slots))
+        state_indices = (
+            jnp.zeros((batch,), jnp.int32)
+            .at[:num_decode]
+            .set(slots[:num_decode].astype(jnp.int32))
+        )
+        q_loc = jnp.minimum(jnp.arange(batch + 1, dtype=jnp.int32), num_decode)
+        if empty_seq:
+            # Sequence 2 has no query token: its block and row stay untouched.
+            q_loc = jnp.where(jnp.arange(batch + 1) > 2, q_loc - 1, q_loc)
+        # Sequence 0 has no prior state: its stale slot must read as zeros.
+        seq_lens = jnp.where(jnp.arange(batch) < num_decode, 37, 0).at[0].set(1)
+        distribution = jnp.full((3,), num_decode, dtype=jnp.int32)
+
+        def run(streaming: bool):
+            # The path is chosen at trace time: drop the other path's trace.
+            wrapper.fused_conv1d_gdn.clear_cache()
             with (
-                use_abstract_mesh(mesh),
-                mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
-                mock.patch.object(interpret_utils, "to_range", _resolve_to_range),
-                mock.patch.object(
-                    shared_memory.SharedMemory,
-                    "store_buffer_content",
-                    _store_buffer_content,
-                ),
-                pltpu.force_tpu_interpret_mode(
-                    pltpu.InterpretParams(
-                        detect_races=True,
-                        dma_execution_mode="eager",
-                        skip_floating_point_ops=False,
-                        vector_clock_size=128,
-                    )
-                ),
+                mock.patch.object(decode, "supports", return_value=streaming),
+                _cpu_interpret_state_dmas() as _,
             ):
-                (conv_out, rec_out), out = wrapper.fused_conv1d_gdn(
-                    qkv=qkv,
-                    b=b,
-                    a=a,
-                    states=(init_conv, init_rec),
-                    conv_weight=conv_w,
-                    conv_bias=conv_b,
-                    a_log=a_log,
-                    dt_bias=dt_bias,
-                    query_start_loc=q_loc,
-                    state_indices=state_indices,
-                    distribution=distribution,
-                    seq_lens=seq_lens,
-                    n_kq=n_kq,
-                    n_v=n_v,
-                    d_k=d_k,
-                    d_v=d_v,
-                    kernel_size=kernel_size,
-                    decode_tile_size=decode_tile,
-                    # CPU interpret mode does not support ref.reshape on the C > 1
-                    # chunked prefill path; each 1-token prefill is one tile at C = 1.
-                    mixed_tile_size=1,
+                return jax.block_until_ready(
+                    wrapper.fused_conv1d_gdn(
+                        qkv=qkv,
+                        b=b,
+                        a=a,
+                        # `states` is donated.
+                        states=(jnp.copy(conv_state), jnp.copy(rec_state)),
+                        conv_weight=conv_w,
+                        conv_bias=None,
+                        a_log=a_log,
+                        dt_bias=dt_bias,
+                        query_start_loc=q_loc,
+                        state_indices=state_indices,
+                        distribution=distribution,
+                        seq_lens=seq_lens.astype(jnp.int32),
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                        batched_only=True,
+                    )
                 )
-                jax.block_until_ready((conv_out, rec_out, out))
-            self.assertTrue(races_per_call)
-            self.assertFalse(
-                any(races_per_call),
-                f"DMA race detected across pallas_call phases: {races_per_call}",
-            )
-        finally:
-            mosaic_interpret._clear_shared_memory = orig_clear
-            pltpu.reset_tpu_interpret_mode_state()
+
+        (conv_ref, rec_ref), out_ref = run(streaming=False)
+        (conv_new, rec_new), out_new = run(streaming=True)
+        # Same arithmetic per element; XLA:CPU may still reassociate the f32
+        # dot and lane reductions by a ulp between the two shapes.
+        tol = dict(rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            np.asarray(out_new, np.float32), np.asarray(out_ref, np.float32), **tol
+        )
+        np.testing.assert_array_equal(np.asarray(conv_new), np.asarray(conv_ref))
+        np.testing.assert_allclose(np.asarray(rec_new), np.asarray(rec_ref), **tol)
 
 
 class GDNL2NormTest(parameterized.TestCase):
