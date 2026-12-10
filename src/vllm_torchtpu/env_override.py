@@ -221,6 +221,55 @@ if _libtpu_extra_args:
     if _existing_libtpu_args:
         _assembled = _assembled + " " + _existing_libtpu_args
     os.environ["LIBTPU_INIT_ARGS"] = _assembled
+
+
+def _patch_jax_pallas_fori_lowering() -> None:
+    """Elide the dead remainder ``scf.for`` from Pallas ``fori_loop`` lowering.
+
+    JAX Pallas' Mosaic lowering unconditionally emits a remainder loop for
+    dynamic-bound ``jax.lax.fori_loop`` even when ``unroll=1`` (the default),
+    where the main loop already covers the full range and the remainder is a
+    no-op. Rewrites ``_lower_jaxpr_to_for_loop`` in place to gate the remainder
+    emission on ``unroll != 1`` and marks ``_torchtpu_fori_patch_applied`` so
+    exported W0 modules and serving workers record the same lowering flag.
+    Registered on ``_ACTIVE`` stages in ``patch_registry.py`` so importing
+    ``vllm_torchtpu`` does not eagerly import JAX. No-op if JAX is unavailable
+    or the needle is absent.
+    """
+    try:
+        from jax._src.pallas.mosaic import lowering as _lowering
+    except Exception:
+        return
+    if getattr(_lowering, "_torchtpu_fori_patch_applied", False):
+        return
+    orig = getattr(_lowering, "_lower_jaxpr_to_for_loop", None)
+    if orig is None:
+        return
+
+    import inspect
+    import textwrap
+
+    try:
+        src = textwrap.dedent(inspect.getsource(orig))
+    except Exception:
+        return
+    needle = "elif has_dynamic_remainder:"
+    fix = "elif has_dynamic_remainder and unroll != 1:"
+    if needle not in src or fix in src:
+        return
+    patched_src = src.replace(needle, fix, 1)
+    ns: dict = {"__name__": _lowering.__name__}
+    try:
+        exec(compile(patched_src, _lowering.__file__, "exec"), _lowering.__dict__, ns)
+    except Exception:
+        return
+    new_fn = ns.get("_lower_jaxpr_to_for_loop")
+    if new_fn is None:
+        return
+    _lowering._lower_jaxpr_to_for_loop = new_fn
+    _lowering._torchtpu_fori_patch_applied = True
+
+
 def _patch_fast_compiled_call() -> None:
     """Hook torch.compile for direct cache dispatch / GLOBAL_STATE filter."""
     if not (
