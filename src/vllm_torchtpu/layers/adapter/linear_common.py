@@ -58,7 +58,9 @@ WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 # TPU_FUSED_ADD_RMSNORM_QUANT: a per-channel FP8 linear paired with the
 # residual-stream norm in front of it holds a PrequantSlot under this attribute;
 # the norm holds the same slot. The norm's forward puts
-# `(x_q [m, k], x_scale f32 [m, 1])` in it and `apply` takes and clears it.
+# `(y [m, k], y_q [m, k], y_scale f32 [m, 1])` in it, where `y` is the norm
+# output. `apply` clears the slot and uses `(y_q, y_scale)` only when its
+# input is `y` itself.
 PREQUANT_ATTR = "_tpu_prequant_slot"
 
 

@@ -1688,10 +1688,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         slot = getattr(layer, PREQUANT_ATTR, None)
         prequant = None if slot is None else slot.value
         if prequant is not None:
-            # TPU_FUSED_ADD_RMSNORM_QUANT: the norm that produced `x` also
-            # emitted its per-row fp8 quant (bit-identical to the one below).
             slot.value = None
-            x_q, x_scale = prequant
+        if prequant is not None and prequant[0] is x:
+            # TPU_FUSED_ADD_RMSNORM_QUANT: `x` is the paired norm's output, and
+            # the norm also emitted its per-row fp8 quant (bit-identical to
+            # the one below). A layer that transforms the norm output before
+            # this linear passes another tensor and takes the paths below.
+            _, x_q, x_scale = prequant
             out = prequantized_matmul(x_q, x_scale, weight, layer.weight_scale)
             out = out.reshape(*x.shape[:-1], out.shape[-1])
         elif isinstance(layer, VocabParallelEmbedding):

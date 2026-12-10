@@ -121,7 +121,15 @@ def _get_quant_op(eps: float, emit_y: bool):
 
 
 def _per_channel_fp8_linear(linear) -> bool:
+    from vllm.lora.layers import BaseLayerWithLoRA
+
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    if isinstance(linear, BaseLayerWithLoRA):
+        # The wrapper forwards quant_method, weight and weight_scale to its
+        # base_layer, but apply() receives base_layer, which would not hold
+        # the slot. The LoRA delta also reads y. Keep these linears unpaired.
+        return False
 
     qm = getattr(linear, "quant_method", None)
     w = getattr(linear, "weight", None)
@@ -265,9 +273,10 @@ class TpuRMSNorm(RMSNorm):
             return super().forward(x, residual)
         if self._prequant_slot is not None and residual is not None and x.dim() == 2:
             # The same rows predicate as the plain Pallas path above: no new
-            # token-count branch. The paired linear takes (y_q, scale).
+            # token-count branch. The paired linear takes (y_q, scale) when its
+            # input is this y.
             y, y_q, scale, new_res = self._op_quant(x, residual, self.weight.data)
-            self._prequant_slot.value = (y_q, scale)
+            self._prequant_slot.value = (y, y_q, scale)
             return y, new_res
         if x.dim() == 2:
             # No view ops on the 2-D residual stream: a view the backend

@@ -303,3 +303,52 @@ def test_arm_prequant_pairs_by_layer_kind(vllm_config_context):
         assert layer.post_attention_layernorm._prequant_slot is None
         assert slot(layer.mlp.gate_up_proj) is None
     assert slot(sp_moe.self_attn.mla_attn.fused_qkv_a_proj) is None
+
+
+def test_lora_wrapped_linear_is_not_paired(vllm_config_context):
+    """A LoRA wrapper forwards quant_method, weight and weight_scale to its
+    base_layer, so the FP8 check alone would pass. apply() receives the
+    base_layer, which would never see a slot set on the wrapper, and the LoRA
+    delta reads y, so the wrapper is not paired."""
+    from vllm.lora.layers import BaseLayerWithLoRA
+
+    n = _norm()
+    wrapper = BaseLayerWithLoRA.__new__(BaseLayerWithLoRA)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.base_layer = _Linear()
+    assert isinstance(wrapper.quant_method, VllmFp8LinearMethodTPU)
+    assert not tpu_rmsnorm._pair(n, wrapper, False)
+    assert getattr(wrapper.base_layer, PREQUANT_ATTR, None) is None
+    assert n._prequant_slot is None
+
+
+def _transformed_layer(n, lin, x, r):
+    """A layer that scales the norm output before the linear, like a decoder
+    layer with an adaptive norm condition. Returns the linear's input too."""
+    y, res = n(x, r)
+    z = y * 1.5
+    return lin(z), z, res
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_linear_with_transformed_input_quantizes_its_own_input(
+    vllm_config_context, monkeypatch, compiled
+):
+    """The linear uses the norm's (y_q, scale) only when its input is y itself.
+    For another tensor it clears the slot and quantizes that tensor."""
+    torch.manual_seed(11)
+    torch._dynamo.reset()
+    n, lin = _norm(), _Linear()
+    x = (0.7 * torch.randn(1024, H)).to(torch.bfloat16).to("tpu")
+    r = (4 * torch.randn(1024, H)).to(torch.bfloat16).to("tpu")
+    assert tpu_rmsnorm._pair(n, lin, True)
+    calls = _spy_paired_ops(monkeypatch, n)
+    fn = _transformed_layer
+    if compiled:
+        fn = torch.compile(_transformed_layer, fullgraph=True, dynamic=False)
+    got, z, _ = fn(n, lin, x, r)
+    assert calls == ["fused_add_rms_norm_quant"]
+    assert getattr(lin, PREQUANT_ATTR).value is None
+    # The slot is empty now, so this call quantizes z on the unpaired path.
+    ref = lin(z)
+    assert torch.equal(got.cpu(), ref.cpu())
