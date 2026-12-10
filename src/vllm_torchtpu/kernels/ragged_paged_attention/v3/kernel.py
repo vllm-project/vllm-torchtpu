@@ -46,6 +46,14 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import (
 # bound code size.
 KV_COMPUTE_LADDER_STEPS = 8
 
+# KV block slots of the DECODE kernel, whose blocks each hold one sequence: each
+# sequence's fetch is issued this many sequences minus one ahead of its compute,
+# so it may take that many sequences' compute to land. With 2, a fetch's DMA
+# latency (~0.4 us) plus transfer about matched one sequence's compute at 12 q
+# heads / 1 KV head and ~5k-token contexts on tpu7x; 3 hid it (-5.5% RPAd time),
+# a 4th bought another ~1%.
+DECODE_KV_SLOTS = 3
+
 
 def get_kv_compute_ladder(
     bkv_csz: int, row_align: int, num_kv_heads: int = 1
@@ -252,7 +260,7 @@ def get_smem_estimate_bytes(max_num_seqs, pages_per_seq):
         # bo_ids_ref: i32[4]
         128 * 32
         +
-        # bkv_update_ids_ref: i32[6]
+        # bkv_update_ids_ref: i32[3 * DECODE_KV_SLOTS]
         128 * 32
     )
     return cdiv(total_bits, 8)
@@ -266,6 +274,7 @@ def get_vmem_estimate_bytes(
     bkv_sz,
     q_dtype,
     kv_dtype,
+    num_bkv_slots=2,
 ):
     q_packing = get_dtype_packing(q_dtype)
     kv_packing = get_dtype_packing(kv_dtype)
@@ -277,7 +286,8 @@ def get_vmem_estimate_bytes(
 
     total_bits = (
         # bkv_x2_ref
-        (2 * bkv_sz * bkv_stride * kv_packing * head_dim) * (32 // kv_packing)
+        (num_bkv_slots * bkv_sz * bkv_stride * kv_packing * head_dim)
+        * (32 // kv_packing)
         +
         # bq_x2_ref + bo_x2_ref
         2
@@ -334,8 +344,8 @@ def _ragged_paged_attention_kernel_loop(
     sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     # [4] (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
     bo_ids_ref,
-    # [6] (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset, bkv_sem_1_offset,
-    #     bkv_sem_0_sz, bkv_sem_1_sz)
+    # [>= 3 * num_bkv_slots] (seq_idx of each bkv slot, then offset of each, then
+    #     sz of each)
     bkv_update_ids_ref,
     # Input
     # [actual_num_kv_heads, max_num_tokens, num_q_heads_per_kv_head // q_packing,
@@ -352,7 +362,8 @@ def _ragged_paged_attention_kernel_loop(
     updated_kv_cache_hbm_ref,
     # Scratch
     ## Add one extra to handle bank conflicts for strided load if needed.
-    # [2, bkv_sz, num_kv_heads_x2 // kv_packing (+ 1), kv_packing, head_dim]
+    # [num_bkv_slots, bkv_sz, num_kv_heads_x2 // kv_packing (+ 1), kv_packing,
+    #     head_dim]
     bkv_x2_ref,
     # [2, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head // q_packing, q_packing,
     #     head_dim]
@@ -360,7 +371,7 @@ def _ragged_paged_attention_kernel_loop(
     # [2, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head // q_packing, q_packing,
     #     head_dim]
     bo_x2_ref,
-    sems,  # [4, 2]
+    sems,  # [4, num_bkv_slots]
     l_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     m_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
     acc_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim],
@@ -381,6 +392,7 @@ def _ragged_paged_attention_kernel_loop(
     bq_csz,  # bq compute size
     bkv_csz,  # bkv compute size
     case: RpaCase = RpaCase.MIXED,
+    num_bkv_slots: int = 2,
     debug_mode: bool = False,
 ):
     assert q_hbm_ref.shape == o_hbm_ref.shape
@@ -423,6 +435,12 @@ def _ragged_paged_attention_kernel_loop(
     assert head_dim % 128 == 0
     assert bkv_sz % page_size == 0
     bkv_p = bkv_sz // page_size
+    # The ring of more than two bkv slots holds one block per sequence.
+    assert num_bkv_slots == 2 or (
+        static_q_len == 1
+        and bkv_sz >= pages_per_seq * page_size
+        and sliding_window is None
+    )
     start_seq_idx, end_seq_idx = case.get_range(distribution_ref)
     num_seqs = end_seq_idx - start_seq_idx
 
@@ -843,18 +861,18 @@ def _ragged_paged_attention_kernel_loop(
 
     def start_update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz):
         bkv_update_ids_ref[bkv_sem_idx] = seq_idx
-        bkv_update_ids_ref[bkv_sem_idx + 2] = offset
-        bkv_update_ids_ref[bkv_sem_idx + 4] = update_sz
+        bkv_update_ids_ref[bkv_sem_idx + num_bkv_slots] = offset
+        bkv_update_ids_ref[bkv_sem_idx + 2 * num_bkv_slots] = update_sz
         _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz)
 
     def wait_update_kv_cache(bkv_sem_idx):
-        update_sz = bkv_update_ids_ref[bkv_sem_idx + 4]
+        update_sz = bkv_update_ids_ref[bkv_sem_idx + 2 * num_bkv_slots]
 
         @pl.when(update_sz > 0)
         def _():
             seq_idx = bkv_update_ids_ref[bkv_sem_idx]
-            offset = bkv_update_ids_ref[bkv_sem_idx + 2]
-            bkv_update_ids_ref[bkv_sem_idx + 4] = 0
+            offset = bkv_update_ids_ref[bkv_sem_idx + num_bkv_slots]
+            bkv_update_ids_ref[bkv_sem_idx + 2 * num_bkv_slots] = 0
             _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, wait=True)
 
     def strided_load(ref, start, sz, step, *, dtype=None):
@@ -1021,18 +1039,34 @@ def _ragged_paged_attention_kernel_loop(
             def compute_with_bkv(bkv_idx):
                 assert bkv_sz % kv_packing == 0
 
-                # Get next bkv ids.
-                bkv_sem_idx = sem_ids_ref[1]
-                next_seq_idx, _, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids(
-                    seq_idx, bq_idx, bkv_idx, bkv_sem_idx, num_bkv=end_bkv_idx
-                )
                 processed_kv_len = bkv_idx * bkv_sz
+                if num_bkv_slots > 2:
+                    # Ring of one block per sequence: sequence i computes from
+                    # slot i % num_bkv_slots and prefetches the sequence
+                    # num_bkv_slots - 1 ahead.
+                    bkv_sem_idx = (seq_idx - start_seq_idx) % num_bkv_slots
+                    ahead_seq_idx = seq_idx + num_bkv_slots - 1
 
-                # Prefetch next bkv
-                @pl.when(next_seq_idx < end_seq_idx)
-                def prefetch_next_bkv():
-                    sem_ids_ref[1] = next_bkv_sem_idx
-                    start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
+                    @pl.when(ahead_seq_idx < end_seq_idx)
+                    def prefetch_ahead_bkv():
+                        start_fetch_bkv(
+                            ahead_seq_idx,
+                            0,
+                            (ahead_seq_idx - start_seq_idx) % num_bkv_slots,
+                        )
+
+                else:
+                    # Get next bkv ids.
+                    bkv_sem_idx = sem_ids_ref[1]
+                    next_seq_idx, _, next_bkv_idx, next_bkv_sem_idx = get_next_bkv_ids(
+                        seq_idx, bq_idx, bkv_idx, bkv_sem_idx, num_bkv=end_bkv_idx
+                    )
+
+                    # Prefetch next bkv
+                    @pl.when(next_seq_idx < end_seq_idx)
+                    def prefetch_next_bkv():
+                        sem_ids_ref[1] = next_bkv_sem_idx
+                        start_fetch_bkv(next_seq_idx, next_bkv_idx, next_bkv_sem_idx)
 
                 # Wait for cur bq if not ready yet
                 @pl.when(bkv_idx == start_bkv_idx)
@@ -1191,6 +1225,15 @@ def _ragged_paged_attention_kernel_loop(
         start_fetch_bkv(
             seq_idx=start_seq_idx, bkv_idx=cur_seq_start_bkv_idx, bkv_sem_idx=0
         )
+        # Ring of one block per sequence: all slots but one in flight before the
+        # first sequence computes.
+        for slot in range(1, num_bkv_slots - 1):
+
+            @pl.when(start_seq_idx + slot < end_seq_idx)
+            def _(*, slot=slot):
+                start_fetch_bkv(
+                    seq_idx=start_seq_idx + slot, bkv_idx=0, bkv_sem_idx=slot
+                )
 
     @pl.when(jnp.logical_and(start_seq_idx <= seq_idx, seq_idx < end_seq_idx))
     def pipeline():
@@ -1200,6 +1243,7 @@ def _ragged_paged_attention_kernel_loop(
     def epilogue():
         for i in range(2):
             wait_send_bo(bo_sem_idx=i)
+        for i in range(num_bkv_slots):
             wait_update_kv_cache(bkv_sem_idx=i)
 
     ### ------- Kernel end ------- ###
@@ -1853,9 +1897,9 @@ def ragged_paged_attention(
     init_sem_ids = jnp.zeros((3,), jnp.int32)
     # (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
     init_bo_ids = jnp.full((4,), -1, jnp.int32)
-    # (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset, bkv_sem_1_offset,
-    #     bkv_sem_0_sz, bkv_sem_1_sz)
-    init_bkv_update_ids = jnp.full((6,), -1, jnp.int32)
+    # Per bkv slot: (seq_idx, offset, size) of its kv cache update in flight, as
+    # three rows of num_bkv_slots; sized for the most slots any case uses.
+    init_bkv_update_ids = jnp.full((3 * DECODE_KV_SLOTS,), -1, jnp.int32)
 
     def run_rpa_kernel(
         q,
@@ -1883,10 +1927,22 @@ def ragged_paged_attention(
         if has_bank_conflicts(bkv_stride):
             bkv_stride += 1
 
-        bkv_double_buf = pltpu.VMEM(
-            (2, bkv_sz, bkv_stride, *kv_cache.shape[3:]),
-            kv_cache.dtype,
+        bkv_slot_shape = (bkv_sz, bkv_stride, *kv_cache.shape[3:])
+        bkv_slot_bytes = math.prod(bkv_slot_shape) * kv_cache.dtype.itemsize
+        # A DECODE block holds a whole sequence, so its fetch can be issued
+        # DECODE_KV_SLOTS - 1 sequences ahead of its compute. The ring takes at
+        # most half the VMEM limit, what the double buffer can already take at
+        # its largest default block (min_bkv_sz_to_peak: 2 x 16 MiB of 64 MiB),
+        # so the rest of the scratch keeps the room it has today.
+        num_bkv_slots = (
+            DECODE_KV_SLOTS
+            if case == RpaCase.DECODE
+            and bkv_sz >= pages_per_seq * page_size
+            and sliding_window is None
+            and DECODE_KV_SLOTS * bkv_slot_bytes <= vmem_limit_bytes // 2
+            else 2
         )
+        bkv_double_buf = pltpu.VMEM((num_bkv_slots, *bkv_slot_shape), kv_cache.dtype)
 
         bq_double_buf = pltpu.VMEM(
             (2, actual_num_kv_heads, bq_sz, *q.shape[2:]),
@@ -1907,11 +1963,12 @@ def ragged_paged_attention(
         )
 
         scratch_shapes = [
-            bkv_double_buf,  # (bkv_x2_ref) Double buffering for kv block.
+            bkv_double_buf,  # (bkv_x2_ref) Slots for kv blocks.
             bq_double_buf,  # (bq_x2_ref) Double buffering for q block.
             bo_double_buf,  # (bo_x2_ref) Double buffering for output block.
-            # Semaphores for double buffering of bkv, bq, bo and bkv_update.
-            pltpu.SemaphoreType.DMA((4, 2)),
+            # Semaphores for the bkv slots, double buffering of bq and bo, and
+            # bkv_update per bkv slot.
+            pltpu.SemaphoreType.DMA((4, num_bkv_slots)),
             # Intermediate buffers per kv head for flash attention.
             l_scratch,
             m_scratch,
@@ -1953,6 +2010,7 @@ def ragged_paged_attention(
                 bq_csz=bq_csz,
                 bkv_csz=bkv_csz,
                 case=case,
+                num_bkv_slots=num_bkv_slots,
                 debug_mode=debug_mode,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
