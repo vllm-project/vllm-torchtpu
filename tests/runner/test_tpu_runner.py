@@ -55,6 +55,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
+from vllm_torchtpu.experimental.export import random_sample
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.sampler_math import apply_temperature
@@ -3943,25 +3944,33 @@ class _DivisionDtypes(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
+@pytest.mark.parametrize(
+    "apply_fn",
+    [apply_temperature, random_sample.apply_temperature],
+    ids=["sampler_math", "random_sample"],
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_apply_temperature_divides_in_float32_and_rounds_once(dtype):
+def test_apply_temperature_divides_in_float32_and_rounds_once(apply_fn, dtype):
     """The tempered logits are the float32 quotient, rounded once to the
     logits dtype. Two logits one bfloat16 ulp apart at temperature 1.3
     (bfloat16 1.296875): 7.8125 / 1.296875 = 6.024... rounds to 6.03125 and
     7.78125 / 1.296875 is exactly 6.0, so a top_k=1 cut keeps only the
     first. On CPU a bfloat16 division gives the same values, so the test
     also checks the division's operand dtype: compiled TPU programs do not
-    all round a bfloat16 division the same way."""
-    logits = torch.tensor([[7.8125, 7.78125]], dtype=dtype)
-    temperatures = torch.tensor([[1.296875]], dtype=dtype)
+    all round a bfloat16 division the same way. A zero temperature divides
+    by 1, so the second row comes back unchanged. The exporter's copy in
+    random_sample.py must divide the same way as sampler_math's."""
+    logits = torch.tensor([[7.8125, 7.78125], [7.8125, 7.78125]], dtype=dtype)
+    temperatures = torch.tensor([[1.296875], [0.0]], dtype=dtype)
     with _DivisionDtypes() as divisions:
-        scaled = apply_temperature(logits, temperatures)
+        scaled = apply_fn(logits, temperatures)
     assert divisions.seen == [(torch.float32, torch.float32)]
     assert scaled.dtype == dtype
+    assert torch.equal(scaled[1], logits[1])
     if dtype == torch.bfloat16:
-        assert scaled.tolist() == [[6.03125, 6.0]]
+        assert scaled[0].tolist() == [6.03125, 6.0]
     else:
-        assert torch.equal(scaled, logits / temperatures)
+        assert torch.equal(scaled[0], logits[0] / temperatures[0])
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
