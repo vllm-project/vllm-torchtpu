@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.core.pp_chunks import schedule_pairs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -595,3 +596,93 @@ def test_schedule_capacity_plans_the_calls_tuned_tiles_and_lanes(
         assert pairs == configs.MAX_SCHEDULE_CHUNKS * lanes
     default = [wrapper.schedule_capacity(mode=cfgs.mode, **shape) for cfgs in traced]
     assert planned != default
+
+
+def test_a_tuned_plan_holds_for_calls_of_no_more_tokens(monkeypatch):
+    """With the tuned tiles, schedule_capacity clamps the MIXED query tile
+    to total_q_tokens, so its count holds for calls of no more tokens. The
+    review's shape on TPU7x: 6 q / 1 KV head of 256, an fp8 cache in pages
+    of 128. Traced calls of 512 and 1,024 tokens take query tiles of 512
+    and 768 (KV tile 768). A plan at 1,024 tokens counts every row of
+    either call as that call schedules it. A plan at 512 tokens counts 3
+    pairs for 1,000 tokens behind 1, which the 1,024-token call schedules
+    in 4, so it does not hold for that call. A plan at 0 tokens has one MXU
+    width (256), which divides both calls' query tiles, and counts no fewer
+    pairs than either call schedules for any of its rows."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+    traced = []
+    generate = schedule.generate_rpa_metadata
+
+    def spy(*args, cfgs, **kwargs):
+        traced.append(cfgs)
+        return generate(*args, cfgs=cfgs, **kwargs)
+
+    monkeypatch.setattr(schedule, "generate_rpa_metadata", spy)
+    num_seqs, pages_per_seq, page = 8, 64, 128
+    kv_shape = wrapper.get_kv_cache_shape(
+        num_seqs * pages_per_seq, page, 1, 256, jnp.float8_e4m3fn
+    )
+
+    def spec(shape, dtype):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    def call(*args):
+        # A scale of its own, so that jit traces this call afresh.
+        return wrapper.ragged_paged_attention(
+            *args, sm_scale=1 / 5, k_scale=1.0, tuned_tiles=True
+        )
+
+    tiles = {}
+    for tokens in (512, 1024):
+        traced.clear()
+        jax.make_jaxpr(call)(
+            spec((tokens, 6, 256), jnp.bfloat16),
+            spec((tokens, 1, 256), jnp.bfloat16),
+            spec((tokens, 1, 256), jnp.bfloat16),
+            spec(kv_shape, jnp.float8_e4m3fn),
+            spec((num_seqs,), jnp.int32),
+            spec((num_seqs * pages_per_seq,), jnp.int32),
+            spec((num_seqs + 1,), jnp.int32),
+            spec((3,), jnp.int32),
+        )
+        (mixed,) = [c for c in traced if c.mode == configs.RpaCase.MIXED]
+        tiles[tokens] = (mixed.bq_sz, mixed.bkv_sz)
+    assert tiles == {512: (512, 768), 1024: (768, 768)}
+
+    def planned(tokens):
+        _, bq, bkv = wrapper.schedule_capacity(
+            mode=configs.RpaCase.MIXED,
+            num_q_heads=6,
+            num_kv_heads=1,
+            head_dim=256,
+            num_seqs=num_seqs,
+            pages_per_seq=pages_per_seq,
+            page_size=page,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            tuned_tiles=True,
+            total_q_tokens=tokens,
+        )
+        return bq, bkv
+
+    # (new tokens, KV length) of causal rows, each as long as a call allows.
+    rows = {
+        512: [(512, 512), (500, 501), (300, 2048), (257, 8192)],
+        1024: [(1024, 1024), (1000, 1001), (769, 4096), (600, 8000)],
+    }
+
+    def count(row, bq, bkv):
+        return schedule_pairs([row[0]], [row[1]], bq, bkv)
+
+    assert planned(1024) == tiles[1024]
+    for tokens in (512, 1024):
+        for row in rows[tokens]:
+            assert count(row, *planned(1024)) == count(row, *tiles[tokens])
+    assert planned(512) == tiles[512]
+    assert count((1000, 1001), *planned(512)) == 3
+    assert count((1000, 1001), *tiles[1024]) == 4
+    assert planned(0) == (256, 768)
+    for tokens in (512, 1024):
+        for row in rows[tokens]:
+            assert count(row, *planned(0)) >= count(row, *tiles[tokens])
