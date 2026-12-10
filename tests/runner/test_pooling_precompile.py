@@ -127,6 +127,15 @@ def _reference(pooler, hidden_states, prompt_lens, params):
     return list(out) if isinstance(out, list) else list(out.unbind(0))
 
 
+def _staging_runner():
+    """The runner fields `stage_h2d_upload` reads and fills, on CPU."""
+    return SimpleNamespace(
+        device=torch.device("cpu"),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+
+
 def _padded_hidden(prompt_lens, t_pad, *, dtype=torch.float32, pad_value=0.0):
     torch.manual_seed(0)
     total = sum(prompt_lens)
@@ -145,7 +154,7 @@ def _run_static(spec, hidden, prompt_lens, params, t_pad, r_pad):
         np.asarray(prompt_lens, dtype=np.int32),
         t_pad,
         r_pad,
-        "cpu",
+        _staging_runner(),
     )
     assert inputs is not None
     with torch.no_grad():
@@ -301,7 +310,18 @@ def _spec(pooling_type="LAST", out_dim=HIDDEN):
     )
 
 
-def _build(spec, prompt, computed, scheduled, *, params=None, t_pad=16, r_pad=8, **kw):
+def _build(
+    spec,
+    prompt,
+    computed,
+    scheduled,
+    *,
+    params=None,
+    t_pad=16,
+    r_pad=8,
+    runner=None,
+    **kw,
+):
     return build_static_pool_inputs(
         spec,
         params if params is not None else _params(len(prompt)),
@@ -310,7 +330,7 @@ def _build(spec, prompt, computed, scheduled, *, params=None, t_pad=16, r_pad=8,
         np.asarray(scheduled, dtype=np.int32),
         t_pad,
         r_pad,
-        "cpu",
+        runner if runner is not None else _staging_runner(),
         **kw,
     )
 
@@ -386,6 +406,42 @@ def test_build_static_pool_inputs_dims_and_activation():
     assert inputs.out_dims == [None, HIDDEN, 1]
     assert inputs.use_act.dtype == torch.bool
     assert inputs.use_act.tolist() == [True, False, True] + [False] * 5
+
+
+@pytest.mark.parametrize(
+    ("pooling_type", "reuse", "uploaded"),
+    [
+        ("LAST", False, ("gather_idx", "dims", "use_act")),
+        ("LAST", True, ("dims", "use_act")),
+        ("CLS", False, ("gather_idx", "dims", "use_act")),
+        ("MEAN", False, ("seg_ids", "lens", "dims", "use_act")),
+    ],
+    ids=["LAST", "LAST-reused-logits-indices", "CLS", "MEAN"],
+)
+def test_build_static_pool_inputs_uploads_are_staged(pooling_type, reuse, uploaded):
+    """Every host array `build_static_pool_inputs` builds goes to the device
+    through `stage_h2d_upload`: the arrays are local to the call, and a
+    non-blocking upload reads its host source after the call returns. On CPU
+    an upload returns its host tensor, so a staged upload is exactly a tensor
+    held in `_unfenced_h2d_sources`. A reused `last_token_idx` is already on
+    the device and is not uploaded."""
+    runner = _staging_runner()
+    logits_indices = torch.tensor([2, 6, 6, 6, 6, 6, 6, 6], dtype=torch.int32)
+    inputs = _build(
+        _spec(pooling_type),
+        [3, 4],
+        [0, 0],
+        [3, 4],
+        runner=runner,
+        last_token_idx=logits_indices if reuse else None,
+    )
+    staged = [host for host, _ in runner._unfenced_h2d_sources]
+    assert [id(getattr(inputs, f)) for f in uploaded] == [id(t) for t in staged]
+    if pooling_type == "LAST":
+        assert (inputs.gather_idx is logits_indices) == reuse
+        assert inputs.gather_idx.tolist() == [2, 6] + [6] * 6
+    assert inputs.dims.tolist() == [HIDDEN] * 8
+    assert inputs.use_act.tolist() == [True, True] + [False] * 6
 
 
 @pytest.mark.parametrize("pooling_type", ["LAST", "CLS", "MEAN"])
@@ -830,6 +886,8 @@ def _fake_pool_chunk_runner(runner_mod, spec, pooler, prompt_lens, computed):
         model=SimpleNamespace(pooler=pooler),
         device=torch.device("cpu"),
         pcp_manager=None,
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
 
 
@@ -856,3 +914,27 @@ def test_runner_pool_chunk_gates_chunked_last(use_static):
     assert rows[0] is None
     ref = torch.nn.functional.normalize(hidden[9].float(), dim=-1)
     torch.testing.assert_close(rows[1].float().cpu(), ref, atol=1e-6, rtol=0)
+
+
+def test_runner_pool_chunk_stages_static_pool_uploads():
+    """`_pool_chunk` hands `build_static_pool_inputs` the runner itself, so
+    the static pooler's uploads are staged on the runner's own list, which
+    the runner's next recorded input-staging fence covers."""
+    runner_mod = _import_runner()
+    pooler = _embed_pooler("LAST")
+    runner = _fake_pool_chunk_runner(
+        runner_mod, _spec_for(pooler), pooler, [10, 4], [0, 0]
+    )
+    sched = SimpleNamespace(
+        num_scheduled_tokens=dict(zip(runner.input_batch.req_ids, [6, 4]))
+    )
+
+    out = runner_mod.TPUModelRunner._pool_chunk(
+        runner, sched, _padded_hidden([6, 4], 16), 0, 2, 16, 8, None, None
+    )
+
+    assert isinstance(out, StaticPoolerChunkOutput)
+    # No logits_indices to reuse: gather_idx, dims and use_act are uploaded.
+    staged = [host for host, _ in runner._unfenced_h2d_sources]
+    assert [t.dtype for t in staged] == [torch.int32, torch.int32, torch.bool]
+    assert staged[0].tolist() == [5, 9] + [9] * 6

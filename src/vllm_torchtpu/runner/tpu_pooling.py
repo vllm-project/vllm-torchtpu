@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 
 
 class PromptTokenIdsTensor(torch.Tensor):
@@ -535,8 +536,14 @@ def static_pool(
     )
 
 
-def _to_device(array: np.ndarray, device: torch.device | str) -> torch.Tensor:
-    return torch.from_numpy(array).to(device, non_blocking=True)
+def _upload(runner: Any, array: np.ndarray) -> torch.Tensor:
+    """Upload a host array built for this call through `stage_h2d_upload`.
+
+    A non-blocking upload reads its host source after the call returns, and
+    the array is freed when `build_static_pool_inputs` returns. Staging keeps
+    it alive until the wait on the first fence recorded after the upload.
+    """
+    return stage_h2d_upload(runner, torch.from_numpy(array))
 
 
 def build_static_pool_inputs(
@@ -547,7 +554,7 @@ def build_static_pool_inputs(
     num_scheduled_np: np.ndarray,
     num_tokens_padded: int,
     padded_num_reqs: int,
-    device: torch.device | str,
+    runner: Any,
     last_token_idx: torch.Tensor | None = None,
 ) -> StaticPoolInputs | None:
     """Build padded static-pool inputs on the host; None if ineligible.
@@ -559,6 +566,10 @@ def build_static_pool_inputs(
     LAST reuses ``last_token_idx`` (the runner's ``logits_indices``, already on
     device, padded with ``total - 1``) when it is an int32 ``[padded_num_reqs]``
     tensor; otherwise it builds the same values on the host.
+
+    Every host array goes to ``runner.device`` through ``stage_h2d_upload``.
+    The runner pools a chunk after its input-staging fence is recorded, so
+    the next recorded fence covers these uploads.
     """
     num_reqs = len(pooling_params)
     if num_reqs == 0 or num_reqs > padded_num_reqs:
@@ -601,18 +612,18 @@ def build_static_pool_inputs(
         else:
             idx = np.full(padded_num_reqs, total - 1, dtype=np.int32)
             idx[:num_reqs] = query_start[1:] - 1
-            gather_idx = _to_device(idx, device)
+            gather_idx = _upload(runner, idx)
     elif spec.pooling_type == "CLS":
         idx = np.zeros(padded_num_reqs, dtype=np.int32)
         idx[:num_reqs] = query_start[:-1]
-        gather_idx = _to_device(idx, device)
+        gather_idx = _upload(runner, idx)
     else:  # MEAN
         seg = np.full(num_tokens_padded, padded_num_reqs, dtype=np.int32)
         seg[:total] = np.repeat(np.arange(num_reqs, dtype=np.int32), num_scheduled_np)
-        seg_ids = _to_device(seg, device)
+        seg_ids = _upload(runner, seg)
         lens_np = np.ones(padded_num_reqs, dtype=np.float32)
         lens_np[:num_reqs] = num_scheduled_np
-        lens = _to_device(lens_np, device)
+        lens = _upload(runner, lens_np)
 
     dims_np = np.full(padded_num_reqs, spec.out_dim, dtype=np.int32)
     use_act_np = np.zeros(padded_num_reqs, dtype=np.bool_)
@@ -629,8 +640,8 @@ def build_static_pool_inputs(
         gather_idx=gather_idx,
         seg_ids=seg_ids,
         lens=lens,
-        dims=_to_device(dims_np, device),
-        use_act=_to_device(use_act_np, device),
+        dims=_upload(runner, dims_np),
+        use_act=_upload(runner, use_act_np),
         num_reqs=num_reqs,
         finished=finished,
         out_dims=out_dims,

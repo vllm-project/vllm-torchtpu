@@ -5395,7 +5395,7 @@ class TPUModelRunner(GPUModelRunner):
                 num_scheduled_tokens_np,
                 num_tokens_padded,
                 padded_num_reqs,
-                self.device,
+                self,
                 last_token_idx=logits_indices,
             )
             if static_inputs is not None:
