@@ -7,9 +7,9 @@ channels, history 9 rows (kernel 4, dilation 3), 14 request rows, steps of
 
 - conv: ``short_conv`` flag off vs on, jitted: output and final window must
   agree bit for bit (signed zeros aside).
-- gate: ``ple_gate`` against the jnp form of the torch code compiled by XLA
-  (the stock graph's semantics): share of (token, stream) rows that differ and
-  the largest difference in bf16 steps, printed; bounded.
+- gate: ``ple_gate`` against the jnp form of the served graph compiled by XLA,
+  with its bf16 rounding points kept: share of (token, stream) rows that differ
+  and the largest difference in bf16 steps, printed; bounded.
 - time: one PLE apply (the two projections, gate and norms, conv, residual
   add) chained on device with the hidden state as carry; per-call time is the
   slope over 4, 12 and 24 chained calls (min of 5). Legs run A B B A (A =
@@ -193,8 +193,9 @@ def test_prefill_gate_near_stock_on_tpu(tokens):
         }
     print("PLEPF " + json.dumps(rec), flush=True)
     assert np.all(np.isfinite(np.asarray(got[0], np.float32)))
-    assert rec["gated"]["rows_differing"] < 0.3 and rec["gated"]["max_steps"] <= 64
-    assert rec["normed"]["max_steps"] <= 4
+    # Measured on tpu7x (jax 0.11.2, libtpu 0.0.50): 11% of rows, max 2 steps each.
+    assert rec["gated"]["rows_differing"] < 0.2 and rec["gated"]["max_steps"] <= 4
+    assert rec["normed"]["rows_differing"] < 0.2 and rec["normed"]["max_steps"] <= 4
 
 
 def _apply_inputs(name, seed=1):
