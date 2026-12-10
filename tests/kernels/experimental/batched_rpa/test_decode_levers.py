@@ -39,6 +39,7 @@ def _serve(**kw):
         dtype_q=jnp.bfloat16,
         dtype_kv=jnp.float8_e4m3fn,
         dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
     )
     base.update(kw)
     return configs.ServingConfigs(**base)
@@ -130,7 +131,7 @@ def test_base2_softmax_scales_the_unfolded_scores(
     p, _, m_next, l_next, _, _ = flash_attention.flash_attention_qk_softmax(
         0,
         q,
-        k,
+        jnp.swapaxes(k, -1, -2),
         jnp.full((1, rows, 128), -jnp.inf, jnp.float32),
         jnp.zeros((1, rows, 128), jnp.float32),
         jnp.zeros((1, 1), jnp.int32),

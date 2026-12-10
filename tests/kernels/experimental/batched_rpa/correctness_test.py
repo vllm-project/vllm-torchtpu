@@ -25,7 +25,7 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
-from tests.kernels.experimental.batched_rpa.rpa_test_utils import rpa_kernel_names
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import rpa_kernels
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     utils,
@@ -430,9 +430,10 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
                 "prefill_block_sizes": prefill_block_sizes,
             }
         else:
-            tile_kwargs = {"tuned_tiles": tuned_tiles}
+            options = {"tuned_tiles": tuned_tiles}
             if decode_batch_size is not None:
-                tile_kwargs["decode_batch_size"] = decode_batch_size
+                options["decode_batch_size"] = decode_batch_size
+            tile_kwargs = {"tile_options": configs.TileOptions(**options)}
         call_kwargs = dict(
             **kwargs,
             **tile_kwargs,
@@ -442,10 +443,13 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             mask_invalid_v=mask_invalid_v,
         )
         if expect_kernel_tiles or expect_decode_lanes is not None:
-            names = rpa_kernel_names(
-                lambda *a: wrapper.ragged_paged_attention(*a, **call_kwargs),
-                *rpa_args,
-            )
+            names = [
+                eqn.params["name"]
+                for eqn in rpa_kernels(
+                    lambda *a: wrapper.ragged_paged_attention(*a, **call_kwargs),
+                    *rpa_args,
+                )
+            ]
             for tiles in expect_kernel_tiles:
                 assert any(name.endswith(tiles) for name in names), (tiles, names)
             if expect_decode_lanes is not None:
@@ -1262,7 +1266,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         KV, SEQ_ALONG_LANE pages of 128): three 4-token decodes over contexts
         up to 4,100 tokens and a 300-token chunk. On TPU7x the two cases
         differ in their q sub-chunks only (decode bq_c 2 and 4, prefill 64
-        and 128; checked on CPU by test_batched_rpa_tile_rules.py). The
+        and 128; checked on CPU by test_tile_rules.py). The
         4096-token decode KV block, the prefill bq clamp and 4 decode lanes
         run in test_ragged_paged_attention_tuned_tiles_at_a_tp8_decode_shape."""
         self._test_ragged_paged_attention(
@@ -1302,7 +1306,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         """The wrapper's own tiles at one TP8 decode device's layer shape (4 q
         / 1 KV head of 256, fp8 KV, SEQ_ALONG_LANE pages of 128, MTP K=3):
         five 4-token decodes over contexts up to 5,000 tokens and a 300-token
-        chunk. On TPU7x (checked on CPU by test_batched_rpa_tile_rules.py) the
+        chunk. On TPU7x (checked on CPU by test_tile_rules.py) the
         default case runs decode tiles (4, 4, 3328, 8) and prefill tiles
         (1024, 64, 1024, 2); the tuned case reaches the 4096-token decode KV
         block of the 85% VMEM cap and clamps the prefill bq to the 512-token

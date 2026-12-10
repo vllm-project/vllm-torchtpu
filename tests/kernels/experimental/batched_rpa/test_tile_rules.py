@@ -21,20 +21,37 @@ Gemma-4-31B. With ``tuned_tiles`` the Qwen3.5 PD shapes get the tiles their
 deployments run.
 """
 
+import jax
 import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import pytest
+from jax._src import test_util as jtu
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
+    on_chip,
+    rpa_kernels,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 _HEAD = configs.KVLayout.HEAD_ALONG_SUBLANE
 _SEQ = configs.KVLayout.SEQ_ALONG_LANE
+# The device kinds `on_chip` takes, by pltpu.ChipVersion name.
+_DEVICE_KIND = {
+    "TPU_7X": "TPU7x",
+    "TPU_8I": "TPU8i",
+    "TPU_V5E": "TPU v5e",
+    "TPU_V5P": "TPU v5p",
+}
 
 
 @pytest.fixture(autouse=True)
-def tpu7x(monkeypatch):
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+def tpu7x(request):
+    if request.node.get_closest_marker("tpu_test"):
+        # On the TPU itself, not a stand-in chip.
+        yield
+        return
+    with on_chip("TPU7x"):
+        yield
 
 
 def _tiles(
@@ -51,7 +68,7 @@ def _tiles(
     sliding_window=None,
     serve_extra=None,
     q="bf16",
-    **kwargs,
+    **tile_options,
 ):
     model = configs.ModelConfigs(
         num_q_heads=num_q_heads,
@@ -84,7 +101,7 @@ def _tiles(
         # The wrapper's default VMEM limit: the chip's capacity.
         pltpu.get_tpu_info().vmem_capacity_bytes,
         decode_query_size=decode_query_size,
-        **kwargs,
+        tile_options=configs.TileOptions(**tile_options),
     )
     return (
         (decode.bq_sz, decode.bq_c_sz, decode.bkv_sz, decode.batch_size),
@@ -217,12 +234,11 @@ def test_other_models_keep_their_tiles(layer, decode, prefill):
         ),
     ],
 )
-def test_other_chips_keep_their_tiles(monkeypatch, chip, layer, decode, prefill):
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion[chip], 1)
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
+def test_other_chips_keep_their_tiles(chip, layer, decode, prefill):
     layer = dict(layer)
     args = layer.pop("args")
-    assert _tiles(*args, **layer) == (decode, prefill)
+    with on_chip(_DEVICE_KIND[chip]):
+        assert _tiles(*args, **layer) == (decode, prefill)
 
 
 def _qwen3_5(shape, **serve):
@@ -320,6 +336,99 @@ def test_tuned_tiles_at_the_qwen3_5_shapes(layer, decode, prefill):
     assert _tiles(*args, **layer) == (decode, prefill)
 
 
+def _qwen3_5_call(layer):
+    """The jitted wrapper's call at a _QWEN3_5 layer, and its abstract
+    arguments: bf16 queries and new K/V, the fp8 cache of every slot's pages,
+    k and v scales of 1, and a DCP pass's options on rank 0."""
+    layer = dict(layer)
+    q_heads, kv_heads, head_dim = layer.pop("args")
+    seqs, pages_per_seq, tokens = (
+        layer["num_seqs"],
+        layer["pages_per_seq"],
+        layer["tokens"],
+    )
+    kwargs = dict(layer.get("serve_extra") or {})
+    if "cp_group_size" in kwargs:
+        kwargs["cp_rank"] = jnp.zeros((1,), jnp.int32)
+    options = {k: layer[k] for k in ("tuned_tiles", "decode_batch_size") if k in layer}
+
+    def call(*args):
+        return wrapper.ragged_paged_attention(
+            *args,
+            sm_scale=head_dim**-0.5,
+            k_scale=1.0,
+            v_scale=1.0,
+            kv_layout=layer["layout"],
+            decode_query_size=layer["decode_query_size"],
+            tile_options=configs.TileOptions(**options),
+            **kwargs,
+        )
+
+    cache = wrapper.get_kv_cache_shape(
+        seqs * pages_per_seq,
+        128,
+        kv_heads,
+        head_dim,
+        jnp.float8_e4m3fn,
+        kv_layout=layer["layout"],
+    )
+    spec = jax.ShapeDtypeStruct
+    args = (
+        spec((tokens, q_heads, head_dim), jnp.bfloat16),
+        spec((tokens, kv_heads, head_dim), jnp.bfloat16),
+        spec((tokens, kv_heads, head_dim), jnp.bfloat16),
+        spec(cache, jnp.float8_e4m3fn),
+        spec((seqs,), jnp.int32),
+        spec((seqs * pages_per_seq,), jnp.int32),
+        spec((seqs + 1,), jnp.int32),
+        spec((3,), jnp.int32),
+    )
+    return call, args
+
+
+def _check_traced_tiles(call, args, decode, prefill):
+    """The RPA kernels the call traces carry the decode and prefill tiles
+    (their names hold the batch, bq and bkv; each kernel's metadata its
+    bq_c)."""
+    kernels = rpa_kernels(call, *args)
+    for symbol, (bq, bq_c, bkv, batch) in (
+        (configs.RpaCase.DECODE.symbol, decode),
+        (configs.RpaCase.MIXED.symbol, prefill),
+    ):
+        mine = [e for e in kernels if e.params["name"].startswith(f"RPA{symbol}-")]
+        assert len(mine) == 1, [e.params["name"] for e in kernels]
+        (eqn,) = mine
+        assert f"-b{batch}-q{bq}-k{bkv}" in eqn.params["name"], eqn.params["name"]
+        assert dict(eqn.params["metadata"])["block.bq_c_sz"] == bq_c, symbol
+
+
+@pytest.mark.parametrize("layer, decode, prefill", _QWEN3_5)
+def test_the_wrapper_traces_the_tuned_tiles_at_the_qwen3_5_shapes(
+    layer, decode, prefill
+):
+    """The jitted wrapper's own call at each Qwen3.5 shape traces its DECODE
+    and MIXED kernels with the tiles above: the call that
+    test_the_tuned_tiles_at_the_qwen3_5_shapes_compile compiles on TPU7x."""
+    _check_traced_tiles(*_qwen3_5_call(layer), decode, prefill)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("layer, decode, prefill", _QWEN3_5)
+def test_the_tuned_tiles_at_the_qwen3_5_shapes_compile(layer, decode, prefill):
+    """Compile-only, on one TPU7x device: Mosaic compiles each Qwen3.5 shape's
+    DECODE and MIXED kernels at their tuned tiles within the chip's VMEM, as
+    test_dcp_vmem.py does for a DCP prefill. Among them the DCP cached-token
+    pass's decode tile (4, 2, 2560, 8), whose q sub-chunk (2) is below its bq
+    (4), takes the tuned decode VMEM model's spilled-tile term."""
+    if not jtu.is_device_tpu_at_least(version=7):
+        pytest.skip("The tuned tiles are TPU7x's")
+    if pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X:
+        pytest.skip("The tuned tiles are TPU7x's")
+    call, args = _qwen3_5_call(layer)
+    _check_traced_tiles(call, args, decode, prefill)
+    jax.jit(call).lower(*args).compile()
+
+
 def _correctness_test_shape(kv):
     # The call of test_ragged_paged_attention_tuned_tiles in
     # experimental/batched_rpa/correctness_test.py: 32 q / 2 KV heads of 256,
@@ -336,15 +445,23 @@ def _correctness_test_shape(kv):
     )
 
 
-def test_a_packed_fp4_cache_takes_the_non_fp8_tuned_rules():
-    """A packed fp4 KV cache is one byte per element, like fp8, but the tuned
-    rules' fp8 branches need an fp8 cache: it takes the bf16 compute threshold
-    (prefill bq_c as without tuned_tiles) and the 75% decode cap. An fp8 cache
-    of the same shape gets the fp8 rules, whose tiles
-    test_the_tpu_tuned_tiles_test_runs_different_tiles checks."""
-    layer = _correctness_test_shape("fp4")
+@pytest.mark.parametrize(
+    "kv, layout",
+    [("fp4", _SEQ), ("bf16", _SEQ), ("fp8", _HEAD)],
+    ids=["packed-fp4", "bf16", "fp8-head-along-sublane"],
+)
+def test_the_tuned_tiles_refuse_any_cache_but_fp8_seq_along_lane(kv, layout):
+    """The tuned rules run on TPU only with an fp8 SEQ_ALONG_LANE KV cache.
+    Their decode VMEM model counts the compute tiles once, not per lane, for
+    any cache, and its tiles do not fit TPU7x VMEM with two KV heads in the
+    HEAD_ALONG_SUBLANE layout, so every other cache is refused, including a
+    packed fp4 cache (one byte per element, like fp8). Without tuned_tiles
+    the same layers keep the heuristic's tiles."""
+    layer = dict(_correctness_test_shape(kv), layout=layout)
     args = layer.pop("args")
-    assert _tiles(*args, **layer) == ((4, 2, 1536, 8), (256, 64, 256, 1))
+    with pytest.raises(NotImplementedError, match="fp8 SEQ_ALONG_LANE"):
+        _tiles(*args, **layer)
+    _tiles(*args, **{**layer, "tuned_tiles": False})
 
 
 def test_the_tpu_tuned_tiles_test_runs_different_tiles():
@@ -369,20 +486,17 @@ def test_the_tpu_tuned_tiles_test_runs_different_tiles():
         ("TPU_V5P", (4, 2, 3072, 8), (128, 16, 1024, 2)),
     ],
 )
-def test_a_chip_without_fp8_compute_keeps_the_bf16_threshold(
-    monkeypatch, chip, decode, prefill
-):
+def test_a_chip_without_fp8_compute_keeps_the_bf16_threshold(chip, decode, prefill):
     """The tuned rules' fp8 threshold for an fp8 KV cache scales the bf16 one by
     the chip's fp8/bf16 throughput. A chip without fp8 compute
     (fp8_ops_per_second == 0) keeps the bf16 threshold: with a ratio of 0 the
     threshold would be 0 and every q tile would split into the smallest
     sub-chunks (prefill bq_c 2)."""
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion[chip], 1)
-    assert info.fp8_ops_per_second == 0
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     layer = _qwen3_5("tp8-decode")
     args = layer.pop("args")
-    assert _tiles(*args, **layer) == (decode, prefill)
+    with on_chip(_DEVICE_KIND[chip]):
+        assert pltpu.get_tpu_info().fp8_ops_per_second == 0
+        assert _tiles(*args, **layer) == (decode, prefill)
 
 
 def _tp8_decode_test_shape(**kwargs):

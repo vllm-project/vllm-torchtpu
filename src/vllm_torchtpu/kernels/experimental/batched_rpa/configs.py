@@ -62,6 +62,36 @@ class BlockSizes:
 
 
 @dataclasses.dataclass(frozen=True)
+class TileOptions:
+    """The options `wrapper.calculate_block_sizes` picks the default tiles with.
+
+    `wrapper.ragged_paged_attention` and `wrapper.schedule_capacity` take the
+    same object, so a check planned with schedule_capacity uses the tiles the
+    kernel runs when it is given the kernel's options.
+
+    Attributes:
+        decode_batch_size: The most sequences one decode step works on
+            concurrently (the decode lanes); 8, the default, was chosen
+            experimentally.
+        tuned_tiles: Apply the tile rules tuned with this kernel (see
+            `wrapper.calculate_block_sizes`). They need an fp8 SEQ_ALONG_LANE
+            KV cache. Off by default.
+    """
+
+    decode_batch_size: int = 8
+    tuned_tiles: bool = False
+
+    def __post_init__(self):
+        if self.decode_batch_size < 1:
+            raise ValueError(
+                f"decode_batch_size must be at least 1, got {self.decode_batch_size}."
+            )
+
+
+DEFAULT_TILE_OPTIONS = TileOptions()
+
+
+@dataclasses.dataclass(frozen=True)
 class ModelConfigs:
     """Model config that will always stay constant.
 
@@ -166,9 +196,6 @@ class Fp8Operand(enum.StrEnum):
 
     - OFF: the matmul runs on dequantized K / V, as without native fp8.
     - ROW: one dynamic scale per row of the operand.
-    - SPLIT: ROW, with the rounding residual quantized as a second fp8 half
-      stacked under the first along the matmul rows: about bf16 accuracy for
-      twice the LHS rows. DECODE only.
     - STATIC: a fixed scale: q is cast as is (after q_norm and RoPE it sits
       well inside the e4m3 range), the softmax weights are cast times
       `flash_attention.P_SCALE`, which the division by l removes.
@@ -178,13 +205,11 @@ class Fp8Operand(enum.StrEnum):
 
     OFF = enum.auto()
     ROW = enum.auto()
-    SPLIT = enum.auto()
     STATIC = enum.auto()
 
 
 _FP8_OPERAND_SUFFIX = {
     Fp8Operand.ROW: "",
-    Fp8Operand.SPLIT: "2",
     Fp8Operand.STATIC: "s",
 }
 
@@ -195,19 +220,27 @@ class NativeFp8:
 
     `qk` casts q and `pv` the softmax weights to the KV dtype, each as its
     `Fp8Operand` says: with one scale per row (q per (token, head) row, the
-    weights per row) for ROW and SPLIT, or with a fixed scale for STATIC.
-    Every operand OFF (the default) is the dequantizing kernel.
+    weights per row) for ROW, or with a fixed scale for STATIC. Every operand
+    OFF (the default) is the dequantizing kernel. Each operand is converted
+    to an `Fp8Operand`, so a string names its member ("off", "row",
+    "static") and anything else raises.
     """
 
     qk: Fp8Operand = Fp8Operand.OFF
     pv: Fp8Operand = Fp8Operand.OFF
 
+    def __post_init__(self):
+        # The kernel and any() compare operands by identity: a str equal to a
+        # member must become that member.
+        object.__setattr__(self, "qk", Fp8Operand(self.qk))
+        object.__setattr__(self, "pv", Fp8Operand(self.pv))
+
     def any(self) -> bool:
         return self.qk is not Fp8Operand.OFF or self.pv is not Fp8Operand.OFF
 
     def __str__(self) -> str:
-        """Short form for logs: "qk" / "pv" with "2" for SPLIT and "s" for
-        STATIC (e.g. "pvs", "qk2pv2"), "off" when no operand is on."""
+        """Short form for logs: "qk" / "pv", with "s" for STATIC (e.g. "pvs",
+        "qkpv"), "off" when no operand is on."""
         parts = [
             name + _FP8_OPERAND_SUFFIX[op]
             for name, op in (("qk", self.qk), ("pv", self.pv))
@@ -257,7 +290,7 @@ class ServingConfigs:
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
     # Native fp8 matmuls of the DECODE kernel, and of the PREFILL and MIXED
-    # kernels (no SPLIT operands there).
+    # kernels.
     native_fp8: NativeFp8 = NATIVE_FP8_OFF
     native_fp8_prefill: NativeFp8 = NATIVE_FP8_OFF
     # Run the DECODE softmax in base 2: log2(e) is folded into the score
@@ -272,14 +305,6 @@ class ServingConfigs:
     decode_exp2: bool = False
 
     def __post_init__(self):
-        if Fp8Operand.SPLIT in (self.native_fp8.qk, self.native_fp8.pv) and (
-            jnp.dtype(self.dtype_kv) == jnp.dtype(jnp.float8_e5m2)
-        ):
-            raise ValueError(
-                f"native_fp8={self.native_fp8} with an fp8_e5m2 KV cache: e5m2 "
-                "keeps 2 mantissa bits, so a SPLIT operand's residual half can "
-                "overflow to inf; use ROW, or an fp8_e4m3 KV cache."
-            )
         if self.mask_invalid_v is None:
             object.__setattr__(
                 self,
@@ -314,15 +339,19 @@ class ServingConfigs:
                 f"{name}.qk with a static q scale: the q-scale path already "
                 "casts q to the KV dtype; pass one or the other."
             )
-        if name == "native_fp8_prefill" and Fp8Operand.SPLIT in (modes.qk, modes.pv):
-            raise ValueError(
-                f"{name}={modes}: SPLIT operands are DECODE only; use ROW or STATIC."
+        # No TPU test runs a native matmul on the HEAD_ALONG_SUBLANE layout's
+        # dots or with per-token KV scales (whose V scales would also multiply
+        # a STATIC PV's weights before the cast).
+        if self.kv_layout != KVLayout.SEQ_ALONG_LANE:
+            raise NotImplementedError(
+                f"{name}={modes} with a {self.kv_layout.name} KV cache: native "
+                "fp8 is tested on TPU with a SEQ_ALONG_LANE cache only; use that "
+                f"layout or leave {name} off."
             )
-        if modes.pv is Fp8Operand.STATIC and self.per_token_scale:
-            raise ValueError(
-                f"{name}.pv STATIC with per-token V scales: the scales multiply "
-                "the softmax weights before the cast and can leave the fp8 "
-                "range; use ROW."
+        if self.per_token_scale:
+            raise NotImplementedError(
+                f"{name}={modes} with per-token KV scales: native fp8 is tested "
+                f"on TPU with static scales only; leave {name} off."
             )
 
     @property

@@ -844,8 +844,9 @@ def test_the_check_takes_the_layers_tuned_tiles_and_decode_lanes(monkeypatch):
     for mode in ("decode", "mixed"):
         assert capacity[mode] == rpa_batched.schedule_capacity(
             mode=rpa_batched.configs.RpaCase[mode.upper()],
-            tuned_tiles=True,
-            decode_batch_size=4,
+            tile_options=rpa_batched.configs.TileOptions(
+                decode_batch_size=4, tuned_tiles=True
+            ),
             total_q_tokens=1024,
             **shape,
         )
@@ -890,10 +891,15 @@ def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
     sized = []
 
     def schedule_capacity(
-        *, mode, tuned_tiles=False, decode_batch_size=8, total_q_tokens=0, **kwargs
+        *,
+        mode,
+        tile_options=rpa_batched.configs.DEFAULT_TILE_OPTIONS,
+        total_q_tokens=0,
+        **kwargs,
     ):
-        sized.append((mode.name, tuned_tiles, decode_batch_size, total_q_tokens))
-        return (1000, 256, 512) if tuned_tiles else (2000, 512, 256)
+        tuned, lanes = tile_options.tuned_tiles, tile_options.decode_batch_size
+        sized.append((mode.name, tuned, lanes, total_q_tokens))
+        return (1000, 256, 512) if tuned else (2000, 512, 256)
 
     monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
     runner = _capacity_runner()
@@ -932,10 +938,12 @@ def test_a_step_is_counted_against_each_layers_own_plan(monkeypatch):
         lambda _config, _layer_type: impls,
     )
 
-    def schedule_capacity(*, mode, tuned_tiles=False, **kwargs):
+    def schedule_capacity(
+        *, mode, tile_options=rpa_batched.configs.DEFAULT_TILE_OPTIONS, **kwargs
+    ):
         if mode.name == "DECODE":
             return (100, 1, 768)
-        return (7, 512 if tuned_tiles else 768, 768)
+        return (7, 512 if tile_options.tuned_tiles else 768, 768)
 
     monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
     runner = _capacity_runner()
