@@ -11,10 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral-Medium-3.5-128B is served by vLLM's Mistral3ForConditionalGeneration:
-registration, the released checkpoint's tensor names (FP8 scales included), YaRN
-RoPE and the TP8 plan, on CPU."""
+"""Mistral 3 checkpoints are served by vLLM's own classes: for
+Mistral-Medium-3.5-128B (Hugging Face format) the registration, the released
+checkpoint's tensor names (FP8 scales included), YaRN RoPE and the TP8 plan; for
+Ministral-3-14B-Instruct-2512 (Mistral format) the Llama 4 attention scaling and
+its plan, on CPU."""
 
+import copy
 import json
 import math
 from pathlib import Path
@@ -37,6 +40,7 @@ from vllm.model_executor.layers.rotary_embedding.yarn_scaling_rope import (
 )
 from vllm.model_executor.models import ModelRegistry, llama, mistral, mistral3
 from vllm.platforms import current_platform
+from vllm.transformers_utils.configs.mistral import adapt_config_dict
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.models import register_model_directories
@@ -113,9 +117,17 @@ def test_tp8_plan_divides_released_shapes(field):
     assert RELEASED_TEXT_CONFIG[field] % PLANS["tp8"]["tp"] == 0
 
 
-def test_tp8_plan_matches_its_snapshot():
-    snapshot = Path(plans_module.__file__).parent / "validation/plan_snapshots/tp8.json"
-    assert json.loads(snapshot.read_text()) == {"plan": "tp8", **PLANS["tp8"]}
+SNAPSHOTS = Path(plans_module.__file__).parent / "validation/plan_snapshots"
+
+
+def test_every_plan_has_a_snapshot():
+    assert {p.stem for p in SNAPSHOTS.glob("*.json")} == set(PLANS)
+
+
+@pytest.mark.parametrize("name", sorted(PLANS))
+def test_plan_matches_its_snapshot(name):
+    snapshot = json.loads((SNAPSHOTS / f"{name}.json").read_text())
+    assert snapshot == {"plan": name, **PLANS[name]}
 
 
 def _checkpoint_text_names(num_layers: int) -> list[str]:
@@ -169,10 +181,8 @@ def test_released_yarn_rope(monkeypatch):
     torch.testing.assert_close(sin, torch.zeros_like(sin))
 
 
-@pytest.fixture
-def tiny_text_model(monkeypatch, request):
-    """vLLM's text model for the checkpoint (MistralForCausalLM) at TINY shapes
-    with the released YaRN parameters, built on CPU without quantization."""
+def _build_text_model(monkeypatch, request, config):
+    """vLLM's MistralForCausalLM for `config`, built on CPU without quantization."""
     monkeypatch.setattr(current_platform, "device_name", "cpu")
     monkeypatch.setattr(current_platform, "device_type", "cpu")
     request.getfixturevalue("dist_ctx")
@@ -180,7 +190,6 @@ def tiny_text_model(monkeypatch, request):
     monkeypatch.setattr(
         parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
     )
-    config = _text_config(**TINY, rope_parameters=TINY_ROPE)
     vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     vllm_config.model_config = SimpleNamespace(
         hf_config=config, hf_text_config=config, max_model_len=256, dtype=BF16,
@@ -190,6 +199,14 @@ def tiny_text_model(monkeypatch, request):
     with set_current_vllm_config(vllm_config), set_default_torch_dtype(BF16):
         model = mistral.MistralForCausalLM(vllm_config=vllm_config)
     return model, config, vllm_config
+
+
+@pytest.fixture
+def tiny_text_model(monkeypatch, request):
+    """vLLM's text model for the checkpoint (MistralForCausalLM) at TINY shapes
+    with the released YaRN parameters."""
+    config = _text_config(**TINY, rope_parameters=TINY_ROPE)
+    return _build_text_model(monkeypatch, request, config)
 
 
 def test_text_checkpoint_names_load_into_every_parameter(tiny_text_model):
@@ -229,3 +246,55 @@ def test_text_model_uses_released_yarn_and_no_llama4_scaling(tiny_text_model):
     assert isinstance(attn.rotary_emb, YaRNScalingRotaryEmbedding)
     assert attn.rotary_emb.mscale == pytest.approx(0.1 * math.log(64.0) + 1.0)
     assert not attn.do_llama_4_scaling
+
+
+# The text fields of mistralai/Ministral-3-14B-Instruct-2512's params.json; its
+# config.json keeps the same Llama 4 scaling as rope_parameters.llama_4_scaling_beta.
+# adapt_config_dict pops the nested yarn dict, so every call takes a deep copy.
+MINISTRAL_14B_PARAMS = dict(
+    dim=5120, n_layers=40, head_dim=128, hidden_dim=16384, n_heads=32, n_kv_heads=8,
+    rope_theta=1000000000.0, norm_eps=1e-05, vocab_size=131072, tied_embeddings=False,
+    max_position_embeddings=262144,
+    llama_4_scaling={"original_max_position_embeddings": 16384, "beta": 0.1},
+    yarn={"original_max_position_embeddings": 16384, "factor": 16, "apply_scale": False,
+          "beta": 32, "alpha": 1},
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("field", ["n_heads", "n_kv_heads", "hidden_dim", "vocab_size"])
+def test_ministral_14b_plan_divides_released_shapes(field):
+    assert MINISTRAL_14B_PARAMS[field] % PLANS["tp8_kv_fp8"]["tp"] == 0
+
+
+def test_llama4_scaling_needs_the_mistral_format():
+    """Only vLLM's params.json parser sets the `llama_4_scaling` attribute that
+    MistralAttention reads; the Hugging Face config keeps it in rope_parameters.
+    If this starts failing after a vLLM or transformers bump, revisit the
+    Mistral-format requirement (README, variant, benchmark config) rather than
+    deleting the test."""
+    config = adapt_config_dict(copy.deepcopy(MINISTRAL_14B_PARAMS), defaults={})
+    assert config.llama_4_scaling == {
+        "original_max_position_embeddings": 16384,
+        "beta": 0.1,
+    }
+    hf = _text_config(
+        rope_parameters={
+            **RELEASED_TEXT_CONFIG["rope_parameters"],
+            "llama_4_scaling_beta": 0.1,
+        }
+    )
+    assert getattr(hf, "llama_4_scaling", None) is None
+
+
+def test_mistral_format_text_model_applies_llama4_scaling(monkeypatch, request):
+    tiny = dict(dim=64, n_layers=2, head_dim=16, hidden_dim=96, n_heads=4, n_kv_heads=2,
+                vocab_size=64)  # fmt: skip
+    config = adapt_config_dict(
+        {**copy.deepcopy(MINISTRAL_14B_PARAMS), **tiny}, defaults={}
+    )
+    model, _, _ = _build_text_model(monkeypatch, request, config)
+    attn = model.model.layers[0].self_attn
+    assert attn.do_llama_4_scaling
+    scale = attn._get_llama_4_attn_scale(torch.tensor([0.0, 16383.0, 16384.0, 49152.0]))
+    expected = [1.0, 1.0, 1.0 + 0.1 * math.log(2.0), 1.0 + 0.1 * math.log(4.0)]
+    torch.testing.assert_close(scale.squeeze(-1), torch.tensor(expected))

@@ -18,4 +18,10 @@ VARIANTS = {
         "description": "the checkpoint as published (HF format, static per-tensor FP8 "
         "linears requantized per channel at load), text only"
     },
+    "mistral_format": {
+        "description": "the checkpoint's Mistral-format files (params.json, "
+        "consolidated.safetensors, tekken.json), which carry the Llama 4 attention "
+        "scaling; static per-tensor FP8 linears requantized per channel at load, "
+        "text only"
+    },
 }
