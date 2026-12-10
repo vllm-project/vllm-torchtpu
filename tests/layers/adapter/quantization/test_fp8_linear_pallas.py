@@ -16,19 +16,32 @@ padding, the routing of `apply`, the call of the kernel for at most 16 rows, and
 the XLA path for more rows (XLA on the stored weight). The kernel itself is tested
 in tests/kernels/test_fp8_skinny_matmul.py.
 
-Only `test_small_rows_call_the_kernel` runs the Mosaic kernel, so only it is marked
-`tpu_test`. The other tests run in the CPU lane."""
+Only `test_small_rows_call_the_kernel` and `test_torch_op_matches_jax` run the
+Mosaic kernel, so only they are marked `tpu_test`. The other tests run in the CPU
+lane."""
+
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from vllm.distributed import parallel_state
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
-from vllm_torchtpu.layers.adapter.linear_common import _fp8_linear_pallas_jax
+from vllm_torchtpu.layers.adapter.linear_common import (
+    FP8_PALLAS_N_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+    _fp8_linear_pallas_jax,
+    quantized_matmul_pallas,
+)
 from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+from vllm_torchtpu.layers.adapter.quantization.online_fp8 import attach_online_fp8
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 # A list of three sites, used by the selection tests.
 THREE_SITES = "fused_qkv_a_proj,q_b_proj,self_attn.o_proj"
@@ -69,6 +82,12 @@ def test_site_selection_custom_list(monkeypatch):
     assert not fp8_mod._fp8_linear_pallas_selected("a.self_attn.o_proj")
     monkeypatch.setenv("TPU_FP8_LINEAR_PALLAS_SITES", "mlp.gate_up_proj")
     assert fp8_mod._fp8_linear_pallas_selected("model.layers.0.mlp.gate_up_proj")
+
+
+def test_sites_reach_remote_workers():
+    """Each worker reads the setting in its post-load hook, so the platform passes
+    it to remote workers."""
+    assert "TPU_FP8_LINEAR_PALLAS_SITES" in TpuPlatform.additional_env_vars
 
 
 def test_padded_n():
@@ -146,22 +165,10 @@ def test_fallback_path_reads_the_original_weight(monkeypatch, k, n, m):
 def test_post_load_hook_selects_and_pads(monkeypatch, n_out, copy):
     """End to end through vLLM's post-load pass (online FP8 on a BF16 checkpoint, as
     tests/layers/adapter/quantization/test_online_fp8.py does): a selected layer is
-    marked, a non-lane-multiple width gets the padded kernel copy, the original
-    weight keeps the incumbent's flipped layout, and a second pass is idempotent."""
-    from types import SimpleNamespace
-
-    from vllm.distributed import parallel_state
-    from vllm.model_executor.layers.linear import ReplicatedLinear
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
-    from vllm_torchtpu.layers.adapter.linear_common import (
-        FP8_PALLAS_N_ATTR,
-        WEIGHT_FLIPPED_ATTR,
-    )
-    from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
-        attach_online_fp8,
-    )
-
+    marked, a non-lane-multiple width gets the padded kernel copy, and the original
+    weight keeps the incumbent's flipped layout. A second pass changes nothing,
+    because online FP8 returns before the reload branch.
+    `test_reload_rebuilds_the_padded_copy` covers that branch."""
     monkeypatch.setattr(
         parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
     )
@@ -253,6 +260,65 @@ def test_post_load_hook_selects_and_pads(monkeypatch, n_out, copy):
     assert sorted(before) == sorted(after)
     for n, p in before.items():
         assert torch.equal(p.view(torch.uint8), after[n].detach().view(torch.uint8))
+
+
+def test_reload_rebuilds_the_padded_copy(monkeypatch):
+    """A reload of an FP8-serialized checkpoint writes new bytes into the flipped
+    weight and runs the post-load hook again. The hook must rebuild the padded
+    kernel copy from the new bytes, or calls of at most 16 rows would read the old
+    weight."""
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
+    )
+    monkeypatch.setenv("TPU_FP8_LINEAR_PALLAS_SITES", "proj")
+    monkeypatch.setitem(fp8_skinny.TUNED, (32, 128), ("n", 128, 1))
+    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: True)
+    config = fp8_mod.VllmFp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=None,
+    )
+    config.is_channel_quant = True
+    layer = ReplicatedLinear(
+        32,
+        16,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=config,
+        prefix="proj",
+        disable_tp=True,
+    )
+    assert isinstance(layer.quant_method, fp8_mod.VllmFp8LinearMethodTPU)
+    g = torch.Generator().manual_seed(0)
+    # Checkpoint layout: weight [n_out, n_in], scale [n_out, 1].
+    layer.weight.data.copy_(
+        (torch.randn(16, 32, generator=g) * 10).to(torch.float8_e4m3fn)
+    )
+    layer.weight_scale.data.copy_(torch.rand(16, 1, generator=g) + 0.5)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert getattr(layer, WEIGHT_FLIPPED_ATTR) and layer.weight.shape == (32, 16)
+    assert getattr(layer, FP8_PALLAS_N_ATTR) == 16
+    assert layer.weight_pallas.shape == (32, 128)
+    old_bytes = layer.weight_pallas.view(torch.uint8).clone()
+
+    new = (torch.randn(32, 16, generator=g) * 10).to(torch.float8_e4m3fn)
+    layer.weight.data.copy_(new)
+    layer.quant_method.process_weights_after_loading(layer)
+    raw = layer.weight_pallas.view(torch.uint8)
+    assert not torch.equal(raw, old_bytes)
+    assert raw.shape == (32, 128)
+    assert torch.equal(raw[:, :16], new.view(torch.uint8))
+    assert torch.all(raw[:, 16:] == 0)
+
+
+def test_refusal_keep_vllm_layout():
+    """A layer that keeps vLLM's [n_out, n_in] weight layout is refused before any
+    shape check, because the kernel reads a K-major weight."""
+    layer = _fp8_layer(64, 200)
+    reason = fp8_mod._fp8_linear_pallas_refusal(
+        True, layer.weight, layer.weight_scale, 64, 200
+    )
+    assert reason is not None and "[n_out, n_in]" in reason
 
 
 class _Recorder:
@@ -377,3 +443,59 @@ def test_small_rows_call_the_kernel(k, n, m):
     np.testing.assert_array_equal(
         np.asarray(y, np.float32), np.asarray(want, np.float32)
     )
+
+
+def _to_tpu(a: jax.Array) -> torch.Tensor:
+    """Copies a JAX array to a torch tensor on the TPU with the same bytes."""
+    a = np.array(a)
+    if a.dtype == jnp.float8_e4m3fn:
+        return torch.from_numpy(a.view(np.uint8)).view(torch.float8_e4m3fn).to("tpu")
+    return torch.from_numpy(a).to("tpu")
+
+
+# (k, logical n) of two fp8_skinny.TUNED shapes: 2624 has a padded kernel copy,
+# 6144 has none.
+OP_SHAPES = [(6144, 2624), (1024, 6144)]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("k,n", OP_SHAPES)
+@pytest.mark.parametrize("rows", [4, 32])
+def test_torch_op_matches_jax(k, n, rows, compiled):
+    """`quantized_matmul_pallas` on a 3-D activation `[2, rows / 2, k]` gives bit
+    for bit `_fp8_linear_pallas_jax` on the flattened `[rows, k]` input.
+
+    This runs the registered torch op: the unpadded op with three arguments, the
+    padded op with five. The compiled case traces it with
+    `torch.compile(fullgraph=True)`, so the reshape back to 3-D runs on the fake's
+    output shape. At 4 rows the kernel runs; at 32 rows XLA runs.
+    """
+    rng = np.random.default_rng(k + n + rows)
+    x32 = rng.standard_normal((2, rows // 2, k), dtype=np.float32)
+    w = np.clip(rng.standard_normal((k, n)) * 50, -448, 448)
+    w = jnp.asarray(w, jnp.float8_e4m3fn)
+    s = jnp.asarray(rng.random(n) + 0.5, jnp.float32)
+    n_pad = fp8_skinny.padded_n(n)
+    if n_pad == n:
+        args, wk, sk = (w, s), w, s
+    else:
+        wk = jnp.pad(w.astype(jnp.float32), ((0, 0), (0, n_pad - n)))
+        wk = wk.astype(jnp.float8_e4m3fn)
+        sk = jnp.pad(s, (0, n_pad - n), constant_values=1.0)
+        args = (w, s, wk, sk)
+    x_flat = jnp.asarray(x32.reshape(rows, k), jnp.bfloat16)
+    # Control: the kernel takes the call at 4 rows and not at 32 rows.
+    assert bool(fp8_skinny.supports(x_flat, wk, sk)) == (rows <= 16)
+    want = np.asarray(jax.jit(_fp8_linear_pallas_jax)(x_flat, *args), np.float32)
+
+    x = torch.from_numpy(x32).to(torch.bfloat16).to("tpu")
+    targs = [_to_tpu(a) for a in args]
+    # An eager call builds the op outside Dynamo: building takes a Lock.
+    got = quantized_matmul_pallas(x, *targs)
+    if compiled:
+        torch._dynamo.reset()
+        fn = torch.compile(quantized_matmul_pallas, backend="eager", fullgraph=True)
+        got = fn(x, *targs)
+    assert got.shape == (2, rows // 2, n) and got.dtype == torch.bfloat16
+    np.testing.assert_array_equal(got.cpu().float().numpy().reshape(rows, n), want)
