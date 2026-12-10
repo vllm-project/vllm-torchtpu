@@ -10,6 +10,7 @@ slice in its own geometry.
 
 import importlib.util
 import math
+import os
 import pathlib
 
 import numpy as np
@@ -675,6 +676,9 @@ def test_draft_kv_refuses_a_pcp_or_merged_key_producer(monkeypatch, env):
     staged decode also takes PCP and merged-key producers, so the combination
     must fail when the decode is built."""
     pkg = pytest.importorskip("vllm_torchtpu.models.vllm.qwen4_exp.pd_staging")
+    if "QWEN4_EXP_PD_PRODUCER_MERGED" in env and os.environ.get("Q38_FORM", "") == "b1":
+        pytest.skip("the b1 form lands F2 draft KV from a merged-key producer "
+                    "(test_qwen4_exp_hitblock_route_b1.py)")
     monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV", "1")
     for key, value in env.items():
         monkeypatch.setenv(key, value)

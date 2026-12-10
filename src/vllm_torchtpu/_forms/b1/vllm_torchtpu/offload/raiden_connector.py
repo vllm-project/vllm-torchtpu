@@ -267,6 +267,23 @@ def _cgroup_memory(
     return {"current": None, "peak": None, "max": None, "source": "none"}
 
 
+def _merged_pool_layout(vllm_config):
+    """The Qwen4Exp pool layout when it merges compressed keys into the main-KV
+    carriers (QWEN4_EXP_MERGE_COMPRESSED_K), else None."""
+    from vllm_torchtpu.models.vllm.qwen4_exp.offload import is_qwen4_exp
+
+    if vllm_config is None or not is_qwen4_exp(vllm_config):
+        return None
+    from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import (
+        merge_compressed_k_enabled,
+        pooled_cache_specs,
+    )
+
+    if not merge_compressed_k_enabled():
+        return None
+    return pooled_cache_specs(vllm_config)[0]
+
+
 def _planned_region_storages(
     kv_cache_config: KVCacheConfig,
     kv_caches: Mapping[str, torch.Tensor | list[torch.Tensor]],
@@ -1534,18 +1551,29 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 f"plans {expected}"
             )
 
+        # Merged compressed keys (QWEN4_EXP_MERGE_COMPRESSED_K): every carrier
+        # holds its keys region after the scheduler's pages, so it has
+        # `rows` > num_blocks whole pages; the views span all of them.
+        rows = num_blocks
+        merged = _merged_pool_layout(getattr(self, "_vllm_config", None))
+        if merged is not None:
+            rows = num_blocks + merged.compressed_region_pages(num_blocks)
         pool_tensors: list[CanonicalKVCacheTensor] = []
         for storage, device in pool_storages.values():
             storage_bytes = storage.nbytes()
-            assert storage_bytes % num_blocks == 0, (
+            assert storage_bytes % rows == 0, (
                 "KV pool storage must hold whole scheduler blocks: "
-                f"storage_bytes={storage_bytes}, num_blocks={num_blocks}"
+                f"storage_bytes={storage_bytes}, num_blocks={num_blocks}, rows={rows}"
             )
-            page_size_bytes = storage_bytes // num_blocks
+            page_size_bytes = storage_bytes // rows
+            assert merged is None or page_size_bytes == merged.page_bytes, (
+                page_size_bytes,
+                merged.page_bytes,
+            )
             int8_view = (
                 torch.empty(0, dtype=torch.int8, device=device)
                 .set_(storage)
-                .view(num_blocks, page_size_bytes)
+                .view(rows, page_size_bytes)
             )
             pool_tensors.append(
                 CanonicalKVCacheTensor(
