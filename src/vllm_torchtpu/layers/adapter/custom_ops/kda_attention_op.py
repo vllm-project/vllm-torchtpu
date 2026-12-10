@@ -152,6 +152,125 @@ def _check_kda_abi(
     return num_tokens, num_sequences, num_heads, head_dim, head_v_dim
 
 
+def _run_fused_kda(
+    mixed_qkv: jax.Array,  # [T, H * (2 * D + V)], pre-convolution
+    raw_gate: jax.Array,  # [T, H * D]
+    beta: jax.Array,  # [T, H]
+    output_gate: jax.Array,  # [T, H * V]
+    states: jax.Array | tuple[jax.Array, jax.Array],
+    conv_weight: jax.Array,  # [kernel_size, ...], channels in qkv order
+    a_log: jax.Array,  # [H]
+    dt_bias: jax.Array,  # [H * D]
+    norm_weight: jax.Array,  # [V]
+    query_start_loc: jax.Array,  # [N + 1]
+    state_indices: jax.Array,  # [N]
+    seq_lens: jax.Array,  # [N]
+    distribution: jax.Array,  # [3] int32: [decode_end, _, mixed_end]
+    window_distribution: jax.Array | None,
+    slot_read_offsets: jax.Array | None,
+    *,
+    num_heads: int,
+    head_dim: int,
+    head_v_dim: int,
+    lower_bound: float | None,
+    eps: float,
+    num_spec_tokens: int,
+    beta_scale: float,
+    **kernel_kwargs,
+) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+    """Runs the fused conv1d + GDN v3 KDA kernel and the output gate.
+
+    `states` is either the dense `(conv, recurrent)` pair or the unified pool
+    (`is_shared`); `kernel_kwargs` carries the pool-only kernel arguments
+    (state dtypes). Speculative decoding invokes the kernel's batched and
+    per-sequence programs separately so empty verify windows and empty
+    prefill segments do not touch state. Returns `(output, new_states)` with
+    `new_states` shaped like `states`.
+    """
+    num_tokens = mixed_qkv.shape[0]
+    kernel_size = conv_weight.shape[0]
+    if window_distribution is None:
+        window_distribution = distribution
+
+    # `mixed_qkv` and `conv_weight` lay their channels out as
+    # (q: H * D, k: H * D, v: H * V) in row-major order, which is exactly
+    # the flat `dim` axis the fused kernel indexes -- the reshapes are
+    # free. The dense `conv_state` cache is declared in the kernel's
+    # (K - 1, 1, dim) slot layout so it is read in place; the gather/scatter
+    # pooled path hands in its gathered slots flat.
+    # The kernel wants the weight transposed to [dim, 1, kernel_size].
+    conv_weight_flat = conv_weight.reshape(kernel_size, -1)
+    conv_weight_flat = jnp.transpose(conv_weight_flat, (1, 0))[:, None]
+    read_offsets = None
+    if num_spec_tokens > 0:
+        if slot_read_offsets is None:
+            raise ValueError("slot_read_offsets are required for KDA verify")
+        read_offsets = slot_read_offsets[state_indices]
+
+    def run_kernel(states_in, *, batched_only=False, prefill_only=False):
+        return gdn_wrapper.fused_conv1d_gdn(
+            qkv=mixed_qkv,
+            # Raw: the kernel applies sigmoid to `b` and the gate activation
+            # to `a` itself.
+            b=beta,
+            a=raw_gate,
+            states=states_in,
+            conv_weight=conv_weight_flat,
+            # Kimi's short convolution is bias-free.
+            conv_bias=None,
+            a_log=a_log,
+            # Per-channel under KDA, and Mosaic rejects the flat form.
+            dt_bias=dt_bias.reshape(num_heads, head_dim),
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            # The batched segment contains both ordinary one-token decodes and
+            # K+1 target-verify windows.  Ragged query lengths distinguish the
+            # two while the recurrent kernel uses one static window shape.
+            distribution=window_distribution,
+            seq_lens=seq_lens,
+            read_offsets=read_offsets,
+            n_kq=num_heads,
+            n_v=num_heads,
+            d_k=head_dim,
+            d_v=head_v_dim,
+            kernel_size=kernel_size,
+            attention_mode=gdn_config.AttentionMode.KDA,
+            gate_lower_bound=lower_bound,
+            beta_scale=beta_scale,
+            num_spec_tokens=num_spec_tokens,
+            batched_only=batched_only,
+            prefill_only=prefill_only,
+            **kernel_kwargs,
+        )
+
+    if num_spec_tokens > 0:
+        window_end = window_distribution[0]
+        empty_out = jnp.zeros((num_tokens, num_heads * head_v_dim), mixed_qkv.dtype)
+        verify_states, verify_out = _guard_kda_verify_window(
+            window_end,
+            lambda: run_kernel(states, batched_only=True),
+            lambda: (states, empty_out),
+        )
+        first_prefill_token = query_start_loc[window_end]
+        total_tokens = jnp.minimum(query_start_loc[-1], num_tokens)
+        new_states, prefill_out = jax.lax.cond(
+            first_prefill_token < total_tokens,
+            lambda: run_kernel(verify_states, prefill_only=True),
+            lambda: (verify_states, empty_out),
+        )
+        out = jnp.where(
+            (jnp.arange(num_tokens) < first_prefill_token)[:, None],
+            verify_out,
+            prefill_out,
+        )
+    else:
+        new_states, out = run_kernel(states)
+
+    output = out.reshape(num_tokens, num_heads, head_v_dim)
+    output = _gated_output_norm(output, output_gate, norm_weight, eps, mixed_qkv.dtype)
+    return output, new_states
+
+
 def _build_fused_core(
     lower_bound: float | None,
     eps: float,
@@ -162,12 +281,10 @@ def _build_fused_core(
 
     The fused kernel replaces the four-stage manual pipeline and
     owns the convolution, silu, q/k L2-norm, the gate activation, beta's
-    sigmoid, both recurrences and the state write-back. Speculative decoding
-    invokes its batched and per-sequence programs separately so empty verify
-    windows and empty prefill segments do not touch state.
+    sigmoid, both recurrences and the state write-back (`_run_fused_kda`).
 
-    Only `_gated_output_norm` stays outside, since the fused kernel has no
-    notion of the output gate.
+    Only `_gated_output_norm` stays outside the kernel, since the fused
+    kernel has no notion of the output gate.
     """
 
     def fused_core(
@@ -188,7 +305,7 @@ def _build_fused_core(
         window_distribution: jax.Array | None = None,
         slot_read_offsets: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        num_tokens, _, num_heads, head_dim, head_v_dim = _check_kda_abi(
+        _, _, num_heads, head_dim, head_v_dim = _check_kda_abi(
             mixed_qkv,
             raw_gate,
             beta,
@@ -201,88 +318,31 @@ def _build_fused_core(
             state_indices,
             seq_lens,
         )
-        kernel_size = conv_weight.shape[0]
-        if window_distribution is None:
-            window_distribution = distribution
-
-        # `mixed_qkv` and `conv_weight` lay their channels out as
-        # (q: H * D, k: H * D, v: H * V) in row-major order, which is exactly
-        # the flat `dim` axis the fused kernel indexes -- the reshapes are
-        # free. The dense `conv_state` cache is declared in the kernel's
-        # (K - 1, 1, dim) slot layout so it is read in place; the pooled path
-        # hands in its gathered slots flat.
-        # The kernel wants the weight transposed to [dim, 1, kernel_size].
-        conv_weight_flat = conv_weight.reshape(kernel_size, -1)
-        conv_weight_flat = jnp.transpose(conv_weight_flat, (1, 0))[:, None]
-        read_offsets = None
-        if num_spec_tokens > 0:
-            if slot_read_offsets is None:
-                raise ValueError("slot_read_offsets are required for KDA verify")
-            read_offsets = slot_read_offsets[state_indices]
-
-        def run_kernel(conv_in, rec_in, *, batched_only=False, prefill_only=False):
-            return gdn_wrapper.fused_conv1d_gdn(
-                qkv=mixed_qkv,
-                # Raw: the kernel applies sigmoid to `b` and the gate activation
-                # to `a` itself.
-                b=beta,
-                a=raw_gate,
-                states=(conv_in, rec_in),
-                conv_weight=conv_weight_flat,
-                # Kimi's short convolution is bias-free.
-                conv_bias=None,
-                a_log=a_log,
-                # Per-channel under KDA, and Mosaic rejects the flat form.
-                dt_bias=dt_bias.reshape(num_heads, head_dim),
-                query_start_loc=query_start_loc,
-                state_indices=state_indices,
-                # The batched segment contains both ordinary one-token decodes and
-                # K+1 target-verify windows.  Ragged query lengths distinguish the
-                # two while the recurrent kernel uses one static window shape.
-                distribution=window_distribution,
-                seq_lens=seq_lens,
-                read_offsets=read_offsets,
-                n_kq=num_heads,
-                n_v=num_heads,
-                d_k=head_dim,
-                d_v=head_v_dim,
-                kernel_size=kernel_size,
-                attention_mode=gdn_config.AttentionMode.KDA,
-                gate_lower_bound=lower_bound,
-                beta_scale=beta_scale,
-                num_spec_tokens=num_spec_tokens,
-                batched_only=batched_only,
-                prefill_only=prefill_only,
-            )
-
-        if num_spec_tokens > 0:
-            window_end = window_distribution[0]
-            empty_out = jnp.zeros((num_tokens, num_heads * head_v_dim), mixed_qkv.dtype)
-            (verify_states, verify_out) = _guard_kda_verify_window(
-                window_end,
-                lambda: run_kernel(conv_state, recurrent_state, batched_only=True),
-                lambda: ((conv_state, recurrent_state), empty_out),
-            )
-            first_prefill_token = query_start_loc[window_end]
-            total_tokens = jnp.minimum(query_start_loc[-1], num_tokens)
-            ((new_conv_state, new_pool), prefill_out) = jax.lax.cond(
-                first_prefill_token < total_tokens,
-                lambda: run_kernel(*verify_states, prefill_only=True),
-                lambda: (verify_states, empty_out),
-            )
-            out = jnp.where(
-                (jnp.arange(num_tokens) < first_prefill_token)[:, None],
-                verify_out,
-                prefill_out,
-            )
-        else:
-            (new_conv_state, new_pool), out = run_kernel(conv_state, recurrent_state)
-
-        output = out.reshape(num_tokens, num_heads, head_v_dim)
-        output = _gated_output_norm(
-            output, output_gate, norm_weight, eps, mixed_qkv.dtype
+        output, (new_conv_state, new_recurrent_state) = _run_fused_kda(
+            mixed_qkv,
+            raw_gate,
+            beta,
+            output_gate,
+            (conv_state, recurrent_state),
+            conv_weight,
+            a_log,
+            dt_bias,
+            norm_weight,
+            query_start_loc,
+            state_indices,
+            seq_lens,
+            distribution,
+            window_distribution,
+            slot_read_offsets,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            head_v_dim=head_v_dim,
+            lower_bound=lower_bound,
+            eps=eps,
+            num_spec_tokens=num_spec_tokens,
+            beta_scale=beta_scale,
         )
-        return output, new_conv_state, new_pool
+        return output, new_conv_state, new_recurrent_state
 
     return fused_core
 
@@ -372,7 +432,7 @@ def build_kimi_dispatched_kda_op(
 _GRANULE_WORDS = GRANULE_BYTES // 4
 
 
-def _run_direct_pooled_kda(
+def _run_in_place_pooled_kda(
     mixed_qkv: jax.Array,
     raw_gate: jax.Array,
     beta: jax.Array,
@@ -386,106 +446,61 @@ def _run_direct_pooled_kda(
     state_indices: jax.Array,
     seq_lens: jax.Array,
     distribution: jax.Array,
-    window_distribution: jax.Array | None,
-    slot_read_offsets: jax.Array | None,
-    ckpt_indices: jax.Array | None,
     *,
     manager_rows: int,
     split: int,
     num_heads: int,
     head_k: int,
     head_v: int,
-    kernel_size: int,
     conv_dtype: jnp.dtype,
     lower_bound: float | None,
     eps: float,
-    num_spec_tokens: int,
     beta_scale: float,
 ) -> tuple[jax.Array, jax.Array]:
-    """Run fused KDA in place against the unified pool for wide value heads."""
-    num_tokens = mixed_qkv.shape[0]
+    """Runs fused KDA in place against the unified pool (value heads > 128).
+
+    The kernel addresses manager blocks (`is_shared=True`) through a free
+    reshape of the pool; it stores the recurrent state head-major and
+    panel-major (see `memory_ref._GranuleStateRef.panel_major`).
+    """
     expected_packing = 4 // jnp.dtype(pool.dtype).itemsize
     if pool.shape[-2] != expected_packing:
         raise ValueError(
-            f"Direct pooled KDA expects packing axis {expected_packing} for "
+            f"In-place pooled KDA expects packing axis {expected_packing} for "
             f"{pool.dtype}; got shape {tuple(pool.shape)}."
         )
     if pool.shape[0] % split != 0:
         raise ValueError(
             f"Pool block count {pool.shape[0]} is not divisible by split {split}."
         )
-    if window_distribution is None:
-        window_distribution = distribution
-    read_offsets = None
-    if num_spec_tokens > 0:
-        assert slot_read_offsets is not None
-        read_offsets = slot_read_offsets[state_indices]
-    conv_weight_flat = jnp.transpose(conv_weight.reshape(kernel_size, -1), (1, 0))[
-        :, None
-    ]
     logical_pool = pool.reshape(pool.shape[0] // split, manager_rows, *pool.shape[2:])
-
-    def run_kernel(pool_in, *, batched_only=False, prefill_only=False):
-        return gdn_wrapper.fused_conv1d_gdn(
-            qkv=mixed_qkv,
-            b=beta,
-            a=raw_gate,
-            states=pool_in,
-            conv_weight=conv_weight_flat,
-            conv_bias=None,
-            a_log=a_log,
-            dt_bias=dt_bias.reshape(num_heads, head_k),
-            query_start_loc=query_start_loc,
-            state_indices=state_indices,
-            distribution=window_distribution,
-            seq_lens=seq_lens,
-            read_offsets=read_offsets,
-            ckpt_indices=ckpt_indices,
-            n_kq=num_heads,
-            n_v=num_heads,
-            d_k=head_k,
-            d_v=head_v,
-            kernel_size=kernel_size,
-            attention_mode=gdn_config.AttentionMode.KDA,
-            gate_lower_bound=lower_bound,
-            beta_scale=beta_scale,
-            recurrent_dtype=jnp.float32,
-            conv_dtype=conv_dtype,
-            num_spec_tokens=num_spec_tokens,
-            batched_only=batched_only,
-            prefill_only=prefill_only,
-        )
-
-    if num_spec_tokens > 0:
-        window_end = window_distribution[0]
-        empty_out = jnp.zeros((num_tokens, num_heads * head_v), mixed_qkv.dtype)
-        verify_pool, verify_out = _guard_kda_verify_window(
-            window_end,
-            lambda: run_kernel(logical_pool, batched_only=True),
-            lambda: (logical_pool, empty_out),
-        )
-        first_prefill_token = query_start_loc[window_end]
-        total_tokens = jnp.minimum(query_start_loc[-1], num_tokens)
-        new_logical_pool, prefill_out = jax.lax.cond(
-            first_prefill_token < total_tokens,
-            lambda: run_kernel(verify_pool, prefill_only=True),
-            lambda: (verify_pool, empty_out),
-        )
-        out = jnp.where(
-            (jnp.arange(num_tokens) < first_prefill_token)[:, None],
-            verify_out,
-            prefill_out,
-        )
-    else:
-        new_logical_pool, out = run_kernel(logical_pool)
-
-    output = _gated_output_norm(
-        out.reshape(num_tokens, num_heads, head_v),
+    output, new_logical_pool = _run_fused_kda(
+        mixed_qkv,
+        raw_gate,
+        beta,
         output_gate,
+        logical_pool,
+        conv_weight,
+        a_log,
+        dt_bias,
         norm_weight,
-        eps,
-        mixed_qkv.dtype,
+        query_start_loc,
+        state_indices,
+        seq_lens,
+        distribution,
+        None,
+        None,
+        num_heads=num_heads,
+        head_dim=head_k,
+        head_v_dim=head_v,
+        lower_bound=lower_bound,
+        eps=eps,
+        num_spec_tokens=0,
+        beta_scale=beta_scale,
+        recurrent_dtype=jnp.dtype(jnp.float32),
+        conv_dtype=conv_dtype,
     )
+    assert isinstance(new_logical_pool, jax.Array)
     return output, new_logical_pool.reshape(pool.shape)
 
 
@@ -531,6 +546,14 @@ def _pooled_kda_core(
     head_k = dt_bias.shape[0] // num_heads
     # The value head may be wider than the key head.
     head_v = norm_weight.shape[0]
+    if num_spec_tokens and head_v > _GRANULE_WORDS:
+        # Value heads wider than 128 run in place on the pool; its verify-window
+        # checkpoint stores have no wide-head test, and no such model serves
+        # speculative decoding yet (OLMo 3.5 rejects it).
+        raise NotImplementedError(
+            "Speculative decoding is not supported on the in-place pooled KDA "
+            f"path (value heads wider than {_GRANULE_WORDS}); got {head_v}."
+        )
     conv_dim = num_heads * (2 * head_k + head_v)
     kernel_size = conv_weight.shape[0]
     # The pool dtype is the attention KV dtype. The state regions keep the
@@ -607,10 +630,10 @@ def _pooled_kda_core(
     if head_v > _GRANULE_WORDS:
         if ssm_bytes % GRANULE_BYTES or conv_bytes % GRANULE_BYTES:
             raise ValueError(
-                "Direct pooled KDA requires granule-aligned state sizes; got "
+                "In-place pooled KDA requires granule-aligned state sizes; got "
                 f"ssm_bytes={ssm_bytes}, conv_bytes={conv_bytes}."
             )
-        return _run_direct_pooled_kda(
+        return _run_in_place_pooled_kda(
             mixed_qkv,
             raw_gate,
             beta,
@@ -624,19 +647,14 @@ def _pooled_kda_core(
             state_indices,
             seq_lens,
             distribution,
-            window_distribution,
-            slot_read_offsets,
-            ckpt_indices,
             manager_rows=manager_rows,
             split=split,
             num_heads=num_heads,
             head_k=head_k,
             head_v=head_v,
-            kernel_size=kernel_size,
             conv_dtype=conv_dtype,
             lower_bound=lower_bound,
             eps=eps,
-            num_spec_tokens=num_spec_tokens,
             beta_scale=beta_scale,
         )
 
@@ -771,9 +789,12 @@ def build_kimi_pooled_kda_op(
 
     Same torch-level contract as the dense dispatched op, except the two
     state caches are replaced by the single attention-shaped pool buffer.
-    The state regions are gathered out of the pool, run through the fused
-    conv1d + GDN v3 kernel (the only kernel the pooled path supports — the
-    unfused core is not available here), and scattered back.
+    The fused conv1d + GDN v3 kernel is the only kernel the pooled path
+    supports (the unfused core is not available here). With value heads up
+    to 128 wide, the state regions are gathered out of the pool, run through
+    the kernel and scattered back. Wider value heads run in place on the pool
+    (`_run_in_place_pooled_kda`), with the recurrent state stored head-major
+    and panel-major.
 
     The manager block size (``cache_config.block_size``) lets the op size
     the state regions against the manager block and derive the

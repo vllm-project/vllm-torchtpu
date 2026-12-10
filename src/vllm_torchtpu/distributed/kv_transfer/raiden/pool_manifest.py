@@ -87,6 +87,9 @@ if TYPE_CHECKING:
 
 BINDING_PRIVATE_TYPED = "private_typed"
 BINDING_ALIASED_RAW = "aliased_raw"
+# fp32 words per pooled GDN granule: the widest value head whose SSM rows the
+# manifest can describe row-major (wider heads are panel-major in the pool).
+_FP32_WORDS_PER_GRANULE = GRANULE_BYTES // 4
 
 
 class DeadStorageError(RuntimeError):
@@ -560,10 +563,10 @@ def _pooled_gdn_state_views(
     conv_bytes = pooled_gdn_conv_state_bytes(
         kernel_size=gdn_geometry.conv_kernel_size, conv_dim=gdn_geometry.conv_dim
     )
-    if gdn_geometry.value_head_dim > GRANULE_BYTES // 4:
+    if gdn_geometry.value_head_dim > _FP32_WORDS_PER_GRANULE:
         raise ManifestError(
             f"pooled GDN transfer for {layer_name} assumes row-major SSM with "
-            f"value_head_dim <= {GRANULE_BYTES // 4}; got "
+            f"value_head_dim <= {_FP32_WORDS_PER_GRANULE}; got "
             f"{gdn_geometry.value_head_dim}"
         )
     ssm_shape = (
