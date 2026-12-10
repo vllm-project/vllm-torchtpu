@@ -1,0 +1,125 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Per-request short-convolution state of one Inkling decoder layer."""
+
+from __future__ import annotations
+
+import torch
+from torch import nn
+from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.models.inkling.ops import sconv
+
+
+class ConvStream:
+    """The four short convolutions of a layer, in pool channel order.
+
+    Plain ints, not an IntEnum: torch 2.13's dynamo recurses on
+    ``IntEnum.__index__`` when one indexes a tuple in traced code."""
+
+    KEY = 0
+    VALUE = 1
+    ATTN_OUT = 2
+    MLP_OUT = 3
+
+
+def conv_state_shape(
+    *, kv_channels: int, hidden_size: int, kernel_size: int
+) -> tuple[int, int]:
+    """One slot: the last ``kernel_size - 1`` inputs of every stream, with
+    channels ``[key | value | attention output | MLP output]``.
+
+    ``kv_channels`` is the widest K/V of the two layer kinds, so every layer's
+    slot has one shape; a narrower layer leaves the rest of its K/V unused."""
+    return kernel_size - 1, 2 * kv_channels + 2 * hidden_size
+
+
+def runtime_metadata(layer_name: str) -> AttentionMetadata | None:
+    """This step's TPU metadata of ``layer_name``; None outside a forward
+    with metadata (e.g. the profile run)."""
+    if not is_forward_context_available():
+        return None
+    metadata = get_forward_context().attn_metadata
+    if not isinstance(metadata, dict):
+        return None
+    layer_metadata = metadata[layer_name]
+    if not isinstance(layer_metadata, AttentionMetadata):
+        raise TypeError(f"{layer_name} received incompatible attention metadata")
+    return layer_metadata
+
+
+class InklingConvState(nn.Module, MambaBase):
+    """Holds a layer's conv states in a runner-slot pool and runs its convs.
+
+    A mamba-style layer of type LINEAR, so on the compact layout the TPU runner
+    gives it one ``[kernel_size - 1, channels]`` slot per running request
+    (``AttentionMetadata.mamba_state_indices``) and no scheduler blocks.
+    The states are inputs of bf16 activations, so bf16 storage is exact.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        *,
+        kv_channels: int,
+        hidden_size: int,
+        kernel_size: int,
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.state_shape = conv_state_shape(
+            kv_channels=kv_channels, hidden_size=hidden_size, kernel_size=kernel_size
+        )
+        self.state_dtype = vllm_config.model_config.dtype
+        widths = (kv_channels, kv_channels, hidden_size, hidden_size)
+        self.channel_offsets = tuple(sum(widths[:i]) for i in range(len(widths)))
+        self.kv_cache: tuple[torch.Tensor, ...] = ()
+        context = vllm_config.compilation_config.static_forward_context
+        if prefix in context:
+            raise ValueError(f"Duplicate layer name: {prefix}")
+        context[prefix] = self
+
+    @property
+    def mamba_type(self) -> MambaAttentionBackendEnum:
+        return MambaAttentionBackendEnum.LINEAR
+
+    def get_state_shape(self) -> tuple[tuple[int, int]]:
+        return (self.state_shape,)
+
+    def get_state_dtype(self) -> tuple[torch.dtype]:
+        return (self.state_dtype,)
+
+    def conv(self, x: torch.Tensor, taps: torch.Tensor, stream: int) -> torch.Tensor:
+        """``stream``'s causal short conv ``x + conv(x)`` of ``x`` ``[T, C]``
+        (taps ``[K, C]`` by lag), carrying the state across steps."""
+        metadata = runtime_metadata(self.prefix)
+        if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
+            # Profile run: no state pool yet.
+            return x
+        assert metadata.mamba_state_indices is not None
+        return sconv.inkling_short_conv(
+            x,
+            self.kv_cache[0],
+            taps,
+            state_indices=metadata.mamba_state_indices,
+            query_start_loc=metadata.query_start_loc,
+            request_distribution=metadata.request_distribution,
+            seq_lens=metadata.seq_lens,
+            chan_offset=self.channel_offsets[stream],
+        )
