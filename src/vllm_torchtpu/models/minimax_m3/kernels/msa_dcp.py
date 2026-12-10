@@ -1166,13 +1166,23 @@ def _merge_kernel(c_ref, o_ref, *, topk: int):
         o_ref[:, g * topk : (g + 1) * topk] = out
 
 
-def _merge_kernel_t(c_ref, o_ref, *, topk: int):
+def _merge_kernel_t(*refs, topk: int, key_dcp: int = 0):
     """`_merge_kernel` with each rank's block transposed in VMEM: candidate
     slots on sublanes, tokens on lanes, so a head's ``dcp * topk``
     candidates are whole vreg rows of the ranks' blocks (no lane shuffles)
     and each pick reduces across vregs and sublanes on the VPU instead of
     across lanes on the XLU. ``c_ref [dcp, Bt, G * 2 * topk]``, ``o_ref
-    [Bt, G * topk]``."""
+    [Bt, G * topk]``.
+
+    With `key_dcp` (`merge_head_keys`), refs are ``(rank_ref, base_ref,
+    c_ref, o_ref)`` and each pick leaves as this rank's page key of the
+    block: ``base + block // key_dcp`` where ``block % key_dcp`` is the rank
+    and the token's ``base`` (``[1, Bt]``) is not negative, else -1;
+    ``o_ref [G, Bt, topk]``."""
+    if key_dcp:
+        rank_ref, base_ref, c_ref, o_ref = refs
+    else:
+        c_ref, o_ref = refs
     dcp, block_t, width = c_ref.shape
     ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
     no_block = jnp.iinfo(jnp.int32).max
@@ -1190,7 +1200,20 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
             )
             out.append(jnp.where(best_score > _NEG_INF, best, -1))
             s = jnp.where(b == best, _NEG_INF, s)
-    o_ref[...] = jnp.concatenate(out, axis=0).T
+    sel = jnp.concatenate(out, axis=0)  # [G * topk, Bt]
+    if not key_dcp:
+        o_ref[...] = sel.T
+        return
+    base = base_ref[...]
+    if key_dcp & (key_dcp - 1) == 0:
+        owner = sel & (key_dcp - 1)
+        local = sel >> (key_dcp.bit_length() - 1)
+    else:
+        owner, local = sel % key_dcp, sel // key_dcp
+    mine = (sel >= 0) & (owner == rank_ref[0]) & (base >= 0)
+    keys = jnp.where(mine, base + local, -1).T  # [Bt, G * topk]
+    for g in range(o_ref.shape[0]):
+        o_ref[g] = keys[:, g * topk : (g + 1) * topk]
 
 
 # Tests: `_merge_kernel_rank_t` drops pick 0 (place 0 counts as place 1).
@@ -1262,9 +1285,7 @@ def merge_head_candidates(
     # reduces within a token's lane), so the candidates get no padded copy;
     # the c48 twin ran every bucket (16..384, 8192) this way, as
     # `merge_partials` already reads its last block.
-    block_t = min(
-        _MERGE_BLOCK_TOKENS, -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
-    )
+    block_t = _merge_block_tokens(num_tokens)
     out = pl.pallas_call(
         functools.partial(_merge_kernel_t, topk=topk),
         grid=(pl.cdiv(num_tokens, block_t),),
@@ -1276,6 +1297,50 @@ def merge_head_candidates(
         name="minimax_m3_msa_dcp_merge",
     )(candidates)
     return out.reshape(num_tokens, num_heads, topk)
+
+
+def _merge_block_tokens(num_tokens: int) -> int:
+    # Tokens on lanes in whole 128-lane blocks (`merge_head_candidates`).
+    return min(
+        _MERGE_BLOCK_TOKENS, -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
+    )
+
+
+def merge_head_keys(
+    candidates: jax.Array,
+    base: jax.Array,
+    rank: jax.Array,
+    *,
+    topk: int,
+    dcp: int,
+    interpret: bool = False,
+) -> jax.Array | None:
+    """`merge_head_candidates`' selection as this rank's page keys, in the
+    merge kernel: ``[G, T, topk]`` int32, ``base[t] + block // dcp`` for a
+    selected block this rank holds (``block % dcp == rank``) of a token with
+    ``base[t] >= 0``, else -1. None where the merge is not the kernel's
+    (the caller maps the selection itself)."""
+    dcp_c, num_tokens, width = candidates.shape
+    if dcp_c != dcp:
+        raise ValueError(f"candidates of {dcp_c} ranks for DCP {dcp}")
+    num_heads = width // (2 * topk)
+    if dcp * topk < _KERNEL_MERGE_MIN_CANDIDATES:
+        return None
+    block_t = _merge_block_tokens(num_tokens)
+    return pl.pallas_call(
+        functools.partial(_merge_kernel_t, topk=topk, key_dcp=dcp),
+        grid=(pl.cdiv(num_tokens, block_t),),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec((1, block_t), lambda i: (0, i)),
+            pl.BlockSpec((dcp, block_t, width), lambda i: (0, i, 0)),
+        ],
+        out_specs=pl.BlockSpec((num_heads, block_t, topk), lambda i: (0, i, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_heads, num_tokens, topk), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_merge",
+    )(rank_array(rank), base.astype(jnp.int32)[None], candidates)
 
 
 def _class_candidates(
@@ -1886,7 +1951,18 @@ def msa_attend_dcp(
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     pages_per_seq = block_tables_2d.shape[1]
     seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
-    selected = merge_head_candidates(candidates, topk, interpret)  # [T, G, topk]
+    keys = None
+    if not return_selected:
+        # The merge kernel maps its picks to this rank's page keys itself.
+        base = jnp.where(valid, seq_id * pages_per_seq, -1)
+        keys = merge_head_keys(
+            candidates, base, rank, topk=topk, dcp=dcp, interpret=interpret
+        )
+    if keys is None:
+        selected = merge_head_candidates(candidates, topk, interpret)  # [T, G, topk]
+    else:
+        selected = None
+        keys = keys.transpose(1, 0, 2)  # [T, G, topk]
     out = _attend_selected(
         q,
         kv_cache,
@@ -1902,6 +1978,7 @@ def msa_attend_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        keys=keys,
     )
     if return_selected:
         return (*out, selected)
@@ -1954,7 +2031,7 @@ def msa_attend_selected_dcp(
 def _attend_selected(
     q: jax.Array,
     kv_cache: jax.Array,
-    selected: jax.Array,
+    selected: jax.Array | None,
     block_tables: jax.Array,
     tokens: tuple[jax.Array, jax.Array, jax.Array],
     *,
@@ -1967,20 +2044,25 @@ def _attend_selected(
     scale_cache: jax.Array | None,
     q_head_major: bool,
     interpret: bool,
+    keys: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """The attention of `msa_attend_dcp` over a merged selection."""
+    """The attention of `msa_attend_dcp` over a merged selection (or over
+    `keys`, the selection already mapped to this rank's page keys)."""
     seq_id, pos, valid = tokens
-    num_heads = selected.shape[1]
     own_block = pos // block_size
     local_key = jnp.where(
         valid & (own_block % dcp == rank),
         seq_id * pages_per_seq + own_block // dcp,
         -1,
     )
-    # Page keys (seq * pages_per_seq + logical block) of the selected blocks
-    # this rank holds, as `msa.sparse_attention`; [T, G, topk].
-    mine = (selected >= 0) & (selected % dcp == rank) & valid[:, None, None]
-    keys = jnp.where(mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1)
+    if keys is None:
+        # Page keys (seq * pages_per_seq + logical block) of the selected
+        # blocks this rank holds, as `msa.sparse_attention`; [T, G, topk].
+        mine = (selected >= 0) & (selected % dcp == rank) & valid[:, None, None]
+        keys = jnp.where(
+            mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1
+        )
+    num_heads = keys.shape[1]
     small = num_tokens <= DCP_SMALL_BATCH_TOKENS
     decode_opt = {}
     if small:

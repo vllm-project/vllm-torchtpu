@@ -69,3 +69,30 @@ def test_kernel_merge_matches_dense(rows, dcp, heads, ties, missing):
     )
     assert got.shape == (rows, heads, TOPK)
     np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("rows", [8, 64, 96, 192, 300])
+@pytest.mark.parametrize("dcp,heads", [(4, 2), (8, 1)])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_kernel_merge_keys_match_mapped_selection(rows, dcp, heads, rank):
+    """`merge_head_keys` = the merged selection mapped to this rank's page
+    keys as `_attend_selected` maps it (invalid tokens have base -1)."""
+    rng = np.random.default_rng(rows * 7 + dcp + heads + rank)
+    c = jnp.asarray(_candidates(rng, dcp, rows, heads, True, 0.5))
+    base = rng.integers(0, 48, rows).astype(np.int32) * 2048
+    base[rng.random(rows) < 0.2] = -1
+    got = msa_dcp.merge_head_keys(
+        c, jnp.asarray(base), rank, topk=TOPK, dcp=dcp, interpret=True
+    )
+    sel = np.asarray(msa_dcp.merge_head_candidates(c, TOPK, True))  # [T, G, K]
+    mine = (sel >= 0) & (sel % dcp == rank) & (base >= 0)[:, None, None]
+    want = np.where(mine, base[:, None, None] + sel // dcp, -1).transpose(1, 0, 2)
+    assert got.shape == (heads, rows, TOPK)
+    np.testing.assert_array_equal(np.asarray(got), want)
+    assert (want >= 0).any()
+
+
+def test_kernel_merge_keys_none_below_kernel_merge():
+    c = jnp.zeros((2, 8, 2 * TOPK), jnp.float32)  # DCP 2: the dense merge
+    base = jnp.zeros(8, jnp.int32)
+    assert msa_dcp.merge_head_keys(c, base, 0, topk=TOPK, dcp=2) is None
