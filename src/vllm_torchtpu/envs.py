@@ -283,6 +283,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS: int = 128
+    TPU_SPARSE_MLA_GATHER_RING_BUFFERS: int = 4
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
@@ -1348,6 +1349,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so by default only the prefill buckets of 128 tokens and up use it.
     "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS": env_nonnegative_int(
         "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS", 128
+    ),
+    # Non-DCP SparseCore-layout sparse MLA, prefill-sized chunks: the native
+    # gather keeps this many 64-key atoms' row reads in flight per subcore
+    # (`dsa_gather_native_sc(ring_buffers=)`) instead of the double-buffered
+    # pipeline's one ahead. Same gathered rows. 0 = the pipelined gather.
+    "TPU_SPARSE_MLA_GATHER_RING_BUFFERS": env_nonnegative_int(
+        "TPU_SPARSE_MLA_GATHER_RING_BUFFERS", 4
     ),
     # Prefill buckets on the live-group fused prep (TPU_DCP_MLA_MIXED_FUSED_PREP):
     # each chunk's SparseCore gather copies the request's newest 4096 cache rows

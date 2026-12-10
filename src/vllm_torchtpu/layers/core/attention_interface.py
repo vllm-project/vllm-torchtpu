@@ -1021,6 +1021,7 @@ def sparse_mla_attention(
             sm_scale=sm_scale or 1.0,
             k_scale=dequant_scale,
             cache_layout=cache_layout,
+            sparsecore_gather_ring_buffers=envs.TPU_SPARSE_MLA_GATHER_RING_BUFFERS,
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
