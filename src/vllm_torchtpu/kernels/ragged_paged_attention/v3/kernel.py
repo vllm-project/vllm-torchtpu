@@ -1674,10 +1674,13 @@ def get_default_block_sizes(
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
         case 7:
             if case == RpaCase.DECODE:
+                # The compute loop stops at the sequence's length one chunk
+                # at a time; a chunk as long as the fetch block computes
+                # masked keys up to the block's end.
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_sz = align_to(min(min_bkv_sz_to_peak // 2, max_kv), page_size)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                bkv_csz = 2048 if bkv_sz % 2048 == 0 else bkv_sz
             else:
                 bq_sz = min(2048 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(2048, max_kv)

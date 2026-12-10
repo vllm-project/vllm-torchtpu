@@ -39,3 +39,14 @@ def test_sliding_window_caps_the_kv_block(monkeypatch, tpu_version, case):
     small_pages = (*args[:5], 16, *args[6:8], 1024 * 8)
     odd = rpa.get_default_block_sizes(*small_pages, case=case, sliding_window=600)
     assert odd["bkv_sz"] == 608 + 16 * extra and odd["bkv_sz"] % odd["bkv_csz"] == 0
+
+
+@pytest.mark.parametrize("max_num_pages", [8, 40, 1024])
+def test_tpu7x_decode_computes_the_kv_block_in_chunks(monkeypatch, max_num_pages):
+    monkeypatch.setattr(rpa, "get_tpu_version", lambda: 7)
+    args = (jnp.bfloat16, jnp.bfloat16, 8, 1, 192, 128, 16, 32, max_num_pages)
+    bs = rpa.get_default_block_sizes(*args, case=rpa.RpaCase.DECODE)
+    assert bs["bkv_sz"] <= 128 * max_num_pages
+    assert bs["bkv_sz"] % bs["bkv_csz"] == 0
+    if bs["bkv_sz"] % 2048 == 0:
+        assert bs["bkv_csz"] == 2048
