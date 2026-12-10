@@ -180,6 +180,10 @@ def short_conv_pre(
     )
 
 
+# Every row tile gate_tile can return (_row_tile's powers of two from HALO to 128).
+GATE_ROW_TILES = (16, 32, 64, 128)
+
+
 def gate_tile(token_count: int, channels: int, hidden_size: int) -> int:
     """Row tile of ``ple_gate`` for a step, or 0 for the stock path."""
     if token_count < MIN_TOKENS or channels % hidden_size or hidden_size % 128:

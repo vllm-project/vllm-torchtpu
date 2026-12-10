@@ -10,7 +10,11 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.transformers_utils.configs.qwen4_exp import Qwen4ExpTextConfig
 
-from vllm_torchtpu.kernels.qwen4_exp.ple_prefill import gate_tile, prefill_gate_enabled
+from vllm_torchtpu.kernels.qwen4_exp.ple_prefill import (
+    GATE_ROW_TILES,
+    gate_tile,
+    prefill_gate_enabled,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.ple_op import (
     build_pooled_short_conv_op,
     build_pooled_speculative_short_conv_op,
@@ -66,6 +70,10 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._finalized = False
         self._conv: Callable[..., torch.Tensor] | None = None
         self._speculative_conv: Callable[..., torch.Tensor] | None = None
+        # VLLM_TPU_PLE_PREFILL_GATE ops by row tile, built in bind_pool: building
+        # one inside the traced forward breaks Dynamo (pallas.jax_op inspects
+        # the kernel's signature).
+        self._gate_ops: dict[int, Callable[..., tuple[torch.Tensor, torch.Tensor]]] = {}
         # q38 PLE-CS: (streams, split, TP rank) with VLLM_TPU_PLE_CHANNEL_SHARD, else None.
         self._cs = channel_shard_spec(
             parallel.tp_group.rank_in_group,
@@ -122,6 +130,11 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._speculative_conv = build_pooled_speculative_short_conv_op(
             self.conv_dilation, self.conv_state_len
         )
+        if prefill_gate_enabled() and self._cs is None:
+            eps = float(self.norm_conv.variance_epsilon)
+            self._gate_ops = {
+                tm: build_prefill_gate_op(eps, tm) for tm in GATE_ROW_TILES
+            }
         if self._cs is not None:
             self._bind_channel_shard(pool)
 
@@ -223,10 +236,11 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         raw = self.parallel.combine(raw, num_tokens)
         gate_rows = (
             gate_tile(num_tokens, hidden_states.shape[-1], self.hidden_size)
-            if prefill_gate_enabled() and not sequence_parallel and self._cs is None
+            if self._gate_ops and not sequence_parallel
             else 0
         )
-        if gate_rows:
+        gate_op = self._gate_ops.get(gate_rows) if gate_rows else None
+        if gate_op is not None:
             # VLLM_TPU_PLE_PREFILL_GATE: the gate, the gated values and their conv
             # norm in one kernel pass; the projections stay XLA matmuls.
             embeddings = self.storage.decode(raw)
@@ -235,9 +249,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             weights = torch.stack(
                 [self.norm_query.weight, self.norm_key.weight, self.norm_conv.weight]
             )
-            gated, normed = build_prefill_gate_op(
-                float(self.norm_conv.variance_epsilon), gate_rows
-            )(hidden_states, key, value, weights)
+            gated, normed = gate_op(hidden_states, key, value, weights)
         else:
             gated = self.gated_values(
                 hidden_states,
