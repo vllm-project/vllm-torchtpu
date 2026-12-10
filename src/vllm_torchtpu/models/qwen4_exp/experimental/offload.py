@@ -178,15 +178,26 @@ def _compressed_key_live_bytes(vllm_config) -> int:
     return live
 
 
-def _merged_key_row_bytes(_vllm_config) -> int | None:
-    return None
+def _merged_key_row_bytes(vllm_config) -> int | None:
+    """Bytes of one block's merged compressed keys, or None when unmerged."""
+    from .pool_layout import pooled_cache_specs
+
+    layout, _ = pooled_cache_specs(vllm_config)
+    if not layout.merged_compressed:
+        return None
+    if layout.merged_key_span != 1:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: host tier classes take merged keys "
+            f"of one page a main-KV ID, got span {layout.merged_key_span}"
+        )
+    return layout.page_bytes // layout.compressed_columns_per_page
 
 
 def get_offload_hooks():
     """Return the offload hook bundle consumed by shared ``offload/`` modules."""
     from types import SimpleNamespace
 
-    from .pool_layout import POOLED_GDN_CONV_STATE_DTYPE
+    from .pool_layout import POOLED_GDN_CONV_STATE_DTYPE, merge_compressed_k_enabled
 
     return SimpleNamespace(
         is_model=is_qwen4_exp,
@@ -194,7 +205,7 @@ def get_offload_hooks():
         pool_regions=pool_regions,
         tier_group_kind=tier_group_kind,
         gdn_conv_state_dtype=POOLED_GDN_CONV_STATE_DTYPE,
-        merge_compressed_k_enabled=lambda: False,
+        merge_compressed_k_enabled=merge_compressed_k_enabled,
         compressed_key_live_bytes=_compressed_key_live_bytes,
         merged_key_row_bytes=_merged_key_row_bytes,
     )

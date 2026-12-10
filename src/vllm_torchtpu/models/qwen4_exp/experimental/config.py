@@ -647,6 +647,19 @@ def native_cache_capacity(cfg, specs=None, layout=None):
     max_pool_bytes = 48 * 1024**3 if max_pool_bytes is None else int(max_pool_bytes)
     if bytes_per_block > 0 and max_pool_bytes > 0:
         max_pages = max_pool_bytes // bytes_per_block
+        from .pool_layout import merge_compressed_k_enabled, pooled_cache_specs
+
+        if (layout is not None and layout.merged_compressed) or (
+            layout is None and merge_compressed_k_enabled()
+        ):
+            # The carriers append one page of compressed keys per `cols`
+            # scheduler pages (Qwen4ExpPooledCache._materialize).
+            merged_layout = pooled_cache_specs(cfg)[0] if layout is None else layout
+            cols = merged_layout.compressed_columns_per_page
+            total = max_pages
+            max_pages = total * cols // (cols + 1)
+            while max_pages + merged_layout.compressed_region_pages(max_pages) > total:
+                max_pages -= 1
         if max_pages > 1:
             if int(envs.QWEN4_EXP_STATIC_POOL_FILL) > 0:
                 pages = max(pages, max_pages)
@@ -718,6 +731,20 @@ def pooled_pool_blocks(
             "max_model_len or the headroom"
         )
     return blocks
+
+
+def check_merged_hit_unit(layout, unit: int | None) -> None:
+    """Refuse merged compressed keys with prefix hits inside a block.
+
+    A hit inside a block copy-on-writes the shared tail's main-KV page; with
+    QWEN4_EXP_MERGE_COMPRESSED_K the block's keys sit in another page's key
+    region, which that page copy leaves behind.
+    """
+    if layout.merged_compressed and unit not in (None, layout.block_size):
+        raise ValueError(
+            f"QWEN4_EXP_MERGE_COMPRESSED_K=1 refuses --prefix-match-unit={unit} "
+            f"below the {layout.block_size}-token block"
+        )
 
 
 def _apply_tail_fold_unit(
@@ -847,6 +874,9 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.mamba_page_size_padded = layout.page_bytes
             _apply_tail_fold_unit(
                 vllm_config.cache_config, layout.block_size, vllm_config
+            )
+            check_merged_hit_unit(
+                layout, getattr(vllm_config.cache_config, "prefix_match_unit", None)
             )
             ensure_kv_group_size_rule(vllm_config)
             if hbm_pool_sizing(vllm_config):
