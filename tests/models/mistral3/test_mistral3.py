@@ -463,7 +463,7 @@ def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
     world = 2
     layer, _ = _seeded_layer(model)
     _shard_row_parallel(layer, world)
-    layer._tpu_sp = True
+    layer._tpu_sp = patch_module._ModelSequenceParallel()
     layer._tpu_sp_last = True
     layer.register_buffer(
         "_tpu_sp_tp_rank", torch.tensor([0], dtype=torch.int32), persistent=False
@@ -568,3 +568,57 @@ def test_supports_sequence_parallel(
         assert patch_module._supports_sequence_parallel(layer) is supported
     if supported:
         assert seen == [8 * dense_sequence_parallel.MIN_TOKENS_PER_RANK] * 2
+
+
+@pytest.mark.parametrize("supported", [(True, True), (True, False), (False, True)])
+def test_model_runs_sequence_parallel_on_every_layer_or_none(
+    monkeypatch, request, supported
+):
+    """The first layer slices the embedding and the last gathers, so one
+    layer that cannot run sequence parallel keeps every layer off it."""
+    answers = iter(supported)
+    monkeypatch.setattr(
+        patch_module, "_supports_sequence_parallel", lambda layer: next(answers)
+    )
+    monkeypatch.setattr(
+        mistral.MistralDecoderLayer, "__init__", patch_module._patched_layer_init
+    )
+    model, config, _ = request.getfixturevalue("tiny_text_model")
+    layers = model.model.layers
+    assert config.num_hidden_layers == len(supported) == 2
+    assert all(layer._tpu_sp is layers[0]._tpu_sp for layer in layers)
+    assert layers[0]._tpu_sp.enabled is all(supported)
+    assert [layer._tpu_sp_last for layer in layers] == [False, True]
+    assert layers[0]._tpu_sp_tp_rank.tolist() == [0]
+
+
+def test_sequence_parallel_decision_starts_with_each_models_first_layer(
+    tiny_text_model, monkeypatch
+):
+    """A pipeline stage builds from its first layer, not layer 0; a later
+    model starts a decision of its own."""
+    _, _, vllm_config = tiny_text_model
+    monkeypatch.setattr(patch_module, "_building", None)
+    monkeypatch.setattr(patch_module, "_supports_sequence_parallel", lambda layer: True)
+
+    def fake_init(self, layer_idx):
+        self.layer_idx = layer_idx
+        self.self_attn = SimpleNamespace(o_proj=SimpleNamespace(tp_rank=0))
+        self.input_layernorm = SimpleNamespace(weight=torch.zeros(1))
+
+    monkeypatch.setattr(patch_module, "_orig_layer_init", fake_init)
+
+    def build(*indices):
+        layers = []
+        for i in indices:
+            layer = torch.nn.Module()
+            with set_current_vllm_config(vllm_config):
+                patch_module._patched_layer_init(layer, i)
+            layers.append(layer)
+        return layers
+
+    stage = build(1)  # the second stage of a two-layer model
+    assert stage[0]._tpu_sp_last and stage[0]._tpu_sp.enabled
+    first, second = build(0, 1), build(0, 1)
+    assert first[0]._tpu_sp is first[1]._tpu_sp is not second[0]._tpu_sp
+    assert first[0]._tpu_sp is not stage[0]._tpu_sp

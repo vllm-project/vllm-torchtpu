@@ -206,15 +206,27 @@ def _supports_sequence_parallel(layer: MistralDecoderLayer) -> bool:
     return True
 
 
+class _ModelSequenceParallel:
+    """Whether one model's layers run sequence parallel: all of them or none,
+    since the first layer slices the embedding and only the last gathers."""
+
+    def __init__(self) -> None:
+        self.enabled = True
+
+
+# The model whose layers are being built, and the index of its last layer
+# built: vLLM builds a model's layers (one pipeline stage's) in layer order.
+_building: _ModelSequenceParallel | None = None
+_building_last_layer = -1
+
+
 def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) -> None:
+    global _building, _building_last_layer
     _orig_layer_init(self, *args, **kwargs)
     layer = cast("Any", self)
-    layer._tpu_sp = _supports_sequence_parallel(self)
-    if not layer._tpu_sp:
-        return
-    fp8_linear_op.register_fp8_linear_ops()
-    num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
-    layer._tpu_sp_last = self.layer_idx == num_layers - 1
+    if _building is None or self.layer_idx <= _building_last_layer:
+        _building = _ModelSequenceParallel()
+    _building_last_layer = self.layer_idx
     if self.layer_idx == 0:
         # A per-rank buffer, not a Python int, so every rank traces one graph.
         self.register_buffer(
@@ -226,6 +238,14 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
             ),
             persistent=False,
         )
+    if _building.enabled and _supports_sequence_parallel(self):
+        fp8_linear_op.register_fp8_linear_ops()
+    else:
+        _building.enabled = False
+    layer._tpu_sp = _building
+    num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
+    layer._tpu_sp_last = self.layer_idx == num_layers - 1
+    if layer._tpu_sp_last and _building.enabled:
         logger.info("Mistral 3: sequence-parallel decoder layers on large buckets.")
 
 
@@ -286,7 +306,7 @@ def _forward(
     if self.ada_rms_norm_t_cond is not None:
         return _orig_layer_forward(self, positions, hidden_states, residual, t_cond)
     layer = cast("Any", self)
-    if layer._tpu_sp:
+    if layer._tpu_sp.enabled:
         num_tokens = positions.shape[0]
         if dense_sequence_parallel.use_sequence_parallel(
             num_tokens, self.self_attn.o_proj.tp_size
