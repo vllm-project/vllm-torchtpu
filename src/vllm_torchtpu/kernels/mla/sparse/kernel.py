@@ -520,9 +520,10 @@ def prepare_capped_window_fused(
           (`dsa_gather_native_sc(live_vec_offset=num_tokens * topk)`).
     """
     num_tokens, topk = topk_indices.shape
-    if num_tokens > FUSED_PREP_MAX_TOKENS:
+    # Mosaic fails to lower this kernel for a 1-token bucket.
+    if not 2 <= num_tokens <= FUSED_PREP_MAX_TOKENS:
         raise ValueError(
-            f"fused window prep serves <= {FUSED_PREP_MAX_TOKENS} tokens, "
+            f"fused window prep serves 2 to {FUSED_PREP_MAX_TOKENS} tokens, "
             f"got {num_tokens}"
         )
     if topk % topk_cap or topk_cap % 128:
@@ -1453,7 +1454,9 @@ def sparse_ragged_paged_attention(
         `FUSED_PREP_MAX_TOKENS` tokens (decode buckets), build the window
         indices and the gather's live bound in one Pallas call
         (`prepare_capped_window_fused`). Same gathered rows. Requires
-        `lse_mask_empty` (kv_len 0 rows are handed to the kernel as-is).
+        `lse_mask_empty` (kv_len 0 rows are handed to the kernel as-is) and
+        a `topk_cap` that is a multiple of 128 (the prep writes 128-lane
+        rows). A 1-token bucket keeps the unfused prep.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.

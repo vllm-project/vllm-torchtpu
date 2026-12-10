@@ -1147,6 +1147,13 @@ def sparse_mla_attention_dcp(
             f"dcp_size={dcp_size} does not match mesh axis "
             f"{dcp_axis_name!r} of size {mesh.shape[dcp_axis_name]}."
         )
+    if envs.TPU_DCP_MLA_FUSED_PREP and not envs.TPU_DCP_MLA_MASK_IN_KERNEL:
+        # The fused prep hands rows with kv_len 0 to the kernel as they are,
+        # so it runs only where the kernel masks such rows itself. Fail
+        # instead of silently serving the unfused path.
+        raise ValueError(
+            "TPU_DCP_MLA_FUSED_PREP=1 requires TPU_DCP_MLA_MASK_IN_KERNEL=1"
+        )
     num_tokens = ql_nope.shape[0]
     if local_topk_indices.shape[0] != dcp_size * num_tokens:
         raise ValueError(
