@@ -98,6 +98,7 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_q_nope_pe_heads,
     merge_lse_partials_scatter_heads,
 )
+from vllm_torchtpu.layers.adapter.fork_metadata import ForkAttentionMetadata
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
@@ -1647,6 +1648,58 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 self.sinks.to(torch.float32), requires_grad=False
             )
 
+    def _forward_fork(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        attn_metadata: ForkAttentionMetadata,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Ephemeral block-sparse fork-prefill attention (zero KV-cache writes)."""
+        assert key is not None and value is not None, (
+            "Fork prefill does not support KV-shared layers without local K/V."
+        )
+        query_dim = query.dim()
+        if query_dim == 3:
+            q_len = query.shape[0]
+            q_compute_dim = query.shape[1] * query.shape[2]
+        else:
+            q_len, q_compute_dim = query.shape
+        if key.dim() == 3:
+            k_len = key.shape[0]
+            k_compute_dim = key.shape[1] * key.shape[2]
+        else:
+            k_len, k_compute_dim = key.shape
+
+        assert q_compute_dim == self.head_size * self.num_heads
+        assert k_compute_dim == self.head_size * self.num_kv_heads
+
+        q_3d = query.view(q_len, self.num_heads, self.head_size)
+        k_3d = key.view(k_len, self.num_kv_heads, self.head_size)
+        v_3d = value.view(k_len, self.num_kv_heads, self.head_size)
+        assert k_3d.shape == v_3d.shape
+
+        # Deferred import breaks circular dependency:
+        # custom_ops/__init__ -> mla_attention_op -> attention.
+        from vllm_torchtpu.layers.adapter.custom_ops.fork_attention_op import (
+            fork_attention,
+        )
+
+        outputs = fork_attention(
+            q_3d,
+            k_3d,
+            v_3d,
+            attn_metadata.ranges,
+            self.scale,
+            tpu_op=attn_metadata.attn_tpu_op,
+        )
+        if query_dim == 2:
+            outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
+        if output is not None:
+            output.copy_(outputs)
+        return outputs
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -1689,6 +1742,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 "fused output quantization is not yet supported"
                 " for PallasAttentionBackendImpl"
             )
+
+        if isinstance(attn_metadata, ForkAttentionMetadata):
+            return self._forward_fork(query, key, value, attn_metadata, output)
 
         # For determine_available_memory case.
         if kv_cache.numel() == 0:

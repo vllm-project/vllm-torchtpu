@@ -74,6 +74,7 @@ nav:
     - 'Quantization': user_guide/quantization.md
     - 'Speculative Decoding': user_guide/speculative_decoding.md
     - 'Thinking Token Budget': user_guide/thinking_budget.md
+    - 'Shared-Prefix Fork Prefill': user_guide/fork_prefill.md
     - 'Compilation & Warmup Cache': user_guide/compilation_cache.md
     - 'RL Weight Sync': user_guide/rl_weight_sync.md
     - 'Code Examples':

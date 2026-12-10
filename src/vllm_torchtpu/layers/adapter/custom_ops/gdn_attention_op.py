@@ -49,10 +49,12 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.gdn_fork_op import gdn_fork_forward
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
 )
+from vllm_torchtpu.layers.adapter.fork_metadata import ForkAttentionMetadata
 from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
@@ -1170,6 +1172,39 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # ============================================================
         # Part 2: Core Attention (Custom Op)
         # ============================================================
+        attn_metadata_map = get_forward_context().attn_metadata
+        layer_metadata = (
+            attn_metadata_map.get(self.prefix)
+            if isinstance(attn_metadata_map, dict)
+            else attn_metadata_map
+        )
+        if isinstance(layer_metadata, ForkAttentionMetadata):
+            assert layer_metadata.prefix_cu is not None
+            assert layer_metadata.n_prefixes is not None
+            assert layer_metadata.branch_cu is not None
+            assert layer_metadata.branch_parent_idx is not None
+            assert layer_metadata.n_branches is not None
+            core_attn_out = gdn_fork_forward(
+                mixed_qkv,
+                b,
+                a,
+                self.conv1d.weight,
+                self.conv1d.bias,
+                self.A_log,
+                self.dt_bias,
+                layer_metadata.prefix_cu,
+                layer_metadata.n_prefixes,
+                layer_metadata.branch_cu,
+                layer_metadata.branch_parent_idx,
+                layer_metadata.n_branches,
+                n_kq=int(self.tp_head_geometry.local_num_kq_heads),
+                n_v=int(self.tp_head_geometry.local_num_v_heads),
+                d_k=self.head_k_dim,
+                d_v=self.head_v_dim,
+                tpu_op=layer_metadata.gdn_tpu_op,
+            )
+            return self._apply_output_projection(core_attn_out, z, num_tokens)
+
         local_num_v_heads = self.num_v_heads // self.tp_size
 
         # During warmup or memory profiling, the kv_cache might not be allocated yet
