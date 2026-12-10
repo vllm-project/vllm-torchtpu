@@ -445,6 +445,66 @@ def _flash_attention_native(
     return output[:tokens, :heads, :dim]
 
 
+def _is_bf16_dtype(dtype: object) -> bool:
+    return dtype == jnp.bfloat16 or str(dtype) in ("bfloat16", "torch.bfloat16")
+
+
+def _unsupported_reason(
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_dtype: object,
+    k_dtype: object,
+    v_dtype: object,
+    kv_head_dim: int | None = None,
+) -> tuple[type[Exception], str] | None:
+    if not 0 < head_dim <= MAX_HEAD_DIM:
+        return (
+            ValueError,
+            f"head_dim must be in [1, {MAX_HEAD_DIM}]; got {head_dim}",
+        )
+    if kv_head_dim is not None and kv_head_dim != head_dim:
+        return (ValueError, "Q/K/V head dimensions must match")
+    if not all(_is_bf16_dtype(dt) for dt in (q_dtype, k_dtype, v_dtype)):
+        return (
+            TypeError,
+            f"Q/K/V must be BF16 (got {q_dtype}, {k_dtype}, {v_dtype})",
+        )
+    if num_kv_heads <= 0 or num_heads <= 0 or num_heads % num_kv_heads != 0:
+        return (
+            ValueError,
+            f"Query heads ({num_heads}) must be a positive multiple of "
+            f"KV heads ({num_kv_heads})",
+        )
+    return None
+
+
+def is_supported_by_flash_attention_v2(
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_dtype: object = jnp.bfloat16,
+    k_dtype: object | None = None,
+    v_dtype: object | None = None,
+    kv_head_dim: int | None = None,
+) -> bool:
+    """Return whether Q/K/V dtypes, head counts, and head_dim fit v2."""
+    return (
+        _unsupported_reason(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            q_dtype=q_dtype,
+            k_dtype=q_dtype if k_dtype is None else k_dtype,
+            v_dtype=q_dtype if v_dtype is None else v_dtype,
+            kv_head_dim=kv_head_dim,
+        )
+        is None
+    )
+
+
 def flash_attention(
     q: jax.Array,
     k: jax.Array,
@@ -481,15 +541,28 @@ def flash_attention(
         raise ValueError("Flash Attention v2 requires a TPU v7x target (TPU7x)")
     if q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:
         raise ValueError("Q/K/V must be rank 3; K and V must have identical shapes")
-    if not 0 < q.shape[2] <= MAX_HEAD_DIM:
-        raise ValueError(f"head_dim must be in [1, {MAX_HEAD_DIM}]; got {q.shape[2]}")
-    if k.shape[2] != q.shape[2]:
-        raise ValueError("Q/K/V head dimensions must match")
-    if any(x.dtype != jnp.bfloat16 for x in (q, k, v)):
-        raise TypeError("Q/K/V must be BF16")
     query_heads, kv_heads = q.shape[1], k.shape[1]
-    if not kv_heads or not query_heads or query_heads % kv_heads:
-        raise ValueError("Query heads must be a positive multiple of KV heads")
+    if not is_supported_by_flash_attention_v2(
+        num_heads=query_heads,
+        num_kv_heads=kv_heads,
+        head_dim=q.shape[2],
+        kv_head_dim=k.shape[2],
+        q_dtype=q.dtype,
+        k_dtype=k.dtype,
+        v_dtype=v.dtype,
+    ):
+        reason = _unsupported_reason(
+            num_heads=query_heads,
+            num_kv_heads=kv_heads,
+            head_dim=q.shape[2],
+            kv_head_dim=k.shape[2],
+            q_dtype=q.dtype,
+            k_dtype=k.dtype,
+            v_dtype=v.dtype,
+        )
+        assert reason is not None
+        exc_type, message = reason
+        raise exc_type(message)
     if cu_seqlens_q.shape != cu_seqlens_kv.shape or cu_seqlens_q.ndim != 1:
         raise ValueError("Q/KV cumulative lengths must have the same rank-1 shape")
     if cu_seqlens_q.shape[0] < 2:
