@@ -573,6 +573,7 @@ def test_initialize_kv_cache_builds_capture_only_when_enabled(monkeypatch, enabl
         pcp_manager=None,
         _init_prefill_checkpoint_units=lambda _config: None,
         _routed_experts=None,
+        _stage_timing=MagicMock(),
     )
     kv_cache_config = object()
 
