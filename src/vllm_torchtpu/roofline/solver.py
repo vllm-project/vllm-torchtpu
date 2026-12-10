@@ -7740,6 +7740,87 @@ def _explain_disagg_instance_budget(
     return reason
 
 
+def _explain_one_ref_topology(
+    role_label: str,
+    axes: Mapping[str, int],
+    topo_name: str,
+    topo_lookup: tuple[
+        Mapping[str, SliceTopology],
+        Mapping[str, SliceTopology],
+        int | None,
+        str | None,
+    ],
+) -> str | None:
+    """Return rejection reason for one reference pool topology name, or None."""
+    searched_by_name, all_by_name, effective_max_chips, pinned_topo = topo_lookup
+    if pinned_topo is not None and pinned_topo != topo_name:
+        return (
+            f"{role_label} topology {topo_name} conflicts with pinned "
+            f"--{role_label}-topology {pinned_topo}"
+        )
+    ref_topo = searched_by_name.get(topo_name)
+    if ref_topo is None:
+        catalog_topo = all_by_name.get(topo_name)
+        if catalog_topo is None:
+            return f"{role_label} topology {topo_name!r} is not in the chip topologies"
+        if (
+            effective_max_chips is not None
+            and catalog_topo.num_chips > effective_max_chips
+        ):
+            return (
+                f"{role_label} topology {topo_name} ({catalog_topo.num_chips} chips) "
+                f"exceeds chip budget max_chips={effective_max_chips}"
+            )
+        return f"{role_label} topology {topo_name!r} is not in the searched topologies"
+    needed_cores = (
+        axes.get("tp", 1) * axes.get("dp", 1) * axes.get("pp", 1) * axes.get("pcp", 1)
+    )
+    if needed_cores != ref_topo.num_cores:
+        return (
+            f"{role_label} layout needs {needed_cores} cores, which does not match "
+            f"topology {topo_name} ({ref_topo.num_cores} cores)"
+        )
+    return None
+
+
+def explain_layout_topology_rejection(
+    layout: Mapping[str, Mapping[str, int]],
+    ref_topos: Mapping[str, str | None],
+    topologies: Sequence[SliceTopology],
+    opts: SolveOptions | None = None,
+) -> str | None:
+    """Return topology budget, pin, or core-count rejection for named ref topologies."""
+    if not ref_topos:
+        return None
+    options = opts or SolveOptions()
+    mode_reason = _explain_mode_rejection(layout, options.mode)
+    if mode_reason is not None:
+        return mode_reason
+    searched_by_name = {topology.name: topology for topology in topologies}
+    all_by_name = {
+        topology.name: topology for topology in (options.topologies or topologies)
+    }
+    effective_max_chips = _resolve_rejection_budget_chips(options, topologies)
+    for role_label in ("decode", "prefill"):
+        topo_name = ref_topos.get(role_label)
+        if topo_name is None or role_label not in layout:
+            continue
+        pinned_topo = (
+            options.prefill_topology
+            if role_label == "prefill"
+            else options.decode_topology
+        )
+        reason = _explain_one_ref_topology(
+            role_label,
+            layout[role_label],
+            topo_name,
+            (searched_by_name, all_by_name, effective_max_chips, pinned_topo),
+        )
+        if reason is not None:
+            return reason
+    return None
+
+
 def explain_layout_rejection(
     geometry: ModelGeometry,
     layout: Mapping[str, Mapping[str, int]],

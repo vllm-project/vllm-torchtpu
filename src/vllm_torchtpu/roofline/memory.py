@@ -42,6 +42,24 @@ _HC_LOWRANK_DIRECTIONS: int = 2
 
 
 @dataclass(frozen=True, slots=True)
+class ParamBreakdown:
+    """Unsharded model parameter count breakdown matching HBM weight terms."""
+
+    attention: float
+    linear_attention: float
+    dense_ffn: float
+    moe_routed_ffn: float
+    moe_shared_ffn: float
+    router: float
+    embedding: float
+    lm_head: float
+    mtp: float
+    hc: float
+    total_params: float
+    active_params_per_token: float
+
+
+@dataclass(frozen=True, slots=True)
 class HbmBreakdown:
     """Per-TensorCore HBM memory breakdown across weights, KV, and state."""
 
@@ -341,6 +359,16 @@ def compute_w_ffn(
     return w_dense_ffn + w_routed_ffn + w_shared_ffn + w_router, w_dense_ffn
 
 
+def _mtp_uses_moe_ffn(geometry: ModelGeometry, n_moe_ffn: int) -> bool:
+    """Return whether MTP layers use routed MoE FFNs instead of a dense MLP."""
+    return (
+        geometry.mtp_layers > 0
+        and geometry.mtp_inter <= 0
+        and geometry.num_experts > 0
+        and (geometry.moe_inter > 0 or n_moe_ffn > 0)
+    )
+
+
 def _compute_mtp_ffn_bytes(
     geometry: ModelGeometry,
     dtypes: Dtypes,
@@ -366,7 +394,7 @@ def _compute_mtp_ffn_bytes(
     )
     mtp_ffn = 0.0
     if geometry.num_experts > 0:
-        if geometry.moe_inter > 0 or n_moe_ffn > 0:
+        if _mtp_uses_moe_ffn(geometry, n_moe_ffn):
             draft_moe_geom = replace(
                 geometry,
                 num_layers=1,
@@ -524,6 +552,89 @@ def _compute_w_hc(geometry: ModelGeometry, dtypes: Dtypes, tp: int, pp: int) -> 
         * dtypes.w_dense
         * stage_scale
         / float(tp)
+    )
+
+
+_UNIT_DTYPES = Dtypes(
+    w_dense=1.0,
+    w_expert=1.0,
+    w_aux=1.0,
+    kv=1.0,
+    state=1.0,
+    conv=1.0,
+    router=1.0,
+    lm_head=1.0,
+)
+_UNIT_PARALLEL = Parallel(tp=1, pp=1, ep=1, moe="tp_slice")
+
+
+def param_counts(geometry: ModelGeometry) -> ParamBreakdown:
+    """Return unsharded model parameter counts aligned 1:1 with HBM weight bytes.
+
+    Shares the exact per-component element calculations with
+    :func:`hbm_breakdown_per_core_bytes`, intentionally omitting normalization
+    weights, linear biases, PLE parameters, and KDA auxiliary parameters that
+    HBM weight sizing does not model.
+    """
+    counts = count_layer_types(geometry)
+    attention = compute_w_attn(geometry, _UNIT_DTYPES, _UNIT_PARALLEL, counts)
+    linear_attention = compute_w_rec(geometry, _UNIT_DTYPES, _UNIT_PARALLEL, counts)
+    dense_ffn, moe_routed_ffn, moe_shared_ffn, router = _compute_ffn_component_bytes(
+        geometry, _UNIT_DTYPES, _UNIT_PARALLEL
+    )
+    w_ffn = dense_ffn + moe_routed_ffn + moe_shared_ffn + router
+    mtp = _compute_w_mtp(
+        geometry,
+        _UNIT_DTYPES,
+        _UNIT_PARALLEL,
+        (w_ffn, dense_ffn),
+    )
+    embedding, lm_head = _compute_w_head(geometry, _UNIT_DTYPES, tp=1)
+    hc = _compute_w_hc(geometry, _UNIT_DTYPES, tp=1, pp=1)
+    total_params = (
+        attention
+        + linear_attention
+        + dense_ffn
+        + moe_routed_ffn
+        + moe_shared_ffn
+        + router
+        + embedding
+        + lm_head
+        + mtp
+        + hc
+    )
+    inactive_routed = 0.0
+    if geometry.num_experts > 0:
+        expert_hidden = (
+            geometry.routed_expert_hidden
+            if geometry.routed_expert_hidden > 0
+            else geometry.hidden
+        )
+        n_moe_ffn, _ = geometry.ffn_layer_counts()
+        mtp_moe_layers = (
+            geometry.mtp_layers if _mtp_uses_moe_ffn(geometry, n_moe_ffn) else 0
+        )
+        inactive_experts = max(0, geometry.num_experts - geometry.top_k)
+        inactive_routed = float(
+            (n_moe_ffn + mtp_moe_layers)
+            * inactive_experts
+            * geometry.ffn_num_matrices
+            * expert_hidden
+            * geometry.moe_inter
+        )
+    return ParamBreakdown(
+        attention=attention,
+        linear_attention=linear_attention,
+        dense_ffn=dense_ffn,
+        moe_routed_ffn=moe_routed_ffn,
+        moe_shared_ffn=moe_shared_ffn,
+        router=router,
+        embedding=embedding,
+        lm_head=lm_head,
+        mtp=mtp,
+        hc=hc,
+        total_params=total_params,
+        active_params_per_token=max(0.0, total_params - inactive_routed),
     )
 
 

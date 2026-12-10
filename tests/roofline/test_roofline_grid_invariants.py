@@ -1600,27 +1600,32 @@ def test_mixed_ttft_floor_respects_chunk_cap_and_hit_rate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("extra_flags", "expected_fragment"),
+    ("extra_flags", "expected_fragment", "expected_rc"),
     [
         (
             ("--mode", "disagg", "--max-chips", "8"),
             "# Recommended: none (pairs not evaluated; pass --pairs)",
+            0,
         ),
         (
             ("--mode", "disagg", "--pairs", "--max-chips", "4"),
             "# Recommended: none (no prefill+decode pair fits the budget)",
+            0,
         ),
         (
             ("--mode", "mixed", "--max-chips", "4", "--hbm-utilization", "0.05"),
             "# Recommended: none (no feasible candidate)",
+            1,
         ),
         (
             ("--mode", "mixed", "--max-chips", "4", "--ttft-slo-ms", "0.01"),
             "# Recommended: none (no candidate met the SLO)",
+            0,
         ),
         (
             ("--mode", "mixed", "--max-chips", "4"),
             "# Recommended: mixed ",
+            0,
         ),
     ],
 )
@@ -1628,6 +1633,7 @@ def test_recommended_reason_distinguishes_empty_candidates_from_slo(
     capsys: pytest.CaptureFixture[str],
     extra_flags: tuple[str, ...],
     expected_fragment: str,
+    expected_rc: int,
 ) -> None:
     """Check # Recommended distinguishes pairs skipped, empty budget, OOM, and SLO."""
     argv = [
@@ -1642,7 +1648,7 @@ def test_recommended_reason_distinguishes_empty_candidates_from_slo(
         "1",
         *extra_flags,
     ]
-    assert cli.main(argv) == 0
+    assert cli.main(argv) == expected_rc
     text = capsys.readouterr().out
     assert expected_fragment in text, text
 
