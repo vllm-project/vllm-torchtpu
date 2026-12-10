@@ -339,6 +339,8 @@ class DSparkProposer(DFlashProposer):
         """
         if not self.probabilistic:
             return 0
+        # tpu_runner imports this module when it loads (DSparkProposer), so a
+        # module-level import of tpu_runner here would be circular.
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
