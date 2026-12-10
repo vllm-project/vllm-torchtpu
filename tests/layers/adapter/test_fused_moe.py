@@ -12,11 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 from enum import Enum
 from types import SimpleNamespace
+from typing import Any, NamedTuple, cast
 
 import pytest
 import torch
+from vllm.config import (
+    CompilationConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+    set_current_vllm_config,
+)
 
 from vllm_torchtpu.layers.adapter import fused_moe
 from vllm_torchtpu.layers.adapter.fused_moe import (
@@ -192,3 +201,179 @@ def test_shared_expert_swiglustep_compiles(limit):
         expected = activation.forward_native(x)
         actual = torch.compile(activation, fullgraph=True)(x.to("tpu"))
         torch.testing.assert_close(actual.cpu(), expected)
+
+
+class _DecodeStepCase(NamedTuple):
+    """Parameter bundle for decode-step routed-row calculation tests."""
+
+    topk: int
+    max_num_seqs: int
+    compile_sizes: list[int] | None
+    data_parallel_size: int
+    draft_tokens: int
+    expected: int
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _DecodeStepCase(10, 48, [48, 1024], 2, 0, 960),
+        _DecodeStepCase(10, 12, [12, 1024], 8, 0, 960),
+        _DecodeStepCase(10, 48, [16, 32, 64, 1024], 2, 0, 1280),
+        _DecodeStepCase(10, 48, [1024, 16, 64, 32], 2, 0, 1280),
+        _DecodeStepCase(10, 16, [0, -16, 32], 2, 0, 640),
+        _DecodeStepCase(10, 48, [48, 192, 1024], 2, 3, 3840),
+        _DecodeStepCase(10, 4096, [48, 1024], 1, 0, 10240),
+        _DecodeStepCase(10, 48, None, 2, 0, 960),
+        _DecodeStepCase(8, 1, [1, 16, 32], 1, 0, 8),
+        _DecodeStepCase(10, 0, [16, 32], 2, 0, 0),
+        _DecodeStepCase(-1, 16, [16, 32], 1, 0, 0),
+        _DecodeStepCase(8, -1, [16, 32], 1, -2, 0),
+        _DecodeStepCase(8, 16, [16, 32], 0, 0, 0),
+        _DecodeStepCase(8, 16, [16, 32], -2, 0, 0),
+        _DecodeStepCase(8, 16, [16, 32], 1, -1, 0),
+    ],
+)
+def test_compute_routed_rows_per_decode_step(case: _DecodeStepCase) -> None:
+    """Verify pure decode-step routed-row calculation across buckets and drafts."""
+    actual = fused_moe.compute_routed_rows_per_decode_step(
+        case.topk,
+        max_num_seqs=case.max_num_seqs,
+        data_parallel_size=case.data_parallel_size,
+        num_speculative_tokens=case.draft_tokens,
+        compile_sizes=case.compile_sizes,
+    )
+    assert actual == case.expected
+
+
+def test_routed_rows_per_decode_step_returns_zero_without_vllm_config() -> None:
+    """Verify routed_rows_per_decode_step returns 0 when no VllmConfig is active."""
+    assert fused_moe.routed_rows_per_decode_step(topk=8) == 0
+
+
+class _ConfigDecodeStepCase(NamedTuple):
+    """Parameter bundle for VllmConfig-reading decode-step routed-row tests."""
+
+    topk: int
+    max_num_seqs: int
+    compile_sizes: list[int | str] | None
+    data_parallel_size: int
+    draft_tokens: int | None
+    expected: int
+    unset_spec_tokens: bool = False
+
+
+def _make_decode_step_vllm_config(
+    *,
+    max_num_seqs: int,
+    compile_sizes: list[int | str] | None,
+    data_parallel_size: int,
+    draft_tokens: int | None,
+    unset_spec_tokens: bool = False,
+) -> SimpleNamespace:
+    """Build a lightweight config bundle wrapping real vLLM sub-config dataclasses."""
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=1024,
+        max_model_len=1024,
+        is_encoder_decoder=False,
+    )
+    parallel_config = ParallelConfig(data_parallel_size=data_parallel_size)
+    compilation_config = CompilationConfig(compile_sizes=compile_sizes)
+    spec_config: SpeculativeConfig | SimpleNamespace | None = None
+    if unset_spec_tokens:
+        spec_config = SimpleNamespace(num_speculative_tokens=None)
+    elif draft_tokens is not None:
+        spec_config = SpeculativeConfig(
+            model="ngram",
+            num_speculative_tokens=draft_tokens,
+            prompt_lookup_max=3,
+            prompt_lookup_min=1,
+        )
+    return SimpleNamespace(
+        scheduler_config=scheduler_config,
+        parallel_config=parallel_config,
+        compilation_config=compilation_config,
+        speculative_config=spec_config,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _ConfigDecodeStepCase(10, 48, [48, 1024], 2, None, 960),
+        _ConfigDecodeStepCase(10, 48, [48, 192, 1024], 2, 3, 3840),
+        _ConfigDecodeStepCase(10, 48, [1024, 16, 64, 32], 4, None, 2560),
+        _ConfigDecodeStepCase(10, 48, None, 2, None, 960),
+        _ConfigDecodeStepCase(8, 16, ["cudagraph_capture_sizes", 32], 2, None, 512),
+        _ConfigDecodeStepCase(8, 16, ["cudagraph_capture_sizes"], 2, None, 256),
+        _ConfigDecodeStepCase(10, 16, [16, 32], 2, None, 320, unset_spec_tokens=True),
+    ],
+)
+def test_routed_rows_per_decode_step_reads_active_vllm_config(
+    monkeypatch: pytest.MonkeyPatch,
+    case: _ConfigDecodeStepCase,
+) -> None:
+    """Verify routed_rows_per_decode_step extracts scheduler, DP, spec, and buckets."""
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+    cfg = _make_decode_step_vllm_config(
+        max_num_seqs=case.max_num_seqs,
+        compile_sizes=case.compile_sizes,
+        data_parallel_size=case.data_parallel_size,
+        draft_tokens=case.draft_tokens,
+        unset_spec_tokens=case.unset_spec_tokens,
+    )
+    with set_current_vllm_config(cast("Any", cfg)):
+        assert fused_moe.routed_rows_per_decode_step(case.topk) == case.expected
+
+
+def test_routed_rows_per_decode_step_honors_torch_tpu_dp_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify routed_rows_per_decode_step uses ``utils.get_dp_size``."""
+    expected_default_rows = 128
+    expected_override_rows = 512
+    cfg = _make_decode_step_vllm_config(
+        max_num_seqs=16,
+        compile_sizes=[16, 32],
+        data_parallel_size=1,
+        draft_tokens=None,
+    )
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+    with set_current_vllm_config(cast("Any", cfg)):
+        assert fused_moe.routed_rows_per_decode_step(topk=8) == expected_default_rows
+        monkeypatch.setenv("TORCH_TPU_DP_SIZE", "4")
+        assert fused_moe.routed_rows_per_decode_step(topk=8) == expected_override_rows
+
+
+def test_compute_routed_rows_per_decode_step_grid_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify decode-step row counts over empty buckets, None spec, and scaling."""
+    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+    for topk, max_seqs, dp_size in itertools.product((1, 4, 8), (1, 16), (1, 2, 4)):
+        base = fused_moe.compute_routed_rows_per_decode_step(
+            topk,
+            max_num_seqs=max_seqs,
+            data_parallel_size=dp_size,
+            num_speculative_tokens=0,
+            compile_sizes=[],
+        )
+        assert base == topk * max_seqs * dp_size
+        scaled = fused_moe.compute_routed_rows_per_decode_step(
+            2 * topk,
+            max_num_seqs=max_seqs,
+            data_parallel_size=dp_size,
+            num_speculative_tokens=0,
+            compile_sizes=[],
+        )
+        assert scaled == 2 * base
+        cfg = _make_decode_step_vllm_config(
+            max_num_seqs=max_seqs,
+            compile_sizes=[],
+            data_parallel_size=dp_size,
+            draft_tokens=None,
+            unset_spec_tokens=True,
+        )
+        with set_current_vllm_config(cast("Any", cfg)):
+            assert fused_moe.routed_rows_per_decode_step(topk) == base

@@ -15,11 +15,13 @@
 import contextlib
 import importlib
 import importlib.util
+import json
 import os
 import re
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -31,6 +33,7 @@ from tests.compilation.test_graph_fingerprint import (
 from vllm_torchtpu.compilation import tpu_compiler as tpu_compiler_module
 from vllm_torchtpu.compilation.tpu_compiler import _iter_runtime_cache_key_files
 from vllm_torchtpu.env_override import _TPU_VMEM_BYTES_PER_TENSOR_CORE
+from vllm_torchtpu.layers.adapter import expert_placement
 
 
 @pytest.fixture
@@ -449,6 +452,76 @@ class TestTpuCompilerCache:
             return_value=[],
         ):
             assert placed("") == placed("/tmp/placement.json")
+
+    def test_tpu_hash_splits_expert_placement_only_when_ragged_a2a_enabled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify per-layer ``TPU_EXPERT_PLACEMENT`` splits cache keys only with A2A."""
+        monkeypatch.setattr(
+            tpu_compiler_module, "_iter_runtime_cache_key_files", lambda _root: []
+        )
+        cfg: Any = self._config()
+        perm_a = [[0, 1], [2, 3]]
+        perm_b = [[3, 2], [1, 0]]
+        layer3_a = tmp_path / "layer3_a.json"
+        layer3_b = tmp_path / "layer3_b.json"
+        layer4_a = tmp_path / "layer4_a.json"
+        empty_layers = tmp_path / "empty_layers.json"
+        layer3_a.write_text(
+            json.dumps({"experts": 4, "shards": 2, "layers": {"3": perm_a}}),
+            encoding="utf-8",
+        )
+        layer3_b.write_text(
+            json.dumps({"experts": 4, "shards": 2, "layers": {"3": perm_b}}),
+            encoding="utf-8",
+        )
+        layer4_a.write_text(
+            json.dumps({"experts": 4, "shards": 2, "layers": {"4": perm_a}}),
+            encoding="utf-8",
+        )
+        empty_layers.write_text(
+            json.dumps({"experts": 4, "shards": 2, "layers": {}}),
+            encoding="utf-8",
+        )
+
+        def hash_for(path: str) -> str:
+            """Compute hash after clearing placement cache."""
+            monkeypatch.setenv("TPU_EXPERT_PLACEMENT", path)
+            expert_placement.clear_cache()
+            return tpu_compiler_module.compute_tpu_compilation_hash(cfg)
+
+        # Default off: nonexistent placement path is never opened and keeps base hash.
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0")
+        monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+        off_unplaced = hash_for("")
+        assert hash_for(str(tmp_path / "missing.json")) == off_unplaced
+        assert hash_for(str(layer3_a)) == off_unplaced
+
+        # Enabled: distinct placed-layer subsets split, same-layer permutations share,
+        # and an empty layers map matches unplaced (no spurious "" key split).
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+        on_unplaced = hash_for("")
+        on_empty = hash_for(str(empty_layers))
+        placed_layers_fn = vars(tpu_compiler_module)["_ragged_a2a_placed_layers"]
+        assert placed_layers_fn() is None
+        assert on_empty == on_unplaced
+        on_layer3_a = hash_for(str(layer3_a))
+        on_layer3_b = hash_for(str(layer3_b))
+        on_layer4_a = hash_for(str(layer4_a))
+        assert on_unplaced != on_layer3_a
+        assert on_layer3_a == on_layer3_b
+        assert on_layer3_a != on_layer4_a
+
+        # Explicit TPU_MOE_SKIP_PADDED_TOKENS=0 splits from unset under Ragged A2A.
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "0")
+        on_skip_disabled = hash_for("")
+        assert on_skip_disabled != on_unplaced
+        monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+
+        assert (
+            "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py"
+            in tpu_compiler_module.__dict__["_RUNTIME_CACHE_KEY_PATHS"]
+        )
 
     def test_runtime_hash_covers_custom_op_boundaries(self):
         from vllm_torchtpu.compilation import tpu_compiler

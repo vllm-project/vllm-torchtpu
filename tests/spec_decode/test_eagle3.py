@@ -24,12 +24,22 @@ from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter.token_padding import (
+    TokenPaddingState,
+    drop_padded_routes,
+    set_padding_state,
+)
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadataBuilderContext,
+)
 from vllm_torchtpu.layers.core.sequence_layout import (
     PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
+    AllSequenceLayoutPlanner,
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
+from vllm_torchtpu.spec_decode import eagle3 as eagle3_mod
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
@@ -3123,3 +3133,358 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
     """The loop bucket p for max_num_reqs requests: the token padding that
     holds them, not max_num_reqs itself."""
     assert _loop_inputs_proposer()._max_loop_bucket() == 32
+
+
+def _build_real_draft_chunk(
+    plan: SequenceLayoutPlan, num_tokens: int
+) -> DraftChunkInputs:
+    """Construct a real ``DraftChunkInputs`` backed by CPU tensors and ``plan``."""
+    num_reqs = 2
+    qsl_np = np.array([0, 1, 3], dtype=np.int32)
+    attn_ctx = AttentionMetadataBuilderContext(
+        num_reqs=num_reqs,
+        start_index=0,
+        use_max_model_len=True,
+        seq_lens=torch.ones(num_reqs, dtype=torch.int32),
+        query_start_loc=torch.from_numpy(qsl_np),
+        request_distribution=torch.tensor(
+            [num_reqs, num_reqs, num_reqs], dtype=torch.int32
+        ),
+    )
+    return DraftChunkInputs(
+        input_ids=torch.zeros(num_tokens, dtype=torch.int32),
+        position_ids=torch.zeros(num_tokens, dtype=torch.int32),
+        query_start_loc_np=qsl_np,
+        attn_ctx=attn_ctx,
+        start_index=0,
+        num_reqs=num_reqs,
+        aux_hidden_states=[],
+        sequence_layout_plan=plan,
+    )
+
+
+def test_eagle3_token_padding_update_and_layout_gating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``Eagle3Proposer._token_padding_update`` gating, clamping, and routing."""
+    num_tokens = 8
+    valid_tokens = 3
+    sentinel_valid = 5
+    state = TokenPaddingState.create(num_tokens, "cpu", track_valid_tokens=True)
+    state.update(sentinel_valid, num_tokens)
+
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
+    update_fn = eagle3_mod.Eagle3Proposer.__dict__["_token_padding_update"].__get__(
+        proposer, eagle3_mod.Eagle3Proposer
+    )
+
+    default_plan = AllSequenceLayoutPlanner().prepare_dummy(
+        num_tokens=num_tokens, num_reqs=2, kv_cache_initialized=False
+    )
+    pcp_plan = SequenceLayoutPlan(
+        descriptor=SequenceLayoutDescriptor(
+            kind=SequenceLayoutKind.PARTIAL,
+            protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
+        ),
+        token_slice=slice(0, num_tokens),
+        global_num_tokens=num_tokens,
+        global_padded_num_tokens=num_tokens,
+        local_num_tokens=num_tokens,
+        local_padded_num_tokens=num_tokens,
+    )
+    default_chunk = _build_real_draft_chunk(default_plan, num_tokens)
+    pcp_chunk = _build_real_draft_chunk(pcp_plan, num_tokens)
+
+    assert state.local_valid_tokens is not None
+    set_padding_state(state)
+    try:
+        # With TPU_MOE_RAGGED_A2A=0, _token_padding_update must be a strict no-op
+        # even when TokenPaddingState is active and TPU_MOE_SKIP_PADDED_TOKENS=1.
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0")
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+        for valid_arg in (0, default_chunk.num_reqs, valid_tokens, None):
+            update_fn(default_chunk, num_tokens, valid_arg)
+            assert state.get_local_padding_mask(num_tokens).tolist() == (
+                [False] * sentinel_valid + [True] * (num_tokens - sentinel_valid)
+            )
+            assert state.local_valid_tokens.tolist() == [sentinel_valid]
+
+        # Explicit TPU_MOE_SKIP_PADDED_TOKENS=0 disables draft padding updates too.
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "0")
+        update_fn(default_chunk, num_tokens, valid_tokens)
+        assert state.local_valid_tokens.tolist() == [sentinel_valid]
+
+        monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+        expected_runs: tuple[tuple[DraftChunkInputs, int | None, int], ...] = (
+            (default_chunk, valid_tokens, valid_tokens),
+            (default_chunk, None, num_tokens),
+            (pcp_chunk, valid_tokens, num_tokens),
+            (default_chunk, 0, 0),
+            (default_chunk, num_tokens + 4, num_tokens),
+            (default_chunk, -3, 0),
+            (default_chunk, default_chunk.num_reqs, default_chunk.num_reqs),
+        )
+        for chunk, valid_arg, expected_valid in expected_runs:
+            update_fn(chunk, num_tokens, valid_arg)
+            assert state.get_local_padding_mask(num_tokens).tolist() == (
+                [False] * expected_valid + [True] * (num_tokens - expected_valid)
+            )
+            assert state.local_valid_tokens.tolist() == [expected_valid]
+
+        # Updated draft TokenPaddingState must flow cleanly through drop_padded_routes.
+        topk_ids = torch.arange(num_tokens * 2, dtype=torch.int32).reshape(
+            num_tokens, 2
+        )
+        topk_weights = torch.full((num_tokens, 2), 0.5, dtype=torch.bfloat16)
+        dropped_ids, dropped_weights = drop_padded_routes(
+            topk_ids, topk_weights, is_local_tensor=True
+        )
+    finally:
+        set_padding_state(None)
+
+    assert torch.equal(
+        dropped_ids[: default_chunk.num_reqs], topk_ids[: default_chunk.num_reqs]
+    )
+    assert torch.equal(
+        dropped_weights[: default_chunk.num_reqs],
+        topk_weights[: default_chunk.num_reqs],
+    )
+    assert bool((dropped_ids[default_chunk.num_reqs :] == -1).all())
+    assert bool((dropped_weights[default_chunk.num_reqs :] == 0).all())
+
+    # No active padding state must remain a safe no-op.
+    update_fn(default_chunk, num_tokens, 1)
+
+
+def test_eagle3_draft_call_sites_wire_token_padding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify draft forward, fused MTP loop, and dummy replay call ``mark_padding``."""
+    num_tokens = 8
+    valid_tokens = 3
+    loop_tokens = 4
+    default_plan = AllSequenceLayoutPlanner().prepare_dummy(
+        num_tokens=num_tokens, num_reqs=2, kv_cache_initialized=False
+    )
+    chunk = _build_real_draft_chunk(default_plan, num_tokens)
+    state = TokenPaddingState.create(16, "cpu", track_valid_tokens=True)
+
+    proposer = make_proposer(draft_tp=2, target_tp=2, method="mtp")
+    proposer.draft_vllm_config = object()
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.runner = SimpleNamespace(
+        mesh=object(),
+        _dp_num_tokens_across_dp=lambda n: n,
+        _dp_target_bucket=num_tokens,
+        _dp_step_max_reqs=loop_tokens,
+        num_reqs_max_model_len=loop_tokens,
+        max_num_reqs=loop_tokens,
+        num_tokens_paddings=[loop_tokens, num_tokens],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: True,
+    )
+    monkeypatch.setattr(proposer, "_draft_uses_aux_hidden_state", lambda: False)
+    monkeypatch.setattr(proposer, "_loop_bucket", lambda _nr: loop_tokens)
+
+    class _Draft:
+        """Minimal draft callable echoing hidden states for wiring checks."""
+
+        config = SimpleNamespace(hidden_size=4)
+
+        def __call__(self, **kwargs: torch.Tensor) -> torch.Tensor:
+            """Return the ``hidden_states`` argument unchanged."""
+            return kwargs["hidden_states"]
+
+    proposer.draft_model = _Draft()
+    monkeypatch.setattr(
+        proposer,
+        "_build_draft_attn_metadata",
+        lambda **_kwargs: {
+            "layer0": SimpleNamespace(seq_lens=torch.ones(2, dtype=torch.int32))
+        },
+    )
+    monkeypatch.setattr(
+        proposer, "_mtp_fused_loop", lambda *_args: (torch.zeros(loop_tokens),)
+    )
+    monkeypatch.setattr(proposer, "_mtp_fused_loop_warm", True)
+    monkeypatch.setattr(
+        proposer,
+        "_draft_propose_token",
+        lambda h: torch.zeros(h.shape[0], dtype=torch.int32),
+    )
+
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+    monkeypatch.setattr(eagle3_mod, "synchronize_tensors", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        eagle3_mod, "set_model_tag", lambda _tag: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        eagle3_mod, "set_forward_context", lambda *_a, **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        eagle3_mod,
+        "set_vllm_model_wrapper_context",
+        lambda **_k: contextlib.nullcontext(),
+    )
+
+    real_mark = eagle3_mod.token_padding.mark_padding
+    recorded_marks: list[tuple[int, int]] = []
+
+    def _record_mark(num_valid: int, num_padded: int) -> None:
+        """Record ``mark_padding`` calls while executing the real implementation."""
+        recorded_marks.append((num_valid, num_padded))
+        real_mark(num_valid, num_padded)
+
+    monkeypatch.setattr(eagle3_mod.token_padding, "mark_padding", _record_mark)
+
+    forward_draft_fn = eagle3_mod.Eagle3Proposer.__dict__["_forward_draft"].__get__(
+        proposer, eagle3_mod.Eagle3Proposer
+    )
+    fused_loop_fn = eagle3_mod.Eagle3Proposer.__dict__["_run_mtp_fused_loop"].__get__(
+        proposer, eagle3_mod.Eagle3Proposer
+    )
+    set_padding_state(state)
+    try:
+        forward_draft_fn(
+            chunk=chunk,
+            input_ids=torch.zeros(num_tokens, dtype=torch.int32),
+            positions=torch.arange(num_tokens, dtype=torch.int32),
+            target_hidden_states=torch.zeros((num_tokens, 4)),
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_valid_tokens=valid_tokens,
+        )
+        fused_loop_fn(
+            chunk=chunk,
+            input_ids=torch.zeros(loop_tokens, dtype=torch.int32),
+            positions=torch.arange(loop_tokens, dtype=torch.int32),
+            hidden_states=torch.zeros((loop_tokens, 4)),
+            num_rejected_np=None,
+            num_rejected_dev=None,
+            loop_query_start_loc=torch.arange(loop_tokens + 1, dtype=torch.int32),
+            loop_request_distribution=torch.zeros(3, dtype=torch.int32),
+        )
+        proposer.run_dp_dummy_draft(1)
+    finally:
+        set_padding_state(None)
+
+    assert recorded_marks == [
+        (valid_tokens, num_tokens),
+        (chunk.num_reqs, loop_tokens),
+        (0, num_tokens),
+        (0, loop_tokens),
+    ]
+
+
+def test_eagle3_propose_wires_token_padding_step0_and_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real ``Eagle3Proposer.propose()`` marks padding on step 0 and loop."""
+    device = torch.device("cpu")
+    num_tokens = 8
+    loop_tokens = 4
+    hidden_size = 4
+    default_plan = AllSequenceLayoutPlanner().prepare_dummy(
+        num_tokens=num_tokens, num_reqs=2, kv_cache_initialized=False
+    )
+    # query_start_loc_np = [0, 1, 3] -> step 0 has 3 valid tokens; num_reqs = 2 ->
+    # loop step 1 has 2 valid tokens.
+    chunk = _build_real_draft_chunk(default_plan, num_tokens)
+    chunk.hidden_states = torch.zeros((num_tokens, hidden_size), device=device)
+
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
+    proposer.draft_vllm_config = object()
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=chunk.num_reqs, req_ids=["r0", "r1"]),
+        mesh=object(),
+        max_num_reqs=loop_tokens,
+        num_reqs_max_model_len=loop_tokens,
+        num_reqs_most_model_len=loop_tokens,
+        num_tokens_paddings=[loop_tokens, num_tokens],
+        device=device,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer.draft_chunks = [chunk]
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    monkeypatch.setattr(proposer, "_draft_uses_aux_hidden_state", lambda: False)
+    monkeypatch.setattr(proposer, "_loop_bucket", lambda _nr: loop_tokens)
+    monkeypatch.setattr(
+        proposer,
+        "_prepare_draft_inputs",
+        lambda *_a, **_k: (
+            torch.zeros(num_tokens, dtype=torch.int32, device=device),
+            torch.arange(num_tokens, dtype=torch.int32, device=device),
+            torch.tensor([0, 2, 0, 0], dtype=torch.int64, device=device),
+            np.zeros(chunk.num_reqs, dtype=np.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        proposer,
+        "_build_draft_attn_metadata",
+        lambda **_k: {
+            "layer0": SimpleNamespace(seq_lens=torch.ones(2, dtype=torch.int32))
+        },
+    )
+    monkeypatch.setattr(
+        proposer,
+        "_run_draft_model",
+        lambda **kwargs: (
+            kwargs["target_hidden_states"],
+            kwargs["target_hidden_states"],
+        ),
+    )
+    monkeypatch.setattr(
+        proposer,
+        "_draft_gather_rows",
+        lambda hidden, positions, last_hidden, gather_idx: (
+            hidden[gather_idx],
+            positions[gather_idx],
+            last_hidden[gather_idx],
+        ),
+    )
+    monkeypatch.setattr(
+        proposer,
+        "_draft_propose_token",
+        lambda h: torch.zeros(h.shape[0], dtype=torch.int32, device=device),
+    )
+    monkeypatch.setattr(
+        eagle3_mod, "set_model_tag", lambda _tag: contextlib.nullcontext()
+    )
+
+    state = TokenPaddingState.create(16, "cpu", track_valid_tokens=True)
+    real_mark = eagle3_mod.token_padding.mark_padding
+    recorded_marks: list[tuple[int, int]] = []
+
+    def _record_mark(num_valid: int, num_padded: int) -> None:
+        """Record ``mark_padding`` calls while updating the real padding state."""
+        recorded_marks.append((num_valid, num_padded))
+        real_mark(num_valid, num_padded)
+
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.delenv("TPU_MOE_SKIP_PADDED_TOKENS", raising=False)
+    monkeypatch.setattr(eagle3_mod.token_padding, "mark_padding", _record_mark)
+
+    set_padding_state(state)
+    try:
+        proposer.propose(
+            sampled_token_ids=[[11], [22]],
+            discard_sampled_tokens_req_indices=[],
+            num_rejected_tokens_np=None,
+            scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        )
+    finally:
+        set_padding_state(None)
+
+    assert recorded_marks == [
+        (int(chunk.query_start_loc_np[chunk.num_reqs]), num_tokens),
+        (chunk.num_reqs, loop_tokens),
+    ]

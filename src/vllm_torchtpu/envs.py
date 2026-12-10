@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    TPU_MOE_RAGGED_A2A: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
@@ -452,6 +453,33 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
         return value
 
     return _get_positive_int_or_none_env
+
+
+def _parse_explicit_moe_skip_padded_tokens() -> bool | None:
+    """Return explicit ``TPU_MOE_SKIP_PADDED_TOKENS`` bool, or None when unset."""
+    raw = os.getenv("TPU_MOE_SKIP_PADDED_TOKENS")
+    if raw is None or raw.strip() == "":
+        return None
+    return environment_variables["TPU_MOE_SKIP_PADDED_TOKENS"]()
+
+
+_INTERNAL_CACHED_ENVS: dict[str, Callable[[], Any]] = {
+    "_TPU_MOE_SKIP_PADDED_TOKENS_EXPLICIT": _parse_explicit_moe_skip_padded_tokens,
+}
+
+
+def ragged_a2a_skip_padded_tokens() -> bool:
+    """Resolve padded-token dropping for armed Ragged A2A MoE layers.
+
+    Returns explicit ``TPU_MOE_SKIP_PADDED_TOKENS`` when set; otherwise
+    defaults to ``True`` while ``TPU_MOE_RAGGED_A2A`` is enabled without
+    flipping ``envs.TPU_MOE_SKIP_PADDED_TOKENS`` for non-Ragged-A2A layers.
+    """
+    mod = sys.modules[__name__]
+    explicit = __getattr__("_TPU_MOE_SKIP_PADDED_TOKENS_EXPLICIT")
+    if explicit is not None:
+        return bool(explicit)
+    return bool(mod.TPU_MOE_RAGGED_A2A)
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -874,6 +902,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # Run expert-parallel MoE dispatch and combine via the canonical ragged
+    # all-to-all exchange and owner-combine path instead of full-step
+    # all-gather / reduce-scatter. Opt-in pending end-to-end serving accuracy
+    # and latency parity across default EP configurations; promote to default
+    # or remove once that evaluation completes.
+    "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
@@ -1390,6 +1424,8 @@ def __getattr__(name: str) -> Any:
     """
     if name in environment_variables:
         return environment_variables[name]()
+    if name in _INTERNAL_CACHED_ENVS:
+        return _INTERNAL_CACHED_ENVS[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -1409,6 +1445,8 @@ def enable_envs_cache() -> None:
 
     # Cache all environment variables
     for key in environment_variables:
+        __getattr__(key)
+    for key in _INTERNAL_CACHED_ENVS:
         __getattr__(key)
 
 

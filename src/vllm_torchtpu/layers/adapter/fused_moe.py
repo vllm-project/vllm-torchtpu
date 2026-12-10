@@ -15,7 +15,7 @@
 
 import enum
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -23,6 +23,7 @@ from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import utils
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     quantize_nmajor_to_packed_fp4_kmajor,
@@ -240,6 +241,66 @@ def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
             "pallas::fp4_unpack_packed_kmajor", unpack_packed_fp4_kmajor
         )
     return _unpack_packed_fp4_kmajor_op(w_u8)
+
+
+def compute_routed_rows_per_decode_step(
+    topk: int,
+    *,
+    max_num_seqs: int,
+    data_parallel_size: int,
+    num_speculative_tokens: int,
+    compile_sizes: Sequence[int] | None,
+) -> int:
+    """Compute routed rows per EP MoE call for a full decode step.
+
+    A full decode step pads ``max_num_seqs * (1 + num_speculative_tokens)`` to
+    its compile bucket on every DP rank, and EP dispatch gathers all DP ranks.
+    """
+    if (
+        topk <= 0
+        or max_num_seqs <= 0
+        or data_parallel_size <= 0
+        or num_speculative_tokens < 0
+    ):
+        return 0
+    tokens = max_num_seqs * (1 + num_speculative_tokens)
+    buckets = sorted(int(size) for size in (compile_sizes or ()) if size > 0)
+    if buckets:
+        tokens = min(tokens, buckets[-1])
+        tokens = next(bucket for bucket in buckets if bucket >= tokens)
+    return tokens * data_parallel_size * topk
+
+
+def routed_rows_per_decode_step(topk: int) -> int:
+    """Return routed rows one EP MoE call sees in a full decode step, or 0."""
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None:
+        return 0
+    spec = cfg.speculative_config
+    num_speculative_tokens = (
+        spec.num_speculative_tokens
+        if spec is not None and spec.num_speculative_tokens is not None
+        else 0
+    )
+    raw_compile_sizes = cfg.compilation_config.compile_sizes
+    # Upstream CompilationConfig.compile_sizes may contain string markers such
+    # as "cudagraph_capture_sizes"; retain only strict integer bucket sizes.
+    compile_sizes = (
+        [
+            size
+            for size in raw_compile_sizes
+            if isinstance(size, int) and not isinstance(size, bool)
+        ]
+        if raw_compile_sizes is not None
+        else None
+    )
+    return compute_routed_rows_per_decode_step(
+        topk,
+        max_num_seqs=cfg.scheduler_config.max_num_seqs,
+        data_parallel_size=utils.get_dp_size(cfg.parallel_config),
+        num_speculative_tokens=num_speculative_tokens,
+        compile_sizes=compile_sizes,
+    )
 
 
 def _allocate_kernel_instance_id() -> int:

@@ -24,6 +24,7 @@ import dataclasses
 import gc
 import glob
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -309,6 +310,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
+    # And the canonical Ragged A2A MoE op (`pallas::ragged_a2a_moe_*`).
+    "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -542,6 +545,28 @@ def _model_env_factors(vllm_config: VllmConfig) -> dict[str, Any]:
     }
 
 
+def _ragged_a2a_placed_layers() -> str | None:
+    """Return canonical placed layer indices for Ragged A2A compile-cache keying.
+
+    Only called when ``TPU_MOE_RAGGED_A2A`` is enabled so default-off runs
+    perform no placement file or GCS I/O.
+
+    Returns:
+        Comma-joined sorted placed layer indices when ``TPU_EXPERT_PLACEMENT``
+        is configured, else ``None``.
+    """
+    if not envs.TPU_EXPERT_PLACEMENT:
+        return None
+    # Deferred: importing layers.adapter loads the full layers package.
+    expert_placement = importlib.import_module(
+        "vllm_torchtpu.layers.adapter.expert_placement"
+    )
+    placement = expert_placement.current()
+    if placement is None or not placement.layers:
+        return None
+    return ",".join(str(layer_idx) for layer_idx in sorted(placement.layers))
+
+
 def compute_tpu_compilation_hash(
     vllm_config: VllmConfig, *, include_kv: bool = True
 ) -> str:
@@ -612,6 +637,15 @@ def compute_tpu_compilation_hash(
             "gpu_memory_utilization": cache_config.resolved_gpu_memory_utilization,
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         }
+    if envs.TPU_MOE_RAGGED_A2A:
+        # Ragged A2A sizes each layer's static exchange capacity from whether
+        # that layer appears in the active placement table and freezes its
+        # scoped padded-route dropping policy; keep cache sharing intact
+        # whenever TPU_MOE_RAGGED_A2A is off.
+        factors["ragged_a2a_skip_padded_tokens"] = envs.ragged_a2a_skip_padded_tokens()
+        placed_layers = _ragged_a2a_placed_layers()
+        if placed_layers is not None:
+            factors["ragged_a2a_placed_layers"] = placed_layers
 
     repo_root = _source_root()
     hash_obj = hashlib.sha256(
