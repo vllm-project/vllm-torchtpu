@@ -131,7 +131,7 @@ def test_should_return_pages_only_when_block_aligned_in_paged_cache_rows() -> No
     )
 
     # Multi-row record (1024B = 2 physical rows): 12 physical rows hold 6
-    # logical records, which is not a whole multiple of rows_per_page=4.
+    # logical records, which is not a whole multiple of records_per_page=4.
     pcr_multirow_bad_total = PagedCacheRows(
         torch.zeros((12, 128), dtype=torch.int32),
         ((1, 4, 512), torch.bfloat16, 4096, 0),

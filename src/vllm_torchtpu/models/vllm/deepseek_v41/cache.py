@@ -35,7 +35,7 @@ from vllm_torchtpu.runner.kv_cache_dsv41 import (
     RawCachePool,
 )
 
-PAGE_ROW_ALIGNMENT: int = 4
+PAGE_RECORD_ALIGNMENT: int = 4
 BF16_SHIFT_BITS: int = 16
 BF16_EVEN_MASK: int = 0xFFFF
 BF16_ODD_MASK: int = -65536  # Signed int32 form of 0xFFFF0000 (upper 16 bits).
@@ -86,8 +86,8 @@ class PagedCacheRows:
         self.rope: Tensor | None = rope
 
         self.shape, self.dtype, stride_bytes, offset_bytes = layout
-        row_bytes = math.prod(self.shape[2:]) * self.dtype.itemsize
-        self.row_bytes: int = row_bytes
+        record_bytes = math.prod(self.shape[2:]) * self.dtype.itemsize
+        self.record_bytes: int = record_bytes
 
         if not _is_valid_word_bank(self.raw) or self.dtype not in (
             torch.bfloat16,
@@ -103,22 +103,22 @@ class PagedCacheRows:
             and _is_valid_word_bank(self.rope)
             and _bank_word_rows(self.rope) == raw_word_rows // ROPE_COMPANION_DIVISOR
         )
-        if self.dtype == torch.uint8 and (row_bytes != ROW_BYTES or not rope_ok):
+        if self.dtype == torch.uint8 and (record_bytes != ROW_BYTES or not rope_ok):
             raise ValueError("FP8 records are one pool row plus a RoPE companion")
 
-        unaligned_record = row_bytes % WORD_BYTES != 0 or (
-            row_bytes % ROW_BYTES != 0 and ROW_BYTES % row_bytes != 0
+        unaligned_record = record_bytes % WORD_BYTES != 0 or (
+            record_bytes % ROW_BYTES != 0 and ROW_BYTES % record_bytes != 0
         )
         if (
             unaligned_record
-            or stride_bytes % row_bytes != 0
-            or offset_bytes % row_bytes != 0
-            or self.raw.nbytes % row_bytes != 0
+            or stride_bytes % record_bytes != 0
+            or offset_bytes % record_bytes != 0
+            or self.raw.nbytes % record_bytes != 0
         ):
             raise ValueError("Cache pages and records must be word/row aligned")
 
-        self.page_stride: int = stride_bytes // row_bytes
-        self.row_offset: int = offset_bytes // row_bytes
+        self.page_record_stride: int = stride_bytes // record_bytes
+        self.record_offset: int = offset_bytes // record_bytes
 
     def numel(self) -> int:
         return math.prod(self.shape)
@@ -127,32 +127,32 @@ class PagedCacheRows:
     def device(self) -> torch.device:
         return self.raw.device
 
-    def row_indices(self, slots: Tensor) -> Tensor:
+    def record_indices(self, slots: Tensor) -> Tensor:
         slots_i32 = slots.int()
-        rows_per_page = self.shape[1]
-        if self.page_stride == rows_per_page:
+        records_per_page = self.shape[1]
+        if self.page_record_stride == records_per_page:
             base_records = slots_i32
         else:
-            page_gap = self.page_stride - rows_per_page
-            base_records = slots_i32 + (slots_i32 // rows_per_page) * page_gap
-        if self.row_offset == 0:
+            page_gap = self.page_record_stride - records_per_page
+            base_records = slots_i32 + (slots_i32 // records_per_page) * page_gap
+        if self.record_offset == 0:
             return base_records
-        return self.row_offset + base_records
+        return self.record_offset + base_records
 
     def pages(self, block_table: Tensor) -> Tensor | None:
-        rows_per_page = self.shape[1]
+        records_per_page = self.shape[1]
         min_block = 1 if self.null_block else 0
-        total_records = self.raw.nbytes // self.row_bytes
+        total_records = self.raw.nbytes // self.record_bytes
         misaligned_layout = (
-            rows_per_page % PAGE_ROW_ALIGNMENT != 0
-            or self.row_offset % rows_per_page != 0
-            or self.page_stride % rows_per_page != 0
+            records_per_page % PAGE_RECORD_ALIGNMENT != 0
+            or self.record_offset % records_per_page != 0
+            or self.page_record_stride % records_per_page != 0
         )
-        if misaligned_layout or total_records % rows_per_page != 0:
-            # Signal caller to fall back to per-token `row_indices()` lookup.
+        if misaligned_layout or total_records % records_per_page != 0:
+            # Signal caller to fall back to per-token `record_indices()` lookup.
             return None
-        page_scale = self.page_stride // rows_per_page
-        page_offset = self.row_offset // rows_per_page
+        page_scale = self.page_record_stride // records_per_page
+        page_offset = self.record_offset // records_per_page
         mapped_pages = block_table.int() * page_scale + page_offset
         return torch.where(block_table < min_block, -1, mapped_pages)
 
@@ -163,14 +163,14 @@ class PagedCacheRows:
                 "use dsv41_gather_sparse_fp8_kv on raw/rope banks"
             )
         block_ids = indices[0].int()
-        row_ids = indices[1].int()
+        slot_offsets = indices[1].int()
         min_block = 1 if self.null_block else 0
-        invalid = (block_ids < min_block) | (row_ids < 0)
-        flat_slots = block_ids.clamp(min=0) * self.shape[1] + row_ids.clamp(min=0)
-        records = self.row_indices(flat_slots).masked_fill(invalid, -1)
+        invalid = (block_ids < min_block) | (slot_offsets < 0)
+        flat_slots = block_ids.clamp(min=0) * self.shape[1] + slot_offsets.clamp(min=0)
+        records = self.record_indices(flat_slots).masked_fill(invalid, -1)
 
         flat_records = records.reshape(-1)
-        record_words = self.row_bytes // WORD_BYTES
+        record_words = self.record_bytes // WORD_BYTES
         if record_words >= ROW_WORDS:
             query_rows = _expand_chunks(flat_records, record_words // ROW_WORDS)
             raw_words = cache_op.dsv41_gather_cache_rows(self.raw, query_rows)
@@ -202,7 +202,7 @@ class PagedCacheRows:
     @property
     def supports_paged_windows(self) -> bool:
         """Whether ``gather_paged_windows`` can serve this row-aligned bf16 pool."""
-        record_words = self.row_bytes // WORD_BYTES
+        record_words = self.record_bytes // WORD_BYTES
         return self.dtype == torch.bfloat16 and record_words % ROW_WORDS == 0
 
     def gather_paged_windows(
@@ -217,7 +217,7 @@ class PagedCacheRows:
             raise ValueError(
                 "gather_paged_windows requires row-aligned bfloat16 records"
             )
-        rows_per_record = self.row_bytes // ROW_BYTES
+        rows_per_record = self.record_bytes // ROW_BYTES
         records_per_page = self.shape[1]
         window_rows = window_records * rows_per_record
         rows_per_page = records_per_page * rows_per_record
@@ -240,12 +240,12 @@ class PagedCacheRows:
             phase_rows,
             window_rows=window_rows,
             rows_per_page=rows_per_page,
-            page_row_stride=self.page_stride * rows_per_record,
-            page_row_offset=self.row_offset * rows_per_record,
+            page_row_stride=self.page_record_stride * rows_per_record,
+            page_row_offset=self.record_offset * rows_per_record,
         )
         if torch.compiler.is_compiling():
             self._last_read = words.reshape(-1)[:1]
-        record_words = self.row_bytes // WORD_BYTES
+        record_words = self.record_bytes // WORD_BYTES
         values = _unpack_bf16_record_words(words.reshape(-1, record_words))
         return values.reshape(base.shape[0], window_records, *self.shape[2:])
 
@@ -287,7 +287,7 @@ class PagedCacheRows:
         if records is None:
             min_slot = self.shape[1] if self.null_block else 0
             invalid = slots < min_slot if valid is None else (slots < min_slot) | ~valid
-            records = self.row_indices(slots.clamp(min=0)).masked_fill(invalid, -1)
+            records = self.record_indices(slots.clamp(min=0)).masked_fill(invalid, -1)
         record_ids = records.int()
         if self.dtype == torch.uint8:
             assert self.rope is not None
@@ -376,27 +376,31 @@ def write_cache(
     *,
     records: Tensor | None = None,
 ) -> None:
-    num_rows = values.shape[0]
-    valid_mask = valid[:num_rows]
+    num_records = values.shape[0]
+    valid_mask = valid[:num_records]
     if isinstance(cache, PagedCacheRows):
         masked_records = (
-            None if records is None else records[:num_rows].masked_fill(~valid_mask, -1)
+            None
+            if records is None
+            else records[:num_records].masked_fill(~valid_mask, -1)
         )
         cache.write(
-            slots[:num_rows],
+            slots[:num_records],
             values,
             records=masked_records,
             valid=valid_mask,
             after_read=after_read,
         )
         return
-    keep = valid_mask & (slots[:num_rows] >= 0)
-    valid_slots = slots[:num_rows][keep].long()
+    keep = valid_mask & (slots[:num_records] >= 0)
+    valid_slots = slots[:num_records][keep].long()
     if cache.ndim == values.ndim:
         cache[(valid_slots,)] = values[keep]
     else:
-        rows_per_page = cache.shape[1]
-        cache[valid_slots // rows_per_page, valid_slots % rows_per_page] = values[keep]
+        records_per_page = cache.shape[1]
+        cache[valid_slots // records_per_page, valid_slots % records_per_page] = values[
+            keep
+        ]
 
 
 __all__ = [
