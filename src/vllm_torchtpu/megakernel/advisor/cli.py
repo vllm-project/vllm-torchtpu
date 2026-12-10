@@ -25,6 +25,13 @@ from typing import TYPE_CHECKING, ClassVar, get_args
 
 from vllm_torchtpu.megakernel.core import errors
 
+from .calibrate import (
+    CalibrateOptions,
+    calibrate_trace,
+    validate_calibrate_text_arg,
+    validate_out_path,
+    validate_trace_path,
+)
 from .chips import BUILTIN_CHIP_SPECS, ChipSpec, resolve_chip_spec
 from .constants import (
     CHIP_KIND_MAP,
@@ -60,7 +67,30 @@ from .regimes import (
     advise_regimes,
     recommend_parallelism,
 )
-from .specs import DispatchRegime, MoEMode, ObjectiveMode, Phase, WorkloadSpec
+from .report import (
+    build_bucket_schedule,
+    write_advisor_html,
+    write_bucket_schedule,
+)
+from .serve import (
+    DEFAULT_SERVE_HOST,
+    DEFAULT_SERVE_MODEL,
+    DEFAULT_SERVE_PORT,
+    MAX_TCP_PORT,
+    WorkbenchServerOptions,
+    run_workbench_server,
+    validate_loopback_host,
+)
+from .specs import (
+    VALID_SOURCE_SCOPES,
+    DispatchRegime,
+    MeasurementsData,
+    MoEMode,
+    ObjectiveMode,
+    Phase,
+    WorkloadSpec,
+    load_measurements,
+)
 from .text_format import (
     format_advisor_summary,
     format_layer_group_search,
@@ -73,12 +103,15 @@ from .vmem import (
     effective_tp,
     format_effective_layout_label,
 )
+from .workbench import write_workbench_html
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
 
 __all__ = [
+    "build_calibrate_arg_parser",
     "build_parser",
+    "build_serve_arg_parser",
     "derive_decoding_sequences",
     "format_model_listing",
     "main",
@@ -270,16 +303,39 @@ def derive_decoding_sequences(
     return exact_seqs, max(1, round(exact_seqs))
 
 
-def _validate_json_dest(dest: str) -> str:
-    """Validate `--json` destination is non-empty and not an existing directory."""
-    cleaned = dest.strip()
+def _validate_output_file_arg(
+    raw_path: str,
+    flag_name: str,
+    *,
+    allow_stdout: bool = False,
+    empty_msg: str | None = None,
+) -> str:
+    """Validate that a file output flag is non-empty and not an existing dir."""
+    cleaned = raw_path.strip()
     if not cleaned:
-        msg = "--json path must not be empty"
+        msg = empty_msg or (
+            f"{flag_name} requires a non-empty file path or '-' (stdout)."
+            if allow_stdout
+            else f"{flag_name} requires a non-empty file path, not '-' (stdout)."
+        )
+        raise errors.MegakernelConfigError(msg)
+    if not allow_stdout and cleaned == "-":
+        msg = f"{flag_name} requires a non-empty file path, not '-' (stdout)."
         raise errors.MegakernelConfigError(msg)
     if cleaned != "-" and Path(cleaned).is_dir():
-        msg = f"--json path is a directory: {dest!r}"
+        msg = f"{flag_name} path is a directory: {raw_path!r}"
         raise errors.MegakernelConfigError(msg)
     return cleaned
+
+
+def _validate_json_dest(dest: str) -> str:
+    """Validate `--json` destination is non-empty and not an existing directory."""
+    return _validate_output_file_arg(
+        dest,
+        "--json",
+        allow_stdout=True,
+        empty_msg="--json path must not be empty",
+    )
 
 
 def _emit_json(payload: dict[str, object], dest: str) -> None:
@@ -464,6 +520,18 @@ def _add_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--search-layer-groups", action="store_true", help="Layer-group search."
     )
+    parser.add_argument(
+        "--html",
+        type=str,
+        default=None,
+        help="Write self-contained zero-JS HTML audit report to disk.",
+    )
+    parser.add_argument(
+        "--workbench-html",
+        type=str,
+        default=None,
+        help="Write a static-snapshot Fusion Workbench HTML file to disk.",
+    )
     parser.add_argument("--json", nargs="?", const="-", help="JSON stdout or file.")
     parser.add_argument("--explain", action="store_true", help="Metric provenance.")
     parser.add_argument("--unresolved", action="store_true", help="Assumed inputs.")
@@ -472,6 +540,15 @@ def _add_output_args(parser: argparse.ArgumentParser) -> None:
         action="store_false",
         dest="deployment_preset",
         help="Ignore presets.",
+    )
+    parser.add_argument(
+        "--bucket-schedule",
+        type=str,
+        default=None,
+        help=(
+            "Write advisory advisor.bucket_schedule.v1 JSON schedule to this path "
+            "(or '-' for stdout)."
+        ),
     )
 
 
@@ -484,7 +561,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m vllm_torchtpu.megakernel.advisor",
         description="Estimate megakernel fit and fusion gain across TPU scopes.",
-        epilog="Subcommands: estimate (alias for the default single-run or sweep run).",
+        epilog=(
+            "Subcommands: estimate (alias for the default single-run or sweep run); "
+            "calibrate (extract measurement priors from an XPlane or Perfetto trace); "
+            "serve (run the loopback interactive Fusion Workbench server or export "
+            "static workbench HTML)."
+        ),
     )
     for add_fn in (
         _add_source_args,
@@ -516,6 +598,20 @@ def _validate_batch_exclusivity(args: argparse.Namespace) -> None:
         raise errors.MegakernelConfigError(msg)
 
 
+def _validate_measurements_arg(raw_measurements: str | None) -> str | None:
+    """Validate optional `--measurements` path or alias, failing on empty/dir."""
+    if raw_measurements is None:
+        return None
+    cleaned = raw_measurements.strip()
+    if not cleaned:
+        msg = "--measurements must not be empty"
+        raise errors.MegakernelConfigError(msg)
+    if cleaned not in PUBLIC_MEASUREMENT_ALIASES and Path(cleaned).is_dir():
+        msg = f"--measurements path is a directory: {raw_measurements!r}"
+        raise errors.MegakernelConfigError(msg)
+    return cleaned
+
+
 def _validate_non_empty_cli_values(args: argparse.Namespace) -> None:
     """Reject empty/whitespace name or path strings and directory output paths."""
     if not args.chip.strip():
@@ -529,24 +625,18 @@ def _validate_non_empty_cli_values(args: argparse.Namespace) -> None:
         if raw_val is not None and not raw_val.strip():
             msg = f"{flag} must not be empty"
             raise errors.MegakernelConfigError(msg)
-    if args.measurements is not None:
-        cleaned_meas = args.measurements.strip()
-        if not cleaned_meas:
-            msg = "--measurements must not be empty"
-            raise errors.MegakernelConfigError(msg)
-        if (
-            cleaned_meas not in PUBLIC_MEASUREMENT_ALIASES
-            and Path(cleaned_meas).is_dir()
-        ):
-            msg = f"--measurements path is a directory: {args.measurements!r}"
-            raise errors.MegakernelConfigError(msg)
+    args.measurements = _validate_measurements_arg(args.measurements)
     if args.json is not None:
         args.json = _validate_json_dest(args.json)
 
 
 def _is_sweep_mode(args: argparse.Namespace) -> bool:
     """Return whether parsed CLI arguments select a regime sweep run."""
-    return bool(args.regime_sweep)
+    return bool(
+        args.regime_sweep
+        or args.bucket_schedule is not None
+        or args.workbench_html is not None
+    )
 
 
 FLAG_EXEMPT_DEFAULTS: dict[str, tuple[object, ...]] = {
@@ -608,6 +698,9 @@ CLI_VALUE_FLAGS: frozenset[str] = frozenset(
         "--dispatch-regime",
         "--objective",
         "--measurements",
+        "--html",
+        "--workbench-html",
+        "--bucket-schedule",
     }
 )
 CLI_KNOWN_FLAGS: frozenset[str] = (
@@ -663,7 +756,67 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
     ),
     "single_mixed": ("--microbatches",),
     "list_models": (),
+    "calibrate": (
+        "--regime-sweep",
+        "--search-layer-groups",
+        "--html",
+        "--workbench-html",
+        "--bucket-schedule",
+        "--explain",
+        "--unresolved",
+        "--isl",
+        "--osl",
+        "--context",
+        "--prefix-hit-rate",
+        "--chunk-size",
+        "--microbatches",
+        "--segment-layers",
+        "--spec-tokens",
+        "--layer-groups",
+        "--kv-split",
+        "--dma-buffers",
+        "--moe-mode",
+        "--measurements",
+        "--op-overhead-us",
+        "--dispatch-regime",
+        "--host-head-us",
+        "--per-op-step-us",
+        "--step-coverage",
+        "--max-rows-per-call",
+        "--objective",
+        "--json",
+        "--list-models",
+        "--no-deployment-preset",
+        "--no-vmem-alias",
+        "--vmem-fit-headroom",
+        "--vmem-budget-mib",
+        "--hbm-utilization-cap",
+        "--act-dtype",
+        "--kv-dtype",
+        "--state-dtype",
+        "--config",
+        "--hf-repo",
+        "--decoding-seqs",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+    ),
 }
+CALIBRATE_SUPPORTED_FLAGS: tuple[str, ...] = (
+    "--trace",
+    "--out",
+    "--chip",
+    "--model",
+    "--num-layers",
+    "--pp",
+    "--phase",
+    "--batch",
+    "--tp",
+    "--ep",
+    "--dp",
+    "--dcp",
+    "--pcp",
+    "--scope",
+)
 
 
 def _match_cli_flag(arg: str, known_flags: Collection[str]) -> tuple[str | None, bool]:
@@ -749,7 +902,10 @@ def _validate_cli_combinations(
     parsed_flags = vars(args)
     is_sweep = _is_sweep_mode(args)
     if not args.deployment_preset and not is_sweep:
-        msg = "--no-deployment-preset requires a sweep mode (--regime-sweep)"
+        msg = (
+            "--no-deployment-preset requires a sweep mode "
+            "(--regime-sweep, --bucket-schedule, or --workbench-html)"
+        )
         raise errors.MegakernelConfigError(msg)
     if args.list_models:
         return
@@ -757,7 +913,13 @@ def _validate_cli_combinations(
         if bad := _disallowed_flags_for_mode(
             "regime_sweep", parsed_flags, explicit_flags
         ):
-            msg = f"--regime-sweep cannot be combined with {', '.join(bad)}"
+            if args.regime_sweep:
+                mode_flag = "--regime-sweep"
+            elif args.bucket_schedule is not None:
+                mode_flag = "--bucket-schedule"
+            else:
+                mode_flag = "--workbench-html"
+            msg = f"{mode_flag} cannot be combined with {', '.join(bad)}"
             raise errors.MegakernelConfigError(msg)
         return
     if args.search_layer_groups and (
@@ -773,6 +935,11 @@ def _validate_cli_combinations(
     ):
         msg = f"{', '.join(bad)} is not valid with --phase {phase}"
         raise errors.MegakernelConfigError(msg)
+    if (
+        args.segment_layers is not None or "--segment-layers" in (explicit_flags or ())
+    ) and args.layer_groups is not None:
+        msg = "--segment-layers cannot be combined with --layer-groups"
+        raise errors.MegakernelConfigError(msg)
     eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
     if args.context is not None and 0 < args.context < eff_isl:
         msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
@@ -784,6 +951,77 @@ def _validate_cli_combinations(
     ):
         msg = "--microbatches cannot be combined with positive --chunk-size"
         raise errors.MegakernelConfigError(msg)
+
+
+def _validate_unique_output_paths(args: argparse.Namespace) -> None:
+    """Reject output destination collisions across file-writing CLI flags."""
+    seen_paths: dict[Path, str] = {}
+    for flag_name, raw_dest in (
+        ("--html", args.html),
+        ("--workbench-html", args.workbench_html),
+        ("--bucket-schedule", args.bucket_schedule),
+        ("--json", args.json),
+    ):
+        if raw_dest is None or raw_dest == "-":
+            continue
+        resolved = Path(raw_dest).resolve()
+        if (prior_flag := seen_paths.get(resolved)) is not None:
+            msg = (
+                f"Cannot write both {prior_flag} and {flag_name} "
+                f"to the same path: {raw_dest!r}."
+            )
+            raise errors.MegakernelConfigError(msg)
+        seen_paths[resolved] = flag_name
+
+
+def _validate_stdout_bucket_schedule(args: argparse.Namespace) -> None:
+    """Reject conflicting stdout destinations for `--bucket-schedule -`."""
+    if args.bucket_schedule != "-":
+        return
+    if args.json == "-":
+        msg = "Cannot output both --bucket-schedule and --json to stdout ('-')."
+        raise errors.MegakernelConfigError(msg)
+    if args.regime_sweep and args.json is None:
+        msg = (
+            "Cannot output --bucket-schedule to stdout ('-') when --regime-sweep "
+            "text table is requested."
+        )
+        raise errors.MegakernelConfigError(msg)
+
+
+def _validate_output_exclusivity(args: argparse.Namespace) -> None:
+    """Enforce valid CLI output paths and flag combinations before evaluation."""
+    if args.html is not None:
+        args.html = _validate_output_file_arg(args.html, "--html")
+    if args.workbench_html is not None:
+        args.workbench_html = _validate_output_file_arg(
+            args.workbench_html, "--workbench-html"
+        )
+    if args.bucket_schedule is not None:
+        args.bucket_schedule = _validate_output_file_arg(
+            args.bucket_schedule, "--bucket-schedule", allow_stdout=True
+        )
+    if _is_sweep_mode(args) and args.unresolved and not args.regime_sweep:
+        msg = (
+            "--unresolved requires --regime-sweep or single-run output "
+            "and cannot be combined with --bucket-schedule or --workbench-html alone."
+        )
+        raise errors.MegakernelConfigError(msg)
+    for flag_active, flag_name, blocked_active, blocked_name in (
+        (args.unresolved, "--unresolved", args.json is not None, "--json"),
+        (args.explain, "--explain", args.json is not None, "--json"),
+        (
+            args.search_layer_groups,
+            "--search-layer-groups",
+            args.html is not None,
+            "--html",
+        ),
+    ):
+        if flag_active and blocked_active:
+            msg = f"{flag_name} cannot be combined with {blocked_name}."
+            raise errors.MegakernelConfigError(msg)
+    _validate_unique_output_paths(args)
+    _validate_stdout_bucket_schedule(args)
 
 
 def _resolve_cli_batch(args: argparse.Namespace) -> tuple[int, bool]:
@@ -858,33 +1096,39 @@ def _build_single_workload(
     )
 
 
-def _resolve_cli_model_and_chip(
-    args: argparse.Namespace,
-) -> tuple[ModelProfile, ChipSpec]:
-    """Resolve `ModelProfile` and `ChipSpec` from CLI source arguments."""
-    target: str | Path | None = None
-    if args.config is not None:
-        raw_config = args.config.strip()
+def _resolve_model_target(
+    model: str | None,
+    config: str | None,
+    hf_repo: str | None,
+) -> str | Path:
+    """Validate and extract the model preset, repo alias, or config path."""
+    if config is not None:
+        raw_config = config.strip()
         if not raw_config:
             msg = "--config path must not be empty"
             raise errors.MegakernelConfigError(msg)
         config_path = Path(raw_config)
         cfg_file = config_path / "config.json" if config_path.is_dir() else config_path
         if not cfg_file.is_file():
-            msg = f"Missing config file: {args.config!r}"
+            msg = f"Missing config file: {config!r}"
             raise errors.MegakernelConfigError(msg)
-        target = config_path
-    else:
-        for flag, raw_str in (("--model", args.model), ("--hf-repo", args.hf_repo)):
-            if raw_str is not None:
-                target = raw_str.strip()
-                if not target:
-                    msg = f"{flag} must not be empty"
-                    raise errors.MegakernelConfigError(msg)
-                break
-    if target is None:
-        msg = "One of --model, --config, --hf-repo, or --list-models is required"
-        raise errors.MegakernelConfigError(msg)
+        return config_path
+    for flag, raw_str in (("--model", model), ("--hf-repo", hf_repo)):
+        if raw_str is not None:
+            cleaned = raw_str.strip()
+            if not cleaned:
+                msg = f"{flag} must not be empty"
+                raise errors.MegakernelConfigError(msg)
+            return cleaned
+    msg = "One of --model, --config, --hf-repo, or --list-models is required"
+    raise errors.MegakernelConfigError(msg)
+
+
+def _resolve_cli_model_and_chip(
+    args: argparse.Namespace,
+) -> tuple[ModelProfile, ChipSpec]:
+    """Resolve `ModelProfile` and `ChipSpec` from CLI source arguments."""
+    target = _resolve_model_target(args.model, args.config, args.hf_repo)
     profile = resolve_model_profile(
         target,
         act_dtype=args.act_dtype,
@@ -922,7 +1166,7 @@ def _run_sweep_command(
     chip_spec: ChipSpec,
     measurements_path: str | None,
 ) -> int:
-    """Execute `--regime-sweep` and emit plain-text or JSON outputs."""
+    """Execute a regime sweep and emit text, JSON, HTML, or schedule outputs."""
     base_workload = replace(
         _build_base_workload(args),
         tp=args.tp or 1,
@@ -948,11 +1192,38 @@ def _run_sweep_command(
     invalid = any(
         entry.verdict.startswith("invalid_config(") for entry in sweep.regimes
     )
+    exit_code = INVALID_CONFIG_EXIT_CODE if invalid else 0
+    if args.html is not None:
+        write_advisor_html(sweep, args.html)
+    if args.workbench_html is not None:
+        loaded_measurements = (
+            load_measurements(
+                measurements_path,
+                chip_name=chip_spec.name,
+                model_name=profile.name,
+            )
+            if measurements_path is not None
+            else None
+        )
+        write_workbench_html(
+            profile,
+            chip_spec,
+            sweep,
+            args.workbench_html,
+            measurements=loaded_measurements,
+        )
+    if args.bucket_schedule is not None:
+        if args.bucket_schedule == "-":
+            _emit_json(build_bucket_schedule(sweep).to_dict(), "-")
+        else:
+            write_bucket_schedule(sweep, args.bucket_schedule)
+    if args.json is None and not args.regime_sweep:
+        return exit_code
     return _finish_output(
         args,
         sweep.to_dict(),
         lambda: format_regime_table(sweep, unresolved=args.unresolved),
-        INVALID_CONFIG_EXIT_CODE if invalid else 0,
+        exit_code,
     )
 
 
@@ -1063,6 +1334,8 @@ def _run_single_command(
         layout_source = _format_single_layout_source(
             args, profile, workload, report.layout
         )
+        if args.html is not None:
+            write_advisor_html(report, args.html)
         exit_code = _finish_output(
             args,
             report.to_dict(),
@@ -1087,6 +1360,7 @@ def _dispatch(
 ) -> int:
     """Dispatch parsed CLI arguments to listing, regime sweep, or estimate."""
     _validate_cli_combinations(args, explicit_flags)
+    _validate_output_exclusivity(args)
     if args.list_models:
         sys.stdout.write(format_model_listing() + "\n")
         return 0
@@ -1096,6 +1370,355 @@ def _dispatch(
     return _run_single_command(args, profile, chip_spec, args.measurements)
 
 
+def build_calibrate_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for `advisor calibrate`."""
+    parser = argparse.ArgumentParser(
+        prog="python -m vllm_torchtpu.megakernel.advisor calibrate",
+        description="Calibrate TPU megakernel advisor priors from XPlane/Perfetto.",
+    )
+    parser.add_argument(
+        "--trace",
+        required=True,
+        help="Path to .xplane.pb, profile directory, or Perfetto .json/.json.gz",
+    )
+    parser.add_argument(
+        "--out",
+        required=True,
+        help="Destination path for advisor.measurements.v1 JSON",
+    )
+    parser.add_argument(
+        "--chip",
+        default=DEFAULT_CHIP,
+        help=(
+            "Target TPU chip validated and recorded in source metadata "
+            f"(default: {DEFAULT_CHIP})."
+        ),
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "Model preset, config path, or HuggingFace repo recorded in source "
+            "metadata and providing layer count for launch-gap normalization "
+            "(default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--num-layers",
+        type=_MinIntArg("--num-layers", 1),
+        default=None,
+        help=(
+            "Per-rank decoder layers for conserved boundary normalization "
+            "(overrides --model / --pp when pp > 1)."
+        ),
+    )
+    parser.add_argument(
+        "--pp",
+        type=_MinIntArg("--pp", 1),
+        default=1,
+        help=(
+            "Pipeline-parallel stage count (>= 1) recorded in source metadata "
+            "(sets source.step_unit='per_stage' whenever pp > 1, even when "
+            "--num-layers is set, and divides --model layer count when "
+            "--num-layers is omitted; default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--phase",
+        choices=get_args(Phase),
+        default=DEFAULT_PHASE,
+        help=(
+            "Serving phase selecting steady-state steps to evaluate and recorded "
+            f"in source metadata (default: {DEFAULT_PHASE})."
+        ),
+    )
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=None,
+        help=(
+            "Active sequence batch size (>= 1) recorded in source metadata "
+            "(default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--tp",
+        type=int,
+        default=None,
+        help=(
+            "Power-of-two tensor-parallel degree recorded in source metadata and "
+            "used as fallback collective group size (default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--ep",
+        type=int,
+        default=None,
+        help=(
+            "Expert-parallel degree (>= 1) recorded in source metadata (default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--dp",
+        type=int,
+        default=None,
+        help="Data-parallel degree (>= 1) recorded in source metadata (default: None).",
+    )
+    parser.add_argument(
+        "--dcp",
+        type=int,
+        default=None,
+        help=(
+            "Power-of-two decode context-parallel degree recorded in source metadata "
+            "(default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--pcp",
+        type=int,
+        default=None,
+        help=(
+            "Power-of-two prefill context-parallel degree recorded in source metadata "
+            "(default: None)."
+        ),
+    )
+    valid_scopes = ", ".join(sorted(VALID_SOURCE_SCOPES - {""}))
+    parser.add_argument(
+        "--scope",
+        type=str,
+        default=None,
+        help=(
+            f"Execution scope recorded in source metadata ({valid_scopes}; "
+            "default: None)."
+        ),
+    )
+    return parser
+
+
+def _validate_calibrate_cli_values(
+    args: argparse.Namespace,
+) -> tuple[Path, Path, str, str | None]:
+    """Validate non-empty paths/names and output destination for `calibrate`."""
+    trace_path = validate_trace_path(args.trace, flag_label=True)
+    out_path = validate_out_path(args.out, flag_label=True)
+    if out_path is None:
+        msg = "--out must be a non-empty file path"
+        raise errors.MegakernelConfigError(msg)
+    chip_str = validate_calibrate_text_arg(args.chip, "--chip")
+    model_str = (
+        validate_calibrate_text_arg(args.model, "--model")
+        if args.model is not None
+        else None
+    )
+    return trace_path, out_path, chip_str, model_str
+
+
+def _run_calibrate_cli(argv: Sequence[str]) -> int:
+    """Parse arguments and execute the `calibrate` subcommand."""
+    args = build_calibrate_arg_parser().parse_args(list(argv))
+    trace_path, out_path, chip_str, model_str = _validate_calibrate_cli_values(args)
+    calibrate_options = CalibrateOptions(
+        chip=chip_str,
+        model=model_str,
+        phase=args.phase,
+        batch=args.batch,
+        tp=args.tp,
+        ep=args.ep,
+        dp=args.dp,
+        num_layers=args.num_layers,
+        pp=args.pp,
+        dcp=args.dcp,
+        pcp=args.pcp,
+        scope=args.scope,
+    )
+    calibrate_trace(trace_path, out_path, options=calibrate_options)
+    return 0
+
+
+def build_serve_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for `advisor serve`."""
+    parser = argparse.ArgumentParser(
+        prog="python -m vllm_torchtpu.megakernel.advisor serve",
+        description="Run the loopback Python-backed Fusion Workbench server.",
+    )
+    src_group = parser.add_mutually_exclusive_group()
+    src_group.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help=(
+            "Model preset, HF repo, or local dir "
+            f"(default: {DEFAULT_SERVE_MODEL} when no source flag is set)."
+        ),
+    )
+    src_group.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Local HuggingFace config.json file or model directory (default: None).",
+    )
+    src_group.add_argument(
+        "--hf-repo",
+        type=str,
+        default=None,
+        help="HuggingFace repository ID for model geometry resolution (default: None).",
+    )
+    parser.add_argument(
+        "--chip",
+        default=DEFAULT_CHIP,
+        help=f"Target TPU chip name or alias (default: {DEFAULT_CHIP}).",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help=(
+            "Loopback bind address for the workbench server "
+            f"(default: {DEFAULT_SERVE_HOST})."
+        ),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=(
+            f"TCP bind port in [0, {MAX_TCP_PORT}], or 0 for an ephemeral port "
+            f"(default: {DEFAULT_SERVE_PORT})."
+        ),
+    )
+    parser.add_argument(
+        "--measurements",
+        type=str,
+        default=None,
+        help=(
+            "Path to an advisor.measurements.v1 JSON file or bundled/auto alias "
+            "(default: None)."
+        ),
+    )
+    parser.add_argument(
+        "--pp",
+        type=_MinIntArg("--pp", 1),
+        default=None,
+        help=(
+            "Pipeline-parallel stage count (>= 1) dividing --model layer count "
+            "during uploaded trace calibration (default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help=(
+            "Skip opening the workbench URL in a browser on startup "
+            "(default: False, opens browser)."
+        ),
+    )
+    parser.add_argument(
+        "--export-html",
+        type=str,
+        default=None,
+        help="Write static-snapshot workbench HTML and exit without serving.",
+    )
+    return parser
+
+
+def _resolve_serve_targets(
+    args: argparse.Namespace,
+) -> tuple[ModelProfile, ChipSpec, MeasurementsData | None]:
+    """Validate inputs and resolve model profile, chip, and measurements."""
+    if not args.chip.strip():
+        msg = "--chip must not be empty"
+        raise errors.MegakernelConfigError(msg)
+    cleaned_measurements = _validate_measurements_arg(args.measurements)
+    model_argument = (
+        DEFAULT_SERVE_MODEL
+        if args.model is None and args.config is None and args.hf_repo is None
+        else args.model
+    )
+    model_target = _resolve_model_target(model_argument, args.config, args.hf_repo)
+    model_profile = resolve_model_profile(model_target)
+    chip_specification = resolve_chip_spec(args.chip)
+    loaded_measurements = (
+        load_measurements(
+            cleaned_measurements,
+            chip_name=chip_specification.name,
+            model_name=model_profile.name,
+        )
+        if cleaned_measurements is not None
+        else None
+    )
+    return model_profile, chip_specification, loaded_measurements
+
+
+def _run_serve_cli(argv: Sequence[str]) -> int:
+    """Validate arguments and run `advisor serve` or `--export-html`."""
+    args = build_serve_arg_parser().parse_args(list(argv))
+    export_destination = (
+        _validate_output_file_arg(args.export_html, "--export-html")
+        if args.export_html is not None
+        else None
+    )
+    if export_destination is not None:
+        present_server_flags = [
+            flag
+            for flag, is_present in (
+                ("--host", args.host is not None),
+                ("--port", args.port is not None),
+                ("--no-browser", args.no_browser),
+                ("--pp", args.pp is not None),
+            )
+            if is_present
+        ]
+        if present_server_flags:
+            msg = (
+                "--export-html cannot be combined with server options: "
+                f"{', '.join(present_server_flags)}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
+            args
+        )
+        sweep_report = advise_regimes(
+            model_profile,
+            chip_specification,
+            options=RegimeSweepOptions(measurements=loaded_measurements),
+        )
+        write_workbench_html(
+            model_profile,
+            chip_specification,
+            sweep_report,
+            export_destination,
+            measurements=loaded_measurements,
+        )
+        return (
+            INVALID_CONFIG_EXIT_CODE
+            if any(
+                entry.verdict.startswith("invalid_config(")
+                for entry in sweep_report.regimes
+            )
+            else 0
+        )
+    raw_host = DEFAULT_SERVE_HOST if args.host is None else args.host
+    safe_host = validate_loopback_host(raw_host)
+    port = DEFAULT_SERVE_PORT if args.port is None else args.port
+    if port < 0 or port > MAX_TCP_PORT:
+        msg = f"--port must be in [0, {MAX_TCP_PORT}], got {port}"
+        raise errors.MegakernelConfigError(msg)
+    serve_pp = 1 if args.pp is None else args.pp
+    model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
+        args
+    )
+    return run_workbench_server(
+        model=model_profile,
+        chip=chip_specification,
+        options=WorkbenchServerOptions(
+            host=safe_host,
+            port=port,
+            measurements=loaded_measurements,
+            open_browser=not args.no_browser,
+            pp=serve_pp,
+        ),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the fusion-scope advisor command-line interface.
 
@@ -1103,6 +1726,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         Process exit status code.
     """
     argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "calibrate":
+        return _run_calibrate_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "serve":
+        return _run_serve_cli(argv_list[1:])
     if argv_list and argv_list[0] == "estimate":
         argv_list = argv_list[1:]
     parsed_args = build_parser().parse_args(argv_list)
