@@ -754,10 +754,10 @@ def _num_gathered_q(worker) -> int:
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize(
     "min_acceptance_rate",
-    # Measured 94.3-95.3% (mean 94.8%) over 5 runs at engine seeds 0-4, with
-    # a replicated drafter (draft_tensor_parallel_size=1); the sharded
-    # drafter this test now uses is not re-measured. The floor is 0.9 x mean,
-    # the margin upstream's GPU DSpark test uses.
+    # Measured 94.2-95.1% (mean 94.6%) over 5 runs at engine seeds 0-4 on v7x
+    # with the sharded drafter this test uses (94.3-95.3% with a replicated
+    # one). The floor is 0.9 x mean, the margin upstream's GPU DSpark test
+    # uses.
     [0.85],
 )
 def test_dspark_probabilistic_mixed_batch(
