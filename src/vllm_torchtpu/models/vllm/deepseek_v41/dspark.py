@@ -83,17 +83,21 @@ def _resolve_draft_target_layers(hf_config: object) -> tuple[int, ...]:
         else getattr(dflash_config, "target_layer_ids", None)
     )
     if dflash_ids:
-        return tuple(int(idx) for idx in dflash_ids)
-    eagle_aux_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
-    if eagle_aux_ids and any(int(idx) < 1 for idx in eagle_aux_ids):
-        # The proposer would turn these into negative layer indices.
+        resolved = tuple(int(idx) for idx in dflash_ids)
+    else:
+        hf_dict = {key: getattr(hf_config, key, None) for key in _TARGET_LAYER_ID_KEYS}
+        raw = _resolve_target_layer_ids(hf_dict)
+        resolved = () if raw is None else tuple(int(idx) for idx in raw)
+    # Check the final IDs, not the raw config key: the proposer runs
+    # normalize_draft_config before the drafter is built and writes 1-based
+    # eagle aux IDs minus 1 into dflash_config, so a 0 aux ID arrives here as
+    # -1 through the dflash_config branch.
+    if any(idx < 0 for idx in resolved):
         raise ValueError(
-            "eagle_aux_hidden_state_layer_ids must be 1-based layer indices "
-            f"(>= 1), got {tuple(eagle_aux_ids)}."
+            f"DSpark target layer IDs must be >= 0, got {resolved}; "
+            "eagle_aux_hidden_state_layer_ids must be 1-based layer indices (>= 1)."
         )
-    hf_dict = {key: getattr(hf_config, key, None) for key in _TARGET_LAYER_ID_KEYS}
-    resolved = _resolve_target_layer_ids(hf_dict)
-    return () if resolved is None else tuple(int(idx) for idx in resolved)
+    return resolved
 
 
 def _insert_context_kv(
@@ -107,9 +111,11 @@ def _insert_context_kv(
     Intentionally a no-op: the SWA KV-cache layout, slot mapping, trailing-window
     filtering, and write op are owned (and tested) by the DeepSeek-V4.1 KV cache
     design / attention PRs. DSpark keeps the call site so only this body changes.
-    It does not raise because drafter precompile passes real ``AttentionMetadata``
-    through this path; it warns once instead so a served drafter whose context
-    KV is never written (correct outputs, collapsed acceptance) shows up in logs.
+    It must stay free of Python side effects (logging included): it runs inside
+    the proposer's ``torch.compile(fullgraph=True)`` context-KV graph, where a
+    logger call is unsupported. ``DSparkDeepseekV41Model.__init__`` warns once
+    instead, so a drafter whose context KV is never written (correct outputs,
+    collapsed acceptance) still shows up in logs.
 
     TODO: Once the DeepSeek-V4.1 KV cache design PR lands, apply RoPE with
     ``attn.rotate(kv_latent, positions)`` and scatter the trailing
@@ -118,13 +124,7 @@ def _insert_context_kv(
     latent from ``attn.project_context_kv`` (upstream: ``wkv`` -> ``kv_norm`` ->
     RoPE -> insert).
     """
-    del attn, kv_latent, positions
-    if slot_meta is not None:
-        logger.warning_once(
-            "DeepSeek-V4.1 DSpark context-KV insertion is a placeholder: target "
-            "context is not written to the draft SWA cache, so draft acceptance "
-            "will be near zero until the DeepSeek-V4.1 KV cache PR lands."
-        )
+    del attn, kv_latent, positions, slot_meta
 
 
 class DSparkDeepseekV41Model(nn.Module):
@@ -251,6 +251,13 @@ class DSparkDeepseekV41Model(nn.Module):
             layer.attn.non_causal_multi_token_decode = True
             layer.attn.dspark_block_size = query_block_size
 
+        # Outside any compiled graph (see _insert_context_kv).
+        logger.warning_once(
+            "DeepSeek-V4.1 DSpark context-KV insertion is a placeholder: target "
+            "context is not written to the draft SWA cache, so draft acceptance "
+            "will be near zero until the DeepSeek-V4.1 KV cache PR lands."
+        )
+
     def embed_input_ids(self, input_ids: Tensor) -> Tensor:
         assert self.embed_tokens is not None
         return self.embed_tokens(input_ids)
@@ -333,6 +340,9 @@ class DSparkDeepseekV41ForCausalLM(
         self.config = draft_model_config.hf_config
         self.parallel_config = vllm_config.parallel_config
         self.quant_config = vllm_config.quant_config
+        # TPU block-FP8 linear layers register weight_scale_inv (as the
+        # DeepSeek-V4.1 target model assumes); upstream's MXFP8 weight_scale
+        # variant ([32, 32] blocks + fp4 experts) is not supported here.
         self.linear_scale_name = "weight_scale_inv"
         self.pad_shared_expert = (
             isinstance(self.quant_config, Fp8Config)

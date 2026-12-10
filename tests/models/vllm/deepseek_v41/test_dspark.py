@@ -477,10 +477,15 @@ def test_dspark_precompute_rejects_kv_caches_length_mismatch(
             dspark.precompute_and_store_context_kv(aux, pos, [None] * bad_len)
 
 
-def test_dspark_context_kv_placeholder_warns_only_with_metadata(
+def test_dspark_context_kv_placeholder_warns_at_init_and_compiles_fullgraph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Placeholder insertion skips silently for profiling, warns when served."""
+    """The placeholder warns once at construction, never inside the graph.
+
+    The proposer runs context-KV insertion under
+    ``torch.compile(fullgraph=True)`` with real ``AttentionMetadata``, where a
+    logger call is unsupported and would break precompile.
+    """
     _patch_stub_dspark_submodules(monkeypatch)
     warnings: list[str] = []
     monkeypatch.setattr(
@@ -491,13 +496,11 @@ def test_dspark_context_kv_placeholder_warns_only_with_metadata(
     )
     cfg = _make_stub_dspark_vllm_config()
     dspark = DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+    assert len(warnings) == 1 and "placeholder" in warnings[0]
+    monkeypatch.undo()
+
     aux = torch.zeros((2, 32), dtype=torch.float32)
     pos = torch.arange(2, dtype=torch.int32)
-
-    dspark.precompute_and_store_context_kv(aux, pos, None)
-    dspark.precompute_and_store_context_kv(aux, pos, [None] * 3)
-    assert warnings == []
-
     meta = AttentionMetadata(
         input_positions=pos,
         block_tables=torch.tensor([[1]], dtype=torch.int32),
@@ -505,8 +508,14 @@ def test_dspark_context_kv_placeholder_warns_only_with_metadata(
         query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
     )
-    dspark.precompute_and_store_context_kv(aux, pos, [meta] * 3)
-    assert warnings and "placeholder" in warnings[0]
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def _compiled(aux_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        return dspark.precompute_and_store_context_kv(
+            aux_states, positions, (meta,) * 3
+        )
+
+    torch.testing.assert_close(_compiled(aux, pos), dspark.combine_hidden_states(aux))
 
 
 def test_dspark_load_weights_does_not_finalize_until_post_load_hook(
@@ -889,6 +898,16 @@ def test_dspark_rejects_non_positive_eagle_aux_layer_ids(
     cfg.model_config.hf_config.eagle_aux_hidden_state_layer_ids = bad_eagle_ids
     with pytest.raises(ValueError, match="1-based layer indices"):
         dspark_mod._resolve_draft_target_layers(cfg.model_config.hf_config)
+    with pytest.raises(ValueError, match="1-based layer indices"):
+        DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
+
+    # Real flow: the proposer normalizes the shared draft hf_config first,
+    # writing the aux IDs minus 1 (so -1 for a 0) into dflash_config.
+    hf_config = cfg.model_config.hf_config
+    hf_config.dspark_noise_token_id = 31
+    hf_config.to_dict = lambda: dict(vars(hf_config))
+    normalize_draft_config(hf_config)
+    assert min(hf_config.dflash_config["target_layer_ids"]) < 0
     with pytest.raises(ValueError, match="1-based layer indices"):
         DSparkDeepseekV41ForCausalLM(vllm_config=cfg, prefix="draft")
 
