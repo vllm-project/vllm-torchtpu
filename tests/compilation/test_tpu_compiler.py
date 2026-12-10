@@ -671,6 +671,24 @@ class TestTpuCompilerCache:
             } <= set(args)
             assert args == os.environ["LIBTPU_INIT_ARGS"].split()
 
+    def test_libtpu_flag_value_reads_user_and_default_flags(self):
+        env_mock = {
+            "LIBTPU_INIT_ARGS": "--xla_user_flag=1 --tpu_bare_flag",
+            "TPU_ACCELERATOR_TYPE": "v6e-8",
+        }
+        with patch.dict(os.environ, env_mock, clear=True):
+            import vllm_torchtpu.env_override
+
+            importlib.reload(vllm_torchtpu.env_override)
+            value = vllm_torchtpu.env_override.libtpu_flag_value
+            assert value("--xla_user_flag") == "1"
+            assert (
+                value("--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes")
+                == "134217728"
+            )
+            assert value("--tpu_bare_flag") is None
+            assert value("--xla_user") is None
+
     def test_envs_module_imports_only_the_standard_library(self):
         """env_override.py imports envs while the package's own __init__ is
         still running, which is only safe while envs.py depends on nothing

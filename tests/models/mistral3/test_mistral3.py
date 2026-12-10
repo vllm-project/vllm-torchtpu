@@ -39,10 +39,12 @@ from vllm.model_executor.models import ModelRegistry, llama, mistral, mistral3
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.models import register_model_directories
 
 # A module import, not the class: see the note in models/mistral3/model.py.
 from vllm_torchtpu.models.mistral3 import model as model_module
+from vllm_torchtpu.models.mistral3 import patch as patch_module
 from vllm_torchtpu.models.mistral3 import plans as plans_module
 from vllm_torchtpu.models.mistral3.plans import PLANS
 from vllm_torchtpu.models.vllm import register_models
@@ -229,3 +231,106 @@ def test_text_model_uses_released_yarn_and_no_llama4_scaling(tiny_text_model):
     assert isinstance(attn.rotary_emb, YaRNScalingRotaryEmbedding)
     assert attn.rotary_emb.mscale == pytest.approx(0.1 * math.log(64.0) + 1.0)
     assert not attn.do_llama_4_scaling
+
+
+class _MixTokens(torch.nn.Module):
+    """Stands in for the attention kernel: every row reads the rows before it,
+    so a chunked attention would change the result."""
+
+    def forward(self, q, k, v):
+        reps = q.shape[-1] // k.shape[-1]
+        w = torch.tril(torch.ones(q.shape[0], q.shape[0], dtype=torch.float32))
+        mixed = (w / w.sum(-1, keepdim=True)) @ (k * v).float().repeat(1, reps)
+        return (q.float() + mixed).to(q.dtype)
+
+
+@pytest.mark.parametrize("first_layer", [True, False])
+def test_chunked_forward_matches_upstream(tiny_text_model, first_layer):
+    model, config, vllm_config = tiny_text_model
+    # float32 and a tolerance: CPU matmuls may round a row differently at
+    # another row count (K = 96 does), which is the backend's, not the patch's.
+    layer = model.model.layers[0].float()
+    layer.self_attn.attn = _MixTokens()
+    gen = torch.Generator().manual_seed(0)
+    for param in layer.parameters():  # the fixture loads no weights
+        param.data.copy_(torch.randn(param.shape, generator=gen) / 8)
+    tokens, h = 8, config.hidden_size
+    positions = torch.arange(tokens)
+    hidden = torch.randn(tokens, h, generator=gen)
+    residual = None if first_layer else torch.randn(tokens, h, generator=gen)
+    with set_current_vllm_config(vllm_config), torch.no_grad():
+        want = patch_module._orig_layer_forward(layer, positions, hidden, residual)
+        whole = patch_module._chunked_forward(layer, positions, hidden, residual, 1)
+        got = patch_module._chunked_forward(layer, positions, hidden, residual, 2)
+    for w1, w in zip(whole, want, strict=True):
+        assert torch.equal(w1, w)
+    for g, w in zip(got, want, strict=True):
+        torch.testing.assert_close(g, w, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "libtpu_args, tokens, w8a16_max_rows, tp_size, chunked",
+    [
+        pytest.param(f"{patch_module._SC_ALL_REDUCE_MIN_BYTES_FLAG}=1024", 16, 0, 8,
+                     True, id="chunks_above_threshold"),
+        pytest.param(f"{patch_module._SC_ALL_REDUCE_MIN_BYTES_FLAG}=1024", 8, 0, 8,
+                     False, id="chunk_below_threshold"),
+        pytest.param("", 16, 0, 8, False, id="no_threshold"),
+        pytest.param(f"{patch_module._SC_ALL_REDUCE_MIN_BYTES_FLAG}=1024", 16, 0, 1,
+                     False, id="tp1"),
+        pytest.param(f"{patch_module._SC_ALL_REDUCE_MIN_BYTES_FLAG}=1024", 16, 8, 8,
+                     False, id="chunk_takes_w8a16"),
+        pytest.param(f"{patch_module._SC_ALL_REDUCE_MIN_BYTES_FLAG}=1024", 16, 16, 8,
+                     True, id="bucket_takes_w8a16_too"),
+    ],
+)  # fmt: skip
+def test_use_chunked_overlap(
+    monkeypatch, libtpu_args, tokens, w8a16_max_rows, tp_size, chunked
+):
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", libtpu_args)
+    monkeypatch.setattr(
+        patch_module.envs, "TPU_FP8_LINEAR_W8A16_MAX_ROWS", w8a16_max_rows
+    )
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(o_proj=SimpleNamespace(tp_size=tp_size))
+    )
+    # 64 bf16 columns: 128 bytes a row, so a 1024-byte threshold is 8 rows.
+    hidden = torch.zeros(tokens, 64, dtype=BF16)
+    assert patch_module._use_chunked_overlap(layer, hidden) is chunked
+
+
+@pytest.mark.parametrize("first_layer", [True, False])
+def test_chunked_trace_lifts_the_one_chunk_trace_inputs(tiny_text_model, first_layer):
+    """shape_variants hands a bucket between traces only when their graphs take
+    the same inputs in the same order, so two chunks must lift one chunk's."""
+    model, config, vllm_config = tiny_text_model
+    layer = model.model.layers[0].float()
+    layer.self_attn.attn = _MixTokens()
+    lifted = {}
+
+    def capture(num_chunks):
+        def backend(gm, example_inputs):
+            lifted[num_chunks] = shape_variants.graph_signature(gm)
+            return gm.forward
+
+        return backend
+
+    tokens, h = 16, config.hidden_size
+    for num_chunks in (1, 2):
+        torch._dynamo.reset()
+        positions = torch.arange(tokens)
+        hidden = torch.randn(tokens, h)
+        residual = None if first_layer else torch.randn(tokens, h)
+        for t in (positions, hidden, residual):
+            if t is not None:
+                torch._dynamo.mark_dynamic(t, 0)
+        compiled = torch.compile(
+            lambda p, x, r, n=num_chunks: patch_module._chunked_forward(
+                layer, p, x, r, n
+            ),
+            backend=capture(num_chunks),
+            fullgraph=True,
+        )
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            compiled(positions, hidden, residual)
+    assert lifted[2] == lifted[1]

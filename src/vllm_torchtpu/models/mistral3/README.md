@@ -34,16 +34,29 @@ pass `chat_template_kwargs={"reasoning_effort": "high"}` to reason.
 ## What the code covers
 
 vLLM's own `Mistral3ForConditionalGeneration` (text model `MistralForCausalLM`)
-serves the checkpoint unchanged: nothing here is registered, and `model.py`
-only names that class. On TPU the FP8 linears load through the TPU `fp8`
+serves the checkpoint: nothing here is registered, and `model.py` only names
+that class. On TPU the FP8 linears load through the TPU `fp8`
 quantization config (`layers/adapter/quantization/fp8.py`), which dequantizes
 the per-tensor weights and requantizes them per output channel; activations
 are quantized dynamically, so the checkpoint's static activation scales are
 not used. YaRN RoPE uses the TPU rotary embedding path.
 
+`patch.py` changes one thing in vLLM's decoder layer, which every token
+bucket goes through: the layer runs its per-token ops (norms, projections,
+MLP, and the residual all-reduces) on row chunks, with attention on all rows.
+It uses two chunks where each chunk's all-reduce is still offloaded to the
+SparseCore (the 8192-token bucket at TP8 on tpu7x), so one chunk's all-reduce
+overlaps the other chunk's matmuls, and one chunk, the upstream arithmetic,
+everywhere else (decode buckets, TP1, or no SparseCore offload threshold in
+`LIBTPU_INIT_ARGS`). It patches vLLM's `MistralDecoderLayer.forward` rather
+than registering a subclass because vLLM builds the layer inside its own
+`MistralModel`, and a registered model class would replace the whole
+architecture this directory otherwise leaves to vLLM.
+
 ## Directory layout
 
 - `model.py`: the served class.
+- `patch.py`: the chunked all-reduce overlap of the decoder layer.
 - `variants.py`, `plans.py`, `validation/plan_snapshots/`: the supported
   variant and parallel plan as data, pinned by snapshots for review; no
   serving code reads them.
