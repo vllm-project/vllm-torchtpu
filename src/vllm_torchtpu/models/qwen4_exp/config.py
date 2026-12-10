@@ -183,5 +183,6 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
             raise NotImplementedError(
                 "Qwen4Exp on TPU does not support speculative decoding yet."
             )
+        # Also checked at TpuPlatform startup; kept for direct model-config callers.
         additional_config_bool(vllm_config, ATTN_BATCHED_RPA_KEY)
         _verify_parallel_config(parallel_config)
