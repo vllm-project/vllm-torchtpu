@@ -508,6 +508,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # q38 W0: the batch order of an eligible step (host swaps of whole
     # requests); no program reads it.
     "VLLM_TPU_W0_LPT_SHARDS",
+    # q38 W0: the engine core's counters line period; host logging only.
+    "VLLM_TPU_W0_CORE_LOG_EVERY",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # New-request prompt arrays (core/prompt_token_array.py).

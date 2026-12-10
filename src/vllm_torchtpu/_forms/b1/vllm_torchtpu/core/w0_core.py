@@ -66,7 +66,6 @@ MAX_LIVE = 64
 SMALL_SLOTS = 32
 ROWS = 4
 DRAFTS = 3
-LOG_EVERY = 4096
 _PATCH_FLAG = "_tpu_w0_core_patch"
 # sha256 of the unwrapped Scheduler methods (source, blank lines dropped, lines
 # right-stripped) whose state the hook reads and calls: vLLM 0.31.0 (0.32.0's
@@ -224,12 +223,14 @@ class Core:
         self.eligible = 0
         self.seq = 0
         self.decisions: dict[str, int] = {}
+        # Decisions between two counters lines (``VLLM_TPU_W0_CORE_LOG_EVERY``).
+        self.log_every = max(1, int(envs.VLLM_TPU_W0_CORE_LOG_EVERY))
         self.faults = 0
         self.failed = 0
 
     def _note(self, key: str) -> None:
         self.decisions[key] = self.decisions.get(key, 0) + 1
-        if sum(self.decisions.values()) % LOG_EVERY == 0:
+        if sum(self.decisions.values()) % self.log_every == 0:
             self.log_counts("steps")
 
     def log_counts(self, when: str) -> None:

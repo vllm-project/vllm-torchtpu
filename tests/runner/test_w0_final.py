@@ -372,3 +372,26 @@ def test_fold_paired_by_equal_ring_form_digest(tmp_path):
     side3["key"] = "4983f216"
     with pytest.raises(wp.W0ProgramError, match="made for '8212b5a7'"):
         wp.FoldExport.read(bare, side3, 8, "static")
+
+
+def test_core_counters_line_every_knob(monkeypatch, caplog):
+    """VLLM_TPU_W0_CORE_LOG_EVERY=3: the core's counters line every third
+    decision. Control: unset, no line in the first 3 decisions."""
+    import logging
+
+    from vllm_torchtpu.core import w0_core
+
+    monkeypatch.setenv("VLLM_TPU_W0_CORE_LOG_EVERY", "3")
+    c = w0_core.Core(schedule=None)
+    with caplog.at_level(logging.INFO):
+        for _ in range(6):
+            c._note("serve")
+    lines = [r.getMessage() for r in caplog.records if "q38 W0 CORE steps" in r.getMessage()]
+    assert len(lines) == 2 and "'serve': 6" in lines[-1]
+    monkeypatch.delenv("VLLM_TPU_W0_CORE_LOG_EVERY")
+    caplog.clear()
+    c = w0_core.Core(schedule=None)
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            c._note("serve")
+    assert not [r for r in caplog.records if "q38 W0 CORE steps" in r.getMessage()]
