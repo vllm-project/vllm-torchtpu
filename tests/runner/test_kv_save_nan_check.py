@@ -33,6 +33,10 @@ from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     begin_kv_save_nan_check,
     wait_for_save_with_nan_check,
 )
+from vllm_torchtpu.layers.core.sequence_layout import (
+    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+    SequenceLayoutPlan,
+)
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 
@@ -388,3 +392,104 @@ def test_runner_nan_check_asserts_pcp_mapping_is_present(events):
         pytest.raises(AssertionError, match="local-to-request-major token indices"),
     ):
         runner.execute_model(scheduler_output)
+
+
+def test_runner_legacy_pcp_sequence_layout_nan_check_uses_token_slice(events):
+    class OptInConnector:
+        needs_kv_save_nan_check = True
+        snapshot = None
+
+        def wait_for_save(self, nan_check=None):
+            self.snapshot = nan_check
+
+        def get_transfer_results(self, _finished_req_ids):
+            return KVConnectorTransferResults()
+
+        def get_block_ids_with_load_errors(self):
+            return set()
+
+        def build_connector_worker_meta(self):
+            return None
+
+        def get_kv_connector_stats(self):
+            return None
+
+        def clear_connector_metadata(self):
+            pass
+
+    connector = OptInConnector()
+    # Local rows [0, 1] are both NaN; token_slice=slice(2, 4) picks [1, -1]
+    # from packed_to_request=[0, 2, 1, -1], so only r1 is bad (arange gives
+    # {"r0", "r1"}, unsliced gives {"r0", "r2"}, identity slice gives {"r2"}).
+    hidden_states = torch.tensor([[float("nan"), 1.0], [float("nan"), 1.0]])
+    runner = step_runner(
+        [[("r0", 1), ("r1", 1), ("r2", 1)]],
+        2,
+        MagicMock(return_value=(hidden_states, None)),
+        _pp_handoff=None,
+        _pp_is_last=True,
+        _pp_take_topk_indices=lambda *_args: None,
+        _dp_lockstep_enabled=lambda: False,
+        _dp_coordinated_step=lambda *_args, **_kwargs: (None, 1),
+        _run_dp_dummy_chunk=MagicMock(),
+        pcp_manager=None,
+        sequence_layout_planner=SimpleNamespace(
+            maybe_select_logits_hidden_states=lambda hs, _plan, idx: torch.zeros(
+                (idx.shape[0], hs.shape[1]), dtype=hs.dtype
+            )
+        ),
+    )
+    orig_prepare_inputs = runner._prepare_inputs
+
+    def prepare_inputs(so, start_index, num_decode, num_windowed):
+        res = orig_prepare_inputs(so, start_index, num_decode, num_windowed)
+        runner._last_sequence_layout_plan = SequenceLayoutPlan(
+            descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+            token_slice=slice(2, 4),
+            global_num_tokens=3,
+            global_padded_num_tokens=4,
+            local_num_tokens=1,
+            local_padded_num_tokens=2,
+            _packed_to_request_major_token_indices=np.array(
+                [0, 2, 1, -1], dtype=np.int32
+            ),
+        )
+        return res
+
+    runner._prepare_inputs = prepare_inputs
+
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=3,
+        scheduled_encoder_inputs={},
+        num_scheduled_tokens={"r0": 1, "r1": 1, "r2": 1},
+        finished_req_ids=set(),
+        has_structured_output_requests=False,
+    )
+
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group", return_value=True
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_forward_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_vllm_model_wrapper_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        assert runner.execute_model(scheduler_output) is None
+        runner.sample_tokens(None)
+
+    assert connector.snapshot is not None
+    assert len(events) == 1
+    events[0].ready = True
+    assert connector.snapshot.bad_request_ids() == {"r1"}

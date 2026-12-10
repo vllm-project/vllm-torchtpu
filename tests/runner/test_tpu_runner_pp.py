@@ -410,6 +410,21 @@ class TestBufferedForwardRows:
         runner._dp_target_bucket = 64
         assert runner._pp_forward_rows(scheduler_output) == [64]
 
+        # Multi-chunk case: chunk 1 (40 tokens) exceeds r0's prompt length (20),
+        # so passing start_index=0 for chunk 1 fails boundary validation.
+        multi_runner, multi_scheduler_output = self._runner([20, 40], max_reqs=1)
+        multi_runner.pcp_manager = PcpManager(
+            InterleavedPcpShardingPlan(
+                pcp_size=2,
+                pcp_rank=0,
+                interleave_size=16,
+                max_num_batched_tokens=256,
+            )
+        )
+        assert multi_runner._pp_forward_rows(multi_scheduler_output) == [16, 32]
+        multi_runner._dp_target_bucket = 64
+        assert multi_runner._pp_forward_rows(multi_scheduler_output) == [64, 64]
+
 
 class _Stop(Exception):
     pass

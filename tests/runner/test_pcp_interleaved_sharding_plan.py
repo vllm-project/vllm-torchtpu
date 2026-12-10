@@ -542,7 +542,7 @@ def test_interleaved_plan_packs_tokens_positions_and_logits_across_ranks(
     np.testing.assert_array_equal(owner_hits, np.ones(total_tokens, dtype=np.int32))
 
 
-def test_padded_num_tokens_honors_dp_bucket_and_rejects_overflow():
+def test_chunk_local_padded_num_tokens_honors_dp_bucket_and_rejects_overflow():
     r = _make_runner(
         num_computed_tokens=[0, 0],
         prompt_tokens=[20, 5],

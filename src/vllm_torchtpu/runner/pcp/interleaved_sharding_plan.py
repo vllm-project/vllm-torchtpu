@@ -385,7 +385,7 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
         chunk = self._evaluate_chunk(
             runner=runner,
             start_index=start_index,
-            num_reqs=int(scheduled.shape[0]) if scheduled.ndim == 1 else 0,
+            num_reqs=int(scheduled.shape[0]),
             num_scheduled_tokens_per_req=scheduled,
         )
         if chunk is None:

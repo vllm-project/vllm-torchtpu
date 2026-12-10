@@ -650,6 +650,7 @@ def prepare_pcp_sequence_layout(
     assert local_padded_tokens is not None
     assert padded_total_num_scheduled_tokens is not None
 
+    # Deferred import avoids a layers.core <-> runner.pcp import cycle.
     from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
         pack_interleaved_pcp_chunk,
     )
