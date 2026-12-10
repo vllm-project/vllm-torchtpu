@@ -426,6 +426,79 @@ def test_fused_qb_absorb_matches_prequant_and_head_bit_for_bit(
     )
 
 
+
+def _fused_qb_case(tokens, heads=16, k_dim=256, rank=256):
+    from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+
+    head_dim, nope = 256, 192
+    ks = jax.random.split(jax.random.key(tokens), 3)
+    q_c = jax.random.normal(ks[0], (tokens, k_dim), dtype=jnp.bfloat16)
+    q_q, q_s = quantize_tensor(q_c, jnp.float8_e4m3fn)
+    w_qb_f32 = jax.random.normal(ks[1], (k_dim, heads * head_dim)) * 0.05
+    w_qb, s_qb = quantize_tensor(w_qb_f32, jnp.float8_e4m3fn, dim=0)
+    w_uk = (jax.random.normal(ks[2], (heads, nope, rank)) * 0.05).astype(jnp.bfloat16)
+    tab = _rope_case(tokens, heads, jnp.bfloat16)[4]
+    return q_q, q_s, w_qb, s_qb.reshape(-1), w_uk, tab
+
+
+@pytest.mark.parametrize("tokens", [384, 512])
+def test_fused_qb_absorb_rope_matches_absorb_q_rope(monkeypatch, tokens):
+    """In interpret mode on the host: fused_qb_absorb with a rope table gives
+    absorb_q_rope's bits on the XLA q_b output (both outputs), q never
+    leaving the kernel."""
+    from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
+
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    q_q, q_s, w_qb, s_qb, w_uk, tab = _fused_qb_case(tokens)
+    got = fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk, rope_tab=tab, interpret=True)
+    q_proj = xla_prequantized_matmul(q_q, q_s, w_qb, s_qb, jnp.bfloat16)
+    pallas_call = pl.pallas_call
+    monkeypatch.setattr(
+        pl,
+        "pallas_call",
+        lambda *a, **k: pallas_call(*a, **k, interpret=pltpu.InterpretParams()),
+    )
+    want = absorb_q_rope(q_proj, w_uk, tab)
+    for g, w in zip(got, want, strict=True):
+        assert g.shape == w.shape
+        np.testing.assert_array_equal(_bits16(g), _bits16(w))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [256, 512, 4096])
+def test_fused_qb_absorb_rope_matches_base_path_on_tpu(tokens):
+    """On TPU: fused_qb_absorb with a rope table gives the base DCP-1 path's
+    bits: XLA's q_b, absorb_q on the [..., :192] view and XLA's bf16 rope."""
+    from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
+
+    heads = 64
+    q_q, q_s, w_qb, s_qb, w_uk, _ = _fused_qb_case(tokens, heads, 2048, 512)
+    _, _, cos, sin, tab = _rope_case(tokens, heads, jnp.bfloat16)
+    absorbed, q_pe = fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk, rope_tab=tab)
+    q = jax.jit(xla_prequantized_matmul)(q_q, q_s, w_qb, s_qb)
+    q_nope = q.reshape(tokens, heads, 256)[..., :192]
+    np.testing.assert_array_equal(
+        _bits16(absorbed), _bits16(jax.jit(absorb_q)(q_nope, w_uk))
+    )
+    np.testing.assert_array_equal(
+        _bits16(q_pe), _bits16(jax.jit(_xla_rope, static_argnums=1)(q, heads, cos, sin))
+    )
+
+
+def test_fused_qb_absorb_rope_refuses_flat_out():
+    q_q, q_s, w_qb, s_qb, w_uk, tab = _fused_qb_case(128)
+    from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
+
+    with pytest.raises(ValueError):
+        fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk, flat_out=True, rope_tab=tab)
+
+
 @pytest.mark.parametrize("tokens", [384, 512, 2048, 4096])
 def test_fused_qb_absorb_lowers_on_tpu7x(monkeypatch, tokens):
     from jax._src.pallas.mosaic import tpu_info
