@@ -168,3 +168,13 @@ def test_env_gate_mk_off_and_layout_mode_pass():
 
     assert env_gate.check(_C4_DESC) == []
     assert env_gate.check(_C4_DESC, ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MODE=layout")) == []
+
+
+def test_env_gate_kv_stack_refuses_offloading():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    ok = tuple(x for x in _OK if "RESTACK" not in x) + ("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1",
+                                                       "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK=1")
+    assert env_gate.check(_C4_DESC, ok) == []
+    bad = env_gate.check(_C4_DESC, ok + ("KV_OFFLOADING=raiden",))
+    assert any("refuses KV offloading" in b for b in bad), bad

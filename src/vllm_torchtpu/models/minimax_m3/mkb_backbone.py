@@ -233,6 +233,13 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
         return out
     if not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (the q/k table)")
+    if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
+        offload = env.get("KV_OFFLOADING", "none").strip().lower() not in ("", "none") or (
+            args is not None and re.search(r"kv[-_]transfer[-_]config|OffloadingConnector", args))
+        if offload:
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK refuses KV offloading (KV_OFFLOADING != none / a KV "
+                       "transfer connector) until a Raiden save / restore TPU bitwise smoke of the per-row stack "
+                       "registration exists")
     if num("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES") <= 0:
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0 (the Pallas TP "
                    "all-reduce armed on a rank-ordered mesh)")
@@ -280,6 +287,13 @@ def arm(model: Any) -> int:
     t0 = time.perf_counter()
     if bad := env_refusals(os.environ):
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: " + "; ".join(bad))
+    if envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
+        from vllm.config import get_current_vllm_config
+
+        ktc = getattr(get_current_vllm_config(), "kv_transfer_config", None)
+        if ktc is not None and getattr(ktc, "kv_connector", None):
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: refuses the KV connector {ktc.kv_connector} "
+                               "until a Raiden save / restore TPU bitwise smoke of the per-row stack registration")
     inner = next((m for m in model.modules() if isinstance(m, MiniMaxM3Model)), None)
     if inner is None:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMaxM3Model")
