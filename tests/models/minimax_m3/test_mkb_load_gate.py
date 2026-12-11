@@ -81,7 +81,7 @@ def test_layer_op_constructs(kind):
 
 
 def test_anchor_op_constructs():
-    names = tuple(f"a{i}" for i in range(5))
+    names = tuple(f"a{i}" for i in range(mb.ANCHOR_CHUNK))
     op = mb._jax_op("pallas::gate_mkb_anchor", _mesh(), lambda *a: jnp.zeros((1,), jnp.int32), names,
                     tuple(P("x") for _ in names), P(), lambda *a: torch.zeros((1,), dtype=torch.int32))
     assert op is not None

@@ -429,36 +429,52 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
     return out
 
 
+# torch op schemas take at most 64 arguments: the anchor is one op per chunk of operands
+ANCHOR_CHUNK = 60
+
+
+def _anchor_chunks(ts: list) -> list[list]:
+    return [ts[i:i + ANCHOR_CHUNK] for i in range(0, len(ts), ANCHOR_CHUNK)]
+
+
+def _anchor_key(chunk: list) -> tuple:
+    return ("anchor", tuple(t.dim() == 0 for t in chunk))
+
+
 def prebuild_anchor(inner: Any) -> None:
-    """Build the anchor jax_op for the current operand list (after the KV caches are bound: the caches are
+    """Build the anchor jax_ops for the current operand list (after the KV caches are bound: the caches are
     operands). Called from the runner after KV init."""
     plan = plan_of(inner)
     if plan is None:
         return
-    ts = _anchor_operands(inner, plan)
-    key = ("anchor", tuple(t.dim() == 0 for t in ts))
-    if key in plan.ops:
-        return
-    names = tuple(f"a{i}" for i in range(len(ts)))
-    specs = tuple(_spec(plan.axis, t) for t in ts)
 
     def body(*args):
         del args
         return jnp.zeros((1,), I32)
 
-    plan.ops[key] = _jax_op(f"pallas::minimax_m3_mkb_anchor_{len(plan.ops)}", plan.mesh, body, names, specs, P(),
-                            lambda *a: torch.zeros((1,), dtype=torch.int32, device=a[0].device))
+    for chunk in _anchor_chunks(_anchor_operands(inner, plan)):
+        key = _anchor_key(chunk)
+        if key in plan.ops:
+            continue
+        names = tuple(f"a{i}" for i in range(len(chunk)))
+        specs = tuple(_spec(plan.axis, t) for t in chunk)
+        plan.ops[key] = _jax_op(f"pallas::minimax_m3_mkb_anchor_{len(plan.ops)}", plan.mesh, body, names, specs,
+                                P(), lambda *a: torch.zeros((1,), dtype=torch.int32, device=a[0].device))
 
 
 def anchor(inner: Any, positions: torch.Tensor) -> torch.Tensor:
-    """positions, after every anchored tensor's first use (values unchanged). Before the KV caches are bound (the
-    profile run) there is no anchor op yet: positions unchanged."""
+    """positions, after every anchored tensor's first use (values unchanged; the chunks in canonical order).
+    Before the KV caches are bound (the profile run) there is no anchor op yet: positions unchanged."""
     plan = plan_of(inner)
-    ts = _anchor_operands(inner, plan)
-    op = plan.ops.get(("anchor", tuple(t.dim() == 0 for t in ts)))
-    if op is None:
+    chunks = _anchor_chunks(_anchor_operands(inner, plan))
+    ops = [plan.ops.get(_anchor_key(c)) for c in chunks]
+    if not chunks or any(op is None for op in ops):
         return positions
-    return positions + op(*ts).to(positions.dtype)[0] * 0
+    z = None
+    for op, c in zip(ops, chunks):
+        r = op(*c)
+        z = r if z is None else z + r
+    return positions + z.to(positions.dtype)[0] * 0
 
 
 # ------------------------------------------------------------------------------------------- the prologue op
