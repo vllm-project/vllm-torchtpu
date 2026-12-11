@@ -453,9 +453,11 @@ def _fused_qb_vmem_bytes(
     *,
     flat_out: bool = False,
     rope: bool = False,
+    resident_tokens: int = 0,
 ) -> int:
     """Estimated double-buffered + live VMEM bytes for one `fused_qb_absorb` block
-    (`rope`: with its double-buffered f32 rope table rows)."""
+    (`rope`: with its f32 rope table rows; `resident_tokens`: the token operands
+    held whole in VMEM, single-buffered, instead of double-buffered blocks)."""
     grp = _FUSED_QB_HEAD_GROUP
     grp_cols = grp * head_dim
     pe_lanes = HEAD_TAIL_LANES
@@ -464,16 +466,22 @@ def _fused_qb_vmem_bytes(
         + 2 * 8 * grp_cols * 4  # sqb_ref (f32, padded to 8 sublanes)
         + 2 * grp * nope * rank * 2  # wuk_ref (bf16)
     )
+    token_row = (
+        k_dim  # qq_ref (fp8)
+        + _FUSED_QB_LANES * 4  # qs_ref (f32)
+        + (2 * HEAD_TAIL_LANES * 4 if rope else 0)  # rope_ref (f32)
+    )
     out_mult = 2 if flat_out else 3
     per_tok = (
-        2 * k_dim  # qq_ref (fp8)
-        + 2 * _FUSED_QB_LANES * 4  # qs_ref (f32)
-        + grp_cols * (4 + 2)  # q_f32 + q_g
+        grp_cols * (4 + 2)  # q_f32 + q_g
         + out_mult * grp * rank * 2  # double-buffered o_ref (+ stacked out_g if 3D)
         + out_mult * grp * pe_lanes * 2  # double-buffered pe_ref (+ stacked pe_g if 3D)
         + (rank * 2 if flat_out else 0)  # single-head dot product temporary
-        + (2 * 2 * HEAD_TAIL_LANES * 4 if rope else 0)  # rope_ref (f32)
     )
+    if resident_tokens:
+        fixed += resident_tokens * token_row
+    else:
+        per_tok += 2 * token_row
     return fixed + block_t * per_tok
 
 
@@ -486,7 +494,6 @@ def _fused_qb_block_t(
     vmem_limit: int,
     *,
     flat_out: bool = False,
-    rope: bool = False,
 ) -> int:
     """Block token height for `fused_qb_absorb`: 512 (flat 2D), 256, or 128 when
     evenly divisible and VMEM fits, else `tokens` directly for smaller buckets."""
@@ -501,15 +508,39 @@ def _fused_qb_block_t(
     if (
         tokens >= 256
         and tokens % 256 == 0
-        and _fused_qb_vmem_bytes(
-            256, k_dim, head_dim, nope, rank, flat_out=flat_out, rope=rope
-        )
+        and _fused_qb_vmem_bytes(256, k_dim, head_dim, nope, rank, flat_out=flat_out)
         <= vmem_limit
     ):
         return 256
     if tokens >= _FUSED_QB_LANES and tokens % _FUSED_QB_LANES == 0:
         return _FUSED_QB_LANES
     return tokens
+
+
+def _fused_qb_rope_plan(
+    tokens: int, k_dim: int, head_dim: int, nope: int, rank: int, vmem_limit: int
+) -> tuple[int, bool]:
+    """Token block of the rope path and whether its token operands stay
+    resident in VMEM. Resident, the head-group grid reads q_q, its scales and
+    the rope table from HBM once instead of once per head group; 512-token
+    blocks halve the W_q_b / W_UK tile pushes per row against 256. Both were
+    measured faster at T = 4096 beside a SparseCore HBM stream."""
+    for resident in (True, False):
+        for block_t in (512, 256, _FUSED_QB_LANES):
+            if tokens % block_t:
+                continue
+            need = _fused_qb_vmem_bytes(
+                block_t,
+                k_dim,
+                head_dim,
+                nope,
+                rank,
+                rope=True,
+                resident_tokens=tokens if resident else 0,
+            )
+            if need <= vmem_limit:
+                return block_t, resident
+    return (_FUSED_QB_LANES if tokens % _FUSED_QB_LANES == 0 else tokens), False
 
 
 def can_use_fused_qb_absorb(
@@ -618,14 +649,22 @@ def fused_qb_absorb(
             f"{HEAD_TAIL_LANES // 2} rope lanes per head (head_dim {head_dim}, "
             f"nope {nope}) and [T, {2 * HEAD_TAIL_LANES}] rows"
         )
-    vmem_limit = (
-        64 * 1024 * 1024
-        if interpret
-        else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
-    )
-    block_t = _fused_qb_block_t(
-        tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out, rope=rope
-    )
+    vmem_capacity = None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
+    resident = False
+    if rope:
+        vmem_limit = (
+            64 * 1024 * 1024 if vmem_capacity is None else vmem_capacity * 7 // 8
+        )
+        block_t, resident = _fused_qb_rope_plan(
+            tokens, k_dim, head_dim, nope, rank, vmem_limit
+        )
+    else:
+        vmem_limit = (
+            64 * 1024 * 1024 if vmem_capacity is None else vmem_capacity * 3 // 4
+        )
+        block_t = _fused_qb_block_t(
+            tokens, k_dim, head_dim, nope, rank, vmem_limit, flat_out=flat_out
+        )
     q_s_b = jnp.broadcast_to(q_scale.reshape(tokens, 1), (tokens, lanes))
     s_qb_2d = s_qb.reshape(1, heads * head_dim)
     bf16, f32 = jnp.bfloat16, jnp.float32
@@ -714,6 +753,10 @@ def fused_qb_absorb(
 
     def _kern_3d(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, *refs):
         *tab_ref, o_ref, pe_ref = refs
+        if resident:
+            rows = pl.ds(pl.multiple_of(pl.program_id(1) * block_t, block_t), block_t)
+            qq_ref, qs_ref = qq_ref.at[rows], qs_ref.at[rows]
+            tab_ref = [ref.at[rows] for ref in tab_ref]
         qs = qs_ref[:, 0:1]
         q_f32 = jnp.dot(qq_ref[...], wqb_ref[...], preferred_element_type=f32)
         q_g = (q_f32 * qs * sqb_ref[...]).astype(bf16)
@@ -780,17 +823,24 @@ def fused_qb_absorb(
             jax.ShapeDtypeStruct((tokens, heads, pe_width), bf16),
         ]
     )
-    rope_spec = [pl.BlockSpec((block_t, 2 * pe_lanes), lambda g, t: (t, 0))]
+
+    def token_spec(width: int) -> pl.BlockSpec:
+        if resident:
+            return pl.BlockSpec(
+                (tokens, width), lambda g, t: (0, 0), pipeline_mode=pl.Buffered(1)
+            )
+        return pl.BlockSpec((block_t, width), lambda g, t: (t, 0))
+
     return pl.pallas_call(
         _kern_flat if flat_out else _kern_3d,
         grid=(heads // grp, tokens // block_t),
         in_specs=[
-            pl.BlockSpec((block_t, k_dim), lambda g, t: (t, 0)),
-            pl.BlockSpec((block_t, lanes), lambda g, t: (t, 0)),
+            token_spec(k_dim),
+            token_spec(lanes),
             pl.BlockSpec((k_dim, grp_cols), lambda g, t: (0, g)),
             pl.BlockSpec((1, grp_cols), lambda g, t: (0, g)),
             pl.BlockSpec((grp, nope, rank), lambda g, t: (g, 0, 0)),
-            *(rope_spec if rope else []),
+            *([token_spec(2 * pe_lanes)] if rope else []),
         ],
         out_specs=out_specs,
         out_shape=out_shape,

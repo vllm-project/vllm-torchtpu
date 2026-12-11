@@ -447,11 +447,15 @@ def _fused_qb_case(tokens, heads=16, k_dim=256, rank=256):
     return q_q, q_s, w_qb, s_qb.reshape(-1), w_uk, tab
 
 
-@pytest.mark.parametrize("tokens", [384, 512])
-def test_fused_qb_absorb_rope_matches_absorb_q_rope(monkeypatch, tokens):
+@pytest.mark.parametrize("resident", [True, False])
+@pytest.mark.parametrize("tokens", [384, 512, 1536])
+def test_fused_qb_absorb_rope_matches_absorb_q_rope(monkeypatch, tokens, resident):
     """In interpret mode on the host: fused_qb_absorb with a rope table gives
     absorb_q_rope's bits on the XLA q_b output (both outputs), q never
-    leaving the kernel."""
+    leaving the kernel. 384 tokens run 128-token blocks, 512 one block and
+    1536 three, with the token operands VMEM-resident (each block slicing its
+    rows) or blocked by token."""
+    from vllm_torchtpu.kernels.mla import absorb_q as module
     from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb
     from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
 
@@ -459,6 +463,12 @@ def test_fused_qb_absorb_rope_matches_absorb_q_rope(monkeypatch, tokens):
         pltpu,
         "get_tpu_info",
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    plan = module._fused_qb_rope_plan
+    monkeypatch.setattr(
+        module,
+        "_fused_qb_rope_plan",
+        lambda *a: (plan(*a)[0], resident),
     )
     q_q, q_s, w_qb, s_qb, w_uk, tab = _fused_qb_case(tokens)
     got = fused_qb_absorb(q_q, q_s, w_qb, s_qb, w_uk, rope_tab=tab, interpret=True)
@@ -495,6 +505,27 @@ def test_fused_qb_absorb_rope_matches_base_path_on_tpu(tokens):
     np.testing.assert_array_equal(
         _bits16(q_pe), _bits16(jax.jit(_xla_rope, static_argnums=1)(q, heads, cos, sin))
     )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "plan"),
+    [
+        (384, (128, True)),
+        (2560, (512, True)),
+        (4096, (512, True)),
+        (8192, (256, True)),
+        (16384, (512, False)),
+    ],
+)
+def test_fused_qb_rope_plan(tokens, plan):
+    """GLM-5.2's q path (q_lora 2048, 64 heads x 256, rank 512) in 7/8 of a
+    64 MiB VMEM: 512-token blocks with the token operands resident through
+    4096 tokens, smaller blocks before giving residency up, and blocked
+    token operands when even 128-token blocks leave no room for them."""
+    from vllm_torchtpu.kernels.mla.absorb_q import _fused_qb_rope_plan
+
+    vmem_limit = 64 * 1024 * 1024 * 7 // 8
+    assert _fused_qb_rope_plan(tokens, 2048, 256, 192, 512, vmem_limit) == plan
 
 
 def test_fused_qb_absorb_rope_refuses_flat_out():
