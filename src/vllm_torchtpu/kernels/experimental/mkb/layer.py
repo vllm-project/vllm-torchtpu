@@ -89,6 +89,9 @@ SHARED = ("qkv", "res", "cos_sin", "partner", "factors", "table", "words", "pos"
 # Read only by Kernel A / MKB: stacked over the KA layers, indexed by the call's layer scalar (SMEM) + the static
 # offset of each unrolled layer, so one compiled kernel serves every layer.
 STACKED = ("gate_w", "tw", "ts")
+# layers_call(debug=True) extra outputs: rope q [Hl,T,D], k, v, index q, index k [T,D], indexer q rows f32 [T+pad,D],
+# gathered scores f32 [T,P], fused attention out [T,Hl*D], o_proj partial [T,H].
+DEBUG_OUTPUTS = ("q", "k", "v", "iq", "ik", "qrows", "scores", "attn", "xa")
 
 
 def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None):
@@ -97,13 +100,14 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
                        idx_scratch=idx_scratch, interpret=interpret, me=me)
 
 
-def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None):
+def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
     stages' bodies are the same otherwise. Operands: SMEM plan + the first layer's index l0 i32[1] into the stacks,
     then SHARED, nl x PER_LAYER, STACKED; outputs
-    (qkv for the layer after the last, residual). The carry (qkv, residual) stays in VMEM between layers."""
+    (qkv for the layer after the last, residual). The carry (qkv, residual) stays in VMEM between layers.
+    debug (bitwise localization only): also output the last layer's stage intermediates, DEBUG_OUTPUTS."""
     g = geom
     t, h, d, hl = g.t, g.h, g.d, g.nq_heads
     n_sp_write, n_sp_idx = 5, 4
@@ -122,6 +126,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         per = [dict(zip(PER_LAYER, take(len(PER_LAYER)))) for _ in range(nl)]
         gw_s, tw_s, ts_s = take(3)
         qkv_out, res_out = take(2)
+        dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,
          bar) = take(15)
 
@@ -188,6 +193,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             res_v[...] = res_n[...]
         cp(qkv_c, qkv_out)
         cp(res_v, res_out)
+        for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
+            cp(src, dst)
 
     n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
@@ -201,12 +208,17 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.SemaphoreType.REGULAR((2,))]
     vmem = (max(ka_parts.vmem_used, fused_parts[0].vmem_limit) + (24 << 20))
     extra = {"interpret": True} if interpret else {}
+    dbg_shapes = []
+    if debug:
+        dbg_shapes = [jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
+            ((hl, t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16),
+            ((t + g.q_pad, d), F32), ((t, g.pages_per_seq), F32), ((t, hl * d), BF16), ((t, h), BF16))]
     return pl.pallas_call(
         parent, **extra,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=n_smem, grid=(1,), in_specs=[anyspec] * n_any,
-            out_specs=(anyspec, anyspec), scratch_shapes=scratch),
-        out_shape=(jax.ShapeDtypeStruct((t, g.nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
+            out_specs=(anyspec,) * (2 + len(dbg_shapes)), scratch_shapes=scratch),
+        out_shape=(jax.ShapeDtypeStruct((t, g.nq), BF16), jax.ShapeDtypeStruct((t, h), BF16), *dbg_shapes),
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
                                              disable_bounds_checks=True),

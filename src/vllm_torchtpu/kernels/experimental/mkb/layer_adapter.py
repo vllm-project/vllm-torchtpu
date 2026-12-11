@@ -57,7 +57,7 @@ def _ka_parts(cfg, t, nq, interpret):
                      parts=True)
 
 
-def mkb_layer(ops: dict, cfg, *, iq_round=True):
+def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False):
     """Per rank: the served_layer (L = 1) operands -> its outputs, through one mkb.layer call."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     if cfg.layers != 1:
@@ -101,7 +101,7 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True):
                         iq_round=iq_round)
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
-                          interpret=interpret, me=me)
+                          interpret=interpret, me=me, debug=debug)
 
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
     smem = dict(num_runs=plan.num_runs, run_page=plan.run_page, run_lo=plan.run_lo, run_hi=plan.run_hi,
@@ -118,12 +118,71 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True):
     stacked = dict(gate_w=w("gate_w")[None], tw=w("tw")[None], ts=w("ts")[None])
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
-    q2, r2 = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED], *[per[n] for n in ly.PER_LAYER],
-                  *[stacked[n] for n in ly.STACKED])
+    q2, r2, *dbg = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED],
+                        *[per[n] for n in ly.PER_LAYER], *[stacked[n] for n in ly.STACKED])
     # Write-through caches: read them only after the call (barrier ties them to its outputs).
     q2, r2, kv, idx, sc = lax.optimization_barrier((q2, r2, kv, idx, sc))
-    return {"qkv": q2, "residual": r2, f"kv_{l:02d}": kv, f"idx_{l:02d}": idx, sn: sc}
+    out = {"qkv": q2, "residual": r2, f"kv_{l:02d}": kv, f"idx_{l:02d}": idx, sn: sc}
+    out.update(zip(ly.DEBUG_OUTPUTS, dbg))
+    return out
 
 
 # iq rows without the bf16 rounding (XLA excess-precision form of the served pad(rotate(index_q).astype(f32))).
 mkb_layer_xp = functools.partial(mkb_layer, iq_round=False)
+
+
+# ---- bitwise localization: served chain vs MKB with the per-stage intermediates (layers_call debug=True) ----
+
+def _served_dbg_fn(cfg, o):
+    """cases.served_layer (L = 1) with the stage intermediates as extra outputs (same ops, same order)."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+    l, row0 = 0, 2 * (cfg.first_layer % 4)
+    sn = cases._scale_name(cfg, l)
+    w = lambda nm: o[f"{nm}_{l:02d}"]  # noqa: E731
+    sl, bt, cu, dist = o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"]
+    q, k, v, iq, ik = qnr.qk_norm_rope(o["qkv"], o["cos_sin"], w("qkt"), num_heads=cases.HQ, num_kv_heads=1,
+                                       head_dim=cases.D, eps=1e-6, q_head_major=True, interpret=cfg.interpret)
+    dr = cases._dcp_rank()
+    kv, idx, sc_v, scores = msa_dcp.msa_write_and_candidates_dcp(
+        k[:, None], v[:, None], iq[:, None], ik, w("kv"), w("idx"), sl, bt, cu, dist, topk=cases.TOPK, rank=dr,
+        dcp=cases.DCP, scale_cache=msa_fp4.with_row0(o[sn], row0), interpret=cfg.interpret, return_scores=True,
+        decode_rows=cases.ROWS, init_blocks=cases.FROM["init_blocks"], local_blocks=cases.FROM["local_blocks"])
+    sc = msa_fp4.pages_of(sc_v)
+    t = q.shape[1]
+    meta = prologue.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                             positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=o["cos_sin"])
+    plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx))
+    # The indexer's q rows as msa_indexer builds them (a re-trace of the same expression; the scores are the truth).
+    qrows = jnp.pad(msa_fp4.rotate_queries(iq[:, None])[:, 0].astype(F32), ((0, plan.q_pad), (0, 0)))
+    qr = msa_fp4.rotate_queries(q)
+    att = msa_dcp_fused.fused_attend_and_merge(
+        dr, qr, kv, scores, sl, bt, cu, msa_fp4.with_row0(sc, row0), o["hadamard"], axis=cases._attn_axis(cfg),
+        dcp=cases.DCP, sm_scale=cases.D ** -0.5, topk=cases.TOPK, interpret=cfg.interpret, from_scores=cases.FROM)
+    att = att.reshape(att.shape[0], -1)
+    xa = cases.o_proj(att, w("wo"), w("so"))
+    kw = {nm: w(nm) for nm in cases.KA_NAMES}
+    qkv, res = cases.ka_served(xa, o["residual"], kw, (w("nw2"), w("wq"), w("sq")), cfg)
+    return {"qkv": qkv, "residual": res, f"kv_{l:02d}": kv, f"idx_{l:02d}": idx, sn: sc, "q": q, "k": k, "v": v,
+            "iq": iq, "ik": ik, "qrows": qrows, "scores": scores[:, 0], "attn": att, "xa": xa}
+
+
+def _dbg_case(t, cfg, name, fn):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    base = cases.served_layer(t, cfg, layers=1)
+    base.name, base.fn = name, fn
+    base.compare = tuple(base.compare) + ly.DEBUG_OUTPUTS
+    return base
+
+
+def served_dbg(t, cfg):
+    """Case factory (mb --arms ...layer_adapter:served_dbg): served L1 + intermediates."""
+    return _dbg_case(t, cfg, "served_dbg", functools.partial(_served_dbg_fn, cfg))
+
+
+def mkb_dbg(t, cfg):
+    return _dbg_case(t, cfg, "mkb_dbg", lambda o: mkb_layer(o, cfg, debug=True))
+
+
+def mkb_dbg_xp(t, cfg):
+    return _dbg_case(t, cfg, "mkb_dbg_xp", lambda o: mkb_layer(o, cfg, iq_round=False, debug=True))
