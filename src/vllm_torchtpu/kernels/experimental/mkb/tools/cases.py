@@ -88,7 +88,7 @@ class Cfg:
     nl: int = 1             # ep_chain: layers per layers_call (groups aligned to the 4-layer scale-row cycle)
     oproj_ntile: int = 1    # MKB o_proj dot as N column tiles (LayerGeom.oproj_ntile)
     oproj_mode: str = "value"  # MKB o_proj form (LayerGeom.oproj_mode: value | ref | stage)
-    q_rows: str = ""        # mixed step: query rows per request, "+"-joined, summing to T (e.g. "24+8": a prefill tail
+    q_rows: str = ""        # mixed / ragged step: query rows per request, "+"-joined, summing to <= T (padded) (e.g. "24+8": a prefill tail
                             # + a spec decode); "" = T / 8 requests of 8 verify rows
     dist: str = ""          # request_distribution override "a,b,c" or "a:b:c" ("" = [0, 0, R])
 
@@ -197,7 +197,7 @@ def step_meta(t, cfg, seed):
     cu_q_lens, distribution), the per-rank page count."""
     rng = np.random.default_rng(seed + 1000 * t)
     rows = [int(x) for x in cfg.q_rows.split("+")] if cfg.q_rows else [ROWS] * (t // ROWS)
-    assert sum(rows) == t, (rows, t)
+    assert sum(rows) <= t, (rows, t)  # < t: a ragged step padded to the bucket (padding rows belong to no request)
     rows = np.asarray(rows)
     reqs = len(rows)
     lo, hi = cfg.ctx
@@ -215,8 +215,10 @@ def step_meta(t, cfg, seed):
         at += logical[j]
     sl = np.zeros(max_seqs, np.int32)
     sl[:reqs] = seq
-    cu = np.full(max_seqs + 1, t, np.int32)
+    cu = np.zeros(max_seqs + 1, np.int32)
     cu[:reqs + 1] = np.concatenate([[0], np.cumsum(rows)])
+    # served (tpu_runner query_start_loc): entries past the live requests repeat the real total (not T)
+    cu[reqs + 1:] = cu[reqs] if sum(rows) < t else t
     dist = np.array([int(x) for x in str(cfg.dist).replace(":", ",").split(",")] if cfg.dist else [0, 0, reqs], np.int32)
     return (sl, tables.reshape(-1), cu, dist), pages
 
