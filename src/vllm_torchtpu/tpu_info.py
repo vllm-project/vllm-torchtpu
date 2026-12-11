@@ -18,6 +18,7 @@ import importlib.util
 import os
 import re
 import socket
+from dataclasses import dataclass
 from importlib import metadata as importlib_metadata
 
 import requests
@@ -247,11 +248,12 @@ def get_num_chips() -> int:
 # them a "2,2,1" slice, which libtpu can abort on at startup ("Check failed:
 # client_devices.size() >= num_addressable_devices").
 #
-# So when a single engine uses fewer chips than the host has, its ranks take the
-# chips in PCI address order: sorted by (domain, bus, slot, function) and by
-# nothing else. VLLM_TPU_DEVICE_ORDER, when set, is used as given. This applies
-# on v6e only, the generation the abort is known on; other generations keep
-# chip r.
+# So when a slice has fewer chips than the host, its ranks take the chips in PCI
+# address order: sorted by (domain, bus, slot, function) and by nothing else.
+# The slice is a single engine's, or each replica's under dense data parallel;
+# worker/tpu_rank_binding.py resolves the chip for both. VLLM_TPU_DEVICE_ORDER,
+# when set, is used as given. This applies on v6e only, the generation the abort
+# is known on; other generations keep chip r.
 
 # The chip generations whose partial-host engines take the PCI address order.
 _PCI_ORDERED_CHIP_VERSIONS = frozenset({pltpu.ChipVersion.TPU_V6E})
@@ -277,11 +279,22 @@ def _parse_pci_bdf(bdf: str) -> tuple[int, int, int, int]:
     )
 
 
-def scan_chips() -> list[dict]:
+@dataclass(frozen=True)
+class TpuChip:
+    """A TPU chip under /dev/vfio."""
+
+    # libtpu's chip index: the position among the TPU entries of the sorted
+    # /dev/vfio paths, which is the number TPU_VISIBLE_CHIPS takes.
+    index: int
+    # The VFIO group, as named under /dev/vfio.
+    group: str
+    # The PCI address, "[domain:]bus:slot.function".
+    bdf: str
+
+
+def scan_chips() -> list[TpuChip]:
     """The TPU chips under /dev/vfio, in libtpu's index order.
 
-    Each is {"index", "group", "bdf"}; "index" is the position among the TPU
-    entries of the sorted paths, which is the number TPU_VISIBLE_CHIPS takes.
     The chips are the groups get_num_chips() counts on a vfio host
     (tpu_vfio.list_vfio_tpu_compute_functions).
 
@@ -298,22 +311,22 @@ def scan_chips() -> list[dict]:
     # A string sort, as libtpu's own path match does: group 10 is before 9.
     functions = sorted(functions, key=lambda function: str(function[0]))
     return [
-        {"index": index, "group": str(group), "bdf": bdf}
+        TpuChip(index=index, group=str(group), bdf=bdf)
         for index, (group, bdf) in enumerate(functions)
     ]
 
 
-def pci_order(chips: list[dict]) -> list[int] | None:
+def pci_order(chips: list[TpuChip]) -> list[int] | None:
     """libtpu chip indices sorted by PCI address.
 
     None when several devices share a (domain, bus, slot): a chip there has
     several functions (tpu7x), a rank's device is one of its cores, and this
     ordering of whole chips does not apply.
     """
-    addresses = [_parse_pci_bdf(chip["bdf"]) for chip in chips]
+    addresses = [_parse_pci_bdf(chip.bdf) for chip in chips]
     if len({address[:3] for address in addresses}) < len(chips):
         return None
-    ordered = sorted(zip(addresses, (chip["index"] for chip in chips), strict=True))
+    ordered = sorted(zip(addresses, (chip.index for chip in chips), strict=True))
     return [index for _, index in ordered]
 
 
@@ -342,9 +355,7 @@ def get_ordered_chip_ids() -> tuple[int, ...] | None:
         return None
     logger.info(
         "TPU chips in libtpu's index order: %s; in PCI address order: %s",
-        ", ".join(
-            f"{chip['index']}=/dev/vfio/{chip['group']}@{chip['bdf']}" for chip in chips
-        ),
+        ", ".join(f"{chip.index}=/dev/vfio/{chip.group}@{chip.bdf}" for chip in chips),
         ",".join(map(str, order)),
     )
     return tuple(order)
@@ -352,33 +363,28 @@ def get_ordered_chip_ids() -> tuple[int, ...] | None:
 
 def pci_ordered_device(
     *,
-    local_rank: int,
-    local_world_size: int,
-    local_rank_offset: int = 0,
-    dp_size: int = 1,
+    position: int,
+    slice_size: int,
     order: tuple[int, ...] | None = None,
 ) -> int | None:
-    """The chip a local rank takes in PCI address order, or None for chip r.
+    """The chip at `position` of the PCI address order, or None for chip `position`.
 
-    None, which leaves the native binding alone, unless a single engine
-    (dp_size 1) on a v6e host uses fewer chips than the host has and the PCI
-    address order differs from the index order. `local_rank` and
-    `local_world_size` are the binding's, so both include `local_rank_offset`.
-    `order` defaults to this host's.
+    `position` is the chip a worker takes on this host by libtpu's index, and
+    `slice_size` the number of this host's chips in the worker's slice. None,
+    which leaves the native binding alone, unless the slice has fewer chips
+    than a v6e host and the PCI address order differs from the index order.
+    Which workers this applies to is decided by the caller
+    (worker/tpu_rank_binding.py). `order` defaults to this host's.
     """
-    if dp_size > 1:
-        # Dense DP workers pick their own chip later (tpu_worker.py), and EP
-        # across replicas uses the whole DP*TP slice.
-        return None
     if order is None:
         order = get_ordered_chip_ids()
     if order is None or list(order) == list(range(len(order))):
         return None
-    if local_world_size - local_rank_offset >= len(order):
+    if slice_size >= len(order):
         return None
-    if not 0 <= local_rank < len(order):
+    if not 0 <= position < len(order):
         return None
     # Last: resolving the chip version may query the GCE metadata server.
     if get_chip_version() not in _PCI_ORDERED_CHIP_VERSIONS:
         return None
-    return order[local_rank]
+    return order[position]

@@ -21,6 +21,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.tpu_info import (
     ChipScanError,
+    TpuChip,
     pci_order,
     pci_ordered_device,
     scan_chips,
@@ -68,7 +69,7 @@ def test_the_observed_v6e_host_is_ordered_by_pci_address(monkeypatch):
 
     chips = scan_chips()
 
-    assert [chip["bdf"] for chip in chips] == _V6E_8T
+    assert [chip.bdf for chip in chips] == _V6E_8T
     assert tuple(pci_order(chips)) == _V6E_8T_ORDER
 
 
@@ -81,7 +82,7 @@ def test_chips_are_indexed_in_the_string_order_of_their_groups(monkeypatch):
 
     chips = scan_chips()
 
-    assert [(chip["index"], chip["group"]) for chip in chips] == [
+    assert [(chip.index, chip.group) for chip in chips] == [
         (0, "10"),
         (1, "8"),
         (2, "9"),
@@ -116,28 +117,23 @@ def test_a_host_without_tpu_compute_groups_changes_nothing(monkeypatch):
 
 def test_an_unparseable_address_fails_the_ordering():
     with pytest.raises(ChipScanError):
-        pci_order([{"index": 0, "group": "0", "bdf": "not-a-bdf"}])
+        pci_order([TpuChip(index=0, group="0", bdf="not-a-bdf")])
 
 
 @pytest.mark.parametrize("local_rank, device", [(0, 2), (1, 1), (2, 3), (3, 0)])
 def test_tp4_on_the_8_chip_host_takes_one_trays_chips_in_pci_order(local_rank, device):
     assert (
-        pci_ordered_device(
-            local_rank=local_rank, local_world_size=4, order=_V6E_8T_ORDER
-        )
+        pci_ordered_device(position=local_rank, slice_size=4, order=_V6E_8T_ORDER)
         == device
     )
 
 
 def test_a_second_server_at_an_offset_takes_the_other_tray():
-    # TPU_LOCAL_RANK_OFFSET=4: the binding's rank and world size include it.
+    # TPU_LOCAL_RANK_OFFSET=4: its ranks sit at positions 4..7 of the host.
     order = (2, 1, 3, 0, 7, 5, 6, 4)
 
     assert [
-        pci_ordered_device(
-            local_rank=4 + r, local_world_size=8, local_rank_offset=4, order=order
-        )
-        for r in range(4)
+        pci_ordered_device(position=4 + r, slice_size=4, order=order) for r in range(4)
     ] == [7, 5, 6, 4]
 
 
@@ -145,11 +141,9 @@ def test_a_second_server_at_an_offset_takes_the_other_tray():
     "kwargs",
     [
         # The whole host: TP8 keeps the binding it has always had.
-        {"local_rank": 0, "local_world_size": 8},
-        # Data parallel: the workers pick their chips elsewhere.
-        {"local_rank": 0, "local_world_size": 4, "dp_size": 2},
-        # A rank the host has no chip for.
-        {"local_rank": 9, "local_world_size": 4},
+        {"position": 0, "slice_size": 8},
+        # A position the host has no chip for.
+        {"position": 9, "slice_size": 4},
     ],
 )
 def test_the_native_binding_is_kept(kwargs):
@@ -164,17 +158,14 @@ def test_the_native_binding_is_kept(kwargs):
 def test_only_v6e_takes_the_pci_order(chip_version, version):
     chip_version(version)
 
-    assert (
-        pci_ordered_device(local_rank=0, local_world_size=4, order=_V6E_8T_ORDER)
-        is None
-    )
+    assert pci_ordered_device(position=0, slice_size=4, order=_V6E_8T_ORDER) is None
 
 
 def test_an_index_order_that_is_the_pci_order_changes_nothing():
     # Part of the host (4 of 8 chips), so only the order itself keeps chip r.
     order = tuple(range(8))
 
-    assert pci_ordered_device(local_rank=1, local_world_size=4, order=order) is None
+    assert pci_ordered_device(position=1, slice_size=4, order=order) is None
 
 
 def _warnings(monkeypatch):
@@ -195,7 +186,7 @@ def test_a_host_whose_chips_cannot_be_ordered_changes_nothing(monkeypatch):
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:
         assert tpu_info.get_ordered_chip_ids() is None
-        assert pci_ordered_device(local_rank=0, local_world_size=4) is None
+        assert pci_ordered_device(position=0, slice_size=4) is None
     finally:
         tpu_info.get_ordered_chip_ids.cache_clear()
     assert len(messages) == 1 and "'not-a-bdf' is not a PCI address" in messages[0]
@@ -219,7 +210,7 @@ def test_an_unreadable_group_keeps_the_index_order_and_warns(
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:
         assert tpu_info.get_ordered_chip_ids() is None
-        assert pci_ordered_device(local_rank=0, local_world_size=4) is None
+        assert pci_ordered_device(position=0, slice_size=4) is None
     finally:
         tpu_info.get_ordered_chip_ids.cache_clear()
     assert len(messages) == 1
@@ -233,7 +224,7 @@ def test_this_hosts_chips_are_scanned_into_the_pci_order(monkeypatch):
     tpu_info.get_ordered_chip_ids.cache_clear()
     try:
         assert tpu_info.get_ordered_chip_ids() == _V6E_8T_ORDER
-        assert pci_ordered_device(local_rank=0, local_world_size=4) == 2
+        assert pci_ordered_device(position=0, slice_size=4) == 2
     finally:
         tpu_info.get_ordered_chip_ids.cache_clear()
 

@@ -303,7 +303,7 @@ def test_compute_functions_are_the_groups_get_num_chips_counts(monkeypatch):
     ]
     assert unreadable == []
     assert tpu_info.get_num_chips() == len(functions)
-    assert [chip["group"] for chip in tpu_info.scan_chips()] == ["0", "10", "2"]
+    assert [chip.group for chip in tpu_info.scan_chips()] == ["0", "10", "2"]
 
 
 def test_compute_functions_exclude_sriov_pf_and_mgmt_vf(monkeypatch):
