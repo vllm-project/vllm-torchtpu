@@ -339,7 +339,19 @@ def get_kv_cache_shape(
     )
 
 
+# Positions in the kernel's refs: 7 scalar prefetches, then q, kv and kv_cache,
+# then the outputs (o, updated kv_cache, and with dense_out q passed through),
+# then the scratch.
+_O_REF_IDX = 10
+_Q_PASSTHROUGH_REF_IDX = 12
+_SCRATCH_REF_IDX = 12  # once the pass-through is dropped
+_BO_X2_REF_IDX, _SEMS_REF_IDX = _SCRATCH_REF_IDX + 2, _SCRATCH_REF_IDX + 3
+
+
 def _ragged_paged_attention_kernel(*args, **kwargs):
+    if kwargs.get("dense_out", False):
+        # The third output only passes q through to the other cases (aliased).
+        args = args[:_Q_PASSTHROUGH_REF_IDX] + args[_Q_PASSTHROUGH_REF_IDX + 1 :]
     distribution_ref = args[3]
     start_seq_idx, end_seq_idx = kwargs["case"].get_range(distribution_ref)
 
@@ -350,6 +362,33 @@ def _ragged_paged_attention_kernel(*args, **kwargs):
             *args,
             **kwargs,
         )
+
+    if kwargs.get("dense_out", False):
+        o_hbm_ref = args[_O_REF_IDX]
+        bo_x2_ref, sems = args[_BO_X2_REF_IDX], args[_SEMS_REF_IDX]
+        _zero_dense_out_rows(end_seq_idx, o_hbm_ref, bo_x2_ref, sems)
+
+
+def _zero_dense_out_rows(num_rows, o_hbm_ref, bo_x2_ref, sems):
+    """Zeroes the rows of a dense DECODE output past the first `num_rows` (the
+    other cases' and the padding tokens'), so that no row is left uninitialized:
+    the output does not alias q. Runs after the ring has sent all its rows."""
+    zeros = bo_x2_ref.at[0]
+    zeros_u32 = zeros.bitcast(jnp.uint32)
+    zeros_u32[...] = jnp.zeros(zeros_u32.shape, jnp.uint32)
+
+    def copy(pair_idx, *, wait):
+        cp = pltpu.make_async_copy(
+            zeros, o_hbm_ref.at[pl.ds(pair_idx * 2, 2)], sems.at[2, 0]
+        )
+        if wait:
+            cp.wait()
+        else:
+            cp.start()
+
+    first_pair, num_pairs = cdiv(num_rows, 2), o_hbm_ref.shape[0] // 2
+    pl.loop(first_pair, num_pairs)(functools.partial(copy, wait=False))
+    pl.loop(first_pair, num_pairs)(functools.partial(copy, wait=True))
 
 
 def _ragged_paged_attention_kernel_loop(
@@ -394,6 +433,9 @@ def _ragged_paged_attention_kernel_loop(
     l_ref,  # [actual_num_kv_heads, bq_rows * num_q_heads_per_kv_head, 128],
     m_ref,  # [actual_num_kv_heads, bq_rows * num_q_heads_per_kv_head, 128],
     acc_ref,  # [actual_num_kv_heads, bq_rows * num_q_heads_per_kv_head, head_dim],
+    # dense_out only: [actual_num_kv_heads * 2 * num_q_heads_per_kv_head, head_dim]
+    # f32, where a step's two output rows are interleaved head by head.
+    interleave_ref=None,
     *,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
@@ -413,9 +455,14 @@ def _ragged_paged_attention_kernel_loop(
     case: RpaCase = RpaCase.MIXED,
     num_bkv_slots: int = 2,
     seqs_per_step: int = 1,
+    dense_out: bool = False,
     debug_mode: bool = False,
 ):
-    assert q_hbm_ref.shape == o_hbm_ref.shape
+    # dense_out: o_hbm_ref is the DECODE output alone, token-major,
+    # [max_num_tokens, num_q_heads * head_dim], and bo_x2_ref holds one step's two
+    # rows of it per buffer, [2, 2, num_q_heads * head_dim].
+    if not dense_out:
+        assert q_hbm_ref.shape == o_hbm_ref.shape
     assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
 
     if case == RpaCase.DECODE:
@@ -472,6 +519,8 @@ def _ragged_paged_attention_kernel_loop(
         and bq_rows == seqs_per_step
     )
     assert decode_ring or seqs_per_step == 1
+    # A step's rows are one packed bf16 sublane: two sequences, two rows a word.
+    assert not dense_out or (decode_ring and seqs_per_step == 2 and q_packing == 2)
     start_seq_idx, end_seq_idx = case.get_range(distribution_ref)
     num_seqs = end_seq_idx - start_seq_idx
 
@@ -1246,14 +1295,47 @@ def _ragged_paged_attention_kernel_loop(
             wait,
         )
 
+    def _copy_dense_bo(row_start, bo_sem_idx, *, wait=False):
+        # row_start is even (the ring starts at sequence 0, two one-token
+        # sequences per step), so the two rows are one packed bf16 sublane.
+        _async_copy(
+            bo_x2_ref.at[bo_sem_idx],
+            o_hbm_ref.at[pl.ds(pl.multiple_of(row_start, 2), 2)],
+            sems.at[2, bo_sem_idx],
+            wait,
+        )
+
     def wait_send_rows_bo(bo_sem_idx):
         old_row_start = bo_ids_ref[bo_sem_idx]
 
         @pl.when(old_row_start >= 0)
         def _():
-            _copy_rows_bo(
-                old_row_start, bo_ids_ref[bo_sem_idx + 2], bo_sem_idx, wait=True
-            )
+            if dense_out:
+                _copy_dense_bo(old_row_start, bo_sem_idx, wait=True)
+            else:
+                _copy_rows_bo(
+                    old_row_start, bo_ids_ref[bo_sem_idx + 2], bo_sem_idx, wait=True
+                )
+
+    def store_dense_bo(out, num_rows, bo_sem_idx):
+        """Stores a step's rows, `out` [num_kv_heads, 2 * nq, head_dim] (row
+        r * nq + h for sequence r, q head h), as one packed sublane per head:
+        sequence 0 then 1 in each pair of bf16 rows. The second row of a step
+        with one sequence is zero."""
+        nq = num_q_heads_per_kv_head
+        rows = lax.broadcasted_iota(jnp.int32, out.shape, 1)
+        out = jnp.where(rows < num_rows * nq, out.astype(jnp.float32), 0.0)
+        for kv_head_idx in range(actual_num_kv_heads):
+            for r in range(2):
+                interleave_ref[pl.ds(2 * kv_head_idx * nq + r, nq, stride=2)] = out[
+                    kv_head_idx, r * nq : (r + 1) * nq
+                ]
+        rows_packed = pltpu.bitcast(interleave_ref[...].astype(q_dtype), jnp.uint32)
+        bo_ref = bo_x2_ref.at[bo_sem_idx].bitcast(jnp.uint32)
+        for head_idx in range(rows_packed.shape[0]):
+            bo_ref[:, pl.ds(head_idx * head_dim, head_dim)] = rows_packed[
+                head_idx : head_idx + 1
+            ]
 
     def process_decode_ring():
         """One step of the DECODE ring: the next `seqs_per_step` sequences, each one
@@ -1358,6 +1440,11 @@ def _ragged_paged_attention_kernel_loop(
 
         bo_sem_idx = step_idx % 2
         wait_send_rows_bo(bo_sem_idx)
+        if dense_out:
+            store_dense_bo(out, num_rows, bo_sem_idx)
+            bo_ids_ref[bo_sem_idx] = row_start
+            _copy_dense_bo(row_start, bo_sem_idx)
+            return
         out_ref = (
             bo_x2_ref.at[bo_sem_idx]
             .bitcast(jnp.int32)
@@ -2087,32 +2174,33 @@ def ragged_paged_attention(
         (3 * DECODE_KV_SLOTS * DECODE_SEQS_PER_STEP,), -1, jnp.int32
     )
 
-    def run_rpa_kernel(
-        q,
-        kv_cache,
-        *,
-        bq_sz,
-        bkv_sz,
-        bq_csz,
-        bkv_csz,
-        static_q_len=None,
-        case: RpaCase = RpaCase.MIXED,
-    ):
-        in_specs = [
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=kv_space),
-            pl.BlockSpec(memory_space=pltpu.HBM),
-        ]
+    def _prepare_block_sizes(block_sizes, case):
+        if block_sizes is None:
+            return get_default_block_sizes(
+                q.dtype,
+                kv_cache.dtype,
+                actual_num_q_heads,
+                actual_num_kv_heads,
+                head_dim,
+                page_size,
+                max_num_tokens,
+                max_num_seqs,
+                pages_per_seq,
+                case=case,
+            )
+        return {
+            "bq_sz": block_sizes[0],
+            "bkv_sz": block_sizes[1],
+            "bq_csz": block_sizes[2],
+            "bkv_csz": block_sizes[3],
+        }
 
-        out_specs = [
-            pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.HBM),
-        ]
+    bkv_stride = num_kv_heads_x2_per_kv_packing
+    if has_bank_conflicts(bkv_stride):
+        bkv_stride += 1
 
-        bkv_stride = num_kv_heads_x2_per_kv_packing
-        if has_bank_conflicts(bkv_stride):
-            bkv_stride += 1
-
+    def get_kv_slots(case, bq_sz, bkv_sz, bkv_csz):
+        """(num_bkv_slots, seqs_per_step, bq_rows) of a call."""
         bkv_slot_shape = (bkv_sz, bkv_stride, *kv_cache.shape[3:])
         bkv_slot_bytes = math.prod(bkv_slot_shape) * kv_cache.dtype.itemsize
         # A DECODE block holds a whole sequence, so its fetch can be issued
@@ -2121,7 +2209,6 @@ def ragged_paged_attention(
         # double buffer can already take at its largest default block
         # (min_bkv_sz_to_peak: 2 x 16 MiB of 64 MiB), so the rest of the scratch
         # keeps the room it has today.
-        num_bkv_slots, seqs_per_step, bq_rows = 2, 1, bq_sz
         if (
             case == RpaCase.DECODE
             and bkv_sz >= pages_per_seq * page_size
@@ -2139,8 +2226,64 @@ def ragged_paged_attention(
             pair = max_num_tokens <= envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
             for n in (DECODE_SEQS_PER_STEP, 1) if pair else (1,):
                 if DECODE_KV_SLOTS * n * bkv_slot_bytes <= vmem_limit_bytes // 2:
-                    num_bkv_slots, seqs_per_step, bq_rows = DECODE_KV_SLOTS * n, n, n
-                    break
+                    return DECODE_KV_SLOTS * n, n, n
+        return 2, 1, bq_sz
+
+    # A small call whose DECODE ring computes two sequences per step (as many as
+    # bf16 packs rows in a word; DECODE_SEQS_PER_STEP) writes the DECODE output
+    # token-major, [max_num_tokens, num_q_heads * head_dim], to an output of its
+    # own: the o_proj reads it as it is, with no relayout, and q stays in VMEM,
+    # where XLA builds it, with no HBM write. The other cases still alias q;
+    # their rows are merged in only when they have any.
+    d_block_kwargs = _prepare_block_sizes(d_block_sizes, RpaCase.DECODE)
+    dense_out = (
+        small_call
+        and tpu_version >= 7
+        and chunk_prefill_size is None
+        and q_packing == 2
+        and max_num_tokens % 2 == 0
+        and num_q_heads_per_kv_head == actual_num_q_heads_per_kv_head
+        and head_dim == actual_head_dim
+        and get_kv_slots(
+            RpaCase.DECODE,
+            d_block_kwargs["bq_sz"],
+            d_block_kwargs["bkv_sz"],
+            d_block_kwargs["bkv_csz"],
+        )[1]
+        == 2
+    )
+    dense_out_shape = (max_num_tokens, actual_num_q_heads * head_dim)
+
+    def run_rpa_kernel(
+        q,
+        kv_cache,
+        *,
+        bq_sz,
+        bkv_sz,
+        bq_csz,
+        bkv_csz,
+        static_q_len=None,
+        case: RpaCase = RpaCase.MIXED,
+    ):
+        call_dense_out = dense_out and case == RpaCase.DECODE
+        q_space = pltpu.VMEM if call_dense_out else pltpu.HBM
+        in_specs = [
+            pl.BlockSpec(memory_space=q_space),
+            pl.BlockSpec(memory_space=kv_space),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ]
+
+        out_specs = [
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ]
+        if call_dense_out:
+            out_specs.append(pl.BlockSpec(memory_space=q_space))
+
+        bkv_slot_shape = (bkv_sz, bkv_stride, *kv_cache.shape[3:])
+        num_bkv_slots, seqs_per_step, bq_rows = get_kv_slots(
+            case, bq_sz, bkv_sz, bkv_csz
+        )
         bkv_double_buf = pltpu.VMEM((num_bkv_slots, *bkv_slot_shape), kv_cache.dtype)
 
         bq_double_buf = pltpu.VMEM(
@@ -2148,7 +2291,11 @@ def ragged_paged_attention(
             q.dtype,
         )
 
-        bo_double_buf = bq_double_buf
+        bo_double_buf = (
+            pltpu.VMEM((2, 2, dense_out_shape[1]), q.dtype)
+            if call_dense_out
+            else bq_double_buf
+        )
 
         l_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_rows * num_q_heads_per_kv_head, 128),
@@ -2173,6 +2320,13 @@ def ragged_paged_attention(
             m_scratch,
             acc_scratch,
         ]
+        if call_dense_out:
+            scratch_shapes.append(
+                pltpu.VMEM(
+                    (actual_num_kv_heads * bq_rows * num_q_heads_per_kv_head, head_dim),
+                    jnp.float32,
+                )
+            )
 
         # The limit passed in sizes the DECODE ring above; a small call reserves
         # only what it uses (RPA_SMALL_CALL_MAX_BYTES).
@@ -2224,6 +2378,7 @@ def ragged_paged_attention(
                 case=case,
                 num_bkv_slots=num_bkv_slots,
                 seqs_per_step=seqs_per_step,
+                dense_out=call_dense_out,
                 debug_mode=debug_mode,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2246,15 +2401,19 @@ def ragged_paged_attention(
                 disable_semaphore_checks=disable_semaphore_checks,
             ),
             out_shape=[
-                pltpu.HBM(shape=q.shape, dtype=q.dtype),
+                pltpu.HBM(
+                    shape=dense_out_shape if call_dense_out else q.shape,
+                    dtype=q.dtype,
+                ),
                 pltpu.HBM(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ]
+            + ([q_space(shape=q.shape, dtype=q.dtype)] if call_dense_out else [])
             if tpu_version >= 7
             else [
                 jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),
                 jax.ShapeDtypeStruct(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ],
-            input_output_aliases={7: 0, 9: 1},
+            input_output_aliases={7: 2, 9: 1} if call_dense_out else {7: 0, 9: 1},
             name=scope_name,
         )
 
@@ -2264,7 +2423,7 @@ def ragged_paged_attention(
             def run(scalar_prefetches, q, kv, kv_cache):
                 return kernel(
                     *scalar_prefetches,
-                    pltpu.with_memory_space_constraint(q, pltpu.HBM),
+                    pltpu.with_memory_space_constraint(q, q_space),
                     pltpu.with_memory_space_constraint(kv, kv_space),
                     pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
                 )
@@ -2275,34 +2434,41 @@ def ragged_paged_attention(
 
         return run(scalar_prefetches, q, kv, kv_cache)
 
-    def _prepare_block_sizes(block_sizes, case):
-        if block_sizes is None:
-            return get_default_block_sizes(
-                q.dtype,
-                kv_cache.dtype,
-                actual_num_q_heads,
-                actual_num_kv_heads,
-                head_dim,
-                page_size,
-                max_num_tokens,
-                max_num_seqs,
-                pages_per_seq,
-                case=case,
+    mixed_start, mixed_end = RpaCase.MIXED.get_range(distribution)
+    run_mixed = functools.partial(
+        run_rpa_kernel,
+        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+        static_q_len=None,
+        case=RpaCase.MIXED,
+    )
+    if dense_out:
+        o, kv_cache, q = run_rpa_kernel(
+            q, kv_cache, **d_block_kwargs, static_q_len=1, case=RpaCase.DECODE
+        )
+
+        def merge_mixed(o, q, kv_cache):
+            q, kv_cache = run_mixed(q, kv_cache)
+            q = q.swapaxes(0, 1).reshape(dense_out_shape)
+            # The MIXED rows; the DECODE rows are o's, the padding rows its zeros.
+            token = lax.broadcasted_iota(jnp.int32, dense_out_shape, 0)
+            is_mixed = jnp.logical_and(
+                token >= distribution[0], token < cu_q_lens[distribution[2]]
             )
-        return {
-            "bq_sz": block_sizes[0],
-            "bkv_sz": block_sizes[1],
-            "bq_csz": block_sizes[2],
-            "bkv_csz": block_sizes[3],
-        }
+            return jnp.where(is_mixed, q, o), kv_cache
+
+        o, kv_cache = lax.cond(
+            mixed_end > mixed_start,
+            merge_mixed,
+            lambda o, q, kv_cache: (o, kv_cache),
+            o,
+            q,
+            kv_cache,
+        )
+        return o.reshape(max_num_tokens, actual_num_q_heads, head_dim), kv_cache
 
     # Decode-only
     q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
-        static_q_len=1,
-        case=RpaCase.DECODE,
+        q, kv_cache, **d_block_kwargs, static_q_len=1, case=RpaCase.DECODE
     )
     if chunk_prefill_size is not None:
         # Prefill-only
@@ -2315,15 +2481,9 @@ def ragged_paged_attention(
         )
     # Mixed. A batch without mixed sequences (every decode-only step) skips the
     # call, which would only launch and load its scalar prefetches.
-    mixed_start, mixed_end = RpaCase.MIXED.get_range(distribution)
     q, kv_cache = lax.cond(
         mixed_end > mixed_start,
-        functools.partial(
-            run_rpa_kernel,
-            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-            static_q_len=None,
-            case=RpaCase.MIXED,
-        ),
+        run_mixed,
         lambda q, kv_cache: (q, kv_cache),
         q,
         kv_cache,
