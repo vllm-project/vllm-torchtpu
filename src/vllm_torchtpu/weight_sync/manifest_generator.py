@@ -57,6 +57,20 @@ _ALLOWED_QUANT_METHODS = frozenset(
 )
 _UNQUANTIZED_NAMES = frozenset({"", "none", "unquantized", "tpu-unquantized"})
 
+# Routed experts that the FP8 MoE method requantized on load
+# (MOE_REQUANTIZE_WEIGHT_DTYPE): native fp4 (`float4_e2m1fn_x2`, two values per
+# element along the last axis, so the logical [E, K, N] weight has torch shape
+# [E, K, N // 2]) or FP8, K-major, with fp32 [E, K // block, 1, N] scales. They
+# sync as stored: identity rules keyed by the vLLM name, sharded over EP only.
+# Raiden reads only `target_keys` and `sharding`; HF -> serving conversion
+# (`from_hf` / `apply_converted_weights`) is not implemented for them.
+FP4_PACKED_DTYPE = torch.float4_e2m1fn_x2
+QUANTIZED_EXPERT_DTYPES = frozenset({FP4_PACKED_DTYPE, torch.float8_e4m3fn})
+SYNCABLE_DTYPES = ALLOWED_SYNC_DTYPES | QUANTIZED_EXPERT_DTYPES
+_QUANTIZED_EXPERT_METHODS = frozenset({"VllmFp8MoEMethodTPU"})
+_QUANTIZED_EXPERT_WEIGHTS = ("w13_weight", "w2_weight")
+_QUANTIZED_EXPERT_SCALES = ("w13_weight_scale_inv", "w2_weight_scale_inv")
+
 # Exact-class whitelists (by class name so CPU tests work without torch_tpu).
 _VOCAB_CLASSES = frozenset({"VocabParallelEmbedding", "ParallelLMHead"})
 _ROW_LINEAR_CLASSES = frozenset({"RowParallelLinear", "TpuRowParallelLinear"})
@@ -284,6 +298,49 @@ def _fused_col_rules(
 # ---------------------------------------------------------------------------
 
 
+def _is_quantized_experts(mod: torch.nn.Module) -> bool:
+    return (
+        type(mod).__name__ in _ROUTED_EXPERTS_CLASSES
+        and type(getattr(mod, "quant_method", None)).__name__
+        in _QUANTIZED_EXPERT_METHODS
+    )
+
+
+def has_quantized_experts(model: torch.nn.Module) -> bool:
+    """Whether `model` holds routed experts requantized on load (fp4 / FP8)."""
+    return any(_is_quantized_experts(m) for m in model.modules())
+
+
+def _quantized_expert_param_names(model: torch.nn.Module) -> set[str]:
+    """Names of the weights and scales of requantized routed experts."""
+    names: set[str] = set()
+    for mod_name, mod in model.named_modules():
+        if not _is_quantized_experts(mod):
+            continue
+        prefix = f"{mod_name}." if mod_name else ""
+        for leaf, param in mod.named_parameters(recurse=False):
+            name = prefix + leaf
+            if leaf in _QUANTIZED_EXPERT_WEIGHTS:
+                if param.dtype not in QUANTIZED_EXPERT_DTYPES:
+                    raise NotImplementedError(
+                        f"Unsupported dtype {param.dtype} on quantized expert "
+                        f"weight {name!r}; expected fp4 (float4_e2m1fn_x2) or "
+                        "float8_e4m3fn."
+                    )
+            elif leaf in _QUANTIZED_EXPERT_SCALES:
+                if param.dtype != torch.float32:
+                    raise NotImplementedError(
+                        f"Unsupported dtype {param.dtype} on expert scale "
+                        f"{name!r}; expected float32."
+                    )
+            else:
+                raise NotImplementedError(
+                    f"Unsupported quantized RoutedExperts parameter {name!r}."
+                )
+            names.add(name)
+    return names
+
+
 def _check_supported(
     model: torch.nn.Module,
     parallel_config: Any,
@@ -345,7 +402,11 @@ def _check_supported(
         if "lora" in type(mod).__name__.lower():
             raise NotImplementedError(f"LoRA module {mod_name!r} is not supported.")
         qm = getattr(mod, "quant_method", None)
-        if qm is not None and type(qm).__name__ not in _ALLOWED_QUANT_METHODS:
+        if (
+            qm is not None
+            and type(qm).__name__ not in _ALLOWED_QUANT_METHODS
+            and not _is_quantized_experts(mod)
+        ):
             raise NotImplementedError(
                 f"Quantized method {type(qm).__name__!r} on {mod_name!r} "
                 "is not supported."
@@ -365,6 +426,7 @@ def _check_supported(
                 f"{mod_name!r} is not supported."
             )
 
+    quantized_expert_names = _quantized_expert_param_names(model)
     for name, param in model.named_parameters(remove_duplicate=False):
         if name.startswith(("visual.", "mtp.", "model.visual.", "model.mtp.")):
             raise NotImplementedError(
@@ -373,6 +435,8 @@ def _check_supported(
         parts = name.split(".")
         if "lora" in name.lower() or "base_layer" in parts:
             raise NotImplementedError(f"LoRA parameter {name!r} is not supported.")
+        if name in quantized_expert_names:
+            continue  # dtype and leaf already checked above
         if param.dtype not in ALLOWED_SYNC_DTYPES:
             raise NotImplementedError(
                 f"Unsupported dtype {param.dtype} on {name!r}; "
@@ -921,6 +985,19 @@ def _routed_experts_rule(
     tp_ax = "moe_tp" if moe_tp > 1 else None
     hf_pfx = to_hf(mod_prefix)
 
+    if _is_quantized_experts(experts):
+        rules = _quantized_experts_rule(
+            name,
+            leaf,
+            param,
+            num_e=num_e,
+            ep_layer=ep_layer,
+            moe_tp=moe_tp,
+            hidden=hidden,
+            unpadded=unpadded,
+        )
+        return rules, ep_layer, moe_tp
+
     if param.ndim != 3:
         raise ValueError(
             f"{name!r}: expected 3D expert weight, got {tuple(param.shape)}."
@@ -1037,6 +1114,61 @@ def _routed_experts_rule(
         return [_rule(src_keys, [name], ops, sharding)], ep_layer, moe_tp
 
     raise NotImplementedError(f"Unsupported RoutedExperts param {name!r}.")
+
+
+def _quantized_experts_rule(
+    name: str,
+    leaf: str,
+    param: torch.Tensor,
+    *,
+    num_e: int,
+    ep_layer: int,
+    moe_tp: int,
+    hidden: int,
+    unpadded: int,
+) -> list[dict[str, Any]]:
+    """Identity rule for a requantized expert weight or scale (see
+    `QUANTIZED_EXPERT_DTYPES`), checked against the FP8 MoE method's layout:
+    w13 [E, H, 2 * I_al], w2 [E, I_al, H] K-major (I_al = I rounded up to 128,
+    w13's N laid out [gate | pad | up | pad]) and scales [E, K // block, 1, N].
+    """
+    if moe_tp > 1:
+        # Per-channel / K-block scales are computed over each rank's own
+        # contracting slice of w2, which a sharded global tensor cannot express.
+        raise NotImplementedError(
+            f"{name!r}: requantized (fp4/FP8) routed experts sync with expert "
+            f"parallelism only, got moe_tp={moe_tp}; use --enable-expert-parallel."
+        )
+    if param.shape[0] * ep_layer != num_e:
+        raise ValueError(
+            f"{name!r}: local_e={param.shape[0]} * ep={ep_layer} != {num_e}"
+        )
+
+    aligned = -(-unpadded // 128) * 128
+    if leaf in _QUANTIZED_EXPERT_WEIGHTS:
+        if param.ndim != 3:
+            raise ValueError(
+                f"{name!r}: expected 3D expert weight, got {tuple(param.shape)}."
+            )
+        packing = 2 if param.dtype == FP4_PACKED_DTYPE else 1
+        k, n = int(param.shape[1]), int(param.shape[2]) * packing
+        expected = (hidden, 2 * aligned) if leaf == "w13_weight" else (aligned, hidden)
+        if (k, n) != expected:
+            raise ValueError(
+                f"{name!r}: logical [K, N]={[k, n]} (torch shape "
+                f"{tuple(param.shape)}, {param.dtype}) != expected {list(expected)}."
+            )
+    elif leaf in _QUANTIZED_EXPERT_SCALES:
+        n = 2 * aligned if leaf == "w13_weight_scale_inv" else hidden
+        if param.ndim != 4 or param.shape[2] != 1 or param.shape[3] != n:
+            raise ValueError(
+                f"{name!r}: expected scale [E, K // block, 1, {n}], "
+                f"got {tuple(param.shape)}."
+            )
+    else:
+        raise NotImplementedError(f"Unsupported RoutedExperts param {name!r}.")
+    sharding = ["ep" if ep_layer > 1 else None] + [None] * (param.ndim - 1)
+    return [_rule([name], [name], [], sharding)]
 
 
 # ---------------------------------------------------------------------------

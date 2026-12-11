@@ -24,6 +24,7 @@ from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    fp4_l1_sum,
     fused_moe_func,
     quantize_nmajor_to_packed_fp4_kmajor,
     quantize_to_native_fp4_kmajor,
@@ -50,6 +51,7 @@ _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
 _unpack_packed_fp4_kmajor_op = None
 _quantize_nmajor_packed_fp4_ops: dict[int, Callable] = {}
+_fp4_l1_sum_op = None
 
 
 def resolve_activation_name(activation: Any) -> str:
@@ -220,6 +222,15 @@ def quantize_nmajor_to_packed_fp4_kmajor_torch(
         )
         _quantize_nmajor_packed_fp4_ops[block] = op
     return op(w)
+
+
+def fp4_l1_sum_torch(w: torch.Tensor) -> torch.Tensor:
+    """float32 L1 sum of the fp4 values in a TPU ``float4_e2m1fn_x2`` tensor,
+    as a 0-d tensor (used by RL weight-sync checksums)."""
+    global _fp4_l1_sum_op
+    if _fp4_l1_sum_op is None:
+        _fp4_l1_sum_op = pallas.jax_op("pallas::fp4_l1_sum", fp4_l1_sum)
+    return _fp4_l1_sum_op(w)
 
 
 def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
