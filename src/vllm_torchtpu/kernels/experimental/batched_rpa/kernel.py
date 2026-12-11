@@ -1076,7 +1076,12 @@ def rpa_kernel(
                 # is not NaN. With `mask_invalid_v` every step zeroes the V rows
                 # past each lane's KV end as it loads them, and NaNs in unattended
                 # K only reach masked scores, which `jnp.where` replaces, so the
-                # KV buffers (~27 MB of VMEM for decode) are not zeroed.
+                # KV buffers are not zeroed. They are three buffers of
+                # `cfgs.kv_vmem_shape`, so their size follows the KV heads, the
+                # KV dtype, the lanes and bkv_sz. On TPU7x, a decode call with
+                # one KV head of 256 and 4 q heads, fp8 SEQ_ALONG_LANE pages of
+                # 128 and 4-token windows (8 lanes of 3,328-token KV blocks) holds
+                # 42 MiB of them.
                 scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
 
                 num_lanes = pltpu.get_tpu_info().num_lanes
