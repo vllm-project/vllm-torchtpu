@@ -182,6 +182,11 @@ def test_point_late_poll_legs_are_async_consumers(path):
             if config.get("kv_connector_extra_config", {}).get("late_poll"):
                 assert config["kv_role"] == "kv_consumer", leg_name
                 assert "--async-scheduling" in leg["serve_args"], leg_name
+                env = leg.get("env", {})
+                assert env.get("TPU_KV_RESHARD_TRANSPORT") == "raiden", leg_name
+                assert env.get("TPU_RAIDEN_INLINE_LOAD", "0") in ("0", "false"), (
+                    leg_name
+                )
 
 
 def _qwen3_5_sections(entry: dict):
