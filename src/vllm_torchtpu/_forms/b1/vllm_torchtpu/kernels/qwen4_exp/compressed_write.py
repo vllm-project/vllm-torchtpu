@@ -64,6 +64,15 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
     run_pair = pairs[run_off]
     counts = jnp.stack([jnp.sum(partial).astype(jnp.int32), num_runs])
     sizes = tuple(1 << b for b in range(cap.bit_length() - 1, -1, -1))
+    # SMEM pads each row of a 2-D scalar operand to 128 words: the (cap, 2)
+    # half mask takes cap * 512 bytes and passes v7's 1 MiB above 8192 tokens.
+    # Those steps carry the two half flags as bits 0 and 1 of one word.
+    packed_mask = tokens > 8192
+    if packed_mask:
+        low = halves[:, 0].astype(jnp.int32)
+        mask_words = low | (halves[:, 1].astype(jnp.int32) << 1)
+    else:
+        mask_words = halves.astype(jnp.int32)
 
     def kernel(
         pair_ref,
@@ -93,7 +102,11 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
             copy.wait()
             tmp_bf = tmp.bitcast(jnp.bfloat16) if view.dtype != jnp.bfloat16 else tmp
             half = jnp.broadcast_to(jnp.arange(2)[:, None], (2, width))
-            keep = jnp.where(half == 0, mask_ref[i, 0], mask_ref[i, 1]) != 0
+            if packed_mask:
+                bits = mask_ref[i]
+                keep = jnp.where(half == 0, bits & 1, (bits >> 1) & 1) != 0
+            else:
+                keep = jnp.where(half == 0, mask_ref[i, 0], mask_ref[i, 1]) != 0
             staged_bf[i] = jnp.where(keep, rows_ref[i], tmp_bf[...])
             return carry
 
@@ -153,7 +166,7 @@ def write_runs(view, pair, write, mask, values, requests, ratio):
         name="qwen4_exp_compressed_kv_run_write",
     )(
         pairs,
-        halves.astype(jnp.int32),
+        mask_words,
         partial_list.astype(jnp.int32),
         run_off.astype(jnp.int32),
         run_pair.astype(jnp.int32),
