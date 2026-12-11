@@ -63,6 +63,17 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py). Host-side call path only.
+    # Off by default: it bypasses torch_tpu's split GraphModule call path, checked
+    # against torch_tpu's current split_compiler only. TODO(DRZDONG): upstream issue
+    # pending (torch_tpu); remove once the pinned torch_tpu calls its split pieces
+    # directly.
+    # Graph-neutral: it changes how the host calls the compiled pieces, not
+    # what is traced or compiled.
+    split_direct_call: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -128,6 +139,13 @@ def configure(vllm_config: Any) -> None:
     _configured = True
     if values:
         logger.info("Model shared features: %s", values)
+
+
+def configured() -> bool:
+    """Whether `configure` has run with a model in this process. A patch that
+    reads `current()` returns ``False`` until then, so the patch registry runs
+    it again at the next lifecycle boundary."""
+    return _configured
 
 
 def current() -> SharedFeatures:
