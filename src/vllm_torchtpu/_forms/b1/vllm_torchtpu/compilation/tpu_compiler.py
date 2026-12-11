@@ -507,6 +507,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_W0_MIN_LIVE_16",
     "VLLM_TPU_W0_PROGRAM_8",
     "VLLM_TPU_W0_MIN_LIVE_8",
+    "VLLM_TPU_W0_PROGRAM_128",
     # q38 W0: a host-side check before some served steps; no program reads it.
     "VLLM_TPU_W0_OPERAND_GUARD",
     # q38 W0: the batch order of an eligible step (host swaps of whole
@@ -518,6 +519,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_W0_DRAFTS_PAGE_GUARD",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
+    "VLLM_TPU_KV_LOAD_LOOKAHEAD",
+    "VLLM_TPU_KV_LOAD_MAX_HELD",
     # New-request prompt arrays (core/prompt_token_array.py).
     "VLLM_TPU_PROMPT_TOKEN_ARRAY",
     # Garbage collections at waits (runner/gc_at_waits.py).

@@ -127,7 +127,7 @@ _state = {"engine": None, "limit": 0, "seq": 0, "window_n": 0, "charge_due": 0, 
           "in_sched": False, "busy": False, "ab_window": None}
 # ineligible() reasons, step_window early returns and pass kinds, as counted on the runtime line.
 INELIGIBLE = ("status", "not_fresh", "kind", "stale_or_skip", "no_remote_load", "pending", "holds_blocks", "paused",
-              "no_slot", "no_budget")
+              "no_slot", "no_load_room", "no_budget")
 EARLY = ("busy", "in_sched", "limit", "stalled")
 PASS_KINDS = ("off", "empty", "idle", "waited", "head", "fallback", "defer")
 # The wait's refusals of the head: ineligible()'s reasons, and the not_async head under the deferral.
@@ -228,6 +228,8 @@ def ineligible(sched, request) -> str | None:
         return "paused"
     if len(sched.running) + sched.num_waiting_for_streaming_input >= sched.max_num_active_reqs:
         return "no_slot"
+    if not kv_load_pacing.load_room(sched):
+        return "no_load_room"
     spec = sched.vllm_config.speculative_config
     draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
     n = len(sched.running)

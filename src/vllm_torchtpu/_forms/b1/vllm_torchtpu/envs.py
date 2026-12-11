@@ -432,6 +432,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
     VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
+    VLLM_TPU_KV_LOAD_LOOKAHEAD: int = 16
+    VLLM_TPU_KV_LOAD_MAX_HELD: int = 0
     VLLM_TPU_PROMPT_TOKEN_ARRAY: bool = False
     VLLM_TPU_GC_AT_WAITS: bool = False
     VLLM_TPU_GC_FREEZE: bool = False
@@ -554,6 +556,7 @@ if TYPE_CHECKING:
     VLLM_TPU_W0_MIN_LIVE_16: int = 8
     VLLM_TPU_W0_PROGRAM_8: str = ""
     VLLM_TPU_W0_MIN_LIVE_8: int = 4
+    VLLM_TPU_W0_PROGRAM_128: str = ""
     VLLM_TPU_W0_OPERAND_GUARD: int = 0
     VLLM_TPU_W0_LPT_SHARDS: int = 0
     VLLM_TPU_W0_CORE_LOG_EVERY: int = 4096
@@ -3208,6 +3211,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP": env_nonnegative_int(
         "VLLM_TPU_KV_LOAD_STARTS_PER_STEP", 0
     ),
+    # Scheduler, with VLLM_TPU_KV_LOAD_STARTS_PER_STEP: a remote KV load starts
+    # only while the running requests plus the waiting ones holding KV number
+    # fewer than max_num_seqs + this (core/kv_load_pacing.py). Host-only.
+    "VLLM_TPU_KV_LOAD_LOOKAHEAD": env_nonnegative_int(
+        "VLLM_TPU_KV_LOAD_LOOKAHEAD", 16
+    ),
+    # Scheduler, with VLLM_TPU_KV_LOAD_STARTS_PER_STEP: a remote KV load starts
+    # only while fewer than this many waiting requests hold KV (loads in flight,
+    # landed loads waiting for a slot); 0 is no cap (core/kv_load_pacing.py).
+    # Host-only.
+    "VLLM_TPU_KV_LOAD_MAX_HELD": env_nonnegative_int(
+        "VLLM_TPU_KV_LOAD_MAX_HELD", 0
+    ),
     # Engine core: a new request's prompt reaches the workers as an int32
     # array instead of a list (core/prompt_token_array.py). Host-only.
     "VLLM_TPU_PROMPT_TOKEN_ARRAY": env_bool(
@@ -3734,6 +3750,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_W0_MIN_LIVE_16": env_int("VLLM_TPU_W0_MIN_LIVE_16", 8),
     "VLLM_TPU_W0_PROGRAM_8": lambda: os.getenv("VLLM_TPU_W0_PROGRAM_8", "").strip(),
     "VLLM_TPU_W0_MIN_LIVE_8": env_int("VLLM_TPU_W0_MIN_LIVE_8", 4),
+    # q38 W0: a 128-slot program (512 rows) above VLLM_TPU_W0_PROGRAM's 64-slot
+    # one: a step of 65 to 128 live requests runs it in the 512-row bucket
+    # (core/w0_core.py programs_of); the engine holds max_num_seqs >= 128 and a
+    # 512-token bucket. Unset or empty: no program above 64 slots.
+    "VLLM_TPU_W0_PROGRAM_128": lambda: os.getenv("VLLM_TPU_W0_PROGRAM_128", "").strip(),
     # q38 W0: before a 32-slot served step of at most this many live requests,
     # every rank reads back the forward-context tensors the device fill reads,
     # checks their block-table entries against its host rows and agrees a

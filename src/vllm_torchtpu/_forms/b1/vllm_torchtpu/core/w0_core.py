@@ -9,9 +9,10 @@ engine-core side, inert unless ``VLLM_TPU_W0`` names serve:
   scheduler output's own fields: a live count inside one program's range
   (``programs_of``: ``VLLM_TPU_W0_MIN_LIVE`` (33 unset) to 64 requests for
   the one 64-slot program; with smaller programs set
-  (``VLLM_TPU_W0_PROGRAM_<slots>`` for 8, 16, 32), each live count goes to the
-  smallest program that holds it, the smallest from its
-  ``VLLM_TPU_W0_MIN_LIVE_<slots>``), each request 4 rows with 3 drafts,
+  (``VLLM_TPU_W0_PROGRAM_<slots>`` for 8, 16, 32) or a larger one
+  (``VLLM_TPU_W0_PROGRAM_128``), each live count goes to the smallest program
+  that holds it, the smallest from its ``VLLM_TPU_W0_MIN_LIVE_<slots>`` and
+  the 128-slot one from 65), each request 4 rows with 3 drafts,
   every context (the output's ``num_computed_tokens``, taken before
   ``_update_after_schedule`` counted the step) above 0 and within that
   program's capacity (Compare's permutation-invariant ``qsa_fill.capacity``
@@ -66,6 +67,10 @@ MAX_LIVE = 64
 # The request slots of the programs served beside the 64-slot one, each named
 # by ``VLLM_TPU_W0_PROGRAM_<slots>`` with its floor ``VLLM_TPU_W0_MIN_LIVE_<slots>``.
 SMALL_PROGRAM_SLOTS = (8, 16, 32)
+# The request slots of the programs above the 64-slot one, each named by
+# ``VLLM_TPU_W0_PROGRAM_<slots>``; each serves from the next smaller program's
+# slots + 1 to its own.
+LARGE_PROGRAM_SLOTS = (128,)
 ROWS = 4
 DRAFTS = 3
 _PATCH_FLAG = "_tpu_w0_core_patch"
@@ -151,6 +156,13 @@ def small_programs() -> dict[int, str]:
     return {s: f for s, f in got.items() if f}
 
 
+def large_programs() -> dict[int, str]:
+    """{request slots: program file} of the programs set above the 64-slot
+    one (``VLLM_TPU_W0_PROGRAM_<slots>``)."""
+    got = {s: getattr(envs, f"VLLM_TPU_W0_PROGRAM_{s}") for s in LARGE_PROGRAM_SLOTS}
+    return {s: f for s, f in got.items() if f}
+
+
 def min_live_small_of(slots: int) -> int:
     """``VLLM_TPU_W0_MIN_LIVE_<slots>``: the fewest live requests of a step of
     the ``slots``-slot program (1 to ``slots``) where it is the smallest
@@ -167,15 +179,17 @@ def programs_of() -> tuple[ProgramRange, ...]:
     alone from ``VLLM_TPU_W0_MIN_LIVE``; with smaller programs set, the
     smallest from its own floor to its slots and each larger one from the next
     smaller one's slots + 1 to its own (the 64-slot one from there to 64), so
-    a live count goes to the smallest program that holds it."""
+    a live count goes to the smallest program that holds it. A program above
+    64 slots serves from the next smaller one's slots + 1 to its own."""
     small = small_programs()
-    if not small:
-        return (ProgramRange(min_live_of(), MAX_LIVE, MAX_LIVE),)
     out = []
     for s in sorted(small):
         lo = out[-1].slots + 1 if out else min_live_small_of(s)
         out.append(ProgramRange(lo, s, s))
-    out.append(ProgramRange(out[-1].slots + 1, MAX_LIVE, MAX_LIVE))
+    lo = out[-1].slots + 1 if out else min_live_of()
+    out.append(ProgramRange(lo, MAX_LIVE, MAX_LIVE))
+    for s in sorted(large_programs()):
+        out.append(ProgramRange(out[-1].slots + 1, s, s))
     return tuple(out)
 
 
@@ -249,20 +263,38 @@ class Core:
         self.log_every = max(1, int(envs.VLLM_TPU_W0_CORE_LOG_EVERY))
         self.faults = 0
         self.failed = 0
+        # {program request slots: [steps, request-steps]} of the "serve" steps
+        # every rank ran with no fault: the steps W0 served and the sum of
+        # their live requests.
+        self.served: dict[int, list[int]] = {}
 
     def _note(self, key: str) -> None:
         self.decisions[key] = self.decisions.get(key, 0) + 1
         if sum(self.decisions.values()) % self.log_every == 0:
             self.log_counts("steps")
 
+    def served_line(self) -> str:
+        """The served steps and request-steps, in all and by program where
+        there are several."""
+        steps = sum(v[0] for v in self.served.values())
+        req_steps = sum(v[1] for v in self.served.values())
+        text = f"served steps {steps}; serve_req_steps {req_steps}"
+        if len(self.programs) > 1:
+            by = {
+                p.slots: tuple(self.served.get(p.slots, (0, 0))) for p in self.programs
+            }
+            text += f" (by program slots: (steps, request-steps) {by})"
+        return text
+
     def log_counts(self, when: str) -> None:
         logger.info(
             "q38 W0 CORE %s: decisions %s; faulted steps %d; requests failed %d; "
-            "armed %s; off %s",
+            "%s; armed %s; off %s",
             when,
             dict(sorted(self.decisions.items())),
             self.faults,
             self.failed,
+            self.served_line(),
             self.armed,
             self.off,
         )
@@ -363,6 +395,10 @@ class Core:
         elif rep.faults:
             faults = rep.faults
         else:
+            if kind == "serve" and rep.ran:
+                got = self.served.setdefault(flag[2], [0, 0])
+                got[0] += 1
+                got[1] += len(so.num_scheduled_tokens)
             if not rep.ran and rep.declined:
                 self._note(self._label(f"declined:{rep.declined}", flag[2]))
             elif not rep.ran:
