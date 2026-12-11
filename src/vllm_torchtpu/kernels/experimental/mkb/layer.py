@@ -21,6 +21,7 @@ Operand groups (all HBM / ANY unless noted; SMEM = scalar prefetch):
 import contextlib
 import dataclasses
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -129,6 +130,11 @@ STACKABLE = ("o_w", "o_s", "w1", "w2", "s1", "s2", "qk_tab", "norm_w", "nw2")
 # folded: norm_w(l) = row 2 l + 1, nw2(l) = row 2 (l + 1); stack_offset (mul, add) maps them.)
 
 
+# MKB_EP_HOOK_PERSISTENT=1 (localization): the EP routed hook's buffers as the call's own scratch instead of a
+# pl.run_scoped region inside the Kernel A stage.
+HOOK_PERSISTENT = os.environ.get("MKB_EP_HOOK_PERSISTENT") == "1"
+
+
 def operand_groups(moe=None, stack=()):
     """(PER_LAYER names, STACKED names) of a layers_call segment: Kernel A (moe None) or EP (moe an EpMoe), with the
     `stack` subset of STACKABLE moved from the per-layer operands to the stacked ones."""
@@ -209,6 +215,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (cs_v, pa_v, fa_v, wo_v, po_v, mk_v, qt_v, nw_v, bi_v, s1_v, s2_v, n2_v, sq_v, ssem) = take(14)
         kp_v, vp_v, ikp_v = take(3) if tw != t else (None, None, None)
         mo_v = None if qkvn else next(it)
+        hook_scr = None
+        if moe is not None and HOOK_PERSISTENT:
+            hook_scr = [next(it) for _ in ep_layer.hook_scratch_shapes(moe)]
         shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
             ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
         for c in shared_cp:
@@ -337,7 +346,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             else:
                 lm = l + moe.moe_offset
                 hook = ep_layer.routed_hook(moe, stk["ep_w13"].at[lm], stk["ep_s13"].at[lm], stk["ep_w2"].at[lm],
-                                            stk["ep_s2"].at[lm], stk["ep_rx_moves"].at[l])
+                                            stk["ep_s2"].at[lm], stk["ep_rx_moves"].at[l], scratch=hook_scr)
                 kern = functools.partial(kern, routed=hook)
                 gate_op, tw_op, ts_op = stk["ep_gate"].at[l], None, None
             ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gate_op, w["w1"], w["w2"],
@@ -377,7 +386,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((11, d), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, g.e), F32),
         pltpu.VMEM((1, g.is2), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32),
         pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
-        [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)])
+        [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)]) + (
+        ep_layer.hook_scratch_shapes(moe) if moe is not None and HOOK_PERSISTENT else [])
     vmem = (max(ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0),
                 fused_parts[0].vmem_limit) + (24 << 20))
     extra = {"interpret": True} if interpret else {}
