@@ -32,6 +32,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     _gather_prefill_ckpt_ids,
     stage_block_table_uploads,
     stage_h2d_upload,
+    upload_unless_unchanged,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
     PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
@@ -1321,3 +1322,79 @@ class TestBlockTableUploadSkip:
         )
         stage_block_table_uploads(runner, ctx4, 4)
         assert len(programs) == 3
+
+
+def test_upload_unless_unchanged_reuses_only_identical_values():
+    """The same values reuse the slot's upload; new values, dtype or shape
+    upload again, and slots never share an entry. The entry keeps the host
+    tensor with its upload."""
+    reuse: dict = {}
+    uploads = []
+
+    def upload(host):
+        uploads.append(host)
+        return host.clone()
+
+    def call(slot, host):
+        return upload_unless_unchanged(reuse, slot, host, upload)
+
+    a, sent = call("s", torch.tensor([0, 4, 8], dtype=torch.int32))
+    assert sent and reuse["s"][1] is a and reuse["s"][2] is uploads[0]
+    again, sent = call("s", torch.tensor([0, 4, 8], dtype=torch.int32))
+    assert again is a and not sent and len(uploads) == 1
+    b, sent = call("s", torch.tensor([0, 4, 9], dtype=torch.int32))
+    assert sent and b.tolist() == [0, 4, 9]
+    assert call("t", torch.tensor([0, 4, 9], dtype=torch.int32))[1]
+    # The same bytes in another dtype or shape: not a match.
+    z, _ = call("z", torch.zeros(4, dtype=torch.int32))
+    zf, sent = call("z", torch.zeros(4, dtype=torch.float32))
+    assert sent and zf is not z and zf.dtype == torch.float32
+    z22, sent = call("z", torch.zeros(2, 2, dtype=torch.float32))
+    assert sent and z22 is not zf and tuple(z22.shape) == (2, 2)
+    assert len(uploads) == 6
+
+
+def test_the_runner_and_the_walk_reuse_through_one_helper(monkeypatch):
+    """`TPUModelRunner._upload_unless_unchanged` and the staged block-table
+    walk both call `upload_unless_unchanged` on the runner's `_h2d_reuse`;
+    they differ only in the upload function (a plain copy, or a staged one)
+    and in the walk returning an unsent per-walk buffer to its pool."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    calls = []
+    real = attention_metadata.upload_unless_unchanged
+
+    def spy(reuse, slot, host, upload):
+        calls.append((reuse, slot))
+        return real(reuse, slot, host, upload)
+
+    monkeypatch.setattr(attention_metadata, "upload_unless_unchanged", spy)
+    monkeypatch.setattr(tpu_runner, "upload_unless_unchanged", spy)
+
+    plumbing = TestAttentionMetadataBuilderPlumbing()
+    runner = plumbing._make_runner_mock(num_groups=2)
+    plumbing._make_attn_groups(
+        runner,
+        [plumbing._make_builder(runner, kv_cache_group_id=g) for g in (0, 1)],
+    )
+    host = torch.tensor([1, 2, 3], dtype=torch.int32)
+    dev = tpu_runner.TPUModelRunner._upload_unless_unchanged(runner, "qsl", host)
+    assert torch.equal(dev, host)
+    for _ in range(2):
+        ctx = AttentionMetadataBuilderContext(
+            num_reqs=3,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.ones((4,), dtype=torch.int32),
+            query_start_loc=torch.arange(5, dtype=torch.int32),
+            request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+        )
+        stage_block_table_uploads(runner, ctx, 4)
+    assert (
+        calls
+        == [(runner._h2d_reuse, "qsl")]
+        + [(runner._h2d_reuse, "staged_block_tables")] * 2
+    )
+    # The walk's second, unchanged upload sent nothing and freed its buffer.
+    assert len(runner._unfenced_h2d_sources) == 1
+    assert sum(len(v) for v in runner._free_h2d_sources.values()) == 1

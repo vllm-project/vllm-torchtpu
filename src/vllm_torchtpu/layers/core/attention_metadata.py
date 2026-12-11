@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -208,7 +209,7 @@ class AttentionMetadataBuilderContext:
     # indices (the staged-products cache) whenever every active request's
     # state block column `(seq_len - 1) // block_size` is invariant across
     # `[seq_lens_hi - max_rejected, seq_lens_hi]`. Block-table reuse comes from
-    # the content compare in `_stage_unless_unchanged`, not from this bound.
+    # the content compare in `upload_unless_unchanged`, not from this bound.
     mamba_seq_lens_bounds: tuple[Any, ...] | None = None
     # The walk's mamba group state indices, for the runner's read-offset reset
     # to reuse: one [G, num_reqs] tensor stacked from several groups, or the
@@ -392,6 +393,35 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
     return host.to(runner.device, non_blocking=True)
+
+
+def upload_unless_unchanged(
+    reuse: dict[str, tuple[tuple, torch.Tensor, torch.Tensor]],
+    slot: str,
+    host: torch.Tensor,
+    upload: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, bool]:
+    """`upload(host)`, or `slot`'s previous upload in `reuse` when its values
+    are the same. Returns the device tensor and whether `upload` ran.
+
+    The key is a copy of the values (with dtype and shape), so recycling
+    `host` later cannot change it. The entry keeps `host` alive with its
+    upload.
+    """
+    key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+    prev = reuse.get(slot)
+    if prev is not None and prev[0] == key:
+        return prev[1], False
+    dev = upload(host)
+    reuse[slot] = (key, dev, host)
+    return dev, True
+
+
+def recycle_unsent_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Return a `zeros_h2d_source` buffer that no transfer read to the free
+    list at once; any other tensor is left alone."""
+    if id(host) in runner._registered_h2d_sources:
+        runner._free_h2d_sources.setdefault((host.numel(), host.dtype), []).append(host)
 
 
 def zeros_h2d_source(
@@ -730,31 +760,6 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         )
 
 
-def _stage_unless_unchanged(runner: Any, slot: str, host: torch.Tensor) -> torch.Tensor:
-    """`stage_h2d_upload(runner, host)`, reusing `slot`'s previous upload when
-    the values have not changed.
-
-    The same reuse as `TPUModelRunner._upload_unless_unchanged`, sharing its
-    `_h2d_reuse` entries, but a changed upload goes through `stage_h2d_upload`
-    so `host` stays alive until the input-staging fence (a walk's per-call
-    buffer can be refilled by a later chunk or draft walk otherwise). The key
-    is a copy of the values, so recycling `host` afterwards cannot change it.
-    An unchanged `host` never starts a transfer, so a buffer from
-    `zeros_h2d_source` goes straight back to the free list.
-    """
-    key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
-    prev = runner._h2d_reuse.get(slot)
-    if prev is not None and prev[0] == key:
-        if id(host) in runner._registered_h2d_sources:
-            runner._free_h2d_sources.setdefault((host.numel(), host.dtype), []).append(
-                host
-            )
-        return prev[1]
-    dev = stage_h2d_upload(runner, host)
-    runner._h2d_reuse[slot] = (key, dev, host)
-    return dev
-
-
 def _stage_products_key(
     ctx: AttentionMetadataBuilderContext,
     staged_dev: torch.Tensor,
@@ -891,7 +896,11 @@ def stage_block_table_uploads(
     slot = "staged_block_tables"
     if gids is not None:
         slot += ":" + ",".join(str(gid) for gid, _, _ in entries)
-    staged_dev = _stage_unless_unchanged(runner, slot, flat)
+    staged_dev, uploaded = upload_unless_unchanged(
+        runner._h2d_reuse, slot, flat, functools.partial(stage_h2d_upload, runner)
+    )
+    if not uploaded:
+        recycle_unsent_h2d_source(runner, flat)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

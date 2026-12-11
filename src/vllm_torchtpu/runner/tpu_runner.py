@@ -163,6 +163,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     attention_block_table_width,
     stage_block_table_uploads,
     stage_h2d_upload,
+    upload_unless_unchanged,
     zeros_h2d_source,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
@@ -1489,9 +1490,9 @@ class TPUModelRunner(GPUModelRunner):
         # per upload slot (a full walk, each targeted walk), the last table
         # views of a walk without Mamba groups as `(key, upload, views)`: the
         # upload's id is part of the key, so it must stay alive.
-        self._stage_products_cache: BoundedCache[
-            tuple, tuple[torch.Tensor, tuple]
-        ] = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
+        self._stage_products_cache: BoundedCache[tuple, tuple[torch.Tensor, tuple]] = (
+            BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
+        )
         self._staged_block_table_views: dict[
             str, tuple[tuple, torch.Tensor, dict[int, torch.Tensor]]
         ] = {}
@@ -4790,12 +4791,12 @@ class TPUModelRunner(GPUModelRunner):
         input-staging fence, such as `sample_tokens()`, passes
         `non_blocking=False`.
         """
-        key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
-        prev = self._h2d_reuse.get(slot)
-        if prev is not None and prev[0] == key:
-            return prev[1]
-        dev = host.to(self.device, non_blocking=non_blocking)
-        self._h2d_reuse[slot] = (key, dev, host)
+        dev, _ = upload_unless_unchanged(
+            self._h2d_reuse,
+            slot,
+            host,
+            lambda h: h.to(self.device, non_blocking=non_blocking),
+        )
         return dev
 
     def _execute_mm_encoder(
