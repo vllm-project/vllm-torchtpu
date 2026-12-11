@@ -20,8 +20,11 @@ scores to `pallas::moe_lowtok_scores_k{k}` (suffixed `_p{n}` when a
 `TPU_EXPERT_PLACEMENT` table with copy slots bounds the layer's grouped
 fallback to `n` local slots), or to
 `pallas::moe_lowtok_scores_copies_k{k}_r{r}_o{o}` when that table places the
-layer. Inside the JAX op, shapes at or
-below the expert-parallel size's row cap (`max_tokens`) dispatch to
+layer. Either name ends in `_gmm{s}{t}` when the op is built under a grouped
+matmul schedule other than the default (`set_gmm_fp8_moe_schedule`; `s` for the
+rhs stream and `t` for the tuned FP8 MoE tiles, each 0 or 1), which the grouped
+fallback above the cap passes to `fused_moe_func`. Inside the JAX op, shapes at
+or below the expert-parallel size's row cap (`max_tokens`) dispatch to
 `moe_lowtok` (which selects
 experts in-kernel and, for copy-enabled layers, greedily picks the less-loaded
 holder per hit copied expert), while shapes above the cap run top-k +

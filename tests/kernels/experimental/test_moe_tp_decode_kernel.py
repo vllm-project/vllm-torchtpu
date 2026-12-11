@@ -577,6 +577,7 @@ def _worker(part):
     # The adapter's op body: the operands moe_tp_decode_forward passes, with a
     # padding mask longer than the token count, as the runner's is.
     from vllm_torchtpu.layers.adapter import moe_tp_decode as adapter
+    from vllm_torchtpu.layers.core.fused_moe_gmm import GmmFp8MoeSchedule
 
     statics = adapter._OpStatics(
         topk=c["topk"],
@@ -584,6 +585,7 @@ def _worker(part):
         activation="silu",
         use_sparse_core=False,
         onehot_threshold=0,
+        gmm_schedule=GmmFp8MoeSchedule(),
     )
     body_specs = (P("d"), P("d"), P(), P()) + (P("d"),) * 9
     run_body = jax.jit(
