@@ -98,6 +98,10 @@ def unsupported_reason(
     if topk < 1:
         return "topk < 1"
     need = _vmem_bytes(_vmem_buffers(topk, hidden, inter, tile_rows, step_tokens))
+    # Mosaic's own temporaries beside the scratch: a dot piece's f32 result,
+    # its routed term and their sum, and a reduction chunk's f32 sums and
+    # their token-major relayout.
+    need += 3 * tile_rows * _PIECE * 4 + 2 * _CHUNK * hidden * 4
     if need > v2_host.vmem_limit():
         return f"needs {need} B of VMEM, over the {v2_host.vmem_limit()} B budget"
     return None
