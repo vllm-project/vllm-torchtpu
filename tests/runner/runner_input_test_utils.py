@@ -159,6 +159,7 @@ def _make_runner(
     runner._cached_comb_views = None
     runner._stage_products_cache = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
     runner._staged_block_table_views = {}
+    runner._dp_lockstep_enabled = lambda: False
     runner._upload_unless_unchanged = types.MethodType(
         TPUModelRunner._upload_unless_unchanged, runner
     )

@@ -61,6 +61,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._h2d_reuse = {}
         runner._stage_products_cache = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
         runner._staged_block_table_views = {}
+        runner._dp_lockstep_enabled = lambda: False
         runner.attn_groups = []
         runner._unified_kv_layout = False
         runner.pcp_manager = None
@@ -1167,6 +1168,28 @@ class TestBlockTableUploadSkip:
         for gid in (1, 2):
             assert torch.equal(targeted[gid], self._expected(tables[gid], 3))
 
+    @pytest.mark.parametrize("lockstep", [False, True])
+    def test_under_dp_lockstep_the_walk_splits_every_step(self, monkeypatch, lockstep):
+        # Without DP lockstep an unchanged upload reuses its table views, so
+        # the split program runs once; under lockstep it runs on every walk,
+        # because a hit depends on this rank's own tables.
+        runner, tables = self._setup(num_groups=2)
+        runner._dp_lockstep_enabled = lambda: lockstep
+        splits = []
+        split = attention_metadata._staged_walk_products
+
+        def counting_split(*args, **kwargs):
+            splits.append(len(args[2]))
+            return split(*args, **kwargs)
+
+        monkeypatch.setattr(attention_metadata, "_staged_walk_products", counting_split)
+        for _ in range(3):
+            views, uploaded = self._stage(runner, 3)
+        assert len(splits) == (3 if lockstep else 1)
+        assert not uploaded
+        for gid, table in enumerate(tables):
+            assert torch.equal(views[gid], self._expected(table, 3))
+
     def test_changed_upload_is_fenced(self):
         # A changed upload goes through stage_h2d_upload, so its host buffer
         # stays alive until the input-staging fence; a reused one adds none.
@@ -1322,6 +1345,13 @@ class TestBlockTableUploadSkip:
         )
         stage_block_table_uploads(runner, ctx4, 4)
         assert len(programs) == 3
+
+        # Under DP lockstep the walk program runs on every step, even where
+        # the products key above hit.
+        runner._dp_lockstep_enabled = lambda: True
+        stage_step([8, 23, 39], max_rejected=3)
+        stage_step([8, 23, 39], max_rejected=3)
+        assert len(programs) == 5
 
 
 def test_upload_unless_unchanged_reuses_only_identical_values():

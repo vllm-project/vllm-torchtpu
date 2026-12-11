@@ -324,11 +324,14 @@ def _staged_walk_products_compiled(
       for declaring groups if prefill_ckpt_offsets is given) + (the states
       stacked as one `[G, num_reqs]` tensor when G > 1).
 
-    Issued for every staged walk that misses the runner's caches, dummy runs
-    included; `stage_block_table_uploads` skips it when an unchanged upload
-    hits the table-view or staged-products cache. A hit depends on each rank's
-    own tables, so lockstep ranks may dispatch different program sequences,
-    which is safe because the program has no collectives.
+    Under DP lockstep it is issued for every staged walk, dummy runs
+    included, as on main: a cache hit depends on the rank's own tables, and a
+    program main issues on every lockstep step stays unconditional (the rule
+    of `TPUModelRunner._reset_read_offsets_for_new_requests`). Without
+    lockstep `stage_block_table_uploads` skips it when an unchanged upload
+    hits the table-view or staged-products cache; the ranks running it are
+    then one engine's TP ranks, which see the same tables and skip it
+    together.
     """
     return _staged_walk_products(
         staged_dev,
@@ -939,8 +942,10 @@ def stage_block_table_uploads(
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
+    # See `_staged_walk_products_compiled`: no rank-local skip under lockstep.
+    may_reuse = not runner._dp_lockstep_enabled()
     bt_views_key = None
-    if not mamba_geom:
+    if not mamba_geom and may_reuse:
         bt_views_key = (
             id(staged_dev),
             tuple(table_geom),
@@ -951,8 +956,12 @@ def stage_block_table_uploads(
             ctx.staged_block_tables = cached_views[2]
             return
 
-    products_key = _stage_products_key(
-        ctx, staged_dev, num_reqs_padded, table_geom, entries, mamba_geom
+    products_key = (
+        _stage_products_key(
+            ctx, staged_dev, num_reqs_padded, table_geom, entries, mamba_geom
+        )
+        if may_reuse
+        else None
     )
     cache_dict = runner._stage_products_cache
     cached = None
@@ -985,8 +994,7 @@ def stage_block_table_uploads(
     ctx.staged_block_tables = {
         gid: products[i] for i, (gid, _, _) in enumerate(entries)
     }
-    if not mamba_geom:
-        assert bt_views_key is not None
+    if bt_views_key is not None:
         runner._staged_block_table_views[slot] = (
             bt_views_key,
             staged_dev,

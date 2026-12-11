@@ -6025,7 +6025,8 @@ class TPUModelRunner(GPUModelRunner):
         batch is all-old on every rank and they skip the device work
         together. On most decode steps that saves the flag upload and the
         reset program, plus the stack of the per-group indices when there is
-        more than one mamba group.
+        more than one mamba group. The staged block-table walk follows the
+        same rule (`_staged_walk_products_compiled`).
         """
         if self.mamba_slot_read_offsets is None:
             return
