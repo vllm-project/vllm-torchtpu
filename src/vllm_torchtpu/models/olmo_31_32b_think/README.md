@@ -26,7 +26,10 @@ directory registers a native model over that mapping.
 
 ```bash
 vllm serve allenai/Olmo-3.1-32B-Think --tensor-parallel-size 8 \
-    --max-model-len 65536 --kv-cache-dtype fp8
+    --max-model-len 65536
 ```
 
-The chat template always opens a `<think>` block.
+The KV cache stays bf16: at TP8 each rank holds one KV head, where an fp8 page
+takes the same HBM as a bf16 one, and fp8 KV lowered LongBench-v2 accuracy by
+about 2 points at up to 65k tokens of context. The chat template always opens a
+`<think>` block.

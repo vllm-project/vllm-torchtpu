@@ -7,7 +7,7 @@
   "ep": 1,
   "pp": 1,
   "enable_expert_parallel": false,
-  "kv_cache_dtype": "fp8",
+  "kv_cache_dtype": "auto",
   "quantization": null,
   "variant": "default"
 }

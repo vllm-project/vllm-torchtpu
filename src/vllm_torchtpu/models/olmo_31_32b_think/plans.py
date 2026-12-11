@@ -27,7 +27,7 @@ PLANS = {
         "ep": 1,
         "pp": 1,
         "enable_expert_parallel": False,
-        "kv_cache_dtype": "fp8",
+        "kv_cache_dtype": "auto",
         "quantization": None,
         "variant": "default",
     },
