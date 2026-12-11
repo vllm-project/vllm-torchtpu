@@ -38,7 +38,10 @@ MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
-# KV connector (host offload) could load as warm. Off by default.
+# KV connector (host offload) could load as warm. Off by default because host
+# tokens still need new HBM blocks at admission; it becomes the default (and
+# this key goes away) once an on/off A/B at high KV usage on a host-offload
+# config shows a p90 E2EL and TPS gain. See docs/reference/env_vars.md.
 PAW_CONNECTOR_WARMTH_KEY = "paw_connector_warmth"
 
 # Defer KV connector cache registration (register_kv_caches,

@@ -29,14 +29,16 @@ Cached means resident in HBM or, with ``--additional-config
 `ExternalPrefixProbe` (host offload), also loadable from the connector's tier:
 a host-resident prefix costs a DMA, not a prefill, so it must not rank as cold.
 Off by default: host tokens still need new HBM blocks, so with the key unset
-requests rank by HBM warmth only, as before.
-TODO(DRZDONG): decide the default from an on/off A/B at high KV usage.
+requests rank by HBM warmth only, as before. The key becomes the default (and
+goes away) once an on/off A/B at high KV usage on a host-offload config shows
+a p90 E2EL and TPS gain.
 Only the top-level connector (`self.connector`) is checked for the probe: a
 probing connector wrapped in `MultiConnector` / `TPUMultiConnector` (the P/D
 stack with offload in docs/user_guide/disaggregated_serving.md) is not found,
 and requests then rank by HBM warmth only.
-TODO(DRZDONG): probe the children of a multi-connector (the max over the
-probing children) once a served config runs the probe under one.
+TODO(https://github.com/vllm-project/vllm/issues/72040): with the probe as a
+`KVConnectorBase_V1` method, a multi-connector can answer for its children, so
+this limit goes away together with `ExternalPrefixProbe`.
 
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
