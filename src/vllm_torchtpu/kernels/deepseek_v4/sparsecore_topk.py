@@ -530,6 +530,7 @@ def _topk_body(
                     scores_vmem.at[pl.ds(woff, LANES)], bits, mask=surv
                 )
                 plsc.store_compressed(
+                    # pyrefly: ignore[missing-attribute]
                     cand_col_vmem.at[pl.ds(jnp.minimum(woff, FILTER_CAP), LANES)],
                     lo + i * LANES + lane_iota,
                     mask=surv,
@@ -551,6 +552,7 @@ def _topk_body(
         if use_filter:
             # A part with more survivors than cand_col_vmem holds poisons the
             # group's total, so the whole group takes the fallback below.
+            # pyrefly: ignore[unbound-name]
             @pl.when(use_rows & (n_surv > FILTER_CAP))
             def _():
                 # One bucket: 16 poisoned parts stay far below int32 overflow.
@@ -581,6 +583,7 @@ def _topk_body(
             total_fb = scan_glob(jnp.where(fallback, NUM_BUCKETS // LANES, 0))
             total = jnp.where(fallback, total_fb, total)
             filtered = use_rows & ~fallback
+            # pyrefly: ignore[unbound-name]
             walk_chunks = jnp.where(filtered, surv_chunks, walk_chunks)
         keep_all = total <= k
 
@@ -904,6 +907,7 @@ def _topk_body(
                 )
                 if use_filter:
                     # Clamped: the load runs on unfiltered rows' longer walks too.
+                    # pyrefly: ignore[unsupported-operation]
                     surv_col = cand_col_vmem[
                         pl.ds(jnp.minimum(i * LANES, FILTER_CAP), LANES)
                     ]

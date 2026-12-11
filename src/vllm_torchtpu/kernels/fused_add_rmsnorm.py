@@ -514,7 +514,9 @@ def _sliced_moe_quant_kernel(
         moe_scale = jnp.where(usable, scale, 0.0)
         inv = jnp.where(usable, 1.0 / jnp.where(usable, moe_scale, 1.0), 0.0)
         s_ref[rows, :] = moe_scale
+        shared_scale = None
         if shared:
+            assert ss_ref is not None
             shared_scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
             ss_ref[rows, :] = shared_scale
         first = start * wpr
@@ -529,6 +531,7 @@ def _sliced_moe_quant_kernel(
                     b[t]
                 )
             if shared:
+                assert sq_ref is not None
                 sq_ref[rows, cols] = _shared_row_quant(
                     y, shared_scale, q_max, sq_ref.dtype
                 )
@@ -685,6 +688,7 @@ def _moe_quant_call(
     router = gate is not None
     if not slice_rows:
         raise ValueError("the router and shared-expert outputs need slice_rows")
+    experts = 0
     if router:
         experts = gate.shape[0]
         if gate.shape != (experts, hidden) or experts % 128:
