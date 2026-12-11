@@ -492,7 +492,12 @@ def write_runs(
         for i, bits in scale_lanes:
             lanes = jnp.where(lane == i, bits[:, None], lanes)
         for block in word_lanes:
-            lanes = jax.lax.dynamic_update_slice(lanes, block, (0, _INDEX_WORDS_LANE))
+            # A lane select, which fuses with the lanes' build: a
+            # dynamic_update_slice of the block copied the whole [T, 128] array
+            # (21 us a layer in the 8,192-token mixed step).
+            end = _INDEX_WORDS_LANE + block.shape[1]
+            block = jnp.pad(block, ((0, 0), (_INDEX_WORDS_LANE, _LANES - end)))
+            lanes = jnp.where((lane >= _INDEX_WORDS_LANE) & (lane < end), block, lanes)
         inputs.append(jnp.pad(lanes, pad))
     caches = [t.cache for t in targets]
     buffer_rows = 2 * page_size + window + 8
