@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PyTorch/vLLM adapter for `megakernel` plugins."""
+"""PyTorch/vLLM adapter (bridge, weight collector, driver) for `megakernel`."""
 
 from __future__ import annotations
 
@@ -32,6 +32,19 @@ _BRIDGE_EXPORTS = frozenset(
     }
 )
 _JAX_BRIDGE_EXPORTS = frozenset({"build_jax_step_op", "sharded_jax_callable"})
+
+_WEIGHT_SOURCE_EXPORTS = frozenset(
+    {"TorchArrayOps", "VLLMWeightSource", "WEIGHT_FLIPPED_ATTR", "load_vllm_weights"}
+)
+_COLLECTOR_EXPORTS = frozenset(
+    {
+        "apply_tp_moe_flags",
+        "extract_ecopy_layer",
+        "get_routed_experts",
+        "reshard_experts_ep_to_tp_local",
+        "reshard_layer_experts_ep_to_tp",
+    }
+)
 
 
 def _is_megakernel_requested(runner: Any = None) -> bool:
@@ -81,6 +94,14 @@ def __getattr__(name: str) -> Any:
         from . import exported_bridge
 
         return getattr(exported_bridge, name)
+    if name in _WEIGHT_SOURCE_EXPORTS:
+        from . import weight_source
+
+        return getattr(weight_source, name)
+    if name in _COLLECTOR_EXPORTS:
+        from . import weight_collector
+
+        return getattr(weight_collector, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -90,15 +111,24 @@ __all__ = [
     "PooledStepExport",
     "ProgramDriver",
     "StepContext",
+    "TorchArrayOps",
     "TorchStepMetaOps",
+    "VLLMWeightSource",
+    "WEIGHT_FLIPPED_ATTR",
+    "apply_tp_moe_flags",
     "build_jax_step_op",
     "build_pooled_step_op",
     "execute_pooled_step_inplace",
     "export_pooled_step",
+    "extract_ecopy_layer",
     "find_backbone",
+    "get_routed_experts",
     "guard_weight_update",
     "is_suppressed",
+    "load_vllm_weights",
     "maybe_create",
+    "reshard_experts_ep_to_tp_local",
+    "reshard_layer_experts_ep_to_tp",
     "sharded_jax_callable",
     "suppressed",
 ]
