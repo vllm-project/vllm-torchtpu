@@ -21,10 +21,10 @@ lookup state, may pin entries and starts async lookups. A connector that
 implements this protocol answers the ranking question without any of that.
 
 The protocol has no TPU-specific logic.
-TODO(DRZDONG): remove this protocol once a pinned vLLM has the optional
-`KVConnectorBase_V1.peek_external_prefix_tokens` method proposed in
-https://github.com/vllm-project/vllm/issues/72040 (so upstream connectors and
-vLLM's waiting-queue reordering can share it).
+TODO(https://github.com/vllm-project/vllm/issues/72040): remove this protocol
+once a pinned vLLM has the optional
+`KVConnectorBase_V1.peek_external_prefix_tokens` method proposed there (so
+upstream connectors and vLLM's waiting-queue reordering can share it).
 """
 
 from __future__ import annotations
