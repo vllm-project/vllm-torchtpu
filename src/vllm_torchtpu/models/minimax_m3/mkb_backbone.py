@@ -295,6 +295,7 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
     """Every tensor an MKB layer or its served counterpart reads from module state, once, in one canonical order:
     per MKB layer its parameters, buffers and caches; then the layout stacks; then the step buffers."""
     from vllm_torchtpu.layers.adapter import mkb_layout
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
     seen, out = set(), []
 
@@ -307,13 +308,18 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
         ly, attn = s.layer, s.layer.self_attn
         for _, t in ly.named_parameters():
             add(t)
-        for _, t in ly.named_buffers():
-            add(t)
+        for mod in ly.modules():
+            stacked = mod.__dict__.get(norm_hoist._ROW, {})
+            for nm, t in mod._buffers.items():
+                if nm not in stacked:  # TPU_MINIMAX_M3_NORM_STACK: read as a row of norm_hoist._STACKS
+                    add(t)
         add(attn.kv_cache.kv_cache)
         add(attn.index_cache.kv_cache)
         add(attn.scale_cache.kv_cache)
     for g in sorted(mkb_layout._STACKS):
         add(mkb_layout._STACKS[g])
+    for g in sorted(norm_hoist._STACKS):
+        add(norm_hoist._STACKS[g])
     # step buffers the served Kernel A / MoE path reads and the MKB path may not (or reads elsewhere)
     from vllm.distributed import get_tp_group
 
@@ -629,15 +635,15 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
     nn2 = s.nxt.input_layernorm
     nlin = s.nxt.self_attn.qkv_proj
     src = dict(
-        qk_tab=lambda: getattr(attn, norm_hoist.QK_TABLE), kv=lambda: attn.kv_cache.kv_cache,
+        qk_tab=lambda: norm_hoist._stacked(attn, norm_hoist.QK_TABLE), kv=lambda: attn.kv_cache.kv_cache,
         idx=lambda: attn.index_cache.kv_cache, sc=lambda: attn.scale_cache.kv_cache,
         o_w=lambda: attn.o_proj.weight, o_s=lambda: attn.o_proj.weight_scale,
-        norm_w=lambda: getattr(norm, norm_hoist._WEIGHT, None) if getattr(norm, norm_hoist._WEIGHT, None)
+        norm_w=lambda: norm_hoist._stacked(norm, norm_hoist._WEIGHT) if getattr(norm, norm_hoist._WEIGHT, None)
         is not None else norm.weight,
         bias=lambda: moe.e_score_correction_bias,
         s1=lambda: shared.gate_up_proj.weight_scale, s2=lambda: shared.down_proj.weight_scale,
         w1=lambda: shared.gate_up_proj.weight, w2=lambda: shared.down_proj.weight,
-        nw2=lambda: getattr(nn2, norm_hoist._WEIGHT, None) if getattr(nn2, norm_hoist._WEIGHT, None)
+        nw2=lambda: norm_hoist._stacked(nn2, norm_hoist._WEIGHT) if getattr(nn2, norm_hoist._WEIGHT, None)
         is not None else nn2.weight,
         wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(moe))
     per = {nm: src[nm]() for nm in per_names}
