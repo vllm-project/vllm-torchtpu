@@ -38,6 +38,7 @@ the key, so turning it on does not recompile anything.
 
 import dataclasses
 import importlib
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -63,6 +64,20 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Every process that configures (API server, engine core, workers):
+    # sys.setswitchinterval in microseconds; 0 keeps Python's default (5000).
+    # A shorter interval lets a thread waiting for the GIL (the step thread
+    # behind a host-side helper) take it sooner. Host scheduling only;
+    # `configure` applies it. Off by default: the best interval depends on
+    # the process's thread mix, and only the Qwen3.8 served profiles (200 us)
+    # have measured it. TODO(DRZDONG): remove the field and keep Python's
+    # default if the Qwen3.8 same-rig A/B shows no p90 E2EL / TPS gain;
+    # otherwise make 200 us the default once a second model measures it
+    # neutral or better.
+    # Graph-neutral: it sets the host's thread switch interval only, so no
+    # traced program changes.
+    gil_switch_interval_us: int = dataclasses.field(default=0, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -78,6 +93,8 @@ class SharedFeatures:
                     f"shared feature {field.name!r} must be {expected.__name__}, "
                     f"got {value!r}"
                 )
+        if self.gil_switch_interval_us < 0:
+            raise ValueError("shared feature 'gil_switch_interval_us' must be >= 0")
 
 
 _current = SharedFeatures()
@@ -86,7 +103,8 @@ _configured = False
 
 def configure(vllm_config: Any) -> None:
     """Collect the model directories' features for `vllm_config` (first call
-    with a model in a process wins; later calls are no-ops).
+    with a model in a process wins; later calls are no-ops) and apply the
+    process-wide ones.
 
     A config without a model (``None``, or a bare ``VllmConfig()``) does not
     count: no directory can answer for it, and a later call with the real
@@ -126,6 +144,8 @@ def configure(vllm_config: Any) -> None:
         values.update(asked)
     _current = SharedFeatures(**values)
     _configured = True
+    if _current.gil_switch_interval_us:
+        sys.setswitchinterval(_current.gil_switch_interval_us / 1e6)
     if values:
         logger.info("Model shared features: %s", values)
 
