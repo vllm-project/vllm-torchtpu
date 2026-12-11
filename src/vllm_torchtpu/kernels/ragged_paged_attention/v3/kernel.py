@@ -2309,13 +2309,20 @@ def ragged_paged_attention(
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
-    # Mixed
-    q, kv_cache = run_rpa_kernel(
+    # Mixed. A batch without mixed sequences (every decode-only step) skips the
+    # call, which would only launch and load its scalar prefetches.
+    mixed_start, mixed_end = RpaCase.MIXED.get_range(distribution)
+    q, kv_cache = lax.cond(
+        mixed_end > mixed_start,
+        functools.partial(
+            run_rpa_kernel,
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+        ),
+        lambda q, kv_cache: (q, kv_cache),
         q,
         kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
     )
 
     return (
