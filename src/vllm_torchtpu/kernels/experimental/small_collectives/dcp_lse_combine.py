@@ -342,6 +342,70 @@ def online_lse_combine_supported(
     )
 
 
+def _uv_kernel_supported(
+    num_heads: int, num_cores: int, mode: str, wire: str, fast_pairs: bool
+) -> bool:
+    """Whether the kernel's schedule can project the latent partial through
+    W_UV itself (``w_uv``): the bf16 fast_pairs pairs schedule reading 8-aligned
+    head blocks straight from the partial."""
+    local = num_heads // num_cores
+    return (
+        mode == "pairs"
+        and fast_pairs
+        and wire == "bf16"
+        and local % 8 == 0
+        and LANES % local == 0
+    )
+
+
+def online_lse_combine_uv_supported(
+    tokens: int,
+    num_heads: int,
+    num_cores: int,
+    latent_dim: int,
+    vdim: int,
+    mode: str = "pairs",
+    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+    max_single_pass_tokens: int = MAX_SINGLE_PASS_TOKENS,
+    wire: str = "bf16",
+    fast_pairs: bool = False,
+    w_itemsize: int = 2,
+) -> bool:
+    """Whether ``dcp_online_lse_combine(..., w_uv=...)`` takes a latent
+    ``[tokens, num_heads, latent_dim]`` partial in one kernel call: the
+    combine in V space (``vdim``) runs single-pass and its VMEM, plus the
+    latent partial's extra width, the projected partial and two W_UV head
+    blocks, fits."""
+    if not _uv_kernel_supported(num_heads, num_cores, mode, wire, fast_pairs):
+        return False
+    if combine_token_chunks(
+        tokens,
+        num_heads,
+        num_cores,
+        vdim,
+        mode=mode,
+        vmem_limit_bytes=vmem_limit_bytes,
+        max_single_pass_tokens=max_single_pass_tokens,
+        wire=wire,
+        fast_pairs=fast_pairs,
+    ) != (tokens,):
+        return False
+    local = num_heads // num_cores
+    extra = (
+        tokens * num_heads * (latent_dim - vdim) * 2
+        + tokens * num_heads * vdim * 2
+        + 2 * local * latent_dim * vdim * w_itemsize
+    )
+    budget = int(vmem_limit_bytes * VMEM_BUFFER_FRACTION)
+    return (
+        _single_pass_vmem_bytes(
+            tokens, num_heads, num_cores, vdim, mode, wire=wire, fast_pairs=fast_pairs
+        )
+        + extra
+        <= budget
+    )
+
+
 def mesh_has_chip_pairs(mesh: jax.sharding.Mesh, axis: str) -> bool:
     """Whether every row of ``mesh`` along ``axis`` pairs adjacent indices
     ``(2c, 2c + 1)`` onto the two TensorCores of one TPU chip.
@@ -1134,8 +1198,19 @@ def _dcp_online_lse_combine_single(
     interpret: bool | pltpu.InterpretParams = False,
     wire: str = "bf16",
     fast_pairs: bool = False,
+    w_uv: jax.Array | None = None,
 ) -> jax.Array:
     tokens, num_heads, vdim = partial.shape
+    uv = w_uv is not None
+    if uv:
+        # The kernel projects the latent partial itself; the exchange is in V.
+        latent_dim, vdim = vdim, w_uv.shape[2]
+        if not _uv_kernel_supported(num_heads, num_cores, mode, wire, fast_pairs):
+            raise ValueError(
+                f"w_uv needs the bf16 fast_pairs pairs mode with 8-aligned local "
+                f"heads: heads={num_heads}, cores={num_cores}, mode={mode!r}, "
+                f"wire={wire!r}, fast_pairs={fast_pairs}"
+            )
     local = num_heads // num_cores
     part_rows = tokens * local
     n_chunks = -(-part_rows // LANES)
@@ -1363,6 +1438,10 @@ def _dcp_online_lse_combine_single(
         def pairs_kernel(*refs):
             refs_list = list(refs)
             me, my_lane, sizes, live_hdr_mask = pop_headers(refs_list)
+            w_hbm: Any = refs_list.pop(2) if uv else None
+            uv_sem: Any = refs_list.pop() if uv else None
+            uv_buf: Any = refs_list.pop() if uv else None
+            pv_ref: Any = refs_list.pop() if uv else None
             barrier2_sem: Any = refs_list.pop() if double_barrier else None
             out_sem: Any = None
             v_out: Any = None
@@ -1481,6 +1560,76 @@ def _dcp_online_lse_combine_single(
             else:
                 bsem = None
                 run_barrier(peer_id, barrier2_sem)
+
+            # For q8 fast_pairs, send farthest ICI hops first (e.g. (2,1,3,0) on
+            # 4 chips) while writing into fixed receiver slot `d_s - 1` so final
+            # merge order is bitwise identical to `fast_pairs=False`.
+            hop_order = (
+                tuple(sorted(range(1, chips), key=lambda d: -min(d, chips - d))) + (0,)
+                if (q8 and use_fast_pairs)
+                else tuple(range(1, chips)) + (0,)
+            )
+            prefetch_mates = 1 if (q8 and use_fast_pairs) else min(2, chips)
+
+            # w_uv: the head blocks are projected into `pv_ref` in the order the
+            # schedule below first reads them (mate blocks as they are packed,
+            # own blocks before their mate block is awaited), W_UV streamed from
+            # HBM two blocks ahead, so the projection runs under the exchange.
+            def head_block(h: Any, rows: Any = None) -> jax.Array:
+                """Head block ``[h, h + local)`` of the partial the exchange
+                sends, ``[rows or T, local, D]``: the projected one with w_uv
+                (one block per leading index: a store at an 8-head offset is
+                half a bf16 tile, which Mosaic cannot address)."""
+                if uv:
+                    blk = pv_ref.at[lax.div(h, local)]
+                    return blk[...] if rows is None else blk[rows]
+                return part_ref[
+                    slice(None) if rows is None else rows, pl.ds(h, local), :
+                ]
+
+            uv_order: list[tuple[str, int]] = []
+            uv_heads: list[Any] = []
+            uv_next = [0]
+            if uv:
+                uv_order = [("mate", s_pre) for s_pre in range(prefetch_mates)]
+                for s in range(chips):
+                    if s + prefetch_mates < chips:
+                        uv_order.append(("mate", s + prefetch_mates))
+                    uv_order.append(("own", s))
+                for kind, step in uv_order:
+                    to_u = lax.rem(chip + hop_order[step], chips)
+                    side = mate_p if kind == "mate" else parity
+                    uv_heads.append(pl.multiple_of((2 * to_u + side) * local, 8))
+
+            def uv_copy(i: int):
+                return pltpu.make_async_copy(
+                    w_hbm.at[pl.ds(uv_heads[i], local)],
+                    uv_buf.at[i % 2],
+                    uv_sem.at[i % 2],
+                )
+
+            def project_next(kind: str, step: int):
+                i = uv_next[0]
+                assert uv_order[i] == (kind, step), (uv_order[i], kind, step)
+                uv_next[0] += 1
+                uv_copy(i).wait()
+                h0 = uv_heads[i]
+                p_htc = jnp.swapaxes(part_ref[:, pl.ds(h0, local), :], 0, 1)
+                outs = [
+                    jnp.dot(
+                        p_htc[j], uv_buf[i % 2, j], preferred_element_type=jnp.float32
+                    ).astype(jnp.bfloat16)
+                    for j in range(local)
+                ]
+                pv_ref[lax.div(h0, local)] = jnp.swapaxes(
+                    jnp.stack(outs, axis=0), 0, 1
+                )
+                if i + 2 < len(uv_order):
+                    uv_copy(i + 2).start()
+
+            if uv:
+                for i in range(min(2, len(uv_order))):
+                    uv_copy(i).start()
 
             def push_mate_step(s: int, to: jax.Array, part_sz: int):
                 pltpu.make_async_remote_copy(
@@ -1606,9 +1755,7 @@ def _dcp_online_lse_combine_single(
                                 to, pl.ds(HEADER_ROWS + t0 * local, 16 * local), :
                             ] = pltpu.bitcast(mate_prt, jnp.int16)
                     else:
-                        mate_prt = pltpu.einshape(
-                            "tld->(tl)d", part_ref[:, pl.ds(h_mate, local), :]
-                        )
+                        mate_prt = pltpu.einshape("tld->(tl)d", head_block(h_mate))
                         mate_send[to, pl.ds(HEADER_ROWS, part_rows), :] = pltpu.bitcast(
                             mate_prt, jnp.int16
                         )
@@ -1629,19 +1776,12 @@ def _dcp_online_lse_combine_single(
                         parity == 0, b_even, b_odd
                     )
 
-            # For q8 fast_pairs, send farthest ICI hops first (e.g. (2,1,3,0) on
-            # 4 chips) while writing into fixed receiver slot `d_s - 1` so final
-            # merge order is bitwise identical to `fast_pairs=False`.
-            hop_order = (
-                tuple(sorted(range(1, chips), key=lambda d: -min(d, chips - d))) + (0,)
-                if (q8 and use_fast_pairs)
-                else tuple(range(1, chips)) + (0,)
-            )
-            prefetch_mates = 1 if (q8 and use_fast_pairs) else min(2, chips)
             if use_fast_pairs:
                 if direct_head_slice or chip_head_slice:
                     # Overlap LSE header + initial mate packing with entry barrier.
                     for s_pre in range(prefetch_mates):
+                        if uv:
+                            project_next("mate", s_pre)
                         pack_mate_block(lax.rem(chip + hop_order[s_pre], chips))
                     wait_barrier(bsem, peer_id, barrier2_sem)
                     for s_pre in range(prefetch_mates):
@@ -1734,10 +1874,14 @@ def _dcp_online_lse_combine_single(
                 ):
                     s_nxt = s + prefetch_mates
                     to_nxt = lax.rem(chip + hop_order[s_nxt], chips)
+                    if uv:
+                        project_next("mate", s_nxt)
                     pack_mate_block(to_nxt)
                     launch_mate(s_nxt, to_nxt)
                 d_s = hop_order[s]
                 to = lax.rem(chip + d_s, chips)
+                if uv:
+                    project_next("own", s)
                 wait_blocks(mate_recv, r0.at[s], 1)
                 is_remote = d_s != 0
                 q_slot = d_s - 1
@@ -2077,14 +2221,13 @@ def _dcp_online_lse_combine_single(
                             own_bf16 = (
                                 pltpu.einshape(
                                     "tld->(tl)d",
-                                    part_ref[
+                                    head_block(
+                                        h_own,
                                         pl.ds(
                                             (c_row0 + off_o) // local,
                                             r_outer // local,
                                         ),
-                                        pl.ds(h_own, local),
-                                        :,
-                                    ],
+                                    ),
                                 )
                                 if direct_head_slice
                                 else None
@@ -2132,9 +2275,7 @@ def _dcp_online_lse_combine_single(
 
                 if direct_head_slice:
                     h_own = pl.multiple_of((2 * to + parity) * local, 8)
-                    own_prt_bf16 = pltpu.einshape(
-                        "tld->(tl)d", part_ref[:, pl.ds(h_own, local), :]
-                    )
+                    own_prt_bf16 = pltpu.einshape("tld->(tl)d", head_block(h_own))
                 else:
                     own_prt_bf16 = pltpu.bitcast(
                         own_half[to, pl.ds(HEADER_ROWS, part_rows), :], jnp.bfloat16
@@ -2281,6 +2422,8 @@ def _dcp_online_lse_combine_single(
                         "(tl)d->tld", merged, t=tokens, l=local
                     )
 
+            assert uv_next[0] == len(uv_order), (uv_next[0], uv_order)
+
             def drain_stage1(part_sz: int):
                 if q8:
                     wait_bytes_of(span_q(q_send, chips - 1, part_sz), s1)
@@ -2384,6 +2527,13 @@ def _dcp_online_lse_combine_single(
         ]
     if double_barrier:
         scratch = [*scratch, pltpu.SemaphoreType.REGULAR]
+    if uv:
+        scratch = [
+            *scratch,
+            pltpu.VMEM((num_cores, tokens, local, vdim), jnp.bfloat16),  # pv_ref
+            pltpu.VMEM((2, local, latent_dim, vdim), w_uv.dtype),  # W_UV blocks
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
 
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -2403,12 +2553,15 @@ def _dcp_online_lse_combine_single(
         + ("_fp" if use_fast_pairs else "")
         + ("_live" if sized else "")
         + ("_ov" if out_vmem else "")
+        + ("_uv" if uv else "")
         + name_suffix
     )
     return pl.pallas_call(
         kernel_fn,
         out_shape=jax.ShapeDtypeStruct((tokens, local, vdim), jnp.bfloat16),
-        in_specs=[smem] * len(scalars) + [vmem, vmem],
+        in_specs=[smem] * len(scalars)
+        + [vmem, vmem]
+        + ([pl.BlockSpec(memory_space=pl.ANY)] if uv else []),
         out_specs=vmem if out_vmem else hbm,
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
@@ -2417,7 +2570,7 @@ def _dcp_online_lse_combine_single(
         ),
         interpret=interpret,
         name=name,
-    )(*scalars, partial, lse)
+    )(*scalars, partial, lse, *([w_uv] if uv else []))
 
 
 def dcp_online_lse_combine(
@@ -2438,6 +2591,7 @@ def dcp_online_lse_combine(
     interpret: bool | pltpu.InterpretParams = False,
     wire: str = "bf16",
     fast_pairs: bool = False,
+    w_uv: jax.Array | None = None,
 ) -> jax.Array:
     """Combine ``partial`` ``bf16[T, H, D]`` and ``lse`` ``f32[T, H]`` across
     ``num_cores`` ranks of ``axis`` into ``bf16[T, H // num_cores, D]`` inside a
@@ -2473,6 +2627,11 @@ def dcp_online_lse_combine(
         merge/pushes, quantize int8 wire tiles directly in VREGs (dropping
         ``chunk_f32``), batch scale-header transposes, and compact own-chip
         VMEM scratch when ``local % 8 == 0``.
+      w_uv: optional ``[H, D, V]`` per-head value up-projection (in HBM). The
+        partial is then the latent ``bf16[T, H, D]``: each head block is
+        projected to ``V`` inside the kernel, rounded to ``bf16``, and the
+        combine runs in ``V``, returning ``bf16[T, H // num_cores, V]``. Only
+        where ``online_lse_combine_uv_supported`` holds (one kernel call).
     """
     if partial.ndim != 3 or lse.ndim != 2:
         raise ValueError(
@@ -2488,6 +2647,44 @@ def dcp_online_lse_combine(
     if lse.shape != (tokens, num_heads):
         raise ValueError(
             f"lse shape {lse.shape} does not match partial {partial.shape[:2]}"
+        )
+    if w_uv is not None:
+        if w_uv.shape[:2] != (num_heads, vdim) or not online_lse_combine_uv_supported(
+            tokens,
+            num_heads,
+            num_cores,
+            vdim,
+            w_uv.shape[2],
+            mode=mode,
+            vmem_limit_bytes=vmem_limit_bytes,
+            max_single_pass_tokens=max_single_pass_tokens,
+            wire=wire,
+            fast_pairs=fast_pairs,
+            w_itemsize=w_uv.dtype.itemsize,
+        ):
+            raise ValueError(
+                f"Unsupported dcp_online_lse_combine w_uv geometry: "
+                f"partial={partial.shape}, w_uv={w_uv.shape}, cores={num_cores}, "
+                f"mode={mode!r}, wire={wire!r}, fast_pairs={fast_pairs}"
+            )
+        return _dcp_online_lse_combine_single(
+            partial,
+            lse,
+            num_cores=num_cores,
+            axis=axis,
+            rank=rank,
+            lane_axis=lane_axis,
+            lane=lane,
+            live_tokens=live_tokens,
+            mode=mode,
+            out_vmem=out_vmem,
+            vmem_limit_bytes=vmem_limit_bytes,
+            collective_id=collective_id,
+            double_barrier=False,
+            interpret=interpret,
+            wire=wire,
+            fast_pairs=fast_pairs,
+            w_uv=w_uv,
         )
     chunks = combine_token_chunks(
         tokens,

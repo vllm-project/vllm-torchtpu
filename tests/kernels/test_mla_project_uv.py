@@ -23,11 +23,11 @@ from jax.experimental import topologies
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla.project_uv import (
-    can_use_fused_project_uv_vmem,
-    fused_project_uv_vmem,
     _choose_token_block,
     can_use_fused_project_uv,
+    can_use_fused_project_uv_vmem,
     fused_project_uv,
+    fused_project_uv_vmem,
 )
 
 
