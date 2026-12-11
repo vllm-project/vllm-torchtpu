@@ -47,6 +47,24 @@ MAX_TOKEN_BLOCK = 256
 # keeps in VMEM; the partial, the output and two W_UV blocks are ~18 MiB at 96).
 VMEM_HEAD_BLOCK = 16
 VMEM_MAX_TOKENS = 128
+# Its footprint cap; the kernel asks for twice this at most (a v7x core has 64 MiB).
+VMEM_MAX_BYTES = 24 * 1024 * 1024
+
+
+def _vmem_footprint(
+    tokens: int,
+    heads: int,
+    latent_dim: int,
+    v_head_dim: int,
+    out_itemsize: int,
+    w_itemsize: int,
+) -> int:
+    """The partial, the output and two W_UV head blocks, in bytes."""
+    return (
+        tokens * heads * latent_dim * 2
+        + tokens * heads * v_head_dim * out_itemsize
+        + 2 * VMEM_HEAD_BLOCK * latent_dim * v_head_dim * w_itemsize
+    )
 
 
 def _choose_token_block(tokens: int) -> int:
@@ -86,15 +104,24 @@ def can_use_fused_project_uv(
 
 
 def can_use_fused_project_uv_vmem(
-    tokens: int, heads: int, latent_dim: int, v_head_dim: int
+    tokens: int,
+    heads: int,
+    latent_dim: int,
+    v_head_dim: int,
+    out_itemsize: int = 2,
+    w_itemsize: int = 2,
 ) -> bool:
     """Whether ``fused_project_uv_vmem`` takes ``[tokens, heads, latent_dim]``
     x ``[heads, latent_dim, v_head_dim]`` (``tokens`` compared only at the
-    ``VMEM_MAX_TOKENS`` bucket edge)."""
+    ``VMEM_MAX_TOKENS`` bucket edge) within ``VMEM_MAX_BYTES``."""
     return (
         tokens <= VMEM_MAX_TOKENS
         and can_use_fused_project_uv(tokens, heads, latent_dim, v_head_dim)
         and heads % VMEM_HEAD_BLOCK == 0
+        and _vmem_footprint(
+            tokens, heads, latent_dim, v_head_dim, out_itemsize, w_itemsize
+        )
+        <= VMEM_MAX_BYTES
     )
 
 
@@ -116,7 +143,9 @@ def fused_project_uv_vmem(
     out_dtype = jnp.dtype(out_dtype)
     tokens, heads, latent_dim = partial.shape
     _, _, v_head_dim = w_uv.shape
-    if not can_use_fused_project_uv_vmem(tokens, heads, latent_dim, v_head_dim):
+    if not can_use_fused_project_uv_vmem(
+        tokens, heads, latent_dim, v_head_dim, out_dtype.itemsize, w_uv.dtype.itemsize
+    ):
         raise ValueError(
             f"Unsupported fused_project_uv_vmem shape: partial={partial.shape}, "
             f"w_uv={w_uv.shape}"
@@ -164,9 +193,13 @@ def fused_project_uv_vmem(
         operands.append(w_uv_scale.astype(jnp.float32).reshape(heads, v_head_dim))
         in_specs.append(vmem)
     # Operands and W_UV buffers, doubled for the transposed head blocks.
-    vmem_bytes = sum(int(x.size) * x.dtype.itemsize for x in operands[:1]) + (
-        tokens * heads * v_head_dim * out_dtype.itemsize
-        + 2 * hb * latent_dim * v_head_dim * w_uv.dtype.itemsize
+    vmem_bytes = _vmem_footprint(
+        tokens,
+        heads,
+        latent_dim,
+        v_head_dim,
+        out_dtype.itemsize,
+        w_uv.dtype.itemsize,
     )
     return pl.pallas_call(
         kernel,
