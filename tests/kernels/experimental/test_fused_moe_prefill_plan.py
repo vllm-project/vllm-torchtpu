@@ -1,6 +1,7 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
-"""The fused MoE prefill kernel's routing plan (XLA, no TPU needed): its
+"""The fused MoE prefill kernel's routing plan (no TPU needed: its one Pallas
+call, the visit tables, runs interpreted off TPU): its
 packed-key sorts give the tables of the two key/value sorts they replace,
 kept below as the reference, bit for bit. Routings as fused_moe_prefill hands
 them over: random and skewed, with padded rows and sentinel routes, TP and
@@ -12,10 +13,21 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import lax
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
     fused_moe_prefill_kernel as kernel,
 )
+
+
+@pytest.fixture(autouse=True)
+def _pallas_interpreted_off_tpu():
+    if jax.default_backend() == "tpu":
+        yield
+        return
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        yield
+
 
 _TABLES = (
     "row_token",
@@ -232,3 +244,55 @@ def test_which_sorts_run(tokens, topk, experts, h, packed):
         _PACKED_INVERSE if packed[1] else _INVERSE,
     ]
     assert _sorts(tokens, topk, experts, words) == want
+
+
+@pytest.mark.parametrize(
+    "tokens,topk,experts,ranks,rank,skew,padded",
+    [
+        (4096, 8, 256, 1, 0, 0.0, 3),  # GLM-5.2 one-core, every expert active
+        (4096, 8, 256, 1, 0, 3.0, 3),  # skewed: cold experts have no route
+        (4096, 8, 16, 16, 15, 2.0, 3),  # EP16, the last (coldest) rank
+        (256, 8, 64, 1, 0, 0.0, 256),  # no valid route
+    ],
+)
+def test_single_scale_plans_match_two_sorts(
+    tokens, topk, experts, ranks, rank, skew, padded
+):
+    """The one-scale plans (v2's, and the NVFP4 w4a16 plan without scales)
+    give the reference's slab order and visit tables."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
+        fused_moe_prefill_kernel_v2 as v2,
+    )
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        kernel as nvfp4,
+    )
+
+    topk_ids, route_valid, row_scale = _routing(
+        tokens,
+        topk,
+        experts,
+        tokens + rank,
+        h=1024,
+        ranks=ranks,
+        rank=rank,
+        skew=skew,
+        padded=padded,
+    )
+    want = _reference_plan(topk_ids, route_valid, experts, row_scale[:, :1])
+    scale = jax.lax.bitcast_convert_type(row_scale[:, 0], jnp.float32)
+    got_v2 = jax.jit(v2._routing_plan, static_argnums=2)(
+        topk_ids, route_valid, experts, scale
+    )
+    got_ids = jax.jit(nvfp4._routing_plan_ids, static_argnums=2)(
+        topk_ids, route_valid, experts
+    )
+    names = ("row_token", "slab_row", *_TABLES[3:])
+    want_tables = (*want[:2], *want[3:])
+    for name, w, a, b in zip(
+        names, want_tables, (*got_v2[:2], *got_v2[3:7]), got_ids, strict=True
+    ):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(w), err_msg=name)
+        np.testing.assert_array_equal(np.asarray(b), np.asarray(w), err_msg=name)
+    np.testing.assert_array_equal(
+        np.asarray(got_v2[2]).view(np.int32), np.asarray(want[2])[0]
+    )

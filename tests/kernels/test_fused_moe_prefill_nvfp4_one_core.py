@@ -53,6 +53,9 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental import fused_moe_prefill_nvfp4 as mod
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
+    fused_moe_prefill_kernel as prefill_v1,
+)
+from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
     fused_moe_prefill_kernel_v2 as prefill_v2,
 )
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
@@ -442,6 +445,13 @@ def _install_replay(monkeypatch: pytest.MonkeyPatch) -> _Replay:
     # W4A8 tile row scales (_tile_row_scales, in the v2 kernel module) use
     # pltpu.roll, which has a lowering but no eager rule; its lowering is jnp.roll.
     monkeypatch.setattr(v2_kernel, "pltpu", _NS(pltpu, roll=_roll))
+    # The routing plan's visit tables (a Pallas call of the v1 module) run
+    # interpreted.
+    monkeypatch.setattr(
+        prefill_v1,
+        "pl",
+        _NS(pl, pallas_call=functools.partial(pl.pallas_call, interpret=True)),
+    )
     # Local combine through its XLA gather-sum (the flat combine kernel is not
     # replayed).
     monkeypatch.setattr(prefill_v2, "combine_step_tokens", lambda _t: 0)
