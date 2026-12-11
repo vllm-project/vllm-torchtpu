@@ -780,16 +780,34 @@ META_SORTED_LIVE = (1, 3760)
 # The rows of the program those bounds are the worst case of (2,560 picks a
 # rank is 256 rows x 10 picks).
 META_LIVE_ROWS = 256
+# The upper bounds (entries, sorted rows) by program rows above 256: the
+# experts' routing bound for rows x 10 picks over 64 local experts in 32-row
+# tiles (Compare's EX._list1_compact_bound(rows, rows x 10, 64, 32, 256, 0) on
+# snap 2e6116785, the form's list1 in compact windows), which gives L711's
+# 142 / 3,760 at 256 rows.
+META_LIVE_UPPER = {
+    256: (SLOTS_CAP, META_SORTED_LIVE[1]),
+    384: (182, 5120),
+    448: (202, 5808),
+    496: (217, 6320),
+    512: (222, 6496),
+}
 
 
 def meta_live_bounds(rows: int = META_LIVE_ROWS) -> tuple[tuple[int, int], ...]:
     """Lanes 0 and 1's liveness bounds for a program of ``rows`` rows: L711's
-    bounds at 256 rows, the upper ones scaled by the rows (a 512-row program's
-    rank may take twice the picks)."""
-    scale = max(1, -(-int(rows) // META_LIVE_ROWS))
+    bounds up to 256 rows, the routing bound of the smallest listed program
+    holding the rows above."""
+    fits = [r for r in META_LIVE_UPPER if r >= max(int(rows), META_LIVE_ROWS)]
+    if not fits:
+        raise ValueError(
+            f"no meta liveness bound for a {rows}-row program "
+            f"(listed up to {max(META_LIVE_UPPER)} rows)"
+        )
+    entries_hi, sorted_hi = META_LIVE_UPPER[min(fits)]
     return (
-        (META_ENTRIES_LIVE[0], META_ENTRIES_LIVE[1] * scale),
-        (META_SORTED_LIVE[0], META_SORTED_LIVE[1] * scale),
+        (META_ENTRIES_LIVE[0], entries_hi),
+        (META_SORTED_LIVE[0], sorted_hi),
     )
 
 
@@ -1038,7 +1056,7 @@ class StepWatch:
     program_only_steps: int = 0
     stock_only_steps: int = 0
     meta_floor_rows: int = META_FLOOR_ROWS
-    # The program's rows, which scale the meta lanes' upper bounds
+    # The program's rows, which set the meta lanes' upper bounds
     # (``meta_live_bounds``).
     meta_rows: int = META_LIVE_ROWS
     # The most entries and sorted rows any step's layer took (how near the

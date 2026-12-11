@@ -9,14 +9,15 @@ planted control that must fail or route the other way."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
-from vllm_torchtpu.runner.w0_check import Schedule
 
 from tests.runner.test_w0_dual import _step
 from tests.runner.test_w0_serve import _so, _w0
 from vllm_torchtpu.core import w0_core
 from vllm_torchtpu.models.vllm.qwen4_exp.qsa import compressed_row_shard_applies
 from vllm_torchtpu.runner import w0_check, w0_step
+from vllm_torchtpu.runner.w0_check import Schedule
 
 BANDS = (
     w0_core.ProgramRange(41, 64, 64),
@@ -233,30 +234,36 @@ def test_64_slot_guard_leaves_more_live_requests_to_stock():
 # The meta lanes ----------------------------------------------------------------------
 
 
-def test_meta_liveness_bounds_scale_with_the_program_rows():
-    """L711's bounds at 256 rows; a 512-row program's rank may take twice the
-    picks, so lane 1 at 4,160 sorted rows (twice the 2,080 measured at 256
-    rows) is live at 512 rows. Controls: the same words at 256 rows are not
-    live, and zeros or a word past the doubled bound are not live at 512."""
+def test_meta_liveness_bounds_follow_the_program_rows():
+    """L711's bounds up to 256 rows; a 512-row program takes the routing
+    bound for 5,120 picks a rank, 222 entries and 6,496 sorted rows, so lane 1
+    at 4,160 (twice the 2,080 measured at 256 rows) is live at 512 rows.
+    Controls: the same words at 256 rows are not live, zeros or a word past
+    the bound are not live at 512, and a program above the table refuses."""
+    assert w0_check.meta_live_bounds(128) == ((1, 142), (1, 3760))
     assert w0_check.meta_live_bounds(256) == ((1, 142), (1, 3760))
-    assert w0_check.meta_live_bounds(512) == ((1, 284), (1, 7520))
+    assert w0_check.meta_live_bounds(512) == ((1, 222), (1, 6496))
+    assert w0_check.meta_live_bounds(480) == ((1, 217), (1, 6320))
     words = [130, 4160, 0, 0, 0, 0, 0, 0]
     assert w0_check.meta_not_live(words, rows=512) is None
     assert "lane 1 = 4160 outside 1-3760" in w0_check.meta_not_live(words)
     assert w0_check.meta_not_live([0] * 8, rows=512)
-    assert "outside 1-7520" in w0_check.meta_not_live([130, 7521] + [0] * 6, rows=512)
+    assert "outside 1-6496" in w0_check.meta_not_live([130, 6497] + [0] * 6, rows=512)
+    assert "outside 1-222" in w0_check.meta_not_live([223, 4160] + [0] * 6, rows=512)
+    with pytest.raises(ValueError, match="1024-row"):
+        w0_check.meta_live_bounds(1024)
 
 
 def test_meta_plant_exceeds_the_program_bound():
     """A planted meta fault on a program without a marker lands past its own
-    rows' entries bound (285 at 512 rows), so the planted fault reads as one;
+    rows' entries bound (223 at 512 rows), so the planted fault reads as one;
     control: at 256 rows it is L711's 143."""
     d, big, large = _dual128()
     for w in (big, large):
         w.watch.marker = None
         w.watch.meta_rows = w.rows
     assert big.fault_lane("meta") == (w0_check.META_ENTRIES, 143)
-    assert large.fault_lane("meta") == (w0_check.META_ENTRIES, 285)
+    assert large.fault_lane("meta") == (w0_check.META_ENTRIES, 223)
 
 
 # The row-sharded indexer at a 512 budget ----------------------------------------
