@@ -68,7 +68,7 @@ _UNIT = 32
 _VMEM_MARGIN = 2 * 1024 * 1024
 # Blocks the width ordering places per loop step (a chain of dependent
 # scalar loads, which the unrolled steps fill).
-_PLACE_UNROLL = 4
+_PLACE_UNROLL = 8
 # Slots of a block whose accumulator rows are loaded before any is stored.
 _RMW_GROUP = 8
 # Blocks whose page copies are in flight, the running ones included: a unit
