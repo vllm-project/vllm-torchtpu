@@ -75,6 +75,7 @@ def _make_scheduler(
     *,
     short_prompts: str = "first",
     short_tokens: int | None = 0,
+    take_oldest: bool = False,
     max_long_running: int = 0,
     long_tokens: int = LONG_TOKENS,
     step_fill: bool = False,
@@ -89,11 +90,16 @@ def _make_scheduler(
         monkeypatch.delenv("TPU_PREFIX_AWARE_SHORT_TOKENS", raising=False)
     else:
         monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_TOKENS", str(short_tokens))
+    monkeypatch.setenv(
+        "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK", "1" if take_oldest else "0"
+    )
     monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_LONG_RUNNING", str(max_long_running))
+    monkeypatch.setenv("TPU_PREFIX_AWARE_LONG_TOKENS", str(long_tokens))
     monkeypatch.setenv("TPU_PREFIX_AWARE_STEP_FILL", "1" if step_fill else "0")
     monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "0")
     monkeypatch.setenv("VLLM_TPU_FOLLOW_SHARED_PREFIX", "0")
     monkeypatch.setenv("TPU_PREFIX_AWARE_TIER_WARMTH", "0")
+    monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_WAIT_S", "0")
 
     model_config = ModelConfig(
         model=model_dir,
@@ -138,15 +144,13 @@ def _make_scheduler(
             )
         ],
     )
-    scheduler = PrefixAwareScheduler(
+    return PrefixAwareScheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=BLOCK,
         log_stats=True,
     )
-    scheduler.long_prefill_tokens = long_tokens
-    return scheduler
 
 
 def _prompt(seed: int, num_tokens: int) -> list[int]:
@@ -212,6 +216,7 @@ def test_short_tokens_2048_band_classification_and_step_behavior(
         monkeypatch,
         short_prompts="first",
         short_tokens=2048,
+        take_oldest=False,
         max_long_running=1,
         long_tokens=8192,
         step_fill=True,
@@ -285,6 +290,7 @@ def test_short_tokens_2048_band_classification_and_step_behavior(
         monkeypatch,
         short_prompts="first",
         short_tokens=2048,
+        take_oldest=False,
         max_long_running=1,
         long_tokens=8192,
         step_fill=True,

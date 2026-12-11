@@ -168,6 +168,7 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_SHORT_PROMPTS: str = "off"
     TPU_PREFIX_AWARE_SHORT_TOKENS: int = 0
     TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX: bool = False
+    TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK: bool = False
     TPU_PREFIX_AWARE_RANK_WITH_TIER: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
     MIXED_Q_SPLIT: int | None = None
@@ -309,7 +310,10 @@ if TYPE_CHECKING:
     TPU_SCHED_KV_PREFETCH_WAITING: int = 0
     TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
+    TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS: int = 64
+    TPU_PREFIX_AWARE_MAX_WAIT_S: float = 0.0
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
+    TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
     TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
     TPU_RAIDEN_INLINE_LOAD: bool = False
@@ -1824,6 +1828,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX": env_bool(
         "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX"
     ),
+    # PrefixAwareScheduler with short prompts first: while a short prompt
+    # waits or is in prefill, the oldest running long prefill gets only the
+    # budget short prompts leave, as later long prefills do
+    # (core/prefix_aware_scheduler.py). A tradeoff: short prompts behind
+    # other short prompts start sooner, and the oldest long prefill is slowed
+    # down while they run. Off keeps its full chunk.
+    "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK": env_bool(
+        "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK"
+    ),
     # Schedulers built on ShortPromptsFirstScheduler (PrefixAwareScheduler,
     # ShortPrefillFirstScheduler): the waiting queue counts a prompt's prefix
     # in the KV connector's tier as cached, as admission does, besides its
@@ -2498,13 +2511,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFIX_AWARE_TIER_WARMTH": env_bool(
         "TPU_PREFIX_AWARE_TIER_WARMTH", default=False
     ),
+    # PrefixAwareScheduler: most offload-tier chunks probed per request for tier
+    # warmth (64 chunks x 4096 tokens = 256K). Past the cap, the rest of a long
+    # prompt the tier holds still ranks as cold.
+    "TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS", 64
+    ),
+    # PrefixAwareScheduler: a request that has waited longer than this many
+    # seconds is admitted ahead of warmer requests, oldest first, so a saturated
+    # prefill does not starve long cold prompts. 0 turns aging off.
+    "TPU_PREFIX_AWARE_MAX_WAIT_S": env_float("TPU_PREFIX_AWARE_MAX_WAIT_S", 0.0),
     # PrefixAwareScheduler: maximum number of long prefills (those admitting
-    # strictly more than 8192 HBM-uncached prompt
+    # strictly more than TPU_PREFIX_AWARE_LONG_TOKENS HBM-uncached prompt
     # tokens) that may run concurrently in prefill. 0 keeps admission
     # unlimited; >= 1 serializes or bounds concurrent long prefills while
     # letting warm/short turns bypass queued long prefills.
     "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
         "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
+    ),
+    # PrefixAwareScheduler: HBM-uncached prompt-token threshold above which an
+    # admitted prefill counts toward TPU_PREFIX_AWARE_MAX_LONG_RUNNING.
+    "TPU_PREFIX_AWARE_LONG_TOKENS": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_LONG_TOKENS", 8192
     ),
     # PrefixAwareScheduler: when True alongside TPU_PREFIX_AWARE_MAX_LONG_RUNNING
     # > 0, allow admitting the next waiting long prefill in the same step when
