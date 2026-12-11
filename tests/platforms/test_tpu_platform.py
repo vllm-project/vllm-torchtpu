@@ -1368,12 +1368,13 @@ class TestTpuPlatform:
         assert get_tpu_multihost_topology(64, device_name="TPU v6e") == "8,8,1"
 
         # Test 3D torus fallback map lookup (v4 / v5p), where megacore
-        # presents both cores of a chip as one device.
-        assert get_tpu_multihost_topology(16, device_name="TPU v4") == "2,2,4,2"
-        assert get_tpu_multihost_topology(32, device_name="TPU v5p") == "2,4,4,2"
-        assert get_tpu_multihost_topology(64, device_name="TPU v4") == "4,4,4,2"
-        assert get_tpu_multihost_topology(128, device_name="TPU v5p") == "4,4,8,2"
-        assert get_tpu_multihost_topology(256, device_name="TPU v4") == "4,8,8,2"
+        # presents both cores of a chip as one device (3-tuple X,Y,Z).
+        assert get_tpu_multihost_topology(8, device_name="TPU v5p") == "2,2,2"
+        assert get_tpu_multihost_topology(16, device_name="TPU v4") == "2,2,4"
+        assert get_tpu_multihost_topology(32, device_name="TPU v5p") == "2,4,4"
+        assert get_tpu_multihost_topology(64, device_name="TPU v4") == "4,4,4"
+        assert get_tpu_multihost_topology(128, device_name="TPU v5p") == "4,4,8"
+        assert get_tpu_multihost_topology(256, device_name="TPU v4") == "4,8,8"
 
         # Test dual-device 3D torus lookup (v7x / Ironwood): single-host 2x2x1
         # (8 devices) plus the v4 / v5p meshes at twice the world size (two
@@ -1398,21 +1399,22 @@ class TestTpuPlatform:
 
         # A mesh must describe exactly as many devices as were asked for,
         # otherwise the slice builder sizes its worker address list against a
-        # world that does not exist. Devices per chip is what separates the
-        # maps, so it is what the invariant is parameterized on.
-        for topo_map, devices_per_chip in (
-            (TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP, 1),
-            (TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP, 1),
-            (TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP, 2),
-            (TPU_8I_MULTIHOST_TOPOLOGY_MAP, 1),
+        # world that does not exist.
+        for topo_map, expected_ndim in (
+            (TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP, 3),
+            (TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP, 3),
+            (TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP, 4),
+            (TPU_8I_MULTIHOST_TOPOLOGY_MAP, 3),
         ):
             for world_size, topo in topo_map.items():
                 dims = [int(d) for d in topo.split(",")]
-                # For 4D torus topologies, the trailing T dimension is cores per chip,
-                # never devices. For 3D topologies (2D Torus X,Y,T and TPU 8i C,B,G),
-                # total chips is the full product.
-                chips = math.prod(dims[:-1]) if len(dims) == 4 else math.prod(dims)
-                assert chips * devices_per_chip == world_size
+                assert len(dims) == expected_ndim
+                assert math.prod(dims) == world_size
+
+        # The trailing dimension of a v7x mesh is the two cores of a chip, each
+        # exposed as its own device, so it is always 2.
+        for topo in TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP.values():
+            assert int(topo.split(",")[-1]) == 2
 
         # Test ValueError on unsupported device counts
         with pytest.raises(ValueError, match="Cannot find topology for 10 devices"):
