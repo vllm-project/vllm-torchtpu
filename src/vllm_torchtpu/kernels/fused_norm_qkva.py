@@ -72,6 +72,9 @@ NBUF = 3
 NBUF_FULL = 6
 # Rows per slice of the add + RMSNorm prologue: one bf16 vreg's sublanes.
 NORM_ROWS = 16
+# Rows per slice of the dequant + latent-norm epilogue: one f32 vreg's
+# sublanes (shorter live ranges than NORM_ROWS; measured faster at 32-96 rows).
+EPILOGUE_ROWS = 8
 Q_SCALE_LANES = 128
 
 
@@ -238,15 +241,16 @@ def _kernel(
         if j + nbuf < n_tiles:
             w_copy(j + nbuf).start()
 
-    # Dequant + latent norms in 16-row slices (bit-for-bit identical per row,
-    # eliminates 192-VREG live range / spill at M=64..256).
+    # Dequant + latent norms in row slices (bit-for-bit identical per row,
+    # bounds the live range: a whole 64..256-row block spills).
     ws_q = ws_ref[:, pl.ds(0, q_rank)]
     ws_kv = ws_ref[:, pl.ds(q_rank, kv_rank)]
     ws_pe = ws_ref[:, pl.ds(kv_end, rope)]
     qaw = qaw_ref[...]
     kvaw = kvaw_ref[...]
-    for start in range(0, rows, slice_rows):
-        n = min(slice_rows, rows - start)
+    epi_rows = min(rows, EPILOGUE_ROWS)
+    for start in range(0, rows, epi_rows):
+        n = min(epi_rows, rows - start)
         sl = pl.ds(start, n)
         xs_s = xs_v[sl, :]
         q = (acc_q[sl, :] * xs_s * ws_q).astype(dtype)
