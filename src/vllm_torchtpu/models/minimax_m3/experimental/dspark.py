@@ -30,20 +30,17 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_gather,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
-    UnquantizedEmbeddingMethod,
 )
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
@@ -68,11 +65,6 @@ from vllm_torchtpu.models.minimax_m3.experimental.attention import rope_paramete
 from vllm_torchtpu.models.minimax_m3.experimental.collectives import pallas_all_reduce
 from vllm_torchtpu.models.minimax_m3.experimental.moe import MiniMaxM3MLP
 from vllm_torchtpu.models.minimax_m3.experimental.quant import QUANT_METHOD
-from vllm_torchtpu.models.minimax_m3.experimental.spec_decode.vocab_parallel_argmax import (
-    MAX_VOCAB_FOR_FLOAT_IDS,
-    reduce_shard_argmax_pairs,
-    shard_argmax_pair,
-)
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
@@ -488,217 +480,6 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.target_vocab_size = vllm_config.model_config.get_vocab_size()
         self.draft_id_to_target_id = None
-        # This rank's vocab shard of the Markov head, set by
-        # enable_vocab_parallel_markov_argmax() once the LM head is shared.
-        self._markov_cast_dtype: torch.dtype | None = None
-        self.register_buffer("markov_w2_shard", None, persistent=False)
-        self.register_buffer("vocab_shard_start", None, persistent=False)
-        self.register_buffer("vocab_shard_pad_mask", None, persistent=False)
-        # The armed fused Markov kernel (TPU_DSPARK_MARKOV_KERNEL), or None.
-        self._fused_markov = None
-
-    def _vocab_parallel_markov_blocker(self) -> str | None:
-        """Why the shard argmax cannot reproduce the gathered argmax, or None."""
-        head, processor = self.lm_head, self.logits_processor
-        markov_w2 = self.model.markov_head.markov_w2
-        shard = getattr(head, "shard_indices", None)
-        if head.tp_size <= 1 or shard is None:
-            return "the LM head is not vocab-parallel"
-        if "_gather_logits" in vars(processor):
-            return "the draft is replicated"
-        if head.weight.shape[0] != head.num_embeddings_per_partition:
-            return "the LM head holds a replicated weight"
-        if shard.num_added_elements_padded > 0:
-            return "the LM head has added (LoRA) vocab"
-        if processor.logits_as_input or processor.soft_cap is not None:
-            return "the logits processor transforms the logits"
-        if processor.scale != 1.0:
-            return f"the logit scale is {processor.scale}"
-        if not (
-            processor.org_vocab_size == head.org_vocab_size == markov_w2.org_vocab_size
-        ):
-            return "the LM head, Markov head and logits vocab sizes differ"
-        if head.org_vocab_size >= MAX_VOCAB_FOR_FLOAT_IDS:
-            return "the vocab is too large for float32 ids"
-        if not isinstance(markov_w2.quant_method, UnquantizedEmbeddingMethod):
-            return "the Markov head is quantized"
-        return None
-
-    def _set_markov_vocab_shard(self, start: int, end: int, width: int) -> None:
-        """Keep the Markov head rows of global ids ``[start, end)``, padded with
-        zero rows to the LM head's ``width`` local rows, and a mask of the pad
-        columns. Every rank gets tensors of the same shapes, so the traced
-        program is rank-independent."""
-        markov_w2 = self.model.markov_head.markov_w2.weight
-        embed_dtype = self.model.markov_head.markov_w1.weight.dtype
-        # Mirror LogitsProcessor._apply_head: a head_dtype different from the
-        # input's casts both operands before the matmul.
-        head_dtype = self.logits_processor.head_dtype
-        cast = head_dtype is not None and head_dtype != embed_dtype
-        self._markov_cast_dtype = head_dtype if cast else None
-        rows = markov_w2[start:end]
-        if cast:
-            rows = rows.to(head_dtype)
-        self.markov_w2_shard = F.pad(rows, (0, 0, 0, width - (end - start)))
-        device = markov_w2.device
-        # float32, as the (max, id) pairs carry ids (`shard_argmax_pair`).
-        self.vocab_shard_start = torch.tensor(start, dtype=torch.float32, device=device)
-        if self.lm_head.org_vocab_size_padded == self.lm_head.org_vocab_size:
-            self.vocab_shard_pad_mask = None
-        else:
-            self.vocab_shard_pad_mask = (
-                torch.arange(width, device=device) >= end - start
-            )
-
-    def enable_vocab_parallel_markov_argmax(self) -> bool:
-        """DSparkProposer opt-in: argmax the greedy Markov drafts per vocab
-        shard. Call after the target's LM head is shared. Returns False (and
-        the proposer keeps the gathered logits) when the shard path could not
-        give the same ids."""
-        blocker = self._vocab_parallel_markov_blocker()
-        if blocker is not None:
-            logger.info(
-                "MiniMax DSpark: gathering full-vocab draft logits because %s.",
-                blocker,
-            )
-            return False
-        shard = self.lm_head.shard_indices
-        self._set_markov_vocab_shard(
-            shard.org_vocab_start_index,
-            shard.org_vocab_end_index,
-            self.lm_head.num_embeddings_per_partition,
-        )
-        return True
-
-    def enable_fused_markov(self, k: int) -> bool:
-        """DSparkProposer opt-in (TPU_DSPARK_MARKOV_KERNEL), after the shard
-        path is on: arm one Pallas call for the K-step greedy chain. Collective
-        over the TP group. Returns False when the kernel's arithmetic (bf16
-        bias and scores, no pad columns inside the shard, ids = draft ids)
-        would not be this head's."""
-        blocker = None
-        if self.markov_w2_shard is None:
-            blocker = "the vocab-parallel Markov shard is off"
-        elif self.vocab_shard_pad_mask is not None:
-            blocker = "the LM head shard has pad columns"
-        elif self._markov_cast_dtype is not None:
-            blocker = "the logits processor casts to a head dtype"
-        elif self.draft_id_to_target_id is not None:
-            blocker = "draft ids are remapped to target ids"
-        elif self.markov_w2_shard.dtype != torch.bfloat16:
-            blocker = f"the Markov head is {self.markov_w2_shard.dtype}"
-        if blocker is not None:
-            logger.info("TPU_DSPARK_MARKOV_KERNEL=1 not armed: %s.", blocker)
-            return False
-        from vllm_torchtpu.models.minimax_m3.experimental.spec_decode import (
-            markov_kernel_op,
-        )
-
-        self._fused_markov = markov_kernel_op.arm(
-            self.model.markov_head.markov_w1.weight,
-            self.markov_w2_shard,
-            vs=self.lm_head.num_embeddings_per_partition,
-            vocab_start=int(self.vocab_shard_start),
-            k=k,
-        )
-        return self._fused_markov is not None
-
-    @property
-    def fused_markov_max_rows(self) -> int:
-        from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives.markov_argmax import (
-            MAX_ROWS,
-        )
-
-        return MAX_ROWS
-
-    def markov_draft_fused(
-        self, logits_3d: torch.Tensor, prev: torch.Tensor
-    ) -> torch.Tensor:
-        """``[rows, k]`` greedy drafts from the ``[rows, k, vs]`` logits shard
-        and each row's anchor id, equal to k steps of markov_argmax_shard."""
-        assert self._fused_markov is not None
-        return self._fused_markov.draft(logits_3d, prev)
-
-    def compute_draft_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """This rank's vocab shard of ``compute_draft_logits`` (pad columns
-        included), without the all-gather."""
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
-
-    def markov_shard_pair(
-        self, logits_shard: torch.Tensor, markov_embed: torch.Tensor
-    ) -> torch.Tensor:
-        """``[rows, 2]`` (max, global id) of logits + Markov bias on this
-        rank's shard. Element for element the same sums as the gathered path:
-        the logits are the pre-gather values and the bias columns are the same
-        matmul rows."""
-        if self._markov_cast_dtype is not None:
-            markov_embed = markov_embed.to(self._markov_cast_dtype)
-        scores = logits_shard + F.linear(markov_embed, self.markov_w2_shard)
-        if self.vocab_shard_pad_mask is not None:
-            scores = scores.masked_fill(self.vocab_shard_pad_mask, float("-inf"))
-        return shard_argmax_pair(scores, self.vocab_shard_start)
-
-    def markov_argmax_shard(
-        self, logits_shard: torch.Tensor, markov_embed: torch.Tensor
-    ) -> torch.Tensor:
-        """Draft-vocab ids equal to ``(compute_draft_logits + markov_bias)
-        .argmax(-1)``, exchanging one (max, id) pair per rank and row."""
-        pair = self.markov_shard_pair(logits_shard, markov_embed)
-        gathered = tensor_model_parallel_all_gather(pair, dim=-1)
-        return reduce_shard_argmax_pairs(gathered, self.lm_head.tp_size)
-
-    # Draft-side Markov hooks for DSparkProposer (it does not call them yet):
-    # the vocab-parallel greedy Markov argmax, the fused chain
-    # (TPU_DSPARK_MARKOV_KERNEL) and the anchor-only block embedding of the
-    # served reference.
-    def enable_markov_argmax(self) -> bool:
-        return self.enable_vocab_parallel_markov_argmax()
-
-    def markov_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.compute_draft_logits_shard(hidden_states)
-
-    def markov_argmax(
-        self, logits: torch.Tensor, markov_embed: torch.Tensor
-    ) -> torch.Tensor:
-        return self.markov_argmax_shard(logits, markov_embed)
-
-    def enable_markov_chain(self, k: int) -> bool:
-        return bool(envs.TPU_DSPARK_MARKOV_KERNEL) and self.enable_fused_markov(k)
-
-    def markov_chain(
-        self, hidden_states: torch.Tensor, prev: torch.Tensor
-    ) -> torch.Tensor | None:
-        """The fused kernel reads request-major ``[rows, k, vs]`` logits; only
-        for draft buckets up to fused_markov_max_rows and bf16 logits."""
-        rows, k = hidden_states.shape[:2]
-        if self._fused_markov is None or rows > self.fused_markov_max_rows:
-            return None
-        logits = self.compute_draft_logits_shard(
-            hidden_states.reshape(rows * k, -1)
-        ).view(rows, k, -1)
-        if logits.dtype != torch.bfloat16:
-            return None
-        return self.markov_draft_fused(logits, prev)
-
-    def markov_input_embeds(
-        self, input_ids: torch.Tensor, block_size: int, mask_token_id: int
-    ) -> torch.Tensor:
-        """``embed_input_ids(input_ids)`` of ``[anchor, MASK x (block_size -
-        1)]`` per request, MASK past the last whole block. Looks up the
-        anchors and one MASK only: a vocab-parallel embedding gathers and
-        all-reduces every row it looks up, here 1 in block_size."""
-        num_tokens = input_ids.shape[0]
-        num_reqs = num_tokens // block_size
-        anchors = input_ids[: num_reqs * block_size].view(num_reqs, block_size)[:, 0]
-        mask = torch.full_like(anchors[:1], mask_token_id)
-        looked_up = self.model.embed_input_ids(torch.cat([anchors, mask]))
-        mask_embed = looked_up[num_reqs:]
-        slot = torch.arange(block_size, device=input_ids.device).view(1, block_size, 1)
-        blocks = torch.where(
-            slot == 0, looked_up[:num_reqs].unsqueeze(1), mask_embed.unsqueeze(0)
-        ).flatten(0, 1)
-        tail = mask_embed.expand(num_tokens - num_reqs * block_size, -1)
-        return torch.cat([blocks, tail])
 
     def tpu_precompute_and_store_context_kv(
         self,
