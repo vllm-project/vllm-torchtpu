@@ -489,50 +489,109 @@ def test_victim_async_top_up_parks_reclaims_and_routes_finished_jobs():
     assert raiden_connector._VASYNC is None
 
 
+def test_select_victims_skips_superseded_before_young_and_unstamped_guards():
+    from vllm_torchtpu.core import mamba_checkpoint_retention as retention
+
+    req = _request("r-sup", 5 * BS)
+    old_sup = _hash(req, 0, group=0)
+    young_sup = _hash(req, 1, group=1)
+    unstamped_sup = _hash(req, 2, group=2)
+    live_state = _hash(req, 3, group=0)
+    attn = _hash(req, 4, group=4)
+    retention._superseded.clear()
+    try:
+        for h in (old_sup, young_sup, unstamped_sup):
+            retention._remember(retention._superseded, h)
+        victims = [
+            victim.Victim(1, old_sup, freed_step=0),
+            victim.Victim(2, young_sup, freed_step=9),
+            victim.Victim(3, unstamped_sup, freed_step=None),
+            victim.Victim(4, live_state, freed_step=0),
+            victim.Victim(5, attn, freed_step=0),
+        ]
+        # Control: without skip, superseded marks are ignored.
+        keep_ctrl, counts_ctrl = victim.select_victims(
+            victims, step=10, min_age=3, offload_groups={0, 1, 2, 4}, skip=None
+        )
+        assert {b for _, b in keep_ctrl} == {1, 4, 5}
+        assert counts_ctrl["victim_superseded"] == 0
+
+        keep, counts = victim.select_victims(
+            victims,
+            step=10,
+            min_age=3,
+            offload_groups={0, 1, 2, 4},
+            skip=retention.take_superseded,
+        )
+        assert {b for _, b in keep} == {4, 5}
+        assert counts["victim_superseded"] == 3
+        assert counts["victim_young"] == 0
+        assert counts["victim_unstamped"] == 0
+        assert not any(
+            retention.is_superseded(h) for h in (old_sup, young_sup, unstamped_sup)
+        )
+    finally:
+        retention._superseded.clear()
+
+
 def test_victim_async_skips_young_resident_watched_and_superseded_blocks():
     from vllm.v1.kv_offload.base import make_offload_key
+
+    from vllm_torchtpu.core import mamba_checkpoint_retention as retention
 
     # 1 null block + 5 usable blocks so all 5 cached blocks sit at the queue head.
     pool = _pool(n=6)
     req = _request("r-skip", 5 * BS)
     k0 = make_offload_key(req.block_hashes[0], 0)
-    k1 = make_offload_key(req.block_hashes[1], 0)
+    h1 = _hash(req, 1, group=0)
     mgr = _FakeAsyncManager(resident={k0})
     sched = _make_vasync_sched(mgr, reserve=5, min_age=3)
     tap = sched._victim_tap
 
-    # Mark k1 as superseded via SupersededCheckpointTracker.
-    tracker = victim.SupersededCheckpointTracker()
-    tracker.record_resume("req-s", BS, [k1])
-    tracker.on_request_finished("req-s", 2 * BS, completed_prompt=True)
-    sched._superseded_tracker = tracker
+    retention._superseded.clear()
+    try:
+        retention._remember(retention._superseded, h1)
+        sched._victim_skip = retention.take_superseded
+        sched._victim_skip_peek = retention.is_superseded
 
-    blocks = _cached(pool, req, 5)
-    # Free first 4 at step 1 (old enough at step 5), last 1 at step 4 (too young).
-    tap.step = 1
-    pool.free_blocks(blocks[:4])
-    tap.step = 4
-    pool.free_blocks([blocks[4]])
-    # Watch blocks[2] as if unpin_blocks has a reuse watcher on it.
-    pool._reuse_watchers = {blocks[2].block_id: object()}
-    sched._vasync.pools[id(pool)] = pool
+        blocks = _cached(pool, req, 5)
+        # Free first 4 at step 1 (old enough at step 5), last 1 at step 4 (too young).
+        tap.step = 1
+        pool.free_blocks(blocks[:4])
+        tap.step = 4
+        pool.free_blocks([blocks[4]])
+        # Watch blocks[2] as if unpin_blocks has a reuse watcher on it.
+        pool._reuse_watchers = {blocks[2].block_id: object()}
+        sched._vasync.pools[id(pool)] = pool
 
-    sched._vasync.top_up(step=5)
-    # blocks[0] resident -> returned hashless, counted in victim_async_resident.
-    # blocks[1] superseded -> returned hashless, counted in ck_skip_superseded.
-    # blocks[2] watched -> left untouched.
-    # blocks[3] eligible -> parked and submitted.
-    # blocks[4] young -> left untouched.
-    assert len(mgr.submitted) == 1
-    _, stored_keys, stored_bids = mgr.submitted[0]
-    assert stored_bids == [blocks[3].block_id]
-    assert len(stored_keys) == 1
-    assert sched.telemetry["victim_async_resident"] == 1
-    assert sched.telemetry["ck_skip_superseded"] == 1
-    assert blocks[2].block_hash is not None
-    assert blocks[4].block_hash is not None
-    assert blocks[0].block_hash is None
-    assert blocks[1].block_hash is None
+        sched._vasync.top_up(step=5)
+        # blocks[0] resident -> returned hashless, counted in victim_async_resident.
+        # blocks[1] superseded -> left hashed in HBM until allocation; mark preserved.
+        # blocks[2] watched -> left untouched.
+        # blocks[3] eligible -> parked and submitted.
+        # blocks[4] young -> left untouched.
+        assert len(mgr.submitted) == 1
+        _, stored_keys, stored_bids = mgr.submitted[0]
+        assert stored_bids == [blocks[3].block_id]
+        assert len(stored_keys) == 1
+        assert sched.telemetry["victim_async_resident"] == 1
+        assert blocks[0].block_hash is None
+        assert blocks[1].block_hash is not None
+        assert retention.is_superseded(h1)
+        assert blocks[2].block_hash is not None
+        assert blocks[4].block_hash is not None
+
+        # Allocating blocks[0] (hashless) and blocks[1] (superseded) drops blocks[1]
+        # in select_victims with victim_superseded=1 and consumes its mark.
+        tap.step = 5
+        pool.get_new_blocks(2)
+        sched._store_victims()
+        assert len(mgr.submitted) == 1
+        assert sched.telemetry["victim_seen"] == 1
+        assert sched.telemetry["victim_superseded"] == 1
+        assert not retention.is_superseded(h1)
+    finally:
+        retention._superseded.clear()
 
 
 def test_victim_async_before_alloc_fallback_drain_and_timeout():
@@ -607,6 +666,7 @@ def test_scheduler_init_rejects_incompatible_victim_combinations_and_wires_flags
         _make_scheduler_args,
         make_manager,
     )
+    from vllm_torchtpu.core import mamba_checkpoint_retention as retention
     from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
     monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_POLICY", "victim")
@@ -620,7 +680,8 @@ def test_scheduler_init_rejects_incompatible_victim_combinations_and_wires_flags
     sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
     assert sched._victim is True
     assert sched._vasync is not None and sched._vasync.reserve == 4
-    assert sched._superseded_tracker is not None
+    assert sched._victim_skip is retention.take_superseded
+    assert sched._victim_skip_peek is retention.is_superseded
 
 
 def test_host_resident_tokens_handles_windowed_mamba_and_eagle():

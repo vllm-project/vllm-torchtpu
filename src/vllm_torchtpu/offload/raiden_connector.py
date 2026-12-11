@@ -535,7 +535,7 @@ class _VictimAsync:
         manager = sched._raiden_manager
         min_age, groups = sched._victim_min_age, sched._victim_groups
         freed_at = self.tap.freed_at
-        tracker = sched.__dict__.get("_superseded_tracker")
+        superseded = sched.__dict__.get("_victim_skip_peek")
         for pool in list(self.pools.values()):
             queue = pool.free_block_queue
             watched = getattr(pool, "_reuse_watchers", None) or {}
@@ -557,7 +557,12 @@ class _VictimAsync:
                     continue
                 group = get_group_id(block_hash)
                 freed = freed_at.get(block.block_id)
-                if group not in groups or freed is None or step - freed < min_age:
+                if (
+                    group not in groups
+                    or freed is None
+                    or step - freed < min_age
+                    or (superseded is not None and superseded(block_hash))
+                ):
                     # Not stored when an allocation evicts it either
                     # (victim.select_victims): leave where it is.
                     block = block.next_free_block
@@ -575,29 +580,14 @@ class _VictimAsync:
                 # Outside an allocation the victim hook records nothing.
                 pool._maybe_evict_cached_block(block)
             self._tel("victim_async_seen", len(take))
-            if tracker is not None:
-                kept_pairs, ck_skipped = tracker.filter_victims(
-                    [(k, b.block_id) for k, b in zip(keys, take)]
-                )
-                if ck_skipped:
-                    self._tel("ck_skip_superseded", ck_skipped)
-                kept_keys = {k for k, _ in kept_pairs}
-                to_prepare = [k for k in keys if k in kept_keys]
-            else:
-                to_prepare = keys
-            want = (
-                set(manager.prepare_victim_store(to_prepare)) if to_prepare else set()
-            )
+            want = set(manager.prepare_victim_store(keys))
             store = [(k, b) for k, b in zip(keys, take) if k in want]
             idle = [b for k, b in zip(keys, take) if k not in want]
-            resident_count = len(to_prepare) - len(store)
             if idle:
-                # Already on the host (or superseded-skipped): nothing to wait
-                # for; return hashless blocks to the free-queue head.
+                # Already on the host (or being stored): nothing to wait for.
                 with load_fence.requeue():
                     queue.prepend_n(idle)
-            if resident_count:
-                self._tel("victim_async_resident", resident_count)
+                self._tel("victim_async_resident", len(idle))
             if store:
                 job_id = sched._generate_job_id()
                 manager.submit_store_job(
@@ -706,14 +696,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._enable_victim_async(tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC)
         if tpu_envs.VLLM_TPU_OFFLOAD_LOAD_FENCE != "off":
             self._enable_load_fence(tpu_envs.VLLM_TPU_OFFLOAD_LOAD_FENCE)
-        self._superseded_tracker: victim.SupersededCheckpointTracker | None = None
-        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED:
-            self._superseded_tracker = victim.SupersededCheckpointTracker()
-            logger.info(
-                "TPURaidenOffloadingConnector: superseded turn checkpoint skip "
-                "enabled (VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED=1, victim=%s)",
-                bool(self.__dict__.get("_victim", False)),
-            )
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED:
             self._enable_supersede()
         tail_unit = prompt_tail.unit()
@@ -802,6 +784,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._victim_min_age = pp + 2
         self._victim_groups = {g.group_idx for g in self.config.kv_group_configs}
         self._victim_tap = victim.VictimTap()
+        # VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: the sync store path consumes
+        # the mark (the hash leaves HBM with the block); async top-up peeks so
+        # superseded blocks remain cached in HBM until allocation reuses them.
+        self._victim_skip = self._victim_skip_peek = None
+        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED:
+            from vllm_torchtpu.core import mamba_checkpoint_retention as retention
+
+            self._victim_skip = retention.take_superseded
+            self._victim_skip_peek = retention.is_superseded
+            if not tpu_envs.VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT:
+                logger.warning(
+                    "TPURaidenOffloadingConnector: "
+                    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED=1 requires "
+                    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 to mark resumed "
+                    "checkpoints; no checkpoints will be skipped."
+                )
         victim.activate(self._victim_tap)
         self._raiden_manager.set_victim_mode(True)
         self._victim = True
@@ -940,7 +938,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         block before its bytes reach the host."""
         tap = self._victim_tap
         keep, counts = victim.select_victims(
-            tap.take(), self._victim_ref(), self._victim_min_age, self._victim_groups
+            tap.take(),
+            self._victim_ref(),
+            self._victim_min_age,
+            self._victim_groups,
+            skip=self.__dict__.get("_victim_skip"),
         )
         tel = self.telemetry
         for name, n in counts.items():
@@ -952,13 +954,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # stored.
             tel["victim_passes_unanswered"] = tap.step - tap.done
         if keep:
-            tracker = self.__dict__.get("_superseded_tracker")
-            if tracker is not None:
-                keep, ck_skipped = tracker.filter_victims(keep)
-                if ck_skipped:
-                    tel["ck_skip_superseded"] = (
-                        tel.get("ck_skip_superseded", 0) + ck_skipped
-                    )
             sup = self.__dict__.get("_supersede")
             if sup is not None:
                 keep, ck_skipped = sup.filter_victims(keep, get_offload_group_idx)
@@ -1054,7 +1049,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             for other, on in (
                 (
                     "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED",
-                    self.__dict__.get("_superseded_tracker") is not None,
+                    self.__dict__.get("_victim_skip") is not None,
                 ),
                 (
                     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
@@ -1341,53 +1336,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self.__dict__["_telemetry_next"] = now + period
             logger.info("%s", self.telemetry_line())
 
-    def _state_checkpoint_keys_at(
-        self, req_id: str, boundary_tokens: int
-    ) -> list[OffloadKey]:
-        """State-group offload keys anchored at ``boundary_tokens`` for ``req_id``."""
-        if boundary_tokens <= 0:
-            return []
-        req_status = self._req_status.get(req_id)
-        if req_status is None:
-            return []
-        from vllm.v1.kv_cache_interface import MambaSpec
-
-        keys: list[OffloadKey] = []
-        for g, gs in zip(self.config.kv_group_configs, req_status.group_states):
-            if not isinstance(g.kv_cache_spec, MambaSpec):
-                continue
-            tpc = g.tokens_per_chunk
-            if tpc <= 0 or boundary_tokens % tpc != 0:
-                continue
-            idx = boundary_tokens // tpc - 1
-            if 0 <= idx < len(gs.offload_keys):
-                keys.append(gs.offload_keys[idx])
-        return keys
-
-    def _state_checkpoint_tpc(self) -> int:
-        from vllm.v1.kv_cache_interface import MambaSpec
-
-        tpcs = [
-            g.tokens_per_chunk
-            for g in self.config.kv_group_configs
-            if isinstance(g.kv_cache_spec, MambaSpec) and g.tokens_per_chunk > 0
-        ]
-        return max(tpcs) if tpcs else 0
-
     def get_num_new_matched_tokens(self, request, num_computed_tokens, *args, **kwargs):
         out = super().get_num_new_matched_tokens(
             request, num_computed_tokens, *args, **kwargs
         )
-        tracker = self.__dict__.get("_superseded_tracker")
-        if tracker is not None and out[0] is not None:
-            total_hit = int(num_computed_tokens) + int(out[0])
-            if total_hit > 0:
-                state_keys = self._state_checkpoint_keys_at(
-                    request.request_id, total_hit
-                )
-                tracker.record_resume(request.request_id, total_hit, state_keys)
-            else:
-                tracker.record_resume(request.request_id, 0, ())
         if lookup_log.enabled():
             try:
                 lookup_log.log_lookup(self, request, num_computed_tokens, out[0])
@@ -1412,24 +1364,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             ]
             for jid in stale:
                 draft_jobs.pop(jid, None)
-        tracker = self.__dict__.get("_superseded_tracker")
-        if tracker is not None:
-            prompt = int(request.num_prompt_tokens)
-            computed = int(request.num_computed_tokens)
-            completed_prompt = prompt > 0 and computed >= prompt
-            tpc = self._state_checkpoint_tpc()
-            new_boundary = (max(prompt - 1, 0) // tpc) * tpc if tpc > 0 else 0
-            newly = tracker.on_request_finished(
-                request.request_id,
-                new_boundary,
-                completed_prompt=completed_prompt,
-            )
-            if newly:
-                demoted = int(self._raiden_manager.demote_keys(newly))
-                if demoted:
-                    self.telemetry["ck_demote_superseded"] = (
-                        self.telemetry.get("ck_demote_superseded", 0) + demoted
-                    )
         out = super().request_finished(request, *args, **kwargs)
         sup = self.__dict__.get("_supersede")
         if sup is not None:

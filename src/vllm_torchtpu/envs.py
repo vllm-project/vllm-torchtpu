@@ -1660,13 +1660,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": env_float(
         "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC", 0.25
     ),
-    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: skip saving superseded turn-t
-    # Mamba/GDN/PLE checkpoints to the host tier when a single-line request
-    # resumed from checkpoint t and completed a strictly deeper prompt
-    # checkpoint t+1. Shared fork/branch checkpoints (resumed by >= 2 distinct
-    # requests) are kept. When SLRU is also active on state classes (slru_all),
-    # superseded checkpoints are demoted from protected to probation.
-    # 100% lossless; default off. Host-only.
+    # With VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 and
+    # VLLM_TPU_OFFLOAD_TIER_POLICY=victim: a state checkpoint a request resumed
+    # from and passed with a newer checkpoint of its own is skipped by the
+    # victim host tier when HBM evicts it (marked at request free in
+    # core/mamba_checkpoint_retention.py; peeked in async victim top-up and
+    # consumed in offload/victim.py select_victims as victim_superseded). A
+    # checkpoint published by a request strictly below its own newest (a
+    # shared-prefix junction) is never marked, and a resumed checkpoint not
+    # passed by a newer one is unmarked. Default off. Host-only.
     "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
     ),

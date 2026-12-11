@@ -434,3 +434,90 @@ def test_pinned_checkpoints_leave_older_boundary_first(pinned_hit):
     queue = _free_queue_ids(manager)
     assert queue.index(resumed.block_id) < queue.index(own.block_id)
     assert all(queue.index(resumed.block_id) > queue.index(k) for k in kv)
+
+
+# -- VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED -------------------------------------
+
+
+@pytest.fixture
+def skip_superseded(monkeypatch):
+    _unpatch(monkeypatch)
+    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
+    monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "1")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", "1")
+    mamba_checkpoint_retention._superseded.clear()
+    mamba_checkpoint_retention._junctions.clear()
+    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    yield
+    mamba_checkpoint_retention._superseded.clear()
+    mamba_checkpoint_retention._junctions.clear()
+    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
+    monkeypatch.setattr(mamba_checkpoint_retention, "_skip_superseded", False)
+
+
+def _fake_state_block(block_id: int, tag: str, boundary_blocks: int):
+    from types import SimpleNamespace
+
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    return SimpleNamespace(
+        block_id=block_id,
+        block_hash=make_block_hash_with_group_id(tag.encode().ljust(32, b"\0"), 0),
+        block_hash_num_tokens=boundary_blocks * B,
+    )
+
+
+def test_mark_superseded_tracks_passed_resumes_junctions_and_unpassed(
+    skip_superseded, monkeypatch
+):
+    mcr = mamba_checkpoint_retention
+    # Two distinct continuations that both advance past a non-junction resumed
+    # checkpoint keep it marked superseded (unlike distinct-req permanent pinning).
+    resumed = _fake_state_block(1, "turn1", 5)
+    own_a = _fake_state_block(2, "turn2a", 8)
+    own_b = _fake_state_block(3, "turn2b", 9)
+    mcr._mark_superseded([resumed, own_a], {own_a.block_id: own_a})
+    mcr._mark_superseded([resumed, own_b], {own_b.block_id: own_b})
+    assert mcr.is_superseded(resumed.block_hash)
+    assert not mcr.is_superseded(own_a.block_hash)
+    assert not mcr.is_superseded(own_b.block_hash)
+
+    # A checkpoint published strictly below a request's own newest is a junction
+    # and stays protected even when a later request resumes past it.
+    junction = _fake_state_block(4, "head", 3)
+    sib = _fake_state_block(5, "sib", 6)
+    mcr._mark_superseded([junction, sib], {4: junction, 5: sib})
+    other = _fake_state_block(6, "other", 7)
+    mcr._mark_superseded([junction, other], {6: other})
+    assert not mcr.is_superseded(junction.block_hash)
+
+    # A resumed checkpoint not passed by a request's own checkpoint is unmarked.
+    mcr._mark_superseded([resumed], {})
+    assert not mcr.is_superseded(resumed.block_hash)
+
+    # Mark map stays bounded to _MARK_CAP, evicting oldest entries first.
+    monkeypatch.setattr(mcr, "_MARK_CAP", 3)
+    mcr._superseded.clear()
+    for i in range(5):
+        mcr._remember(mcr._superseded, f"h{i}")
+    assert list(mcr._superseded) == ["h2", "h3", "h4"]
+
+
+def test_free_marks_passed_checkpoint_superseded_end_to_end(skip_superseded):
+    mcr = mamba_checkpoint_retention
+    manager = _manager()
+    first = _previous_turn(manager)
+    first_hash = first.block_hash
+    turn2 = _request("turn2", PROMPT + list(range(500, 530)))
+    assert _run(manager, turn2, num_decode=0) == 32
+    second = _cached_state_block(manager, turn2, 64)
+    second_hash = second.block_hash
+    _finish(manager, turn2)
+    assert mcr.is_superseded(first_hash)
+    assert not mcr.is_superseded(second_hash)
+
+    # A turn that resumes from `first` without advancing past it clears the mark.
+    turn_short = _request("turn_short", NEXT_IN_BLOCK)
+    assert _run(manager, turn_short, num_decode=0) == 32
+    _finish(manager, turn_short)
+    assert not mcr.is_superseded(first_hash)

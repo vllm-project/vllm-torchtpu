@@ -309,9 +309,7 @@ def test_enable_supersede_requires_victim_tier_classes_and_no_clashing_lever():
     with pytest.raises(ValueError, match="victim"):
         _sched(tier, victim_on=False)._enable_supersede()
     with pytest.raises(ValueError, match="VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED"):
-        _sched(
-            tier, _superseded_tracker=victim.SupersededCheckpointTracker()
-        )._enable_supersede()
+        _sched(tier, _victim_skip=lambda _h: False)._enable_supersede()
     with pytest.raises(ValueError, match="VLLM_TPU_OFFLOAD_VICTIM_ASYNC"):
         _sched(tier, _vasync=object())._enable_supersede()
 
