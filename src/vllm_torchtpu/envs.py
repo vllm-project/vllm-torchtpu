@@ -1925,6 +1925,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS": env_nonnegative_int(
         "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS", 2048
     ),
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE: the armed layers' op also owns the shared
+    # expert's down projection and the runner's shared + routed sum, so a
+    # one-core bucket ends in one kernel (fused_moe_prefill_nvfp4/
+    # combine_shared_down.py) instead of the combine and an XLA fusion that
+    # reads its output back. Bit for bit the runner's sum. Default off.
+    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN": env_bool(
+        "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN"
+    ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

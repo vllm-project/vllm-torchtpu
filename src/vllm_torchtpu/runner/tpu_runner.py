@@ -6441,6 +6441,18 @@ class TPUModelRunner(GPUModelRunner):
                     n_moe_pairs,
                 )
 
+        # After the norm pairings: they reach the shared expert's gate_up_proj
+        # through the runner, which this takes the shared expert from.
+        if (
+            envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE
+            and envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN
+        ):
+            from vllm_torchtpu.layers.adapter.moe_prefill_one_core import (
+                arm_shared_down,
+            )
+
+            arm_shared_down(self.model)
+
         # After moe_tp_decode and its prequant pairing: the split reuses their ops.
         if envs.TPU_PREFILL_SEQ_PARALLEL:
             from vllm_torchtpu.layers.adapter import prefill_token_split

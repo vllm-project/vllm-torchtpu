@@ -1524,6 +1524,7 @@ def fused_moe_prefill_nvfp4(
     cs_table=None,
     i_chunk: int | None = None,
     skew: bool = False,
+    return_slab: bool = False,
 ):
     """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR/RS).
 
@@ -1539,9 +1540,13 @@ def fused_moe_prefill_nvfp4(
     collective). ``i_chunk`` selects the one-core build for whole experts (see
     the module docstring, item 6): pass ``shared_* = None`` (the shared expert
     stays with the caller) and the routed experts' full ``[E, H, 2I]`` /
-    ``[E, I, H]`` weights; the result is the routed sum only.
+    ``[E, I, H]`` weights; the result is the routed sum only, or with
+    ``return_slab`` what that sum is made of: ``(slab, slab_row, coeff)``, the
+    expert rows and each route's row and weight, for a caller that combines.
     """
     one_core = i_chunk is not None
+    if return_slab and not one_core:
+        raise ValueError("return_slab is the one-core build's (i_chunk) local sum")
     if axis_name is None and (
         scatter
         or core_major
@@ -1764,6 +1769,8 @@ def fused_moe_prefill_nvfp4(
             if envs.TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE and expert_start is not None
             else None
         )
+    if return_slab:
+        return slab, slab_row, coeff
     if axis_name is None:
         return _combine_local(slab, slab_row, coeff, flat=flat, whole=one_core)
     if core_major:

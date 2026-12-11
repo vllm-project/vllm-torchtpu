@@ -18,6 +18,14 @@ returns them and ``routed_scale`` 1.0, so the routed scaling factor stays with
 the runner, which applies it to the output of either branch. The shared expert
 stays on the runner too.
 
+With ``FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN`` an admitted layer's op
+also owns the shared expert's down projection and the runner's ``shared +
+routed_scaling_factor * routed`` (``arm_shared_down``, after load): the bridge
+runs the shared expert's gate/up and activation as the runner would, the op
+takes their output, and on the one-core buckets the routed combine and the down
+projection run as one kernel (``combine_shared_down``); elsewhere the op adds
+the runner's sum itself, so every bucket returns the layer's output.
+
 A layer is admitted at load (``arm_moe_prefill_one_core``) when it runs TP1
 with no EP, PCP or SP, its MoE path does not own collectives, it has no routed
 biases, its activation is SiLU, its routed experts are unpacked K-major FP4
@@ -27,6 +35,7 @@ parallel config, not the requantization record or the requantization flags.
 """
 
 import collections
+import dataclasses
 import functools
 from typing import Any
 
@@ -36,6 +45,13 @@ import torch
 from torch_tpu._internal import pallas
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+from vllm_torchtpu.layers.adapter.linear_common import (
+    FP8_PALLAS_N_ATTR,
+    PREQUANT_ATTR,
+    _quantized_matmul_jax,
+    is_xla_fp8_projection,
+)
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     resolve_onehot_permute_threshold,
@@ -49,6 +65,12 @@ _OP_ATTR = "_moe_prefill_one_core_op"
 # built from the (gate_edge, statics) admission recorded under _STATICS_ATTR.
 _OP_PREQUANT_ATTR = "_moe_prefill_one_core_op_prequant"
 _STATICS_ATTR = "_moe_prefill_one_core_statics"
+# FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN: on the routed layer, the shared
+# expert it took over (a _SharedDown); on its quant method, the ops that take
+# the shared intermediate (plain and prequant).
+_SHARED_ATTR = "_moe_prefill_one_core_shared"
+_OP_SHARED_ATTR = "_moe_prefill_one_core_op_shared"
+_OP_SHARED_PREQUANT_ATTR = "_moe_prefill_one_core_op_shared_prequant"
 # The kernel's admission does not depend on the token count beyond T > 0 (its
 # VMEM plan uses the static maximum tile), so one probe size serves all buckets.
 _ADMISSION_PROBE_TOKENS = 4096
@@ -221,23 +243,219 @@ def _op_body_prequant(
     )
 
 
-def _get_op(gate_edge: int, gmm_statics: dict[str, Any], prequant: bool = False):
+def _one_kernel_tail(tokens: int, topk: int, hidden: int, inter: int) -> bool:
+    """Whether a one-core bucket's combine and shared down projection run as
+    one ``combine_shared_down`` call: that kernel takes the shapes, and the
+    combine it replaces is one flat call over all tokens (the one-core build's
+    ``whole`` combine), whose per-token sum it reproduces."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
+        fused_moe_prefill_kernel_v2 as prefill_v2,
+    )
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        combine_shared_down,
+    )
+
+    return (
+        bool(prefill_v2.combine_step_tokens(tokens))
+        and combine_shared_down.unsupported_reason(tokens, topk, hidden, inter) is None
+    )
+
+
+def _shared_body(
+    x: jax.Array,
+    prequant: tuple[jax.Array, jax.Array] | None,
+    mid: jax.Array,
+    w2s: jax.Array,
+    w2s_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    *,
+    routed_scale: float,
+    gate_edge: int,
+    **gmm_statics: Any,
+) -> jax.Array:
+    """The layer's output, ``shared + routed_scale * routed``, where shared is
+    the shared expert's down projection of its intermediate ``mid`` (the
+    runner's ``down_proj``: ``xla_quantized_matmul``)."""
+    tokens, hidden = x.shape
+    topk, inter = topk_ids.shape[1], mid.shape[1]
+    if tokens > gate_edge and _one_kernel_tail(tokens, topk, hidden, inter):
+        from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+            combine_shared_down,
+        )
+
+        _note_trace(tokens, gate_edge)
+        rows = {} if prequant is None else {"x_q": prequant[0], "x_scale": prequant[1]}
+        slab, slab_row, coeff = _prefill_kernel().fused_moe_prefill_nvfp4_one_core(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            return_slab=True,
+            **rows,
+        )
+        mid_q, mid_scale = quantize_tensor(mid, w2s.dtype)
+        return combine_shared_down.build(
+            tokens=tokens,
+            topk=topk,
+            hidden=hidden,
+            inter=inter,
+            routed_scale=routed_scale,
+        )(slab, coeff, slab_row, mid_q, mid_scale, w2s, w2s_scale)
+    routed_args = (w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, experts_start)
+    if prequant is None:
+        routed = _op_body(x, *routed_args, gate_edge=gate_edge, **gmm_statics)
+    else:
+        routed = _op_body_prequant(
+            x, *prequant, *routed_args, gate_edge=gate_edge, **gmm_statics
+        )
+    shared = _quantized_matmul_jax(mid, w2s, w2s_scale)
+    return shared + routed * jnp.asarray(routed_scale, routed.dtype)
+
+
+def _op_body_shared(
+    x: jax.Array,
+    mid: jax.Array,
+    w2s: jax.Array,
+    w2s_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    *,
+    gate_edge: int,
+    routed_scale: float,
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype: jnp.dtype | None,
+    skip_padded_tokens: bool,
+    onehot_sortfree: bool | None,
+) -> jax.Array:
+    """``_shared_body`` on rows the op quantizes itself."""
+    return _shared_body(
+        x,
+        None,
+        mid,
+        w2s,
+        w2s_scale,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        gate_edge=gate_edge,
+        routed_scale=routed_scale,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        onehot_sortfree=onehot_sortfree,
+    )
+
+
+def _op_body_shared_prequant(
+    x: jax.Array,
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    mid: jax.Array,
+    w2s: jax.Array,
+    w2s_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    *,
+    gate_edge: int,
+    routed_scale: float,
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype: jnp.dtype | None,
+    skip_padded_tokens: bool,
+    onehot_sortfree: bool | None,
+) -> jax.Array:
+    """``_shared_body`` on the paired norm's rows (``_op_body_prequant``)."""
+    return _shared_body(
+        x,
+        (x_q, x_scale),
+        mid,
+        w2s,
+        w2s_scale,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        gate_edge=gate_edge,
+        routed_scale=routed_scale,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        onehot_sortfree=onehot_sortfree,
+    )
+
+
+def _get_op(
+    gate_edge: int,
+    gmm_statics: dict[str, Any],
+    prequant: bool = False,
+    routed_scale: float | None = None,
+):
+    """The op of these statics. ``routed_scale`` set: the op that owns the
+    shared expert's down projection and the runner's sum
+    (FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN)."""
     global _op_counter
     key = (
         gate_edge,
         prequant,
+        routed_scale,
         tuple(sorted(gmm_statics.items(), key=lambda kv: kv[0])),
     )
     op = _OPS.get(key)
     if op is not None:
         return op
+    shared = routed_scale is not None
+    body = {
+        (False, False): _op_body,
+        (True, False): _op_body_prequant,
+        (False, True): _op_body_shared,
+        (True, True): _op_body_shared_prequant,
+    }[(prequant, shared)]
+    extra = {"routed_scale": routed_scale} if shared else {}
     op = pallas.jax_op(
-        f"pallas::fused_moe_prefill_one_core{'_prequant' * prequant}_{_op_counter}",
-        functools.partial(
-            _op_body_prequant if prequant else _op_body,
-            gate_edge=gate_edge,
-            **gmm_statics,
-        ),
+        f"pallas::fused_moe_prefill_one_core{'_prequant' * prequant}"
+        f"{'_shared' * shared}_{_op_counter}",
+        functools.partial(body, gate_edge=gate_edge, **gmm_statics, **extra),
     )
     _op_counter += 1
 
@@ -382,7 +600,9 @@ def moe_prefill_one_core(
     topk_ids: torch.Tensor,
 ) -> torch.Tensor:
     """The routed experts of an armed layer, for the runner to scale and add to
-    the shared expert, as ``fused_moe_gmm``'s output is."""
+    the shared expert, as ``fused_moe_gmm``'s output is; or, on a layer
+    ``arm_shared_down`` armed, the layer's output (``shared +
+    routed_scaling_factor * routed``)."""
     from vllm_torchtpu.layers.adapter.moe_tp_decode import PREQUANT_MOE_ATTR
 
     experts_start = getattr(layer, "_experts_start", None)
@@ -390,27 +610,7 @@ def moe_prefill_one_core(
         # The GMM branch runs with use_ep False and never reads it, but the op
         # needs a tensor to keep a fixed arity, as fused_moe_gmm does.
         experts_start = torch.zeros((), dtype=torch.int32, device=x.device)
-    # TPU_FUSED_ADD_RMSNORM_QUANT_MOE: the norm that produced `x` left this
-    # op's own row quantization of it, on the one-core buckets.
-    slot = getattr(layer, PREQUANT_MOE_ATTR, None)
-    prequant = None if slot is None else slot.value
-    if prequant is not None:
-        assert slot is not None
-        slot.value = None
-        return getattr(quant_method, _OP_PREQUANT_ATTR)(
-            x,
-            *prequant,
-            layer.w13_weight,
-            layer.w2_weight,
-            layer.w13_weight_scale_inv,
-            layer.w2_weight_scale_inv,
-            topk_weights,
-            topk_ids,
-            experts_start,
-        )
-    op = getattr(quant_method, _OP_ATTR)
-    return op(
-        x,
+    routed = (
         layer.w13_weight,
         layer.w2_weight,
         layer.w13_weight_scale_inv,
@@ -419,3 +619,122 @@ def moe_prefill_one_core(
         topk_ids,
         experts_start,
     )
+    shared: _SharedDown | None = getattr(layer, _SHARED_ATTR, None)
+    head: tuple = ()
+    if shared is not None:
+        # The shared expert up to its down projection, as the runner runs it
+        # (DeepseekV2MLP.forward); its gate_up_proj takes the norm's fp8 rows
+        # from its own slot when the norm left them.
+        gate_up, _ = shared.mlp.gate_up_proj(x)
+        down = shared.mlp.down_proj
+        head = (shared.mlp.act_fn(gate_up), down.weight, down.weight_scale)
+    # TPU_FUSED_ADD_RMSNORM_QUANT_MOE: the norm that produced `x` left this
+    # op's own row quantization of it, on the one-core buckets.
+    slot = getattr(layer, PREQUANT_MOE_ATTR, None)
+    prequant = None if slot is None else slot.value
+    if prequant is not None:
+        assert slot is not None
+        slot.value = None
+        op = getattr(
+            quant_method, _OP_SHARED_PREQUANT_ATTR if head else _OP_PREQUANT_ATTR
+        )
+        return op(x, *prequant, *head, *routed)
+    op = getattr(quant_method, _OP_SHARED_ATTR if head else _OP_ATTR)
+    return op(x, *head, *routed)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SharedDown:
+    """The shared expert ``arm_shared_down`` took from the runner. A plain
+    object, so the routed layer holds the module without registering it as a
+    submodule of its own."""
+
+    mlp: Any
+
+
+def shared_down_refusal(runner: Any) -> str | None:
+    """None if ``arm_shared_down`` can take ``runner``'s shared expert into its
+    one-core op, else the reason."""
+    from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+        _shared_mlp_is_ungated_silu,
+    )
+
+    layer = runner.routed_experts
+    if not moe_prefill_one_core_supported(layer.quant_method):
+        return "the layer is not armed for the one-core op"
+    mlp = getattr(getattr(runner, "_shared_experts", None), "_layer", None)
+    if mlp is None:
+        return "no shared expert on the runner"
+    if not _shared_mlp_is_ungated_silu(mlp):
+        return f"shared expert {type(mlp).__name__} is not an ungated SiLU MLP"
+    down = mlp.down_proj
+    if (
+        not is_xla_fp8_projection(down)
+        or getattr(down, FP8_PALLAS_N_ATTR, None) is not None
+        or getattr(down, PREQUANT_ATTR, None) is not None
+    ):
+        return "the shared down projection is not a plain per-channel fp8 XLA linear"
+    if getattr(down, "tp_size", 1) != 1:
+        return "the shared down projection is sharded"
+    if float(getattr(layer, "routed_scaling_factor", 1.0)) != 1.0:
+        return "the routed layer scales its own weights"
+    if (
+        runner.routed_input_transform is not None
+        or runner.routed_output_transform is not None
+        or runner.shared_expert_gate is not None
+        or getattr(runner.moe_config, "is_sequence_parallel", False)
+    ):
+        return "the runner transforms, gates or splits the experts' rows"
+    scale = float(runner.routed_scaling_factor)
+    if float(torch.tensor(scale, dtype=torch.bfloat16)) != scale:
+        return f"routed_scaling_factor {scale} is not exact in bf16"
+    if getattr(runner.moe_config, "in_dtype", None) == torch.float16:
+        return "fp16 activations (the runner scales the shared output instead)"
+    topk = layer.moe_config.experts_per_token
+    inter, hidden = (int(n) for n in down.weight.shape)
+    if not _one_kernel_tail(_ADMISSION_PROBE_TOKENS, topk, hidden, inter):
+        return f"combine_shared_down does not take T={_ADMISSION_PROBE_TOKENS}"
+    return None
+
+
+def arm_shared_down(model: torch.nn.Module) -> int:
+    """FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN: hand each one-core layer's
+    shared expert to its op (after load and after ``rmsnorm.arm_prequant_moe``,
+    which pairs the shared gate_up_proj with its norm). The runner is then told
+    it has no shared expert and a routed scale of 1.0, as moe_tp_decode's
+    arming does, since the op returns the layer's output. Returns the count."""
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    armed, refused = 0, collections.Counter()
+    for runner in model.modules():
+        if not isinstance(runner, MoERunner):
+            continue
+        reason = shared_down_refusal(runner)
+        if reason is not None:
+            refused[reason] += 1
+            continue
+        layer = runner.routed_experts
+        method = layer.quant_method
+        gate_edge, statics = getattr(method, _STATICS_ATTR)
+        scale = float(runner.routed_scaling_factor)
+        setattr(method, _OP_SHARED_ATTR, _get_op(gate_edge, statics, False, scale))
+        if getattr(method, _OP_PREQUANT_ATTR, None) is not None:
+            setattr(
+                method,
+                _OP_SHARED_PREQUANT_ATTR,
+                _get_op(gate_edge, statics, True, scale),
+            )
+        setattr(layer, _SHARED_ATTR, _SharedDown(runner._shared_experts._layer))
+        runner._shared_experts = None
+        runner._forward_entry = runner._select_forward()
+        runner.routed_scaling_factor = 1.0
+        armed += 1
+    log = logger.info if armed or not refused else logger.warning
+    log(
+        "one-core MoE prefill: %d layers own their shared expert's down "
+        "projection (combine_shared_down at T > %d); refused: %s",
+        armed,
+        envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS),
+        dict(refused) or "none",
+    )
+    return armed
