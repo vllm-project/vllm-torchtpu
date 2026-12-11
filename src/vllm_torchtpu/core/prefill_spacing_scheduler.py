@@ -250,6 +250,14 @@ def step_mix(
 # Prefill tokens per step a deferred step may still carry (priced TPOT hold),
 # each timed by its own moving average.
 _FIT_BINS = (512, 1024, 2048, 4096)
+# Tail-aware prefill: admission tier of critical waiting prompts (after the
+# preempted / aged tiers, ahead of the normal one), and the prefill-time
+# estimate of a waiting prompt's own projection (fixed + per 1k uncached
+# tokens, seconds) and of the guard's (fixed), as the scheduling model uses.
+_TIER_TAIL_CRIT = _TIER_NORMAL - 0.5
+_TAIL_PREFILL_FIXED_S = 0.05
+_TAIL_PREFILL_PER_1K_S = 0.02
+_TAIL_GUARD_PREFILL_S = 0.1
 
 
 class PrefillSpacingScheduler(PrefixAwareScheduler):
@@ -271,6 +279,34 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
         self.coalesce_max_wait_s = envs.VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S
+        self.tail_p = envs.VLLM_TPU_PREFILL_TAIL_TARGET_S
+        self.tail_lo = envs.VLLM_TPU_PREFILL_TAIL_LO
+        self.tail_hi = envs.VLLM_TPU_PREFILL_TAIL_HI
+        self.tail_wait_s = envs.VLLM_TPU_PREFILL_TAIL_WAIT_S
+        self.tail_slack = envs.VLLM_TPU_PREFILL_TAIL_SLACK
+        self.tail_crit_lo = envs.VLLM_TPU_PREFILL_TAIL_CRIT_LO
+        self.tail_crit_hi = envs.VLLM_TPU_PREFILL_TAIL_CRIT_HI
+        self.tail_bypass_tokens = envs.VLLM_TPU_PREFILL_TAIL_BYPASS_MAX_TOKENS
+        self.own_chunk_tokens = envs.VLLM_TPU_PREFILL_OWN_CHUNK_MIN_TOKENS
+        self.tail_noncrit_frac = envs.VLLM_TPU_PREFILL_TAIL_NONCRIT_CADENCE_FRAC
+        # Tail state of the current step: wall clock, the decode-step seconds
+        # per request token (None: not measured yet, tail logic idle), whether
+        # a decoding request is critical, the uncached tokens of the window's
+        # requests, and the request ids a hold step still prefills (None: not
+        # an exempt step).
+        self._tail_now = 0.0
+        self._tail_tok_s: float | None = None
+        self._tail_crit = False
+        self._tail_cold: dict[str, int] = {}
+        # Request id -> its uncached prompt tokens when last ranked waiting
+        # (the own-chunk exemption's prompt size).
+        self._tail_u0: dict[str, int] = {}
+        self._tail_exempt: set[str] | None = None
+        self._cadence_full = 0
+        self._tail_skips = 0
+        self._tail_exempt_steps = 0
+        self._tail_crit_steps = 0
+        self._tail_cadence_cut = 0
         self.step_mix_min_tokens = envs.VLLM_TPU_STEP_MIX_LOG
         self.step_mix_tail_tokens = envs.VLLM_TPU_STEP_MIX_TAIL_TOKENS
         # Request -> its context after its last logged prefill step.
@@ -337,6 +373,16 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             self.srpt,
             self.srpt_aging,
         )
+        if self.tail_p > 0:
+            logger.info(
+                "PrefillSpacingScheduler tail target_s=%.2f window=[%.2f, %.2f] "
+                "wait_s=%.2f slack=%.2f crit=[%.2f, %.2f] bypass_max_tokens=%d "
+                "own_chunk_min_tokens=%d noncrit_cadence_frac=%.2f",
+                self.tail_p, self.tail_lo, self.tail_hi, self.tail_wait_s,
+                self.tail_slack, self.tail_crit_lo, self.tail_crit_hi,
+                self.tail_bypass_tokens, self.own_chunk_tokens,
+                self.tail_noncrit_frac,
+            )
         if self.cadence or self.coalesce_tokens:
             logger.info(
                 "PrefillSpacingScheduler decode cadence=%d coalesce_tokens=%d "
@@ -361,7 +407,128 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         rank, warmth = super()._rank_and_warmth(request)
         if self.srpt and rank[0] == _TIER_NORMAL:
             rank = (rank[0], rank[1] - self._age_tokens(request), rank[2])
+        if self.tail_p > 0:
+            cold = max(request.num_tokens - warmth, 1)
+            self._tail_cold[request.request_id] = cold
+            if request.num_computed_tokens == 0:
+                self._tail_u0[request.request_id] = cold
+            if rank[0] == _TIER_NORMAL and self._tail_is_crit(request, cold):
+                rank = (_TIER_TAIL_CRIT, rank[1], rank[2])
         return rank, warmth
+
+    # --- tail-aware prefill (VLLM_TPU_PREFILL_TAIL_TARGET_S) -----------------
+    def _tail_begin_step(self, decoders: list[Request]) -> None:
+        """Per-step tail state: clock, decode seconds per request token and
+        whether a decoding request's projected e2el is near the target."""
+        self._tail_now = time.time()
+        self._tail_exempt = None
+        if self.tpot_target_s <= 0:
+            # Otherwise _hold_for_tpot tracks them (once per step).
+            self._track_decoders(decoders, time.monotonic())
+        decode_s = self._step_s.get(_DECODE)
+        self._tail_tok_s = (
+            None if decode_s is None else decode_s / max(self._tokens_per_step, 1.0)
+        )
+        self._tail_crit = False
+        if self._tail_tok_s is None:
+            return
+        lo, hi = self.tail_lo * self.tail_p, self.tail_hi * self.tail_p
+        for r in decoders:
+            if r.max_tokens <= 1:
+                continue
+            proj = (
+                self._tail_now
+                - r.arrival_time
+                + max(r.max_tokens - r.num_output_tokens, 0) * self._tail_tok_s
+            )
+            if lo <= proj <= hi:
+                self._tail_crit = True
+                self._tail_crit_steps += 1
+                return
+
+    def _tail_uncached(self, request: Request) -> int:
+        cold = self._tail_cold.get(request.request_id)
+        return cold if cold is not None else max(self._remaining(request), 1)
+
+    def _tail_is_crit(self, request: Request, cold: int | None = None) -> bool:
+        """Whether a prompt's own projected e2el (since arrival, its prefill
+        and all of its max_tokens) lies in the critical admission window."""
+        if self._tail_tok_s is None or request.num_output_tokens:
+            return False
+        cold = self._tail_uncached(request) if cold is None else cold
+        own = (
+            self._tail_now
+            - request.arrival_time
+            + request.max_tokens * self._tail_tok_s
+            + _TAIL_PREFILL_FIXED_S
+            + _TAIL_PREFILL_PER_1K_S * cold / 1e3
+        )
+        return self.tail_crit_lo * self.tail_p <= own <= self.tail_crit_hi * self.tail_p
+
+    def _tail_deferred(self, request: Request) -> bool:
+        """Tail guard: whether a waiting prompt not started yet sits out this
+        step for a critical decoding request (it waited < WAIT_S and, after
+        waiting WAIT_S, its own projected e2el stays under SLACK x P)."""
+        if (
+            not self._tail_crit
+            or request.num_computed_tokens
+            or request.num_output_tokens
+            or request.num_preemptions
+        ):
+            return False
+        waited = self._tail_now - request.arrival_time
+        if waited >= self.tail_wait_s:
+            return False
+        own = (
+            waited
+            + self.tail_wait_s
+            + request.max_tokens * self._tail_tok_s
+            + _TAIL_GUARD_PREFILL_S
+        )
+        return own < self.tail_slack * self.tail_p
+
+    def _tail_exempt_ok(self, request: Request) -> bool:
+        """Whether a hold step still prefills ``request``: a running chunk of
+        a prompt with >= OWN_CHUNK_MIN_TOKENS uncached tokens, or a critical
+        prompt with <= BYPASS_MAX_TOKENS uncached tokens left."""
+        if (
+            self.own_chunk_tokens
+            and request.status == RequestStatus.RUNNING
+            and request.is_prefill_chunk
+            and self._tail_u0.get(request.request_id, request.num_prompt_tokens)
+            >= self.own_chunk_tokens
+        ):
+            return True
+        return (
+            self.tail_bypass_tokens > 0
+            and request.status != RequestStatus.RUNNING
+            and not self._tail_deferred(request)
+            and self._tail_uncached(request) <= self.tail_bypass_tokens
+            and self._tail_is_crit(request)
+        )
+
+    def _tail_exempt_ids(self, queue: RequestQueue | None) -> set[str]:
+        ids = {
+            r.request_id
+            for r in self.running
+            if r.is_prefill_chunk and self._tail_exempt_ok(r)
+        }
+        for r in queue or ():
+            if not self._is_blocked_waiting_status(r.status) and self._tail_exempt_ok(r):
+                ids.add(r.request_id)
+        return ids
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        ready = super()._handle_blocked_waiting_request(request)
+        if not ready or self.tail_p <= 0 or not self._in_schedule:
+            return ready
+        if self._tail_exempt is not None:
+            # Hold step: only the exempt prompts prefill.
+            return request.request_id in self._tail_exempt
+        if self._tail_deferred(request):
+            self._tail_skips += 1
+            return False
+        return True
 
     def _promote_warmest(self, queue: RequestQueue) -> None:
         """Sort the whole window warmest first (once per step) and keep the
@@ -397,6 +564,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             for (_, warmth), r in scored
             if not self._is_blocked_waiting_status(r.status)
             and not (self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r))
+            and not (self.tail_p > 0 and self._tail_deferred(r))
         ]
         self._window_cold = [max(r.num_tokens - warmth, 1) for warmth, r in admissible]
         if self.srpt:
@@ -411,9 +579,17 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         queue = getattr(self, "kv_holding_waiting", None) or getattr(
             self, "waiting", None
         )
+        decoders = [r for r in self.running if not r.is_prefill_chunk]
+        if self.tail_p > 0:
+            if self._sorted_at_step != self.current_step:
+                self._tail_cold = {}
+            if len(self._tail_u0) > 2 * self.WINDOW + len(self.running):
+                live = {r.request_id for r in self.running}
+                live.update(r.request_id for r in queue or ())
+                self._tail_u0 = {k: v for k, v in self._tail_u0.items() if k in live}
+            self._tail_begin_step(decoders)
         if queue is not None:
             self._promote_warmest(queue)
-        decoders = [r for r in self.running if not r.is_prefill_chunk]
         decoding = bool(decoders)
         if not decoding:
             self._debt_s = 0.0
@@ -434,9 +610,24 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 self._fit_cap, self._fit_used = fit, 0
                 self._fit_steps += 1
             spacing = not fit
+        if (
+            spacing
+            and not throttle_prefills
+            and self.tail_p > 0
+            and (self.tail_bypass_tokens or self.own_chunk_tokens)
+        ):
+            exempt = self._tail_exempt_ids(queue)
+            if exempt:
+                # The hold still lets these prefill (and only these).
+                self._tail_exempt = exempt
+                self._tail_exempt_steps += 1
+                self._fit_cap = None
+                spacing = False
         defer = throttle_prefills or spacing
         prefilling = [r for r in self.running if r.is_prefill_chunk]
-        self._reserve = {} if defer else self._plan_reserve(prefilling)
+        self._reserve = (
+            {} if defer or self._tail_exempt is not None else self._plan_reserve(prefilling)
+        )
         capacity_bound = self.prefill_capacity_bound
         if spacing:
             # Scheduler.schedule() defers prefill only while not capacity-bound.
@@ -505,6 +696,15 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 self._bound_steps += 1
             return False
         if self._cadence_left > 0:
+            if (
+                self.tail_p > 0
+                and self.tail_noncrit_frac < 1.0
+                and not self._tail_crit
+                and self._cadence_left <= (1.0 - self.tail_noncrit_frac) * self._cadence_full
+            ):
+                # No critical decoder: only that fraction of the cadence is owed.
+                self._tail_cadence_cut += 1
+                return False
             self._cadence_steps += 1
             return True
         if (
@@ -649,6 +849,13 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             if num_new_tokens < left or self._fit_used + left > self._fit_cap:
                 num_new_tokens = 0
             self._fit_used += num_new_tokens
+        if (
+            self._in_schedule
+            and self._tail_exempt is not None
+            and num_computed_tokens < request.num_prompt_tokens
+            and request.request_id not in self._tail_exempt
+        ):
+            num_new_tokens = 0
         if running:
             self._running_tokens += num_new_tokens
         return num_new_tokens
@@ -697,6 +904,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 self._cadence_left = -(
                     -self.cadence * prefill_tokens // self.max_num_scheduled_tokens
                 )
+                self._cadence_full = self._cadence_left
             elif self._cadence_left > 0:
                 self._cadence_left -= 1
         if not decoding:
@@ -722,6 +930,15 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 {k: round(v, 4) for k, v in self._step_s.items()},
                 {k: round(v, 4) for k, v in self._bin_s.items()},
             )
+            if self.tail_p > 0:
+                logger.info(
+                    "PrefillSpacingScheduler tail: crit_steps=%d guard_skips=%d "
+                    "exempt_steps=%d cadence_cut=%d",
+                    self._tail_crit_steps,
+                    self._tail_skips,
+                    self._tail_exempt_steps,
+                    self._tail_cadence_cut,
+                )
             if self.cadence or self.coalesce_tokens:
                 logger.info(
                     "PrefillSpacingScheduler: cadence=%d coalesce=%d bound=%d",

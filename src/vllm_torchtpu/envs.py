@@ -405,6 +405,16 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
+    VLLM_TPU_PREFILL_TAIL_TARGET_S: float = 0.0
+    VLLM_TPU_PREFILL_TAIL_LO: float = 0.75
+    VLLM_TPU_PREFILL_TAIL_HI: float = 1.5
+    VLLM_TPU_PREFILL_TAIL_WAIT_S: float = 2.0
+    VLLM_TPU_PREFILL_TAIL_SLACK: float = 0.9
+    VLLM_TPU_PREFILL_TAIL_CRIT_LO: float = 0.6
+    VLLM_TPU_PREFILL_TAIL_CRIT_HI: float = 1.6
+    VLLM_TPU_PREFILL_TAIL_BYPASS_MAX_TOKENS: int = 0
+    VLLM_TPU_PREFILL_OWN_CHUNK_MIN_TOKENS: int = 0
+    VLLM_TPU_PREFILL_TAIL_NONCRIT_CADENCE_FRAC: float = 1.0
     VLLM_TPU_STEP_MIX_LOG: int = 0
     VLLM_TPU_STEP_MIX_TAIL_TOKENS: int = 1024
     VLLM_TPU_STEP_MIX_FILE: str = ""
@@ -2901,6 +2911,50 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pending prompt arrived this many seconds ago.
     "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S", 0.5
+    ),
+    # PrefillSpacingScheduler tail-aware prefill (p90 e2el target P seconds;
+    # 0, the default, turns every _TAIL_ knob off). A decoding request is
+    # critical while its projected e2el (since arrival, the rest of its
+    # max_tokens at the measured decode step) lies in [LO x P, HI x P].
+    # While one is, a waiting prompt not started yet is skipped for the step
+    # if it waited < WAIT_S and its own projected e2el after waiting stays
+    # under SLACK x P (it absorbs the prefill stall instead). A waiting prompt
+    # whose own projected e2el lies in [CRIT_LO x P, CRIT_HI x P] is admitted
+    # ahead of the normal tier. Reads max_tokens, like the TPOT priced hold.
+    "VLLM_TPU_PREFILL_TAIL_TARGET_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TAIL_TARGET_S", 0.0
+    ),
+    "VLLM_TPU_PREFILL_TAIL_LO": env_nonnegative_float("VLLM_TPU_PREFILL_TAIL_LO", 0.75),
+    "VLLM_TPU_PREFILL_TAIL_HI": env_nonnegative_float("VLLM_TPU_PREFILL_TAIL_HI", 1.5),
+    "VLLM_TPU_PREFILL_TAIL_WAIT_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TAIL_WAIT_S", 2.0
+    ),
+    "VLLM_TPU_PREFILL_TAIL_SLACK": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TAIL_SLACK", 0.9
+    ),
+    "VLLM_TPU_PREFILL_TAIL_CRIT_LO": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TAIL_CRIT_LO", 0.6
+    ),
+    "VLLM_TPU_PREFILL_TAIL_CRIT_HI": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TAIL_CRIT_HI", 1.6
+    ),
+    # With VLLM_TPU_PREFILL_TAIL_TARGET_S: a step the cadence / TPOT hold
+    # would keep decode-only still prefills critical waiting prompts with at
+    # most this many uncached tokens left (and only them). 0: no bypass.
+    "VLLM_TPU_PREFILL_TAIL_BYPASS_MAX_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TAIL_BYPASS_MAX_TOKENS", 0
+    ),
+    # With VLLM_TPU_PREFILL_TAIL_TARGET_S: the cadence / TPOT holds do not
+    # stop the running chunks of a prompt that had at least this many
+    # uncached tokens (its own chunks run back to back). 0: off.
+    "VLLM_TPU_PREFILL_OWN_CHUNK_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_OWN_CHUNK_MIN_TOKENS", 0
+    ),
+    # With VLLM_TPU_PREFILL_TAIL_TARGET_S and VLLM_TPU_PREFILL_DECODE_CADENCE:
+    # while no decoding request is critical, only this fraction of the
+    # cadence's decode-only steps is owed. 1.0: the whole cadence.
+    "VLLM_TPU_PREFILL_TAIL_NONCRIT_CADENCE_FRAC": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TAIL_NONCRIT_CADENCE_FRAC", 1.0
     ),
     # PrefillSpacingScheduler: host log of each step's prefill mix (engine core,
     # nothing traced). Steps scheduling at least this many tokens with a
