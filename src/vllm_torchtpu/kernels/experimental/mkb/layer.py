@@ -245,7 +245,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 fp.kern.keywords["axis"].me_ref = me_ref
             # 1. qk_norm_rope
             rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary,
-                                     eps=g.eps, q_head_major=True)
+                                     eps=g.eps, q_head_major=True, rotate_q=False)
             # Timing arms ("probe") replace a removed stage's outputs with valid stand-ins of the same magnitude
             # (raw qkv slices, zeros): stale VMEM would change the data-dependent work downstream (page selection,
             # expert routing -> expert weight DMA) and misattribute its cost (agent A, j-9a55c9ae).
