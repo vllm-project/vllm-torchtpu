@@ -44,6 +44,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import stacked as stacked_lib
+from vllm_torchtpu.kernels.collectives import axis_all_gather
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -233,6 +234,54 @@ def heads_fold_applies(
     )
 
 
+_small_ag_logged = False
+
+
+def _small_ag_max_bytes() -> int:
+    """`TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES` (0 = off)."""
+    global _small_ag_logged
+    from vllm_torchtpu import envs
+
+    limit = envs.TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES
+    if limit and not _small_ag_logged:
+        _small_ag_logged = True
+        init_logger(__name__).warning(
+            "TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES=%d: MSA DCP all-gathers of at "
+            "most that many bytes per rank run as one-round Pallas remote DMAs.",
+            limit,
+        )
+    return limit
+
+
+def _small_gather(x: jax.Array, rank) -> bool:
+    """Whether `_all_gather` takes `x` into the Pallas call."""
+    limit = _small_ag_max_bytes() if rank is not None else 0
+    return 0 < axis_all_gather.payload_bytes(x) <= limit
+
+
+def _all_gather(xs, axis, rank, *, axes, tiled, interpret=False):
+    """``[jax.lax.all_gather(x, axis, axis=a, tiled=t) ...]``: the arrays of
+    at most `_small_ag_max_bytes` per rank in one Pallas call
+    (`axis_all_gather`, needs `rank`), the others by XLA. The same bits."""
+    small = [i for i, x in enumerate(xs) if _small_gather(x, rank)]
+    out = [None] * len(xs)
+    if small:
+        got = axis_all_gather.all_gather(
+            [xs[i] for i in small],
+            rank,
+            axis,
+            axes=[axes[i] for i in small],
+            tiled=[tiled[i] for i in small],
+            interpret=interpret,
+        )
+        for i, y in zip(small, got):
+            out[i] = y
+    for i, x in enumerate(xs):
+        if out[i] is None:
+            out[i] = jax.lax.all_gather(x, axis, axis=axes[i], tiled=tiled[i])
+    return out
+
+
 def merge_partials(
     out: jax.Array,
     lse: jax.Array,
@@ -242,17 +291,30 @@ def merge_partials(
     a2a: bool = False,
     interpret: bool = False,
     fold: bool = False,
+    rank: jax.Array | None = None,
 ) -> jax.Array:
     """`ops.msa.merge_head_partials` inside the SPMD program: head-major
     partials ``out [H, T, D]``, ``lse [H, T]`` -> this rank's heads,
     unrotated, ``[T, H / dcp, D]``. `a2a`: merge by `_merge_partials_a2a`
     whatever the row count. `fold` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS):
     no merge collective: every head's weighted partial of this rank,
-    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj)."""
+    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj). `rank`
+    (this rank's index along `axis`): the LSE gather may take the Pallas
+    call (TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES)."""
     if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
-    lse = lse.astype(jnp.float32).T  # token-major across the gather
-    lses = jax.lax.all_gather(lse, axis, axis=0)
+    lse = lse.astype(jnp.float32)
+    if _small_gather(lse, rank):
+        # Head-major across the Pallas gather, as XLA lays out its token-major
+        # all-gather's output (f32[dcp, T, H]{1,2,0}): the logsumexp below
+        # then reads the same layout (its summation order follows it).
+        (lses,) = _all_gather(
+            [lse], axis, rank, axes=[0], tiled=[False], interpret=interpret
+        )
+        lses, lse = lses.transpose(0, 2, 1), lse.T
+    else:
+        lse = lse.T  # token-major across the gather
+        lses = jax.lax.all_gather(lse, axis, axis=0)
     weight = jnp.exp(lse - jax.nn.logsumexp(lses, axis=0)).T  # [H, T]
     if "merge" in msa.decode_glue_k25() and _weight_partials_fits(out):
         weighted = weight_partials(
@@ -448,11 +510,37 @@ def _dcp_attend(
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
     unrotated. With `layer`, stacked caches (`msa_dcp.msa_write_dcp`)."""
+    # TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES: both are inputs of the program,
+    # ready together, so the small ones share one Pallas call.
     if q_gathered:
         q_all = msa_fp4.rotate_queries(q)
+        (cand_all,) = _all_gather(
+            [candidates], axis, rank, axes=[0], tiled=[False], interpret=interpret
+        )
+    elif _small_gather(q, rank):
+        # Head-major across the Pallas gather: XLA's all-gather lays its
+        # output out head-major for the attention (tpu7x, T=192: bf16[192,
+        # 32, 128]{2,0,1}); a token-major Pallas output took a 1.5 MB
+        # relayout after the call, this one a bitcast (and the 0.4 MB
+        # relayout of this rank's heads XLA's path makes before it).
+        q_hm, cand_all = _all_gather(
+            [q.transpose(1, 0, 2), candidates],
+            axis,
+            rank,
+            axes=[0, 0],
+            tiled=[True, False],
+            interpret=interpret,
+        )
+        q_all = q_hm.transpose(1, 0, 2)
     else:
-        q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+        q_all, cand_all = _all_gather(
+            [q, candidates],
+            axis,
+            rank,
+            axes=[1, 0],
+            tiled=[True, False],
+            interpret=interpret,
+        )
     out, lse = msa_dcp.msa_attend_dcp(
         q_all,
         kv_cache,
@@ -476,6 +564,7 @@ def _dcp_attend(
         a2a=merge_a2a,
         interpret=interpret,
         fold=fold,
+        rank=rank,
     )
 
 
