@@ -101,14 +101,18 @@ def hbm_caches(caches, alias):
 
 
 def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
-                    interpret=False, alias_caches=None, debug=False):
+                    interpret=False, alias_caches=None, debug=False, tail=None):
     """One c32 attention layer + o_proj per rank: (plan: c32_prologue.C32Plan, meta: (seq_lens, block_tables,
     cu_q_lens) for the stage parts' statics, qkv [T, nq] bf16, cos_sin [T, 64] bf16, qk_tab [11, D] f32, the
     layer's kv / index / scale caches, o_w e4m3 [Hl D, H], o_s f32 [1, H], s_table f32 [1, 768]
     (oproj_stage.scale_table), me i32[1] this TP rank; row0: the layer's static scale row) ->
     (xa bf16 [T, H], kv, idx, sc[, *DEBUG_OUTPUTS]). With write-through caches (alias_caches False, the TPU
     default) the returned caches are the inputs, written in place: tie later readers to xa
-    (optimization_barrier)."""
+    (optimization_barrier).
+    tail (c32 Tier B, mkb.c32_ep_layer.EpTail): a stage after the in-kernel o_proj (the EP MoE block); the call then
+    returns (*tail.out_shapes, kv, idx, sc) instead of xa: tail.operands are extra ANY inputs, tail.scratch extra
+    persistent scratch, tail.start(ins, scr) runs at entry (weight prefetch under attention), tail.run(xa_v, ins,
+    outs, scr, st) after the o_proj."""
     g = geom
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
     nrows = lanes * t  # folded index rows
@@ -150,6 +154,10 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
     oscale = oproj_stage.kernel_scale(oform)
     in_kernel = oscale is not None
+    assert tail is None or (in_kernel and not debug), "tail: in-kernel o_proj buckets only, no debug outputs"
+    t_ops = list(tail.operands) if tail is not None else []
+    t_scr = list(tail.scratch) if tail is not None else []
+    t_outs = list(tail.out_shapes) if tail is not None else []
 
     smem_ops = [me.reshape(1).astype(I32), plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages,
                 plan.nwork, plan.col_rows, *plan.fsp]
@@ -157,7 +165,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     staged = [qkv, cos_sin, partner, factors, qk_tab.astype(F32), plan.fold_src, plan.cand_pos, plan.local_page,
               plan.local_limit, plan.base, plan.hadamard]
     any_ops = [*staged, plan.itable, plan.atable, *hbm_caches((kv, idx, sc), alias), o_w,
-               o_s.reshape(1, -1).astype(F32), s_table]
+               o_s.reshape(1, -1).astype(F32), s_table, *t_ops]
     n_sp, n_staged = len(smem_ops), len(staged)
     cache_at = n_sp + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
 
@@ -170,7 +178,11 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         fsp = take(3)
         staged_h = take(n_staged)
         itab, atab, kv_in, idx_in, sc_in, ow_h, os_h, tab_h = take(8)
-        (xa_out,) = take(1)
+        tail_in = take(len(t_ops))
+        if tail is None:
+            (xa_out,) = take(1)
+        else:
+            tail_out = take(len(t_outs))
         kv_r, idx_r, sc_r = take(3) if alias else (kv_in, idx_in, sc_in)
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         # persistent scratch
@@ -178,6 +190,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
          ow_v, os_v, tab_v, psem, gsend, grecv, asend, arecv, bar, osem) = take(24)
         fbufs = take(len(fused_bufs)) if interpret else None
+        tail_scr = take(len(t_scr))
+        tail_st = tail.start(tail_in, tail_scr) if tail is not None else None
 
         # Small operands: all in flight at entry, each waited right before its first reader (stage.ToVmem would
         # copy them one by one at their stages' entries, on the critical path).
@@ -254,6 +268,9 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             c.wait()
         if in_kernel:
             xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...], scale=oscale)
+            if tail is not None:  # 14. the tail stage (EP MoE block) writes its own outputs
+                tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st)
+                return
             outs = [(xa_v, xa_out)]
         else:  # the o_proj runs after the call (served "widen"): the data output is the attention output
             outs = [(attn_v, xa_out)]
@@ -286,13 +303,13 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: gather, all-to-all, fused
         pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
     ]
-    scratch = staged_scratch + persist + list(fused_bufs)
-    persist_bytes = _bytes(staged) + _bytes(persist)
+    scratch = staged_scratch + persist + list(fused_bufs) + t_scr
+    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr)
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
-    vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"]) + (8 << 20)
+    vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"], tail.vmem_scoped if tail else 0) + (8 << 20)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
-    t_out = [jax.ShapeDtypeStruct((t, g.h) if in_kernel else (t, hl * d), BF16)]
+    t_out = [jax.ShapeDtypeStruct((t, g.h) if in_kernel else (t, hl * d), BF16)] if tail is None else list(t_outs)
     if alias:
         t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
     if debug:
@@ -304,7 +321,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             num_scalar_prefetch=n_sp, grid=(1,), in_specs=[anyspec] * len(any_ops),
             out_specs=[anyspec] * len(t_out), scratch_shapes=scratch),
         out_shape=t_out,
-        input_output_aliases={cache_at + i: 1 + i for i in range(3)} if alias else {},
+        input_output_aliases={cache_at + i: len(t_out) + i for i in range(3)} if alias else {},
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
                                              disable_bounds_checks=True),
@@ -312,6 +329,10 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         name=f"mkb_c32_split-t{t}",
     )
     res = call(*smem_ops, *any_ops)
+    if tail is not None:
+        no = len(t_outs)
+        caches = list(res[no:no + 3]) if alias else [kv, idx, sc]
+        return (*res[:no], *caches)
     xa, rest = res[0], list(res[1:])
     if not in_kernel:  # served "widen" o_proj (x @ bf16(w) * w_scale) as the served XLA op
         xa = oproj_stage.served_oproj_at(xa, o_w, o_s, form=oform, interpret=interpret)
@@ -387,7 +408,7 @@ def c32_write_call(plan, k, v, ik, iq, kv, idx, sc, *, row0, interpret=False, al
                                                in_specs=[anyspec] * len(any_ops), out_specs=o_specs,
                                                scratch_shapes=scratch),
         out_shape=t_out,
-        input_output_aliases={cache_at + i: 1 + i for i in range(3)} if alias else {},
+        input_output_aliases={cache_at + i: len(t_out) + i for i in range(3)} if alias else {},
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=min(_bytes(staged) + (16 << 20), 60 << 20),
                                              disable_bounds_checks=True),
         interpret=True if interpret else False,
@@ -426,6 +447,8 @@ def c32_fused_call(plan, meta, qr, cand, kv, sc, me, *, row0, geom, interpret=Fa
         st_v = take(n_st)
         attn_v, sem, osem, bar = take(4)
         fbufs = take(len(fused_bufs)) if interpret else None
+        tail_scr = take(len(t_scr))
+        tail_st = tail.start(tail_in, tail_scr) if tail is not None else None
         cps = [pltpu.make_async_copy(s, dd, sem.at[i]) for i, (s, dd) in enumerate(zip(st_h, st_v))]
         for c in cps:
             c.start()

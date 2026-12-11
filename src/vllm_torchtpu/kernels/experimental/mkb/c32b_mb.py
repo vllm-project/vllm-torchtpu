@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+"""c32 Tier B microbench / bitwise cases (mb arms): one c32 decode layer = split attention + o_proj + the EP MoE block.
+
+  mkb_c32_ep      c32_ep_layer.c32_split_ep_layer: one parent call (attention + o_proj + EP MoE block)
+  mkb_c32_ep_seq  the same stages as two calls (c32_split_layer, then ep_layer.ep_moe): the bitwise reference of
+                  mkb_c32_ep, and the Tier A + separate-EP-call timing
+Operands: c32_attn's (c32 env) + one EP layer at the c32 served geometry (144 logical experts, EP 8, 18 native +
+2 redundant = 20 slots / rank, bf16-pair expert scales, moves refine 1, skip padded). Outputs: (moe_out after AR2,
+residual, caches); moe_out carries into the next call's residual (keeps every stage live in chains).
+
+  mb --arms vllm_torchtpu.kernels.experimental.mkb.c32b_mb:mkb_c32_ep_seq,vllm_torchtpu.kernels.experimental.mkb.c32b_mb:mkb_c32_ep \\
+     --pairs mkb_c32_ep_seq:mkb_c32_ep --tokens 32,48,64,96
+"""
+
+import functools
+
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+
+from vllm_torchtpu.kernels.experimental.mkb import c32_attn as M  # noqa: I001  (applies the c32 env first)
+from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C
+
+F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
+E32, LOCAL32, G32, F_EP = 144, 18, 20, 3072
+
+
+def moves32(n):
+    """A replica-moves table for 18 native + 2 redundant slots: redundant slot j of rank r holds an expert of rank
+    (r + 3 + j) % n."""
+    from vllm_torchtpu.kernels import moe_replica_assign as rxa
+    red = G32 - LOCAL32
+    lg, ph = [0] * (n * red), [0] * (n * red)
+    for j in range(red):
+        for r in range(n):
+            lg[r * red + j] = ((r + 3 + j) % n) * LOCAL32 + (r + j) % LOCAL32
+            ph[r * red + j] = r * G32 + LOCAL32 + j
+    return np.asarray(rxa.moves_table(lg, ph, n, red), np.int32)
+
+
+def _pairs_init(lo, hi):
+    """bf16-pair packed expert scales ([G, K/128, 1, N/2] i32 words) of uniform(lo, hi) bf16 values."""
+    def init(key, shape, dtype):
+        import jax
+        from vllm_torchtpu.kernels.megablox import scale_pairs
+        full = shape[:-1] + (2 * shape[-1],)
+        return scale_pairs.pack(jax.random.uniform(key, full, F32, lo, hi)).astype(dtype)
+    return init
+
+
+def ep32_operands(cfg):
+    h, e, f, g = cfg.h, E32, F_EP, G32
+    ops = [o for o in C.ka_operands(cfg, 0, gate_dtype=F32) if not o.name.startswith(("tw_", "ts_"))]
+    ops = [C.Operand(o.name, (e, h), o.dtype, o.sharded, o.init, weight=o.weight) if o.name == "gate_w_00" else
+           C.Operand(o.name, (e,), o.dtype, o.sharded, o.init, weight=o.weight) if o.name == "bias_00" else o
+           for o in ops]
+    ops += [C.Operand("ep_w13_00", (g, h, 2 * f), C.FP4, True, C.normal(2.0), weight=True),
+            C.Operand("ep_s13_00", (g, h // 128, 1, f), I32, True, _pairs_init(0.002, 0.008), weight=True),
+            C.Operand("ep_w2_00", (g, f, h), C.FP4, True, C.normal(2.0), weight=True),
+            C.Operand("ep_s2_00", (g, f // 128, 1, h // 2), I32, True, _pairs_init(0.002, 0.008), weight=True),
+            C.Operand("ep_rx_moves_00", (2 * cfg.n * (g - LOCAL32),), I32, False, moves32(cfg.n))]
+    return ops
+
+
+def _ep_args(o):
+    return (o["norm_w_00"], o["bias_00"], o["sh_s1_00"], o["sh_s2_00"], o["gate_w_00"], o["sh_w1_00"],
+            o["sh_w2_00"], o["ep_w13_00"], o["ep_s13_00"], o["ep_w2_00"], o["ep_s2_00"], o["ep_rx_moves_00"])
+
+
+def _plan(ops, cfg):
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, c32_prologue, layer_adapter as la
+    sn = C._scale_name(cfg, 0)
+    qkv = ops["qkv"]
+    t = qkv.shape[0]
+    kv, idx, sc = ops["kv_00"], ops["idx_00"], ops[sn]
+    sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    plan = c32_prologue.c32_prologue(sl, bt, cu, dist, ops["hadamard"], num_tokens=t, dcp_rank=C._dcp_rank(),
+                                     lane=me // M.DCP, lanes=cfg.n // M.DCP, kv_cache=kv, index_cache=idx,
+                                     scale_cache=sc, dcp=M.DCP, topk=M.TOPK, decode_rows=C.ROWS, q_heads=M.HQ)
+    s_table = ops["s_table"] if "s_table" in ops else la._s_table(cfg.interpret)
+    geom = c32_layer.C32Geom(t=t, h=cfg.h, nq_heads=M.HQ, d=M.D, rotary=ops["cos_sin"].shape[1], nq=qkv.shape[1],
+                             n=cfg.n, dcp=M.DCP, topk=M.TOPK, oproj_at=cfg.oproj_at)
+    return plan, (sl, bt, cu), me, s_table, geom, (kv, idx, sc)
+
+
+def mkb_ep_fn(ops, cfg, *, seq=False):
+    from vllm_torchtpu.kernels.experimental.mkb import c32_ep_layer, c32_layer, ep_layer
+    sn = C._scale_name(cfg, 0)
+    plan, meta, me, s_table, geom, (kv, idx, sc) = _plan(ops, cfg)
+    alias = cfg.interpret
+    attn = (plan, meta, ops["qkv"], ops["cos_sin"], ops["qkt_00"], kv, idx, sc, ops["wo_00"],
+            ops["so_00"].reshape(1, -1).astype(F32), s_table, me)
+    (nw, bias, s1, s2, gate, w1s, w2s, w13, s13, w2, s2e, mv) = _ep_args(ops)
+    valid = ops.get("valid")
+    if seq:
+        xa, kv, idx, sc = c32_layer.c32_split_layer(*attn, row0=M._row0(cfg), geom=geom, interpret=cfg.interpret,
+                                                    alias_caches=alias)
+        mo, res = ep_layer.ep_moe(xa, ops["residual"], nw, gate, bias, w1s, s1, w2s, s2, w13[None], s13[None],
+                                  w2[None], s2e[None], mv, jnp.zeros((), I32), n=cfg.n, rank_axis="x",
+                                  num_experts=E32, local=LOCAL32, groups=G32, refine=1, skip_padded=True,
+                                  valid=valid, interpret=cfg.interpret)
+    else:
+        mo, res, kv, idx, sc = c32_ep_layer.c32_split_ep_layer(
+            *attn, ops["residual"], nw, bias, s1, s2, gate, w1s, w2s, w13, s13, w2, s2e, mv, row0=M._row0(cfg),
+            geom=geom, num_experts=E32, local=LOCAL32, groups=G32, refine=1, skip_padded=True, valid=valid,
+            prestage=getattr(cfg, "prestage", "entry") or "entry", interpret=cfg.interpret, alias_caches=alias)
+    if not alias:
+        mo, res, kv, idx, sc = lax.optimization_barrier((mo, res, kv, idx, sc))
+    return {"moe_out": mo, "residual": res, "kv_00": kv, "idx_00": idx, sn: sc}
+
+
+def _case(name, t, cfg, fn):
+    ops, pages = M._operands(t, cfg)
+    ops = ops + ep32_operands(cfg)
+    sn = C._scale_name(cfg, 0)
+    outs = ("moe_out", "residual", "kv_00", "idx_00", sn)
+    carry = {"moe_out": "residual", "kv_00": "kv_00", "idx_00": "idx_00", sn: sn}
+    return C.Case(name, t, cfg, ops, fn, outs, carry, compare=outs, family="c32ep", meta=dict(pages=pages, layers=1))
+
+
+def mkb_c32_ep(t, cfg):
+    return _case("mkb_c32_ep", t, cfg, functools.partial(mkb_ep_fn, cfg=cfg))
+
+
+def mkb_c32_ep_seq(t, cfg):
+    return _case("mkb_c32_ep_seq", t, cfg, functools.partial(mkb_ep_fn, cfg=cfg, seq=True))
