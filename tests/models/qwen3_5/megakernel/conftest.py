@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tests.megakernel.conftest import register_megakernel_cpu_plugin, route_lazy_loggers
@@ -25,7 +27,7 @@ model.register()
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    register_megakernel_cpu_plugin(config)
+    register_megakernel_cpu_plugin(config, root=Path(__file__).parent)
 
 
 @pytest.fixture(autouse=True)
