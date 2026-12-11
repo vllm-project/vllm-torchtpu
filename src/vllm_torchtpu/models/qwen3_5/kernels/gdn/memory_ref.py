@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Copied from src/vllm_torchtpu/kernels/gdn/v3/memory_ref.py at vllm-torchtpu main
-# 47f0d014a5458b5123be9efd1909f3e2f5658b3b, with its imports pointed at this copy.
-# It serves the Qwen3.5 MoE architectures only (gdn_kernel_wrapper in
-# layers/core/gdn_attention.py picks it); every other model keeps kernels/gdn/v3.
-# Changes to kernels/gdn/v3 are not picked up automatically.
+# 4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716, with its imports pointed at this copy.
+# It runs only for the Qwen3.5 MoE configurations that models/qwen3_5 turns it
+# on for (shared_features in models/qwen3_5/__init__.py); every other model
+# keeps kernels/gdn/v3. models/qwen3_5/README.md ("GDN kernel copy") says when
+# it is copied again, when its changes go back to kernels/gdn/v3 and when it is
+# deleted.
 # Changes from the source:
 # - Own-line pyrefly ignores where jax's stubs are narrower than the runtime
 #   (main lists the source's errors in .pyrefly-baseline-full.json).
@@ -32,11 +34,22 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.models.qwen3_5.kernels.gdn import config
 
 
-def granule_view(ref: jax.Ref, leading_shape: tuple[int, ...]) -> jax.Ref:
-    num_lanes = pltpu.get_tpu_info().num_lanes
+def granule_view(
+    ref: jax.Ref, leading_shape: tuple[int, ...], width: int | None = None
+) -> jax.Ref:
+    """View `ref` as uint32 granules of `width` words (default: one lane row).
+
+    The state refs below pass `_granule_width`; the experimental GDN PCP
+    kernel (`gdn_pcp_fused/pcp_wrapper.py`) uses the one-lane-row default.
+    Mosaic reshapes a VMEM ref only while its minor tiled dimension stays
+    put, so a state whose last axis is wider than one lane row (OLMo 3.5's
+    d_v = 512) must keep that axis as the granule width.
+    """
+    if width is None:
+        width = pltpu.get_tpu_info().num_lanes
     # jax's Ref stub lacks the bitcast that Pallas TPU refs have at runtime.
     # pyrefly: ignore[missing-attribute]
-    return ref.bitcast(jnp.uint32).reshape(*leading_shape, -1, 1, num_lanes)
+    return ref.bitcast(jnp.uint32).reshape(*leading_shape, -1, 1, width)
 
 
 @jax.tree_util.register_dataclass
@@ -281,15 +294,42 @@ class OutBufferedRef(BaseBufferedRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class _GranuleStateRef(BaseBufferedRef):
-    """Shared addressing of the per-sequence state refs below.
+    """Base class for copying per-sequence state between HBM and VMEM.
 
-    A state block is addressed in 512-byte granules (`granule_view`): one
-    unified-pool row holds both state regions, told apart by `offset`, and a
-    dense state tensor is the same view with `offset` 0.
+    Each state block is copied as a list of equal-size chunks ("granules")
+    instead of in its real tensor shape (see `granule_view`).
+
+    Two HBM storage modes:
+      * Unified pool: conv and recurrent state share one row. `offset` (in
+        granules) says where each region starts.
+      * Dense: conv and recurrent state are separate tensors; `offset` is 0.
     """
 
-    # HBM address offset.
+    # Where this state's region starts in a unified-pool row, in granules.
     offset: int = dataclasses.field(default=0, metadata=dict(static=True))
+
+    def _granule_width(self, ref: jax.Ref) -> int:
+        """Number of 32-bit words per DMA granule (see `granule_view`).
+
+        fp32 VMEM is tiled (8, 128), and Mosaic only reshapes a VMEM ref if
+        its last (lane) axis stays intact. That gives three cases:
+
+          * Unified pool: 128 words (one lane row). Region offsets are in lane
+            rows, and `ref` is the KV pool, not the state. The wrapper requires
+            d_v == 128 for the unified pool.
+          * Dense, last axis of exactly 128 words: one row per granule.
+          * Dense, last axis > 128 words: the whole row, since one row already
+            spans several tiles. This covers an fp32 recurrent state with
+            d_v > 128 (e.g. OLMo 3.5's 512) and the fp32 conv state of every
+            dense model, whose last axis is the conv width (q + k + v channels).
+            The wrapper rejects a bf16 recurrent state with d_v > 128.
+        """
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        if self.cfg.is_shared:
+            return num_lanes
+        if ref.shape[-1] > num_lanes:
+            return ref.shape[-1]
+        return num_lanes
 
     def _ckpt_state_idx(self, s_idx, ckpt):
         """Source block holding checkpoint `ckpt` of sequence `s_idx`.
@@ -327,8 +367,9 @@ class StateInBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2])
-        src_ref = granule_view(src_ref, src_ref.shape[:1])
+        width = self._granule_width(src_ref)
+        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
+        src_ref = granule_view(src_ref, src_ref.shape[:1], width)
         num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):
@@ -399,8 +440,9 @@ class StateOutBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2])
-        dst_ref = granule_view(dst_ref, dst_ref.shape[:1])
+        width = self._granule_width(dst_ref)
+        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
+        dst_ref = granule_view(dst_ref, dst_ref.shape[:1], width)
         num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):

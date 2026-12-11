@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Copied from src/vllm_torchtpu/kernels/gdn/v3/config.py at vllm-torchtpu main
-# 47f0d014a5458b5123be9efd1909f3e2f5658b3b, with its imports pointed at this copy.
-# It serves the Qwen3.5 MoE architectures only (gdn_kernel_wrapper in
-# layers/core/gdn_attention.py picks it); every other model keeps kernels/gdn/v3.
-# Changes to kernels/gdn/v3 are not picked up automatically.
+# 4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716, with its imports pointed at this copy.
+# It runs only for the Qwen3.5 MoE configurations that models/qwen3_5 turns it
+# on for (shared_features in models/qwen3_5/__init__.py); every other model
+# keeps kernels/gdn/v3. models/qwen3_5/README.md ("GDN kernel copy") says when
+# it is copied again, when its changes go back to kernels/gdn/v3 and when it is
+# deleted.
 # Changes from the source: none.
 
 import dataclasses
@@ -71,6 +73,10 @@ class GDNConfig:
     # KDA only, and must be negative. Selects the bounded gate form over the
     # unbounded one; see `fused_conv1d_gdn` for the two and their validation.
     gate_lower_bound: float | None = None
+    # KDA only. Multiplies the delta-rule step size: beta = beta_scale *
+    # sigmoid(b). 1.0 keeps beta in [0, 1]; OLMo 3.5's KDA trains with
+    # allow_neg_eigval, i.e. 2.0 and beta in [0, 2).
+    beta_scale: float = 1.0
     num_buffers: int = 2
     # Max tokens per speculative verify window (= num_speculative_tokens + 1),
     # which is also the number of state checkpoints kept per sequence. The
@@ -84,6 +90,19 @@ class GDNConfig:
     window_size: int = 1
     # Indicate the use of unified pool.
     is_shared: bool = False
+    # Number of vector lanes on the target TPU (128 on current chips).
+    num_lanes: int = 128
+    # Column width of the target TPU matrix unit (MXU).
+    mxu_column_size: int = 256
+
+    @property
+    def pair_v_heads(self) -> bool:
+        """Whether chunked state matmuls pair sibling V heads along MXU columns."""
+        return (
+            self.v_per_kq_head % 2 == 0
+            and self.v_head_dim % self.num_lanes == 0
+            and 2 * self.v_head_dim <= self.mxu_column_size
+        )
 
     @property
     def conv_hbm_offset(self) -> int:
@@ -159,7 +178,7 @@ class GDNConfig:
         # B = 16 // 3 = 5, which does not divide a 128-row chunk).
         # Chunk sizes are powers of two, so pick the largest power of two
         # that satisfies the budget instead of the exact quotient.
-        head_groups = pl.cdiv(self.num_v_heads, 8)
+        head_groups = pl.cdiv(self.num_v_heads, self.HEADS_PER_GROUP)
         if self.is_kda:
             for b in (16, 8, 4):
                 if head_groups * b * b <= 256:
@@ -204,6 +223,8 @@ class GDNConfig:
         suffix = f"_w{self.window_size}" if self.window_size > 1 else ""
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
+        if self.is_kda and self.beta_scale != 1.0:
+            suffix += "_beta_scaled"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
@@ -231,14 +252,47 @@ class GDNConfig:
     # wrapper sizes the tile against the same factor.
     DEFAULT_VMEM_FRACTION: ClassVar[float] = 0.80
     WINDOWED_VMEM_FRACTION: ClassVar[float] = 0.90
+    # 64 MiB TPU v7x VMEM capacity where dynamic tile timings were calibrated;
+    # capping heuristic sizing here prevents larger-VMEM chips from picking
+    # untimed tiles.
+    CALIBRATED_VMEM_CAPACITY_BYTES: ClassVar[int] = 64 * 1024 * 1024
+    # One TPU sublane group of 8 value heads; sizes triangular_block_size head
+    # groups and gates the KDA full-group prefill chunk cap.
+    HEADS_PER_GROUP: ClassVar[int] = 8
+    # Once n_v >= HEADS_PER_GROUP fills one sublane group, C = 64 saturates the
+    # KDA intra-chunk pipeline while C = 128 doubles per-token off-diagonal work.
+    MAX_KDA_FULL_GROUP_CHUNK: ClassVar[int] = 64
+    # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
+    # descriptors and register spills without reducing per-slot compute.
+    DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
+    MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
     @classmethod
-    def get_vmem_limit_bytes(cls, window_size: int = 1) -> int:
-        """Returns the VMEM limit for a kernel keeping window_size checkpoints."""
+    def get_vmem_limit_bytes(
+        cls,
+        window_size: int = 1,
+        vmem_capacity_bytes: int | None = None,
+    ) -> int:
+        """Return the VMEM limit for a kernel keeping window_size checkpoints."""
+        capacity = (
+            pltpu.get_tpu_info().vmem_capacity_bytes
+            if vmem_capacity_bytes is None
+            else vmem_capacity_bytes
+        )
         fraction = (
             cls.WINDOWED_VMEM_FRACTION if window_size > 1 else cls.DEFAULT_VMEM_FRACTION
         )
-        return int(fraction * pltpu.get_tpu_info().vmem_capacity_bytes)
+        return int(fraction * capacity)
+
+    @classmethod
+    def get_tiling_vmem_limit_bytes(cls, window_size: int = 1) -> int:
+        """Return heuristic VMEM budget capped at CALIBRATED_VMEM_CAPACITY_BYTES."""
+        return min(
+            cls.get_vmem_limit_bytes(window_size),
+            cls.get_vmem_limit_bytes(
+                window_size, vmem_capacity_bytes=cls.CALIBRATED_VMEM_CAPACITY_BYTES
+            ),
+        )
 
     def get_scratch_shape_dict(self) -> dict[str, Any]:
         conv_shape = (self.seq_tile_size, self.prev_kernel_size, 1, self.dim_size)

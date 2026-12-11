@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Copied from src/vllm_torchtpu/kernels/gdn/v3/metadata.py at vllm-torchtpu main
-# 47f0d014a5458b5123be9efd1909f3e2f5658b3b, with its imports pointed at this copy.
-# It serves the Qwen3.5 MoE architectures only (gdn_kernel_wrapper in
-# layers/core/gdn_attention.py picks it); every other model keeps kernels/gdn/v3.
-# Changes to kernels/gdn/v3 are not picked up automatically.
+# 4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716, with its imports pointed at this copy.
+# It runs only for the Qwen3.5 MoE configurations that models/qwen3_5 turns it
+# on for (shared_features in models/qwen3_5/__init__.py); every other model
+# keeps kernels/gdn/v3. models/qwen3_5/README.md ("GDN kernel copy") says when
+# it is copied again, when its changes go back to kernels/gdn/v3 and when it is
+# deleted.
 # Changes from the source: none.
 
 import jax
