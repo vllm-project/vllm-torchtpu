@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MKB WS5: the routed experts of one EP layer (layers 31-59) at decode, in-kernel, bitwise to the served path.
+
+Served (TPU_MOE_ROUTE_PREP + TPU_GMM_V2_DECODE_STREAM + TPU_MOE_DECODE_STREAM_ROW_MASK, rx2 + MOVES; code map
+levers/megakernel/ws5/served_ep_moe_map.md), from the routed ids / weights [T, K]:
+
+  moe_replica_moves (logical -> physical copy; XLA hit / load counts)  ->  moe_route_prep (perm / comb one-hots,
+  local group sizes)  ->  x = perm^T @ h (exact one-hot gather)  ->  gmm_decode_stream (+ row mask)
+  ->  where(mask, out, 0)  ->  routed = bf16(comb @ out)
+
+Here every Pallas step runs its served body (stage-style, scratch under pl.run_scoped) and the XLA steps are the
+same integer / exact one-hot math; the vector -> scalar hand-offs (hit / load counts, group sizes) go VMEM -> SMEM
+by DMA. The only op whose bits are not by construction is the combine contraction (one MXU pass over K = T * K
+rows, bf16 products of a one-hot weight; checked on TPU).
+
+routed(...) is called inside a parent kernel; routed_call(...) wraps it in its own pallas_call (tests, microbench).
+"""
+
+import dataclasses
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels import moe_replica_assign as rxa
+from vllm_torchtpu.kernels.megablox import gmm_decode_stream as gds
+from vllm_torchtpu.kernels.megablox import moe_route_prep as mrp
+
+BF16, F32, I32 = jnp.bfloat16, jnp.float32, jnp.int32
+_LANE = 128
+
+
+@dataclasses.dataclass(frozen=True)
+class EpGeom:
+    t: int            # tokens (rows of h)
+    topk: int
+    h: int            # hidden
+    f: int            # expert intermediate
+    num_experts: int  # logical experts (router width)
+    ep: int           # EP ranks
+    local: int        # native experts per rank
+    groups: int       # physical slots per rank (local + redundant)
+    num_moves: int    # (logical, physical) pairs in the moves table
+    chunk: int = 1536
+    slots: int = 3
+
+    @property
+    def rows(self):
+        return self.t * self.topk
+
+
+def stream_parts(g: EpGeom, interpret=False):
+    """gmm_decode_stream's body + scratch at the served call geometry (gmm_v2_mlp: lhs [rows, H] bf16, padded to
+    16 rows; max_group_size = T; out bf16; row mask)."""
+    m = pl.cdiv(g.rows, 16) * 16
+    sd = jax.ShapeDtypeStruct
+    fp4 = jnp.float4_e2m1fn
+    return gds.gmm_decode_stream_mlp(
+        sd((m, g.h), BF16), sd((g.groups, g.h, 2 * g.f), fp4), sd((g.groups, g.f, g.h), fp4),
+        sd((g.groups,), I32), sd((g.groups, g.h // 128, 1, 2 * g.f), F32), sd((g.groups, g.f // 128, 1, g.h), F32),
+        sd((1,), I32), fuse_act="swigluoai", out_dtype=BF16, chunk_rows=g.chunk, slots=g.slots,
+        max_group_size=g.t, row_mask=True, parts=True, interpret=interpret)
+
+
+def scratch_shapes(g: EpGeom, sparts):
+    """Parent scratch routed() takes (in order), besides the stream body's own (sparts['scratch'])."""
+    m = pl.cdiv(g.rows, 16) * 16
+    mp = pl.cdiv(g.rows, _LANE) * _LANE
+    return [
+        pltpu.VMEM((1, g.num_experts), I32),   # hit (vector)
+        pltpu.SMEM((1, g.num_experts), I32),   # hit (scalar)
+        pltpu.VMEM((1, _LANE), I32),           # load (vector, lanes < ep)
+        pltpu.SMEM((1, _LANE), I32),           # load (scalar)
+        pltpu.SMEM((g.ep,), I32),              # moves body's load scratch
+        pltpu.VMEM((g.rows, 1), I32),          # physical ids
+        pltpu.VMEM((g.t, g.rows), BF16),       # perm
+        pltpu.VMEM((g.t, g.rows), BF16),       # comb
+        pltpu.VMEM((1, g.groups), I32),        # group sizes (vector)
+        pltpu.SMEM((1, g.groups), I32),        # group sizes (scalar)
+        pltpu.SMEM((1,), I32),                 # group offset (0)
+        pltpu.VMEM((mp, 1), I32),              # route prep key scratch
+        pltpu.VMEM((mp, 1), F32),              # route prep weight scratch
+        pltpu.VMEM((m, g.h), BF16),            # gathered rows (stream lhs)
+        pltpu.VMEM((m, g.h), BF16),            # stream out
+        pltpu.VMEM((m, 1), I32),               # row mask
+        pltpu.SemaphoreType.DMA((3,)),
+    ]
+
+
+def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern):
+    """ids_v VMEM [rows, 1] i32 logical ids (token-major, -1 = none); w_v VMEM [rows, 1] f32 (bf16 values);
+    h_v VMEM [T, H] bf16; mv_s SMEM [2 * num_moves] i32; start_s SMEM [1] i32 (rank * groups); w1 / s1 / w2 / s2
+    this layer's expert weights (HBM refs, e.g. stack.at[l]); out_v VMEM [T, H] bf16 <- routed rows.
+    scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs."""
+    (hit_v, hit_s, load_v, load_s, ld_s, phys_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc, x_v, o_v, mask_v,
+     sem) = scr
+    e, rows = g.num_experts, g.rows
+    # 1. hit / load counts (served: one XLA fusion), to SMEM.
+    ids = ids_v[...]
+    lane_e = lax.broadcasted_iota(I32, (rows, e), 1)
+    hit = jnp.max(jnp.where(ids == lane_e, 1, 0), axis=0, keepdims=True)  # [1, e]
+    hit_v[...] = hit
+    lane_l = lax.broadcasted_iota(I32, (1, _LANE), 1)
+    load = jnp.zeros((1, _LANE), I32)
+    for r in range(g.ep):
+        load = jnp.where(lane_l == r, jnp.sum(hit[:, r * g.local:(r + 1) * g.local]), load)
+    load_v[...] = load
+    c0 = pltpu.make_async_copy(hit_v, hit_s, sem.at[0])
+    c1 = pltpu.make_async_copy(load_v, load_s, sem.at[1])
+    c0.start(); c1.start(); c0.wait(); c1.wait()
+    # 2. replica moves (served body).
+    rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, num_experts=e, ep=g.ep,
+                      local=g.local, slots=g.groups, k=g.num_moves)
+    # 3. route prep (served body).
+    mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
+    c2 = pltpu.make_async_copy(sz_v, sz_s, sem.at[2])
+    c2.start()
+    go_s[0] = 0
+    # 4. one-hot gather (served: einsum("tm,th->mh", perm, zero_non_finite(h)); one nonzero product per row).
+    hv = h_v[...]
+    hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
+    x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
+    m = x_v.shape[0]
+    if m > rows:
+        x_v[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, g.h), BF16)
+    x_v[pl.ds(0, rows), :] = x
+    c2.wait()
+    # 5. expert MLP (served body): gs, go, lhs, w1, s1, w2, s2, out, mask, *scratch.
+    skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *sscr)
+    # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
+    o = o_v[pl.ds(0, rows), :]
+    o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
+    out_v[...] = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
+
+
+def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False):
+    """routed() as its own pallas_call: ids [T, K] i32 logical, weights [T, K] bf16, h [T, H] bf16, moves
+    [2 * num_moves] i32, experts_start i32 scalar, per-layer expert weights. Returns routed [T, H] bf16."""
+    sp = stream_parts(g, interpret)
+    own = scratch_shapes(g, sp)
+    n_own = len(own)
+
+    def parent(mv_s, start_s, ids_v, w_v, h_v, w1r, s1r, w2r, s2r, out_v, *scr):
+        routed(ids_v, w_v, h_v, mv_s, start_s, w1r, s1r, w2r, s2r, out_v, scr[:n_own], scr[n_own:], g=g,
+               skern=sp["kern"])
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    anys = pl.BlockSpec(memory_space=pl.ANY)
+    extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    return pl.pallas_call(
+        parent, **extra,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2, grid=(1,), in_specs=[vmem, vmem, vmem, anys, anys, anys, anys],
+            out_specs=vmem, scratch_shapes=own + list(sp["scratch"])),
+        out_shape=jax.ShapeDtypeStruct((g.t, g.h), BF16),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=min(sp["vmem_bytes"] + (24 << 20), 60 << 20),
+                                             disable_bounds_checks=True),
+        name=f"mkb_ep_routed-t{g.t}",
+    )(moves.astype(I32), jnp.reshape(experts_start, (1,)).astype(I32),
+      ids.reshape(-1, 1).astype(I32), weights.reshape(-1, 1).astype(F32), h, w1, s1, w2, s2)
+
+
+def served_reference(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False):
+    """The served composition (the Pallas calls + XLA glue as fused_moe_gmm runs them at decode)."""
+    phys = rxa.replica_moves(ids, moves, num_experts=g.num_experts, ep=g.ep, local=g.local, slots=g.groups,
+                             interpret=interpret)
+    perm, comb, sizes = mrp.route_prep(phys, weights, experts_start, num_groups=g.groups, interpret=interpret)
+    hz = jnp.where(jnp.isfinite(h), h, jnp.zeros_like(h))
+    x = jnp.einsum("tm,th->mh", perm, hz)
+    m = pl.cdiv(g.rows, 16) * 16
+    xp = jnp.pad(x, ((0, m - g.rows), (0, 0)))
+    out, mask = gds.gmm_decode_stream_mlp(
+        xp, w1, w2, sizes, s1, s2, jnp.zeros((1,), I32), fuse_act="swigluoai", out_dtype=BF16,
+        chunk_rows=g.chunk, slots=g.slots, max_group_size=g.t, row_mask=True, interpret=interpret)
+    out, mask = out[:g.rows], mask[:g.rows]
+    out = jnp.where(mask != 0, out, 0)
+    return (comb @ out).astype(BF16)

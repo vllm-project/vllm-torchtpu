@@ -691,6 +691,7 @@ def gmm_decode_stream_mlp(
     zero_tail: bool = False,
     row_mask: bool = False,
     layer: jax.Array | int | None = None,
+    parts: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """With layer (see gmm_v2.gmm_v2), rhs1/rhs2 and their (float32) scales are
     stacked over layers and the kernel DMAs layer `layer` in place. With zero_tail, every out row past the expert-sorted prefix
@@ -730,6 +731,30 @@ def gmm_decode_stream_mlp(
         w_load=w_load,
         row_mask=row_mask,
     )
+    scratch = [
+        pltpu.VMEM((3, k1 // chunk_rows, mcap, chunk_rows), lhs.dtype),
+        pltpu.VMEM((2, mcap, n), jnp.float32),
+        pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
+        pltpu.VMEM((_SUB, n), out_dtype),
+        pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
+        pltpu.VMEM((slots, chunk_rows // qb, n), jnp.float32),
+        pltpu.SMEM((3, max_ent), jnp.int32),
+        pltpu.SMEM((3,), jnp.int32),
+        pltpu.SemaphoreType.DMA((slots, 2)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+        *(
+            [pltpu.VMEM((_SUB, n), out_dtype), pltpu.SemaphoreType.DMA((1,))]
+            if zero_tail
+            else []
+        ),
+    ]
+    if parts:
+        # For a parent kernel (kernels/experimental/mkb): kern(gs, go, lhs, w1, s1, w2, s2, out[, mask], *scratch);
+        # lhs / out may be VMEM refs (the body moves them by DMA), the weights per-layer refs (stack.at[l]).
+        if stacked:
+            raise ValueError("parts= hands the body to a parent that indexes the stacks itself")
+        return dict(kern=kernel, scratch=tuple(scratch), vmem_bytes=need)
     prefetch = (group_sizes, group_offset)
     if stacked:
         # inputs after the prefetch: lhs, w1, s1, w2, s2
@@ -755,24 +780,7 @@ def gmm_decode_stream_mlp(
             out_specs=(
                 (hbm, pl.BlockSpec(memory_space=pltpu.VMEM)) if row_mask else hbm
             ),
-            scratch_shapes=[
-                pltpu.VMEM((3, k1 // chunk_rows, mcap, chunk_rows), lhs.dtype),
-                pltpu.VMEM((2, mcap, n), jnp.float32),
-                pltpu.VMEM((2, mcap + _SUB, n), out_dtype),
-                pltpu.VMEM((_SUB, n), out_dtype),
-                pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
-                pltpu.VMEM((slots, chunk_rows // qb, n), jnp.float32),
-                pltpu.SMEM((3, max_ent), jnp.int32),
-                pltpu.SMEM((3,), jnp.int32),
-                pltpu.SemaphoreType.DMA((slots, 2)),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((2,)),
-                *(
-                    [pltpu.VMEM((_SUB, n), out_dtype), pltpu.SemaphoreType.DMA((1,))]
-                    if zero_tail
-                    else []
-                ),
-            ],
+            scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit,

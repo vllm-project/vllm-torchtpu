@@ -209,12 +209,18 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
-            rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6):
+            rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
         rest = rest[4:]
-    (recv1, red1, y1, recv2, red2, part, xn_v, g_v, gcol_v, acc, wv, sv, hl_v, hit_s, nh_s, *rest) = rest
+    if routed is None:
+        (recv1, red1, y1, recv2, red2, part, xn_v, g_v, gcol_v, acc, wv, sv, hl_v, hit_s, nh_s, *rest) = rest
+    else:
+        # routed (EP layers, kernels/experimental/mkb/ep_routed): step 5 is routed(ids [mp * topk, 1] i32,
+        # weights [mp * topk, 1] f32, xn_v, part); no TP-dense expert stream, so none of its scratch.
+        assert not bd2 and not probe and not debug, "routed: no bd2 / probe / debug"
+        (recv1, red1, y1, recv2, red2, part, xn_v, g_v, *rest) = rest
     if bd2:
         xbd, hbd, *rest = rest
     if hier:
@@ -507,7 +513,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
         cur = jnp.where(choice > _NEG, choice, _NEG)
         masked = jnp.finfo(F32).min
-        picks, vals = [], []
+        picks, vals, idxs = [], [], []
         for _ in range(topk):
             m = jnp.max(cur, axis=1, keepdims=True)
             if mutate == "tie_high":
@@ -515,6 +521,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             else:
                 idx = jnp.min(jnp.where(cur == m, lane, e - 1), axis=1, keepdims=True)
             pick = lane == idx
+            idxs.append(idx)
             vals.append(jnp.max(jnp.where(pick, scores, -jnp.inf), axis=1, keepdims=True))
             picks.append(pick)
             cur = jnp.where(pick, masked, cur)
@@ -525,49 +532,53 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         scale = 1.0 if mutate == "no_scale" else routed_scale
         rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
         g = jnp.zeros((mp, e), F32)
+        wks = []
         for pick, v in zip(picks, vals):
             w = (v / tot * scale).astype(BF16).astype(F32) * rowmask
+            wks.append(w)
             g = jnp.where(pick, w, g)
         g_v[...] = g
-        # Hit experts in ascending id order (moe_tp_dense.tp_dense_routed's stable argsort of the hit mask).
-        hitrow = jnp.max(jnp.where(g != 0.0, 1, 0), axis=0, keepdims=True)  # [1, e] int32
-        sub_e = lax.broadcasted_iota(jnp.int32, (e, e), 0)
-        lane_e = lax.broadcasted_iota(jnp.int32, (e, e), 1)
-        cnt_col = jnp.sum(jnp.where(lane_e <= sub_e, hitrow, 0), axis=1, keepdims=True)  # [e, 1] inclusive count
-        hitlist = jnp.sum(jnp.where(cnt_col <= lane_e, 1, 0), axis=0, keepdims=True)  # [1, e]: k-th hit expert
-        # The whole list to SMEM by one DMA, landing under the shared expert; only the first slots - 1 ids and the
-        # count cross from the vector unit to the scalar core directly.
-    hl_v[...] = hitlist
-    hl_cp = pltpu.make_async_copy(hl_v, hit_s, hsem.at[0])
-    hl_cp.start()
-    nh_s[0] = 0 if "stream_off" in probe else jnp.sum(hitrow)
-    nh = nh_s[0]
-    klane = lax.broadcasted_iota(jnp.int32, (1, e), 1)
-    elane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
+        if routed is None:
+            # Hit experts in ascending id order (moe_tp_dense.tp_dense_routed's stable argsort of the hit mask).
+            hitrow = jnp.max(jnp.where(g != 0.0, 1, 0), axis=0, keepdims=True)  # [1, e] int32
+            sub_e = lax.broadcasted_iota(jnp.int32, (e, e), 0)
+            lane_e = lax.broadcasted_iota(jnp.int32, (e, e), 1)
+            cnt_col = jnp.sum(jnp.where(lane_e <= sub_e, hitrow, 0), axis=1, keepdims=True)  # [e, 1] inclusive count
+            hitlist = jnp.sum(jnp.where(cnt_col <= lane_e, 1, 0), axis=0, keepdims=True)  # [1, e]: k-th hit expert
+            # The whole list to SMEM by one DMA, landing under the shared expert; only the first slots - 1 ids and the
+            # count cross from the vector unit to the scalar core directly.
+    if routed is None:
+        hl_v[...] = hitlist
+        hl_cp = pltpu.make_async_copy(hl_v, hit_s, hsem.at[0])
+        hl_cp.start()
+        nh_s[0] = 0 if "stream_off" in probe else jnp.sum(hitrow)
+        nh = nh_s[0]
+        klane = lax.broadcasted_iota(jnp.int32, (1, e), 1)
+        elane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
 
-    rows_w = wv.shape[1]
-    wq = rows_w // wsplit
+        rows_w = wv.shape[1]
+        wq = rows_w // wsplit
 
-    def copies(slot, ex):
-        if wsplit == 1:
-            ws = [pltpu.make_async_copy(w_hbm.at[ex], wv.at[slot], esem.at[slot, 0])]
-        else:  # wsplit row slices of the record, one descriptor each on the same semaphore
-            ws = [pltpu.make_async_copy(w_hbm.at[ex, pl.ds(j * wq, wq)], wv.at[slot, pl.ds(j * wq, wq)],
-                                        esem.at[slot, 0]) for j in range(wsplit)]
-        return (*ws, pltpu.make_async_copy(s_hbm.at[ex], sv.at[slot], esem.at[slot, 1]))
+        def copies(slot, ex):
+            if wsplit == 1:
+                ws = [pltpu.make_async_copy(w_hbm.at[ex], wv.at[slot], esem.at[slot, 0])]
+            else:  # wsplit row slices of the record, one descriptor each on the same semaphore
+                ws = [pltpu.make_async_copy(w_hbm.at[ex, pl.ds(j * wq, wq)], wv.at[slot, pl.ds(j * wq, wq)],
+                                            esem.at[slot, 0]) for j in range(wsplit)]
+            return (*ws, pltpu.make_async_copy(s_hbm.at[ex], sv.at[slot], esem.at[slot, 1]))
 
-    def issue(slot, ex):
-        for c in copies(slot, ex):
-            c.start()
-        # The expert's routing-weight column, taken once here (slots - 1 experts ahead of its use, under its
-        # weight DMA) instead of a lane select inside the expert body. Stored lane-broadcast.
-        col = jnp.sum(jnp.where(elane == ex, g_v[...], 0.0), axis=1, keepdims=True)
-        gcol_v[slot] = jnp.broadcast_to(col, (mp, 128))
+        def issue(slot, ex):
+            for c in copies(slot, ex):
+                c.start()
+            # The expert's routing-weight column, taken once here (slots - 1 experts ahead of its use, under its
+            # weight DMA) instead of a lane select inside the expert body. Stored lane-broadcast.
+            col = jnp.sum(jnp.where(elane == ex, g_v[...], 0.0), axis=1, keepdims=True)
+            gcol_v[slot] = jnp.broadcast_to(col, (mp, 128))
 
-    for i in range(slots - 1):
-        @pl.when(i < nh)
-        def _():
-            issue(i, jnp.sum(jnp.where(klane == i, hitlist, 0)))
+        for i in range(slots - 1):
+            @pl.when(i < nh)
+            def _():
+                issue(i, jnp.sum(jnp.where(klane == i, hitlist, 0)))
 
     # 4. shared expert (under the first expert DMAs).
     if wdma:
@@ -605,56 +616,73 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     if debug:
         dbg_sh[...] = part[...]
 
-    # 5. routed experts on the TP slices (tp_dense_moe_packed body, column-tiled).
-    acc[...] = jnp.zeros_like(acc)
-    if bd2:
-        xbd[...] = jnp.zeros_like(xbd)
-        hbd[...] = jnp.zeros_like(hbd)
-        for q in range(k // QB // 2):
-            for i in range(2):
-                c0 = (2 * q + i) * QB
-                xbd[q, i * mp:(i + 1) * mp, i * QB:(i + 1) * QB] = xn[:, c0:c0 + QB]
-    hl_cp.wait()
-    nkb = fs // QB
-
-    def body(t, slot):
-        # slot = t % slots, carried (a scalar divide per use was on the loop head's critical path).
-        ahead = jnp.where(slot == 0, slots - 1, slot - 1)  # (t + slots - 1) % slots
-
-        @pl.when(t + slots - 1 < nh)
-        def _():
-            issue(ahead, hit_s[0, t + slots - 1])
-        for c in copies(slot, hit_s[0, t]):
-            c.wait()
-        nxt = jnp.where(slot == slots - 1, 0, slot + 1)
-        if "loop_off" in probe:
-            return nxt
-        w = wv.at[slot]
-        s = sv.at[slot]
-        gg = _expert_tiles(lambda kb: xn_v[:, kb * QB:(kb + 1) * QB], w, s, k // QB, 0, 0, mp, f2,
-                           (lambda q: xbd[q]) if bd2 else None, k // QB // 2)
-        hh = _act(gg, fs, act)
-        if mutate == "gcol_stale":
-            gcol = gcol_v[nxt][:, 0:1]
-        else:
-            gcol = gcol_v[slot][:, 0:1]
-        hh = (hh * gcol).astype(BF16)
+    if routed is not None:
+        # 5'. EP routed experts: the routes token-major as [mp * topk, 1] columns (route t * topk + j = pick j of
+        # token t, the router_topk_values order), by one-hot bf16 matmuls: ids < 256 and the weights are bf16
+        # values, one nonzero product per output, so exact.
+        rows = mp * topk
+        r_i = lax.broadcasted_iota(jnp.int32, (rows, mp), 0)
+        t_i = lax.broadcasted_iota(jnp.int32, (rows, mp), 1)
+        tok = r_i // topk
+        ids_col = jnp.zeros((rows, 1), F32)
+        w_col = jnp.zeros((rows, 1), F32)
+        for j in range(topk):
+            sel = ((tok == t_i) & (r_i - tok * topk == j)).astype(BF16)
+            ids_col = ids_col + jnp.dot(sel, idxs[j].astype(BF16), preferred_element_type=F32)
+            w_col = w_col + jnp.dot(sel, wks[j].astype(BF16), preferred_element_type=F32)
+        ids_col = ids_col.astype(jnp.int32)
+        routed(ids_col, w_col, xn_v, part)
+    else:
+        # 5. routed experts on the TP slices (tp_dense_moe_packed body, column-tiled).
+        acc[...] = jnp.zeros_like(acc)
         if bd2:
-            hbd[0:mp, 0:QB] = hh[:, 0:QB]
-            hbd[mp:2 * mp, QB:2 * QB] = hh[:, QB:2 * QB]
-        for j in range(nch):
-            pp = _expert_tiles(lambda kb: hh[:, kb * QB:(kb + 1) * QB], w, s, nkb, k + j * fs, k // QB + j * nkb,
-                               mp, f2, (lambda q: hbd[...]) if bd2 else None, 1)
-            acc[:, j * f2:(j + 1) * f2] += pp
-        return nxt
+            xbd[...] = jnp.zeros_like(xbd)
+            hbd[...] = jnp.zeros_like(hbd)
+            for q in range(k // QB // 2):
+                for i in range(2):
+                    c0 = (2 * q + i) * QB
+                    xbd[q, i * mp:(i + 1) * mp, i * QB:(i + 1) * QB] = xn[:, c0:c0 + QB]
+        hl_cp.wait()
+        nkb = fs // QB
 
-    lax.fori_loop(0, nh, body, jnp.int32(0))
-    routed = acc[...].astype(BF16)
-    part[...] = (part[...].astype(F32) + routed.astype(F32)).astype(BF16)
-    if debug:
-        dbg_xn[...] = xn
-        dbg_g[...] = g
-        dbg_rt[...] = routed
+        def body(t, slot):
+            # slot = t % slots, carried (a scalar divide per use was on the loop head's critical path).
+            ahead = jnp.where(slot == 0, slots - 1, slot - 1)  # (t + slots - 1) % slots
+
+            @pl.when(t + slots - 1 < nh)
+            def _():
+                issue(ahead, hit_s[0, t + slots - 1])
+            for c in copies(slot, hit_s[0, t]):
+                c.wait()
+            nxt = jnp.where(slot == slots - 1, 0, slot + 1)
+            if "loop_off" in probe:
+                return nxt
+            w = wv.at[slot]
+            s = sv.at[slot]
+            gg = _expert_tiles(lambda kb: xn_v[:, kb * QB:(kb + 1) * QB], w, s, k // QB, 0, 0, mp, f2,
+                               (lambda q: xbd[q]) if bd2 else None, k // QB // 2)
+            hh = _act(gg, fs, act)
+            if mutate == "gcol_stale":
+                gcol = gcol_v[nxt][:, 0:1]
+            else:
+                gcol = gcol_v[slot][:, 0:1]
+            hh = (hh * gcol).astype(BF16)
+            if bd2:
+                hbd[0:mp, 0:QB] = hh[:, 0:QB]
+                hbd[mp:2 * mp, QB:2 * QB] = hh[:, QB:2 * QB]
+            for j in range(nch):
+                pp = _expert_tiles(lambda kb: hh[:, kb * QB:(kb + 1) * QB], w, s, nkb, k + j * fs, k // QB + j * nkb,
+                                   mp, f2, (lambda q: hbd[...]) if bd2 else None, 1)
+                acc[:, j * f2:(j + 1) * f2] += pp
+            return nxt
+
+        lax.fori_loop(0, nh, body, jnp.int32(0))
+        routed = acc[...].astype(BF16)
+        part[...] = (part[...].astype(F32) + routed.astype(F32)).astype(BF16)
+        if debug:
+            dbg_xn[...] = xn
+            dbg_g[...] = g
+            dbg_rt[...] = routed
 
     # 6. all-reduce of shared + routed into the output.
     if qkvn is None:
@@ -759,11 +787,14 @@ def _kernel_qkvn(rank_ref, tab_ref, *refs, **kw):
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
-           wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False):
+           wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None):
     """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
     megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped.
     stacked: tw / ts are [L, ...] stacks and the call takes the layer as its LAST scalar-prefetch operand; the body
-    sees tw.at[layer] / ts.at[layer] (kernels/stacked.layer_kernel), the arithmetic is unchanged."""
+    sees tw.at[layer] / ts.at[layer] (kernels/stacked.layer_kernel), the arithmetic is unchanged.
+    routed (parts only): a callable that replaces step 5 (EP layers; see _kernel): the TP-dense expert operands
+    (tw, ts) are passed as None and their scratch is not allocated."""
+    assert routed is None or (parts and not bd2 and not debug and layers == 1), "routed: parts, no bd2 / debug"
     fs = f2 // 2
     assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
     qkvn = nq > 0
@@ -780,7 +811,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
         hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis,
         wdma_at=wdma_at,
-        **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps} if qkvn else {}))
+        **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps} if qkvn else {}),
+        **({"routed": routed} if routed is not None else {}))
     if qkvn:
         kern = functools.partial(_kernel_qkvn, **kern.keywords)
     outs = [jax.ShapeDtypeStruct((mp, nq) if qkvn else (mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
@@ -799,14 +831,17 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         pltpu.VMEM((n, mp, cw), BF16), pltpu.VMEM((mp, cw), BF16), pltpu.VMEM((mp, h), BF16),  # AR2 (+ src)
         pltpu.VMEM((mp, h), BF16),  # normed rows
         pltpu.VMEM((mp, e), F32),  # routing table
-        pltpu.VMEM((slots, mp, 128), F32),  # routing-weight column per expert slot (lane-broadcast)
-        pltpu.VMEM((mp, h), F32),  # routed accumulator
-        pltpu.VMEM((slots, rows, f2), w_dtype),
-        pltpu.VMEM((slots, srows, f2), F32),
-        pltpu.VMEM((1, e), jnp.int32),  # hit list, staged for the SMEM DMA
-        pltpu.SMEM((1, e), jnp.int32),
-        pltpu.SMEM((1,), jnp.int32),
     ]
+    if routed is None:  # the TP-dense expert stream's
+        scratch += [
+            pltpu.VMEM((slots, mp, 128), F32),  # routing-weight column per expert slot (lane-broadcast)
+            pltpu.VMEM((mp, h), F32),  # routed accumulator
+            pltpu.VMEM((slots, rows, f2), w_dtype),
+            pltpu.VMEM((slots, srows, f2), F32),
+            pltpu.VMEM((1, e), jnp.int32),  # hit list, staged for the SMEM DMA
+            pltpu.SMEM((1, e), jnp.int32),
+            pltpu.SMEM((1,), jnp.int32),
+        ]
     if bd2:
         scratch += [pltpu.VMEM((k // QB // 2, 2 * mp, 2 * QB), BF16), pltpu.VMEM((2 * mp, 2 * QB), BF16)]
     if hier:
@@ -826,6 +861,9 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     # left XLA no room to prefetch the next layer's weights under this call (chain HLO: serialized copies).
     used = vmem_bytes(mp, h, e, n, is2, rows, srows, f2, slots, bd2, gate_dtype, w_dtype, sw_dtype, weights=wdma,
                       hier=bool(hier))
+    if routed is not None:
+        used -= (_nbytes((slots, mp, 128), F32) + _nbytes((mp, h), F32) + _nbytes((slots, rows, f2), w_dtype)
+                 + _nbytes((slots, srows, f2), F32))
     used += ((ar_shot & 1) + (ar_shot >> 1 & 1)) * _nbytes((n, mp, h), BF16)
     used += _nbytes((e, h), BF16) if gate_pre else 0
     used += (layers - 1) * (4 * _nbytes((mp, h), BF16) + 2 * _nbytes((mp, h), BF16))  # x2 scratch + 2nd inputs
