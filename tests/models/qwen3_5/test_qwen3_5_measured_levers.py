@@ -61,7 +61,6 @@ def _mains_default(monkeypatch):
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
     # The few-token kernel's armed cap and the grouped path's routed-ids
     # switch it sets; both start unarmed and are restored after each test.
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
     monkeypatch.setattr(scores, "_LAYERS", [])
     monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
     monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})

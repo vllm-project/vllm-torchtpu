@@ -36,6 +36,7 @@ requiring Dynamo shape-variant retraces.
 
 from __future__ import annotations
 
+import functools
 from collections import Counter
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -64,6 +65,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     GmmFp8MoeSchedule,
     _get_topk_weights_dtype,
+    armed_lowtok_max_tokens,
     fused_moe_func,
     gmm_fp8_moe_schedule,
     lowtok_row_cap,
@@ -99,14 +101,38 @@ def _struct(t: torch.Tensor | None) -> jax.ShapeDtypeStruct | None:
     return None if t is None else jax.ShapeDtypeStruct(t.shape, _jax_dtype(t.dtype))
 
 
-# The cap this process armed the kernel with (0: not armed), for the JAX op
-# body, which is traced after the weights load.
-_ARMED_MAX_TOKENS = 0
-
-
 def armed_max_tokens() -> int:
     """The row cap the kernel is armed with in this process, 0 if it is not."""
-    return _ARMED_MAX_TOKENS
+    return armed_lowtok_max_tokens()
+
+
+class OpStatics(NamedTuple):
+    """What a scores op's body runs by, read when the op is built and bound
+    into it: the armed row cap, the grouped fallback's router
+    (TPU_MOE_ROUTER_TOPK), its SparseCore, padded-token and one-hot options
+    (fused_moe_func's) and its grouped matmul schedule."""
+
+    max_tokens: int
+    router: str
+    use_sparse_core: bool
+    skip_padded_tokens: bool
+    onehot_moe_permute_threshold: int
+    gmm_rhs_stream: bool
+    gmm_tuned_fp8_moe: bool
+
+
+def op_statics() -> OpStatics:
+    """This process's OpStatics, read now."""
+    gmm = gmm_fp8_moe_schedule()
+    return OpStatics(
+        max_tokens=armed_lowtok_max_tokens(),
+        router=envs.TPU_MOE_ROUTER_TOPK,
+        use_sparse_core=envs.USE_MOE_SPARSE_CORE,
+        skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
+        gmm_rhs_stream=gmm.rhs_stream,
+        gmm_tuned_fp8_moe=gmm.tuned_fp8_moe,
+    )
 
 
 def _copy_placement(layer: RoutedExperts) -> expert_placement.Placement | None:
@@ -282,17 +308,21 @@ def _moe_scores_fn(
     owned: int = 64,
     has_copies: bool = False,
     num_primary_experts: int | None = None,
-    gmm_rhs_stream: bool = False,
-    gmm_tuned_fp8_moe: bool = False,
+    max_tokens: int,
+    router: str,
+    use_sparse_core: bool,
+    skip_padded_tokens: bool,
+    onehot_moe_permute_threshold: int,
+    gmm_rhs_stream: bool,
+    gmm_tuned_fp8_moe: bool,
 ) -> jax.Array:
-    """The scores op's body. Above the row cap the grouped fallback bounds the
-    layer's local slots at ``owned`` for the copy-aware op, else at
-    ``num_primary_experts`` (``expert_placement.primary_experts``), and runs
-    the grouped matmul schedule ``gmm_rhs_stream`` and ``gmm_tuned_fp8_moe``
-    (fused_moe_func's). The kernel's routing weights take fused_moe_gmm's
-    top-k weight dtype (float32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32, else x's
-    dtype), the rule fused_moe_func applies to its top-k weights."""
-    if x.shape[0] <= _ARMED_MAX_TOKENS:
+    """The scores op's body; the keywords from ``max_tokens`` on are an
+    OpStatics. Above the row cap the grouped fallback bounds the layer's local
+    slots at ``owned`` for the copy-aware op, else at ``num_primary_experts``
+    (``expert_placement.primary_experts``). The kernel's routing weights take
+    fused_moe_gmm's top-k weight dtype, the rule fused_moe_func applies to its
+    own."""
+    if x.shape[0] <= max_tokens:
         topk_weights_dtype = _get_topk_weights_dtype(x.dtype)
         if has_copies:
             return moe_lowtok(
@@ -327,7 +357,7 @@ def _moe_scores_fn(
             topk_weights_dtype=topk_weights_dtype,
         )
     logits_f32 = scores.astype(jnp.float32)
-    if envs.TPU_MOE_ROUTER_TOPK == "rowmax":
+    if router == "rowmax":
         topk_logits, topk_ids = router_topk(logits_f32, topk)
     else:
         topk_logits, topk_ids = jax.lax.top_k(logits_f32, topk)
@@ -347,10 +377,10 @@ def _moe_scores_fn(
         topk=topk,
         activation="silu",
         use_ep=True,
-        use_sparse_core=envs.USE_MOE_SPARSE_CORE,
-        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=None,
-        skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
+        skip_padded_tokens=skip_padded_tokens,
         num_primary_experts=owned if has_copies else num_primary_experts,
         gmm_rhs_stream=gmm_rhs_stream,
         gmm_tuned_fp8_moe=gmm_tuned_fp8_moe,
@@ -365,14 +395,24 @@ def gmm_op_name_suffix(gmm: GmmFp8MoeSchedule) -> str:
     return f"_gmm{int(gmm.rhs_stream)}{int(gmm.tuned_fp8_moe)}"
 
 
+def _gmm(statics: OpStatics) -> GmmFp8MoeSchedule:
+    return GmmFp8MoeSchedule(statics.gmm_rhs_stream, statics.gmm_tuned_fp8_moe)
+
+
 def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.CustomOpDef:
-    # The grouped matmul schedule set at load is baked into the op's grouped
-    # fallback, so it is part of the key, as in the fused MoE op's cache.
-    gmm = gmm_fp8_moe_schedule()
-    key = (topk, num_primary_experts, gmm)
+    # The statics read at load are bound into the op's body, so they are part
+    # of the key, as in the fused MoE op's cache.
+    statics = op_statics()
+    key = (topk, num_primary_experts, statics)
     op = _OPS.get(key)
     if op is not None:
         return op
+    body = functools.partial(
+        _moe_scores_fn,
+        topk=topk,
+        num_primary_experts=num_primary_experts,
+        **statics._asdict(),
+    )
 
     # Operands follow the grouped path's order so both sides of the row-count
     # fork lift the layer's buffers in the same order.
@@ -385,24 +425,12 @@ def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.Custo
         w2_scale: jax.Array,
         experts_start: jax.Array,
     ) -> jax.Array:
-        return _moe_scores_fn(
-            x,
-            scores,
-            w13,
-            w2,
-            w13_scale,
-            w2_scale,
-            experts_start,
-            topk=topk,
-            num_primary_experts=num_primary_experts,
-            gmm_rhs_stream=gmm.rhs_stream,
-            gmm_tuned_fp8_moe=gmm.tuned_fp8_moe,
-        )
+        return body(x, scores, w13, w2, w13_scale, w2_scale, experts_start)
 
     name = f"pallas::moe_lowtok_scores_k{topk}"
     if num_primary_experts is not None:
         name += f"_p{num_primary_experts}"
-    op = jax_op(name + gmm_op_name_suffix(gmm), moe)
+    op = jax_op(name + gmm_op_name_suffix(_gmm(statics)), moe)
 
     def _fake(x, *_args):
         return torch.empty_like(x)
@@ -413,11 +441,19 @@ def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.Custo
 
 
 def _build_copies_op(topk: int, ranks: int, owned: int) -> torch.library.CustomOpDef:
-    gmm = gmm_fp8_moe_schedule()
-    key = (topk, ranks, owned, gmm)
+    statics = op_statics()
+    key = (topk, ranks, owned, statics)
     op = _OPS.get(key)
     if op is not None:
         return op
+    body = functools.partial(
+        _moe_scores_fn,
+        topk=topk,
+        ranks=ranks,
+        owned=owned,
+        has_copies=True,
+        **statics._asdict(),
+    )
 
     def moe(
         x: jax.Array,
@@ -432,7 +468,7 @@ def _build_copies_op(topk: int, ranks: int, owned: int) -> torch.library.CustomO
         copy: jax.Array,
         hot1h: jax.Array,
     ) -> jax.Array:
-        return _moe_scores_fn(
+        return body(
             x,
             scores,
             w13,
@@ -444,16 +480,10 @@ def _build_copies_op(topk: int, ranks: int, owned: int) -> torch.library.CustomO
             prim,
             copy,
             hot1h,
-            topk=topk,
-            ranks=ranks,
-            owned=owned,
-            has_copies=True,
-            gmm_rhs_stream=gmm.rhs_stream,
-            gmm_tuned_fp8_moe=gmm.tuned_fp8_moe,
         )
 
     name = f"pallas::moe_lowtok_scores_copies_k{topk}_r{ranks}_o{owned}"
-    op = jax_op(name + gmm_op_name_suffix(gmm), moe)
+    op = jax_op(name + gmm_op_name_suffix(_gmm(statics)), moe)
 
     def _fake(x, *_args):
         return torch.empty_like(x)
@@ -470,7 +500,6 @@ def prebuild(
     scores op if routing moves into the kernel. log_summary() reports once all
     MoE layers, draft included, are loaded.
     """
-    global _ARMED_MAX_TOKENS
     # Every layer the FP8 method loads carries the flag, so its forward reads
     # it directly; only the copy-table install below turns it on.
     cast("TpuRoutedExperts", layer)._lowtok_has_copies = False
@@ -493,12 +522,12 @@ def prebuild(
             gap,
         )
         return None
-    if _ARMED_MAX_TOKENS not in (0, cap):
+    armed = armed_lowtok_max_tokens()
+    if armed not in (0, cap):
         raise ValueError(
-            f"moe_lowtok: MoE layers of one model have row caps {_ARMED_MAX_TOKENS} "
+            f"moe_lowtok: MoE layers of one model have row caps {armed} "
             f"and {cap}; one expert-parallel size per process is supported"
         )
-    _ARMED_MAX_TOKENS = cap
     set_lowtok_max_tokens(cap)
     unsupported = _unsupported_reason(layer, activation)
     routing = None
@@ -580,7 +609,7 @@ def log_summary() -> None:
         armed["scores"],
         armed["ids"],
         reasons,
-        _ARMED_MAX_TOKENS,
+        armed_lowtok_max_tokens(),
     )
 
 

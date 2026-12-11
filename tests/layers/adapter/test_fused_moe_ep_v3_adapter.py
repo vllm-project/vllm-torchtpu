@@ -841,9 +841,8 @@ def qwen3_5_397b_v3_sp(armed, groups, monkeypatch):
     _setenv(monkeypatch, "MOE_FUSED_EP_KERNEL_IMPL", "v3")
     _setenv(monkeypatch, "TPU_MOE_SEQUENCE_PARALLEL", "1")
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
-    monkeypatch.setattr(moe_lowtok_scores, "_ARMED_MAX_TOKENS", 0)
+    monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
     monkeypatch.setattr(moe_lowtok_scores, "_LAYERS", [])
-    monkeypatch.setattr(moe_lowtok_scores, "set_lowtok_max_tokens", lambda cap: None)
     # The few-token kernel's own layer checks are not what this is about: the
     # cap is armed before them.
     monkeypatch.setattr(
