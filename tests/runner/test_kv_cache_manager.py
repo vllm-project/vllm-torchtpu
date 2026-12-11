@@ -1619,6 +1619,13 @@ class TestKVCacheManager:
         assert tuple(self.runner._kv_cache_bundle.shape) == expected_bundle_shape
         assert self.runner._kv_cache_bundle.dtype == torch.bfloat16
 
+        # Each layer's impl binds the bundle once, at its own layer index.
+        for idx, name in enumerate(layer_names):
+            bind = stub_layers[name].impl.bind_block_major_bundle
+            bind.assert_called_once()
+            assert bind.call_args.args[0] == idx
+            assert bind.call_args.args[2] is stub_layers[name]
+
         # Verify that bound per-layer views alias the underlying bundle storage via
         # strided slices.
         created = mock_bind.call_args[0][0]
