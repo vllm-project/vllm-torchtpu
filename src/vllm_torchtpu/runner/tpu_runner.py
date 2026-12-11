@@ -646,6 +646,34 @@ def _padded_substitution_indices(
     return indices
 
 
+def _async_verify_logits_lengths(runner: Any, limit: int | None = None) -> list[int]:
+    """The token buckets, up to `limit` and to the padded
+    `max_num_reqs * (K + 1)`, that an async drafter's verify chunk can give
+    as its logits length (`_spec_verify_bucket_reachable` for some request
+    bucket). Empty without an async drafter and under prefill-only MTP,
+    which never verifies."""
+    if not runner._is_async_drafter or runner._mtp_prefill_only:
+        return []
+    assert runner.speculative_config is not None
+    k = runner.speculative_config.num_speculative_tokens
+    paddings = runner.num_tokens_paddings
+    top = _get_padded_token_len(
+        paddings, min(runner.max_num_reqs * (k + 1), paddings[-1])
+    )
+    if limit is not None:
+        top = min(top, limit)
+    lengths: list[int] = []
+    for length in paddings:
+        if length > top:
+            break
+        if any(
+            runner._spec_verify_bucket_reachable(length, num_reqs)
+            for num_reqs in runner.num_reqs_paddings
+        ):
+            lengths.append(length)
+    return lengths
+
+
 def _rejected_count_indices(
     cache: BoundedCache[tuple, tuple[torch.Tensor, torch.Tensor, np.ndarray]],
     device: torch.device,
@@ -7988,52 +8016,24 @@ class TPUModelRunner(GPUModelRunner):
         ).to(self.device)
 
     def _selected_logits_lengths(self, num_tokens: int) -> list[int]:
+        """Logits lengths `compute_selected_logits` sees for `num_tokens`
+        hidden rows: the request buckets up to it, then the reachable
+        async-drafter verify lengths up to it."""
         lengths: list[int] = []
-        seen: set[int] = set()
         for num_reqs in self.num_reqs_paddings:
-            if num_reqs not in seen:
-                seen.add(num_reqs)
+            if num_reqs not in lengths:
                 lengths.append(num_reqs)
             if num_reqs >= min(num_tokens, self.max_num_reqs):
                 break
-        if self._is_async_drafter and not self._mtp_prefill_only:
-            assert self.speculative_config is not None
-            k = self.speculative_config.num_speculative_tokens
-            max_logits_len = _get_padded_token_len(
-                self.num_tokens_paddings,
-                min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-            )
-            for logits_len in self.num_tokens_paddings:
-                if logits_len > min(num_tokens, max_logits_len):
-                    break
-                if logits_len not in seen and any(
-                    self._spec_verify_bucket_reachable(logits_len, nr)
-                    for nr in self.num_reqs_paddings
-                ):
-                    seen.add(logits_len)
-                    lengths.append(logits_len)
-        return lengths
+        verify = _async_verify_logits_lengths(self, num_tokens)
+        return lengths + [n for n in verify if n not in lengths]
 
     def _from_hidden_states_lengths(self) -> list[int]:
+        """Row counts `compute_logits_from_hidden_states` sees: every request
+        bucket, then every reachable async-drafter verify length."""
         lengths = list(self.num_reqs_paddings)
-        seen = set(lengths)
-        if self._is_async_drafter and not self._mtp_prefill_only:
-            assert self.speculative_config is not None
-            k = self.speculative_config.num_speculative_tokens
-            max_logits_len = _get_padded_token_len(
-                self.num_tokens_paddings,
-                min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-            )
-            for logits_len in self.num_tokens_paddings:
-                if logits_len > max_logits_len:
-                    break
-                if logits_len not in seen and any(
-                    self._spec_verify_bucket_reachable(logits_len, nr)
-                    for nr in self.num_reqs_paddings
-                ):
-                    seen.add(logits_len)
-                    lengths.append(logits_len)
-        return lengths
+        verify = _async_verify_logits_lengths(self)
+        return lengths + [n for n in verify if n not in lengths]
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
