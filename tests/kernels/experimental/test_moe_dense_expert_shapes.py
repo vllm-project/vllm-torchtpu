@@ -236,30 +236,27 @@ def _reference_expert(x, w1, w2, s1, s2):
     return matmul(jax.nn.silu(gate) * up, w2, s2)
 
 
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (272, 512, 512, 2),
-        (16, 1536, 1536, 2),
-        (16, 512, 512, 129),
-        (16, 512, 128, 2),
-        (16, 512, 640, 2),
-        (16, 512, 768, 2),
-    ],
-)
-def test_expanded_shapes_match_routed_reference(shape, monkeypatch):
+def _interpret_against_reference(
+    monkeypatch, m, h, i, e, *, slots=None, route=None, num_primary_experts=None
+):
+    """Run dense_expert_moe in the CPU interpreter against a routed reference
+    over the experts below `num_primary_experts` (all `e` without it).
+
+    The weights hold `slots` experts (default `e`); `route` lists each row's
+    local ids (-1: not this rank)."""
     if jax.default_backend() != "cpu":
         pytest.skip("CPU Pallas interpreter; run with JAX_PLATFORMS=cpu")
-    m, h, i, e = shape
+    slots = e if slots is None else slots
+    primaries = e if num_primary_experts is None else num_primary_experts
     rng = np.random.default_rng(20260922)
     x = jnp.asarray(rng.normal(size=(m, h)), jnp.bfloat16)
-    w1 = jnp.asarray(rng.integers(-4, 5, size=(e, h, 2 * i)), jnp.float8_e4m3fn)
-    w2 = jnp.asarray(rng.integers(-4, 5, size=(e, i, h)), jnp.float8_e4m3fn)
-    s1 = jnp.full((e, 1, 1, 2 * i), 0.01, jnp.float32)
-    s2 = jnp.full((e, 1, 1, h), 0.01, jnp.float32)
-    # Exercise both sides of the 128-column boundary, duplicate IDs, an
+    w1 = jnp.asarray(rng.integers(-4, 5, size=(slots, h, 2 * i)), jnp.float8_e4m3fn)
+    w2 = jnp.asarray(rng.integers(-4, 5, size=(slots, i, h)), jnp.float8_e4m3fn)
+    s1 = jnp.full((slots, 1, 1, 2 * i), 0.01, jnp.float32)
+    s2 = jnp.full((slots, 1, 1, h), 0.01, jnp.float32)
+    # By default, both sides of the 128-column boundary, duplicate IDs, an
     # invalid local ID and a padded row whose otherwise-valid weights are 0.
-    route = [0, e - 2, e - 1, e - 1, -1]
+    route = [0, e - 2, e - 1, e - 1, -1] if route is None else route
     ids = jnp.asarray(np.tile(route, (m, 1)), jnp.int32)
     weights = (
         jnp.asarray(np.tile([0.125, 0.25, 0.125, 0.125, 0.0], (m, 1)), jnp.bfloat16)
@@ -268,6 +265,8 @@ def test_expanded_shapes_match_routed_reference(shape, monkeypatch):
     )
     expected = jnp.zeros((m, h), jnp.float32)
     for expert in sorted(set(route) - {-1}):
+        if expert >= primaries:
+            continue  # a copy slot: the kernel serves the primaries only
         output = _reference_expert(
             x, w1[expert], w2[expert], s1[expert, 0, 0], s2[expert, 0, 0]
         )
@@ -291,14 +290,56 @@ def test_expanded_shapes_match_routed_reference(shape, monkeypatch):
     kernel.dense_expert_moe.clear_cache()
     try:
         actual = np.asarray(
-            kernel.dense_expert_moe(x, w1, w2, s1, s2, weights, ids), dtype=np.float32
+            kernel.dense_expert_moe(
+                x,
+                w1,
+                w2,
+                s1,
+                s2,
+                weights,
+                ids,
+                num_primary_experts=num_primary_experts,
+            ),
+            dtype=np.float32,
         )
     finally:
         kernel.dense_expert_moe.clear_cache()
+    assert actual.shape == (m, h)
     assert np.isfinite(actual).all()
     np.testing.assert_array_equal(actual[-1], 0)
     relative_l2 = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
     assert relative_l2 < 0.008, relative_l2
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (272, 512, 512, 2),
+        (16, 1536, 1536, 2),
+        (16, 512, 512, 129),
+        (16, 512, 128, 2),
+        (16, 512, 640, 2),
+        (16, 512, 768, 2),
+    ],
+)
+def test_expanded_shapes_match_routed_reference(shape, monkeypatch):
+    _interpret_against_reference(monkeypatch, *shape)
+
+
+def test_copy_slots_past_the_primaries_contribute_nothing(monkeypatch):
+    """A copy-slot layer holds e + 2 slots and passes num_primary_experts=e:
+    a route to slot e (the first copy) adds nothing, while the primaries on
+    both sides of it still do."""
+    _interpret_against_reference(
+        monkeypatch,
+        16,
+        512,
+        512,
+        4,
+        slots=6,
+        route=[0, 4, 3, 5, -1],
+        num_primary_experts=4,
+    )
 
 
 @pytest.mark.parametrize(
