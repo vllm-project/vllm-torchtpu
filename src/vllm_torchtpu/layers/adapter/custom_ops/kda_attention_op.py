@@ -176,13 +176,15 @@ def _run_fused_kda(
     eps: float,
     num_spec_tokens: int,
     beta_scale: float,
-    **kernel_kwargs,
+    recurrent_dtype: jnp.dtype | None = None,
+    conv_dtype: jnp.dtype | None = None,
 ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
     """Runs the fused conv1d + GDN v3 KDA kernel and the output gate.
 
     `states` is either the dense `(conv, recurrent)` pair or the unified pool
-    (`is_shared`); `kernel_kwargs` carries the pool-only kernel arguments
-    (state dtypes). Speculative decoding invokes the kernel's batched and
+    (`is_shared`); `recurrent_dtype` and `conv_dtype` are required for the
+    pool and ignored for the dense pair, whose dtypes come from the arrays
+    themselves. Speculative decoding invokes the kernel's batched and
     per-sequence programs separately so empty verify windows and empty
     prefill segments do not touch state. Returns `(output, new_states)` with
     `new_states` shaped like `states`.
@@ -240,7 +242,8 @@ def _run_fused_kda(
             num_spec_tokens=num_spec_tokens,
             batched_only=batched_only,
             prefill_only=prefill_only,
-            **kernel_kwargs,
+            recurrent_dtype=recurrent_dtype,
+            conv_dtype=conv_dtype,
         )
 
     if num_spec_tokens > 0:
