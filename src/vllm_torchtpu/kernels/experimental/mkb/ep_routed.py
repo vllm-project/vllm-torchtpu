@@ -31,6 +31,10 @@ from vllm_torchtpu.kernels.megablox import gmm_decode_stream as gds
 from vllm_torchtpu.kernels.megablox import moe_route_prep as mrp
 
 BF16, F32, I32 = jnp.bfloat16, jnp.float32, jnp.int32
+# gmm_decode_stream's row DMAs (lhs reads, out slabs) can reach up to a bucket past the [M, ...] array (in HBM, the
+# served call reads / writes past its buffer); in VMEM that would touch the neighbouring scratch, so the lhs / out
+# buffers carry this many extra rows (lhs zeroed).
+PAD_ROWS = 128
 _LANE = 128
 
 
@@ -84,8 +88,8 @@ def scratch_shapes(g: EpGeom, sparts):
         pltpu.SMEM((1,), I32),                 # group offset (0)
         pltpu.VMEM((mp, 1), I32),              # route prep key scratch
         pltpu.VMEM((mp, 1), F32),              # route prep weight scratch
-        pltpu.VMEM((m, g.h), BF16),            # gathered rows (stream lhs)
-        pltpu.VMEM((m, g.h), BF16),            # stream out
+        pltpu.VMEM((m + PAD_ROWS, g.h), BF16),  # gathered rows (stream lhs) + zero rows its row DMAs may read past m
+        pltpu.VMEM((m + PAD_ROWS, g.h), BF16),  # stream out (+ rows its slab DMAs may write past m)
         pltpu.VMEM((m, 1), I32),               # row mask
         pltpu.SemaphoreType.DMA((3,)),
     ]
@@ -125,8 +129,7 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
     x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
     m = x_v.shape[0]
-    if m > rows:
-        x_v[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, g.h), BF16)
+    x_v[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, g.h), BF16)
     x_v[pl.ds(0, rows), :] = x
     c2.wait()
     # 5. expert MLP (served body): gs, go, lhs, w1, s1, w2, s2, out, mask, *scratch.
