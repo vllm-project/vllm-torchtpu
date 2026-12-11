@@ -24,7 +24,17 @@ eviction stays among the oldest free blocks, only their order changes.
 `BlockPool.get_new_blocks` once per process; the wrapper changes only pools
 that the Raiden offload scheduler binds with `install`, which it does when
 `TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR` is above 1 (off by default). Any
-other pool goes straight to vLLM's method.
+other pool goes straight to vLLM's method, unless `VLLM_TPU_KV_ALLOC_ASCENDING`
+is set: then every pool's fresh blocks come back sorted by id (a bound pool's
+already do).
+
+Why ascending order matters without a scan: vLLM frees a request's blocks tail
+first and pops new ones from the head of the free queue, so a run of
+consecutive ids freed together comes back reversed. A KV transfer into such
+pages (a P/D receive, a host-tier load) is then one DMA per page instead of
+one per run, because the destination ids never ascend with the host staging
+slots. Sorting what `get_new_blocks` pops changes only the order of a
+request's block table, never which blocks are taken (the eviction order).
 """
 
 from __future__ import annotations
@@ -42,10 +52,24 @@ logger = init_logger(__name__)
 # passes its lazy window, so a block is never handed out unseen by the scan.
 DEFAULT_MAX_SCAN = 1024
 
+# VLLM_TPU_KV_ALLOC_ASCENDING, read once by `patch_block_pool`.
+_ascending = False
+
 # Pools bound by `install`, each with its (scan_factor, max_scan).
 _bound_pools: weakref.WeakKeyDictionary[Any, tuple[int, int]] = (
     weakref.WeakKeyDictionary()
 )
+
+
+def ascending_runs(block_ids: Any) -> int:
+    """Number of maximal runs of consecutive ascending ids (0 for none)."""
+    runs = 0
+    prev = None
+    for block_id in block_ids:
+        if prev is None or block_id != prev + 1:
+            runs += 1
+        prev = block_id
+    return runs
 
 
 def oldest_runs(queue: Any, num_blocks: int, scan: int) -> list | None:
@@ -99,7 +123,9 @@ def oldest_runs(queue: Any, num_blocks: int, scan: int) -> list | None:
 
 def patch_block_pool() -> None:
     """Wrap vLLM's `BlockPool.get_new_blocks` so a pool bound by `install`
-    hands out its fresh blocks through `oldest_runs`.
+    hands out its fresh blocks through `oldest_runs`, and, with
+    VLLM_TPU_KV_ALLOC_ASCENDING, every other pool hands out the blocks vLLM
+    picked sorted by id.
 
     The chosen blocks are moved to the head of the free queue and vLLM's own
     `get_new_blocks` pops them, so its bookkeeping (cache eviction, reuse
@@ -113,8 +139,14 @@ def patch_block_pool() -> None:
     # `oldest_runs` through it.
     from vllm.v1.core.block_pool import BlockPool
 
+    global _ascending
     if BlockPool.__dict__.get("_tpu_contiguous_alloc_patch", False):
         return
+    from vllm_torchtpu import envs
+
+    _ascending = bool(envs.VLLM_TPU_KV_ALLOC_ASCENDING)
+    if _ascending:
+        logger.info("contiguous_alloc: fresh KV blocks handed out by ascending id")
     pool_get_new_blocks = BlockPool.get_new_blocks
 
     @functools.wraps(pool_get_new_blocks)
@@ -129,7 +161,11 @@ def patch_block_pool() -> None:
                 for b in chosen:
                     queue.remove(b)
                 queue.prepend_n(chosen)
-        return pool_get_new_blocks(self, num_blocks)
+                return pool_get_new_blocks(self, num_blocks)
+        blocks = pool_get_new_blocks(self, num_blocks)
+        if _ascending:
+            blocks.sort(key=lambda b: b.block_id)
+        return blocks
 
     BlockPool.get_new_blocks = get_new_blocks
     BlockPool._tpu_contiguous_alloc_patch = True

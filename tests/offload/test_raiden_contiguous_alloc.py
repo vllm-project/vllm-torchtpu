@@ -179,3 +179,54 @@ def test_host_order_load_logs_its_copy_runs(monkeypatch):
     assert len(lines) == 1
     # loads, sub_blocks, runs (as issued), runs_submitted.
     assert lines[0].args[2:6] == (1, 4, 4, 4)
+
+
+# ---------------------------------------------------------------------------
+# VLLM_TPU_KV_ALLOC_ASCENDING: unbound pools hand out their blocks by id.
+# ---------------------------------------------------------------------------
+
+
+def test_ascending_flag_is_off_by_default_and_compile_ignored():
+    assert envs.VLLM_TPU_KV_ALLOC_ASCENDING is False
+    assert "VLLM_TPU_KV_ALLOC_ASCENDING" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def _reversed_free(pool):
+    """Free blocks 1..8 tail first, as vLLM frees a request: the queue's head
+    then holds them in descending id order."""
+    blocks = pool.get_new_blocks(8)
+    pool.free_blocks(list(reversed(blocks)))
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_ascending_sorts_an_unbound_pool_without_changing_which_blocks(
+    monkeypatch, ascending
+):
+    contiguous_alloc.patch_block_pool()
+    monkeypatch.setattr(contiguous_alloc, "_ascending", ascending)
+    pool = _pool()
+    _reversed_free(pool)
+    oldest = [
+        b.block_id for b in list(pool.free_block_queue.iter_blocks_after(None))[:5]
+    ]
+    got = [b.block_id for b in pool.get_new_blocks(5)]
+    assert sorted(got) == sorted(oldest)
+    assert got == (sorted(oldest) if ascending else oldest)
+
+
+def test_ascending_leaves_a_bound_pool_to_oldest_runs(monkeypatch):
+    contiguous_alloc.patch_block_pool()
+    monkeypatch.setattr(contiguous_alloc, "_ascending", True)
+    pool = _pool()
+    _scatter(pool)
+    contiguous_alloc.install(pool, scan_factor=3, max_scan=64)
+    ids = [b.block_id for b in pool.get_new_blocks(4)]
+    assert ids == list(range(ids[0], ids[0] + 4))
+
+
+@pytest.mark.parametrize(
+    ("ids", "runs"),
+    [([], 0), ([7], 1), ([3, 4, 5], 1), ([5, 4, 3], 3), ([1, 2, 9, 10, 4], 3)],
+)
+def test_ascending_runs_counts_maximal_ascending_runs(ids, runs):
+    assert contiguous_alloc.ascending_runs(ids) == runs
