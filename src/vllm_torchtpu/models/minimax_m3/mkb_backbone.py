@@ -60,6 +60,32 @@ META_IN = ("seq_lens", "block_tables", "query_start_loc", "request_distribution"
 _XLA_STACK = dict(o_w="oproj_w", o_s="oproj_s", w1="sh_gu_w", s1="sh_gu_s", w2="sh_dn_w", s2="sh_dn_s")
 _EP_STACK = dict(ep_gate="ep_gate", ep_bias="ep_bias", ep_w13="ep_w13", ep_s13="ep_w13s", ep_w2="ep_w2",
                  ep_s2="ep_w2s", ep_rx_moves="ep_rx_moves")
+# mkb operand names read from the TPU_MINIMAX_M3_NORM_STACK stacks (norm_hoist._STACKS; f32, Gemma +1 folded), with
+# the row multiplier per MKB row (the 6144 norms: two rows per decoder layer, input then post-attention)
+_NORM_STACK_MUL = dict(qk_tab=1, norm_w=2, nw2=2)
+
+
+def _norm_rows(site_layer: Any, nxt: Any, l0: int, mode: str):
+    """(((mkb name, (mul, add)), ...), {mkb name: norm_hoist stack key}) of one site's rows into the norm stacks,
+    or ((), {}) when TPU_MINIMAX_M3_NORM_STACK is off / a buffer is not stacked."""
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    if not getattr(envs, "TPU_MINIMAX_M3_NORM_STACK", False):
+        return (), {}
+    src = dict(qk_tab=(site_layer.self_attn, norm_hoist.QK_TABLE),
+               norm_w=(site_layer.post_attention_layernorm, norm_hoist._WEIGHT),
+               nw2=(nxt.input_layernorm, norm_hoist._WEIGHT))
+    names = ("qk_tab",) if mode == "attn" else ("qk_tab", "norm_w", "nw2")
+    offs, keys = [], {}
+    for nm in names:
+        mod, buf = src[nm]
+        kr = mod.__dict__.get(norm_hoist._ROW, {}).get(buf)
+        if kr is None:
+            return (), {}
+        mul = _NORM_STACK_MUL[nm]
+        keys[nm] = kr[0]
+        offs.append((nm, (mul, int(kr[1]) - mul * l0)))
+    return tuple(offs), keys
 
 
 def mode() -> str:
@@ -124,6 +150,7 @@ class Plan:
     ops: dict = dataclasses.field(default_factory=dict)
     aux: tuple = ()
     by_layer: dict = dataclasses.field(default_factory=dict)  # attn mode: attention layer_id -> site
+    norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -184,7 +211,7 @@ def arm(model: Any) -> int:
     for n in stack:
         if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: stack {_XLA_STACK[n]} is not f32")
-    sites = []
+    sites, norm_keys = [], {}
     for i in range(first, len(layers)):
         ly = layers[i]
         attn = ly.self_attn
@@ -213,9 +240,13 @@ def arm(model: Any) -> int:
                 else ly.block_sparse_moe.shared_experts.down_proj)
             offs.append((n, int(mkb_layout.row(mod, _XLA_STACK[n])) - l0))
         nxt = layers[i + 1] if i + 1 < len(layers) else ly
-        sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs)))
+        noffs, nkeys = _norm_rows(ly, nxt, l0, "full")
+        if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a norm group spans two norm_hoist stacks")
+        sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs))
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
-                mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()))
+                mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
+                norm_keys=norm_keys)
     plan.prologue_op = _build_prologue_op(plan)
     for s in sites:
         key = _site_key(plan, s, moe_offset)
@@ -248,7 +279,7 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
     from vllm_torchtpu.layers.adapter import mkb_layout
 
     reasons = {}
-    sites = []
+    sites, norm_keys = [], {}
     stack = tuple(nm for nm in ("o_w", "o_s") if mkb_layout.has(_XLA_STACK[nm]))
     if "o_s" in stack and mkb_layout.stack("oproj_s").dtype != torch.float32:
         stack = ()
@@ -259,12 +290,15 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
             continue
         attn = ly.self_attn
         offs = tuple((nm, int(mkb_layout.row(attn.o_proj, _XLA_STACK[nm])) - i) for nm in stack)
-        sites.append(LayerSite(i, ly, "attn", int(attn.scale_row0), i, ly, offs))
+        noffs, nkeys = _norm_rows(ly, ly, i, "attn")
+        if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: q/k tables span two norm_hoist stacks")
+        sites.append(LayerSite(i, ly, "attn", int(attn.scale_row0), i, ly, offs + noffs))
     if not sites or reasons:
         # one path per step: a partly armed backbone would mix the served and MKB attention in one trace
         raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: layers not armable: {reasons}")
     plan = Plan(first=sites[0].idx, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=n, mode="attn",
-                stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()))
+                stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()), norm_keys=norm_keys)
     plan.prologue_op = _build_prologue_op(plan)
     for s in sites:
         key = _site_key(plan, s, 0)
@@ -304,22 +338,25 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
             seen.add(id(t))
             out.append(t)
 
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    # buffers moved into a norm_hoist stack are no longer read (the stack is, below)
+    stacked = {id(m._buffers[n]) for s in plan.sites for m in s.layer.modules()
+               for n in m.__dict__.get(norm_hoist._ROW, {}) if m._buffers.get(n) is not None}
     for s in plan.sites:
         ly, attn = s.layer, s.layer.self_attn
         for _, t in ly.named_parameters():
             add(t)
-        for mod in ly.modules():
-            stacked = mod.__dict__.get(norm_hoist._ROW, {})
-            for nm, t in mod._buffers.items():
-                if nm not in stacked:  # TPU_MINIMAX_M3_NORM_STACK: read as a row of norm_hoist._STACKS
-                    add(t)
+        for _, t in ly.named_buffers():
+            if id(t) not in stacked:
+                add(t)
         add(attn.kv_cache.kv_cache)
         add(attn.index_cache.kv_cache)
         add(attn.scale_cache.kv_cache)
     for g in sorted(mkb_layout._STACKS):
         add(mkb_layout._STACKS[g])
-    for g in sorted(norm_hoist._STACKS):
-        add(norm_hoist._STACKS[g])
+    for k in sorted(set(plan.norm_keys.values())):
+        add(norm_hoist._STACKS[k])
     # step buffers the served Kernel A / MoE path reads and the MKB path may not (or reads elsewhere)
     from vllm.distributed import get_tp_group
 
@@ -418,7 +455,7 @@ def _layer_names(plan: Plan, s: LayerSite):
 
     moe = ly.ATTN if plan.mode == "attn" else (None if s.kind == "ka" else "ep")
     stack = tuple(n for n, _ in s.offsets) if plan.mode == "full" else tuple(
-        n for n, _ in s.offsets if n in ("o_w", "o_s"))
+        n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab"))
     if moe == "ep":
         per = tuple(x for x in ly.EP_PER_LAYER if x not in stack)
         stk = ly.EP_STACKED + stack
@@ -519,7 +556,11 @@ def layer_body(c: SiteCfg):
         t, nq = qkv.shape
         h = res.shape[1]
         # in-op casts of the small per-layer operands (load-time precast is a later step)
-        per["qk_tab"] = per["qk_tab"].astype(F32)
+        if "qk_tab" in per:
+            per["qk_tab"] = per["qk_tab"].astype(F32)
+        # norm stacks (TPU_MINIMAX_M3_NORM_STACK): already f32 with the Gemma +1 folded; no in-op cast (a cast of a
+        # stack would copy it)
+        assert not ("norm_w" in stk and c.plus_one) and not ("nw2" in stk and c.plus_one2), "norm stack needs hoist"
         for nm in ("o_s", "s1", "s2", "sq"):
             if nm in per:
                 per[nm] = per[nm].reshape(1, -1).astype(F32)
@@ -653,6 +694,8 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
             stk[nm] = mkb_layout.stack("ka_" + nm)
         elif nm in _EP_STACK:
             stk[nm] = mkb_layout.stack(_EP_STACK[nm])
+        elif nm in _NORM_STACK_MUL:
+            stk[nm] = norm_hoist._STACKS[plan.norm_keys[nm]]
         else:
             stk[nm] = mkb_layout.stack(_XLA_STACK[nm])
     return per, stk

@@ -95,7 +95,8 @@ PER_SHAPES = dict(qk_tab=((11, 128), F32), kv=((NB, 16, 4, 256), U8), idx=((NB, 
 STK_SHAPES = dict(tw=((23, 128, 9216, 768), FP4), ts=((23, 128, 72, 768), F32),
                   ep_gate=((34, 128, H), F32), ep_bias=((34, 128), F32), ep_w13=((57, 18, H, H), FP4),
                   ep_s13=((57, 18, 48, 1, H), F32), ep_w2=((57, 18, 3072, H), FP4), ep_s2=((57, 18, 24, 1, H), F32),
-                  ep_rx_moves=((34, 32), I32), o_w=((60, 1024, H), E4M3), o_s=((60, H), F32))
+                  ep_rx_moves=((34, 32), I32), o_w=((60, 1024, H), E4M3), o_s=((60, H), F32),
+                  qk_tab=((60, 11, 128), F32), norm_w=((121, H), F32), nw2=((121, H), F32))
 
 
 @pytest.mark.parametrize("t", [8, 16, 32])
@@ -136,6 +137,55 @@ def test_ka_body_traces_with_oproj_stack():
             + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
     q2, _ = jax.eval_shape(_local(mb.layer_body(c), mesh, len(args), 2), *args)
     assert q2.shape == (t * N, 1536)
+
+
+@pytest.mark.parametrize("kind", ["ka", "ep", "attn"])
+def test_body_traces_with_norm_stacks(kind):
+    """TPU_MINIMAX_M3_NORM_STACK: q/k tables [60, 11, 128] and the 6144 norms [121, H] (rows 2 l / 2 l + 1) as
+    stacked operands with (mul, add) rows."""
+    mesh = _mesh()
+    t = 16
+    meta = _meta(t)
+    ins = [_sds(*meta[nm]) for nm in mb.META_IN]
+    p = dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), mesh, len(ins), len(mb.PLAN_OUT)),
+                                             *ins)))
+    offs = (("qk_tab", (1, 3)),) if kind == "attn" else (("qk_tab", (1, 3)), ("norm_w", (2, 7)), ("nw2", (2, 8)))
+    c = _cfg(kind, stack=tuple(n for n, _ in offs), offsets=offs)
+    assert not set(c.stack) & set(c.per_names)
+    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
+                 sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
+    fixed.update(p)
+    args = ([fixed[nm] for nm in mb.LAYER_FIXED] + [_sds(*PER_SHAPES[nm]) for nm in c.per_names]
+            + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
+    q2, _ = jax.eval_shape(_local(mb.layer_body(c), mesh, len(args), 2), *args)
+    assert q2.shape == ((t * N, H) if kind == "attn" else (t * N, 1536))
+
+
+def test_norm_rows_from_norm_hoist(monkeypatch):
+    import torch
+
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    monkeypatch.setattr(mb.envs, "TPU_MINIMAX_M3_NORM_STACK", True, raising=False)
+
+    def layer(i):
+        m = torch.nn.Module()
+        m.self_attn, m.input_layernorm, m.post_attention_layernorm = (torch.nn.Module() for _ in range(3))
+        m.self_attn.__dict__[norm_hoist._ROW] = {norm_hoist.QK_TABLE: ("qk", i)}
+        m.input_layernorm.__dict__[norm_hoist._ROW] = {norm_hoist._WEIGHT: ("nrm", 2 * i)}
+        m.post_attention_layernorm.__dict__[norm_hoist._ROW] = {norm_hoist._WEIGHT: ("nrm", 2 * i + 1)}
+        return m
+
+    a, b = layer(30), layer(31)
+    # EP layer 30 at segment row 7 (l0 = 7): rows qk 30, norm_w 61, nw2 (layer 31's input norm) 62
+    offs, keys = mb._norm_rows(a, b, 7, "full")
+    assert dict(offs) == dict(qk_tab=(1, 23), norm_w=(2, 47), nw2=(2, 48))
+    assert keys == dict(qk_tab="qk", norm_w="nrm", nw2="nrm")
+    offs2, _ = mb._norm_rows(b, layer(32), 8, "full")
+    assert offs2 == offs  # affine rows: one op for the whole segment
+    assert mb._norm_rows(a, b, 7, "attn")[0] == (("qk_tab", (1, 23)),)
+    monkeypatch.setattr(mb.envs, "TPU_MINIMAX_M3_NORM_STACK", False, raising=False)
+    assert mb._norm_rows(a, b, 7, "full") == ((), {})
 
 
 def test_annotated_signature():

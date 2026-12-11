@@ -123,7 +123,10 @@ EP_STACKED = ("ep_gate", "ep_bias", "ep_w13", "ep_s13", "ep_w2", "ep_s2", "ep_rx
 
 # Per-layer groups that may instead come as [L, ...] stacks (row = the call's l0 + i), when every consumer of the
 # group indexes the stack (WS8: o_proj, then the shared expert; qkv's wq and the router stay per-layer).
-STACKABLE = ("o_w", "o_s", "w1", "w2", "s1", "s2")
+STACKABLE = ("o_w", "o_s", "w1", "w2", "s1", "s2", "qk_tab", "norm_w", "nw2")
+# (qk_tab / norm_w / nw2 from ea's norm_hoist stacks: qk f32[60, 11, 128] row = decoder layer; the 6144 norms
+# f32[121, 6144] with row 2 l = input_layernorm(l), 2 l + 1 = post_attention_layernorm(l), 120 = final norm, Gemma +1
+# folded: norm_w(l) = row 2 l + 1, nw2(l) = row 2 (l + 1); stack_offset (mul, add) maps them.)
 
 
 # Tier A (attention-only, DESIGN.md "Tier A contract"): layers_call(moe=ATTN) ends after o_proj; the served MoE op
@@ -138,7 +141,7 @@ def operand_groups(moe=None, stack=()):
     ones."""
     assert set(stack) <= set(STACKABLE), stack
     if moe == ATTN:
-        assert set(stack) <= {"o_w", "o_s"}, stack
+        assert set(stack) <= {"o_w", "o_s", "qk_tab"}, stack
         per, stk = ATTN_PER_LAYER, ()
     else:
         per, stk = (PER_LAYER, STACKED) if moe is None else (EP_PER_LAYER, EP_STACKED)
@@ -155,7 +158,7 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
 
 
 def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False,
-                probe=frozenset(), moe=None, stack=(), stack_offset=None):
+                probe=frozenset(), moe=None, stack=(), stack_offset=None, qkvn=True):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
@@ -165,12 +168,17 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     debug (bitwise localization only): also output the last layer's stage intermediates, DEBUG_OUTPUTS.
     moe (EP segment, layers 31-59): an ep_layer.EpMoe; step 7 runs its Kernel A parts with the EP routed experts
     (ka_parts is unused) and the operand groups are operand_groups(moe).
-    stack_offset: static row offset per stacked group, {name: off}: layer i of the call reads row l0 + i + off. The
+    stack_offset: static row map per stacked group, {name: off or (mul, add[, div])}: layer i of the call reads
+    row l0 + i + off (or (mul * (l0 + i) + add) // div: the norm_hoist stack's two rows per layer, the KV scale
+    stack's one page row per `share` layers). The
     stacks live in different row spaces (the o_proj / shared stacks over every decoder layer, the KA / EP copies
     over their segment, the EP experts over the MoE layers); l0 is the segment's own row, the offsets map it."""
     off = dict(stack_offset or {})
     attn = moe == ATTN
     assert not attn or nl == 1, "attention-only: one layer per call (the served MoE runs between calls)"
+    # qkvn=False (nl = 1, a segment's last layer before an XLA front; ka_parts / moe built with nq = 0): the call
+    # returns (MoE out after the second all-reduce [T, H], residual) instead of (next qkv, residual).
+    assert qkvn or nl == 1, "qkvn=False: one layer per call"
     per_names, stacked_names = operand_groups(moe, stack)
     if moe is not None and not attn:
         from vllm_torchtpu.kernels.experimental.mkb import ep_layer
@@ -196,7 +204,11 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         stk = dict(zip(stacked_names, take(len(stacked_names))))
         for li in range(nl):  # stacked per-layer groups: this layer's row of the stack
             for n in stack:
-                row = l0_s[0] + li + off.get(n, 0)
+                o = off.get(n, 0)
+                mul, add, div = (tuple(o) + (1,))[:3] if isinstance(o, tuple) else (1, o, 1)
+                row = mul * (l0_s[0] + li) + add
+                if div != 1:  # e.g. the KV scale stack: one page row per `share` layers
+                    row = row // div
                 # [L, X] vector stacks (o_s / s1 / s2 as the layout stores them) keep the [1, X] row shape
                 # the per-layer operand has; [L, 1, X] / weight stacks drop the leading dim.
                 per[li][n] = stk[n].at[pl.ds(row, 1)] if len(stk[n].shape) == 2 else stk[n].at[row]
@@ -209,6 +221,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         # serially at its stage's entry, on the critical path).
         (cs_v, pa_v, fa_v, wo_v, po_v, mk_v, qt_v, nw_v, bi_v, s1_v, s2_v, n2_v, sq_v, ssem) = take(14)
         kp_v, vp_v, ikp_v = take(3) if tw != t else (None, None, None)
+        mo_v = None if qkvn else next(it)
         shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
             ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
         for c in shared_cp:
@@ -349,9 +362,11 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 gate_op, tw_op, ts_op = stk["ep_gate"].at[l], None, None
             ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gate_op, w["w1"], w["w2"],
                    tw_op, ts_op, n2_v, w["wq"], sq_v]
+            if not qkvn:
+                ops = ops[:12]
             with barrier(mk, bar.at[1]):
               if "ka" not in probe:
-                stage.run(kern, ops, [qkv_c, res_n], ka_parts.scratch, lead=(None, None))
+                stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_parts.scratch, lead=(None, None))
               else:
                 res_n[...] = res_v[...]
             res_v[...] = res_n[...]
@@ -362,7 +377,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             cp(xa_v, qkv_out)  # o_proj partial [T, H]
             cp(res_v, res_out)  # residual unchanged (the served MoE op adds the attention output)
         else:
-            cp(qkv_c, qkv_out)
+            cp(qkv_c if qkvn else mo_v, qkv_out)
             cp(res_v, res_out)
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
             cp(src, dst)
@@ -386,7 +401,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((11, d), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, g.e), F32),
         pltpu.VMEM((1, g.is2), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32),
         pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
-        [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else [])
+        [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)])
     ka_vmem = 0 if attn else ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0)
     vmem = max(ka_vmem, fused_parts[0].vmem_limit) + (24 << 20)
     extra = {"interpret": True} if interpret else {}
@@ -400,7 +415,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=n_smem, grid=(1,), in_specs=[anyspec] * n_any,
             out_specs=(anyspec,) * (2 + len(dbg_shapes)), scratch_shapes=scratch),
-        out_shape=(jax.ShapeDtypeStruct((t, h if attn else g.nq), BF16), jax.ShapeDtypeStruct((t, h), BF16),
+        out_shape=(jax.ShapeDtypeStruct((t, h if (attn or not qkvn) else g.nq), BF16),
+                   jax.ShapeDtypeStruct((t, h), BF16),
                    *dbg_shapes),
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
