@@ -109,16 +109,21 @@ The startup profile times decode-shaped verify steps at several request counts, 
 
 DSpark drafts greedily by default. With `"draft_sample_method": "probabilistic"`, each Markov step of a sampled request draws its draft token at the request's temperature, and the drafter keeps the distribution q it drew from. Verification then accepts a draft with probability min(1, p / q) and resamples a rejected one from max(0, p - q), where p is the target distribution. Requests at temperature 0 still draft and verify greedily. Top-k and top-p apply to the target, not to the draft, so q is the exact proposal.
 
+This command was run on one TPU v7x 2x2x1 host, where it reserved 12.46 GiB per rank (see [HBM reserve](#hbm-reserve)):
+
 ```bash
 vllm serve Qwen/Qwen3-4B \
-  --tensor-parallel-size 1 \
-  --max-model-len 2048 \
+  --tensor-parallel-size 2 \
+  --max-model-len 10240 \
   --max-num-seqs 512 \
   --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.85 \
+  --async-scheduling \
   --speculative-config '{
     "method": "dspark",
     "model": "deepseek-ai/dspark_qwen3_4b_block7",
     "num_speculative_tokens": 7,
+    "draft_tensor_parallel_size": 2,
     "draft_sample_method": "probabilistic"
   }'
 ```
