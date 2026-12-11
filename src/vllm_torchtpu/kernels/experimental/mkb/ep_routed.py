@@ -121,7 +121,7 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     go_s[0] = 0
     # 4. one-hot gather (served: einsum("tm,th->mh", perm, zero_non_finite(h)); one nonzero product per row).
     hv = h_v[...]
-    hv = jnp.where(jnp.isfinite(hv), hv, jnp.zeros_like(hv))
+    hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
     x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
     m = x_v.shape[0]
     if m > rows:
