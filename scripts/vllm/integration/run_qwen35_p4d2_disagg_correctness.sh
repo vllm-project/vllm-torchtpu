@@ -297,14 +297,15 @@ else
 fi
 
 # Observability only: how many loads the decode engine's late poll reported.
-# Every TP rank logs its own raiden_stage3_receiver_complete line, so this
-# counts distinct destination requests among the lines with "late": true, and
-# prints the line count beside it. Whether a load lands during a step depends
-# on timing, so the count is printed, not asserted.
+# Every TP rank of the DP engine that owns a load logs its own
+# raiden_stage3_receiver_complete line (one line per load on the default
+# DP4/TP1 leg), so this counts distinct destination requests among the lines
+# with "late": true, and prints the line count beside it. Whether a load lands
+# during a step depends on timing, so the count is printed, not asserted.
 late_lines="$(grep -F '"late": true' "${RUN_DIR}/logs/decode.log" || true)"
 late_loads="$(printf '%s\n' "${late_lines}" |
   { grep -oE '"destination_req_id": "[^"]*"' || true; } | sort -u | wc -l)"
-echo "DECODE_LATE_POLL_REPORTS ${late_loads} loads ($(printf '%s\n' "${late_lines}" | grep -c . || true) report lines over the TP ranks)"
+echo "DECODE_LATE_POLL_REPORTS ${late_loads} loads ($(printf '%s\n' "${late_lines}" | grep -c . || true) report lines: each load once per TP rank of its DP engine)"
 
 # --- MTP (speculative decoding) health -------------------------------------
 if [[ -z "${DECODE_SPECULATIVE_CONFIG}" ]]; then

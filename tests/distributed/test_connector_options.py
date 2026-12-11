@@ -52,10 +52,11 @@ def test_set_options_are_read():
     ) == MultiConnectorOptions(producer_divergent_hits=True)
 
 
+@pytest.mark.parametrize("option", ["async_complete", "async_register", "late_poll"])
 @pytest.mark.parametrize("value", ["1", 1, "true", None, 0])
-def test_a_bool_option_must_be_true_or_false(value):
-    with pytest.raises(ValueError, match=r"'late_poll'\] must be true or false"):
-        read_options(RaidenTransferOptions, {"late_poll": value})
+def test_a_bool_option_must_be_true_or_false(option, value):
+    with pytest.raises(ValueError, match=rf"'{option}'\] must be true or false"):
+        read_options(RaidenTransferOptions, {option: value})
 
 
 @pytest.mark.parametrize("value", ["16", True, -1, 1.5, None])
