@@ -1685,6 +1685,77 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
     ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
 
 
+def test_register_tpu_kv_connectors_registers_extra_specs_idempotently(monkeypatch):
+    """Model-owned connector specs registered via connector_names (explicitly or
+    auto-discovered from MODEL_DIRECTORIES) are lazily populated into
+    KVConnectorFactory idempotently, even after built-in connectors are already
+    registered."""
+    import sys
+    import types
+
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    import vllm_torchtpu.models as tpu_models
+    from vllm_torchtpu.distributed.kv_transfer import connector_names
+    from vllm_torchtpu.platforms.tpu_platform import _register_tpu_kv_connectors
+
+    # Ensure built-in connectors are already registered first so this also
+    # exercises late registration of model-owned specs.
+    _register_tpu_kv_connectors()
+
+    auto_name = "_TestAutoDiscoveredTPUConnector"
+    late_name = "_TestLateRegisteredTPUConnector"
+    fake_pkg_name = "vllm_torchtpu.models._test_dummy_kv_model"
+    fake_pkg = types.ModuleType(fake_pkg_name)
+    fake_pkg.register_kv_connectors = (  # type: ignore[attr-defined]
+        lambda: connector_names.register_supported_tpu_kv_connector(
+            auto_name,
+            module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+            class_name="TPURaidenConnector",
+        )
+    )
+
+    prev_auto = connector_names._AUTO_REGISTERED
+    try:
+        # Partial spec arguments must be rejected.
+        with pytest.raises(ValueError, match="module_path and class_name"):
+            connector_names.register_supported_tpu_kv_connector(
+                "_BadSpecOnlyModule", module_path="some.module"
+            )
+        with pytest.raises(ValueError, match="module_path and class_name"):
+            connector_names.register_supported_tpu_kv_connector(
+                "_BadSpecOnlyClass", class_name="SomeClass"
+            )
+
+        # Auto-discovery from MODEL_DIRECTORIES via register_kv_connectors().
+        monkeypatch.setitem(sys.modules, fake_pkg_name, fake_pkg)
+        monkeypatch.setattr(tpu_models, "MODEL_DIRECTORIES", ("_test_dummy_kv_model",))
+        connector_names._AUTO_REGISTERED = False
+        _register_tpu_kv_connectors()
+        assert auto_name in connector_names.extra_supported_tpu_kv_connectors()
+        assert KVConnectorFactory.get_connector_class_by_name(
+            auto_name
+        ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
+
+        # Late registration + repeated idempotent calls.
+        connector_names.register_supported_tpu_kv_connector(
+            late_name,
+            module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+            class_name="TPURaidenConnector",
+        )
+        _register_tpu_kv_connectors()
+        _register_tpu_kv_connectors()
+        assert KVConnectorFactory.get_connector_class_by_name(
+            late_name
+        ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
+    finally:
+        connector_names._AUTO_REGISTERED = prev_auto
+        for name in (auto_name, late_name):
+            connector_names._EXTRA_SUPPORTED_TPU_KV_CONNECTORS.discard(name)
+            connector_names._EXTRA_TPU_KV_CONNECTOR_SPECS.pop(name, None)
+            KVConnectorFactory._registry.pop(name, None)
+
+
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
