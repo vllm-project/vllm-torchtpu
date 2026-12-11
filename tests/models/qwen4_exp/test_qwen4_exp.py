@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
+from vllm import envs as vllm_envs
 from vllm.config import CompilationMode, ModelConfig
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
@@ -383,7 +384,14 @@ def test_config_pins_lbnhc_for_sparse_qsa(
         _text_config(**_QSA), max_model_len=max_model_len
     )
     vllm_config.cache_config.kv_cache_layout = config_layout
-    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+    # An engine started earlier in this process caches vllm.envs reads.
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()
     assert vllm_config.cache_config.kv_cache_layout == expected
 
 
