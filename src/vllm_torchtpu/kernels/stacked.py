@@ -48,17 +48,25 @@ def at_layer(ref, layer):
     return ref.at[layer]
 
 
-def layer_kernel(kernel, num_prefetch: int, stacked: Iterable[int]):
+def layer_kernel(kernel, num_prefetch: int, stacked: Iterable[int], share: dict | None = None):
     """Wraps `kernel` for stacked operands.
 
     The wrapped kernel takes ``num_prefetch`` scalar-prefetch refs, then the
     int32[1] layer ref, then the kernel's other refs. ``stacked`` indexes the
     refs after the scalar prefetch (inputs, then outputs, then scratch) that
     carry a leading ``[L]`` dim; the body sees them as ``ref.at[layer]``. An entry
-    ``(i, div)`` reads row ``layer // div`` (a stack shared by `div` layers per
-    row, e.g. the KV scale pages: one page row per `share` layers).
+    ``(i, div)`` reads row ``layer // div``; equivalently ``share`` ({position: n}):
+    stacks whose row is shared by ``n`` consecutive layers (the 4-bit scale pages,
+    `msa_fp4.layers_per_scale_page`) are read at ``layer // n``. The wrapper keeps
+    the kernel's ``keywords`` (a functools.partial's statics) for callers that
+    inspect them.
     """
-    stacked = tuple((i, 1) if isinstance(i, int) else tuple(i) for i in stacked)
+    share = dict(share or {})
+    pairs = []
+    for i in stacked:
+        i, div = (i, 1) if isinstance(i, int) else tuple(i)
+        pairs.append((i, share.get(i, div)))
+    stacked = tuple(pairs)
 
     def wrapped(*refs, **kw):
         pre = refs[:num_prefetch]
@@ -68,6 +76,8 @@ def layer_kernel(kernel, num_prefetch: int, stacked: Iterable[int]):
             rest[i] = at_layer(rest[i], layer if div == 1 else layer // div)
         return kernel(*pre, *rest, **kw)
 
+    if hasattr(kernel, "keywords"):
+        wrapped.keywords = kernel.keywords
     return wrapped
 
 
