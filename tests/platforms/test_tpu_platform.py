@@ -787,15 +787,25 @@ class TestTpuPlatform:
     def test_prefers_seq_along_lane_for_spec(
         self, monkeypatch, overrides, tpu_type, prefers
     ):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
         config = self._spec_layout_config(**overrides)
-        assert tpu_platform._prefers_seq_along_lane_for_spec(config) is prefers
+        backend = PallasBatchedRPAAttentionBackend
+        assert backend.prefers_seq_along_lane_for_spec(config) is prefers
 
     def test_prefers_seq_along_lane_needs_speculation(self):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
         config = self._spec_layout_config()
         config.speculative_config = None
-        assert tpu_platform._prefers_seq_along_lane_for_spec(config) is False
+        backend = PallasBatchedRPAAttentionBackend
+        assert backend.prefers_seq_along_lane_for_spec(config) is False
 
     @patch.dict("os.environ", {"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"})
     @patch("vllm_torchtpu.patch_registry.apply")

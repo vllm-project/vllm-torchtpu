@@ -718,87 +718,6 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
-def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
-    """Whether any layer has head_dim 64, whose RPA kernel takes only
-    HEAD_ALONG_SUBLANE pages.
-
-    `ModelConfig.get_head_size()` collapses differing layers with max(), so this
-    also checks each layer's typed ModelArchitectureConfig view.
-    """
-    arch_config = model_config.model_arch_config
-    return model_config.get_head_size() == 64 or any(
-        arch_config[i].head_size == 64
-        for i in range(arch_config.total_num_hidden_layers)
-    )
-
-
-# Speculative methods validated on SEQ_ALONG_LANE pages. EAGLE and EAGLE3 are
-# also chain drafters on the target's kernel; add them once measured.
-_SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
-
-
-def _prefers_seq_along_lane_for_spec(vllm_config: VllmConfig) -> bool:
-    """Whether `PallasBatchedRPAAttentionBackend` should prefer SEQ_ALONG_LANE
-    (HND) pages for this speculative config when no layout is set.
-
-    The verify forward runs batched RPA's DECODE stage with K+1 query tokens
-    per request. On HEAD_ALONG_SUBLANE pages each of those queries re-reads
-    the request's KV pages; SEQ_ALONG_LANE pages stream them once through the
-    triple-buffered KV DMA pipeline.
-
-    Each check below keeps a config off a kernel that reads only
-    HEAD_ALONG_SUBLANE pages, off a path with its own layout rules, or off a
-    chip or method the preference has not been measured on.
-    """
-    from jax.experimental.pallas import tpu as pltpu
-
-    from vllm_torchtpu.tpu_info import get_tpu_type, parse_chip_version
-
-    spec = vllm_config.speculative_config
-    model_config = vllm_config.model_config
-    if spec is None or model_config is None:
-        return False
-    if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS or model_config.use_mla:
-        return False
-    # Not get_chip_version: it falls back to TPU7x for a host it cannot identify.
-    try:
-        chip = parse_chip_version(get_tpu_type() or "")
-    except ValueError:
-        return False
-    if chip != pltpu.ChipVersion.TPU_7X:
-        return False
-    parallel = vllm_config.parallel_config
-    tp = parallel.tensor_parallel_size
-    # A tp=1 draft runs the local RPA kernel, which takes no kv_layout. The
-    # runner binds it to a tp=1 draft under a sharded target, and the export
-    # binds it to every tp=1 draft.
-    if tp == 1 or spec.draft_tensor_parallel_size != tp:
-        return False
-    # PCP streaming under HND needs an FP8 KV cache, DCP's draft kernels are
-    # unmeasured on HND, and both legs of a KV connector must agree on the
-    # layout; leave those to the user.
-    if parallel.prefill_context_parallel_size > 1:
-        return False
-    if parallel.decode_context_parallel_size > 1:
-        return False
-    if vllm_config.kv_transfer_config is not None:
-        return False
-    # SEQ_ALONG_LANE pages need page_size % 128 == 0. The platform sizes a
-    # dense model's blocks and the unified hybrid pool's in multiples of 128.
-    # It takes a user --block-size as given, and a hybrid model off the unified
-    # pool keeps vLLM's default block size, which can be 64.
-    cache_config = vllm_config.cache_config
-    if cache_config.user_specified_block_size:
-        if cache_config.block_size % 128:
-            return False
-    elif model_config.is_hybrid and not unified_kv_layout_enabled(vllm_config):
-        return False
-    return not any(
-        config is not None and _has_head_size_64_layer(config)
-        for config in (model_config, spec.draft_model_config)
-    )
-
-
 def _register_tpu_weight_transfer_engines() -> None:
     """Register TPU weight transfer engines in vLLM's factory registry.
 
@@ -1313,6 +1232,7 @@ class TpuPlatform(Platform):
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            _has_head_size_64_layer,
         )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
@@ -1338,10 +1258,9 @@ class TpuPlatform(Platform):
         # An explicit VLLM_KV_CACHE_LAYOUT or a layout already on CacheConfig
         # decides the layout; the preference only orders an open choice.
         spec_prefers_seq_along_lane = (
-            backend is PallasBatchedRPAAttentionBackend
-            and vllm_config.cache_config.kv_cache_layout is None
+            vllm_config.cache_config.kv_cache_layout is None
             and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
-            and _prefers_seq_along_lane_for_spec(vllm_config)
+            and backend.prefers_seq_along_lane_for_spec(vllm_config)
         )
         if (
             vllm_config.model_config is not None
