@@ -125,6 +125,7 @@ def _run(body, args):
         (4096, 512, 2, 2.0, True),  # routed scale; a block of > 2 chunks
         (6144, 512, 4, 1.0, False),  # chunk 768: one part of three blocks
         (8192, 1536, 4, 1.0, False),  # chunk 1024: four parts; 768-lane tiles
+        (8192, 1536, 2, 1.0, False),  # two parts of two blocks
     ],
 )
 def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
@@ -178,17 +179,28 @@ def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
 
 def test_work_order_covers_every_item_once():
     """Each (token block, column half) is combined exactly once, before the
-    d2d leg or ring unit that reads it."""
-    for t, parts in [(4096, 2), (6144, 4), (8192, 4)]:
+    d2d leg or ring unit that reads it; a unit's own rows (held in VMEM) are
+    read by its ring step before the next unit's own rows replace them."""
+    for t, parts in [(4096, 2), (6144, 4), (8192, 4), (8192, 2)]:
         nh = qrs.halves(t // 8, parts)
+        bpp = t // 8 // nh // K.TOKEN_BLOCK
         tab = qrs.layout_table(_devices())
         for me in range(8):
-            blocks, half = crs.schedule(jnp.int32(me), tab, t, nh)
+            blocks, half, own_rows = crs.schedule(jnp.int32(me), tab, t, nh)
             seen = set(zip(np.asarray(blocks).tolist(), np.asarray(half).tolist()))
             assert len(seen) == len(half) == 2 * t // K.TOKEN_BLOCK
-        units, order, d2d_after, ring_after = crs._items(
-            nh, t // 8 // nh // K.TOKEN_BLOCK
-        )
+        units, order, d2d_after, ring_after = crs._items(nh, bpp)
+        own_rows = np.asarray(own_rows)
+        firsts = [
+            min(
+                k
+                for k, it in enumerate(order)
+                if not it[1] and it[2] == u[1] and it[0] in (-1 - u[0], 1 + u[0])
+            )
+            for u in units
+        ]
+        for j, u in enumerate(units[:-1]):
+            assert ring_after[u] + 1 < firsts[j + 1]
         for u in units:
             i, hf = u
             own = [
@@ -197,6 +209,9 @@ def test_work_order_covers_every_item_once():
                 if not it[1] and it[2] == hf and it[0] in (-1 - i, 1 + i)
             ]
             assert max(own) <= ring_after[u] and d2d_after[u] <= ring_after[u]
+            assert sorted((order[k][4], own_rows[k]) for k in own) == [
+                (d, b) for d in range(2) for b in range(bpp)
+            ]
 
 
 def test_supported():

@@ -22,9 +22,10 @@ reduce-scatter. Here the combine runs item by item (a token block's routed
 rows and shared product for one column half), in the order the ring reads
 them: the sibling's rows of the next ring unit, then this core's rows of the
 current one. Each finished item goes to an HBM copy of the combine output,
-from which the d2d leg and the ring unit read exactly as qar_reduce_scatter
-does, as soon as their rows exist. Every element's arithmetic is the two
-kernels': same combine roundings, same ring quantization and order.
+from which the d2d leg reads exactly as qar_reduce_scatter does, as soon as
+their rows exist; this core's own rows of a ring unit stay in VMEM for that
+unit (they never take the HBM round trip). Every element's arithmetic is the
+two kernels': same combine roundings, same ring quantization and order.
 """
 
 import dataclasses
@@ -55,7 +56,7 @@ assert TB == qrs.TILE, "a ring tile is one combine token block"
 
 
 def _vmem_bytes(
-    hidden: int, topk: int, num_experts: int, shared_k: int, fp8: bool
+    num_tokens: int, hidden: int, topk: int, num_experts: int, shared_k: int, fp8: bool
 ) -> int:
     w = hidden // 2
     tiles = tc.max_tiles(TB, topk, num_experts)
@@ -69,6 +70,7 @@ def _vmem_bytes(
         + 2 * 4 * TB * wb * 2  # ring step pipeline: bf16 tiles
         + 2 * 4 * TB * wb  # ring step pipeline: int8 tiles
         + 8 * TB * wb * 4  # ring step body f32 temporaries
+        + 2 * (num_tokens // _N) * w * 2  # own rows of a ring unit (1 part at most)
     )
 
 
@@ -91,7 +93,7 @@ def supported(
         return False
     fp8 = weight_dtype in _FP8_WEIGHTS
     return (
-        _vmem_bytes(hidden, topk, num_experts, shared_k, fp8)
+        _vmem_bytes(num_tokens, hidden, topk, num_experts, shared_k, fp8)
         <= _VMEM_LIMIT_BYTES - 4 * 2**20
     )
 
@@ -142,7 +144,9 @@ def _items(nh: int, bpp: int):
 
 
 def schedule(me: jax.Array, tab: np.ndarray, num_tokens: int, nh: int):
-    """int32 [K] token block and [K] column half of each work item."""
+    """int32 [K] token block, [K] column half and [K] own-row block of each
+    work item: an item of this core's own rows of a ring unit gives its block
+    within the unit's rows (it stays in VMEM for the unit), else -1."""
     cr = num_tokens // _N
     th = cr // nh
     bpp, bpc = th // TB, cr // TB
@@ -156,7 +160,8 @@ def schedule(me: jax.Array, tab: np.ndarray, num_tokens: int, nh: int):
         chunk = t[qrs.OWNER, lax.rem(pos + rel + 8, 4) * 2 + c]
         blocks.append(chunk * bpc + hf * (th // TB) + sub)
     half = np.array([it[4] for it in order], np.int32)
-    return jnp.stack(blocks).astype(jnp.int32), jnp.asarray(half)
+    own = np.array([-1 if it[1] else it[3] for it in order], np.int32)
+    return jnp.stack(blocks).astype(jnp.int32), jnp.asarray(half), jnp.asarray(own)
 
 
 @functools.cache
@@ -223,6 +228,7 @@ def _fused_call(
         tab_ref,
         sched_ref,
         half_ref,
+        own_ref,
         row_ref,
         w_ref,
         x_hbm,
@@ -246,7 +252,7 @@ def _fused_call(
         *rest,
     ):
         ws_stage = rest[0] if convert_w else None
-        d2d_send, d2d_recv, rs_send, rs_recv = rest[1:] if convert_w else rest
+        d2d_send, d2d_recv, rs_send, rs_recv, yown = rest[1:] if convert_w else rest
         k = pl.program_id(0)
         me = rank_ref[0]
         core = tab_ref[qrs.CORE, me]
@@ -450,7 +456,21 @@ def _fused_call(
             cols = pl.ds(pl.multiple_of(half_ref[item] * w, 128), w)
             return pltpu.make_async_copy(ystage.at[par], y.at[rows, cols], ysem.at[par])
 
-        y_write(k, parity).start()
+        def own_write(item, par):
+            rows = pl.ds(pl.multiple_of(own_ref[item] * TB, TB), TB)
+            return pltpu.make_async_copy(
+                ystage.at[par], yown.at[half_ref[item], rows], ysem.at[par]
+            )
+
+        @pl.when(own_ref[k] >= 0)
+        def _():
+            own_write(k, parity).start()
+
+        @pl.when(own_ref[k] < 0)
+        def _():
+            y_write(k, parity).start()
+
+        # Waits take the y write's descriptor: both copies move one item.
 
         @pl.when(k > 0)
         def _():
@@ -510,6 +530,9 @@ def _fused_call(
         def tile(rb, cb):
             return pl.BlockSpec((qrs.TILE, wb), lambda r, c: (rb + r, cb + c))
 
+        def own_tile(dd, cb):
+            return pl.BlockSpec((None, qrs.TILE, wb), lambda r, c: (dd, r, cb + c))
+
         def qspec(j, c0):
             return pl.BlockSpec((qrs.TILE, wb), lambda r, c: (j * nt + r, c0 + c))
 
@@ -530,15 +553,15 @@ def _fused_call(
                             for dd in range(2):
                                 for c in ring(pk + (dd,)):
                                     c.wait_recv()
-                xb_cw = owner(pos - 1 - i, core) * ct + hf * nt
-                xb_cc = owner(pos + 1 + i, core) * ct + hf * nt
+                # This core's rows of chunks pos -+ (1 + i): the unit's own
+                # items, column half 0 (cw) and 1 (cc), in VMEM.
                 in_specs = [
-                    tile(xb_cw, c0),
+                    own_tile(0, c0),
                     tile(qrs._CW_SLOT[i] * ct + hf * nt, c0),
-                    tile(xb_cc, nc + c0),
+                    own_tile(1, c0),
                     tile(qrs._CC_SLOT[i] * ct + hf * nt, nc + c0),
                 ]
-                args = [y, recv, y, recv]
+                args = [yown, recv, yown, recv]
                 if i > 0:
                     for dd in range(2):
                         j = slot(i - 1, dd, hf)
@@ -624,13 +647,14 @@ def _fused_call(
         pltpu.SemaphoreType.DMA((len(d2d_keys),)),
         pltpu.SemaphoreType.DMA((2 * len(ring_keys),)),
         pltpu.SemaphoreType.DMA((2 * len(ring_keys),)),
+        pltpu.VMEM((2, th, w), BF16),  # own rows of the current ring unit
     ]
     kw = {} if interpret is None else dict(interpret=interpret)
     return pl.pallas_call(
         kernel,
         out_shape=outs,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=7,
+            num_scalar_prefetch=8,
             grid=(K,),
             in_specs=in_specs,
             out_specs=[hbm] * len(outs),
@@ -692,7 +716,7 @@ def combine_reduce_scatter(
     ws = shared_w if shared_w.dtype in _FP8_WEIGHTS else shared_w.astype(BF16)
     wscale = shared_scale.astype(BF16).reshape(2, 1, h // 2)
     nh = qrs.halves(num_tokens // _N, parts)
-    sched, half = schedule(me, tab, num_tokens, nh)
+    sched, half, own = schedule(me, tab, num_tokens, nh)
     rank = me.reshape(1).astype(jnp.int32)
     call = _fused_call(
         num_tokens,
@@ -715,6 +739,7 @@ def combine_reduce_scatter(
         jnp.asarray(tab),
         sched,
         half,
+        own,
         rows,
         w,
         x,
