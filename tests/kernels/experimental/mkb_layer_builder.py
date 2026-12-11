@@ -10,7 +10,7 @@ from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, lay
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_write
 
 N = 8
-H, E, ROWS, F2, SROWS, IS, NQ = 6144, 128, 9216, 768, 72, 192, 1536
+H, E, ROWS, F2, SROWS, IS, NQ = 6144, 128, 9216, 768, 72, 384, 1536
 S, PPS, D, HL = 32, 4096, 128, 8
 F32, BF16, U8, I32 = jnp.float32, jnp.bfloat16, jnp.uint8, jnp.int32
 E4M3, FP4 = jnp.float8_e4m3fn, jnp.float4_e2m1fn
@@ -29,7 +29,7 @@ def shapes(T, NB=21000, nl=1):
         partner=((128, 128), BF16), factors=((2, 64, 128), BF16),
         kv=((NB, 16, 4, 256), U8), idx=((NB, 17, 4, 128), U8), sc=((NB, 8, 128), F32), table=((S * PPS,), I32),
         words=((T, 3), I32), pos=((1, 128), I32), o_w=((HL * D, H), E4M3), o_s=((1, H), F32),
-        norm_w=((1, H), F32), bias=((1, E), F32), s1=((1, 4 * IS), F32), s2=((1, H), F32),
+        norm_w=((1, H), F32), bias=((1, E), F32), s1=((1, 2 * IS), F32), s2=((1, H), F32),
         gate_w=((E, H), BF16), w1=((H, 2 * IS), E4M3), w2=((IS, H), E4M3), tw=((nl, E, ROWS, F2), FP4),
         ts=((nl, E, SROWS, F2), F32), nw2=((1, H), F32), wq=((H, NQ), E4M3), sq=((1, NQ), F32), mask=((T, 1), F32), s_table=((1, 768), F32),
         seq_lens=((S,), I32), cu=((S + 1,), I32)), max_tiles, MR
