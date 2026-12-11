@@ -69,7 +69,8 @@ class DraftMarkovArgmax:
     defaults below, which are the proposer's own path. Draft models without
     the mixin, or whose ``enable_markov_argmax()`` returns False, keep that
     path. Off by default. Opted-in drafts may also supply the block's input
-    embeddings (``markov_input_embeds()``).
+    embeddings (``markov_input_embeds()``) and, once ``enable_markov_chain()``
+    returns True, the whole greedy chain in one call (``markov_chain()``).
     """
 
     # Provided by the draft model this mixes into.
@@ -89,6 +90,21 @@ class DraftMarkovArgmax:
     ) -> torch.Tensor:
         """One slot's draft-vocab ids: argmax of logits plus Markov bias."""
         return (logits + self.markov_bias(markov_embed)).argmax(dim=-1)
+
+    def enable_markov_chain(self, k: int) -> bool:
+        """Called by load_model after enable_markov_argmax() returned True:
+        whether the draft step offers each block's whole k-step greedy chain
+        to markov_chain() first."""
+        return False
+
+    def markov_chain(
+        self, hidden_states: torch.Tensor, prev: torch.Tensor
+    ) -> torch.Tensor | None:
+        """``[rows, k]`` target-vocab drafts of the whole greedy chain from the
+        sampled slots' ``[rows, k, hidden]`` states and each row's anchor id,
+        equal to k steps of markov_argmax(); None keeps the step loop. Decided
+        at trace time (shapes, dtypes) only."""
+        return None
 
     def markov_input_embeds(
         self, input_ids: torch.Tensor, block_size: int, mask_token_id: int
@@ -131,6 +147,9 @@ class DSparkProposer(DFlashProposer):
         # (DraftMarkovArgmax); set by load_model. The compiled draft step
         # traces on it.
         self._draft_markov_argmax = False
+        # Whether the draft model also offers the whole greedy chain
+        # (DraftMarkovArgmax.markov_chain); set by load_model, traced on.
+        self._draft_markov_chain = False
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -205,6 +224,15 @@ class DSparkProposer(DFlashProposer):
                 "Greedy Markov argmax supplied by the draft model %s.",
                 type(draft).__name__,
             )
+        self._draft_markov_chain = (
+            self._draft_markov_argmax
+            and isinstance(draft, DraftMarkovArgmax)
+            and bool(
+                draft.enable_markov_chain(
+                    self.block_size - (0 if self.sample_from_anchor else 1)
+                )
+            )
+        )
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
@@ -271,6 +299,14 @@ class DSparkProposer(DFlashProposer):
             padded_num_reqs, block_size
         )
         prev = ids_3d[:, 0]
+        if self._draft_markov_chain and not self.use_confidence_head:
+            chain = self.draft_model.markov_chain(
+                valid_hidden.view(padded_num_reqs, block_size, -1)[:, sample_start:],
+                prev,
+            )
+            if chain is not None:
+                return chain, hidden
+
         # Draft-vocab logits for every slot; the Markov bias is added in
         # draft space and ids are remapped to target vocab after argmax.
         # block_logits is [slot, request, vocab] over the sampled slots with

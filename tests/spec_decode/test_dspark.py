@@ -548,3 +548,94 @@ def test_draft_input_embeds_need_markov_argmax(monkeypatch):
     DSparkProposer._dflash_forward_and_sample.__wrapped__(p, _IDS, _POSITIONS, 4)
     assert draft.embed_args is None
     assert draft.model.embeds is None
+
+
+class _ChainDraft(_EmbedsDraft):
+    """Offers the whole greedy chain (or declines it with None); records what
+    the proposer handed over."""
+
+    def __init__(self, chain=True, arm=True):
+        super().__init__()
+        self.chain, self.arm = chain, arm
+        self.armed_k = None
+        self.chain_calls = 0
+
+    def enable_markov_chain(self, k):
+        self.armed_k = k
+        return self.arm
+
+    def markov_chain(self, hidden_states, prev):
+        self.chain_calls += 1
+        if not self.chain:
+            return None
+        # The step loop's arithmetic, run here as one call.
+        drafts = []
+        for i in range(hidden_states.shape[1]):
+            embed = self.markov_embed(prev)
+            prev = self.markov_argmax(self._logits(hidden_states[:, i]), embed)
+            drafts.append(prev)
+        return torch.stack(drafts, dim=1) + 1000
+
+
+@_LAYOUTS
+@pytest.mark.parametrize("chain,arm", [(True, True), (False, True), (True, False)])
+def test_draft_markov_chain_is_opt_in(
+    monkeypatch, chain, arm, sample_from_anchor, block_size, ids, positions
+):
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
+    expected, _ = forward(
+        _draft_with(
+            monkeypatch, _ShardedFakeDraft(), sample_from_anchor=sample_from_anchor
+        ),
+        ids,
+        positions,
+        block_size,
+    )
+    draft = _ChainDraft(chain=chain, arm=arm)
+    p = _draft_with(monkeypatch, draft, sample_from_anchor=sample_from_anchor)
+    # The chain is armed with K drafts, not the query block length.
+    assert draft.armed_k == p.speculative_config.num_speculative_tokens == 4
+    assert p._draft_markov_chain is arm
+    drafts, _ = forward(p, ids, positions, block_size)
+    # The +1000 marks drafts that came from markov_chain().
+    offset = 1000 if chain and arm else 0
+    assert (drafts - offset).tolist() == expected.tolist()
+
+
+@_LAYOUTS
+def test_draft_markov_chain_yields_to_the_confidence_head(
+    monkeypatch, sample_from_anchor, block_size, ids, positions
+):
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
+    reference = _draft_with(
+        monkeypatch,
+        _ShardedFakeDraft(),
+        sample_from_anchor=sample_from_anchor,
+        enable_adaptive_verification=True,
+    )
+    assert reference.use_confidence_head is True
+    expected, expected_confidence = forward(reference, ids, positions, block_size)
+    assert expected_confidence.shape == (3, 4)
+
+    draft = _ChainDraft()
+    p = _draft_with(
+        monkeypatch,
+        draft,
+        sample_from_anchor=sample_from_anchor,
+        enable_adaptive_verification=True,
+    )
+    assert p._draft_markov_chain is True
+    assert p.use_confidence_head is True
+    drafts, confidence = forward(p, ids, positions, block_size)
+    # The step loop scores every slot, so the chain is never asked.
+    assert draft.chain_calls == 0
+    assert drafts.tolist() == expected.tolist()
+    assert confidence.tolist() == expected_confidence.tolist()
+
+
+def test_draft_markov_chain_needs_markov_argmax(monkeypatch):
+    draft = _ChainDraft()
+    draft.enable = False
+    p = _draft_with(monkeypatch, draft)
+    assert p._draft_markov_chain is False
+    assert draft.armed_k is None
