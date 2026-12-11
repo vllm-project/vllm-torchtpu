@@ -221,13 +221,16 @@ def precast_operands(base, cfg, stack=()):
     return [o for o in base.operands if o.name not in drop] + add
 
 
-def mkb_chain_pc(t, cfg, stack=(), nl=1, wdma_at=None, prestage=""):
+def mkb_chain_pc(t, cfg, stack=(), nl=1, wdma_at=None, prestage="", oproj_at=None):
     """mkb_chain with the load-time operands (precast_operands); `stack` as layers_call(stack=); nl layers per
-    call; wdma_at / prestage: Kernel A weight-DMA start (mkb_chain_fn)."""
+    call; wdma_at / prestage: Kernel A weight-DMA start (mkb_chain_fn); oproj_at overrides cfg.oproj_at."""
+    import dataclasses
+    if oproj_at:
+        cfg = dataclasses.replace(cfg, oproj_at=oproj_at)
     base = mkb_chain(t, cfg)
     base.operands = precast_operands(base, cfg, stack)
     base.name = ("mkb_chain_pc" + ("_stk" if stack else "") + (f"_nl{nl}" if nl != 1 else "")
-                 + (f"_w{wdma_at}" if wdma_at else "") + ("_pre" + ("" if prestage == "entry" else prestage) if prestage else ""))
+                 + (f"_w{wdma_at}" if wdma_at else "") + (f"_o{oproj_at}" if oproj_at else "") + ("_pre" + ("" if prestage == "entry" else prestage) if prestage else ""))
     base.fn = functools.partial(mkb_chain_fn, cfg=cfg, stack=tuple(stack), nl=nl, wdma_at=wdma_at, prestage=prestage)
     return base
 
@@ -243,3 +246,6 @@ mkb_chain_pc_stk_war1 = functools.partial(mkb_chain_pc, stack=_STK, wdma_at="ar1
 mkb_chain_pc_stk_pre = functools.partial(mkb_chain_pc, stack=_STK, prestage="entry")
 mkb_chain_pc_stk_preidx = functools.partial(mkb_chain_pc, stack=_STK, prestage="idx")
 mkb_chain_pc_stk_nl2_pre = functools.partial(mkb_chain_pc, stack=_STK, nl=2, prestage="entry")
+# o_proj weight / scale / table DMA start: after the indexer / at use (default: layer entry)
+mkb_chain_pc_stk_oidx = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="idx")
+mkb_chain_pc_stk_olate = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="late")
