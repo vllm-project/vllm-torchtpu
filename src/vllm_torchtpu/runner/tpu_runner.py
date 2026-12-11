@@ -4666,14 +4666,16 @@ class TPUModelRunner(GPUModelRunner):
         assert request_distribution is not None
 
         prefill_ckpt_offsets = None
+        prefill_ckpt_offsets_zero = False
         if self._prefill_ckpt_units is not None:
             # Always pass an offsets tensor (including all-zeros during decode)
             # to keep the GDN op signature static across steps.
             assert self._prefill_ckpt_offsets_cpu is not None
+            host_offsets = self._prefill_ckpt_offsets_cpu[:target_num_reqs]
             prefill_ckpt_offsets = self._upload_unless_unchanged(
-                "prefill_ckpt_offsets",
-                self._prefill_ckpt_offsets_cpu[:target_num_reqs],
+                "prefill_ckpt_offsets", host_offsets
             )
+            prefill_ckpt_offsets_zero = not bool(host_offsets.any())
 
         self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
             num_reqs=meta_num_reqs,
@@ -4687,6 +4689,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_ckpt_window=self._mamba_ckpt_window,
             mamba_request_distribution=mamba_request_distribution,
             mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
+            mamba_prefill_ckpt_offsets_zero=prefill_ckpt_offsets_zero,
             # Unified pool + spec decode: the mamba group builders append
             # their per-request state block ids here for the post-sampling
             # read-offset scatter.

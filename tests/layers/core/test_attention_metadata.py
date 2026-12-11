@@ -928,6 +928,18 @@ class TestPrefillCheckpointIds:
         assert meta.mamba_prefill_ckpt_indices.tolist() == [-1] * 6
         assert meta.mamba_prefill_ckpt_offsets is ctx.mamba_prefill_ckpt_offsets
 
+    def test_all_zero_offsets_gather_no_checkpoint_whatever_the_table(self):
+        # The staged-products cache reuses products of all-zero offsets; that
+        # holds because the gathered ids are then -1 for any table and length.
+        gen = torch.Generator().manual_seed(0)
+        for _ in range(5):
+            table = torch.randint(0, 50, (4, 6), generator=gen, dtype=torch.int32)
+            cols = torch.randint(0, 6, (4,), generator=gen, dtype=torch.int64)
+            ids = _gather_prefill_ckpt_ids(
+                table, cols, torch.zeros(4, dtype=torch.int32), 2
+            )
+            assert ids.tolist() == [-1] * 4
+
     def test_a_block_moved_to_the_state_or_a_speculative_column_is_no_checkpoint(
         self,
     ):
@@ -1329,29 +1341,38 @@ class TestBlockTableUploadSkip:
             ctx3.staged_mamba_products[1][0], ctx1.staged_mamba_products[1][0]
         )
 
-        # Prefill checkpoint offsets always recompute (main's #2169 products).
-        seq_np = np.array([8, 23, 39], dtype=np.int32)
-        ctx4 = AttentionMetadataBuilderContext(
-            num_reqs=3,
-            start_index=0,
-            use_max_model_len=True,
-            seq_lens=torch.tensor([8, 23, 39, 0], dtype=torch.int32),
-            query_start_loc=torch.arange(5, dtype=torch.int32),
-            request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
-            mamba_ckpt_window=3,
-            unified_mamba_state_indices=[],
-            mamba_seq_lens_bounds=(seq_np, 3),
-            mamba_prefill_ckpt_offsets=torch.zeros((4,), dtype=torch.int32),
-        )
-        stage_block_table_uploads(runner, ctx4, 4)
+        # All-zero prefill checkpoint offsets (every decode step) gather
+        # constant checkpoint ids, so their products are reused under their
+        # own key; a nonzero offset recomputes.
+        def stage_with_offsets(offsets):
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=3,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([8, 23, 39, 0], dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+                mamba_ckpt_window=3,
+                unified_mamba_state_indices=[],
+                mamba_seq_lens_bounds=(np.array([8, 23, 39], dtype=np.int32), 3),
+                mamba_prefill_ckpt_offsets=torch.tensor(offsets + [0]),
+                mamba_prefill_ckpt_offsets_zero=not any(offsets),
+            )
+            stage_block_table_uploads(runner, ctx, 4)
+
+        stage_with_offsets([0, 0, 0])
         assert len(programs) == 3
+        stage_with_offsets([0, 0, 0])
+        assert len(programs) == 3
+        stage_with_offsets([0, 16, 0])
+        assert len(programs) == 4
 
         # Under DP lockstep the walk program runs on every step, even where
         # the products key above hit.
         runner._dp_lockstep_enabled = lambda: True
         stage_step([8, 23, 39], max_rejected=3)
         stage_step([8, 23, 39], max_rejected=3)
-        assert len(programs) == 5
+        assert len(programs) == 6
 
 
 def test_upload_unless_unchanged_reuses_only_identical_values():

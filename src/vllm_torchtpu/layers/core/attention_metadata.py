@@ -211,6 +211,9 @@ class AttentionMetadataBuilderContext:
     # `[seq_lens_hi - max_rejected, seq_lens_hi]`. Block-table reuse comes from
     # the content compare in `upload_unless_unchanged`, not from this bound.
     mamba_seq_lens_bounds: tuple[Any, ...] | None = None
+    # Every host value of `mamba_prefill_ckpt_offsets` is 0 (decode steps):
+    # its gathered checkpoint ids are then all -1, whatever the tables.
+    mamba_prefill_ckpt_offsets_zero: bool = False
     # The walk's mamba group state indices, for the runner's read-offset reset
     # to reuse: one [G, num_reqs] tensor stacked from several groups, or the
     # single group's [num_reqs] tensor; and the ids of the per-group tensors.
@@ -777,14 +780,18 @@ def _stage_products_key(
     column `(seq_len - 1) // block_size` (and `seq_len > 0`). When the runner
     bounds every active request's length to `[hi - max_rejected, hi]` and that
     column is the same at both ends for every mamba group, the products of an
-    earlier walk over the same upload are still exact. Steps that carry
-    prefill checkpoint offsets always recompute.
+    earlier walk over the same upload are still exact. A step with a nonzero
+    prefill checkpoint offset recomputes; all-zero offsets gather constant
+    checkpoint ids (-1), so they only need their own key entry.
     """
     if (
         not mamba_geom
         or ctx.position_ids_override is not None
         or ctx.mamba_seq_lens_bounds is None
-        or ctx.mamba_prefill_ckpt_offsets is not None
+        or (
+            ctx.mamba_prefill_ckpt_offsets is not None
+            and not ctx.mamba_prefill_ckpt_offsets_zero
+        )
     ):
         return None
     bounds = ctx.mamba_seq_lens_bounds
@@ -828,6 +835,7 @@ def _stage_products_key(
         tuple(gid for gid, _, _ in entries),
         int(ctx.mamba_ckpt_window),
         tuple(mamba_geom),
+        ctx.mamba_prefill_ckpt_offsets is not None,
         tuple(per_group_q),
     )
 
