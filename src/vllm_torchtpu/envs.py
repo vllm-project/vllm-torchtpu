@@ -282,6 +282,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: bool = False
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
+    VLLM_TPU_HOST_LEAN: bool = False
     VLLM_TPU_VERIFY_SHARD_TOPK: int = 0
     VLLM_TPU_GC_AT_WAITS: bool = False
     VLLM_TPU_GC_FREEZE: bool = False
@@ -2043,6 +2044,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool(
         "VLLM_TPU_MTP_DRAFT_PADDING_MASK", default=False
     ),
+    # Reuse cached device token-padding masks and skip redundant mask writes
+    # and CPU tensor indexing in vocab-shard verification.
+    "VLLM_TPU_HOST_LEAN": env_bool("VLLM_TPU_HOST_LEAN", default=False),
     # Spec verify on vocabulary-shard candidates (runner/vocab_shard_verify.py).
     # Unit: candidates per TP shard per row. 0 = off; valid active values are
     # >= 2 (up to the per-rank vocab shard size), and steps qualify when every

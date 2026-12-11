@@ -1593,6 +1593,10 @@ class Eagle3Proposer:
         state = token_padding._padding_state
         if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
             return
+        if envs.VLLM_TPU_HOST_LEAN:
+            state.write_lean(num_valid, num_rows)
+            return
+        state.held = None
         length = state.local_padding_mask.shape[0]
 
         def build() -> torch.Tensor:

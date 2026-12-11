@@ -39,6 +39,34 @@ def test_dummy_batch_is_all_padding():
     assert state.get_local_padding_mask(6).tolist() == [True] * 6
 
 
+def test_host_lean_caches_and_invalidates_padding_mask(monkeypatch):
+    state = TokenPaddingState.create(6, torch.device("cpu"), track_valid_tokens=True)
+    monkeypatch.setattr(token_padding.envs, "VLLM_TPU_HOST_LEAN", True, raising=False)
+    state.update(2, 6)
+    assert state.held == (2, 6)
+    cached = state.masks[(2, 6)]
+    assert state.get_local_padding_mask(6).tolist() == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+    ]
+    assert state.local_valid_tokens is not None
+    assert int(state.local_valid_tokens.item()) == 2
+    state.local_padding_mask[0] = True  # sentinel: repeat key skips rewrite
+    state.update(2, 6)
+    assert bool(state.local_padding_mask[0].item()) is True
+    state.update(4, 6)
+    assert state.masks[(2, 6)] is cached
+    assert state.held == (4, 6)
+    assert int(state.local_valid_tokens.item()) == 4
+    monkeypatch.setattr(token_padding.envs, "VLLM_TPU_HOST_LEAN", False, raising=False)
+    state.update(1, 6)
+    assert state.held is None
+
+
 def test_zero_routing_weights_for_padding_zeroes_weights_keeps_ids(monkeypatch):
     provider = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
     token_padding.set_padding_state(provider)
