@@ -1354,9 +1354,9 @@ def fused_ep_moe_push(
         )
         gate_up, mlp = fp8_swiglu_gate_up, fp8_swiglu_mlp
         if pair_shared:
-            ids = jnp.asarray(chip_pair_ids, jnp.int32)[rank_l[0, 0]]
-            gate_up = functools.partial(fp8_swiglu_gate_up_pair, ids=ids)
-            mlp = functools.partial(fp8_swiglu_mlp_pair, ids=ids)
+            pair_kw = dict(rank=rank_l[0, 0], pairs=chip_pair_ids)
+            gate_up = functools.partial(fp8_swiglu_gate_up_pair, **pair_kw)
+            mlp = functools.partial(fp8_swiglu_mlp_pair, **pair_kw)
         if shared_l is not None:
             assert shared_limit is not None
             w13, s13, w2, s2 = shared_l

@@ -52,10 +52,11 @@ def test_pairs_match_unfused(rows):
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
     devices = jax.devices()[:WORLD]
     mesh = Mesh(np.array(devices), ("d",))
-    ids = np.zeros((WORLD, 2), np.int32)
+    pairs = [None] * WORLD
     for group in chip_groups(devices):
         for half, rank in enumerate(group):
-            ids[rank] = (group[1 - half], half)
+            pairs[rank] = (group[1 - half], half)
+    pairs = tuple(pairs)
     keys = jax.random.split(jax.random.PRNGKey(rows), 5)
     x = (jax.random.normal(keys[0], (WORLD * rows, HIDDEN)) * 2).astype(jnp.bfloat16)
     x = x.at[3].set(0)  # a padded row
@@ -84,11 +85,13 @@ def test_pairs_match_unfused(rows):
         h = se.fp8_swiglu_gate_up(x, w13, s13[0], limit=LIMIT)
         return se.fp8_swiglu_down(h, w2, s2[0])
 
-    def paired(x, w13, s13, w2, s2, ids):
-        return se.fp8_swiglu_mlp_pair(x, w13, s13[0], w2, s2[0], ids[0], limit=LIMIT)
+    def paired(x, w13, s13, w2, s2, rank):
+        return se.fp8_swiglu_mlp_pair(
+            x, w13, s13[0], w2, s2[0], rank[0], pairs=pairs, limit=LIMIT
+        )
 
     want = run(unfused, x, *weights)
-    got = run(paired, x, *weights, jnp.asarray(ids))
+    got = run(paired, x, *weights, jnp.arange(WORLD, dtype=jnp.int32))
     assert got.shape == (WORLD * rows, HIDDEN) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)
     np.testing.assert_array_equal(
