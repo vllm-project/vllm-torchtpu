@@ -66,6 +66,9 @@ def _vllm_config(pc, additional=None):
         additional_config={} if additional is None else additional,
         # Leaves this process's logging as it is.
         logging_config=LoggingConfig(configure_logging=False),
+        # No model, so model_features.configure, which the engine-core
+        # wrapper runs first, leaves the process as it is.
+        model_config=None,
     )
 
 
@@ -275,6 +278,7 @@ _FRESH_ENGINE_CORE = textwrap.dedent(
         parallel_config=pc,
         additional_config={"tpu_multiport_dp": {"enabled": True}},
         logging_config=LoggingConfig(),
+        model_config=None,
     )
     plugin._run_engine_core_with_tpu_patches(
         vllm_config=cfg, dp_rank=1, local_dp_rank=0
