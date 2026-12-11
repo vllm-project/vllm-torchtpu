@@ -63,6 +63,7 @@ FUSED4_ENV = "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS"
 A2A_ENV = "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS"
 DECODE_OPT_ENV = "TPU_MINIMAX_M3_MSA_DECODE_OPT"
 MKB_ENV = "MKB_DCP4_STAGE"  # bench-only switch (cases_dcp4 reads it at trace time)
+MKB_LOCAL_ENV = "MKB_DCP4_LOCAL"
 
 # Arm variants: trace-time env overrides on top of the served c48 env (None = leave as served).
 VARIANTS = {
@@ -76,6 +77,9 @@ VARIANTS = {
     # heads_op = mkb.dcp4_stage.attend_merged (gathers, attention and merge in one call; bitwise vs the a2a
     # merge), served env otherwise (pair + rows).
     "mkb": {MKB_ENV: "1"},
+    # mkb with every remote copy sent to the rank itself: the stage's exposed communication = mkb - mkb_local
+    # (TPU timing only: wrong outputs).
+    "mkb_local": {MKB_ENV: "1", MKB_LOCAL_ENV: "1"},
     "a2a": {A2A_ENV: "512"},  # served (pair + rows) with the a2a merge: mkb's bitwise reference
 }
 # Exposed-communication variants: the served chain (or its pair-off a2a twin) with collectives replaced by local
@@ -195,7 +199,8 @@ def attend(rank, q, kv, sc, cand, meta, l, cfg, q_gathered=False):
         sl, bt, cu, _ = meta
         out = dcp4_stage.attend_merged(
             rank, q, kv, msa_fp4.with_row0(sc, _row0(l)), cand, sl, bt, cu, axis=_axis(cfg), dcp=DCP,
-            sm_scale=SM_SCALE, topk=TOPK, interpret=cfg.interpret)
+            sm_scale=SM_SCALE, topk=TOPK, interpret=cfg.interpret,
+            local=os.environ.get(MKB_LOCAL_ENV, "0") == "1")
         _MKB_CALLS[0] += 1
         return out
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads, msa_fp4
@@ -462,6 +467,8 @@ served_heads_nopair_a2a_local_a2a = _factory("chain", "a2a_local_a2a", "served_h
 served_heads_nopair_a2a_local_all = _factory("chain", "a2a_local_all", "served_heads_nopair_a2a_local_all")
 fused4_idx = _factory("chain", "fused4", "fused4_idx")
 mkb_idx = _factory("chain", "mkb", "mkb_idx")
+mkb_idx_local = _factory("chain", "mkb_local", "mkb_idx_local")
+mkb_core_local = _factory("core", "mkb_local", "mkb_core_local")
 served_heads_a2a = _factory("chain", "a2a", "served_heads_a2a")
 served_core_a2a = _factory("core", "a2a", "served_core_a2a")
 mkb_core = _factory("core", "mkb", "mkb_core")

@@ -163,6 +163,14 @@ def main():
         same = (want == got) | (np.isnan(want) & np.isnan(got))
         assert same.all(), f"merged differs {int((~same).sum())} of {want.size}"
         print("merge vs rs maxabs", float(np.abs(got - rs).max()))
+        # q head-major ([Hl, T, D], msa_fp4.rotate_queries_head_major's form).
+        hm = run(
+            lambda rank, q_, *a, **k: dcp4_stage.attend_merged(
+                rank, q_.transpose(1, 0, 2), *a, q_head_major=True, **k
+            ),
+            cand, True,
+        )
+        assert np.array_equal(hm, got), "q_head_major differs"
         c = np.asarray(cand).copy().reshape(DCP, num_tokens, -1)
         for g in range(G):
             c[2, :, g * 2 * TOPK : g * 2 * TOPK + TOPK] = -np.inf

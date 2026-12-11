@@ -100,7 +100,7 @@ def _block(ref, block_shape, index):
     return ref.at[tuple(idx)]
 
 
-def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret):
+def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
     attn = parts.attn
     g_ = num_kv
     (rank_ref,), refs = refs[:1], refs[1:]
@@ -147,7 +147,9 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret):
     peers = range(1, dcp)
 
     def peer(k):
-        return jax.lax.rem(me + k, dcp)
+        # `local` (bench only): every copy to this rank itself, the same
+        # copies with no communication (the outputs are not the stage's).
+        return me if local else jax.lax.rem(me + k, dcp)
 
     def remote(src, dst, kind, k):
         return msa_dcp_fused._remote(
@@ -156,7 +158,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret):
         )
 
     # 1. Every rank is in the call; its query heads go out first.
-    if not interpret:
+    if not interpret and not local:
         barrier = pltpu.get_barrier_semaphore()
         for k in peers:
             pl.semaphore_signal(
@@ -232,7 +234,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret):
     else:
         _exchange_steps(
             step, me, out_ref, lse_ref, xchg, axis=axis, dcp=dcp, num_kv=g_,
-            num_heads=num_heads, parts=parts, interpret=interpret,
+            num_heads=num_heads, parts=parts, interpret=interpret, local=local,
         )
     for k in peers:
         msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
@@ -243,7 +245,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret):
 
 
 def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
-                    num_heads, parts, interpret):
+                    num_heads, parts, interpret, local=False):
     """The attention steps head group by head group; after each step its
     partial of every rank's heads (``[Hl, tps * Bq, D]``) and its LSE block go
     to that rank's slot ``[me]`` (remote DMAs under the next steps), so only
@@ -290,8 +292,8 @@ def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
                     (lsrc, lse_recv.at[slot, tiles], 1),
                 ):
                     msa_dcp_fused._remote(
-                        a, b_, xsend.at[x], xrecv.at[x], axis, dst_rank,
-                        interpret,
+                        a, b_, xsend.at[x], xrecv.at[x], axis,
+                        me if local else dst_rank, interpret,
                     ).start()
 
             return carry
@@ -353,29 +355,36 @@ def attend_partials(
 
 def attend_merged(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
-    *, axis, dcp, sm_scale, topk, interpret=False,
+    *, axis, dcp, sm_scale, topk, interpret=False, q_head_major=False, local=False,
 ):
     """`attend_partials` through the merge: this rank's heads' attention
     output, unrotated, ``[T, Hl, D]``, as `msa_dcp_heads._merge_partials_a2a`
     gives it from the partials (f32 weights and sum; the served bf16
     reduce-scatter differs in the last bits). The partials and LSEs go to
-    their ranks step by step under the attention."""
+    their ranks step by step under the attention. `q_head_major`: ``q`` is
+    ``[Hl, T, D]`` (`msa_fp4.rotate_queries_head_major`). `local` (bench
+    only, TPU): every copy goes to this rank itself (the same copies with no
+    communication; wrong outputs), for the stage's exposed communication."""
     return _call(
         rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables,
         cu_q_lens, axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
-        merge=True, interpret=interpret,
+        merge=True, interpret=interpret, q_head_major=q_head_major, local=local,
     )
 
 
 def _call(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
-    *, axis, dcp, sm_scale, topk, merge, interpret,
+    *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
+    local=False,
 ):
     if dcp != DCP:
         raise ValueError(f"the DCP-4 stage takes dcp={DCP}, got {dcp}")
     if scale_cache is None:
         raise ValueError("the DCP-4 stage takes 4-bit caches")
-    num_tokens, num_heads, head_dim = q.shape
+    if q_head_major:
+        num_heads, num_tokens, head_dim = q.shape
+    else:
+        num_tokens, num_heads, head_dim = q.shape
     width = candidates.shape[1]
     num_kv = width // (2 * topk)
     group_heads = dcp * num_heads
@@ -466,7 +475,7 @@ def _call(
     result = pl.pallas_call(
         functools.partial(
             _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
-            merge=merge, interpret=interpret,
+            merge=merge, interpret=interpret, local=local,
         ),
         grid_spec=grid_spec,
         out_shape=out_shape,
@@ -480,7 +489,7 @@ def _call(
         name="minimax_m3_mkb_dcp4_attend",
     )(
         rank,
-        q.transpose(1, 0, 2),
+        q if q_head_major else q.transpose(1, 0, 2),
         candidates,
         local_page[:, None],
         local_limit[:, None],
