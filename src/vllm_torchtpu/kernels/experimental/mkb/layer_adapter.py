@@ -17,7 +17,6 @@ sequenced after the call through an optimization barrier with the call's outputs
 post-call contents.
 """
 
-import contextlib
 import functools
 
 import jax
@@ -66,25 +65,10 @@ def _probe(cfg):
     names = {x for x in str(getattr(cfg, "probe", "") or "").split("+") if x and x != "none"}
     if "all" in names:
         names = set(PROBE_STAGES)
-    bad = names - set(PROBE_STAGES) - {"oproj_dot"}
+    bad = names - set(PROBE_STAGES) - {"oproj_dot", "oproj_zero"}
     if bad:
         raise ValueError(f"probe: unknown stages {sorted(bad)}")
     return frozenset(names)
-
-
-@contextlib.contextmanager
-def _oproj_ntile(ntile):
-    """layer.oproj_split as oproj_stage.oproj_split(..., ntile) while the kernel body traces (experiment knob;
-    layer.py has no geometry field for it yet)."""
-    if ntile == 1:
-        yield
-        return
-    orig = ly.oproj_split
-    ly.oproj_split = functools.partial(oproj_stage.oproj_split, ntile=ntile)
-    try:
-        yield
-    finally:
-        ly.oproj_split = orig
 
 
 def write_plan(plan, num_pages, max_num_seqs):
@@ -138,7 +122,8 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     geom = ly.LayerGeom(t=t, h=h, nq_heads=cases.HQ, d=cases.D, rotary=ops["cos_sin"].shape[1], nq=nq,
                         q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=wpl["max_runs"],
                         iq_round=iq_round, e=cfg.e, is2=2 * cfg.is_,
-                        oproj_at=getattr(cfg, "oproj_at", "entry"))
+                        oproj_at=getattr(cfg, "oproj_at", "entry"), oproj_mode=getattr(cfg, "oproj_mode", "value"),
+                        oproj_ntile=getattr(cfg, "oproj_ntile", 1))
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
                           interpret=interpret, me=me, debug=debug, probe=_probe(cfg))
@@ -158,9 +143,8 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     stacked = dict(tw=w("tw")[None], ts=w("ts")[None])
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
-    with _oproj_ntile(getattr(cfg, "oproj_ntile", 1)):
-        q2, r2, *dbg = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED],
-                            *[per[n] for n in ly.PER_LAYER], *[stacked[n] for n in ly.STACKED])
+    q2, r2, *dbg = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED],
+                        *[per[n] for n in ly.PER_LAYER], *[stacked[n] for n in ly.STACKED])
     # Write-through caches: read them only after the call (barrier ties them to its outputs).
     q2, r2, kv, idx, sc = lax.optimization_barrier((q2, r2, kv, idx, sc))
     out = {"qkv": q2, "residual": r2, f"kv_{l:02d}": kv, f"idx_{l:02d}": idx, sn: sc}
