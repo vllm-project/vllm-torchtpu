@@ -1350,6 +1350,34 @@ class ClassScores(NamedTuple):
     tile_start: jax.Array  # [max_num_seqs] query row of its first tile
 
 
+class IndexerPlan(NamedTuple):
+    """`_class_scores(plan_only=True)`: the scalar operands of the decode
+    (table-runs) indexer and the score row of each token, the same for every
+    layer of a step (`mkb.prologue`)."""
+
+    work: jax.Array  # [max_tiles * groups per request] (tile << 16) | group
+    tile_info: jax.Array  # [max_tiles] (row0 << 10) | request
+    seq_pages: jax.Array  # [max_num_seqs] pages of each request
+    nwork: jax.Array  # [1] work items (the served grid size, >= 1)
+    table: jax.Array  # the kernels' flat table (`page_table.prefetch`)
+    col: jax.Array  # [T] each token's row of the [max_tiles * block_q, P] scores
+
+
+def _token_cols(cu_q_lens, tile_start, first_tile, num_tokens, block_q, max_tiles):
+    """Back to token order: token t of request r sits in r's tiles at its offset."""
+    max_num_seqs = cu_q_lens.shape[0] - 1
+    tok = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq = jnp.minimum(
+        jnp.searchsorted(cu_q_lens[1:], tok, side="right", method="compare_all").astype(
+            jnp.int32
+        ),
+        max_num_seqs - 1,
+    )
+    offset = tok - lookup(tile_start, seq)
+    col = (lookup(first_tile, seq) + offset // block_q) * block_q + offset % block_q
+    return jnp.clip(col, 0, max_tiles * block_q - 1)
+
+
 def _class_scores(
     index_q,
     index_cache,
@@ -1369,6 +1397,7 @@ def _class_scores(
     q_pad=None,
     fp8_q=False,
     loop=False,
+    plan_only=False,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -1376,7 +1405,8 @@ def _class_scores(
     The query rows are padded by ``q_pad >= block_q`` rows (default
     `block_q`): classes sharing it share one padded copy. `loop`: score the
     table-runs decode tiles with the gridless body (`mkb.indexer_loop`, the
-    same bits; tests and the megakernel)."""
+    same bits; tests and the megakernel). `plan_only`: return the
+    layer-invariant plan (`IndexerPlan`) without scoring (`mkb.prologue`)."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -1431,6 +1461,11 @@ def _class_scores(
         jnp.where(in_tile, (group_ends - groups_per_tile)[None, :], 0), axis=1
     )
     work = (work_tile << _TILE_SHIFT) | jnp.clip(work_group, 0, _GROUP_MASK)
+    if plan_only:
+        return IndexerPlan(
+            work, tile_info, seq_pages, jnp.maximum(group_ends[-1:], 1).astype(jnp.int32), table,
+            _token_cols(cu_q_lens, tile_start, first_tile, num_tokens, block_q, max_tiles),
+        )
 
     def page_block(g):
         def index_map(w, work, tile_info, block_tables, *_):
@@ -1629,17 +1664,7 @@ def _class_scores(
             *([scale_cache] * (pages_per_step if fp4 else 0)),
         )
 
-    # Back to token order: token t of request r sits in r's tiles at its offset.
-    tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq = jnp.minimum(
-        jnp.searchsorted(cu_q_lens[1:], tok, side="right", method="compare_all").astype(
-            jnp.int32
-        ),
-        max_num_seqs - 1,
-    )
-    offset = tok - lookup(tile_start, seq)
-    col = (lookup(first_tile, seq) + offset // block_q) * block_q + offset % block_q
-    col = jnp.clip(col, 0, max_tiles * block_q - 1)
+    col = _token_cols(cu_q_lens, tile_start, first_tile, num_tokens, block_q, max_tiles)
     return ClassScores(
         scores_t, col, tile_seq, tile_row0, num_tiles, first_tile, tile_start
     )
