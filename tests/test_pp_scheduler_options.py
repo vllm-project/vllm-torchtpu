@@ -453,6 +453,18 @@ class _HookedConnector:
         return None
 
 
+class _PollerOnly:
+    def poll_and_complete_transfers(self, idle):
+        return None
+
+
+class _ResolverOnly:
+    def resolve_divergent_local_hit_tokens(
+        self, request, num_local, num_reconciled, block_size
+    ):
+        return None
+
+
 def test_the_connector_hooks_are_read_through_named_interfaces():
     connector = _HookedConnector()
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
@@ -464,6 +476,13 @@ def test_the_connector_hooks_are_read_through_named_interfaces():
     assert s._transfer_poller is None
     assert s._hit_resolver is None
     assert s._hit_estimator is None
+    # Each hook is read on its own: a connector with one gets only that one.
+    poller = _PollerOnly()
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=poller)
+    assert (s._transfer_poller, s._hit_resolver) == (poller, None)
+    resolver = _ResolverOnly()
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=resolver)
+    assert (s._transfer_poller, s._hit_resolver) == (None, resolver)
 
 
 def test_a_connector_without_the_hooks_is_named_in_a_warning(caplog):

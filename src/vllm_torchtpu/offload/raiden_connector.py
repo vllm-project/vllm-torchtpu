@@ -928,20 +928,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # base, and the answer is that base: get_num_new_matched_tokens
         # loads the block from there.
         probe_bound = block_size + 1
-        if one_back >= reconciled_aligned and one_back >= 0:
-            ext_last = self._quiet_lookup(req_status, one_back, probe_bound)
-            if ext_last is None:
-                return one_back
-            if ext_last > 0 and one_back + ext_last > num_reconciled:
-                return one_back
 
         # 3. General case: FullAttention in HBM extends past the latest Mamba
         #    boundary stored in the host tier (e.g. shared prefix from a longer
         #    request). Scan downward from one_back - block_size to
         #    reconciled_aligned to find the highest chunk where the host tier can
         #    supply both the Mamba boundary and its corresponding FA chunk.
+        #    The loop starts one block higher, with step 2's probe at
+        #    one_back, which runs only when one_back is at or above
+        #    reconciled_aligned (and so at or above 0).
         min_chunk = max(0, reconciled_aligned // block_size)
-        max_chunk = (one_back // block_size) - 1
+        max_chunk = one_back // block_size
         for chunk_idx in range(max_chunk, min_chunk - 1, -1):
             base = chunk_idx * block_size
             ext_hit = self._quiet_lookup(req_status, base, probe_bound)
