@@ -1243,11 +1243,12 @@ class TestPooledCallerV3:
 # stored head-major and panel-major, (num_v_heads, d_v // 128, d_k, 128), and
 # every load and store, including the internal prefill checkpoint export,
 # moves it one 128-lane panel at a time.
-_WIDE_N, _WIDE_D_K, _WIDE_D_V = 1, 128, 256
+# Two heads, so the per-head stride (`h * num_panels`) is exercised too.
+_WIDE_N, _WIDE_D_K, _WIDE_D_V = 2, 128, 256
 _WIDE_DIM = _WIDE_N * (2 * _WIDE_D_K + _WIDE_D_V)
-# One 512-byte granule per bf16 pool token; the manager block (2 x 136
-# tokens) holds the 256 SSM granules plus the 12 fp32 conv granules.
-_WIDE_SPLIT, _WIDE_KBS, _WIDE_NUM_MGR = 2, 136, 8
+# One 512-byte granule per bf16 pool token; the manager block (2 x 272
+# tokens) holds the 512 SSM granules plus the 24 fp32 conv granules.
+_WIDE_SPLIT, _WIDE_KBS, _WIDE_NUM_MGR = 2, 272, 8
 _WIDE_STATE_SHAPES = dict(
     recurrent_shape=(_WIDE_N, _WIDE_D_K, _WIDE_D_V),
     conv_shape=(KERNEL_SIZE - 1, _WIDE_DIM),
