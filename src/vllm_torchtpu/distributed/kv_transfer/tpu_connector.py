@@ -7002,7 +7002,10 @@ class TPURaidenConnectorWorker:
             self._drain_stage3_submit_outcomes()
         if self._stage3_late_annotations:
             # The trace annotations of the loads a late poll reported, written
-            # on this thread, where the profiler records them.
+            # on this thread, where the profiler records them. Each is an empty
+            # span at the start of this poll, not at the time its load landed:
+            # only its reshard_e2e_latency_ms field, measured when the late
+            # poll reported the load, gives the load's completion latency.
             annotations = self._stage3_late_annotations
             self._stage3_late_annotations = []
             for annotation in annotations:

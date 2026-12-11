@@ -33,8 +33,9 @@ def test_unset_options_are_the_defaults(options_cls, extra_config):
 
 def test_set_options_are_read():
     assert read_options(
-        RaidenTransferOptions, {"async_complete": True, "late_poll": True}
-    ) == RaidenTransferOptions(async_complete=True, late_poll=True)
+        RaidenTransferOptions,
+        {"async_complete": True, "async_register": True, "late_poll": True},
+    ) == RaidenTransferOptions(async_complete=True, async_register=True, late_poll=True)
 
 
 @pytest.mark.parametrize("value", ["1", 1, "true", None, 0])
