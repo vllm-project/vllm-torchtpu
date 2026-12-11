@@ -802,6 +802,26 @@ def test_the_flag_refuses_zero_leases_before_registering():
     assert engine.registered_pools == []
 
 
+def test_the_flag_refuses_full_mirror_tags_before_registering():
+    # TPU_RAIDEN_FULL_MIRROR_TAGS keeps the named storages on the full mirror,
+    # which the flag's boot check would refuse after registering.
+    engine = _BoundedEngine()
+    with (
+        _env(),
+        _leases(),
+        patch(
+            f"{_MOD}.dist_utils.get_raiden_full_mirror_tags",
+            return_value=frozenset({"mla.rope", "dsa.idx"}),
+        ),
+    ):
+        text = _refusal(
+            _worker()._register_raiden_pools, engine, _stage_manifest(0), None
+        )
+    assert "TPU_RAIDEN_FULL_MIRROR_TAGS=dsa.idx,mla.rope" in text
+    assert "set at most one of them" in text
+    assert engine.registered_pools == []
+
+
 @pytest.mark.parametrize("leases", [4, 8])
 def test_the_flag_refuses_leases_that_reach_the_pool_before_registering(leases):
     # tpu-sync keeps a storage whose leases x hint reaches its pages on the

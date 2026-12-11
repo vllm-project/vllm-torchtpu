@@ -7756,6 +7756,23 @@ class TPURaidenConnectorWorker:
             table = group_of_layer.get(layer_name, layer_name)
             tables = tables_by_storage.setdefault(storage, {})
             tables[table] = max(tables.get(table, 0), blocks)
+        if mirror_tags:
+            classes = {class_tag(str(pool.tag)) for pool in manifest.pools}
+            unknown = sorted(mirror_tags - classes)
+            if unknown:
+                logger.warning(
+                    "TPU_RAIDEN_FULL_MIRROR_TAGS names no pool class of this "
+                    "manifest: %s (classes: %s)",
+                    unknown,
+                    sorted(classes),
+                )
+            logger.info(
+                "TPU_RAIDEN_FULL_MIRROR_TAGS=%s keeps %d of %d storages on the "
+                "full host mirror",
+                sorted(mirror_tags),
+                len(full_mirror),
+                len({int(pool.storage_index) for pool in manifest.pools}),
+            )
         hints: list[int] = []
         for pool in manifest.pools:
             storage = int(pool.storage_index)
@@ -7842,8 +7859,17 @@ class TPURaidenConnectorWorker:
         or over a pool's pages, which keeps that storage on the full mirror
         (at max_model_len 1,048,576 / 256-token pages the default 8 leases
         ask for 32,768 pages per storage); or a register_pools without the
-        staging keywords (a tpu_sync that predates bounded staging)."""
+        staging keywords (a tpu_sync that predates bounded staging); or
+        TPU_RAIDEN_FULL_MIRROR_TAGS, which keeps named storages on the full
+        mirror that this flag refuses."""
         flag = "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1"
+        mirror_tags = dist_utils.get_raiden_full_mirror_tags()
+        if mirror_tags:
+            raise ValueError(
+                f"{flag} bounds every GLM storage, but TPU_RAIDEN_FULL_MIRROR_TAGS="
+                f"{','.join(sorted(mirror_tags))} keeps those on the full host "
+                "mirror; set at most one of them"
+            )
         if leases <= 0:
             raise ValueError(
                 f"{flag} needs TPU_RAIDEN_POOL_STAGING_LEASES >= 1 (0 keeps the "
