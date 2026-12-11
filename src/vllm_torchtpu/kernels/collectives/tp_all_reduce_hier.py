@@ -143,11 +143,13 @@ def _cost_estimate(view_bytes: int) -> pl.CostEstimate:
 
 
 @functools.cache
-def _call(m: int, h: int, full: bool):
+def parts(m: int, h: int, full: bool) -> flat.Parts:
+    """`_call`'s body and scratch for a parent kernel (MKB stage.run): kern(rank_ref, tab_ref, x_ref, out_ref,
+    *scratch); same kernel, same bits."""
     w = h // _N  # one owned chunk
     # Mode full sends whole chunks: its all-gather was no faster in parts.
-    parts = 1 if full else _parts(w)
-    wp = w // parts
+    nparts = 1 if full else _parts(w)
+    wp = w // nparts
 
     def kernel(rank_ref, tab_ref, x_ref, out_ref, sib_in, rs_in, red,
                d2d_send, d2d_recv, rs_send, rs_recv, ag_send, ag_recv,
@@ -254,13 +256,13 @@ def _call(m: int, h: int, full: bool):
                 acc = acc + rs_in[q].astype(F32)
             red[...] = acc.astype(BF16)
             mine[...] = red[...]
-            for p in range(parts):
+            for p in range(nparts):
                 all_gather(p)
         else:
             # 1-2. Flat reduce-scatter, as tp_all_reduce: chunk t to mesh index
             # t, in column parts so that part p is reduced and all-gathered
             # while the later parts are still in flight.
-            for p in range(parts):
+            for p in range(nparts):
                 for step in range(1, _N):
                     t = lax.rem(me + step, _N)
                     c = pltpu.make_async_remote_copy(
@@ -270,7 +272,7 @@ def _call(m: int, h: int, full: bool):
                     c.start()
                     sends.append(c)
             rs_in[me] = x_ref[:, pl.ds(pl.multiple_of(me * w, w), w)]
-            for p in range(parts):
+            for p in range(nparts):
                 for step in range(1, _N):
                     t = lax.rem(me + _N - step, _N)
                     got = part(rs_in.at[t], p)
@@ -286,7 +288,7 @@ def _call(m: int, h: int, full: bool):
         # 4. Forward each chunk part received in step 3 to the sibling.
         for mask in _PEERS:
             s = jnp.bitwise_xor(pos, mask)
-            for p in range(parts):
+            for p in range(nparts):
                 got = col(out_ref, _owner_chunk(tab_ref, tab_ref[AT + s, me], full), p)
                 pltpu.make_async_copy(got, got, ag_recv.at[p, s]).wait_recv()
                 c = pltpu.make_async_remote_copy(
@@ -298,32 +300,40 @@ def _call(m: int, h: int, full: bool):
         # The chunks of the sibling's same-index cores: its own and the 3 it
         # forwards.
         for q in range(_CHIPS):
-            for p in range(parts):
+            for p in range(nparts):
                 got = col(out_ref, _owner_chunk(tab_ref, tab_ref[AT + q, sib], full), p)
                 pltpu.make_async_copy(got, got, fwd_recv.at[p, q]).wait_recv()
         for c in sends:
             c.wait_send()
 
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     view = m * h * jnp.dtype(BF16).itemsize
     slots = _CHIPS if full else _N
+    scratch = (
+        pltpu.VMEM((_CHIPS, m, w) if full else (8, _LANES), BF16),
+        pltpu.VMEM((slots, m, w), BF16),
+        pltpu.VMEM((m, w), BF16),
+        pltpu.SemaphoreType.DMA((_CHIPS,)),
+        pltpu.SemaphoreType.DMA((_CHIPS,)),
+        pltpu.SemaphoreType.DMA((nparts, _N)),
+        pltpu.SemaphoreType.DMA((nparts, _N)),
+        *[pltpu.SemaphoreType.DMA((nparts, _CHIPS)) for _ in range(4)],
+    )
+    return flat.Parts(kernel, scratch, COLLECTIVE_ID, 4 * view + (1 << 20))
+
+
+@functools.cache
+def _call(m: int, h: int, full: bool):
+    p = parts(m, h, full)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    view = m * h * jnp.dtype(BF16).itemsize
     return pl.pallas_call(
-        kernel,
+        p.kern,
         out_shape=jax.ShapeDtypeStruct((m, h), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[vmem],
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((_CHIPS, m, w) if full else (8, _LANES), BF16),
-                pltpu.VMEM((slots, m, w), BF16),
-                pltpu.VMEM((m, w), BF16),
-                pltpu.SemaphoreType.DMA((_CHIPS,)),
-                pltpu.SemaphoreType.DMA((_CHIPS,)),
-                pltpu.SemaphoreType.DMA((parts, _N)),
-                pltpu.SemaphoreType.DMA((parts, _N)),
-                *[pltpu.SemaphoreType.DMA((parts, _CHIPS)) for _ in range(4)],
-            ],
+            scratch_shapes=list(p.scratch),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
