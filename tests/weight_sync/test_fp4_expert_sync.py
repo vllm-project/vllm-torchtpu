@@ -161,10 +161,12 @@ def test_raiden_checksums_count_fp4_logical_values() -> None:
         sync.bind(model)
         sums = sync.checksums(sample=None)
 
+    params = dict(model.named_parameters())
     expected_total, expected_count = [], 0
     for v in sync.variables:
-        t = v.tensor
+        t = params[v.name].data
         if t.dtype == FP4:
+            assert v.staged_fp4 and v.tensor.dtype == torch.uint8
             codes = t.view(torch.uint8).reshape(-1).tolist()
             expected_total.append(
                 math.fsum(_e2m1_abs(c & 15) + _e2m1_abs(c >> 4) for c in codes)
@@ -182,6 +184,85 @@ def test_raiden_checksums_count_fp4_logical_values() -> None:
     assert math.isclose(sums[w13], expected_total[idx], rel_tol=1e-5)
 
 
+def _bound_fp4_sync(model: nn.Module) -> raiden_worker_sync.RaidenWorkerSync:
+    sync = raiden_worker_sync.RaidenWorkerSync("replica_rollout-0", coords=COORDS)
+    sync.bind(model)
+    return sync
+
+
+def test_bind_stages_fp4_experts_as_uint8_bytes() -> None:
+    """tpu_sync cannot bind an fp4_x2 tensor (its storage reports 2x bytes),
+    so Raiden binds a uint8 staging copy with the same bytes and shape."""
+    model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    _quantize_experts(model)
+    params = dict(model.named_parameters())
+    with _patched_ws() as (ws_cls, _):
+        sync = _bound_fp4_sync(model)
+
+    by_name = {v.name: v for v in sync.variables}
+    for leaf in ("w13_weight", "w2_weight"):
+        v = by_name[f"{EXPERT}.{leaf}"]
+        param = params[v.name]
+        assert v.staged_fp4
+        assert v.tensor.dtype == torch.uint8
+        assert v.tensor.shape == param.shape
+        assert v.tensor.data_ptr() != param.data_ptr()
+        assert torch.equal(v.tensor, param.data.view(torch.uint8))
+    scale = by_name[f"{EXPERT}.w13_weight_scale_inv"]
+    assert not scale.staged_fp4
+    assert scale.tensor.data_ptr() == params[scale.name].data_ptr()
+    # The synchronizer gets the staging buffers, not the fp4 parameters.
+    bound = [t for (t,) in ws_cls.call_args.args[0]]
+    assert all(t.dtype != FP4 for t in bound)
+    assert any(t is by_name[f"{EXPERT}.w2_weight"].tensor for t in bound)
+
+
+def test_h2d_installs_staged_fp4_bytes_into_parameters() -> None:
+    model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    _quantize_experts(model)
+    experts = model.get_submodule(EXPERT)
+    with (
+        _patched_ws() as (_, ws_inst),
+        patch("vllm_torchtpu.utils.synchronize_device"),
+    ):
+        sync = _bound_fp4_sync(model)
+        staging = {v.name: v.tensor for v in sync.variables if v.staged_fp4}
+        w13 = staging[f"{EXPERT}.w13_weight"]
+        ptrs = [t.data_ptr() for t in staging.values()]
+        # Raiden's DMA lands new bytes in the staging buffer.
+        new_bytes = torch.randint(0, 256, w13.shape, dtype=torch.uint8)
+        w13.copy_(new_bytes)
+        sync.h2d(uuid=5)
+
+        assert experts.w13_weight.dtype == FP4
+        assert experts.w13_weight.shape == w13.shape
+        assert torch.equal(experts.w13_weight.data.view(torch.uint8), new_bytes)
+        # The parameter has its own buffer; Raiden's buffers did not move, so
+        # the next h2d passes the pointer check and a re-bind reuses them.
+        assert experts.w13_weight.data_ptr() != w13.data_ptr()
+        w13.copy_(torch.zeros_like(w13))
+        sync.h2d(uuid=6)
+        assert not experts.w13_weight.data.view(torch.uint8).any()
+        sync.bind(model)
+        assert ws_inst.bind_weights.call_count == 0
+        assert [v.tensor.data_ptr() for v in sync.variables if v.staged_fp4] == ptrs
+
+
+def test_finalize_staged_rejects_shape_mismatch() -> None:
+    model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
+    _quantize_experts(model)
+    with _patched_ws():
+        sync = _bound_fp4_sync(model)
+    experts = model.get_submodule(EXPERT)
+    e, k, half_n = experts.w2_weight.shape
+    experts.w2_weight = nn.Parameter(
+        torch.zeros(e, k, half_n // 2, dtype=torch.uint8).view(FP4),
+        requires_grad=False,
+    )
+    with pytest.raises(RuntimeError, match="staged fp4"):
+        sync.finalize_staged()
+
+
 def test_check_bindable_accepts_fp4() -> None:
     tensor = SimpleNamespace(
         device=SimpleNamespace(type="tpu"),
@@ -196,6 +277,35 @@ def test_check_bindable_accepts_fp4() -> None:
     raiden_worker_sync._check_bindable(
         raiden_worker_sync.BoundVariable.create(name="w13_weight", tensor=tensor)
     )
+
+
+def test_check_bindable_accepts_only_uint8_staging_for_staged_fp4() -> None:
+    def tensor(dtype: torch.dtype) -> SimpleNamespace:
+        return SimpleNamespace(
+            device=SimpleNamespace(type="tpu"),
+            dtype=dtype,
+            shape=(2, 64, 256),
+            is_contiguous=lambda: True,
+            storage_offset=lambda: 0,
+            dim=lambda: 3,
+            numel=lambda: 2 * 64 * 256,
+            data_ptr=lambda: 0x1000,
+        )
+
+    def staged(dtype: torch.dtype) -> raiden_worker_sync.BoundVariable:
+        return raiden_worker_sync.BoundVariable(
+            name="w13_weight",
+            tensor=tensor(dtype),
+            shard_dim=0,
+            num_shards=1,
+            shard_domain="ep",
+            global_shape=(2, 64, 256),
+            staged_fp4=True,
+        )
+
+    raiden_worker_sync._check_bindable(staged(torch.uint8))
+    with pytest.raises(ValueError, match="unsupported tensor dtype"):
+        raiden_worker_sync._check_bindable(staged(FP4))
 
 
 def test_manifest_rejects_moe_tp_for_requantized_experts() -> None:
@@ -241,3 +351,35 @@ def test_manifest_still_rejects_fp4_outside_requantized_experts() -> None:
     assert not has_quantized_experts(model)
     with pytest.raises(NotImplementedError, match="Unsupported dtype"):
         generate_manifest_dict(model, tp_size=2, dp_size=1, ep_size=2)
+
+
+def test_fp4_packed_byte_ops_match_torch_x2_layout() -> None:
+    """The JAX byte ops behind the staging buffer use the `float4_e2m1fn_x2`
+    byte layout: two values per byte, low nibble = even index."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        fp4_l1_sum,
+        fp4_to_packed_bytes,
+        packed_bytes_to_fp4,
+        packed_fp4_bytes_l1_sum,
+    )
+
+    codes = np.random.default_rng(0).integers(0, 16, size=(2, 4, 8), dtype=np.uint8)
+    lut = np.array(
+        [_e2m1_abs(c & 7) * (-1 if c & 8 else 1) for c in range(16)], np.float32
+    )
+    w = jnp.asarray(lut[codes], jnp.float4_e2m1fn)
+    packed = np.asarray(fp4_to_packed_bytes(w))
+    expected = codes[..., 0::2] | (codes[..., 1::2] << 4)
+    np.testing.assert_array_equal(packed, expected)
+    # Same bytes as torch's x2 view of the pairs.
+    x2 = torch.from_numpy(expected).view(FP4)
+    assert x2.shape == (2, 4, 4)
+    back = packed_bytes_to_fp4(jnp.asarray(packed))
+    np.testing.assert_array_equal(
+        np.asarray(back.astype(jnp.float32)), lut[codes].astype(np.float32)
+    )
+    assert float(packed_fp4_bytes_l1_sum(jnp.asarray(packed))) == float(fp4_l1_sum(w))
