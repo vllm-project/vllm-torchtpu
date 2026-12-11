@@ -42,14 +42,13 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
-from vllm_torchtpu.models.minimax_m3 import sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import norm_hoist, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
     get_msa_op,
     get_msa_sharded_op,
 )
-from vllm_torchtpu.models.minimax_m3 import norm_hoist
 from vllm_torchtpu.models.minimax_m3.ops.qk_norm_rope import get_qk_norm_rope_op
 
 logger = init_logger(__name__)
@@ -88,6 +87,11 @@ class MiniMaxM3Cache(nn.Module, TpuOwnedKVCache):
         self.prefix = prefix
         self.token_shards = token_shards
         self.kv_cache = torch.tensor([])
+        # TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: (kind, stack row, layers per
+        # row) of this cache in its layer-major stack, set by the attention
+        # layer; KVCacheManager then binds the stack itself (None: a
+        # per-layer cache, e.g. flag off).
+        self.kv_stack: tuple[str, int, int] | None = None
         vllm_config = get_current_vllm_config()
         self.block_size = vllm_config.cache_config.block_size
         if self.block_size % token_shards:
@@ -157,6 +161,24 @@ class MiniMaxM3ScaleCache(MiniMaxM3Cache):
 
     def kv_cache_shape(self, num_blocks: int) -> tuple[int, ...] | None:
         return (num_blocks, self.row_width, msa_fp4.SCALE_LANES)
+
+
+def tag_kv_stack_caches(
+    kv_cache: MiniMaxM3Cache,
+    index_cache: MiniMaxM3Cache,
+    scale_cache: MiniMaxM3Cache | None,
+    layer_id: int,
+    share: int,
+) -> None:
+    """TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: tag a layer's caches with their
+    rows in the layer-major stacks for KVCacheManager.initialize_kv_cache:
+    kv / index row = layer id, scale row = layer // share. Only the scale
+    page owner (layer % share == 0) tags the scale cache; the other layers
+    hold a reference to the owner's module."""
+    kv_cache.kv_stack = ("kv", layer_id, 1)
+    index_cache.kv_stack = ("index", layer_id, 1)
+    if scale_cache is not None and layer_id % share == 0:
+        scale_cache.kv_stack = ("scale", layer_id // share, share)
 
 
 # --additional-config key: shard the MSA index-K cache over the TP group
@@ -446,6 +468,13 @@ class MiniMaxM3SparseAttention(nn.Module):
                     "--kv-cache-dtype int4_per_token_head"
                 )
             self.kv_stack_layer = int(layer_id)
+            tag_kv_stack_caches(
+                self.kv_cache,
+                self.index_cache,
+                self.scale_cache,
+                self.kv_stack_layer,
+                self._scale_page_share(layer_id),
+            )
             stack_layer = torch.tensor(
                 [layer_id], dtype=torch.int32, device=str(torch.get_default_device())
             )
