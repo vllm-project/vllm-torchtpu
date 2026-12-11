@@ -933,3 +933,219 @@ def test_arming_keeps_no_reference_to_a_released_layers_tensors(kernel, leak):
     alive = sum(ref() is not None for ref in refs)
     assert (survivors, alive) == ((1, 1) if leak else (0, 0))
     assert getattr(qm, mod._OP_ATTR) is not None and mod._OPS
+
+
+# ==============================================================================
+# FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN: the op owns the shared down
+# projection and the runner's shared + routed_scaling_factor * routed
+# ==============================================================================
+
+SCALE = 2.5
+INTER_S = 256
+
+
+def _shared_operands(tokens: int, hidden: int = 256):
+    rng = np.random.default_rng(tokens)
+    x = jnp.zeros((tokens, hidden), jnp.bfloat16)
+    mid = jnp.asarray(rng.standard_normal((tokens, INTER_S)), jnp.bfloat16)
+    w2s = jnp.asarray(
+        np.clip(rng.standard_normal((INTER_S, hidden)) * 30, -448, 448),
+        jnp.float8_e4m3fn,
+    )
+    w2s_scale = jnp.asarray(rng.uniform(1e-4, 1e-3, (hidden,)), jnp.float32)
+    routed = jnp.asarray(rng.standard_normal((tokens, hidden)), jnp.bfloat16)
+    _, w1, w2, s1, s2, tw, ids, es = _operands(tokens)
+    return x, mid, w2s, w2s_scale, (w1, w2, s1, s2, tw, ids, es), routed
+
+
+class _SlabKernelStub(_KernelStub):
+    """The one-core build with ``return_slab``: (slab, slab_row, coeff) tags."""
+
+    def __init__(self, routed):
+        super().__init__()
+        self.routed = routed
+
+    def fused_moe_prefill_nvfp4_one_core(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if kwargs.get("return_slab"):
+            return "slab", "slab_row", "coeff"
+        return self.routed
+
+
+def _shared_body(prequant: bool, edge: int = 1024):
+    statics = mod._gmm_statics(topk=TOPK, activation="silu")
+    body = mod._op_body_shared_prequant if prequant else mod._op_body_shared
+    return functools.partial(body, gate_edge=edge, routed_scale=SCALE, **statics)
+
+
+@pytest.mark.parametrize("prequant", [False, True])
+def test_shared_body_runs_the_one_kernel_tail_above_the_gate(monkeypatch, prequant):
+    """A one-core bucket the tail kernel takes: the build's slab, its rows and
+    weights, and the shared intermediate quantized as down_proj quantizes it,
+    go to combine_shared_down at the runner's routed scale."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        combine_shared_down,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+
+    tokens = 2048
+    x, mid, w2s, w2s_scale, routed_args, routed = _shared_operands(tokens)
+    stub = _SlabKernelStub(routed)
+    monkeypatch.setattr(mod, "_prefill_kernel", lambda: stub)
+    monkeypatch.setattr(mod, "_one_kernel_tail", lambda *shape: True)
+    built = []
+
+    def fake_build(**kwargs):
+        built.append(kwargs)
+        return lambda *args: ("tail", args)
+
+    monkeypatch.setattr(combine_shared_down, "build", fake_build)
+    rows = (jnp.zeros((tokens, 2, 128), jnp.float8_e4m3fn), jnp.ones((tokens,)))
+    head = (x, *rows) if prequant else (x,)
+    tag, args = _shared_body(prequant)(*head, mid, w2s, w2s_scale, *routed_args)
+    assert tag == "tail"
+    ((kernel_args, kernel_kwargs),) = stub.calls
+    assert kernel_args[0] is x and kernel_args[5] is routed_args[4]
+    assert kernel_kwargs.pop("return_slab") is True
+    if prequant:
+        assert kernel_kwargs["x_q"] is rows[0] and kernel_kwargs["x_scale"] is rows[1]
+    else:
+        assert kernel_kwargs == {}
+    assert built == [
+        dict(tokens=tokens, topk=TOPK, hidden=256, inter=INTER_S, routed_scale=SCALE)
+    ]
+    assert args[:3] == ("slab", "coeff", "slab_row")
+    mid_q, mid_scale = quantize_tensor(mid, w2s.dtype)
+    assert np.array_equal(
+        np.asarray(args[3], np.float32), np.asarray(mid_q, np.float32)
+    )
+    assert np.array_equal(np.asarray(args[4]), np.asarray(mid_scale))
+    assert args[5] is w2s and args[6] is w2s_scale
+
+
+@pytest.mark.parametrize("tokens,tail", [(1024, True), (2048, False)])
+def test_shared_body_adds_the_runners_sum_elsewhere(monkeypatch, tokens, tail):
+    """At or below the gate (GMM), or where the tail kernel does not take the
+    bucket (one-core with its combine), the op returns the runner's sum:
+    down_proj's xla_quantized_matmul + routed * routed_scale, in bf16."""
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+
+    x, mid, w2s, w2s_scale, routed_args, routed = _shared_operands(tokens)
+    stub = _SlabKernelStub(routed)
+    monkeypatch.setattr(mod, "_prefill_kernel", lambda: stub)
+    monkeypatch.setattr(mod, "_one_kernel_tail", lambda *shape: tail)
+    monkeypatch.setattr(mod, "fused_moe_func", lambda *a, **k: routed)
+    out = _shared_body(False)(x, mid, w2s, w2s_scale, *routed_args)
+    want = xla_quantized_matmul(mid, w2s, w2s_scale) + routed * jnp.asarray(
+        SCALE, jnp.bfloat16
+    )
+    assert out.dtype == jnp.bfloat16
+    assert np.array_equal(np.asarray(out, np.float32), np.asarray(want, np.float32))
+    assert [c[1].get("return_slab") for c in stub.calls] == (
+        [None] if tokens > 1024 else []
+    )
+
+
+def _shared_runner(qm, layer, scale=SCALE, **down_over):
+    """A runner as vLLM's MoERunner holds GLM-5.2's ungated shared expert, the
+    down projection a per-channel fp8 XLA linear ([in, out] weight)."""
+    from vllm.model_executor.layers.activation import SiluAndMul
+
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    class DeepseekV2MLP(nn.Module):
+        pass
+
+    class Act(SiluAndMul):
+        def __init__(self):  # no vLLM config here: a plain module
+            nn.Module.__init__(self)
+
+        def forward(self, gate_up):
+            return gate_up * 2
+
+    mlp = DeepseekV2MLP()
+    mlp.act_fn = Act()
+    mlp.expert_gate = None
+    down = SimpleNamespace(
+        quant_method=object.__new__(VllmFp8LinearMethodTPU),
+        weight=torch.zeros((2048, H), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.zeros((H,), dtype=torch.float32),
+        bias=None,
+        tp_size=1,
+    )
+    for k, v in down_over.items():
+        setattr(down, k, v)
+    mlp.down_proj = down
+    mlp.gate_up_proj = lambda x: (x + 1, None)
+    layer.quant_method = qm
+    return SimpleNamespace(
+        routed_experts=layer,
+        _shared_experts=SimpleNamespace(_layer=mlp),
+        routed_scaling_factor=scale,
+        routed_input_transform=None,
+        routed_output_transform=None,
+        shared_expert_gate=None,
+        moe_config=SimpleNamespace(is_sequence_parallel=False),
+        _select_forward=lambda: "forward without a shared expert",
+    )
+
+
+@needs_fp4
+def test_shared_down_arms_a_one_core_layer_and_forwards_its_intermediate(
+    kernel, captured_jax_op
+):
+    """Arming takes the shared expert and the routed scale from the runner
+    (the op returns the layer's output); the forward runs the shared expert's
+    gate_up_proj and act_fn as DeepseekV2MLP does and gives the op their
+    output and the down projection's weight and scale, before the routed
+    operands."""
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer()
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    runner = _shared_runner(qm, layer)
+    mlp = runner._shared_experts._layer
+    assert mod.shared_down_refusal(runner) is None
+    mod._take_shared_expert(runner)
+    assert runner._shared_experts is None and runner.routed_scaling_factor == 1.0
+    assert runner._forward_entry == "forward without a shared expert"
+    op = getattr(qm, mod._OP_SHARED_ATTR)
+    assert op.fn.keywords["routed_scale"] == SCALE
+    assert getattr(qm, mod._OP_SHARED_PREQUANT_ATTR, None) is None  # not paired
+    seen = []
+    op.fn = lambda *args: seen.append(args) or "layer output"
+    x = torch.ones((4, H), dtype=torch.bfloat16)
+    tw = torch.zeros((4, TOPK), dtype=torch.bfloat16)
+    ids = torch.zeros((4, TOPK), dtype=torch.int32)
+    assert mod.moe_prefill_one_core(qm, layer, x, tw, ids) == "layer output"
+    (args,) = seen
+    assert args[0] is x
+    assert torch.equal(args[1], (x + 1) * 2)
+    assert args[2] is mlp.down_proj.weight and args[3] is mlp.down_proj.weight_scale
+    assert args[4] is layer.w13_weight and args[9] is ids
+
+
+@needs_fp4
+@pytest.mark.parametrize(
+    "over, reason",
+    [
+        ({"scale": 2.51}, "not exact in bf16"),
+        ({"_tpu_fp8_pallas_n_out": 6144}, "plain per-channel fp8"),
+        ({"bias": torch.zeros((H,))}, "plain per-channel fp8"),
+        ({"tp_size": 2}, "sharded"),
+    ],
+)
+def test_shared_down_refusals(kernel, captured_jax_op, over, reason):
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer()
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    over = dict(over)
+    runner = _shared_runner(qm, layer, scale=over.pop("scale", SCALE), **over)
+    got = mod.shared_down_refusal(runner)
+    assert got is not None and reason in got, got
+
+
+@needs_fp4
+def test_shared_down_refuses_a_layer_the_one_core_op_did_not_arm():
+    layer = _layer()
+    runner = _shared_runner(SimpleNamespace(), layer)
+    assert "not armed" in mod.shared_down_refusal(runner)
