@@ -621,6 +621,41 @@ def test_the_schedule_is_part_of_gmm_v2s_jit_key():
     )
 
 
+@pytest.mark.parametrize("layout", ["spread", "slots"])
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_order", "tuned"])
+@pytest.mark.parametrize("rhs_stream", [False, True], ids=["pipeline", "stream"])
+def test_the_fp8_moe_paths_lower_for_tpu7x(rhs_stream, tuned, layout):
+    """Each schedule lowers to a TPU7x kernel on the host, the streamed
+    path's look-ahead buffers with their prefilled first slot included; the
+    device tests below check what the kernels compute."""
+    from jax import export
+
+    _, slots, _, sizes = _FP8_MOE_LAYOUTS[layout]
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, sizes, as_arrays=False)
+
+    def run(lhs, rhs, group_sizes, rhs_scale, group_offset):
+        return gmm_v2(
+            lhs,
+            rhs,
+            group_sizes,
+            rhs_scale=rhs_scale,
+            group_offset=group_offset,
+            tile_info=_WHOLE_EXPERT_TILES,
+            rhs_stream=rhs_stream,
+            tuned_fp8_moe=tuned,
+        )
+
+    with use_abstract_mesh(_TPU7X):
+        exported = export.export(jax.jit(run), platforms=("tpu",))(
+            lhs,
+            rhs,
+            jax.ShapeDtypeStruct((len(sizes),), jnp.int32),
+            rhs_scale,
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        )
+    assert "tpu_custom_call" in exported.mlir_module()
+
+
 def _run_fp8_moe(rhs_stream, tuned, lhs, rhs, rhs_scale, sizes, offset, tile_info):
     return gmm_v2(
         lhs,

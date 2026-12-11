@@ -218,13 +218,15 @@ class FusedWeightsRef(RhsRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class RhsStreamRef:
-    """Scratch for streaming whole-expert rhs slabs outside emit_pipeline."""
+    """Scratch for the streamed whole-expert rhs slabs (use_rhs_stream).
+
+    The slots are emit_pipeline's rhs buffers on that path. The kernel fills
+    slot 0 itself, before fill_metadata, and waits for it on `sem`.
+    """
 
     weight: Any  # [RHS_STREAM_SLOTS, size_k, size_n] VMEM
     scale: Any | None  # [RHS_STREAM_SLOTS, num_blocks, 1, size_n] VMEM
-    sems: Any  # DMA[RHS_STREAM_SLOTS]
-    run_to_group: Any  # int32[size_group] SMEM, group id of each run of gm tiles
-    run: Any  # int32[2] SMEM, (current run, number of runs)
+    sem: Any  # DMA[1], the first slab's copy
 
 
 RHS_STREAM_SLOTS = 3
@@ -246,15 +248,18 @@ def hoist_rhs_scale(cfgs: "GmmConfigs") -> bool:
 
 
 def use_rhs_stream(cfgs: "GmmConfigs") -> bool:
-    """Whether rhs slabs are streamed by hand instead of by emit_pipeline.
+    """Whether the rhs slabs are streamed: emit_pipeline's look-ahead buffers,
+    with the first slab's copy started before fill_metadata.
 
     Covers whole-expert tiles (one n tile, one k tile) on non-fused projections
     (GMM2) with more than one weight group, where every grid step of a group
     needs the same slab and a later group's slab can be fetched ahead (one
-    group has one slab, so there is nothing to stream). Streaming them
-    by hand lets the first slab's DMA start before fill_metadata instead of
-    after it, and queues the second slab after the first LHS copy. Only when
-    the caller asks for gmm_v2's rhs_stream.
+    group has one slab, so there is nothing to stream). The rhs specs take
+    RHS_STREAM_SLOTS look-ahead buffers, so each next slab is fetched as soon
+    as a slot is free however many grid steps ahead it is, and the kernel
+    fills the first slot itself (prefetched_count), so that copy overlaps
+    fill_metadata instead of following it. Only when the caller asks for
+    gmm_v2's rhs_stream.
     """
     return cfgs.rhs_stream and (
         cfgs.fuse_act is None
@@ -284,8 +289,8 @@ def first_stream_group(lhs_group_sizes_ref, group_offset, cfgs: "GmmConfigs"):
     return first, bound
 
 
-def rhs_stream_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id, slot):
-    """DMA descriptors that bring rhs[group_id] into stream slot `slot`.
+def first_slab_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id):
+    """DMA descriptors that bring rhs[group_id] into stream slot 0.
 
     Only non-fused projections stream (use_rhs_stream), so the weight moves as
     one whole-expert slab, followed by its scale.
@@ -293,8 +298,8 @@ def rhs_stream_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id,
     copies = [
         pltpu.make_async_copy(
             rhs_ref.weight.at[group_id],
-            stream_ref.weight.at[slot],
-            stream_ref.sems.at[slot],
+            stream_ref.weight.at[0],
+            stream_ref.sem.at[0],
         )
     ]
     if stream_ref.scale is not None:
@@ -302,8 +307,8 @@ def rhs_stream_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id,
         copies.append(
             pltpu.make_async_copy(
                 rhs_ref.scale.at[group_id],
-                stream_ref.scale.at[slot],
-                stream_ref.sems.at[slot],
+                stream_ref.scale.at[0],
+                stream_ref.sem.at[0],
             )
         )
     return copies
@@ -462,10 +467,16 @@ def generate_block_specs(
         index_map.lhs_index_map,
     )
 
+    # Streamed slabs (use_rhs_stream): look-ahead buffers whose first slot the
+    # kernel fills before the pipeline starts.
+    stream = use_rhs_stream(cfgs)
+    rhs_stream_mode = pl.Buffered(
+        buffer_count=RHS_STREAM_SLOTS, use_lookahead=True, prefetched_count=1
+    )
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=rhs_stream_mode if stream else pl.Buffered(buffer_count=3),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -477,6 +488,7 @@ def generate_block_specs(
         rhs_scale_block_spec = pl.BlockSpec(
             (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
             index_map.rhs_scale_index_map,
+            pipeline_mode=rhs_stream_mode if stream else None,
         )
 
     rhs_block_spec = WeightsRef(
@@ -768,8 +780,7 @@ def fill_metadata(
     metadata_ref: MetadataRef,
     *,
     cfgs: GmmConfigs,
-    run_to_group_ref: jax.Array | None = None,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+) -> jax.Array:
     """Fills the metadata for the given lhs group sizes and group offset.
 
     Iterates over the lhs group sizes and if the group id is valid, determines
@@ -783,13 +794,9 @@ def fill_metadata(
         metadata_ref: Metadata that is used to determine the group id and m offsets
             for each gmm tile.
         cfgs: GmmConfigs.
-        run_to_group_ref: Optional SMEM [size_group]. When given, entry r gets
-            the group id of the r-th run of consecutive gm tiles (one run per
-            group with rows), which the rhs stream reads to prefetch slabs.
 
     Returns:
-        The number of gm tiles to process lhs with given group offset, and with
-        run_to_group_ref, the tuple (num_gm, num_runs).
+        The number of gm tiles to process lhs with given group offset.
     """
 
     group_offset = group_offset_ref[0]
@@ -815,7 +822,7 @@ def fill_metadata(
 
     @jax.named_scope("outer_group_loop")
     def outer_group_loop(lhs_group_id, carry):
-        num_gm, start_m_offset, num_runs = carry
+        num_gm, start_m_offset = carry
 
         group_id = lhs_group_id - group_offset
         group_size = lhs_group_sizes_ref[lhs_group_id]
@@ -853,17 +860,9 @@ def fill_metadata(
         )
         lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
 
-        if run_to_group_ref is not None:
-            run_to_group_ref[jnp.minimum(num_runs, cfgs.dims.size_group - 1)] = group_id
-        num_runs += (curr_num_gm > 0).astype(jnp.int32)
+        return next_num_gm, end_m_offset
 
-        return next_num_gm, end_m_offset, num_runs
-
-    num_gm, _, num_runs = lax.fori_loop(
-        0, max_num_group, outer_group_loop, (0, 0, jnp.int32(0))
-    )
-    if run_to_group_ref is not None:
-        return num_gm, num_runs
+    num_gm, _ = lax.fori_loop(0, max_num_group, outer_group_loop, (0, 0))
     return num_gm
 
 
@@ -986,8 +985,8 @@ def kernel_main(
         metadata_ref: Reference to the metadata.
         zero_ref: Scratch memory for storing zero values used in initialization.
         semaphore_ref: Semaphore for zero initialization DMAs.
-        stream_ref: Scratch for streaming whole-expert rhs slabs by hand
-            (use_rhs_stream), or None when emit_pipeline brings the rhs.
+        stream_ref: The rhs buffers of the streamed whole-expert slabs
+            (use_rhs_stream), or None when emit_pipeline allocates them.
         cfgs: GmmConfigs.
     """
 
@@ -999,7 +998,11 @@ def kernel_main(
         rhs_ref = dataclasses.replace(rhs_ref, weight=rhs_weight)
 
     rhs_hbm_ref = rhs_ref
+    first_group: Any = None
     if stream_ref is not None:
+        # The first slab's copy overlaps fill_metadata. It is started only
+        # when a local group has rows, and then the pipeline has a first step,
+        # which waits for it.
         with jax.named_scope("gmm_stream_first"):
             first_group, num_local_groups = first_stream_group(
                 lhs_group_sizes_ref, group_offset_ref[0], cfgs
@@ -1007,20 +1010,16 @@ def kernel_main(
 
             @pl.when(first_group < num_local_groups)
             def _():
-                for copy in rhs_stream_copies(rhs_hbm_ref, stream_ref, first_group, 0):
+                for copy in first_slab_copies(rhs_hbm_ref, stream_ref, first_group):
                     copy.start()
 
     # Fill metadata buffer and return number of group & m interations.
-    num_gm: Any = fill_metadata(
+    num_gm = fill_metadata(
         lhs_group_sizes_ref,
         group_offset_ref,
         metadata_ref,
         cfgs=cfgs,
-        run_to_group_ref=None if stream_ref is None else stream_ref.run_to_group,
     )
-    num_runs = 0
-    if stream_ref is not None:
-        num_gm, num_runs = num_gm
 
     if cfgs.zero_init:
         zero_size = zero_out_start(
@@ -1058,73 +1057,51 @@ def kernel_main(
         )
         pipeline_fn(lhs_in, rhs_ref, out_in, scratches=scratches)
     else:
-        assert stream_ref is not None
         stream = stream_ref
-        stream.run[1] = num_runs
 
-        def slot_rhs_ref(slot) -> RhsRef:
-            # use_rhs_stream excludes fused gate/up projections, so a slot holds
-            # one projection's whole-expert slab.
-            n = cfgs.out_size_n
-            return WeightsRef(
-                weight=stream.weight.at[slot, :, 0:n],
-                scale=None
-                if stream.scale is None
-                else stream.scale.at[slot, :, :, 0:n],
-                bias=None,
-            )
-
-        def streamed_kernel(tiled_lhs_ref, tiled_out_ref, *scratch_refs):
-            gm_id = pl.program_id(1)
-            group_id = metadata_ref.gm_id_to_group_id[gm_id]
-            prev_group_id = metadata_ref.gm_id_to_group_id[jnp.maximum(gm_id - 1, 0)]
-            is_new_run = jnp.logical_or(gm_id == 0, group_id != prev_group_id)
-
-            @pl.when(is_new_run)
+        def streamed_kernel(tiled_lhs_ref, tiled_rhs_ref, tiled_out_ref, *scratch_refs):
+            # emit_pipeline does not wait for the slot filled before it started
+            # (prefetched_count), so its first step does. Whole-expert tiles
+            # leave one n and one k step, so the first step is gm 0.
+            @pl.when(pl.program_id(1) == 0)
             def _():
-                run = jnp.where(gm_id == 0, 0, stream.run[0] + 1)
-                stream.run[0] = run
-
-                @pl.when(jnp.logical_and(gm_id == 0, stream.run[1] > 1))
-                def _():
-                    for copy in rhs_stream_copies(
-                        rhs_hbm_ref, stream, stream.run_to_group[1], 1
-                    ):
-                        copy.start()
-
-                ahead = run + (RHS_STREAM_SLOTS - 1)
-
-                @pl.when(ahead < stream.run[1])
-                def _():
-                    for copy in rhs_stream_copies(
-                        rhs_hbm_ref,
-                        stream,
-                        stream.run_to_group[ahead],
-                        ahead % RHS_STREAM_SLOTS,
-                    ):
-                        copy.start()
-
-                for copy in rhs_stream_copies(
-                    rhs_hbm_ref, stream, group_id, run % RHS_STREAM_SLOTS
-                ):
+                for copy in first_slab_copies(rhs_hbm_ref, stream, first_group):
                     copy.wait()
 
-            slot = stream.run[0] % RHS_STREAM_SLOTS
             inner_kernel(
                 tiled_lhs_ref,
-                slot_rhs_ref(slot),
+                tiled_rhs_ref,
                 tiled_out_ref,
                 *scratch_refs,
                 cfgs=cfgs,
             )
 
-        pipeline_fn = pltpu.emit_pipeline(
+        pipeline_fn, make_allocations = pltpu.emit_pipeline_with_allocations(
             streamed_kernel,
             grid=(num_n, num_gm, num_k),
-            in_specs=(lhs_spec,),
+            in_specs=(lhs_spec, rhs_spec),
             out_specs=out_spec,
         )
-        pipeline_fn(lhs_in, out_in, scratches=scratches)
+
+        def run_pipeline(allocations):
+            lhs_bref, rhs_bref, out_bref = allocations
+            # The rhs buffers are the stream's slots, slot 0 already filled.
+            rhs_bref = WeightsRef(
+                weight=rhs_bref.weight.with_window_ref(stream.weight),
+                scale=None
+                if stream.scale is None
+                else rhs_bref.scale.with_window_ref(stream.scale),
+                bias=None,
+            )
+            pipeline_fn(
+                lhs_in,
+                rhs_ref,
+                out_in,
+                scratches=scratches,
+                allocations=(lhs_bref, rhs_bref, out_bref),
+            )
+
+        pl.run_scoped(run_pipeline, make_allocations(lhs_in, rhs_ref, out_in))
 
     if cfgs.zero_init:
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
@@ -1702,9 +1679,7 @@ def gmm_v2(
                 scale=None
                 if rhs_scale is None
                 else pltpu.VMEM((RHS_STREAM_SLOTS,) + rhs_scale.shape[1:], jnp.float32),
-                sems=pltpu.SemaphoreType.DMA((RHS_STREAM_SLOTS,)),
-                run_to_group=pltpu.SMEM((dims.size_group,), jnp.int32),
-                run=pltpu.SMEM((2,), jnp.int32),
+                sem=pltpu.SemaphoreType.DMA((1,)),
             )
         )
     else:
