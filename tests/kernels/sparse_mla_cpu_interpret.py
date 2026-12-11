@@ -46,13 +46,17 @@ def dsa_gather_cpu_interpret(
     kv_write=None,
     packed_rope=False,
     packed_out=False,
+    window_cache=False,
+    window_pieces=None,
     **_unused,
 ):
     """CPU stand-in for `native_sc_gather.dsa_gather_native_sc`.
 
     Gathers NoPE rows and banded RoPE quads for `indices`, and poisons rows
     past the gathered live bound with `0x7F7F7F7F`. Supports `kv_write`,
-    `packed_rope` and `packed_out`. It re-derives the live bound and occupancy
+    `packed_rope` and `packed_out`. With `window_cache` it decodes the window
+    list: window streams read the window's rows, skipped streams the pool's
+    last row (the SparseCore leaves other finite rows there). It re-derives the live bound and occupancy
     math of the SparseCore gather. It only needs to be self-consistent: tests
     compare two kernel paths that both read through this stand-in, so drift in
     its live-bound math cannot hide a word-layout or merge bug.
@@ -118,6 +122,12 @@ def dsa_gather_cpu_interpret(
         )
     poison = np.uint32(0x7F7F7F7F)
     flat_idx = indices.reshape(-1)[:out_size]
+    if window_cache:
+        flat_idx = _decode_window_list(
+            flat_idx,
+            indices.reshape(-1)[out_size:] if window_pieces is None else window_pieces,
+            nope_flat.shape[0],
+        )
     safe = jnp.clip(flat_idx, 0, nope_flat.shape[0] - 1)
     nope_out = jnp.where(
         jnp.arange(out_size, dtype=jnp.int32)[:, None] < gathered,
@@ -168,6 +178,27 @@ def dsa_gather_cpu_interpret(
             rope_flat.reshape(rope_cache.shape),
         )
     return nope_out, rope_out
+
+
+def _decode_window_list(flat_idx, pieces, num_rows):
+    """Cache rows of a window-cache gather list (`dsa_gather_native_sc`'s
+    `window_cache` encoding) given the window's meta row."""
+    piece_rows = native_sc_gather.WINDOW_PIECE_ROWS
+    window_rows = (
+        pieces[: native_sc_gather.WINDOW_PIECES, None]
+        + jnp.arange(piece_rows, dtype=jnp.int32)[None, :]
+    ).reshape(-1)
+    streams = flat_idx.reshape(-1, native_sc_gather.NUM_LANES)
+    first = streams[:, :1]
+    offsets = jnp.clip(
+        streams & (native_sc_gather.WINDOW_SPMEM - 1), 0, window_rows.shape[0] - 1
+    )
+    rows = jnp.where(
+        first >= native_sc_gather.WINDOW_SPMEM,
+        window_rows[offsets],
+        jnp.where(first == native_sc_gather.WINDOW_SKIP, num_rows - 1, streams),
+    )
+    return rows.reshape(-1)
 
 
 @contextlib.contextmanager
