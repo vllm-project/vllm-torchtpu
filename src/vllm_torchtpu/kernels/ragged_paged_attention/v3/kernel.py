@@ -61,6 +61,18 @@ DECODE_KV_SLOTS = 3
 # ran 5x slower.
 DECODE_SEQS_PER_STEP = 2
 
+# A call whose q and new kv rows take at most this many bytes (a decode bucket's:
+# 112 KiB at 32 tokens for 12 q / 1 KV heads of 128) reserves only the VMEM it
+# uses: its scratch plus RPA_VMEM_HEADROOM_BYTES for Mosaic's temporaries and
+# spills (the paired DECODE call uses ~5.6 MiB of them). XLA reserves a call's
+# whole VMEM limit across it, so at the default, all of VMEM, no buffer stays
+# resident across an attention layer and every layer re-reads small step-wide
+# inputs, such as the rotary cos/sin, from HBM. Larger calls keep the default:
+# in Mistral-Medium-3.5 TP8's 8192-token program the VMEM it frees slowed the
+# prefill matmul fusions by 7%.
+RPA_SMALL_CALL_MAX_BYTES = 1024 * 1024
+RPA_VMEM_HEADROOM_BYTES = 16 * 1024 * 1024
+
 
 def get_kv_compute_ladder(
     bkv_csz: int, row_align: int, num_kv_heads: int = 1
@@ -2056,6 +2068,11 @@ def ragged_paged_attention(
     pages_per_seq = num_page_indices // max_num_seqs
     num_q_heads_per_kv_head = num_q_heads_per_kv_head_per_q_packing * q_packing
 
+    small_call = (
+        q.size * q.dtype.itemsize + kv.size * kv.dtype.itemsize
+        <= RPA_SMALL_CALL_MAX_BYTES
+    )
+
     # (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     init_sem_ids = jnp.zeros((3,), jnp.int32)
     # (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
@@ -2153,6 +2170,19 @@ def ragged_paged_attention(
             acc_scratch,
         ]
 
+        # The limit passed in sizes the DECODE ring above; a small call reserves
+        # only what it uses (RPA_SMALL_CALL_MAX_BYTES).
+        call_vmem_limit_bytes = vmem_limit_bytes
+        if small_call:
+            scratch_vmem_bytes = sum(
+                math.prod(buf.shape) * jnp.dtype(buf.dtype).itemsize
+                for buf in scratch_shapes
+                if buf is not scratch_shapes[3]  # the DMA semaphores
+            )
+            call_vmem_limit_bytes = min(
+                vmem_limit_bytes, scratch_vmem_bytes + RPA_VMEM_HEADROOM_BYTES
+            )
+
         scalar_prefetches = (
             kv_lens,
             # TODO(jevinjiang): can we use ragged page_indices to save some smem?
@@ -2203,7 +2233,7 @@ def ragged_paged_attention(
                 # TODO(jevinjiang): since each sequence depends on the previous
                 # one, we need some extra work to support Megacore mode.
                 dimension_semantics=("arbitrary",),
-                vmem_limit_bytes=vmem_limit_bytes,
+                vmem_limit_bytes=call_vmem_limit_bytes,
                 # Paged attention invokes multiple small DMAs for each pages
                 # instead of a single large DMA. Therefore, the overhead of bounds
                 # checking becomes too significant so we disable it.
