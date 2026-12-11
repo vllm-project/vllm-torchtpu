@@ -41,8 +41,9 @@ activated intermediate likewise per row per 512 columns of the expert (per row
 per block in blocked mode). Both matmuls are FP8 x FP8; each 512-column block's
 partial is scaled and summed in FP32, into an FP32 VMEM accumulator.
 A bf16 shared expert (no scales) is the exception: its matmuls take the bf16
-hidden states and weights as they are, accumulating in FP32, while the routed
-experts stay FP8. Router top-k stays with the caller.
+hidden states and weights as they are, accumulating in FP32 and rounding to
+bf16 where the stock linears do, while the routed experts stay FP8. Router
+top-k stays with the caller.
 
 Derived from moe_dense_expert.py, which admits 128-aligned intermediate widths
 at least the hardware MXU column width, including TP slices, when native FP8
@@ -334,29 +335,27 @@ def _kernel(
             acc_ref[:, n : n + _N_CHUNK] += acc2 * w2_scale[:, n : n + _N_CHUNK]
 
     def accumulate_bf16_shared(coeff):
-        """The bf16 shared expert: bf16 hidden states against bf16 weights with
-        FP32 accumulation, SiLU(gate) * up weighted by coeff [m, 1] in FP32,
-        rounded to bf16 for the down projection. No quantization.
-
-        Same convention as the FP8 shared expert above (accumulate): gate_up
-        stays FP32 and the gate scales the intermediate, before the down
-        projection, where the stock linears above the cap round gate_up to
-        bf16 and gate the output. Buckets below and above the cap therefore
-        agree to rounding, not bit for bit, for either shared dtype; the
-        routed experts already differ between the kernel and gmm_v2."""
+        """The bf16 shared expert: bf16 x bf16 matmuls with FP32 accumulation,
+        rounded to bf16 where vLLM's linears and SiluAndMul round (gate_up,
+        SiLU(gate) * up, the down output), then gated by coeff [m, 1]. These
+        are the rounding points of the stock path above the token cap
+        (VllmUnquantizedLinearMethod, _gmm_layer) and of the qwen4_exp
+        kernel's accumulate_unquantized_shared. No quantization."""
+        dtype = shared_w2_vmem.dtype
         width = shared_w2_vmem.shape[0]
-        acc1 = jnp.matmul(
+        gate_up = jnp.matmul(
             x_ref[...], shared_w1_vmem[...], preferred_element_type=jnp.float32
         )
-        mid = (jax.nn.silu(acc1[:, :width]) * acc1[:, width:] * coeff).astype(
-            shared_w2_vmem.dtype
-        )
+        gate_up = gate_up.astype(dtype).astype(jnp.float32)
+        mid = (jax.nn.silu(gate_up[:, :width]) * gate_up[:, width:]).astype(dtype)
         for n in range(0, h, _N_CHUNK):
-            acc_ref[:, n : n + _N_CHUNK] += jnp.matmul(
+            down = jnp.matmul(
                 mid,
                 shared_w2_vmem[:, n : n + _N_CHUNK],
                 preferred_element_type=jnp.float32,
             )
+            down = down.astype(dtype).astype(jnp.float32)
+            acc_ref[:, n : n + _N_CHUNK] += down * coeff
 
     # Prime the weight ring: start the weight transfers of the first
     # min(units, nb) ring units (active experts, or their blocks) into slots

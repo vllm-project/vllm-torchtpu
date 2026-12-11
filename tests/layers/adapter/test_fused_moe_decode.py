@@ -79,6 +79,33 @@ def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
     assert start == (192 if expert_parallel else None)
 
 
+class _Bf16Linear(torch.nn.Module):
+    """The attributes of a vLLM LinearBase that the shared-expert admission
+    and VllmUnquantizedLinearMethod read."""
+
+    def __init__(self, n_out: int, n_in: int):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.zeros((n_out, n_in), dtype=torch.bfloat16), requires_grad=False
+        )
+        self.bias = None
+        self.reduce_results = False
+
+
+def _loaded_bf16_linear(n_out: int, n_in: int) -> _Bf16Linear:
+    """A bf16 linear built through the real load path: an [out, in] weight
+    processed by VllmUnquantizedLinearMethod.process_weights_after_loading, as
+    vLLM leaves a bf16 shared expert next to QUANTIZE_ON_LOAD_PREFIXES=experts."""
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    lin = _Bf16Linear(n_out, n_in)
+    lin.quant_method = VllmUnquantizedLinearMethod()
+    lin.quant_method.process_weights_after_loading(lin)
+    return lin
+
+
 class DeepseekV2MLP(torch.nn.Module):
     """Same class name and layout as vLLM's (the admission keys on both)."""
 
@@ -87,24 +114,10 @@ class DeepseekV2MLP(torch.nn.Module):
         f8 = torch.float8_e4m3fn
         self.calls = 0
         if bf16:
-            # VllmUnquantizedLinearMethod after load: bf16 [in, out], no scale.
-            from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                VllmUnquantizedLinearMethod,
-            )
-
-            flipped = {"_tpu_weight_flipped": True}
-            method = VllmUnquantizedLinearMethod()
-            self.gate_up_proj = SimpleNamespace(
-                weight=torch.zeros((h, 2 * i_s), dtype=torch.bfloat16),
-                quant_method=method,
-                **flipped,
-            )
-            self.down_proj = SimpleNamespace(
-                weight=torch.zeros((i_s, h), dtype=torch.bfloat16),
-                reduce_results=False,
-                quant_method=method,
-                **flipped,
-            )
+            # As loaded from a bf16 checkpoint: vLLM's [out, in] weights, then
+            # VllmUnquantizedLinearMethod's own post-load processing.
+            self.gate_up_proj = _loaded_bf16_linear(2 * i_s, h)
+            self.down_proj = _loaded_bf16_linear(h, i_s)
         else:
             self.gate_up_proj = SimpleNamespace(
                 weight=torch.zeros((h, 2 * i_s), dtype=f8),
@@ -321,9 +334,11 @@ def test_bf16_shared_expert_admission(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    shared, expert_parallel, routed_scale = bridge._admit(
-        _glm_runner(DeepseekV2MLP(512, 128, bf16=True)), 2
-    )
+    loaded = DeepseekV2MLP(512, 128, bf16=True)
+    # The load path left the weights K-major: [in, out].
+    assert tuple(loaded.gate_up_proj.weight.shape) == (512, 256)
+    assert tuple(loaded.down_proj.weight.shape) == (128, 512)
+    shared, expert_parallel, routed_scale = bridge._admit(_glm_runner(loaded), 2)
     assert shared[1] is None and shared[3] is None and shared[4] is None
     assert shared[0].dtype == shared[2].dtype == torch.bfloat16
     assert expert_parallel and routed_scale == 2.5
@@ -337,7 +352,7 @@ def test_bf16_shared_expert_admission(monkeypatch):
         assert bridge._admit(_glm_runner(kept), 2) is None, proj
         f32 = DeepseekV2MLP(512, 128, bf16=True)
         lin = getattr(f32, proj)
-        lin.weight = lin.weight.float()
+        lin.weight = torch.nn.Parameter(lin.weight.float(), requires_grad=False)
         assert bridge._admit(_glm_runner(f32), 2) is None, proj
         other_method = DeepseekV2MLP(512, 128, bf16=True)
         getattr(other_method, proj).quant_method = object()

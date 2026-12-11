@@ -487,7 +487,13 @@ def test_bf16_shared_expert_alone_is_unquantized(setup_n, path, glm):
         functools.partial(_PATHS[path], glm=glm, n_ranks=n_ranks)
     )
     fp8_err = _max_rel(fp8[0], ref[0])
-    print(f"bf16 shared max rel err {err:.5f}; FP8 shared {fp8_err:.5f}")
+    # The kernel rounds where the stock path above the cap rounds.
+    stock = run(functools.partial(_bf16_shared, _fallback, glm=glm, n_ranks=n_ranks))
+    stock_err = _max_rel(got[0], stock[0])
+    print(
+        f"bf16 shared max rel err {err:.5f}; FP8 shared {fp8_err:.5f}; "
+        f"vs stock {stock_err:.5f}"
+    )
     assert err < _BF16_SHARED_BOUND, (err, fp8_err)
     assert fp8_err > _BF16_SHARED_BOUND, (err, fp8_err)
 
@@ -516,6 +522,71 @@ def test_vmem_bf16_shared_expert_bytes(monkeypatch):
     assert plan_weight_ring(256, *glm, F8, shared_dtype=F8) == (256, 5)
     assert plan_weight_ring(256, *glm, F8, shared_dtype=bf16) == (256, 3)
     assert vmem_bytes(256, *glm, F8, shared_dtype=bf16) <= have
+
+
+@pytest.mark.multichip
+def test_qwen35_397b_ep_bf16_shared_builds_at_256_tokens():
+    """The arming gate's bf16 shared-expert estimate against a real build:
+    Qwen3.5-397B at EP8 (64 local experts of i 1024, h 4096, shared slice
+    i_s 128 in bf16) compiles at the default cap of 256 tokens on v7x, whole
+    experts. vmem_bytes declares 56.2 MB of 67.1 MB here (54.6 MB with an FP8
+    shared expert); compiler temporaries are not counted, so only a build
+    shows it fits. Recorded on v7x 2x2x1: builds."""
+    if jax.default_backend() != "tpu" or jax.device_count() < N:
+        pytest.skip(f"requires {N} TPU devices")
+    from jax.experimental.pallas import tpu as pltpu
+
+    if pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X:
+        pytest.skip("sized for v7x VMEM")
+    m, h, i, i_s, e, topk = 256, 4096, 1024, 128, 64, 10
+    plan = plan_weight_ring(m, h, i, i_s, e, N, F8, shared_dtype=jnp.bfloat16)
+    assert plan[0] is None  # whole experts
+    mesh = Mesh(np.asarray(jax.devices()[:N]), ("d",))
+    sh, rep = NamedSharding(mesh, P("d")), NamedSharding(mesh, P())
+
+    def sds(shape, dtype, sharding=sh):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
+
+    args = (
+        sds((N, 1), jnp.int32),
+        sds((N * m, h), jnp.bfloat16),
+        sds((N * e, h, 2 * i), F8),
+        sds((N * e, i, h), F8),
+        sds((N * e, 1, 1, 2 * i), jnp.float32),
+        sds((N * e, 1, 1, h), jnp.float32),
+        sds((N * h, 2 * i_s), jnp.bfloat16),
+        sds((N * i_s, h), jnp.bfloat16),
+        sds((h, 1), jnp.bfloat16, rep),
+        sds((N * m, topk), jnp.bfloat16),
+        sds((N * m, topk), jnp.int32),
+    )
+
+    def call(rank, x, w1, w2, w1s, w2s, sw1, sw2, gate, tw, ti):
+        return fused_moe_decode(
+            rank.reshape(-1),
+            x,
+            w1,
+            w2,
+            w1s,
+            w2s,
+            sw1,
+            None,
+            sw2,
+            None,
+            gate,
+            tw,
+            ti,
+            n_ranks=N,
+            expert_start=rank.reshape(()) * e,
+        )
+
+    specs = (P("d"),) * 8 + (P(), P("d"), P("d"))
+    fn = jax.jit(
+        jax.shard_map(
+            call, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+        )
+    )
+    fn.lower(*args).compile()
 
 
 def _validation_args(shared_scales, shared_dtype, hidden_dtype):
