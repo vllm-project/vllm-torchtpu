@@ -277,14 +277,26 @@ class TestTPUMultiConnectorSchedulerHooks:
         )
 
     def test_external_hit_estimate_is_the_largest_child_estimate(self):
+        asked = []
+
+        def child(answer):
+            def estimate(req, n):
+                asked.append((req, n))
+                return answer(n)
+
+            return SimpleNamespace(estimate_external_hit_tokens=estimate)
+
         children = [
             SimpleNamespace(),
-            SimpleNamespace(estimate_external_hit_tokens=lambda req, n: 0),
-            SimpleNamespace(estimate_external_hit_tokens=lambda req, n: n + 128),
-            SimpleNamespace(estimate_external_hit_tokens=lambda req, n: 64),
+            child(lambda n: 0),
+            child(lambda n: n + 128),
+            child(lambda n: 64),
         ]
+        request = object()
 
-        assert self._multi(*children).estimate_external_hit_tokens("req", 256) == 384
+        assert self._multi(*children).estimate_external_hit_tokens(request, 256) == 384
+        # Each estimating child is asked once, with the request itself.
+        assert asked == [(request, 256)] * 3
         assert (
             self._multi(SimpleNamespace()).estimate_external_hit_tokens("req", 256) == 0
         )

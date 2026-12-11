@@ -553,7 +553,11 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
                 (_TIER_NORMAL, hbm_eff_cost - aging, request.arrival_time),
                 local_warmth,
             )
-        ext_warmth = self._external_warmth(request, 0)
+        # Without room for a load, a host-tier hit would be dropped below,
+        # so the estimate is not asked for (as in _paw_sort_key).
+        ext_warmth = 0
+        if ext_room is None or ext_room[1] > 0:
+            ext_warmth = self._external_warmth(request, 0)
         if ext_warmth > 0 and ext_room is not None:
             free_blocks, free_blocks_for_ext = ext_room
             if not (

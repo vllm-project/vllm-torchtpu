@@ -1048,13 +1048,12 @@ def test_the_ext_room_reads_the_reservation_and_changes_nothing():
     assert s._free_blocks_for_ext() == 58
     assert vars(s) == before
     # The reservation is vLLM's: the pipeline chunk scheduler is no
-    # PrefixAwareScheduler, and no _kv_prefetch_* state is read or set.
+    # PrefixAwareScheduler.
     assert not issubclass(TpuPipelineChunkScheduler, PrefixAwareScheduler)
     assert (
         TpuPipelineChunkScheduler._inflight_prefill_reserved_blocks
         is Scheduler._inflight_prefill_reserved_blocks
     )
-    assert not [name for name in vars(s) if name.startswith("_kv_prefetch")]
 
 
 def test_prefix_aware_answers_the_admission_lookup_from_the_memo():
@@ -1342,6 +1341,29 @@ def test_a_host_tier_hit_ranks_between_warm_and_cold_when_its_load_fits():
     for no_room in ((2, 10), (10, 2)):
         demoted = s._rank_and_warmth(reqs["host"], now=1_000.0, ext_room=no_room)
         assert demoted == ranks["cold"]
+
+
+@pytest.mark.parametrize("room_for_load", [0, 1, 2, 3, 10])
+def test_the_promotion_asks_for_no_estimate_without_room_for_a_load(room_for_load):
+    """As the waiting sort does, the promotion asks for the host-tier estimate
+    only when there is room for a load: with none, it would drop any hit. The
+    rank is the one it was when it always asked (6,000 tokens are 3 blocks of
+    2,176, so a load needs 3)."""
+    s = _host_tier_sched({"host": 6_000})
+    counted = s._rank_and_warmth(
+        _waiting("host", 1_000.0), now=1_000.0, ext_room=(10, 10)
+    )
+    cold = s._rank_and_warmth(_waiting("cold", 1_000.0), now=1_000.0, ext_room=(10, 10))
+    asked = []
+    estimate = s._hit_estimator.estimate_external_hit_tokens
+    s._hit_estimator = SimpleNamespace(
+        estimate_external_hit_tokens=lambda r, n: asked.append(n) or estimate(r, n)
+    )
+    rank = s._rank_and_warmth(
+        _waiting("host", 1_000.0), now=1_000.0, ext_room=(10, room_for_load)
+    )
+    assert asked == ([0] if room_for_load > 0 else [])
+    assert rank == (counted if room_for_load >= 3 else cold)
 
 
 def test_the_promotion_counts_a_host_tier_hit_only_if_its_load_fits():

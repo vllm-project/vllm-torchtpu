@@ -811,8 +811,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         The probe changes nothing: lookups take no pin and refresh no recency,
         no lookup event is emitted, and the lookup state the probe moves, and
         the request's recorded local hit, are restored. Its partial-tail floor
-        is ``num_local_tokens``, not the hit recorded on an earlier step. It
-        answers 0 for a request that skips the prefix cache or has
+        is ``num_local_tokens``, not the hit recorded on an earlier step; a
+        negative ``num_local_tokens`` counts as 0, there and in the answer.
+        It answers 0 for a request that skips the prefix cache or has
         less than a hash block past its local hit. An answer is reused for
         ``_EXTERNAL_HIT_ESTIMATE_TTL_S`` while the request's block hashes and
         local hit are unchanged (the local hit, not its chunk, because it is
@@ -842,7 +843,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             and cached[1] == local
             and now - cached[2] < _EXTERNAL_HIT_ESTIMATE_TTL_S
         ):
-            return max(0, aligned_local + cached[3] - num_local_tokens)
+            return max(0, aligned_local + cached[3] - local)
         req_status = self._req_status.get(req_id)
         if req_status is None or req_status.transfer_jobs:
             return 0
@@ -875,7 +876,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             for stale in [r for r in estimates if r not in self._req_status]:
                 del estimates[stale]
         estimates[req_id] = (num_hashes, local, now, ext_tokens)
-        return max(0, aligned_local + ext_tokens - num_local_tokens)
+        return max(0, aligned_local + ext_tokens - local)
 
     def resolve_divergent_local_hit_tokens(
         self,

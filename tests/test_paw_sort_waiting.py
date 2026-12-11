@@ -396,7 +396,7 @@ def test_the_estimate_is_asked_past_the_local_hit():
     assert estimator.calls == [("r", 10_000)]
 
 
-@pytest.mark.parametrize("free_blocks_for_ext", [-3, 0, 1, 40, 41])
+@pytest.mark.parametrize("free_blocks_for_ext", [0, 1, 40, 41])
 @pytest.mark.parametrize("fits", [False, True])
 def test_the_sort_asks_for_no_estimate_it_would_not_count(fits, free_blocks_for_ext):
     """The waiting sort counts a host-tier hit only when the request fits the

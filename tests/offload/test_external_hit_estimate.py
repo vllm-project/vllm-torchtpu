@@ -179,6 +179,38 @@ class TestExternalHitEstimate(unittest.TestCase):
             tro.displace_entries(self.store, self._key(self.MAMBA, 3))
             self.assertEqual(self._estimate(2 * self.BLOCK), 0)
 
+    def test_estimate_is_asked_again_when_the_request_gains_a_hash_block(self):
+        """An answer is reused only while the request's block hashes are
+        unchanged: a request whose output fills another block within the TTL
+        (as a preempted request's can) is probed again, and the new block's
+        chunk counts."""
+        # Attention chunks 1-4 and the Mamba state at the end of chunk 4.
+        self._seed(self.ATTN, 1, 2, 3, 4)
+        self._seed(self.MAMBA, 4)
+        with patch(f"{CONN}.time.monotonic", return_value=100.0):
+            self.assertEqual(self._estimate(), 4 * self.BLOCK)
+            # A block of output: a sixth block hash, and 97 tokens, so a hit
+            # can reach the end of chunk 5.
+            self.request.append_output_token_ids(list(range(self.BLOCK)))
+            self.assertEqual(len(self.request.block_hashes), 6)
+            self._seed(self.ATTN, 5)
+            self._seed(self.MAMBA, 5)
+            self.assertEqual(self._estimate(), 5 * self.BLOCK)
+
+    def test_a_negative_local_hit_counts_as_zero(self):
+        """The probe's floor is the local hit clamped at 0, and so is the
+        answer's start, fresh or reused: the tokens past 0, not past the
+        negative count."""
+        self._seed(self.ATTN, 0, 1, 2, 3)
+        self._seed(self.MAMBA, 3)
+        with patch(f"{CONN}.time.monotonic", return_value=100.0):
+            self.assertEqual(self._estimate(0), 4 * self.BLOCK)
+            # Reused: the cached answer's local hit is the clamped 0.
+            self.assertEqual(self._estimate(-3), 4 * self.BLOCK)
+            self.scheduler._external_hit_estimates.clear()
+            # Fresh.
+            self.assertEqual(self._estimate(-3), 4 * self.BLOCK)
+
     def test_no_estimate_for_a_request_the_connector_does_not_track(self):
         self._host_warm()
         del self.scheduler._req_status["req"]
@@ -274,10 +306,6 @@ class TestExternalHitEstimate(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestExternalHitEstimateWithPartialTails(unittest.TestCase):
     """The estimate on the real scheduler with partial tails: hashes of 4
     tokens and chunks of 16, so a local hit can end inside a chunk, as in
@@ -312,3 +340,7 @@ class TestExternalHitEstimateWithPartialTails(unittest.TestCase):
                 with patch(f"{CONN}.time.monotonic", return_value=100.0):
                     self.assertEqual(estimate(request, 28), 0)
                     self.assertEqual(estimate(request, 20), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
