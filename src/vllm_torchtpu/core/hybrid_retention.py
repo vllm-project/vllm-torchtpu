@@ -254,6 +254,9 @@ class HybridRetentionMambaManager(MambaManager):
             tail = retention.prompt_tail(orig_prompt)
             if tail.tainted:
                 if num_tokens == tail.fine and tail.fine > tail.full:
+                    # TODO(vllm-project/vllm#73501): Remove this rewrite
+                    # once the pinned vLLM lets a Mamba prefill checkpoint
+                    # stop short of the tail tokens the next turn rewrites.
                     # vLLM checkpoints only at its own position for the
                     # prompt; give it the safe prompt for this one call.
                     safe_prompt = tail.eff
