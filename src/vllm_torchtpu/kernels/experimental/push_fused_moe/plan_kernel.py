@@ -839,8 +839,21 @@ def _build_exchange_rows_tables_split(
     )
     pair_rows = not scatter_rows
 
-    def start_kernel(rank_sm, idx_sm, x_hbm, src_hbm, out_hbm, dst_hbm, sems):
+    def start_kernel(
+        rank_sm, idx_vm, x_hbm, src_hbm, out_hbm, dst_hbm, sems, idx_sm, isem
+    ):  # fmt: skip
+        # The row indices arrive in VMEM and are copied to SMEM here, not
+        # scalar-prefetched: a prefetch is waited before the body starts, and
+        # would hold this shard's barrier signals -- which release every peer
+        # when this shard arrives last -- behind the copy.
+        idx_copy = pltpu.make_async_copy(idx_vm, idx_sm, isem)
+        idx_copy.start()
         send_sem, recv_sem, lsem, gsem = (sems.at[i] for i in range(_N_SPLIT_SEMS))
+
+        def row_copies():
+            idx_copy.wait()
+            _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter_rows)
+
         tx._exchange_start(
             ep,
             rank_sm[0],
@@ -849,9 +862,7 @@ def _build_exchange_rows_tables_split(
             send_sem,
             recv_sem,
             lsem,
-            lambda: _issue_row_copies(
-                src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter_rows
-            ),
+            row_copies,
             single_barrier=single_barrier,
         )
 
@@ -889,9 +900,17 @@ def _build_exchange_rows_tables_split(
         out, gathered, sems = pl.pallas_call(
             start_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
-                in_specs=[tx._HBM, tx._HBM],
+                num_scalar_prefetch=1,
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
+                    tx._HBM,
+                    tx._HBM,
+                ],
                 out_specs=(tx._HBM, tx._HBM, _SEM),
+                scratch_shapes=(
+                    pltpu.SMEM((n_rows,), jnp.int32),
+                    pltpu.SemaphoreType.DMA,
+                ),
                 grid=(),
             ),
             out_shape=(
