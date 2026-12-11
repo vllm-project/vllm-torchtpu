@@ -48,13 +48,18 @@ from vllm_torchtpu.layers.adapter import (
     token_padding,
 )
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
-from vllm_torchtpu.layers.core.fused_moe_gmm import _get_topk_weights_dtype
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
+    _get_topk_weights_dtype,
+    gmm_fp8_moe_schedule,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Keyed on (top-k, float32 top-k weights): the two weight dtypes are two programs.
-_OPS: dict[tuple[int, bool], torch.library.CustomOpDef] = {}
+# Keyed on (top-k, float32 top-k weights, grouped matmul schedule): each
+# combination is its own program.
+_OPS: dict[tuple[int, bool, GmmFp8MoeSchedule], torch.library.CustomOpDef] = {}
 # The program's operand and result specs: rows by DP engine; the experts'
 # weights, scales and experts_start, and the core's index, by core.
 _OUT_SPEC = PartitionSpec(fused_collectives.DP_AXIS)
@@ -155,7 +160,13 @@ def prebuild() -> None:
 
 
 def program(
-    mesh: Mesh, topk: int, cap: int, *, topk_weights_dtype: jnp.dtype
+    mesh: Mesh,
+    topk: int,
+    cap: int,
+    *,
+    topk_weights_dtype: jnp.dtype,
+    gmm_rhs_stream: bool = False,
+    gmm_tuned_fp8_moe: bool = False,
 ) -> Callable[..., jax.Array]:
     """The op's JAX program over ``mesh``, whose axes are (DP_AXIS, TP_AXIS)
     of fused_collectives.
@@ -171,7 +182,8 @@ def program(
     :func:`_build_op` picks it by fused_moe_gmm's rule (float32 under
     TPU_MOE_TOPK_WEIGHTS_FLOAT32, else the rows' bf16), the rule
     ``moe_scores_fn`` follows for the unfused kernel and ``fused_moe_func``
-    above the cap.
+    above the cap. ``gmm_rhs_stream`` and ``gmm_tuned_fp8_moe`` are the
+    grouped matmul schedule of that served path (``moe_scores_fn``'s).
     """
     dp_axis, tp_axis = fused_collectives.DP_AXIS, fused_collectives.TP_AXIS
     dp, tp = mesh.shape[dp_axis], mesh.shape[tp_axis]
@@ -205,7 +217,16 @@ def program(
         # size are the global experts), so the bound the scores op passes,
         # if any, is every local slot, which is what None means.
         out = moe_lowtok_scores.moe_scores_fn(
-            xg, lg, w13, w2, s13, s2, start, topk=topk
+            xg,
+            lg,
+            w13,
+            w2,
+            s13,
+            s2,
+            start,
+            topk=topk,
+            gmm_rhs_stream=gmm_rhs_stream,
+            gmm_tuned_fp8_moe=gmm_tuned_fp8_moe,
         )
         out = lax.psum_scatter(out, dp_axis, scatter_dimension=0, tiled=True)
         return lax.psum(out, tp_axis)
@@ -237,7 +258,10 @@ def _build_op(topk: int) -> torch.library.CustomOpDef:
     # dtype, so they cannot disagree. bf16 and float32 are two programs.
     topk_weights_dtype = jnp.dtype(_get_topk_weights_dtype(jnp.bfloat16))
     weights_f32 = topk_weights_dtype == jnp.float32
-    key = (topk, weights_f32)
+    # The grouped matmul schedule set at load runs above the cap, so it is
+    # part of the key and the name too, as in the scores ops.
+    gmm = gmm_fp8_moe_schedule()
+    key = (topk, weights_f32, gmm)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -252,12 +276,16 @@ def _build_op(topk: int) -> torch.library.CustomOpDef:
         return torch.empty_like(x)
 
     op = sharded_jax_op(
-        f"pallas::moe_lowtok_fused_k{topk}" + ("_wf32" if weights_f32 else ""),
+        f"pallas::moe_lowtok_fused_k{topk}"
+        + ("_wf32" if weights_f32 else "")
+        + moe_lowtok_scores.gmm_op_name_suffix(gmm),
         program(
             mesh2,
             topk,
             moe_lowtok_scores.armed_max_tokens(),
             topk_weights_dtype=topk_weights_dtype,
+            gmm_rhs_stream=gmm.rhs_stream,
+            gmm_tuned_fp8_moe=gmm.tuned_fp8_moe,
         ),
         mesh=mesh2,
         input_partition_specs=_IN_SPECS,

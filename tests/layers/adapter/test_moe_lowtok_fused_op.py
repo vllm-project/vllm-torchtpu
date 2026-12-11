@@ -39,6 +39,7 @@ from vllm_torchtpu.layers.adapter import (
 )
 from vllm_torchtpu.layers.adapter import moe_lowtok_fused_op as op
 from vllm_torchtpu.layers.adapter.quantization import fp8
+from vllm_torchtpu.layers.core import fused_moe_gmm
 
 pytestmark = pytest.mark.cpu_test
 
@@ -224,6 +225,9 @@ def recorded_build(monkeypatch):
     """The real _build_op on a DP4 x TP2 layout, with the EP mesh, the program
     and the registration recorded: (program calls, registered names)."""
     monkeypatch.setattr(op, "_OPS", {})
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
     monkeypatch.setattr(op, "_DP", 4)
     monkeypatch.setattr(op, "_TP", 2)
     monkeypatch.setattr(
@@ -233,8 +237,8 @@ def recorded_build(monkeypatch):
     monkeypatch.setattr(op.moe_lowtok_scores, "armed_max_tokens", lambda: 448)
     programs, names = [], []
 
-    def program(mesh, topk, cap, *, topk_weights_dtype):
-        programs.append((topk, cap, str(topk_weights_dtype)))
+    def program(mesh, topk, cap, *, topk_weights_dtype, **gmm):
+        programs.append((topk, cap, str(topk_weights_dtype), *gmm.values()))
         return Mock(name="program")
 
     def register(name, fn, **kwargs):
@@ -262,12 +266,84 @@ def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
         f"pallas::moe_lowtok_fused_k{TOPK}",
         f"pallas::moe_lowtok_fused_k{TOPK}_wf32",
     ]
-    assert programs == [(TOPK, 448, "bfloat16"), (TOPK, 448, "float32")]
+    assert programs == [
+        (TOPK, 448, "bfloat16", False, False),
+        (TOPK, 448, "float32", False, False),
+    ]
     assert op._build_op(TOPK) is f32
     _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
     assert op._build_op(TOPK) is bf16
     assert len(names) == 2
-    assert {(TOPK, False): bf16, (TOPK, True): f32} == op._OPS
+    default = fused_moe_gmm.GmmFp8MoeSchedule()
+    assert {(TOPK, False, default): bf16, (TOPK, True, default): f32} == op._OPS
+
+
+@pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
+def test_the_gmm_schedule_gets_its_own_op(monkeypatch, recorded_build, stream, tuned):
+    """Above the cap the program runs the served path's grouped matmuls with
+    the schedule set when the op was built, so a schedule set later builds
+    another op, under its own name and key, with that schedule."""
+    programs, names = recorded_build
+    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
+    default = op._build_op(TOPK)
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    scheduled = op._build_op(TOPK)
+    assert scheduled is not default and op._build_op(TOPK) is scheduled
+    assert names == [
+        f"pallas::moe_lowtok_fused_k{TOPK}",
+        f"pallas::moe_lowtok_fused_k{TOPK}_gmm{int(stream)}{int(tuned)}",
+    ]
+    assert programs == [
+        (TOPK, 448, "bfloat16", False, False),
+        (TOPK, 448, "bfloat16", stream, tuned),
+    ]
+
+
+@pytest.mark.parametrize("stream,tuned", [(False, False), (True, True), (False, True)])
+def test_the_program_runs_the_served_path_with_its_gmm_schedule(
+    monkeypatch, stream, tuned
+):
+    """Above its cap the program's served path hands moe_scores_fn the grouped
+    matmul schedule program() was given (a one-core mesh, cap 0)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh
+
+    calls = []
+
+    def scores_fn(x, *args, **kwargs):
+        calls.append(kwargs)
+        return x
+
+    monkeypatch.setattr(op.moe_lowtok_scores, "moe_scores_fn", scores_fn)
+    mesh = Mesh(
+        np.asarray(jax.devices()[:1]).reshape(1, 1),
+        axis_names=(op.fused_collectives.DP_AXIS, op.fused_collectives.TP_AXIS),
+    )
+    fn = op.program(
+        mesh,
+        TOPK,
+        0,
+        topk_weights_dtype=jnp.dtype(jnp.bfloat16),
+        gmm_rhs_stream=stream,
+        gmm_tuned_fp8_moe=tuned,
+    )
+    rows, hidden, experts = 4, 128, 8
+    jax.eval_shape(
+        fn,
+        jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, experts), jnp.bfloat16),
+        jax.ShapeDtypeStruct((experts, hidden, 2 * hidden), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((experts, hidden, hidden), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((experts, 1, 1, 2 * hidden), jnp.float32),
+        jax.ShapeDtypeStruct((experts, 1, 1, hidden), jnp.float32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((2,), jnp.int32),
+    )
+    assert [(c["gmm_rhs_stream"], c["gmm_tuned_fp8_moe"]) for c in calls] == [
+        (stream, tuned)
+    ]
 
 
 def test_serves_a_replicated_step_of_a_scores_layer(monkeypatch, replicated):
