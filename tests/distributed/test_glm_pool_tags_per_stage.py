@@ -766,7 +766,7 @@ def test_every_pipeline_stage_registers_the_run_stage_tag_fingerprint(order):
             patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
             patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=False),
             patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=STAGE_SAL),
-            patch(f"{_MOD}._glm_rope_half_split", return_value=(half, half)),
+            patch(_ROPE_ORDER, return_value=(half, half)),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
             patch.object(rlf, "measured_glm_layout_fingerprint", run_wheels),
         ):
