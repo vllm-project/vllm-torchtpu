@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 from torch import nn
@@ -47,6 +47,13 @@ if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CacheConfig, ModelConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+
+class _BatchedRPAAttnMetadata(Protocol):
+    seq_lens: torch.Tensor
+    block_tables: torch.Tensor
+    query_start_loc: torch.Tensor
+    request_distribution: torch.Tensor
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -209,13 +216,13 @@ class Qwen4ExpAttention(nn.Module):
             return torch.zeros_like(q)
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
-        metadata = attn_metadata[self.attn.layer_name]
+        metadata = cast("_BatchedRPAAttnMetadata", attn_metadata[self.attn.layer_name])
         k_scale: float | None = None
         v_scale: float | None = None
         if kv_cache.dtype != k.dtype:
             # Upstream vLLM stores static KV scales on private float attrs.
-            k_scale = float(self.attn._k_scale_float)  # noqa: SLF001
-            v_scale = float(self.attn._v_scale_float)  # noqa: SLF001
+            k_scale = float(cast("float", self.attn._k_scale_float))  # noqa: SLF001
+            v_scale = float(cast("float", self.attn._v_scale_float))  # noqa: SLF001
         return batched_rpa_attention(
             q=q,
             k=k,
