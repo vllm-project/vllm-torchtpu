@@ -930,3 +930,18 @@ def test_pair_collective_id_env(monkeypatch, value, want):
     # Fault control: the default id is not the configured one.
     if want != 0:
         assert plm.COLLECTIVE_ID != want
+
+
+def test_fused_post_tally_counts_and_logs(caplog):
+    """The fused / fallback tally: counts every decision, returns it unchanged, logs the split periodically."""
+    import logging
+
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    r = tr.TPUModelRunner.__new__(tr.TPUModelRunner)
+    r._FUSED_POST_TALLY_EVERY = 4
+    with caplog.at_level(logging.INFO):
+        out = [r._fused_post_tally(v) for v in (True, False, True, True)]
+    assert out == [True, False, True, True]
+    assert r._fused_post_counts == [4, 3]
+    assert any("fused 3 / 4" in m and "fallback 25.0%" in m for m in caplog.messages)
