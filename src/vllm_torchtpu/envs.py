@@ -273,6 +273,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_MINIMAX_M3_WHOLE_STEP: str = "0"
+    TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS: int = 0
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -2235,6 +2236,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # draft step and the glue. "0": off. Same ops, same tokens.
     "TPU_MINIMAX_M3_WHOLE_STEP": env_with_choices(
         "TPU_MINIMAX_M3_WHOLE_STEP", "0", ["0", "post", "post_split"]
+    ),
+    # Largest padded token count of a step TPU_MINIMAX_M3_WHOLE_STEP takes
+    # (0: no limit). One program removes the host gaps between the step's
+    # programs (a win on host-bound small-T steps) but can add device time on
+    # device-bound steps; larger steps keep today's path.
+    "TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS", "0")
     ),
     # Barrier-semaphore collective id of the draft pair LSE-merge kernels
     # (kernels/collectives/pair_lse_merge.py). 0 shares the id of the TP
