@@ -76,6 +76,7 @@ See `raiden_connector.py` for connector wiring, device fencing, and echo channel
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import hashlib
 import itertools
@@ -85,8 +86,9 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
@@ -120,12 +122,18 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+from vllm_torchtpu.kernels.raiden_staging import padded_row_bytes
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
     resolve_block_major_contract,
 )
 from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
+from vllm_torchtpu.offload.raiden_staging import (
+    STAGING_BLOCKS_KEY,
+    parse_extra_config_int,
+    parse_staging_blocks,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -173,6 +181,58 @@ def _store_server_ip(store_server_ip: str) -> str:
     return store_server_ip
 
 
+@dataclass(frozen=True)
+class HostStoreTuning:
+    """Host-store tuning of the Raiden offload connector: optional
+    `kv_connector_extra_config` keys of the same names, all off by default.
+
+    - host_order_dma: `prepare_load` reports each sub-hash's host block, the
+      scheduler hands a load's fresh device blocks to its keys in host-block
+      order, the local load runs in host-block order (`_dma_order`) and stores
+      run in device-block order, so runs consecutive on both sides move as
+      one copy per KV array. The fresh blocks are aligned only when one KV
+      cache group is offloaded; with more (attention plus Mamba, say) they
+      keep allocation order (logged once) and only the copy order applies.
+    - contiguous_alloc_scan_factor: the scheduler's block pool hands out fresh
+      blocks as the longest runs of consecutive ids among the oldest
+      min(factor x n, max(n, write-back window)) free blocks
+      (`contiguous_alloc`); <= 1 leaves the pool alone.
+    """
+
+    host_order_dma: bool = False
+    contiguous_alloc_scan_factor: int = 1
+
+    @classmethod
+    def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
+        values: dict[str, Any] = {}
+        for f in fields(cls):
+            what = f"kv_connector_extra_config.{f.name}"
+            raw = extra_config.get(f.name)
+            default = f.default
+            if isinstance(default, bool):
+                values[f.name] = _parse_storage_flag(raw, default=default, what=what)
+            else:
+                assert isinstance(default, int), f
+                values[f.name] = parse_extra_config_int(raw, default=default, what=what)
+        return cls(**values)
+
+    def non_default(self) -> dict[str, bool | int]:
+        """The keys set away from their defaults (for the startup log)."""
+        return {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if getattr(self, f.name) != f.default
+        }
+
+    def __post_init__(self) -> None:
+        """An explicit value that cannot take effect raises, naming its key."""
+        where = "TPURaidenOffloadingConnector: kv_connector_extra_config"
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if not isinstance(value, bool) and value < 0:
+                raise ValueError(f"{where}.{f.name} must be >= 0, got {value}")
+
+
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
@@ -216,6 +276,15 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     return sum(
         _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[group_id])
         for group_id in get_offloading_group_ids(kv_cache_config)
+    )
+
+
+def parse_skip_draft_kv(extra_config: Mapping[str, Any]) -> bool:
+    """`kv_connector_extra_config["skip_draft_kv"]`, default false."""
+    return _parse_storage_flag(
+        extra_config.get("skip_draft_kv"),
+        default=False,
+        what="kv_connector_extra_config.skip_draft_kv",
     )
 
 
@@ -278,6 +347,62 @@ def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
             "cannot see every layer"
         )
     return leaves
+
+
+def is_draft_kv_leaf(leaf: Any) -> bool:
+    """A speculative drafter's sliding-window K/V leaf, which `skip_draft_kv`
+    keeps off host: non-MLA attention whose spec has `is_draft` (the runner
+    sets it on each drafter layer in `KVCacheManager.get_kv_cache_spec`) and
+    a `sliding_window`. In the runner's per-layer specs that is a
+    `SlidingWindowSpec`; with the hybrid manager off, the KV cache config
+    holds it as a `FullAttentionSpec` that keeps both fields."""
+    from vllm.v1.kv_cache_interface import (
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+        SlidingWindowSpec,
+    )
+
+    if isinstance(leaf, MLAAttentionSpec | SlidingWindowMLASpec):
+        return False
+    return (
+        isinstance(leaf, FullAttentionSpec | SlidingWindowSpec)
+        and leaf.is_draft
+        and leaf.sliding_window is not None
+    )
+
+
+def all_ranks_draft_kv_bytes_per_block() -> int:
+    """The drafter's share of `all_ranks_kv_bytes_per_block`: the page bytes
+    of every `is_draft_kv_leaf` leaf in the specs recorded by
+    `record_all_ranks_leaf_kv_cache_specs` (RuntimeError if none were)."""
+    return sum(
+        leaf.page_size_bytes
+        for leaf in _require_all_ranks_leaf_kv_cache_specs()
+        if is_draft_kv_leaf(leaf)
+    )
+
+
+def iter_named_kv_leaves(
+    layer_names: Iterable[str], kv_cache_spec: Any
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` behind `kv_cache_spec`, the spec of
+    `layer_names`: a `UniformTypeKVCacheSpecs` names its own per-layer
+    leaves, any other spec is the leaf of every name."""
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        yield from kv_cache_spec.kv_cache_specs.items()
+    else:
+        for name in layer_names:
+            yield name, kv_cache_spec
+
+
+def iter_kv_cache_config_leaves(
+    kv_cache_config: KVCacheConfig,
+) -> Iterator[tuple[str, Any]]:
+    """Yield `(layer_name, leaf spec)` over every group of `kv_cache_config`."""
+    for group in kv_cache_config.kv_cache_groups:
+        yield from iter_named_kv_leaves(group.layer_names, group.kv_cache_spec)
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
@@ -351,6 +476,10 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
 
     `key_sources` has, for each key of a pinned load, the tier that the load
     reads each of its sub-blocks from.
+
+    `host_block_ids` (loads, with `HostStoreTuning.host_order_dma`): the host
+    block of each sub-hash of `keys` (expanded, in order), -1 for one not in
+    the local host pool; None if unknown.
     """
 
     def __init__(
@@ -358,10 +487,12 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
         keys: list[OffloadKey],
         pinned: bool = True,
         key_sources: Mapping[OffloadKey, SubBlockSourceCounts] | None = None,
+        host_block_ids: list[int] | None = None,
     ):
         self.keys = keys
         self.pinned = pinned
         self.key_sources = key_sources or {}
+        self.host_block_ids = host_block_ids
 
     def __repr__(self) -> str:
         return (
@@ -430,6 +561,23 @@ class FinishedJob:
     failed_device_block_ids: list[int] = field(default_factory=list)
 
 
+def _dma_order(
+    sub_hashes: list[bytes], device_ids: list[int], host_ids: list[int]
+) -> tuple[list[bytes], list[int], list[int]]:
+    """Order a local load's (sub-hash, device block) pairs by host block.
+
+    Raiden moves a run of pairs consecutive on both host and device as one
+    copy per KV array, and every other pair as a copy of its own. The pairs
+    are independent, so their order in one call is free.
+    """
+    order = sorted(range(len(sub_hashes)), key=host_ids.__getitem__)
+    return (
+        [sub_hashes[i] for i in order],
+        [device_ids[i] for i in order],
+        [host_ids[i] for i in order],
+    )
+
+
 @dataclass
 class _ReadBatch:
     """The arguments of one read_remote call, index-aligned: the sub-hashes,
@@ -458,6 +606,26 @@ class RaidenOffloadingManager(OffloadingManager):
     (`poll_finished_jobs`).
     """
 
+    # `HostStoreTuning.host_order_dma`. Class-level so instances built without
+    # __init__ (tests) work.
+    _host_order_dma: bool = False
+
+    # Request id -> the only keys `prepare_store` offers for that request,
+    # while `only_store_keys` is active (write-back per block).
+    _store_keys_by_req: Mapping[str, Set[OffloadKey]] = MappingProxyType({})
+
+    @contextlib.contextmanager
+    def only_store_keys(
+        self, keys_by_req: Mapping[str, Set[OffloadKey]]
+    ) -> Iterator[None]:
+        """Within the block, `prepare_store` for a request in `keys_by_req`
+        stores only the keys listed for it."""
+        self._store_keys_by_req = keys_by_req
+        try:
+            yield
+        finally:
+            self._store_keys_by_req = MappingProxyType({})
+
     def __init__(
         self,
         *,
@@ -475,6 +643,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
+        # `HostStoreTuning.host_order_dma`: report host blocks from
+        # `prepare_load`, load in host-block and store in device-block order.
+        host_order_dma: bool = False,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -600,6 +771,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # holds nothing for the key. Every other store/skip/touch decision
         # probes the directory itself.
         self._inflight_store_keys: set[OffloadKey] = set()
+        self._host_order_dma = host_order_dma
 
         # Per request: keys whose load failed (could not pin, or the transfer
         # failed). That request's lookups answer MISS for them so it
@@ -870,6 +1042,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # left the host pool after `lookup` — it is read from storage.
         remote_slices: dict[bytes, object] = {}
         local_hashes: list[bytes] = []
+        host_block_of: dict[bytes, int] = {}
         idx = 0
         while idx < len(sub_hashes):
             matched = self._store.lookup(sub_hashes[idx:])
@@ -882,6 +1055,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 len(matched),
             )
             local_hashes.extend(sub_hash for sub_hash, _ in matched[:local_run])
+            if self._host_order_dma:
+                host_block_of.update(
+                    (sub_hash, block.host_block_id)
+                    for sub_hash, block in matched[:local_run]
+                )
             idx += local_run
             if idx == len(sub_hashes):
                 break
@@ -923,7 +1101,13 @@ class RaidenOffloadingManager(OffloadingManager):
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
         return RaidenLoadStoreSpec(
-            keys, key_sources=self._key_sources(keys, sub_hashes, remote_slices)
+            keys,
+            key_sources=self._key_sources(keys, sub_hashes, remote_slices),
+            host_block_ids=(
+                [host_block_of.get(sub_hash, -1) for sub_hash in sub_hashes]
+                if self._host_order_dma
+                else None
+            ),
         )
 
     def _key_sources(
@@ -971,6 +1155,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
+        only = self._store_keys_by_req.get(req_context.req_id)
+        if only is not None:
+            keys = [key for key in keys if key in only]
         keys_to_store: list[OffloadKey] = []
         resident_statuses = (
             self._block_status.HOST,
@@ -1100,6 +1287,13 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        if self._host_order_dma and keys:
+            # Device-block order: the store hands out host blocks in insert
+            # order, so a run of consecutive device blocks lands on
+            # consecutive host blocks and moves as one copy (`_dma_order`).
+            device_block_ids, keys = map(
+                list, zip(*sorted(zip(device_block_ids, keys), key=lambda p: p[0]))
+            )
         # A live load (a peer or storage-tier read) owns these sub-hashes in
         # `_hash_to_admission`; admitting them would steal its completions.
         held_keys = {
@@ -1211,8 +1405,12 @@ class RaidenOffloadingManager(OffloadingManager):
         device_block_ids: list[int],
         req_id: str,
         pinned: bool = True,
+        host_block_ids: Sequence[int] | None = None,
     ) -> None:
-        """Launch a load job; entries were pinned in prepare_load."""
+        """Launch a load job; entries were pinned in prepare_load.
+
+        `host_block_ids` (from the spec `prepare_load` returned, with
+        `host_order_dma`) orders the local transfer for `_dma_order`."""
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
         if not pinned:
             # prepare_load lost the pin race; nothing is held, so fail the
@@ -1242,11 +1440,13 @@ class RaidenOffloadingManager(OffloadingManager):
         storage_batch = _ReadBatch()
         local_hashes: list[bytes] = []
         dst_device_ids_for_local: list[int] = []
-        for sub_hash, dev_id in zip(sub_hashes, device_ids):
+        local_host_ids: list[int] = []
+        for i, (sub_hash, dev_id) in enumerate(zip(sub_hashes, device_ids)):
             block: Any = self._pending_remote_slices.pop(sub_hash, None)
             if block is None:
                 local_hashes.append(sub_hash)
                 dst_device_ids_for_local.append(dev_id)
+                local_host_ids.append(host_block_ids[i] if host_block_ids else -1)
             elif block.status == self._block_status.REMOTE:
                 peer_batches[block.raiden_id].add(sub_hash, block, dev_id)
             else:  # SHARED_STORAGE
@@ -1304,6 +1504,10 @@ class RaidenOffloadingManager(OffloadingManager):
             # matching a polled failure.
             self._finalize(admission)
 
+        if host_block_ids and local_hashes:
+            local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
+                local_hashes, dst_device_ids_for_local, local_host_ids
+            )
         if local_hashes and not self._store.load(
             local_hashes, dst_device_ids_for_local
         ):
@@ -1335,6 +1539,21 @@ class RaidenOffloadingManager(OffloadingManager):
         self._admissions[job_id] = admission
         for sub_hash in sub_hashes:
             self._hash_to_admission[sub_hash] = admission
+
+    def abandon_load(self, keys: list[OffloadKey]) -> None:
+        """Give back what `prepare_load` took for keys that will never load.
+
+        Staged loads launch in parts (`raiden_staging`); when one part fails,
+        the parts not yet launched are dropped. Their local sub-hashes still
+        hold the lookup pins and their peer or storage sub-hashes still have
+        stashed slices: release the one, forget the other.
+        """
+        local: list[bytes] = []
+        for sub_hash in self._expand_keys(list(keys)):
+            if self._pending_remote_slices.pop(sub_hash, None) is None:
+                local.append(sub_hash)
+        if local:
+            self._store.release(local)
 
     def on_store_job_cancelled(self, keys: list[OffloadKey]) -> None:
         """A fence-pending (never admitted) store job was cancelled."""
@@ -1628,6 +1847,8 @@ def derive_offload_namespace(
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
     rope_in_graph: bool = False,
+    skip_draft_kv: bool = False,
+    staged_rows: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1710,6 +1931,13 @@ def derive_offload_namespace(
         # In-graph cos/sin are not bit-identical to the table, so K rotated in
         # one mode must not be loaded by an engine running the other.
         material_fields += ("tpu-raiden-offload-ns6-rope-in-graph",)
+    if skip_draft_kv:
+        # Host blocks without the drafter's arrays are a different layout.
+        material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
+    if staged_rows:
+        # Staged multi-shape offload (`raiden_staging`): a host block is one
+        # row of every page back to back, not one slot per array.
+        material_fields += ("tpu-raiden-offload-ns5-staged-rows",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2034,20 +2262,24 @@ def _iter_named_kv_leaves(
 ) -> Iterator[tuple[str, FullAttentionSpec]]:
     """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
     layer of `kv_cache_config`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        named = (
-            spec.kv_cache_specs.items()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else ((name, spec) for name in group.layer_names)
-        )
-        for name, leaf in named:
-            if isinstance(leaf, FullAttentionSpec) and not isinstance(
-                leaf, MLAAttentionSpec
-            ):
-                yield name, leaf
+    for name, leaf in iter_kv_cache_config_leaves(kv_cache_config):
+        if isinstance(leaf, FullAttentionSpec) and not isinstance(
+            leaf, MLAAttentionSpec
+        ):
+            yield name, leaf
+
+
+def draft_kv_layer_names(kv_cache_config: KVCacheConfig) -> set[str]:
+    """The K/V layers of `kv_cache_config` that `skip_draft_kv` leaves out
+    of the host store: the drafter's sliding-window layers
+    (`is_draft_kv_leaf`)."""
+    return {
+        name
+        for name, leaf in _iter_named_kv_leaves(kv_cache_config)
+        if is_draft_kv_leaf(leaf)
+    }
 
 
 def check_kv_leaves_registered(
@@ -2878,13 +3110,63 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks = (
                 config.worker_kv_bytes_per_block * self.world_size
             )
+        # skip_draft_kv: keep the speculative drafter's K/V out of the host
+        # store. Its layers are sliding-window, so after a host hit only its
+        # last window is missing and the cost is draft acceptance on that
+        # request; the target output is unaffected. Workers skip registering
+        # those arrays (TPURaidenOffloadingConnector.register_kv_caches), so
+        # the host bytes per block shrink by the same amount on every rank.
+        self.skip_draft_kv = parse_skip_draft_kv(self.extra_config)
+        if self.skip_draft_kv:
+            if vllm_config.speculative_config is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a "
+                    "speculative drafter (--speculative-config)"
+                )
+            # The planned bytes per block cover one group's allocation, while
+            # the drafter's pages are summed over every group; the two agree
+            # only with a single group.
+            if len(kv_cache_config.kv_cache_groups) != 1:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a single "
+                    "KV cache group (--disable-hybrid-kv-cache-manager), got "
+                    f"{len(kv_cache_config.kv_cache_groups)}"
+                )
+            if all_ranks_kv_bytes_per_block() is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs the "
+                    "per-worker KV bytes per block recorded before the spec "
+                    "is built"
+                )
+            draft_bytes = all_ranks_draft_kv_bytes_per_block()
+            if not draft_bytes:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv found no "
+                    "sliding-window drafter K/V layers (KVCacheSpec.is_draft) "
+                    "in the recorded KV cache specs"
+                )
+            bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
+        self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
+        # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
+        # block moves as one DMA of a staging row instead of one per array.
+        self.staging_blocks = parse_staging_blocks(self.extra_config)
+        # Host bytes one block takes over all ranks. With staging rows every
+        # rank registers its host blocks at the tile-padded row size
+        # (`_init_staging`), so the budget is spent at that size: a 17408-byte
+        # payload takes a 20480-byte row. The per-rank payload is the mean
+        # over the ranks, which is every rank's under tensor parallelism.
+        host_bytes_per_block = bytes_per_block_all_ranks
+        if self.staging_blocks:
+            host_bytes_per_block = self.world_size * padded_row_bytes(
+                -(-bytes_per_block_all_ranks // self.world_size)
+            )
         self.offload_logical_blocks_capacity = int(
-            int(cpu_bytes_to_use) // bytes_per_block_all_ranks
+            int(cpu_bytes_to_use) // host_bytes_per_block
         )
         assert self.offload_logical_blocks_capacity > 0, (
             "TPURaidenOffloadingConnector: cpu_bytes_to_use too small for even one "
-            f"offloaded block ({bytes_per_block_all_ranks} bytes)"
+            f"offloaded block ({host_bytes_per_block} bytes)"
         )
         self.kernel_physical_blocks_capacity = (
             self.offload_logical_blocks_capacity * self.device_block_size_factor
@@ -2903,6 +3185,18 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # makes per-replica -- set it explicitly whenever another party must
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
+
+        # Optional host-store tuning keys (`HostStoreTuning`), all off by default.
+        self.host_store = HostStoreTuning.from_extra_config(self.extra_config)
+        if self.staging_blocks:
+            if not is_multi_shapes_geometry(per_block_shape):
+                raise ValueError(
+                    f"TPURaidenOffloadingConnector: {STAGING_BLOCKS_KEY} is for "
+                    "multi-shape KV caches; this layout registers one array "
+                    "per block already (see VLLM_TPU_BLOCK_MAJOR_KV)"
+                )
+            assert self.block_major_contract is None
+            assert self.device_block_size_factor == 1, self.device_block_size_factor
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
@@ -2930,6 +3224,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 else (speculative_config.model, speculative_config.revision)
             ),
             rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
+            skip_draft_kv=self.skip_draft_kv,
+            staged_rows=self.staging_blocks > 0,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -3043,6 +3339,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 key_namespace=self.key_namespace,
                 secondary_backend_configs=secondary_backend_configs,
                 dp_rank=self.dp_rank,
+                host_order_dma=self.host_store.host_order_dma,
             )
         return self._manager
 
