@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+"""WS5 case factories: the c16 decode chain with the EP segment. One step = `layers` Kernel A layers (served ids
+first_layer..) then `ep_layers` EP layers (the c16 dash split: KA 3-25 = 23 layers, EP 26-59 = 34 layers).
+
+    mb --arms vllm_torchtpu.kernels.experimental.mkb.ep_chain:served_c16,vllm_torchtpu.kernels.experimental.mkb.ep_chain:mkb_c16 \\
+       --pairs served_c16:mkb_c16 --set layers=23 --set ep_layers=34 [--set stack=o_w+o_s+w1+w2+s1+s2]
+
+served_c16: per layer the served chain pieces (cases.served_attention -> o_proj split-e4m3 -> Kernel A with qkvn
+for the KA layers / mkb.ep_layer.ep_moe with qkvn for the EP layers); the KA -> EP boundary runs the last KA layer
+with qkvn for the first EP layer (the EP-flag form; the bitwise served front = XLA add+norm + split-e4m3 qkv is a
+separate item). The last EP layer runs qkvn on a stand-in next layer (its nw2 / wq / sq) so every call has the same
+outputs. mkb_c16: the same operands, KA tw / ts and the EP router / bias / moves copies and expert weights as
+pool-built stacks (bitwise to the per-layer arrays); with cfg.stack the o_proj / shared groups as stacks over all
+layers too (stack_offset = the segment's first row); per layer one jitted layers_call (nl = 1).
+"""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from vllm_torchtpu.kernels.experimental.mkb import attn_stage, ep_layer, indexer_loop, layer as ly, prologue
+from vllm_torchtpu.kernels.experimental.mkb.chain_adapter import SMEM_NAMES, _layer_jit
+from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table, write_plan
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_fp4, msa_write
+from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
+
+F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
+EP_STK = ("ep_gate", "ep_bias", "ep_w13", "ep_s13", "ep_w2", "ep_s2", "ep_rx_moves")
+
+
+def _attn_ops(cfg, l, pages):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    HQ, D = cases.HQ, cases.D
+    return ([cases.Operand(f"qkt_{l:02d}", (HQ + 3, D), F32, False, cases.normal(0.1, 1.0)),
+             cases.Operand(f"wo_{l:02d}", (HQ * D, cfg.h), cases.E4M3, True, cases.normal(64.0), weight=True),
+             cases.Operand(f"so_{l:02d}", (cfg.h,), BF16, True, cases.const(2.0 ** -12)),
+             cases.Operand(f"nw2_{l:02d}", (cfg.h,), F32, False, cases.normal(0.1, 1.0)),
+             cases.Operand(f"wq_{l:02d}", (cfg.h, (HQ + 4) * D), cases.E4M3, True, cases.normal(64.0), weight=True),
+             cases.Operand(f"sq_{l:02d}", ((HQ + 4) * D,), BF16, True, cases.const(2.0 ** -10))]
+            + cases._cache_operands(cfg, pages, l))
+
+
+def served_c16(t, cfg):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    nka, nep = cfg.layers, cfg.ep_layers
+    nl = nka + nep
+    base = cases.served_layer(t, cfg, layers=nka)
+    pages = base.meta["pages"]
+    ops = list(base.operands)
+    scales = {o.name for o in ops if o.name.startswith("scale_")}
+    for l in range(nka, nl):
+        ops += _attn_ops(cfg, l, pages) + cases.ep_operands(cfg, l)
+        sn = cases._scale_name(cfg, l)
+        if sn not in scales:
+            scales.add(sn)
+            ops.append(cases.Operand(sn, (pages, msa_fp4.SCALE_ROWS, cases.PAGE), F32, True,
+                                     cases.uniform(0.02, 0.1), donate=True))
+
+    def fn(o):
+        o = dict(o)
+        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        qkv, res = o["qkv"], o["residual"]
+        for l in range(nl):
+            sn = cases._scale_name(cfg, l)
+            att, o[f"kv_{l:02d}"], o[f"idx_{l:02d}"], o[sn] = cases.served_attention(
+                qkv, o["cos_sin"], o[f"qkt_{l:02d}"], o[f"kv_{l:02d}"], o[f"idx_{l:02d}"], o[sn],
+                2 * ((cfg.first_layer + l) % 4), meta, o["hadamard"], cfg)
+            xa = cases.o_proj(att, o[f"wo_{l:02d}"], o[f"so_{l:02d}"])
+            nxt = (o[f"nw2_{l:02d}"], o[f"wq_{l:02d}"], o[f"sq_{l:02d}"])
+            if l < nka:
+                qkv, res = cases.ka_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.KA_NAMES}, nxt, cfg)
+            else:
+                qkv, res = cases.ep_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.EP_NAMES}, nxt, cfg)
+        out = {"qkv": qkv, "residual": res}
+        out.update({k: o[k] for k in o if k.startswith(("kv_", "idx_", "scale_"))})
+        return out
+
+    donated = [x.name for x in ops if x.donate]
+    return cases.Case("served_c16", t, cfg, ops, fn, tuple(donated), {k: k for k in donated},
+                      compare=tuple(donated), family="ep_chain", meta=dict(base.meta, layers=nl))
+
+
+@functools.lru_cache(maxsize=None)
+def _ep_layer_jit(cfg, row0, interpret, stack):
+    """jit(one MKB EP layer at static scale row0, the given STACKABLE groups from stacks at offset 0 relative to
+    the stack row the caller passes as l0 for them; EP copies / experts at the EP row): see mkb_c16_fn."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+
+    def f(smem, shared, per, stacked, meta):
+        kv, idx, sc = per["kv"], per["idx"], per["sc"]
+        t, nq = shared["qkv"].shape
+        sl, bt, cu, dr = meta["sl"], meta["bt"], meta["cu"], meta["dr"]
+        pps = bt.shape[0] // sl.shape[0]
+        max_runs = smem["run_page"].shape[0]
+        k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
+        wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], meta["pages"], meta["slots"],
+                                      max_runs=max_runs, parts=True)
+        fp = msa_dcp_fused.fused_attend_and_merge(
+            dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+            msa_fp4.with_row0(sc, row0), meta["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
+            sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True, interpret=interpret)
+        mv = stacked["ep_rx_moves"]
+        moe = ep_layer.ep_stage(n=cfg.n, t=t, h=cfg.h, f=cases.EP_F, e=cfg.e, is2=2 * cfg.is_, num_experts=cfg.e,
+                                local=cases.EP_LOCAL, groups=cases.EP_G, num_moves=mv.shape[-1] // 2,
+                                rank_axis="x", nq=nq, interpret=interpret)
+        table = shared["table"]
+        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
+        geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
+                            q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
+                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_,
+                            oproj_at=getattr(cfg, "oproj_at", "entry"))
+        me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
+        # stacks over all layers (o_proj / shared): row = the call's l0 (EP row) + the EP segment's first row
+        call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
+                              interpret=interpret, me=me, moe=moe, stack=stack,
+                              stack_offset={n: cfg.layers for n in stack})
+        per_n, stk_n = ly.operand_groups(moe, stack)
+        q2, r2 = call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
+                      *[per[n] for n in per_n], *[stacked[n] for n in stk_n])
+        return q2, r2
+
+    return jax.jit(f)
+
+
+def _per_layer(ops, cfg, l):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    h = cfg.h
+    w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731
+    return dict(qk_tab=w("qkt").astype(F32), kv=w("kv"), idx=w("idx"), sc=ops[cases._scale_name(cfg, l)],
+                o_w=w("wo"), o_s=w("so").reshape(1, h).astype(F32), norm_w=w("norm_w").reshape(1, h).astype(F32),
+                bias=w("bias").reshape(1, -1).astype(F32), s1=w("sh_s1").reshape(1, -1).astype(F32),
+                s2=w("sh_s2").reshape(1, h).astype(F32), w1=w("sh_w1"), w2=w("sh_w2"),
+                nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"), sq=w("sq").reshape(1, -1).astype(F32),
+                gate_w=w("gate_w"))
+
+
+def mkb_c16_fn(ops, cfg):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    nka, nep = cfg.layers, cfg.ep_layers
+    stack = tuple(x for x in cfg.stack.split("+") if x)
+    qkv, res = ops["qkv"], ops["residual"]
+    t = qkv.shape[0]
+    interpret = cfg.interpret
+    dr = cases._dcp_rank()
+    sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
+    kv0, idx0 = ops["kv_00"], ops["idx_00"]
+    meta = prologue.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                             positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=ops["cos_sin"])
+    plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv0, index_cache=idx0, dcp=cases.DCP,
+                                                                  topk=cases.TOPK, decode_rows=cases.ROWS))
+    wpl = write_plan(plan, kv0.shape[0], sl.shape[0])
+    partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
+    smem = dict(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), wpl["tables"]), work=plan.work,
+                tile_info=plan.tile_info, seq_pages=plan.seq_pages, nwork=plan.nwork, col=plan.col, sp=plan.sp)
+    shared = dict(cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table, words=plan.words,
+                  pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1), s_table=_s_table(interpret))
+    jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=wpl["pages"], slots=wpl["slots"], hadamard=ops["hadamard"],
+                 q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32))
+    ka_stk = dict(tw=ops["tw"], ts=ops["ts"])
+    ep_stk = {n: ops[n] for n in EP_STK}
+    ep_stk.update({n: ops[f"all_{n}"] for n in stack})
+    for l in range(nka + nep):
+        lid = cfg.first_layer + l
+        per = _per_layer(ops, cfg, l)
+        if l < nka:
+            sm = dict(smem, l0=jnp.full((1,), l, I32))
+            qkv, res = _layer_jit(cfg, 2 * (lid % 4), bool(interpret))(sm, dict(shared, qkv=qkv, res=res), per,
+                                                                       ka_stk, jmeta)
+        else:
+            for n in stack:
+                per.pop(n)
+            sm = dict(smem, l0=jnp.full((1,), l - nka, I32))
+            qkv, res = _ep_layer_jit(cfg, 2 * (lid % 4), bool(interpret), stack)(
+                sm, dict(shared, qkv=qkv, res=res), per, ep_stk, jmeta)
+    caches = {k: ops[k] for k in ops if k.startswith(("kv_", "idx_", "scale_"))}
+    qkv, res, caches = lax.optimization_barrier((qkv, res, caches))
+    out = dict(caches)
+    out.update(qkv=qkv, residual=res)
+    return out
+
+
+# the per-layer operand name feeding each stacked group
+_SRC = dict(ep_gate="gate_w", ep_bias="bias", ep_w13="ep_w13", ep_s13="ep_s13", ep_w2="ep_w2", ep_s2="ep_s2",
+            ep_rx_moves="ep_rx_moves", o_w="wo", o_s="so", w1="sh_w1", w2="sh_w2", s1="sh_s1", s2="sh_s2")
+
+
+def mkb_c16(t, cfg):
+    """served_c16's operands with KA tw / ts, the EP copies / experts (and cfg.stack groups over all layers) as
+    pool-built [L, ...] stacks of the per-layer arrays (bitwise to them). Vector groups (o_s / s1 / s2) stack as
+    [L, X] (the layout's form); the EP bias as [L, 1, E] (Kernel A's [1, E] row)."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    base = served_c16(t, cfg)
+    nka, nep = cfg.layers, cfg.ep_layers
+    by = {o.name: o for o in base.operands}
+    ops = [o for o in base.operands if not o.name.startswith(("tw_", "ts_"))]
+
+    def stack_of(name, src, layers):
+        p = [by[f"{src}_{l:02d}"] for l in layers]
+        return cases.Operand(name, (len(p), *p[0].shape), p[0].dtype, p[0].sharded, None, weight=p[0].weight,
+                             stacked=True, stack=tuple(p))
+    for nm in ("tw", "ts"):
+        ops.append(stack_of(nm, nm, range(nka)))
+    for nm in EP_STK:
+        ops.append(stack_of(nm, _SRC[nm], range(nka, nka + nep)))
+    for nm in (x for x in cfg.stack.split("+") if x):
+        ops.append(stack_of(f"all_{nm}", _SRC[nm], range(nka + nep)))
+    base.operands, base.name = ops, "mkb_c16"
+    base.fn = functools.partial(_mkb_c16_cast, cfg=cfg)
+    return base
+
+
+def _mkb_c16_cast(ops, cfg):
+    """The stacks' dtypes / row shapes as the MKB call takes them (casts of the stacks are XLA ops ahead of the
+    layer calls: fine for the bench; the WS6 layout stores them so)."""
+    ops = dict(ops)
+    ops["ep_bias"] = ops["ep_bias"].astype(F32)[:, None, :]
+    for nm in ("all_s1", "all_s2", "all_o_s"):
+        if nm in ops:
+            ops[nm] = ops[nm].astype(F32)
+    return mkb_c16_fn(ops, cfg)

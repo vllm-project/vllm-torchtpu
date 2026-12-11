@@ -81,6 +81,8 @@ class Cfg:
     interpret: bool = False
     shared_cn: int = 0      # mega_moe.SHARED_CN override (smoke)
     probe: str = ""         # MKB timing-only removal arms, "+"-joined (layer_adapter; "all" = every stage)
+    ep_layers: int = 0      # ep_chain: EP layers after the `layers` KA layers (c16 dash: 23 KA 3-25 + 34 EP 26-59)
+    stack: str = ""         # ep_chain: STACKABLE groups from [L, ...] stacks, "+"-joined (o_w+o_s+w1+w2+s1+s2)
     oproj_at: str = "entry" # MKB o_proj weight DMA start (layer.LayerGeom.oproj_at: entry | idx | late)
     oproj_ntile: int = 1    # MKB o_proj dot as N column tiles (LayerGeom.oproj_ntile)
     oproj_mode: str = "value"  # MKB o_proj form (LayerGeom.oproj_mode: value | ref | stage)
