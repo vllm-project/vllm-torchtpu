@@ -74,6 +74,10 @@ class DcpStaticConfig:
         return 1 if self.use_mla else self.total_num_kv_heads
 
 
+# TODO(https://github.com/vllm-project/vllm/pull/73500): remove this function
+# and the head rule that calls it once the vLLM pin includes that change. It
+# makes vLLM's GQA check refuse a DCP size that does not divide
+# tp_size // num_kv_heads, the one condition this rule adds to that check.
 def admissible_dcp_sizes(
     tp_size: int, total_num_kv_heads: int, pcp_size: int = 1
 ) -> tuple[int, ...]:
