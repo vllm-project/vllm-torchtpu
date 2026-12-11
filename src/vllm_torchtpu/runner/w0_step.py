@@ -1671,10 +1671,15 @@ class W0:
     # Arming -------------------------------------------------------------------
 
     def _binding(self, runner):
+        from vllm_torchtpu.models.qwen4_exp.experimental.config import QSA_LAYER_TYPES
         from vllm_torchtpu.runner.w0_interface import Binding
 
         t = runner.model_config.hf_text_config
         sink_owner = self.sink_owner
+        layer_types = tuple(
+            "full_attention" if kind in QSA_LAYER_TYPES else kind
+            for kind in t.layer_types[: int(t.num_hidden_layers)]
+        )
         return Binding(
             rows=int(runner.max_num_tokens),
             requests=int(runner.max_num_reqs),
@@ -1682,7 +1687,7 @@ class W0:
             hidden=int(t.hidden_size),
             hc=int(t.hc_count),
             num_layers=int(t.num_hidden_layers),
-            layer_types=tuple(t.layer_types[: int(t.num_hidden_layers)]),
+            layer_types=layer_types,
             ratio=int(sink_owner.compress_ratio),
             token_topk=int(sink_owner.token_topk),
             tp=int(self.tp.world_size),

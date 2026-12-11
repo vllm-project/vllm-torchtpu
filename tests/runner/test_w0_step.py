@@ -2729,3 +2729,39 @@ def test_w0_settings_stay_out_of_the_stock_compile_key(monkeypatch):
     monkeypatch.setenv("VLLM_TPU_W0_DRY_BOUND_MS", "500")
     monkeypatch.setenv("VLLM_TPU_W0_PLANT_COMPILE_FAILURE", "0")
     assert _tpu_compile_env_factors() == off
+
+
+def test_binding_normalizes_qsa_layer_types():
+    """transformers relabels Qwen4Exp full_attention layers to indexed_attention;
+    W0._binding() must normalize QSA aliases so Binding.qsa_layers matches."""
+    w = object.__new__(w0_step.W0)
+    w.k = K
+    w.sink_owner = SimpleNamespace(compress_ratio=4, token_topk=2048)
+    w.tp = SimpleNamespace(world_size=8)
+    w.sink = SimpleNamespace(shape=(257, 2051))
+    w.pool = SimpleNamespace(shape=(110592, 512, 1, 4, 256))
+    runner = SimpleNamespace(
+        max_num_tokens=256,
+        max_num_reqs=64,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                hidden_size=2560,
+                hc_count=4,
+                num_hidden_layers=4,
+                layer_types=[
+                    "linear_attention",
+                    "indexed_attention",
+                    "qwen_sparse_attention",
+                    "full_attention",
+                ],
+            )
+        ),
+    )
+    binding = w._binding(runner)
+    assert binding.layer_types == (
+        "linear_attention",
+        "full_attention",
+        "full_attention",
+        "full_attention",
+    )
+    assert binding.qsa_layers == (1, 2, 3)
