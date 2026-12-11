@@ -124,6 +124,13 @@ vllm serve Qwen/Qwen3.5-397B-A17B-FP8 \
   --max-model-len 65536
 ```
 
+### DCP sizes
+
+Startup refuses a `DCP` layout that breaks either rule below, even where vLLM's own check admits it:
+
+- **Each `DCP` group holds one KV head (GQA models)**: a `DCP` group spans the `PCP` ranks of consecutive `TP` ranks, and each run of `TP / KV heads` consecutive `TP` ranks holds the same KV head. `--decode-context-parallel-size` must therefore divide `(TP / KV heads) x PCP`. Qwen3.5-397B has 2 KV heads, so at `TP=8` it admits `DCP` 1, 2 or 4 and refuses `DCP=8`. vLLM caps `DCP` at `TP / KV heads` without requiring it to divide that number, which matters when the number is not a power of two: with 2 KV heads at `TP=6` and `PCP=1`, only `DCP` 1 or 3 is admitted. MLA models keep one latent cache on every rank, so every `DCP` size vLLM admits is admitted. An architecture registered with `register_kv_head_spanning_dcp_architectures` runs wider groups with its own attention kernel.
+- **No `DCP` with data parallelism on a Raiden engine**: an engine whose KV connector is `TPURaidenConnector` (or its `TPUConnector` alias), on its own or inside `TPUMultiConnector`, refuses `--decode-context-parallel-size` above 1 together with `--data-parallel-size` above 1. The connector names that layout without the `DCP` axis, so the prefill and decode engines would disagree on which rank owns each page. Use `--data-parallel-size 1` with `DCP`.
+
 ### PCP with PCP manager
 
 Set `USE_TPU_PCP_MANAGER=1` to combine `PCP` and `DCP` on sparse MLA models. Each prefill in a step is split over the `PCP` ranks: rank `r` holds chunks `r` and `2P-1-r` of the prompt to balance causal attention. For attention, every rank gathers those prefills' KV from the `DCP`-sharded cache into a workspace. Decode requests are replicated on every `PCP` rank and run the regular `DCP` decode path.

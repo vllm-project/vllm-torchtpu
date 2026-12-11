@@ -213,6 +213,89 @@ def test_conflicting_group_indices_across_children_raise():
         connector.get_block_ids_with_load_errors_group_index()
 
 
+def _child(name, module, role, *children):
+    entry = {"kv_connector": name, "kv_role": role}
+    if module is not None:
+        entry["kv_connector_module_path"] = module
+    if children:
+        entry["kv_connector_extra_config"] = {"connectors": list(children)}
+    return entry
+
+
+_RAIDEN_CHILD = _child(
+    "TPURaidenConnector",
+    "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+    "kv_consumer",
+)
+_TPU_MULTI = "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector"
+
+
+@pytest.mark.parametrize(
+    ("connector_cls", "config"),
+    [
+        (
+            TPUMultiConnector,
+            _child("TPUMultiConnector", _TPU_MULTI, "kv_producer", _RAIDEN_CHILD),
+        ),
+        (
+            TPUMultiConnector,
+            _child(
+                "TPUMultiConnector",
+                _TPU_MULTI,
+                "kv_producer",
+                _child("_FakeOffloadChild", __name__, "kv_both"),
+                # TPUConnector is the deprecated alias of TPURaidenConnector.
+                {**_RAIDEN_CHILD, "kv_connector": "TPUConnector"},
+            ),
+        ),
+        (
+            TPUMultiConnector,
+            _child(
+                "TPUMultiConnector",
+                _TPU_MULTI,
+                "kv_producer",
+                _child("TPUMultiConnector", _TPU_MULTI, "kv_producer", _RAIDEN_CHILD),
+            ),
+        ),
+        (
+            MultiConnector,
+            _child("MultiConnector", None, "kv_producer", _RAIDEN_CHILD),
+        ),
+    ],
+    ids=[
+        "raiden_child",
+        "tpu_connector_alias_after_an_offload_child",
+        "nested_multi_connector",
+        "vllm_multi_connector",
+    ],
+)
+def test_raiden_child_refuses_attention_dp_with_dcp_on_its_own_config(
+    raiden_pd_env, connector_cls, config
+):
+    """A MultiConnector builds each child from a copy of the engine config
+    that carries the child's own KV transfer config, and TPURaidenConnector
+    runs Raiden's P/D check on that copy when it is built. So DCP with
+    attention-DP is refused for a Raiden child at any depth, and the refusal
+    names the child's role (kv_consumer, under a kv_producer engine)."""
+    raiden_pd_env(TPU_RAIDEN_QWEN35_ADMISSION="1")
+    engine = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(**config),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2,
+            tensor_parallel_size=4,
+            decode_context_parallel_size=2,
+            prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+    )
+
+    with pytest.raises(
+        ValueError, match="on a KV kv_consumer: TPURaidenConnector runs the Raiden"
+    ):
+        connector_cls(engine, KVConnectorRole.SCHEDULER, MagicMock())
+
+
 class TestTPUMultiConnectorDivergentHitWarning:
     @pytest.mark.parametrize(
         ("children", "warns"),
