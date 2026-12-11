@@ -6456,7 +6456,6 @@ class TPUModelRunner(GPUModelRunner):
         aux_hidden_states: list[torch.Tensor],
         positions: torch.Tensor,
         draft_md_tuple: tuple,
-        request_distribution: torch.Tensor,
         seq_lens_buffer: torch.Tensor,
         max_draft_tokens: int,
         synthetic_mode: bool,
@@ -6507,13 +6506,16 @@ class TPUModelRunner(GPUModelRunner):
             apply_top_k,
         )
         context_kv(drafter, aux_hidden_states, positions, draft_md_tuple)
-        # The folded draft step's query start locs and target seq_lens are
-        # the draft layers' metadata tensors: a served step's draft metadata
-        # is built from the chunk context (`AttentionMetadataBuilder.build`
-        # keeps ``ctx.query_start_loc`` / ``ctx.seq_lens``), so passing the
+        # The folded draft step's query start locs, target seq_lens and
+        # request distribution are the draft layers' metadata tensors: a
+        # served step's draft metadata is built from the chunk context
+        # (`AttentionMetadataBuilder.build` keeps ``ctx.query_start_loc`` /
+        # ``ctx.seq_lens`` / ``ctx.request_distribution``), so passing the
         # context tensors as well handed the program one tensor twice. The
         # warm-up's dummies were distinct tensors, and Dynamo's no-aliasing
-        # guard then recompiled the program at each token bucket mid-serving.
+        # guard then recompiled the program at each token bucket mid-serving
+        # (the request distribution once the context-KV write reads it, as
+        # the attention-kernel write does).
         draft_md = draft_md_tuple[0]
         drafts, _ = folded_draft(
             drafter,
@@ -6521,7 +6523,7 @@ class TPUModelRunner(GPUModelRunner):
             draft_md.query_start_loc,
             draft_md.seq_lens,
             draft_lengths,
-            request_distribution,
+            draft_md.request_distribution,
             seq_lens_buffer,
             block_size,
             padded_len,
@@ -6570,7 +6572,6 @@ class TPUModelRunner(GPUModelRunner):
             drafter.fused_draft_host_prep(chunk, block_size)
         )
         self._fused_post_body_fns()  # read by the traced body
-        ctx = chunk.attn_ctx
         with (
             drafter.fold_contexts(draft_attn_metadata, padded_len),
             self._stage_timing.stage("fused_post_backbone"),
@@ -6594,7 +6595,6 @@ class TPUModelRunner(GPUModelRunner):
                 aux_hidden_states,
                 positions,
                 draft_md_tuple,
-                ctx.request_distribution,
                 seq_lens_buffer,
                 k,
                 self.rejection_sampler.synthetic_mode,
@@ -10082,16 +10082,19 @@ class TPUModelRunner(GPUModelRunner):
                     aux, kv_md = drafter._dummy_kv_update_inputs(
                         tokens, target_rows, num_blocks
                     )
-                    positions = cast(torch.Tensor, kv_md.input_positions)
-                    # The body reads the folded step's query start locs and
-                    # target seq_lens off ``kv_md``, as a served step reads
-                    # them off its draft metadata (one tensor each, no alias
-                    # between arguments).
+                    # A view, as a served step slices the step's positions:
+                    # the metadata's own tensor would alias an argument the
+                    # served call does not alias.
+                    positions = cast(torch.Tensor, kv_md.input_positions)[:tokens]
+                    # The body reads the folded step's query start locs,
+                    # target seq_lens and request distribution off ``kv_md``,
+                    # as a served step reads them off its draft metadata (one
+                    # tensor each, no alias between arguments).
                     (
                         _,
                         _,
                         draft_lengths,
-                        distribution,
+                        _,
                         seq_lens_buffer,
                         draft_md,
                     ) = drafter.dummy_fold_inputs(padded_len, padded_num_reqs, use_max)
@@ -10115,7 +10118,6 @@ class TPUModelRunner(GPUModelRunner):
                                 aux,
                                 positions,
                                 tuple([kv_md] * num_layers),
-                                distribution,
                                 seq_lens_buffer,
                                 k,
                                 sampler.synthetic_mode,
