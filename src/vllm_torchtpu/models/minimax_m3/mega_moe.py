@@ -134,7 +134,7 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
     return None
 
 
-def _jax_body(n, statics, hier=None, axis=None, qkvn=None, stacked=False):
+def _jax_body(n, statics, hier=None, axis=None, qkvn=None, stacked=False, shared_stacked=False):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
     plus_one, gate_ek, topk, routed_scale, eps, bd2, opts = statics
@@ -144,6 +144,9 @@ def _jax_body(n, statics, hier=None, axis=None, qkvn=None, stacked=False):
               ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0),
               rank_axis=axis if "norank" in opts else None,
               copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts))
+    if shared_stacked:
+        # XLA_STACKS=shared: gu_w / gu_s / dn_w / dn_s are the [L, ...] stacks, read at the layer row in-kernel.
+        kw.update(shared_stacked=True)
 
     def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
              rx_table, w13, w2, w13s, w2s, start, *rest):
@@ -179,8 +182,10 @@ def _build_op(mesh, n: int, statics: tuple, hier=None, qkvn=None):
     from vllm_torchtpu.layers.adapter import mkb_layout
 
     stacked = mkb_layout.has(mkb_layout.EP_GROUPS[0])
+    shared_stacked = mkb_layout.shared_stacked()
+    assert stacked or not shared_stacked, "XLA_STACKS=shared needs the stacked EP layout (the layer row operand)"
     key = (id(mesh), n, statics, None if hier is None else (hier[0].tobytes(), *hier[1:]), qkvn) + (
-        ("stacked",) if stacked else ())
+        ("stacked",) if stacked else ()) + (("shared_stacked",) if shared_stacked else ())
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -194,7 +199,7 @@ def _build_op(mesh, n: int, statics: tuple, hier=None, qkvn=None):
     if stacked:
         # The layer row after experts_start, replicated like it.
         specs = specs[:_START + 1] + (P(),) + specs[_START + 1:]
-    body = _jax_body(n, statics, hier, axis, qkvn, stacked)
+    body = _jax_body(n, statics, hier, axis, qkvn, stacked, shared_stacked)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(spec, spec), check_vma=False)
     if stacked:
         return _build_stacked_op(mesh, key, sharded, specs, spec, qkvn is not None)
@@ -468,7 +473,8 @@ def _note_use(hidden_states: torch.Tensor) -> None:
 
 
 def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | None, residual: torch.Tensor,
-            index_reuse: dict | None, qkv: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+            index_reuse: dict | None, qkv: torch.Tensor | None = None,
+            mkb_step: dict | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The decoder layer after its input norm, on a Kernel A step: attention
     with the o_proj partial, then the op. Returns (MoE output, residual), or
     (next layer's qkv, residual stream) when the layer folds the next input
@@ -477,12 +483,15 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
-    from vllm_torchtpu.layers.adapter import moe_redundant, moe_tp_dense
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_redundant, moe_tp_dense
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
     _note_use(hidden_states if qkv is None else qkv)
     with _o_proj_partial(layer):
-        if qkv is not None:
+        if mkb_step is not None:
+            # TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: the attention chain as one MKB call (the o_proj partial).
+            partial = layer.self_attn(positions, hidden_states, qkv=qkv, mkb_step=mkb_step)
+        elif qkv is not None:
             partial = layer.self_attn(positions, None, index_reuse, qkv=qkv)
         elif index_reuse is None:
             partial = layer.self_attn(positions, hidden_states)
@@ -492,7 +501,7 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
     norm = layer.post_attention_layernorm
     # Operands in the order the served path first reads them (module docstring).
     rank = pallas_all_reduce.armed_rank(get_tp_group().ranks)
-    norm_w = getattr(norm, norm_hoist._WEIGHT, None)
+    norm_w = norm_hoist.hoisted_weight(norm)
     if norm_w is None:
         norm_w = norm.weight
     gu, dn = shared.gate_up_proj, shared.down_proj
@@ -510,11 +519,11 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
     if nxt is not None:
         # The next layer's tensors in the order its served input norm + qkv_proj first read them.
         nn2 = nxt.input_layernorm
-        nw2 = getattr(nn2, norm_hoist._WEIGHT, None)
+        nw2 = norm_hoist.hoisted_weight(nn2)
         lin = nxt.self_attn.qkv_proj
         nxt_ops = (nn2.weight if nw2 is None else nw2, lin.weight, lin.weight_scale)
     return layer.__dict__[OP_ATTR](
-        partial, residual, rank, norm_w, router_weight(moe), gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
+        partial, residual, rank, norm_w, router_weight(moe), *mkb_layout.shared_operands(gu, dn),
         moe.e_score_correction_bias, is_padding, rx, *_ep_operands(routed, start), *moe_tp_dense.operands(routed),
         *nxt_ops)
 

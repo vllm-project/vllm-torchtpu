@@ -411,6 +411,10 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
+    TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
+    TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2930,6 +2934,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MK_BACKBONE": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE", default=False
     ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: also restack these XLA-consumed linear
+    # groups (comma list of "oproj", "shared": o_proj / shared-expert e4m3
+    # weight + scale) into [L, ...] stacks; every reader gets the static slice
+    # S[row] (copy-free, WS8). Off by default: stack slices lose XLA's weight
+    # prefetch (prefill dots 0-14% slower), pending a served A/B.
+    "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", ""
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: what the decode megakernel runs on
+    # decode steps of <= 32 rows (models/minimax_m3/mkb_backbone.py). "full":
+    # one MKB call per MoE layer from the first Kernel A layer (attention +
+    # MoE); "attn": attention-only MKB calls, the served MoE after each;
+    # "layout": the stacked layout only (no MKB call site).
+    "TPU_MINIMAX_M3_MK_BACKBONE_MODE": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full"
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: the largest decode step (rows, a
+    # multiple of 8) the MKB call site takes; larger steps stay served.
+    "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32")
+    ),
+    # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
+    # weights and q/k tables are stacked into one tensor per shape, read by row
+    # (`norm_hoist.stack`): one graph input instead of one per layer. Same values.
+    "TPU_MINIMAX_M3_NORM_STACK": env_bool("TPU_MINIMAX_M3_NORM_STACK", default=False),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
     # dense XLA ranking (`msa_dcp.merge_head_candidates`). 32 moves DCP 2
