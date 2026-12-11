@@ -300,7 +300,9 @@ def served_ep_c32_fn(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh
     phys = rxa.replica_moves(ids, mv, num_experts=g.e, ep=g.ep, local=g.local, slots=g.groups,
                              refine=moe_redundant.MOVES_REFINE, interpret=interpret)  # row 8
     start = (_rank() * g.groups).astype(I32)
-    if routed_impl == "fused":
+    if os.environ.get("C32B_SERVED_PROBE") == "routed_off":  # localization only: the routed experts skipped
+        routed = jnp.zeros_like(shared)
+    elif routed_impl == "fused":
         assert not interpret, "C32B_ROUTED=fused: TPU only (gmm_v2 has no interpret mode)"
         routed = routed_fused(x, w, phys, w13, s13, w2, s2, start, g=g)
     else:
