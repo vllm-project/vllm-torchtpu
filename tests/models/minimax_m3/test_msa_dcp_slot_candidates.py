@@ -142,3 +142,35 @@ def test_reference_catches_a_wrong_order():
     kw = dict(init_blocks=1, local_blocks=2, rank=0, dcp=4)
     got, base = _both(scores, pos, 4, **kw)
     assert not np.array_equal(got[:, TOPK - 1 :: -1], base[:, :TOPK])
+
+
+@pytest.mark.parametrize("num_rows,num_cols,rank,dcp", [(64, 256, 5, 8), (128, 384, 2, 8), (96, 256, 1, 2)])
+def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp):
+    """decode_candidates_parts run as an MKB stage (stage.run, scratch in run_scoped, output copied to HBM) =
+    decode_candidates_packed, bit for bit (c32 split: vrank = lane * 2 + dcp rank, vdcp = 8)."""
+    import jax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.experimental.mkb import stage
+
+    scores, pos = _inputs(num_rows, num_cols, dcp=dcp, seed=num_rows + rank)
+    kw = dict(block_size=BLOCK_SIZE, topk=TOPK, init_blocks=1, local_blocks=4, dcp=dcp, depth=6)
+    want = msa_dcp.decode_candidates_packed(jnp.asarray(scores[:, None, :]), jnp.asarray(pos), rank=rank,
+                                            interpret=True, **kw)
+    parts = msa_dcp.decode_candidates_parts(num_rows, num_cols, **kw)
+    p = np.full((1, parts["pos_lanes"]), -BLOCK_SIZE, np.int32)
+    p[0, :num_rows] = pos
+
+    def parent(rank_ref, pos_ref, s_ref, out_ref):
+        stage.run(parts["kern"], [pos_ref, s_ref], [stage.ToVmem(out_ref)], parts["scratch"], lead=(rank_ref,))
+
+    got = pl.pallas_call(
+        parent,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), pl.BlockSpec(memory_space=pltpu.VMEM),
+                  pl.BlockSpec(memory_space=pl.ANY)],
+        out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        out_shape=jax.ShapeDtypeStruct((num_rows, 2 * TOPK), jnp.float32),
+        interpret=True,
+    )(jnp.asarray([rank], jnp.int32), jnp.asarray(p), jnp.asarray(scores))
+    np.testing.assert_array_equal(np.asarray(got).view(np.uint32), np.asarray(want).view(np.uint32))

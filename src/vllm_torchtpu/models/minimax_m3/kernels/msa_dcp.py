@@ -740,12 +740,49 @@ def decode_candidates_packed(
         raise NotImplementedError(
             f"MSA block selection expects one index head per rank, got {num_heads}."
         )
-    num_blocks = -(-num_rows // _SLOT_ROWS)
-    pair = max(1, min(pair, num_blocks))
+    parts = decode_candidates_parts(
+        num_rows, num_cols, block_size=block_size, topk=topk, init_blocks=init_blocks,
+        local_blocks=local_blocks, dcp=dcp, depth=depth, pair=pair,
+    )
     # Lanes past the rows see no block: every pick (-inf, -1), never stored.
     p = jnp.pad(
-        pos, (0, num_blocks * _SLOT_ROWS - num_rows), constant_values=-block_size
+        pos, (0, parts["pos_lanes"] - num_rows), constant_values=-block_size
     )[None]
+    return tight_vmem.pallas_call(
+        parts["kern"],
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        out_shape=jax.ShapeDtypeStruct((num_rows, 2 * topk), jnp.float32),
+        scratch_shapes=list(parts["scratch"]),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_candidates",
+    )(rank_array(rank), p, scores.reshape(num_rows, num_cols))
+
+
+def decode_candidates_parts(
+    num_rows: int,
+    num_cols: int,
+    *,
+    block_size: int,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    dcp: int,
+    depth: int,
+    pair: int = 2,
+) -> dict:
+    """`decode_candidates_packed`'s body for a parent kernel (MKB stage.run): kern(rank_smem [1], pos VMEM
+    [1, pos_lanes] i32 (lanes past num_rows = -block_size), scores HBM/ANY [num_rows, num_cols],
+    out VMEM [num_rows, 2 * topk] f32, *scratch). The served call uses the same body and scratch."""
+    num_blocks = -(-num_rows // _SLOT_ROWS)
+    pair = max(1, min(pair, num_blocks))
     kernel = functools.partial(
         _slot_candidates_kernel,
         num_rows=num_rows,
@@ -758,30 +795,18 @@ def decode_candidates_packed(
         pair=pair,
     )
     max_chunks = num_cols // _SLOT_CHUNK
-    return tight_vmem.pallas_call(
-        kernel,
-        in_specs=[
-            pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-            pl.BlockSpec(memory_space=pl.ANY),
-        ],
-        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-        out_shape=jax.ShapeDtypeStruct((num_rows, 2 * topk), jnp.float32),
-        scratch_shapes=[
-            pltpu.VMEM((max_chunks, _SLOT_ROWS, _SLOT_CHUNK), jnp.float32),
-            pltpu.VMEM((pair, num_cols, _SLOT_ROWS), jnp.float32),
-            pltpu.VMEM((num_blocks, 2, topk, _SLOT_ROWS), jnp.float32),
-            pltpu.VMEM((num_blocks, 2, topk, _SLOT_ROWS), jnp.int32),
-            pltpu.SemaphoreType.DMA((max_chunks,)),
-            pltpu.SMEM((num_blocks,), jnp.int32),
-            pltpu.SMEM((num_blocks,), jnp.int32),
-        ],
-        compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES
-        ),
-        interpret=interpret,
-        name="minimax_m3_msa_dcp_candidates",
-    )(rank_array(rank), p, scores.reshape(num_rows, num_cols))
+    scratch = (
+        pltpu.VMEM((max_chunks, _SLOT_ROWS, _SLOT_CHUNK), jnp.float32),
+        pltpu.VMEM((pair, num_cols, _SLOT_ROWS), jnp.float32),
+        pltpu.VMEM((num_blocks, 2, topk, _SLOT_ROWS), jnp.float32),
+        pltpu.VMEM((num_blocks, 2, topk, _SLOT_ROWS), jnp.int32),
+        pltpu.SemaphoreType.DMA((max_chunks,)),
+        pltpu.SMEM((num_blocks,), jnp.int32),
+        pltpu.SMEM((num_blocks,), jnp.int32),
+    )
+    vmem = 4 * (max_chunks * _SLOT_ROWS * _SLOT_CHUNK + pair * num_cols * _SLOT_ROWS
+                + 4 * num_blocks * topk * _SLOT_ROWS + num_rows * 2 * topk)
+    return dict(kern=kernel, scratch=scratch, pos_lanes=num_blocks * _SLOT_ROWS, vmem_bytes=vmem)
 
 
 def slot_mask(s, col, nv, rank, *, dcp, init_blocks, local_blocks):
