@@ -26,6 +26,7 @@ from vllm import utils
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.math_utils import align_to as align_to
 from vllm_torchtpu.math_utils import largest_divisor as largest_divisor
 
 GBYTES = 1024 * 1024 * 1024
@@ -34,10 +35,6 @@ TPU_SECOND_LAST_MINOR = 8
 
 _megacore = False
 logger = init_logger(__name__)
-
-
-def align_to(unpadded_dim, pad_multiple):
-    return (unpadded_dim + pad_multiple - 1) // pad_multiple * pad_multiple
 
 
 def enable_megacore() -> None:
@@ -236,12 +233,32 @@ class HbmReserves(NamedTuple):
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
+      fork_prefill:    what the fork-prefill compiled executables and peak
+                       single-step activation/GDN scratch take.
     """
 
     kv_connector: int
     lora_slot_write: int
     pp_handoff: int
     routed_experts: int
+    fork_prefill: int
+
+
+def uses_mxfp4_moe(model: torch.nn.Module) -> bool:
+    """Return True if ``model`` contains any MXFP4 MoE quantization module."""
+    # Deferred import avoids circular dependency:
+    # compressed_tensors_moe_w4an_mxfp4 -> utils.
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
+        VllmCompressedTensorsW4ANMxfp4MoEMethod,
+    )
+
+    return any(
+        isinstance(
+            getattr(module, "quant_method", None),
+            VllmCompressedTensorsW4ANMxfp4MoEMethod,
+        )
+        for module in model.modules()
+    )
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:

@@ -1159,7 +1159,8 @@ class TpuPlatform(Platform):
             )
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
+        # Likewise for non-bool in-graph RoPE, dense SP, MoE scatter, or
+        # fork-prefill values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
@@ -1168,6 +1169,17 @@ class TpuPlatform(Platform):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
+        fork_prefill_enabled = additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.FORK_PREFILL_KEY
+        )
+        coalesce_ms = additional_config_flags.fork_coalesce_ms(vllm_config)
+        if coalesce_ms > 0.0 and not fork_prefill_enabled:
+            fork_key = additional_config_flags.FORK_PREFILL_KEY
+            coalesce_key = additional_config_flags.FORK_COALESCE_MS_KEY
+            raise ValueError(
+                f"additional_config[{coalesce_key!r}]={coalesce_ms!r} "
+                f"requires additional_config[{fork_key!r}]=true."
+            )
         # Before the activation patches: some install only for the features
         # the served model directory turns on.
         model_features.configure(vllm_config)
@@ -1626,6 +1638,33 @@ class TpuPlatform(Platform):
                 logger.warning(
                     "DP scheduler is off: scheduler %s is configured.",
                     scheduler_config.scheduler_cls,
+                )
+
+        if fork_prefill_enabled:
+            from vllm_torchtpu.core.fork_plan import FORK_SCHEDULER_CLS
+
+            _validate_fork_prefill(vllm_config)
+            if scheduler_config.scheduler_cls is None:
+                scheduler_config.scheduler_cls = FORK_SCHEDULER_CLS
+                logger.info(
+                    "Enabled PrefixForkScheduler (%s=true).",
+                    additional_config_flags.FORK_PREFILL_KEY,
+                )
+            elif scheduler_config.scheduler_cls != FORK_SCHEDULER_CLS:
+                raise NotImplementedError(
+                    "tpu_fork_prefill requires PrefixForkScheduler, but "
+                    f"scheduler_cls={scheduler_config.scheduler_cls!r} is "
+                    "already configured (for example via --scheduler-cls or "
+                    "DP_SCHED_ENABLED=1)."
+                )
+        elif scheduler_config.scheduler_cls is not None:
+            from vllm_torchtpu.core.fork_plan import FORK_SCHEDULER_CLS
+
+            if scheduler_config.scheduler_cls == FORK_SCHEDULER_CLS:
+                fork_key = additional_config_flags.FORK_PREFILL_KEY
+                raise ValueError(
+                    f"scheduler_cls={FORK_SCHEDULER_CLS!r} requires "
+                    f"additional_config[{fork_key!r}]=true."
                 )
 
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -2093,6 +2132,22 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
         "without TPU_USE_ROUTING_MOE=1.",
         model_type,
     )
+
+
+def _validate_fork_prefill(vllm_config: VllmConfig) -> None:
+    """Fail fast on server configs incompatible with ``tpu_fork_prefill``."""
+    # Deferred import avoids pulling runner/kernel modules during early
+    # platform bootstrap.
+    from vllm_torchtpu.runner.fork_runner import validate_fork_prefill_config
+
+    validate_fork_prefill_config(vllm_config)
+    cache_config = vllm_config.cache_config
+    if cache_config is not None and cache_config.enable_prefix_caching:
+        logger.warning_once(
+            "tpu_fork_prefill is enabled with enable_prefix_caching=True; "
+            "PrefixForkScheduler disables fork steps while prefix caching is "
+            "enabled. Pass --no-enable-prefix-caching to activate fork prefill."
+        )
 
 
 def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:

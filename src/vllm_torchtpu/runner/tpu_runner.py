@@ -87,11 +87,18 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import (
+    additional_config_flags,
+    envs,
+    rope_in_graph_flag,
+    rope_patch,
+    utils,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.core.fork_plan import ForkSchedulerOutput
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -268,6 +275,8 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_device, synchronize_te
 if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+
+    from vllm_torchtpu.runner.fork_runner import ForkPrefillRunner
 
 
 @dataclass
@@ -792,6 +801,7 @@ class TPUModelRunner(GPUModelRunner):
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    _fork_runner: "ForkPrefillRunner | None" = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -1322,9 +1332,41 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        # Opt-in dedicated compiled fork-prefill runner (None when disabled or
+        # when prefix caching disables fork steps in PrefixForkScheduler).
+        self._init_fork_runner(vllm_config)
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+
+    def _init_fork_runner(self, vllm_config: VllmConfig) -> None:
+        self._fork_runner = None
+        if (
+            additional_config_flags.additional_config_bool(
+                vllm_config, additional_config_flags.FORK_PREFILL_KEY
+            )
+            and not self.cache_config.enable_prefix_caching
+        ):
+            # Deferred import breaks circular dependency: fork_runner imports
+            # ExecuteModelState from tpu_runner.
+            from vllm_torchtpu.runner.fork_runner import ForkPrefillRunner
+
+            self._fork_runner = ForkPrefillRunner(
+                vllm_config,
+                self.device,
+                max_num_reqs=self.max_num_reqs,
+                uses_mrope=self.uses_mrope,
+                enforce_eager=self.enforce_eager,
+                mesh=self.mesh,
+            )
+
+    def _bind_fork_runner(self) -> None:
+        if self._fork_runner is not None:
+            self._fork_runner.bind_model(
+                self.model,
+                device=self.device,
+                uses_mrope=self.uses_mrope,
+            )
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -4664,6 +4706,15 @@ class TPUModelRunner(GPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
+        if (
+            isinstance(scheduler_output, ForkSchedulerOutput)
+            and scheduler_output.fork_plan is not None
+        ):
+            if self._fork_runner is None:
+                raise RuntimeError(
+                    "Received ForkStepPlan but ForkPrefillRunner is not initialized."
+                )
+            return self._fork_runner.execute(self, scheduler_output)
         num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
             scheduler_output
         )
@@ -6872,19 +6923,9 @@ class TPUModelRunner(GPUModelRunner):
 
         # Ensure attention custom ops exist before any compile/inference path,
         self._initialize_pallas_kernels()
+        self._bind_fork_runner()
 
-        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
-            VllmCompressedTensorsW4ANMxfp4MoEMethod,
-        )
-
-        uses_mxfp4_moe = any(
-            isinstance(
-                getattr(module, "quant_method", None),
-                VllmCompressedTensorsW4ANMxfp4MoEMethod,
-            )
-            for module in self.model.modules()
-        )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS or utils.uses_mxfp4_moe(self.model):
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
@@ -6978,6 +7019,11 @@ class TPUModelRunner(GPUModelRunner):
         reserve added to only one of them would let the other fill that HBM
         with KV blocks.
         """
+        fork_prefill = (
+            self._fork_runner.hbm_reserve_bytes()
+            if self._fork_runner is not None
+            else 0
+        )
         return utils.HbmReserves(
             kv_connector=utils.estimate_kv_connector_hbm_reserve(self.vllm_config),
             lora_slot_write=self.lora_slot_write_hbm_bytes(),
@@ -6990,6 +7036,7 @@ class TPUModelRunner(GPUModelRunner):
                     self.max_num_reqs, self.num_reqs_max_model_len
                 ),
             ),
+            fork_prefill=fork_prefill,
         )
 
     def _initialize_pallas_kernels(self):
@@ -8695,6 +8742,18 @@ class TPUModelRunner(GPUModelRunner):
             sum(rows),
         )
 
+    def _precompile_fork_prefill(self) -> None:
+        if self._fork_runner is None or not self._fork_runner.supported:
+            return
+        if not self.get_pcp_planner().uses_selected_logits_hidden_states:
+            self._precompile_compute_logits_from_hidden_states()
+        with self._precompile_timed("fork prefill backbone"):
+            self._fork_runner.precompile(
+                self.num_reqs_paddings,
+                hidden_states_dtype=self._hidden_states_dtype,
+                select_sample_hidden_states=self.select_sample_hidden_states,
+            )
+
     def capture_model(self) -> None:
         """Precompile every torch.compile subgraph across all input buckets,
         between the model's `before_capture` and `after_warmup` hooks."""
@@ -8743,6 +8802,7 @@ class TPUModelRunner(GPUModelRunner):
                         self.num_tokens_paddings,
                         (self.num_reqs_max_model_len, self.num_reqs_most_model_len),
                     )
+            self._precompile_fork_prefill()
 
             # Precompile multimodal vision encoder graphs
             self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(

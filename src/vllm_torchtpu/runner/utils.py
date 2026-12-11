@@ -27,7 +27,7 @@ from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
-from vllm_torchtpu import envs, profiler_trace
+from vllm_torchtpu import additional_config_flags, envs, profiler_trace
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.worker import cpu_pinning
@@ -81,6 +81,11 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
         cpu_pinning.KEY,
+        # Fork-prefill scheduling/dispatch toggles do not alter VLLM_COMPILE's
+        # backbone graph (any HBM reserve is reflected via num_gpu_blocks,
+        # which is hashed separately).
+        additional_config_flags.FORK_PREFILL_KEY,
+        additional_config_flags.FORK_COALESCE_MS_KEY,
     }
 )
 
