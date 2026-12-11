@@ -653,15 +653,20 @@ def _kernel(
 
     ring_mask = kv_ring.shape[0] - 1
 
-    def page_copies(slot, phys):
+    def page_copies(slot, phys, sem=None, pages=1):
+        """`pages` pages from `phys` into ring slots from `slot`, on semaphore
+        `sem` (default: the slot's)."""
+        sem = slot if sem is None else sem
         return (
             pltpu.make_async_copy(
-                kv_hbm.at[pl.ds(phys, 1), :, :, pl.ds(head * row_width, row_width)],
-                kv_ring.at[slot],
-                ring_sems.at[0, slot],
+                kv_hbm.at[pl.ds(phys, pages), :, :, pl.ds(head * row_width, row_width)],
+                kv_ring.at[pl.ds(slot, pages), 0],
+                ring_sems.at[0, sem],
             ),
             pltpu.make_async_copy(
-                scale_hbm.at[pl.ds(phys, 1)], scale_ring.at[slot], ring_sems.at[1, slot]
+                scale_hbm.at[pl.ds(phys, pages)],
+                scale_ring.at[pl.ds(slot, pages), 0],
+                ring_sems.at[1, sem],
             ),
         )
 
@@ -729,11 +734,18 @@ def _kernel(
         key = page_keys_smem[jnp.clip(g, 0, jnp.maximum(num_pages - 1, 0))]
         return page_table_lib.load(table_ref, jnp.where(num_pages > 0, key, 0))
 
-    def start_copy(j, slot):
-        """Block j's page into ring slot `slot` (per-block copies)."""
+    def start_copy(j, slot, sem):
+        """Block j's page into ring slot `slot` (per-block copies): a turn's
+        copies count their bytes on the semaphore of the turn's first slot,
+        so one wait (`wait_turn`) takes them all."""
         g = jax.lax.shift_right_arithmetic(blocks_smem[j], _PAIR_BITS)
-        for c in page_copies(slot, phys_of(g)):
+        for c in page_copies(slot, phys_of(g), sem):
             c.start()
+
+    def wait_turn(base):
+        """The _TURN per-block copies into slots [base, base + _TURN)."""
+        for c in page_copies(base, 0, base, _TURN):  # the source only sizes it
+            c.wait()
 
     def start_pages(lo, hi):
         """Page segments (lo, hi] into their ring slots; each step looks the
@@ -901,10 +913,9 @@ def _kernel(
         first = k * _TURN
         base = k % (_AHEAD + 1) * _TURN
         ahead = (k + _AHEAD) % (_AHEAD + 1) * _TURN
+        wait_turn(base)
         for r in range(_TURN):
-            wait_copy(base + r)
-        for r in range(_TURN):
-            start_copy(first + _AHEAD * _TURN + r, ahead + r)
+            start_copy(first + _AHEAD * _TURN + r, ahead + r, ahead)
         for r in range(_TURN):
             raw, tokens, size, slot = scores(first + r, r, base + r)
             add(out_ref, values(raw, tokens, size, slot, masked), tokens, size)
@@ -917,14 +928,13 @@ def _kernel(
 
     def by_blocks():
         for j in range(_AHEAD * _TURN):
-            start_copy(j, j)
+            start_copy(j, j, j // _TURN * _TURN)
         whole = functools.partial(block_turn, masked=False)
         jax.lax.fori_loop(0, full_turns, whole, 0)
         local = functools.partial(block_turn, masked=True)
         jax.lax.fori_loop(full_turns, turns, local, 0)
         for t in range(_AHEAD):  # the copies started for the turns after the last
-            for r in range(_TURN):
-                wait_copy((turns + t) % (_AHEAD + 1) * _TURN + r)
+            wait_turn((turns + t) % (_AHEAD + 1) * _TURN)
 
     by_page = turns * _TURN >= _PAGE_COPY_MIN_BLOCKS * num_pages
     pl.when(by_page)(by_pages)
