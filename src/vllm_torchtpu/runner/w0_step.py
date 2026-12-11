@@ -768,16 +768,24 @@ def require_split_keys(layers) -> None:
         )
 
 
-def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
+def program_part(module, w0, entry, tables, plant, sink, host_pack, update_rows_):
     """The step past the front and the fill: the planted tables, the entry
-    rows, the program call over the operands by role, the sink's rows into
-    ``sink`` (a program without a sink output, bound beside an unattached
-    sink only, writes none and returns the buffer's rows). Returns (mixed,
-    streams, sink rows, *other outputs)."""
-    tables = w0_tables.plant_tables(tables, plant, w0.k + 1)
+    rows (``entry``: the streams after layer 1's PLE, or for a program from
+    the token ids (input ids, n-gram row ids)), the program call over the
+    operands by role, the sink's rows into ``sink`` (a program without a
+    sink output, bound beside an unattached sink only, writes none and
+    returns the buffer's rows). Returns (mixed, streams, sink rows, *other
+    outputs)."""
+    window = w0.k + 1
+    tables = w0_tables.plant_tables(tables, plant, window)
+    if isinstance(entry, tuple):
+        tokens, ple_ids = w0_tables.token_rows(*entry, tables["live"], window, plant)
+        rows = {"tokens": tokens, "ple_ids": ple_ids}
+    else:
+        rows = {"streams": w0_tables.entry_rows(entry, tables["live"], window, plant)}
     args = program_args(
         w0.program.spec,
-        streams=w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
+        rows=rows,
         tables=tables,
         host={} if host_pack is None else w0.host_pack.unpack(host_pack),
         weights={n: getattr(module, a) for n, a in module.w0_names.items()},
@@ -785,12 +793,27 @@ def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
     )
     check_operands(w0.program, args)
     got = outputs_by_role(w0.program.spec, w0.program_op(args))
+    n = got["out_mixed"].shape[0]
     if "sink" in got:
-        rows = got["sink"][: x.shape[0]]
+        rows = got["sink"][:n]
         update_rows_(sink, rows)
     else:
-        rows = sink[: x.shape[0]]
+        # A program without a qsa.sink output (bound only beside an
+        # unattached sink): the buffer's own rows, which no step writes.
+        rows = sink[:n]
     return (got["out_mixed"], got["out_streams"], rows, *got["others"])
+
+
+def entry_flags(fin: torch.Tensor, lane: int) -> torch.Tensor:
+    """A program from the token ids: its ex.fin entry lane as the entry
+    streams' stand-in, f32 [rows, 1], NaN on each row the program flags
+    (its layer-1 entry streams non-finite), 0 elsewhere."""
+    flag = fin.reshape(fin.shape[0], -1)[:, lane : lane + 1]
+    return torch.where(
+        flag != 0,
+        torch.full(flag.shape, float("nan"), dtype=torch.float32, device=fin.device),
+        torch.zeros(flag.shape, dtype=torch.float32, device=fin.device),
+    )
 
 
 def serve_summary(
@@ -1436,6 +1459,13 @@ class ShadowPrep:
     # fill alone with its read-back, each timed; None without a device fill.
     oracle_span: tuple[int, int] | None = None
     fill_span: tuple[int, int] | None = None
+    # A program from the token ids: the PLE checkpoint spans (device pages and
+    # first rows) whose bytes the PLE buffer holds, and their pages on the
+    # host; None and empty otherwise.
+    ple_dev: tuple | None = None
+    ple_pages: np.ndarray = dataclasses.field(
+        default_factory=lambda: np.zeros(0, np.int32)
+    )
 
 
 class W0:
@@ -1512,6 +1542,12 @@ class W0:
     # The operands of the program bound first in the process: equal packed
     # weights and bind operands are its tensors (``w0_operands.bind``).
     share: Any = None
+    # A program from the token ids (``Binding.token_form``), its ex.fin entry
+    # lane and the shadow steps' PLE checkpoint save set (``PleSave``).
+    token_form: bool = False
+    fin_entry: int | None = None
+    entry_role: str = "rowfinite"
+    ple: Any = None
 
     @property
     def reports(self) -> bool:
@@ -1637,7 +1673,30 @@ class W0:
             tp=int(self.tp.world_size),
             sink_rows=int(self.sink.shape[0]),
             pool_pages=int(self.pool.shape[0]),
+            start_layer=self._start_layer(),
         )
+
+    def _start_layer(self) -> int:
+        """The program's first layer: its program file's ``start_layer``, 1
+        for the test double."""
+        if not self.program_file:
+            return FIRST_LAYER
+        from vllm_torchtpu.runner.w0_program import start_layer_of
+
+        return start_layer_of(self.program_file)
+
+    def engine_tensor(self, what: str) -> torch.Tensor | None:
+        """The engine tensor a program operand read in place names: the
+        embedding share, layer 1's PLE storage table, its FP8 scale."""
+        backbone = self._runner.model.model
+        ple = backbone.layers[FIRST_LAYER].ple
+        if what == "model.embed_tokens.weight":
+            return backbone.embed_tokens.weight
+        if what == f"model.layers.{FIRST_LAYER}.ple":
+            return ple.storage.table
+        if what == "ple_scale":
+            return ple.storage.get_parameter("weight_scale")
+        return None
 
     def bind_and_warmup(self, runner: Any) -> None:
         """Program, operands, op, step model, stock program and the shadow
@@ -1875,6 +1934,8 @@ class W0:
         self._load_phase = "mesh"
         check_walk_order(self.mode, pspec.walk_order, self.mesh_order)
         self._load_phase = "spec"
+        self.token_form = binding.token_form
+        ple_rows = self._token_form(backbone, program) if self.token_form else None
         gdn_class = check_spec(
             pspec,
             binding,
@@ -1883,6 +1944,7 @@ class W0:
             self.mode,
             program.kv_source,
             program.key_source,
+            ple_rows,
         )
         self.program = program
         device = runner.device
@@ -1926,6 +1988,7 @@ class W0:
             constants=(self.kv_scales, self.rope_rows),
             unattached_sink=self.unattached_sink,
             share=self.share,
+            engine_tensor=self.engine_tensor,
         )
         free_after = hbm_free(device)
         if free_before is not None and free_after is not None:
@@ -1975,6 +2038,7 @@ class W0:
                 ("operand", [w0_tables.PLANT_OPERAND, 0, 0, 0]),
                 ("table", [w0_tables.PLANT_TABLE, 0, 0, 0]),
                 ("address", [w0_tables.PLANT_ADDRESS, 0, 0, 1]),
+                ("missing", [w0_tables.PLANT_MISSING, 0, 0, 0]),
             )
         }
         self.plants["stale"] = self.plants[None]
@@ -1999,6 +2063,20 @@ class W0:
             for _ in range(2)
         )
         self.page0_pages = torch.zeros((1,), dtype=torch.int32, device=device)
+        if self.token_form:
+            rows = self.ple_stream_rows
+            n_ple = binding.requests * binding.window * len(self.ple_first)
+            # One span a (request slot, verify position, history row): the
+            # rank's stream's rows of that history row. Allocation only.
+            self.ple = SpanSave(
+                "ple",
+                rows,
+                (("bf16", 256),) * rows,
+                torch.empty((n_ple, rows, 256), dtype=torch.int32, device=device),
+            )
+            self.ple_first_d = torch.tensor(
+                self.ple_first, dtype=torch.int32, device=device
+            )
         # The write sets' tables: operands, or the device fill's laid tables.
         laid = () if program.fill_export is None else program.fill_export.laid
         shapes = {o.name: o.shape for o in (*pspec.operands, *laid)}
@@ -2042,7 +2120,8 @@ class W0:
             "export key %s, serve_ok %s, write form %s, GDN m %d); op %s over the "
             "EP mesh %s; operands by role %s; pool operands %s bound to the "
             "engine's pool; outputs %s; limits %s; HBM %s; weights %s; host pack "
-            "%s; save buffer %d spans of %d rows (%.2f GiB), compared regions %s; "
+            "%s; form %s; save buffer %d spans of %d rows (%.2f GiB), compared "
+            "regions %s; "
             "pool %s; sink %s; GDN page rows: state %d, conv %d; counters' "
             "liveness %s; capacity %s (a step it refuses is stock's on every rank); "
             "QSA tables %s; live %d to %d requests%s",
@@ -2066,6 +2145,12 @@ class W0:
             None
             if self.host_pack is None
             else (len(self.host_pack.entries), self.host_pack.words),
+            "from the token ids (layers 0-47; emb_tokens, ple_ids, in place "
+            f"{sorted(self.ops.inplace)}, entry lane {self.fin_entry} of "
+            f"{self.entry_role}, PLE "
+            f"checkpoint spans {self.ple_stream_rows} rows at {self.ple_first})"
+            if self.token_form
+            else "from layer 1's streams",
             n_spans,
             SAVE_ROWS,
             self.save_buf.numel() * 4 / 2**30,
@@ -2100,6 +2185,51 @@ class W0:
             if self.label
             else " (VLLM_TPU_W0_MIN_LIVE)",
         )
+
+    def _token_form(self, backbone, program) -> int:
+        """Arms a program from the token ids: it needs its ex.fin entry lane,
+        the device-held PLE table (no host PLE), the PLE channel shard (its
+        pool rows are the stream ops', so stock steps and its steps share one
+        pool) and no ``pieces`` (there is no stock front to run apart). Lays
+        the PLE checkpoint spans (the rank's stream's rows of each history
+        row, ``ple_first``) and the token form's plants; returns the PLE
+        history region's rows a page."""
+        ple = backbone.layers[FIRST_LAYER].ple
+        why = []
+        if program.fin_entry is None:
+            why.append("the program states no entry lane (fin_entry)")
+        if backbone.host_ple_index is not None:
+            why.append(f"host PLE on layer {backbone.host_ple_index}")
+        if getattr(ple, "_cs", None) is None:
+            why.append("VLLM_TPU_PLE_CHANNEL_SHARD is off")
+        if self.schedule.pieces:
+            why.append("pieces=1 runs a stock front apart; the token form has none")
+        if why:
+            raise RuntimeError(
+                f"{ENV}: a program from the token ids cannot arm: {'; '.join(why)}"
+            )
+        streams, split, rank = ple._cs
+        token_bytes = 1024  # one pool token row: [1, 4, 256] f8e4m3fn
+        row_bytes = ple.hidden_size * ple.hc_count * 2
+        stream_bytes = ple.hidden_size * 2
+        if row_bytes % token_bytes or stream_bytes % token_bytes:
+            raise RuntimeError(
+                f"{ENV}: PLE history rows of {row_bytes} bytes are not whole pool rows"
+            )
+        row_tokens = row_bytes // token_bytes
+        self.ple_stream_rows = stream_bytes // token_bytes
+        stream = rank // split
+        self.ple_first = tuple(
+            row_tokens * w + self.ple_stream_rows * stream
+            for w in range(int(ple.conv_state_len))
+        )
+        self.fin_entry = program.fin_entry
+        self.entry_role = program.entry_role
+        self.ple_prefix = ple.prefix
+        self.schedule = dataclasses.replace(
+            self.schedule, kinds=w0_check.TOKEN_PLANT_KINDS
+        )
+        return int(ple.conv_state_len) * row_tokens
 
     def _publish_compile_failures(self) -> None:
         """The step model's program is compiled once a host, by the rank that
@@ -2143,7 +2273,8 @@ class W0:
                 vllm_config=cfg, prefix=tag, backbone=runner.model.model, w0=self
             )
         with self._contexts(runner, f"{tag}_stock"):
-            self.stock_model = _stock_model_cls()(
+            cls = _stock_ids_model_cls() if self.token_form else _stock_model_cls()
+            self.stock_model = cls(
                 vllm_config=cfg, prefix=f"{tag}_stock", backbone=runner.model.model
             )
         if self.schedule.pieces:
@@ -2328,6 +2459,8 @@ class W0:
             self._build_kv_programs(op)
         if self.keys is not None:
             self._build_key_programs(op)
+        if self.ple is not None:
+            self._build_ple_programs(op)
         self.save_program = _compile(save_program, "q38_w0_save")
         self.stale_program = _compile(stale_program, "q38_w0_stale")
         self.swap_program = _compile(swap_program, "q38_w0_swap")
@@ -2495,6 +2628,66 @@ class W0:
             part.swap = _compile(key_swap, f"q38_w0_{part.name}_swap")
             part.compare = _compile(key_compare, f"q38_w0_{part.name}_compare")
 
+    def _build_ple_programs(self, op) -> None:
+        """The PLE checkpoint spans' save (spans from the PLE group's
+        checkpoint pages of the live requests, ``ple_spans``), swap and bf16
+        row compare."""
+        from vllm_torchtpu.kernels import q38_w0_pool as kp
+
+        part = self.ple
+        n, rows = int(part.buf.shape[0]), part.span_rows
+        window = self.k + 1
+        requests = self.binding.requests
+        gather = op(
+            "ple_gather",
+            kp.gather_spans_local,
+            4,
+            1,
+            lambda pool, buf, pages, rows_: torch.empty_like(buf),
+            span_rows=rows,
+        )
+        swap = op(
+            "ple_swap",
+            kp.swap_spans_local,
+            4,
+            2,
+            lambda pool, buf, pages, rows_: (
+                torch.empty_like(pool),
+                torch.empty_like(buf),
+            ),
+            span_rows=rows,
+        )
+        compare = op(
+            "ple_rows",
+            kp.compare_rows_local,
+            4,
+            1,
+            lambda pool, buf, pages, rows_: buf.new_empty(
+                (-(-n // 8) * 8, kp.STAT_LANES), dtype=torch.float32
+            ),
+            span_rows=rows,
+            row_spec=part.row_spec,
+        )
+
+        def ple_save(pool, buf, ckpt, valid_tokens, first):
+            live = w0_tables.live_count(valid_tokens, window)
+            pages, first_rows = ple_spans(ckpt, live, first, requests, window)
+            buf.copy_(gather(pool, buf, pages, first_rows))
+            return pages, first_rows
+
+        def ple_swap(pool, buf, pages, rows_):
+            new_pool, new_buf = swap(pool, buf, pages, rows_)
+            pool.copy_(new_pool)
+            buf.copy_(new_buf)
+            return pages[:1]
+
+        def ple_compare(pool, buf, pages, rows_):
+            return compare(pool, buf, pages, rows_)
+
+        part.save = _compile(ple_save, "q38_w0_ple_save")
+        part.swap = _compile(ple_swap, "q38_w0_ple_swap")
+        part.compare = _compile(ple_compare, "q38_w0_ple_compare")
+
     def _contexts(self, runner: Any, tag: str):
         """The contexts the runner builds its main model under (model tag,
         wrapper context, current config), with W0's config."""
@@ -2535,9 +2728,23 @@ class W0:
             requests=self.binding.requests,
             rpt=g.rpt,
             period=g.period,
+            ple_state=self.ple_state(md) if self.token_form else None,
         )
         tables.update(self.forward_tables(md, tables["ctx"]))
         return tables
+
+    def ple_state(self, md: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """The PLE group's (read ids, checkpoint pages) of the step, as the
+        stock PLE takes them (``model.ple_speculative_state``)."""
+        from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+            ple_speculative_state,
+        )
+
+        got = ple_speculative_state(md[self.ple_prefix])
+        if got is None:
+            raise RuntimeError(f"{ENV}: the PLE group holds no speculative checkpoints")
+        read_ids, ckpt, _ = got
+        return read_ids, ckpt
 
     def forward_tables(self, md: dict, ctx: torch.Tensor) -> dict[str, torch.Tensor]:
         """The program's step operands laid from the forward context
@@ -2579,6 +2786,7 @@ class W0:
             hooks=debug_hooks_on(),
             max_tokens=self._rows(runner),
             min_live=self.min_live,
+            windowed=windowed_requests(req_ids, sched, spec),
         )
         phase = "serving" if runner.__dict__.get("warmup_done", False) else "warmup"
         # Serve mode: the core's flag, set by its schedule() wrapper on the
@@ -3415,17 +3623,25 @@ class W0:
             kv.swap(self.pool, kv.buf, kv_pages_d, kv_rows_d)
         for part, pd, rd, *_ in key_dev:
             part.swap(self.pool, part.buf, pd, rd)
+        if sp.ple_dev is not None:
+            self.ple.swap(self.pool, self.ple.buf, *sp.ple_dev)
         synchronize_tensors([self.save_buf, self.pool])
         rb = self._readback_after(rb_pages, rb_before, d, f"shadow step {self.shadows}")
         self._log_page0(d, sp, rb)
         t = time.perf_counter_ns()
-        with (
-            self._contexts(runner, f"{self.tag}_stock"),
-            _ple_held_off(runner.model.model.layers[FIRST_LAYER]),
-        ):
-            mixed_s, streams_s = self.stock_model(
-                x=x, input_ids=input_ids, positions=positions, **kw
-            )
+        if self.token_form:
+            with self._contexts(runner, f"{self.tag}_stock"):
+                mixed_s, streams_s = self.stock_model(
+                    input_ids=input_ids, positions=positions, **kw
+                )
+        else:
+            with (
+                self._contexts(runner, f"{self.tag}_stock"),
+                _ple_held_off(runner.model.model.layers[FIRST_LAYER]),
+            ):
+                mixed_s, streams_s = self.stock_model(
+                    x=x, input_ids=input_ids, positions=positions, **kw
+                )
         synchronize_tensors([mixed_s, streams_s])
         times["stock"] = (t, time.perf_counter_ns())
         self._log_times(d, times)
@@ -3453,6 +3669,22 @@ class W0:
                     at,
                     tuple(k for k, _ in part.row_spec),
                     pages_h,
+                    None,
+                )
+            )
+        if sp.ple_dev is not None:
+            ple_pages = sp.ple_pages
+            h, w = len(self.ple_first), self.k + 1
+            span = np.arange(ple_pages.size)
+            key_rows.append(
+                (
+                    "ple",
+                    self.ple.compare(self.pool, self.ple.buf, *sp.ple_dev),
+                    (span // h) % w,
+                    np.nonzero(ple_pages >= 0)[0],
+                    tuple(k for k, _ in self.ple.row_spec),
+                    ple_pages,
+                    span // (h * w),
                 )
             )
         t_w, t_s = self.top1_program(mixed_w, mixed_s)
@@ -3508,8 +3740,13 @@ class W0:
             at = kept(sp.kv_pages, at)
             plane_stats.append((n, st.cpu().numpy()[at], int(at.size), nm, b))
         norm_stats = []
-        for n, st, ly, at, k, pages_h in key_rows:
-            at = kept(pages_h, at)
+        for n, st, ly, at, k, pages_h, req in key_rows:
+            # The PLE spans carry their request slot: a left-out request's
+            # spans are not compared.
+            if req is None:
+                at = kept(pages_h, at)
+            else:
+                at = at[~np.isin(req[at], inputs.left_out)]
             norm_stats.append((n, st.cpu().numpy()[at], ly[at], int(at.size), k))
         verdict = w0_check.shadow_verdict(
             mixed=mixed,
@@ -3778,12 +4015,21 @@ class W0:
         if keys is not None:
             key_spans = list(zip(keys.parts, keys.source.spans(tabs)))
             key_spans = [(part, (p, r), lay) for part, (p, r, lay) in key_spans]
-        why = disjoint_spans(
-            pages_h,
-            kv_pages,
-            kv_rows,
-            [(part.name, p, r, part.span_rows) for part, (p, r), _ in key_spans],
-        )
+        more = [(part.name, p, r, part.span_rows) for part, (p, r), _ in key_spans]
+        ple_dev, ple_pages = None, np.zeros(0, np.int32)
+        if self.ple is not None:
+            ple_dev = self.ple.save(
+                self.pool,
+                self.ple.buf,
+                md[self.ple_prefix].mamba_ckpt_indices,
+                kw["valid_tokens"],
+                self.ple_first_d,
+            )
+            ple_pages = ple_dev[0].cpu().numpy()
+            more.append(
+                ("ple", ple_pages, ple_dev[1].cpu().numpy(), self.ple.span_rows)
+            )
+        why = disjoint_spans(pages_h, kv_pages, kv_rows, more)
         if why and d.phase == "warmup":
             # The warm-up's dummy batches share pages, which hold no request's
             # data yet: the step runs so that every program it needs compiles,
@@ -3826,6 +4072,7 @@ class W0:
                 self.page0_bufs[0],
                 *([kv.buf] if kv else []),
                 *(k[0].buf for k in key_dev),
+                *([self.ple.buf] if self.ple is not None else []),
             ]
         )
         gdn0: tuple[int, ...] = ()
@@ -3858,6 +4105,8 @@ class W0:
                 reject_span=reject_span,
                 oracle_span=oracle_span,
                 fill_span=fill_span,
+                ple_dev=ple_dev,
+                ple_pages=ple_pages,
             ),
             None,
         )

@@ -70,11 +70,13 @@ from typing import Any
 import torch
 
 from vllm_torchtpu.runner.w0_interface import (
+    ENGINE_BIND,
     FILL_DEVICE,
     FILL_FORWARD,
     FILL_HOST,
     FILLED_TABLES,
     FORWARD_INPUTS,
+    IN_PLACE_ROLES,
     OUTPUT_ROLES,
     ROW_OUTPUT_ROLES,
 )
@@ -112,6 +114,8 @@ class Operands:
     # The weights and bind operands that are another program's tensors
     # (``bind(share=...)``), by name.
     shared: tuple[str, ...] = ()
+    # Engine tensors read in place by role (``IN_PLACE_ROLES``), by operand.
+    inplace: dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
 
 
 def _is_whole_base(t: torch.Tensor) -> bool:
@@ -208,6 +212,45 @@ def hbm_line(ops: Operands, model: Any) -> str:
             "are the first program's tensors, not counted above"
         )
     return line
+
+
+def _whole_storage(t: torch.Tensor) -> bool:
+    """A contiguous tensor at offset 0 whose storage holds exactly its bytes
+    (a base tensor, or a view of one over all of it: the resident PLE table
+    is its loaded weight's storage reshaped, which stock's lookup takes every
+    step the same way)."""
+    if t.storage_offset() != 0 or not t.is_contiguous():
+        return False
+    return t.untyped_storage().nbytes() == t.numel() * t.element_size()
+
+
+def bind_in_place(slots, engine_tensor) -> dict[str, torch.Tensor]:
+    """Each slot's engine tensor (``engine_tensor(what)``), checked to be of
+    the slot's shape and dtype over its whole storage (``_whole_storage``):
+    read in place, never a copy or a partial view."""
+    out, bad = {}, []
+    for o in slots:
+        if engine_tensor is None:
+            bad.append(f"{o.name} ({o.role} {o.what!r}): no engine tensors to bind")
+            continue
+        t = engine_tensor(o.what)
+        if t is None:
+            bad.append(f"{o.name} ({o.role}): the engine holds no {o.what!r}")
+        elif tuple(t.shape) != tuple(o.shape) or t.dtype != o.dtype:
+            bad.append(
+                f"{o.name} ({o.role} {o.what!r}): engine {tuple(t.shape)} {t.dtype}, "
+                f"the program {tuple(o.shape)} {o.dtype}"
+            )
+        elif not _whole_storage(t):
+            bad.append(
+                f"{o.name} ({o.role} {o.what!r}): partial storage "
+                f"(offset {t.storage_offset()}, contiguous {t.is_contiguous()})"
+            )
+        else:
+            out[o.name] = t
+    if bad:
+        raise W0BindError("W0 engine tensors not readable in place: " + "; ".join(bad))
+    return out
 
 
 def bind_pools(slots, pool: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -323,6 +366,7 @@ def bind(
     constants: tuple | None = None,
     unattached_sink: bool = False,
     share: Operands | None = None,
+    engine_tensor: Any = None,
 ) -> Operands:
     """Binds the engine's pool to every pool operand and the outputs by role,
     checks every per-step operand's filler, packs the non-expert weights
@@ -333,16 +377,22 @@ def bind(
     allocates the scratch, the plants and the zero. With ``share`` (another
     program's operands in the same process), a packed weight or bind operand
     whose name and digest equal one of ``share``'s is that tensor, not a
-    second copy. ``unattached_sink``: see ``check_outputs``."""
+    second copy. ``engine_tensor(what)`` gives the engine tensors read in
+    place (``IN_PLACE_ROLES`` and ``ENGINE_BIND``) by name.
+    ``unattached_sink``: see ``check_outputs``."""
     spec = program.spec
     unknown = sorted({o.role for o in spec.operands} - set(ROLES))
     if unknown:
         raise W0BindError(f"W0 operand roles {unknown} have no binding")
     by_role = {r: [o for o in spec.operands if o.role == r] for r in ROLES}
-    if len(by_role["streams"]) != 1:
+    rows = {r: len(by_role[r]) for r in ("streams", "tokens", "ple_ids")}
+    if rows not in (
+        {"streams": 1, "tokens": 0, "ple_ids": 0},
+        {"streams": 0, "tokens": 1, "ple_ids": 1},
+    ):
         raise W0BindError(
-            "W0 needs one streams operand, the program declares "
-            f"{len(by_role['streams'])}"
+            "W0 needs one streams operand, or one tokens and one ple_ids "
+            f"operand; the program declares {rows}"
         )
     pools = bind_pools(by_role["pool"], pool)
     check_outputs(spec, sink, unattached_sink)
@@ -380,11 +430,16 @@ def bind(
             raise W0BindError(
                 f"W0 packed weight {name} is a view; pack it as a fresh tensor"
             )
+    engine_bind = [o for o in by_role["bind"] if o.what in ENGINE_BIND]
+    inplace = bind_in_place(
+        [o for r in IN_PLACE_ROLES for o in by_role[r]], engine_tensor
+    )
     bound = {}
-    if by_role["bind"]:
+    made = [o for o in by_role["bind"] if o.what not in ENGINE_BIND]
+    if made:
         if constants is None:
             raise W0BindError(
-                f"W0 bind operands {[o.name for o in by_role['bind']]} and no QSA "
+                f"W0 bind operands {[o.name for o in made]} and no QSA "
                 "constants to make them from"
             )
         scales, rope = constants
@@ -392,7 +447,7 @@ def bind(
         bound = {
             n: torch.from_numpy(np.ascontiguousarray(a)) for n, a in arrays.items()
         }
-        _check_declared("bind operands", bound, by_role["bind"])
+        _check_declared("bind operands", bound, made)
         from vllm_torchtpu.runner.w0_program import array_digest
 
         digests.update((n, array_digest(a)) for n, a in arrays.items())
@@ -403,8 +458,12 @@ def bind(
             and share is not None
             and share.digests.get(o.name) == digests[o.name]
             else bound[o.name].to(device)
-            for o in by_role["bind"]
+            for o in made
         }
+    uploaded_bind = sum(
+        1 for n, t in bound.items() if share is None or t is not share.bound.get(n)
+    )
+    bound.update(bind_in_place(engine_bind, engine_tensor))
     scratch = {
         o.name: torch.zeros(o.shape, dtype=o.dtype, device=device)
         for o in by_role["scratch"]
@@ -422,7 +481,7 @@ def bind(
         pools=pools,
         fixed=fixed,
         n_operands=len(spec.operands),
-        uploaded=len(static) + host_pack + len(bound) + int(program.packer_uploads),
+        uploaded=len(static) + host_pack + uploaded_bind + int(program.packer_uploads),
         n_outputs=len(spec.outputs),
         bound=bound,
         digests=digests,
@@ -433,6 +492,7 @@ def bind(
             for n, t in {**weights, **bound}.items()
             if t is share.weights.get(n) or t is share.bound.get(n)
         ),
+        inplace=inplace,
     )
     check_limits(ops)
     return ops
