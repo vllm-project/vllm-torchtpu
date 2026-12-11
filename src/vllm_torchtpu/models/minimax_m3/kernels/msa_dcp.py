@@ -113,6 +113,12 @@ def _stk(layer, scale_share: int) -> dict:
     return {} if layer is None else dict(layer=layer, scale_share=scale_share)
 
 
+def _lay(layer) -> dict:
+    """The `layer` kwarg alone (index-cache readers: msa_indexer / msa block
+    scores read the index pages' folded scales, no scale stack)."""
+    return {} if layer is None else dict(layer=layer)
+
+
 def _view(cache, layer):
     """A cache's per-layer shape for shape reads: with `layer`, the caches
     are ``[L, ...]`` layer stacks (the scale pages ``[L / scale_share, ...]``),
@@ -1341,7 +1347,7 @@ def _class_candidates(
         scale_row=scale_row,
         interpret=interpret,
         fp8_q=msa_indexer.fp8_queries_enabled(),
-        **_stk(layer, scale_share),
+        **_lay(layer),
     )
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     max_num_seqs = q_lens.shape[0]
@@ -1698,7 +1704,7 @@ def candidates_dcp(
             interpret,
             scale_cache,
             scale_row,
-            **_stk(layer, scale_share),
+            **_lay(layer),
         )
     else:
         # All heads in one pass over this rank's index pages: [G, T, P],
@@ -1714,7 +1720,7 @@ def candidates_dcp(
             interpret=interpret,
             scale_cache=scale_cache,
             scale_row=scale_row,
-            **_stk(layer, scale_share),
+            **_lay(layer),
         ).reshape(num_heads * num_tokens, 1, -1)
     depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
     if return_scores:
@@ -1822,7 +1828,7 @@ def split_candidates(
         interpret=interpret,
         scale_cache=scale_cache,
         scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
-        **_stk(layer, scale_share),
+        **_lay(layer),
     )  # [H, T, P']
     cand_scores, cand_blocks = local_candidates(
         scores.reshape(num_heads * num_tokens, 1, -1),

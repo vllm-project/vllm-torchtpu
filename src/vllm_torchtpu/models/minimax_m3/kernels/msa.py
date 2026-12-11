@@ -372,9 +372,12 @@ def _block_scores(
     scale_row=None,
     index_heads=1,
     row_order=None,
+    layer=None,
 ):
     """`index_q` must already be rotated for a 4-bit cache; its rows fold
-    `index_heads` heads per token (`block_score_options`)."""
+    `index_heads` heads per token (`block_score_options`). `layer`: the index
+    cache is an ``[L, ...]`` stack read at that row (pages with folded
+    scales only)."""
     from vllm_torchtpu import envs
 
     extra = {} if row_order is None else {"row_order": row_order}
@@ -392,6 +395,7 @@ def _block_scores(
         scale_row=scale_row,
         interpret=interpret,
         **extra,
+        **({} if layer is None else {"layer": layer}),
     )
 
 
@@ -654,6 +658,7 @@ def partial_block_scores(
     interpret: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row: int | None = None,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array:
     """``[H, T, P]`` per-page maxima of all ``H`` index heads over this
     rank's keys (``index_q [T, H, D]``; the cache holds ``1 / shards`` of
@@ -681,6 +686,7 @@ def partial_block_scores(
         scale_row,
         index_heads=num_heads,
         row_order=rows.reshape(-1) if "compose" in index_fold_opt() else None,
+        layer=layer,
     )
     if "compose" in index_fold_opt():
         return scores.reshape(num_heads, -1, scores.shape[-1])
