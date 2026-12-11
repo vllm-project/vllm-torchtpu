@@ -48,7 +48,9 @@ out = fused_moe_decode(
   `shared_w2_scale=None` with bf16 `shared_w1` / `shared_w2` (and bf16
   `hidden`). The routed experts stay FP8; the shared expert, which every token
   runs, is computed unquantized (bf16 x bf16, FP32 accumulation) for numerical
-  stability. The kernel name ends in `-sbf16`.
+  stability. It rounds to bf16 at the same points as the stock path above the
+  token cap (gate_up, SiLU(gate) * up, the down output, then the gate). The
+  kernel name ends in `-sbf16`.
 - `vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype,
   shared_dtype=None)` returns the VMEM one call declares. The adapter uses it
   to refuse a token cap that cannot compile. `plan_weight_ring` returns the
@@ -154,7 +156,8 @@ arms only with TP attention (DP 1).
 - **Shared expert in-kernel.** Its slice is loaded once at entry and computed
   first, gated by `sigmoid(x · w_g)` or ungated. A bf16 shared expert skips
   activation quantization: its matmuls take bf16 inputs with FP32
-  accumulation, and its VMEM copy is twice the size of an FP8 one.
+  accumulation and round where the stock linears round, and its VMEM copy is
+  twice the size of an FP8 one.
 - **In-kernel all-reduce.** A direct all-to-all with a local sum over column
   chunks, then an all-gather, with bf16 on the wire: each rank sends every
   peer the chunk that peer keeps in one remote copy, and sums the n chunks it
