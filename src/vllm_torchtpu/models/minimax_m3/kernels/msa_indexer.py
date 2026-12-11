@@ -1392,7 +1392,7 @@ def _kernel_v3(
             pl.when(cond & jnp.logical_not(next_is_full))(
                 functools.partial(body, slot, n)
             )
-        if defer:
+        if defer and mode == "grid":
             pl.when(step == num_steps - 1)(flush_pending)
         if picks is not None:
             picks_tail()
@@ -1798,6 +1798,20 @@ class IndexerPlan(NamedTuple):
     nwork: jax.Array  # [1] work items (the served grid size, >= 1)
     table: jax.Array  # the kernels' flat table (`page_table.prefetch`)
     col: jax.Array  # [T] each token's row of the [max_tiles * block_q, P] scores
+    # The served call's static configuration, for a caller that runs
+    # `mkb.indexer_loop.block_scores_loop_body` itself; None unless the class
+    # is scored by the table-runs decode tiles (kernel v3, token-major).
+    v3_options: tuple | None = None  # sorted (name, value) items of the body's options
+    block_q: int | None = None  # tile rows
+    pages_per_step: int | None = None  # pages per work item
+    slots: int | None = None  # page groups in the DMA ring
+    max_tiles: int | None = None  # scores rows = max_tiles * block_q
+    q_pad: int | None = None  # query rows = T + q_pad
+    pages_per_seq: int | None = None  # block-table row width
+
+    def v3_kwargs(self) -> dict:
+        """`v3_options` as the body's keyword arguments."""
+        return dict(self.v3_options)
 
 
 def _token_cols(cu_q_lens, tile_start, first_tile, num_tokens, block_q, max_tiles):
@@ -1845,7 +1859,8 @@ def _class_scores(
     `block_q`): classes sharing it share one padded copy. `loop`: score the
     table-runs decode tiles with the gridless body (`mkb.indexer_loop`, the
     same bits; tests and the megakernel). `plan_only`: return the
-    layer-invariant plan (`IndexerPlan`) without scoring (`mkb.prologue`).
+    layer-invariant plan (`IndexerPlan`) without scoring (`mkb.prologue`),
+    with the served call's static configuration for table-runs decode tiles.
 
     `q_heads` (``[T, H, D]``, decode steps whose requests all have
     ``block_q / H`` tokens, tile ``s`` = request ``s``): the kernel reads
@@ -1910,10 +1925,13 @@ def _class_scores(
     )
     work = (work_tile << _TILE_SHIFT) | jnp.clip(work_group, 0, _GROUP_MASK)
     if plan_only:
-        return IndexerPlan(
+        plan = IndexerPlan(
             work, tile_info, seq_pages, jnp.maximum(group_ends[-1:], 1).astype(jnp.int32), table,
             _token_cols(cu_q_lens, tile_start, first_tile, num_tokens, block_q, max_tiles),
         )
+        # The static configuration is the table-runs decode tiles' (below).
+        if kernel != "v3" or not token_major or q_heads is not None or picks is not None:
+            return plan
 
     def page_block(g):
         def index_map(w, work, tile_info, block_tables, *_):
@@ -2165,6 +2183,16 @@ def _class_scores(
                 pltpu.SemaphoreType.DMA((2,)),
             ]
             operands = (work, tile_info, seq_pages, q_rows, index_cache, table)
+            if plan_only:
+                return plan._replace(
+                    v3_options=tuple(sorted(v3_options.items())),
+                    block_q=block_q,
+                    pages_per_step=pages_per_step,
+                    slots=dopt.slots,
+                    max_tiles=max_tiles,
+                    q_pad=q_pad,
+                    pages_per_seq=pages_per_seq,
+                )
             if loop:
                 from vllm_torchtpu.kernels.experimental.mkb import indexer_loop
 
@@ -2175,6 +2203,8 @@ def _class_scores(
                     pages_per_step=pages_per_step, slots=dopt.slots,
                     interpret=interpret, **v3_options,
                 )
+        elif plan_only:
+            return plan
         elif loop:
             raise NotImplementedError("loop: table-runs decode tiles only")
         else:
@@ -2574,6 +2604,7 @@ def class_plan(
         "interpret",
         "fp8_q",
         "col_lookup",
+        "loop",
     ),
 )
 def block_scores(
@@ -2598,6 +2629,7 @@ def block_scores(
     row_order: jax.Array | None = None,
     col_lookup: bool = False,
     q_heads: jax.Array | None = None,
+    loop: bool = False,
 ) -> jax.Array:
     """Block-max index scores ``[T, 1, P]`` (``P`` padded to the page group).
 
@@ -2633,6 +2665,8 @@ def block_scores(
       q_heads: ``[T, H, D]`` (`_class_scores`): the small class's
         scores ``[H, T, P]`` straight from the kernel, for a decode step
         whose requests all have one tile of rows (the caller checks).
+      loop: score the small class with the gridless decode indexer
+        (`_class_scores(loop=True)`, `mkb.indexer_loop`): the same bits.
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
@@ -2659,10 +2693,12 @@ def block_scores(
     max_num_seqs = seq_lens.shape[0]
     max_large, is_large, token_major = plan.max_large, plan.is_large, plan.token_major
     if q_heads is not None:
+        if loop:
+            raise NotImplementedError("loop: folded query rows only (no q_heads)")
         small = plan.small(q_heads=q_heads).scores  # [H, T, P]
         pages = max(small.shape[2], plan.large_pages)
         return jnp.pad(small, ((0, 0), (0, 0), (0, pages - small.shape[2])))
-    small, small_col, *_ = plan.small()
+    small, small_col, *_ = plan.small(loop=True) if loop else plan.small()
     # The classes may pad pages to different group multiples; pad to the wider.
     pages = max(small.shape[1 if token_major else 0], plan.large_pages)
 

@@ -1950,13 +1950,16 @@ def split_candidates(
     cache_heads: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    loop: bool = False,
 ) -> jax.Array:
     """Part `part` of `parts` of a decode step's local candidates, for every
     index head: ``index_q [T, H, D]`` (all ``H = parts * G`` index heads,
     unrotated) -> packed ``[H, T, 2 * topk]`` (`pack_candidates`) over this
     rank's columns ``c % parts == part``. `cache_heads` is ``G`` (the KV
     heads this rank's caches hold; it sets the 4-bit index scale row).
-    Decode-sized steps only (the transposed indexer tiles)."""
+    Decode-sized steps only (the transposed indexer tiles). `loop`: score the
+    indexer's small class with the gridless body (`mkb.indexer_loop`, the
+    same bits; `split_indexer_plan` gives its operands)."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     part = rank_array(part)[0]
@@ -1980,6 +1983,7 @@ def split_candidates(
         interpret=interpret,
         scale_cache=scale_cache,
         scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
+        **({"loop": True} if loop else {}),
     )  # [H, T, P']
     scores = scores.reshape(num_heads * num_tokens, 1, -1)
     picks = dict(
@@ -2003,6 +2007,84 @@ def split_candidates(
             *local_candidates(scores, jnp.tile(pos, num_heads), **picks)
         )
     return packed.reshape(num_heads, num_tokens, -1)
+
+
+class SplitIndexerPlan(typing.NamedTuple):
+    """`split_indexer_plan`: the layer-invariant operands of `split_candidates`'
+    indexer, for a parent kernel that scores with
+    `mkb.indexer_loop.block_scores_loop_body`.
+
+    The query rows are ``pad(fold_index_heads(rotate_queries(index_q), lens,
+    cu_q_lens)[0].f32, (0, plan.q_pad))``; the scores ``[max_tiles * block_q,
+    padded pages]`` give the ``[H, T, width]`` partial block scores as rows
+    ``col_rows`` (pages padded to `width`), when ``not any(is_large)``."""
+
+    plan: msa_indexer.IndexerPlan  # small class, with its static configuration
+    col_rows: jax.Array  # [H * T] scores row of head h, token t at h * T + t
+    lens: jax.Array  # [max_num_seqs] local lengths (vrank of vdcp)
+    tables: jax.Array  # this part's block tables (flat)
+    is_large: jax.Array  # [max_num_seqs] requests the large class scores
+    max_large: int  # 0: no large class (no conditional)
+    width: int  # pages of the served scores
+
+
+def split_indexer_plan(
+    num_tokens: int,
+    num_heads: int,
+    index_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    rank: int | jax.Array,
+    part: int | jax.Array,
+    parts: int,
+    dcp: int,
+    cache_heads: int,
+    scale_cache: jax.Array | None = None,
+) -> SplitIndexerPlan:
+    """The indexer plan `split_candidates` (same arguments; `num_heads` index
+    heads of `num_tokens` tokens) scores with: its chain
+    `msa.partial_block_scores` -> `_partial_block_scores_folded` ->
+    `msa._block_scores` -> `msa_indexer.block_scores` -> `class_plan`'s small
+    class, unscored (`_class_scores(plan_only=True)`)."""
+    rank = rank_array(rank)[0]
+    part = rank_array(part)[0]
+    block_size = msa.page_size(index_cache)
+    max_num_seqs = seq_lens.shape[0]
+    head_dim = index_cache.shape[-1]
+    vrank, vdcp = part * dcp + rank, parts * dcp
+    fp4 = scale_cache is not None
+    lens = local_seq_lens(seq_lens, block_size=block_size, rank=vrank, dcp=vdcp)
+    tables = split_part_tables(block_tables, max_num_seqs, part, parts)
+    # Metadata only: the folded query values are not used.
+    _, rows = msa.fold_index_heads(
+        jnp.zeros((num_tokens, num_heads, head_dim), jnp.bfloat16), lens, cu_q_lens
+    )
+    plan = msa_indexer.class_plan(
+        jnp.zeros((num_heads * num_tokens, 1, head_dim), jnp.bfloat16),
+        index_cache,
+        lens,  # shards=1: -(-lens // 1)
+        tables,
+        num_heads * cu_q_lens,
+        distribution[2],
+        **msa.block_score_options(num_heads),
+        scale_cache=scale_cache,
+        scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
+        fp8_q=msa_indexer.fp8_queries_enabled(),
+    )
+    ip = plan.small(plan_only=True)
+    if ip.v3_options is None:
+        raise NotImplementedError("split_indexer_plan: table-runs decode tiles only")
+    padded = -(-ip.pages_per_seq // ip.pages_per_step) * ip.pages_per_step
+    # block_scores' small_only rows, by the one-hot lookup
+    # (TPU_MINIMAX_M3_INDEXER_COL_LOOKUP) or the gather: the same indices.
+    col_rows = msa_indexer.lookup(ip.col, rows.reshape(-1).astype(ip.col.dtype))
+    return SplitIndexerPlan(
+        ip, col_rows, lens, tables, plan.is_large, plan.max_large,
+        max(padded, plan.large_pages),
+    )  # fmt: skip
 
 
 def merge_packed_candidates(candidates: jax.Array, topk: int) -> jax.Array:

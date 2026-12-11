@@ -361,9 +361,11 @@ def _block_scores(
     index_heads=1,
     row_order=None,
     q_heads=None,
+    loop=False,
 ):
     """`index_q` must already be rotated for a 4-bit cache; its rows fold
-    `index_heads` heads per token (`block_score_options`)."""
+    `index_heads` heads per token (`block_score_options`). `loop`: the small
+    class by the gridless decode indexer (`block_scores(loop=True)`)."""
     from vllm_torchtpu import envs
 
     extra = {} if row_order is None else {"row_order": row_order}
@@ -371,6 +373,8 @@ def _block_scores(
         extra["col_lookup"] = True
     if q_heads is not None:
         extra["q_heads"] = q_heads
+    if loop:
+        extra["loop"] = True
     return msa_indexer.block_scores(
         index_q,
         index_cache,
@@ -648,11 +652,13 @@ def partial_block_scores(
     interpret: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row: int | None = None,
+    loop: bool = False,
 ) -> jax.Array:
     """``[H, T, P]`` per-page maxima of all ``H`` index heads over this
     rank's keys (``index_q [T, H, D]``; the cache holds ``1 / shards`` of
     each page's tokens). A 4-bit cache (unsharded) takes its scale cache and
-    rotated `index_q`.
+    rotated `index_q`. `loop`: the folded rows' small class by the gridless
+    decode indexer (`block_scores(loop=True)`, the same bits).
 
     The heads are folded into each request's query rows (request ``s`` owns
     rows ``[H * cu[s], H * cu[s + 1])`` in (head, token) order), so one
@@ -669,6 +675,8 @@ def partial_block_scores(
         and num_tokens % _DECODE_ROWS == 0
         and not msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs)
     ):
+        if loop:
+            raise NotImplementedError("loop: folded index heads only (no `heads`)")
         # Every request a decode request of _DECODE_ROWS tokens: one tile
         # each, whose scores the kernel writes in (head, token) order from
         # the unfolded queries (no head fold, no row gather; ``heads``).
@@ -707,6 +715,7 @@ def partial_block_scores(
             )
 
         return jax.lax.cond(uniform, heads, folded)
+    extra = {"loop": True} if loop else {}
     return _partial_block_scores_folded(
         index_q,
         index_cache,
@@ -718,6 +727,7 @@ def partial_block_scores(
         interpret=interpret,
         scale_cache=scale_cache,
         scale_row=scale_row,
+        **extra,
     )
 
 
@@ -733,6 +743,7 @@ def _partial_block_scores_folded(
     interpret,
     scale_cache,
     scale_row,
+    loop=False,
 ):
     """`partial_block_scores` by folding the heads into query rows."""
     num_heads = index_q.shape[1]
@@ -752,6 +763,7 @@ def _partial_block_scores_folded(
         scale_row,
         index_heads=num_heads,
         row_order=rows.reshape(-1) if "compose" in index_fold_opt() else None,
+        loop=loop,
     )
     if "compose" in index_fold_opt():
         return scores.reshape(num_heads, -1, scores.shape[-1])
