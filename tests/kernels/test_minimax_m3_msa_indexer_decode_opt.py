@@ -1,7 +1,7 @@
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes: the decode (token-major, transposed) block_scores tiles give
-the same bits as the default kernel on a folded 4-bit index cache (Pallas
-interpret mode)."""
+defer / lanes / ds / spread / pages<N> / even: the decode (token-major,
+transposed) block_scores tiles give the same bits as the default kernel on a
+folded 4-bit index cache (Pallas interpret mode)."""
 
 import functools
 
@@ -95,12 +95,48 @@ def test_decode_opt_same_bits(monkeypatch, spec):
     )
 
 
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "noclamp,defer,lanes,ds",
+        "noclamp,defer,lanes,spread",
+        "noclamp,defer,lanes,pages256",
+        "noclamp,defer,lanes,ds,spread,pages256",
+        "noclamp,defer,lanes,ds,spread,pages512,counts",
+        "noclamp,lanes,ds,spread,pages256",
+        "noclamp,defer,lanes,ds,spread,pages256,even",
+    ],
+)
+def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
+    # Rows of 512 pages: 256- and 512-page groups divide them.
+    args, cu = _case(4, CTX, 6, 512)
+    base = _valid(_run(monkeypatch, "", args), cu, CTX)
+    got = _valid(_run(monkeypatch, spec, args), cu, CTX)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
+    assert _run(monkeypatch, spec, args, lower=True) != _run(
+        monkeypatch, "noclamp,defer,lanes", args, lower=True
+    )
+
+
+def test_decode_opt_pages_keep_score_width(monkeypatch):
+    # 471-page rows: no 256-page grid, the default groups stay.
+    args, _ = _case(3, CTX, 6, 471)
+    plain = _run(monkeypatch, "noclamp,defer,lanes", args, lower=True)
+    assert _run(monkeypatch, "noclamp,defer,lanes,pages256", args, lower=True) == plain
+
+
 def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp,full,counts,tail16"
     )
     o = msa_indexer.decode_opt()
     assert (o.noclamp, o.full, o.every_count, o.tail) == (True, True, True, 16)
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "tail5")
-    with pytest.raises(ValueError):
-        msa_indexer.decode_opt()
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+spread+pages256+even")
+    o = msa_indexer.decode_opt()
+    assert (o.dyn_slot, o.spread, o.pages, o.even_counts) == (True, True, 256, True)
+    for bad in ("tail5", "pages192"):
+        monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
+        with pytest.raises(ValueError):
+            msa_indexer.decode_opt()

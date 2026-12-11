@@ -85,6 +85,8 @@ REFINE: int = int(envs.TPU_MOE_REPLICA_ASSIGN_REFINE) if ENABLED else 0
 FAST: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_FAST) if ENABLED else False
 # Moves from the native assignment, walked over the experts, not the routes.
 MOVES: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_MOVES) if ENABLED else False
+# Augmenting-path rounds after the moves walk.
+MOVES_REFINE: int = int(envs.TPU_MOE_REPLICA_MOVES_REFINE) if MOVES else 0
 # Expert ids handed to the loader for replica writes. Distinct from every
 # real id so the expert-write staging tracker counts each slot once.
 _REPLICA_ID_BASE = 1 << 20
@@ -437,6 +439,13 @@ def prepare(layer: Any) -> int:
         logger.warning_once(
             "[moe-redundant] TPU_MOE_REPLICA_ASSIGN_MOVES=1: copies chosen by "
             "moves from the native assignment (moe_replica_moves)."
+        )
+    if MOVES_REFINE:
+        logger.warning_once(
+            "[moe-redundant] TPU_MOE_REPLICA_MOVES_REFINE=%d: up to %d "
+            "augmenting-path rounds after the moves walk.",
+            MOVES_REFINE,
+            MOVES_REFINE,
         )
     if REFINE:
         logger.warning_once(
@@ -791,7 +800,8 @@ def _moves_jax(
     from vllm_torchtpu.kernels.moe_replica_assign import replica_moves
 
     return replica_moves(
-        ids, moves, num_experts=num_experts, ep=ep, local=local, slots=slots
+        ids, moves, num_experts=num_experts, ep=ep, local=local, slots=slots,
+        refine=MOVES_REFINE,
     )
 
 

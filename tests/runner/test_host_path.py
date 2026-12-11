@@ -80,20 +80,49 @@ class _CountingMask:
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
-def test_token_padding_reuse_writes_the_same_mask(seed):
+def test_token_padding_reuse_matches_written_masks(seed):
     rng = random.Random(seed)
     # Steady decode repeats a few (valid, padded) pairs: target then drafter.
     pairs = [(8, 8), (8, 8), (40, 48), (40, 48), (0, 16), (24, 24), (3, 6)]
     seq = [rng.choice(pairs) for _ in range(200)]
     ref = TokenPaddingState(local_padding_mask=torch.zeros(64, dtype=torch.bool))
-    fast_mask = _CountingMask(64)
-    fast = fast_mask.state(reuse=True)
+    fast = TokenPaddingState(
+        local_padding_mask=torch.zeros(64, dtype=torch.bool), reuse=True
+    )
+    uploaded = {}
     for valid, padded in seq:
         ref.update(valid, padded)
         fast.update(valid, padded)
-        assert torch.equal(fast_mask.t, ref.local_padding_mask)
-    changes = 1 + sum(a != b for a, b in zip(seq, seq[1:]))
-    assert fast_mask.writes == changes < len(seq)
+        assert torch.equal(fast.local_padding_mask, ref.local_padding_mask)
+        uploaded[id(fast.local_padding_mask)] = fast.local_padding_mask
+    # Fewer distinct splits than REUSED_MASKS: one upload per split.
+    assert len(uploaded) == len(set(seq))
+
+
+def test_token_padding_reuse_alternating_splits_upload_once_each():
+    fast = TokenPaddingState(
+        local_padding_mask=torch.zeros(16, dtype=torch.bool), reuse=True
+    )
+    fast.update(8, 8)
+    target = fast.local_padding_mask
+    fast.update(7, 8)
+    draft = fast.local_padding_mask
+    for _ in range(10):
+        fast.update(8, 8)
+        assert fast.local_padding_mask is target
+        fast.update(7, 8)
+        assert fast.local_padding_mask is draft
+    assert draft.tolist()[:8] == [False] * 7 + [True]
+
+
+def test_token_padding_reuse_keeps_the_most_recent_splits():
+    fast = TokenPaddingState(
+        local_padding_mask=torch.zeros(64, dtype=torch.bool), reuse=True
+    )
+    n = TokenPaddingState.REUSED_MASKS
+    for valid in range(n + 1):
+        fast.update(valid, 32)
+    assert list(fast._masks) == [(valid, 32) for valid in range(1, n + 1)]
 
 
 def test_token_padding_without_reuse_writes_every_update():

@@ -283,6 +283,9 @@ class DecodeOpt(NamedTuple):
     # One body per count of scored chunks (1 .. all), not per power of two:
     # a group's partial last chunks are not scored.
     every_count: bool = False
+    # One body per even count of scored chunks (2, 4, 6, ...): half of
+    # `every_count`'s bodies, at most one chunk scored past the live pages.
+    even_counts: bool = False
     # Score token-major with the query tile as the stationary MXU operand
     # (pushed once per chunk) and the pages' keys streamed through it,
     # instead of pushing every page's keys as MXU weights; slot scales are
@@ -298,6 +301,16 @@ class DecodeOpt(NamedTuple):
     # per score vreg, selected into the group's 128-lane output block
     # (`_fold_maxima_lanes`) instead of `_maxima_t`'s relayout.
     lanes: bool = False
+    # One kernel body for all ring slots (the slot a traced index), as K20's
+    # "ds" for the prefill tiles: a third of the bodies, so wider groups
+    # (`pages`) stay below the code size the grid steps keep resident.
+    dyn_slot: bool = False
+    # The ahead group's descriptors spread over all of a body's chunks
+    # instead of its first `_DMA_ISSUE_CHUNKS`.
+    spread: bool = False
+    # Pages per grid step of the decode tiles (0: the caller's), where it
+    # divides the block-table row (the score width stays the same).
+    pages: int = 0
 
 
 _DECODE_OPT_LOGGED = False
@@ -402,7 +415,7 @@ def decode_k21() -> frozenset:
 
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
-    time): comma-separated ``issue``, ``slots<N>``, ``quad``."""
+    time): comma- or ``+``-separated items, one per `DecodeOpt` field."""
     global _DECODE_OPT_LOGGED
     from vllm_torchtpu import envs
 
@@ -420,10 +433,18 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(full=True)
         elif item == "counts":
             opt = opt._replace(every_count=True)
+        elif item == "even":
+            opt = opt._replace(even_counts=True)
         elif item == "defer":
             opt = opt._replace(defer=True)
         elif item == "lanes":
             opt = opt._replace(lanes=True)
+        elif item == "ds":
+            opt = opt._replace(dyn_slot=True)
+        elif item == "spread":
+            opt = opt._replace(spread=True)
+        elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
+            opt = opt._replace(pages=int(item[5:]))
         elif item in ("tm", "tm8"):
             opt = opt._replace(token_scores=16 if item == "tm" else 8)
         elif item.startswith("tail") and item[4:] in ("4", "8", "16"):
@@ -439,7 +460,7 @@ def decode_opt() -> DecodeOpt:
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
-            "defer=%s lanes=%s.",
+            "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -451,6 +472,10 @@ def decode_opt() -> DecodeOpt:
             opt.token_scores,
             opt.defer,
             opt.lanes,
+            opt.dyn_slot,
+            opt.spread,
+            opt.pages,
+            opt.even_counts,
         )
     return opt
 
@@ -756,6 +781,7 @@ def _kernel_v3(
     full_bodies=False,
     tail=0,
     every_count=False,
+    even_counts=False,
     token_scores=0,
     lane_maxima=False,
     unpaired=False,
@@ -764,6 +790,7 @@ def _kernel_v3(
     step=None,
     num_steps=None,
     mode="grid",
+    issue_chunks=_DMA_ISSUE_CHUNKS,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -938,10 +965,11 @@ def _kernel_v3(
         q_pair = _paired_query(q_ref[...].astype(jnp.bfloat16))
         row_scale = None
     num_chunks = pages_per_step // chunk
-    # The ahead group's descriptors, spread over the first chunks' page pairs
-    # (in one chunk they crowd its scalar slots, in all chunks they issue
-    # late: both slower, benches j-9956cd34 / j-2e0b290e).
-    issue_chunks = min(_DMA_ISSUE_CHUNKS, num_chunks)
+    # The ahead group's descriptors, spread over the first `issue_chunks`
+    # chunks' page pairs (in one chunk they crowd its scalar slots; with
+    # per-slot 128-page bodies, all chunks issued late, benches j-9956cd34 /
+    # j-2e0b290e; `DecodeOpt.spread` issues over all of them).
+    issue_chunks = min(issue_chunks, num_chunks)
     per_pair = -(-pages_per_step // (issue_chunks * (chunk // 2)))
 
     def score_chunk(
@@ -1157,9 +1185,11 @@ def _kernel_v3(
     counts = sorted({num_chunks} | {2**k for k in range(1, 8) if 2**k < num_chunks})
     if every_count:
         counts = list(range(1, num_chunks + 1))
+    elif even_counts:
+        counts = sorted({num_chunks} | set(range(2, num_chunks, 2)))
     live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
     next_is_full = next_live >= pages_per_step
-    if dyn_slot and not defer and not lane_maxima:
+    if dyn_slot:
         # One body for all ring slots (the slot a traced index): per-slot
         # bodies x counts (x full) grow the kernel's code past the
         # instruction overlays the grid steps can keep resident.
@@ -1174,6 +1204,8 @@ def _kernel_v3(
             pl.when(cond & jnp.logical_not(next_is_full))(
                 functools.partial(body, slot, n)
             )
+        if defer and mode == "grid":
+            pl.when(step == num_steps - 1)(flush_pending)
         return
     for slot in range(slots):
         for i, n in enumerate(counts):
@@ -1588,6 +1620,7 @@ def _class_scores(
             full_bodies=dopt.full,
             tail=dopt.tail,
             every_count=dopt.every_count,
+            even_counts=dopt.even_counts,
             token_scores=dopt.token_scores,
             defer=dopt.defer,
             lane_maxima=dopt.lanes
@@ -1595,7 +1628,8 @@ def _class_scores(
             and not (dopt.tail or dopt.quad or dopt.token_scores or fp8_q),
             unpaired=popt.unpair,
             max_chunk=popt.chunk,
-            dyn_slot="ds" in k20,
+            dyn_slot="ds" in k20 or dopt.dyn_slot,
+            issue_chunks=pages_per_step // chunk if dopt.spread else _DMA_ISSUE_CHUNKS,
         )
         ring_scratch = [
             pltpu.VMEM(
@@ -1734,6 +1768,17 @@ def kv4_large_block_q(index_cache: jax.Array, num_rows: int, default: int) -> in
 _KV4_LARGE_LOGGED = False
 
 
+@functools.cache
+def _log_pages_fallback(wide: int, pages_per_seq: int, pages: int) -> None:
+    logger.warning(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT pages%d: %d pages per block-table row "
+        "is not a multiple; the decode tiles keep %d-page groups.",
+        wide,
+        pages_per_seq,
+        pages,
+    )
+
+
 def class_plan(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -1821,6 +1866,18 @@ def class_plan(
         if token_major
         else block_q
     )
+    pages_per_seq = block_tables.shape[0] // max_num_seqs
+    if (
+        token_major
+        and msa_fp4.scales_in_page(index_cache.shape[1], index_cache.dtype)
+        and _scores_transposed(tile, index_cache.shape[1], index_cache.dtype)
+    ):
+        # The decode tiles' own group width (`DecodeOpt.pages`).
+        wide = decode_opt().pages
+        if wide and pages_per_seq % wide == 0:
+            small_pages_per_step = wide
+        elif wide:
+            _log_pages_fallback(wide, pages_per_seq, small_pages_per_step)
     # Aligned tile starts add up to _ROW_ALIGN - 1 rows per request.
     tiles_per_request = -(-(block_q + _ROW_ALIGN - 1) // tile)
     small = functools.partial(
@@ -1851,7 +1908,6 @@ def class_plan(
         # the key stream into the MXU, not its rate, and gain nothing.
         fp8_q=fp8_q,
     )
-    pages_per_seq = block_tables.shape[0] // max_num_seqs
     return _ClassPlan(
         small=small,
         large=large,

@@ -605,6 +605,10 @@ def moves_table(rep_logical, rep_physical, ep: int, slots: int) -> list[int]:
     return out
 
 
+# Relaxation passes per refine round: paths of up to this many copies.
+MOVES_REFINE_DEPTH = 3
+
+
 def _moves_kernel(
     hit_ref,
     load_ref,
@@ -612,12 +616,13 @@ def _moves_kernel(
     ids_ref,
     out_ref,
     ld_ref,
-    *,
+    *rest,
     num_experts,
     ep,
     local,
     slots,
     k,
+    refine,
 ):
     # The move chain on the scalar core; the table and the route map on vectors.
     # Unrolled: k = ep * slots copies is a few dozen at most.
@@ -634,6 +639,13 @@ def _moves_kernel(
         ld_ref[h] = ld_ref[h] - d
         ld_ref[r] = ld_ref[r] + d
         moves.append((mv, e, p))
+    if refine:
+        on_ref, reach_ref, pred_ref = rest
+        for i, (mv, _, _) in enumerate(moves):
+            on_ref[i] = jnp.where(mv, 1, 0)
+        _moves_refine(mv_ref, hit_ref, ld_ref, on_ref, reach_ref, pred_ref,
+                      ep=ep, local=local, slots=slots, k=k, rounds=refine)
+        moves = [(on_ref[i] > 0, e, p) for i, (_, e, p) in enumerate(moves)]
     lane = lax.broadcasted_iota(jnp.int32, (1, num_experts), 1)
     table = (lane // local) * slots + lane % local
     for mv, e, p in moves:
@@ -645,21 +657,116 @@ def _moves_kernel(
     out_ref[...] = jnp.where(ids >= 0, phys, -1)
 
 
-def _moves_reference(hit, moves, *, num_experts, ep, local, slots):
+def _moves_refine(mv_ref, hit_ref, ld_ref, on_ref, reach_ref, pred_ref, *, ep, local, slots, k, rounds):
+    """Augmenting paths after the move chain (TPU_MOE_REPLICA_MOVES_REFINE).
+
+    Each round takes the first rank A at the maximum load M and grows the set
+    of ranks A reaches through touched replicated experts: copy i, sitting on
+    a reached rank, reaches the rank of its other copy. ``MOVES_REFINE_DEPTH``
+    in-place passes over the copies in move order. If a reached rank b has
+    load <= M - 2 (the first such rank), every expert on the path from A to b
+    switches copy: A loses one expert, b gains one, the ranks between keep
+    their load. Experts stay whole; the result is a function of the routed
+    ids alone. on_ref[i] = 1 while copy i (not the native) computes its
+    expert."""
+
+    def ends(i):
+        h = mv_ref[2 * i] // local
+        r = mv_ref[2 * i + 1] // slots
+        on = on_ref[i] > 0
+        return jnp.where(on, r, h), jnp.where(on, h, r)
+
+    for _ in range(rounds):
+        m = ld_ref[0]
+        a = jnp.int32(0)
+        for r in range(1, ep):
+            better = ld_ref[r] > m
+            a = jnp.where(better, r, a)
+            m = jnp.where(better, ld_ref[r], m)
+        for r in range(ep):
+            reach_ref[r] = jnp.where(a == r, 1, 0)
+            pred_ref[r] = -1
+        for _ in range(MOVES_REFINE_DEPTH):
+            for i in range(k):
+                cur, oth = ends(i)
+                go = jnp.logical_and(
+                    hit_ref[mv_ref[2 * i]] > 0,
+                    jnp.logical_and(reach_ref[cur] > 0, reach_ref[oth] == 0),
+                )
+                reach_ref[oth] = jnp.where(go, 1, reach_ref[oth])
+                pred_ref[oth] = jnp.where(go, i, pred_ref[oth])
+        end = jnp.int32(-1)
+        for b in range(ep):
+            ok = jnp.logical_and(
+                end < 0, jnp.logical_and(reach_ref[b] > 0, ld_ref[b] <= m - 2)
+            )
+            end = jnp.where(ok, b, end)
+        found = end >= 0
+        v = jnp.maximum(end, 0)
+        for _ in range(ep - 1):
+            step = jnp.logical_and(found, v != a)
+            j = jnp.maximum(pred_ref[v], 0)
+            h = mv_ref[2 * j] // local
+            r = mv_ref[2 * j + 1] // slots
+            on = on_ref[j]
+            cur = jnp.where(on > 0, r, h)
+            on_ref[j] = jnp.where(step, 1 - on, on)
+            v = jnp.where(step, cur, v)
+        d = jnp.where(found, 1, 0)
+        ld_ref[a] = ld_ref[a] - d
+        ld_ref[jnp.maximum(end, 0)] = ld_ref[jnp.maximum(end, 0)] + d
+
+
+def _moves_reference(hit, moves, *, num_experts, ep, local, slots, refine=0):
     e = jnp.arange(num_experts, dtype=jnp.int32)
     choice = (e // local) * slots + e % local
     load = jnp.zeros((ep,), jnp.int32).at[e // local].add((hit > 0).astype(jnp.int32))
-    for i in range(moves.shape[0] // 2):
+    k = moves.shape[0] // 2
+    on = []
+    for i in range(k):
         x, p = moves[2 * i], moves[2 * i + 1]
         h, r = x // local, p // slots
         mv = jnp.logical_and(hit[x] > 0, load[h] > load[r] + 1)
         load = load.at[h].add(-mv.astype(jnp.int32)).at[r].add(mv.astype(jnp.int32))
-        choice = jnp.where(mv, choice.at[x].set(p), choice)
+        on.append(mv)
+    if refine:
+        on = jnp.stack(on).astype(jnp.int32)
+        xs, ps = moves[0::2], moves[1::2]
+        hs, rs, hits = xs // local, ps // slots, hit[xs] > 0
+        for _ in range(refine):
+            a = jnp.argmax(load).astype(jnp.int32)
+            m = load[a]
+            reach = (jnp.arange(ep) == a).astype(jnp.int32)
+            pred = jnp.full((ep,), -1, jnp.int32)
+            for _ in range(MOVES_REFINE_DEPTH):
+                for i in range(k):
+                    cur = jnp.where(on[i] > 0, rs[i], hs[i])
+                    oth = jnp.where(on[i] > 0, hs[i], rs[i])
+                    go = hits[i] & (reach[cur] > 0) & (reach[oth] == 0)
+                    reach = reach.at[oth].set(jnp.where(go, 1, reach[oth]))
+                    pred = pred.at[oth].set(jnp.where(go, i, pred[oth]))
+            cand = (reach > 0) & (load <= m - 2)
+            found = jnp.any(cand)
+            end = jnp.argmax(cand).astype(jnp.int32)
+            v = end
+            for _ in range(ep - 1):
+                step = found & (v != a)
+                j = jnp.maximum(pred[v], 0)
+                cur = jnp.where(on[j] > 0, rs[j], hs[j])
+                on = on.at[j].set(jnp.where(step, 1 - on[j], on[j]))
+                v = jnp.where(step, cur, v)
+            d = found.astype(jnp.int32)
+            load = load.at[a].add(-d).at[end].add(d)
+        on = [on[i] > 0 for i in range(k)]
+    for i in range(k):
+        x, p = moves[2 * i], moves[2 * i + 1]
+        choice = jnp.where(on[i], choice.at[x].set(p), choice)
     return choice
 
 
 @functools.partial(
-    jax.jit, static_argnames=("num_experts", "ep", "local", "slots", "interpret")
+    jax.jit,
+    static_argnames=("num_experts", "ep", "local", "slots", "refine", "interpret"),
 )
 def replica_moves(
     ids: jax.Array,
@@ -669,6 +776,7 @@ def replica_moves(
     ep: int,
     local: int,
     slots: int,
+    refine: int = 0,
     interpret: bool = False,
 ) -> jax.Array:
     """Physical slot ids ``[T, K]`` for logical routed ids ``[T, K]``.
@@ -686,6 +794,10 @@ def replica_moves(
     above ``MAX_ROUTES`` routes every id maps to its native copy. A move
     always debits the expert's home rank, so every expert may have at
     most one copy (as ``moe_redundant`` placements guarantee).
+
+    refine > 0: after the walk, up to that many augmenting-path rounds that
+    move experts along a chain of copies from the busiest rank to a rank
+    with at least two experts fewer (`_moves_refine`).
     """
     num_tokens, topk = ids.shape
     if num_tokens * topk > MAX_ROUTES:
@@ -697,7 +809,8 @@ def replica_moves(
     moves = moves.astype(jnp.int32)
     if jax.default_backend() != "tpu" and not interpret:
         table = _moves_reference(
-            hit, moves, num_experts=num_experts, ep=ep, local=local, slots=slots
+            hit, moves, num_experts=num_experts, ep=ep, local=local, slots=slots,
+            refine=refine,
         )
         phys = table[jnp.maximum(flat, 0)]
         return jnp.where(flat >= 0, phys, -1).reshape(num_tokens, topk)
@@ -711,11 +824,21 @@ def replica_moves(
             local=local,
             slots=slots,
             k=moves.shape[0] // 2,
+            refine=refine,
         ),
         out_shape=jax.ShapeDtypeStruct(flat.shape, jnp.int32),
         in_specs=[smem, smem, smem, vmem],
         out_specs=vmem,
-        scratch_shapes=[pltpu.SMEM((ep,), jnp.int32)],
+        scratch_shapes=[pltpu.SMEM((ep,), jnp.int32)]
+        + (
+            [
+                pltpu.SMEM((moves.shape[0] // 2,), jnp.int32),
+                pltpu.SMEM((ep,), jnp.int32),
+                pltpu.SMEM((ep,), jnp.int32),
+            ]
+            if refine
+            else []
+        ),
         interpret=interpret,
         name="moe_replica_moves",
     )(hit, load, moves, flat)

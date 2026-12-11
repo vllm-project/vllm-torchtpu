@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MEGA_MOE_OPTS: str = ""
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
+    TPU_MOE_REPLICA_MOVES_REFINE: int = 0
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
@@ -255,6 +256,10 @@ if TYPE_CHECKING:
     TPU_HOST_DFLASH_CACHES: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
+    TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
+    TPU_HOST_SPLIT_DIRECT_CALL: bool = False
+    TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
+    TPU_HOST_PREP_REUSE_VERSION: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
@@ -414,6 +419,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
+    TPU_MINIMAX_M3_NORM_STACK: bool = False
+    TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -1615,7 +1622,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # N page groups in the DMA ring (default 3); "quad" = fp8 queries and four
     # pages per MXU row (contraction 4 x 128) instead of two. "issue" and
     # "slots" are bit-identical; "quad" rounds the queries to fp8 (scores keep
-    # their order up to that rounding). Empty = off.
+    # their order up to that rounding). Further bit-identical items are listed
+    # with `msa_indexer.DecodeOpt` (e.g. "ds", "spread", "pages<N>", "even").
+    # Empty = off.
     "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", ""
     ),
@@ -1708,6 +1717,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # has at least two experts fewer (kernels/moe_replica_assign.py
     # replica_moves). Per-step cost scales with the experts, not the routes.
     "TPU_MOE_REPLICA_ASSIGN_MOVES": env_bool("TPU_MOE_REPLICA_ASSIGN_MOVES"),
+    # With TPU_MOE_REPLICA_ASSIGN_MOVES: after the walk, up to this many rounds
+    # that move experts along a chain of copies (up to 3 copies long) from the
+    # busiest rank to a rank with at least two experts fewer
+    # (kernels/moe_replica_assign.py _moves_refine). Changes which rank
+    # computes an expert, not the math. 0 (default) = the walk only.
+    "TPU_MOE_REPLICA_MOVES_REFINE": env_nonnegative_int(
+        "TPU_MOE_REPLICA_MOVES_REFINE", 0
+    ),
     # Which experts get the redundant slots: a JSON file path, inline JSON
     # ('{"L3": [17, ...]}', hottest first), or "builtin:<name>". Empty = the
     # built-in round-robin fill. Placement reaches the compiled graph as
@@ -2067,9 +2084,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_STAGE_TIMING_HOST_ONLY": env_bool(
         "TPU_HOST_STAGE_TIMING_HOST_ONLY", default=False
     ),
-    # Skip the token-padding mask upload (a host alloc plus a synchronous
-    # H2D copy, twice per spec-decode cycle: target forward and drafter)
-    # when the mask already holds the same (valid, padded) rows.
+    # Keep the device token-padding masks of the last few (valid, padded)
+    # splits and switch between them, instead of a host alloc plus a
+    # synchronous H2D write whenever the split changes (twice per spec-decode
+    # cycle: target forward and drafter).
     "TPU_HOST_TOKEN_PADDING_REUSE": env_bool(
         "TPU_HOST_TOKEN_PADDING_REUSE", default=False
     ),
@@ -2117,6 +2135,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_KEEP_INPUT_MUTATIONS": env_nonnegative_int(
         "TPU_HOST_KEEP_INPUT_MUTATIONS", 0
     ),
+    # Write AOTAutograd's mutated inputs (kv / index caches) back with one
+    # torch._foreach_copy_ (1) or a copy_ loop (2) instead of torch's per-input
+    # epilogue, after each graph's first call (runner/aot_fast_path.py). Same
+    # copies on the same tensors. 0 = off.
+    "TPU_HOST_AOT_LEAN_EPILOGUE": env_nonnegative_int("TPU_HOST_AOT_LEAN_EPILOGUE", 0),
+    # Call a one-partition torch_tpu split executable without its FX forward
+    # (runner/aot_fast_path.py).
+    "TPU_HOST_SPLIT_DIRECT_CALL": env_bool("TPU_HOST_SPLIT_DIRECT_CALL", default=False),
+    # Dynamo installs module parameters and buffers as graph attributes, lifted
+    # once by AOTAutograd, instead of re-reading them as graph inputs on every
+    # call (runner/aot_fast_path.py). Reorders graph inputs; changes the
+    # compile cache key.
+    "TPU_HOST_PARAMS_AS_GRAPH_ATTRS": env_bool("TPU_HOST_PARAMS_AS_GRAPH_ATTRS", default=False),
     # Pin each worker's host threads near its chip after warmup: "numa" (the
     # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
     # physical core of that node). See worker/cpu_pinning.py.
@@ -2954,6 +2985,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32")
     ),
+    # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
+    # weights and q/k tables are stacked into one tensor per shape, read by row
+    # (`norm_hoist.stack`): one graph input instead of one per layer. Same values.
+    "TPU_MINIMAX_M3_NORM_STACK": env_bool("TPU_MINIMAX_M3_NORM_STACK", default=False),
+    # _prepare_inputs on steady spec decode: the staged block tables are reused
+    # by a key on the live rows (before the padded buffer is built), and the
+    # request distribution upload is reused while its values repeat. Same
+    # device values.
+    "TPU_HOST_PREP_REUSE": env_bool("TPU_HOST_PREP_REUSE", default=False),
+    # With TPU_HOST_PREP_REUSE: key the staged block-table reuse on a per-table
+    # version that every BlockTable row mutator bumps, instead of the live rows'
+    # bytes (runner/kernel_block_table.py).
+    "TPU_HOST_PREP_REUSE_VERSION": env_bool("TPU_HOST_PREP_REUSE_VERSION", default=False),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
     # dense XLA ranking (`msa_dcp.merge_head_candidates`). 32 moves DCP 2
