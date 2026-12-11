@@ -139,6 +139,52 @@ def groups(first, n, nl, alone=()):
     return out
 
 
+def served_c16(t, cfg):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    nka, nep = cfg.layers, cfg.ep_layers
+    nl = nka + nep
+    base = cases.served_layer(t, cfg, layers=nka)
+    pages = base.meta["pages"]
+    ops = list(base.operands)
+    scales = {o.name for o in ops if o.name.startswith("scale_")}
+    for l in range(nka, nl):
+        ops += _attn_ops(cfg, l, pages) + cases.ep_operands(cfg, l)
+        sn = cases._scale_name(cfg, l)
+        if sn not in scales:
+            scales.add(sn)
+            ops.append(cases.Operand(sn, (pages, msa_fp4.SCALE_ROWS, cases.PAGE), F32, True,
+                                     cases.uniform(0.02, 0.1), donate=True))
+
+    xla_front = getattr(cfg, "front", "") == "xla"
+
+    def fn(o):
+        o = dict(o)
+        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        qkv, res = o["qkv"], o["residual"]
+        for l in range(nl):
+            sn = cases._scale_name(cfg, l)
+            att, o[f"kv_{l:02d}"], o[f"idx_{l:02d}"], o[sn] = cases.served_attention(
+                qkv, o["cos_sin"], o[f"qkt_{l:02d}"], o[f"kv_{l:02d}"], o[f"idx_{l:02d}"], o[sn],
+                2 * ((cfg.first_layer + l) % 4), meta, o["hadamard"], cfg)
+            xa = cases.o_proj(att, o[f"wo_{l:02d}"], o[f"so_{l:02d}"])
+            nxt = (o[f"nw2_{l:02d}"], o[f"wq_{l:02d}"], o[f"sq_{l:02d}"])
+            if l == nka - 1 and xla_front:  # served: last KA layer without qkvn, then the XLA front of layer nka
+                out, res = cases.ka_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.KA_NAMES}, None, cfg)
+                qkv, res = xla_front_fn(out, res, *nxt)
+            elif l < nka:
+                qkv, res = cases.ka_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.KA_NAMES}, nxt, cfg)
+            else:
+                qkv, res = cases.ep_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.EP_NAMES}, nxt, cfg)
+        out = {"qkv": qkv, "residual": res}
+        out.update({k: o[k] for k in o if k.startswith(("kv_", "idx_", "scale_"))})
+        return out
+
+    donated = [x.name for x in ops if x.donate]
+    return cases.Case("served_c16", t, cfg, ops, fn, tuple(donated), {k: k for k in donated},
+                      compare=tuple(donated), family="ep_chain", meta=dict(base.meta, layers=nl))
+
+
+@functools.lru_cache(maxsize=None)
 def _per_layer(ops, cfg, l):
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     h = cfg.h
