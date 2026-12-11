@@ -640,6 +640,7 @@ class StepServeProgram:
         self.timeout_lane = timeout_lane_of((self.side or {}).get(META_CAPS_KEY))
         self.marker = marker_of((self.side or {}).get(META_CAPS_KEY))
         self.fill_over = fill_over_of((self.side or {}).get(META_CAPS_KEY))
+        self.span_clamp = span_clamp_of((self.side or {}).get(META_CAPS_KEY))
         self.fin_live = fin_live_of((self.side or {}).get(FIN_LIVE_KEY))
         self.fin_entry, entry_out = fin_entry_of(self.side)
         if self.fin_entry is None and "ex.ent" in want:
@@ -1415,14 +1416,21 @@ META_CAPS_KEY = "meta_caps"
 # The fill-over lane, {"form": "fill_over_lane", "lane": n, "bits": {limit:
 # bit}}: row 0 lane n holds the device fill's overflow word every step, 0
 # when the step's contexts fit its tables (a store with a device fill).
+# The span-clamp lane, {"form": "span_clamp_lane", "lane": n, "version": 1}:
+# row 0 lane n counts the requests whose landed slots passed the QSA span
+# table's capacity, summed over the step's QSA layers on the rank (their
+# slots past it are left out): a count, never a refusal.
 META_FORMS = (
     "pre_clamp",
     "dropped_lane",
     "timeout_lane",
     "marker_lane",
     "fill_over_lane",
+    "span_clamp_lane",
 )
-LANE_FORMS = ("timeout_lane", "marker_lane", "fill_over_lane")
+LANE_FORMS = ("timeout_lane", "marker_lane", "fill_over_lane", "span_clamp_lane")
+# The span-clamp lane's form versions this build reads.
+SPAN_CLAMP_VERSIONS = (1,)
 # The sidecar's statement of the value ex.fin's write carries that the
 # engine predicts each step (Flash Ruling 148 L711): {"form": "live_mask"[,
 # "lane": n]} (lane n of row r is 1 for each live row, 0 for each pad row;
@@ -1526,6 +1534,8 @@ def declared_lanes(program) -> list[tuple[str, int, str]]:
         out.append(("ex.meta", int(program.marker[0]), "the marker lane"))
     if getattr(program, "fill_over", None) is not None:
         out.append(("ex.meta", int(program.fill_over[0]), "the fill-over lane"))
+    if getattr(program, "span_clamp", None) is not None:
+        out.append(("ex.meta", int(program.span_clamp), "the span-clamp lane"))
     fin = getattr(program, "fin_live", None)
     if fin is not None:
         out.append(("ex.fin", int(fin.lane), f"the fin_live {fin.form} lane"))
@@ -1670,6 +1680,27 @@ def marker_of(spec) -> tuple[int, int] | None:
             f"the sidecar's {META_CAPS_KEY} names {len(got)} marker lanes"
         )
     return got[0] if got else None
+
+
+def span_clamp_of(spec) -> int | None:
+    """The ex.meta lane counting the step's clamped QSA spans ({"form":
+    "span_clamp_lane", "lane": n, "version": v} among the sidecar's
+    ``META_CAPS_KEY`` forms), None without one; a version outside
+    ``SPAN_CLAMP_VERSIONS`` refuses."""
+    got = [f for f in _meta_forms(spec) if f["form"] == "span_clamp_lane"]
+    if len(got) > 1:
+        raise W0ProgramError(
+            f"the sidecar's {META_CAPS_KEY} names {len(got)} span-clamp lanes"
+        )
+    if not got:
+        return None
+    version = got[0].get("version", 1)
+    if version not in SPAN_CLAMP_VERSIONS:
+        raise W0ProgramError(
+            f"the sidecar's span_clamp_lane version {version!r} is not one this "
+            f"build reads {SPAN_CLAMP_VERSIONS}"
+        )
+    return int(got[0]["lane"])
 
 
 def fill_over_of(spec) -> tuple[int, dict[str, int]] | None:

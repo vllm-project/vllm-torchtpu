@@ -1714,6 +1714,8 @@ class ReportState:
     # {program request slots: the core's capacity description}.
     capacity: dict | None = None
     summary_cpu: Any = None
+    # The served step's (live requests, largest context), None for another.
+    live: tuple | None = None
 
     def start_copy(self) -> None:
         if self.summary is not None:
@@ -1728,7 +1730,7 @@ class ReportState:
         faults, lines = {}, []
         if self.summary_cpu is not None:
             rows = np.asarray(self.summary_cpu).reshape(-1, SUMMARY_LANES)
-            faults, lines = self.w0.summary_faults(self.seq, rows)
+            faults, lines = self.w0.summary_faults(self.seq, rows, live=self.live)
         for line in lines:
             logger.warning("q38 W0 %s", line)
         return W0Report(
@@ -1854,6 +1856,9 @@ class W0:
     # check, on rank 0's first serving report.
     capacity_desc: tuple | None = None
     capacity_sent: bool = False
+    # The last served step's (live requests, largest context) for rank 0's
+    # report (``take_report``), None after any other step.
+    summary_live: tuple | None = None
     # The fewest live requests of a step W0 takes (``VLLM_TPU_W0_MIN_LIVE``).
     min_live: int = _MAX_REQS // 2 + 1
     # No MTP draft reads the program's sink rows (no target layer holds a
@@ -2234,6 +2239,7 @@ class W0:
         self.watch.timeout_lane = program.timeout_lane
         self.watch.marker = program.marker
         self.watch.fill_over = program.fill_over
+        self.watch.span_clamp = getattr(program, "span_clamp", None)
         self.capacity_check = program.capacity
         from vllm_torchtpu.runner.w0_program import (
             check_live_tables,
@@ -2510,6 +2516,13 @@ class W0:
                 if program.fill_over is None
                 else f"meta row 0 lane {program.fill_over[0]} bits "
                 f"{program.fill_over[1]}"
+            )
+            + "; span-clamp lane "
+            + (
+                "none"
+                if self.watch.span_clamp is None
+                else f"meta row 0 lane {self.watch.span_clamp} (counted and logged, "
+                "not refused)"
             ),
             self.min_live,
             self.binding.requests,
@@ -3361,6 +3374,7 @@ class W0:
         )
         self.served += 1
         self.summary = outs[-1]
+        self.summary_live = (d.num_reqs, max(d.ctx[: d.num_reqs], default=0))
         self._count(d.phase, "served")
         return True, (outs[0], outs[1])
 
@@ -3422,6 +3436,7 @@ class W0:
         None on every other rank. The capacity constants ride the first."""
         seq, ran = self.last
         summary, self.summary = self.summary, None
+        live, self.summary_live = self.summary_live, None
         self.last = (None, False)
         if _rank(self.tp) > 0 or not runner.__dict__.get("warmup_done", False):
             return None
@@ -3430,18 +3445,46 @@ class W0:
             self.capacity_sent = True
             if self.capacity_desc is not None:
                 cap = {self.slots or _MAX_REQS: self.capacity_desc}
-        return ReportState(self, seq, ran, self.armed_state(), summary, cap)
+        return ReportState(self, seq, ran, self.armed_state(), summary, cap, live=live)
 
-    def summary_faults(self, seq, rows: np.ndarray) -> tuple[dict, list]:
+    def summary_faults(
+        self, seq, rows: np.ndarray, live: tuple | None = None
+    ) -> tuple[dict, list]:
         """Rank 0's reading of a served step's gathered summary, the watch's
         rules over each rank's row (Flash Ruling 211 L978): {program rank:
         class} and the lines to log. The liveness reads the marker lane where
         the program declares one; a row with no judged live row ("inputs
         invalid") is read for the timeout, cap, fill-over and marker lanes
-        only. Lane 10 alone refuses nothing."""
+        only. Lane 10 alone refuses nothing, nor does the span-clamp lane: a
+        step where any rank's is not 0 is counted and logged with every rank's
+        count and the step's request slots (``live``: its live requests and
+        largest context)."""
         w = self.watch
         faults, lines = {}, []
         seen = set()
+        if w.span_clamp is not None and len(rows):
+            by_rank = {
+                (self.summary_order[m] if m < len(self.summary_order) else m): int(
+                    row[w.span_clamp]
+                )
+                for m, row in enumerate(rows)
+            }
+            clamped = sum(by_rank.values())
+            if clamped:
+                w.add_span_clamp(clamped)
+                slots = self.slots or _MAX_REQS
+                reqs = (
+                    "live requests not recorded"
+                    if live is None
+                    else f"{live[0]} live of {slots} request slots, largest context "
+                    f"{live[1]}"
+                )
+                lines.append(
+                    f"SPAN CLAMP served step {seq}: {clamped} requests x QSA layers "
+                    f"had landed slots past the span table (those slots left out), "
+                    f"by rank {dict(sorted(by_rank.items()))} (meta row 0 lane "
+                    f"{w.span_clamp}); {reqs}; counted, not refused"
+                )
         for m, row in enumerate(rows):
             rank = self.summary_order[m] if m < len(self.summary_order) else m
             words, invalid = row[:8], bool(row[S_INVALID])
@@ -5292,6 +5335,13 @@ class W0:
             f", {self.label} program" if self.label else "",
             self.watch.inputs_line(),
         )
+        if self.watch.span_clamp is not None:
+            logger.info(
+                "q38 W0 SPAN CLAMP (%s%s): %s",
+                when,
+                f", {self.label} program" if self.label else "",
+                self.watch.span_clamp_line(),
+            )
 
 
 class DualW0:

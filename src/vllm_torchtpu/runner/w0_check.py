@@ -986,6 +986,15 @@ class StepWatch:
     # not 0 disarms (``FILL_OVER``); None reads no such lane.
     fill_over: tuple[int, dict[str, int]] | None = None
     fill_over_steps: int = 0
+    # The meta lane counting the step's clamped QSA spans (requests whose
+    # landed slots passed the span table, summed over the rank's QSA layers):
+    # counted and logged with its step, never a refusal. None reads no such
+    # lane. The counts: steps with a clamp, the clamps summed (over every rank
+    # on a served step, this rank's on a shadow step) and the most in a step.
+    span_clamp: int | None = None
+    span_clamp_steps: int = 0
+    span_clamp_total: int = 0
+    span_clamp_max: int = 0
     # The timeout lane at the last step read, None before one.
     last_timeout: int | None = None
     # A serving shadow step's dry run over its wall-time bound (Flash Ruling
@@ -1201,6 +1210,23 @@ class StepWatch:
             )
         return "; ".join(parts)
 
+    def add_span_clamp(self, n: int) -> None:
+        """Counts a step whose span-clamp lane read ``n`` (> 0)."""
+        self.span_clamp_steps += 1
+        self.span_clamp_total += n
+        self.span_clamp_max = max(self.span_clamp_max, n)
+
+    def span_clamp_line(self) -> str:
+        """The leg's span-clamp counts, or that the program has no such lane."""
+        if self.span_clamp is None:
+            return "the program states no span-clamp lane"
+        return (
+            f"meta row 0 lane {self.span_clamp}: steps with clamped QSA spans "
+            f"{self.span_clamp_steps} of {self.meta_steps} read, clamps "
+            f"{self.span_clamp_total} (requests x QSA layers, summed over the "
+            f"ranks on served steps), most in a step {self.span_clamp_max}"
+        )
+
     def judge(
         self, step: int, phase: str, req_ids, window: int, judged, refusals=()
     ) -> None:
@@ -1277,6 +1303,19 @@ class StepWatch:
                             f"({', '.join(named)}): the step's device fill met a "
                             "table limit on a step the engine let enter; the program "
                             "is disarmed for the rest of the run"
+                        )
+                if self.span_clamp is not None:
+                    lane = self.span_clamp
+                    clamped = int(words[lane])
+                    lines[-1] += f"; span-clamp lane {lane} = {clamped}"
+                    if clamped:
+                        self.add_span_clamp(clamped)
+                        lines.append(
+                            f"SPAN CLAMP {phase} step {step}: meta[{lane}] = "
+                            f"{clamped} requests x QSA layers on this rank had landed "
+                            "slots past the span table (those slots left out); "
+                            f"{len(req_ids)} live requests, {live} live rows; "
+                            "counted, not refused"
                         )
                 if self.timeout_lane is not None:
                     self.last_timeout = int(words[self.timeout_lane])
