@@ -41,14 +41,11 @@ def test_fp8_config_accepts_default_store_dtype():
     assert config.store_dtype is None
 
 
-def test_fp8_config_rejects_store_dtype():
-    with pytest.raises(NotImplementedError, match="store_dtype"):
-        VllmFp8Config.from_config(
-            {
-                "activation_scheme": "dynamic",
-                "store_dtype": "mxfp4",
-            }
-        )
+def test_fp8_config_rejects_store_dtype_other_than_mxfp4():
+    config = {"activation_scheme": "dynamic", "store_dtype": "mxfp4"}
+    assert VllmFp8Config.from_config(config).store_dtype == "mxfp4"
+    with pytest.raises(NotImplementedError, match="store_dtype='nvfp4'"):
+        VllmFp8Config.from_config({**config, "store_dtype": "nvfp4"})
 
 
 @pytest.mark.parametrize(

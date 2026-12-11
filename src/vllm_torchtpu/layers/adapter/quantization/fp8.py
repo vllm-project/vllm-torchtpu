@@ -111,6 +111,7 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantLinearConfig,
     should_quantize_on_load,
 )
+from vllm_torchtpu.layers.adapter.quantization.mxfp4 import VllmSplitMxfp4MoEMethod
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
     OnlineFp8Policy,
     map_online_fp8,
@@ -709,9 +710,10 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
         weight_block_size: list[int] | None = None,
         store_dtype: str | None = None,
     ) -> None:
-        if store_dtype is not None:
+        if store_dtype not in (None, "mxfp4"):
             raise NotImplementedError(
-                "FP8 store_dtype is not supported by the TPU quantization path"
+                f"FP8 store_dtype={store_dtype!r} is not supported by the TPU "
+                "quantization path"
             )
         # vLLM v0.31 rejects online quantization in `Fp8Config` and moved it to
         # the `fp8_per_tensor` shorthand. The TPU path still quantizes BF16
@@ -775,6 +777,9 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
 
                 return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
             moe_config = self.get_moe_config(layer)
+            if self.store_dtype == "mxfp4":
+                # The routed experts are stored as split MXFP4 (MiMo-V2).
+                return VllmSplitMxfp4MoEMethod(moe_config)
             return VllmFp8MoEMethodTPU(self, moe_config)
 
         if isinstance(layer, LinearBase):
