@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MKB microbench: served decode-layer sequence vs MKB stages, on one tpu7x 2x2x1 (8 TensorCores, TP8 mesh).
+
+Per T and per arm (a case of mkb/tools/cases.py: built-in name or plug-in spec, see cases.resolve):
+- device_us: slope of `chain` (reps dependent calls in one jit, fori_loop): (t(R) - t(1)) / (R - 1), median
+  walls; no launch / host cost. With --prof also the per-call device time from a profiler trace (XLA module
+  time / R) and the per-kernel breakdown (summed op time per call, by op name).
+- host_us: time to dispatch one `one` call (no block), median of --iters back-to-back dispatches.
+- wall_us: one blocking `one` call (launch + device + sync), median.
+- checksum: sha1 of the compare outputs of the first call from the initial operands; --pairs a:b compares
+  arm a and b bitwise (count of differing elements per output).
+Operands are shared across arms of a T by name (cases.Pool): ka_seq and ka_loop see the same weights, and
+ka_loop's stacks are built from them.
+
+    PYTHONPATH=src python -m vllm_torchtpu.kernels.experimental.mkb.tools.mb --tokens 8,16,24 \\
+        --arms served_layer1,served_layer,ka_seq,ka_loop --pairs ka_seq:ka_loop --prof
+    --smoke: 2 CPU devices in Pallas interpret mode, small shapes (harness check, no timing meaning).
+"""
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics
+import sys
+import time
+
+
+def _parse(argv):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--tokens", default="8,16,24")
+    p.add_argument("--arms", default="served_layer1,served_layer,ka_seq,ka_loop")
+    p.add_argument("--pairs", default="ka_seq:ka_loop", help="a:b,... bitwise comparisons of arm outputs")
+    p.add_argument("--set", action="append", default=[], help="Cfg override k=v (layers=28, ctx=a:b, seed=0)")
+    p.add_argument("--reps", type=int, default=8, help="chained calls for the device slope")
+    p.add_argument("--iters", type=int, default=20)
+    p.add_argument("--prof", action="store_true", help="profiler device time + per-kernel breakdown")
+    p.add_argument("--smoke", action="store_true")
+    p.add_argument("--json", default="")
+    return p.parse_args(argv)
+
+
+def _cfg(a):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import aot_sweep, cases
+    ov = aot_sweep._parse_set(a.set)
+    return cases.smoke(**ov) if a.smoke else cases.served(**ov)
+
+
+def _devices(n):
+    """n devices, DCP pairs (r, r ^ 1) on one chip: sorted by chip coords, then core."""
+    import jax
+    devs = jax.devices()
+    if devs[0].platform == "tpu":
+        devs = sorted(devs, key=lambda d: (tuple(getattr(d, "coords", ())), getattr(d, "core_on_chip", 0), d.id))
+    return devs[:n]
+
+
+def _median_wall(f, n):
+    ts = []
+    for _ in range(n):
+        t0 = time.perf_counter()
+        f()
+        ts.append(time.perf_counter() - t0)
+    return statistics.median(ts)
+
+
+def _digest(arrs):
+    import numpy as np
+    h = hashlib.sha1()
+    for x in arrs:
+        h.update(np.ascontiguousarray(np.asarray(x)).view(np.uint8).tobytes())
+    return h.hexdigest()[:16]
+
+
+def _bits(x):
+    import numpy as np
+    x = np.asarray(x)
+    return x.view({1: np.uint8, 2: np.uint16, 4: np.uint32, 8: np.uint64}[x.dtype.itemsize])
+
+
+def _prof(chain, args, reps_arr, tag):
+    """Per-call device time and per-op breakdown of chain(reps) from a profiler trace (TPU:0)."""
+    import jax
+    import numpy as np
+    d = f"/tmp/mkb_prof/{tag}"
+    shutil.rmtree(d, ignore_errors=True)
+    jax.profiler.start_trace(d)
+    out = chain(reps_arr, *args)
+    jax.block_until_ready(out)
+    jax.profiler.stop_trace()
+    files = glob.glob(f"{d}/**/*.xplane.pb", recursive=True)
+    if not files:
+        return {"prof_err": "no xplane"}, out
+    from xprof import profile_data
+    pd = profile_data.ProfileData.from_serialized_xspace(open(files[0], "rb").read())
+    ops, mods = {}, []
+    for plane in pd.planes:
+        if not plane.name.startswith("/device:TPU:0") or "SparseCore" in plane.name:
+            continue
+        for ln in plane.lines:
+            if ln.name == "XLA Ops":
+                for e in ln.events:
+                    k = re.sub(r"[.\d]+$", "", e.name)
+                    ops[k] = ops.get(k, 0.0) + e.duration_ns / 1e3
+            elif ln.name == "XLA Modules":
+                mods += [e.duration_ns / 1e3 for e in ln.events]
+        break
+    r = int(np.asarray(reps_arr)[0])
+    top = sorted(ops.items(), key=lambda kv: -kv[1])[:14]
+    return {"prof_device_us": round(max(mods) / r, 1) if mods else None,
+            "prof_ops_us": {k: round(v / r, 1) for k, v in top}}, out
+
+
+def run_arm(spec, t, cfg, mesh, pool, a):
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases, harness
+
+    case = cases.resolve(spec)(t, cfg)
+    rec = dict(arm=spec, case=case.name, t=t, operands=len(case.operands))
+    t0 = time.perf_counter()
+    args = pool.args(case)
+    jax.block_until_ready(args)
+    rec["init_s"] = round(time.perf_counter() - t0, 1)
+    one, chain, outs, chained = harness.programs(case, mesh)
+    names = case.names()
+    out_pos = {k: i for i, k in enumerate(outs)}
+    carry_back = [(out_pos[k], names.index(v)) for k, v in case.carry.items()]
+    t0 = time.perf_counter()
+    first = one(*args)
+    jax.block_until_ready(first)
+    rec["compile_one_s"] = round(time.perf_counter() - t0, 1)
+    cmp = {k: np.asarray(first[out_pos[k]]) for k in case.compare}
+    rec["checksum"] = _digest([cmp[k] for k in case.compare])
+
+    def feed(res):  # donated / carried operands take this call's outputs
+        for i, j in carry_back:
+            args[j] = res[i]
+
+    feed(first)
+    if cfg.interpret:  # smoke: one more call through the chain, no timing
+        r1 = jnp.ones((1,), jnp.int32)
+        res = chain(r1, *args)
+        jax.block_until_ready(res)
+        rec["chain_ok"] = True
+        return rec, cmp
+
+    # wall: blocking single calls
+    def call_block():
+        r = one(*args)
+        jax.block_until_ready(r)
+        feed(r)
+    call_block()
+    rec["wall_us"] = round(_median_wall(call_block, a.iters) * 1e6, 1)
+
+    # host: dispatch time of back-to-back calls
+    hs = []
+    for _ in range(a.iters):
+        t1 = time.perf_counter()
+        r = one(*args)
+        hs.append(time.perf_counter() - t1)
+        feed(r)
+    jax.block_until_ready(r)
+    rec["host_us"] = round(statistics.median(hs) * 1e6, 1)
+
+    # device: chain slope
+    def run_chain(reps):
+        ra = jax.device_put(jnp.full((1,), reps, jnp.int32))
+
+        def go():
+            res = chain(ra, *args)
+            jax.block_until_ready(res)
+            for j, i in enumerate(chained):
+                args[i] = res[j]
+        return go
+    t0 = time.perf_counter()
+    run_chain(1)()
+    rec["compile_chain_s"] = round(time.perf_counter() - t0, 1)
+    run_chain(a.reps)()
+    w1 = _median_wall(run_chain(1), max(5, a.iters // 2))
+    wr = _median_wall(run_chain(a.reps), max(5, a.iters // 2))
+    rec["chain1_us"] = round(w1 * 1e6, 1)
+    rec["device_us"] = round((wr - w1) / (a.reps - 1) * 1e6, 1)
+    layers = case.meta.get("layers")
+    if layers:
+        rec["layers"] = layers
+        rec["device_us_per_layer"] = round(rec["device_us"] / layers, 2)
+    if a.prof:
+        try:
+            p, res = _prof(chain, args, jax.device_put(jnp.full((1,), a.reps, jnp.int32)), f"{case.name}_T{t}")
+            for j, i in enumerate(chained):
+                args[i] = res[j]
+            rec.update(p)
+        except Exception as e:  # noqa: BLE001
+            rec["prof_err"] = repr(e)[:300]
+    del args
+    return rec, cmp
+
+
+def main(argv=None):
+    a = _parse(argv)
+    if a.smoke:
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+        os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=8"
+    import jax
+    import numpy as np
+    from jax.sharding import Mesh
+    from vllm_torchtpu.kernels.experimental.mkb.tools import harness
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse
+
+    msa_attention_lse.configure_max_free(0.0, enabled=True, mxu_mask=True)  # served MSA_MAX_FREE + MXU_MASK
+    cfg = _cfg(a)
+    if cfg.shared_cn:
+        from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+        mk.SHARED_CN = cfg.shared_cn
+        mk._build.cache_clear()
+    devs = _devices(cfg.n)
+    mesh = Mesh(np.array(devs), ("x",))
+    print(json.dumps({"devices": [(d.id, tuple(getattr(d, "coords", ())), getattr(d, "core_on_chip", None))
+                                  for d in devs], "jax": jax.__version__, "cfg": str(cfg)}), flush=True)
+    arms = [x for x in a.arms.split(",") if x]
+    pairs = [tuple(p.split(":")) for p in a.pairs.split(",") if p]
+    results = []
+    for t in [int(x) for x in a.tokens.split(",") if x]:
+        pool = harness.Pool(mesh, cfg.seed)
+        cmps = {}
+        for arm in arms:
+            try:
+                rec, cmp = run_arm(arm, t, cfg, mesh, pool, a)
+                cmps[arm] = cmp
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                rec = dict(arm=arm, t=t, err=repr(e)[:1500])
+            results.append(rec)
+            print("MB", json.dumps(rec), flush=True)
+        for x, y in pairs:
+            if x in cmps and y in cmps:
+                nd = {k: int((_bits(cmps[x][k]) != _bits(cmps[y][k])).sum()) for k in cmps[x] if k in cmps[y]}
+                rec = dict(pair=f"{x}:{y}", t=t, bitwise=all(v == 0 for v in nd.values()), ndiff=nd)
+                results.append(rec)
+                print("MB", json.dumps(rec), flush=True)
+        pool.clear()
+        del pool
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump(results, f, indent=1)
+    print("MB_DONE", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

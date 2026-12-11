@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Programs of a bench Case (cases.py): `one` = a single call, `chain` = `reps` dependent calls in one jit
+(fori_loop with a traced trip count, so one executable serves every reps), plus operand construction for
+the AOT sweep (ShapeDtypeStructs) and the microbench (device arrays, shared across cases by name)."""
+
+import zlib
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu.kernels.experimental.mkb.tools.cases import Case
+
+
+def specs(case: Case):
+    return [P("x") if o.sharded else P() for o in case.operands]
+
+
+def global_shape(case: Case, o):
+    """Sharded operands are the n per-rank blocks concatenated on axis 0 (no leading rank dim: a [1, ...]
+    per-rank view relayouts XLA-consumed weights, e.g. a copy of the o_proj weight per call)."""
+    return (case.cfg.n * o.shape[0], *o.shape[1:]) if o.sharded else tuple(o.shape)
+
+
+def _outputs(case):
+    return list(dict.fromkeys([*case.outputs, *case.compare]))
+
+
+def _call(case, arrs):
+    """Per rank: the case fn on the operand dict."""
+    return case.fn({o.name: a for o, a in zip(case.operands, arrs)})
+
+
+def _link_index(case):
+    """Cases without a carry chain through their first sharded float operand (+ out * 0), so the chained calls
+    stay dependent (no loop-invariant hoisting)."""
+    for i, o in enumerate(case.operands):
+        if o.sharded and jnp.issubdtype(o.dtype, jnp.floating) and o.init is not None:
+            return i
+    return None
+
+
+def programs(case: Case, mesh, *, donate=True):
+    """(one, chain). one(*arrs) -> tuple of outputs (per rank, P("x")); chain(reps, *arrs) -> tuple of the
+    carried operands after reps calls (reps: i32 scalar)."""
+    names = case.names()
+    sp = specs(case)
+    outs = _outputs(case)
+    carry_idx = [(k, names.index(v)) for k, v in case.carry.items()]
+    donate_idx = tuple(i for i, o in enumerate(case.operands) if o.donate) if donate else ()
+    link = None if carry_idx else _link_index(case)
+
+    def one_body(*arrs):
+        r = _call(case, arrs)
+        return tuple(r[k] for k in outs)
+
+    one = jax.jit(jax.shard_map(one_body, mesh=mesh, in_specs=tuple(sp), out_specs=(P("x"),) * len(outs),
+                                check_vma=False), donate_argnums=donate_idx)
+
+    chained = [i for _, i in carry_idx] if carry_idx else [link]
+
+    def chain_body(reps, *arrs):
+        arrs = list(arrs)
+
+        def body(_, cur):
+            a = list(arrs)
+            for j, i in enumerate(chained):
+                a[i] = cur[j]
+            r = _call(case, a)
+            if carry_idx:
+                new = {i: r[k] for k, i in carry_idx}
+                return tuple(new[i] for i in chained)
+            first = r[outs[0]].reshape(-1)[0]
+            x = cur[0]
+            return (x + (first * 0).astype(x.dtype),)
+
+        res = lax.fori_loop(0, reps[0], body, tuple(arrs[i] for i in chained))
+        return tuple(res)
+
+    chain = jax.jit(jax.shard_map(chain_body, mesh=mesh, in_specs=(P(),) + tuple(sp),
+                                  out_specs=tuple(sp[i] for i in chained), check_vma=False),
+                    donate_argnums=tuple(i + 1 for i in donate_idx))
+    return one, chain, outs, chained
+
+
+def abstract_args(case: Case, mesh):
+    return [jax.ShapeDtypeStruct(global_shape(case, o), o.dtype, sharding=NamedSharding(mesh, s))
+            for o, s in zip(case.operands, specs(case))]
+
+
+def _key(seed, name):
+    return jax.random.fold_in(jax.random.PRNGKey(seed), zlib.crc32(name.encode()) & 0x7FFFFFFF)
+
+
+class Pool:
+    """Device arrays by (name, global shape, dtype), shared by the cases of one T (the per-layer weights of
+    served_layer / ka_seq are the same arrays; a stack is built from them, so its layers are bitwise equal)."""
+
+    def __init__(self, mesh, seed=0):
+        self.mesh, self.seed, self.arrays = mesh, seed, {}
+
+    def get(self, case: Case, o):
+        shp = global_shape(case, o)
+        key = (o.name, shp, jnp.dtype(o.dtype).name)
+        if key in self.arrays:
+            return self.arrays[key]
+        sh = NamedSharding(self.mesh, P("x") if o.sharded else P())
+        if o.stack:
+            parts = [self.get(case, x) for x in o.stack]
+            n = case.cfg.n
+
+            def stk(*xs):
+                if not o.sharded:
+                    return jnp.stack(xs)
+                y = jnp.stack([x.reshape(n, -1, *x.shape[1:]) for x in xs], axis=1)  # [n, L, s0, ...]
+                return y.reshape(-1, *y.shape[3:])
+            arr = jax.jit(stk, out_shardings=sh)(*parts)
+        elif isinstance(o.init, np.ndarray):
+            v = o.init
+            if o.sharded:  # one rank's block for every rank, or [n, *shape]
+                v = np.broadcast_to(v, (case.cfg.n, *o.shape)).reshape(shp)
+            arr = jax.device_put(jnp.asarray(v).astype(o.dtype), sh)
+        else:
+            init = o.init
+            arr = jax.jit(lambda k: init(k, shp, o.dtype), out_shardings=sh)(_key(self.seed, o.name))
+        self.arrays[key] = arr
+        return arr
+
+    def args(self, case: Case):
+        """The case's operands; donated ones as fresh copies (the pool keeps its own)."""
+        out = []
+        for o in case.operands:
+            a = self.get(case, o)
+            out.append(jnp.copy(a) if o.donate else a)
+        return out
+
+    def clear(self):
+        self.arrays.clear()
