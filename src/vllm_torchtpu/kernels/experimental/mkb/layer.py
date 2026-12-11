@@ -61,7 +61,7 @@ class LayerGeom:
     pages_per_seq: int = 4096
     max_runs: int = 16
     e: int = 128           # routed experts
-    is2: int = 384         # shared expert gate|up width per rank
+    is2: int = 768         # shared expert gate|up scale width per rank (2 * is_)
     # Indexer q rows: True = f32 of the bf16-rounded rotation (rotate_rows); False = the f32 rotation without the
     # bf16 rounding, as XLA:TPU computes the served pad(rotate_queries(index_q).astype(f32)) when its excess-precision
     # simplification drops the f32 -> bf16 -> f32 convert pair (mkb_bitwise.md).
@@ -254,6 +254,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
               if "ka" not in probe:
                 stage.run(ka_parts.kern, ops, [qkv_c, res_n], ka_parts.scratch, lead=(None, None))
             res_v[...] = res_n[...]
+            if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
+                for c in shared_cp[3:5]:
+                    c.wait()
         cp(qkv_c, qkv_out)
         cp(res_v, res_out)
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
