@@ -545,7 +545,8 @@ def _window_kernel(
     written, as by the plain kernel.
 
     Every subcore copies its share of the window's 64-row pieces into its
-    SparseCore's Spmem (through its fill buffer), then the subcores meet once.
+    SparseCore's Spmem (direct DMAs, all in flight), then the subcores meet
+    once.
     The fill walks the owner's atoms with `WINDOW_BUFFERS` in flight; each
     16-slot stream reads HBM or Spmem by its list entry, or nothing. Spmem
     reads signal their own semaphores: an HBM read and a Spmem read in flight
@@ -640,9 +641,7 @@ def _window_kernel(
         block = (
             owner + lax.shift_right_logical(atom, batch_shift) * num_owners
         ) * atoms_per_batch + (atom & last_atom)
-        nope_src = (
-            nope_out_vmem_ref.at[slot] if narrow_nope else nope_vmem_ref.at[slot]
-        )
+        nope_src = nope_out_vmem_ref.at[slot] if narrow_nope else nope_vmem_ref.at[slot]
         return (
             pltpu.make_async_copy(
                 nope_src,
@@ -703,6 +702,7 @@ def _window_kernel(
             piece_vmem_ref.at[pl.ds(0, WINDOW_PIECES)],
         )
         pieces = WINDOW_PIECES // num_subcores
+        copies = []
         for j in range(pieces):
             piece = subcore * pieces + j
             start = pl.multiple_of(
@@ -712,14 +712,23 @@ def _window_kernel(
                 pl.multiple_of(piece * WINDOW_PIECE_ROWS, WINDOW_PIECE_ROWS),
                 WINDOW_PIECE_ROWS,
             )
-            pltpu.sync_copy(
-                nope_hbm_ref.at[pl.ds(start, WINDOW_PIECE_ROWS)], nope_vmem_ref.at[0]
-            )
-            pltpu.sync_copy(
-                rope_hbm_ref.at[pl.ds(start, WINDOW_PIECE_ROWS)], rope_vmem_ref.at[0]
-            )
-            pltpu.sync_copy(nope_vmem_ref.at[0], spmem_nope_ref.at[window_rows])
-            pltpu.sync_copy(rope_vmem_ref.at[0], spmem_rope_ref.at[window_rows])
+            # Straight from HBM into Spmem, every piece in flight at once; the
+            # fill's semaphores are idle until the barrier.
+            for src, dst in (
+                (nope_hbm_ref, spmem_nope_ref),
+                (rope_hbm_ref, spmem_rope_ref),
+            ):
+                copies.append(
+                    pltpu.make_async_copy(
+                        src.at[pl.ds(start, WINDOW_PIECE_ROWS)],
+                        dst.at[window_rows],
+                        hbm_sem_ref.at[0],
+                    )
+                )
+        for cp in copies:
+            cp.start()
+        for cp in copies:
+            cp.wait()
         plsc.subcore_barrier()
 
     def zero_buffers():
