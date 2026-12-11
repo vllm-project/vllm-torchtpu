@@ -22,6 +22,7 @@ import torch
 from torch import Tensor
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
+    ROPE_COMPANION_DIVISOR,
     ROPE_WORDS,
     ROW_BYTES,
     ROW_WORDS,
@@ -32,7 +33,6 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
     swa_window_op,
 )
 from vllm_torchtpu.layers.adapter.dsv41_kv_cache import (
-    ROPE_COMPANION_DIVISOR,
     DsV41CacheLayer,
     RawCachePool,
 )

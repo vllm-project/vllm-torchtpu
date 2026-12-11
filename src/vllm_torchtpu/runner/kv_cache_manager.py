@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import math
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, cast
@@ -93,6 +94,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
 )
+from vllm_torchtpu.layers.adapter.dsv41_kv_cache import is_cache_for_ds_v41
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
@@ -101,10 +103,6 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
-from vllm_torchtpu.runner.kv_cache_dsv41 import (
-    DsV41KVCacheAllocator,
-    is_cache_for_ds_v41,
-)
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -355,9 +353,15 @@ class KVCacheManager:
         # owns the KV cache spec and allocation.
         self.model_adapter: ModelAdapter | None = None
         self.ds_v4 = DsV4KVCacheAllocator(runner)
-        self.ds_v41 = DsV41KVCacheAllocator(runner)
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
+
+    @functools.cached_property
+    def ds_v41(self):
+        # Lazy-import so non-DSv4.1 models do not eagerly load DSv4.1 Pallas kernels.
+        from vllm_torchtpu.runner.kv_cache_dsv41 import DsV41KVCacheAllocator
+
+        return DsV41KVCacheAllocator(self.runner)
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
