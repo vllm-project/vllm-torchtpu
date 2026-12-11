@@ -150,8 +150,9 @@ _GMM_FP8_MOE_SCHEDULE = GmmFp8MoeSchedule()
 
 def set_gmm_fp8_moe_schedule(*, rhs_stream: bool, tuned_fp8_moe: bool) -> None:
     """Set the grouped matmul schedule for the MoE ops built from then on:
-    hand-streamed whole-expert rhs slabs (``rhs_stream``) and the tuned FP8
-    MoE tiles with the rhs-scale hoist (``tuned_fp8_moe``)."""
+    whole-expert rhs slabs streamed through emit_pipeline's look-ahead
+    buffers, the first slab's copy started by hand (``rhs_stream``), and the
+    tuned FP8 MoE tiles with the rhs-scale hoist (``tuned_fp8_moe``)."""
     global _GMM_FP8_MOE_SCHEDULE
     _GMM_FP8_MOE_SCHEDULE = GmmFp8MoeSchedule(bool(rhs_stream), bool(tuned_fp8_moe))
 

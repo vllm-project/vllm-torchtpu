@@ -25,6 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax import export
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.megablox import gmm_v2 as gmm_v2_module
@@ -467,15 +468,16 @@ def test_gmm_v2_int4_packed_matches_reference():
     _assert_allclose(actual, expected, atol=3e-1, rtol=3e-1)
 
 
-# The Qwen3.5 FP8 MoE paths behind gmm_v2's static rhs_stream (hand-streamed
-# whole-expert rhs slabs) and tuned_fp8_moe (tuned tiles and the rhs-scale
-# hoist). Both are off by default; the fused MoE op passes them when a model
-# rule sets its schedule (fused_moe_gmm.set_gmm_fp8_moe_schedule).
+# The Qwen3.5 FP8 MoE paths behind gmm_v2's static rhs_stream (whole-expert
+# rhs slabs through emit_pipeline's look-ahead buffers, the first slab's copy
+# started by hand) and tuned_fp8_moe (tuned tiles and the rhs-scale hoist).
+# Both are off by default; the fused MoE op passes them when a model rule sets
+# its schedule (fused_moe_gmm.set_gmm_fp8_moe_schedule).
 _FP8_MOE_K, _FP8_MOE_N = 1024, 4096  # GMM2: the down projection, one k tile
 # (lhs groups, weight slots, group offset, group sizes). "spread": local groups
 # 4..11 of 16, four of them non-empty with empty groups between and after,
 # and rows of non-local groups on both sides. "single": one non-empty local
-# group, so the stream has one run. "slots": the weights hold two more slots
+# group, so the stream has one slab. "slots": the weights hold two more slots
 # than group_sizes lists (a copy-slot layer); the kernel must not read them.
 # "tail" and "tail_empty": at offset 4 the 8 weight slots outnumber the 4 lhs
 # groups left, and the trailing local groups (all of them in "tail_empty") are
@@ -628,8 +630,6 @@ def test_the_fp8_moe_paths_lower_for_tpu7x(rhs_stream, tuned, layout):
     """Each schedule lowers to a TPU7x kernel on the host, the streamed
     path's look-ahead buffers with their prefilled first slot included; the
     device tests below check what the kernels compute."""
-    from jax import export
-
     _, slots, _, sizes = _FP8_MOE_LAYOUTS[layout]
     lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, sizes, as_arrays=False)
 

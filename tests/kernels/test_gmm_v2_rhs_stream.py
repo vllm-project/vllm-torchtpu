@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The grouped matmul's hand-streamed whole-expert rhs slabs are off unless
-the caller passes gmm_v2's rhs_stream, and then cover only whole-expert tiles
-of non-fused projections with more than one weight group and without bias or
-packed weights."""
+"""The grouped matmul's rhs stream (whole-expert rhs slabs through
+emit_pipeline's look-ahead buffers, the first slab's copy started by hand) is
+off unless the caller passes gmm_v2's rhs_stream, and then covers only
+whole-expert tiles of non-fused projections with more than one weight group
+and without bias or packed weights."""
 
 import inspect
 from types import SimpleNamespace
