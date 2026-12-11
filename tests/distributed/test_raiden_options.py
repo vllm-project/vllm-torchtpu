@@ -23,12 +23,12 @@ import os
 import subprocess
 import sys
 
+_TC = "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
 _HEAVY = (
-    "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+    _TC,
     "vllm_torchtpu.runner.tpu_runner",
     "vllm_torchtpu.offload.raiden_connector",
 )
-_TC = "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
 
 # Runs in a fresh interpreter: imports the check, runs it on a prefill leg's
 # multi-connector (an offloading child, a TPURaidenConnector child with
