@@ -112,7 +112,7 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype)[0]
     geom = ly.LayerGeom(t=t, h=h, nq_heads=cases.HQ, d=cases.D, rotary=ops["cos_sin"].shape[1], nq=nq,
                         q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=plan.max_runs,
-                        iq_round=iq_round)
+                        iq_round=iq_round, e=cfg.e, is2=2 * cfg.is_)
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
                           interpret=interpret, me=me, debug=debug, probe=_probe(cfg))
