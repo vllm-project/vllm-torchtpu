@@ -549,6 +549,7 @@ def prepare_routed_gmm_inputs(
                 _single_sort_permutation(sort_keys, topk, flat_bits)
             )
         else:
+            # pyrefly: ignore[bad-argument-type]
             argsort_revert_indices = jnp.argsort(sorted_indices)
         topk_indices_for_count = jnp.where(valid_mask, topk_indices_flat, 0)
         group_sizes_local = jax.nn.one_hot(
@@ -633,6 +634,7 @@ def prepare_routed_gmm_inputs(
         token_indices_sorted,
     )
     if with_valid_count:
+        # pyrefly: ignore[bad-return]
         return out + (sorted_valid_count,)
     return out
 
@@ -1177,7 +1179,9 @@ def fused_moe_func(
             shared_act.astype(jnp.bfloat16),
             # TPU_MOE_TC_COMBINE_V2: cast where it is consumed (the TensorCore
             # combine converts an fp8 weight in VMEM, once per call).
+            # pyrefly: ignore[missing-attribute]
             shared_w if _TC_COMBINE_V2 else shared_w.astype(jnp.bfloat16),
+            # pyrefly: ignore[missing-attribute]
             shared_scale.astype(jnp.bfloat16).reshape(1, -1),
             float(shared_routed_scale),
         )
@@ -1367,6 +1371,7 @@ def fused_moe_func(
             combine_experts or w1.shape[0],
             x.dtype,
             shared[0].shape[1],
+            # pyrefly: ignore[missing-attribute]
             shared[1].dtype,
             use_ep=use_ep,
             use_sparse_core=use_sparse_core,

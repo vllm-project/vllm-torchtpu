@@ -1488,6 +1488,7 @@ def forward_with_dcp(
     # The block's K/V as the cache would hold them (quantized), own KV head.
     if kv_cache.dtype != key.dtype and k_scale is not None:
         key = (key.float() / k_scale).to(kv_cache.dtype).float() * k_scale
+        # pyrefly: ignore[unsupported-operation]
         value = (value.float() / v_scale).to(kv_cache.dtype).float() * v_scale
     return ops["block"](
         query,
@@ -1658,6 +1659,7 @@ def _pair_merge_block_op(
             key,
             value,
             seq_lens,
+            # pyrefly: ignore[bad-argument-type]
             None,
             max_query_len=max_query_len,
             sm_scale=sm_scale,
@@ -1823,7 +1825,9 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
         if getattr(getattr(m, "impl", None), "sharded_draft_dcp", None) is not None
     ]
     tp = get_tp_group()
+    # pyrefly: ignore[missing-attribute]
     groups = {id(m.impl.sharded_draft_dcp["head_group"]) for m in layers}
+    # pyrefly: ignore[missing-attribute]
     head_group = layers[0].impl.sharded_draft_dcp["head_group"] if layers else None
     armed = pallas_all_reduce.armed_for(tp.ranks)
     refusal = None
@@ -1837,10 +1841,12 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
     # pyrefly: ignore[missing-attribute]
     mine = None if refusal else tuple(int(r) for r in head_group.ranks)
     torch.distributed.all_gather_object(seen, (refusal, mine), group=tp.cpu_group)
+    # pyrefly: ignore[not-iterable]
     refusals = {r for r, _ in seen if r}
     if refusals:
         logger.info("DCP draft pair merge not armed: %s", sorted(refusals))
         return 0
+    # pyrefly: ignore[not-iterable]
     perm = _pair_perm([g for _, g in seen], tp.ranks)
     index = {int(g): i for i, g in enumerate(tp.ranks)}
     me = int(tp.rank_in_group)
@@ -1849,10 +1855,12 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
     device = layers[0].draft_dcp_rank.device
     # pyrefly: ignore[missing-attribute]
     meta = torch.tensor([[peer, int(head_group.rank_in_group)]], dtype=torch.int32)
+    # pyrefly: ignore[no-matching-overload]
     meta = meta.to(device)
     # pyrefly: ignore[missing-attribute]
     op = _pair_merge_op(armed.mesh, perm)
     impl = layers[0].impl
+    # pyrefly: ignore[missing-attribute]
     shape = (impl.num_heads * 2, impl.head_size)
     # A decode block on the kernel, and one past its cap on the permute.
     over = pair_lse_merge.MAX_BYTES // (shape[0] * shape[1] * 2) + 8
@@ -1865,10 +1873,12 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
     # pyrefly: ignore[missing-attribute]
     block_ops = _arm_pair_merge_block(layers, armed.mesh, perm, op, meta, shape, tp)
     for layer in layers:
+        # pyrefly: ignore[missing-attribute]
         ops = dict(layer.impl.sharded_draft_dcp["ops"], pair_merge=op)
         key = _block_key(layer)
         if key in block_ops:
             ops["pair_merge_block"] = block_ops[key]
+        # pyrefly: ignore[missing-attribute]
         layer.impl.sharded_draft_dcp["ops"] = ops
         layer.register_buffer("draft_pair_meta", meta, persistent=False)
     logger.info(

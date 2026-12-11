@@ -1034,6 +1034,7 @@ def _exchange_pages(
         recv_sc = jax.lax.all_gather(
             recv_sc, axis, axis_index_groups=groups, tiled=True
         )
+    # pyrefly: ignore[missing-attribute]
     recv = recv.reshape(num_pages * dcp, rows, packing, head_width)
     recv_sc = recv_sc.reshape(num_pages * dcp, 2, recv_sc.shape[-1])
     recv_sc = jnp.pad(recv_sc, ((0, 0), (0, msa_fp4.SCALE_ROWS - 2), (0, 0)))
@@ -1507,6 +1508,7 @@ def _head_parallel_attend(
                 head_width=head_width,
                 direct=exchange_direct(replicas),
                 interpret=interpret,
+                # pyrefly: ignore[bad-argument-type]
                 **sc_kw,
             )
             + keep
@@ -1681,6 +1683,7 @@ def attend_and_merge(
     def decode_prefix(out):
         # The runner orders decodes ahead of prefills: the decode rows are
         # then the step's first rows, one in-place update of `rows` rows.
+        # pyrefly: ignore[bad-argument-type]
         head = jnp.where((p < num_decode)[:, None, None], dcp_out, out[:rows])
         return jax.lax.dynamic_update_slice_in_dim(out, head, 0, 0)
 
@@ -1739,6 +1742,7 @@ def attend_and_merge_indexed(
         q,
         kv_cache,
         scale_cache,
+        # pyrefly: ignore[bad-argument-type]
         None,
         seq_lens,
         block_tables,

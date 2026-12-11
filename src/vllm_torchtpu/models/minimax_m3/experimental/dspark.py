@@ -111,6 +111,7 @@ def configure_dspark_draft(speculative_config: "SpeculativeConfig") -> None:
     dflash_config = dict(getattr(hf_config, "dflash_config", None) or {})
     # The query block attends to itself bidirectionally.
     dflash_config.setdefault("causal", False)
+    # pyrefly: ignore[read-only]
     hf_config.model_type = _MODEL_TYPE
     hf_config.architectures = [ARCHITECTURE]
     hf_config.dflash_config = dflash_config
@@ -163,7 +164,9 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
             quant_config=quant_config,
             prefix=prefix,
         )
+        # pyrefly: ignore[bad-assignment]
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        # pyrefly: ignore[bad-assignment]
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
 
@@ -182,6 +185,7 @@ class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
         if not getattr(config, "dspark_use_dense_ffn", False):
             raise NotImplementedError("MiniMax DSpark supports dense FFN drafts only.")
         self.hidden_size = config.hidden_size
+        # pyrefly: ignore[bad-argument-type]
         sliding_window, causal = _resolve_layer_attention(config, layer_idx)
         self.self_attn = MiniMaxM3DSparkAttention(
             config,
@@ -191,6 +195,7 @@ class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
         )
+        # pyrefly: ignore[bad-assignment]
         self.mlp = MiniMaxM3MLP(
             config,
             config.dspark_ffn_hidden_size,
@@ -198,7 +203,9 @@ class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
             prefix=f"{prefix}.mlp",
         )
         hidden_size, eps = config.hidden_size, config.rms_norm_eps
+        # pyrefly: ignore[bad-assignment]
         self.input_layernorm = GemmaRMSNorm(hidden_size, eps=eps)
+        # pyrefly: ignore[bad-assignment]
         self.post_attention_layernorm = GemmaRMSNorm(hidden_size, eps=eps)
 
 
@@ -215,6 +222,7 @@ def _flipped_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | Non
     # A quantized weight keeps a separate scale (e.g. the fp8 method).
     if hasattr(linear, "weight_scale") or linear.weight.dtype != dtype:
         return None
+    # pyrefly: ignore[bad-return]
     return linear.weight
 
 
@@ -237,8 +245,10 @@ def _context_kv(attn: nn.Module, context: torch.Tensor):
     """A draft layer's K and V of the context tokens. Only the qkv_proj's K/V
     columns when its weight is a plain matrix: the Q columns would be
     discarded (1024 of this rank's 1280 for MiniMax-M3's draft at TP8)."""
+    # pyrefly: ignore[bad-argument-type]
     weight = _flipped_weight(attn.qkv_proj, context.dtype)
     if weight is None:
+        # pyrefly: ignore[not-callable]
         qkv, _ = attn.qkv_proj(context)
         kv = qkv[:, attn.q_size :]
     else:
@@ -260,7 +270,9 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
         )
         hidden_size, eps = self.config.hidden_size, self.config.rms_norm_eps
+        # pyrefly: ignore[bad-assignment]
         self.hidden_norm = GemmaRMSNorm(hidden_size, eps=eps)
+        # pyrefly: ignore[bad-assignment]
         self.norm = GemmaRMSNorm(hidden_size, eps=eps)
         # One write op for every layer's sharded context K/V
         # (`cp_draft_attention.write_layers_op`), set by `prepare_draft_kv_write`.
@@ -279,6 +291,7 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             return
         configs = set()
         for layer in self.layers:
+            # pyrefly: ignore[missing-attribute]
             impl = layer.self_attn.attn.impl
             cfg = getattr(impl, "sharded_draft_dcp", None)
             if cfg is None or getattr(impl, "num_kv_heads", None) != 1:
@@ -311,9 +324,11 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             weights = []
             for layer in self.layers:
                 attn = layer.self_attn
+                # pyrefly: ignore[missing-attribute]
                 weight = _flipped_weight(attn.qkv_proj, torch.bfloat16)
                 if weight is None:
                     return
+                # pyrefly: ignore[missing-attribute]
                 weights.append(weight[:, attn.q_size :])
             self.context_kv_weight = torch.cat(weights, dim=1)
             logger.info(
@@ -327,8 +342,10 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         `context_kv_weight` is set."""
         weight = self.context_kv_weight
         if weight is None or weight.dtype != context.dtype:
+            # pyrefly: ignore[bad-argument-type]
             return [_context_kv(layer.self_attn, context) for layer in self.layers]
         kv = torch.matmul(context, weight)
+        # pyrefly: ignore[missing-attribute]
         sizes = [layer.self_attn.kv_size for layer in self.layers for _ in "kv"]
         parts = kv.split(sizes, dim=-1)
         return list(zip(parts[0::2], parts[1::2], strict=True))
@@ -340,12 +357,16 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             self.layers, self._layers_context_kv(context), strict=True
         ):
             attn = layer.self_attn
+            # pyrefly: ignore[missing-attribute]
             k = _per_head_norm(k, attn.k_norm, attn.head_dim)
+            # pyrefly: ignore[missing-attribute]
             k, _ = attn.rotary_emb(positions, k, None)
+            # pyrefly: ignore[missing-attribute]
             impl = attn.attn.impl
             shape = (context.shape[0], impl.num_kv_heads, impl.head_size)
             keys.append(k.reshape(shape))
             values.append(v.reshape(shape))
+        # pyrefly: ignore[missing-attribute]
         attns = [layer.self_attn.attn for layer in self.layers]
         cp_draft_attention.write_layers_with_dcp(
             keys=torch.stack(keys),
@@ -382,28 +403,43 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
             return context
         for layer, layer_metadata in zip(self.layers, metadata, strict=True):
             attn = layer.self_attn
+            # pyrefly: ignore[bad-argument-type]
             k, v = _context_kv(attn, context)
+            # pyrefly: ignore[missing-attribute]
             k = _per_head_norm(k, attn.k_norm, attn.head_dim)
+            # pyrefly: ignore[missing-attribute]
             k, _ = attn.rotary_emb(positions, k, None)
+            # pyrefly: ignore[missing-attribute]
             impl = attn.attn.impl
             if getattr(impl, "sharded_draft_dcp", None) is not None:
                 # DCP-sharded draft KV (`cp_draft_attention`): owner ranks write.
                 impl.write_sharded_draft_kv(
-                    attn.attn, k, v, attn.attn.kv_cache, layer_metadata
+                    # pyrefly: ignore[missing-attribute]
+                    attn.attn,
+                    k,
+                    v,
+                    # pyrefly: ignore[missing-attribute]
+                    attn.attn.kv_cache,
+                    layer_metadata,
                 )
                 continue
             # The cache write rides the attention kernel; its output (for an
             # all-zero query) is discarded.
             query = torch.zeros(
+                # pyrefly: ignore[missing-attribute]
                 (num_tokens, attn.num_heads, attn.head_dim),
                 dtype=context.dtype,
                 device=context.device,
             )
             impl.forward(
+                # pyrefly: ignore[missing-attribute]
                 layer=attn.attn,
                 query=query,
+                # pyrefly: ignore[missing-attribute]
                 key=k.reshape(num_tokens, attn.num_kv_heads, attn.head_dim),
+                # pyrefly: ignore[missing-attribute]
                 value=v.reshape(num_tokens, attn.num_kv_heads, attn.head_dim),
+                # pyrefly: ignore[missing-attribute]
                 kv_cache=attn.attn.kv_cache,
                 attn_metadata=layer_metadata,
             )
@@ -466,6 +502,7 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         self.draft_model_config = speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         self.config.draft_vocab_size = self.config.vocab_size
+        # pyrefly: ignore[bad-assignment]
         self.model = MiniMaxM3DSparkModel(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
@@ -487,6 +524,7 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         positions: torch.Tensor,
         metadata: "tuple[AttentionMetadata, ...]",
     ) -> torch.Tensor:
+        # pyrefly: ignore[not-callable]
         return self.model.store_context_kv(hidden_states, positions, metadata)
 
     @staticmethod

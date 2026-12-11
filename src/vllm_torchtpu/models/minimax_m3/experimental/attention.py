@@ -284,8 +284,10 @@ def norm_rope_heads(
             + 1.0
         )
     assert all(n.variance_epsilon == q_norm.variance_epsilon for n in norms)
+    # pyrefly: ignore[not-callable]
     cos_sin = rotary_emb._match_cos_sin_cache_dtype(qkv)
     cos_sin = cos_sin.index_select(0, positions.flatten())
+    # pyrefly: ignore[bad-return]
     return op(qkv, cos_sin, weight)
 
 
@@ -633,10 +635,15 @@ class MiniMaxM3SparseAttention(nn.Module):
                 index_reuse is not None
                 and self.index_reuse_full is not None
                 and msa_index_reuse.is_decode_step(
-                    num_tokens, layer_metadata.seq_lens.shape[0], self.decode_rows
+                    num_tokens,
+                    # pyrefly: ignore[missing-attribute]
+                    layer_metadata.seq_lens.shape[0],
+                    self.decode_rows,
                 )
             ):
+                # pyrefly: ignore[unsupported-operation]
                 extra["index_reuse"] = index_reuse
+                # pyrefly: ignore[unsupported-operation]
                 extra["full"] = self.index_reuse_full
             attn_output = self.msa_op(
                 q,

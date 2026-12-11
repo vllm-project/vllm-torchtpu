@@ -963,6 +963,7 @@ def inner_kernel(
 
                     acc_n += block_acc
                 if col_scale is not None:
+                    # pyrefly: ignore[unsupported-operation]
                     acc_n *= col_scale[:, start_n:end_n] * row_scale
                 acc_list.append(acc_n)
         else:
@@ -1735,6 +1736,7 @@ def gmm_vmem_estimate(
         rhs_bias_vmem = tn * 4
     scale_buffers = _scale_buffering(tm).buffer_count
     rhs_vmem = fuse_act_factor * (
+        # pyrefly: ignore[unsupported-operation]
         rhs_buffer_count * rhs_weight_vmem
         + scale_buffers * rhs_scale_vmem
         + 2 * rhs_bias_vmem
@@ -2324,7 +2326,9 @@ def metadata_scratch_shape(cfgs: GmmConfigs) -> MetadataRef:
     dims = cfgs.dims
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, cfgs.tiles.tile_m) - 1
     return MetadataRef(
+        # pyrefly: ignore[bad-argument-type]
         gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
+        # pyrefly: ignore[bad-argument-type]
         gm_id_to_m_offset=pltpu.SMEM((max_num_gm + 1,), jnp.int32),
     )
 
@@ -2531,6 +2535,7 @@ def gmm_v2(
                 ),
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -2729,7 +2734,9 @@ def gmm_v2_mlp(
                 rhs1,
                 rhs2,
                 group_sizes,
+                # pyrefly: ignore[bad-argument-type]
                 rhs1_scale,
+                # pyrefly: ignore[bad-argument-type]
                 rhs2_scale,
                 group_offset,
                 # pyrefly: ignore[bad-argument-type]
@@ -2763,6 +2770,7 @@ def gmm_v2_mlp(
         return two_calls()[:size_m]
     h_shape = jax.ShapeDtypeStruct((padded_size_m, cfgs1.out_size_n), cfgs1.out_dtype)
     cfgs2 = make_gmm_configs(
+        # pyrefly: ignore[bad-argument-type]
         h_shape,
         rhs2,
         rhs2_scale,
@@ -2803,6 +2811,7 @@ def gmm_v2_mlp(
             num_scalar_prefetch=2,
             in_specs=[hbm, rhs1_spec, rhs2_spec],
             out_specs=[hbm, hbm],
+            # pyrefly: ignore[bad-argument-type]
             scratch_shapes=[
                 *pipeline_scratch_shapes(cfgs1),
                 *pipeline_scratch_shapes(cfgs2),

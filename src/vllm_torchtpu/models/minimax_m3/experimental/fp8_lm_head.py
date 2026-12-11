@@ -56,10 +56,12 @@ class Fp8LMHeadMethod(UnquantizedEmbeddingMethod):
         weight = layer.weight
         if weight.dtype == torch.float8_e4m3fn:
             return  # reload paths re-enter this hook
+        # pyrefly: ignore[bad-argument-type]
         q, scale = quantize(weight.data)
         layer.weight = Parameter(q, requires_grad=False)
         layer.weight_scale = Parameter(scale, requires_grad=False)
         if q.device.type == "tpu":
+            # pyrefly: ignore[bad-argument-type]
             synchronize_tensors([layer.weight, layer.weight_scale])
         logger.info_once(
             "LM head on an e4m3 weight with per-vocabulary-row scales %s.",

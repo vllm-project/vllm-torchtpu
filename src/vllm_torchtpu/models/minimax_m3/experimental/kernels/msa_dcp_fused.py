@@ -510,5 +510,6 @@ def fused_attend_and_merge(
         local_limit[:, None],
         base[:, None],
         kv_cache,
+        # pyrefly: ignore[missing-attribute]
         *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
     )
