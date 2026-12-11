@@ -104,6 +104,7 @@ CALL_TAG = "model_w0_call"
 _K = 3
 _MAX_REQS = 64
 _MAX_TOKENS = 256
+_SUPPORTED_MAX_REQS = (32, 64)
 FIRST_LAYER = 1
 
 
@@ -1653,10 +1654,14 @@ class W0:
         why = []
         if spec is None or spec.method != "mtp" or spec.num_speculative_tokens != _K:
             why.append(f"speculative config {spec!r}: needs MTP with K={_K}")
-        if int(runner.max_num_reqs) != _MAX_REQS:
-            why.append(f"max_num_reqs {runner.max_num_reqs} != {_MAX_REQS}")
-        if int(runner.max_num_tokens) != _MAX_TOKENS:
-            why.append(f"max_num_tokens {runner.max_num_tokens} != {_MAX_TOKENS}")
+        max_reqs = int(runner.max_num_reqs)
+        want_tokens = max_reqs * (_K + 1)
+        if max_reqs not in _SUPPORTED_MAX_REQS:
+            why.append(
+                f"max_num_reqs {runner.max_num_reqs} not in {_SUPPORTED_MAX_REQS}"
+            )
+        if int(runner.max_num_tokens) != want_tokens:
+            why.append(f"max_num_tokens {runner.max_num_tokens} != {want_tokens}")
         if runner._dp_lockstep_enabled():
             why.append("DP lockstep (the token bucket hook is the DP bucket)")
         if runner.parallel_config.pipeline_parallel_size != 1:
@@ -1664,7 +1669,7 @@ class W0:
         from vllm_torchtpu.core.w0_core import min_live_of
 
         try:
-            self.min_live = min_live_of()
+            self.min_live = min_live_of(max_live=max_reqs)
         except ValueError as e:
             why.append(str(e))
         if why:
@@ -2158,7 +2163,7 @@ class W0:
                 f"{program.fill_over[1]}"
             ),
             self.min_live,
-            _MAX_REQS,
+            self.binding.requests,
         )
 
     def _publish_compile_failures(self) -> None:

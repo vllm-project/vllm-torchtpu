@@ -111,12 +111,12 @@ def version_check(cls) -> str:
     return f"Scheduler.{', '.join(bad)} source differs from vLLM 0.34's" if bad else ""
 
 
-def min_live_of() -> int:
+def min_live_of(max_live: int = MAX_LIVE) -> int:
     """``VLLM_TPU_W0_MIN_LIVE``: the fewest live requests a W0 step holds (1 to
-    ``MAX_LIVE``); the step is the 256-row bucket at any live count."""
+    ``max_live``); the step runs in the full ``max_live * ROWS`` bucket."""
     n = int(envs.VLLM_TPU_W0_MIN_LIVE)
-    if not 1 <= n <= MAX_LIVE:
-        raise ValueError(f"VLLM_TPU_W0_MIN_LIVE {n}: expected 1 to {MAX_LIVE}")
+    if not 1 <= n <= max_live:
+        raise ValueError(f"VLLM_TPU_W0_MIN_LIVE {n}: expected 1 to {max_live}")
     return n
 
 
