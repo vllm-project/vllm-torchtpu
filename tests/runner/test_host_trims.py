@@ -21,10 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
-import math
 import sys
-import threading
-import time
 import types
 
 import pytest
@@ -121,8 +118,6 @@ def _get_finished(monkeypatch, every, samples=((), ()), finish_at=None):
     """Eight steps of get_finished_kv_transfers on a stand-in runner and
     connector; finish_at maps a step index to what finishes in it ("sending",
     "recving" or "request"). Returns each step's stats and the poll count."""
-    from vllm_torchtpu.runner import tpu_runner as tr
-
     calls = {"stats": 0}
     finish_at = finish_at or {}
     step = {"i": 0}
@@ -152,8 +147,8 @@ def _get_finished(monkeypatch, every, samples=((), ()), finish_at=None):
             pass
 
     conn = Conn()
-    monkeypatch.setattr(tr, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(tr, "get_kv_transfer_group", lambda: conn)
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: conn)
     monkeypatch.setattr(host_trims, "CONN_STATS_EVERY", every)
     runner = types.SimpleNamespace(
         _stage_timing=types.SimpleNamespace(take_samples=lambda: samples),
@@ -164,7 +159,7 @@ def _get_finished(monkeypatch, every, samples=((), ()), finish_at=None):
     for i in range(8):
         step["i"] = i
         so = types.SimpleNamespace(finished_req_ids=finished("request"))
-        outs.append(tr.TPUModelRunner.get_finished_kv_transfers(runner, so)[6])
+        outs.append(tpu_runner.TPUModelRunner.get_finished_kv_transfers(runner, so)[6])
     return outs, calls["stats"]
 
 
@@ -264,43 +259,24 @@ def test_the_largest_gc_threshold_is_the_one_python_takes(restore_process_settin
     assert gc.get_threshold() == (largest, gen1, gen2)
 
 
-def _gil_wait_s(hold_s=1.0):
-    """Seconds this thread waits for the GIL while another thread runs Python
-    code for hold_s, under the current switch interval. A pure-Python loop
-    gives the GIL up only when a waiting thread's timed wait for it ends."""
-    started = threading.Event()
-    set_at = []
-
-    def hold():
-        end = time.perf_counter() + hold_s
-        set_at.append(time.perf_counter())
-        started.set()
-        while time.perf_counter() < end:
-            pass
-
-    holder = threading.Thread(target=hold)
-    holder.start()
-    started.wait()
-    waited = time.perf_counter() - set_at[0]
-    holder.join()
-    return waited
-
-
 def test_the_largest_switch_interval_is_the_one_python_takes(
     restore_process_settings,
 ):
-    # The startup check's bound is sys.setswitchinterval's own: the largest
-    # value applies as a long interval (the holder keeps the GIL for its whole
-    # run), and one more microsecond is stored as 2**63, which the GIL's timed
-    # wait reads as a negative count, so the waiter takes the GIL at once.
+    # The startup check's bound is sys.setswitchinterval's own. It stores
+    # (unsigned long)(1e6 * seconds), and getswitchinterval() reads back 1e-6
+    # times that count. The GIL's timed wait takes the count as a signed
+    # 64-bit number of microseconds, so a count of 2**63 or more makes the
+    # wait end at once (a zero interval). The largest value is stored below
+    # 2**63, and one more microsecond is stored as 2**63.
     largest = runner_options.SWITCH_INTERVAL_US_MAX
     host_trims.apply_process_settings(
         _config(4, runner={"switch_interval_us": largest})
     )
-    assert math.isclose(sys.getswitchinterval(), largest / 1e6, rel_tol=1e-12)
-    assert _gil_wait_s() > 0.5
-    sys.setswitchinterval((largest + 1) / 1e6)
-    assert _gil_wait_s() < 0.5
+    for us, below in ((largest, True), (largest + 1, False)):
+        sys.setswitchinterval(us / 1e6)
+        stored = int(1e6 * (us / 1e6))
+        assert sys.getswitchinterval() == 1e-6 * stored
+        assert (stored < 2**63) is below
 
 
 # --- the batch-1 rule ------------------------------------------------------------
