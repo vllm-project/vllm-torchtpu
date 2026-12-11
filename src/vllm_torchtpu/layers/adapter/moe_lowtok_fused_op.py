@@ -72,28 +72,16 @@ _DP = 0
 _TP = 0
 _ARMED = False
 _CHECKED = False
-# The scores op's statics (moe_lowtok_scores.op_statics), read when the op is
-# armed, outside any trace: apply() builds the op inside the forward, and the
-# program's path above the cap runs moe_scores_fn with them.
+# The scores op's statics (moe_lowtok_scores.op_statics), read once when the op
+# is armed, outside any trace; the program's path above the cap runs
+# moe_scores_fn with them.
 _STATICS: moe_lowtok_scores.OpStatics | None = None
 
 
 def maybe_prebuild(layer, scores_op) -> None:
-    """:func:`prebuild` for a MoE layer whose steps can reach the op, then,
-    once armed, the op for the layer's top-k on ``layer._lowtok_fused_op``
-    when the fused kernel can run the layer's sizes; nothing for any other
-    layer.
-
-    The op's only caller is the FP8 method's fused EP v3 entry
-    (``_apply_owning_dispatch_v3``), so the FP8 method calls this only for a
-    layer whose one MoE decision is fused EP v3
-    (``served_before_fused_decode``), after v3's prebuild. There the op serves
-    the steps v3's kernel does not take when the few-token kernel's scores
-    entry (``scores_op``, from ``moe_lowtok_scores.prebuild``) serves the
-    layer without copy slots under expert parallelism.
-    Elsewhere nothing can call the op, so nothing is checked, allocated,
-    built or logged for it.
-    """
+    """:func:`prebuild` for a layer whose steps can reach the op (fused EP v3's,
+    served by the scores entry without copy slots under EP), then the op for
+    its top-k on ``layer._lowtok_fused_op`` if the fused kernel takes it."""
     if not (
         scores_op is not None
         and not layer._lowtok_has_copies
@@ -189,26 +177,9 @@ def program(
     topk_weights_dtype: jnp.dtype,
     statics: moe_lowtok_scores.OpStatics,
 ) -> Callable[..., jax.Array]:
-    """The op's JAX program over ``mesh``, the (dp, tp) view of the EP mesh
-    (``ep_mesh.dp_tp_view``).
-
-    Operands in :func:`apply`'s order: each engine's rows and router logits,
-    then w13, w2, their scales, experts_start and the core's mesh index
-    (fused EP v3's rank buffer), by core. A step of at most ``cap`` rows over
-    the DP engines whose VMEM plan fits the chip
-    (``fused_collectives.fits_vmem``) runs the fused kernel; any other takes
-    the served path inside the op: XLA's DP
-    all-gather, ``moe_lowtok_scores.moe_scores_fn``, XLA's DP reduce-scatter
-    and TP all-reduce. Returns each engine's rows summed over every rank.
-
-    ``topk_weights_dtype`` is the fused kernel's routing-weight dtype:
-    :func:`_build_op` picks it by fused_moe_gmm's rule (float32 under
-    TPU_MOE_TOPK_WEIGHTS_FLOAT32, else the rows' bf16), the rule
-    ``moe_scores_fn`` follows for the unfused kernel and ``fused_moe_func``
-    above the cap. ``statics`` are the scores op's (``moe_lowtok_scores.
-    op_statics``, read when the op is built), which that served path runs
-    ``moe_scores_fn`` with.
-    """
+    """The op's JAX program over ``mesh`` (``ep_mesh.dp_tp_view``), operands in
+    :func:`apply`'s order: the fused kernel for a step of at most ``cap`` rows
+    whose VMEM plan fits, else XLA's collectives around ``moe_scores_fn``."""
     dp_axis, tp_axis = DP_AXIS_NAME, TP_AXIS_NAME
     dp, tp = mesh.shape[dp_axis], mesh.shape[tp_axis]
 

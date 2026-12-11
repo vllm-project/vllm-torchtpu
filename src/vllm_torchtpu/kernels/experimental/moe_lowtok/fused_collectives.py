@@ -11,29 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The moe_lowtok decode layer with its DP dispatch and EP combine inside the kernel.
-
-On a DP x TP expert-parallel decode layout the routed MoE layer is an all-gather of
-the engine rows and router logits over the DP axis, the moe_lowtok call over the
-rank's experts, a DP reduce-scatter of the partial sums and a TP all-reduce, each
-its own program. This entry runs the collectives as remote DMAs between the cores
-of the (dp, tp) mesh inside one Pallas call: the rows and logits are pushed to
-the DP peers in the prologue while the expert weight ring primes, and the partial
-sums are reduced onto their owning engine in the epilogue. The expert loop is
-moe_lowtok's, with a weight ring of one expert, and applies each expert to the
-rows routed to it only.
-
-The dispatch is hierarchical: each core pushes one column half of its rows to
-its DP peers and the TP pair exchanges the halves over the intra-chip link (half
-the inter-chip bytes). So is the combine: the TP pair reduce-scatters column
-halves intra-chip, each core pushes its half of the foreign blocks to the
-owners, and the pair exchanges the finished halves. Both need tp == 2.
-
-Every stage sums in float32 and rounds once; the two cores of a TP pair end with
-the same bytes. The caller runs the entry inside a shard_map over a (dp, tp)
-mesh, in that order, with TP pairs on one chip, and passes the core's index on
-each axis as data.
-"""
+"""The few-token MoE layer over a (dp, tp) mesh, its DP dispatch and EP combine
+as remote DMAs inside one Pallas call. Every stage sums in float32 and rounds
+once, so both cores of a TP pair (tp == 2, one chip) end with the same bytes."""
 
 import functools
 from typing import Any
@@ -229,18 +209,9 @@ def _gather_scratch(sc, rows, hidden, inter):
 
 
 def _gather_prologue(gid_s, wtab_ref, x_all, xs_all, g, rows):
-    """Routing positions, transposed tables and the gather operand, once per call.
-
-    The gather operand is zero in every row no expert in the rank's 128-lane
-    block takes: every padded row (its router logits are -inf, so it has no
-    routing weight) and every row routed only outside the block. The gather
-    is a one-hot matmul over all rows, so a NaN or Inf left in such a row
-    would reach every gathered row (0 * NaN is NaN). When ranks hold fewer
-    than LANE experts the block also holds other ranks' experts (two ranks of
-    64 at EP8 over 512 experts), and a row only they take keeps its values:
-    it has routing weight, so it is not a padded row, and the one-hot gather
-    multiplies it by exactly zero for this rank's experts.
-    """
+    """Routing positions, transposed tables and the gather operand, once per
+    call. The operand is zero in every row no expert of the rank's 128-lane
+    block takes, so a NaN in such a row cannot reach a gathered one."""
     x_g, w_blk, pos, pos_t, w_t, xs_t, counts_v, counts_s, csem, *_ = g
     g_rows = x_g.shape[0]
     hidden = x_g.shape[1]
@@ -804,29 +775,9 @@ def moe_lowtok_fused(
     dispatch_fp8=False,
     topk_weights_dtype=jnp.bfloat16,
 ):
-    """The routed-expert sum of this engine's rows, with the collectives in the kernel.
-
-    Inside a shard_map over a (dp, tp) mesh; `rank` ([2] int32) is
-    this core's index on each axis, as data: outside a kernel
-    `lax.axis_index` lowers to `partition-id`, which the torch bridge's
-    export path refuses. `x` [rows, hidden] bf16 and `logits`
-    [rows, experts] bf16 are this engine's own rows; the kernel gathers them
-    over the DP axis, and the result is this engine's rows [rows, hidden]
-    summed over every rank. This rank holds experts
-    [experts_start, experts_start + E): E must divide LANE and experts_start
-    must be a multiple of E, so that the rank's experts sit in one LANE-wide
-    block of the routing table, the block the routed-row gather reads. E is
-    checked here; experts_start is traced, so the caller guarantees it. The
-    torch op passes `moe_routing.get_experts_start`, rank x E under linear
-    expert-parallel placement when every rank holds E experts, as the logits
-    check below requires. `dispatch_fp8` pushes
-    the rows quantized per row to fp8 with their scale (half the bytes, the
-    same values the kernel computes from bf16 rows); it needs row blocks of
-    whole fp8 tiles (`fp8_dispatch_fits`). `topk_weights_dtype` is the
-    routing weights' dtype, as in moe_lowtok: bf16 (the default) rounds them
-    through bf16, float32 keeps them (the scores entry's choice under
-    TPU_MOE_TOPK_WEIGHTS_FLOAT32).
-    """
+    """This engine's rows summed over every rank's experts, in a shard_map over
+    a (dp, tp) mesh with `rank` the core's (dp, tp) index as data. The caller
+    keeps experts_start a multiple of E; the sizes are checked here."""
     tokens, hidden = x.shape
     n_experts, two_inter = w13.shape[0], w13.shape[2]
     reason = unsupported_reason(
