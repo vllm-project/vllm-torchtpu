@@ -2083,7 +2083,9 @@ def _pair_loop(
     back to back (one 8-token tile's body is latency bound, ~2.5 ops per
     bundle); the body's rows (consecutive tiles from an even one) fill whole
     packed output tiles, so they store at once instead of each merging into
-    a shared one. Other steps run their groups one by one. Pages stream
+    a shared one. With `sorted_sets` (the work list ordered each step's
+    groups by page count) a body's tiles are not consecutive: each stores
+    its own rows. Other steps run their groups one by one. Pages stream
     through a ring of at least ``ahead + body`` group slots, group ``g`` in
     slot ``g % ring``: before the groups ``[w, w + n)`` run, groups
     ``w + ahead .. w + n + ahead - 1`` start (`ahead` groups in flight ahead
@@ -3615,7 +3617,9 @@ _DECODE_MAX_TOKENS = 512
 # body of tiles runs at the width of similar tiles.
 _DECODE_SORT_SETS = True
 # Paired decode grid steps take up to this many tiles, so the sort has bodies
-# of similar tiles to make.
+# of similar tiles to make. Calls the sort does not reach (the XLA work list,
+# 8-bit pages) take them too (unsorted 24-tile steps: -0.2..-1.7% a 4-bit
+# call on the bench).
 DECODE_TILES_PER_STEP = 24
 
 

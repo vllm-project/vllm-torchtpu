@@ -96,7 +96,10 @@ DECODE_STEP_WIDTHS = (8, 16)
 # The same for paired 4-bit decode (TPU_MINIMAX_M3_MSA_DECODE_OPT "pair"),
 # whose bodies run several groups at the widest one's width: a 9-12-page
 # union no longer pads to 16 (kernel bench, 4-group bodies: T96 / T192 / wide
-# unions -4.7 / -4.0 / -3.0% a call).
+# unions -4.7 / -4.0 / -3.0% a call). With the bodies' tiles sorted by page
+# count, small tiles share bodies, so a 4-page width pays (bench at 24-tile
+# steps, whole call vs widths 8 / 12 / 16: T96 -2.4%, T192 -1.6%, wide unions
+# ~0).
 PAIR_DECODE_STEP_WIDTHS = (4, 8, 12, 16)
 # TPU_MINIMAX_M3_MSA_DECODE_OPT (`msa_attention_lse.decode_opt`) applies to
 # decode batches of at least this many tokens.
