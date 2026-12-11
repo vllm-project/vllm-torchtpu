@@ -58,6 +58,9 @@ from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
 BF16, F32 = jnp.bfloat16, jnp.float32
 COLLECTIVE_ID = flat.COLLECTIVE_ID
 _MESH = pl.DeviceIdType.MESH
+# As tp_all_reduce.BARRIER_OVERRIDE: a parent kernel's own REGULAR semaphore for parts()' barrier round (None = the
+# call's barrier semaphore, the served call).
+BARRIER_OVERRIDE = [None]
 _N = 8
 _CHIPS = 4
 _LANES = 128
@@ -170,7 +173,8 @@ def parts(m: int, h: int, full: bool) -> flat.Parts:
         def part(ref, p):  # column part p of an [m, w] buffer
             return ref.at[:, pl.ds(p * wp, wp)]
 
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = (BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None
+                   else pltpu.get_barrier_semaphore())
         if full:
             # Barrier with the 4 cores this one writes to (the relation is
             # symmetric). The sibling signals _CHIPS and each peer 1, so a

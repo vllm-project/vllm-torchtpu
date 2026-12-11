@@ -70,3 +70,39 @@ def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=(), moe=None, 
         q2, r2 = call(*[v[n] for n in SMEM_NAMES], *[v[n] for n in ly.SHARED], *per, *[v[n] for n in sn])
         return q2[None], r2[None]
     return body
+
+
+# ---- dense segment (layers_call(moe=DENSE), WS10 D3) ----
+DI = 1536  # per-rank dense MLP intermediate (gate_up [H, 2 DI], down [DI, H])
+DENSE_KEEP = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "nw2", "wq", "sq", "seq_lens", "cu")
+
+
+def dense_shapes(T, NB=21000, di=DI):
+    shp, max_tiles, mr = shapes(T, NB)
+    d = {k: v for k, v in shp.items() if k in SMEM_NAMES or k in ly.SHARED or k in DENSE_KEEP}
+    d.update(ar_tab=((7, N), I32), w1=((H, 2 * di), E4M3), s1=((1, 2 * di), F32), w2=((di, H), E4M3),
+             s2=((1, H), F32))
+    return d, max_tiles, mr
+
+
+def dense_body_fn(T, names, max_tiles, MR, interpret=False, nl=3, ar="flat", **geom_kw):
+    geom = ly.LayerGeom(t=T, max_tiles=max_tiles, pages_per_seq=PPS, max_runs=MR, dense_ar=ar, **geom_kw)
+
+    def body(*a):
+        v = {k: x[0] for k, x in zip(names, a)}
+        TW = ly.write_rows(T)
+        k = jnp.zeros((TW, 1, D), BF16)
+        wp = msa_write.write_fp4_runs(v["kv"], v["idx"], v["sc"], 0, k, k, k[:, 0], jnp.zeros((TW,), I32),
+                                      jnp.zeros((TW,), I32), max_runs=MR, parts=True)
+        fp = msa_dcp_fused.fused_attend_and_merge(
+            jnp.zeros((1,), I32), jnp.zeros((HL, T, D), BF16), v["kv"], jnp.zeros((T, 1, PPS), F32), v["seq_lens"],
+            v["table"], v["cu"], v["sc"], jnp.zeros((D, D), BF16), axis=attn_stage.dcp_partner("x"), dcp=2,
+            sm_scale=D ** -0.5, topk=16, from_scores=dict(init_blocks=0, local_blocks=1, depth=6), parts=True,
+            interpret=interpret)
+        isc = indexer_loop.scratch_shapes(v["idx"].shape, v["idx"].dtype, v["table"].shape, v["table"].dtype)[0]
+        call = ly.layers_call(geom, nl, write_parts=[wp] * nl, fused_parts=[fp] * nl, ka_parts=None,
+                              idx_scratch=isc, interpret=interpret, moe=ly.DENSE)
+        per = [v[n] for n in ly.DENSE_PER_LAYER] * nl
+        q2, r2 = call(*[v[n] for n in SMEM_NAMES], v["ar_tab"], *[v[n] for n in ly.SHARED], *per)
+        return q2[None], r2[None]
+    return body
