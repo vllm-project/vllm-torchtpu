@@ -25,6 +25,8 @@ change any supported configuration):
 - `experimental/ops/`: Torch-to-JAX custom op bridges scoped to `minimax_m3`.
 - `experimental/hooks.py`: the vLLM config hook (block size, KV cache dtype,
   DCP, speculative decoding checks).
+- `experimental/spec_decode/`: the DSpark draft's vocab-parallel
+  greedy Markov argmax and its fused chain.
 - `experimental/variants.py`, `profiles.py`, `plan.py`: the model plan. The
   default profile is the proven-best served recipe, so `vllm serve` needs no
   extra flags; `--additional-config '{"model_plan": {"profile": "<name>"}}'`
