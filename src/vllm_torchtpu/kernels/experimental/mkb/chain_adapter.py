@@ -251,3 +251,6 @@ mkb_chain_pc_stk_nl4 = functools.partial(mkb_chain_pc, stack=_STK, nl=4)
 # o_proj weight / scale / table DMA start: after the indexer / at use (default: layer entry)
 mkb_chain_pc_stk_oidx = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="idx")
 mkb_chain_pc_stk_olate = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="late")
+# stacked overlap wins: fewer calls + o_proj DMA after the indexer
+mkb_chain_pc_stk_nl2_oidx = functools.partial(mkb_chain_pc, stack=_STK, nl=2, oproj_at="idx")
+mkb_chain_pc_stk_nl4_oidx = functools.partial(mkb_chain_pc, stack=_STK, nl=4, oproj_at="idx")
