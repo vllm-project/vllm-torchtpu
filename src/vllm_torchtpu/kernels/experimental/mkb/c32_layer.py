@@ -112,7 +112,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     tail (c32 Tier B, mkb.c32_ep_layer.EpTail): a stage after the in-kernel o_proj (the EP MoE block); the call then
     returns (*tail.out_shapes, kv, idx, sc) instead of xa: tail.operands are extra ANY inputs, tail.scratch extra
     persistent scratch, tail.start(ins, scr) runs at entry (weight prefetch under attention), tail.run(xa_v, ins,
-    outs, scr, st) after the o_proj."""
+    outs, scr, st, spare) after the o_proj
+    (spare: the o_proj weight's VMEM buffer, e4m3 [Hl D, H], free for the tail to reuse)."""
     g = geom
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
     nrows = lanes * t  # folded index rows
@@ -269,7 +270,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         if in_kernel:
             xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...], scale=oscale)
             if tail is not None:  # 14. the tail stage (EP MoE block) writes its own outputs
-                tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st)
+                tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st, spare=ow_v)  # o_w buffer: dead now
                 return
             outs = [(xa_v, xa_out)]
         else:  # the o_proj runs after the call (served "widen"): the data output is the attention output
@@ -323,7 +324,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         out_shape=t_out,
         input_output_aliases={cache_at + i: len(t_out) + i for i in range(3)} if alias else {},
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
-        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, (63 << 20) if tail is not None else (60 << 20)),
                                              disable_bounds_checks=True),
         interpret=True if interpret else False,
         name=f"mkb_c32_split-t{t}",
@@ -447,8 +448,6 @@ def c32_fused_call(plan, meta, qr, cand, kv, sc, me, *, row0, geom, interpret=Fa
         st_v = take(n_st)
         attn_v, sem, osem, bar = take(4)
         fbufs = take(len(fused_bufs)) if interpret else None
-        tail_scr = take(len(t_scr))
-        tail_st = tail.start(tail_in, tail_scr) if tail is not None else None
         cps = [pltpu.make_async_copy(s, dd, sem.at[i]) for i, (s, dd) in enumerate(zip(st_h, st_v))]
         for c in cps:
             c.start()

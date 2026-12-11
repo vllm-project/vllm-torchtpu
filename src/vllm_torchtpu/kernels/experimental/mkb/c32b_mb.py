@@ -5,7 +5,7 @@
   mkb_c32_ep_seq  the same stages as two calls (c32_split_layer, then ep_layer.ep_moe): the bitwise reference of
                   mkb_c32_ep, and the Tier A + separate-EP-call timing
 Operands: c32_attn's (c32 env) + one EP layer at the c32 served geometry (144 logical experts, EP 8, 18 native +
-2 redundant = 20 slots / rank, bf16-pair expert scales, moves refine 1, skip padded). Outputs: (moe_out after AR2,
+2 redundant = 18 slots / rank, bf16-pair expert scales, moves refine 1, skip padded). Outputs: (moe_out after AR2,
 residual, caches); moe_out carries into the next call's residual (keeps every stage live in chains).
 
   mb --arms vllm_torchtpu.kernels.experimental.mkb.c32b_mb:mkb_c32_ep_seq,vllm_torchtpu.kernels.experimental.mkb.c32b_mb:mkb_c32_ep \\
@@ -13,6 +13,7 @@ residual, caches); moe_out carries into the next call's residual (keeps every st
 """
 
 import functools
+import os
 
 import jax.numpy as jnp
 import numpy as np
@@ -22,7 +23,13 @@ from vllm_torchtpu.kernels.experimental.mkb import c32_attn as M  # noqa: I001  
 from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C
 
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
-E32, LOCAL32, G32, F_EP = 144, 18, 20, 3072
+E32, LOCAL32, G32, F_EP = 128, 16, 18, 3072  # served c32: 128 logical, 16 native + 2 rx2 (route_prep "groups 18")
+# MKB_C32B_PRESTAGE: entry (router / shared weights DMA'd from the layer entry) | none (Kernel A issues them).
+PRESTAGE = os.environ.get("MKB_C32B_PRESTAGE", "")
+# gmm_decode_stream weight slots per T in the one-call layer: T96 with the served 3 is 7.3 MiB over VMEM (AOT);
+# 2 slots (a DMA pipeline depth: same bits) fit. MKB_C32B_SLOTS="96:2,64:3" overrides.
+SLOTS = {96: 2}
+SLOTS.update({int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("MKB_C32B_SLOTS", "").split(",") if kv)})
 
 
 def moves32(n):
@@ -104,7 +111,7 @@ def mkb_ep_fn(ops, cfg, *, seq=False):
         mo, res, kv, idx, sc = c32_ep_layer.c32_split_ep_layer(
             *attn, ops["residual"], nw, bias, s1, s2, gate, w1s, w2s, w13, s13, w2, s2e, mv, row0=M._row0(cfg),
             geom=geom, num_experts=E32, local=LOCAL32, groups=G32, refine=1, skip_padded=True, valid=valid,
-            prestage=getattr(cfg, "prestage", "entry") or "entry", interpret=cfg.interpret, alias_caches=alias)
+            prestage=PRESTAGE or "entry", slots=SLOTS.get(ops["qkv"].shape[0], 3), interpret=cfg.interpret, alias_caches=alias)
     if not alias:
         mo, res, kv, idx, sc = lax.optimization_barrier((mo, res, kv, idx, sc))
     return {"moe_out": mo, "residual": res, "kv_00": kv, "idx_00": idx, sn: sc}

@@ -77,9 +77,15 @@ def hook_scratch_shapes(ep: EpMoe):
             pltpu.VMEM((g.t, g.h), BF16), *epr.scratch_shapes(g, ep.sparts), *ep.sparts["scratch"]]
 
 
-def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None):
+# index of the routed experts' gathered-rows buffer (stream lhs, ep_routed.scratch_shapes[13]) in the hook region
+_X_AT = 6 + 13
+
+
+def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None):
     """The routed= callable for Kernel A's step 5, on this layer's EP weights (HBM refs, e.g. stack.at[l]) and its
-    replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM)."""
+    replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM). x_buf: a parent VMEM ref (bf16
+    [rows16, H]) dead by then, used as the gathered-rows buffer instead of a scoped one (c32 Tier B at T96: the
+    attention's o_proj weight buffer)."""
     g = ep.geom
     t = g.t
     own = epr.scratch_shapes(g, ep.sparts)
@@ -104,6 +110,11 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None):
             part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
         if scratch is not None:  # the parent's (persistent) buffers
             region(*scratch)
+        elif x_buf is not None:
+            shapes = hook_scratch_shapes(ep)
+            want = shapes.pop(_X_AT)
+            assert tuple(x_buf.shape) == tuple(want.shape) and x_buf.dtype == want.dtype, (x_buf.shape, want.shape)
+            pl.run_scoped(lambda *r: region(*r[:_X_AT], x_buf, *r[_X_AT:]), *shapes)
         else:
             pl.run_scoped(region, *hook_scratch_shapes(ep))
     return hook

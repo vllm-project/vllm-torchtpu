@@ -47,6 +47,7 @@ class EpTail:
     ka_scratch: tuple
     vmem_scoped: int
     prestage: str = "entry"    # entry | none (Kernel A issues its own weight DMAs)
+    reuse_ow: bool = False     # the routed experts' gathered rows in the o_proj weight's buffer (spare)
 
     def start(self, ins, scr):
         small_h, pre_h = ins[:len(_SMALL)], ins[len(_SMALL):len(_SMALL) + len(_PRE)]
@@ -61,7 +62,7 @@ class EpTail:
                 c.start()
         return scp, pcp
 
-    def run(self, xa_v, ins, outs, scr, st):
+    def run(self, xa_v, ins, outs, scr, st, spare=None):
         scp, pcp = st
         n_s, n_p = len(_SMALL), len(_PRE)
         small_v, pre_v, bar = scr[:n_s], scr[n_s:n_s + n_p], scr[-1]
@@ -70,7 +71,11 @@ class EpTail:
             c.wait()
         res_v, nw_v, bi_v, mk_v, s1_v, s2_v = small_v
         w13, s13, w2, s2, mv = ep_h
-        hook = ep_layer.routed_hook(self.ep, w13, s13, w2, s2, mv)
+        x_buf = None
+        if self.reuse_ow:  # e4m3 [Hl D, H] -> bf16 [Hl D / 2, H]; the stream's lhs rows [rows16, H]
+            m = pl.cdiv(self.ep.geom.rows, 16) * 16
+            x_buf = spare.bitcast(BF16).at[pl.ds(0, m)]
+        hook = ep_layer.routed_hook(self.ep, w13, s13, w2, s2, mv, x_buf=x_buf)
         kern = functools.partial(self.ep.ka_parts.kern, routed=hook)
         ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, *pre_h, None, None]
         mo_out, res_out = outs
@@ -85,7 +90,7 @@ class EpTail:
 
 
 def ep_tail(ep, res, norm_w, bias, sh_s1, sh_s2, gate_w, sh_w1, sh_w2, w13, s13, w2, s2, moves, *, valid=None,
-            prestage="entry"):
+            prestage="entry", reuse_ow=False, ow_bytes=0):
     """The EpTail of one layer: res [T, H] bf16 (the residual into the layer's MoE add), the layer's MoE-block
     weights (as ep_layer.ep_moe), per-layer expert weights [G, ...] and moves [2 * num_moves]."""
     t, h = res.shape
@@ -111,15 +116,17 @@ def ep_tail(ep, res, norm_w, bias, sh_s1, sh_s2, gate_w, sh_w1, sh_w2, w13, s13,
                + [pltpu.SemaphoreType.DMA((len(_SMALL) + len(_PRE),)), pltpu.SemaphoreType.REGULAR((1,))])
     out_shapes = (jax.ShapeDtypeStruct((t, h), BF16), jax.ShapeDtypeStruct((t, h), BF16))
     pre_bytes = c32_layer._bytes(pre_specs) if prestage == "entry" else 0
-    scoped = ep.ka_parts.vmem_used + ep.sparts["vmem_bytes"] - pre_bytes + 2 * t * h * 2
+    m = pl.cdiv(ep.geom.rows, 16) * 16
+    reuse_ow = bool(reuse_ow) and m * h * 2 <= ow_bytes
+    scoped = ep.ka_parts.vmem_used + ep.sparts["vmem_bytes"] - pre_bytes + 2 * t * h * 2 - (m * h * 2 if reuse_ow else 0)
     return EpTail(ep=ep, operands=operands, scratch=tuple(scratch), out_shapes=out_shapes, ka_scratch=tuple(ksc),
-                  vmem_scoped=int(scoped), prestage=prestage)
+                  vmem_scoped=int(scoped), prestage=prestage, reuse_ow=reuse_ow)
 
 
 def c32_split_ep_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, res, norm_w, bias,
                        sh_s1, sh_s2, gate_w, sh_w1, sh_w2, w13, s13, w2, s2, moves, *, row0, geom, num_experts,
                        local, groups, refine=1, skip_padded=True, valid=None, chunk=1536, slots=3,
-                       prestage="entry", interpret=False, alias_caches=None):
+                       prestage="entry", reuse_ow=None, interpret=False, alias_caches=None):
     """c32_split_layer's attention + o_proj, then the EP MoE block, in one call. Returns
     (moe_out [T, H] bf16 after AR2, new residual [T, H] bf16, kv, idx, sc). w13 / s13 / w2 / s2 this layer's EP
     expert weights ([G, ...]; s13 / s2 f32 or bf16 pairs), moves [2 * num_moves] i32."""
@@ -129,8 +136,10 @@ def c32_split_ep_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
                            rank_axis="x", chunk=chunk, slots=slots, gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype,
                            scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
                            interpret=interpret)
+    if reuse_ow is None:  # T96: the scoped gathered-rows buffer would not fit (AOT 2.2 MiB over)
+        reuse_ow = t >= 96
     tail = ep_tail(ep, res, norm_w, bias, sh_s1, sh_s2, gate_w, sh_w1, sh_w2, w13, s13, w2, s2, moves, valid=valid,
-                   prestage=prestage)
+                   prestage=prestage, reuse_ow=reuse_ow, ow_bytes=o_w.size * o_w.dtype.itemsize)
     return c32_layer.c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me,
                                      row0=row0, geom=geom, interpret=interpret, alias_caches=alias_caches,
                                      tail=tail)
