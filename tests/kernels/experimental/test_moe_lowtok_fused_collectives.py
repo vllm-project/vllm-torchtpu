@@ -82,11 +82,15 @@ OP_CASES = {
     "op_below_cap_13": (13, True, False),
     "op_above_cap_33": (33, False, False),
 }
-# At the 397B shapes with the served cap (448 rows over 4 engines).
+# At the 397B shapes with the served cap (448 rows over 4 engines). The
+# kernel's VMEM plan fits TPU7x up to 80 rows per engine there, so a step of 96
+# rows per engine is under the cap and still takes the path above it.
 Q35_OP_CAP = 448
+Q35_LARGEST_FIT = 80
 Q35_OP_CASES = {
-    "q35_op_at_cap_112": (112, True, False),
+    "q35_op_largest_fit_80": (Q35_LARGEST_FIT, True, False),
     "q35_op_below_cap_64": (64, True, True),
+    "q35_op_past_the_vmem_plan_96": (96, False, False),
     "q35_op_above_cap_128": (128, False, False),
 }
 # The row of each engine's block whose logits are all -inf.
@@ -996,6 +1000,7 @@ def _call(rows=32, experts=E, logit_cols=None, **kwargs):
         (dict(experts=96), "do not divide 128"),
         (dict(experts=3), "do not divide 128"),
         (dict(logit_cols=E * DP * TP - 1), "every expert's logit"),
+        (dict(dp=1), "at least two DP engines"),
     ],
     ids=[
         "hier_needs_tp2",
@@ -1003,6 +1008,7 @@ def _call(rows=32, experts=E, logit_cols=None, **kwargs):
         "experts_cross_a_lane_block",
         "experts_3",
         "logits_short_of_the_experts",
+        "one_dp_engine",
     ],
 )
 def test_refuses_unsupported_calls(kwargs, match):
@@ -1010,6 +1016,74 @@ def test_refuses_unsupported_calls(kwargs, match):
     rows = kwargs.pop("rows", 32)
     with pytest.raises(ValueError, match=match):
         _call(rows=rows, **kwargs)
+
+
+@pytest.fixture
+def tpu7x_info(monkeypatch):
+    """The TPU7x device info (64 MiB of VMEM per core) for the VMEM plan."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+
+
+@pytest.mark.cpu_test
+def test_the_vmem_plan_fits_up_to_80_rows_per_engine_at_the_qwen3_5_shapes(
+    tpu7x_info,
+):
+    """At the 397B shapes over 4 engines the plan (declared scratch and VMEM
+    operands plus the compiler margin) fits TPU7x's limit up to 80 rows per
+    engine and not above, whatever the dispatch form."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.experimental.moe_lowtok import fused_collectives as fc
+
+    e, h, inter, _ = Q35_GEOMETRY
+    fits = [
+        t
+        for t in range(1, Q35_OP_CAP // DP + 1)
+        if fc.fits_vmem(t, h, inter, e, e * DP * TP, jnp.bfloat16, DP)
+    ]
+    assert fits == list(range(1, Q35_LARGEST_FIT + 1))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("rows,fp8", [(96, True), (112, False)])
+def test_refuses_a_vmem_plan_past_the_chip(tpu7x_info, rows, fp8):
+    """Past the largest fit the kernel raises instead of asking the compiler
+    for less VMEM than it declares."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.experimental.moe_lowtok import fused_collectives as fc
+
+    e, h, inter, topk = Q35_GEOMETRY
+
+    def call(x, logits, w13, s13, w2, s2):
+        return fc.moe_lowtok_fused(
+            x,
+            logits,
+            w13,
+            s13,
+            w2,
+            s2,
+            rank=jnp.zeros((2,), jnp.int32),
+            topk=topk,
+            dp=DP,
+            tp=TP,
+            dispatch_fp8=fp8,
+        )
+
+    with pytest.raises(ValueError, match="bytes of VMEM"):
+        jax.eval_shape(
+            call,
+            jax.ShapeDtypeStruct((rows, h), jnp.bfloat16),
+            jax.ShapeDtypeStruct((rows, e * DP * TP), jnp.bfloat16),
+            jax.ShapeDtypeStruct((e, h, 2 * inter), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((e, 1, 1, 2 * inter), jnp.float32),
+            jax.ShapeDtypeStruct((e, inter, h), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((e, 1, 1, h), jnp.float32),
+        )
 
 
 @pytest.mark.cpu_test
@@ -1139,8 +1213,8 @@ def test_compiled_op_program_at_the_qwen3_5_decode_shapes_on_tpu(
     tpu_mesh, armed_scores_cap, name
 ):
     """The torch op's program at the Qwen3.5-397B MoE layer's shapes and the
-    served cap: the fused kernel at and below 112 rows per engine, the grouped
-    matmul path above."""
+    served cap: the fused kernel up to the largest row count whose VMEM plan
+    fits, the grouped matmul path above it."""
     rows = Q35_OP_CASES[name][0]
     run = _op_runner(tpu_mesh, Q35_OP_CAP, Q35_GEOMETRY)
     case = _op_summary(*run(rows), rows)

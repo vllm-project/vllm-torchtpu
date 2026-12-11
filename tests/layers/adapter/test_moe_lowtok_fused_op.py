@@ -366,6 +366,57 @@ def test_the_program_runs_the_served_path_with_its_gmm_schedule(
     ]
 
 
+@pytest.mark.parametrize("fits", [True, False], ids=["fits", "past_vmem"])
+def test_the_program_runs_the_kernel_only_where_its_vmem_plan_fits(monkeypatch, fits):
+    """Under its cap the program runs the fused kernel only when the kernel's
+    VMEM plan fits the chip at the step's sizes; otherwise the served path
+    (a one-core mesh, cap 448)."""
+    asked, kernel_calls, scores_calls = [], [], []
+
+    def fits_vmem(*args):
+        asked.append(args)
+        return fits
+
+    def kernel(x, *args, **kwargs):
+        kernel_calls.append(kwargs["dp"])
+        return x
+
+    def scores_fn(x, *args, **kwargs):
+        scores_calls.append(x.shape)
+        return x
+
+    monkeypatch.setattr(op.fused_collectives, "fits_vmem", fits_vmem)
+    monkeypatch.setattr(op.fused_collectives, "moe_lowtok_fused", kernel)
+    monkeypatch.setattr(op.moe_lowtok_scores, "moe_scores_fn", scores_fn)
+    mesh = Mesh(
+        np.asarray(jax.devices()[:1]).reshape(1, 1),
+        axis_names=(op.fused_collectives.DP_AXIS, op.fused_collectives.TP_AXIS),
+    )
+    fn = op.program(
+        mesh,
+        TOPK,
+        448,
+        topk_weights_dtype=jnp.dtype(jnp.bfloat16),
+        statics=op.moe_lowtok_scores.op_statics(),
+    )
+    rows, hidden, inter, experts = 4, 256, 512, 8
+    jax.eval_shape(
+        fn,
+        jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, experts), jnp.bfloat16),
+        jax.ShapeDtypeStruct((experts, hidden, 2 * inter), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((experts, inter, hidden), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((experts, 1, 1, 2 * inter), jnp.float32),
+        jax.ShapeDtypeStruct((experts, 1, 1, hidden), jnp.float32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((2,), jnp.int32),
+    )
+    assert asked == [(rows, hidden, inter, experts, experts, jnp.bfloat16, 1)]
+    assert (kernel_calls, scores_calls) == (
+        ([1], []) if fits else ([], [(rows, hidden)])
+    )
+
+
 def test_serves_a_replicated_step_of_a_scores_layer(monkeypatch, replicated):
     monkeypatch.setattr(op, "_ARMED", True)
     assert op.serves(_layer(), object(), is_sequence_parallel=True) is True

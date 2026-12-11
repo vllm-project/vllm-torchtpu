@@ -177,8 +177,9 @@ def program(
 
     Operands in :func:`apply`'s order: each engine's rows and router logits,
     then w13, w2, their scales, experts_start and the core's (dp, tp) index,
-    by core. A step of at most ``cap`` rows over the DP engines runs the
-    fused kernel; a larger one takes the served path inside the op: XLA's DP
+    by core. A step of at most ``cap`` rows over the DP engines whose VMEM
+    plan fits the chip (``fused_collectives.fits_vmem``) runs the fused
+    kernel; any other takes the served path inside the op: XLA's DP
     all-gather, ``moe_lowtok_scores.moe_scores_fn``, XLA's DP reduce-scatter
     and TP all-reduce. Returns each engine's rows summed over every rank.
 
@@ -196,7 +197,15 @@ def program(
     def body(x, scores, w13, w2, s13, s2, experts_start, rank):
         start = experts_start[0]
         rows_l = x.shape[0]
-        if 0 < dp * rows_l <= cap:
+        if 0 < dp * rows_l <= cap and fused_collectives.fits_vmem(
+            rows_l,
+            x.shape[1],
+            w13.shape[2] // 2,
+            w13.shape[0],
+            scores.shape[1],
+            scores.dtype,
+            dp,
+        ):
             # The rows travel as per-row FP8 wherever the kernel takes them.
             return fused_collectives.moe_lowtok_fused(
                 x,

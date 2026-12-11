@@ -690,11 +690,100 @@ class _Scratch:
         self.shapes.extend(shapes)
 
 
-def vmem_budget(scratch_bytes, operand_bytes):
-    """Declared scratch and VMEM operands plus a compiler margin, capped."""
+def unsupported_reason(*, hidden, inter, n_experts, n_logits, dp, tp):
+    """Why `moe_lowtok_fused` cannot run a layer of these sizes on a dp x tp
+    mesh, or None. The torch op arms only where this is None."""
+    if tp != TP_PAIR:
+        return (
+            "the dispatch and combine split each row block between the two "
+            f"cores of a chip (tp == {TP_PAIR}), got tp={tp}"
+        )
+    if dp < 2:
+        return f"the dispatch and combine need at least two DP engines, got dp={dp}"
+    if hidden % (2 * LANE):
+        return f"hidden {hidden} is not a multiple of {2 * LANE}"
+    if inter % (2 * LANE):
+        return f"the intermediate width {inter} must be a multiple of {2 * LANE}"
+    if LANE % n_experts:
+        return (
+            f"{n_experts} experts per rank do not divide {LANE}: the routed-row "
+            f"gather reads the routing weights of one {LANE}-lane block per "
+            "rank, so a rank's experts must not cross a block; serve this "
+            "expert split with moe_lowtok's scores entry and XLA collectives"
+        )
+    if n_logits != n_experts * dp * tp:
+        return (
+            f"router logits over {n_logits} experts, but the {dp} x {tp} "
+            f"ranks of {n_experts} experts each hold {n_experts * dp * tp}; pass "
+            "every expert's logit, in rank order"
+        )
+    return None
+
+
+def _logits_dtype(dtype):
+    """The router logits keep their dtype, as moe_lowtok's scores entry does."""
+    return dtype if dtype in (jnp.bfloat16, jnp.float32) else jnp.dtype(jnp.float32)
+
+
+def _plan(tokens, hidden, inter, n_experts, n_logits, logits_dtype, dp, dispatch_fp8):
+    """The kernel's scratch, the number of gather entries in it, and its VMEM
+    operand bytes, for `tokens` rows per engine."""
+    lanes = pl.cdiv(n_logits, LANE) * LANE
+    rows_l = engine_rows(tokens)
+    rows = rows_l * dp
+    half = hidden // 2
+    sc = _Scratch()
+    sc.vmem((rows, hidden), FP8_DTYPE if dispatch_fp8 else jnp.bfloat16)
+    sc.vmem((rows, lanes), logits_dtype)
+    sc.add(pltpu.SemaphoreType.DMA((7,)), pltpu.SemaphoreType.DMA((dp,)))
+    if dispatch_fp8:
+        sc.vmem((rows, LANE), jnp.float32)
+    sc.add(pltpu.SMEM((n_experts,), jnp.int32))
+    sc.vmem((1, lanes), jnp.int32)
+    sc.add(pltpu.SMEM((1, lanes), jnp.int32), pltpu.SemaphoreType.DMA((1,)))
+    sc.vmem((rows, lanes), jnp.float32)
+    sc.add(*weight_ring_scratch(hidden, inter, 2))
+    sc.vmem((rows, hidden), jnp.float32)
+    sc.vmem((rows, hidden), jnp.bfloat16)
+    sc.vmem((rows, half), jnp.bfloat16)
+    sc.vmem((rows, half), jnp.bfloat16)
+    sc.vmem((dp, rows_l, half), jnp.bfloat16)
+    sc.add(pltpu.SemaphoreType.DMA((6,)))
+    gather_entries = _gather_scratch(sc, rows, hidden, inter)
+    operand_bytes = (
+        rows_l * hidden * 2
+        + rows_l * lanes * jnp.dtype(logits_dtype).itemsize
+        + rows_l * hidden * 2
+        # x quantized to fp8 and its f32 cast, the dot results
+        + rows * hidden * 5
+        + rows * 2 * inter * 4
+    )
+    return sc, gather_entries, operand_bytes
+
+
+def _vmem_need_and_limit(scratch_bytes, operand_bytes):
+    """The VMEM the kernel asks for (declared scratch and VMEM operands plus a
+    compiler margin) and the chip's limit for it."""
     need = int((scratch_bytes + operand_bytes) * _VMEM_MARGIN)
-    capacity = int(pltpu.get_tpu_info().vmem_capacity_bytes * _VMEM_FRACTION)
-    return min(need, capacity)
+    limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * _VMEM_FRACTION)
+    return need, limit
+
+
+def fits_vmem(tokens, hidden, inter, n_experts, n_logits, logits_dtype, dp):
+    """Whether `moe_lowtok_fused`'s VMEM plan fits the chip at `tokens` rows
+    per engine, in the dispatch form the torch op picks (`fp8_dispatch_fits`)."""
+    sc, _, operand_bytes = _plan(
+        tokens,
+        hidden,
+        inter,
+        n_experts,
+        n_logits,
+        _logits_dtype(logits_dtype),
+        dp,
+        fp8_dispatch_fits(tokens),
+    )
+    need, limit = _vmem_need_and_limit(sc.vmem_bytes, operand_bytes)
+    return need <= limit
 
 
 @functools.partial(
@@ -740,31 +829,21 @@ def moe_lowtok_fused(
     through bf16, float32 keeps them (the scores entry's choice under
     TPU_MOE_TOPK_WEIGHTS_FLOAT32).
     """
-    if tp != TP_PAIR:
-        raise ValueError(
-            "the dispatch and combine split each row block between the two "
-            f"cores of a chip (tp == {TP_PAIR})"
-        )
     tokens, hidden = x.shape
-    if hidden % (2 * LANE):
-        raise ValueError(f"hidden {hidden} is not a multiple of {2 * LANE}")
+    n_experts, two_inter = w13.shape[0], w13.shape[2]
+    reason = unsupported_reason(
+        hidden=hidden,
+        inter=two_inter // 2,
+        n_experts=n_experts,
+        n_logits=logits.shape[1],
+        dp=dp,
+        tp=tp,
+    )
+    if reason is not None:
+        raise ValueError(reason)
     n_experts, inter, w13_parts, _ = weight_layout(x, w13)
-    if LANE % n_experts:
-        raise ValueError(
-            f"{n_experts} experts per rank do not divide {LANE}: the routed-row "
-            f"gather reads the routing weights of one {LANE}-lane block per "
-            "rank, so a rank's experts must not cross a block; serve this "
-            "expert split with moe_lowtok's scores entry and XLA collectives"
-        )
-    if logits.shape[1] != n_experts * dp * tp:
-        raise ValueError(
-            f"router logits over {logits.shape[1]} experts, but the {dp} x {tp} "
-            f"ranks of {n_experts} experts each hold {n_experts * dp * tp}; pass "
-            "every expert's logit, in rank order"
-        )
     lanes = pl.cdiv(logits.shape[1], LANE) * LANE
     rows_l = engine_rows(tokens)
-    rows = rows_l * dp
     if dispatch_fp8 and not fp8_dispatch_fits(tokens):
         raise ValueError(
             f"dispatch_fp8 needs {rows_l} rows per engine to be a multiple of "
@@ -772,9 +851,7 @@ def moe_lowtok_fused(
         )
     pad_rows = rows_l - tokens
     x_rows = jnp.pad(x, ((0, pad_rows), (0, 0)))
-    # The router logits keep their dtype, as moe_lowtok's scores entry does.
-    if logits.dtype not in (jnp.bfloat16, jnp.float32):
-        logits = logits.astype(jnp.float32)
+    logits = logits.astype(_logits_dtype(logits.dtype))
     lg_rows = jnp.pad(
         logits,
         ((0, pad_rows), (0, lanes - logits.shape[1])),
@@ -783,35 +860,23 @@ def moe_lowtok_fused(
     s13 = s13.reshape(n_experts, 1, 2 * inter).astype(jnp.float32)
     s2 = s2.reshape(n_experts, 1, hidden).astype(jnp.float32)
     gid = (experts_start + jnp.arange(n_experts, dtype=jnp.int32)).reshape(1, n_experts)
-    half = hidden // 2
-    out_rows = rows_l
-
-    sc = _Scratch()
-    sc.vmem((rows, hidden), FP8_DTYPE if dispatch_fp8 else jnp.bfloat16)
-    sc.vmem((rows, lanes), lg_rows.dtype)
-    sc.add(pltpu.SemaphoreType.DMA((7,)), pltpu.SemaphoreType.DMA((dp,)))
-    if dispatch_fp8:
-        sc.vmem((rows, LANE), jnp.float32)
-    sc.add(pltpu.SMEM((n_experts,), jnp.int32))
-    sc.vmem((1, lanes), jnp.int32)
-    sc.add(pltpu.SMEM((1, lanes), jnp.int32), pltpu.SemaphoreType.DMA((1,)))
-    sc.vmem((rows, lanes), jnp.float32)
-    sc.add(*weight_ring_scratch(hidden, inter, w13_parts))
-    sc.vmem((rows, hidden), jnp.float32)
-    sc.vmem((rows, hidden), jnp.bfloat16)
-    sc.vmem((rows, half), jnp.bfloat16)
-    sc.vmem((rows, half), jnp.bfloat16)
-    sc.vmem((dp, rows_l, half), jnp.bfloat16)
-    sc.add(pltpu.SemaphoreType.DMA((6,)))
-    gather_entries = _gather_scratch(sc, rows, hidden, inter)
-    operand_bytes = (
-        x_rows.size * 2
-        + lg_rows.size * lg_rows.dtype.itemsize
-        + out_rows * hidden * 2
-        # x quantized to fp8 and its f32 cast, the dot results
-        + rows * hidden * 5
-        + rows * 2 * inter * 4
+    sc, gather_entries, operand_bytes = _plan(
+        tokens,
+        hidden,
+        inter,
+        n_experts,
+        logits.shape[1],
+        lg_rows.dtype,
+        dp,
+        dispatch_fp8,
     )
+    need, limit = _vmem_need_and_limit(sc.vmem_bytes, operand_bytes)
+    if need > limit:
+        raise ValueError(
+            f"the fused few-token kernel needs {need} bytes of VMEM at {rows_l} "
+            f"rows per engine over {dp} engines, above the chip's {limit}; "
+            "the torch op takes such a step with XLA's collectives (fits_vmem)"
+        )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     # The forms in the name: hierarchical dispatch (q: FP8 rows) and combine,
@@ -831,7 +896,7 @@ def moe_lowtok_fused(
             gather_entries=gather_entries,
             topk_weights_dtype=topk_weights_dtype,
         ),
-        out_shape=jax.ShapeDtypeStruct((out_rows, hidden), jnp.bfloat16),
+        out_shape=jax.ShapeDtypeStruct((rows_l, hidden), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(prefetch),
             in_specs=[vmem, vmem, hbm, hbm, hbm, hbm],
@@ -840,7 +905,7 @@ def moe_lowtok_fused(
             grid=(),
         ),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=vmem_budget(sc.vmem_bytes, operand_bytes),
+            vmem_limit_bytes=need,
             collective_id=COLLECTIVE_ID,
         ),
         name=name,
