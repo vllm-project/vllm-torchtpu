@@ -208,6 +208,7 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    rhs_global_scale=None,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -228,6 +229,7 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=rhs_global_scale,
     )
 
 
@@ -520,6 +522,8 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -541,6 +545,7 @@ def moe_gmm(
         zero_initialize=False,
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w1_global_scale,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -558,6 +563,7 @@ def moe_gmm(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_global_scale=w2_global_scale,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -761,6 +767,8 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -786,11 +794,11 @@ def fused_moe_func(
     weighted sum.
     """
 
-    # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
-    # expected by gmm_v2.
-    if w1_scale is not None and w1_scale.ndim == 3:
+    # Convert 3D non-compact scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
+    # expected by gmm_v2; preserve compact 3D uint8 E4M3 scales.
+    if w1_scale is not None and w1_scale.ndim == 3 and w1_scale.dtype != jnp.uint8:
         w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3:
+    if w2_scale is not None and w2_scale.ndim == 3 and w2_scale.dtype != jnp.uint8:
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
@@ -912,5 +920,7 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        w1_global_scale=w1_global_scale,
+        w2_global_scale=w2_global_scale,
     )
     return x[:num_tokens, :hidden_size]
