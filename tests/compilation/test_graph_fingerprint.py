@@ -584,14 +584,14 @@ def _run_worker(result_dir: Path) -> None:
             orig_deserialize = tpu_compiler._deserialize_entry
             orig_release = executable_reload.release_entry_executables
 
-            def _tracked_run_backend(graph, example_inputs):
+            def _tracked_run_backend(graph, example_inputs, size=None):
                 nonlocal backend_called, exe_fp
                 if forbid_backend:
                     raise AssertionError(
                         f"rank {rank} invoked _run_backend instead of replaying peer"
                     )
                 backend_called = True
-                compiled_fn, entry = orig_run_backend(graph, example_inputs)
+                compiled_fn, entry = orig_run_backend(graph, example_inputs, size)
                 if entry is not None:
                     exe_fp = entry.compiled_fw.result.fingerprint()
                 return compiled_fn, entry
