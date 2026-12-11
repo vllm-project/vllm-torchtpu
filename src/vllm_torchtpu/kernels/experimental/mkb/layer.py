@@ -61,6 +61,8 @@ class LayerGeom:
     pages_per_seq: int = 4096
     max_runs: int = 16
     e: int = 128           # routed experts
+    oproj_mode: str = "value"  # value: whole weight loaded as a value | ref: weight ref, per-column-tile loads | stage
+    oproj_ntile: int = 1
     oproj_at: str = "entry"  # when the o_proj weight DMAs start: entry | idx (after the indexer) | late (at use)
     is2: int = 768         # shared expert gate|up scale width per rank (2 * is_)
     # Indexer q rows: True = f32 of the bf16-rounded rotation (rotate_rows); False = the f32 rotation without the
@@ -278,7 +280,14 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 for c in pf:
                     c.wait()
                 if "oproj_dot" not in probe:  # timing arm: keep the weight DMA, drop the matmul
-                    xa_v[...] = oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...])
+                    # oproj_zero (timing arm): the matmul on zeros, not on the fused stage's output
+                    x_in = jnp.zeros(attn_v.shape, BF16) if "oproj_zero" in probe else attn_v[...]
+                    if g.oproj_mode == "value":
+                        xa_v[...] = oproj_split(x_in, ow_v[...], os_v[...], tab_v[...], ntile=g.oproj_ntile)
+                    elif g.oproj_mode == "ref":  # each column tile loads only its slice of the weight
+                        xa_v[...] = oproj_split(x_in, ow_v, os_v[...], tab_v[...], ntile=g.oproj_ntile)
+                    else:  # "stage": the standalone stage body (~1 us measured alone)
+                        oproj_stage.oproj_body(attn_v, ow_v, os_v, tab_v, xa_v, ntile=g.oproj_ntile)
             # 7. Kernel A + qkvn -> carry (EP: Kernel A with the EP routed experts)
             if li == 0:
                 shared_cp[5].wait()  # mask
