@@ -32,7 +32,6 @@ import yaml
 import vllm_torchtpu.envs as envs
 from tests.layers.adapter.quantization.test_fp8_fused_ep_v3_forward import _setenv
 from tests.models.qwen3_5.test_qwen3_5_hooks import _set_moe_env
-from vllm_torchtpu.kernels.megablox import gmm_v2
 from vllm_torchtpu.kernels.quantized_matmul import util
 from vllm_torchtpu.layers.adapter import fused_moe_ep_v3, sequence_parallel
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores as scores
@@ -56,8 +55,9 @@ MAINS = (False, False, False)
 @pytest.fixture(autouse=True)
 def _mains_default(monkeypatch):
     monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
-    monkeypatch.setattr(gmm_v2, "RHS_STREAM", False)
-    monkeypatch.setattr(gmm_v2, "TUNED_FP8_MOE", False)
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
     # The few-token kernel's armed cap and the grouped path's routed-ids
     # switch it sets; both start unarmed and are restored after each test.
@@ -67,7 +67,7 @@ def _mains_default(monkeypatch):
 
 
 def _levers() -> tuple[bool, bool, bool]:
-    return util.RECIPROCAL_SCALE, gmm_v2.RHS_STREAM, gmm_v2.TUNED_FP8_MOE
+    return util.RECIPROCAL_SCALE, *fused_moe_gmm.gmm_fp8_moe_schedule()
 
 
 def _model(shape: dict, arch: str = QWEN3_5_ARCHS[0]) -> SimpleNamespace:
