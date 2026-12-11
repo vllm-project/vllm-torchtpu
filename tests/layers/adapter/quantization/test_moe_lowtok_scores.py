@@ -241,7 +241,7 @@ def test_rank_local_router_input_keeps_the_ids_entry(enabled, monkeypatch, optio
             scores, "enable_pipelined_collective_and_compute", lambda: True
         )
     else:
-        monkeypatch.setattr(scores.envs, "TPU_MOE_FP8_ALL_GATHER", True)
+        monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "1")
     info = Mock()
     monkeypatch.setattr(scores.logger, "info", info)
     assert scores.prebuild(method(), make_layer(), "silu") is None
@@ -256,7 +256,7 @@ def test_fp8_all_gather_forward_gathers_before_the_grouped_kernel(enabled, monke
     combine. The layer must reach pipelined_fused_moe_gmm, which gathers the
     rows across DP ranks and reduce-scatters the output, not the scores op,
     which would compute this rank's rows against its own experts only."""
-    monkeypatch.setattr(scores.envs, "TPU_MOE_FP8_ALL_GATHER", True)
+    monkeypatch.setenv("TPU_MOE_FP8_ALL_GATHER", "1")
     monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "0")
     monkeypatch.setattr(fp8, "enable_pipelined_collective_and_compute", lambda: False)
     monkeypatch.setattr(scores, "apply", Mock(return_value="lowtok"))
