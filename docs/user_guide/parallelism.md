@@ -85,6 +85,18 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
 
+### Small collectives (`tpu_collectives.small_all_reduce`)
+
+With `--additional-config '{"tpu_collectives": {"small_all_reduce": true}}'` (off by default), small bf16 blocks inside the compiled warmup buckets take Pallas ICI collectives over the expert-parallel mesh instead of XLA's; larger blocks keep XLA's. It needs an expert-parallel group.
+
+- **Mesh all-reduce.** A TP all-reduce of at most 128 rows when the TP group is the whole mesh.
+- **TP-pair all-reduce.** On a DP x TP layout (DP > 1) whose TP groups are one chip's cores (each block of TP consecutive mesh cores is one chip in the chip topology, and every TP group is such a block), a TP all-reduce of at most 128 rows over the `tp` axis of the (dp, tp) view of the mesh. The startup log line `Small collectives armed` says `tp_pair_all_reduce=True` when it is built.
+- **DP MoE combine.** The DP combine of the MoE layer's partial sums, at most 40 rows per engine, when the DP group is the mesh.
+
+### Fused few-token MoE step (`MOE_FUSED_EP_KERNEL_IMPL=v3`)
+
+Under fused EP v3 on a DP x TP2 layout (DP of at least 2, each TP pair one chip's two cores, and the TP and DP groups on the mesh blocks), a MoE layer that the few-token kernel's scores entry serves without copy slots, and whose sizes the fused kernel takes, can run each step that v3's kernel does not take and whose rows are replicated over TP as one Pallas call: the DP all-gather of rows and router logits, the few-token expert pass, and the DP reduce-scatter and TP all-reduce. A step above the few-token row cap, or one whose VMEM plan does not fit the chip, runs XLA's all-gather, the grouped-matmul path and XLA's reduce-scatter and all-reduce inside the same op. The op logs `moe_lowtok fused collectives armed` when it arms. In this tree no layout arms it yet: under tensor parallelism the few-token kernel stays off while the sequence-parallel row threshold is below fused EP v3's step gate (see below).
+
 ### Qwen3.5-397B-A17B on TPU7x
 
 The kernel settings below were measured for Qwen3.5-397B-A17B on TPU7x (the validation entries in `src/vllm_torchtpu/models/qwen3_5/validation/`), so they apply by rule there, with no switch: on an engine of a Qwen3.5 architecture whose text config has that checkpoint's shape (512 experts, hidden size 4096, 60 layers) on a TPU7x device. Every other model, Qwen3.5 checkpoint and device keeps the defaults, because these settings change the last bits of the forward pass.
