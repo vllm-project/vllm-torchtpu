@@ -207,6 +207,7 @@ def write_fp4(
             ),
             interpret=interpret,
         )
+        # pyrefly: ignore[bad-return]
         return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
     k_nib, k_scale = msa_fp4.quantize(msa_fp4.rotate_keys(k))
     v_nib, v_scale = msa_fp4.quantize(msa_fp4.rotate_keys(v))
@@ -224,6 +225,7 @@ def write_fp4(
         max_num_seqs=max_num_seqs,
         interpret=interpret,
     )
+    # pyrefly: ignore[bad-return]
     return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
 
 
@@ -474,6 +476,7 @@ def msa_forward(
         scale_cache=scale_cache,
     )
     if fp4:
+        # pyrefly: ignore[bad-return]
         return kv_cache, index_cache, scale_cache, msa_fp4.unrotate_output(out)
     return kv_cache, index_cache, out
 

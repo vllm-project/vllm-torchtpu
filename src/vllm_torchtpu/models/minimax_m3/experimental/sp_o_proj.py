@@ -88,17 +88,21 @@ def prepare(o_proj: nn.Module) -> None:
         return
     device = o_proj.weight.device
     scale = o_proj.weight_scale.data
+    # pyrefly: ignore[bad-argument-type]
     common = _all_gather_cpu(scale.float()).amax(dim=0)
+    # pyrefly: ignore[no-matching-overload, unsupported-operation]
     shift = (scale.float().cpu() / common).to(device)
     w = (o_proj.weight.data.float() * shift).to(torch.float8_e4m3fn)
     if mode() == "replicate":
         # gloo carries no 8-bit float: send the bytes as int32.
         w = _all_gather_cpu(w.cpu().view(torch.int32)).view(torch.float8_e4m3fn)
         w = torch.roll(w, -get_tp_group().rank_in_group, dims=0)
+    # pyrefly: ignore[no-matching-overload]
     replace_parameter(o_proj, "weight", nn.Parameter(w.to(device), requires_grad=False))
     replace_parameter(
         o_proj,
         "weight_scale",
+        # pyrefly: ignore[no-matching-overload]
         nn.Parameter(common.to(scale.dtype).to(device), requires_grad=False),
     )
     setattr(o_proj, PREPARED_ATTR, True)
@@ -133,6 +137,7 @@ def _rotate_blocks(x: torch.Tensor) -> torch.Tensor:
 def local_weight(o_proj: nn.Module) -> torch.Tensor:
     """This rank's e4m3 [K/TP, N] block of a prepared o_proj's weight."""
     w = o_proj.weight
+    # pyrefly: ignore[bad-index, bad-return, not-callable]
     return w if w.dim() == 2 else w[0]
 
 
@@ -145,8 +150,11 @@ def local_rows(x: torch.Tensor) -> torch.Tensor:
 def _full_weight(o_proj: nn.Module, tp: int) -> torch.Tensor:
     """e4m3 [TP, K/TP, N]: every rank's rescaled block."""
     w = o_proj.weight
+    # pyrefly: ignore[not-callable]
     if w.dim() == 3:
+        # pyrefly: ignore[bad-return]
         return w
+    # pyrefly: ignore[bad-argument-type]
     w = tensor_model_parallel_all_gather(w, 0)
     return w.view(tp, -1, w.shape[-1])
 
@@ -209,6 +217,7 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     rows, k = attn.shape
     w = _full_weight(o_proj, tp)
     # A replicated weight starts at this rank's block: rotate the heads alike.
+    # pyrefly: ignore[not-callable]
     order = _rotate_blocks if o_proj.weight.dim() == 3 else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
         q, r = _quantize_op(attn)
@@ -231,5 +240,6 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
             out.append(_o_proj_e4m3_op(qi, ri, w, o_proj.weight_scale))
         return torch.cat(out)
     heads = order(all_to_all_rows(attn).view(tp, rows // tp, k))
+    # pyrefly: ignore[unsupported-operation]
     weight = w.to(torch.bfloat16) * o_proj.weight_scale.to(torch.bfloat16)
     return torch.einsum("eti,eio->to", heads, weight)

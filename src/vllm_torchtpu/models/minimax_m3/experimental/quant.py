@@ -249,6 +249,7 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             )
         output_size_per_partition = sum(output_partition_sizes)
         weight_loader = extra_weight_attrs["weight_loader"]
+        # pyrefly: ignore[bad-argument-type]
         layer.logical_widths = output_partition_sizes
         layer.register_parameter(
             "weight",
@@ -286,6 +287,7 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if not self._runs_fp8(layer):
+            # pyrefly: ignore[bad-argument-type]
             weight = dequantize_mxfp8(layer.weight.data, layer.weight_scale.data)
             del layer.weight_scale
             replace_parameter(
@@ -294,7 +296,10 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             VllmUnquantizedLinearMethod().process_weights_after_loading(layer)
             return
         weight, scale, changed = requantize_mxfp8_per_channel(
-            layer.weight.data, layer.weight_scale.data
+            # pyrefly: ignore[bad-argument-type]
+            layer.weight.data,
+            # pyrefly: ignore[bad-argument-type]
+            layer.weight_scale.data,
         )
         replace_parameter(
             layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
@@ -306,6 +311,7 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         )
         setattr(layer, WEIGHT_FLIPPED_ATTR, True)
         if weight.device.type == "tpu":
+            # pyrefly: ignore[bad-argument-type]
             synchronize_tensors([layer.weight, layer.weight_scale])
         if getattr(layer, sp_o_proj.PREPARE_ATTR, False):
             # Only o_proj modules marked by TPU_MINIMAX_M3_SP_A2A_OPROJ.
@@ -372,6 +378,7 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             and x.dtype == torch.bfloat16
         ):
             # Rows are static at trace time, so each bucket picks one path.
+            # pyrefly: ignore[bad-argument-type]
             return quantized_matmul(x, w8, layer.weight_scale)
         if (
             max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
@@ -394,6 +401,7 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         else:
             weight = w8.to(x.dtype)
         # The scale is a power of two, so this rounds once, like x @ bf16(W).
+        # pyrefly: ignore[unsupported-operation]
         return torch.matmul(x, weight) * layer.weight_scale
 
     def apply_e4m3_rows(
@@ -417,11 +425,13 @@ class MiniMaxM3Nvfp4MoEMethod(VllmNvfp4MoEMethod):
     """
 
     def _resolve_tpu_activation(self, layer: torch.nn.Module) -> str:
+        # pyrefly: ignore[missing-attribute]
         if layer.activation.value != "swigluoai_uninterleave":
             raise NotImplementedError(
                 f"MiniMax M3 experts use swigluoai_uninterleave, got {layer.activation}"
             )
         moe = layer.moe_config
+        # pyrefly: ignore[missing-attribute]
         swiglu = (moe.swiglu_alpha, moe.swiglu_limit, moe.swiglu_beta)
         if swiglu != _KERNEL_SWIGLU:
             raise NotImplementedError(
@@ -437,6 +447,7 @@ class MiniMaxM3Nvfp4MoEMethod(VllmNvfp4MoEMethod):
             param = getattr(layer, name)
             param.data = torch.reciprocal(param.data)
         if layer.w13_weight_scale_2.device.type == "tpu":
+            # pyrefly: ignore[bad-argument-type]
             synchronize_tensors([layer.w13_weight_scale_2, layer.w2_weight_scale_2])
         super().process_weights_after_loading(layer)
 
@@ -454,6 +465,7 @@ class MiniMaxM3QuantConfig(VllmNvfp4Config):
     is_draft: bool = False
 
     @classmethod
+    # pyrefly: ignore[bad-override]
     def get_name(cls) -> str:
         return QUANT_METHOD
 

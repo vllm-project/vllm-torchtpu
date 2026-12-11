@@ -140,6 +140,7 @@ def _kernel_v1(
             m = jnp.max(s, axis=0, keepdims=True)
             page_max = m if page_max is None else jnp.maximum(page_max, m)
         maxima.append(page_max)
+    # pyrefly: ignore[bad-argument-type]
     o_ref[...] = jnp.concatenate(maxima, axis=0)
 
 
@@ -242,6 +243,7 @@ def _kernel_v2(
             keys, q, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
         if folded and not SCALE_KEYS:
+            # pyrefly: ignore[unsupported-operation]
             s = s * col
         elif scale_row is not None:
             cols = [
@@ -939,6 +941,7 @@ def _kernel_v3(
 
         if quad:
             m = _chunk_maxima_t4(q_pair, buf.at[slot], first, chunk, live, issue)
+            # pyrefly: ignore[unsupported-operation]
             m = m * row_scale
             if transposed:
                 o_ref[:, pl.ds(first, chunk)] = m
@@ -1110,6 +1113,7 @@ def _kernel_v3(
             # request's end are filled in later / never read).
             blk = (
                 jnp.concatenate(
+                    # pyrefly: ignore[bad-argument-type]
                     done
                     + [
                         jnp.zeros(
@@ -1119,6 +1123,7 @@ def _kernel_v3(
                     axis=1,
                 )
                 if len(done) * chunk < pages_per_step
+                # pyrefly: ignore[bad-argument-type]
                 else jnp.concatenate(done, axis=1)
             )
             o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = blk
@@ -1406,6 +1411,7 @@ def _class_scores(
         return pl.BlockSpec(
             # pyrefly: ignore[missing-attribute]
             (1, scale_cache.shape[1], msa_fp4.SCALE_LANES),
+            # pyrefly: ignore[not-callable]
             lambda *args: page_map(*args)[:3],
         )
 

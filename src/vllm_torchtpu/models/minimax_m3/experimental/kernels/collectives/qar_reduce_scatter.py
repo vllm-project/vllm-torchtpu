@@ -327,7 +327,11 @@ def reduce_scatter(
 
 
 def reduce_scatter_ref(
-    x: jax.Array, me: jax.Array, tab: np.ndarray, exchange
+    x: jax.Array,
+    me: jax.Array,
+    tab: np.ndarray,
+    exchange,
+    # pyrefly: ignore[bad-return]
 ) -> jax.Array:
     """The same steps and rounding over `exchange` (qar.ppermute_exchange on
     CPU): the reference for the fused call."""

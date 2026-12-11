@@ -122,7 +122,9 @@ def _main_kernel(
     col_size = accum_vmem_ref.shape[-1]
     col_start = col_partition_id * col_size
     metadata_block_size = topk * _TOKEN_BLOCK
+    # pyrefly: ignore[missing-attribute]
     x_32b_hbm_ref = x_hbm_ref.bitcast(jnp.int32)
+    # pyrefly: ignore[missing-attribute]
     out_32b_hbm_ref = out_hbm_ref.bitcast(jnp.uint32)
 
     def metadata_block_index(block_id):
@@ -220,6 +222,7 @@ def _main_kernel(
                             feature_indices, route_destinations[route_lane]
                         )
                         plsc.addupdate_scatter(
+                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[pair_start]
@@ -259,6 +262,7 @@ def _main_kernel(
                         route_valid = metadata_start + route_lane < valid_route_count
                         scatter_mask = jnp.broadcast_to(route_valid, (_TOKEN_SUBCHUNK,))
                         plsc.addupdate_scatter(
+                            # pyrefly: ignore[bad-argument-type]
                             accum_vmem_ref,
                             (destination_indices, feature_indices),
                             weighted_values[route_batch_lane],

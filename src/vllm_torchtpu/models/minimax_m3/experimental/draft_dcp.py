@@ -97,7 +97,9 @@ class MiniMaxCpDraftAttention(dict):
                 sliding_window=attn_impl.sliding_window,
                 sm_scale=attn_impl.scale,
                 causal=attn_impl.use_causal_mask,
+                # pyrefly: ignore[bad-argument-type]
                 k_scale=k_scale,
+                # pyrefly: ignore[bad-argument-type]
                 v_scale=v_scale,
                 uniform_blocks=uniform_blocks,
             ),

@@ -140,6 +140,7 @@ def compute_selected_logit_rows(
     from vllm.distributed import get_tp_group
 
     selected = torch.index_select(hidden_states, 0, indices_do_sample)
+    # pyrefly: ignore[not-callable]
     shard = model.compute_logits_shard(selected)  # [rows, vocab / tp]
     tp_group = get_tp_group()
     tp = tp_group.world_size
@@ -154,6 +155,7 @@ def compute_selected_logit_rows(
     if isinstance(recv, funcol.AsyncCollectiveTensor):
         recv = funcol.wait_tensor(recv)
     logits = recv.permute(1, 0, 2).reshape(num_rows // tp, tp * shard_vocab)
+    # pyrefly: ignore[missing-attribute]
     return logits[:, : model.logits_processor.org_vocab_size]
 
 
@@ -195,6 +197,7 @@ def synthetic_verify_head(
         synthetic_conditional_rates,
     )
     selected = torch.index_select(hidden_states, 0, rows)
+    # pyrefly: ignore[not-callable]
     logits = model.compute_logits(selected)
     return _synthetic_sample_and_assemble_rng_impl(
         logits,
