@@ -856,6 +856,14 @@ class TpuPlatform(Platform):
             "platform_activation", model_config=vllm_config.model_config
         )
         _register_tpu_kv_connectors()
+        if vllm_config.kv_transfer_config is not None:
+            # Before the model loads: a Raiden connector setting the worker
+            # would ignore fails here, not when the worker is built.
+            from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+                check_raiden_connector_options,
+            )
+
+            check_raiden_connector_options(vllm_config)
         # Apply before VllmConfig is pickled so EngineCore and all workers see
         # the same setting.
         apply_eagle_block_drop_override(vllm_config)
