@@ -792,12 +792,31 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                         **keywords,
                     )
 
-                # Under compressed DCP the draft attends the target's selection
-                # only: its own rows indexer would need the pair merge.
-                assert not compressed or self._shared_ops is not None, (
-                    "VLLM_TPU_QSA_COMPRESSED_DCP needs VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"
-                )
+                if self._shared_ops is None and envs.VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES:
+                    raise ValueError(
+                        "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES needs "
+                        "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION: the draft's own indexer "
+                        "reads its compressed keys, ring rows and ring tags"
+                    )
                 self._rows_op = draft(False, True)
+                if compressed and self._shared_ops is None:
+                    from vllm_torchtpu.layers.adapter.custom_ops.qsa_op import (
+                        build_pooled_qsa_draft_compressed_dcp_op,
+                    )
+
+                    # The draft's own selection over the split compressed keys:
+                    # owned-group scoring, the pair merge, the per-row attention.
+                    def own(with_rows):
+                        return partial(
+                            build_pooled_qsa_draft_compressed_dcp_op(
+                                pair, self.main_kv_dcp, with_rows=with_rows
+                            ),
+                            kv_heads=self.num_kv_heads,
+                            **keywords,
+                        )
+
+                    self._rows_op = partial(own(True), dcp_rank=self.dcp_rank)
+                    self._dcp_op = own(False)
                 if self._shared_ops is not None:
                     self._shared_ops = (draft(True, False), draft(True, True))
                     if envs.VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES:

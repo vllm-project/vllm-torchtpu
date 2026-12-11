@@ -107,3 +107,102 @@ def test_draft_binds_its_own_indexer_without_compressed_dcp(monkeypatch):
     target = _module(monkeypatch, TARGET)
     assert not target._compressed_dcp
     _own_selection(target)
+
+
+def test_draft_binds_its_own_compressed_dcp_ops(monkeypatch):
+    """Under VLLM_TPU_QSA_COMPRESSED_DCP the draft's rows op (step 0) and its
+    all-token op (the fused loop's steps) are the draft compressed-DCP ops: its
+    own owned-group indexer, the pair merge, the per-row attention."""
+    from vllm_torchtpu.layers.adapter.custom_ops import qsa_op
+
+    _env(monkeypatch, VLLM_TPU_QSA_COMPRESSED_DCP="1")
+    built = []
+    real = qsa_op.build_pooled_qsa_draft_compressed_dcp_op
+
+    def spy(pair_group, size, *, with_rows):
+        built.append((int(pair_group.world_size), size, with_rows))
+        return real(pair_group, size, with_rows=with_rows)
+
+    monkeypatch.setattr(qsa_op, "build_pooled_qsa_draft_compressed_dcp_op", spy)
+    draft = _module(monkeypatch, DRAFT)
+    assert built == [(4, 4, True), (4, 4, False)], built
+    assert draft._compressed_dcp and draft._draft_dcp
+    _own_selection(draft)
+    assert draft._rows_op.func.__name__ == "run"
+    assert draft._rows_op.keywords["dcp_rank"] is draft.dcp_rank
+    assert draft._rows_op.keywords["kv_heads"] == draft.num_kv_heads
+    assert draft._dcp_op.keywords["kv_heads"] == draft.num_kv_heads
+    built.clear()
+    target = _module(monkeypatch, TARGET)
+    assert built == [] and target._compressed_dcp
+    _own_selection(target)
+
+
+def test_skip_indexer_writes_needs_the_shared_selection(monkeypatch):
+    _env(monkeypatch, VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES="1")
+    with pytest.raises(
+        ValueError, match="VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES needs"
+    ):
+        _module(monkeypatch, DRAFT)
+
+
+def _dispatch(monkeypatch, module, tokens, rows=None, slots=64):
+    from types import SimpleNamespace as NS
+
+    from vllm_torchtpu.models.vllm.qwen4_exp.qsa import QSAMetadata
+
+    calls = []
+
+    def recorder(name):
+        def op(*args, **kwargs):
+            calls.append((name, len(args), kwargs))
+            n = tokens if rows is None else len(rows)
+            return torch.zeros(n, 8), torch.zeros(n, 4, dtype=torch.int32)
+
+        return op
+
+    for name in ("_dcp_op", "_rows_op", "_op"):
+        setattr(module, name, recorder(name))
+    module.q_proj = torch.nn.Identity()
+    module.k_proj = torch.nn.Identity()
+    module.v_proj = torch.nn.Identity()
+    module.indexer.index_qk_proj = torch.nn.Identity()
+    table = torch.zeros((slots, 4), dtype=torch.int32)
+    per_layer = {
+        module.prefix + ".raw_ring": NS(
+            block_tables=torch.zeros((slots, 1), dtype=torch.int32)
+        ),
+        module.main_cache_name: NS(block_tables=table),
+        module.compressed_cache_name: NS(block_tables=table),
+    }
+    monkeypatch.setattr(
+        qsa_mod, "get_forward_context", lambda: NS(attn_metadata=per_layer)
+    )
+    meta = QSAMetadata(
+        query_start_loc=torch.zeros(slots + 1, dtype=torch.int32),
+        context_lens=torch.zeros(slots, dtype=torch.int32),
+        state_slots=torch.zeros(slots, dtype=torch.int32),
+        main_block_table=table,
+        compressed_block_table=table,
+    )
+    hidden = torch.zeros(tokens, 2560, dtype=torch.bfloat16)
+    module.attend_with_indices(
+        hidden, torch.zeros(tokens, dtype=torch.int64), meta, rows=rows
+    )
+    assert len(calls) == 1, calls
+    return calls[0]
+
+
+@pytest.mark.parametrize("compressed", ["0", "1"])
+def test_every_draft_step_calls_its_own_indexer_op(monkeypatch, compressed):
+    """Step 0 (draft rows) takes the rows op and each loop step the all-token
+    op, both with the step's own projections; no step reads a carried or
+    shared selection operand."""
+    _env(monkeypatch, VLLM_TPU_QSA_COMPRESSED_DCP=compressed)
+    draft = _module(monkeypatch, DRAFT)
+    rows = torch.arange(64, dtype=torch.int64) * 4 + 3
+    name, nargs, kwargs = _dispatch(monkeypatch, draft, 256, rows=rows)
+    assert name == "_rows_op" and nargs == 17, (name, nargs)  # 16 operands + rows
+    name, nargs, kwargs = _dispatch(monkeypatch, draft, 64)
+    assert name == "_dcp_op" and nargs == 16, (name, nargs)  # no shared operand
+    assert kwargs["dcp_rank"] is draft.dcp_rank

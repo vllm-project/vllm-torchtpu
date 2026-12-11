@@ -2041,6 +2041,7 @@ def _pooled_qsa(
     indexer_writes: bool = True,
     token_shard_decode: bool = False,
     indexer_group_base: int | None = None,
+    return_tables: bool = False,
 ) -> tuple[jax.Array, ...]:
     """One QSA layer over the unified pool.
 
@@ -2051,7 +2052,10 @@ def _pooled_qsa(
     keys are written and scored on their owner only. Without ``shared`` the
     layer stops after the indexer and returns ``(pool, q, gate, lengths, req,
     starts, vals, pos)``, this rank's local top-k for
-    ``pooled_qsa_compressed_dcp_attend_step``.
+    ``pooled_qsa_compressed_dcp_attend_step``. With ``rows`` (at most one a
+    request slot) the rows are scored as their own decode batch, and
+    ``return_tables`` adds that batch's ``context`` and main table: ``(pool, q,
+    gate, lengths, req, starts, context, main_table, vals, pos)``.
 
     ``select_only``: stop after the indexer and return ``(pool, q, gate, pages,
     kv_lens)`` for an attention computed elsewhere (the Qwen3.8 segment
@@ -2157,7 +2161,9 @@ def _pooled_qsa(
         context = jnp.maximum(lengths - 1, 0)
         keep = picked = None
     if compressed_dcp and shared is None:
-        assert dcp is not None and rows is None and shard is None
+        # Rows reach here only as their own decode batch (rebatched above).
+        assert dcp is not None and shard is None and (rows is None or picked is None)
+        assert token_shard is None or rows is None
         own_iq, own_lengths, own_req = iq, lengths, req
         sub_starts, sub_context, query_len = starts, context, max_query_len
         if token_shard is not None:
@@ -2188,6 +2194,8 @@ def _pooled_qsa(
             max_query_len=query_len,
             dcp=dcp[:2],
         )
+        if return_tables:
+            return pool, q, gate, lengths, req, starts, context, main_table, vals, pos
         return pool, q, gate, lengths, req, starts, vals, pos
     if token_shard is not None:
         assert rows is None, "the token shard covers the all-token prefill path"
@@ -3451,9 +3459,139 @@ def pooled_qsa_compressed_dcp_attend_step(
         # A fourth element marks the rank-only list for _dcp_page_metadata.
         dcp=(dcp_rank, dcp_size, dcp_interleave, True) if local_merge
         else (dcp_rank, dcp_size, dcp_interleave),
-        # The target layers' verify attention; the MTP draft attends through
-        # the shared-selection steps and keeps the per-row path.
+        # The target layers' verify attention; the MTP draft keeps the per-row
+        # path (pooled_qsa_draft_compressed_dcp_attend_step).
         union=True,
+    )
+
+
+def pooled_qsa_draft_compressed_dcp_select_rows_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    rows: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, ...]:
+    """``pooled_qsa_compressed_dcp_select_step`` for the MTP draft's own
+    selection at ``rows`` (at most one a request slot): every token writes its
+    caches (compressed keys on their owner), and the rows, as their own decode
+    batch, are scored over this rank's owned groups. Returns ``(pool, q, gate,
+    lengths, req, starts, context, main_table, vals, pos)`` for
+    ``pooled_qsa_draft_compressed_dcp_attend_step``, one entry a row."""
+    assert len(rows) <= len(context), (
+        "more rows than request slots: select every token and pick after the attend"
+    )
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        rows=rows,
+        dcp=(dcp_rank, dcp_size),
+        compressed_dcp=True,
+        return_tables=True,
+    )
+
+
+def pooled_qsa_draft_compressed_dcp_attend_step(
+    q: jax.Array,
+    gate: jax.Array,
+    lengths: jax.Array,
+    req: jax.Array,
+    starts: jax.Array,
+    main_table: jax.Array,
+    context: jax.Array,
+    pool: jax.Array,
+    vals_pair: jax.Array,
+    pos_pair: jax.Array,
+    dcp_rank: jax.Array,
+    kv_heads: int,
+    compress_ratio: int,
+    token_topk: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    local_merge: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_compressed_dcp_attend_step`` for the MTP draft's own
+    selection: the same merge of the pair's local lists, attended per row.
+
+    The target's union attention covers ``union_request_slots`` requests, as
+    many as a step of ``max_query_len`` rows a request fills; a draft loop step
+    holds one row a request (and draft step 0's rows are their own one-row
+    batch), so the union would leave requests past that count unattended."""
+    block_topk = token_topk // compress_ratio
+    if local_merge:
+        blocks = compressed_dcp_own_blocks(vals_pair, pos_pair, dcp_rank, block_topk)
+    else:
+        blocks = compressed_dcp_blocks(vals_pair, pos_pair, block_topk)
+    return _shard_attend(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        blocks,
+        None,
+        kv_heads=kv_heads,
+        compress_ratio=compress_ratio,
+        token_topk=token_topk,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        max_query_len=max_query_len,
+        merged=True,
+        dcp=(dcp_rank, dcp_size, 0, True) if local_merge else (dcp_rank, dcp_size, 0),
+        union=False,
     )
 
 def pooled_qsa_shared_step(

@@ -1619,6 +1619,137 @@ def build_pooled_qsa_compressed_dcp_op(pair_group, size: int):
     return run
 
 
+@functools.cache
+def _draft_compressed_dcp_ops():
+    """The MTP draft's own selection under VLLM_TPU_QSA_COMPRESSED_DCP: the
+    owned-group select step at draft rows and the per-row merge-and-attend
+    step."""
+    from vllm_torchtpu.kernels.qwen4_exp.pooled_qsa import (
+        pooled_qsa_draft_compressed_dcp_attend_step,
+        pooled_qsa_draft_compressed_dcp_select_rows_step,
+    )
+
+    select_rows = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_draft_compressed_dcp_select_rows",
+        pooled_qsa_draft_compressed_dcp_select_rows_step,
+        donate_argnums=(10,),
+    )
+
+    @select_rows.register_fake
+    def select_rows_fake(qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig,
+                         pool, starts, context, ring_ids, main_table, compressed_table,
+                         rows, dcp_rank, compress_ratio, token_topk, norm_eps, rotary_dim,
+                         dcp_size=2, k_scale=1.0, v_scale=1.0, compressed_slot=0,
+                         main_slot=-1, max_query_len=1):
+        n, head_dim = rows.shape[0], nq.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        k = token_topk // compress_ratio
+        entries = main_table.numel() // context.shape[0]
+        return (
+            torch.empty_like(pool),
+            qgate.new_empty((n, heads, head_dim)),
+            qgate.new_empty((n, heads, head_dim)),
+            positions.new_empty((n,), dtype=torch.int32),
+            positions.new_empty((n,), dtype=torch.int32),
+            positions.new_empty((n + 1,), dtype=torch.int32),
+            positions.new_empty((n,), dtype=torch.int32),
+            positions.new_empty((n, entries), dtype=torch.int32),
+            qgate.new_empty((n, k), dtype=torch.float32),
+            positions.new_empty((n, k), dtype=torch.int32),
+        )
+
+    attend = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_draft_compressed_dcp_attend",
+        pooled_qsa_draft_compressed_dcp_attend_step,
+        donate_argnums=(7,),
+    )
+
+    @attend.register_fake
+    def attend_fake(q, gate, lengths, req, starts, main_table, context, pool, vals_pair,
+                    pos_pair, dcp_rank, kv_heads, compress_ratio, token_topk, dcp_size=2,
+                    k_scale=1.0, v_scale=1.0, main_slot=-1, max_query_len=1,
+                    local_merge=False):
+        tokens = q.shape[0]
+        return (
+            torch.empty_like(pool),
+            q.new_empty((tokens, q.shape[1], q.shape[2]), dtype=torch.float32),
+            q.new_empty((tokens, q.shape[1]), dtype=torch.float32),
+            lengths.new_empty((tokens, token_topk + compress_ratio - 1), dtype=torch.int32),
+        )
+
+    return select_rows, attend
+
+
+def build_pooled_qsa_draft_compressed_dcp_op(pair_group, size: int, *, with_rows: bool):
+    """The MTP draft's own selection over split compressed keys
+    (VLLM_TPU_QSA_COMPRESSED_DCP, VLLM_TPU_QSA_DRAFT_SHARED_SELECTION unset):
+    ``build_pooled_qsa_compressed_dcp_op`` with the draft's attention per row
+    (``pooled_qsa_draft_compressed_dcp_attend_step``). ``with_rows``: a trailing
+    ``rows`` operand as ``build_pooled_qsa_rows_op`` takes it; rows of at most one
+    a request slot are scored as their own decode batch, more rows are picked
+    after every token is attended. Takes ``dcp_rank`` and ``kv_heads``
+    keywords."""
+    select, _, _ = _compressed_dcp_ops()
+    select_rows, attend = _draft_compressed_dcp_ops()
+    _, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
+    ints = (8, 11, 12, 13, 14, 15) + ((16,) if with_rows else ())
+
+    def run(*args, dcp_rank, kv_heads, **kwargs):
+        check = kwargs.pop("merge_check", None)
+        group_qgate = kwargs.pop("group_qgate", False)
+        args = list(args)
+        for index in ints:
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        head_dim = args[4].shape[0]
+        qgate, args[0], extra = _pair_qgate(
+            qgate, pair_group, dcp_rank, size, group_qgate, kwargs, merge, head_dim
+        )
+        pool = args[10]
+        rows = args[16] if with_rows else None
+        own_batch = rows is not None and rows.shape[0] <= args[12].shape[0]
+        if own_batch:
+            updated, q, gate, lengths, req, starts, context, table, vals, pos = select_rows(
+                *args, dcp_rank, dcp_size=size, **kwargs
+            )
+        else:
+            updated, q, gate, lengths, req, starts, vals, pos = select(
+                *args[:16], dcp_rank, dcp_size=size, **kwargs
+            )
+            context, table = args[12], args[14]
+        pool.copy_(updated)
+        vals_pair, pos_pair = _gathered_lists(vals, pos, pair_group, size, vals.shape[0])
+        attend_kwargs = {
+            name: kwargs[name]
+            for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
+            if name in kwargs
+        }
+        updated, out, lse, selected = attend(
+            q, gate, lengths, req, starts, table, context, pool, vals_pair, pos_pair,
+            dcp_rank, kv_heads=kv_heads, compress_ratio=kwargs["compress_ratio"],
+            token_topk=kwargs["token_topk"], dcp_size=size,
+            local_merge=_local_merge(False), **attend_kwargs,
+        )
+        pool.copy_(updated)
+        gate_rows, gate_all = qgate, args[0]
+        if rows is not None:
+            picked = rows.clamp_min(0)
+            if not own_batch:
+                # Every token attended: an unpicked row has no key on either rank.
+                keep = rows >= 0
+                out = torch.where(keep[:, None, None], out[picked], 0)
+                lse = torch.where(keep[:, None], lse[picked], float("-inf"))
+                selected = torch.where(keep[:, None], selected[picked], -1)
+            gate_rows, gate_all = qgate[picked], args[0][picked]
+        return _dcp_finish(
+            out, lse, gate_rows, head_dim, dcp_rank, pair_group, combine, merge, gate_all,
+            check, extra,
+        ), selected
+
+    return run
+
+
 def build_pooled_qsa_token_shard_compressed_dcp_op(
     tp_group, pair_group, size: int, decode_rows: bool = False
 ):
