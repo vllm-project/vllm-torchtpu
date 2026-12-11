@@ -124,6 +124,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE: bool = False
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
     TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS: int = 8192
+    TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 1024
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
@@ -1188,6 +1189,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # query product (same bits). 0 = off.
     "TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS", 8192
+    ),
+    # Head-parallel steps of at least this many tokens (K29 "kvhm" group
+    # gather) send their K/V rows across the DCP group KV all-gather as the
+    # 4-bit cache's own nibbles and scales, quantized on the sending rank,
+    # instead of bf16 (msa_write.pack_kv4_rows: 392 of 768 bytes per token;
+    # the same cache bytes). 0 = off.
+    "TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS", 1024
     ),
     # SP steps of at least TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS tokens (8192:
     # smaller steps would reduce-scatter pieces below

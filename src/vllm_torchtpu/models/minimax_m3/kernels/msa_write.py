@@ -125,8 +125,9 @@ def _kernel(
 
     With a `source` (`_RunSource`) there are no row inputs either: each run
     copies its window of the source's inputs (``source.copies``) and
-    ``source.fill`` writes slot 0 of the staging and lane window from them
-    at the run's merge.
+    ``source.fill(slot, staging, lane_window, start)`` writes slot 0 of the
+    staging and lane window from them at the run's merge (`start`: the
+    window's first batch row).
 
     `prologue()` runs first when there are runs, and ``first_page(i)``, if
     given, is the page of run ``i < _DEPTH`` for the copies started before
@@ -189,9 +190,9 @@ def _kernel(
 
     def merge(r, slot):
         lo, hi = run_lo_ref[r], run_hi_ref[r]
-        _, row0 = placement(r)
+        start, row0 = placement(r)
         if source is not None:
-            source.fill(slot, staging, lane_window.at[slot])
+            source.fill(slot, staging, lane_window.at[slot], start)
         # [lane value, slot]: the run's lane values, one row per value.
         by_slot = None
         if has_lanes:
@@ -775,7 +776,8 @@ class _RunSource:
         )
         return copies
 
-    def fill(self, slot, staging, lane_rows):
+    def fill(self, slot, staging, lane_rows, start):
+        del start  # the window's rows are staged from row `page_size` on
         heads = [
             lambda g=g, buf=buf: buf[slot, g]
             for g in range(self.k_buf.shape[1])
@@ -854,6 +856,377 @@ def fp4_window_fits(
         and all(x.dtype == jnp.bfloat16 for x in (k, v, index_k))
         and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
     )
+
+
+# The group KV all-gather's 4-bit form (`pack_kv4_rows`, read by
+# `write_fp4_packed_runs`): a rank's replica part of ``P`` tokens as
+# ``[P + P * 68 / 128, 128]`` bf16 rows: its index queries (rows ``[0, P)``),
+# then per group of `_PACK_GROUP` tokens a nibble record of K's then V's
+# rotated int4 values (`_PACK_WORDS` 32-bit word rows each, token ``16 j + r``
+# of the group in bits ``4j..4j+3`` of word row ``r``), then the f32 K / V
+# scales, word rows ``2c`` / ``2c + 1`` of a block per `_PACK_SCALE_GROUPS`
+# groups (lane = token of group ``c``). Word rows cross as bf16 row pairs
+# (`pltpu.bitcast`). 392 of the 768 bytes per token of ``[k | v | index_q]``
+# bf16; the same values `_stage_fp4` quantizes.
+_PACK_GROUP = 128
+_PACK_WORDS = _PACK_GROUP // msa_fp4.TOKENS_PER_WORD
+_PACK_RECORD_ROWS = 2 * 2 * _PACK_WORDS  # K and V words as bf16 row pairs
+_PACK_SCALE_GROUPS = 4  # 8 word rows: one 16-row bf16 tile per block
+_PACK_BLOCK = _PACK_GROUP * _PACK_SCALE_GROUPS  # tokens per pack grid step
+
+
+def kv4_packed_rows(part: int) -> int:
+    """Rows of `pack_kv4_rows`'s output for a part of `part` tokens."""
+    groups = part // _PACK_GROUP
+    return part + groups * _PACK_RECORD_ROWS + groups // _PACK_SCALE_GROUPS * 16
+
+
+def kv4_pack_ok(num_tokens: int, replicas: int, head_dim: int) -> bool:
+    """Whether a step's group KV all-gather of `num_tokens` tokens split over
+    `replicas` can cross in `pack_kv4_rows`'s form: whole pack blocks per
+    replica part and the 128-wide heads and 128-slot pages
+    `write_fp4_packed_runs` writes (`fp4_window_fits`)."""
+    return (
+        head_dim == _LANES
+        and num_tokens > _FP4_MAX_TOKENS
+        and num_tokens % (replicas * _PACK_BLOCK) == 0
+    )
+
+
+def kv4_packed_part(rows: int) -> int:
+    """The part (tokens) of `pack_kv4_rows`'s output of `rows` rows."""
+    part = (
+        rows
+        * _PACK_GROUP
+        // (_PACK_GROUP + _PACK_RECORD_ROWS + 16 // _PACK_SCALE_GROUPS)
+    )
+    if kv4_packed_rows(part) != rows:
+        raise ValueError(f"{rows} rows are no pack_kv4_rows output")
+    return part
+
+
+def is_kv4_packed(kvq: jax.Array) -> bool:
+    """Whether a group KV gather is `pack_kv4_rows`'s form (``[dcp, rows,
+    128]``) rather than the bf16 head-major ``[G, T, 3 * D]``."""
+    return kvq.shape[-1] % 3 != 0
+
+
+def _words_as_bf16(words: jax.Array) -> jax.Array:
+    """32-bit word rows ``[n, 128]`` -> bf16 rows ``[2n, 128]`` (in-kernel)."""
+    return pltpu.bitcast(words, jnp.bfloat16)
+
+
+def _pack_kernel(rank_ref, x_ref, iq_ref, words_ref, scales_ref):
+    """One `_PACK_BLOCK` of a replica part: ``x [B, 3 * 128]`` bf16 rows
+    ``[k | v | index_q]`` -> the index queries, the block's nibble records
+    and its scale block (`pack_kv4_rows`)."""
+    del rank_ref  # read by the index maps
+    x = x_ref[...]
+    iq_ref[...] = x[:, 2 * _LANES :]
+    h = _hadamard(_LANES)
+    row = jax.lax.broadcasted_iota(jnp.int32, (8, _LANES), 0)
+    scale_words = jnp.zeros((8, _LANES), jnp.uint32)
+    for item in range(2):
+        cols = x[:, item * _LANES : (item + 1) * _LANES]
+        nib, scale = _quantize(jnp.dot(cols, h, preferred_element_type=jnp.float32))
+        bits = pltpu.bitcast(scale, jnp.uint32)  # [B, 1]
+        for c in range(_PACK_SCALE_GROUPS):
+            group = nib[c * _PACK_GROUP : (c + 1) * _PACK_GROUP]
+            words = group[:_PACK_WORDS]
+            for j in range(1, msa_fp4.TOKENS_PER_WORD):
+                part = group[j * _PACK_WORDS : (j + 1) * _PACK_WORDS]
+                words = words | (part << jnp.uint32(4 * j))
+            rows = pl.ds(
+                c * _PACK_RECORD_ROWS + item * 2 * _PACK_WORDS, 2 * _PACK_WORDS
+            )
+            words_ref[rows, :] = _words_as_bf16(words)
+            # Lane = token: the group's scale column, transposed.
+            col = bits[c * _PACK_GROUP : (c + 1) * _PACK_GROUP]
+            lanes = jnp.broadcast_to(col, (_PACK_GROUP, _LANES)).T[:8]
+            scale_words = jnp.where(row == 2 * c + item, lanes, scale_words)
+    scales_ref[...] = _words_as_bf16(scale_words)
+
+
+def pack_kv4_rows(
+    rows: jax.Array, rank: jax.Array, replicas: int, *, interpret: bool = False
+) -> jax.Array:
+    """Replica ``rank % replicas``'s part of a step's ``[k | v | index_q]``
+    rows (``[T, 3 * 128]`` bf16) in the 4-bit all-gather form (see
+    `_PACK_GROUP`): K / V rotated and quantized as `_stage_fp4` does (the
+    same in-kernel code, so the same cache bytes), the index queries as they
+    are. For steps that `kv4_pack_ok`."""
+    num_tokens, width = rows.shape
+    part = num_tokens // replicas
+    if width != 3 * _LANES or not kv4_pack_ok(num_tokens, replicas, _LANES):
+        raise ValueError(f"pack_kv4_rows: {rows.shape} rows over {replicas} replicas")
+    steps = part // _PACK_BLOCK
+    words_rows = _PACK_SCALE_GROUPS * _PACK_RECORD_ROWS
+    iq, words, scales = pl.pallas_call(
+        _pack_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(steps,),
+            in_specs=[
+                pl.BlockSpec(
+                    (_PACK_BLOCK, width), lambda i, r: (r[0] % replicas * steps + i, 0)
+                )
+            ],
+            out_specs=[
+                pl.BlockSpec((_PACK_BLOCK, _LANES), lambda i, r: (i, 0)),
+                pl.BlockSpec((words_rows, _LANES), lambda i, r: (i, 0)),
+                pl.BlockSpec((16, _LANES), lambda i, r: (i, 0)),
+            ],
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((part, _LANES), rows.dtype),
+            jax.ShapeDtypeStruct((steps * words_rows, _LANES), jnp.bfloat16),
+            jax.ShapeDtypeStruct((steps * 16, _LANES), jnp.bfloat16),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+        interpret=interpret,
+        name="minimax_m3_msa_kv4_pack",
+    )(jnp.asarray(rank, jnp.int32).reshape(1), rows)
+    return jnp.concatenate([iq, words, scales])
+
+
+@dataclasses.dataclass(frozen=True)
+class _PackedRunSource:
+    """`_kernel`'s `source` for `write_fp4_packed_runs`: each run copies the
+    nibble records and scale blocks of the two `_PACK_GROUP`-token groups of
+    every head that hold its window (the window, 32-aligned and
+    ``page_size + 32`` rows long, lies in them; a group never straddles a
+    replica part) and the window of the index keys, and unpacks them into
+    the staging at its merge (index keys rotated and quantized there as
+    `_stage_fp4` does)."""
+
+    kv_hbm: Any  # [dcp, kv4_packed_rows(part), 128] bf16
+    ik_hbm: Any
+    words_buf: Any  # [_DEPTH, G, 2, _PACK_RECORD_ROWS, 128] bf16
+    scales_buf: Any  # [_DEPTH, G, 2, 16, 128] bf16
+    ik_buf: Any  # [_DEPTH, window, D]
+    part: int
+    replicas: int
+    row0: int
+    page_size: int
+
+    def _group(self, start, i):
+        """Replica part and group in it of group ``i`` (0 / 1) of a window."""
+        groups = self.part // _PACK_GROUP
+        g = start // _PACK_GROUP + i
+        m = sum((g >= r * groups).astype(jnp.int32) for r in range(1, self.replicas))
+        return m, g - m * groups
+
+    def copies(self, start, slot, sem):
+        heads = self.words_buf.shape[1]
+        groups = self.part // _PACK_GROUP
+        scales0 = self.part + groups * _PACK_RECORD_ROWS
+        copies = []
+        for i in range(2):
+            m, g = self._group(start, i)
+            words = pl.multiple_of(self.part + g * _PACK_RECORD_ROWS, 16)
+            scales = pl.multiple_of(scales0 + g // _PACK_SCALE_GROUPS * 16, 16)
+            for h in range(heads):
+                block = h * self.replicas + m
+                copies.append(
+                    pltpu.make_async_copy(
+                        self.kv_hbm.at[block, pl.ds(words, _PACK_RECORD_ROWS)],
+                        self.words_buf.at[slot, h, i],
+                        sem,
+                    )
+                )
+                copies.append(
+                    pltpu.make_async_copy(
+                        self.kv_hbm.at[block, pl.ds(scales, 16)],
+                        self.scales_buf.at[slot, h, i],
+                        sem,
+                    )
+                )
+        rows = pl.ds(start, self.ik_buf.shape[1])
+        copies.append(
+            pltpu.make_async_copy(self.ik_hbm.at[rows], self.ik_buf.at[slot], sem)
+        )
+        return copies
+
+    def fill(self, slot, staging, lane_rows, start):
+        heads = self.words_buf.shape[1]
+        window = self.ik_buf.shape[1]
+        # Staging row of the window's first group's token 0 (the window
+        # starts at row `page_size`).
+        base = pl.multiple_of(self.page_size - start % _PACK_GROUP, _ROW_ALIGN)
+        row = jax.lax.broadcasted_iota(jnp.int32, (_LANES, _LANES), 0)
+        word_row = jax.lax.broadcasted_iota(jnp.int32, (8, _LANES), 0)
+        for i in range(2):
+            group_row = base + i * _PACK_GROUP
+            block_row = 2 * ((start // _PACK_GROUP + i) % _PACK_SCALE_GROUPS)
+            # [value, token]: the group's K / V scales (>= 0, so a max over
+            # zeros picks a row exactly), transposed into the lane rows.
+            by_value = jnp.zeros((_LANES, _LANES), jnp.float32)
+            for h in range(heads):
+                words = pltpu.bitcast(self.words_buf[slot, h, i], jnp.uint32)
+                scales = pltpu.bitcast(self.scales_buf[slot, h, i], jnp.float32)
+                for item in range(2):
+                    item_words = words[item * _PACK_WORDS : (item + 1) * _PACK_WORDS]
+                    for j in range(msa_fp4.TOKENS_PER_WORD):
+                        rows = pl.ds(group_row + j * _PACK_WORDS, _PACK_WORDS)
+                        staging[0][2 * h + item, rows] = (
+                            item_words >> jnp.uint32(4 * j)
+                        ) & jnp.uint32(0xF)
+                    picked = jnp.where(word_row == block_row + item, scales, 0.0)
+                    values = jnp.max(picked, axis=0, keepdims=True)
+                    by_value = jnp.where(
+                        row == self.row0 + 2 * h + item, values, by_value
+                    )
+            lane_rows[pl.ds(group_row, _PACK_GROUP), :] = pltpu.bitcast(
+                by_value.T, jnp.uint32
+            )
+        ik = self.ik_buf[slot]
+        nib, scale = _quantize(
+            jnp.dot(ik, _hadamard(ik.shape[1]), preferred_element_type=jnp.float32)
+        )
+        rows = pl.ds(self.page_size, window)
+        staging[1][0, rows] = nib
+        lane = jax.lax.broadcasted_iota(jnp.int32, (window, _LANES), 1)
+        lane_rows[rows, :] = jnp.where(
+            lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lane_rows[rows, :]
+        )
+
+
+def _fp4_packed_kernel(
+    num_runs_ref,
+    run_page_ref,
+    run_lo_ref,
+    run_hi_ref,
+    run_tok0_ref,
+    kv_hbm,
+    ik_hbm,
+    *refs,
+    part: int,
+    replicas: int,
+    row0: int,
+    **kw,
+):
+    """`_kernel` over `write_fp4`'s three caches with a `_PackedRunSource`:
+    refs are the caches (aliased inputs, then outputs), the source's three
+    buffers, then `_kernel`'s scratch."""
+    caches, bufs, rest = refs[:6], refs[6:9], refs[9:]
+    source = _PackedRunSource(
+        kv_hbm, ik_hbm, *bufs, part, replicas, row0, kw["page_size"]
+    )
+    _kernel(
+        num_runs_ref,
+        run_page_ref,
+        run_lo_ref,
+        run_hi_ref,
+        run_tok0_ref,
+        *caches,
+        *rest,
+        source=source,
+        **kw,
+    )
+
+
+def write_fp4_packed_runs(
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_pages: jax.Array,
+    row0: int,
+    kv_packed: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    slots: jax.Array,
+    *,
+    max_runs: int,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """`write_fp4_window_runs` from the group KV all-gather in its 4-bit form
+    (``kv_packed [dcp, kv4_packed_rows(T / replicas), 128]``, rank ``h *
+    replicas + j``'s block = `pack_kv4_rows` of part ``j`` of KV head
+    ``h``): each run unpacks its window's nibbles and scales into the
+    staging instead of rotating and quantizing bf16 keys; the same cache
+    bytes. The heads ``G`` come from the KV cache's row width."""
+    num_tokens = index_k.shape[0]
+    num_pages, rows_per_page = kv_cache.shape[:2]
+    page_size = rows_per_page * 32 // 4
+    num_heads = kv_cache.shape[-1] // (2 * _LANES)
+    dcp = kv_packed.shape[0]
+    replicas = dcp // num_heads
+    part = num_tokens // replicas
+    window = _window(page_size)
+    if not (
+        num_heads * replicas == dcp
+        and kv4_pack_ok(num_tokens, replicas, _LANES)
+        and kv_packed.shape[1:] == (kv4_packed_rows(part), _LANES)
+        and kv_packed.dtype == jnp.bfloat16
+        and page_size == _PACK_GROUP
+        and index_k.shape == (num_tokens, _LANES)
+        and index_k.dtype == jnp.bfloat16
+        and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
+    ):
+        raise ValueError(
+            f"write_fp4_packed_runs: kv {kv_packed.shape} {kv_packed.dtype}, index "
+            f"keys {index_k.shape}, {num_heads} heads of {page_size}-slot pages"
+        )
+    width = index_k.shape[1]
+    specs = (
+        _RowsSpec(4, 2 * num_heads, rows_per_page, None),
+        _RowsSpec(4, 1, msa_fp4.data_rows(index_cache.shape[1]), _LANES - 1),
+        _ValuesSpec(2 * num_heads, row0),
+    )
+    caches = [kv_cache, index_cache, scale_pages]
+    buffer_rows = 2 * page_size + window + 8
+    pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
+    source_bufs = [
+        pltpu.VMEM((_DEPTH, num_heads, 2, _PACK_RECORD_ROWS, _LANES), jnp.bfloat16),
+        pltpu.VMEM((_DEPTH, num_heads, 2, 16, _LANES), jnp.bfloat16),
+        pltpu.VMEM((_DEPTH, window, width), index_k.dtype),
+    ]
+    scratch = source_bufs + [
+        pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
+        pltpu.VMEM((_DEPTH, buffer_rows, _LANES), jnp.uint32),
+    ]
+    scratch += pages_scratch + pages_scratch
+    scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
+    vmem_bytes = _DEPTH * num_heads * 2 * (_PACK_RECORD_ROWS + 16) * _LANES * 2
+    vmem_bytes += _DEPTH * window * width * 2
+    vmem_bytes += (2 * num_heads + 1 + _DEPTH) * buffer_rows * _LANES * 4
+    vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
+    kernel = functools.partial(
+        _fp4_packed_kernel,
+        part=part,
+        replicas=replicas,
+        row0=row0,
+        specs=specs,
+        page_size=page_size,
+        num_tokens=num_tokens,
+        window=window,
+        has_lanes=True,
+    )
+    num_runs, run_page, run_lo, run_hi, run_tok0 = token_runs(
+        pages, slots, num_pages, max_runs
+    )
+    scalars = (num_runs[None], run_page, run_lo, run_hi, run_tok0)
+    inputs = [kv_packed, index_k]
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    first_cache = len(scalars) + len(inputs)
+    return tight_vmem.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=len(scalars),
+            grid=(1,),
+            in_specs=[any_spec] * (len(inputs) + len(caches)),
+            out_specs=[any_spec] * len(caches),
+            scratch_shapes=scratch,
+        ),
+        out_shape=[jax.ShapeDtypeStruct(c.shape, c.dtype) for c in caches],
+        input_output_aliases={first_cache + i: i for i in range(len(caches))},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_write_runs",
+    )(*scalars, *inputs, *caches)
 
 
 def write_fp4_window_runs(

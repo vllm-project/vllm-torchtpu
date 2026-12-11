@@ -179,6 +179,56 @@ def rotate_head_major_queries(x: jax.Array, lane_block: int = 0) -> jax.Array | 
     return out.reshape(rows, heads, n)
 
 
+def packed_head_major_queries(
+    kv_packed: jax.Array, replicas: int, num_tokens: int
+) -> jax.Array:
+    """The head-major index queries ``[G, T, 128]`` of the group KV
+    all-gather in its 4-bit form (`msa_write.pack_kv4_rows`: rank ``h *
+    replicas + j``'s rows ``[0, T / replicas)`` are part ``j`` of head
+    ``h``'s)."""
+    dcp, rows, width = kv_packed.shape
+    part = num_tokens // replicas
+    parts = kv_packed.reshape(dcp // replicas, replicas, rows, width)[:, :, :part]
+    return parts.reshape(dcp // replicas, num_tokens, width)
+
+
+def rotate_packed_head_major_queries(
+    kv_packed: jax.Array, replicas: int, num_tokens: int
+) -> jax.Array | None:
+    """`rotate_head_major_queries` of `packed_head_major_queries`, reading
+    each replica part's index-query rows in place; None where that would."""
+    dcp, rows, width = kv_packed.shape
+    heads, part, n = dcp // replicas, num_tokens // replicas, 128
+    if not (
+        _k23_rot()
+        and width == n
+        and part % _ROT_BLOCK == 0
+        and _rot_rows_ok(
+            jax.ShapeDtypeStruct((heads, num_tokens, n), kv_packed.dtype), num_tokens
+        )
+    ):
+        return None
+    k29_route("kvhm-iqrot-kv4", True, kv_packed.shape)
+    blocks = part // _ROT_BLOCK
+    h = jnp.asarray(hadamard(n), jnp.bfloat16)
+    out = pl.pallas_call(
+        _hadamard_fold_kernel,
+        grid=(num_tokens // _ROT_BLOCK,),
+        in_specs=[
+            pl.BlockSpec(
+                (heads, None, _ROT_BLOCK, n), lambda i: (0, i // blocks, i % blocks, 0)
+            ),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((_ROT_BLOCK * heads, n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((num_tokens * heads, n), kv_packed.dtype),
+        scratch_shapes=[pltpu.VMEM((_ROT_BLOCK * heads, n), jnp.float32)],
+        name="minimax_m3_hadamard_rows_fold",
+        interpret=ROT_INTERPRET,
+    )(kv_packed.reshape(heads, replicas, rows, n), h)
+    return out.reshape(num_tokens, heads, n)
+
+
 def k29_glue(lever: str) -> bool:
     """TPU_MINIMAX_M3_K29_GLUE: "+"-separated prefill glue levers ("1" =
     every lever), read at trace time."""

@@ -34,6 +34,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_heads,
     msa_fp4,
     msa_indexer,
+    msa_write,
 )
 
 _KV_CACHE_ARG = 5
@@ -597,6 +598,38 @@ def _gather_group_rows(
     return tuple(per_head[:, :, i].contiguous() for i in range(n))
 
 
+def kv4_gather_step(k: torch.Tensor, kv_head_replicas: int) -> bool:
+    """Whether a head-parallel step's group KV all-gather of ``k [T, 1, D]``
+    (and its ``v`` / ``index_q``) sends its K/V in the 4-bit cache form
+    (``TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS``, `msa_write.kv4_pack_ok`).
+    Compared while tracing."""
+    num_tokens, _, head_dim = k.shape
+    first = envs.TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS
+    return (
+        0 < first <= num_tokens
+        and num_tokens > msa_fp4.PREROTATED_MAX_TOKENS
+        and k.dtype == torch.bfloat16
+        and msa_write.kv4_pack_ok(num_tokens, kv_head_replicas, head_dim)
+    )
+
+
+@functools.cache
+def _get_kv4_pack_op(replicas: int) -> Callable[..., torch.Tensor]:
+    """`msa_write.pack_kv4_rows` of this rank's replica part as a torch op
+    (built with the DCP op, not in its traced forward: `get_msa_op`)."""
+
+    def _pack_jax(rows: jax.Array, dcp_rank: jax.Array) -> jax.Array:
+        return msa_write.pack_kv4_rows(rows, dcp_rank, replicas)
+
+    op = pallas.jax_op(f"pallas::minimax_m3_msa_kv4_pack_r{replicas}", _pack_jax)
+    op.register_fake(
+        lambda rows, dcp_rank: rows.new_empty(
+            (msa_write.kv4_packed_rows(rows.shape[0] // replicas), rows.shape[1] // 3)
+        )
+    )
+    return op
+
+
 def gather_group_kv_head_major(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -605,6 +638,7 @@ def gather_group_kv_head_major(
     dcp: int,
     kv_head_replicas: int,
     dcp_rank: torch.Tensor,
+    kv4_pack_op: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """`gather_group_kv` as one head-major tensor ``[dcp // kv_head_replicas,
     T, 3 * D]`` (``[k | v | index_q]`` per row), or None when the tokens do
@@ -613,7 +647,13 @@ def gather_group_kv_head_major(
     layout (rank ``h * replicas + j`` sent part ``j`` of KV head ``h``), so
     nothing is relaid out before the scoring op (`gather_group_kv` returns
     three token-major ``[T, G, D]`` copies of a ``[.., 3, 128]``-padded
-    gather). Same values bit for bit."""
+    gather). Same values bit for bit.
+
+    With `kv4_pack_op` (`_get_kv4_pack_op`, on a `kv4_gather_step`) each
+    rank sends its part in the 4-bit form instead (`msa_write.pack_kv4_rows`:
+    K/V as the cache's nibbles and scales): ``[dcp, kv4_packed_rows(T /
+    replicas), D]``, whose width (not a multiple of 3) tells its readers
+    (`msa_write.is_kv4_packed`)."""
     num_tokens, _, head_dim = k.shape
     reps = kv_head_replicas
     if num_tokens % reps:
@@ -624,6 +664,9 @@ def gather_group_kv_head_major(
     # "kvhm"; tests/utils/placeholder_signature.py). The split check is a
     # guard only and adds no input.
     rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D], lane-dense
+    if kv4_pack_op is not None:
+        mine = kv4_pack_op(rows.view(num_tokens, 3 * head_dim), dcp_rank)
+        return group.all_gather(mine.unsqueeze(0), dim=0)
     part = num_tokens // reps
     mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
     parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
@@ -1072,9 +1115,10 @@ def _get_msa_dcp_write_op(
         dcp_rank,
         q,
         kv_head_major=None,
+        kv_packed=None,
     ):
         """The token-major and head-major write ops' shared body
-        (`kv_head_major` as `msa.write_fp4`)."""
+        (`kv_head_major` / `kv_packed` as `msa.write_fp4`)."""
         kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
             k,
             v,
@@ -1088,6 +1132,7 @@ def _get_msa_dcp_write_op(
             dcp=dcp,
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
             kv_head_major=kv_head_major,
+            kv_packed=kv_packed,
         )
         rotated = q_sent or msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         return (
@@ -1109,6 +1154,22 @@ def _get_msa_dcp_write_op(
         dcp_rank: jax.Array,
         q: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        if msa_write.is_kv4_packed(kvq):
+            msa_fp4.k29_route("kvhm-kv4", True, kvq.shape)
+            return _write_fp4(
+                None,
+                None,
+                index_k,
+                kv_cache,
+                index_cache,
+                scale_cache,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                dcp_rank,
+                q,
+                kv_packed=kvq,
+            )
         msa_fp4.k29_route("kvhm", True, kvq.shape)
         k, v, _ = split_head_major_kv(kvq)
         return _write_fp4(
@@ -1546,7 +1607,11 @@ def _get_msa_dcp_fp4_op(
     # (`gather_group_kv_head_major`) instead of three token-major copies of a
     # padded [T, 3, 128] gather; the same values.
     write_hm_op = write_hm_qs_op = q_send_op = query_fence = None
+    kv4_pack_op = None
     if indexed_hm_op is not None:
+        # TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: that gather's K/V as 4-bit
+        # nibbles and scales (`kv4_gather_step`).
+        kv4_pack_op = _get_kv4_pack_op(kv_head_replicas)
         if envs.TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS:
             from vllm_torchtpu.layers.adapter.custom_ops import (
                 optimization_barrier_op as barrier,
@@ -1843,7 +1908,14 @@ def _get_msa_dcp_fp4_op(
             kvq = None
             if write_hm_op is not None:
                 kvq = gather_group_kv_head_major(
-                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+                    k,
+                    v,
+                    index_q,
+                    group,
+                    dcp,
+                    kv_head_replicas,
+                    dcp_rank,
+                    kv4_pack_op if kv4_gather_step(k, kv_head_replicas) else None,
                 )
             kv_first = query_fence is not None and kv_first_step(k.shape[0])
             q_sent = (
@@ -2651,17 +2723,34 @@ def _get_msa_dcp_heads_indexed_op(
 
         def fn(rank, q, kv_cache, scale_cache, kvq, *args, **kwargs):
             # The index queries rotated straight from their head-major lanes
-            # into the token-major rows the indexer folds (no relayout copy
-            # of the transposed view), where that kernel applies.
-            head_dim = kvq.shape[2] // 3
-            prerotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
-            index_q = (
-                msa_fp4.rotate_head_major_queries(kvq, lane_block=2)
-                if head_dim == 128 and not prerotated
-                else None
-            )
+            # (or a 4-bit gather's index-query rows) into the token-major rows
+            # the indexer folds (no relayout copy of the transposed view),
+            # where that kernel applies.
+            packed = msa_write.is_kv4_packed(kvq)
+            if packed:
+                head_dim = kvq.shape[2]
+                reps = kv_head_replicas
+                num_tokens = msa_write.kv4_packed_part(kvq.shape[1]) * reps
+                prerotated = msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
+                index_q = None
+                if not prerotated:
+                    index_q = msa_fp4.rotate_packed_head_major_queries(
+                        kvq, reps, num_tokens
+                    )
+            else:
+                head_dim = kvq.shape[2] // 3
+                prerotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
+                index_q = (
+                    msa_fp4.rotate_head_major_queries(kvq, lane_block=2)
+                    if head_dim == 128 and not prerotated
+                    else None
+                )
             rotated = index_q is not None
-            if not rotated:
+            if not rotated and packed:
+                index_q = msa_fp4.packed_head_major_queries(
+                    kvq, kv_head_replicas, num_tokens
+                ).transpose(1, 0, 2)
+            elif not rotated:
                 index_q = split_head_major_kv(kvq)[2]
             return msa_dcp_heads.attend_and_merge_indexed(
                 rank,
