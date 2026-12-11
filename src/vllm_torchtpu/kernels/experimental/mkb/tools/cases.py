@@ -168,14 +168,13 @@ def index_cache_init(hot_frac=0.15):
 
     def f(key, shape, dtype):
         del dtype
-        lead, (nb, rows, four, w) = shape[:-4], shape[-4:]
+        w = shape[-1]
+        m = int(np.prod(shape)) // ((PAGE // 8 + 1) * 4 * w)  # pages (all ranks)
         k1, k2, k3 = jax.random.split(key, 3)
-        m = int(np.prod(lead)) * nb
         nib = jax.random.randint(k1, (m, PAGE, w), 0, 16, I32).astype(U8)
         hot = jax.random.uniform(k2, (m, 1)) < hot_frac
         s = jnp.where(hot, 0.5, 0.05) * jax.random.uniform(k3, (m, PAGE), F32, 0.8, 1.2)
-        out = msa_fp4.pack_rows(nib, s)
-        return out.reshape(*lead, *out.shape[1:])
+        return msa_fp4.pack_rows(nib, s).reshape(shape)
     return f
 
 

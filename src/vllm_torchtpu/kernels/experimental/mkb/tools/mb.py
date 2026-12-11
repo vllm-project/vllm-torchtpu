@@ -136,6 +136,8 @@ def run_arm(spec, t, cfg, mesh, pool, a):
     rec["compile_one_s"] = round(time.perf_counter() - t0, 1)
     cmp = {k: np.asarray(first[out_pos[k]]) for k in case.compare}
     rec["checksum"] = _digest([cmp[k] for k in case.compare])
+    rec["finite"] = all(bool(np.isfinite(np.asarray(v, np.float32)).all()) for v in cmp.values())
+    rec["absmax"] = {k: float(np.abs(np.asarray(v, np.float32)).max()) for k, v in cmp.items()}
 
     def feed(res):  # donated / carried operands take this call's outputs
         for i, j in carry_back:
@@ -225,8 +227,8 @@ def main(argv=None):
     arms = [x for x in a.arms.split(",") if x]
     pairs = [tuple(p.split(":")) for p in a.pairs.split(",") if p]
     results = []
+    pool = harness.Pool(mesh, cfg.seed)  # weights are T-independent: shared by every T
     for t in [int(x) for x in a.tokens.split(",") if x]:
-        pool = harness.Pool(mesh, cfg.seed)
         cmps = {}
         for arm in arms:
             try:
@@ -244,8 +246,6 @@ def main(argv=None):
                 rec = dict(pair=f"{x}:{y}", t=t, bitwise=all(v == 0 for v in nd.values()), ndiff=nd)
                 results.append(rec)
                 print("MB", json.dumps(rec), flush=True)
-        pool.clear()
-        del pool
     if a.json:
         with open(a.json, "w") as f:
             json.dump(results, f, indent=1)

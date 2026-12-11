@@ -104,7 +104,8 @@ class Pool:
 
     def get(self, case: Case, o):
         shp = global_shape(case, o)
-        key = (o.name, shp, jnp.dtype(o.dtype).name)
+        key = (o.name, shp, jnp.dtype(o.dtype).name,
+               zlib.crc32(o.init.tobytes()) if isinstance(o.init, np.ndarray) else None)
         if key in self.arrays:
             return self.arrays[key]
         sh = NamedSharding(self.mesh, P("x") if o.sharded else P())
@@ -116,7 +117,7 @@ class Pool:
                 if not o.sharded:
                     return jnp.stack(xs)
                 y = jnp.stack([x.reshape(n, -1, *x.shape[1:]) for x in xs], axis=1)  # [n, L, s0, ...]
-                return y.reshape(-1, *y.shape[3:])
+                return y.reshape(-1, *y.shape[2:])
             arr = jax.jit(stk, out_shardings=sh)(*parts)
         elif isinstance(o.init, np.ndarray):
             v = o.init
