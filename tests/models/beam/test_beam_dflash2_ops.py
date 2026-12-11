@@ -11,16 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Parity and trace tests of ``conv_residual_norm`` in ``beam/dflash2.py``.
+"""Parity and trace tests of DFlash2 Beam ops (``conv_residual_norm``, ``context_kv``).
 
-The reference restates ``_conv_residual_norm_kernel`` in upstream
-``vllm/models/beam/nvidia/dflash2_conv_ops.py`` (vLLM v0.34.0) one row at a
-time, with the kernel's rounding points (unfused mul+add; CUDA uses ``tl.fma``
-for taps >= 1).
+References restate ``_conv_residual_norm_kernel`` in upstream
+``vllm/models/beam/nvidia/dflash2_conv_ops.py`` and ``_context_kv_kernel`` in
+``vllm/models/beam/nvidia/dflash2_context_ops.py`` (vLLM v0.34.0) with their
+FP32 math and rounding points (unfused mul+add; CUDA uses ``tl.fma``).
 """
 
 import pytest
 import torch
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
 from tests.models.beam.test_beam import (
     BF16,
@@ -31,6 +32,8 @@ from tests.models.beam.test_beam import (
     _to_device,
 )
 from tests.spec_decode.test_dflash2_layers import _ref_grouped_conv
+from vllm_torchtpu import rope_in_graph_flag, rope_patch
+from vllm_torchtpu.models.beam import ops
 from vllm_torchtpu.models.beam.dflash2 import conv_residual_norm
 
 GROUP_SIZE, CHANNELS, NUM_REQS = 16, 64, 3
@@ -112,4 +115,139 @@ def test_conv_residual_norm_on_tpu_matches_cpu(block_size, taps, strided):
     torch.testing.assert_close(res_act, res_exp, rtol=0, atol=0)
     # beam_rms_norm's FP32 reduction order on TPU can leave a 1-ULP BF16 diff.
     error = (norm_act.float() - norm_exp.float()).norm() / norm_exp.float().norm()
+    assert error.item() <= 5e-4
+
+
+def _make_context_kv_args(
+    max_position=256, *, strided=False, in_graph=False, device="cpu"
+):
+    from vllm.model_executor.layers import rotary_embedding as rope_mod
+
+    import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
+
+    gen = torch.Generator().manual_seed(0)
+    tokens, layers, heads, head_dim = 9, 5, 2, 16
+    if strided:
+        padded = _randn(gen, tokens, layers, 2, heads, head_dim + 4)
+        kv = padded[..., :head_dim]
+    else:
+        kv = _randn(gen, tokens, layers, 2, heads, head_dim)
+    k_norm_weight = _randn(gen, layers, head_dim)
+    positions = torch.randint(max_position, (tokens,), generator=gen, dtype=torch.int32)
+    rope_mod._ROPE_DICT.clear()
+    cfg = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        additional_config={rope_in_graph_flag.KEY: in_graph},
+    )
+    with set_current_vllm_config(cfg), torch.device(device):
+        rope = rope_mod.get_rope(
+            head_dim,
+            max_position=max_position,
+            is_neox_style=True,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+            dtype=BF16,
+        )
+    return kv, k_norm_weight, positions, rope
+
+
+def _ref_context_kv(kv, k_norm_weight, positions, rope):
+    cos, sin = rope.cos_sin_cache[positions].float()[:, None].chunk(2, -1)
+    k_ref = []
+    for layer in range(kv.shape[1]):
+        k = _ref_rms(kv[:, layer, 0], k_norm_weight[layer]).float()
+        k1, k2 = k.chunk(2, -1)
+        k_ref.append(torch.cat((k1 * cos - k2 * sin, k2 * cos + k1 * sin), -1))
+    return torch.stack(k_ref).to(BF16), kv[:, :, 1].transpose(0, 1)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("rope_mode", ["table", "tier1", "tier2"])
+@torch.no_grad()
+def test_context_kv_matches_reference(compiled, rope_mode):
+    """Matches _context_kv_kernel bit-exact across table, Tier-1, and Tier-2 RoPE."""
+    from vllm_torchtpu import rope_in_graph
+
+    kv, k_norm_weight, positions, ref_rope = _make_context_kv_args(
+        strided=True, in_graph=False
+    )
+    expected = _ref_context_kv(kv, k_norm_weight, positions, ref_rope)
+    if rope_mode == "tier1":
+        _, _, _, rope = _make_context_kv_args(strided=True, in_graph=True)
+        assert isinstance(rope.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    elif rope_mode == "tier2":
+        rope = ref_rope
+        assert (
+            rope_patch.patch_in_graph_rotary_embedding(rope, allow_table_recovery=True)
+            == 1
+        )
+        assert not hasattr(rope, "cos_sin_cache")
+    else:
+        rope = ref_rope
+
+    def fn(kv_, w_, pos_):
+        return ops.context_kv(kv_, w_, eps=EPS, positions=pos_, rotary_emb=rope)
+
+    if compiled:
+        torch._dynamo.reset()
+        fn = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)
+    actual = fn(kv, k_norm_weight, positions)
+    for value, ref in zip(actual, expected, strict=True):
+        assert value.shape == ref.shape and value.dtype == ref.dtype
+        torch.testing.assert_close(value, ref, rtol=0, atol=0)
+    if rope_mode == "table":
+        assert rope.cos_sin_cache.dtype == BF16
+    elif rope_mode == "tier1":
+        assert isinstance(rope.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [("non-neox", "NeoX"), ("partial-rotary", r"\(16, 8, 16\)"), ("kv-shape", ", 1,")],
+)
+def test_context_kv_rejects_invalid_inputs(monkeypatch, case, match):
+    kv, k_norm_weight, positions, rope = _make_context_kv_args()
+    if case == "non-neox":
+        monkeypatch.setattr(rope, "is_neox_style", False)
+    elif case == "partial-rotary":
+        monkeypatch.setattr(rope, "rotary_dim", 8)
+    else:
+        kv = kv[:, :, :1]
+    with pytest.raises(AssertionError, match=match):
+        ops.context_kv(kv, k_norm_weight, eps=EPS, positions=positions, rotary_emb=rope)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("in_graph", [False, True], ids=["table", "tier1"])
+@torch.no_grad()
+def test_context_kv_on_tpu_matches_cpu(in_graph):
+    """Compiled on TPU, V is bit-exact and K stays within RoPE BF16 tolerance."""
+    from vllm_torchtpu import rope_in_graph
+
+    kv, k_norm_weight, positions, ref_rope = _make_context_kv_args(
+        strided=True, in_graph=False
+    )
+    k_exp, v_exp = _ref_context_kv(kv, k_norm_weight, positions, ref_rope)
+    if in_graph:
+        _, _, _, rope_tpu = _make_context_kv_args(
+            strided=True, in_graph=True, device="tpu"
+        )
+        assert isinstance(rope_tpu.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    else:
+        rope_tpu = ref_rope.to("tpu")
+    tpu_args = tuple(_to_device(t, "tpu") for t in (kv, k_norm_weight, positions))
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        lambda kv_, w_, pos_: ops.context_kv(
+            kv_, w_, eps=EPS, positions=pos_, rotary_emb=rope_tpu
+        ),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    k_act, v_act = (t.cpu() for t in compiled(*tpu_args))
+    assert k_act.shape == k_exp.shape and k_act.dtype == k_exp.dtype
+    assert v_act.shape == v_exp.shape and v_act.dtype == v_exp.dtype
+    torch.testing.assert_close(v_act, v_exp, rtol=0, atol=0)
+    # TPU's RoPE can leave 1-ULP BF16 differences (~4e-6), as in test_beam.py.
+    error = (k_act.float() - k_exp.float()).norm() / k_exp.float().norm()
     assert error.item() <= 5e-4
