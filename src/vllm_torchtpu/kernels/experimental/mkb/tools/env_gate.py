@@ -32,7 +32,7 @@ def check(text: str, extra: list[str] | tuple[str, ...] = ()) -> list[str]:
 
     env = parse_env(text)
     env.update(parse_env(" ".join(extra)))
-    return env_refusals(env)
+    return env_refusals(env, args=text + " " + " ".join(extra))
 
 
 def main(argv: list[str]) -> int:
