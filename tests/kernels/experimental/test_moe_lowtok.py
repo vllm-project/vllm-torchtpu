@@ -547,6 +547,80 @@ def test_64_experts_of_hidden_4096_and_intermediate_1024_are_supported():
     )
 
 
+# (rows, hidden, inter, lanes, top-k passes): the VMEM budget each gets on
+# TPU7x. The first two are the 512-wide layer at 448 rows that CI's compiled
+# tests run, router scores over 512 lanes and logits over 128, with four
+# passes: the compiler allocates 6.21 MiB and 4.44 MiB there, more than the
+# 50% margin's 5.94 MiB and 4.23 MiB, so they get the headroom instead (3 MiB
+# and 512 bytes a row per pass). The routed-ids entry has no pass. The last
+# three are the served widths (hidden 4096, inter 1024, ten passes), whose 50%
+# margin is larger than the headroom, so their budgets are unchanged.
+_BUDGETS = [
+    ((448, 512, 256, 512, 4), 4_149_248 + (3 << 20) + 448 * 4 * 512),
+    ((448, 512, 256, 128, 4), 2_957_312 + (3 << 20) + 448 * 4 * 512),
+    ((448, 512, 256, 128, None), 2_957_312 + (3 << 20)),
+    ((8, 4096, 1024, 512, 10), 20_189_184),
+    ((448, 4096, 1024, 512, 10), 45_871_104),
+    ((448, 4096, 1024, 128, None), 44_083_200),
+]
+
+
+@pytest.mark.parametrize(
+    "shape,budget",
+    _BUDGETS,
+    ids=[
+        "small_scores",
+        "small_logits",
+        "small_ids",
+        "served_8",
+        "served_448",
+        "served_ids_448",
+    ],
+)
+def test_vmem_budget_leaves_the_compiler_headroom_at_small_widths(shape, budget):
+    """The budget is the declared scratch and operands plus 50%, and at least
+    the headroom for the rows and top-k passes more than them."""
+    rows, hidden, inter, lanes, topk = shape
+    assert kernel._vmem_budget(rows, hidden, inter, 2, lanes, topk) == budget
+
+
+@pytest.mark.parametrize("entry", ["ids", "scores", "logits", "copies"])
+def test_each_entry_budgets_vmem_for_the_top_k_passes_it_runs(
+    interpret, monkeypatch, entry
+):
+    """Each entry hands the VMEM budget the top-k it runs in the kernel; the
+    routed-ids entry runs none."""
+    seen = []
+    budget = kernel._vmem_budget
+
+    def recording(rows, hidden, inter, w13_parts, lanes, topk=None):
+        seen.append(topk)
+        return budget(rows, hidden, inter, w13_parts, lanes, topk)
+
+    monkeypatch.setattr(kernel, "_vmem_budget", recording)
+    x, w13, w2, s13, s2 = _shapes(4, 512, 256, 8)
+    start = jax.ShapeDtypeStruct((), jnp.int32)
+    if entry == "ids":
+        route = jax.ShapeDtypeStruct((4, 8), jnp.float32)
+        args, call, want = (x, route, w13, s13, w2, s2), kernel.moe_lowtok, None
+    elif entry == "copies":
+        args = _copies_args()
+        call = functools.partial(
+            kernel.moe_lowtok, topk=10, ranks=8, owned=64, has_copies=True
+        )
+        want = 10
+    else:
+        route_dtype = jnp.bfloat16 if entry == "logits" else jnp.float32
+        route = jax.ShapeDtypeStruct((4, 160), route_dtype)
+        args = (x, route, w13, s13, w2, s2, start)
+        call = functools.partial(
+            kernel.moe_lowtok, topk=4, from_logits=entry == "logits"
+        )
+        want = 4
+    assert jax.eval_shape(call, *args).shape == (4, 512)
+    assert seen == [want]
+
+
 @pytest.mark.parametrize(
     "unsupported",
     [
