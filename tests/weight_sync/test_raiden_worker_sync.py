@@ -685,9 +685,24 @@ def test_delta_on_resolves_exact_and_canonical_keys_and_publishes_patches() -> N
         sync.bind(model)
         names = [v.name for v in sync.variables]
         native = ws_cls.call_args.kwargs["delta_layers"]
+        by_name = {v.name: v for v in sync.variables}
+        qkv_shape = list(by_name[_QKV].global_shape)
+        o_shape = list(by_name[_O_PROJ].global_shape)
+        # tp_rank=1 of 2: qkv is column-sharded (dim 1), o_proj row-sharded
+        # (dim 0); the local slice starts half-way along the sharded axis.
         assert native == {
-            names.index(_QKV): {"patch_capacity": 64, "sender_shards": [4, 2]},
-            names.index(_O_PROJ): {"patch_capacity": 16, "sender_shards": [1, 1]},
+            names.index(_QKV): {
+                "patch_capacity": 64,
+                "sender_shards": [4, 2],
+                "global_shape": qkv_shape,
+                "shard_offsets": [[0, qkv_shape[1] // 2]],
+            },
+            names.index(_O_PROJ): {
+                "patch_capacity": 16,
+                "sender_shards": [1, 1],
+                "global_shape": o_shape,
+                "shard_offsets": [[o_shape[0] // 2, 0]],
+            },
         }
         # Non-delta kwargs are unchanged.
         assert ws_cls.call_args.kwargs["global_shard_indices"] == [0]
@@ -781,7 +796,12 @@ def test_delta_layers_unbound_ambiguous_and_duplicate_fail_closed() -> None:
             "model.norm.weight",
         ]
         assert ws_cls.call_args.kwargs["delta_layers"] == {
-            1: {"patch_capacity": 4, "sender_shards": [1]}
+            1: {
+                "patch_capacity": 4,
+                "sender_shards": [1],
+                "global_shape": [8],
+                "shard_offsets": [[0]],
+            }
         }
 
 
@@ -827,10 +847,13 @@ def test_matches_binding_delta_layers_semantics() -> None:
     assert not sync.matches_binding(
         **base, delta_layers={_QKV: {"capacity": 64, "trainer_shards": [4]}}
     )
+    qkv_var = next(v for v in sync.variables if v.name == _QKV)
     assert sync.resolve_delta_layers({canonical: _DELTA_SPEC}) == {
         [v.name for v in sync.variables].index(_QKV): {
             "patch_capacity": 64,
             "sender_shards": [4, 2],
+            "global_shape": list(qkv_var.global_shape),
+            "shard_offsets": [[0, 0]],  # tp_size=1: the whole tensor
         }
     }
     with pytest.raises(RuntimeError, match="not bound"):
@@ -975,9 +998,16 @@ def test_engine_delta_layers_init_rebind_and_round_metrics() -> None:
         assert ws_inst.shutdown.call_count == 1
         assert ws_cls.call_count == 2
         names = [v.name for v in engine._sync.variables]  # type: ignore[union-attr]
-        assert ws_cls.call_args.kwargs["delta_layers"] == {
-            names.index(_QKV): {"patch_capacity": 64, "sender_shards": [4, 2]}
+        qkv_var = engine._sync.variables[names.index(_QKV)]  # type: ignore[union-attr]
+        expected_native = {
+            names.index(_QKV): {
+                "patch_capacity": 64,
+                "sender_shards": [4, 2],
+                "global_shape": list(qkv_var.global_shape),
+                "shard_offsets": [[0, 0]],
+            }
         }
+        assert ws_cls.call_args.kwargs["delta_layers"] == expected_native
 
         # An unbound, wrong-rank, or ambiguous entry on re-init is rejected
         # before the working synchronizer is torn down.
@@ -1025,9 +1055,7 @@ def test_engine_delta_layers_init_rebind_and_round_metrics() -> None:
         )
         assert ws_cls.call_count == 3
         assert ws_cls.call_args.kwargs["parallelism"] == 2
-        assert ws_cls.call_args.kwargs["delta_layers"] == {
-            names.index(_QKV): {"patch_capacity": 64, "sender_shards": [4, 2]}
-        }
+        assert ws_cls.call_args.kwargs["delta_layers"] == expected_native
         engine.init_transfer_engine(
             engine.parse_init_info({"job_name": "rollout", "parallelism": 2})
         )

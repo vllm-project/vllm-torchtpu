@@ -553,19 +553,37 @@ def _normalize_delta_layers(
     return normalized
 
 
+def _shard_offsets(var: BoundVariable, shard_index: int) -> list[int]:
+    """Start of this worker's local slice of ``var`` in every dimension."""
+    offsets = [0] * len(var.global_shape)
+    if var.shard_dim is not None:
+        offsets[var.shard_dim] = shard_index * int(var.tensor.shape[var.shard_dim])
+    return offsets
+
+
 def _resolve_delta_layers(
     job_name: str,
     delta_layers: Mapping[str, dict[str, Any]],
     variables: Sequence[BoundVariable],
+    shard_indices: Sequence[int],
 ) -> dict[int, dict[str, Any]]:
     """Map normalized ``delta_layers`` onto positions in ``variables``.
 
     Accepts either exact bound parameter names or canonical dotted keys
     matching ``_param_key(name)`` (as published by the trainer).
 
+    Args:
+        job_name: For error messages.
+        delta_layers: Output of ``_normalize_delta_layers``.
+        variables: Bound variables in layer order.
+        shard_indices: For each variable, this worker's global shard index on
+            its sharded axis (0 when replicated), as in ``variable_dicts()``.
+
     Returns:
-        ``{layer_idx: {"patch_capacity": ..., "sender_shards": [...]}}`` in the
-        native ``WeightSynchronizer(delta_layers=...)`` form.
+        ``{layer_idx: {"patch_capacity", "sender_shards", "global_shape",
+        "shard_offsets"}}`` in the native torch
+        ``WeightSynchronizer(delta_layers=...)`` form; the single local shard's
+        offsets are derived from the global shape and shard index.
 
     Raises:
         RuntimeError: If a delta-encoded weight is not among the bound ones,
@@ -613,6 +631,8 @@ def _resolve_delta_layers(
         native[idx] = {
             "patch_capacity": spec["capacity"],
             "sender_shards": list(spec["trainer_shards"]),
+            "global_shape": list(variables[idx].global_shape),
+            "shard_offsets": [_shard_offsets(variables[idx], shard_indices[idx])],
         }
     if missing:
         raise RuntimeError(
@@ -737,6 +757,30 @@ class RaidenWorkerSync:
     def delta_layers(self) -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in self._delta_layers.items()}
 
+    def _shard_index(self, var: BoundVariable) -> int:
+        """This worker's global shard index of ``var`` (see ``variable_dicts``)."""
+        if var.shard_dim is None:
+            return 0
+        if var.shard_domain == DOMAIN_EP:
+            from vllm_torchtpu.utils import ep_rank as compute_ep_rank
+
+            return compute_ep_rank(
+                dp_rank=self.dp_rank, tp_rank=self.tp_rank, tp_size=self.tp_size
+            )
+        return self.tp_rank
+
+    def _resolve(
+        self,
+        delta_layers: Mapping[str, dict[str, Any]],
+        variables: Sequence[BoundVariable],
+    ) -> dict[int, dict[str, Any]]:
+        return _resolve_delta_layers(
+            self.job_name,
+            delta_layers,
+            variables,
+            [self._shard_index(v) for v in variables],
+        )
+
     def resolve_delta_layers(
         self, delta_layers: Mapping[str, Any] | None
     ) -> dict[int, dict[str, Any]]:
@@ -750,7 +794,7 @@ class RaidenWorkerSync:
         normalized = _normalize_delta_layers(delta_layers)
         if not self.variables:
             return {}
-        return _resolve_delta_layers(self.job_name, normalized, self.variables)
+        return self._resolve(normalized, self.variables)
 
     def _same_delta_layers(self, delta_layers: Mapping[str, Any]) -> bool:
         """Whether ``delta_layers`` names the same layers and options as ours."""
@@ -758,12 +802,10 @@ class RaidenWorkerSync:
         if not self.variables:
             return normalized == self._delta_layers
         try:
-            requested = _resolve_delta_layers(self.job_name, normalized, self.variables)
+            requested = self._resolve(normalized, self.variables)
         except RuntimeError:
             return False
-        return requested == _resolve_delta_layers(
-            self.job_name, self._delta_layers, self.variables
-        )
+        return requested == self._resolve(self._delta_layers, self.variables)
 
     def matches_binding(
         self,
@@ -868,9 +910,7 @@ class RaidenWorkerSync:
         # older tpu_sync wheels keep working).
         delta_kwargs: dict[str, Any] = {}
         if self._delta_layers:
-            delta_kwargs["delta_layers"] = _resolve_delta_layers(
-                self.job_name, self._delta_layers, variables
-            )
+            delta_kwargs["delta_layers"] = self._resolve(self._delta_layers, variables)
         if self._sync is not None and specs != self._bound_specs:
             self.shutdown()
 
@@ -1105,9 +1145,7 @@ class RaidenWorkerSync:
         """
         if not self._delta_layers or self._sync is None:
             return []
-        native = _resolve_delta_layers(
-            self.job_name, self._delta_layers, self.variables
-        )
+        native = self._resolve(self._delta_layers, self.variables)
         patch_variables: list[dict[str, Any]] = []
         for info in self._sync.delta_patch_layers():
             weight_idx = int(info["weight_layer_idx"])
