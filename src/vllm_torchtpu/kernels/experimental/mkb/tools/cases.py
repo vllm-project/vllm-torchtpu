@@ -80,6 +80,7 @@ class Cfg:
     seed: int = 0
     interpret: bool = False
     shared_cn: int = 0      # mega_moe.SHARED_CN override (smoke)
+    probe: str = ""         # MKB timing-only removal arms, "+"-joined (layer_adapter; "all" = every stage)
 
     @property
     def rows(self):

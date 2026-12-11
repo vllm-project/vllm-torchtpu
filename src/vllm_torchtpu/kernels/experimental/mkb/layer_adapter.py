@@ -57,6 +57,20 @@ def _ka_parts(cfg, t, nq, interpret):
                      parts=True)
 
 
+PROBE_STAGES = ("rope", "write", "rot", "idx", "fused", "oproj", "ka")
+
+
+def _probe(cfg):
+    """cfg.probe ("idx+fused", "all", "" / "none") -> layers_call's timing-only removal set (wrong numbers)."""
+    names = {x for x in str(getattr(cfg, "probe", "") or "").split("+") if x and x != "none"}
+    if "all" in names:
+        names = set(PROBE_STAGES)
+    bad = names - set(PROBE_STAGES)
+    if bad:
+        raise ValueError(f"probe: unknown stages {sorted(bad)}")
+    return frozenset(names)
+
+
 def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     """Per rank: the served_layer (L = 1) operands -> its outputs, through one mkb.layer call."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
@@ -101,7 +115,7 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
                         iq_round=iq_round)
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
-                          interpret=interpret, me=me, debug=debug)
+                          interpret=interpret, me=me, debug=debug, probe=_probe(cfg))
 
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
     smem = dict(num_runs=plan.num_runs, run_page=plan.run_page, run_lo=plan.run_lo, run_hi=plan.run_hi,

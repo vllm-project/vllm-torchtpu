@@ -106,7 +106,10 @@ def _parse_set(items):
         elif v.lower() in ("true", "false"):
             out[k] = v.lower() == "true"
         else:
-            out[k] = int(v)
+            try:
+                out[k] = int(v)
+            except ValueError:
+                out[k] = v  # string keys (probe=idx+fused)
     return out
 
 
