@@ -26,9 +26,6 @@ pair would not get its own pair's sum.
 import contextlib
 import io
 import json
-import os
-import subprocess
-import sys
 
 import pytest
 
@@ -102,22 +99,11 @@ def _worker():
 
 @pytest.fixture(scope="module")
 def on_8_devices():
-    flags = os.environ.get("XLA_FLAGS", "")
-    env = dict(
-        os.environ,
-        JAX_PLATFORMS="cpu",
-        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={DP * TP}",
-    )
-    proc = subprocess.run(
-        [sys.executable, __file__],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=540,
-    )
-    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
-    assert proc.returncode == 0 and lines, proc.stdout[-3000:] + proc.stderr[-3000:]
-    return json.loads(lines[-1][len("RESULT ") :])
+    # Imported here: this file also runs as the child's script, whose path
+    # does not hold the repository root.
+    from tests.kernels.experimental.interpret_subprocess import run_on_cpu_devices
+
+    return run_on_cpu_devices(__file__, DP * TP)
 
 
 @pytest.mark.parametrize("case", ["8:oneshot", "16:oneshot", "128:oneshot", "8:None"])

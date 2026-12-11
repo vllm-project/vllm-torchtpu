@@ -43,9 +43,6 @@ import contextlib
 import inspect
 import io
 import json
-import os
-import subprocess
-import sys
 
 import pytest
 
@@ -838,30 +835,19 @@ def _worker():
 
 @pytest.fixture(scope="module")
 def on_8_devices():
-    flags = os.environ.get("XLA_FLAGS", "")
-    env = dict(
-        os.environ,
-        JAX_PLATFORMS="cpu",
-        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={DP * TP}",
+    # Imported here: this file also runs as the child's script, whose path
+    # does not hold the repository root.
+    from tests.kernels.experimental.interpret_subprocess import run_on_cpu_devices
+
+    return run_on_cpu_devices(
+        __file__,
+        DP * TP,
         # As the DP4 x TP2 decode leg runs the path above the op's cap.
         TPU_MOE_SKIP_PADDED_TOKENS="1",
         # Off, whatever the shell sets: the float32 cases turn it on in the
         # worker, where envs' module dict shadows the environment.
         TPU_MOE_TOPK_WEIGHTS_FLOAT32="0",
     )
-    # Below the CPU lane's 600 s pytest timeout, which this module-scoped
-    # setup counts against, so this one fires first and shows the child's
-    # output.
-    proc = subprocess.run(
-        [sys.executable, __file__],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=540,
-    )
-    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
-    assert proc.returncode == 0 and lines, proc.stdout[-3000:] + proc.stderr[-3000:]
-    return json.loads(lines[-1][len("RESULT ") :])
 
 
 @pytest.mark.cpu_test
