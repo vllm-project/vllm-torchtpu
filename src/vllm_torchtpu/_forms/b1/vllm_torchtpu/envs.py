@@ -297,6 +297,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP: bool = False
     VLLM_TPU_QSA_INDEXER_TOKEN_SHARD: bool = False
     VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS: int = 8
+    VLLM_TPU_QWEN4_MAX_STEP_TOKENS: int = 8192
     VLLM_TPU_PLE_SKIP_IDLE_ROWS: bool = False
     VLLM_TPU_PLE_HISTORY_ROW_KERNEL: bool = False
     VLLM_TPU_PLE_WRDEFER: str = "0"
@@ -1708,6 +1709,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 8192-token prefill step then runs 1024 sequential gathers.
     "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS": env_nonnegative_int(
         "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS", 8
+    ),
+    # Qwen4-exp: the largest --max-num-batched-tokens the model admits, in
+    # [8192, 16384]. Above 8192 a prefill step carries up to 16384 tokens; a
+    # partial chunk still ends on the mamba block granule.
+    "VLLM_TPU_QWEN4_MAX_STEP_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_QWEN4_MAX_STEP_TOKENS", 8192
     ),
     # Qwen4-exp pooled PLE with speculative checkpoints: the history read moves
     # bytes only for request rows with tokens, and the checkpoint write fetches

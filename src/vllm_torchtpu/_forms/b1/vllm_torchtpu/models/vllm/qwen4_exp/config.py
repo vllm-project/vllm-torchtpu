@@ -901,14 +901,20 @@ def validate_config(cfg):
     # Request slots are sized from max_num_seqs and checked against HBM in
     # Qwen4ExpCache.allocate. Active work remains bounded by the token budget;
     # the initial 64-slot bring-up was a test configuration, not a kernel cap.
+    max_step = int(envs.VLLM_TPU_QWEN4_MAX_STEP_TOKENS)
+    if not 8192 <= max_step <= 16384:
+        raise ValueError(
+            f"VLLM_TPU_QWEN4_MAX_STEP_TOKENS must be in [8192, 16384], got {max_step}"
+        )
     if (
         m.dtype != torch.bfloat16
         or c.block_size != 128
-        or not 1 <= s.max_num_batched_tokens <= 8192
+        or not 1 <= s.max_num_batched_tokens <= max_step
         or s.max_num_seqs < 1
     ):
         raise ValueError(
-            "Qwen4Exp TPU S1 requires BF16/P128, step<=8192 and positive max_num_seqs"
+            f"Qwen4Exp TPU S1 requires BF16/P128, step<={max_step} "
+            "(VLLM_TPU_QWEN4_MAX_STEP_TOKENS) and positive max_num_seqs"
         )
     if m.max_model_len < 128:
         raise ValueError(
