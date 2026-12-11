@@ -126,11 +126,22 @@ EP_STACKED = ("ep_gate", "ep_bias", "ep_w13", "ep_s13", "ep_w2", "ep_s2", "ep_rx
 STACKABLE = ("o_w", "o_s", "w1", "w2", "s1", "s2")
 
 
+# Tier A (attention-only, DESIGN.md "Tier A contract"): layers_call(moe=ATTN) ends after o_proj; the served MoE op
+# consumes the o_proj partial. Per-layer operands: the attention + o_proj groups only.
+ATTN = "attn"
+ATTN_PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s")
+
+
 def operand_groups(moe=None, stack=()):
-    """(PER_LAYER names, STACKED names) of a layers_call segment: Kernel A (moe None) or EP (moe an EpMoe), with the
-    `stack` subset of STACKABLE moved from the per-layer operands to the stacked ones."""
+    """(PER_LAYER names, STACKED names) of a layers_call segment: Kernel A (moe None), EP (moe an EpMoe) or
+    attention-only (moe ATTN), with the `stack` subset of STACKABLE moved from the per-layer operands to the stacked
+    ones."""
     assert set(stack) <= set(STACKABLE), stack
-    per, stk = (PER_LAYER, STACKED) if moe is None else (EP_PER_LAYER, EP_STACKED)
+    if moe == ATTN:
+        assert set(stack) <= {"o_w", "o_s"}, stack
+        per, stk = ATTN_PER_LAYER, ()
+    else:
+        per, stk = (PER_LAYER, STACKED) if moe is None else (EP_PER_LAYER, EP_STACKED)
     return tuple(x for x in per if x not in stack), stk + tuple(stack)
 # layers_call(debug=True) extra outputs: rope q [Hl,T,D], k, v, index q, index k [T,D], indexer q rows f32 [T+pad,D],
 # gathered scores f32 [T,P], fused attention out [T,Hl*D], o_proj partial [T,H].
@@ -158,8 +169,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     stacks live in different row spaces (the o_proj / shared stacks over every decoder layer, the KA / EP copies
     over their segment, the EP experts over the MoE layers); l0 is the segment's own row, the offsets map it."""
     off = dict(stack_offset or {})
+    attn = moe == ATTN
+    assert not attn or nl == 1, "attention-only: one layer per call (the served MoE runs between calls)"
     per_names, stacked_names = operand_groups(moe, stack)
-    if moe is not None:
+    if moe is not None and not attn:
         from vllm_torchtpu.kernels.experimental.mkb import ep_layer
         ka_parts = moe.ka_parts
     g = geom
@@ -219,7 +232,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 for c in pf:
                     c.start()
             layer_cp = [pltpu.make_async_copy(src, dst, ssem.at[6 + i]) for i, (src, dst) in enumerate(
-                ((w["qk_tab"], qt_v), (w["norm_w"], nw_v),
+                ((w["qk_tab"], qt_v),) if attn else ((w["qk_tab"], qt_v), (w["norm_w"], nw_v),
                  (w["bias"] if moe is None else stk["ep_bias"].at[l0_s[0] + li], bi_v), (w["s1"], s1_v), (w["s2"], s2_v),
                  (w["nw2"], n2_v), (w["sq"], sq_v)))]
             for c in layer_cp:
@@ -312,6 +325,13 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                         oproj_stage.oproj_body(attn_v, ow_v, os_v, tab_v, xa_v, ntile=g.oproj_ntile)
             if not pf_on or "oproj_dot" in probe:
                 xa_v[...] = jnp.zeros(xa_v.shape, BF16)
+            if attn:  # Tier A: the o_proj partial is the output; the served MoE op takes it from here
+                if li == 0:
+                    shared_cp[5].wait()  # mask (staged with the step-shared group; unused here)
+                if "fused" in probe and li == 0:
+                    for c in shared_cp[3:5]:
+                        c.wait()
+                continue
             # 7. Kernel A + qkvn -> carry (EP: Kernel A with the EP routed experts)
             if li == 0:
                 shared_cp[5].wait()  # mask
@@ -338,8 +358,12 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
                 for c in shared_cp[3:5]:
                     c.wait()
-        cp(qkv_c, qkv_out)
-        cp(res_v, res_out)
+        if attn:
+            cp(xa_v, qkv_out)  # o_proj partial [T, H]
+            cp(res_v, res_out)  # residual unchanged (the served MoE op adds the attention output)
+        else:
+            cp(qkv_c, qkv_out)
+            cp(res_v, res_out)
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
             cp(src, dst)
 
@@ -363,8 +387,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((1, g.is2), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32),
         pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
         [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else [])
-    vmem = (max(ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0),
-                fused_parts[0].vmem_limit) + (24 << 20))
+    ka_vmem = 0 if attn else ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0)
+    vmem = max(ka_vmem, fused_parts[0].vmem_limit) + (24 << 20)
     extra = {"interpret": True} if interpret else {}
     dbg_shapes = []
     if debug:
@@ -376,9 +400,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=n_smem, grid=(1,), in_specs=[anyspec] * n_any,
             out_specs=(anyspec,) * (2 + len(dbg_shapes)), scratch_shapes=scratch),
-        out_shape=(jax.ShapeDtypeStruct((t, g.nq), BF16), jax.ShapeDtypeStruct((t, h), BF16), *dbg_shapes),
+        out_shape=(jax.ShapeDtypeStruct((t, h if attn else g.nq), BF16), jax.ShapeDtypeStruct((t, h), BF16),
+                   *dbg_shapes),
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
                                              disable_bounds_checks=True),
-        name=f"mkb_layers_{'ka' if moe is None else 'ep'}-l{nl}-t{t}",
+        name=f"mkb_layers_{'attn' if attn else 'ka' if moe is None else 'ep'}-l{nl}-t{t}",
     )

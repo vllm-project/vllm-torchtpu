@@ -39,7 +39,7 @@ def stacked_shapes(shp, nl, stack):
     return {k: (((nl,) + v[0]) if k in stack else v[0], v[1]) for k, v in shp.items()}
 
 
-def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=()):
+def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=(), moe=None):
     geom = ly.LayerGeom(t=T, max_tiles=max_tiles, pages_per_seq=PPS, max_runs=MR)
 
     def body(*a):
@@ -59,8 +59,8 @@ def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=()):
                        0, False, None, 1, "x", frozenset({"dsc"}), False, "entry", NQ, 1e-6, parts=True)
         isc = indexer_loop.scratch_shapes(v["idx"].shape, v["idx"].dtype, v["table"].shape, v["table"].dtype)[0]
         call = ly.layers_call(geom, nl, write_parts=[wp] * nl, fused_parts=[fp] * nl, ka_parts=kp, idx_scratch=isc,
-                              interpret=interpret, stack=stack)
-        pn, sn = ly.operand_groups(None, stack)
+                              interpret=interpret, stack=stack, moe=moe)
+        pn, sn = ly.operand_groups(moe, stack)
         per = [v[n] for n in pn] * nl
         q2, r2 = call(*[v[n] for n in SMEM_NAMES], *[v[n] for n in ly.SHARED], *per, *[v[n] for n in sn])
         return q2[None], r2[None]
