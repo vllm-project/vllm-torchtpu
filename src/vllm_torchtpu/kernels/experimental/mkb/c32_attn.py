@@ -54,6 +54,14 @@ C32_ENV = {
 # quick Tier A arm `mkb_c32_ns` on c32 shapes (a numerics change vs c32 served: flag + GSM; time it against
 # served_c32 run in its own process under the c32 env).
 CS_MODE = os.environ.get("C32A_MODE", "") == "cs"
+# C32A_MODE=trace: the served e2e form of the cs arm. The process keeps the c32 env (served_c32 runs in the same
+# process) and mkb_c32_ns traces under C32_MKB_TRACE_ENV (= TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV of the c32 arm):
+# every C32_ENV item unset except the cache layout (KV4_SHARED_SCALES), fused rows+mt+pk+rp+et+cs.
+TRACE_MODE = os.environ.get("C32A_MODE", "") == "trace"
+_KEEP = ("TPU_MINIMAX_M3_KV4_SHARED_SCALES",)
+C32_MKB_TRACE_ENV = ";".join(
+    [f"{k}=" for k in C32_ENV if k not in _KEEP and k != "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"]
+    + ["TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT=rows+mt+pk+rp+et+cs"])
 if not CS_MODE:
     for _k, _v in C32_ENV.items():
         os.environ[_k] = _v
@@ -199,7 +207,13 @@ def mkb_attn_ns(ops, cfg, *, debug=False):
     sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
     meta = prologue.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
                              positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=ops["cos_sin"])
-    with fused_opt(MKB_FUSED_OPT):
+    if TRACE_MODE:
+        from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+        scope = mkb_backbone.env_scope(dict(
+            (k, v or None) for k, _, v in (i.partition("=") for i in C32_MKB_TRACE_ENV.split(";"))))
+    else:
+        scope = fused_opt(MKB_FUSED_OPT)
+    with scope:
         plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=DCP,
                                                                       topk=TOPK, decode_rows=C.ROWS))
         wpl = la.write_plan(plan, kv.shape[0], sl.shape[0])
