@@ -28,12 +28,16 @@ from tests.offload.test_raiden_store_offload import (
 from vllm_torchtpu.offload.raiden_write_back import WriteBackPolicy, WriteBackScheduler
 
 
-def _pool(free_order):
-    """A block pool whose (real) free queue hands out ``free_order`` first."""
+def _pool(free_order, hashed=()):
+    """A block pool whose (real) free queue hands out ``free_order`` first.
+    Its `blocks` have no hash except ``hashed`` (prefix-cache committed)."""
     from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
 
     queue = FreeKVCacheBlockQueue([KVCacheBlock(bid) for bid in free_order])
-    return SimpleNamespace(free_block_queue=queue)
+    blocks = [KVCacheBlock(bid) for bid in range(16)]
+    for bid in hashed:
+        blocks[bid].block_hash = f"h{bid}".encode()
+    return SimpleNamespace(free_block_queue=queue, blocks=blocks)
 
 
 def _output(finished=(), new_blocks=None):
@@ -149,6 +153,60 @@ class TestWriteBackScheduling(unittest.TestCase):
         self.assertEqual(sched._write_back.owners, {})
         sched.manager.on_request_finished.assert_called_once()
         self.assertEqual(sched._write_back.counters["dropped_requests"], 1)
+
+    def test_prefix_hit_on_a_held_block_keeps_the_holder(self):
+        # A new request takes block 6 as a cached prefix hit (`touch` keeps
+        # its hash): the holder keeps it and later stores both chunks.
+        sched = self._sched()
+        keys = self._finished(sched, "a", [5, 6])
+        sched.bind_gpu_block_pool(_pool([1, 2, 5, 6], hashed=[5, 6]))
+        self._wb_output(sched, _output(finished={"a"}))
+        out = self._wb_output(sched, _output(new_blocks=[6]))
+        self.assertEqual(out.finished_req_ids, set())
+        self.assertEqual(sched._write_back.blocks["a"], {5, 6})
+        self.assertEqual(sched._write_back.counters["dropped_requests"], 0)
+        sched.manager.on_request_finished.assert_not_called()
+        sched._write_back.block_pool.free_block_queue = _pool([5]).free_block_queue
+        out = self._wb_output(sched, _output())
+        self.assertEqual(out.finished_req_ids, {"a"})
+        (job,) = sched._build_store_jobs(out).values()
+        self.assertEqual(job.dst_spec.keys, keys)
+
+    def test_reallocated_held_block_with_a_hash_drops_the_request(self):
+        # The pool hands block 6 out again (`get_new_blocks` resets its hash,
+        # and `cache_blocks` may set a new one): the holder is dropped.
+        for new_hash in (None, b"other"):
+            sched = self._sched()
+            self._finished(sched, "a", [5, 6])
+            pool = _pool([1, 2, 5, 6], hashed=[5, 6])
+            sched.bind_gpu_block_pool(pool)
+            self._wb_output(sched, _output(finished={"a"}))
+            pool.blocks[6].reset_hash()
+            if new_hash is not None:
+                pool.blocks[6].block_hash = new_hash
+            self._wb_output(sched, _output(new_blocks=[6]))
+            self.assertNotIn("a", sched._req_status)
+            self.assertEqual(sched._write_back.owners, {})
+            self.assertEqual(sched._write_back.registered_hashes, {})
+            self.assertEqual(sched._write_back.counters["dropped_requests"], 1)
+
+    def test_hit_in_the_holding_step_or_on_a_copy_destination_drops(self):
+        # The hash recorded in the step the request is held was read after
+        # that step's allocation, so a block leaving the free queue then
+        # counts as reallocated; so does a KV block copy destination.
+        sched = self._sched()
+        self._finished(sched, "a", [5, 6])
+        sched.bind_gpu_block_pool(_pool([5, 6], hashed=[5, 6]))
+        self._wb_output(sched, _output(finished={"a"}, new_blocks=[5]))
+        self.assertNotIn("a", sched._req_status)
+        sched = self._sched()
+        self._finished(sched, "a", [5, 6])
+        sched.bind_gpu_block_pool(_pool([1, 2, 5, 6], hashed=[5, 6]))
+        self._wb_output(sched, _output(finished={"a"}))
+        out = _output()
+        out.kv_cache_block_copies = [SimpleNamespace(src_block_id=9, dst_block_id=6)]
+        self._wb_output(sched, out)
+        self.assertNotIn("a", sched._req_status)
 
     def test_block_reused_in_the_finishing_step_drops_the_request(self):
         sched = self._sched()
