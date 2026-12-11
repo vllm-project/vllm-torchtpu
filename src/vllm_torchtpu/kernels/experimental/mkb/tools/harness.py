@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Programs of a bench Case (cases.py): `one` = a single call, `chain` = `reps` dependent calls in one jit
 (fori_loop with a traced trip count, so one executable serves every reps), plus operand construction for
-the AOT sweep (ShapeDtypeStructs) and the microbench (device arrays, shared across cases by name)."""
+the AOT sweep (ShapeDtypeStructs) and the microbench (device arrays, shared across cases by name).
 
+Mesh (make_mesh): 1-D "x" over the n ranks, or with cfg.dcp_mesh = d (0 < d < n) the served DCP mesh ("lane",
+"dcp") of shape (n / d, d) (distributed/dcp.py get_or_create_dcp_mesh: DCP groups = runs of d consecutive ranks).
+Per-rank (sharded) operands are split on axis 0 over every mesh axis (row_spec), so the global layout is the same
+either way. Case.meta["env"]: environment overrides applied while the case fn traces (per-arm flags read at trace
+time); Operand.derive_spmd: an operand built once by a per-rank SPMD program (collectives allowed)."""
+
+import contextlib
+import os
 import zlib
 
 import jax
@@ -15,8 +23,46 @@ from jax.sharding import PartitionSpec as P
 from vllm_torchtpu.kernels.experimental.mkb.tools.cases import Case
 
 
-def specs(case: Case):
-    return [P("x") if o.sharded else P() for o in case.operands]
+def make_mesh(devices, cfg):
+    from jax.sharding import Mesh
+    devs = np.array(devices)
+    d = getattr(cfg, "dcp_mesh", 0)
+    if d and d < devs.size:
+        return Mesh(devs.reshape(devs.size // d, d), ("lane", "dcp"))
+    return Mesh(devs, ("x",))
+
+
+def row_spec(mesh=None):
+    """Spec of a per-rank operand: axis 0 over every mesh axis (rank-major)."""
+    if mesh is None or len(mesh.axis_names) == 1:
+        return P("x") if mesh is None else P(mesh.axis_names[0])
+    return P(tuple(mesh.axis_names))
+
+
+def specs(case: Case, mesh=None):
+    return [row_spec(mesh) if o.sharded else P() for o in case.operands]
+
+
+@contextlib.contextmanager
+def env_override(env):
+    """os.environ overrides (value None: unset) for the duration of the block."""
+    if not env:
+        yield
+        return
+    old = {k: os.environ.get(k) for k in env}
+    try:
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = str(v)
+        yield
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def global_shape(case: Case, o):
@@ -30,8 +76,9 @@ def _outputs(case):
 
 
 def _call(case, arrs):
-    """Per rank: the case fn on the operand dict."""
-    return case.fn({o.name: a for o, a in zip(case.operands, arrs)})
+    """Per rank: the case fn on the operand dict (under the case's env overrides: this runs while JAX traces)."""
+    with env_override(case.meta.get("env")):
+        return case.fn({o.name: a for o, a in zip(case.operands, arrs)})
 
 
 def _link_index(case):
@@ -47,7 +94,8 @@ def programs(case: Case, mesh, *, donate=True):
     """(one, chain). one(*arrs) -> tuple of outputs (per rank, P("x")); chain(reps, *arrs) -> tuple of the
     carried operands after reps calls (reps: i32 scalar)."""
     names = case.names()
-    sp = specs(case)
+    sp = specs(case, mesh)
+    rs = row_spec(mesh)
     outs = _outputs(case)
     carry_idx = [(k, names.index(v)) for k, v in case.carry.items()]
     donate_idx = tuple(i for i, o in enumerate(case.operands) if o.donate) if donate else ()
@@ -57,7 +105,7 @@ def programs(case: Case, mesh, *, donate=True):
         r = _call(case, arrs)
         return tuple(r[k] for k in outs)
 
-    one = jax.jit(jax.shard_map(one_body, mesh=mesh, in_specs=tuple(sp), out_specs=(P("x"),) * len(outs),
+    one = jax.jit(jax.shard_map(one_body, mesh=mesh, in_specs=tuple(sp), out_specs=(rs,) * len(outs),
                                 check_vma=False), donate_argnums=donate_idx)
 
     chained = [i for _, i in carry_idx] if carry_idx else [link]
@@ -88,7 +136,7 @@ def programs(case: Case, mesh, *, donate=True):
 
 def abstract_args(case: Case, mesh):
     return [jax.ShapeDtypeStruct(global_shape(case, o), o.dtype, sharding=NamedSharding(mesh, s))
-            for o, s in zip(case.operands, specs(case))]
+            for o, s in zip(case.operands, specs(case, mesh))]
 
 
 def _key(seed, name):
@@ -114,8 +162,17 @@ class Pool:
         key = self._key(case, o)
         if key in self.arrays:
             return self.arrays[key]
-        sh = NamedSharding(self.mesh, P("x") if o.sharded else P())
-        if o.stack:
+        sh = NamedSharding(self.mesh, row_spec(self.mesh) if o.sharded else P())
+        if getattr(o, "derive_spmd", ()):
+            fn, srcs = o.derive_spmd
+            parts = [self.get(case, x) for x in srcs]
+            in_specs = tuple(row_spec(self.mesh) if x.sharded else P() for x in srcs)
+            f = jax.jit(jax.shard_map(fn, mesh=self.mesh, in_specs=in_specs,
+                                      out_specs=row_spec(self.mesh) if o.sharded else P(), check_vma=False))
+            with env_override(case.meta.get("env")):
+                arr = f(*parts)
+            assert arr.shape == shp and arr.dtype == jnp.dtype(o.dtype), (o.name, arr.shape, shp, arr.dtype)
+        elif o.stack:
             parts = [self.get(case, x) for x in o.stack]
             n = case.cfg.n
 

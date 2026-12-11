@@ -50,8 +50,9 @@ SERVED_ENV = {
     "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS": "96",
     "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS": "32",
 }
-for _k, _v in SERVED_ENV.items():
-    os.environ.setdefault(_k, _v)
+if os.environ.get("MKB_SERVED_ENV", "c16") == "c16":  # other profiles: served_env.apply (mb / aot --env)
+    for _k, _v in SERVED_ENV.items():
+        os.environ.setdefault(_k, _v)
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
@@ -92,6 +93,8 @@ class Cfg:
     ep_aux: str = ""        # ep_chain: "+"-joined served ids that start a new EP group (aux hidden-state reads)
     oproj_ntile: int = 1    # MKB o_proj dot as N column tiles (LayerGeom.oproj_ntile)
     oproj_mode: str = "value"  # MKB o_proj form (LayerGeom.oproj_mode: value | ref | stage)
+    dcp_mesh: int = 0       # > 0 and < n: a 2-D ("lane", "dcp") mesh of n / dcp_mesh DCP groups (harness.make_mesh)
+    decode_rows: int = 8    # cases_dcp4: query rows per decode request (1 + speculative tokens; c48 DSpark k=7)
 
     @property
     def rows(self):
@@ -130,6 +133,8 @@ class Operand:
     stack: tuple = ()
     derive: tuple = ()      # (fn, src Operands): per-rank fn(*srcs) built by the pool outside the timed program
                             # (load-time transforms: casts / reshapes / stacks of the same per-layer arrays)
+    derive_spmd: tuple = () # (fn, src Operands): per-rank fn(*srcs) run once by the pool as a jit(shard_map) over the
+                            # bench mesh (collectives allowed; e.g. the indexer's candidates of a core-only case)
 
 
 @dataclasses.dataclass

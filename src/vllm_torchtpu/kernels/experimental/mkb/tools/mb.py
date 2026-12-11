@@ -15,6 +15,12 @@ ka_loop's stacks are built from them.
     PYTHONPATH=src python -m vllm_torchtpu.kernels.experimental.mkb.tools.mb --tokens 8,16,24 \\
         --arms served_layer1,served_layer,ka_seq,ka_loop --pairs ka_seq:ka_loop --prof
     --smoke: 2 CPU devices in Pallas interpret mode, small shapes (harness check, no timing meaning).
+
+--env c48: the served c48/c56 env (served_env.py) instead of the c16 one, set before any kernel import; with
+cases_dcp4 arms add --set dcp_mesh=4 (the served (lane, dcp) mesh). A case's meta["body"] (what its attention
+chain ran, recorded while it traced) is printed as an MB_BODY line and kept in the arm's record. --prof keeps the
+trace under --prof-dir/<case>_T<T> and reports per-op device time per call (top --prof-top ops, Pallas kernels
+labelled by kernel name when the event stats carry it) and per category (collectives, Pallas, other XLA).
 """
 
 import argparse
@@ -39,6 +45,9 @@ def _parse(argv):
     p.add_argument("--reps", type=int, default=8, help="chained calls for the device slope")
     p.add_argument("--iters", type=int, default=20)
     p.add_argument("--prof", action="store_true", help="profiler device time + per-kernel breakdown")
+    p.add_argument("--prof-dir", default="/tmp/mkb_prof", help="profiler trace root (kept)")
+    p.add_argument("--prof-top", type=int, default=40)
+    p.add_argument("--env", default="c16", help="served env profile (served_env.py): c16 | c48")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--json", default="")
     return p.parse_args(argv)
@@ -219,8 +228,11 @@ def run_arm(spec, t, cfg, mesh, pool, a):
     import numpy as np
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases, harness
 
+    jax.clear_caches()  # arms may differ in trace-time env (case meta["env"]): no inner-jit trace reuse across arms
     case = cases.resolve(spec)(t, cfg)
     rec = dict(arm=spec, case=case.name, t=t, operands=len(case.operands))
+    if case.meta.get("env"):
+        rec["env"] = case.meta["env"]
     t0 = time.perf_counter()
     args = pool.args(case)
     jax.block_until_ready(args)
@@ -233,6 +245,9 @@ def run_arm(spec, t, cfg, mesh, pool, a):
     first = one(*args)
     jax.block_until_ready(first)
     rec["compile_one_s"] = round(time.perf_counter() - t0, 1)
+    if "body" in case.meta:
+        rec["body"] = case.meta["body"]
+        print("MB_BODY", json.dumps(dict(arm=spec, t=t, **case.meta["body"])), flush=True)
     cmp = {k: np.asarray(first[out_pos[k]]) for k in case.compare}
     rec["checksum"] = _digest([cmp[k] for k in case.compare])
     rec["finite"] = all(bool(np.isfinite(np.asarray(v, np.float32)).all()) for v in cmp.values())
@@ -391,22 +406,22 @@ def main(argv=None):
     if a.smoke:
         os.environ.setdefault("JAX_PLATFORMS", "cpu")
         os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=8"
+    from vllm_torchtpu.kernels.experimental.mkb.tools import served_env
+    served_env.apply(a.env)  # before any kernel import (module-level env reads)
     import jax
-    import numpy as np
-    from jax.sharding import Mesh
     from vllm_torchtpu.kernels.experimental.mkb.tools import harness
-    from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse
 
-    msa_attention_lse.configure_max_free(0.0, enabled=True, mxu_mask=True)  # served MSA_MAX_FREE + MXU_MASK
+    served_env.configure_max_free(a.env)  # served MSA_MAX_FREE + MXU_MASK
     cfg = _cfg(a)
     if cfg.shared_cn:
         from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
         mk.SHARED_CN = cfg.shared_cn
         mk._build.cache_clear()
     devs = _devices(cfg.n)
-    mesh = Mesh(np.array(devs), ("x",))
+    mesh = harness.make_mesh(devs, cfg)
     print(json.dumps({"devices": [(d.id, tuple(getattr(d, "coords", ())), getattr(d, "core_on_chip", None))
-                                  for d in devs], "jax": jax.__version__, "cfg": str(cfg)}), flush=True)
+                                  for d in devs], "jax": jax.__version__, "cfg": str(cfg), "env": a.env,
+                      "mesh": dict(mesh.shape)}), flush=True)
     arms = [x for x in a.arms.split(",") if x]
     pairs = [tuple(p.split(":")) for p in a.pairs.split(",") if p]
     results = []

@@ -113,31 +113,35 @@ def _parse_set(items):
     return out
 
 
-def compile_one(spec, t, overrides, copy_min_mib, dump):
+def compile_one(spec, t, overrides, copy_min_mib, dump, env="c16"):
     """In a fresh process: compile `spec` at T on the deviceless topology; returns a result dict."""
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
     os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")  # parallel deviceless compiles (libtpu lockfile)
+    from vllm_torchtpu.kernels.experimental.mkb.tools import served_env
+    served_env.apply(env)
     import numpy as np
     import jax
     from jax.experimental import topologies
     from jax.experimental.pallas import tpu as pltpu
-    from jax.sharding import Mesh
 
     pltpu.get_tpu_info = lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases, harness
 
+    served_env.configure_max_free(env)
     cfg = cases.served(**overrides)
     if cfg.shared_cn:
         from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
         mk.SHARED_CN = cfg.shared_cn
     topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
-    mesh = Mesh(np.array(topo.devices[:cfg.n]), ("x",))
+    mesh = harness.make_mesh(np.array(topo.devices[:cfg.n]), cfg)
     t0 = time.time()
     res = dict(case=spec, t=t)
     try:
         case = cases.resolve(spec)(t, cfg)
         res["name"] = case.name
         one, _, _, _ = harness.programs(case, mesh)
+        if case.meta.get("env"):
+            res["env"] = case.meta["env"]
         with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
             c = one.lower(*harness.abstract_args(case, mesh)).compile()
         m = c.memory_analysis()
@@ -151,11 +155,15 @@ def compile_one(spec, t, overrides, copy_min_mib, dump):
         temp, alias = m.temp_size_in_bytes, m.alias_size_in_bytes
         arg, out = m.argument_size_in_bytes, m.output_size_in_bytes
         peak = getattr(m, "peak_memory_in_bytes", 0) or (arg + out - alias + temp)
-        kernels = sorted(set(re.findall(r'custom_call_target="tpu_custom_call"[^\n]*?kernel_name="?([\w\-.]+)', hlo)))
+        kernels = sorted(set(re.findall(r'custom_call_target="tpu_custom_call"[^\n]*?kernel_name="?([\w\-.]+)', hlo))
+                         | set(re.findall(r'op_name="[^"]*?/([\w\-.]+)/pallas_call', hlo)))
+        res["n_pallas_calls"] = len(re.findall(r'custom_call_target="tpu_custom_call"', hlo))
+        if "body" in case.meta:
+            res["body"] = case.meta["body"]
         res.update(ok=True, temp_mib=mib(temp), alias_mib=mib(alias), arg_mib=mib(arg), out_mib=mib(out),
                    peak_mib=mib(peak), n_operands=len(case.operands), weight_copies=len(wcop),
                    stacked_copies=len(scop), big_copies=len(big), copies=(wcop + [b for b in big if b not in wcop])[:12],
-                   custom_calls=hlo.count("custom-call("), kernels=kernels[:16])
+                   custom_calls=hlo.count("custom-call("), kernels=kernels[:24])
     except Exception as e:  # noqa: BLE001
         msg = repr(e); res.update(ok=False, err=msg if len(msg) < 3000 else msg[:800] + " ... " + msg[-2200:])
     res["secs"] = round(time.time() - t0, 1)
@@ -176,13 +184,14 @@ def main(argv=None):
                    help="do not fail on weight-shaped copies of per-layer (unstacked) operands")
     p.add_argument("--dump", default="", help="directory for the optimized HLO text per bucket")
     p.add_argument("--json", default="")
+    p.add_argument("--env", default="c16", help="served env profile (served_env.py): c16 | c48")
     a = p.parse_args(argv)
     tokens = [int(x) for x in a.tokens.split(",") if x]
     ov = _parse_set(a.set)
     jobs = max(1, min(a.jobs, 4))
     work = [(a.case, t) for t in tokens] + ([(a.ref, t) for t in tokens] if a.ref else [])
     with cf.ProcessPoolExecutor(max_workers=jobs, mp_context=mp.get_context("spawn")) as ex:
-        futs = {ex.submit(compile_one, s, t, ov, a.copy_min_mib, a.dump): (s, t) for s, t in work}
+        futs = {ex.submit(compile_one, s, t, ov, a.copy_min_mib, a.dump, a.env): (s, t) for s, t in work}
         results = {}
         for f in cf.as_completed(futs):
             r = f.result()
@@ -192,7 +201,8 @@ def main(argv=None):
                 print(f"AOT {tag}{r['name']} T{r['t']} COMPILE_OK {r['secs']}s temp {r['temp_mib']} alias "
                       f"{r['alias_mib']} peak {r['peak_mib']} MiB ops {r['n_operands']} weight_copies "
                       f"{r['weight_copies']} stacked_copies {r['stacked_copies']} big_copies {r['big_copies']} "
-                      f"{r['copies'][:4]}", flush=True)
+                      f"{r['copies'][:4]} pallas_calls {r.get('n_pallas_calls')} kernels {r['kernels']} body {r.get('body')}",
+                      flush=True)
             else:
                 print(f"AOT {tag}{r['case']} T{r['t']} FAIL {r['secs']}s {r["err"][:600]} ... {r["err"][-1500:]}", flush=True)
     bad = []
