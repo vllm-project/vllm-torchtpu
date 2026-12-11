@@ -233,8 +233,9 @@ def test_sample_draft_tokens_greedy_rows_take_argmax():
 def test_sample_draft_tokens_keeps_the_sampled_distribution():
     logits = torch.tensor([[0.0, 1.0, 2.0, 3.0]])
     temperatures = torch.tensor([[2.0]])
-    # Gumbel-max via exponential noise: argmax(p / -log(u)). A u close to 1
-    # gives tiny noise, so that entry wins however small its probability.
+    # Gumbel-max in logit space: argmax(scaled - log(-log u)). A u close to 1
+    # gives a large -log(-log u), so that entry wins however small its
+    # probability.
     uniform = torch.tensor([[0.3, 1.0 - 1e-7, 0.3, 0.3]])
     token_ids, probs = utils.sample_draft_tokens(logits, temperatures, uniform)
     assert token_ids.tolist() == [1]

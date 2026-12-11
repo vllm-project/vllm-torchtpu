@@ -28,6 +28,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import PPMissingLayer
 
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import gumbel_noise_from_uniform
 from vllm_torchtpu.layers.core.sequence_layout import (
     AllSequenceLayoutPlanner,
     SequenceLayoutPlan,
@@ -84,10 +85,7 @@ def sample_draft_tokens(
     # Deliberately not argmax(probs / exp_noise): on TPU a reduction over the
     # softmax output inside the DSpark draft graph never completes under
     # EP-DP lockstep (see DSparkProposer), while the logit-space form is fine.
-    tiny = torch.finfo(torch.float32).tiny
-    u = torch.clamp(uniform, min=tiny, max=1.0 - torch.finfo(torch.float32).eps)
-    gumbel = -torch.log(-torch.log(u))
-    sampled = torch.argmax(scaled + gumbel, dim=-1)
+    sampled = torch.argmax(scaled + gumbel_noise_from_uniform(uniform), dim=-1)
     greedy = torch.argmax(logits, dim=-1)
     token_ids = torch.where(is_greedy.squeeze(-1), greedy, sampled)
     return token_ids, probs
