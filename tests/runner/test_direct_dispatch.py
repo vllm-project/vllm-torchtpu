@@ -53,9 +53,9 @@ def _run(fn, steps, width=8):
 
 
 def test_direct_calls_equal_compiled_calls():
-    direct = direct_dispatch.site("step", mode="1")(_compiled(_step))
+    direct = direct_dispatch.site("glue_assemble", mode="1")(_compiled(_step))
     outs_d, buf_d, cnt_d = _run(direct, 12)
-    stats = direct_dispatch.STATS["step"]
+    stats = direct_dispatch.STATS["glue_assemble"]
     assert stats[0] == 11 and stats[1] == 1
     torch._dynamo.reset()
     outs_c, buf_c, cnt_c = _run(_compiled(_step), 12)
@@ -66,50 +66,50 @@ def test_direct_calls_equal_compiled_calls():
 
 
 def test_shape_change_goes_through_dynamo():
-    direct = direct_dispatch.site("step", mode="1")(_compiled(_step))
+    direct = direct_dispatch.site("glue_assemble", mode="1")(_compiled(_step))
     _run(direct, 3)
     outs, buf, _ = _run(direct, 3, width=16)
-    stats = direct_dispatch.STATS["step"]
+    stats = direct_dispatch.STATS["glue_assemble"]
     assert stats[1] == 2 and stats[0] == 4
     assert torch.equal(outs[-1], buf * SCALE + 3)
 
 
 def test_dtype_change_at_same_shape_goes_through_dynamo():
-    direct = direct_dispatch.site("scaled", mode="1")(_compiled(_scaled))
+    direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
     x = torch.arange(8, dtype=torch.float32)
     direct(x)
     direct(x)
     y = direct(torch.arange(8, dtype=torch.int64))
-    assert direct_dispatch.STATS["scaled"] == [1, 2, 0]
+    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0]
     assert y.dtype == torch.int64 and torch.equal(y, torch.arange(8) * SCALE)
 
 
 def test_grad_mode_change_goes_through_dynamo():
-    direct = direct_dispatch.site("scaled", mode="1")(_compiled(_scaled))
+    direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
     x = torch.ones(8)
     direct(x)
     direct(x)
     with torch.enable_grad():
         direct(x)
-    assert direct_dispatch.STATS["scaled"][1] == 2
+    assert direct_dispatch.STATS["glue_pre"][1] == 2
 
 
 def test_guarded_global_change_is_refused(monkeypatch):
     """A Python value the graph read (a guarded global) changes while every
     tensor stays the same: the direct path must not run the stale graph."""
-    direct = direct_dispatch.site("scaled", mode="1")(_compiled(_scaled))
+    direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
     x = torch.ones(8)
     assert torch.equal(direct(x), x * 2)
     assert torch.equal(direct(x), x * 2)
     monkeypatch.setattr(__import__(__name__), "SCALE", 5)
     assert torch.equal(direct(x), x * 5)
-    assert direct_dispatch.STATS["scaled"] == [1, 2, 0]
+    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0]
 
 
 def test_planted_unguarded_dispatch_runs_the_stale_graph(monkeypatch):
     """Positive control: with the guard check dropped (``fault``) the same
     change returns the old graph's result, so the test above can fail."""
-    direct = direct_dispatch.site("scaled", mode="fault")(_compiled(_scaled))
+    direct = direct_dispatch.site("glue_pre", mode="fault")(_compiled(_scaled))
     x = torch.ones(8)
     direct(x)
     monkeypatch.setattr(__import__(__name__), "SCALE", 5)
@@ -122,7 +122,7 @@ def test_module_method_reads_parameters_at_call_time():
             super().__init__()
             self.lm = torch.nn.Linear(8, 16)
 
-        @direct_dispatch.site("head", mode="1")
+        @direct_dispatch.site("draft_propose_token", mode="1")
         @torch.compile(backend=_backend(), fullgraph=True, dynamic=False)
         def propose(self, hidden):
             return self.lm(hidden).argmax(dim=-1).to(torch.int32)
@@ -136,26 +136,69 @@ def test_module_method_reads_parameters_at_call_time():
     flipped = m.propose(h)
     assert torch.equal(flipped, (h @ m.lm.weight.T).argmax(dim=-1).to(torch.int32))
     assert not torch.equal(first, flipped)
-    assert direct_dispatch.STATS["head"][0] == 2
+    assert direct_dispatch.STATS["draft_propose_token"][0] == 2
 
 
 def test_keyword_arguments_go_through_dynamo():
-    direct = direct_dispatch.site("scaled", mode="1")(_compiled(_scaled))
+    direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
     x = torch.ones(8)
     direct(x)
     direct(x=x)
-    assert direct_dispatch.STATS["scaled"] == [0, 2, 0]
+    assert direct_dispatch.STATS["glue_pre"] == [0, 2, 0, 0, 0]
 
 
-def test_check_mode_counts_no_ambiguity():
-    direct = direct_dispatch.site("step", mode="check")(_compiled(_step))
-    _run(direct, 4)
-    _run(direct, 4, width=16)
-    _run(direct, 4)
-    assert direct_dispatch.STATS["step"][2] == 0
+def _alternate(direct, rounds):
+    """Steps that switch between two compiled shapes, as row buckets do."""
+    outs = []
+    for k in range(rounds):
+        outs += _run(direct, 3, width=8 if k % 2 == 0 else 16)[0]
+    return outs
+
+
+def test_check_mode_agrees_with_dynamo():
+    direct = direct_dispatch.site("glue_assemble", mode="check")(_compiled(_step))
+    outs = _alternate(direct, 6)
+    stats = direct_dispatch.STATS["glue_assemble"]
+    assert stats[3] > 10 and stats[4] == 0 and stats[0] == 0
+    torch._dynamo.reset()
+    plain = _alternate(_compiled(_step), 6)
+    assert all(torch.equal(a, b) for a, b in zip(outs, plain))
+
+
+def test_planted_checkfault_reports_mismatches():
+    """Positive control for check mode: choosing entries without the guard
+    check shows up as mismatches against dynamo on the same step mix."""
+    direct = direct_dispatch.site("glue_assemble", mode="checkfault")(_compiled(_step))
+    _alternate(direct, 6)
+    assert direct_dispatch.STATS["glue_assemble"][4] > 0
+
+
+def test_direct_mode_alternating_shapes():
+    direct = direct_dispatch.site("glue_assemble", mode="1")(_compiled(_step))
+    outs = _alternate(direct, 6)
+    stats = direct_dispatch.STATS["glue_assemble"]
+    assert stats[1] == 2 and stats[0] == 16 and stats[2] == 0
+    torch._dynamo.reset()
+    plain = _alternate(_compiled(_step), 6)
+    assert all(torch.equal(a, b) for a, b in zip(outs, plain))
+
+
+def test_unlisted_site_is_rejected():
+    with pytest.raises(ValueError):
+        direct_dispatch.site("prefill_forward", mode="1")(_compiled(_scaled))
+
+
+def test_site_registered_with_grad_enabled_stays_on_dynamo():
+    direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
+    x = torch.ones(8)
+    with torch.enable_grad():
+        direct(x)
+        direct(x)
+    direct(x)
+    assert direct_dispatch.STATS["glue_pre"][0] == 0
 
 
 def test_off_returns_the_compiled_callable(monkeypatch):
     monkeypatch.delenv("VLLM_TPU_DIRECT_DISPATCH", raising=False)
     compiled = _compiled(_scaled)
-    assert direct_dispatch.site("scaled")(compiled) is compiled
+    assert direct_dispatch.site("glue_pre")(compiled) is compiled
