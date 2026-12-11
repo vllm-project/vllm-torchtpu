@@ -451,7 +451,7 @@ class Suite:
 # Stage 0: the image builds, the CPU checks and the test wheels. cpu steps wait
 # on build_docker themselves, and so does build_wheels' last step, the smoke
 # test. That step holds a TPU chip, the only one of this stage that does, and
-# runs only where smoke_tests_wheels says (RUN_WHEEL_SMOKE_TEST). No step of
+# runs only where runs_wheel_smoke_test says (RUN_WHEEL_SMOKE_TEST). No step of
 # another lane depends on build_wheels.
 _CPU_STAGE = ("build", "cpu", "build_wheels")
 _DEFAULT_TPU = ("tests", "integration", "verify")
@@ -544,14 +544,16 @@ def choose_suite(ctx: BuildContext) -> Suite:
     return SUITES["full"] if ctx.nightly_env or ctx.is_release else SUITES["default"]
 
 
-def smoke_tests_wheels(ctx: BuildContext, suite: Suite) -> bool:
+def runs_wheel_smoke_test(ctx: BuildContext, suite: Suite) -> bool:
     """Whether the build runs the wheel smoke test (pipeline_build_wheels.yml).
 
     The step holds a TPU chip and checks the wheels ahead of a release, so it
     runs where a release is checked: on a build of main or of a release branch
-    or tag. A PR, /ci run or merge-queue build does not run it, and NIGHTLY=1
-    alone does not ask for it. The lanes are those of `suite`, the one that
-    goes up, which a CI_SUITE override picks whatever `ctx` says.
+    or tag. A PR, /ci run or merge-queue build does not run it, except the
+    merge queue of a release branch, and NIGHTLY=1 alone does not ask for it.
+    A build that promotes the vLLM pin always runs it. The lanes are those of
+    `suite`, the one that goes up, which a CI_SUITE override picks whatever
+    `ctx` says.
     """
     lanes = [lane for stage in suite.stages for lane in stage]
     if all(lane in _CPU_STAGE for lane in lanes):
@@ -1578,7 +1580,9 @@ def run_bootstrap(
     if nightly:
         child_env["NIGHTLY"] = "1"
     # Read by the `if` of pipeline_build_wheels.yml's smoke test.
-    child_env["RUN_WHEEL_SMOKE_TEST"] = "1" if smoke_tests_wheels(ctx, suite) else "0"
+    child_env["RUN_WHEEL_SMOKE_TEST"] = (
+        "1" if runs_wheel_smoke_test(ctx, suite) else "0"
+    )
     # upload_stages, here and in a later stage's uploader, reads the generations
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.

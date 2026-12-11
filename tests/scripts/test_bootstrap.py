@@ -1952,6 +1952,7 @@ class TestBootstrapUnits(unittest.TestCase):
         }
         canary = {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"}
         nightly = {"NIGHTLY": "1"}
+        author = {"BUILDKITE_BUILD_AUTHOR_EMAIL": "a@example.com"}
         for name, env, labels, runs in (
             ("main after a merge", post_merge, (), True),
             (
@@ -1966,7 +1967,7 @@ class TestBootstrapUnits(unittest.TestCase):
             # A suite that promotes the vLLM pin runs it whatever the build is.
             (
                 "pr with CI_SUITE=vllm-canary",
-                {**pr, "CI_SUITE": "vllm-canary"},
+                {**pr, **author, "CI_SUITE": "vllm-canary"},
                 (),
                 True,
             ),
@@ -2006,6 +2007,13 @@ class TestBootstrapUnits(unittest.TestCase):
             with self.subTest(build=name):
                 step = smoke_step(self._run_bootstrap(env, labels=labels))
                 self.assertEqual(step["if"], f'"{int(runs)}" == "1"')
+                # Where a PR runs it, it is one of its author's TPU jobs, like a
+                # TPU lane's.
+                by_author = "BUILDKITE_BUILD_AUTHOR_EMAIL" in env
+                self.assertEqual(
+                    step.get("concurrency_group"),
+                    "tpu-pr/a@example.com" if by_author else None,
+                )
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
