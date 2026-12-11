@@ -112,6 +112,28 @@ def test_unmarked_checkpoint_stays_at_the_recent_end(patched):
     assert _queue_ids(pool) == [b.block_id for b in got]
 
 
+def test_planted_pinned_or_active_checkpoint_never_reaches_the_head(patched):
+    pool = BlockPool(6, enable_caching=True, hash_block_size=3200)
+    got = pool.get_new_blocks(5)
+    hashes = [_cache(pool, b, f"p{i}") for i, b in enumerate(got)]
+    # got[0]: superseded but still referenced (a pinned checkpoint's hold); got[1]: an active (unmarked)
+    # checkpoint; got[2]: superseded and freed.
+    mcr._superseded[hashes[0]] = None
+    mcr._superseded[hashes[2]] = None
+    pool.touch([got[0]])
+    pool.free_blocks(got)
+    assert _queue_ids(pool) == [got[i].block_id for i in (2, 1, 3, 4)]
+    assert got[0].ref_cnt == 1
+    # A direct call with the referenced block and the active checkpoint moves neither.
+    before = _queue_ids(pool)
+    assert mcr.front_superseded(pool.free_block_queue, [got[0], got[1]]) == 0
+    assert _queue_ids(pool) == before
+    # Allocation takes the freed superseded block first and never the referenced one.
+    taken = [b.block_id for b in pool.get_new_blocks(4)]
+    assert taken[0] == got[2].block_id and got[0].block_id not in taken
+    assert pool.cached_block_hash_to_block.get_one_block(hashes[0]) is got[0]
+
+
 def test_random_cycles_leak_no_id(patched):
     rng = random.Random(7)
     n = 64

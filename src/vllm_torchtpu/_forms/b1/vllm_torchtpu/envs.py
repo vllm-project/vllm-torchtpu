@@ -433,6 +433,7 @@ if TYPE_CHECKING:
     VLLM_TPU_HBM_CENSUS_S: float = 0.0
     VLLM_TPU_HOST_CENSUS_S: float = 0.0
     VLLM_TPU_HOST_CENSUS_MAPS: int = 6
+    VLLM_TPU_HOST_CENSUS_STAGING_S: float = 0.0
     VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
     VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
@@ -3227,6 +3228,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_TPU_HOST_CENSUS_S: also log the resident memory by mapping every this
     # many census lines (0: never).
     "VLLM_TPU_HOST_CENSUS_MAPS": env_nonnegative_int("VLLM_TPU_HOST_CENSUS_MAPS", 6),
+    # VLLM_TPU_HOST_CENSUS_S on a P/D producer worker with bounded host staging:
+    # sample the staging arena's free slots every this many seconds (> 0) and log
+    # their occupancy once per census period. Logging only.
+    "VLLM_TPU_HOST_CENSUS_STAGING_S": env_nonnegative_float("VLLM_TPU_HOST_CENSUS_STAGING_S", 0.0),
     # Offload connector: one line per request at its first lookup with the HBM
     # and tier hits and what each level held of its blocks
     # (offload/lookup_log.py). Host-only.
