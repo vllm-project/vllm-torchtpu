@@ -108,7 +108,10 @@ def _case(name, t, cfg, fn, pages):
     ops = _operands(t, cfg)[0]
     sn = C._scale_name(cfg, 0)
     outs = ("xa", "residual", "kv_00", "idx_00", sn)
-    return C.Case(name, t, cfg, ops, fn, outs, {"kv_00": "kv_00", "idx_00": "idx_00", sn: sn}, compare=outs,
+    # xa feeds the next call's residual (never read by attention): without it the chain keeps only the cache
+    # writes live and XLA drops the indexer / candidates / attention of every chained call.
+    carry = {"xa": "residual", "kv_00": "kv_00", "idx_00": "idx_00", sn: sn}
+    return C.Case(name, t, cfg, ops, fn, outs, carry, compare=outs,
                   family="c32attn", meta=dict(pages=pages, layers=1))
 
 
