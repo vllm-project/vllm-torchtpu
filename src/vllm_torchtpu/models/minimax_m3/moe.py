@@ -369,6 +369,7 @@ class MiniMaxM3MoE(nn.Module):
             jnp.bfloat16,
             shared_w.shape[0],
             w_dtype,
+            parts=envs.TPU_MINIMAX_M3_COMBINE_RS_PARTS,
         ):
             return None
         return armed

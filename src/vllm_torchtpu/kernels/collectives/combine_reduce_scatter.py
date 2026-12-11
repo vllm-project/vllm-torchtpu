@@ -19,13 +19,21 @@ combine's MXU work runs while the reduce-scatter's DMAs are in flight.
 Run back to back, the two kernels serialize: the links idle during the
 combine, and the TensorCore mostly waits on the ring during the
 reduce-scatter. Here the combine runs item by item (a token block's routed
-rows and shared product for one column half), in the order the ring reads
-them: the sibling's rows of the next ring unit, then this core's rows of the
-current one. Each finished item goes to an HBM copy of the combine output,
-from which the d2d leg reads exactly as qar_reduce_scatter does, as soon as
-their rows exist; this core's own rows of a ring unit stay in VMEM for that
-unit (they never take the HBM round trip). Every element's arithmetic is the
-two kernels': same combine roundings, same ring quantization and order.
+rows and shared product for one column half), one item per grid step, in the
+order the ring reads them: the sibling's rows of the next ring unit, then
+this core's rows of the current one. A sibling item goes from the staging
+buffer straight to the sibling's d2d receive rows (the d2d leg of
+qar_reduce_scatter, one item at a time); this core's own rows of a ring unit
+stay in VMEM (two units deep). The combine output never goes to HBM.
+
+The ring step of a unit runs one (256-row, up to 1536-lane) tile per grid
+step, beside the next unit's combine items: each step starts the local copies of
+the next tile's HBM inputs (the sibling's pair partial, the previous step's
+int8 and scales), runs its combine item while they land, then dequantizes,
+adds and requantizes its tile and sends it to the ring neighbour straight
+from VMEM. So the ring's copies hide under the combine's MXU work instead of
+blocking the TensorCore between items. Every element's arithmetic is the two
+kernels': same combine roundings, same ring quantization and order.
 """
 
 import dataclasses
@@ -38,6 +46,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
 from vllm_torchtpu.kernels.megablox import tc_combine as tc
 
@@ -52,25 +61,53 @@ _N_CHUNK = 256  # output columns per MXU product / store
 _FUSED_MAX_CHUNKS = 2
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 _FP8_WEIGHTS = (jnp.float8_e4m3fn, jnp.float8_e5m2)
+_NOB = 4  # ring tile send buffers (a tile's send is waited _NOB tiles later)
+# Ring tile width: a tile costs a fixed ~20 DMA starts and waits on the
+# TensorCore, so wider tiles (fewer per unit) win while VMEM holds them.
+_RING_COLS = 1536
 assert TB == qrs.TILE, "a ring tile is one combine token block"
 
 
+def ring_cols(w: int) -> int:
+    """Ring tile width (lanes) for a column half of w."""
+    return _RING_COLS if w % _RING_COLS == 0 else qrs.col_block(w)
+
+
+def row_parts(cr: int, want: int) -> int:
+    """Row parts of a chunk of cr rows: `want` if it splits the chunk into
+    whole ring tiles, else the first of 2, 3, 1 that does."""
+    if want < 1:
+        raise ValueError(f"row parts {want} must be at least 1")
+    for nh in (want, 2, 3, 1):
+        if cr % (nh * qrs.TILE) == 0:
+            return nh
+    raise ValueError(f"chunk rows {cr} are not whole {qrs.TILE}-row tiles")
+
+
 def _vmem_bytes(
-    num_tokens: int, hidden: int, topk: int, num_experts: int, shared_k: int, fp8: bool
+    num_tokens: int,
+    hidden: int,
+    topk: int,
+    num_experts: int,
+    shared_k: int,
+    fp8: bool,
+    nh: int,
 ) -> int:
+    """The call's VMEM scratch; `supported` leaves 4 MiB of the limit for
+    the compiler's temporaries (the ring tile body's f32 values)."""
     w = hidden // 2
     tiles = tc.max_tiles(TB, topk, num_experts)
-    wb = qrs.col_block(w)
+    tile = qrs.TILE * ring_cols(w)
+    th = num_tokens // _N // nh
     return (
         2 * tiles * _TILE_ROWS * w * 2  # double-buffered routed row tiles
         + TB * w * 4  # f32 accumulator (blocks of > 2 chunks)
         + 2 * TB * w * 2  # output staging
         + shared_k * hidden * (3 if fp8 else 2)  # resident bf16 weight (+ fp8 stage)
         + 2 * TB * shared_k * 2  # activation blocks
-        + 2 * 4 * TB * wb * 2  # ring step pipeline: bf16 tiles
-        + 2 * 4 * TB * wb  # ring step pipeline: int8 tiles
-        + 8 * TB * wb * 4  # ring step body f32 temporaries
-        + 2 * (num_tokens // _N) * w * 2  # own rows of a ring unit (1 part at most)
+        + 2 * 2 * th * w * 2  # own rows of two ring units
+        + 2 * 2 * tile * (2 + 1)  # ring tile inputs: bf16 partials, int8 previous
+        + (_NOB * 2 + 2 * 2 * 2) * tile  # int8 sends, bf16 final rows
     )
 
 
@@ -82,18 +119,23 @@ def supported(
     dtype,
     shared_k: int,
     weight_dtype=BF16,
+    parts: int = 2,
 ) -> bool:
     """Shapes the fused call takes: tc_combine_shared's, a chunk of whole
-    ring tiles (no padding), and its VMEM."""
+    ring tiles (no padding), and its VMEM at `parts` row parts."""
     if not tc.supported_shared(
         num_tokens, hidden, topk, num_experts, dtype, shared_k, weight_dtype
     ):
         return False
     if num_tokens % (_N * TB) or hidden % (2 * 256):
         return False
+    w = hidden // 2
+    if w // ring_cols(w) > 4:  # at most one ring tile per grid step (tile_steps)
+        return False
     fp8 = weight_dtype in _FP8_WEIGHTS
+    nh = row_parts(num_tokens // _N, parts)
     return (
-        _vmem_bytes(num_tokens, hidden, topk, num_experts, shared_k, fp8)
+        _vmem_bytes(num_tokens, hidden, topk, num_experts, shared_k, fp8, nh)
         <= _VMEM_LIMIT_BYTES - 4 * 2**20
     )
 
@@ -143,10 +185,31 @@ def _items(nh: int, bpp: int):
     return units, order, d2d_after, ring_after
 
 
+def _unit_of(item, nh):
+    rel, _, hf, _, d = item
+    i = -rel - 1 if d == 0 else rel - 1
+    return i * nh + hf
+
+
+def tile_steps(nh: int, bpp: int, nc: int):
+    """Grid step of each ring tile (unit-major, then row tile, then column
+    tile): a unit's tiles run one per step from the step after its last own
+    item, beside the next unit's combine items; the last unit's run after
+    the last item (tail steps). Returns (steps, grid size)."""
+    units, order, _, ring_after = _items(nh, bpp)
+    ipu = 4 * bpp  # items between two units' last own items
+    ntile = bpp * nc
+    assert ntile <= ipu, (ntile, ipu)
+    steps = []
+    for u in units:
+        steps += [ring_after[u] + 1 + t * ipu // ntile for t in range(ntile)]
+    return steps, max(steps) + 1
+
+
 def schedule(me: jax.Array, tab: np.ndarray, num_tokens: int, nh: int):
     """int32 [K] token block, [K] column half and [K] own-row block of each
     work item: an item of this core's own rows of a ring unit gives its block
-    within the unit's rows (it stays in VMEM for the unit), else -1."""
+    within the VMEM own-row buffer (two units deep), else -1."""
     cr = num_tokens // _N
     th = cr // nh
     bpp, bpc = th // TB, cr // TB
@@ -160,7 +223,10 @@ def schedule(me: jax.Array, tab: np.ndarray, num_tokens: int, nh: int):
         chunk = t[qrs.OWNER, lax.rem(pos + rel + 8, 4) * 2 + c]
         blocks.append(chunk * bpc + hf * (th // TB) + sub)
     half = np.array([it[4] for it in order], np.int32)
-    own = np.array([-1 if it[1] else it[3] for it in order], np.int32)
+    own = np.array(
+        [-1 if it[1] else (_unit_of(it, nh) % 2) * bpp + it[3] for it in order],
+        np.int32,
+    )
     return jnp.stack(blocks).astype(jnp.int32), jnp.asarray(half), jnp.asarray(own)
 
 
@@ -180,45 +246,40 @@ def _fused_call(
 ):
     cr = t // _N
     w = h // 2
-    wb = qrs.col_block(w)
+    wb = ring_cols(w)
     nc = w // wb
     th = cr // nh
-    nt = th // qrs.TILE
-    ct = cr // qrs.TILE
     bpp = th // TB
+    nt = th // qrs.TILE
+    assert nt == bpp
     sr = qrs.TILE // qrs.QROWS
     sw = wb // 2
     nbuf = 3 * 2 * nh
-    units, order, d2d_after, ring_after = _items(nh, bpp)
+    units, order, _, _ = _items(nh, bpp)
     assert len(order) == 2 * (t // TB)
     K = len(order)
+    NU = len(units)
+    ntile = nt * nc
+    G = NU * ntile  # ring tiles
+    GS = 3 * nh * ntile  # tiles of steps 0-2 (they send)
+    steps, KG = tile_steps(nh, bpp, nc)
+    tstep = np.full((KG + 1,), -1, np.int32)
+    for g, s in enumerate(steps):
+        tstep[s] = g
     convert_w = w_dtype in _FP8_WEIGHTS
-    split = {(0, 0), (2, nh - 1), (3, nh - 1)}
-
-    def pieces(u):
-        return [(c, 1) for c in range(nc)] if u in split else [(0, nc)]
-
-    d2d_keys = [(u, p, d) for u in units for p in pieces(u) for d in range(2)]
-    ring_keys = [
-        (u, p, d) for u in units if u[0] < 3 for p in pieces(u) for d in range(2)
-    ]
-    d2d_idx = {k: n for n, k in enumerate(d2d_keys)}
-    ring_idx = {k: n for n, k in enumerate(ring_keys)}
-
-    # Grid step at which each unit's d2d starts and its ring step runs: one
-    # item after its last, so the item's HBM write has been waited for.
-    def at(k):
-        return min(k + 1, K - 1)
-
-    actions = {}
-    for u, k in d2d_after.items():
-        actions.setdefault(at(k), []).append(("d2d", u))
-    for u, k in ring_after.items():
-        actions.setdefault(at(k), []).append(("ring", u))
-    first_d2d = min(at(k) for k in d2d_after.values())
-
-    def slot(i, d, hf):
-        return (i * 2 + d) * nh + hf
+    # Sibling items: row of the sibling's recv each lands at, its index.
+    sibrow = np.full((K,), -1, np.int32)
+    sibidx = np.zeros((K,), np.int32)
+    n_sib = 0
+    for kk, it in enumerate(order):
+        if it[1]:
+            ju = _unit_of(it, nh)
+            i_, hf_ = units[ju]
+            s_ = (qrs._CW_SLOT, qrs._CC_SLOT)[it[4]][i_]
+            sibrow[kk] = s_ * cr + hf_ * th + it[3] * TB
+            sibidx[kk] = n_sib
+            n_sib += 1
+    assert n_sib == NU * 2 * bpp
 
     def kernel(
         tiles_ref,
@@ -229,6 +290,9 @@ def _fused_call(
         sched_ref,
         half_ref,
         own_ref,
+        tstep_ref,
+        sibrow_ref,
+        sibidx_ref,
         row_ref,
         w_ref,
         x_hbm,
@@ -237,11 +301,8 @@ def _fused_call(
         wscale_ref,
         out,
         recv,
-        sq,
-        ss,
         rq,
         rs,
-        y,
         buf,
         acc,
         sems,
@@ -252,12 +313,225 @@ def _fused_call(
         *rest,
     ):
         ws_stage = rest[0] if convert_w else None
-        d2d_send, d2d_recv, rs_send, rs_recv, yown = rest[1:] if convert_w else rest
+        (
+            sib_send,
+            sib_recv,
+            rs_send,
+            rs_recv,
+            yown,
+            rbuf,
+            pq,
+            ps,
+            pf_sem,
+            obuf,
+            osc,
+            fbuf,
+            fsem,
+        ) = rest[1:] if convert_w else rest
         k = pl.program_id(0)
+        kc = jnp.minimum(k, K - 1)
         me = rank_ref[0]
-        core = tab_ref[qrs.CORE, me]
-        pos = tab_ref[qrs.POS, me]
         sib = tab_ref[qrs.SIB, me]
+        peer = (tab_ref[qrs.CW_NEXT, me], tab_ref[qrs.CW_PREV, me])
+
+        def remote(src, dst, ssem, rsem, dev):
+            return pltpu.make_async_remote_copy(
+                src, dst, ssem, rsem, device_id=(dev,), device_id_type=_MESH
+            )
+
+        def sib_copy(item, par):
+            """Sibling item `item` from the staging buffer straight to the
+            sibling's recv rows (the d2d leg, one item at a time)."""
+            return remote(
+                ystage.at[par],
+                recv.at[
+                    pl.ds(pl.multiple_of(sibrow_ref[item], TB), TB),
+                    pl.ds(pl.multiple_of(half_ref[item] * w, 128), w),
+                ],
+                sib_send.at[sibidx_ref[item]],
+                sib_recv.at[sibidx_ref[item]],
+                sib,
+            )
+
+        def sib_wait(m_):
+            return pltpu.make_async_copy(
+                ystage.at[0], recv.at[pl.ds(0, TB), pl.ds(0, w)], sib_recv.at[m_]
+            )
+
+        # ---- ring tiles: tile g of unit g // ntile (step i, part hf), row
+        # tile r, column tile c; its sends per direction d: q, then scales.
+        def tile_of(g):
+            ju = g // ntile
+            tj = g % ntile
+            return ju // nh, ju % nh, tj // nc, tj % nc
+
+        def sel(i, vals):
+            v = jnp.int32(vals[3])
+            for n in (2, 1, 0):
+                v = jnp.where(i == n, vals[n], v)
+            return v
+
+        def jslot(i, d, hf):
+            return (i * 2 + d) * nh + hf
+
+        def ring_copies(g, d, i, hf, r, c):
+            j = jslot(i, d, hf)
+            m = (g * 2 + d) * 2
+            ob = lax.rem(g, _NOB)
+            qrows = pl.ds(pl.multiple_of(j * th + r * qrs.TILE, qrs.TILE), qrs.TILE)
+            srows = pl.ds(pl.multiple_of(j * (th // qrs.QROWS) + r * sr, sr), sr)
+            return (
+                remote(
+                    obuf.at[ob, d],
+                    rq.at[qrows, pl.ds(c * wb, wb)],
+                    rs_send.at[m],
+                    rs_recv.at[m],
+                    peer[d],
+                ),
+                remote(
+                    osc.at[ob, d],
+                    rs.at[srows, pl.ds(c * sw, sw)],
+                    rs_send.at[m + 1],
+                    rs_recv.at[m + 1],
+                    peer[d],
+                ),
+            )
+
+        def prefetch_copies(g, i, hf, r, c):
+            """Local DMAs of tile g's HBM inputs into its slot: the sibling's
+            pair partial (d2d), then the previous step's int8 and scales."""
+            sl = lax.rem(g, 2)
+            rows = lambda s: pl.ds(  # noqa: E731
+                pl.multiple_of(s * cr + hf * th + r * qrs.TILE, qrs.TILE), qrs.TILE
+            )
+            cps = [
+                pltpu.make_async_copy(
+                    recv.at[rows(sel(i, qrs._CW_SLOT)), pl.ds(c * wb, wb)],
+                    rbuf.at[sl, 0],
+                    pf_sem.at[sl],
+                ),
+                pltpu.make_async_copy(
+                    recv.at[rows(sel(i, qrs._CC_SLOT)), pl.ds(w + c * wb, wb)],
+                    rbuf.at[sl, 1],
+                    pf_sem.at[sl],
+                ),
+            ]
+            prev = []
+            for d in range(2):
+                j = jslot(i - 1, d, hf)
+                qrows = pl.ds(pl.multiple_of(j * th + r * qrs.TILE, qrs.TILE), qrs.TILE)
+                srows = pl.ds(pl.multiple_of(j * (th // qrs.QROWS) + r * sr, sr), sr)
+                prev += [
+                    pltpu.make_async_copy(
+                        rq.at[qrows, pl.ds(c * wb, wb)], pq.at[sl, d], pf_sem.at[sl]
+                    ),
+                    pltpu.make_async_copy(
+                        rs.at[srows, pl.ds(c * sw, sw)], ps.at[sl, d], pf_sem.at[sl]
+                    ),
+                ]
+            return cps, prev
+
+        def prefetch(g):
+            i, hf, r, c = tile_of(g)
+            cps, prev = prefetch_copies(g, i, hf, r, c)
+
+            @pl.when(g % ntile == 0)  # a unit's first tile: its d2d rows
+            def _():
+                ju = g // ntile
+                for e in range(2 * bpp):
+                    sib_wait(ju * 2 * bpp + e).wait_recv()
+
+            for cp in cps:
+                cp.start()
+
+            @pl.when(i > 0)
+            def _():
+                gp = g - nh * ntile  # the same tile of the previous step
+                for d in range(2):
+                    for cp in ring_copies(gp, d, i - 1, hf, r, c):
+                        cp.wait_recv()
+                for cp in prev:
+                    cp.start()
+
+        def out_copy(gg, d):
+            _, hf_, r_, c_ = tile_of(gg)
+            return pltpu.make_async_copy(
+                fbuf.at[lax.rem(gg, 2), d],
+                out.at[
+                    pl.ds(pl.multiple_of(hf_ * th + r_ * qrs.TILE, qrs.TILE), qrs.TILE),
+                    pl.ds(d * w + c_ * wb, wb),
+                ],
+                fsem.at[lax.rem(gg, 2)],
+            )
+
+        def process(g):
+            i, hf, r, c = tile_of(g)
+            sl = lax.rem(g, 2)
+            cps, prev = prefetch_copies(g, i, hf, r, c)
+            for cp in cps:
+                cp.wait()
+
+            @pl.when(i > 0)
+            def _():
+                for cp in prev:
+                    cp.wait()
+
+            rows = pl.ds(
+                pl.multiple_of((lax.rem(g // ntile, 2) * bpp + r) * TB, TB), TB
+            )
+
+            def acc_of(d, with_prev):
+                a = yown[d, rows, pl.ds(c * wb, wb)].astype(F32) + rbuf[sl, d].astype(
+                    F32
+                )
+                if with_prev:
+                    a = a + qar._deq_tile(pq[sl, d], qrs._unpack(ps[sl, d]))
+                return a
+
+            @pl.when((g >= _NOB) & (g - _NOB < GS))
+            def _():
+                gq = g - _NOB
+                i2, hf2, r2, c2 = tile_of(gq)
+                for d in range(2):
+                    for cp in ring_copies(gq, d, i2, hf2, r2, c2):
+                        cp.wait_send()
+
+            def send_body(with_prev):
+                ob = lax.rem(g, _NOB)
+                for d in range(2):
+                    q, s = qrs._quant_tile(acc_of(d, with_prev))
+                    obuf[ob, d] = q
+                    osc[ob, d] = s
+                for d in range(2):
+                    for cp in ring_copies(g, d, i, hf, r, c):
+                        cp.start()
+
+            @pl.when(i == 0)
+            def _():
+                send_body(False)
+
+            @pl.when((i > 0) & (i < 3))
+            def _():
+                send_body(True)
+
+            @pl.when(i == 3)
+            def _():
+                @pl.when(g - 2 >= GS)
+                def _():
+                    for d in range(2):
+                        out_copy(g - 2, d).wait()
+
+                for d in range(2):
+                    fbuf[sl, d] = acc_of(d, True).astype(BF16)
+                for d in range(2):
+                    out_copy(g, d).start()
+
+        # ---- the prefetch of the next step's ring tile (overlaps this step)
+        g_next = tstep_ref[k + 1]
+
+        @pl.when(g_next >= 0)
+        def _():
+            prefetch(g_next)
 
         # ---- the combine of item k (token block sched[k], column half half[k])
         def ws_copies():
@@ -293,9 +567,9 @@ def _fused_call(
             parity = item % 2
             count = count_ref[sched_ref[item]]
 
-            def body4(g, c):
+            def body4(gg, c):
                 for u_ in range(4):
-                    tile_copy(item, g * 4 + u_, parity).start()
+                    tile_copy(item, gg * 4 + u_, parity).start()
                 return c
 
             def body(i, c):
@@ -313,148 +587,10 @@ def _fused_call(
         def _():
             issue(k + 1)
 
-        blk = sched_ref[k]
-        d = half_ref[k]
+        blk = sched_ref[kc]
+        d = half_ref[kc]
         parity = k % 2
         n = count_ref[blk]
-
-        def wait_tiles(m):
-            def body(i, c):
-                pltpu.make_async_copy(
-                    x_hbm.at[pl.ds(0, m * _TILE_ROWS), pl.ds(0, w)],
-                    buf.at[parity, pl.ds(0, m * _TILE_ROWS)],
-                    sems.at[parity],
-                ).wait()
-                return c
-
-            return body
-
-        lax.fori_loop(0, n // _TILES_PER_CHUNK, wait_tiles(_TILES_PER_CHUNK), 0)
-        lax.fori_loop(0, n % _TILES_PER_CHUNK, wait_tiles(1), 0)
-        n_chunks = -(-n // _TILES_PER_CHUNK)
-
-        def zero_tile(i, c):
-            start = pl.multiple_of(i * _TILE_ROWS, _TILE_ROWS)
-            buf[parity, pl.ds(start, _TILE_ROWS), :] = jnp.zeros(
-                (_TILE_ROWS, w), buf.dtype
-            )
-            return c
-
-        valid_rows = valid_rows_ref[0]
-        edge = valid_rows // _TILE_ROWS
-        edge_rows = valid_rows % _TILE_ROWS
-
-        def is_edge(i):
-            return (i >= 0) & (tiles_ref[blk * maxt + jnp.maximum(i, 0)] == edge)
-
-        def mask_edge(i):
-            start = pl.multiple_of(i * _TILE_ROWS, _TILE_ROWS)
-            tile = buf[parity, pl.ds(start, _TILE_ROWS), :]
-            row = lax.broadcasted_iota(jnp.int32, (_TILE_ROWS, 1), 0)
-            buf[parity, pl.ds(start, _TILE_ROWS), :] = jnp.where(
-                row < edge_rows, tile, jnp.zeros_like(tile)
-            )
-            return i - 1
-
-        @pl.when(edge_rows != 0)
-        def _():
-            lax.while_loop(is_edge, mask_edge, n - 1)
-
-        @pl.when(k == 0)
-        def _():
-            for c in ws_copies():
-                c.wait()
-            if ws_stage is not None:
-                # Exact: bf16 holds every fp8 value, as the unfused graph's cast.
-                for dd in range(2):
-                    for k0 in range(0, ks, 32):
-                        ws_vmem[dd, k0 : k0 + 32, :] = ws_stage[
-                            dd, k0 : k0 + 32, :
-                        ].astype(BF16)
-
-        p_dtype = BF16 if w_ref.dtype == BF16 else F32
-        lane = lax.broadcasted_iota(jnp.int32, (1, _CHUNK_ROWS), 1)
-        route_rows, route_w = tc._routes_by_slot(row_ref[...], w_ref[...], topk)
-        groups = row_ref.shape[0]
-        per_group = route_rows[0].shape[0]
-
-        def weights_of(c):
-            parts = []
-            for g in range(groups):
-                p = jnp.zeros((per_group, _CHUNK_ROWS), F32)
-                for j in range(topk):
-                    local = route_rows[j][:, g : g + 1] - c * _CHUNK_ROWS
-                    p = jnp.where(local == lane, route_w[j][:, g : g + 1], p)
-                parts.append(p)
-            return jnp.concatenate(parts, axis=0).astype(p_dtype)
-
-        def rows_of(c, cols=slice(None), masked=False):
-            start = pl.multiple_of(c * _CHUNK_ROWS, _CHUNK_ROWS)
-            xs = buf[parity, pl.ds(start, _CHUNK_ROWS), cols]
-            if masked:
-                row = lax.broadcasted_iota(jnp.int32, (_CHUNK_ROWS, 1), 0)
-                live = row < n * _TILE_ROWS - c * _CHUNK_ROWS
-                xs = jnp.where(live, xs, jnp.zeros_like(xs))
-            return xs.astype(p_dtype)
-
-        def output_pass(routed):
-            # tc_combine_shared's roundings: out = bf16(bf16(routed) *
-            # routed_scale + bf16(act @ W) * w_scale).
-            act = act_ref[...]
-            for n0 in range(0, w, _N_CHUNK):
-                sl = slice(n0, n0 + _N_CHUNK)
-                s = jnp.dot(act, ws_vmem[d, :, sl], preferred_element_type=F32)
-                s = s.astype(BF16) * wscale_ref[d, :, sl]
-                r = routed(sl).astype(BF16)
-                if routed_scale != 1.0:
-                    r = r * jnp.asarray(routed_scale, BF16)
-                ystage[parity, :, sl] = (r.astype(F32) + s.astype(F32)).astype(BF16)
-
-        for ncs in range(1, _FUSED_MAX_CHUNKS + 1):
-
-            @pl.when(n_chunks == ncs)
-            def _(*, ncs=ncs):
-                ps = [weights_of(c) for c in range(ncs)]
-
-                def routed(cols):
-                    xs = [rows_of(c, cols, masked=c == ncs - 1) for c in range(ncs)]
-                    r = jnp.dot(ps[0], xs[0], preferred_element_type=F32)
-                    for c in range(1, ncs):
-                        r += jnp.dot(ps[c], xs[c], preferred_element_type=F32)
-                    return r
-
-                output_pass(routed)
-
-        @pl.when((n_chunks == 0) | (n_chunks > _FUSED_MAX_CHUNKS))
-        def _():
-            lax.fori_loop(n, n_chunks * _TILES_PER_CHUNK, zero_tile, 0)
-
-            def chunk(c, carry):
-                p = weights_of(c)
-                xs = rows_of(c)
-
-                @pl.when(c == 0)
-                def _():
-                    acc[...] = jnp.dot(p, xs, preferred_element_type=F32)
-
-                @pl.when(c > 0)
-                def _():
-                    acc[...] += jnp.dot(p, xs, preferred_element_type=F32)
-
-                return carry
-
-            lax.fori_loop(0, n_chunks, chunk, 0)
-
-            @pl.when(n_chunks == 0)
-            def _():
-                acc[...] = jnp.zeros_like(acc)
-
-            output_pass(lambda cols: acc[:, cols])
-
-        def y_write(item, par):
-            rows = pl.ds(pl.multiple_of(sched_ref[item] * TB, TB), TB)
-            cols = pl.ds(pl.multiple_of(half_ref[item] * w, 128), w)
-            return pltpu.make_async_copy(ystage.at[par], y.at[rows, cols], ysem.at[par])
 
         def own_write(item, par):
             rows = pl.ds(pl.multiple_of(own_ref[item] * TB, TB), TB)
@@ -462,174 +598,205 @@ def _fused_call(
                 ystage.at[par], yown.at[half_ref[item], rows], ysem.at[par]
             )
 
-        @pl.when(own_ref[k] >= 0)
+        @pl.when(k < K)
         def _():
-            own_write(k, parity).start()
+            def wait_tiles(m):
+                def body(i, c):
+                    pltpu.make_async_copy(
+                        x_hbm.at[pl.ds(0, m * _TILE_ROWS), pl.ds(0, w)],
+                        buf.at[parity, pl.ds(0, m * _TILE_ROWS)],
+                        sems.at[parity],
+                    ).wait()
+                    return c
 
-        @pl.when(own_ref[k] < 0)
+                return body
+
+            lax.fori_loop(0, n // _TILES_PER_CHUNK, wait_tiles(_TILES_PER_CHUNK), 0)
+            lax.fori_loop(0, n % _TILES_PER_CHUNK, wait_tiles(1), 0)
+            n_chunks = -(-n // _TILES_PER_CHUNK)
+
+            def zero_tile(i, c):
+                start = pl.multiple_of(i * _TILE_ROWS, _TILE_ROWS)
+                buf[parity, pl.ds(start, _TILE_ROWS), :] = jnp.zeros(
+                    (_TILE_ROWS, w), buf.dtype
+                )
+                return c
+
+            valid_rows = valid_rows_ref[0]
+            edge = valid_rows // _TILE_ROWS
+            edge_rows = valid_rows % _TILE_ROWS
+
+            def is_edge(i):
+                return (i >= 0) & (tiles_ref[blk * maxt + jnp.maximum(i, 0)] == edge)
+
+            def mask_edge(i):
+                start = pl.multiple_of(i * _TILE_ROWS, _TILE_ROWS)
+                tile = buf[parity, pl.ds(start, _TILE_ROWS), :]
+                row = lax.broadcasted_iota(jnp.int32, (_TILE_ROWS, 1), 0)
+                buf[parity, pl.ds(start, _TILE_ROWS), :] = jnp.where(
+                    row < edge_rows, tile, jnp.zeros_like(tile)
+                )
+                return i - 1
+
+            @pl.when(edge_rows != 0)
+            def _():
+                lax.while_loop(is_edge, mask_edge, n - 1)
+
+            @pl.when(k == 0)
+            def _():
+                for c in ws_copies():
+                    c.wait()
+                if ws_stage is not None:
+                    # Exact: bf16 holds every fp8 value, as the unfused graph's cast.
+                    for dd in range(2):
+                        for k0 in range(0, ks, 32):
+                            ws_vmem[dd, k0 : k0 + 32, :] = ws_stage[
+                                dd, k0 : k0 + 32, :
+                            ].astype(BF16)
+
+            p_dtype = BF16 if w_ref.dtype == BF16 else F32
+            lane = lax.broadcasted_iota(jnp.int32, (1, _CHUNK_ROWS), 1)
+            route_rows, route_w = tc._routes_by_slot(row_ref[...], w_ref[...], topk)
+            groups = row_ref.shape[0]
+            per_group = route_rows[0].shape[0]
+
+            def weights_of(c):
+                parts = []
+                for gg in range(groups):
+                    p = jnp.zeros((per_group, _CHUNK_ROWS), F32)
+                    for j in range(topk):
+                        local = route_rows[j][:, gg : gg + 1] - c * _CHUNK_ROWS
+                        p = jnp.where(local == lane, route_w[j][:, gg : gg + 1], p)
+                    parts.append(p)
+                return jnp.concatenate(parts, axis=0).astype(p_dtype)
+
+            def rows_of(c, cols=slice(None), masked=False):
+                start = pl.multiple_of(c * _CHUNK_ROWS, _CHUNK_ROWS)
+                xs = buf[parity, pl.ds(start, _CHUNK_ROWS), cols]
+                if masked:
+                    row = lax.broadcasted_iota(jnp.int32, (_CHUNK_ROWS, 1), 0)
+                    live = row < n * _TILE_ROWS - c * _CHUNK_ROWS
+                    xs = jnp.where(live, xs, jnp.zeros_like(xs))
+                return xs.astype(p_dtype)
+
+            def output_pass(routed):
+                # tc_combine_shared's roundings: out = bf16(bf16(routed) *
+                # routed_scale + bf16(act @ W) * w_scale).
+                act = act_ref[...]
+                for n0 in range(0, w, _N_CHUNK):
+                    sl = slice(n0, n0 + _N_CHUNK)
+                    s = jnp.dot(act, ws_vmem[d, :, sl], preferred_element_type=F32)
+                    s = s.astype(BF16) * wscale_ref[d, :, sl]
+                    r = routed(sl).astype(BF16)
+                    if routed_scale != 1.0:
+                        r = r * jnp.asarray(routed_scale, BF16)
+                    ystage[parity, :, sl] = (r.astype(F32) + s.astype(F32)).astype(BF16)
+
+            for ncs in range(1, _FUSED_MAX_CHUNKS + 1):
+
+                @pl.when(n_chunks == ncs)
+                def _(*, ncs=ncs):
+                    ps_ = [weights_of(c) for c in range(ncs)]
+
+                    def routed(cols):
+                        xs = [rows_of(c, cols, masked=c == ncs - 1) for c in range(ncs)]
+                        r = jnp.dot(ps_[0], xs[0], preferred_element_type=F32)
+                        for c in range(1, ncs):
+                            r += jnp.dot(ps_[c], xs[c], preferred_element_type=F32)
+                        return r
+
+                    output_pass(routed)
+
+            @pl.when((n_chunks == 0) | (n_chunks > _FUSED_MAX_CHUNKS))
+            def _():
+                lax.fori_loop(n, n_chunks * _TILES_PER_CHUNK, zero_tile, 0)
+
+                def chunk(c, carry):
+                    p = weights_of(c)
+                    xs = rows_of(c)
+
+                    @pl.when(c == 0)
+                    def _():
+                        acc[...] = jnp.dot(p, xs, preferred_element_type=F32)
+
+                    @pl.when(c > 0)
+                    def _():
+                        acc[...] += jnp.dot(p, xs, preferred_element_type=F32)
+
+                    return carry
+
+                lax.fori_loop(0, n_chunks, chunk, 0)
+
+                @pl.when(n_chunks == 0)
+                def _():
+                    acc[...] = jnp.zeros_like(acc)
+
+                output_pass(lambda cols: acc[:, cols])
+
+            @pl.when(k == 0)
+            def _():
+                barrier = pltpu.get_barrier_semaphore()
+                for dv in range(_N):
+                    pl.semaphore_signal(
+                        barrier, 1, device_id=(dv,), device_id_type=_MESH
+                    )
+                pl.semaphore_wait(barrier, _N)
+
+            @pl.when(own_ref[k] >= 0)
+            def _():
+                own_write(k, parity).start()
+
+            @pl.when(own_ref[k] < 0)
+            def _():
+                sib_copy(k, parity).start()
+
+        prev_item = kc - jnp.where(k < K, 1, 0)
+
+        @pl.when((k > 0) & (k <= K) & (own_ref[prev_item] >= 0))
         def _():
-            y_write(k, parity).start()
+            own_write(prev_item, 1 - parity).wait()
 
-        # Waits take the y write's descriptor: both copies move one item.
-
-        @pl.when(k > 0)
+        @pl.when((k > 0) & (k <= K) & (own_ref[prev_item] < 0))
         def _():
-            y_write(k - 1, 1 - parity).wait()
+            sib_copy(prev_item, 1 - parity).wait_send()
 
-        @pl.when(k == K - 1)
+        # ---- this step's ring tile
+        g_now = tstep_ref[k]
+
+        @pl.when(g_now >= 0)
         def _():
-            y_write(k, parity).wait()
+            process(g_now)
 
-        # ---- the reduce-scatter (qar_reduce_scatter's d2d leg and ring) ----
-        peer = (tab_ref[qrs.CW_NEXT, me], tab_ref[qrs.CW_PREV, me])
-
-        def owner(kk, c):
-            return tab_ref[qrs.OWNER, lax.rem(kk + 8, 4) * 2 + c]
-
-        def remote(src, dst, ssem, rsem, dev):
-            return pltpu.make_async_remote_copy(
-                src, dst, ssem, rsem, device_id=(dev,), device_id_type=_MESH
-            )
-
-        def d2d(key):
-            (i, hf), (c0, nb), dd = key
-            s = (qrs._CW_SLOT, qrs._CC_SLOT)[dd][i]
-            src = owner(pos + qrs._REL[s], 1 - core) * cr + hf * th
-            cols = pl.ds(dd * w + c0 * wb, nb * wb)
-            m = d2d_idx[key]
-            return remote(
-                y.at[pl.ds(pl.multiple_of(src, qrs.TILE), th), cols],
-                recv.at[pl.ds(s * cr + hf * th, th), cols],
-                d2d_send.at[m],
-                d2d_recv.at[m],
-                sib,
-            )
-
-        def ring(key):
-            (i, hf), (c0, nb), dd = key
-            j = slot(i, dd, hf)
-            m = ring_idx[key]
-            qs = (pl.ds(j * th, th), pl.ds(c0 * wb, nb * wb))
-            ssl = (
-                pl.ds(j * (th // qrs.QROWS), th // qrs.QROWS),
-                pl.ds(c0 * sw, nb * sw),
-            )
-            return (
-                remote(
-                    sq.at[qs], rq.at[qs], rs_send.at[2 * m], rs_recv.at[2 * m], peer[dd]
-                ),
-                remote(
-                    ss.at[ssl],
-                    rs.at[ssl],
-                    rs_send.at[2 * m + 1],
-                    rs_recv.at[2 * m + 1],
-                    peer[dd],
-                ),
-            )
-
-        def tile(rb, cb):
-            return pl.BlockSpec((qrs.TILE, wb), lambda r, c: (rb + r, cb + c))
-
-        def own_tile(dd, cb):
-            return pl.BlockSpec((None, qrs.TILE, wb), lambda r, c: (dd, r, cb + c))
-
-        def qspec(j, c0):
-            return pl.BlockSpec((qrs.TILE, wb), lambda r, c: (j * nt + r, c0 + c))
-
-        def sspec(j, c0):
-            return pl.BlockSpec((sr, sw), lambda r, c: (j * nt + r, c0 + c))
-
-        def ring_unit(u):
-            i, hf = u
-            waited = set()
-            for c0, nb in pieces(u):
+        @pl.when(k == KG - 1)
+        def _():
+            for gg in range(max(GS, G - 2), G):
                 for dd in range(2):
-                    d2d((u, (c0, nb), dd)).wait_recv()
-                if i > 0:  # the previous step's copies of these columns
-                    for pc0, pnb in pieces((i - 1, hf)):
-                        pk = ((i - 1, hf), (pc0, pnb))
-                        if pc0 < c0 + nb and c0 < pc0 + pnb and pk not in waited:
-                            waited.add(pk)
-                            for dd in range(2):
-                                for c in ring(pk + (dd,)):
-                                    c.wait_recv()
-                # This core's rows of chunks pos -+ (1 + i): the unit's own
-                # items, column half 0 (cw) and 1 (cc), in VMEM.
-                in_specs = [
-                    own_tile(0, c0),
-                    tile(qrs._CW_SLOT[i] * ct + hf * nt, c0),
-                    own_tile(1, c0),
-                    tile(qrs._CC_SLOT[i] * ct + hf * nt, nc + c0),
-                ]
-                args = [yown, recv, yown, recv]
-                if i > 0:
-                    for dd in range(2):
-                        j = slot(i - 1, dd, hf)
-                        in_specs += [qspec(j, c0), sspec(j, c0)]
-                        args += [rq, rs]
-                if i < 3:
-                    out_specs, outs = [], []
-                    for dd in range(2):
-                        j = slot(i, dd, hf)
-                        out_specs += [qspec(j, c0), sspec(j, c0)]
-                        outs += [sq, ss]
-                else:
-                    out_specs = [tile(hf * nt, c0), tile(hf * nt, nc + c0)]
-                    outs = [out, out]
-                pltpu.emit_pipeline(
-                    qrs._step_body(i > 0, i == 3),
-                    grid=(nt, nb),
-                    in_specs=in_specs,
-                    out_specs=out_specs,
-                )(*args, *outs)
-                if i < 3:
-                    for dd in range(2):
-                        for c in ring((u, (c0, nb), dd)):
-                            c.start()
-
-        for step, acts in sorted(actions.items()):
-
-            @pl.when(k == step)
-            def _(acts=acts, step=step):
-                if step == first_d2d:
-                    barrier = pltpu.get_barrier_semaphore()
-                    for dv in range(_N):
-                        pl.semaphore_signal(
-                            barrier, 1, device_id=(dv,), device_id_type=_MESH
-                        )
-                    pl.semaphore_wait(barrier, _N)
-                for kind, u in acts:
-                    if kind == "d2d":
-                        for p in pieces(u):
-                            for dd in range(2):
-                                d2d((u, p, dd)).start()
-                    else:
-                        ring_unit(u)
-                if step == K - 1:
-                    for key in d2d_keys:
-                        d2d(key).wait_send()
-                    for key in ring_keys:
-                        for c in ring(key):
-                            c.wait_send()
+                    out_copy(jnp.int32(gg), dd).wait()
+            for gs in range(max(0, G - _NOB), GS):
+                i2, hf2, r2, c2 = tile_of(jnp.int32(gs))
+                for dd in range(2):
+                    for cp in ring_copies(jnp.int32(gs), dd, i2, hf2, r2, c2):
+                        cp.wait_send()
 
     groups = TB * topk // 128
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+
+    def blk_of(k, r):
+        return r[5][jnp.minimum(k, K - 1)]
+
     in_specs = [
-        pl.BlockSpec((None, groups, 128), lambda k, *r: (r[5][k], 0, 0)),
-        pl.BlockSpec((None, groups, 128), lambda k, *r: (r[5][k], 0, 0)),
+        pl.BlockSpec((None, groups, 128), lambda k, *r: (blk_of(k, r), 0, 0)),
+        pl.BlockSpec((None, groups, 128), lambda k, *r: (blk_of(k, r), 0, 0)),
         pl.BlockSpec(memory_space=pl.ANY),
-        pl.BlockSpec((TB, ks), lambda k, *r: (r[5][k], 0)),
+        pl.BlockSpec((TB, ks), lambda k, *r: (blk_of(k, r), 0)),
         pl.BlockSpec(memory_space=pl.ANY),
         pl.BlockSpec((2, 1, w), lambda k, *r: (0, 0, 0)),
     ]
     outs = (
         jax.ShapeDtypeStruct((cr, h), BF16),  # out
         jax.ShapeDtypeStruct((4 * cr, h), BF16),  # recv (d2d)
-        jax.ShapeDtypeStruct((nbuf * th, w), jnp.int8),  # sq
-        jax.ShapeDtypeStruct((nbuf * th // qrs.QROWS, w // 2), jnp.uint32),  # ss
         jax.ShapeDtypeStruct((nbuf * th, w), jnp.int8),  # rq
         jax.ShapeDtypeStruct((nbuf * th // qrs.QROWS, w // 2), jnp.uint32),  # rs
-        jax.ShapeDtypeStruct((t, h), BF16),  # y: combine output
     )
     scratch = [
         pltpu.VMEM((2, maxt * _TILE_ROWS, w), BF16),
@@ -643,19 +810,27 @@ def _fused_call(
     if convert_w:
         scratch.append(pltpu.VMEM((2, ks, w), w_dtype))
     scratch += [
-        pltpu.SemaphoreType.DMA((len(d2d_keys),)),
-        pltpu.SemaphoreType.DMA((len(d2d_keys),)),
-        pltpu.SemaphoreType.DMA((2 * len(ring_keys),)),
-        pltpu.SemaphoreType.DMA((2 * len(ring_keys),)),
-        pltpu.VMEM((2, th, w), BF16),  # own rows of the current ring unit
+        pltpu.SemaphoreType.DMA((n_sib,)),
+        pltpu.SemaphoreType.DMA((n_sib,)),
+        pltpu.SemaphoreType.DMA((4 * G,)),
+        pltpu.SemaphoreType.DMA((4 * G,)),
+        pltpu.VMEM((2, 2 * th, w), BF16),  # own rows of two ring units
+        pltpu.VMEM((2, 2, qrs.TILE, wb), BF16),  # rbuf: sibling partial tiles
+        pltpu.VMEM((2, 2, qrs.TILE, wb), jnp.int8),  # pq
+        pltpu.VMEM((2, 2, sr, sw), jnp.uint32),  # ps
+        pltpu.SemaphoreType.DMA((2,)),  # pf_sem
+        pltpu.VMEM((_NOB, 2, qrs.TILE, wb), jnp.int8),  # obuf
+        pltpu.VMEM((_NOB, 2, sr, sw), jnp.uint32),  # osc
+        pltpu.VMEM((2, 2, qrs.TILE, wb), BF16),  # fbuf: final rows
+        pltpu.SemaphoreType.DMA((2,)),  # fsem
     ]
     kw = {} if interpret is None else dict(interpret=interpret)
-    return pl.pallas_call(
+    call = pl.pallas_call(
         kernel,
         out_shape=outs,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=8,
-            grid=(K,),
+            num_scalar_prefetch=11,
+            grid=(KG,),
             in_specs=in_specs,
             out_specs=[hbm] * len(outs),
             scratch_shapes=scratch,
@@ -668,6 +843,17 @@ def _fused_call(
         name=f"combine_rs-t_{t}-h_{h}-nh_{nh}",
         **kw,
     )
+
+    def run(*args):
+        return call(
+            *args[:8],
+            jnp.asarray(tstep),
+            jnp.asarray(sibrow),
+            jnp.asarray(sibidx),
+            *args[8:],
+        )
+
+    return run
 
 
 def combine_reduce_scatter(
@@ -696,7 +882,14 @@ def combine_reduce_scatter(
     h = x.shape[1]
     num_experts = group_sizes.shape[0]
     if not supported(
-        num_tokens, h, topk, num_experts, x.dtype, shared_act.shape[1], shared_w.dtype
+        num_tokens,
+        h,
+        topk,
+        num_experts,
+        x.dtype,
+        shared_act.shape[1],
+        shared_w.dtype,
+        parts,
     ):
         raise ValueError(
             f"combine_reduce_scatter does not take T={num_tokens}, H={h}, "
@@ -715,7 +908,7 @@ def combine_reduce_scatter(
         w = w.astype(F32)
     ws = shared_w if shared_w.dtype in _FP8_WEIGHTS else shared_w.astype(BF16)
     wscale = shared_scale.astype(BF16).reshape(2, 1, h // 2)
-    nh = qrs.halves(num_tokens // _N, parts)
+    nh = row_parts(num_tokens // _N, parts)
     sched, half, own = schedule(me, tab, num_tokens, nh)
     rank = me.reshape(1).astype(jnp.int32)
     call = _fused_call(

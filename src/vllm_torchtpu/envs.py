@@ -1146,11 +1146,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/collectives/combine_reduce_scatter.py), the combine under the
     # ring's transfers, with the same bits as the two kernels.
     "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=True),
-    # Row parts the fused combine reduce-scatter interleaves per rank chunk
-    # (as TPU_MINIMAX_M3_SP_QRS_PARTS for qar_reduce_scatter alone): fewer,
-    # larger ring units than the reduce-scatter alone prefers, since each
-    # unit's step waits in the combine's program order. Same bits for every
-    # value.
+    # Row parts the fused combine reduce-scatter splits each rank chunk into
+    # (as TPU_MINIMAX_M3_SP_QRS_PARTS for qar_reduce_scatter alone); a chunk
+    # that does not split into that many 256-row tiles takes 2, 3 or 1
+    # (combine_reduce_scatter.row_parts). Same bits for every value.
     "TPU_MINIMAX_M3_COMBINE_RS_PARTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_COMBINE_RS_PARTS", 2
     ),

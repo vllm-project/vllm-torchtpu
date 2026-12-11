@@ -123,9 +123,10 @@ def _run(body, args):
     [
         (4096, 512, 2, 1.0, False),  # chunk 512: two parts of one block
         (4096, 512, 2, 2.0, True),  # routed scale; a block of > 2 chunks
-        (6144, 512, 4, 1.0, False),  # chunk 768: one part of three blocks
+        (6144, 512, 4, 1.0, False),  # chunk 768: three parts of one block
         (8192, 1536, 4, 1.0, False),  # chunk 1024: four parts; 768-lane tiles
         (8192, 1536, 2, 1.0, False),  # two parts of two blocks
+        (4096, 3072, 2, 1.0, False),  # 1536-lane ring tiles
     ],
 )
 def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
@@ -179,10 +180,11 @@ def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
 
 def test_work_order_covers_every_item_once():
     """Each (token block, column half) is combined exactly once, before the
-    d2d leg or ring unit that reads it; a unit's own rows (held in VMEM) are
-    read by its ring step before the next unit's own rows replace them."""
+    d2d leg or ring tiles that read it; a unit's own rows (held in VMEM, two
+    units deep) are read by its ring tiles before the unit two later replaces
+    them, and every ring tile has a grid step of its own."""
     for t, parts in [(4096, 2), (6144, 4), (8192, 4), (8192, 2)]:
-        nh = qrs.halves(t // 8, parts)
+        nh = crs.row_parts(t // 8, parts)
         bpp = t // 8 // nh // K.TOKEN_BLOCK
         tab = qrs.layout_table(_devices())
         for me in range(8):
@@ -190,33 +192,35 @@ def test_work_order_covers_every_item_once():
             seen = set(zip(np.asarray(blocks).tolist(), np.asarray(half).tolist()))
             assert len(seen) == len(half) == 2 * t // K.TOKEN_BLOCK
         units, order, d2d_after, ring_after = crs._items(nh, bpp)
+        nc = 3072 // crs.ring_cols(3072)
+        steps, grid = crs.tile_steps(nh, bpp, nc)
+        assert len(set(steps)) == len(steps) == len(units) * bpp * nc
+        assert grid == max(steps) + 1
         own_rows = np.asarray(own_rows)
-        firsts = [
-            min(
-                k
-                for k, it in enumerate(order)
-                if not it[1] and it[2] == u[1] and it[0] in (-1 - u[0], 1 + u[0])
-            )
-            for u in units
-        ]
-        for j, u in enumerate(units[:-1]):
-            assert ring_after[u] + 1 < firsts[j + 1]
-        for u in units:
-            i, hf = u
-            own = [
+
+        def own_of(j, units=units, order=order):
+            i, hf = units[j]
+            return [
                 k
                 for k, it in enumerate(order)
                 if not it[1] and it[2] == hf and it[0] in (-1 - i, 1 + i)
             ]
-            assert max(own) <= ring_after[u] and d2d_after[u] <= ring_after[u]
+
+        for j, u in enumerate(units):
+            own = own_of(j)
+            assert max(own) == ring_after[u] and d2d_after[u] < min(own)
             assert sorted((order[k][4], own_rows[k]) for k in own) == [
-                (d, b) for d in range(2) for b in range(bpp)
+                (d, (j % 2) * bpp + b) for d in range(2) for b in range(bpp)
             ]
+            mine = steps[j * bpp * nc : (j + 1) * bpp * nc]
+            assert min(mine) > ring_after[u]
+            if j + 2 < len(units):
+                assert max(mine) < min(own_of(j + 2))
 
 
 def test_supported():
-    assert crs.supported(8192, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn)
-    assert crs.supported(4096, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn)
+    for t in (4096, 6144, 8192):
+        assert crs.supported(t, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn)
     assert not crs.supported(
         3072, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn
     )
@@ -240,7 +244,7 @@ def test_compiles_for_tpu7x(t):
 
     def body(y, pos, w, v, gs, act, ws, sc, r):
         return crs.combine_reduce_scatter(
-            y, pos, w, v, gs, act, ws, sc, r[0], tab, topk=TOPK, parts=4
+            y, pos, w, v, gs, act, ws, sc, r[0], tab, topk=TOPK, parts=2
         )
 
     f = jax.jit(
