@@ -52,7 +52,21 @@ nightly-image cut-over in `.buildkite/release/README.md` completes.
 `tests/` in CPU pods (with `JAX_PLATFORMS=cpu` so JAX does not look for a TPU).
 `pipeline_tests.yml` runs tests marked `tpu_test` (or `multichip`) on TPU v7x
 slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
-include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
+include them. On PR builds, the tests under `tests/models/<model>/experimental/`
+(the Experimental tier, owned by its model-folder owners) are left out of the
+"Unit Tests - CPU (PR)", "Unit Tests - General (PR)" and "Unit Tests -
+Multichip (PR)" steps and run in steps of their own: "Unit Tests - Experimental
+Models - CPU (PR)", "Unit Tests - Experimental Models (PR)" and "Unit Tests -
+Experimental Models Multichip (PR)". `bootstrap.py` creates these steps only
+for a PR (and its merge-queue build) that changes a file under
+`src/vllm_torchtpu/models/*/experimental/` or `tests/models/*/experimental/`:
+for any other PR it sets `CI_EXPERIMENTAL_MODEL_TESTS=0`, which their `if`
+reads at upload. A `/ci run` build of a PR is judged by the same changes.
+Every other build runs them. They are `soft_fail`: a failure shows in the build but does
+not fail it, so it does not block other PRs. The nightly steps still run every
+test in `tests/`, experimental ones included, so a shared-code change that
+breaks an experimental test shows up there. Both use
+the CI image built by `pipeline_build.yml`. On PR builds,
 `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with

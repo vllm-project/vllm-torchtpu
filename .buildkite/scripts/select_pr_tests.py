@@ -72,6 +72,14 @@ SPEC_DECODE_E2E = "tests/entrypoints/llm/test_speculative_decoding.py"
 SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
 )
+# They leave the experimental model-folder tests out too (the CPU PR step as
+# well): those run in soft_fail steps of their own, which are not selectable.
+# bootstrap.py uploads those steps only for a change to experimental
+# model-folder code, so a changed file there needs no selectable step.
+EXPERIMENTAL_MODEL_TESTS = "tests/models/*/experimental/**"
+EXPERIMENTAL_MODEL_TEST_FILES = "tests/models/*/experimental/**/{test_*,*_test}.py"
+UNIT_TEST_EXCLUDE = f"{{{SPEC_DECODE_E2E},{EXPERIMENTAL_MODEL_TESTS}}}"
+_EXPERIMENTAL_MODEL_TEST_RE = re.compile(r"^tests/models/[^/]+/experimental/")
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
 # Where test files live; ImportIndex reads them all for imports of a test module.
 _TEST_DIRS = ("tests", "tests_omni")
@@ -351,6 +359,8 @@ def classify(
             return frozenset(), "unit test file"
         if path == SPEC_DECODE_E2E:
             return SPEC_DECODE_STEPS, "unit test file"
+        if _EXPERIMENTAL_MODEL_TEST_RE.match(path):
+            return frozenset(), "experimental model test file"
         return UNIT_TEST_STEPS, "unit test file"
     return None, "full build"
 

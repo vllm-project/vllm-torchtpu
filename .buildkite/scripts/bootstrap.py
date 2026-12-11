@@ -670,6 +670,14 @@ _DOCS_ONLY_RE = re.compile(
     r"(\.md$|\.ico$|\.png$|^README$|^docs/|^\.github/CODEOWNERS$"
     r"|^LICENSE$|^\.git-blame-ignore-revs$|^\.pyrefly-baseline\.json$)"
 )
+# Experimental model-folder code, source and tests (conftest and helpers too).
+_EXPERIMENTAL_MODELS_RE = re.compile(
+    r"^(src/vllm_torchtpu|tests)/models/[^/]+/experimental/"
+)
+# Set to "0" for a PR or merge-queue change that touches none of it. The `if`
+# of each experimental model-folder PR step (pipeline_cpu.yml,
+# pipeline_tests.yml) reads it at upload, so those steps are not created.
+EXPERIMENTAL_MODELS_ENV = "CI_EXPERIMENTAL_MODEL_TESTS"
 _MERGED_PR_RE = re.compile(r"\(#([0-9]+)\)$")
 # Keep in sync with .buildkite/pipeline_verify.yml and
 # .buildkite/scripts/nightly_report.sh.
@@ -695,6 +703,11 @@ def has_skip_ci_marker(message: str) -> bool:
 def only_docs_changed(files: Sequence[str]) -> bool:
     """Return True when `files` is non-empty and every path is non-code/docs."""
     return bool(files) and all(bool(_DOCS_ONLY_RE.search(path)) for path in files)
+
+
+def touches_experimental_models(files: Sequence[str]) -> bool:
+    """Return True when any of `files` is experimental model-folder code."""
+    return any(_EXPERIMENTAL_MODELS_RE.match(path) for path in files)
 
 
 def parse_merged_pr_number(message: str) -> str | None:
@@ -821,9 +834,15 @@ def _diff_names(*diff_specs: Sequence[str], env: Mapping[str, str]) -> list[str]
     return []
 
 
-def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
-    """Return files changed by a PR, merge-queue, or non-scheduled commit build."""
-    if ctx.is_ci_command:
+def _changed_files(
+    ctx: BuildContext, *, env: Mapping[str, str], ci_command: bool = False
+) -> list[str]:
+    """Return files changed by a PR, merge-queue, or non-scheduled commit build.
+
+    A /ci build gets none (it runs whatever its changes are) unless
+    `ci_command` asks for its PR's changes.
+    """
+    if ctx.is_ci_command and not ci_command:
         return []
     if ctx.is_merge_queue:
         if ctx.merge_queue_base_commit:
@@ -1291,6 +1310,7 @@ def upload_stages(
             for k in (
                 "CI_EXTRAS",
                 "CI_FLEET",
+                EXPERIMENTAL_MODELS_ENV,
                 "JOB_PRIORITY",
                 "NIGHTLY",
                 "PR_TPU_CONCURRENCY_GROUP",
@@ -1557,6 +1577,18 @@ def run_bootstrap(
     # PR_TPU_CONCURRENCY_GROUP).
     if nightly:
         child_env["NIGHTLY"] = "1"
+    # The experimental model-folder PR steps go up only for a PR (a push, a /ci
+    # build, or its merge-queue build) that changes experimental code. A /ci
+    # build skips nothing for its changes above, but they are read here.
+    elif ctx.is_pr or ctx.is_merge_queue:
+        if ctx.is_ci_command:
+            changed_files = _changed_files(ctx, env=child_env, ci_command=True)
+        if changed_files and not touches_experimental_models(changed_files):
+            print(
+                "No experimental model-folder changes; the experimental "
+                "model-folder PR steps are not uploaded."
+            )
+            child_env[EXPERIMENTAL_MODELS_ENV] = "0"
     # Read by the `if` of pipeline_build_wheels.yml's smoke test, the one step
     # of stage 0 that holds a TPU chip. From the suite that goes up, which a
     # CI_SUITE override picks whatever ctx.runs_tpu says.
