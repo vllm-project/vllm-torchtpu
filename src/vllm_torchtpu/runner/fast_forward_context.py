@@ -28,8 +28,15 @@ counter, and the fields it shares with the cached context are never written
 during a forward at the pinned vLLM. Batch-size tracking
 (VLLM_LOG_BATCHSIZE_INTERVAL) and every non-default argument (the cudagraph
 mode, a batch descriptor, slot mappings, ...) fall back to the stock path, so
-they need no place in the key. Off by default; ``runner.host_trims`` turns it
-on under the batch-1 rule (:func:`set_enabled`).
+they need no place in the key.
+
+Each entry keeps its `vllm_config` and serves only that same object, so a
+config at the address of a freed one never gets the freed one's context.
+`set_enabled`, which ``runner.host_trims`` calls whenever a runner is built,
+drops every entry, so a later engine in the process starts empty and the
+earlier engine's layers (each context holds its `no_compile_layers`) are not
+kept alive. Off by default; ``runner.host_trims`` turns it on under the
+batch-1 rule (:func:`set_enabled`).
 """
 
 from __future__ import annotations
@@ -42,7 +49,8 @@ import torch
 import vllm.forward_context as _fc
 
 _ENABLED = False
-_CACHE: dict[tuple, Any] = {}
+# key -> (the vllm_config it was built for, the cached context)
+_CACHE: dict[tuple, tuple[Any, Any]] = {}
 _MAX = 256
 
 
@@ -53,12 +61,11 @@ def enabled() -> bool:
 
 
 def set_enabled(enabled: bool) -> None:
-    """Turn the cached context on or off for this process; off also drops the
-    cached contexts."""
+    """Turn the cached context on or off for this process. Either way the
+    cached contexts are dropped: each runner calls this when it is built."""
     global _ENABLED
     _ENABLED = bool(enabled)
-    if not _ENABLED:
-        _CACHE.clear()
+    _CACHE.clear()
 
 
 def _key(
@@ -106,12 +113,12 @@ def fast_set_forward_context(
     key = _key(vllm_config, num_tokens, num_tokens_across_dp)
     if key is None:
         return _stock(attn_metadata, vllm_config, num_tokens, num_tokens_across_dp)
-    base = _CACHE.get(key)
-    if base is None:
+    entry = _CACHE.get(key)
+    if entry is None or entry[0] is not vllm_config:
         return _build_and_cache(
             key, attn_metadata, vllm_config, num_tokens, num_tokens_across_dp
         )
-    fc = copy.copy(base)
+    fc = copy.copy(entry[1])
     fc.attn_metadata = attn_metadata
     return _fc.override_forward_context(fc)
 
@@ -125,11 +132,11 @@ def _build_and_cache(key, attn_metadata, vllm_config, num_tokens, num_tokens_acr
         num_tokens_across_dp=num_tokens_across_dp,
     ):
         fc = _fc.get_forward_context()
-        if len(_CACHE) >= _MAX:
+        if key not in _CACHE and len(_CACHE) >= _MAX:
             _CACHE.pop(next(iter(_CACHE)))
         # Every later call sets its own attn_metadata on a copy, so the cached
         # context does not keep this call's metadata tensors alive.
         cached: Any = copy.copy(fc)
         cached.attn_metadata = None
-        _CACHE[key] = cached
+        _CACHE[key] = (vllm_config, cached)
         yield

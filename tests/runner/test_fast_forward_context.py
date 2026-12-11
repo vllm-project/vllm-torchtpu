@@ -102,7 +102,7 @@ def test_cached_context_matches_stock_and_swaps_metadata():
         assert f_d[k] == s_d[k], k
     assert len(ffc._CACHE) == 1
     # The cached context keeps no call's attn_metadata alive.
-    assert all(ctx.attn_metadata is None for ctx in ffc._CACHE.values())
+    assert all(ctx.attn_metadata is None for _, ctx in ffc._CACHE.values())
 
 
 def test_restores_previous_context_and_keys_by_num_tokens():
@@ -209,3 +209,38 @@ def test_each_cached_context_starts_its_own_moe_layer_counter():
                 ctx.moe_layer_index += 1
     assert len(ffc._CACHE) == 1
     assert cfg.compilation_config.static_all_moe_layers == ["moe.0", "moe.1"]
+
+
+def test_set_enabled_drops_every_cached_context():
+    """Each runner turns the cached context on or off when it is built, so a
+    later engine in the process never starts with an earlier one's contexts,
+    which hold that engine's no_compile_layers."""
+    t = torch.tensor([4], dtype=torch.int32)
+    with ffc.fast_set_forward_context({}, _cfg(), num_tokens=4, num_tokens_across_dp=t):
+        pass
+    assert len(ffc._CACHE) == 1
+    ffc.set_enabled(True)
+    assert ffc.enabled() and ffc._CACHE == {}
+
+
+def test_a_hit_needs_the_same_config_object():
+    """The key holds id(vllm_config). A config built at the address of a freed
+    one must get a context built from itself, not the freed config's."""
+    old_cfg, new_cfg = _cfg(), _cfg()
+    new_cfg.compilation_config.static_forward_context = {"y": 2}
+    t = torch.tensor([4], dtype=torch.int32)
+    with ffc.fast_set_forward_context(
+        {}, old_cfg, num_tokens=4, num_tokens_across_dp=t
+    ):
+        pass
+    # The address reuse, made explicit: the entry now sits under the new
+    # config's key.
+    ((key, entry),) = ffc._CACHE.items()
+    del ffc._CACHE[key]
+    ffc._CACHE[ffc._key(new_cfg, 4, t)] = entry
+    with ffc.fast_set_forward_context(
+        {}, new_cfg, num_tokens=4, num_tokens_across_dp=t
+    ):
+        assert fc.get_forward_context().no_compile_layers == {"y": 2}
+    ((cached_cfg, _),) = ffc._CACHE.values()
+    assert cached_cfg is new_cfg

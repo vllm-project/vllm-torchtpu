@@ -72,7 +72,11 @@ def test_enabled_follows_the_switch(fresh):
     assert ffc.enabled() is False
     ffc.set_enabled(True)
     assert ffc.enabled() is True
-    ffc._CACHE[("k",)] = object()
+    ffc._CACHE[("k",)] = (object(), object())
     ffc.set_enabled(False)
     assert ffc.enabled() is False
+    assert ffc._CACHE == {}
+    ffc._CACHE[("k",)] = (object(), object())
+    ffc.set_enabled(True)
+    assert ffc.enabled() is True
     assert ffc._CACHE == {}
