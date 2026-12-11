@@ -36,9 +36,29 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     extract_draft_token_ids,
 )
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.utils import synchronize_tensors
 
 K = 2
+
+
+class _ExactDrafter(Eagle3Proposer):
+    """An exact-count drafter (`[num_reqs, K]` drafts), without its model."""
+
+    def __init__(self) -> None:
+        pass
+
+
+class _BucketedDrafter(DFlashProposer):
+    """A bucketed drafter (`DFlashProposer.bucketed_drafts`), without its
+    model; its row buckets are `_bucketed_draft_rows`."""
+
+    def __init__(self) -> None:
+        pass
+
+    def draft_row_buckets(self, num_reqs: int) -> list[int]:
+        return _bucketed_draft_rows(num_reqs)
 
 
 def _features(monkeypatch, **kwargs) -> None:
@@ -54,7 +74,7 @@ def _bind(runner, *names):
 def _assemble(monkeypatch, enabled: bool, bucketed: bool = False):
     _features(monkeypatch, spec_tail_compiled=enabled)
     runner = SimpleNamespace(
-        drafter=SimpleNamespace(bucketed_drafts=bucketed),
+        drafter=_BucketedDrafter() if bucketed else _ExactDrafter(),
         max_num_reqs=4,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         _adaptive_verification=None,
@@ -599,7 +619,7 @@ def _warmup_runner(max_num_reqs: int = 4):
         _mtp_prefill_only=False,
         _fast_token_substitution=True,
         # Exact-count drafts (Eagle3 / MTP): `[num_reqs, K]` int32.
-        drafter=SimpleNamespace(bucketed_drafts=False),
+        drafter=_ExactDrafter(),
         max_num_reqs=max_num_reqs,
         num_tokens_paddings=[4, 8, 16],
         check_recompilation=False,
@@ -629,9 +649,7 @@ def test_spec_tail_warmup_covers_a_served_step(monkeypatch, bucketed):
     _features(monkeypatch, spec_tail_compiled=True)
     runner = _warmup_runner()
     if bucketed:
-        runner.drafter = SimpleNamespace(
-            bucketed_drafts=True, draft_row_buckets=_bucketed_draft_rows
-        )
+        runner.drafter = _BucketedDrafter()
     spec_step_glue.precompile_spec_tail(runner)
     graphs = _dynamo_graphs()
 
