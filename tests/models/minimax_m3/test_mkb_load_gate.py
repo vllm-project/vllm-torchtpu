@@ -98,9 +98,14 @@ def test_group_op_with_list_operands_constructs(kind):
 
 
 # ------------------------------------------------------------------------------- server-env prerequisites (desc)
-_C4_DESC = ("EXTRA_SERVER_ENV=TPU_TOKEN_BUCKET_EXTRA=4,8,24,48,TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=32,"
-            "TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16+norank+dsc+wdma+qkvn,TPU_MOE_TP_DENSE_FP4_MAX_TOKENS=24\n")
-_MK = ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=24", "TPU_MINIMAX_M3_NORM_STACK=1")
+_C4_DESC = ("EXTRA_VLLM_ARGS=--decode-context-parallel-size=2 --cp-kv-cache-interleave-size=128 "
+            "EXTRA_SERVER_ENV=TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES=589824,TPU_MOE_NVFP4_SKIP_PADDED=1,"
+            "TPU_TOKEN_BUCKET_EXTRA=4,8,24,48,TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=32,"
+            "TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16+norank+dsc+wdma+qkvn,TPU_MOE_TP_DENSE_FP4_MAX_TOKENS=24 "
+            "KV_CACHE_DTYPE=int4_per_token_head\n")
+_MK = ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=24", "TPU_MINIMAX_M3_NORM_STACK=1",
+       "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=0", "TPU_MOE_SKIP_PADDED_TOKENS=1")
+_OK = _MK + ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1",)
 
 
 def test_env_gate_parses_list_values():
@@ -119,16 +124,38 @@ def test_env_gate_refuses_mk_without_hoist():
     bad = env_gate.check(_C4_DESC, _MK)
     assert any("MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST" in b for b in bad), bad
     assert any("NORM_STACK needs" in b for b in bad), bad
-    assert env_gate.check(_C4_DESC, _MK + ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1",)) == []
+    assert env_gate.check(_C4_DESC, _OK) == []
 
 
 @pytest.mark.parametrize("drop,needle", [("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=32", "MEGA_MOE_MAX_TOKENS"),
-                                         ("+qkvn", "qkvn")])
-def test_env_gate_refuses_missing_kernel_a(drop, needle):
+                                         ("+qkvn", "qkvn"),
+                                         ("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES=589824", "ALL_REDUCE_MAX_BYTES"),
+                                         ("TPU_MOE_NVFP4_SKIP_PADDED=1", "SKIP_PADDED"),
+                                         ("KV_CACHE_DTYPE=int4_per_token_head", "int4_per_token_head"),
+                                         ("--decode-context-parallel-size=2", "decode-context-parallel-size")])
+def test_env_gate_refuses_missing_prerequisite(drop, needle):
     from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
 
-    bad = env_gate.check(_C4_DESC.replace(drop, ""), _MK + ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1",))
+    assert drop in _C4_DESC
+    bad = env_gate.check(_C4_DESC.replace(drop, ""), _OK)
     assert any(needle in b for b in bad), bad
+
+
+@pytest.mark.parametrize("extra,needle", [
+    (("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1",), "RESTACK=0"),
+    (("TPU_MOE_SKIP_PADDED_TOKENS=0",), "SKIP_PADDED_TOKENS"),
+    (("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=48",), "<= TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS"),
+    (("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=o_w",), "XLA_STACKS"),
+    (("TPU_HOST_PARAMS_AS_GRAPH_ATTRS=1",), "GRAPH_ATTRS"),
+    (("TPU_SPEC_FUSED_POST_BACKBONE=1",), "PAIR_COLLECTIVE_ID=6"),
+])
+def test_env_gate_refuses_bad_arm_items(extra, needle):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    bad = env_gate.check(_C4_DESC, _OK + extra)
+    assert any(needle in b for b in bad), bad
+    if extra == ("TPU_SPEC_FUSED_POST_BACKBONE=1",):
+        assert env_gate.check(_C4_DESC, _OK + extra + ("TPU_DRAFT_PAIR_COLLECTIVE_ID=6",)) == []
 
 
 def test_env_gate_mk_off_and_layout_mode_pass():

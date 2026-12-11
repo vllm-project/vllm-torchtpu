@@ -186,24 +186,65 @@ def _on(env: Mapping[str, str], name: str) -> bool:
     return str(env.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
-def env_refusals(env: Mapping[str, str]) -> list[str]:
+# 62's native fp4 restack (mkb-fp4stack) flips this: until then RESTACK=1 OOMs in profile_run on the served trees.
+RESTACK_OK = False
+
+
+def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     """The server-env prerequisites of TPU_MINIMAX_M3_MK_BACKBONE / TPU_MINIMAX_M3_NORM_STACK that `arm` (or the
-    hoist) would only find on TPU after the weights load, checked on the env alone so a job desc can be gated on
-    CPU (mkb/tools/env_gate.py). Returns one line per missing item; empty = OK."""
+    first trace / profile_run) would only find on TPU after the weights load, checked on the env alone so a job desc
+    can be gated on CPU (mkb/tools/env_gate.py). `args`: the server command / desc text, for the vLLM-argument
+    items (KV cache dtype, DCP size); None skips them (arm checks the built model instead). One line per missing
+    item; empty = OK."""
     out = []
+    mode_ = env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") or "full"
+
+    def num(name, default=0):
+        try:
+            return int(env.get(name, "") or default)
+        except ValueError:
+            return default
+
     if _on(env, "TPU_MINIMAX_M3_NORM_STACK") and not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
         out.append("TPU_MINIMAX_M3_NORM_STACK needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (without it the stacks are "
                    "never built and the flag is silently a no-op)")
-    if not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE") or env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") == "layout":
+    if _on(env, "TPU_SPEC_FUSED_POST_BACKBONE") and num("TPU_DRAFT_PAIR_COLLECTIVE_ID") != 6:
+        out.append("TPU_SPEC_FUSED_POST_BACKBONE needs TPU_DRAFT_PAIR_COLLECTIVE_ID=6")
+    if not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE") or mode_ == "layout":
         return out
     if not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (the q/k table)")
-    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") != "attn":
-        if int(env.get("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", "0") or 0) <= 0:
+    if num("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES") <= 0:
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0 (the Pallas TP "
+                   "all-reduce armed on a rank-ordered mesh)")
+    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", ""):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS must be empty (o_proj / shared property views pending)")
+    if _on(env, "TPU_HOST_PARAMS_AS_GRAPH_ATTRS"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_HOST_PARAMS_AS_GRAPH_ATTRS off (vLLM piecewise get_attr)")
+    if args is not None:
+        if not re.search(r"int4_per_token_head", args):
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE needs the int4_per_token_head KV cache")
+        if not re.search(r"decode[-_]context[-_]parallel[-_]size[= ]+2\b", args):
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE needs --decode-context-parallel-size=2")
+        if mode_ == "attn" and re.search(r"shard[-_]index[-_]cache", args):
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn refuses a sharded index cache")
+    if mode_ != "attn":
+        mega = num("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS")
+        if mega <= 0:
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0 (Kernel A layers)")
+        elif num("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", 32) > mega:
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS must be <= TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS (the "
+                       "Kernel A segment)")
         opts = {o.strip() for o in re.split(r"[,+]", env.get("TPU_MINIMAX_M3_MEGA_MOE_OPTS", "")) if o.strip()}
         if "qkvn" not in opts:
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs qkvn in TPU_MINIMAX_M3_MEGA_MOE_OPTS")
+        if not (_on(env, "TPU_MOE_NVFP4_SKIP_PADDED") and _on(env, "TPU_MOE_SKIP_PADDED_TOKENS")):
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MOE_NVFP4_SKIP_PADDED=1 and TPU_MOE_SKIP_PADDED_TOKENS=1 "
+                       "(else mega_moe._padding adds a zeros((T,)) SymInt input only the MKB trace has)")
+        if not RESTACK_OK and env.get("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", "1").strip().lower() not in (
+                "0", "false", "no", "off"):
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=0 (RESTACK=1, the default, "
+                       "OOMs in profile_run until the native fp4 restack lands)")
     return out
 
 
