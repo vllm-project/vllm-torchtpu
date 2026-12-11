@@ -69,14 +69,13 @@ def test_unstacked_operands_are_the_layer_tensors():
     assert all(o is getattr(m, a) for o, a in zip(ops, mkb_layout.EP_ATTRS))
 
 
-def test_layer_id_is_a_slice_of_one_table():
+def test_layer_operand_is_the_row_made_at_the_call_site():
     layers = [_Routed(i) for i in range(4)]
     mkb_layout.restack_ep(layers)
-    ids = [mkb_layout.layer_id(r) for r in range(4)]
-    assert [int(i.item()) for i in ids] == [0, 1, 2, 3]
-    assert all(i.shape == (1,) and i.dtype == torch.int32 for i in ids)
-    base = ids[0].untyped_storage().data_ptr()
-    assert all(i.untyped_storage().data_ptr() == base for i in ids)
+    for r, m in enumerate(layers):
+        t = mkb_layout.layer_operand(m)
+        assert t.shape == (1,) and t.dtype == torch.int32 and int(t.item()) == r
+        assert not m._buffers, "no per-layer graph input for the row"
 
 
 def test_restack_uses_put_once_per_layer_and_frees_in_order():
@@ -105,3 +104,63 @@ def test_restack_rejects_mismatch_dtype_and_twice():
     mkb_layout.restack("ep_w13", [(a, "w13_weight")])
     with pytest.raises(AssertionError, match="twice"):
         mkb_layout.restack("ep_w13", [(_Routed(2), "w13_weight")])
+
+
+def _with_tpd(m, seed):
+    g = torch.Generator().manual_seed(100 + seed)
+    m.register_buffer("_tpd_w", torch.randint(0, 255, (4, 6, 8), generator=g, dtype=torch.uint8), persistent=False)
+    m.register_buffer("_tpd_s", torch.randn(4, 2, 8, generator=g), persistent=False)
+    return m
+
+
+def test_restack_ka_keeps_tp_dense_active_and_rows_shared():
+    from vllm_torchtpu.layers.adapter import moe_tp_dense
+
+    layers = [_Routed(i) for i in range(4)]
+    for i in range(2):
+        _with_tpd(layers[i], i)
+    want = [(m._tpd_w.clone(), m._tpd_s.clone()) for m in layers[:2]]
+    mkb_layout.restack_ep(layers)
+    mkb_layout.restack_ka(layers[:2])
+    for r, m in enumerate(layers[:2]):
+        assert not hasattr(m, "_tpd_w") and not hasattr(m, "_tpd_s")
+        assert moe_tp_dense.active(m), "a restacked Kernel A layer must stay on the TP-dense path"
+        assert mkb_layout.ka_row(m) == mkb_layout.ep_row(m) == r
+        w, s = moe_tp_dense.operands(m)
+        assert w is mkb_layout.stack("ka_tw") and s is mkb_layout.stack("ka_ts")
+        assert torch.equal(w[r], want[r][0]) and torch.equal(s[r], want[r][1])
+    assert not moe_tp_dense.active(layers[2])
+
+
+def test_restack_ka_rows_must_match_ep_rows():
+    layers = [_Routed(i) for i in range(3)]
+    _with_tpd(layers[1], 0)
+    mkb_layout.restack_ep(layers)
+    with pytest.raises(RuntimeError, match="row"):
+        mkb_layout.restack_ka([layers[1]])
+
+
+def test_copy_ep_keeps_originals_and_records_offset():
+    layers = []
+    for i in range(3):
+        ly = torch.nn.Module()
+        moe = torch.nn.Module()
+        moe.gate = torch.nn.Module()
+        moe.gate.weight = torch.nn.Parameter(torch.randn(4, 8), requires_grad=False)
+        moe.e_score_correction_bias = torch.nn.Parameter(torch.randn(4), requires_grad=False)
+        moe.experts = torch.nn.Module()
+        moe.experts.routed_experts = _Routed(i)
+        moe.experts.routed_experts.register_buffer("_rx_moves", torch.arange(3, dtype=torch.int32) + i,
+                                                   persistent=False)
+        ly.block_sparse_moe = moe
+        layers.append(ly)
+    mkb_layout.copy_ep(layers, moe_offset=5)
+    for r, ly in enumerate(layers):
+        moe = ly.block_sparse_moe
+        assert torch.equal(mkb_layout.stack("ep_gate")[r], moe.gate.weight)
+        assert torch.equal(mkb_layout.stack("ep_bias")[r], moe.e_score_correction_bias)
+        assert torch.equal(mkb_layout.stack("ep_rx_moves")[r], moe.experts.routed_experts._rx_moves)
+        assert mkb_layout.row(moe.gate, "ep_gate") is None, "a copy assigns no row (the original stays)"
+    st = mkb_layout.stats()
+    assert st["ep_moe_offset"] == 5 and st["ep_layers"] == 3
+    assert all(st["groups"][g]["copy"] for g in mkb_layout.EP_COPY_GROUPS)

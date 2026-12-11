@@ -100,7 +100,8 @@ def _rh_spec(min_rows=8, mode="bf16"):
     return (rh.layout_table(devs), mode, 2, min_rows)
 
 
-def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None, hier_spec=None, mk_kw=None):
+def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None, hier_spec=None, mk_kw=None,
+         ref_run=True):
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rng = np.random.default_rng(seed)
     xa = jnp.asarray(rng.standard_normal((N, t, H)) * 0.3, BF16)
@@ -123,7 +124,7 @@ def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None, hie
         return [np.asarray(a.astype(F32)) for a in jax.jit(f)(xa, res, ranks, m, *[wts[nm] for nm in names])]
 
     got = per_rank(mk.mega_moe, mutate=mutate, **(mk_kw or {}))
-    want = per_rank(ref.moe_block, rh=rh_spec, hier=hier_spec)
+    want = per_rank(ref.moe_block, rh=rh_spec, hier=hier_spec) if ref_run else None
     return got, want
 
 
@@ -448,3 +449,22 @@ def test_ar2l_fault_is_caught(monkeypatch, mutate):
     got, want = _run(8, _weights(seed=15), mutate=mutate, mk_kw=dict(ar2l=2))
     rec = _report(got, want)
     assert rec["residual"]["ndiff"] > 0 and rec["out"]["rel_l2"] > 1e-2, rec
+
+
+@pytest.mark.parametrize("t,wdma", [(8, False), (16, True)])
+def test_stacked_tw_ts_layer_is_bitwise(t, wdma):
+    """layer=l with tw / ts as [L, ...] stacks per rank (TPU_MINIMAX_M3_MK_BACKBONE) gives the per-layer call's bits
+    on stack[l]; the layers differ."""
+    L = 3
+    sets = [_weights(seed=20 + i) for i in range(L)]
+    base = sets[0]
+    stk = dict(base, tw=jnp.stack([s["tw"] for s in sets], axis=1), ts=jnp.stack([s["ts"] for s in sets], axis=1))
+    firsts = []
+    for li in range(L):
+        per = dict(base, tw=sets[li]["tw"], ts=sets[li]["ts"])
+        want, _ = _run(t, per, mk_kw=dict(wdma=wdma))
+        got, _ = _run(t, stk, mk_kw=dict(wdma=wdma, layer=li), ref_run=False)
+        for a, b, name in zip(got, want, STAGES):
+            assert np.array_equal(a, b), (li, name)
+        firsts.append(want[0])
+    assert not np.array_equal(firsts[0], firsts[1])

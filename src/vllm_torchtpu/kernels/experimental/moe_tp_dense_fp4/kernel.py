@@ -249,10 +249,12 @@ def _kernel_packed(hit_ref, nhit_ref, x_ref, gw_hbm, w_hbm, s_hbm, out_ref, wv, 
 
 
 def tp_dense_moe_packed(x, gw, W, S, hit, nhit, *, fs, slots=3, compute=True, act="silu", bd2=False,
-                        interpret=False):
-    """bd2: two quant blocks per MXU pass (block-diagonal LHS); same output bits."""
+                        interpret=False, layer=None):
+    """bd2: two quant blocks per MXU pass (block-diagonal LHS); same output bits. layer (int or traced int32): W and
+    S are [L, ...] stacks read in place at that layer (kernels/stacked.py)."""
     mp, k = x.shape
-    e, rows, f2 = W.shape
+    e, rows, f2 = W.shape[1:] if layer is not None else W.shape
+    srows = S.shape[2] if layer is not None else S.shape[1]
     nch = (rows - k) // fs
     bd2 = bool(bd2) and mp % 8 == 0 and (k // QB) % 2 == 0 and fs // QB >= 2
     bd_scratch = [pltpu.VMEM((k // QB // 2, 2 * mp, 2 * QB), x.dtype),
@@ -262,25 +264,38 @@ def tp_dense_moe_packed(x, gw, W, S, hit, nhit, *, fs, slots=3, compute=True, ac
     vm = pl.BlockSpec(memory_space=pltpu.VMEM)
     kern = functools.partial(_kernel_packed, slots=slots, fs=fs, k=k, nch=nch, compute=compute, act=act,
                              bd2=bd2)
+    pre = (hit, nhit)
+    if layer is not None:
+        from vllm_torchtpu.kernels import stacked
+
+        _stacked_f32(S)
+        kern = stacked.layer_kernel(kern, 2, (2, 3))  # W, S
+        pre += (stacked.layer_index(layer),)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return pl.pallas_call(
         kern, **extra,
         out_shape=jax.ShapeDtypeStruct((mp, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(pre),
             in_specs=[vm, hbm, hbm, hbm],
             out_specs=vm,
             scratch_shapes=[
                 pltpu.VMEM((slots, rows, f2), W.dtype),
-                pltpu.VMEM((slots, S.shape[1], f2), jnp.float32),
+                pltpu.VMEM((slots, srows, f2), jnp.float32),
                 pltpu.VMEM((slots, mp, 128), jnp.float32),
                 pltpu.VMEM((mp, n), jnp.float32),
                 *bd_scratch,
                 pltpu.SemaphoreType.DMA((slots, 3)),
             ]),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
-        name=f"tp_dense_moe_packed{'_bd2' if bd2 else ''}-e{e}-m{mp}-fs{fs}",
-    )(hit, nhit, x, gw, W, S)
+        name=f"tp_dense_moe_packed{'_bd2' if bd2 else ''}{'_stk' if layer is not None else ''}-e{e}-m{mp}-fs{fs}",
+    )(*pre, x, gw, W, S)
+
+
+def _stacked_f32(S):
+    if S.dtype != jnp.float32:
+        # An astype of the stack would copy all of it: cast the records once at load.
+        raise ValueError(f"stacked TP-dense scales must be float32, got {S.dtype}")
 
 
 
@@ -369,12 +384,13 @@ def _kernel_routed(ids_s, wb_s, x_ref, ids_ref, tw_ref, w_hbm, s_hbm, out_ref, w
     out_ref[...] = acc[...].astype(out_ref.dtype)
 
 
-def tp_dense_moe_routed(x, ids, tw, W, S, *, fs, slots=3, act="silu", bd2=False, interpret=False):
+def tp_dense_moe_routed(x, ids, tw, W, S, *, fs, slots=3, act="silu", bd2=False, interpret=False, layer=None):
     """tp_dense_moe_packed with the routing prologue inside: x [Mp, K] bf16; ids int32 [Mp, k] logical expert ids;
     tw f32 [Mp, k] routing weights (rows past the real tokens carry weight 0); W, S as tp_dense_moe_packed.
     Same output bits as tp_dense_moe_packed on the gw / hit / nhit the XLA prologue builds."""
     mp, k = x.shape
-    e, rows, f2 = W.shape
+    e, rows, f2 = W.shape[1:] if layer is not None else W.shape
+    srows = S.shape[2] if layer is not None else S.shape[1]
     assert ids.shape == tw.shape and ids.shape[0] == mp, (ids.shape, tw.shape, x.shape)
     nch = (rows - k) // fs
     bd2 = bool(bd2) and mp % 8 == 0 and (k // QB) % 2 == 0 and fs // QB >= 2
@@ -388,17 +404,24 @@ def tp_dense_moe_routed(x, ids, tw, W, S, *, fs, slots=3, act="silu", bd2=False,
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vm = pl.BlockSpec(memory_space=pltpu.VMEM)
     kern = functools.partial(_kernel_routed, slots=slots, fs=fs, k=k, nch=nch, act=act, bd2=bd2)
+    pre = (ids_s, wb_s)
+    if layer is not None:
+        from vllm_torchtpu.kernels import stacked
+
+        _stacked_f32(S)
+        kern = stacked.layer_kernel(kern, 2, (3, 4))  # W, S
+        pre += (stacked.layer_index(layer),)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return pl.pallas_call(
         kern, **extra,
         out_shape=jax.ShapeDtypeStruct((mp, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(pre),
             in_specs=[vm, vm, vm, hbm, hbm],
             out_specs=vm,
             scratch_shapes=[
                 pltpu.VMEM((slots, rows, f2), W.dtype),
-                pltpu.VMEM((slots, S.shape[1], f2), jnp.float32),
+                pltpu.VMEM((slots, srows, f2), jnp.float32),
                 pltpu.VMEM((mp, e), jnp.float32),
                 pltpu.VMEM((mp, n), jnp.float32),
                 pltpu.SMEM((e,), jnp.int32),
@@ -407,18 +430,18 @@ def tp_dense_moe_routed(x, ids, tw, W, S, *, fs, slots=3, act="silu", bd2=False,
                 pltpu.SemaphoreType.DMA((slots, 2)),
             ]),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
-        name=f"tp_dense_moe_routed{'_bd2' if bd2 else ''}-e{e}-m{mp}-fs{fs}",
-    )(ids_s, wb_s, x, ids, tw, W, S)
+        name=f"tp_dense_moe_routed{'_bd2' if bd2 else ''}{'_stk' if layer is not None else ''}-e{e}-m{mp}-fs{fs}",
+    )(*pre, x, ids, tw, W, S)
 
 
 
 def routed_experts(x, topk_weights, topk_ids, W, S, *, fs, act="silu", bd2=False, fused_prologue=False,
-                   row_align=8, interpret=False):
+                   row_align=8, interpret=False, layer=None):
     """One rank's TP-slice partial [T, H] of the routed experts for all T tokens. x [T, H]; topk_* [T, k] with
     LOGICAL expert ids; W, S the packed records (pack). fused_prologue: the kernel builds the hit list and the routing
     weights itself (tp_dense_moe_routed) instead of the XLA prologue below; same output bits."""
     t, _ = x.shape
-    e = W.shape[0]
+    e = W.shape[1] if layer is not None else W.shape[0]
     mp = -(-t // row_align) * row_align
     ids = topk_ids.astype(jnp.int32)
     if fused_prologue:
@@ -427,7 +450,7 @@ def routed_experts(x, topk_weights, topk_ids, W, S, *, fs, act="silu", bd2=False
             ids = jnp.pad(ids, ((0, mp - t), (0, 0)))
             tw = jnp.pad(tw, ((0, mp - t), (0, 0)))
             x = jnp.pad(x, ((0, mp - t), (0, 0)))
-        out = tp_dense_moe_routed(x, ids, tw, W, S, fs=fs, act=act, bd2=bd2, interpret=interpret)
+        out = tp_dense_moe_routed(x, ids, tw, W, S, fs=fs, act=act, bd2=bd2, interpret=interpret, layer=layer)
         return out[:t]
     tw = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0).astype(jnp.float32)
     oh = (ids[:, :, None] == jnp.arange(e, dtype=jnp.int32)[None, None, :]) & (tw != 0)[:, :, None]
@@ -438,7 +461,7 @@ def routed_experts(x, topk_weights, topk_ids, W, S, *, fs, act="silu", bd2=False
     gw = jnp.pad(gw, ((0, mp - t), (0, 0))).T  # [E, Mp]
     gw = jnp.broadcast_to(gw[:, :, None], (e, mp, 128))
     xp = jnp.pad(x, ((0, mp - t), (0, 0)))
-    out = tp_dense_moe_packed(xp, gw, W, S, hit, nhit, fs=fs, act=act, bd2=bd2, interpret=interpret)
+    out = tp_dense_moe_packed(xp, gw, W, S, hit, nhit, fs=fs, act=act, bd2=bd2, interpret=interpret, layer=layer)
     return out[:t]
 
 

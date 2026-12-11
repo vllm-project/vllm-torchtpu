@@ -603,7 +603,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             # same tensors in the same order).
             w13, w2, s13, s2 = mkb_layout.ep_operands(layer)
             experts_start = layer._experts_start
-            mkb_layer = mkb_layout.layer_id(mkb_row)
+            mkb_layer = mkb_layout.layer_operand(layer)
             return self._apply_stacked(
                 layer, x, w13, w2, s13, s2, topk_weights, topk_ids, logical_ids,
                 experts_start, mkb_layer, activation_str,
@@ -734,7 +734,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             # TPU_MINIMAX_M3_MK_BACKBONE: same operand order as apply_monolithic.
             w13, w2, s13, s2 = mkb_layout.ep_operands(layer)
             experts_start = layer._experts_start
-            mkb_layer = mkb_layout.layer_id(mkb_row)
+            mkb_layer = mkb_layout.layer_operand(layer)
             return fused_moe_gmm_shared(
                 hidden_states=x,
                 w1=w13,
@@ -750,7 +750,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
                 tp_dense=(
-                    (layer._tpd_w, layer._tpd_s) if moe_tp_dense.active(layer) else None
+                    moe_tp_dense.operands(layer) if moe_tp_dense.active(layer) else None
                 ),
                 native_experts=moe_redundant.native_experts(layer),
                 layer=mkb_layer,
@@ -771,7 +771,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             activation=activation_str,
             # Same subgraph inputs as apply_monolithic's TP-dense op.
             tp_dense=(
-                (layer._tpd_w, layer._tpd_s) if moe_tp_dense.active(layer) else None
+                moe_tp_dense.operands(layer) if moe_tp_dense.active(layer) else None
             ),
             native_experts=moe_redundant.native_experts(layer),
         )

@@ -327,20 +327,35 @@ def _pack_op():
 
 
 def active(layer: Any) -> bool:
-    return hasattr(layer, "_tpd_w")
+    """Whether the layer carries the TP-dense copy: its own buffers, or rows of the [L, ...] stacks
+    (TPU_MINIMAX_M3_MK_BACKBONE, mkb_layout)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    return hasattr(layer, "_tpd_w") or mkb_layout.ka_row(layer) is not None
+
+
+def operands(layer: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """(packed weights, scales) of the TP-dense copy: the layer's buffers, or the [L, ...] stacks (read at the
+    layer row the stacked ops take)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    if mkb_layout.ka_row(layer) is None:
+        return layer._tpd_w, layer._tpd_s
+    return mkb_layout.stack(mkb_layout.KA_GROUPS[0]), mkb_layout.stack(mkb_layout.KA_GROUPS[1])
 
 
 # --------------------------------------------------------------------------- traced
 
 
-def tp_dense_routed(x, topk_weights, topk_ids, w, s, *, fs, act="silu"):
+def tp_dense_routed(x, topk_weights, topk_ids, w, s, *, fs, act="silu", layer=None):
     """Routed experts of one rank's TP slice for all T tokens (jax). x [T, H];
     topk_* [T, k] with LOGICAL ids; w, s the packed per-expert records
     (moe_tp_dense_fp4.pack). Returns this rank's partial [T, H]."""
     from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import routed_experts
 
     return routed_experts(x, topk_weights, topk_ids, w, s, fs=fs, act=act, bd2=BD2,
-                          fused_prologue=FUSED_PROLOGUE, row_align=ROW_ALIGN)
+                          fused_prologue=FUSED_PROLOGUE, row_align=ROW_ALIGN,
+                          **({} if layer is None else {"layer": layer.reshape(-1)[0]}))
 
 
 def _op_body(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_scale: jax.Array,
@@ -360,7 +375,7 @@ def _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
 
     if 0 < hidden_states.shape[0] <= MAX_TOKENS and activation in ("silu", "swigluoai"):
         logger.info_once("[moe-tp-dense] TP-dense fp4 decode MoE selected (T<=%d, %s)", MAX_TOKENS, activation)
-        return tp_dense_routed(hidden_states, topk_weights, logical_ids, tw, ts, fs=fs, act=activation)
+        return tp_dense_routed(hidden_states, topk_weights, logical_ids, tw, ts, fs=fs, act=activation, layer=layer)
     return fused_moe_func(
         hidden_states, w1, w2, w1_scale, w2_scale, None, None, topk_weights, topk_ids,
         experts_start, topk=topk, activation=activation, use_ep=True,
@@ -414,7 +429,7 @@ def fused_moe(layer: Any, kwargs: dict, logical_ids: torch.Tensor,
                 stacked=mkb_layer is not None)
     head = (kwargs["hidden_states"], kwargs["w1"], kwargs["w2"], kwargs["w1_scale"],
             kwargs["w2_scale"], kwargs["topk_weights"], kwargs["topk_ids"],
-            kwargs["experts_start"], logical_ids.to(torch.int32), layer._tpd_w, layer._tpd_s)
+            kwargs["experts_start"], logical_ids.to(torch.int32), *operands(layer))
     if mkb_layer is not None:
         head = head + (mkb_layer,)
     return op(*head, kwargs["topk"], kwargs["activation"], layer._tpd_fs)

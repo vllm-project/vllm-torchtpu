@@ -29,8 +29,13 @@ Layout rules (levers/megakernel DESIGN.md "Layout rule"):
 
 A stack lives in this module's registry (one global, lifted once per graph);
 each converted module carries ``_mkb_rows[group] = row``. The layer operand of
-a stacked kernel is ``layer_id(row)``: an element of one global int32 table,
-so all layers share one compiled program and one graph input.
+a stacked kernel is an int32[1] tensor made at the call site
+(``layer_operand``): a graph constant, not a graph input, and a runtime operand
+of the kernel, so all layers share one compiled program. Not a slice of one
+shared table: a slice runs ahead of the op and moves the table's first use
+ahead of the layer's other inputs, which breaks the compile-range input-list
+invariant (mega_moe module docstring); not a per-layer buffer either (one more
+graph input per layer).
 """
 
 from __future__ import annotations
@@ -48,8 +53,6 @@ logger = init_logger(__name__)
 
 # group name -> [L, ...] stack.
 _STACKS: dict[str, torch.Tensor] = {}
-# int32 [max rows]: row ids for the layer operand of stacked kernels.
-_LAYER_IDS: torch.Tensor | None = None
 _STATS: dict[str, Any] = {"groups": {}, "seconds": 0.0}
 
 ROWS_ATTR = "_mkb_rows"
@@ -72,11 +75,13 @@ def row(module: Any, group: str) -> int | None:
     return None if rows is None else rows.get(group)
 
 
-def layer_id(r: int) -> torch.Tensor:
-    """The int32[1] layer operand for stack row ``r``: a slice of one global
-    table, so every layer passes the same graph input."""
-    assert _LAYER_IDS is not None, "mkb_layout: no stack was built"
-    return _LAYER_IDS[r : r + 1]
+def layer_operand(module: Any) -> torch.Tensor:
+    """The int32[1] layer operand (the stack row, shared by the module's groups) of a restacked module, made where
+    it is used (a constant in the traced graph)."""
+    rows = set(getattr(module, ROWS_ATTR).values())
+    assert len(rows) == 1, rows
+    dev = next(iter(_STACKS.values())).device
+    return torch.full((1,), rows.pop(), dtype=torch.int32, device=dev)
 
 
 def stats() -> dict[str, Any]:
@@ -138,6 +143,7 @@ def restack(
     *,
     put: Put | None = None,
     dtype: torch.dtype | None = None,
+    copy: bool = False,
 ) -> torch.Tensor:
     """Re-stacks ``getattr(module, attr)`` of every holder, in order, into one
     ``[len(holders), ...]`` tensor and frees the originals.
@@ -147,6 +153,10 @@ def restack(
     transient is the stack plus the not-yet-copied originals. ``dtype``, when
     given, must equal the originals' dtype (a cast would copy the stack; cast
     the originals at load instead).
+
+    ``copy``: an MKB-only copy (lead-approved small groups, DESIGN.md "Allowed
+    MKB-only copies"): the originals stay (their XLA consumers keep reading
+    them) and the modules get no row; rows follow ``holders`` order.
     """
     assert group not in _STACKS, f"mkb_layout: group {group!r} restacked twice"
     assert holders, f"mkb_layout: group {group!r} has no layers"
@@ -171,9 +181,14 @@ def restack(
     del first
     for r, (m, a) in enumerate(holders):
         out = put(out, getattr(m, a), r)
+        if copy:
+            continue
         # Drop the module's reference: Parameter, buffer or plain attribute.
         delattr(m, a)
         rows = m.__dict__.setdefault(ROWS_ATTR, {})
+        if any(v != r for v in rows.values()):
+            raise RuntimeError(f"mkb_layout: {getattr(m, 'layer_name', m)} has row {r} in {group} and rows {rows} "
+                               "in other groups (the stacked ops take one row)")
         rows[group] = r
         if dev.type == "tpu":
             # Run this copy now so the original's buffer is freed before the
@@ -183,28 +198,21 @@ def restack(
     secs = time.monotonic() - t0
     _STACKS[group] = out
     nbytes = out.numel() * out.element_size()
-    _STATS["groups"][group] = {"rows": len(holders), "shape": list(out.shape),
-                               "dtype": str(dt), "bytes": nbytes, "seconds": secs}
+    _STATS["groups"][group] = {"rows": len(holders), "shape": list(out.shape), "dtype": str(dt),
+                               "bytes": nbytes, "seconds": secs, "copy": bool(copy)}
     _STATS["seconds"] += secs
-    _ensure_layer_ids(len(holders), dev)
-    logger.info("[mkb-layout] restacked %s: %d x %s %s (%.2f GiB) in %.1f s",
+    logger.info("[mkb-layout] %s %s: %d x %s %s (%.3f GiB) in %.1f s", "copied" if copy else "restacked",
                 group, len(holders), list(shape), dt, nbytes / 2**30, secs)
     return out
 
 
-def _ensure_layer_ids(n: int, device: torch.device) -> None:
-    global _LAYER_IDS
-    if _LAYER_IDS is None or _LAYER_IDS.numel() < n:
-        _LAYER_IDS = torch.arange(max(n, 64), dtype=torch.int32, device=device)
-
-
 def reset() -> None:
     """Tests: forget every stack."""
-    global _LAYER_IDS
     _STACKS.clear()
-    _LAYER_IDS = None
     _STATS["groups"].clear()
     _STATS["seconds"] = 0.0
+    _STATS.pop("ep_moe_offset", None)
+    _STATS.pop("ep_layers", None)
 
 
 # ------------------------------------------------------------ EP experts
@@ -220,7 +228,7 @@ def ep_row(routed: Any) -> int | None:
 
 def ep_operands(routed: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(w13, w2, w13_scale, w2_scale) of ``routed``: its own tensors, or the
-    [L, ...] stacks when restacked (then read at ``layer_id(ep_row(routed))``)."""
+    [L, ...] stacks when restacked (then read at ``layer_operand(routed)``)."""
     if ep_row(routed) is None:
         return tuple(getattr(routed, a) for a in EP_ATTRS)  # type: ignore[return-value]
     return tuple(_STACKS[g] for g in EP_GROUPS)  # type: ignore[return-value]
@@ -233,17 +241,57 @@ def restack_ep(routed_layers: Sequence[Any]) -> None:
         restack(g, [(m, a) for m in routed_layers])
 
 
+# ------------------------------------------------------ Kernel A TP-dense copy
+# The packed TP slices (moe_tp_dense) of the Kernel A layers, read only by Pallas (Kernel A, the T <= 24
+# TP-dense op, MKB). The bf16 router copy stays per-layer: the served XLA router reads it too.
+KA_GROUPS = ("ka_tw", "ka_ts")
+KA_ATTRS = ("_tpd_w", "_tpd_s")
+
+
+def ka_row(routed: Any) -> int | None:
+    return row(routed, KA_GROUPS[0])
+
+
+def restack_ka(ka_layers: Sequence[Any]) -> None:
+    """Restacks the TP-dense copies of ``ka_layers`` (layer order). Their rows must equal their EP rows: the
+    stacked ops take one layer row for both groups (the Kernel A layers are the first MoE layers)."""
+    for g, a in zip(KA_GROUPS, KA_ATTRS):
+        restack(g, [(m, a) for m in ka_layers])
+    for m in ka_layers:
+        if ka_row(m) != ep_row(m):
+            raise RuntimeError(f"mkb_layout: {getattr(m, 'layer_name', m)} TP-dense row {ka_row(m)} != EP row "
+                               f"{ep_row(m)} (TP-dense layers must be the first MoE layers)")
+
+
+# ------------------------------------------------------ MKB-only EP copies
+# Lead-approved small copies (DESIGN.md "Allowed MKB-only copies"): per EP layer (MoE layers without the TP-dense
+# copy, layer order, row 0 = first EP layer), originals kept for the XLA router / routing.
+EP_COPY_GROUPS = ("ep_gate", "ep_bias", "ep_rx_moves")
+
+
+def copy_ep(ep_decoder_layers: Sequence[Any], moe_offset: int) -> None:
+    holders = {
+        "ep_gate": [(ly.block_sparse_moe.gate, "weight") for ly in ep_decoder_layers],
+        "ep_bias": [(ly.block_sparse_moe, "e_score_correction_bias") for ly in ep_decoder_layers],
+        "ep_rx_moves": [(ly.block_sparse_moe.experts.routed_experts, "_rx_moves") for ly in ep_decoder_layers],
+    }
+    for g in EP_COPY_GROUPS:
+        hs = holders[g]
+        if not all(isinstance(getattr(m, a, None), torch.Tensor) for m, a in hs):
+            logger.info("[mkb-layout] no %s copy: not every EP layer has it", g)
+            continue
+        restack(g, hs, copy=True)
+    _STATS["ep_moe_offset"] = int(moe_offset)
+    _STATS["ep_layers"] = len(ep_decoder_layers)
+
+
 # --------------------------------------------------------------------- arm
-def _routed_layers(model: Any) -> list[Any]:
-    """Routed experts of every target MoE decoder layer, in layer order (the
-    drafter's layers are not MiniMaxM3DecoderLayer)."""
+def _moe_decoder_layers(model: Any) -> list[Any]:
+    """Every target MoE decoder layer, in layer order (the drafter's layers are not MiniMaxM3DecoderLayer)."""
     from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
 
-    out = []
-    for mod in model.modules():
-        if isinstance(mod, MiniMaxM3DecoderLayer) and getattr(mod, "is_moe_layer", False):
-            out.append(mod.block_sparse_moe.experts.routed_experts)
-    return out
+    return [mod for mod in model.modules()
+            if isinstance(mod, MiniMaxM3DecoderLayer) and getattr(mod, "is_moe_layer", False)]
 
 
 def _ep_refusal(routed: Any) -> str | None:
@@ -305,7 +353,8 @@ def arm(model: Any) -> None:
     target model. After every load-time weight transform, before Kernel A is
     armed (its op keys on the stacked operands) and before the profile run
     (the KV pool is sized from the HBM freed here)."""
-    routed_layers = _routed_layers(model)
+    moe_layers = _moe_decoder_layers(model)
+    routed_layers = [ly.block_sparse_moe.experts.routed_experts for ly in moe_layers]
     if not routed_layers:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMax-M3 MoE layers found")
     reasons = {}
@@ -316,8 +365,22 @@ def arm(model: Any) -> None:
     if reasons:
         # One layout for every layer (and rank): refuse rather than mix.
         raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: EP experts cannot be stacked: {reasons}")
+    from vllm_torchtpu.layers.adapter import moe_tp_dense
+
+    ka_layers = [m for m in routed_layers if moe_tp_dense.active(m)]
+    for m in ka_layers:
+        if getattr(m, "_tpd_s").dtype != torch.float32:
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: TP-dense scales are not f32")
     restack_ep(routed_layers)
+    if ka_layers:
+        restack_ka(ka_layers)
+    ep_layers = [ly for ly, m in zip(moe_layers, routed_layers) if not moe_tp_dense.active(m)]
+    if ep_layers:
+        copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))
     _prebuild_ep_ops(routed_layers)
-    total = sum(g["bytes"] for g in _STATS["groups"].values())
-    logger.warning("[mkb-layout] TPU_MINIMAX_M3_MK_BACKBONE=1: %d groups restacked (%s), %.2f GiB, %.1f s",
-                   len(_STATS["groups"]), ", ".join(_STATS["groups"]), total / 2**30, _STATS["seconds"])
+    moved = sum(g["bytes"] for g in _STATS["groups"].values() if not g["copy"])
+    copied = sum(g["bytes"] for g in _STATS["groups"].values() if g["copy"])
+    logger.warning("[mkb-layout] TPU_MINIMAX_M3_MK_BACKBONE=1: groups %s; restacked %.3f GiB, MKB-only copies "
+                   "%.3f GiB (added HBM), %.1f s, ep_moe_offset %s",
+                   {g: v["shape"] for g, v in _STATS["groups"].items()}, moved / 2**30, copied / 2**30,
+                   _STATS["seconds"], _STATS.get("ep_moe_offset"))
