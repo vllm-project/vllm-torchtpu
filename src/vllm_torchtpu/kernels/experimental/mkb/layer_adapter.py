@@ -229,3 +229,44 @@ def mkb_dbg(t, cfg):
 
 def mkb_dbg_xp(t, cfg):
     return _dbg_case(t, cfg, "mkb_dbg_xp", lambda o: mkb_layer(o, cfg, iq_round=False, debug=True))
+
+
+# ---- served sub-chains for the timing split (same operands as served_layer L1) ----
+
+def _served_sub_fn(cfg, part, o):
+    """part "attn": the served attention chain up to the o_proj partial (no Kernel A; residual += xa keeps it live).
+    part "ka_zero": the served Kernel A (+ qkvn) on a zero o_proj partial (MKB probe with every attention stage
+    removed feeds Kernel A the same zeros, so both route the same rows)."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    l = 0
+    sn = cases._scale_name(cfg, l)
+    w = lambda nm: o[f"{nm}_{l:02d}"]  # noqa: E731
+    out = {k: o[k] for k in (f"kv_{l:02d}", f"idx_{l:02d}", sn)}
+    if part == "attn":
+        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        att, out[f"kv_{l:02d}"], out[f"idx_{l:02d}"], out[sn] = cases.served_attention(
+            o["qkv"], o["cos_sin"], w("qkt"), w("kv"), w("idx"), o[sn], 2 * (cfg.first_layer % 4), meta,
+            o["hadamard"], cfg)
+        xa = cases.o_proj(att, w("wo"), w("so"))
+        out.update(qkv=o["qkv"], residual=o["residual"] + xa)
+    else:
+        kw = {nm: w(nm) for nm in cases.KA_NAMES}
+        xa = jnp.zeros(o["residual"].shape, BF16)
+        out["qkv"], out["residual"] = cases.ka_served(xa, o["residual"], kw, (w("nw2"), w("wq"), w("sq")), cfg)
+    return out
+
+
+def _sub_case(t, cfg, part):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    base = cases.served_layer(t, cfg, layers=1)
+    base.name, base.fn = f"served_{part}", functools.partial(_served_sub_fn, cfg, part)
+    base.compare = ("qkv", "residual")
+    return base
+
+
+def served_attn(t, cfg):
+    return _sub_case(t, cfg, "attn")
+
+
+def served_ka_zero(t, cfg):
+    return _sub_case(t, cfg, "ka_zero")
