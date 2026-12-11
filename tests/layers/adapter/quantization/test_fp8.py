@@ -1418,3 +1418,157 @@ class TestMoERequantizationChunks:
         monkeypatch.setattr(fp8_mod, "_REQUANT_CHUNK_BYTES", chunk_bytes)
         chunked = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
         self._same(whole, chunked)
+
+
+class TestMtpMoELayerDetection:
+    """Which MoE layers belong to an MTP draft model.
+
+    vLLM's DeepSeek-style MTP drafters (GLM-5 included) name their layers
+    `model.layers.<i>` with `i` counted from the target's num_hidden_layers
+    up, so GLM-5's drafter MoE is `model.layers.78.mlp.experts` next to the
+    target's last MoE layer `model.layers.77.mlp.experts`.
+    """
+
+    NUM_HIDDEN_LAYERS = 78
+    MTP = "model.layers.78.mlp.experts"
+    MAIN = "model.layers.77.mlp.experts"
+
+    @staticmethod
+    def _current_config(monkeypatch, num_hidden_layers):
+        from types import SimpleNamespace
+
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(num_hidden_layers=num_hidden_layers)
+            )
+        )
+        monkeypatch.setattr(fp8_mod, "get_current_vllm_config_or_none", lambda: config)
+
+    def test_layer_index_at_or_past_num_hidden_layers_is_mtp(self):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _is_mtp_moe_layer
+
+        n = self.NUM_HIDDEN_LAYERS
+        assert _is_mtp_moe_layer(self.MTP, n)
+        assert _is_mtp_moe_layer("model.layers.79.mlp.experts", n)
+        assert not _is_mtp_moe_layer(self.MAIN, n)
+        assert not _is_mtp_moe_layer("model.layers.3.mlp.experts", n)
+        assert not _is_mtp_moe_layer("model.layers.780x.mlp.experts", n)
+
+    def test_mtp_prefix_forms_match_without_num_hidden_layers(self):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _is_mtp_moe_layer
+
+        for prefix in ("mtp.layers.0.mlp.experts", "model.mtp.layers.0.mlp.experts"):
+            assert _is_mtp_moe_layer(prefix)
+            assert _is_mtp_moe_layer(prefix, self.NUM_HIDDEN_LAYERS)
+        # No vLLM config is current here: an index alone cannot tell.
+        assert not _is_mtp_moe_layer(self.MTP)
+
+    def test_num_hidden_layers_defaults_to_the_current_config(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _is_mtp_moe_layer
+
+        self._current_config(monkeypatch, self.NUM_HIDDEN_LAYERS)
+        assert _is_mtp_moe_layer(self.MTP)
+        assert not _is_mtp_moe_layer(self.MAIN)
+
+    def test_drafter_moe_keeps_fp8_under_fp4_requant(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import _mtp_moe_keeps_fp8
+
+        if not hasattr(torch, "float4_e2m1fn_x2"):
+            pytest.skip("torch.float4_e2m1fn_x2 unavailable")
+        n = self.NUM_HIDDEN_LAYERS
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP", raising=False)
+        assert _mtp_moe_keeps_fp8(self.MTP, n)
+        assert _mtp_moe_keeps_fp8("mtp.layers.0.mlp.experts", n)
+        assert not _mtp_moe_keeps_fp8(self.MAIN, n)
+        monkeypatch.setenv("VLLM_TPU_MOE_REQUANT_MTP", "1")
+        assert not _mtp_moe_keeps_fp8(self.MTP, n)
+        monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP")
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn")
+        assert not _mtp_moe_keeps_fp8(self.MTP, n)
+
+    def test_method_reads_num_hidden_layers_when_built(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            VllmFp8MoEMethodTPU,
+        )
+
+        self._current_config(monkeypatch, self.NUM_HIDDEN_LAYERS)
+        method = VllmFp8MoEMethodTPU(
+            SimpleNamespace(weight_block_size=[128, 128]),
+            SimpleNamespace(),
+            prefix=self.MTP,
+        )
+        assert method._num_hidden_layers == self.NUM_HIDDEN_LAYERS
+
+
+class TestMtpFusedEpSkip:
+    """`process_weights_after_loading` builds no fused-EP op for the MTP
+    drafter's MoE unless VLLM_TPU_MOE_REQUANT_MTP is set; target layers get
+    one. The drafter is told apart by the `num_hidden_layers` the method read
+    when it was built: no vLLM config is current while the weights load."""
+
+    EP_OP = object()
+
+    @pytest.mark.parametrize(
+        "prefix, requant_mtp, builds_op",
+        [
+            ("model.layers.78.mlp.experts", None, False),
+            ("model.layers.77.mlp.experts", None, True),
+            ("model.layers.78.mlp.experts", "1", True),
+        ],
+        ids=["drafter", "target", "drafter-requant-mtp"],
+    )
+    def test_fused_ep_op(self, monkeypatch, prefix, requant_mtp, builds_op):
+        from types import SimpleNamespace
+
+        from vllm_torchtpu.layers.adapter import fused_moe_ep, moe_routing
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v2")
+        monkeypatch.delenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE", raising=False)
+        if requant_mtp is None:
+            monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_TPU_MOE_REQUANT_MTP", requant_mtp)
+        monkeypatch.setattr(fp8_mod, "get_current_vllm_config_or_none", lambda: None)
+        monkeypatch.setattr(fp8_mod, "RoutedExperts", SimpleNamespace)
+        monkeypatch.setattr(fp8_mod, "prebuild_fused_moe_kernel", lambda **_: None)
+        monkeypatch.setattr(
+            moe_routing, "register_experts_start_buffer", lambda *_, **__: None
+        )
+        built = []
+        monkeypatch.setattr(
+            fused_moe_ep,
+            "prebuild_fused_moe_ep",
+            lambda layer, **_: built.append(layer) or self.EP_OP,
+        )
+        monkeypatch.setattr(fused_moe_ep, "register_score_bias_buffer", lambda _: None)
+
+        method = fp8_mod.VllmFp8MoEMethodTPU(
+            SimpleNamespace(weight_block_size=[128, 128]),
+            SimpleNamespace(),
+            prefix=prefix,
+        )
+        method._num_hidden_layers = 78
+        method._tpu_activation_str = "silu"
+        layer = SimpleNamespace(
+            # Already requantized: requantize_moe_layer_weights returns at once.
+            _tpu_moe_weights_requanted=("float8_e4m3fn", None, "per-channel"),
+            w13_weight=torch.zeros(1, dtype=torch.float8_e4m3fn),
+            moe_config=SimpleNamespace(
+                experts_per_token=8,
+                moe_parallel_config=SimpleNamespace(use_ep=False),
+            ),
+            renormalize=True,
+        )
+        method.process_weights_after_loading(layer)
+
+        op = getattr(method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR)
+        if builds_op:
+            assert built == [layer] and op is self.EP_OP
+        else:
+            assert built == [] and op is None
