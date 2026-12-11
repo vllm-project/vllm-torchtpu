@@ -34,11 +34,13 @@ GCE_TPU_ACCELERATOR_ENDPOINT = (
 GCE_TPU_HEADERS = {"Metadata-Flavor": "Google"}
 
 
+@functools.cache
 def get_tpu_metadata(key: str = "") -> str:
     try:
         accelerator_type_request = requests.get(
             os.path.join(GCE_TPU_ACCELERATOR_ENDPOINT, key),
             headers=GCE_TPU_HEADERS,
+            timeout=2.0,
         )
         if (
             accelerator_type_request.status_code == 200
@@ -69,8 +71,13 @@ def parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion:
     # ChipVersion's values are bare chip names ("7x", "v6e"); accelerator types
     # add a chip-count suffix and sometimes a "tpu" prefix ("tpu7x", "v6e-8").
     name = accelerator_type.strip().lower().split("-")[0].removeprefix("tpu")
-    # v5litepod and v7x are the only two that still differ after stripping.
-    name = {"v5litepod": "v5e", "v7x": "7x"}.get(name, name)
+    # These prefixes still differ from ChipVersion values after stripping.
+    name = {
+        "v5litepod": "v5e",
+        "v7x": "7x",
+        "v8i": "8i",
+        "v8t": "8t",
+    }.get(name, name)
     try:
         return pltpu.ChipVersion(name)
     except ValueError:

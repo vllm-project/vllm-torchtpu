@@ -109,6 +109,9 @@ _TPU_VMEM_BYTES_PER_TENSOR_CORE = {
     # 64 MiB per tensor core.
     "tpu7x": 67108864,
     "v7x": 67108864,
+    # TPU v8i (192 MiB/core) and TPU v8t (128 MiB/core) intentionally keep the
+    # libtpu default SparseCore offload threshold until A/B prefill, decode,
+    # and mixed benchmarks validate overriding it.
 }
 
 
@@ -125,6 +128,7 @@ def _fetch_tpu_type_from_metadata() -> str | None:
             "http://metadata.google.internal/computeMetadata/v1/"
             "instance/attributes/accelerator-type",
             headers={"Metadata-Flavor": "Google"},
+            timeout=2.0,
         )
         if resp.status_code == 200 and resp.text:
             return resp.text

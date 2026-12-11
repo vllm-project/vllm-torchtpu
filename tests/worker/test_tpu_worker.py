@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, create_autospec, patch
 import pytest
 import torch
 from functorch.compile import make_boxed_func
+from jax.experimental.pallas import tpu as pltpu
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters as dynamo_counters
 from vllm.config import ParallelConfig
@@ -33,7 +34,7 @@ from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
-from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu import patch_registry, tpu_info, tpu_vfio, utils
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -243,9 +244,14 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
             return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
         ),
         patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._validate_chip_version"
+        ) as mock_validate_chip,
         patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
     ):
         worker.init_device()
+
+    mock_validate_chip.assert_called_once_with()
 
     if expect_cleared:
         assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
@@ -1291,6 +1297,54 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
     tpu_worker._release_free_host_heap()
     assert calls == [0]
+
+
+def test_validate_chip_version_accepts_matching_device(monkeypatch):
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "v8t-16")
+    monkeypatch.setattr(
+        tpu_worker.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(chip_version=pltpu.ChipVersion.TPU_8T),
+    )
+    tpu_info.get_chip_version.cache_clear()
+    try:
+        # Matching host-resolved and device chip versions return without raising.
+        assert tpu_worker._validate_chip_version() is None
+    finally:
+        tpu_info.get_chip_version.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("accelerator_type", "actual_chip", "expected_example"),
+    [
+        # Unset type falls back to TPU_7X, mismatching a TPU_8T device.
+        (None, pltpu.ChipVersion.TPU_8T, "tpu8t-8"),
+        # Explicit wrong type also mismatches (both tpu* and v* example prefixes).
+        ("v6e-8", pltpu.ChipVersion.TPU_8T, "tpu8t-8"),
+        ("v8t-16", pltpu.ChipVersion.TPU_V6E, "v6e-8"),
+    ],
+)
+def test_validate_chip_version_rejects_mismatch_naming_accelerator_type(
+    monkeypatch, accelerator_type, actual_chip, expected_example
+):
+    if accelerator_type is None:
+        monkeypatch.delenv("TPU_ACCELERATOR_TYPE", raising=False)
+        monkeypatch.setattr(tpu_vfio, "detect_vfio_tpu_type", lambda: None)
+        monkeypatch.setattr(tpu_info, "get_tpu_metadata", lambda key="": None)
+    else:
+        monkeypatch.setenv("TPU_ACCELERATOR_TYPE", accelerator_type)
+    monkeypatch.setattr(
+        tpu_worker.pltpu,
+        "get_tpu_info",
+        lambda: SimpleNamespace(chip_version=actual_chip),
+    )
+    tpu_info.get_chip_version.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="TPU_ACCELERATOR_TYPE") as exc_info:
+            tpu_worker._validate_chip_version()
+        assert expected_example in str(exc_info.value)
+    finally:
+        tpu_info.get_chip_version.cache_clear()
 
 
 if __name__ == "__mp_main__":

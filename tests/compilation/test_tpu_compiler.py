@@ -339,6 +339,30 @@ class TestTpuCompilerCache:
 
         assert first != second
 
+    def test_tpu_hash_covers_resolved_chip_version(self):
+        from jax.experimental.pallas import tpu as pltpu
+
+        from vllm_torchtpu import tpu_info
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with (
+            patch(
+                "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+                return_value=[],
+            ),
+            patch.dict(os.environ, {"TPU_ACCELERATOR_TYPE": "v8t-16"}),
+        ):
+            with patch.object(
+                tpu_info, "get_chip_version", return_value=pltpu.ChipVersion.TPU_7X
+            ):
+                fallback_hash = compute_tpu_compilation_hash(self._config())
+            with patch.object(
+                tpu_info, "get_chip_version", return_value=pltpu.ChipVersion.TPU_8T
+            ):
+                resolved_hash = compute_tpu_compilation_hash(self._config())
+
+        assert fallback_hash != resolved_hash
+
     def test_tpu_hash_covers_compiler_versions(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
@@ -673,6 +697,43 @@ class TestTpuCompilerCache:
                 ]
             )
             assert self._sc_offload_flags() == expected
+
+    @pytest.mark.parametrize("tpu_type", ["tpu8i-8", "v8i-8", "tpu8t-16", "v8t-16"])
+    def test_env_override_sc_offload_keeps_libtpu_default_on_v8_families(
+        self, tpu_type
+    ):
+        with patch.dict(os.environ, {"TPU_ACCELERATOR_TYPE": tpu_type}, clear=True):
+            import vllm_torchtpu.env_override
+
+            importlib.reload(vllm_torchtpu.env_override)
+
+            assert self._sc_offload_flags() == []
+
+    def test_env_override_fetch_tpu_type_passes_request_timeout(self, monkeypatch):
+        import requests
+
+        import vllm_torchtpu.env_override as env_override
+
+        seen_kwargs = {}
+
+        class _Resp:
+            status_code = 200
+            text = "v8t-16"
+
+        def fake_get(url, **kwargs):
+            seen_kwargs.update(kwargs)
+            seen_kwargs["url"] = url
+            return _Resp()
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        assert env_override._fetch_tpu_type_from_metadata() == "v8t-16"
+        assert seen_kwargs["timeout"] == 2.0
+
+        def timeout_get(_url, **_kwargs):
+            raise requests.Timeout("timed out")
+
+        monkeypatch.setattr(requests, "get", timeout_get)
+        assert env_override._fetch_tpu_type_from_metadata() is None
 
     @pytest.mark.parametrize("value", ["banana", "-1"])
     def test_env_override_sc_offload_bad_value_raises(self, value):

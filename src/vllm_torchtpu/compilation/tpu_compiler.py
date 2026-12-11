@@ -571,7 +571,11 @@ def compute_tpu_compilation_hash(
     global _COMPILE_HASH_COMPUTED
     _COMPILE_HASH_COMPUTED = True
     # Deferred: tpu_info imports Pallas, which this module otherwise avoids.
-    from vllm_torchtpu.tpu_info import get_libtpu_cache_key
+    from vllm_torchtpu.tpu_info import (
+        get_chip_version,
+        get_libtpu_cache_key,
+        get_tpu_type,
+    )
 
     cache_config = vllm_config.cache_config
     scheduler_config = vllm_config.scheduler_config
@@ -582,6 +586,7 @@ def compute_tpu_compilation_hash(
         "jax": importlib_metadata.version("jax"),
         "jaxlib": importlib_metadata.version("jaxlib"),
         "libtpu": get_libtpu_cache_key(),
+        "chip_version": get_chip_version(get_tpu_type() or "").value,
         # routing_moe.py exports tokamax's routing MoE kernel into the program.
         "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},

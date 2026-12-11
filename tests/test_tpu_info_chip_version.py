@@ -40,6 +40,10 @@ def _uncached_chip_version():
         ("v6e", pltpu.ChipVersion.TPU_V6E),
         ("v6e-8", pltpu.ChipVersion.TPU_V6E),
         ("v5litepod-8", pltpu.ChipVersion.TPU_V5E),
+        ("tpu8i-8", pltpu.ChipVersion.TPU_8I),
+        ("v8i-8", pltpu.ChipVersion.TPU_8I),
+        ("tpu8t-16", pltpu.ChipVersion.TPU_8T),
+        ("v8t-16", pltpu.ChipVersion.TPU_8T),
     ],
 )
 def test_an_accelerator_type_names_its_chip(accelerator_type, chip):
@@ -47,7 +51,10 @@ def test_an_accelerator_type_names_its_chip(accelerator_type, chip):
     assert tpu_info.get_chip_version(accelerator_type) is chip
 
 
-@pytest.mark.parametrize("accelerator_type", ["tpu6e", "v6ee", "tpu7xx", "foo-8"])
+@pytest.mark.parametrize(
+    "accelerator_type",
+    ["tpu6e", "v6ee", "tpu7xx", "v7-8", "foo-8", "TPU v7", "TPU v8i", "TPU v8t"],
+)
 def test_a_type_that_names_no_chip(accelerator_type, caplog):
     # The strict lookup raises. get_chip_version takes the type for TPU7x and
     # says so.
@@ -77,3 +84,26 @@ def test_get_num_cores_per_chip_does_not_cache_the_import_time_chip(monkeypatch)
 
     monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "v6e-8")
     assert tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E
+
+
+@pytest.mark.parametrize(
+    ("tpu_type", "expected_cores"),
+    [
+        ("v5litepod-16", 1),
+        ("v5e-8", 1),
+        ("v6e-8", 1),
+        ("tpu8t-16", 1),
+        ("v8t-4", 1),
+        ("v4-8", 2),
+        ("v5p-8", 2),
+        ("tpu7x-8", 2),
+        ("v7x-16", 2),
+        ("tpu8i-8", 2),
+        ("v8i-4", 2),
+    ],
+)
+def test_get_num_cores_per_chip_resolves_generations(
+    monkeypatch, tpu_type, expected_cores
+):
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: tpu_type)
+    assert tpu_info.get_num_cores_per_chip() == expected_cores

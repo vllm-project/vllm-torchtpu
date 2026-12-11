@@ -1854,16 +1854,27 @@ def test_build_export_config_fails_when_the_tpu_generation_is_unknown(
         )
 
 
+@pytest.mark.parametrize(
+    ("accelerator_type", "expected_target"),
+    [
+        ("tpu7x-8", "7x"),
+        ("v8i-8", "8i"),
+        ("v8t-16", "8t"),
+    ],
+)
 def test_build_export_config_records_the_detected_tpu_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accelerator_type: str,
+    expected_target: str,
 ) -> None:
     from vllm_torchtpu import tpu_info
 
-    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: accelerator_type)
     cfg = universal_adapter.build_export_config_from_vllm(
         _parallel_vllm_cfg(tmp_path, 1, 1, 1)
     )
-    assert cfg.target_tpu == "7x"
+    assert cfg.target_tpu == expected_target
     # An explicit --target-tpu is kept as given, with no detection.
     monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: None)
     cfg = universal_adapter.build_export_config_from_vllm(

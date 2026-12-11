@@ -409,13 +409,23 @@ def test_page_carries_head_width_where_forward_reads_it(monkeypatch, layout, hea
     """`forward` reads `shape[2] * shape[3]` under HND and `shape[-1]`
     otherwise; pin that the page really is shaped that way.
 
-    head_size 80 separates the two: SEQ_ALONG_LANE stores it 80 wide, so
-    reading `shape[-1]` would pad q/k/v to 128 against an 80-wide cache."""
+    head_size 80 separates the two: SEQ_ALONG_LANE stores it sublane-aligned
+    (80 on 8-sublane chips, 96 on 16-sublane TPU v8t -- still < 128), so
+    reading `shape[-1]` would pad q/k/v to 128 against a narrower cache."""
     _require_tpu()
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.tpu_info import get_chip_version
+    from vllm_torchtpu.utils import align_to
+
     with _layout_env(monkeypatch, layout):
         shape = BATCHED.get_kv_cache_shape(4, 128, 2, head_size, BF16)
     if layout == "HND":
-        assert shape[2] * shape[3] == head_size
+        num_sublanes = pltpu.get_tpu_info_for_chip(get_chip_version(), 1).num_sublanes
+        expected_width = align_to(head_size, num_sublanes * shape[3])
+        assert shape[2] * shape[3] == expected_width
+        if head_size == 80:
+            assert expected_width < 128
         # page_size, which is what the naive read would have returned
         assert shape[-1] == 128
     else:
@@ -687,6 +697,18 @@ def test_default_layout_accepts_a_layout_blind_kernel_entry(nhd, monkeypatch):
     assert "kv_layout" not in bound.keywords
 
 
+def test_hnd_shape_on_tpu8t_aligns_head_dim_to_16_sublanes(hnd, monkeypatch):
+    from vllm_torchtpu.tpu_info import get_chip_version
+
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "v8t-16")
+    get_chip_version.cache_clear()
+    try:
+        assert BATCHED.get_kv_cache_shape(7, 128, 2, 96, FP8) == (7, 4, 32, 4, 128)
+        assert BATCHED.get_kv_cache_shape(7, 128, 2, 80, BF16) == (7, 4, 48, 2, 128)
+    finally:
+        get_chip_version.cache_clear()
+
+
 def _build_mixed_shared_pool(
     *,
     num_blocks: int,
@@ -744,7 +766,7 @@ def _build_mixed_shared_pool(
 @pytest.mark.parametrize("block_size", [128, 256])
 @pytest.mark.parametrize(
     "swa_heads,swa_hd,glob_heads,glob_hd",
-    [(2, 256, 1, 512), (2, 80, 1, 192), (2, 128, 2, 256)],
+    [(2, 256, 1, 512), (2, 120, 1, 256), (2, 128, 2, 256)],
 )
 def test_shared_pool_seq_along_lane_traces_kernel_without_transpose(
     monkeypatch, block_size, swa_heads, swa_hd, glob_heads, glob_hd
@@ -856,7 +878,7 @@ def test_get_shared_pool_shape_and_seq_along_lane_predicate(monkeypatch):
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "swa_heads,swa_hd,glob_heads,glob_hd",
-    [(2, 256, 1, 512), (2, 80, 1, 160), (2, 128, 2, 256)],
+    [(2, 256, 1, 512), (2, 96, 1, 192), (2, 128, 2, 256)],
 )
 def test_shared_pool_seq_along_lane_matches_separate_caches_on_tpu(
     hnd, swa_heads, swa_hd, glob_heads, glob_hd
