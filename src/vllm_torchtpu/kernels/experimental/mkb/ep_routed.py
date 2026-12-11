@@ -34,7 +34,7 @@ BF16, F32, I32 = jnp.bfloat16, jnp.float32, jnp.int32
 # gmm_decode_stream's row DMAs (lhs reads, out slabs) can reach up to a bucket past the [M, ...] array (in HBM, the
 # served call reads / writes past its buffer); in VMEM that would touch the neighbouring scratch, so the lhs / out
 # buffers carry this many extra rows (lhs zeroed).
-PAD_ROWS = 128
+PAD_ROWS = 0  # 128 did not change the T16 seed-0 one-token diff (WS5 ledger); kept as a knob
 _LANE = 128
 
 
@@ -129,7 +129,8 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
     x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
     m = x_v.shape[0]
-    x_v[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, g.h), BF16)
+    if m > rows:
+        x_v[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, g.h), BF16)
     x_v[pl.ds(0, rows), :] = x
     c2.wait()
     # 5. expert MLP (served body): gs, go, lhs, w1, s1, w2, s2, out, mask, *scratch.
