@@ -19,10 +19,13 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
+from tokamax._src.ops.experimental.routing_moe.layer import plan as moe_plan_lib
 from torch import nn
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
@@ -33,6 +36,7 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
 from vllm_torchtpu.models.qwen4_exp.layers import moe as moe_layer
+from vllm_torchtpu.routing_moe_contract import RoutingMoEQuantMethod
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -50,6 +54,35 @@ class _StubFp8Method(Fp8MoEMethod):
 
 class _StubUnsupportedMethod:
     pass
+
+
+class _StubRoutingMoEQuantMethod:
+    def __init__(
+        self,
+        *,
+        scale_ndim: int | None = 4,
+        weight_quant_dtype: str | None = "int4",
+        acc_dtype: str | None = "float32",
+    ) -> None:
+        self.carrier_enabled = False
+        self._scale_ndim = scale_ndim
+        self._weight_quant_dtype = weight_quant_dtype
+        self._acc_dtype = acc_dtype
+
+    def enable_routing_moe_weight_carrier(self) -> None:
+        self.carrier_enabled = True
+
+    @property
+    def routing_moe_scale_ndim(self) -> int | None:
+        return self._scale_ndim
+
+    @property
+    def routing_moe_weight_quant_dtype(self) -> str | None:
+        return self._weight_quant_dtype if self.carrier_enabled else None
+
+    @property
+    def routing_moe_acc_dtype(self) -> str | None:
+        return self._acc_dtype if self.carrier_enabled else None
 
 
 class _FakeGate(nn.Module):
@@ -518,6 +551,86 @@ def test_moe_block_output_reduction_branches(
         torch.testing.assert_close(out, routed_val + shared_val * 10.0)
     else:
         torch.testing.assert_close(out, routed_val + shared_val, rtol=0, atol=0)
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_moe_block_wires_routing_moe_quant_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    qm = _StubRoutingMoEQuantMethod(
+        scale_ndim=4, weight_quant_dtype="int4", acc_dtype="float32"
+    )
+    assert isinstance(qm, RoutingMoEQuantMethod)
+    _, build_calls = _make_stub_block(monkeypatch, quant_method=qm)
+    assert qm.carrier_enabled is True
+    assert len(build_calls) == 1
+    assert build_calls[0]["scale_ndim"] == 4
+    assert build_calls[0]["weight_quant_dtype"] == "int4"
+    assert build_calls[0]["acc_dtype"] == "float32"
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_resolve_weight_quant_and_acc_dtypes() -> None:
+    assert moe_adapter._resolve_weight_quant_dtype(None) is None
+    assert moe_adapter._resolve_weight_quant_dtype("int4") == jnp.dtype(jnp.int4)
+    assert moe_adapter._resolve_weight_quant_dtype("uint4") == jnp.dtype(jnp.uint4)
+    assert moe_adapter._resolve_weight_quant_dtype("float8_e4m3fn") == jnp.dtype(
+        jnp.float8_e4m3fn
+    )
+    assert moe_adapter._resolve_acc_dtype(None) is None
+    assert moe_adapter._resolve_acc_dtype("float32") == jnp.dtype(jnp.float32)
+    assert moe_adapter._resolve_acc_dtype("bfloat16") == jnp.dtype(jnp.bfloat16)
+
+    with pytest.raises(ValueError, match="weight_quant_dtype"):
+        moe_adapter._resolve_weight_quant_dtype("")
+    with pytest.raises(ValueError, match="numeric dtype"):
+        moe_adapter._resolve_weight_quant_dtype("bool")
+    with pytest.raises(ValueError, match="acc_dtype"):
+        moe_adapter._resolve_acc_dtype("int32")
+    with pytest.raises(ValueError, match="acc_dtype"):
+        moe_adapter._resolve_acc_dtype("float16")
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_merge_acc_dtype_preserves_existing_plan_fields() -> None:
+    f32 = jnp.dtype(jnp.float32)
+    bf16 = jnp.dtype(jnp.bfloat16)
+
+    assert moe_adapter._merge_acc_dtype(None, None) is None
+    assert moe_adapter._merge_acc_dtype(None, f32) == moe_plan_lib.RoutingMoEPlan(
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=f32)
+    )
+
+    existing = moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=True,
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=128),
+    )
+    merged = moe_adapter._merge_acc_dtype(existing, f32)
+    assert merged == moe_plan_lib.RoutingMoEPlan(
+        remote_scatter=True,
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=128, acc_dtype=f32),
+    )
+
+    explicit = moe_plan_lib.RoutingMoEPlan(
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(tile_m=128, acc_dtype=bf16)
+    )
+    assert moe_adapter._merge_acc_dtype(explicit, f32) == explicit
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_bitcast_weight_same_bitwidth_and_mismatch() -> None:
+    raw = jnp.array([0, 1, -1, -8, 7], dtype=jnp.int4)
+    carrier = jax.lax.bitcast_convert_type(raw, jnp.float4_e2m1fn)
+    recovered = moe_adapter._bitcast_weight(carrier, jnp.dtype(jnp.int4))
+    assert recovered.dtype == jnp.dtype(jnp.int4)
+    np.testing.assert_array_equal(np.asarray(recovered), np.asarray(raw))
+
+    w_u8 = jnp.zeros((2, 4), dtype=jnp.int8)
+    cast_fp8 = moe_adapter._bitcast_weight(w_u8, jnp.dtype(jnp.float8_e4m3fn))
+    assert cast_fp8.dtype == jnp.dtype(jnp.float8_e4m3fn)
+
+    with pytest.raises(ValueError, match="same bitwidth"):
+        moe_adapter._bitcast_weight(w_u8, jnp.dtype(jnp.int4))
 
 
 # ---------------------------------------------------------------------------
