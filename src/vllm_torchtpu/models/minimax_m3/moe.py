@@ -337,7 +337,7 @@ class MiniMaxM3MoE(nn.Module):
         if min_tokens is None:
             return False
         routed.quant_method.prebuild_shared_rs(
-            routed, armed, envs.TPU_MINIMAX_M3_SP_QRS_PARTS
+            routed, armed, envs.TPU_MINIMAX_M3_COMBINE_RS_PARTS
         )
         self._combine_rs_min_tokens = min_tokens
         return True

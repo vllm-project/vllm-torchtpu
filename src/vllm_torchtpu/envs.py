@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
     TPU_MINIMAX_M3_COMBINE_RS: bool = True
+    TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 2
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
@@ -1145,6 +1146,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/collectives/combine_reduce_scatter.py), the combine under the
     # ring's transfers, with the same bits as the two kernels.
     "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=True),
+    # Row parts the fused combine reduce-scatter interleaves per rank chunk
+    # (as TPU_MINIMAX_M3_SP_QRS_PARTS for qar_reduce_scatter alone): fewer,
+    # larger ring units than the reduce-scatter alone prefers, since each
+    # unit's step waits in the combine's program order. Same bits for every
+    # value.
+    "TPU_MINIMAX_M3_COMBINE_RS_PARTS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_COMBINE_RS_PARTS", 2
+    ),
     # "full" SP steps of at least TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS
     # tokens norm and all-gather each layer's FFN input per row piece of the
     # token shard (the FFN's entry work, e.g. the router, starts on a piece as
