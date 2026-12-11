@@ -716,7 +716,7 @@ def _kernel(
     row_split: int = 1,
     tiles_per_head: int = 0,
     precision: frozenset = frozenset(),
-    pair: bool | int = False,  # True or 2: two tiles a body; 4: four (`_pair_loop`)
+    pair: bool | int = False,  # True or N: up to N tiles a body (`_pair_loop`)
     table_rows=None,
     carry_full_width: bool = False,
     sorted_sets: bool = False,
@@ -2059,7 +2059,7 @@ def _pair_loop(
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
-    last 2 together when `n_par` leaves 2 over), their softmax in one
+    last 2-6 together when `n_par` leaves them over), their softmax in one
     straight-line body at the widest tile's step width, so their dependency
     chains (MXU push / pop, reductions, exp) interleave
     instead of running back to back (one 8-token tile's body is latency
@@ -2266,7 +2266,9 @@ def _pair_loop(
         ]
         count = functools.reduce(jnp.maximum, [g.count for g in gs])
         block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(pl.multiple_of(n_par * i * block_q, n * block_q), n * block_q)
+        rows = pl.ds(
+            pl.multiple_of(n_par * i * block_q, math.gcd(n, n_par) * block_q), n * block_q
+        )
 
         def store():
             if sorted_sets:  # each tile stored its own rows
@@ -2311,7 +2313,7 @@ def _pair_loop(
     @pl.when(paired)
     def _pairs():
         jax.lax.fori_loop(0, sets, n_at_a_time, 0)
-        if rest:  # the step's last 2 tiles (`_attention_call` keeps n_par 4)
+        if rest:  # the step's last 2-6 tiles (`_attention_call` keeps `rest` even)
             run_set(lo + n_par * sets, rest, sets)
 
     @pl.when(jnp.logical_not(paired))
@@ -2475,13 +2477,14 @@ def _attention_call(
     k16 = k16_levers() if fp4 else frozenset()
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
     # `pair` (decode, streamed): tiles per body (sets of them a grid step,
-    # the last 2 tiles of an even step one more set; halved for odd steps or
-    # fewer tiles); that many running groups + as many in flight.
+    # the last 2-6 tiles of an even step one more set): the most, up to
+    # `pair`, an even step holds (2 for odd steps); that many running groups
+    # + as many in flight.
     pair = (2 if pair is True else int(pair)) if (
         not cache_size and not transposed and row_split == 1
     ) else 0
-    while pair > 2 and (tiles_per_step % 2 or tiles_per_step < pair):
-        pair //= 2
+    if pair > 2:
+        pair = 2 if tiles_per_step % 2 else max(2, min(pair, tiles_per_step) // 2 * 2)
     if pair:
         ring = 2 * pair
     # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
@@ -3659,7 +3662,7 @@ def decode_opt() -> dict:
     ``widths=<w/w/...>`` the step widths below the full group (default
     `msa_dcp.DECODE_STEP_WIDTHS`, also with ``pps``); ``pps=<n>`` pages per
     group; ``pair``: every decode call (`_chunked_call`, any batch) runs its
-    one-group tiles `_DECODE_TILES_PER_BODY` at a time (`_pair_loop`);
+    one-group tiles up to `_DECODE_TILES_PER_BODY` at a time (`_pair_loop`);
     ``rows`` (with ``pair``): paired calls of fewer than
     `_PAIR_TABLE_MIN_TOKENS` tokens keep the page table out of SMEM and copy
     each group's table rows into an SMEM ring, as streamed unpaired calls do
@@ -3845,10 +3848,15 @@ _DECODE_MAX_TOKENS = 512
 # Decode calls of at least this many rows read q from HBM (`_attention_call`
 # `q_in_hbm`).
 _Q_IN_HBM_MIN_TOKENS = 128
-# `pair` decode calls run their one-group tiles this many at a time
-# (`_pair_loop`): four 8-token tiles' dependency chains interleave in one
-# body (bench: -2..-8% against two at a time, at 32..512 tokens).
-_DECODE_TILES_PER_BODY = 4
+# `pair` decode calls run their one-group tiles up to this many at a time
+# (`_pair_loop`): the tiles' dependency chains interleave in one body, whose
+# serial chain a set pays once (kernel bench at DCP 8, against four a body:
+# six at 48 tokens -5.5%, eight at 64..448 -2.8..-8.9%; four against two
+# -2..-8%). Calls of more than `_DECODE_WIDE_BODY_MAX_TOKENS` tokens keep
+# `_DECODE_TILES_PER_BODY_LARGE` (eight a body: +13.3% at 480 tokens).
+_DECODE_TILES_PER_BODY = 8
+_DECODE_TILES_PER_BODY_LARGE = 4
+_DECODE_WIDE_BODY_MAX_TOKENS = 448
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
 # the whole table instead of streaming its rows: the prefetch's fixed cost
 # (~4 us for a 256 KiB table) is below the rows' per-group cost from 128
@@ -3994,12 +4002,17 @@ def _chunked_call(
         )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS
+        per_body = (
+            _DECODE_TILES_PER_BODY
+            if num_tokens <= _DECODE_WIDE_BODY_MAX_TOKENS
+            else _DECODE_TILES_PER_BODY_LARGE
+        )
         _proof(
             DECODE_OPT_ENV,
-            f"MSA decode tiles run {_DECODE_TILES_PER_BODY} at a time"
+            f"MSA decode tiles run up to {per_body} at a time"
             + (", table rows streamed" if rows else ""),
         )
-        call = functools.partial(call, pair=_DECODE_TILES_PER_BODY, pair_rows=rows)
+        call = functools.partial(call, pair=per_body, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         table_rows = None
