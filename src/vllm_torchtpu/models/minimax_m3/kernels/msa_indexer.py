@@ -355,7 +355,7 @@ class DecodeOpt(NamedTuple):
     one_class: bool = False
     # With `defer`: the output in VMEM memory space, written in place, rather
     # than a resident pipelined block (two buffers and a copy-out at the
-    # end), so `defer` holds at every decode output size.
+    # end), so `defer` holds up to `_VMEM_OUT_MAX_BYTES` of output.
     vmem_out: bool = False
 
 
@@ -611,6 +611,9 @@ _TRANSPOSED_MAX_ROWS = 64
 # the page ring + 16 MiB (~42 MiB here, of tpu7x's 64 MiB per core). The
 # DCP4 two-head buckets' 12-13 MB outputs measured slower resident on tpu7x.
 _DEFER_MAX_OUT_BYTES = 10 << 20
+# `DecodeOpt.vmem_out` keeps `defer` up to this output: one copy, in place
+# (DCP 8 decode buckets of up to 512 tokens: f32[<= 4608, 1024], <= 18.9 MB).
+_VMEM_OUT_MAX_BYTES = 24 << 20
 
 # TPU_MINIMAX_M3_INDEXER_DECODE_TIGHT (read from os.environ when traced; empty
 # = off, the served graph unchanged): "+"- or ","-separated items
@@ -2321,10 +2324,8 @@ def _class_scores(
                 or dopt.quad
                 or dopt.tail
                 or dopt.token_scores
-                or (
-                    not dopt.vmem_out
-                    and out_shape.shape[0] * out_shape.shape[1] * 4 > decode_tight().defer_bytes
-                )
+                or out_shape.shape[0] * out_shape.shape[1] * 4
+                > (_VMEM_OUT_MAX_BYTES if dopt.vmem_out else decode_tight().defer_bytes)
             ):
                 dopt = dopt._replace(defer=False)
         # K20 levers on the unpaired prefill tiles (default DecodeOpt there).
