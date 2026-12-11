@@ -472,7 +472,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         dbg_shapes = [jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
             ((hl, t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16),
             ((t + g.q_pad, d), F32), ((t, g.pages_per_seq), F32), ((t, hl * d), BF16), ((t, h), BF16))]
-    return pl.pallas_call(
+    call = pl.pallas_call(
         parent, **extra,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=n_smem, grid=(1,), in_specs=[anyspec] * n_any,
@@ -485,3 +485,14 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                                              disable_bounds_checks=True),
         name=f"mkb_layers_{'attn' if attn else 'ka' if moe is None else 'ep'}-l{nl}-t{t}",
     )
+    if interpret:
+        return call
+    # The caches are written through (no input_output_aliases): pin them to HBM, or XLA, seeing read-only operands,
+    # may prefetch a small one into VMEM and the writes land in that copy (c32_layer.hbm_caches).
+    base = n_smem + len(SHARED)
+    caches = {base + li * len(per_names) + per_names.index(n) for li in range(nl) for n in ("kv", "idx", "sc")}
+
+    def pinned(*args):
+        return call(*[pltpu.with_memory_space_constraint(a, pltpu.HBM) if i in caches else a
+                      for i, a in enumerate(args)])
+    return pinned
