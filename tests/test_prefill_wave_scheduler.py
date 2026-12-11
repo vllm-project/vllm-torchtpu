@@ -14,6 +14,7 @@
 """PrefillWaveScheduler tests on a real AsyncScheduler, through schedule()."""
 
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
@@ -30,7 +31,10 @@ from vllm.config import (
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    register_all_kvcache_specs,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -69,7 +73,7 @@ def _build_real_scheduler(
     pipeline_parallel_size: int = 1,
     speculative_config: SpeculativeConfig | None = None,
     async_scheduling: bool = True,
-    policy: str = "fcfs",
+    policy: Literal["fcfs", "priority"] = "fcfs",
 ):
     cache_kwargs = dict(
         block_size=BLOCK_SIZE,
@@ -120,7 +124,6 @@ def _build_real_scheduler(
                     shapes=((4, 4),),
                     dtypes=(torch.float16,),
                     block_size=BLOCK_SIZE,
-                    mamba_type="mamba2",
                     mamba_cache_mode="align",
                     num_prefill_checkpoint_blocks=1,
                     prefill_checkpoint_alignment=BLOCK_SIZE,
@@ -298,6 +301,7 @@ def test_mamba_align_mode_does_not_mutate_checkpoints_during_wave_probe(
     assert set(out.num_scheduled_tokens) == {"r0"}
     assert [r.request_id for r in scheduler.waiting] == ["r1"]
     mamba_mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
+    assert isinstance(mamba_mgr, MambaManager)
     assert "r1" not in mamba_mgr._checkpoints
 
 
@@ -429,7 +433,7 @@ def test_straggler_unlock_with_zero_admissible_does_not_relock(shared_model_conf
     # admissible == 0 even with only r0 running.
     for rid in ("r1", "r2", "r3"):
         scheduler.finish_requests(rid, RequestStatus.FINISHED_ABORTED)
-    scheduler.waiting.clear()
+    scheduler.waiting.remove_requests(list(scheduler.waiting))
     scheduler.add_request(
         _make_real_request("w_huge", 16, hasher, max_tokens=240, seed=11)
     )
