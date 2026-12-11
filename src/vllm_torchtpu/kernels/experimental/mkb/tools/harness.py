@@ -119,6 +119,19 @@ class Pool:
                 y = jnp.stack([x.reshape(n, -1, *x.shape[1:]) for x in xs], axis=1)  # [n, L, s0, ...]
                 return y.reshape(-1, *y.shape[2:])
             arr = jax.jit(stk, out_shardings=sh)(*parts)
+        elif o.derive:
+            fn, srcs = o.derive
+            parts = [self.get(case, x) for x in srcs]
+            n = case.cfg.n
+
+            def der(*xs):
+                if not o.sharded:
+                    return fn(*xs)
+                per = [x.reshape(n, -1, *x.shape[1:]) for x in xs]  # [n, per-rank block...]
+                y = jax.vmap(fn)(*per)
+                return y.reshape(-1, *y.shape[2:])
+            arr = jax.jit(der, out_shardings=sh)(*parts)
+            assert arr.shape == shp and arr.dtype == jnp.dtype(o.dtype), (o.name, arr.shape, shp, arr.dtype)
         elif isinstance(o.init, np.ndarray):
             v = o.init
             if o.sharded:  # one rank's block for every rank, or [n, *shape]

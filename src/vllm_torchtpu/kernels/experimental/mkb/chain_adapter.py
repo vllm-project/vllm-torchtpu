@@ -46,7 +46,7 @@ def served_chain(t, cfg):
 
 
 @functools.lru_cache(maxsize=None)
-def _layer_jit(cfg, row0, interpret):
+def _layer_jit(cfg, row0, interpret, stack=()):
     """jit(one MKB layer at static scale row0): (smem, shared, per, stacked, meta) pytrees -> (qkv, residual)."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
 
@@ -72,15 +72,16 @@ def _layer_jit(cfg, row0, interpret):
                             oproj_at=getattr(cfg, "oproj_at", "entry"))
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
         call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
-                              interpret=interpret, me=me)
+                              interpret=interpret, me=me, stack=stack, stack_offset={n: 0 for n in stack})
+        per_n, stk_n = ly.operand_groups(None, stack)
         q2, r2 = call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
-                      *[per[n] for n in ly.PER_LAYER], *[stacked[n] for n in ly.STACKED])
+                      *[per[n] for n in per_n], *[stacked[n] for n in stk_n])
         return q2, r2
 
     return jax.jit(f)
 
 
-def mkb_chain_fn(ops, cfg):
+def mkb_chain_fn(ops, cfg, stack=()):
     """Per rank: the served_layer (L = cfg.layers) operands with stacked gate_w / tw / ts -> its outputs."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     nl = cfg.layers
@@ -106,25 +107,33 @@ def mkb_chain_fn(ops, cfg):
     smem = dict(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), wpl["tables"]), work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
                 nwork=plan.nwork, col=plan.col, sp=plan.sp)
     shared = dict(cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table, words=plan.words,
-                  pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1), s_table=_s_table(interpret))
+                  pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1),
+                  s_table=ops["s_table"] if "s_table" in ops else _s_table(interpret))
     # Static geometry rides as the shapes of dummy arrays (jit-cache friendly; DCE'd).
     jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=wpl["pages"], slots=wpl["slots"], hadamard=ops["hadamard"],
                  q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32))
     stacked = dict(tw=ops["tw"], ts=ops["ts"])
+    stacked.update({nm: ops[nm] for nm in stack})
     out = {}
     for l in range(nl):
         lid = cfg.first_layer + l
         sn = cases._scale_name(cfg, l)
         w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731,B023
-        per = dict(qk_tab=w("qkt").astype(F32), kv=w("kv"), idx=w("idx"), sc=ops[sn], o_w=w("wo"),
-                   o_s=w("so").reshape(1, h).astype(F32), norm_w=w("norm_w").reshape(1, h).astype(F32),
-                   bias=w("bias").reshape(1, -1).astype(F32), s1=w("sh_s1").reshape(1, -1).astype(F32),
-                   s2=w("sh_s2").reshape(1, h).astype(F32), w1=w("sh_w1"), w2=w("sh_w2"),
-                   nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"), sq=w("sq").reshape(1, -1).astype(F32),
-                   gate_w=w("gate_w"))
+        if f"o_s_{l:02d}" in ops or "o_s" in ops:  # load-time operands from the pool (precast)
+            per = {nm: ops[f"{nm}_{l:02d}"] for nm in PRECAST if f"{nm}_{l:02d}" in ops}
+            per.update(qk_tab=w("qkt"), kv=w("kv"), idx=w("idx"), sc=ops[sn], wq=w("wq"), gate_w=w("gate_w"))
+            per.update({nm: w(src) for nm, src in (("o_w", "wo"), ("w1", "sh_w1"), ("w2", "sh_w2"))
+                        if nm not in stack})
+        else:
+            per = dict(qk_tab=w("qkt").astype(F32), kv=w("kv"), idx=w("idx"), sc=ops[sn], o_w=w("wo"),
+                       o_s=w("so").reshape(1, h).astype(F32), norm_w=w("norm_w").reshape(1, h).astype(F32),
+                       bias=w("bias").reshape(1, -1).astype(F32), s1=w("sh_s1").reshape(1, -1).astype(F32),
+                       s2=w("sh_s2").reshape(1, h).astype(F32), w1=w("sh_w1"), w2=w("sh_w2"),
+                       nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"), sq=w("sq").reshape(1, -1).astype(F32),
+                       gate_w=w("gate_w"))
         sm = dict(smem, l0=jnp.full((1,), l, I32))
-        qkv, res = _layer_jit(cfg, 2 * (lid % 4), bool(interpret))(sm, dict(shared, qkv=qkv, res=res), per,
-                                                                   stacked, jmeta)
+        qkv, res = _layer_jit(cfg, 2 * (lid % 4), bool(interpret), stack)(sm, dict(shared, qkv=qkv, res=res), per,
+                                                                          stacked, jmeta)
     caches = {k: ops[k] for k in ops if k.startswith(("kv_", "idx_", "scale_"))}
     qkv, res, caches = lax.optimization_barrier((qkv, res, caches))
     out.update(caches)
@@ -149,3 +158,60 @@ def mkb_chain(t, cfg):
     base.name = "mkb_chain"
     base.fn = functools.partial(mkb_chain_fn, cfg=cfg)
     return base
+
+
+# ---- load-time operands (the real model casts / reshapes these once at load, builds s_table once) ----
+
+# per-layer layer operand name -> (served source name, per-rank shape fn, f32 cast)
+PRECAST = ("o_s", "norm_w", "bias", "s1", "s2", "nw2", "sq")
+_PRECAST_SRC = dict(o_s="so", norm_w="norm_w", bias="bias", s1="sh_s1", s2="sh_s2", nw2="nw2", sq="sq")
+_STACK_SRC = dict(o_w="wo", w1="sh_w1", w2="sh_w2", o_s="so", s1="sh_s1", s2="sh_s2")
+
+
+def _row_f32(x):
+    return x.reshape(1, -1).astype(F32)
+
+
+def precast_operands(base, cfg, stack=()):
+    """base.operands with the per-layer small XLA-side casts replaced by pool-built [1, X] f32 operands (and the
+    `stack` subset of layer.STACKABLE as [L, ...] stacks of the same per-layer arrays), plus s_table built once on
+    the device (numpy init: never computed inside a jit). The originals they replace are dropped."""
+    import numpy as np
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    nl = cfg.layers
+    by = {o.name: o for o in base.operands}
+    drop, add = set(), []
+    for nm in PRECAST:
+        for l in range(nl):
+            src = by[f"{_PRECAST_SRC[nm]}_{l:02d}"]
+            drop.add(src.name)
+            if nm in stack:
+                continue
+            add.append(cases.Operand(f"{nm}_{l:02d}", (1, src.shape[0]), F32, src.sharded,
+                                     derive=(_row_f32, (src,))))
+    for nm in stack:
+        srcs = tuple(by[f"{_STACK_SRC[nm]}_{l:02d}"] for l in range(nl))
+        drop.update(x.name for x in srcs)
+        s0 = srcs[0]
+        if nm in ("o_s", "s1", "s2"):  # [L, X] f32 vector stacks
+            fn = lambda *xs: jnp.stack([x.astype(F32) for x in xs])  # noqa: E731
+            add.append(cases.Operand(nm, (nl, s0.shape[0]), F32, s0.sharded, derive=(fn, srcs), stacked=True))
+        else:  # weight stacks [L, ...]
+            add.append(cases.Operand(nm, (nl, *s0.shape), s0.dtype, s0.sharded, stack=srcs, weight=True,
+                                     stacked=True))
+    tbl = np.asarray(oproj_stage.scale_table(), np.float32)  # eager, on the default (serving) device
+    add.append(cases.Operand("s_table", tbl.shape, F32, False, tbl))
+    return [o for o in base.operands if o.name not in drop] + add
+
+
+def mkb_chain_pc(t, cfg, stack=()):
+    """mkb_chain with the load-time operands (precast_operands); `stack` as layers_call(stack=)."""
+    base = mkb_chain(t, cfg)
+    base.operands = precast_operands(base, cfg, stack)
+    base.name = "mkb_chain_pc" + ("_stk" if stack else "")
+    base.fn = functools.partial(mkb_chain_fn, cfg=cfg, stack=tuple(stack))
+    return base
+
+
+mkb_chain_pc_stk = functools.partial(mkb_chain_pc, stack=("o_w", "o_s", "w1", "w2", "s1", "s2"))

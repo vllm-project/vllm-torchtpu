@@ -120,6 +120,8 @@ class Operand:
     weight: bool = False
     stacked: bool = False
     stack: tuple = ()
+    derive: tuple = ()      # (fn, src Operands): per-rank fn(*srcs) built by the pool outside the timed program
+                            # (load-time transforms: casts / reshapes / stacks of the same per-layer arrays)
 
 
 @dataclasses.dataclass

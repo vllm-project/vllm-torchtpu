@@ -135,11 +135,15 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0, glue_
     shared = dict(qkv=qkv, res=res, cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table,
                   words=plan.words, pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1),
                   s_table=_s_table(interpret))
-    per = dict(qk_tab=w("qkt").astype(F32), kv=kv, idx=idx, sc=sc, o_w=w("wo"), o_s=w("so").reshape(1, h).astype(F32),
-               norm_w=w("norm_w").reshape(1, h).astype(F32), bias=w("bias").reshape(1, -1).astype(F32),
-               s1=w("sh_s1").reshape(1, -1).astype(F32), s2=w("sh_s2").reshape(1, h).astype(F32),
-               w1=w("sh_w1"), w2=w("sh_w2"), nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"),
-               sq=w("sq").reshape(1, -1).astype(F32), gate_w=w("gate_w"))
+    def small(nm, src):  # the load-time [1, X] f32 operand when the case provides it (precast), else cast here
+        key = f"{nm}_{l:02d}"
+        return ops[key] if key in ops else w(src).reshape(1, -1).astype(F32)
+    per = dict(qk_tab=w("qkt").astype(F32), kv=kv, idx=idx, sc=sc, o_w=w("wo"), o_s=small("o_s", "so"),
+               norm_w=small("norm_w", "norm_w"), bias=small("bias", "bias"), s1=small("s1", "sh_s1"),
+               s2=small("s2", "sh_s2"), w1=w("sh_w1"), w2=w("sh_w2"), nw2=small("nw2", "nw2"), wq=w("wq"),
+               sq=small("sq", "sq"), gate_w=w("gate_w"))
+    if "s_table" in ops:  # built once at load
+        shared["s_table"] = ops["s_table"]
     stacked = dict(tw=w("tw")[None], ts=w("ts")[None])
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
@@ -443,4 +447,14 @@ def mkb_glue(t, cfg):
     base = cases.served_layer(t, cfg, layers=1)
     base.name, base.fn = "mkb_glue", lambda o: mkb_layer(o, cfg, glue_only=True)
     base.compare = ("qkv", "residual")
+    return base
+
+
+def mkb_layer_pc(t, cfg):
+    """Case factory: mkb_layer with the load-time operands (chain_adapter.precast_operands, L = 1)."""
+    from vllm_torchtpu.kernels.experimental.mkb import chain_adapter
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    base = cases.served_layer(t, cfg, layers=1)
+    base.operands = chain_adapter.precast_operands(base, cfg)
+    base.name, base.fn = "mkb_layer_pc", lambda o: mkb_layer(o, cfg)
     return base
