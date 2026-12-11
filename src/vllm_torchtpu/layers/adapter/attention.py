@@ -46,6 +46,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_schema import parse_section
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -215,6 +216,175 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
     VllmKVCacheLayout.LBHNC: batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
     VllmKVCacheLayout.BLHNC: batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
 }
+
+# The --additional-config section that pins a KV-transfer engine's batched-RPA
+# kernel page (see kv_transfer_kernel_page).
+KV_TRANSFER_SECTION = "tpu_kv_transfer"
+
+
+@dataclasses.dataclass(frozen=True)
+class KvTransferSettings:
+    """The ``tpu_kv_transfer`` section, parsed by
+    ``additional_config_schema.parse_section``."""
+
+    kernel_page_tokens: int | None = None
+    """The batched-RPA kernel page of the engine's seq-along-lane KV cache;
+    None keeps vLLM's choice (see ``kv_transfer_kernel_page``)."""
+
+    def __post_init__(self) -> None:
+        if self.kernel_page_tokens is not None and self.kernel_page_tokens <= 0:
+            raise ValueError(
+                f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens'] "
+                f"must be positive, got {self.kernel_page_tokens}"
+            )
+
+
+def kv_transfer_page_option(vllm_config: VllmConfig) -> int | None:
+    """``additional_config["tpu_kv_transfer"]["kernel_page_tokens"]``, or None
+    when unset. A malformed section raises ValueError."""
+    section = cast("dict[str, Any]", vllm_config.additional_config).get(
+        KV_TRANSFER_SECTION
+    )
+    settings = parse_section(
+        section, KvTransferSettings, section=KV_TRANSFER_SECTION, kind="KV transfer"
+    )
+    return settings.kernel_page_tokens
+
+
+def kv_transfer_kernel_page(vllm_config: VllmConfig) -> int | None:
+    """The kernel page ``tpu_kv_transfer`` pins for this engine's batched-RPA
+    seq-along-lane cache, or None to keep vLLM's choice.
+
+    In the seq-along-lane layout the tokens of one kernel page lie on the
+    lane axis of the cache, so the page is part of the bytes a prefill and a
+    decode engine exchange: the Raiden transfer lowers its byte spans per
+    kernel page, and its layout fingerprint pins the page
+    (``fa_kernel_page_tokens``), so a pair whose pages differ is refused.
+    vLLM picks the largest supported page that divides an engine's block, so
+    two engines whose blocks differ (for Qwen3.5-397B-A17B, 2304 tokens at a
+    TP1 prefill and 640 at a TP8 decode) page differently unless both set the
+    same page.
+
+    The section applies to an engine with a KV transfer config, whatever its
+    role: vLLM's MultiConnector gives each child connector a copy of the
+    engine config carrying that child's own role (``kv_both`` for an
+    offloading connector inside a prefill engine), and the child must resolve
+    the page the runner allocated. The head-along-sublane layout keeps vLLM's
+    choice: its pages are not part of the transferred bytes.
+    """
+    if vllm_config.kv_transfer_config is None:
+        return None
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if _kv_transfer_page_unused_reason(vllm_config, layout) is not None:
+        return None
+    return kv_transfer_page_option(vllm_config)
+
+
+def _kv_transfer_page_unused_reason(
+    vllm_config: VllmConfig, layout: VllmKVCacheLayout
+) -> str | None:
+    """Why this engine keeps vLLM's kernel page whatever ``tpu_kv_transfer``
+    sets, or None when the section's page applies (see
+    ``kv_transfer_kernel_page``)."""
+    if vllm_config.kv_transfer_config is None:
+        return "the engine has no kv_transfer_config"
+    if (
+        KV_LAYOUT_BY_VLLM_LAYOUT.get(layout)
+        is not batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+    ):
+        return (
+            f"the {layout.name} KV cache layout is not seq-along-lane, so its "
+            "pages are not part of the transferred bytes"
+        )
+    return None
+
+
+def _batched_rpa_kernel_pages(
+    layout: VllmKVCacheLayout, pcp_size: int
+) -> list[int | MultipleOf]:
+    """The kernel pages the batched-RPA kernel runs for a KV cache in
+    ``layout`` on an engine with ``pcp_size`` prefill context parallel ranks:
+    PCP streaming of the seq-along-lane LBHNC cache runs pages up to 4096
+    tokens."""
+    if layout is VllmKVCacheLayout.LBHNC and pcp_size > 1:
+        return [128, 256, 512, 1024, 2048, 4096]
+    return [128, 256]
+
+
+def check_kv_transfer_page(
+    vllm_config: VllmConfig,
+    layout: VllmKVCacheLayout,
+    backend: type[AttentionBackend] | None = None,
+) -> None:
+    """Startup check of the ``tpu_kv_transfer`` section for an engine whose
+    KV cache layout resolved to ``layout`` and whose attention backend is
+    ``backend`` (None: not checked). A malformed section raises ValueError,
+    and so does a page the engine applies but cannot run, so the engine stops
+    before its workers load the model: a page outside its batched-RPA kernel
+    page list, and on an engine with prefill context parallelism a page that
+    ``cp_kv_cache_interleave_size`` does not divide or, on a prefill
+    (``kv_producer``) engine, a page other than that interleave size. A page
+    the engine will not apply is logged once. Only the batched-RPA backend
+    (``--attention-backend CUSTOM``) pages by the setting."""
+    page = kv_transfer_page_option(vllm_config)
+    if page is None:
+        return
+    if (
+        vllm_config.kv_transfer_config is not None
+        and backend is not None
+        and not issubclass(backend, PallasBatchedRPAAttentionBackend)
+    ):
+        reason: str | None = (
+            f"the {backend.__name__} attention backend does not page by it; "
+            "only --attention-backend CUSTOM does"
+        )
+    else:
+        reason = _kv_transfer_page_unused_reason(vllm_config, layout)
+    if reason is not None:
+        logger.warning_once(
+            "additional_config[%r]['kernel_page_tokens']=%d is ignored: %s; "
+            "vLLM picks this engine's kernel page.",
+            KV_TRANSFER_SECTION,
+            page,
+            reason,
+        )
+        return
+    parallel = vllm_config.parallel_config
+    pcp_size = parallel.prefill_context_parallel_size
+    setting = f"additional_config[{KV_TRANSFER_SECTION!r}]['kernel_page_tokens']"
+    supported = _batched_rpa_kernel_pages(layout, pcp_size)
+    if page not in supported:
+        raise ValueError(
+            f"{setting}={page} is not a batched-RPA kernel page of this engine; "
+            f"supported pages: {supported}."
+        )
+    if pcp_size == 1:
+        return
+    # The PCP streaming kernel needs a page that the interleave size divides
+    # (pcp_streaming_rpa/wrapper.py), and a PCP producer's seq-on-lane Raiden
+    # transfer needs the page equal to it (seq_on_lane.lower_fa_spans_sol).
+    interleave = parallel.cp_kv_cache_interleave_size
+    if interleave <= 0:
+        raise ValueError(
+            f"cp_kv_cache_interleave_size must be positive, got {interleave}; "
+            f"the PCP streaming kernel needs a page ({setting}={page}) that the "
+            "interleave size divides."
+        )
+    if page % interleave:
+        raise ValueError(
+            f"{setting}={page} is not a multiple of cp_kv_cache_interleave_size="
+            f"{interleave}; the PCP streaming kernel needs a page that the "
+            "interleave size divides."
+        )
+    transfer = vllm_config.kv_transfer_config
+    producer = transfer is not None and transfer.kv_role == "kv_producer"
+    if producer and page != interleave:
+        raise ValueError(
+            f"{setting}={page} differs from cp_kv_cache_interleave_size="
+            f"{interleave}; the seq-on-lane Raiden transfer of a prefill "
+            "(kv_producer) engine with prefill context parallelism needs the "
+            "page equal to the interleave size."
+        )
 
 
 def get_tpu_min_page_size(vllm_config: VllmConfig) -> int:
@@ -922,14 +1092,16 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: KVCacheSpec | None = None,
     ) -> list[int | MultipleOf]:
-        if (
-            get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
-            is VllmKVCacheLayout.LBHNC
-            and get_current_vllm_config().parallel_config.prefill_context_parallel_size
-            > 1
-        ):
-            return [128, 256, 512, 1024, 2048, 4096]
-        return [128, 256]
+        vllm_config = get_current_vllm_config()
+        page = kv_transfer_kernel_page(vllm_config)
+        if page is not None:
+            # check_kv_transfer_page refused at startup a page this engine's
+            # kernel does not run.
+            return [page]
+        return _batched_rpa_kernel_pages(
+            vllm_config.cache_config.get_resolved_kv_cache_layout(),
+            vllm_config.parallel_config.prefill_context_parallel_size,
+        )
 
 
 class PallasAttentionBackendImpl(AttentionImpl):

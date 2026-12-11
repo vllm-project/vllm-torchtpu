@@ -174,6 +174,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
 
+### KV-transfer kernel page
+
+`--additional-config '{"tpu_kv_transfer": {"kernel_page_tokens": 128}}'` (unset by default, which keeps vLLM's choice) pins the batched-RPA attention kernel page of an engine with a KV transfer config, `--attention-backend CUSTOM` and the seq-along-lane KV cache layout (`VLLM_KV_CACHE_LAYOUT=HND`); any other engine logs a warning and keeps vLLM's page. The Raiden layout fingerprint carries the page (`fa_kernel_page_tokens`), so the prefill and decode engines of a pair must run the same page, or every transfer is refused with "Layout fingerprint mismatch". A malformed section, or a page the engine cannot run, fails at startup. The page rules and the block-size round-up are in [Disaggregated Serving](../user_guide/disaggregated_serving.md), after Step 2.
+
 ---
 
 ## 6. Profiling & Developer Debugging
