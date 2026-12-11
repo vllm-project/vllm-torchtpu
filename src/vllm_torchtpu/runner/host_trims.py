@@ -35,14 +35,15 @@ default, and are a documented trade-off:
 * ``switch_interval_us``: ``sys.setswitchinterval`` in microseconds instead of
   Python's 5 ms, so a background thread (output, connector or submit thread)
   cannot hold the GIL for long while the step loop waits on it;
-* ``gc_freeze``: after :data:`GC_FREEZE_AFTER_STEPS` steps, ``gc.collect()``
-  and ``gc.freeze()``, and the gen-0 threshold raised to
-  :data:`GC_FREEZE_GEN0_THRESHOLD`, so cyclic GC runs rarely in the decode
-  loop. Objects created later are collected less often.
+* ``gc_gen0_threshold``: Python's generation-0 garbage-collection threshold
+  instead of its default, so cyclic GC runs rarely in the decode loop.
+  Objects created after warm-up are collected less often.
 
-The worker applies them from ``execute_model``, so they apply in the
-worker's process only: when the workers run in their own processes (TP > 1),
-the engine-core process keeps Python's defaults.
+The worker applies them once, after warm-up (:func:`after_warm_up`, which
+``TPUWorker.compile_or_warm_up_model`` calls right after vLLM's
+``freeze_gc_heap()``), so they apply in the worker's process only: when the
+workers run in their own processes (TP > 1), the engine-core process keeps
+Python's defaults.
 """
 
 from __future__ import annotations
@@ -61,16 +62,10 @@ logger = init_logger(__name__)
 CONN_STATS_EVERY_ON = 16
 """KV connector stats are polled every this many decode steps under the rule."""
 
-GC_FREEZE_AFTER_STEPS = 500
-GC_FREEZE_GEN0_THRESHOLD = 50000
-
-# Set by configure(); all off until a runner applies the rule.
+# Set by configure(); off until a runner applies the rule.
 ENABLED = False
 """Whether the batch-1 rule holds for this process's engine."""
 CONN_STATS_EVERY = 1
-SWITCH_US = 0
-GC_FREEZE = False
-STEP_HOOK = False
 
 
 def rule(vllm_config: Any) -> bool:
@@ -85,65 +80,43 @@ def rule(vllm_config: Any) -> bool:
 
 
 def configure(vllm_config: Any) -> None:
-    """Apply the batch-1 rule and the process-wide ``tpu_runner`` settings to
-    this process. Called when the runner is built, before any step runs."""
-    global ENABLED, CONN_STATS_EVERY, SWITCH_US, GC_FREEZE
-    global STEP_HOOK
+    """Apply the batch-1 rule to this process. Called when the runner is
+    built, before any step runs."""
+    global ENABLED, CONN_STATS_EVERY
     enabled = rule(vllm_config)
-    options = runner_options.get(vllm_config)
     ENABLED = enabled
     CONN_STATS_EVERY = CONN_STATS_EVERY_ON if enabled else 1
     fast_forward_context.set_enabled(enabled)
     utils.cache_dp_size(enabled)
-    SWITCH_US = options.switch_interval_us
-    GC_FREEZE = options.gc_freeze
-    STEP_HOOK = bool(SWITCH_US > 0 or GC_FREEZE)
-    _hook.update(n=0, applied=False)
     logger.info(
-        "Batch-1 host trims: %s (max_num_seqs=%s); tpu_runner.switch_interval_us=%d "
-        "gc_freeze=%s",
+        "Batch-1 host trims: %s (max_num_seqs=%s)",
         "on" if enabled else "off",
         vllm_config.scheduler_config.max_num_seqs,
-        SWITCH_US,
-        GC_FREEZE,
     )
 
 
-_DEFAULT_GC_THRESH = gc.get_threshold()
-_hook = {"n": 0, "applied": False, "frozen": False}
-
-
-def _apply() -> None:
-    if SWITCH_US > 0:
-        sys.setswitchinterval(SWITCH_US / 1e6)
-    if GC_FREEZE and _hook["frozen"]:
-        gc.set_threshold(
-            GC_FREEZE_GEN0_THRESHOLD, _DEFAULT_GC_THRESH[1], _DEFAULT_GC_THRESH[2]
-        )
-
-
-def on_step() -> None:
-    """Per-step hook of the process-wide settings; only acts when one is set."""
-    _hook["n"] += 1
-    if GC_FREEZE and not _hook["frozen"] and _hook["n"] >= GC_FREEZE_AFTER_STEPS:
-        gc.collect()
-        gc.freeze()
-        _hook["frozen"] = True
-        _hook["applied"] = False  # re-apply the threshold below
+def apply_process_settings(vllm_config: Any) -> None:
+    """Apply the process-wide ``tpu_runner`` settings to this process, and
+    nothing else: ``switch_interval_us`` and ``gc_gen0_threshold``, each left
+    at Python's own value when 0."""
+    options = runner_options.get(vllm_config)
+    if options.switch_interval_us > 0:
+        sys.setswitchinterval(options.switch_interval_us / 1e6)
+    if options.gc_gen0_threshold > 0:
+        _, gen1, gen2 = gc.get_threshold()
+        gc.set_threshold(options.gc_gen0_threshold, gen1, gen2)
+    if options.switch_interval_us > 0 or options.gc_gen0_threshold > 0:
         logger.info(
-            "tpu_runner.gc_freeze: froze %d objects after %d steps; gen-0 threshold %d",
-            gc.get_freeze_count(),
-            _hook["n"],
-            GC_FREEZE_GEN0_THRESHOLD,
+            "tpu_runner process settings: switch_interval_us=%d "
+            "gc_gen0_threshold=%d (pid %d)",
+            options.switch_interval_us,
+            options.gc_gen0_threshold,
+            os.getpid(),
         )
-    if not _hook["applied"]:
-        _hook["applied"] = True
-        _apply()
-        if _hook["n"] < 3:
-            logger.info(
-                "tpu_runner process settings: switch_interval_us=%d gc_freeze=%s "
-                "(pid %d)",
-                SWITCH_US,
-                GC_FREEZE,
-                os.getpid(),
-            )
+
+
+def after_warm_up(vllm_config: Any) -> None:
+    """The worker's call once warm-up is done, right after vLLM's
+    ``freeze_gc_heap()`` (``TPUWorker.compile_or_warm_up_model``): applies
+    the process-wide settings."""
+    apply_process_settings(vllm_config)

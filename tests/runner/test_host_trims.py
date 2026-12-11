@@ -113,41 +113,40 @@ def test_conn_stats_polled_when_runner_timings_pending(monkeypatch):
 # --- process-wide tpu_runner settings ------------------------------------------
 
 
-def test_switch_interval_applied_from_the_first_step(monkeypatch):
-    orig = sys.getswitchinterval()
-    monkeypatch.setattr(host_trims, "SWITCH_US", 200)
-    monkeypatch.setattr(host_trims, "GC_FREEZE", False)
-    monkeypatch.setattr(
-        host_trims, "_hook", {"n": 0, "applied": False, "frozen": False}
-    )
-    try:
-        host_trims.on_step()
-        assert abs(sys.getswitchinterval() - 200e-6) < 1e-9
-        host_trims.on_step()
-        assert abs(sys.getswitchinterval() - 200e-6) < 1e-9
-    finally:
-        sys.setswitchinterval(orig)
+@pytest.fixture
+def restore_process_settings():
+    interval, threshold = sys.getswitchinterval(), gc.get_threshold()
+    yield
+    sys.setswitchinterval(interval)
+    gc.set_threshold(*threshold)
 
 
-def test_gc_freeze_after_n_steps(monkeypatch):
-    orig = gc.get_threshold()
-    monkeypatch.setattr(host_trims, "SWITCH_US", 0)
-    monkeypatch.setattr(host_trims, "GC_FREEZE", True)
-    monkeypatch.setattr(host_trims, "GC_FREEZE_AFTER_STEPS", 3)
-    monkeypatch.setattr(host_trims, "GC_FREEZE_GEN0_THRESHOLD", 12345)
-    monkeypatch.setattr(
-        host_trims, "_hook", {"n": 0, "applied": False, "frozen": False}
+def test_process_settings_default_to_pythons(restore_process_settings):
+    interval, threshold = sys.getswitchinterval(), gc.get_threshold()
+    host_trims.apply_process_settings(_config(1))
+    assert sys.getswitchinterval() == interval
+    assert gc.get_threshold() == threshold
+
+
+def test_process_settings_come_from_the_tpu_runner_section(
+    restore_process_settings,
+):
+    gen1, gen2 = gc.get_threshold()[1:]
+    host_trims.apply_process_settings(
+        _config(4, runner={"switch_interval_us": 200, "gc_gen0_threshold": 12345})
     )
-    try:
-        host_trims.on_step()
-        host_trims.on_step()
-        assert gc.get_threshold()[0] == orig[0] and not host_trims._hook["frozen"]
-        host_trims.on_step()
-        assert host_trims._hook["frozen"] and gc.get_threshold()[0] == 12345
-        assert gc.get_freeze_count() > 0
-    finally:
-        gc.unfreeze()
-        gc.set_threshold(*orig)
+    assert abs(sys.getswitchinterval() - 200e-6) < 1e-9
+    # Only generation 0's threshold changes.
+    assert gc.get_threshold() == (12345, gen1, gen2)
+
+
+def test_after_warm_up_applies_the_process_settings(
+    restore_process_settings, restore_trims
+):
+    # The settings do not depend on the batch-1 rule.
+    host_trims.configure(_config(4))
+    host_trims.after_warm_up(_config(4, runner={"gc_gen0_threshold": 23456}))
+    assert gc.get_threshold()[0] == 23456
 
 
 def test_dp_size_cache(monkeypatch):
@@ -283,24 +282,16 @@ def test_the_rule_keeps_every_guard_check(monkeypatch, restore_trims):
         torch._dynamo.reset()
 
 
-def test_process_settings_come_from_the_tpu_runner_section(restore_trims):
-    host_trims.configure(_config(1))
-    assert host_trims.SWITCH_US == 0 and not host_trims.GC_FREEZE
-    assert not host_trims.STEP_HOOK
-    host_trims.configure(_config(4, runner={"switch_interval_us": 200}))
-    assert host_trims.SWITCH_US == 200 and host_trims.STEP_HOOK
-    assert not host_trims.ENABLED  # the settings do not depend on the rule
-    host_trims.configure(_config(4, runner={"gc_freeze": True}))
-    assert host_trims.GC_FREEZE and host_trims.STEP_HOOK
-
-
 @pytest.mark.parametrize(
     "raw, match",
     [
         ({"switch_interval_us": 200.0}, "must be a int"),
         ({"switch_interval_us": True}, "must be a int"),
         ({"switch_interval_us": -1}, ">= 0"),
-        ({"gc_freeze": 1}, "must be a bool"),
+        ({"gc_gen0_threshold": True}, "must be a int"),
+        ({"gc_gen0_threshold": 1.0}, "must be a int"),
+        ({"gc_gen0_threshold": -1}, ">= 0"),
+        ({"gc_freeze": True}, "unknown keys"),
     ],
 )
 def test_process_settings_parse_strictly(raw, match):

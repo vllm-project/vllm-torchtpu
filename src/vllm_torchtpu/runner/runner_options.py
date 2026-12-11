@@ -41,12 +41,14 @@ class RunnerOptions:
     per-stage event records, which cost about 0.4-0.5 ms per decode step at
     batch 1-2 under P/D."""
 
-    gc_freeze: bool = False
-    """After 500 steps, run ``gc.collect()`` and ``gc.freeze()`` and raise the
-    gen-0 collection threshold to 50000, so Python's cyclic GC runs rarely in
-    the decode loop (``runner.host_trims``). A trade-off for small-batch
-    decode, off by default: it applies to every thread of the process, and
-    objects created after the freeze are collected less often."""
+    gc_gen0_threshold: int = 0
+    """Python's generation-0 garbage-collection threshold
+    (``gc.set_threshold``), set in each worker after warm-up, right after
+    vLLM's ``freeze_gc_heap()`` has frozen the warmed heap, so the cyclic GC
+    runs rarely in the decode loop (``runner.host_trims``). 0 keeps Python's
+    default. A trade-off for small-batch decode, off by default: it applies
+    to every thread of the process, and objects created after warm-up are
+    collected less often."""
 
     switch_interval_us: int = 0
     """Python's thread switch interval (``sys.setswitchinterval``) in
@@ -59,11 +61,12 @@ class RunnerOptions:
     def __post_init__(self) -> None:
         # Here, not in parse(): get() builds the options through
         # config_section without calling parse().
-        if self.switch_interval_us < 0:
-            raise ValueError(
-                f"additional_config.{SECTION}.switch_interval_us must be >= 0, "
-                f"got {self.switch_interval_us}"
-            )
+        for name in ("gc_gen0_threshold", "switch_interval_us"):
+            value = getattr(self, name)
+            if value < 0:
+                raise ValueError(
+                    f"additional_config.{SECTION}.{name} must be >= 0, got {value}"
+                )
 
 
 def parse(raw: Any) -> RunnerOptions:

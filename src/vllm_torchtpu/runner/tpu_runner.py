@@ -1520,7 +1520,8 @@ class TPUModelRunner(GPUModelRunner):
         )
         logger.info("Runner stage timing: %s", "on" if stage_timing else "off")
         self._stage_timing = RunnerStageTiming(profiler_rank, enabled=stage_timing)
-        # The batch-1 host trims and the process-wide tpu_runner settings.
+        # The batch-1 host trims (the worker applies the process-wide
+        # tpu_runner settings after warm-up).
         host_trims.configure(self.vllm_config)
         # Steps since the KV connector's stats were last polled under the
         # batch-1 rule (`get_finished_kv_transfers`).
@@ -5157,8 +5158,6 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
-        if host_trims.STEP_HOOK:
-            host_trims.on_step()
         if self._adaptive_verification is not None:
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.

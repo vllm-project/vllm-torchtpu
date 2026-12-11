@@ -539,7 +539,8 @@ class TestTpuPlatform:
     @pytest.mark.parametrize(
         "section,match",
         [
-            ({"gc_freeze": 1}, "must be a bool"),
+            ({"gc_gen0_threshold": True}, "must be a int"),
+            ({"gc_gen0_threshold": -1}, "must be >= 0"),
             ({"switch_interval_us": -1}, "must be >= 0"),
             ({"stage_timing": "off"}, "must be a bool"),
             ({"gc": True}, "unknown keys"),
