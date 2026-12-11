@@ -356,10 +356,12 @@ def test_no_model_names_in_core_and_adapter():
                     )
     assert checked >= 40
 
-    # Library code (`src/vllm_torchtpu/`) must never reference frozen artifacts.
+    # Library code (`src/vllm_torchtpu/`) and `test_verify_model.py` must never
+    # reference `frozen_utils`, `MK_FROZEN_QWEN35_DIR`, or `frozen_qwen35`.
     forbidden_frozen = ("frozen_utils", "mk_frozen_qwen35_dir", "frozen_qwen35")
     src_files = sorted(pkg_root.parents[1].rglob("*.py"))
-    for path in src_files:
+    verify_test = pkg_root.parents[3] / "tests/megakernel/core/test_verify_model.py"
+    for path in [*src_files, verify_test]:
         rel = path.as_posix()
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             low = line.lower()

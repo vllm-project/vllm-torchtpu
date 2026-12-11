@@ -43,9 +43,11 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         profile,
         profiles,
         reference,
+        runtime,
         schedule,
         spec,
         validate,
+        verify,
         weights,
     )
     from .cache import (
@@ -185,8 +187,14 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         VLLMAlias,
         WeightDecl,
     )
-    from .verify_metrics import ToleranceSpec, VerificationReport
-    from .verify_module import ModuleOracle, verify_module
+    from .verify import (
+        ModuleOracle,
+        ToleranceSpec,
+        VerificationReport,
+        auto_model,
+        verify_model,
+        verify_module,
+    )
     from .weights import (
         ArrayOps,
         JaxArrayOps,
@@ -235,9 +243,11 @@ _SUBMODULES = frozenset(
         "profile",
         "profiles",
         "reference",
+        "runtime",
         "schedule",
         "spec",
         "validate",
+        "verify",
         "weights",
     }
 )
@@ -372,10 +382,12 @@ _LAZY: dict[str, str] = {
     "random_hf_weights": ".weights",
     "random_inputs": ".weights",
     "random_logical_inputs": ".weights",
-    "ModuleOracle": ".verify_module",
-    "ToleranceSpec": ".verify_metrics",
-    "VerificationReport": ".verify_metrics",
-    "verify_module": ".verify_module",
+    "ModuleOracle": ".verify",
+    "ToleranceSpec": ".verify",
+    "VerificationReport": ".verify",
+    "auto_model": ".verify",
+    "verify_model": ".verify",
+    "verify_module": ".verify",
 }
 
 __all__ = [
@@ -454,6 +466,7 @@ __all__ = [
     "WeightDecl",
     "WeightSource",
     "allocate_test_layout",
+    "auto_model",
     "build",
     "cache",
     "cache_exec",
@@ -525,6 +538,7 @@ __all__ = [
     "register_model",
     "register_profile",
     "round_up",
+    "runtime",
     "scatter_pool_states",
     "schedule",
     "should_fuse_pool_io",
@@ -534,6 +548,8 @@ __all__ = [
     "stream",
     "unfold",
     "validate",
+    "verify",
+    "verify_model",
     "verify_module",
     "vmem",
     "weights",
@@ -558,10 +574,11 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__) | _SUBMODULES)
 
 
-# `verify_module` names both a submodule and the exported verifier function.
+# `verify_module` names both a submodule and the function `verify` exports.
 # The import system binds a loaded submodule on its package, which would
-# shadow the lazily resolved function; keep the name bound to the function
-# (the submodule stays importable through `sys.modules`).
+# shadow the lazily resolved function; the name stays the function, as with
+# the eager `from .verify import verify_module` (the submodule stays importable
+# through `sys.modules`).
 _FUNCTION_NAMED_SUBMODULES = frozenset({"verify_module"})
 
 
