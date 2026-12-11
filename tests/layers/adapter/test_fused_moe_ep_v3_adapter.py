@@ -245,6 +245,7 @@ def _layer(slots, primaries=None, hidden=128, inter=256):
         num_expert_group=None,
         topk_group=None,
         routed_scaling_factor=1.0,
+        apply_router_weight_on_input=False,
         moe_config=SimpleNamespace(
             experts_per_token=2,
             is_sequence_parallel=False,
@@ -401,12 +402,20 @@ def test_the_batch_floor_counts_one_scheduler_batch_per_dp_rank(
         dict(scoring_func="sqrtsoftplus"),
         dict(e_score_correction_bias=torch.zeros(4 * EP)),
         dict(routed_scaling_factor=2.5),
+        dict(apply_router_weight_on_input=True),
     ],
-    ids=["sigmoid", "sqrtsoftplus", "correction_bias", "routed_scaling"],
+    ids=[
+        "sigmoid",
+        "sqrtsoftplus",
+        "correction_bias",
+        "routed_scaling",
+        "router_weight_on_input",
+    ],
 )
 def test_routing_the_v3_router_cannot_compute_is_refused(armed, routing):
     """The v2 bridge's admission takes these (the v2 kernel has operands for
-    them); the v3 router is a plain softmax with no bias or scale."""
+    them); the v3 router is a plain softmax with no bias or scale, and the
+    kernel weights each expert's output, not its input."""
     layer = _layer(slots=4)
     for name, value in routing.items():
         setattr(layer, name, value)

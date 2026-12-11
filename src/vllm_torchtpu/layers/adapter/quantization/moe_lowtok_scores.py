@@ -250,29 +250,11 @@ def _unsupported_reason(layer: RoutedExperts, activation: str) -> str | None:
 def _routing_unsupported_reason(layer: RoutedExperts) -> str | None:
     """Why the in-kernel router would not reproduce this layer's routing."""
     layer = cast("TpuRoutedExperts", layer)
-    if layer.custom_routing_function is not None:
-        return "the layer supplies a custom_routing_function"
-    if layer.scoring_func != "softmax":
-        return f"scoring_func {layer.scoring_func!r} is not softmax"
-    if not layer.renormalize:
-        return "renormalize=False"
-    if layer.e_score_correction_bias is not None:
-        return "e_score_correction_bias is not applied in the kernel"
-    # vLLM's router requires both group sizes when grouped top-k is on.
-    if (
-        layer.use_grouped_topk
-        and cast("int", layer.num_expert_group) > 1
-        and cast("int", layer.topk_group) < cast("int", layer.num_expert_group)
-    ):
-        return "grouped top-k is not implemented in the kernel"
-    if getattr(layer, "hash_indices_table", None) is not None:
-        return "hash routing is not implemented in the kernel"
-    if layer.routed_scaling_factor != 1.0:
-        return f"routed_scaling_factor {layer.routed_scaling_factor}"
-    if layer.apply_router_weight_on_input:
-        return "apply_router_weight_on_input"
-    if moe_routing._SIMULATION_STRATEGY is not None:
-        return "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set"
+    reason = moe_routing.plain_softmax_topk_unsupported(
+        layer, renormalize=layer.renormalize
+    )
+    if reason is not None:
+        return reason
     # Either option makes the FP8 method claim the DP/PCP exchange
     # (supports_internal_mk), so vLLM skips its all-gather and the router
     # input stays rank-local; only the grouped path's pipelined_fused_moe_gmm
