@@ -24,12 +24,14 @@ reuses step 0's selection.
 """
 
 import dataclasses
+import sys
 
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
 from dcp2_harness import (
+    DEFAULT_TOL,
     ON_TPU,
     D,
     Tolerance,
@@ -90,6 +92,22 @@ ATT = dict(
 # Gated bf16 against the float64 oracle: two bf16 roundings (out, gated) and
 # the pair combine's f32 sums.
 TOL = Tolerance(max_ulp=3.0)
+# The production kernels on TPU attend with bf16 operands: against the float64
+# oracle each (row, head) vector is held to this error over its largest
+# element; against the replicated kernels to the harness's 2 ulps.
+ROW_REL_TPU = 0.02
+PRECISION = {"row_rel": None}
+
+
+@pytest.fixture(autouse=True)
+def kernel_precision(request):
+    params = getattr(request.node, "callspec", None)
+    production = (
+        params is not None and params.params.get("partial_kernels") == "production"
+    )
+    PRECISION["row_rel"] = ROW_REL_TPU if ON_TPU and production else None
+    yield
+    PRECISION["row_rel"] = None
 
 
 def _encode_pairs(values):
@@ -352,9 +370,10 @@ class Oracle:
     band: list  # per row: groups within the tie band of the boundary
     gated: np.ndarray  # [rank][n, H, DH] float64
     live: np.ndarray  # [n] rows with a key
+    rep: list | None = None  # the replicated step's gated output per rank
 
 
-def oracle(step: Step, full_after, rows, lengths, req):
+def oracle(step: Step, full_after, rows, lengths, req, rep=None):
     """Float64 selection and gated attention of ``rows`` (token rows of the
     step) over the replicated pool after the step."""
     s = step.shared
@@ -433,12 +452,28 @@ def oracle(step: Step, full_after, rows, lengths, req):
             p /= p.sum(1, keepdims=True)
             out[i] = (p @ v) * (1 / (1 + np.exp(-gate[i])))
         gated.append(out)
-    return Oracle(groups, band, np.asarray(gated), keep & (tokens >= 0).any(1))
+    return Oracle(groups, band, np.asarray(gated), keep & (tokens >= 0).any(1), rep)
 
 
-def check(orc: Oracle, got, selected, lengths, rows_checked=None, what="draft"):
+def _check_row_rel(got, want, live, bound, what):
+    got = np.asarray(got, np.float64)
+    assert not np.isnan(got).any(), f"{what}: NaN"
+    assert np.all(got[~live] == 0), f"{what}: rows with no key anywhere must be 0"
+    scale = np.maximum(np.abs(want).max(-1), 1e-30)
+    err = (np.abs(got - want).max(-1) / scale)[live]
+    worst = float(err.max(initial=0))
+    assert worst <= bound, f"{what}: row/head error {worst:.4g} over its max > {bound}"
+
+
+def check(
+    orc: Oracle, got, selected, lengths, rows_checked=None, what="draft", rep="oracle"
+):
     """Selection (per row, as a group set modulo the tie band) and gated
-    output of every rank against the oracle."""
+    output of every rank against the oracle; with ``rep`` (the replicated
+    step's gated output per rank, by default the oracle's) also against that
+    at the harness's bar."""
+    if isinstance(rep, str):
+        rep = orc.rep
     selected = np.asarray(selected)
     lengths = np.asarray(lengths)
     idx = range(len(orc.groups)) if rows_checked is None else rows_checked
@@ -450,14 +485,22 @@ def check(orc: Oracle, got, selected, lengths, rows_checked=None, what="draft"):
             f"{what} row {i}: groups off the oracle {sorted(diff)[:8]}"
         )
     rows = np.asarray(list(idx))
+    live = np.repeat(orc.live[rows][:, None], H, 1)
     for r in range(D):
-        check_gated(
-            np.asarray(got[r], np.float32)[rows],
-            orc.gated[r][rows],
-            np.repeat(orc.live[rows][:, None], H, 1),
-            tol=TOL,
-            what=f"{what} rank {r}",
-        )
+        mine = np.asarray(got[r], np.float32)[rows]
+        if PRECISION["row_rel"] is None:
+            check_gated(
+                mine, orc.gated[r][rows], live, tol=TOL, what=f"{what} rank {r}"
+            )
+        else:
+            _check_row_rel(
+                mine, orc.gated[r][rows], live, PRECISION["row_rel"], f"{what} rank {r}"
+            )
+        if rep is not None:
+            want = np.asarray(rep[r], np.float32).reshape(-1, H, DH)[rows]
+            check_gated(
+                mine, want, live, tol=DEFAULT_TOL, what=f"{what} rank {r} vs replicated"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -575,17 +618,25 @@ def _finish(step, att, rows):
 
 
 def replicated(step: Step, rows=None):
-    """The replicated draft step's pool after it (the oracle's cache)."""
-    args = _args(
-        step.qgate[0],
-        step.shared,
-        from_raw(step.full),
-        step.meta,
-        step.layout.full_table,
-    )
-    if rows is None:
-        return raw(pooled_qsa.pooled_qsa_step(*args, **OPTS)[0])
-    return raw(pooled_qsa.pooled_qsa_rows_step(*args, rows, **OPTS)[0])
+    """The replicated draft step: its pool after the step (the oracle's
+    cache) and each rank's gated output."""
+    outs = []
+    for r in range(D):
+        args = _args(
+            step.qgate[r],
+            step.shared,
+            from_raw(step.full),
+            step.meta,
+            step.layout.full_table,
+        )
+        if rows is None:
+            res = pooled_qsa.pooled_qsa_step(*args, **OPTS)
+        else:
+            res = pooled_qsa.pooled_qsa_rows_step(*args, rows, **OPTS)
+        if r == 0:
+            pool = raw(res[0])
+        outs.append(res[1])
+    return pool, outs
 
 
 def _requests_of(starts, rows):
@@ -620,10 +671,14 @@ def test_draft_step0_rows_match_the_oracle(stand_in, case):
     step = make(3, **cfg)
     rows = _last_rows(step.starts)
     (pools, got, selected), lengths = run_rows(step, rows)
-    full_after = replicated(step, rows)
+    full_after, rep_outs = replicated(step, rows)
     req = _requests_of(step.starts, rows)
     check(
-        oracle(step, full_after, rows, lengths, req), got, selected, lengths, what=case
+        oracle(step, full_after, rows, lengths, req, rep=rep_outs),
+        got,
+        selected,
+        lengths,
+        what=case,
     )
 
 
@@ -632,9 +687,9 @@ def test_draft_loop_step_64_one_row_requests_match_the_oracle(stand_in):
     step = make(5, **cfg)
     (pools, got, selected), lengths = run_all(step)
     rows = jnp.arange(64, dtype=jnp.int32)
-    full_after = replicated(step)
+    full_after, rep_outs = replicated(step)
     req = np.arange(64)
-    orc = oracle(step, full_after, rows, lengths[:64], req)
+    orc = oracle(step, full_after, rows, lengths[:64], req, rep=rep_outs)
     # Slots 32..63, past one union call's 32 requests, first and on their own.
     check(
         orc, got, selected, lengths[:64], rows_checked=range(32, 64), what="loop 32..63"
@@ -647,10 +702,10 @@ def test_draft_rows_past_the_request_slots_are_picked(stand_in):
     last = np.asarray(_last_rows(step.starts))
     rows = jnp.asarray(np.concatenate([last, [-1, 2, -1]]).astype(np.int32))
     (pools, got, selected), lengths = run_all(step, rows)
-    full_after = replicated(step, rows)
+    full_after, rep_outs = replicated(step, rows)
     req = _requests_of(step.starts, rows)
     check(
-        oracle(step, full_after, rows, lengths, req),
+        oracle(step, full_after, rows, lengths, req, rep=rep_outs),
         got,
         selected,
         lengths,
@@ -664,7 +719,7 @@ def _two_steps(seed=11, drop_writes=False):
     step0 = make(seed, **cfg, alloc_extra=4)
     rows = _last_rows(step0.starts)
     (pools, _, sel0), lengths0 = run_rows(step0, rows)
-    full0 = replicated(step0, rows)
+    full0, _ = replicated(step0, rows)
     if drop_writes:
         pools = [np.array(p, copy=True) for p in pools]
         for r in range(D):
@@ -674,9 +729,11 @@ def _two_steps(seed=11, drop_writes=False):
             ]
     step1 = next_step(step0, pools, full0, seed + 1, contexts + 4)
     (pools1, got1, sel1), lengths1 = run_all(step1)
-    full1 = replicated(step1)
+    full1, rep1 = replicated(step1)
     req = np.arange(64)
-    orc1 = oracle(step1, full1, jnp.arange(64, dtype=jnp.int32), lengths1[:64], req)
+    orc1 = oracle(
+        step1, full1, jnp.arange(64, dtype=jnp.int32), lengths1[:64], req, rep1
+    )
     return step0, full0, pools, sel0, lengths0, orc1, got1, sel1, lengths1
 
 
@@ -717,12 +774,12 @@ def test_controls_fail(stand_in, monkeypatch):
         check(orc1, got1, reused, lengths1[:64], what="step 0 reused")
     step = make(5, **_sixty_four(2, 1))
     rows = jnp.arange(64, dtype=jnp.int32)
-    full_after = replicated(step)
+    full_after, rep_outs = replicated(step)
     real_merge = pooled_qsa.compressed_dcp_blocks
 
     def judged(name):
         (_, got, selected), lengths = run_all(step)
-        orc = oracle(step, full_after, rows, lengths[:64], np.arange(64))
+        orc = oracle(step, full_after, rows, lengths[:64], np.arange(64), rep=rep_outs)
         with pytest.raises(AssertionError):
             check(orc, got, selected, lengths[:64], what=name)
 
@@ -758,7 +815,7 @@ def test_controls_fail(stand_in, monkeypatch):
         )
 
     (_, got, selected), lengths = run_all(step, attend=union_like)
-    orc = oracle(step, full_after, rows, lengths[:64], np.arange(64))
+    orc = oracle(step, full_after, rows, lengths[:64], np.arange(64), rep=rep_outs)
     check(orc, got, selected, lengths[:64], rows_checked=range(32), what="union 0..31")
     with pytest.raises(AssertionError):
         check(
@@ -798,10 +855,20 @@ UNION_ENV = {
 
 
 @pytest.mark.skipif(not ON_TPU, reason="the union route runs on TPU only")
-def test_union_route_misses_one_row_requests_past_its_coverage(stand_in, monkeypatch):
-    """Under the served union settings the target's attend step (union) on a
-    loop step of 64 one-row requests leaves requests 32..63 off the oracle,
-    while the draft's attend step matches it on all 64."""
+def test_union_route_misses_one_row_requests_past_its_coverage(
+    stand_in, monkeypatch, request
+):
+    """Under the served union settings and the served budget (2048 tokens, the
+    union kernel's), the target's attend step (union) on a loop step of 64
+    one-row requests leaves requests 32..63 off the oracle, while the draft's
+    attend step matches it on all 64. Production kernels only (the reference
+    route does not take the union settings' call form)."""
+    if request.node.callspec.params.get("partial_kernels") != "production":
+        pytest.skip("the union route is a production kernel")
+    topk = 2048
+    monkeypatch.setattr(sys.modules[__name__], "K", topk // RATIO)
+    monkeypatch.setattr(sys.modules[__name__], "OPTS", dict(OPTS, token_topk=topk))
+    monkeypatch.setattr(sys.modules[__name__], "ATT", dict(ATT, token_topk=topk))
     for k, v in UNION_ENV.items():
         monkeypatch.setenv(k, v)
     calls = []
@@ -814,10 +881,10 @@ def test_union_route_misses_one_row_requests_past_its_coverage(stand_in, monkeyp
     monkeypatch.setattr(qsa_rpa, "union_decode_attention", counted)
     step = make(5, **_sixty_four(2, 1))
     rows = jnp.arange(64, dtype=jnp.int32)
-    full_after = replicated(step)
+    full_after, rep_outs = replicated(step)
     (_, got, selected), lengths = run_all(step)
     assert not calls, "the draft's attend took the union route"
-    orc = oracle(step, full_after, rows, lengths[:64], np.arange(64))
+    orc = oracle(step, full_after, rows, lengths[:64], np.arange(64), rep=rep_outs)
     check(orc, got, selected, lengths[:64], what="draft, union settings")
     (_, got_u, selected_u), lengths_u = run_all(
         step, attend=pooled_qsa.pooled_qsa_compressed_dcp_attend_step
@@ -830,6 +897,7 @@ def test_union_route_misses_one_row_requests_past_its_coverage(stand_in, monkeyp
         lengths_u[:64],
         rows_checked=range(32),
         what="union 0..31",
+        rep=None,
     )
     with pytest.raises(AssertionError):
         check(
@@ -839,4 +907,5 @@ def test_union_route_misses_one_row_requests_past_its_coverage(stand_in, monkeyp
             lengths_u[:64],
             rows_checked=range(32, 64),
             what="union 32..63",
+            rep=None,
         )
