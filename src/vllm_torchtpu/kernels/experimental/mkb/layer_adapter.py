@@ -152,7 +152,7 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     return out
 
 
-def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False):
+def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False):
     """Per rank: the served_ep_layer operands -> its outputs through one mkb.layer call with moe=EpMoe (WS5).
     negctl: the EP expert slots rolled by one in the stack (another expert's weights) -> outputs must differ."""
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer
@@ -192,7 +192,7 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False):
                         oproj_at=getattr(cfg, "oproj_at", "entry"))
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
-                          interpret=interpret, me=me, moe=moe)
+                          interpret=interpret, me=me, moe=moe, debug=debug)
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
     smem = dict(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), wpl["tables"]),
                 work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
@@ -211,10 +211,12 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False):
     per_n, stk_n = ly.operand_groups(moe)
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
-    q2, r2 = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED], *[per[n] for n in per_n],
-                  *[stacked[n] for n in stk_n])
+    q2, r2, *dbg = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED], *[per[n] for n in per_n],
+                        *[stacked[n] for n in stk_n])
     q2, r2, kv, idx, sc = lax.optimization_barrier((q2, r2, kv, idx, sc))
-    return {"qkv": q2, "residual": r2, f"kv_{l:02d}": kv, f"idx_{l:02d}": idx, sn: sc}
+    out = {"qkv": q2, "residual": r2, f"kv_{l:02d}": kv, f"idx_{l:02d}": idx, sn: sc}
+    out.update(zip(ly.DEBUG_OUTPUTS, dbg))
+    return out
 
 
 mkb_ep_layer_negctl = functools.partial(mkb_ep_layer, negctl=True)
@@ -338,3 +340,35 @@ def served_attn(t, cfg):
 
 def served_ka_zero(t, cfg):
     return _sub_case(t, cfg, "ka_zero")
+
+# ---- EP bitwise localization (WS5): served_ep_layer vs mkb_ep_layer with the stage intermediates ----
+
+def _served_ep_dbg_fn(cfg, o):
+    """cases.served_ep_layer with the stage intermediates (served attention chain as _served_dbg_fn, then ep_moe)."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    o2 = dict(o)
+    for nm in cases.KA_NAMES:  # _served_dbg_fn's KA tail is replaced below; give it placeholders it will not use
+        o2.setdefault(f"{nm}_00", None)
+    orig = cases.ka_served
+    cases.ka_served = lambda xa, res, kw, nxt, c: cases.ep_served(
+        xa, res, {nm: o[f"{nm}_00"] for nm in cases.EP_NAMES}, nxt, c)
+    try:
+        return _served_dbg_fn(cfg, o2)
+    finally:
+        cases.ka_served = orig
+
+
+def _ep_dbg_case(t, cfg, name, fn):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    base = cases.served_ep_layer(t, cfg)
+    base.name, base.fn = name, lambda o: _valid_scores(o, fn(o))
+    base.compare = tuple(base.compare) + ("qkv", "residual") + ly.DEBUG_OUTPUTS + ("scores_valid", "scores_ncols")
+    return base
+
+
+def served_ep_dbg(t, cfg):
+    return _ep_dbg_case(t, cfg, "served_ep_dbg", functools.partial(_served_ep_dbg_fn, cfg))
+
+
+def mkb_ep_dbg(t, cfg):
+    return _ep_dbg_case(t, cfg, "mkb_ep_dbg", lambda o: mkb_ep_layer(o, cfg, debug=True))
