@@ -208,14 +208,19 @@ def test_unlisted_site_is_rejected():
         direct_dispatch.site("prefill_forward", mode="1")(_compiled(_scaled))
 
 
-def test_site_registered_with_grad_enabled_stays_on_dynamo():
+def test_grad_enabled_calls_stay_on_dynamo():
     direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
     x = torch.ones(8)
     with torch.enable_grad():
         direct(x)
         direct(x)
+    assert direct_dispatch.STATS["glue_pre"][:2] == [0, 2]
     direct(x)
-    assert direct_dispatch.STATS["glue_pre"][0] == 0
+    direct(x)
+    assert direct_dispatch.STATS["glue_pre"][:2] == [1, 3]
+    with torch.enable_grad():
+        direct(x)
+    assert direct_dispatch.STATS["glue_pre"][:2] == [1, 4]
 
 
 def test_off_returns_the_compiled_callable(monkeypatch):

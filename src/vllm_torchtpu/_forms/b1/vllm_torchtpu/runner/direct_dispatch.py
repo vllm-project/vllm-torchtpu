@@ -17,8 +17,9 @@ rebuilt after each such call. Entries are kept most recently run first, as
 dynamo keeps them, so the steady state checks one entry's guards a call.
 
 Only the labels in ``ALLOWED`` (audited decode-step helpers) can be decorated.
-A site whose entries call more than one graph or resume after a graph break,
-or whose first entry is registered with grad enabled, stays on torch.compile.
+A site whose entries call more than one graph or resume after a graph break
+stays on torch.compile; entries register, and calls go direct, only under
+no_grad or inference mode.
 The ``check`` modes run every call through torch.compile and compare entries
 (see ``site``).
 """
@@ -106,6 +107,7 @@ def site(label: str, *, mode: str | None = None):
         # cache entry, most recently run first (dynamo's order).
         entries: list[tuple[Any, types.FunctionType, types.CodeType]] = []
         refused: list[str] = []
+        grad_logged: list[bool] = []
         stats = STATS.setdefault(label, [0, 0, 0, 0, 0, 0])
 
         def refresh() -> None:
@@ -114,11 +116,19 @@ def site(label: str, *, mode: str | None = None):
                 fns = [n for n in e.code.co_names if n.startswith("__compiled_fn")]
                 if len(fns) != 1 or any("__resume_at" in n for n in e.code.co_names):
                     refused.append(f"entry calls {len(fns)} graphs or resumes after a graph break")
-            if torch.is_grad_enabled() and not torch.is_inference_mode_enabled():
-                refused.append("registered with grad enabled")
             if refused:
                 entries.clear()
                 logger.warning("q38 DIRECT DISPATCH site=%s refused: %s", label, refused[0])
+                return
+            if torch.is_grad_enabled() and not torch.is_inference_mode_enabled():
+                # Registers on a later call made under no_grad / inference mode.
+                if not grad_logged:
+                    grad_logged.append(True)
+                    logger.warning(
+                        "q38 DIRECT DISPATCH site=%s: call with grad enabled, not registered",
+                        label,
+                    )
+                entries.clear()
                 return
             entries[:] = [
                 (
@@ -172,9 +182,16 @@ def site(label: str, *, mode: str | None = None):
                     return k
             return -1
 
+        grad_on = torch.is_grad_enabled
+        inference = torch.is_inference_mode_enabled
+
         @functools.wraps(compiled)
         def call(*args, **kwargs):
-            frame = bind(args, kwargs) if entries else None
+            frame = (
+                bind(args, kwargs)
+                if entries and (not grad_on() or inference())
+                else None
+            )
             if frame is not None:
                 k = choose(frame)
                 if checking:
