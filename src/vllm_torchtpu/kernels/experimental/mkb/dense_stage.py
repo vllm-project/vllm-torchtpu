@@ -67,15 +67,26 @@ def _terms(x32, s):
     return jnp.concatenate([hi, lo], axis=0)
 
 
-def split_dot_tiles(x_bf16, w_ref, ws_ref, out_ref, *, tn):
+def split_dot_tiles(x_bf16, w_ref, ws_ref, out_ref, *, tn, wait=None, tbl=None):
     """out_ref[:, j*tn:(j+1)*tn] = split_e4m3(x, w, ws) per column tile; x [R, K] bf16 value, w_ref [K, N] e4m3,
-    ws_ref [1, N] bf16, out_ref [R, N] bf16 (all VMEM)."""
+    ws_ref [1, N] bf16 (or f32 holding bf16 values), out_ref [R, N] bf16 (all VMEM). wait(j), if given, runs before
+    tile j's dot (the parent waits that tile's weight DMA; same math). tbl: oproj_stage.scale_table() [1, 768]
+    (a VMEM ref): the row scale as the SERVED XLA computes it (XLA:TPU's exp2 / ceil(log2) are inexact for some
+    exponents, Mosaic's are exact: in-kernel jnp.exp2 differs from served on ~6% of row abs-max values, WS3);
+    None = the jnp ops (bitwise on the CPU interpreter only)."""
     rows = x_bf16.shape[0]
     x32 = x_bf16.astype(F32)  # an f32 x (excess-precision boundary) passes through unrounded
-    s = _row_scale(x32)
+    if tbl is None:
+        s = _row_scale(x32)
+    else:
+        from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+        s = oproj_stage.row_scale_table(jnp.max(jnp.abs(x32), axis=-1, keepdims=True),
+                                        tbl[...])
     terms = _terms(x32, s)
-    n = w_ref.shape[1]
+    n = out_ref.shape[1]
     for j in range(n // tn):
+        if wait is not None:
+            wait(j)
         c = slice(j * tn, (j + 1) * tn)
         y = jnp.dot(terms, w_ref[:, c], preferred_element_type=F32)
         o = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
@@ -98,6 +109,62 @@ def act_bf16(y, limit, alpha, beta, f32_out=False):
     ub = rnd(f(up) + f(c(beta)))
     out = f(gs) * f(ub)
     return out if f32_out else rnd(out)
+
+
+def act_logistic(y, limit, alpha, beta, f32_out=False):
+    """SiluAndMulWithClamp in bf16 per op, the sigmoid as one f32 logistic of the bf16 product rounded once (5a probe
+    v4 j-11f22ccd 'act_d': the closest in-kernel form to the served torch op on TPU7x, 173 / 24576 elements off at
+    T16; not bitwise)."""
+    d = y.shape[-1] // 2
+    f = lambda v: v.astype(F32)
+    rnd = lambda v: v.astype(BF16)
+    c = lambda v: rnd(jnp.float32(v))
+    gate = jnp.minimum(y[:, :d], c(limit))
+    up = jnp.clip(y[:, d:], c(-limit), c(limit))
+    t = rnd(f(c(alpha)) * f(gate))
+    sg = rnd(jax.nn.sigmoid(f(t)))
+    out = f(rnd(f(gate) * f(sg))) * f(rnd(f(up) + f(c(beta))))
+    return out if f32_out else rnd(out)
+
+
+def act_native(y, limit, alpha, beta, f32_out=False):
+    """ref_act's native bf16 ops in-kernel (5a 'act_f')."""
+    out = ref_act(y, limit, alpha, beta)
+    return out.astype(F32) if f32_out else out
+
+
+# Activation forms of the dense MLP (layer.LayerGeom.dense_act): which one is the served TPU bits is the D3 TPU
+# bitwise item (5a probe v4: none of them is bitwise to the served torch op yet; "logistic" is the closest).
+ACTS = {"bf16": act_bf16, "logistic": act_logistic, "native": act_native}
+
+
+def served_ar_mode(rows, h=6144, n=8, env=None):
+    """The served TP all-reduce protocol of a [rows, h] bf16 decode all-reduce under the current env
+    (distributed/pallas_all_reduce._body, c16 dash: HIER_ROWS 64, HIER_MIN_ROWS 24, HIER_MODE full, RH_MIN_ROWS 64,
+    MAX_BYTES 589824): "hier_full" / "hier_ag" (tp_all_reduce_hier), "flat" (tp_all_reduce); raises for the
+    protocols MKB has no in-kernel form of (rh, qar, psum). env: a mapping read instead of os.environ."""
+    import os
+
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier
+
+    src = os.environ if env is None else env
+    env = lambda k, d=0: int(src.get(k, d) or d)  # noqa: E731
+    rh_min = env("TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS")
+    if env("TPU_TP_QAR_MIN_TOKENS") and rows >= env("TPU_TP_QAR_MIN_TOKENS"):
+        raise NotImplementedError(f"served AR at {rows} rows is qar")
+    if 0 < rh_min <= rows and n == 8:
+        raise NotImplementedError(f"served AR at {rows} rows is rh")
+    if not 0 < flat.view_bytes(rows, h, n) <= env("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES"):
+        raise NotImplementedError(f"served AR at {rows} rows is psum")
+    hier_rows, hier_min = env("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS"), env("TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS")
+    if n == 8 and 0 < rows <= hier_rows and rows >= hier_min:
+        _, m, w = flat.view_shape(rows, h, n)
+        direct = env("TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS")
+        ok = hier.supported(rows, h) if flat.direct_ok(rows, h, n, direct) else hier.supported(m, w)
+        if ok:
+            return "hier_full" if src.get("TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE", "ag") == "full" else "hier_ag"
+    return "flat"
 
 
 def add_norm_body(xa_ref, res_ref, nw_ref, out_ref, resout_ref, *, eps):

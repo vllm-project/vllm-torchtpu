@@ -93,6 +93,8 @@ def _diff_detail(a, b):
         fa, fb = np.asarray(a, np.float32), np.asarray(b, np.float32)
         out["maxabs"] = float(np.nanmax(np.abs(fa - fb)))
         out["ref_absmax"] = float(np.nanmax(np.abs(fa)))
+        nb = float(np.sqrt(np.nansum(fb.astype(np.float64) ** 2)))
+        out["rel_l2"] = float(np.sqrt(np.nansum((fa.astype(np.float64) - fb) ** 2)) / nb) if nb else None
     return out
 
 
