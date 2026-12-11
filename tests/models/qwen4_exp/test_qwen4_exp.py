@@ -153,7 +153,9 @@ def _vllm_config_for_checks(
             multimodal_config=None,
             max_model_len=max_model_len,
             is_hybrid=True,
+            quantization=None,
         ),
+        additional_config={},
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
@@ -285,6 +287,7 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
     )
     vllm_config = SimpleNamespace(
         model_config=model_config,
+        additional_config={},
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=parallel_config,
         speculative_config=None,

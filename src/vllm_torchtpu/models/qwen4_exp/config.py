@@ -27,11 +27,15 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfi
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
+from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from transformers.configuration_utils import SubConfigSpec
     from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 
@@ -129,6 +133,130 @@ def register_qwen4_moe_hf_config() -> None:
             _CONFIG_REGISTRY[config_class.model_type] = config_class
 
 
+logger = init_logger(__name__)
+
+ONLINE_FP8_KEY = "tpu_online_fp8"
+# The FP8 checkpoint keeps the QSA projections in BF16
+# (`modules_to_not_convert`). On chips whose MXU multiplies FP8 natively,
+# `qkv_proj` and `o_proj` are quantized to FP8 at load instead; the indexer's
+# `index_qk_proj` and every GDN projection stay BF16.
+QSA_ONLINE_FP8_TARGETS = ("*.self_attn.qkv_proj", "*.self_attn.o_proj")
+# `pltpu.ChipVersion` values of the chips with a native FP8 MXU.
+_NATIVE_FP8_CHIPS = frozenset({"7", "7x", "8i"})
+# Checkpoints name the text model `model.language_model.`; the model's
+# `hf_to_vllm_mapper` renames it to `model.`, which the quant config then sees.
+_CHECKPOINT_TEXT_PREFIX = "model.language_model."
+_QKV_SHARDS = ("q_proj", "k_proj", "v_proj")
+
+
+def qsa_online_fp8_config() -> dict[str, object]:
+    """The `tpu_online_fp8` setting that converts only the QSA projections."""
+    return {
+        "enabled": True,
+        "targets": list(QSA_ONLINE_FP8_TARGETS),
+        "weight_scheme": "per_channel",
+    }
+
+
+def native_fp8_tpu_type(tpu_type: str | None) -> bool:
+    """Whether an accelerator type names a chip with a native FP8 MXU.
+
+    Accepts the forms `tpu_info.parse_chip_version` does ("tpu7x-8",
+    "v7x-16", "tpu8i-4") and normalizes the same way, but answers False for a
+    type it does not know instead of raising.
+    """
+    if not tpu_type:
+        return False
+    name = tpu_type.strip().lower().split("-")[0].removeprefix("tpu")
+    return {"v7x": "7x"}.get(name, name) in _NATIVE_FP8_CHIPS
+
+
+def _qsa_attention_prefixes(layer_types: list[str] | None) -> list[str]:
+    """The model prefixes of the QSA (`indexed_attention`) attention modules."""
+    return [
+        f"model.layers.{i}.self_attn"
+        for i, layer_type in enumerate(layer_types or ())
+        if layer_type == "indexed_attention"
+    ]
+
+
+def checkpoint_keeps_qsa_projections_bf16(
+    quant_cfg: Mapping[str, object] | None, attention_prefixes: list[str]
+) -> bool:
+    """Whether an FP8-serialized checkpoint stores every QSA projection in BF16.
+
+    Reads the exclusion list the way `VllmFp8Config` does (`ignored_layers`,
+    else `modules_to_not_convert`) and matches it as `is_layer_skipped` does:
+    exact names, with `qkv_proj` skipped through its fused name or all of its
+    q/k/v shards. Without that, `resolve_online_fp8` rejects the targets.
+    """
+    if not quant_cfg or quant_cfg.get("quant_method") != "fp8":
+        return False
+    ignored = (
+        quant_cfg.get("ignored_layers") or quant_cfg.get("modules_to_not_convert") or ()
+    )
+    if not isinstance(ignored, (list, tuple)):
+        return False
+    names = {
+        name.replace(_CHECKPOINT_TEXT_PREFIX, "model.", 1)
+        if name.startswith(_CHECKPOINT_TEXT_PREFIX)
+        else name
+        for name in ignored
+        if isinstance(name, str)
+    }
+    return all(
+        f"{attn}.o_proj" in names
+        and (
+            f"{attn}.qkv_proj" in names
+            or all(f"{attn}.{shard}" in names for shard in _QKV_SHARDS)
+        )
+        for attn in attention_prefixes
+    )
+
+
+def default_qsa_online_fp8(vllm_config: VllmConfig) -> None:
+    """Turns on load-time FP8 for the QSA projections of an FP8 checkpoint.
+
+    Only for a model with QSA layers whose FP8 checkpoint stores those
+    projections in BF16, on a chip with a native FP8 MXU, and never over an
+    explicit `tpu_online_fp8` setting (including a disabled one) or a
+    `QUANTIZE_ON_LOAD_PREFIXES` that already selects them. The chip comes from
+    the accelerator type, so this host-side check never opens the TPU.
+    """
+    model_config = vllm_config.model_config
+    additional_config = vllm_config.additional_config
+    if (
+        model_config.quantization != "fp8"
+        or not isinstance(additional_config, dict)
+        or ONLINE_FP8_KEY in additional_config
+    ):
+        return
+    attention_prefixes = _qsa_attention_prefixes(
+        model_config.hf_text_config.layer_types
+    )
+    if not attention_prefixes or not checkpoint_keeps_qsa_projections_bf16(
+        model_config.model_arch_config.quantization_config, attention_prefixes
+    ):
+        return
+    if any(
+        should_quantize_on_load(f"{attn}.{proj}")
+        for attn in attention_prefixes
+        for proj in ("qkv_proj", "o_proj")
+    ):
+        return
+    tpu_type = tpu_info.get_tpu_type()
+    if not native_fp8_tpu_type(tpu_type):
+        return
+    additional_config[ONLINE_FP8_KEY] = qsa_online_fp8_config()
+    logger.info(
+        "Qwen4Exp FP8 checkpoint on %s: quantizing the BF16 QSA qkv_proj and "
+        "o_proj to FP8 at load (set --additional-config "
+        '\'{"%s": {"enabled": false}}\' to keep them BF16).',
+        tpu_type,
+        ONLINE_FP8_KEY,
+    )
+
+
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
     """Upstream Qwen4Exp checks, plus the features the TPU model lacks yet."""
 
@@ -180,3 +308,4 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 "Qwen4Exp on TPU does not support speculative decoding yet."
             )
         _verify_parallel_config(parallel_config)
+        default_qsa_online_fp8(vllm_config)
