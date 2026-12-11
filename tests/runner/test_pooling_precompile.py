@@ -127,12 +127,14 @@ def _reference(pooler, hidden_states, prompt_lens, params):
     return list(out) if isinstance(out, list) else list(out.unbind(0))
 
 
-def _staging_runner():
-    """The runner fields `stage_h2d_upload` reads and fills, on CPU."""
+def _staging_runner(device=None, **fields):
+    """The runner fields `stage_h2d_upload` reads and fills, on CPU unless
+    `device` is given, plus `fields`."""
     return SimpleNamespace(
-        device=torch.device("cpu"),
+        device=torch.device("cpu") if device is None else device,
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        **fields,
     )
 
 
@@ -857,7 +859,9 @@ def test_runner_capture_and_profile_invoke_pooler_precompile():
         )
 
 
-def _fake_pool_chunk_runner(runner_mod, spec, pooler, prompt_lens, computed):
+def _fake_pool_chunk_runner(
+    runner_mod, spec, pooler, prompt_lens, computed, device=None
+):
     req_ids = [f"r{i}" for i in range(len(prompt_lens))]
     requests = {
         rid: SimpleNamespace(
@@ -879,15 +883,13 @@ def _fake_pool_chunk_runner(runner_mod, spec, pooler, prompt_lens, computed):
     from vllm_torchtpu.runner.tpu_pooling import build_pooling_metadata
 
     batch.get_pooling_metadata = lambda: build_pooling_metadata(batch, requests)
-    return SimpleNamespace(
+    return _staging_runner(
+        device,
         input_batch=batch,
         requests=requests,
         _static_pooler_spec=spec,
         model=SimpleNamespace(pooler=pooler),
-        device=torch.device("cpu"),
         pcp_manager=None,
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
     )
 
 
@@ -940,12 +942,10 @@ def test_runner_pool_chunk_stages_static_pool_uploads():
     assert staged[0].tolist() == [5, 9] + [9] * 6
 
 
-@pytest.mark.parametrize("pooling_type", ["LAST", "MEAN"])
-def test_runner_pool_chunk_stages_the_eager_cursor_upload(monkeypatch, pooling_type):
-    """On the eager path, `_pool_chunk` builds the chunk's token offsets and
-    stages their upload, handing vLLM's `build_pooling_cursor` the device copy;
-    otherwise vLLM uploads them from a host tensor it frees on return. The
-    pooled rows are the same."""
+def _pool_eager_chunk(monkeypatch, pooling_type, device):
+    """Run `_pool_chunk`'s eager path on two full prefills (3 and 4 tokens)
+    with the runner's `device` set to `device`; return the staged host offsets
+    and the offsets vLLM's `build_pooling_cursor` was handed."""
     runner_mod = _import_runner()
     seen = {}
     build_cursor = PoolingMetadata.build_pooling_cursor
@@ -956,22 +956,26 @@ def test_runner_pool_chunk_stages_the_eager_cursor_upload(monkeypatch, pooling_t
 
     monkeypatch.setattr(PoolingMetadata, "build_pooling_cursor", recording_build_cursor)
     pooler = _embed_pooler(pooling_type)
-    runner = _fake_pool_chunk_runner(runner_mod, None, pooler, [3, 4], [0, 0])
+    runner = _fake_pool_chunk_runner(
+        runner_mod, None, pooler, [3, 4], [0, 0], device=device
+    )
     sched = SimpleNamespace(
         num_scheduled_tokens=dict(zip(runner.input_batch.req_ids, [3, 4]))
     )
     hidden = _padded_hidden([3, 4], 16)
+    hidden_on_device = hidden.to(device)
 
     rows = runner_mod.TPUModelRunner._pool_chunk(
-        runner, sched, hidden, 0, 2, 16, 8, None, None
+        runner, sched, hidden_on_device, 0, 2, 16, 8, None, None
     )
 
     staged = [host for host, _ in runner._unfenced_h2d_sources]
     assert len(staged) == 1
     assert staged[0].dtype == torch.int64
     assert staged[0].tolist() == [0, 3, 7]
-    # On CPU an upload returns its host tensor: the cursor's offsets are it.
-    assert seen["query_start_loc_gpu"] is staged[0]
+    offsets = seen["query_start_loc_gpu"]
+    assert offsets.cpu().tolist() == [0, 3, 7]
+    assert seen["device"] == offsets.device == hidden_on_device.device
     if pooling_type == "LAST":
         pooled = [hidden[2], hidden[6]]
     else:
@@ -979,3 +983,29 @@ def test_runner_pool_chunk_stages_the_eager_cursor_upload(monkeypatch, pooling_t
     for row, want in zip(rows, pooled):
         ref = torch.nn.functional.normalize(want.float(), dim=-1)
         torch.testing.assert_close(row.float().cpu(), ref, atol=1e-6, rtol=1e-5)
+    return staged[0], offsets
+
+
+@pytest.mark.parametrize("pooling_type", ["LAST", "MEAN"])
+def test_runner_pool_chunk_stages_the_eager_cursor_upload(monkeypatch, pooling_type):
+    """On the eager path, `_pool_chunk` builds the chunk's token offsets and
+    stages their upload, handing vLLM's `build_pooling_cursor` the device copy;
+    otherwise vLLM uploads them from a host tensor it frees on return. The
+    pooled rows are the same. The runner's device is the str "cpu": like a
+    TPU runner's index-less `tpu` against `tpu:0`, it is not equal to its
+    tensors' device, and vLLM raises unless the offsets are on the device it
+    is handed."""
+    host, offsets = _pool_eager_chunk(monkeypatch, pooling_type, "cpu")
+    # On CPU an upload returns its host tensor: the cursor's offsets are it.
+    assert offsets is host
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("pooling_type", ["LAST", "MEAN"])
+def test_runner_pool_chunk_stages_the_eager_cursor_upload_on_tpu(
+    monkeypatch, pooling_type, device
+):
+    """The same on a TPU, where vLLM compares real device tensors: the staged
+    offsets and the hidden states are on `tpu:0`, and the runner's `device`
+    is the index-less `tpu`, as in serving."""
+    _pool_eager_chunk(monkeypatch, pooling_type, device)

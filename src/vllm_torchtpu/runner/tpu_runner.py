@@ -5427,8 +5427,9 @@ class TPUModelRunner(GPUModelRunner):
         # vLLM's build_pooling_cursor uploads the chunk's token offsets from a
         # host tensor it frees on return unless it is handed them on the
         # device, so build them here and stage the upload; the next recorded
-        # fence covers it, as for the static pooler's inputs. vLLM checks the
-        # offsets against `device`, the hidden states' device.
+        # fence covers it, as for the static pooler's inputs. vLLM raises
+        # unless the offsets are on `device`, so pass the hidden states'
+        # device (`tpu:0`): the runner's index-less `tpu` is not equal to it.
         query_start_loc = torch.zeros(
             len(num_scheduled_tokens_np) + 1, dtype=torch.int64
         )
@@ -5440,6 +5441,10 @@ class TPUModelRunner(GPUModelRunner):
             device=unpadded_hidden_states.device,
             query_start_loc_gpu=query_start_loc_dev,
         )
+        # TODO(https://github.com/vllm-project/vllm/issues/73578): for STEP
+        # pooling, vLLM's StepPool.forward uploads its step-tag indices with a
+        # non-blocking copy from a host tensor it frees on return, which the
+        # runner cannot stage.
         pooler_output = cast(VllmModelForPooling, self.model).pooler(
             hidden_states=unpadded_hidden_states,
             pooling_metadata=pooling_metadata,
