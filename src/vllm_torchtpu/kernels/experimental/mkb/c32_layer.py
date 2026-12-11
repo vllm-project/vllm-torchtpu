@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MKB c32 split attention layer (bitwise MKB, "MKB-B"): one c32 served decode attention layer + o_proj as one
+gridless parent pallas_call (grid=(1,)) per layer, per rank of the 8-rank TP mesh (DCP 2, 4 lanes).
+
+Served composition replaced (mkb.c32_attn.served_attention_c32 + o_proj; ops/msa.py split branch):
+  qk_norm_rope -> group gather of index q over the lane's 4 ranks -> fp4 write -> split_candidates (rotate + fold
+  index q, small-class block scores, score-row gather, slot candidates) -> group all-to-all of the parts ->
+  rotate q -> fused DCP attention (OPT pair+rows+mt+rls+one+pv1+g32+ip+pes: lanes' lists merged in the body) -> o_proj.
+
+Stages in the parent (each the served kernel body through stage.run, except the rotations / fold / o_proj, which
+are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
+  1 rope                 qk_norm_rope._kernel (rotate_q=False)
+  2 gather.start         tp_all_reduce.group_parts(gather) start: barrier + 3 remote copies of iq [T, D] bf16
+  3 write                msa_write.write_fp4_runs(parts) body (`_fp4_kernel_smem`), write-through caches
+  4 gather.finish
+  5 q rows               per lane slab: rotate_stage.rotate_rows (bf16 rounded), then the served K25 fold as a
+                         one-hot matmul by the prologue's fold_src (exact), f32, zero pad rows
+  6 indexer              indexer_loop.block_scores_loop_body (served _kernel_v3 per work item), resident scores
+  7 row gather           scores[i] = out[col_rows[i]] for the H * T folded rows
+  8 candidates           msa_dcp.decode_candidates_parts body (vrank of vdcp 8)
+  9 a2a.start            group_parts(all-to-all) start of the [4, T, 32] parts
+ 10 rotate q             rotate_rows per query head (under the all-to-all)
+ 11 a2a.finish
+ 12 fused                msa_dcp_fused.fused_attend_and_merge(parts) body, cand [4, T, 32] merged in the body
+ 13 o_proj               oproj_stage.oproj_split (weights prefetched from after the indexer)
+Each stage with a barrier round has its own REGULAR semaphore (gather, all-to-all, fused; layer.barrier), so the
+call has no collective id. Caches: write-through (plain ANY inputs written in kernel, no input_output_aliases next
+to remote DMA); `alias_caches` (the CPU interpreter, whose input refs do not carry writes out) aliases them instead.
+"""
+
+import dataclasses
+import functools
+from math import prod
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.collectives import tp_all_reduce as tar
+from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, oproj_stage, rotate_stage, stage
+from vllm_torchtpu.kernels.experimental.mkb.layer import barrier
+from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_dcp_fused, msa_fp4, msa_write
+from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
+from vllm_torchtpu.models.minimax_m3.kernels.msa_write import _hadamard
+
+F32, BF16, I32, E4M3 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.float8_e4m3fn
+
+# debug=True extra outputs (bitwise localization): indexer q rows f32 [H T + q_pad, D], the exchanged candidate
+# parts f32 [lanes, T, 2 topk], the fused attention output bf16 [T, Hl D].
+DEBUG_OUTPUTS = ("qrows", "cand", "attn")
+
+
+@dataclasses.dataclass(frozen=True)
+class C32Geom:
+    t: int                 # decode rows (T)
+    h: int = 6144          # hidden
+    nq_heads: int = 8      # per-rank query heads
+    d: int = 128
+    rotary: int = 64
+    nq: int = 1536         # qkv width per rank (q 1024 + k, v, iq, ik)
+    eps: float = 1e-6
+    n: int = 8             # TP ranks
+    dcp: int = 2           # DCP ranks; lanes = n // dcp
+    topk: int = 16
+    oproj_at: str = "idx"  # o_proj weight DMA start: entry | idx (after the indexer) | late (at o_proj)
+
+    @property
+    def lanes(self):
+        return self.n // self.dcp
+
+
+def _bytes(shapes):
+    """Bytes of the array-typed entries of a scratch / operand list (semaphores skipped)."""
+    total = 0
+    for s in shapes:
+        try:
+            total += prod(s.shape) * jnp.dtype(s.dtype).itemsize
+        except (AttributeError, TypeError):
+            continue
+    return total
+
+
+def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
+                    interpret=False, alias_caches=None, debug=False):
+    """One c32 attention layer + o_proj per rank: (plan: c32_prologue.C32Plan, meta: (seq_lens, block_tables,
+    cu_q_lens) for the stage parts' statics, qkv [T, nq] bf16, cos_sin [T, 64] bf16, qk_tab [11, D] f32, the
+    layer's kv / index / scale caches, o_w e4m3 [Hl D, H], o_s f32 [1, H], s_table f32 [1, 768]
+    (oproj_stage.scale_table), me i32[1] this TP rank; row0: the layer's static scale row) ->
+    (xa bf16 [T, H], kv, idx, sc[, *DEBUG_OUTPUTS]). With write-through caches (alias_caches False, the TPU
+    default) the returned caches are the inputs, written in place: tie later readers to xa
+    (optimization_barrier)."""
+    g = geom
+    t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
+    nrows = lanes * t  # folded index rows
+    assert plan.num_tokens == t and plan.num_heads == lanes, (plan.num_tokens, plan.num_heads, t, lanes)
+    alias = interpret if alias_caches is None else alias_caches
+    sl, bt, cu = meta
+    page = msa.page_size(kv)
+    topk = g.topk
+
+    # ---- stage parts (static bodies; their XLA operands are the prologue's) ----
+    zt = jnp.zeros((t,), I32)
+    k0 = jnp.zeros((t, 1, d), BF16)
+    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs, parts=True)
+    axis = attn_stage.dcp_partner("x")
+    fp = msa_dcp_fused.fused_attend_and_merge(
+        plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
+        msa_fp4.with_row0(sc, row0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
+        interpret=interpret, parts=True)
+    assert fp.num_sp == 3 and len(fp.operands) == 12, (fp.num_sp, len(fp.operands))
+    cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
+                                         local_blocks=1, dcp=g.dcp * lanes,
+                                         depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)
+    assert cp["pos_lanes"] == plan.cand_pos.shape[1], (cp["pos_lanes"], plan.cand_pos.shape)
+    idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
+        idx.shape, idx.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
+        pages_per_step=plan.pages_per_step, slots=plan.slots)
+    idx_out = pltpu.VMEM((plan.max_tiles * plan.block_q, plan.width), F32)
+    gpart = tar.group_parts(g.n, g.dcp, True, interpret)
+    apart = tar.group_parts(g.n, g.dcp, False, interpret)
+    rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary, eps=g.eps,
+                             q_head_major=True, rotate_q=False)
+    # The CPU interpreter loses the grid context inside run_scoped, and the fused body reads pl.program_id: its
+    # scratch is the parent's there (stage.run bufs).
+    fused_bufs = stage.shapes([], [], fp.scratch) if interpret else []
+    v3 = plan.v3_kwargs()
+    oproj_at = g.oproj_at
+    assert oproj_at in ("entry", "idx", "late"), oproj_at
+
+    smem_ops = [me.reshape(1).astype(I32), plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages,
+                plan.nwork, plan.col_rows, *plan.fsp]
+    partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
+    staged = [qkv, cos_sin, partner, factors, qk_tab.astype(F32), plan.fold_src, plan.cand_pos, plan.local_page,
+              plan.local_limit, plan.base, plan.hadamard]
+    any_ops = [*staged, plan.itable, plan.atable, kv, idx, sc, o_w, o_s.reshape(1, -1).astype(F32), s_table]
+    n_sp, n_staged = len(smem_ops), len(staged)
+    cache_at = n_sp + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
+
+    def parent(*refs):
+        it = iter(refs)
+        take = lambda k: [next(it) for _ in range(k)]  # noqa: E731
+        me_s, vrank_s = take(2)
+        runs_s = take(5)
+        work_s, tinfo_s, spages_s, nwork_s, col_s = take(5)
+        fsp = take(3)
+        staged_h = take(n_staged)
+        itab, atab, kv_in, idx_in, sc_in, ow_h, os_h, tab_h = take(8)
+        (xa_out,) = take(1)
+        kv_r, idx_r, sc_r = take(3) if alias else (kv_in, idx_in, sc_in)
+        dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
+        # persistent scratch
+        (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, ssem) = take(n_staged + 1)
+        (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
+         ow_v, os_v, tab_v, psem, gsend, grecv, asend, arecv, bar, osem) = take(24)
+        fbufs = take(len(fused_bufs)) if interpret else None
+
+        # Small operands: all in flight at entry, each waited right before its first reader (stage.ToVmem would
+        # copy them one by one at their stages' entries, on the critical path).
+        st = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(zip(
+            staged_h, (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v)))]
+        for c in st:
+            c.start()
+        (w_qkv, w_cs, w_pa, w_fa, w_qt, w_src, w_cpos, w_lp, w_ll, w_base, w_had) = st
+        pf = [pltpu.make_async_copy(src, dst, psem.at[i]) for i, (src, dst) in
+              enumerate(((ow_h, ow_v), (os_h, os_v), (tab_h, tab_v)))]
+        if oproj_at == "entry":
+            for c in pf:
+                c.start()
+        axis.me_ref = me_s
+        hmat = _hadamard(d)
+
+        # 1. qk_norm_rope
+        for c in (w_qkv, w_cs, w_pa, w_fa, w_qt):
+            c.wait()
+        stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
+        # 2. index q gather over the lane's group (copies in flight under the write)
+        with barrier(tar, bar.at[0]):
+            gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
+        # 3. fp4 KV / index write (write-through: the indexer and the fused stage read these refs after it)
+        stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
+                  lead=tuple(runs_s))
+        # 4.
+        gpart.finish(me_s, gat_v, grecv, gsends)
+        # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
+        # served K25 one-hot (one product per row: exact), f32, zero padding rows.
+        rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
+        w_src.wait()
+        onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
+        qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
+        qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+
+        # 6. + 7. indexer (resident scores, scoped) and the folded rows' score-row gather
+        def idx_region(out_v, *scr):
+            indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab, out_v,
+                                                *scr, block_q=plan.block_q, **v3)
+
+            def row(i, carry):
+                scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
+                return carry
+            lax.fori_loop(0, nrows, row, 0)
+        pl.run_scoped(idx_region, idx_out, *idx_scratch)
+        if oproj_at == "idx":
+            for c in pf:
+                c.start()
+        # 8. slot candidates of every folded row
+        w_cpos.wait()
+        stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
+        # 9. parts all-to-all: block a (index head a) to lane a
+        for a in range(lanes):
+            a2a_in[a] = cand_v[pl.ds(a * t, t), :]
+        with barrier(tar, bar.at[1]):
+            asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
+        # 10. q rotation under the exchange
+        for i in range(hl):
+            qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
+        # 11.
+        apart.finish(me_s, a2a_out, arecv, asends)
+        # 12. fused DCP attention (the lanes' lists merged in the body)
+        for c in (w_lp, w_ll, w_base, w_had):
+            c.wait()
+        with barrier(msa_dcp_fused, bar.at[2]):
+            stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
+                      fp.scratch, lead=tuple(fsp), bufs=fbufs)
+        # 13. o_proj
+        if oproj_at == "late":
+            for c in pf:
+                c.start()
+        for c in pf:
+            c.wait()
+        xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...])
+        outs = [(xa_v, xa_out)] + list(zip((qrows_v, a2a_out, attn_v), dbg_out))
+        cps = [pltpu.make_async_copy(src, dst, osem.at[i]) for i, (src, dst) in enumerate(outs)]
+        for c in cps:
+            c.start()
+        for c in cps:
+            c.wait()
+
+    staged_scratch = [pltpu.VMEM(tuple(x.shape), x.dtype) for x in staged] + [pltpu.SemaphoreType.DMA((n_staged,))]
+    persist = [
+        pltpu.VMEM((hl, t, d), BF16),                      # q
+        *[pltpu.VMEM((t, d), BF16)] * 4,                   # k, v, iq, ik
+        pltpu.VMEM((lanes, t, d), BF16),                   # gathered index q
+        pltpu.VMEM((nrows + plan.q_pad, d), F32),          # indexer q rows
+        pltpu.VMEM((nrows, plan.width), F32),              # gathered scores
+        pltpu.VMEM((nrows, 2 * topk), F32),                # candidates
+        pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all in
+        pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all out (the fused call's cand)
+        pltpu.VMEM((hl, t, d), BF16),                      # rotated q
+        pltpu.VMEM((t, hl * d), BF16),                     # attention out
+        pltpu.VMEM((t, g.h), BF16),                        # o_proj out
+        pltpu.VMEM(tuple(o_w.shape), o_w.dtype), pltpu.VMEM((1, g.h), F32),
+        pltpu.VMEM(tuple(s_table.shape), s_table.dtype), pltpu.SemaphoreType.DMA((3,)),
+        *gpart.scratch, *apart.scratch,
+        pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: gather, all-to-all, fused
+        pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
+    ]
+    scratch = staged_scratch + persist + list(fused_bufs)
+    persist_bytes = _bytes(staged) + _bytes(persist)
+    idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
+    vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"]) + (8 << 20)
+
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+    t_out = [jax.ShapeDtypeStruct((t, g.h), BF16)]
+    if alias:
+        t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
+    if debug:
+        t_out += [jax.ShapeDtypeStruct((nrows + plan.q_pad, d), F32), jax.ShapeDtypeStruct((lanes, t, 2 * topk), F32),
+                  jax.ShapeDtypeStruct((t, hl * d), BF16)]
+    call = pl.pallas_call(
+        parent,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=n_sp, grid=(1,), in_specs=[anyspec] * len(any_ops),
+            out_specs=[anyspec] * len(t_out), scratch_shapes=scratch),
+        out_shape=t_out,
+        input_output_aliases={cache_at + i: 1 + i for i in range(3)} if alias else {},
+        # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
+                                             disable_bounds_checks=True),
+        interpret=True if interpret else False,
+        name=f"mkb_c32_split-t{t}",
+    )
+    res = call(*smem_ops, *any_ops)
+    xa, rest = res[0], list(res[1:])
+    caches = rest[:3] if alias else [kv, idx, sc]
+    dbg = rest[3:] if alias else rest
+    return (xa, *caches, *dbg)

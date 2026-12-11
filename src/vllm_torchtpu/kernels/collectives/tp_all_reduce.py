@@ -146,7 +146,10 @@ def parts(n: int, m: int, h: int) -> Parts:
         sends += send_all(lambda t: red, chunk(out_ref, me), ag_send, ag_recv)
         recv_all(lambda t: chunk(out_ref, t), ag_recv)
         for copy in sends:
-            copy.wait_send()
+            if interpret:
+                copy.wait()
+            else:
+                copy.wait_send()
 
     view = m * h * jnp.dtype(BF16).itemsize
     scratch = (
@@ -208,7 +211,10 @@ def _gather_call(n: int, m: int, w: int, dtype):
             t = lax.rem(me + n - step, n)
             pltpu.make_async_copy(block(t), block(t), recv_sem.at[t]).wait_recv()
         for copy in sends:
-            copy.wait_send()
+            if interpret:
+                copy.wait()
+            else:
+                copy.wait_send()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
@@ -276,7 +282,12 @@ class GroupParts:
 
 
 @functools.cache
-def group_parts(n: int, stride: int, gather: bool) -> GroupParts:
+def group_parts(n: int, stride: int, gather: bool, interpret: bool = False) -> GroupParts:
+    """`interpret`: the form for a parent kernel under the CPU discharge interpreter (pallas_call(interpret=True),
+    e.g. next to the fused DCP attention, whose ref bitcasts the TPU-semantic interpreter lacks): device ids as a
+    bare index (that interpreter's remote copies take no tuple), send waits through local descriptors (it does not
+    trace a remote wait_send) and no barrier round (it runs the ranks in lockstep and has no remote signal). The
+    same copies otherwise."""
     g = n // stride
 
     def start(rank_ref, x_ref, out_ref, send_sem, recv_sem):
@@ -284,12 +295,13 @@ def group_parts(n: int, stride: int, gather: bool) -> GroupParts:
         a, b = me // stride, lax.rem(me, stride)
 
         def peer(j):
-            return (b + j * stride,)
+            return b + j * stride if interpret else (b + j * stride,)
 
-        barrier = _group_barrier()
-        for j in range(g):
-            pl.semaphore_signal(barrier, inc=1, device_id=peer(j), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, g)
+        if not interpret:
+            barrier = _group_barrier()
+            for j in range(g):
+                pl.semaphore_signal(barrier, inc=1, device_id=peer(j), device_id_type=_MESH)
+            pl.semaphore_wait(barrier, g)
 
         def block(j):
             return x_ref if gather else x_ref.at[j]
@@ -306,7 +318,9 @@ def group_parts(n: int, stride: int, gather: bool) -> GroupParts:
                 device_id_type=_MESH,
             )
             copy.start()
-            sends.append(copy)
+            # The discharge interpreter does not trace a remote copy's wait_send: wait its send semaphore through
+            # a local descriptor of the block's size there.
+            sends.append(pltpu.make_async_copy(block(j), block(j), send_sem.at[step]) if interpret else copy)
         out_ref[a] = x_ref[...] if gather else x_ref[a]
         return sends
 
@@ -317,7 +331,10 @@ def group_parts(n: int, stride: int, gather: bool) -> GroupParts:
             recv = pltpu.make_async_copy(out_ref.at[t], out_ref.at[t], recv_sem.at[t])
             recv.wait_recv()
         for copy in sends:
-            copy.wait_send()
+            if interpret:
+                copy.wait()
+            else:
+                copy.wait_send()
 
     def kern(rank_ref, x_ref, out_ref, send_sem, recv_sem):
         finish(rank_ref, out_ref, recv_sem, start(rank_ref, x_ref, out_ref, send_sem, recv_sem))

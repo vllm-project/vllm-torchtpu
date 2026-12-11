@@ -13,6 +13,8 @@ Cases (WS4 harness factories, `--arms vllm_torchtpu.kernels.experimental.mkb.c32
               block scores ("pk", from_scores) under the c32 fused opts (ip off: no parts): the same selection as the
               split + ip path if the split is lossless (both claim bitwise to the unsplit op), so a bitwise pair
               with served_c32 is the check.
+  mkb_c32_split  MKB-B (bitwise): mkb.c32_prologue once per step + mkb.c32_layer.c32_split_layer, the served split
+              composition as one parent call per layer under the served env and fused opt (ip, pes).
 Outputs compared: xa, residual, kv_00, idx_00, scale_SS.
 
 The env: C32_ENV is applied at import (overriding cases.SERVED_ENV's c16 defaults); the MKB fused parts are built
@@ -146,10 +148,10 @@ def group_all_to_all(x, cfg):
     return tar.group_exchange(x, me, cfg.n, DCP, False)
 
 
-def served_attention_c32(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, had, cfg):
-    """One layer's c32 served attention, qkv [T, 1536] -> o [T, 1024] and the updated caches (ops/msa.py split
-    branch with kv_heads = 1, parts_to_fused)."""
-    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_fused, msa_fp4, qk_norm_rope
+def served_c32_front(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, cfg):
+    """served_attention_c32 up to the fused call: (rotated q [8, T, D], the lanes' candidate lists cand
+    [lanes, T, 2K], kv, idx, scale pages)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4, qk_norm_rope
     sl, bt, cu, dist = meta
     q, k, v, iq, ik = qk_norm_rope.qk_norm_rope(qkv, cos_sin, qkt, num_heads=HQ, num_kv_heads=1, head_dim=D,
                                                 eps=1e-6, q_head_major=True, interpret=cfg.interpret)
@@ -169,11 +171,28 @@ def served_attention_c32(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, had, cfg):
     cand = mine[:, 0]                                    # [lanes, T, 2K]
     sc = msa_fp4.pages_of(sc_v)
     qr = msa_fp4.rotate_queries(q)
+    return qr, cand, kv, idx, sc
+
+
+def served_c32_fused(dr, qr, kv, cand, sc, row0, meta, had, cfg, axis=None):
+    """The c32 served fused call (OPT ...+ip: the lanes' lists merged in the call) -> o [T, Hl D]. axis: the
+    DCP axis (default cases._attn_axis(cfg))."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_fp4
+    sl, bt, cu = meta[:3]
+    t = qr.shape[1]
     assert msa_dcp_fused.takes_parts(t), msa_dcp_fused.effective_opt(t)
     o = msa_dcp_fused.fused_attend_and_merge(
-        dr, qr, kv, cand, sl, bt, cu, msa_fp4.with_row0(sc, row0), had, axis=C._attn_axis(cfg), dcp=DCP,
+        dr, qr, kv, cand, sl, bt, cu, msa_fp4.with_row0(sc, row0), had, axis=axis or C._attn_axis(cfg), dcp=DCP,
         sm_scale=D ** -0.5, topk=TOPK, interpret=cfg.interpret)
-    return o.reshape(t, -1), kv, idx, sc
+    return o.reshape(t, -1)
+
+
+def served_attention_c32(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, had, cfg):
+    """One layer's c32 served attention, qkv [T, 1536] -> o [T, 1024] and the updated caches (ops/msa.py split
+    branch with kv_heads = 1, parts_to_fused)."""
+    qr, cand, kv, idx, sc = served_c32_front(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, cfg)
+    o = served_c32_fused(C._dcp_rank(), qr, kv, cand, sc, row0, meta, had, cfg)
+    return o, kv, idx, sc
 
 
 def served_c32(t, cfg):
@@ -252,3 +271,40 @@ def mkb_attn_ns(ops, cfg, *, debug=False):
 def mkb_c32_ns(t, cfg):
     _, pages = _operands(t, cfg)
     return _case("mkb_c32_ns", t, cfg, functools.partial(mkb_attn_ns, cfg=cfg), pages)
+
+
+# ---- MKB-B: the bitwise split layer (mkb.c32_layer) ------------------------------------------------------------
+
+def mkb_attn_split(ops, cfg, *, debug=False):
+    """Per rank: the _operands dict -> served_c32's outputs through c32_prologue + one c32_split_layer call."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, c32_prologue, layer_adapter as la
+    sn = C._scale_name(cfg, 0)
+    qkv = ops["qkv"]
+    t = qkv.shape[0]
+    kv, idx, sc = ops["kv_00"], ops["idx_00"], ops[sn]
+    sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    lanes = cfg.n // DCP
+    plan = c32_prologue.c32_prologue(sl, bt, cu, dist, ops["hadamard"], num_tokens=t, dcp_rank=C._dcp_rank(),
+                                     lane=me // DCP, lanes=lanes, kv_cache=kv, index_cache=idx, scale_cache=sc,
+                                     dcp=DCP, topk=TOPK, decode_rows=C.ROWS, q_heads=HQ)
+    s_table = ops["s_table"] if "s_table" in ops else la._s_table(cfg.interpret)
+    geom = c32_layer.C32Geom(t=t, h=cfg.h, nq_heads=HQ, d=D, rotary=ops["cos_sin"].shape[1], nq=qkv.shape[1],
+                             n=cfg.n, dcp=DCP, topk=TOPK, oproj_at=cfg.oproj_at)
+    alias = cfg.interpret  # the CPU interpreter does not carry write-through writes out
+    xa, kv, idx, sc, *dbg = c32_layer.c32_split_layer(
+        plan, (sl, bt, cu), qkv, ops["cos_sin"], ops["qkt_00"], kv, idx, sc, ops["wo_00"],
+        ops["so_00"].reshape(1, -1).astype(jnp.float32), s_table, me, row0=_row0(cfg), geom=geom,
+        interpret=cfg.interpret, alias_caches=alias, debug=debug)
+    if not alias:  # write-through: the caches leave tied to the call
+        xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))
+    out = {"xa": xa, "residual": ops["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
+    out.update(zip(c32_layer.DEBUG_OUTPUTS, dbg))
+    return out
+
+
+def mkb_c32_split(t, cfg):
+    """MKB-B c32 split layer (served env, served fused opt): same operands / outputs / carry as served_c32, so a
+    bitwise pair with it."""
+    _, pages = _operands(t, cfg)
+    return _case("mkb_c32_split", t, cfg, functools.partial(mkb_attn_split, cfg=cfg), pages)
