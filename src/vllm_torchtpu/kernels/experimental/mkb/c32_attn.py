@@ -25,7 +25,7 @@ import os
 
 C32_ENV = {
     "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS": "256",
-    "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT": "pair+rows+mt+rls+one+pv1+g32+ip",
+    "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT": "pair+rows+mt+rls+one+pv1+g32+ip+pes",  # dash j-0049019a
     "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": "6",
     "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC": "1",
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": "1",
