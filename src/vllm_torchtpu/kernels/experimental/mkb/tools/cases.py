@@ -360,7 +360,8 @@ def ep_moves(n):
     """A replica-moves table: redundant slot j of rank r holds an expert of rank (r + 3 + j) % n."""
     from vllm_torchtpu.kernels import moe_replica_assign as rxa
     red = EP_G - EP_LOCAL
-    rep_l = [((r + 3 + j) % n) * EP_LOCAL + (r + j) % EP_LOCAL for j in range(red) for r in range(n)]
+    shift = 0 if os.environ.get("MKB_EP_NO_MOVES") == "1" else 3  # 0: copies on their own rank, never moved
+    rep_l = [((r + shift + j) % n if shift else r) * EP_LOCAL + (r + j) % EP_LOCAL for j in range(red) for r in range(n)]
     rep_p = [r * EP_G + EP_LOCAL + j for j in range(red) for r in range(n)]
     order = [(j, r) for j in range(red) for r in range(n)]
     lg = [0] * (n * red); ph = [0] * (n * red)
