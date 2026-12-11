@@ -86,6 +86,69 @@ def fake_backend(monkeypatch):
     return _install_fake_backend(monkeypatch)
 
 
+def _uncovered_custom_op_boundaries(source_root: Path, monkeypatch) -> set[str]:
+    """The `jax_op` sources under `source_root` that the compile cache key
+    misses.
+
+    The static key (`_RUNTIME_CACHE_KEY_PATHS` plus the discovered `kernels/`,
+    `ops/` and `adapter/` dirs) must hash every such file, with one exception:
+    a model's `experimental/compile_key.py` lists its own sources in a literal
+    `PATHS` and registers them with `register_compile_cache_key(..., paths=PATHS)`.
+    The `PATHS` entries are registered here, and of the files that
+    `_iter_runtime_cache_key_files` then returns, only those under that
+    `experimental/` directory count as covered: the key holds them only while
+    that model is served, so a shared file must still be in the static key.
+    See docs/developers_guide/model_directories.md.
+    """
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    monkeypatch.setattr(tpu_compiler, "_MODEL_CACHE_KEY_PATHS", {})
+    monkeypatch.setattr(tpu_compiler, "_MODEL_ENV_FACTORS", {})
+    monkeypatch.setattr(tpu_compiler, "_COMPILE_HASH_COMPUTED", False)
+
+    def hashed() -> set[str]:
+        return {
+            path.relative_to(source_root).as_posix()
+            for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
+        }
+
+    uncovered = {
+        path.relative_to(source_root).as_posix()
+        for path in (source_root / "vllm_torchtpu").rglob("*.py")
+        if re.search(r"\bjax_op\s*\(", path.read_text())
+    } - hashed()
+    for compile_key in sorted(
+        (source_root / "vllm_torchtpu/models").glob("*/experimental/compile_key.py")
+    ):
+        module = ast.parse(compile_key.read_text())
+        paths = [
+            ast.literal_eval(node.value)
+            for node in module.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "PATHS" for t in node.targets)
+        ]
+        assert len(paths) == 1, f"{compile_key}: needs one literal `PATHS = (...)`"
+        assert any(
+            isinstance(node, ast.Call)
+            and getattr(node.func, "id", getattr(node.func, "attr", None))
+            == "register_compile_cache_key"
+            and any(
+                kw.arg == "paths"
+                and isinstance(kw.value, ast.Name)
+                and kw.value.id == "PATHS"
+                for kw in node.keywords
+            )
+            for node in ast.walk(module)
+        ), f"{compile_key}: must call register_compile_cache_key(..., paths=PATHS)"
+        model = compile_key.parents[1].name
+        tpu_compiler.register_compile_cache_key(
+            f"compile_key_guard:{model}", paths=tuple(paths[0])
+        )
+        private = f"{compile_key.parent.relative_to(source_root).as_posix()}/"
+        uncovered -= {path for path in hashed() if path.startswith(private)}
+    return uncovered
+
+
 class TestTpuCompilerCache:
     @staticmethod
     def _config(
@@ -469,7 +532,7 @@ class TestTpuCompilerCache:
         ):
             assert placed("") == placed("/tmp/placement.json")
 
-    def test_runtime_hash_covers_custom_op_boundaries(self):
+    def test_runtime_hash_covers_custom_op_boundaries(self, monkeypatch):
         from vllm_torchtpu.compilation import tpu_compiler
 
         source_root = Path(tpu_compiler.__file__).resolve().parents[2]
@@ -477,12 +540,7 @@ class TestTpuCompilerCache:
             path.relative_to(source_root).as_posix()
             for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
         }
-        custom_op_boundaries = {
-            path.relative_to(source_root).as_posix()
-            for path in (source_root / "vllm_torchtpu").rglob("*.py")
-            if re.search(r"\bjax_op\s*\(", path.read_text())
-        }
-        assert custom_op_boundaries <= hashed
+        assert _uncovered_custom_op_boundaries(source_root, monkeypatch) == set()
         assert {
             "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
@@ -2688,6 +2746,41 @@ class TestModelDirectoryCacheKey:
             paths=("vllm_torchtpu/models/foo/pool_layout.py",),
             env_factors=factors,
         )
+
+    @pytest.mark.parametrize(
+        ("source", "uncovered"),
+        [
+            # A file entry and a directory entry inside experimental/: covered.
+            ('PATHS = ("{x}/bridge.py",)\n{register}', {"model.py"}),
+            ('PATHS = ("{x}",)\n{register}', {"model.py"}),
+            # An entry wider than experimental/ exempts nothing outside it.
+            ('PATHS = ("vllm_torchtpu/models/foo",)\n{register}', {"model.py"}),
+            # PATHS that nothing registers, or no PATHS literal: the guard fails.
+            ('PATHS = ("{x}",)\n', "must call register_compile_cache_key"),
+            ("{register}", "needs one literal"),
+        ],
+    )
+    def test_custom_op_guard_counts_registered_experimental_paths(
+        self, tree, monkeypatch, source, uncovered
+    ):
+        """`_uncovered_custom_op_boundaries`, the guard of
+        `test_runtime_hash_covers_custom_op_boundaries`, on a model tree with
+        a `jax_op` file inside `PATHS` and one outside it."""
+        x = "vllm_torchtpu/models/foo/experimental"
+        for path in (
+            tree / x / "bridge.py",
+            tree / "vllm_torchtpu/models/foo/model.py",
+        ):
+            path.write_text("op = jax_op(fn)\n")
+        register = "register_compile_cache_key('foo', paths=PATHS)\n"
+        (tree / x / "compile_key.py").write_text(source.format(x=x, register=register))
+        if isinstance(uncovered, str):
+            with pytest.raises(AssertionError, match=uncovered):
+                _uncovered_custom_op_boundaries(tree, monkeypatch)
+        else:
+            assert _uncovered_custom_op_boundaries(tree, monkeypatch) == {
+                f"vllm_torchtpu/models/foo/{rel}" for rel in uncovered
+            }
 
     def test_conflicting_owner_and_bad_paths_raise(self, tree):
         from vllm_torchtpu.compilation import tpu_compiler

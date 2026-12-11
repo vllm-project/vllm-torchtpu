@@ -54,6 +54,27 @@ def register() -> None:
 directory calls it from runner-side code that runs before the first compile,
 such as the runner's `__init__`.
 
+A model directory that builds a `jax_op` in a file outside the discovered
+`kernels/`, `ops/` and `adapter/` directories keeps that file under
+`models/<model>/experimental/` and lists it in
+`models/<model>/experimental/compile_key.py`:
+
+- `PATHS` is a module-level tuple literal of files or directories, relative to
+  the directory that holds the `vllm_torchtpu` package
+  (`"vllm_torchtpu/models/<model>/experimental/..."`).
+- The module passes it as `register_compile_cache_key(<owner>, paths=PATHS)`
+  from its registration function, which runner-side code calls as above.
+
+`test_runtime_hash_covers_custom_op_boundaries`
+(`tests/compilation/test_tpu_compiler.py`) holds this contract. It reads
+`PATHS` with `ast` (so it must stay a literal), checks for the
+`paths=PATHS` call, registers the entries and counts as covered only the files
+that `_iter_runtime_cache_key_files` then returns under that model's
+`experimental/` directory. The key holds them only while that model is served,
+so every other `jax_op` file, including one under a shared directory that
+`PATHS` names, must be in the static key (`_RUNTIME_CACHE_KEY_PATHS` or a
+discovered directory).
+
 A model directory whose custom ops lower to a different program on each rank,
 although the traced call is the same on every rank, marks them with
 `graph_fingerprint.mark_rank_dependent("<namespace>::<name prefix>")`
