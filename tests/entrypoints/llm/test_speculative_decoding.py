@@ -920,17 +920,23 @@ def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
     )
 
 
-def _cached_context_state(self, turn_on: bool | None = None) -> tuple[bool, int]:
+def _cached_context_state(self, turn_on: bool | None = None) -> tuple[bool, int, int]:
     """In this worker: turn the cached forward context on or off when asked
     (either way its cached contexts are dropped), then report whether it is on
-    and how many contexts it holds for the target model's config."""
+    and how many contexts it holds for the target model's config and for the
+    MTP drafter's (``draft_vllm_config``, a copy of the target's)."""
     from vllm_torchtpu.runner import fast_forward_context
 
     if turn_on is not None:
         fast_forward_context.set_enabled(turn_on)
-    config = self.model_runner.vllm_config
-    target = sum(1 for cfg, _ in fast_forward_context._CACHE.values() if cfg is config)
-    return fast_forward_context.enabled(), target
+    target = self.model_runner.vllm_config
+    draft = self.model_runner.drafter.draft_vllm_config
+    configs = [cfg for cfg, _ in fast_forward_context._CACHE.values()]
+    return (
+        fast_forward_context.enabled(),
+        sum(1 for cfg in configs if cfg is target),
+        sum(1 for cfg in configs if cfg is draft),
+    )
 
 
 @pytest.mark.timeout(1800)
@@ -958,7 +964,7 @@ def test_qwen35_mtp_batch1_trims_keep_greedy_tokens(
         with _engine(QWEN35_MTP_MODEL, speculative_config, kwargs) as engine:
             # The rule turned the cached context on in every worker.
             built = engine.collective_rpc(_cached_context_state)
-            assert built and all(on for on, _ in built), built
+            assert built and all(on for on, _, _ in built), built
             for arm, turn_on in (("on", True), ("off", False)):
                 engine.collective_rpc(_cached_context_state, args=(turn_on,))
                 outputs = engine.generate_outputs(prompts, sampling_config)
@@ -969,10 +975,15 @@ def test_qwen35_mtp_batch1_trims_keep_greedy_tokens(
     on_tokens, on_state = results["on"]
     off_tokens, off_state = results["off"]
     assert on_tokens == off_tokens
-    # Generation took the cached context for the target model's forward in
-    # every worker, and none with it off (the tokens matched either way).
-    assert on_state and all(on and n > 0 for on, n in on_state), on_state
-    assert off_state and all(not on and n == 0 for on, n in off_state), off_state
+    # Generation took the cached context for the target model's forward and
+    # for the MTP drafter's in every worker, and none with it off (the tokens
+    # matched either way).
+    assert on_state and all(
+        on and target > 0 and draft > 0 for on, target, draft in on_state
+    ), on_state
+    assert off_state and all(
+        not on and target == 0 and draft == 0 for on, target, draft in off_state
+    ), off_state
 
 
 def _test_performance_helper(
