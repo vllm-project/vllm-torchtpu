@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
     TPU_FUSED_ADD_RMSNORM: bool = False
+    TPU_FUSED_ADD_RMSNORM_QUANT: bool = False
 
 
 def env_with_choices(
@@ -1320,6 +1321,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # residual; y differs from 'native' by at most 2 bf16 ulp. No lm_eval has
     # been run with the kernel.
     "TPU_FUSED_ADD_RMSNORM": env_bool("TPU_FUSED_ADD_RMSNORM"),
+    # With TPU_FUSED_ADD_RMSNORM: the Pallas norm in front of a per-channel FP8
+    # linear (MLA fused_qkv_a_proj, dense gate_up_proj) also writes that
+    # linear's per-row fp8 input and scale, so the linear skips its own
+    # quantization. Bit-identical. No effect without TPU_FUSED_ADD_RMSNORM:
+    # the runner logs a warning.
+    "TPU_FUSED_ADD_RMSNORM_QUANT": env_bool("TPU_FUSED_ADD_RMSNORM_QUANT"),
 }
 
 
