@@ -145,7 +145,8 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     out_v[...] = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
 
 
-def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False):
+def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False,
+                debug=False):
     """routed() as its own pallas_call: ids [T, K] i32 logical, weights [T, K] bf16, h [T, H] bf16, moves
     [2 * num_moves] i32, experts_start i32 scalar, per-layer expert weights. Returns routed [T, H] bf16."""
     sp = stream_parts(g, interpret)
@@ -153,8 +154,17 @@ def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpG
     n_own = len(own)
 
     def parent(mv_s, start_s, ids_v, w_v, h_v, w1r, s1r, w2r, s2r, out_v, *scr):
+        if debug:  # localization: also the gathered rows, the stream out, its row mask, perm / comb
+            dx, do, dm, dp, dc, *scr = scr
         routed(ids_v, w_v, h_v, mv_s, start_s, w1r, s1r, w2r, s2r, out_v, scr[:n_own], scr[n_own:], g=g,
                skern=sp["kern"])
+        if debug:
+            own_refs = scr[:n_own]
+            dx[...] = own_refs[13][...]
+            do[...] = own_refs[14][...]
+            dm[...] = own_refs[15][...]
+            dp[...] = own_refs[6][...]
+            dc[...] = own_refs[7][...]
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     anys = pl.BlockSpec(memory_space=pl.ANY)
@@ -163,8 +173,12 @@ def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpG
         parent, **extra,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2, grid=(1,), in_specs=[vmem, vmem, vmem, anys, anys, anys, anys],
-            out_specs=vmem, scratch_shapes=own + list(sp["scratch"])),
-        out_shape=jax.ShapeDtypeStruct((g.t, g.h), BF16),
+            out_specs=(vmem,) * (6 if debug else 1) if debug else vmem, scratch_shapes=own + list(sp["scratch"])),
+        out_shape=(jax.ShapeDtypeStruct((g.t, g.h), BF16),
+                   *([jax.ShapeDtypeStruct((pl.cdiv(g.rows, 16) * 16, g.h), BF16)] * 2
+                     + [jax.ShapeDtypeStruct((pl.cdiv(g.rows, 16) * 16, 1), I32),
+                        jax.ShapeDtypeStruct((g.t, g.rows), BF16), jax.ShapeDtypeStruct((g.t, g.rows), BF16)])
+                   ) if debug else jax.ShapeDtypeStruct((g.t, g.h), BF16),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=min(sp["vmem_bytes"] + (24 << 20), 60 << 20),
                                              disable_bounds_checks=True),
         name=f"mkb_ep_routed-t{g.t}",
@@ -172,7 +186,8 @@ def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpG
       ids.reshape(-1, 1).astype(I32), weights.reshape(-1, 1).astype(F32), h, w1, s1, w2, s2)
 
 
-def served_reference(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False):
+def served_reference(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False,
+                     debug=False):
     """The served composition (the Pallas calls + XLA glue as fused_moe_gmm runs them at decode)."""
     phys = rxa.replica_moves(ids, moves, num_experts=g.num_experts, ep=g.ep, local=g.local, slots=g.groups,
                              interpret=interpret)
@@ -185,5 +200,6 @@ def served_reference(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g
         xp, w1, w2, sizes, s1, s2, jnp.zeros((1,), I32), fuse_act="swigluoai", out_dtype=BF16,
         chunk_rows=g.chunk, slots=g.slots, max_group_size=g.t, row_mask=True, interpret=interpret)
     out, mask = out[:g.rows], mask[:g.rows]
-    out = jnp.where(mask != 0, out, 0)
-    return (comb @ out).astype(BF16)
+    outm = jnp.where(mask != 0, out, 0)
+    r = (comb @ outm).astype(BF16)
+    return (r, xp, out, mask, perm, comb) if debug else r
