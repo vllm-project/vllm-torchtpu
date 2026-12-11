@@ -93,6 +93,7 @@ from vllm_torchtpu.distributed.mesh_utils import (
     device_chip_coords,
 )
 from vllm_torchtpu.distributed.pp_push import ring_handoff
+from vllm_torchtpu.distributed import pp_timeline as _pp_timeline
 from vllm_torchtpu.distributed.pp_ring import PPRing, hbm_reserve_bytes
 from vllm_torchtpu.distributed.pp_wave import PPWave, pp_rank_flags
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
@@ -944,6 +945,9 @@ class TPUModelRunner(GPUModelRunner):
     empty_slot_mappings: dict[int, torch.Tensor]
     # Defaults for a runner built without __init__.
     _pp_wave: PPWave | PPRing | None = None
+    # VLLM_TPU_PP_TIMELINE: (begin time in us, first ring transfer) of the step
+    # in progress.
+    _pptl_step: tuple[int, int] = (0, 0)
     _pp_last_async_output: bool = False
     # Mamba group ids whose state lives in checkpoint block 0 plus the GDN
     # draft log (VLLM_TPU_GDN_WINDOW_LOG); see `_build_mamba_copy_plan`.
@@ -4687,6 +4691,9 @@ class TPUModelRunner(GPUModelRunner):
                 "after execute_model() returns None."
             )
         host_phases.begin_step()
+        if _pp_timeline.enabled() and isinstance(self._pp_wave, PPRing):
+            # VLLM_TPU_PP_TIMELINE: when this step began and its first transfer.
+            self._pptl_step = (_pp_timeline.now_us(), self._pp_wave.transfers + 1)
         if hostdiet.ANY:
             hostdiet.step()  # q38 SV-HOSTDIET: the step count every rank shares
         if _host_knobs.ENABLED:
@@ -4972,6 +4979,9 @@ class TPUModelRunner(GPUModelRunner):
                 chunk_mm_inputs, start_index, num_reqs,
             )
             self._record_input_staging_fence()
+            pptl = _pp_timeline.get() if isinstance(self._pp_wave, PPRing) else None
+            if pptl is not None:
+                pptl.watch(self._pp_wave.transfers + 1, "free")
             if self._pp_is_first:
                 input_ids, inputs_embeds = self._get_model_inputs(
                     input_ids, chunk_mm_inputs
@@ -5074,6 +5084,12 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 if hostdiet.MARKS:
                     host_phases.mark("fd_enter")
+                if pptl is not None:
+                    transfer = self._pp_wave._current
+                    pptl.set(transfer, "fwd0")
+                    pptl.set(
+                        transfer, "recv", self._pptl_step[0], rows=num_tokens_padded
+                    )
                 hidden_states, aux_hidden_states = self.forward_model(
                     input_ids=input_ids,
                     positions=self.position_ids,
@@ -6772,6 +6788,15 @@ class TPUModelRunner(GPUModelRunner):
                 copy_state=copy_state,
                 discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
             )
+            if (
+                self._pp_is_last
+                and _pp_timeline.get() is not None
+                and isinstance(self._pp_wave, PPRing)
+            ):
+                async_output.pptl_transfers = (
+                    self._pptl_step[1],
+                    self._pp_wave.transfers,
+                )
 
         if self._pp_last_async_output:
             # The worker's output thread waits on the copy before it replies;

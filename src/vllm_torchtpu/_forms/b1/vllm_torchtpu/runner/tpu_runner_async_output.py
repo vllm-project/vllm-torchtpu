@@ -253,6 +253,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         self._model_runner_output: ModelRunnerOutput = model_runner_output
         self.copy_state = copy_state
         self.discard_sampled_tokens_req_indices = discard_sampled_tokens_req_indices
+        # VLLM_TPU_PP_TIMELINE: the step's first and last ring transfer on the
+        # last stage, stamped once the sampled tokens are on the host.
+        self.pptl_transfers: tuple[int, int] | None = None
 
     def get_output(self) -> ModelRunnerOutput:
         if self.copy_state is None:
@@ -260,6 +263,10 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             return self._model_runner_output
 
         self.copy_state.wait()
+        if self.pptl_transfers is not None:
+            from vllm_torchtpu.distributed import pp_timeline
+
+            pp_timeline.reply(*self.pptl_transfers)
         if self.copy_state.w0_report is not None:
             self._model_runner_output.w0 = self.copy_state.w0_report.finish()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
