@@ -49,10 +49,12 @@ Core mechanisms:
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -83,6 +85,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
@@ -94,22 +97,39 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
+from vllm_torchtpu.kernels.raiden_staging import padded_row_bytes
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
     TPURaidenOffloadingPromMetrics,
     compute_load_tokens_by_source,
     split_external_hit,
 )
+from vllm_torchtpu.offload.raiden_staging import (
+    StagedStepOutput,
+    StagedTransferScheduler,
+    StagingBuffer,
+    kv_cache_config_leaves,
+    layout_from_tensors,
+    staging_hbm_reserve_bytes,
+)
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
+    HostStoreTuning,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
+    draft_kv_layer_names,
+)
+from vllm_torchtpu.offload.raiden_write_back import (
+    WriteBackPolicy,
+    WriteBackScheduler,
 )
 
 if TYPE_CHECKING:
@@ -175,6 +195,21 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     # reported as failed_recving; the scheduler recomputes or fails them per
     # kv_load_failure_policy.
     failed_load_req_ids: set[str] = field(default_factory=set)
+    # Staged offload (`raiden_staging`) only. Part id -> (device blocks,
+    # staging rows) to pack before recording the save fence of that part
+    # (its id is in fence_job_ids).
+    staging_packs: dict[int, tuple[list[int], list[int]]] = field(default_factory=dict)
+    # Part id -> (staging rows, device blocks) of landed loads to unpack;
+    # acknowledged as `unpacked_jobs` once retired.
+    staging_unpacks: dict[int, tuple[list[int], list[int]]] = field(
+        default_factory=dict
+    )
+    # Part id -> (device blocks, staging rows) to pack in start_load_kv, before
+    # this step's forward overwrites the blocks (write-back late_store); their
+    # ids are in fence_job_ids too.
+    staging_urgent_packs: dict[int, tuple[list[int], list[int]]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -183,6 +218,8 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
     per-rank fence acks."""
 
     fenced_jobs: dict[int, int] = field(default_factory=dict)
+    # Staged offload: per-rank acks of retired unpacks, by part id.
+    unpacked_jobs: dict[int, int] = field(default_factory=dict)
 
     def aggregate(self, other):
         assert isinstance(other, RaidenOffloadingWorkerMetadata)
@@ -192,6 +229,9 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
         merged_fenced = dict(self.fenced_jobs)
         for job_id, v in other.fenced_jobs.items():
             merged_fenced[job_id] = merged_fenced.get(job_id, 0) + v
+        merged_unpacked = dict(self.unpacked_jobs)
+        for job_id, v in other.unpacked_jobs.items():
+            merged_unpacked[job_id] = merged_unpacked.get(job_id, 0) + v
         # completed_jobs and transfer_stats are inherited from vLLM base dataclass.
         return RaidenOffloadingWorkerMetadata(
             # pyrefly: ignore[unexpected-keyword]
@@ -199,6 +239,7 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
             # pyrefly: ignore[unexpected-keyword]
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
             fenced_jobs=merged_fenced,
+            unpacked_jobs=merged_unpacked,
         )
 
 
@@ -218,6 +259,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     via RaidenOffloadingManager.
     """
 
+    # Unstaged unless the connector config asks for staging, write-through
+    # unless it asks for write-back (class defaults also cover instances built
+    # without __init__).
+    _staged: StagedTransferScheduler | None = None
+    _write_back: WriteBackScheduler | None = None
+    _host_store: HostStoreTuning = HostStoreTuning()
+
     def __init__(
         self,
         spec: TPURaidenStoreOffloadingSpec,
@@ -233,6 +281,101 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        policy = WriteBackPolicy.from_extra_config(spec.extra_config or {})
+        if policy is not None:
+            if self._sliding_window_groups:
+                # Write-back hides num_scheduled_tokens from the base, so
+                # next_stored_chunk_idx stays put while a request runs, and
+                # the base _update_req_states would rescan every running and
+                # held request's sliding-window blocks from it in each step
+                # that allocates a block.
+                raise NotImplementedError(
+                    "TPURaidenOffloadingConnector: store_policy write_back does "
+                    "not support offloaded sliding-window or Mamba KV cache "
+                    "groups"
+                )
+            self._write_back = WriteBackScheduler(
+                policy,
+                self._req_status,
+                self._raiden_manager,
+                self.config.blocks_per_chunk,
+                self._finished_storable_chunks,
+            )
+        self._host_store = HostStoreTuning.from_extra_config(spec.extra_config or {})
+        if self._host_store != HostStoreTuning():
+            logger.info(
+                "TPURaidenOffloadingConnector: host-store tuning on: %s",
+                self._host_store.non_default(),
+            )
+        # Staged multi-shape offload: the scheduler owns the staging rows.
+        staging_blocks = spec.staging_blocks
+        if staging_blocks:
+            # The scheduler's KV cache config is flattened (no per-array
+            # pages), so the row size for the stats is the mean per-rank
+            # payload the host pool was sized with.
+            row_bytes = padded_row_bytes(
+                spec.bytes_per_block_all_ranks // spec.world_size
+            )
+            self._staged = StagedTransferScheduler(
+                self._raiden_manager,
+                staging_blocks,
+                self.config.num_workers,
+                row_bytes=row_bytes,
+                host_order=self._host_store.host_order_dma,
+            )
+            logger.info(
+                "TPURaidenOffloadingConnector: staged offload on (scheduler): "
+                "%d staging rows of ~%d bytes per rank, parts of <= %d blocks; "
+                "transfer stats every 60 s",
+                staging_blocks,
+                row_bytes,
+                self._staged.max_part_rows,
+            )
+
+    def _finished_storable_chunks(self, req_status: Any) -> list[int]:
+        """Per KV group, the chunks the base `_build_store_jobs` stores for
+        this finished request, with its token clamp (an aborted request
+        computed `num_computed_tokens`; otherwise the final sampled token's
+        slot is never committed)."""
+        req = req_status.req
+        if req.status is RequestStatus.FINISHED_ABORTED:
+            num_tokens = req.num_computed_tokens
+        else:
+            num_tokens = min(
+                req.num_computed_tokens,
+                max(req.num_prompt_tokens, req.num_tokens - 1),
+            )
+        num_offloadable = self._calc_num_offloadable_tokens(req_status, num_tokens)
+        apply_eagle_drop = not self.use_lookahead_block_hashes
+        return [
+            req_status.storable_chunks(
+                group_config, group_state, num_offloadable, apply_eagle_drop
+            )
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, req_status.group_states
+            )
+        ]
+
+    def bind_gpu_block_pool(self, gpu_block_pool) -> None:
+        """The scheduler's block pool (vLLM binds it on every connector):
+        its free queue tells write-back which finished requests near
+        eviction, and with ``late_store`` its block hashes tell a reallocated
+        held block from a prefix hit. With ``contiguous_alloc_scan_factor``
+        > 1 its fresh blocks come out as consecutive runs
+        (`contiguous_alloc`)."""
+        policy = self._write_back.policy if self._write_back is not None else None
+        # No deeper than the write-back window looks for requests to flush, so
+        # a held request's blocks are reused no earlier than write-back can see
+        # them coming (one it has not flushed yet is dropped, as before).
+        contiguous_alloc.install(
+            gpu_block_pool,
+            scan_factor=self._host_store.contiguous_alloc_scan_factor,
+            max_scan=(
+                policy.window_blocks if policy else WriteBackPolicy.window_blocks
+            ),
+        )
+        if self._write_back is not None:
+            self._write_back.bind_block_pool(gpu_block_pool)
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -283,13 +426,25 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
-        meta = super().build_connector_meta(scheduler_output)
+        write_back = self._write_back
+        urgent_reqs: Set[str] = frozenset()
+        if write_back is None:
+            meta = super().build_connector_meta(scheduler_output)
+        else:
+            scheduler_output = write_back.scheduler_output(
+                scheduler_output, self._current_batch_allocated_block_ids
+            )
+            meta = write_back.build(scheduler_output, super().build_connector_meta)
+            urgent_reqs = write_back.take_urgent()
         assert isinstance(meta, OffloadingConnectorMetadata)
+        if self._staged is not None:
+            return self._build_staged_meta(meta, self._staged, urgent_reqs)
 
         manager = self._raiden_manager
 
         # Park new store jobs: wait for all ranks to complete device fence.
         new_fence_ids: set[int] = set()
+        late_ids: set[int] = set()
         for job_id, job in meta.store_jobs.items():
             src_spec, dst_spec = job.src_spec, job.dst_spec
             assert isinstance(src_spec, GPULoadStoreSpec)
@@ -299,10 +454,26 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 len(device_block_ids),
                 len(dst_spec.keys),
             )
+            if job.req_id in urgent_reqs:
+                # late_store: the source blocks are reallocated this step;
+                # submit now (no fence needed for old contents) and drain the
+                # save below, before a load or the forward overwrites them.
+                manager.submit_store_job(
+                    job_id, dst_spec.keys, device_block_ids, paced=False
+                )
+                late_ids.add(job_id)
+                assert self._write_back is not None
+                self._write_back.counters["late_store_jobs"] += 1
+                continue
             self._fence_pending[job_id] = _ParkedStore(
                 keys=dst_spec.keys, device_block_ids=device_block_ids
             )
             new_fence_ids.add(job_id)
+
+        # A load below may land in a block a late store still reads: drain
+        # the late stores first.
+        late_launched = {j for j in late_ids if manager.is_job_launched(j)}
+        late_drained = manager.drain_jobs(late_launched) if late_launched else []
 
         # Submit load jobs immediately: destination HBM blocks are freshly
         # allocated and safe to write into.
@@ -321,6 +492,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 device_block_ids,
                 job.req_id,
                 pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
             )
 
         # Handle jobs_to_flush (source blocks are about to be recycled):
@@ -344,12 +516,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     "store job %d (source blocks reused)",
                     job_id,
                 )
-            elif manager.is_job_launched(job_id):
+            elif job_id not in late_launched and manager.is_job_launched(job_id):
                 launched_flush_ids.add(job_id)
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
 
         # Collect completed/drained jobs for the worker echo channel.
-        for finished_job in list(drained) + manager.poll_finished_jobs():
+        for finished_job in [*late_drained, *drained, *manager.poll_finished_jobs()]:
             if finished_job.op == AdmissionOp.STORE:
                 finished_store_ids.append(finished_job.job_id)
             else:
@@ -370,9 +542,163 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             failed_load_req_ids=failed_load_req_ids,
         )
 
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        # With staging rows the copy lands in rows (`add_load_job` orders
+        # those), and the unpack writes the blocks, whatever their order.
+        if num_external_tokens and self._staged is None:
+            self._align_load_blocks_to_host_order(request, blocks)
+
+    def _align_load_blocks_to_host_order(
+        self, request: Request, blocks: KVCacheBlocks
+    ) -> None:
+        """Give the load's fresh blocks to its keys in host-block order
+        (`HostStoreTuning.host_order_dma`; a no-op without host blocks).
+
+        A load moves fastest into device blocks that ascend with the host
+        blocks it reads (`raiden_store._dma_order`). The blocks the scheduler
+        just allocated for the load hold nothing yet, so which key lands in
+        which of them is free: sort them, and hand the lowest one to the key
+        with the lowest host block. The request's block list is permuted in
+        place, so its block table and later prefix caching follow: `blocks`
+        must wrap the KV cache manager's own lists, as the scheduler's
+        `get_blocks()` does on the async-load path this connector takes.
+        Only a layout with one offloaded KV cache group is aligned; with more
+        (attention plus Mamba, say) the blocks keep allocation order.
+        """
+        if not self._host_store.host_order_dma:
+            return  # host blocks may come for `max_inflight_load_runs` only
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or len(req_status.transfer_jobs) != 1:
+            return
+        job = self._current_batch_load_jobs.get(next(iter(req_status.transfer_jobs)))
+        if job is None:
+            return
+        if len(self.config.kv_group_configs) != 1:
+            if self._host_store.host_order_dma:
+                logger.info_once(
+                    "TPURaidenOffloadingConnector: host_order_dma keeps load "
+                    "blocks in allocation order with %d offloaded KV cache "
+                    "groups (it aligns them only with one group)",
+                    len(self.config.kv_group_configs),
+                )
+            return
+        src_spec, dst_spec = job.src_spec, job.dst_spec
+        assert isinstance(src_spec, RaidenLoadStoreSpec)
+        # pyrefly: ignore[missing-attribute]
+        num_blocks = len(dst_spec.block_ids)
+        host_ids = src_spec.host_block_ids
+        if not src_spec.pinned or not host_ids or num_blocks < 2:
+            return
+        if len(src_spec.keys) != num_blocks or len(host_ids) % num_blocks:
+            return
+        if min(host_ids) < 0:
+            return  # some bytes come from a peer or the storage tier
+        # Every key expands to the same number of sub-hashes, which travel
+        # together: order keys by their first one. Any assignment of the fresh
+        # blocks is correct; the order only decides how well the copy coalesces.
+        key_host_ids = host_ids[:: len(host_ids) // num_blocks]
+        # pyrefly: ignore[missing-attribute]
+        start = dst_spec.block_indices[0]
+        group_blocks = blocks.blocks[self.config.kv_group_configs[0].group_idx]
+        fresh = group_blocks[start : start + num_blocks]
+        # pyrefly: ignore[missing-attribute]
+        if [b.block_id for b in fresh] != dst_spec.block_ids.tolist() or any(
+            b.block_hash is not None or b.ref_cnt != 1 for b in fresh
+        ):
+            return
+        by_host = sorted(range(num_blocks), key=key_host_ids.__getitem__)
+        block_at = dict(zip(by_host, sorted(fresh, key=lambda b: b.block_id)))
+        aligned = [block_at[pos] for pos in range(num_blocks)]
+        # pyrefly: ignore[unsupported-operation]
+        group_blocks[start : start + num_blocks] = aligned
+        # pyrefly: ignore[missing-attribute]
+        dst_spec.block_ids = np.array(
+            [b.block_id for b in aligned], dtype=dst_spec.block_ids.dtype
+        )
+
+    def _build_staged_meta(
+        self,
+        meta: OffloadingConnectorMetadata,
+        staged: StagedTransferScheduler,
+        urgent_reqs: Set[str] = frozenset(),
+    ) -> RaidenOffloadingConnectorMetadata:
+        """`build_connector_meta` with staging rows between HBM and Raiden.
+
+        Store jobs wait for rows, then ship a pack and a fence; their saves
+        launch from the rows once every rank acknowledges. Load jobs launch
+        into rows as soon as rows are free, and ship an unpack in the step
+        that echoes them finished. A flushed store needs no drain: once
+        launched it reads its own rows, never the reused blocks.
+
+        A write-back late store (`urgent_reqs`: its blocks are reallocated this
+        step) takes rows at once and packs in the workers' start_load_kv,
+        before the forward; without free rows it queues and the flush cancels
+        it, as any store of reused blocks.
+        """
+        out = StagedStepOutput()
+        for job_id, job in meta.store_jobs.items():
+            src_spec, dst_spec = job.src_spec, job.dst_spec
+            assert isinstance(src_spec, GPULoadStoreSpec)
+            assert isinstance(dst_spec, RaidenLoadStoreSpec)
+            blocks = src_spec.block_ids.tolist()
+            if job.req_id in urgent_reqs and staged.add_urgent_store_job(
+                job_id, dst_spec.keys, blocks, out
+            ):
+                assert self._write_back is not None
+                self._write_back.counters["late_store_jobs"] += 1
+                continue
+            staged.add_store_job(job_id, dst_spec.keys, blocks)
+        for job_id, job in meta.load_jobs.items():
+            src_spec, dst_spec = job.src_spec, job.dst_spec
+            assert isinstance(src_spec, RaidenLoadStoreSpec)
+            assert isinstance(dst_spec, GPULoadStoreSpec)
+            staged.add_load_job(
+                job_id,
+                src_spec.keys,
+                dst_spec.block_ids.tolist(),
+                job.req_id,
+                pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
+            )
+        staged.flush(set(meta.jobs_to_flush or ()), out)
+        staged.step(out)
+        return RaidenOffloadingConnectorMetadata(
+            load_jobs={},  # pyrefly: ignore[unexpected-keyword]
+            store_jobs={},  # pyrefly: ignore[unexpected-keyword]
+            # pyrefly: ignore[unexpected-keyword]
+            jobs_to_flush=meta.jobs_to_flush,
+            fence_job_ids=set(out.packs) | set(out.urgent_packs),
+            finished_store_job_ids=out.finished_store_job_ids,
+            finished_load_jobs=out.finished_load_jobs,
+            failed_load_req_ids=out.failed_load_req_ids,
+            staging_packs=out.packs,
+            staging_unpacks=out.unpacks,
+            staging_urgent_packs=out.urgent_packs,
+        )
+
+    def has_pending_push_work(self) -> bool:
+        """Also True while staged parts hold staging rows.
+
+        A load's rows wait for every rank's unpack ack after vLLM's job has
+        finished, and a cancelled store's rows for every rank's pack ack. The
+        acks arrive only in later steps, so the engine keeps stepping until
+        they do, also when no request is left.
+        """
+        if self._staged is not None and self._staged.has_pending_work():
+            return True
+        return super().has_pending_push_work()
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
-        if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
+        if self._staged is not None and isinstance(
+            meta, RaidenOffloadingWorkerMetadata
+        ):
+            self._staged.on_unpacked(meta.unpacked_jobs)
+            self._staged.on_fenced(meta.fenced_jobs)
+        elif isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
             for job_id, count in meta.fenced_jobs.items():
                 parked = self._fence_pending.get(job_id)
                 if parked is None:
@@ -390,6 +716,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
 class TPURaidenOffloadingConnector(OffloadingConnector):
     """Top-level facade connector for the store-backed (V2) raiden KV offload path."""
+
+    # kv_connector_extra_config staging_blocks, and the worker's retired-unpack
+    # acks / unpack events (empty unless staged; set per worker in __init__).
+    _staging_blocks: int = 0
+    _unpacked_jobs: Mapping[int, int] = MappingProxyType({})
+    _pending_unpacks: Sequence[tuple[set[int], torch.Event]] = ()
+    _staging_host_indices: Sequence[tuple[list[torch.Tensor], torch.Event]] = ()
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
@@ -470,6 +803,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         spec = TPURaidenStoreOffloadingSpec(
             offloading_config, vllm_config, kv_cache_config
         )
+        self._staging_blocks = spec.staging_blocks
 
         # pyrefly: ignore[bad-override-mutable-attribute]
         self.connector_scheduler: TPURaidenOffloadingScheduler | None = None
@@ -494,6 +828,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # In-flight fence events awaiting device retirement before acknowledging
             # store jobs, recorded as pairs of (fence_job_ids, event).
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
+            # Staged offload: the staging rows, retired-unpack acks for the
+            # scheduler, and unpack events awaiting retirement.
+            self._staging: StagingBuffer | None = None
+            self._unpacked_jobs: dict[int, int] = {}
+            self._pending_unpacks: list[tuple[set[int], torch.Event]] = []
+            # CPU index tensors of enqueued packs / unpacks, alive until the
+            # event recorded after them retires.
+            self._staging_host_indices: list[
+                tuple[list[torch.Tensor], torch.Event]
+            ] = []
 
     # -- scheduler-side hooks ----------------------------------------------
     def reset_cache(self) -> bool | None:
@@ -510,6 +854,12 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             return self.connector_scheduler.take_events()
         return []
+
+    def bind_gpu_block_pool(self, gpu_block_pool) -> None:
+        """Hand vLLM's scheduler block pool to the scheduler side (write-back
+        reads its free queue)."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(
@@ -532,10 +882,33 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             for name, layer_kv_cache in kv_caches.items()
             if isinstance(layer_kv_cache, torch.Tensor)
         }
+        # skip_draft_kv: the drafter's arrays stay out of the host store (the
+        # spec already sized the host pool without them).
+        spec = cast(TPURaidenStoreOffloadingSpec, self.connector_worker.spec)
+        skipped_layers = (
+            draft_kv_layer_names(kv_cache_config) if spec.skip_draft_kv else set()
+        )
+        missing = sorted(
+            name
+            for name in skipped_layers
+            if (entry := kv_caches.get(name)) is None
+            or (entry.numel() == 0 if isinstance(entry, torch.Tensor) else not entry)
+        )
+        if missing:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: skip_draft_kv found drafter "
+                f"layers {missing} in the KV config but not in kv_caches"
+            )
         check_kv_leaves_registered(self._vllm_config, kv_cache_config, layer_page_bytes)
 
         pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
-        for layer_kv_cache in kv_caches.values():
+        # The first tensor seen on each storage, in its native shape and dtype
+        # (what the staging programs take).
+        pool_natives: dict[int, torch.Tensor] = {}
+        skipped_storages: set[int] = set()
+        # Offloaded layers per storage, to name them if a drafter shares one.
+        storage_layers: dict[int, list[str]] = {}
+        for layer_name, layer_kv_cache in kv_caches.items():
             state_tensors = (
                 [layer_kv_cache]
                 if isinstance(layer_kv_cache, torch.Tensor)
@@ -543,7 +916,20 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             )
             for tensor in state_tensors:
                 storage = tensor.untyped_storage()
+                if layer_name in skipped_layers:
+                    skipped_storages.add(storage.data_ptr())
+                    continue
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
+                storage_layers.setdefault(storage.data_ptr(), []).append(layer_name)
+                pool_natives.setdefault(storage.data_ptr(), tensor)
+        shared = skipped_storages & pool_storages.keys()
+        if shared:
+            sharing = sorted({n for ptr in shared for n in storage_layers[ptr]})
+            raise ValueError(
+                "TPURaidenOffloadingConnector: skip_draft_kv needs the drafter's "
+                f"K/V in arrays of their own; drafter layers {sorted(skipped_layers)} "
+                f"share storage with offloaded layers {sharing}"
+            )
 
         pool_tensors: list[CanonicalKVCacheTensor] = []
         for storage, device in pool_storages.values():
@@ -567,6 +953,10 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         # Retain pool tensor references to dispatch their writes during save fences.
         self._pool_sync_tensors = [pool_tensor.tensor for pool_tensor in pool_tensors]
 
+        if self._staging_blocks:
+            # Raiden sees only the staging rows: one array, one DMA per block.
+            pool_tensors = [self._init_staging(list(pool_natives.values()), num_blocks)]
+
         # One ref list per offloaded group, as vLLM's own registration builds:
         # groups that are not prefix-cacheable are not offloaded.
         group_data_refs = [
@@ -582,6 +972,117 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         self.connector_worker._init_worker(
             CanonicalKVCaches(tensors=pool_tensors, group_data_refs=group_data_refs)
         )
+
+    def _init_staging(
+        self, pools: list[torch.Tensor], num_blocks: int
+    ) -> CanonicalKVCacheTensor:
+        """Allocates the staging rows, compiles their programs, and returns
+        them as the one canonical tensor Raiden registers."""
+        for pool in pools:
+            storage_bytes = pool.untyped_storage().nbytes()
+            assert (
+                pool.is_contiguous()
+                and pool.storage_offset() == 0
+                and pool.numel() * pool.element_size() == storage_bytes
+            ), (
+                "TPURaidenOffloadingConnector: staging needs each KV array to "
+                f"own its storage; got shape {tuple(pool.shape)} over "
+                f"{storage_bytes} bytes"
+            )
+        # The KV cache budget reserved these rows before the pool was sized
+        # (`TPUModelRunner.post_profile_hbm_reserves`); rows bigger than the
+        # reserve would be uncounted HBM, so refuse them before allocating.
+        layout = layout_from_tensors(pools, num_blocks, self._staging_blocks)
+        assert self.connector_worker is not None
+        leaves = kv_cache_config_leaves(self.connector_worker.kv_cache_config)
+        reserved = staging_hbm_reserve_bytes(self._vllm_config, leaves)
+        allocated = layout.rows * layout.row_bytes
+        if allocated > reserved:
+            raise RuntimeError(
+                "TPURaidenOffloadingConnector: staging rows take "
+                f"{allocated} bytes of HBM but the KV cache budget reserved "
+                f"{reserved}; the rows would be uncounted"
+            )
+        staging = StagingBuffer(
+            pools,
+            num_blocks=num_blocks,
+            rows=self._staging_blocks,
+            device=pools[0].device,
+        )
+
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        # Materialize the rows' deferred zero fill first: PJRT does not
+        # donate a buffer with a pending write, so the first pack would
+        # allocate a second, uncounted staging buffer.
+        synchronize_tensors([staging.tensor])
+        with torch.no_grad():
+            staging.precompile()
+        synchronize_tensors([staging.tensor, *pools])
+        staging.take_host_indices()  # the precompile's uploads have landed
+        self._staging = staging
+        logger.info(
+            "TPURaidenOffloadingConnector: staged offload on: %d staging rows "
+            "x %d bytes (%d payload), %.1f MiB HBM of %.1f MiB reserved in the "
+            "KV cache budget; %d KV arrays coalesced per block (1 DMA instead "
+            "of %d); layout %s",
+            layout.rows,
+            layout.row_bytes,
+            layout.payload_bytes,
+            allocated / (1 << 20),
+            reserved / (1 << 20),
+            len(pools),
+            len(pools),
+            layout.signature(),
+        )
+        return CanonicalKVCacheTensor(
+            tensor=staging.tensor.view(layout.rows, layout.row_bytes),
+            page_size_bytes=layout.row_bytes,
+        )
+
+    def _run_staging(self, meta: RaidenOffloadingConnectorMetadata) -> None:
+        """Unpacks the staging rows of landed loads into their blocks.
+
+        Enqueued after this step's forward and before this step echoes the
+        loads finished, so each request's first forward, in a later step,
+        runs behind its unpack. The rows go back to the scheduler only once
+        the unpack's event retires on every rank.
+        """
+        if not meta.staging_unpacks:
+            return
+        assert self._staging is not None
+        rows: list[int] = []
+        blocks: list[int] = []
+        for part_rows, part_blocks in meta.staging_unpacks.values():
+            rows.extend(part_rows)
+            blocks.extend(part_blocks)
+        self._staging.unpack(rows, blocks)
+        _enqueue_pool_writes(self._staging.pools)
+        event = _record_fence_event()
+        # pyrefly: ignore[missing-attribute]  # a list once staging is on
+        self._pending_unpacks.append((set(meta.staging_unpacks), event))
+        # pyrefly: ignore[missing-attribute]  # a list once staging is on
+        self._staging_host_indices.append((self._staging.take_host_indices(), event))
+
+    def start_load_kv(self, forward_context, **kwargs) -> None:
+        super().start_load_kv(forward_context, **kwargs)
+        meta = self._connector_metadata
+        if (
+            isinstance(meta, RaidenOffloadingConnectorMetadata)
+            and meta.staging_urgent_packs
+        ):
+            # Late stores: pack the reallocated blocks into their rows before
+            # this step's forward is enqueued (in-order device queue), so the
+            # rows hold the old contents. The save fence is recorded with the
+            # other packs in get_transfer_results.
+            assert self._staging is not None
+            blocks: list[int] = []
+            rows: list[int] = []
+            for part_blocks, part_rows in meta.staging_urgent_packs.values():
+                blocks.extend(part_blocks)
+                rows.extend(part_rows)
+            self._staging.pack(blocks, rows)
+            _enqueue_pool_writes([self._staging.tensor])
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         # Load failures only travel in get_transfer_results().failed_recving.
@@ -603,6 +1104,8 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         meta = self._get_connector_metadata()
         assert isinstance(meta, RaidenOffloadingConnectorMetadata)
 
+        self._run_staging(meta)
+
         if meta.fence_job_ids:
             # Establish an asynchronous device fence before acknowledging store jobs:
             # 1. Dispatch any deferred pool writes so they precede the fence event.
@@ -611,9 +1114,45 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 "KV pool tensors must be registered before the save fence"
             )
             _enqueue_pool_writes(self._pool_sync_tensors)
-            self._pending_fences.append(
-                (set(meta.fence_job_ids), _record_fence_event())
-            )
+            if meta.staging_packs:
+                # Staged stores: copy the blocks into their rows; the saves
+                # read the rows once the fence below retires.
+                assert self._staging is not None
+                blocks: list[int] = []
+                rows: list[int] = []
+                for part_blocks, part_rows in meta.staging_packs.values():
+                    blocks.extend(part_blocks)
+                    rows.extend(part_rows)
+                self._staging.pack(blocks, rows)
+                _enqueue_pool_writes([self._staging.tensor])
+            event = _record_fence_event()
+            self._pending_fences.append((set(meta.fence_job_ids), event))
+            if meta.staging_packs or meta.staging_urgent_packs:
+                # The packs' index uploads (start_load_kv's urgent packs too)
+                # are freed once the fence retires.
+                assert self._staging is not None
+                # pyrefly: ignore[missing-attribute]  # a list once staging is on
+                self._staging_host_indices.append(
+                    (self._staging.take_host_indices(), event)
+                )
+
+        if self._staging_host_indices:
+            self._staging_host_indices = [
+                (sources, event)
+                for sources, event in self._staging_host_indices
+                if not _event_is_retired(event)
+            ]
+
+        if self._pending_unpacks:
+            still_unpacking: list[tuple[set[int], torch.Event]] = []
+            for part_ids, event in self._pending_unpacks:
+                if _event_is_retired(event):
+                    for part_id in part_ids:
+                        # pyrefly: ignore[unsupported-operation]  # a dict here
+                        self._unpacked_jobs[part_id] = 1
+                else:
+                    still_unpacking.append((part_ids, event))
+            self._pending_unpacks = still_unpacking
 
         if self._pending_fences:
             # Non-blockingly drain retired events and acknowledge completed fences.
@@ -641,16 +1180,20 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         )
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
-        if not (self._fenced_jobs or self._completed_jobs):
+        unpacked_jobs = self._unpacked_jobs
+        if not (self._fenced_jobs or self._completed_jobs or unpacked_jobs):
             return None
         # completed_jobs is inherited from vLLM base dataclass.
         meta = RaidenOffloadingWorkerMetadata(
             # pyrefly: ignore[unexpected-keyword]
             completed_jobs=self._completed_jobs,
             fenced_jobs=self._fenced_jobs,
+            # pyrefly: ignore[bad-argument-type]  # a dict once staging is on
+            unpacked_jobs=unpacked_jobs,
         )
         self._completed_jobs = {}
         self._fenced_jobs = {}
+        self._unpacked_jobs = {}
         return meta
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
