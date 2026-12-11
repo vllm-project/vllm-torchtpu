@@ -446,6 +446,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND: str = "c16"
     TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_NORM_STACK: bool = False
@@ -3253,6 +3254,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shape guard, e.g. "48" where the MKB loses).
     "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn, ATTN_KIND c32split / c32ns:
+    # a decode step whose bucket is in the MKB window and holds a request in
+    # the indexer's large class (q_len > 128 // fold) runs at the smallest
+    # compile bucket above MAX_TOKENS (served) instead, so the c32 layer ops
+    # can drop their in-op large-class cond (mkb_backbone.route_large()).
+    "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE", default=False
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE: restack the all-Pallas weight groups at
     # load (mkb_layout). 0: keep the served per-layer layout; each MKB call

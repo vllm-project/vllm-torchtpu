@@ -496,7 +496,7 @@ def c32_fallback_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
 
 
 def c32_split_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
-                          interpret=False, alias_caches=None, debug=False):
+                          interpret=False, alias_caches=None, debug=False, static_small=False):
     """lax.cond(plan.small_ok, c32_split_layer, c32_fallback_layer): the in-op large-class decision (small_ok is
     the same on every rank: it derives from cu_q_lens / distribution only, so every rank takes the same branch and
     the branches' collectives pair up). meta: (seq_lens, block_tables, cu_q_lens, distribution). Returns
@@ -522,7 +522,9 @@ def c32_split_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # A request needs more than LARGE_CLASS_ROWS folded index rows for the large class: a step of T rows folded
     # geom.n // geom.dcp times that cannot hold one takes the MKB branch statically (T is concrete per bucket here). The
     # in-op cond costs up to ~19 us/layer (mb16) where it remains.
-    if qkv.shape[0] * (geom.n // geom.dcp) <= LARGE_CLASS_ROWS:
+    # static_small: the runner routes every step holding a large-class request off the MKB buckets
+    # (TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE).
+    if static_small or qkv.shape[0] * (geom.n // geom.dcp) <= LARGE_CLASS_ROWS:
         res = mkb((qkv, kv, idx, sc))
         return tuple(res) if alias else (res, kv, idx, sc)
     small_ok = jnp.asarray(plan.small_ok).reshape(-1)[0]

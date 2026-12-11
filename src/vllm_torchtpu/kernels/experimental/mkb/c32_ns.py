@@ -365,7 +365,7 @@ def c32_ns_fallback_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
 
 def c32_ns_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
-                       decode_rows=8, interpret=False, alias_caches=None, debug=False):
+                       decode_rows=8, interpret=False, alias_caches=None, debug=False, static_small=False):
     """lax.cond(plan.small_ok, c32_ns_layer, c32_ns_fallback_layer) (c32_layer.c32_split_or_fallback's pattern):
     small_ok (not any(is_large) of the served non-split class plan) derives from cu_q_lens / distribution only, the
     same on every rank, so the branches' collectives pair up. meta: (seq_lens, block_tables, cu_q_lens,
@@ -392,7 +392,9 @@ def c32_ns_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
     # A request needs more than LARGE_CLASS_ROWS folded index rows for the large class: a step of T rows folded
     # 1 times that cannot hold one takes the MKB branch statically (T is concrete per bucket here). The
     # in-op cond costs up to ~19 us/layer (mb16) where it remains.
-    if qkv.shape[0] * (1) <= LARGE_CLASS_ROWS:
+    # static_small: the runner routes every step holding a large-class request off the MKB buckets
+    # (TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE).
+    if static_small or qkv.shape[0] * (1) <= LARGE_CLASS_ROWS:
         res = mkb((qkv, kv, idx, sc))
         return tuple(res) if alias else (res, kv, idx, sc)
     small_ok = jnp.asarray(plan.small_ok).reshape(-1)[0]

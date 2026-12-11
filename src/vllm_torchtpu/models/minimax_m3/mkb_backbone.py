@@ -280,21 +280,118 @@ def applies(model: Any, num_tokens: int) -> bool:
     return not msa_indexer.is_prefill_step(num_tokens, num_seqs, attn.decode_rows)
 
 
-_TALLY: dict = {"mkb": {}, "served": {}, "n": 0}
+_TALLY: dict = {"mkb": {}, "served": {}, "large": {}, "bumped": {}, "n": 0}
 TALLY_EVERY = 500
+# c32_layer.LARGE_CLASS_ROWS == c32_ns.LARGE_CLASS_ROWS (pinned by a test): the most folded index rows of one request
+# the c32 MKB layer serves; a request past it is in the indexer's large class (the in-op lax.cond fallback).
+LARGE_CLASS_ROWS = 128
+_ROUTE: dict = {"on": False}
+_HOLDER: dict = {}  # id(runner model) -> the module holding the plan (MiniMaxM3Model, arm()'s `inner`)
 
 
-def tally(model: Any, num_tokens: int) -> None:
+def plan_holder(model: Any) -> Any:
+    """The module carrying the MKB plan: `model` itself, or (the runner's top-level model) the submodule arm() put
+    it on (looked up once per model)."""
+    if PLAN_ATTR in model.__dict__:
+        return model
+    key = id(model)
+    if key not in _HOLDER:
+        mods = getattr(model, "modules", None)
+        _HOLDER[key] = next((m for m in mods() if PLAN_ATTR in m.__dict__), None) if callable(mods) else None
+    return _HOLDER[key]
+
+
+def large_q_bound(plan: Any) -> int | None:
+    """The most scheduled tokens (q_len) of one request the armed c32 MKB attention serves without its large-class
+    fallback: LARGE_CLASS_ROWS // fold (c32split folds its lanes = n // dcp heads, c32ns 1). None: no such bound
+    (not armed, not mode attn, or kind c16)."""
+    if plan is None or getattr(plan, "mode", None) != "attn":
+        return None
+    kind = getattr(plan, "attn_kind", None)
+    if kind == "c32ns":
+        return LARGE_CLASS_ROWS
+    if kind != "c32split":
+        return None
+    lanes = next((k[1].lanes for k in getattr(plan, "ops", {}) if isinstance(k, tuple) and len(k) == 2
+                  and isinstance(k[1], C32Cfg)), None)
+    return LARGE_CLASS_ROWS // lanes if lanes else None
+
+
+def route_target(paddings, max_tokens: int | None = None) -> int | None:
+    """The compile bucket a routed step takes: the smallest of `paddings` above MAX_TOKENS (None: there is none)."""
+    top = MAX_TOKENS if max_tokens is None else max_tokens
+    return next((int(p) for p in sorted(paddings) if int(p) > top), None)
+
+
+def route_large_bucket(natural: int, max_q_len: int, paddings, *, bound: int | None, min_tokens: int | None = None,
+                       max_tokens: int | None = None, skip: frozenset | None = None) -> int | None:
+    """TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: the bucket a step of natural (padded) bucket `natural` whose longest
+    request schedules `max_q_len` tokens runs at instead, or None (it stays). A step routes when its natural bucket
+    is in the MKB window (MIN..MAX_TOKENS, not SKIP_TOKENS) and a request is in the large class (max_q_len > bound):
+    it then takes route_target (served, no MKB, no in-op cond). No bucket above MAX_TOKENS: None (the cond stays)."""
+    lo = MIN_TOKENS if min_tokens is None else min_tokens
+    hi = MAX_TOKENS if max_tokens is None else max_tokens
+    sk = SKIP_TOKENS if skip is None else skip
+    if bound is None or max_q_len <= bound or not max(lo, 1) <= natural <= hi or natural in sk:
+        return None
+    return route_target(paddings, hi)
+
+
+def arm_route_large(model: Any, paddings) -> int | None:
+    """Runner, after arm(): whether ROUTE_LARGE routes this model's large-class steps. Returns the large-class
+    q_len bound (the runner then routes) or None, logging why not; sets route_large() for the layer traces."""
+    _ROUTE["on"] = False
+    if not getattr(envs, "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE", False):
+        return None
+    holder = plan_holder(model)
+    bound = large_q_bound(None if holder is None else plan_of(holder))
+    target = route_target(paddings)
+    if bound is None or target is None:
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE=1 inactive: %s; the c32 layer ops keep the "
+                       "in-op large-class cond",
+                       "no c32 MKB attention plan (mode attn, kind c32split / c32ns)" if bound is None else
+                       f"no compile bucket above MAX_TOKENS={MAX_TOKENS} (paddings {sorted(paddings)})")
+        return None
+    _ROUTE["on"] = True
+    logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE=1: decode steps of T %d..%d (skip %s) with a "
+                   "request of more than %d scheduled tokens run at the served bucket %d; the c32 layer ops drop "
+                   "the large-class cond", MIN_TOKENS, MAX_TOKENS, sorted(SKIP_TOKENS) or "-", bound, target)
+    return bound
+
+
+def route_large() -> bool:
+    """Trace time (c32 layer bodies): every large-class step is routed off the MKB buckets at the host, so the
+    layer op may take the small-class MKB branch statically (static_small=True, no in-op lax.cond)."""
+    return bool(_ROUTE["on"])
+
+
+def note_bumped(natural: int) -> None:
+    """Runner: one step of natural bucket `natural` routed past MAX_TOKENS (counted in the step tally)."""
+    _TALLY["bumped"][natural] = _TALLY["bumped"].get(natural, 0) + 1
+
+
+def tally(model: Any, num_tokens: int, max_q_len: int | None = None) -> None:
     """Host-side count of the forward steps per padded T, MKB vs served (inside the step's forward context);
-    every TALLY_EVERY steps one "[mkb] step tally" line (which buckets an eval / run actually sent to the MKB)."""
-    if plan_of(model) is None:
+    every TALLY_EVERY steps one "[mkb] step tally" line (which buckets an eval / run actually sent to the MKB).
+    max_q_len (the step's most scheduled tokens of one request): MKB steps with a large-class request (q_len past
+    large_q_bound: the in-op fallback runs) are also counted per T ("large"), and steps ROUTE_LARGE moved off
+    their natural bucket per natural T ("bumped", note_bumped)."""
+    holder = plan_holder(model)  # the runner passes its top-level model; the plan is on MiniMaxM3Model
+    plan = None if holder is None else plan_of(holder)
+    if plan is None:
         return
-    side = _TALLY["mkb" if applies(model, num_tokens) else "served"]
+    mk = applies(holder, num_tokens)
+    side = _TALLY["mkb" if mk else "served"]
     side[num_tokens] = side.get(num_tokens, 0) + 1
+    if mk and max_q_len is not None:
+        bound = large_q_bound(plan)
+        if bound is not None and max_q_len > bound:
+            _TALLY["large"][num_tokens] = _TALLY["large"].get(num_tokens, 0) + 1
     _TALLY["n"] += 1
     if _TALLY["n"] % TALLY_EVERY == 0:
-        logger.warning("[mkb] step tally after %d steps: mkb %s served %s", _TALLY["n"],
-                       dict(sorted(_TALLY["mkb"].items())), dict(sorted(_TALLY["served"].items())))
+        extra = "".join(f" {k} {dict(sorted(_TALLY[k].items()))}" for k in ("large", "bumped") if _TALLY.get(k))
+        logger.warning("[mkb] step tally after %d steps: mkb %s served %s%s", _TALLY["n"],
+                       dict(sorted(_TALLY["mkb"].items())), dict(sorted(_TALLY["served"].items())), extra)
 
 
 # ------------------------------------------------------------------------------------------------ env prerequisites
@@ -1440,7 +1537,7 @@ def c32_layer_core(c: C32Cfg):
         return c32_layer.c32_split_or_fallback(
             plan, (sl, bt, cu, dist), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w, per["o_s"],
             _s_table(c.interpret), me, row0=c.row0, geom=geom, interpret=c.interpret, alias_caches=c.interpret,
-            debug=c.debug)
+            debug=c.debug, static_small=route_large())
 
     return body
 
@@ -1738,7 +1835,7 @@ def ns_layer_core(c: C32Cfg):
         return c32_ns.c32_ns_or_fallback(
             plan, (sl, bt, cu, dist), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w, per["o_s"],
             _s_table(c.interpret), me, row0=c.row0, geom=geom, decode_rows=c.decode_rows, interpret=c.interpret,
-            alias_caches=c.interpret, debug=c.debug)
+            alias_caches=c.interpret, debug=c.debug, static_small=route_large())
 
     return body
 

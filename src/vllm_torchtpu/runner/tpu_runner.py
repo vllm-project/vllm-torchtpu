@@ -1137,6 +1137,12 @@ class TPUModelRunner(GPUModelRunner):
         # bucket and chunk count.
         self._dp_target_bucket: int | None = None
         self._dp_step_num_chunks: int = 0
+        # TPU_MINIMAX_M3_MK_BACKBONE: the step's most scheduled tokens of one
+        # request (the "[mkb] step tally" large-class count), and with
+        # TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE the armed c32 MKB's large-class
+        # q_len bound (None: no routing; mkb_backbone.arm_route_large).
+        self._mkb_step_max_q: int | None = None
+        self._mkb_route_large: int | None = None
         self._dp_step_max_reqs: int = 0
         self._dp_step_has_encoder_inputs = False
         # Whether another DP rank ran a decode this step; SrptPrefillScheduler
@@ -3660,17 +3666,27 @@ class TPUModelRunner(GPUModelRunner):
             num_reqs, self.max_num_reqs
         )
 
-        layout_plan = sequence_layout_planner.prepare_real(
-            runner=self,
-            scheduler_output=scheduler_output,
-            start_index=start_index,
-            num_reqs=num_reqs,
-            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
-            total_num_scheduled_tokens=int(total_num_scheduled_tokens),
-            use_max_model_len=use_max_model_len,
-            target_num_reqs=target_num_reqs,
-            padded_num_reqs=padded_num_reqs,
-        )
+        if envs.TPU_MINIMAX_M3_MK_BACKBONE:
+            self._mkb_step_max_q = int(max_num_scheduled_tokens_all_reqs)
+        route_scope: Any = contextlib.nullcontext()
+        if getattr(self, "_mkb_route_large", None) is not None:
+            route_scope = self._mkb_route_large_scope(
+                self._mkb_route_large_floor(
+                    scheduler_output, start_index, num_scheduled_tokens_per_req
+                )
+            )
+        with route_scope:
+            layout_plan = sequence_layout_planner.prepare_real(
+                runner=self,
+                scheduler_output=scheduler_output,
+                start_index=start_index,
+                num_reqs=num_reqs,
+                num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+                total_num_scheduled_tokens=int(total_num_scheduled_tokens),
+                use_max_model_len=use_max_model_len,
+                target_num_reqs=target_num_reqs,
+                padded_num_reqs=padded_num_reqs,
+            )
         self._last_sequence_layout_plan = layout_plan
         padded_total_num_scheduled_tokens = layout_plan.global_padded_num_tokens
         request_major_input_ids = None
@@ -4202,16 +4218,120 @@ class TPUModelRunner(GPUModelRunner):
                 assert self.num_reqs_most_model_len is not None
                 chunk_reqs = self.num_reqs_most_model_len
             counts = counts[:chunk_reqs]
-            rows.append(
-                planner.padded_num_tokens(
-                    runner=self,
-                    scheduler_output=scheduler_output,
-                    start_index=start_index,
-                    num_scheduled_tokens_per_req=np.array(counts, dtype=np.int32),
+            counts_np = np.array(counts, dtype=np.int32)
+            # The same ROUTE_LARGE floor _prepare_inputs applies to this chunk.
+            route_scope: Any = contextlib.nullcontext()
+            if getattr(self, "_mkb_route_large", None) is not None:
+                route_scope = self._mkb_route_large_scope(
+                    self._mkb_route_large_floor(
+                        scheduler_output, start_index, counts_np, count=False
+                    )
                 )
-            )
+            with route_scope:
+                rows.append(
+                    planner.padded_num_tokens(
+                        runner=self,
+                        scheduler_output=scheduler_output,
+                        start_index=start_index,
+                        num_scheduled_tokens_per_req=counts_np,
+                    )
+                )
             start_index += len(counts)
         return rows
+
+    def _mkb_route_large_floor(
+        self,
+        scheduler_output: "SchedulerOutput",
+        start_index: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+        count: bool = True,
+    ) -> int | None:
+        """TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: the token bucket this chunk
+        runs at instead of its natural one (a large-class request in an MKB
+        bucket; mkb_backbone.route_large_bucket), or None. The planners take
+        it as their bucket floor (_mkb_route_large_scope), so the global and
+        local padded counts stay consistent. Under EP-DP lockstep the floor
+        rides the DP all-reduce instead (_mkb_route_large_dp_tokens)."""
+        bound = self._mkb_route_large
+        if bound is None or self._dp_lockstep_enabled():
+            return None
+        if len(num_scheduled_tokens_per_req) == 0:
+            return None
+        max_q = int(np.max(num_scheduled_tokens_per_req))
+        if max_q <= bound:
+            return None
+        from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+        natural = _get_sequence_layout_planner_for_runner(self).padded_num_tokens(
+            runner=self,
+            scheduler_output=scheduler_output,
+            start_index=start_index,
+            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+        )
+        target = mkb_backbone.route_large_bucket(
+            int(natural), max_q, self.num_tokens_paddings, bound=bound
+        )
+        if target is None or target <= natural:
+            return None
+        if count:
+            mkb_backbone.note_bumped(int(natural))
+            logger.warning_once(
+                "[mkb] TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: a step of bucket "
+                "%d with a request of %d > %d scheduled tokens runs at bucket %d "
+                "(logged once)",
+                int(natural),
+                max_q,
+                bound,
+                target,
+            )
+        return target
+
+    def _mkb_route_large_dp_tokens(
+        self, scheduler_output: "SchedulerOutput", local_num_tokens: int
+    ) -> int:
+        """EP-DP lockstep form of _mkb_route_large_floor: the local token
+        count this rank reports to the DP all-reduce, raised to the routed
+        bucket when this step holds a large-class request and its own bucket
+        is at most MAX_TOKENS. Every rank then takes the DP-wide bucket above
+        MAX_TOKENS together (MIN / SKIP are not tested here: another rank's
+        bucket may raise this one into the MKB window)."""
+        bound = self._mkb_route_large
+        if bound is None or not scheduler_output.num_scheduled_tokens:
+            return local_num_tokens
+        max_q = max(scheduler_output.num_scheduled_tokens.values())
+        if max_q <= bound:
+            return local_num_tokens
+        from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+        natural = _get_padded_token_len(self.num_tokens_paddings, local_num_tokens)
+        target = mkb_backbone.route_target(self.num_tokens_paddings)
+        if target is None or natural > mkb_backbone.MAX_TOKENS:
+            return local_num_tokens
+        mkb_backbone.note_bumped(int(natural))
+        logger.warning_once(
+            "[mkb] TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE (EP-DP lockstep): a "
+            "step of bucket %d with a request of %d > %d scheduled tokens "
+            "reports %d tokens to the DP all-reduce (logged once)",
+            int(natural),
+            int(max_q),
+            bound,
+            target,
+        )
+        return max(local_num_tokens, target)
+
+    @contextlib.contextmanager
+    def _mkb_route_large_scope(self, floor: int | None):
+        """The planners' bucket floor (_dp_target_bucket) raised to `floor`
+        while they size a chunk; restored after."""
+        if floor is None:
+            yield
+            return
+        saved = self._dp_target_bucket
+        self._dp_target_bucket = max(int(floor), saved or 0)
+        try:
+            yield
+        finally:
+            self._dp_target_bucket = saved
 
     def _dp_coordinated_step(
         self,
@@ -4425,8 +4545,16 @@ class TPUModelRunner(GPUModelRunner):
         local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
             scheduler_output
         )
+        local_num_tokens = scheduler_output.total_num_scheduled_tokens
+        if (
+            getattr(self, "_mkb_route_large", None) is not None
+            and self._dp_lockstep_enabled()
+        ):
+            local_num_tokens = self._mkb_route_large_dp_tokens(
+                scheduler_output, local_num_tokens
+            )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
-            scheduler_output.total_num_scheduled_tokens,
+            local_num_tokens,
             local_num_chunks,
             local_num_reqs=local_max_chunk_reqs,
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
@@ -4744,7 +4872,11 @@ class TPUModelRunner(GPUModelRunner):
                 if envs.TPU_MINIMAX_M3_MK_BACKBONE:
                     from vllm_torchtpu.models.minimax_m3 import mkb_backbone
 
-                    mkb_backbone.tally(self.model, num_tokens_padded)
+                    mkb_backbone.tally(
+                        self.model,
+                        num_tokens_padded,
+                        getattr(self, "_mkb_step_max_q", None),
+                    )
                 hidden_states, aux_hidden_states = self.forward_model(
                     input_ids=input_ids,
                     positions=self.position_ids,
@@ -7578,6 +7710,9 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.minimax_m3 import mkb_backbone
 
             mkb_backbone.arm(self.model)
+            self._mkb_route_large = mkb_backbone.arm_route_large(
+                self.model, self.num_tokens_paddings
+            )
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR > 0:
             from vllm_torchtpu.models.minimax_m3 import residual_ar
 
