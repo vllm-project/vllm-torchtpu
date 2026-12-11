@@ -29,7 +29,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
-from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, stage
+from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, oproj_stage, rotate_stage, stage
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
 from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
 
@@ -39,25 +39,10 @@ _E4M3_MAX, _SPLIT_LO = 448.0, 16.0
 
 # ---- new in-kernel arithmetic (WS3 validates TPU bits; served references in the docstrings) ----
 
-def rotate_rows(x, h):
-    """msa_fp4.rotate_queries: bf16(dot(x, H) f32 * (1/n)) for bf16 rows x [R, n], H bf16 [n, n]."""
-    n = x.shape[-1]
-    return (jnp.dot(x, h, preferred_element_type=F32) * (1.0 / n)).astype(BF16)
-
-
-def oproj_split(x, w, w_scale):
-    """fp8_split.split_e4m3_matmul for bf16 x [T, K], e4m3 w [K, N], power-of-two w_scale f32 [1, N]."""
-    t = x.shape[0]
-    x2 = x.astype(F32)
-    amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True)
-    amax = jnp.where(amax > 0, amax, 1.0)
-    s = jnp.exp2(jnp.ceil(jnp.log2(amax / _E4M3_MAX)))
-    xs = x2 / s
-    hi = xs.astype(E4M3)
-    lo = ((xs - hi.astype(F32)) * _SPLIT_LO).astype(E4M3)
-    y = jnp.dot(jnp.concatenate([hi, lo], axis=0), w, preferred_element_type=F32)
-    out = (y[:t] + y[t:] * (1.0 / _SPLIT_LO)) * s
-    return out.astype(BF16) * w_scale.astype(BF16)
+# WS3 stages (TPU-bitwise): the rotation, and o_proj with the served XLA row scale from a lookup table (XLA:TPU's
+# exp2 / log2 are inexact for some inputs; the table is built on device at load, never constant-folded).
+rotate_rows = rotate_stage.rotate_rows
+oproj_split = oproj_stage.oproj_split
 
 
 # ---- geometry ----
@@ -96,7 +81,7 @@ def _sylvester(n, dtype):
 
 PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "bias", "s1", "s2", "w1", "w2",
              "nw2", "wq", "sq")
-SHARED = ("qkv", "res", "cos_sin", "partner", "factors", "table", "words", "pos", "mask")
+SHARED = ("qkv", "res", "cos_sin", "partner", "factors", "table", "words", "pos", "mask", "s_table")
 # Read only by Kernel A / MKB: stacked over the KA layers, indexed by the call's layer scalar (SMEM) + the static
 # offset of each unrolled layer, so one compiled kernel serves every layer.
 STACKED = ("gate_w", "tw", "ts")
@@ -129,7 +114,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (col_s,) = take(1)
         fsp = take(n_fused_sp)
         (l0_s,) = take(1)
-        (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm) = take(len(SHARED))
+        (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm, s_table) = take(len(SHARED))
         per = [dict(zip(PER_LAYER, take(len(PER_LAYER)))) for _ in range(nl)]
         gw_s, tw_s, ts_s = take(3)
         qkv_out, res_out = take(2)
@@ -177,12 +162,16 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                                     w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
 
             # 6. o_proj
-            def oproj_region(w_v, s_v, sem2, o_w=w["o_w"], o_s=w["o_s"]):
-                c1 = pltpu.make_async_copy(o_w, w_v, sem2.at[0]); c2 = pltpu.make_async_copy(o_s, s_v, sem2.at[1])
-                c1.start(); c2.start(); c1.wait(); c2.wait()
-                xa_v[...] = oproj_split(attn_v[...], w_v[...], s_v[...])
+            def oproj_region(w_v, s_v, tab_v, sem2, o_w=w["o_w"], o_s=w["o_s"]):
+                cs = [pltpu.make_async_copy(src, dst, sem2.at[i])
+                      for i, (src, dst) in enumerate(((o_w, w_v), (o_s, s_v), (s_table, tab_v)))]
+                for c in cs:
+                    c.start()
+                for c in cs:
+                    c.wait()
+                xa_v[...] = oproj_split(attn_v[...], w_v[...], s_v[...], tab_v[...])
             pl.run_scoped(oproj_region, pltpu.VMEM(w["o_w"].shape, w["o_w"].dtype), pltpu.VMEM(w["o_s"].shape, F32),
-                          pltpu.SemaphoreType.DMA((2,)))
+                          pltpu.VMEM(s_table.shape, F32), pltpu.SemaphoreType.DMA((3,)))
             # 7. Kernel A + qkvn -> carry
             ops = [xa_v, res_v, stage.ToVmem(w["norm_w"]), stage.ToVmem(w["bias"]), stage.ToVmem(mask_hbm),
                    stage.ToVmem(w["s1"]), stage.ToVmem(w["s2"]), gw_s.at[l0_s[0] + li], w["w1"], w["w2"],

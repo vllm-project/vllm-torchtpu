@@ -31,7 +31,7 @@ def shapes(T, NB=21000, nl=1):
         words=((T, 3), I32), pos=((1, 128), I32), o_w=((HL * D, H), E4M3), o_s=((1, H), F32),
         norm_w=((1, H), F32), bias=((1, E), F32), s1=((1, 2 * IS), F32), s2=((1, H), F32),
         gate_w=((nl, E, H), BF16), w1=((H, 2 * IS), E4M3), w2=((IS, H), E4M3), tw=((nl, E, ROWS, F2), FP4),
-        ts=((nl, E, SROWS, F2), F32), nw2=((1, H), F32), wq=((H, NQ), E4M3), sq=((1, NQ), F32), mask=((T, 1), F32),
+        ts=((nl, E, SROWS, F2), F32), nw2=((1, H), F32), wq=((H, NQ), E4M3), sq=((1, NQ), F32), mask=((T, 1), F32), s_table=((1, 768), F32),
         seq_lens=((S,), I32), cu=((S + 1,), I32)), max_tiles, MR
 
 
