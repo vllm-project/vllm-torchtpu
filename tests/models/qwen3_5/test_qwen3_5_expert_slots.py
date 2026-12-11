@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The expert placement tables' effect on the Qwen3.5 KV budget, and the
-validation entries that use them."""
+"""The expert placement tables and small collectives of the validation
+entries' decode legs."""
 
 import json
 import pathlib
@@ -20,108 +20,15 @@ import pathlib
 import pytest
 import yaml
 
-from tests.models.qwen3_5.test_qwen3_5_hooks import (
-    CREDIT_EP8,
-    DP8_TABLE,
-    FUSED_EP_V3_ENV,
-    LAYERS,
-    SLOT_LAYER_BYTES,
-    TP8_TABLE,
-    _run_hook,
-    _set_moe_env,
-    _vllm_config,
-    placement_table,
-)
+from tests.models.qwen3_5.test_qwen3_5_hooks import placement_table
 from vllm_torchtpu.distributed import collectives_options
 from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.models import qwen3_5
-from vllm_torchtpu.models.qwen3_5 import hooks
 
 pytestmark = pytest.mark.cpu_test
 
 VALIDATION = pathlib.Path(qwen3_5.__file__).parent / "validation"
 POINTS = sorted(VALIDATION.glob("p*.yaml"))
-
-
-@pytest.fixture(autouse=True)
-def _tpu7x(monkeypatch):
-    """The measured runs were on TPU7x, and the hook applies the calibrated KV
-    budget only on a TPU7x device."""
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
-
-
-@pytest.fixture(autouse=True)
-def _fused_ep_v3(monkeypatch):
-    """The TP8 decode legs' environment selects fused EP MoE v3, the kernel the
-    hook applies the calibrated KV budget with."""
-    _set_moe_env(monkeypatch, FUSED_EP_V3_ENV)
-
-
-@pytest.fixture
-def table(monkeypatch):
-    def use(path):
-        monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
-        expert_placement.clear_cache()
-
-    yield use
-    expert_placement.clear_cache()
-
-
-def test_tp8_decode_legs_get_the_budget_they_ran_with(table):
-    """68 slots per rank (64 primaries, 4 copies) over 60 layers, with the
-    drafter's layer budgeted for its 4 copy slots: (12 x 60 - 4) slot-layers of
-    3 x 4096 x 1024 B. Every TP8 decode leg of the record jobs logged
-    42,509,364,992 B."""
-    table(TP8_TABLE)
-    cfg = _run_hook(_vllm_config(tp=8, dp=1, dcp=4, max_num_seqs=8))
-    # 33,500,000,000 + (12 x 60 - 4) x 12,582,912 B.
-    assert cfg.cache_config.kv_cache_memory_bytes == 42_509_364_992
-
-
-def _write(tmp_path, source, layers):
-    """`source`'s table, placing only `layers` (indices past the target's 60
-    take layer 0's placement)."""
-    data = json.loads(source.read_text())
-    data["layers"] = {str(n): data["layers"][str(n % LAYERS)] for n in layers}
-    if "copy_order" in data:
-        data["copy_order"] = {
-            str(n): data["copy_order"][str(n % LAYERS)] for n in layers
-        }
-    path = tmp_path / f"partial_{len(layers)}.json"
-    path.write_text(json.dumps(data))
-    return path
-
-
-@pytest.mark.parametrize(
-    "source, layers, credit",
-    [
-        # A permutation table that places half the layers: every layer still
-        # holds 64 slots per rank, as without a table.
-        (DP8_TABLE, range(30), CREDIT_EP8),
-        # A copies table that places half the layers: 68 slots in those, 64
-        # in the rest, and the drafter's 4 copy slots.
-        (TP8_TABLE, range(30), (12 * 30 + 16 * 30 - 4) * SLOT_LAYER_BYTES),
-        # A copies table that also lists the drafter's layer (index 60): that
-        # is not a 61st target layer.
-        (TP8_TABLE, range(61), (12 * LAYERS - 4) * SLOT_LAYER_BYTES),
-    ],
-    ids=["permutation_half", "copies_half", "copies_and_drafter"],
-)
-def test_layers_a_table_does_not_place_keep_their_credit(
-    table, tmp_path, source, layers, credit
-):
-    table(_write(tmp_path, source, list(layers)))
-    cfg = _run_hook(_vllm_config(tp=8, dp=1, dcp=4, max_num_seqs=8))
-    assert cfg.cache_config.kv_cache_memory_bytes == 33_500_000_000 + credit
-
-
-def test_a_permutation_table_budgets_like_no_table(table):
-    """A table that only permutes the 512 experts over 8 ranks holds 64 slots
-    per rank in every layer, as no table does. The budget applies only at the
-    measured TP8 + DCP4 decode layout, so the table is checked there."""
-    table(DP8_TABLE)
-    cfg = _run_hook(_vllm_config(tp=8, dp=1, dcp=4, max_num_seqs=8))
-    assert cfg.cache_config.kv_cache_memory_bytes == 33_500_000_000 + CREDIT_EP8
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)

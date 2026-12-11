@@ -56,6 +56,12 @@ listed under `not_yet_supported`, per leg, with what it needs: a capability
 this tree lacks or a file it does not ship; the change that adds the
 capability removes it from that list. The entry tests
 check that this tree's `envs.py` accepts every other environment value.
+The record run's TP8 + DCP4 decode legs passed no `--kv-cache-memory-bytes`:
+they took their KV cache size from a budget the record tree's config hook
+calibrated with fused EP MoE v3, 42,509,364,992 B on every TP8 decode leg.
+Their `serve_args` pass that size, as p01's decode leg passes its own, so an
+entry run keeps the measured KV cache size; it is the one value in
+`serve_args` that the record run did not pass.
 
 ## Reading a gate entry
 
