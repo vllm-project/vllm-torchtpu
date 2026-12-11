@@ -2731,6 +2731,45 @@ def check_raiden_connector_options(vllm_config: VllmConfig) -> None:
                 f"default pool admission, not to {admission}, whose producer "
                 "registers its request blocks inline"
             )
+        if options.late_poll:
+            _check_late_poll(config)
+
+
+def _check_late_poll(vllm_config: VllmConfig) -> None:
+    """Raise ValueError where ``late_poll`` could not report a load."""
+    transfer = vllm_config.kv_transfer_config
+    assert transfer is not None
+    if transfer.is_kv_producer:
+        # A producer loads nothing, so late_poll_finished_recving would
+        # always answer an empty set.
+        raise ValueError(
+            "kv_connector_extra_config['late_poll'] applies to a KV "
+            f"consumer, not to kv_role {transfer.kv_role!r}"
+        )
+    if not _use_raiden_stage3_transport():
+        # late_poll_finished_recving reports Stage-3 loads only; on the
+        # default transport it would answer an empty set on every call
+        # while TPUWorker still wrapped each step output.
+        raise ValueError(
+            "kv_connector_extra_config['late_poll'] applies to the Stage-3 "
+            "transport (TPU_KV_RESHARD_TRANSPORT=raiden), not to "
+            f"{str(tpu_envs.TPU_KV_RESHARD_TRANSPORT)!r}"
+        )
+    if not vllm_config.scheduler_config.async_scheduling:
+        # TPUWorker late-polls only an asynchronous step output.
+        raise ValueError(
+            "kv_connector_extra_config['late_poll'] needs async scheduling "
+            "(--async-scheduling)"
+        )
+    if dist_utils.get_raiden_inline_load():
+        # The inline-load wait polls for its own loads before the first
+        # forward; a late poll on the async output thread could take their
+        # native done records and leave the wait spinning until the pull
+        # timeout.
+        raise ValueError(
+            "kv_connector_extra_config['late_poll'] cannot be combined "
+            "with TPU_RAIDEN_INLINE_LOAD"
+        )
 
 
 class TPURaidenConnectorWorker:
@@ -2794,28 +2833,6 @@ class TPURaidenConnectorWorker:
         self._async_register = options.async_register
         # Public: TPUWorker reads it to find the connectors it late-polls.
         self.late_poll_enabled = options.late_poll
-        if self.late_poll_enabled and self.is_producer:
-            # A producer loads nothing, so late_poll_finished_recving would
-            # always answer an empty set.
-            raise ValueError(
-                "kv_connector_extra_config['late_poll'] applies to a KV "
-                f"consumer, not to kv_role {self.config.kv_role!r}"
-            )
-        if self.late_poll_enabled and not vllm_config.scheduler_config.async_scheduling:
-            # TPUWorker late-polls only an asynchronous step output.
-            raise ValueError(
-                "kv_connector_extra_config['late_poll'] needs async scheduling "
-                "(--async-scheduling)"
-            )
-        if self.late_poll_enabled and dist_utils.get_raiden_inline_load():
-            # The inline-load wait polls for its own loads before the first
-            # forward; a late poll on the async output thread could take
-            # their native done records and leave the wait spinning until
-            # the pull timeout.
-            raise ValueError(
-                "kv_connector_extra_config['late_poll'] cannot be combined "
-                "with TPU_RAIDEN_INLINE_LOAD"
-            )
         # async_complete: complete_request_blocks RPCs in flight on a
         # background thread, keyed by req_id -> (future, uuid).
         self._stage3_complete_futures: dict[str, tuple[Any, int]] = {}

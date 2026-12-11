@@ -9005,50 +9005,64 @@ class TestStage3LatePoll:
 
 def test_late_poll_is_refused_with_inline_load(monkeypatch):
     monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: True)
-    with pytest.raises(ValueError, match="late_poll"):
-        _make_raiden_worker(
-            tp_rank=0, tp_size=1, is_producer=False, extra_config={"late_poll": True}
+    with (
+        _raiden_engine_env(),
+        pytest.raises(
+            ValueError,
+            match=r"\['late_poll'\] cannot be combined with TPU_RAIDEN_INLINE_LOAD",
+        ),
+    ):
+        check_raiden_connector_options(
+            _raiden_engine_config("kv_consumer", {"late_poll": True})
         )
-    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
-    assert worker.late_poll_enabled is False
+    with _raiden_engine_env():
+        check_raiden_connector_options(_raiden_engine_config("kv_consumer", {}))
 
 
 @pytest.mark.parametrize(
-    ("is_producer", "kv_role", "async_scheduling", "refusal"),
+    ("kv_role", "async_scheduling", "transport", "refusal"),
     [
-        (True, None, True, "not to kv_role 'kv_producer'"),
+        ("kv_producer", True, "raiden", "not to kv_role 'kv_producer'"),
         # kv_both is a producer too (is_kv_producer).
-        (True, "kv_both", True, "not to kv_role 'kv_both'"),
-        (False, None, False, "needs async scheduling"),
-        (True, None, False, "applies to a KV consumer"),
+        ("kv_both", True, "raiden", "not to kv_role 'kv_both'"),
+        ("kv_consumer", False, "raiden", "needs async scheduling"),
+        ("kv_producer", False, "raiden", "applies to a KV consumer"),
+        # The default transport's late poll has no Stage-3 load to report.
+        (
+            "kv_consumer",
+            True,
+            "zmq",
+            r"applies to the Stage-3 transport \(TPU_KV_RESHARD_TRANSPORT=raiden\), "
+            "not to 'zmq'",
+        ),
     ],
 )
 def test_late_poll_is_refused_where_it_cannot_report(
-    is_producer, kv_role, async_scheduling, refusal, monkeypatch
+    kv_role, async_scheduling, transport, refusal, monkeypatch
 ):
     monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
-    with pytest.raises(ValueError, match=refusal):
-        _make_raiden_worker(
-            tp_rank=0,
-            tp_size=1,
-            is_producer=is_producer,
-            kv_role=kv_role,
-            async_scheduling=async_scheduling,
-            extra_config={"late_poll": True},
+    with (
+        _raiden_engine_env(transport=transport),
+        pytest.raises(ValueError, match=refusal),
+    ):
+        check_raiden_connector_options(
+            _raiden_engine_config(
+                kv_role, {"late_poll": True}, async_scheduling=async_scheduling
+            )
         )
     # Without the option, the same engines start.
-    worker = _make_raiden_worker(
-        tp_rank=0,
-        tp_size=1,
-        is_producer=is_producer,
-        kv_role=kv_role,
-        async_scheduling=async_scheduling,
-    )
-    assert worker.late_poll_enabled is False
+    with _raiden_engine_env(transport=transport):
+        check_raiden_connector_options(
+            _raiden_engine_config(kv_role, {}, async_scheduling=async_scheduling)
+        )
 
 
 def test_late_poll_starts_on_an_async_consumer(monkeypatch):
     monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
+    with _raiden_engine_env():
+        check_raiden_connector_options(
+            _raiden_engine_config("kv_consumer", {"late_poll": True})
+        )
     worker = _make_raiden_worker(
         tp_rank=0, tp_size=1, is_producer=False, extra_config={"late_poll": True}
     )
@@ -9169,7 +9183,12 @@ def _raiden_connector_entry(connector, kv_role, extra_config):
 
 
 def _raiden_engine_config(
-    kv_role, extra_config, architecture=None, *, connector="TPURaidenConnector"
+    kv_role,
+    extra_config,
+    architecture=None,
+    *,
+    connector="TPURaidenConnector",
+    async_scheduling=True,
 ):
     """The engine config the platform's start-up check reads: a real
     KVTransferConfig, as vLLM builds it from --kv-transfer-config."""
@@ -9181,6 +9200,7 @@ def _raiden_engine_config(
         ),
         model_config=SimpleNamespace(architecture=architecture),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
     )
 
 
