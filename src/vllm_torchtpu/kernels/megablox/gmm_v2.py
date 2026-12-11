@@ -27,6 +27,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.kernels import tight_vmem
 
 
@@ -313,6 +314,15 @@ class InputConfigs:
         if self.quant_dtype is None:
             return False
         return self.quant_dtype != self.dtype
+
+
+layer_kernel = stacked_ops.layer_kernel
+layer_view = stacked_ops.layer_view
+_layer_index = stacked_ops.layer_index
+
+
+def _check_f32_scales(*scales) -> None:
+    stacked_ops.check_dtype(jnp.float32, *scales)
 
 
 def fp8_rhs_feed_dtype(
@@ -2241,6 +2251,7 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -2266,6 +2277,9 @@ def gmm_v2(
         fuse_act: Activation function to fuse with GMM, None if no fusion.
         rhs_quant_dtype: Quantized dtype encoded by a pre-packed RHS carrier.
             Packed along k-axis
+        layer: Optional layer index (int or traced int32). If given, rhs,
+            rhs_scale and rhs_bias are stacked over layers ([L, ...]) and the
+            kernel reads layer `layer` in place (no XLA slice, no copy).
 
     Returns:
         Output of shape [size_m, size_n].
@@ -2291,11 +2305,14 @@ def gmm_v2(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
+    stacked = layer is not None
+    if stacked:
+        _check_f32_scales(rhs_scale, rhs_bias)
     cfgs = make_gmm_configs(
         lhs,
-        rhs,
-        rhs_scale,
-        rhs_bias,
+        layer_view(rhs) if stacked else rhs,
+        layer_view(rhs_scale) if stacked else rhs_scale,
+        layer_view(rhs_bias) if stacked else rhs_bias,
         group_sizes,
         group_offset,
         tile_info=tile_info,
@@ -2351,11 +2368,16 @@ def gmm_v2(
     out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(weight=rhs, scale=rhs_scale, bias=rhs_bias)
 
+    kernel = functools.partial(kernel_main, cfgs=cfgs)
+    prefetch = (group_sizes, group_offset)
+    if stacked:
+        kernel = layer_kernel(kernel, 2, (1,))
+        prefetch += (_layer_index(layer),)
     return tight_vmem.pallas_call(
-        functools.partial(kernel_main, cfgs=cfgs),
+        kernel,
         out_shape=out_init,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(prefetch),
             in_specs=[
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 WeightsRef(
@@ -2374,7 +2396,7 @@ def gmm_v2(
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(*prefetch, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
 
 
 # kernel_mlp hands down's pipeline a prefetched block (newer Pallas TPU API).
@@ -2516,6 +2538,7 @@ def gmm_v2_mlp(
     max_group_size: int | None = None,
     zero_tail: bool = False,
     row_mask: bool = False,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """gmm_v2(gmm_v2(lhs, rhs1, fuse_act), rhs2) for an MoE expert MLP.
 
@@ -2528,8 +2551,13 @@ def gmm_v2_mlp(
     passed to gmm_decode_stream (`decode_stream_applies` says whether it
     runs); the other kernels ignore it. row_mask (only where
     `decode_stream_applies`): also returns gmm_decode_stream's int32
-    [size_m, 1] row mask.
+    [size_m, 1] row mask. layer (see gmm_v2): rhs1/rhs2 and their scales are
+    stacked over layers and every path reads layer `layer` in place.
     """
+    stacked = layer is not None
+    if stacked:
+        _check_f32_scales(rhs1_scale, rhs2_scale)
+    view = layer_view if stacked else (lambda x: x)
 
     def two_calls():
         h = gmm_v2(
@@ -2541,9 +2569,10 @@ def gmm_v2_mlp(
             zero_initialize=False,
             fuse_act=fuse_act,
             maybe_quantize_lhs=maybe_quantize_lhs,
+            layer=layer,
         )
         return gmm_v2(
-            h[:, : rhs2.shape[1]],
+            h[:, : rhs2.shape[-2]],
             rhs2,
             group_sizes,
             rhs_scale=rhs2_scale,
@@ -2551,6 +2580,7 @@ def gmm_v2_mlp(
             zero_initialize=False,
             preferred_element_type=preferred_element_type,
             maybe_quantize_lhs=maybe_quantize_lhs,
+            layer=layer,
         )
 
     size_m = lhs.shape[0]
@@ -2568,7 +2598,8 @@ def gmm_v2_mlp(
         chunk, slots, max_m = stream
         if (
             gmm_decode_stream.eligible(
-                lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act, chunk, max_m
+                lhs, view(rhs1), view(rhs2), view(rhs1_scale), view(rhs2_scale),
+                fuse_act, chunk, max_m,
             )
             is None
         ):
@@ -2588,6 +2619,7 @@ def gmm_v2_mlp(
                 max_group_size=max_group_size,
                 zero_tail=zero_tail,
                 row_mask=row_mask,
+                layer=layer,
             )
             if row_mask:
                 return out[0][:size_m], out[1][:size_m]
@@ -2605,8 +2637,8 @@ def gmm_v2_mlp(
     )
     cfgs1 = make_gmm_configs(
         lhs,
-        rhs1,
-        rhs1_scale,
+        view(rhs1),
+        view(rhs1_scale),
         None,
         group_sizes,
         group_offset,
@@ -2614,13 +2646,13 @@ def gmm_v2_mlp(
         fuse_act=fuse_act,
         **common,
     )
-    if cfgs1.out_size_n != rhs2.shape[1] or not _HAS_PIPELINE_PREFETCH:
+    if cfgs1.out_size_n != rhs2.shape[-2] or not _HAS_PIPELINE_PREFETCH:
         return two_calls()[:size_m]
     h_shape = jax.ShapeDtypeStruct((padded_size_m, cfgs1.out_size_n), cfgs1.out_dtype)
     cfgs2 = make_gmm_configs(
         h_shape,
-        rhs2,
-        rhs2_scale,
+        view(rhs2),
+        view(rhs2_scale),
         None,
         group_sizes,
         group_offset,
@@ -2645,8 +2677,13 @@ def gmm_v2_mlp(
     num_lanes = pltpu.get_tpu_info().num_lanes
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     cost1, cost2 = get_cost_estimate(cfgs1), get_cost_estimate(cfgs2)
+    kernel = functools.partial(kernel_mlp, cfgs1=cfgs1, cfgs2=cfgs2)
+    prefetch = (group_sizes, group_offset)
+    if stacked:
+        kernel = layer_kernel(kernel, 2, (1, 2))
+        prefetch += (_layer_index(layer),)
     out, _ = tight_vmem.pallas_call(
-        functools.partial(kernel_mlp, cfgs1=cfgs1, cfgs2=cfgs2),
+        kernel,
         out_shape=(
             jax.ShapeDtypeStruct(
                 (padded_size_m, align_to(cfgs2.out_size_n, num_lanes)),
@@ -2655,7 +2692,7 @@ def gmm_v2_mlp(
             h_shape,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(prefetch),
             in_specs=[hbm, rhs1_spec, rhs2_spec],
             out_specs=[hbm, hbm],
             scratch_shapes=[
@@ -2678,5 +2715,5 @@ def gmm_v2_mlp(
             **{f"gmm1.{k}": v for k, v in get_metadata(cfgs1).items()},
             **{f"gmm2.{k}": v for k, v in get_metadata(cfgs2).items()},
         },
-    )(group_sizes, group_offset, lhs, rhs1_ref, rhs2_ref)
+    )(*prefetch, lhs, rhs1_ref, rhs2_ref)
     return out[:size_m, : cfgs2.out_size_n]

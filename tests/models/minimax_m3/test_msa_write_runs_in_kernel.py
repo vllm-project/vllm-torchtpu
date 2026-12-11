@@ -104,3 +104,69 @@ def test_runs_in_kernel_fp8_and_cap():
         np.testing.assert_array_equal(
             np.asarray(ref).view(np.uint8), np.asarray(got).view(np.uint8)
         )
+
+
+@pytest.mark.parametrize("runs_in_kernel", [False, True])
+def test_write_runs_stacked_layer(runs_in_kernel):
+    """layer=l on [L, ...] cache stacks (kernels.stacked): layer l gets the
+    per-layer write's bytes, the other layers keep theirs; 4-bit rows with
+    folded scales plus per-slot values (the served kv / index / scale targets)."""
+    import jax
+
+    rng = np.random.default_rng(11)
+    L = 3
+    layers = []
+    for _ in range(L):
+        caches, (k, v, ik), pages, pos = _case(rng, 1, [8, 8, 8], [3, 120, 64])
+        layers.append(caches)
+    kv, idx, sc = (jnp.stack([c[i] for c in layers]) for i in range(3))
+    t = pages.shape[0]
+    slots = pos % PAGE
+    rows = jnp.asarray(rng.integers(0, 16, (t, 2 * D)), jnp.uint8)
+    irows = jnp.asarray(rng.integers(0, 16, (t, D)), jnp.uint8)
+    iscale = jnp.asarray(rng.uniform(0.1, 1.0, (t,)), jnp.float32)
+    vals = jnp.asarray(rng.uniform(0.1, 1.0, (t, 2)), jnp.float32)
+
+    def targets(kv_c, idx_c, sc_c):
+        return [msa_write.Rows(kv_c, rows, bits=4), msa_write.Rows(idx_c, irows, bits=4, scales=iscale),
+                msa_write.SlotValues(sc_c, vals)]
+
+    kw = dict(max_runs=8, interpret=True, runs_in_kernel=runs_in_kernel)
+    traced = jax.jit(lambda l, a, b, c: msa_write.write_runs(targets(a, b, c), pages, slots, layer=l, **kw))
+    for l in range(L):
+        ref = msa_write.write_runs(targets(kv[l], idx[l], sc[l]), pages, slots, **kw)
+        for got in (msa_write.write_runs(targets(kv, idx, sc), pages, slots, layer=l, **kw),
+                    traced(jnp.int32(l), kv, idx, sc)):
+            for g, r, orig in zip(got, ref, (kv, idx, sc)):
+                g, r, orig = np.asarray(g), np.asarray(r), np.asarray(orig)
+                assert g.shape == orig.shape
+                np.testing.assert_array_equal(g[l].view(np.uint8), r.view(np.uint8))
+                others = [i for i in range(L) if i != l]
+                np.testing.assert_array_equal(g[others].view(np.uint8), orig[others].view(np.uint8))
+        assert not np.array_equal(np.asarray(ref[0]), np.asarray(kv[l]))
+
+
+def test_write_fp4_runs_stacked_layer():
+    """write_fp4_runs(layer=l) on [L, ...] stacks: layer l gets the per-layer
+    call's bytes, the other layers keep theirs (static and traced layer)."""
+    import jax
+
+    rng = np.random.default_rng(12)
+    L = 3
+    layers = []
+    for _ in range(L):
+        caches, (k, v, ik), pages, pos = _case(rng, 1, [8, 8], [3, 120])
+        layers.append(caches)
+    stacks = [jnp.stack([c[i] for c in layers]) for i in range(3)]
+    slots = pos % PAGE
+    kw = dict(max_runs=8, interpret=True)
+    f = msa_write.write_fp4_runs
+    traced = jax.jit(lambda l, a, b, c: f(a, b, c, 0, k, v, ik, pages, slots, layer=l, **kw))
+    for l in range(L):
+        ref = f(*layers[l], 0, k, v, ik, pages, slots, **kw)
+        for got in (f(*stacks, 0, k, v, ik, pages, slots, layer=l, **kw), traced(jnp.int32(l), *stacks)):
+            for g, r, orig in zip(got, ref, stacks):
+                g, r, orig = np.asarray(g), np.asarray(r), np.asarray(orig)
+                np.testing.assert_array_equal(g[l].view(np.uint8), r.view(np.uint8))
+                others = [i for i in range(L) if i != l]
+                np.testing.assert_array_equal(g[others].view(np.uint8), orig[others].view(np.uint8))

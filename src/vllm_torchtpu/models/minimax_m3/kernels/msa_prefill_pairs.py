@@ -46,6 +46,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention,
     msa_attention_lse,
@@ -569,20 +570,27 @@ def msa_sparse_attention_lse_pairs(
     v_scale_row: int = 1,
     q_head_major: bool = False,
     interpret: bool = False,
+    layer: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse` of a 4-bit cache with
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
     `q_head_major`) attending cache-row KV head `head`, ``selected [T, K]``
     page keys (``-1`` padded), ``local_page`` / ``local_limit [T]`` ->
     ``(out [H, T, D], lse [H, T] f32)``. Needs the max-free softmax
-    (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
+    (`msa_attention_lse.MAX_FREE_BF16_QUERIES`). With `layer`, kv_cache and
+    the scale pages are ``[L, ...]`` layer stacks read at `layer` in place
+    (`kernels.stacked`)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
             f"({msa_attention_lse.MAX_FREE_ENV}=1 and a score bound it accepts)"
         )
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
-    msa_attention.check_cache(kv_cache, scale_cache)
+    if layer is not None:
+        stacked_ops.check_dtype(jnp.float32, scale_cache)
+    kv_view = kv_cache if layer is None else stacked_ops.layer_view(kv_cache)
+    scale_view = scale_cache if layer is None else stacked_ops.layer_view(scale_cache)
+    msa_attention.check_cache(kv_view, scale_view)
     num_heads, num_tokens, head_dim = (
         q.shape if q_head_major else q.shape[1::-1] + q.shape[2:]
     )
@@ -607,6 +615,7 @@ def msa_sparse_attention_lse_pairs(
             v_scale_row=v_scale_row,
             q_head_major=q_head_major,
             interpret=interpret,
+            layer=layer,
         )
         return out[:num_heads], lse[:num_heads]
     topk = selected.shape[1]
@@ -628,24 +637,27 @@ def msa_sparse_attention_lse_pairs(
         page_table_lib.num_keys(page_table),
         num_heads,
     )
-    _, rows_per_page, packing, _ = kv_cache.shape
+    _, rows_per_page, packing, _ = kv_view.shape
     row_width = 2 * head_dim
-    if msa_fp4.page_tokens(kv_cache) != head_dim:
+    if msa_fp4.page_tokens(kv_view) != head_dim:
         # p (a lane per slot) is summed in the accumulator beside p @ v.
         raise ValueError(
-            f"{msa_fp4.page_tokens(kv_cache)} page slots: want one per lane of "
+            f"{msa_fp4.page_tokens(kv_view)} page slots: want one per lane of "
             f"head dim {head_dim}"
         )
-    if kv_cache.shape[0] > page_table_lib.MAX_PAGES:
-        raise ValueError(f"{kv_cache.shape[0]} cache pages: want at most 2^16")
+    if kv_view.shape[0] > page_table_lib.MAX_PAGES:
+        raise ValueError(f"{kv_view.shape[0]} cache pages: want at most 2^16")
     if chunk * topk >= 1 << _PAIR_BITS or chunk * topk % _COPY_WORDS:
         raise ValueError(
             f"{chunk} tokens x top-{topk} pairs: want fewer than 2^{_PAIR_BITS}, "
             f"in whole {_COPY_WORDS}-word copies"
         )
+    prefetch = (page_table, meta.reshape(-1))
+    if layer is not None:
+        prefetch += (stacked_ops.layer_index(layer),)
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=2,
+        num_scalar_prefetch=len(prefetch),
         grid=(num_chunks,),
         in_specs=[any_spec] * 7,
         out_specs=[
@@ -663,7 +675,7 @@ def msa_sparse_attention_lse_pairs(
             pltpu.VMEM((2, (chunk + 1) * num_heads, head_dim), jnp.float32),
             pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
             pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
-            pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
+            pltpu.VMEM((_RING, 1) + scale_view.shape[1:], jnp.float32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
@@ -689,16 +701,20 @@ def msa_sparse_attention_lse_pairs(
             pltpu.SemaphoreType.DMA((3,)),
         ],
     )
+    kernel = functools.partial(
+        _kernel,
+        sm_scale=sm_scale,
+        head=head,
+        k_row=k_scale_row + row0,
+        v_row=v_scale_row + row0,
+        q_head_major=q_head_major,
+        interpret=interpret,
+    )
+    if layer is not None:
+        # inputs after the scalar prefetch: q, info, starts, page_keys, limits, kv, scales
+        kernel = stacked_ops.layer_kernel(kernel, 2, (5, 6))
     out, lse = pl.pallas_call(
-        functools.partial(
-            _kernel,
-            sm_scale=sm_scale,
-            head=head,
-            k_row=k_scale_row + row0,
-            v_row=v_scale_row + row0,
-            q_head_major=q_head_major,
-            interpret=interpret,
-        ),
+        kernel,
         grid_spec=grid_spec,
         out_shape=[
             jax.ShapeDtypeStruct((num_heads, num_chunks * chunk, head_dim), q.dtype),
@@ -712,8 +728,7 @@ def msa_sparse_attention_lse_pairs(
         interpret=interpret,
         name="minimax_m3_msa_prefill_pairs",
     )(
-        page_table,
-        meta.reshape(-1),
+        *prefetch,
         q,
         info,
         starts,

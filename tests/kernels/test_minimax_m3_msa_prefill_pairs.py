@@ -325,3 +325,32 @@ def test_page_starts_one_word_or_two_operands(width, key_bound):
         np.testing.assert_array_equal(
             np.asarray(page_keys[row, : first.size]), key[row, first]
         )
+
+
+def test_pairs_stacked_layer_matches_per_layer(prefill_config):
+    """layer=l on [L, ...] kv / scale stacks == the per-layer call, bitwise,
+    for a static and a traced layer index (kernels.stacked)."""
+    xs = [_inputs(1, 200, seed=20 + l) for l in range(3)]
+    x = xs[0]
+    pos = x["pos"]
+    rest = (
+        x["sel"][:, 0],
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        x["block_tables"][0],
+    )
+    kv = jnp.stack([y["kv"] for y in xs])
+    sc = jnp.stack([y["sc"] for y in xs])
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs, sm_scale=D**-0.5, interpret=True
+    )
+    traced = jax.jit(lambda l: attend(x["q"], kv, *rest, scale_cache=sc, layer=l))
+    outs = []
+    for l in range(3):
+        ref = attend(x["q"], xs[l]["kv"], *rest, scale_cache=xs[l]["sc"])
+        for got in (attend(x["q"], kv, *rest, scale_cache=sc, layer=l), traced(jnp.int32(l))):
+            for a, b in zip(got, ref):
+                a, b = np.asarray(a), np.asarray(b)
+                assert np.array_equal(a.view(np.uint8), b.view(np.uint8))
+        outs.append(np.asarray(ref[0]))
+    assert not np.array_equal(outs[0], outs[1])
