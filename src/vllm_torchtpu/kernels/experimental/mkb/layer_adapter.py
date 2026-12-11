@@ -9,7 +9,7 @@ Mapping (per rank, cases.served_layer names -> layer operands):
   qkv, residual -> qkv, res;  cos_sin -> cos_sin (the case feeds cos_sin directly, not positions);
   qkt_00 -> qk_tab;  kv_00 / idx_00 / scale_SS -> kv / idx / sc (scale row0 = 2 * (layer id % 4), static);
   wo_00, so_00 -> o_w, o_s (f32);  norm_w/bias/sh_s1/sh_s2/nw2/sq as mega_moe's wrapper reshapes / casts them;
-  sh_w1/sh_w2/wq -> w1/w2/wq;  gate_w/tw/ts -> [1, ...] stacks with l0 = 0;  mask = Kernel A's row mask (all real).
+  sh_w1/sh_w2/wq -> w1/w2/wq;  tw/ts -> [1, ...] stacks (gate_w per-layer) with l0 = 0;  mask = Kernel A's row mask (all real).
   SMEM plan + table / words / pos: WS2 prologue (StepPlan) from seq_lens, block_tables, cu_q_lens, distribution.
   s_table: oproj_stage.scale_table(), computed eagerly on the device (not inside the jit), captured as a constant.
 The caches are written in place (write-through, no aliasing): the returned caches are the operands themselves,
@@ -128,8 +128,8 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
                norm_w=w("norm_w").reshape(1, h).astype(F32), bias=w("bias").reshape(1, -1).astype(F32),
                s1=w("sh_s1").reshape(1, -1).astype(F32), s2=w("sh_s2").reshape(1, h).astype(F32),
                w1=w("sh_w1"), w2=w("sh_w2"), nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"),
-               sq=w("sq").reshape(1, -1).astype(F32))
-    stacked = dict(gate_w=w("gate_w")[None], tw=w("tw")[None], ts=w("ts")[None])
+               sq=w("sq").reshape(1, -1).astype(F32), gate_w=w("gate_w"))
+    stacked = dict(tw=w("tw")[None], ts=w("ts")[None])
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
     q2, r2, *dbg = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED],

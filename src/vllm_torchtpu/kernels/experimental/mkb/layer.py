@@ -86,11 +86,12 @@ def _sylvester(n, dtype):
 
 
 PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "bias", "s1", "s2", "w1", "w2",
-             "nw2", "wq", "sq")
+             "nw2", "wq", "sq", "gate_w")
 SHARED = ("qkv", "res", "cos_sin", "partner", "factors", "table", "words", "pos", "mask", "s_table")
 # Read only by Kernel A / MKB: stacked over the KA layers, indexed by the call's layer scalar (SMEM) + the static
-# offset of each unrolled layer, so one compiled kernel serves every layer.
-STACKED = ("gate_w", "tw", "ts")
+# offset of each unrolled layer, so one compiled kernel serves every layer. (The bf16 router copy gate_w is also
+# read by the served XLA router at T > 32 / prefill, so it stays per-layer: an XLA dot on a stack slice copies.)
+STACKED = ("tw", "ts")
 # layers_call(debug=True) extra outputs: rope q [Hl,T,D], k, v, index q, index k [T,D], indexer q rows f32 [T+pad,D],
 # gathered scores f32 [T,P], fused attention out [T,Hl*D], o_proj partial [T,H].
 DEBUG_OUTPUTS = ("q", "k", "v", "iq", "ik", "qrows", "scores", "attn", "xa")
@@ -127,7 +128,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (l0_s,) = take(1)
         (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm, s_table) = take(len(SHARED))
         per = [dict(zip(PER_LAYER, take(len(PER_LAYER)))) for _ in range(nl)]
-        gw_s, tw_s, ts_s = take(3)
+        tw_s, ts_s = take(2)
         qkv_out, res_out = take(2)
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,
@@ -218,7 +219,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 shared_cp[5].wait()  # mask
             for c in layer_cp[1:]:
                 c.wait()
-            ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gw_s.at[l0_s[0] + li], w["w1"], w["w2"],
+            ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, w["gate_w"], w["w1"], w["w2"],
                    tw_s.at[l0_s[0] + li], ts_s.at[l0_s[0] + li], n2_v, w["wq"], sq_v]
             with barrier(mk, bar.at[1]):
               if "ka" not in probe:

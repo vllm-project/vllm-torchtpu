@@ -110,7 +110,7 @@ def mkb_chain_fn(ops, cfg):
     # Static geometry rides as the shapes of dummy arrays (jit-cache friendly; DCE'd).
     jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=plan.pages, slots=plan.slots, hadamard=ops["hadamard"],
                  q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32))
-    stacked = dict(gate_w=ops["gate_w"], tw=ops["tw"], ts=ops["ts"])
+    stacked = dict(tw=ops["tw"], ts=ops["ts"])
     out = {}
     for l in range(nl):
         lid = cfg.first_layer + l
@@ -120,7 +120,8 @@ def mkb_chain_fn(ops, cfg):
                    o_s=w("so").reshape(1, h).astype(F32), norm_w=w("norm_w").reshape(1, h).astype(F32),
                    bias=w("bias").reshape(1, -1).astype(F32), s1=w("sh_s1").reshape(1, -1).astype(F32),
                    s2=w("sh_s2").reshape(1, h).astype(F32), w1=w("sh_w1"), w2=w("sh_w2"),
-                   nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"), sq=w("sq").reshape(1, -1).astype(F32))
+                   nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"), sq=w("sq").reshape(1, -1).astype(F32),
+                   gate_w=w("gate_w"))
         sm = dict(smem, l0=jnp.full((1,), l, I32))
         qkv, res = _layer_jit(cfg, 2 * (lid % 4), bool(interpret))(sm, dict(shared, qkv=qkv, res=res), per,
                                                                    stacked, jmeta)
@@ -136,7 +137,7 @@ def mkb_chain(t, cfg):
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     base = served_chain(t, cfg)
     nl = cfg.layers
-    stk = ("gate_w", "tw", "ts")
+    stk = ("tw", "ts")  # gate_w stays per-layer (the served XLA router reads it too)
     per = {nm: [o for o in base.operands if o.name in {f"{nm}_{l:02d}" for l in range(nl)}] for nm in stk}
     ops = [o for o in base.operands if not any(o.name[:-3] == nm and o.name[-3] == "_" for nm in stk)]
     for nm in stk:
