@@ -275,8 +275,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             wp, fp = write_parts[li], fused_parts[li]
             # o_proj weight / scale / row-scale table: start at layer entry, ride under the attention stages
             # (served XLA overlaps them with the previous calls; on MKB's critical path they cost ~2-4 us).
+            # a replicated / heads-fold o_proj weight [blocks, K/TP, N] (sp_o_proj): this rank's block 0
+            o_w = w["o_w"].at[0] if len(w["o_w"].shape) == 3 else w["o_w"]
             pf = [pltpu.make_async_copy(src, dst, psem.at[i]) for i, (src, dst) in
-                  enumerate(((w["o_w"], ow_v), (w["o_s"], os_v), (s_table, tab_v)))]
+                  enumerate(((o_w, ow_v), (w["o_s"], os_v), (s_table, tab_v)))]
             pf_on = "oproj" not in probe
             if pf_on and g.oproj_at == "entry":
                 for c in pf:

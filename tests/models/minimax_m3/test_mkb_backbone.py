@@ -265,3 +265,21 @@ def test_unstacked_nl4_bodies_trace(kind):
     args = _body_args(c, t)
     a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
     assert a.shape == (t * N, 1536) and r.shape == (t * N, H)
+
+
+def test_replicated_oproj_per_layer_traces():
+    """sp_o_proj replicate: each layer's o_proj weight is [TP, K/TP, N]; the kernel DMAs block 0 (nl = 4)."""
+    import dataclasses
+
+    t = 16
+    c = dataclasses.replace(_cfg("ka", unstack=True), row0s=(0, 2, 4, 6), qkvn=True)
+    args = _body_args(c, t)
+    nf = len(mb.LAYER_FIXED)
+    i = 0
+    for li in range(4):
+        for nm in c.per_names:
+            if nm == "o_w":
+                args[nf + i] = _sds((8, 1024, H), E4M3)
+            i += 1
+    a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
+    assert a.shape == (t * N, 1536)
