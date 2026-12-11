@@ -579,6 +579,7 @@ def test_fp8_moe_cases_take_the_paths_they_test(monkeypatch, rhs_stream, tuned, 
     tiles = (table.tiles.tile_m, table.tiles.bucket_base)
     table_tiles = tuned_block_sizes.get_tuned_fp8_moe_tiles(80, 1024, 4096, None)
     assert (tiles == table_tiles) is tuned
+    assert bool(gmm_v2_module.use_rhs_stream(table)) is rhs_stream
 
 
 _TPU7X = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
@@ -693,6 +694,35 @@ def test_gmm_fp8_moe_tuned_table_shape_matches_reference(rhs_stream, tuned):
     )
     assert actual.shape == expected.shape
     assert _relative_l2(actual, expected) < _FP8_MOE_TOLERANCE
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("layout", sorted(_FP8_MOE_LAYOUTS) + ["tuned_table"])
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_order", "tuned"])
+def test_gmm_fp8_moe_stream_matches_pipeline_bit_for_bit(tuned, layout):
+    """rhs_stream changes only how the rhs slabs reach VMEM, not what is
+    computed, so the streamed output equals emit_pipeline's bit for bit, with
+    the default and the tuned schedule, for each layout and for the tuned
+    table's 80-row shape over 64 experts (test_fp8_moe_cases_take_the_paths_
+    they_test checks that each streamed case does stream)."""
+    _require_tpu()
+    if layout == "tuned_table":
+        slots, offset, sizes = 64, 0, _TUNED_TABLE_SIZES
+        tile_info = gmm_v2_module.calculate_tiling
+    else:
+        _, slots, offset, sizes = _FP8_MOE_LAYOUTS[layout]
+        tile_info = _WHOLE_EXPERT_TILES
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, sizes)
+    pipeline, stream = (
+        np.asarray(
+            _run_fp8_moe(
+                rhs_stream, tuned, lhs, rhs, rhs_scale, sizes, offset, tile_info
+            )
+        )
+        for rhs_stream in (False, True)
+    )
+    assert pipeline.shape == stream.shape == (lhs.shape[0], _FP8_MOE_N)
+    assert np.array_equal(pipeline, stream)
 
 
 # GMM1, the fused gate/up projection the GMM1 table covers: k=4096, n=2048 (gate
