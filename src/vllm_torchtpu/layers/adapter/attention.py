@@ -3268,7 +3268,22 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             )
                         )
                     else:
-                        if uv_first:
+                        # The online combine projects the latent partial itself,
+                        # under its exchange.
+                        uv_in_combine = (
+                            uv_first
+                            and not oproj_all_reduce
+                            and _cp_mla_attention.online_uv_combine_applies(
+                                partial.shape[0],
+                                is_backbone,
+                                num_heads=partial.shape[1],
+                                partial_dtype=partial.dtype,
+                                w_uv=layer.W_UV_dcp_qrep,
+                                w_uv_scale=layer.W_UV_dcp_qrep_scale,
+                                wire_dtype=wire_dtype,
+                            )
+                        )
+                        if uv_first and not uv_in_combine:
                             # A narrowed merge rounds to the wire dtype anyway.
                             narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
                             partial = project_uv_heads(
@@ -3307,6 +3322,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 is_backbone=is_backbone,
                                 wire_dtype=wire_dtype,
                                 query_start_loc=attn_metadata.query_start_loc,
+                                w_uv=layer.W_UV_dcp_qrep if uv_in_combine else None,
                             )
             else:
                 if not hasattr(layer, "sparse_mla_op") or layer.sparse_mla_op is None:
