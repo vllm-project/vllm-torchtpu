@@ -4029,7 +4029,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         if self._dp_lockstep_sharded():
             num_reqs = dp_lockstep_num_reqs(runner._dp_step_max_reqs, num_reqs)
         elif getattr(runner, "_w0_e_step", False):
-            num_reqs = runner.max_num_reqs
+            num_reqs = runner._w0_e_bucket[1]
         return _get_padded_token_len(runner.num_tokens_paddings, num_reqs)
 
     def _precompile_combine_hidden_states(self) -> None:

@@ -275,9 +275,50 @@ def import_snapshot(root: str, rev: str):
             raise W0ProgramError(
                 f"{root}: REV {laid!r}, the program file names {rev!r}"
             )
+    loaded = sys.modules.get("bottomup")
+    if loaded is not None and loaded.__file__ is not None:
+        have = os.path.dirname(os.path.dirname(os.path.abspath(loaded.__file__)))
+        if os.path.realpath(have) != os.path.realpath(root):
+            # One bottomup package a process: a second program (the 32-slot
+            # key beside the 64-slot one) runs the snapshot loaded first.
+            logger.warning(
+                "q38 W0 program snapshot %s (REV %s): the process runs the bottomup "
+                "package already loaded from %s; files that differ: %s",
+                root,
+                rev,
+                have,
+                snapshot_differences(have, root) or "none",
+            )
+            return importlib.import_module("bottomup.compose.step_serve")
     if root not in sys.path:
         sys.path.insert(0, root)
     return importlib.import_module("bottomup.compose.step_serve")
+
+
+def snapshot_differences(a: str, b: str) -> list[str]:
+    """The bottomup package's .py files that differ between snapshot roots
+    ``a`` and ``b`` (present in one only, or with other bytes)."""
+
+    def files(root):
+        base = os.path.join(root, "bottomup")
+        out = {}
+        for d, _, names in os.walk(base):
+            for n in names:
+                if n.endswith(".py"):
+                    full = os.path.join(d, n)
+                    out[os.path.relpath(full, root)] = full
+        return out
+
+    fa, fb = files(a), files(b)
+    differ = []
+    for rel in sorted(set(fa) | set(fb)):
+        if rel not in fa or rel not in fb:
+            differ.append(rel)
+            continue
+        with open(fa[rel], "rb") as x, open(fb[rel], "rb") as y:
+            if x.read() != y.read():
+                differ.append(rel)
+    return differ
 
 
 def plan_config(plan: str, step: str) -> dict:
@@ -334,12 +375,25 @@ def to_torch(a: Any, device: Any) -> torch.Tensor:
     return t * 1 if t.is_floating_point() else t + 0
 
 
+def array_digest(a: Any) -> str:
+    """A host array's dtype, shape and bytes as one digest."""
+    import hashlib
+
+    a = np.ascontiguousarray(np.asarray(a))
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{a.dtype.name} {a.shape}".encode())
+    h.update(memoryview(a.reshape(-1).view(np.uint8)))
+    return h.hexdigest()
+
+
 class StepServeProgram:
     """Compare's serving build bound by its call form (module docstring)."""
 
     packer_uploads = 0
     rank_order: tuple[int, ...] | None = None
     fill_export: FillExport | None = None
+    # Each packed weight's ``array_digest`` (``pack_weights``).
+    weight_digests: dict[str, str] = {}
 
     @classmethod
     def load(
@@ -867,12 +921,18 @@ class StepServeProgram:
             return packs
         return packs[rank]
 
-    def pack_weights(self, model: Any, tensors: Any) -> dict[str, torch.Tensor]:
+    def pack_weights(
+        self, model: Any, tensors: Any, reuse: dict | None = None
+    ) -> dict[str, torch.Tensor]:
         """Compare's packer over the engine's tensors (``tensors.get``) at
-        this rank, each array laid as a fresh device tensor. Before it, each
-        folding QSA kind's DCP members (Compare's ``Packer.members``) must be
-        the engine's group in its order; after it, the engine's own group q
-        rows check the gathered member order (``w0_weights.check_members``)."""
+        this rank, each array laid as a fresh device tensor, or, where
+        ``reuse`` ({name: (digest, tensor)}, another program's packed weights)
+        holds the same name with the same ``array_digest``, that program's
+        tensor (no upload). Each array's digest is kept in
+        ``weight_digests``. Before it, each folding QSA kind's DCP members
+        (Compare's ``Packer.members``) must be the engine's group in its
+        order; after it, the engine's own group q rows check the gathered
+        member order (``w0_weights.check_members``)."""
         from vllm_torchtpu.runner.w0_weights import check_members
 
         device = next(model.parameters()).device
@@ -893,7 +953,16 @@ class StepServeProgram:
             attn = {li: layers[li].self_attn for li in self.spec.binding.qsa_layers}
             self.members_checked = check_members(tensors, attn, max(folds.values()))
             self.win_checked = self.check_win(got, attn, tensors, folds)
-        return {n: to_torch(a, device) for n, a in got.items()}
+        self.weight_digests = {n: array_digest(a) for n, a in got.items()}
+        out = {}
+        for n, a in got.items():
+            held = (reuse or {}).get(n)
+            out[n] = (
+                held[1]
+                if held is not None and held[0] == self.weight_digests[n]
+                else to_torch(a, device)
+            )
+        return out
 
     def check_win(self, got: dict, attn: dict, tensors: Any, folds: dict) -> int:
         """Each folding QSA kind's packed in-projection, layer by layer, read

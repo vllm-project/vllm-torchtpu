@@ -677,6 +677,12 @@ class Qwen38Runner(TPUModelRunner):
         # VLLM_TPU_MEGAKERNEL / VLLM_TPU_W0: the Qwen3.8 megakernel driver.
         self._megakernel: Any = None
         self._w0_e_step = False
+        # The W0 step's (token bucket, request pad): the full bucket, or a W0
+        # 32-slot program's 128 rows and 32 requests (``W0.decide``).
+        self._w0_e_bucket: tuple[int, int] = (
+            int(self.max_num_tokens),
+            int(self.max_num_reqs),
+        )
         self._w0_decides = False
         self._w0_reports = False
         # Set once capture_model has warmed every program (see there).
@@ -2648,13 +2654,19 @@ class Qwen38Runner(TPUModelRunner):
                     if use_max_model_len
                     else self.num_reqs_most_model_len
                 ),
-                padded_num_reqs=_get_padded_num_reqs_with_upper_limit(
-                    num_reqs, self.max_num_reqs
-                ),
+                padded_num_reqs=self._w0_padded_num_reqs(num_reqs),
                 rpa_num_decode_reqs=rpa_num_decode_reqs,
                 num_windowed_reqs=num_windowed_reqs,
             )
         return cache.lookup(key), key, num_draft
+
+    def _w0_padded_num_reqs(self, num_reqs: int) -> int:
+        """The step's padded request count; a W0 step's tables are laid at
+        its program's request slots (``_w0_e_bucket``)."""
+        padded = _get_padded_num_reqs_with_upper_limit(num_reqs, self.max_num_reqs)
+        if getattr(self, "_w0_e_step", False):
+            padded = max(padded, self._w0_e_bucket[1])
+        return padded
 
     def _steady_walk_margin(self) -> int:
         """Exclusive bound on how far below the host's optimistic seq_lens
@@ -2900,9 +2912,7 @@ class Qwen38Runner(TPUModelRunner):
         else:
             assert self.num_reqs_most_model_len is not None
             target_num_reqs = self.num_reqs_most_model_len
-        padded_num_reqs = _get_padded_num_reqs_with_upper_limit(
-            num_reqs, self.max_num_reqs
-        )
+        padded_num_reqs = self._w0_padded_num_reqs(num_reqs)
 
         prepare_kwargs = dict(
             runner=self,

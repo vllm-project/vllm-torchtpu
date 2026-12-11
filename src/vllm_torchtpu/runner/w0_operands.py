@@ -89,6 +89,12 @@ class Operands:
     n_outputs: int
     # The device fill's bind operands, uploaded once at bind.
     bound: dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
+    # Each packed weight's and bind operand's digest (``array_digest`` of the
+    # host array it was made from), where the program states it.
+    digests: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The weights and bind operands that are another program's tensors
+    # (``bind(share=...)``), by name.
+    shared: tuple[str, ...] = ()
 
 
 def _is_whole_base(t: torch.Tensor) -> bool:
@@ -164,17 +170,27 @@ def hbm_line(ops: Operands, model: Any) -> str:
         hbm_summary,
     )
 
+    shared = set(ops.shared)
+    held = {**ops.weights, **ops.bound}
     own = [
-        *ops.weights.values(),
+        *(t for n, t in held.items() if n not in shared),
         *ops.static.values(),
         *ops.scratch.values(),
         *ops.fixed.values(),
-        *ops.bound.values(),
     ]
-    return (
+    line = (
         f"packed + static + scratch + plants + bind {hbm_summary(own, model)}; "
         f"experts {hbm_summary(list(ops.experts.values()), model)}"
     )
+    if shared:
+        nbytes = sum(
+            t.numel() * t.element_size() for n, t in held.items() if n in shared
+        )
+        line += (
+            f"; {len(shared)} weights and bind operands ({nbytes / 2**30:.2f} GiB) "
+            "are the first program's tensors, not counted above"
+        )
+    return line
 
 
 def bind_pools(slots, pool: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -287,6 +303,7 @@ def bind(
     tensors: Any = None,
     constants: tuple | None = None,
     unattached_sink: bool = False,
+    share: Operands | None = None,
 ) -> Operands:
     """Binds the engine's pool to every pool operand and the outputs by role,
     checks every per-step operand's filler, packs the non-expert weights
@@ -294,8 +311,10 @@ def bind(
     w0_weights.py), collects the experts in place, makes the rank's static
     tables, uploads the bind operands made from ``constants`` (the QSA layers'
     KV scale pair and rotary rows, runner/w0_tables.py ``qsa_constants``) and
-    allocates the scratch, the plants and the zero. ``unattached_sink``: see
-    ``check_outputs``."""
+    allocates the scratch, the plants and the zero. With ``share`` (another
+    program's operands in the same process), a packed weight or bind operand
+    whose name and digest equal one of ``share``'s is that tensor, not a
+    second copy. ``unattached_sink``: see ``check_outputs``."""
     spec = program.spec
     unknown = sorted({o.role for o in spec.operands} - set(ROLES))
     if unknown:
@@ -309,7 +328,17 @@ def bind(
     pools = bind_pools(by_role["pool"], pool)
     check_outputs(spec, sink, unattached_sink)
     check_fills(program)
-    weights = dict(program.pack_weights(model, tensors))
+    if share is None:
+        weights = dict(program.pack_weights(model, tensors))
+    else:
+        reuse = {
+            n: (share.digests[n], t)
+            for n, t in share.weights.items()
+            if n in share.digests
+        }
+        weights = dict(program.pack_weights(model, tensors, reuse=reuse))
+    # Duck-typed: the test double states no digests.
+    digests = dict(getattr(program, "weight_digests", {}))
     experts = dict(program.expert_tensors(model))
     static = dict(program.static_tables(device, rank))
     _check_declared("weights", weights, by_role["weight"])
@@ -345,7 +374,18 @@ def bind(
             n: torch.from_numpy(np.ascontiguousarray(a)) for n, a in arrays.items()
         }
         _check_declared("bind operands", bound, by_role["bind"])
-        bound = {o.name: bound[o.name].to(device) for o in by_role["bind"]}
+        from vllm_torchtpu.runner.w0_program import array_digest
+
+        digests.update((n, array_digest(a)) for n, a in arrays.items())
+        theirs = {} if share is None else share.bound
+        bound = {
+            o.name: theirs[o.name]
+            if o.name in theirs
+            and share is not None
+            and share.digests.get(o.name) == digests[o.name]
+            else bound[o.name].to(device)
+            for o in by_role["bind"]
+        }
     scratch = {
         o.name: torch.zeros(o.shape, dtype=o.dtype, device=device)
         for o in by_role["scratch"]
@@ -366,6 +406,14 @@ def bind(
         uploaded=len(static) + host_pack + len(bound) + int(program.packer_uploads),
         n_outputs=len(spec.outputs),
         bound=bound,
+        digests=digests,
+        shared=()
+        if share is None
+        else tuple(
+            n
+            for n, t in {**weights, **bound}.items()
+            if t is share.weights.get(n) or t is share.bound.get(n)
+        ),
     )
     check_limits(ops)
     return ops

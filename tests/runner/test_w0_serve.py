@@ -393,7 +393,7 @@ def _report(results):
 @pytest.fixture
 def core(monkeypatch, tmp_path):
     c = w0_core.Core(Schedule(first=0, every=0, readback=0))
-    c.capacity = lambda ctx: ""
+    c.capacity = {64: lambda ctx: ""}
     monkeypatch.setattr(w0_core, "CORE", c)
     monkeypatch.setenv("VLLM_TPU_W0_MARKER_DIR", str(tmp_path / "markers"))
     monkeypatch.setattr(defer_fin, "_ORIG", {})
@@ -750,7 +750,7 @@ def test_t4_capacity_sound_in_every_slot_order():
         c = w0_core.Core(Schedule(first=0, every=0, readback=0))
         c.armed, c.capacity = (
             True,
-            w0_core.capacity_check(("compare", SNAP, {"t3": consts})),
+            {64: w0_core.capacity_check(("compare", SNAP, {"t3": consts}))},
         )
         dep = _order_dependent(qf, consts)
         trig = np.zeros((262144 + 64, 2, cfg.rot // 2), np.float32)
@@ -808,9 +808,9 @@ def test_t4_capacity_sound_in_every_slot_order():
 def test_t5_decision():
     c = w0_core.Core(Schedule(first=2, every=4, readback=0))
     seen = []
-    c.capacity = lambda ctx: seen.append(list(ctx)) or (
-        "gcap" if max(ctx) >= 262140 else ""
-    )
+    c.capacity = {
+        64: lambda ctx: seen.append(list(ctx)) or ("gcap" if max(ctx) >= 262140 else "")
+    }
     assert c.decide(_so([100] * 40)) is None  # not armed
     c.armed = True
     assert c.decide(_so([100] * 32)) is None
@@ -855,7 +855,7 @@ def test_min_live_knob_core_and_ranks(monkeypatch):
     flags = {}
     for knob in (20, 33):
         c = w0_core.Core(Schedule(first=0, every=0, readback=0), min_live=knob)
-        c.armed, c.capacity = True, (lambda ctx: "")
+        c.armed, c.capacity = True, {64: lambda ctx: ""}
         flags[knob] = [c.decide(_so([100] * n)) for n in (24, 19)]
     assert flags == {20: [("serve", 1, 64), None], 33: [None, None]}
     got = {}

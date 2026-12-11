@@ -325,6 +325,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_W0_PLANT_FAULT",
     "VLLM_TPU_W0_MIN_LIVE",
     "VLLM_TPU_W0_SERVE_UNWALKED",
+    # The second program and its fewest live requests; the 32-slot program
+    # enters only its own step model, under its own model tags.
+    "VLLM_TPU_W0_PROGRAM_32",
+    "VLLM_TPU_W0_MIN_LIVE_32",
     # KV-transfer wiring: transport selector, ports, staging leases, and
     # Stage-3 timeouts/probes. Same reasoning as the Raiden group above.
     # Every registry entry not named here joins the cache key, so omitting
