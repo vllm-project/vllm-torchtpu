@@ -598,13 +598,16 @@ def test_pooled_kda_rejects_oversized_state(geo):
         )
 
 
-def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads():
+@pytest.mark.parametrize("head_v", [256, 512], ids=["equal_wide", "wider_v"])
+def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads(head_v):
     """The Stage-3 rank-blocked conv layout assumes equal key and value head
-    widths. With wide value heads and more than one shard the op raises
-    before it touches the pool."""
-    inputs = _inputs(np.random.default_rng(0), [2], [2], OLMO_2KV)
+    widths of at most 128. With more than one shard, both unequal widths
+    (512 vs 256) and equal wide widths (256 and 256) raise before the op
+    touches the pool."""
+    geo = dataclasses.replace(OLMO_2KV, head_v=head_v)
+    inputs = _inputs(np.random.default_rng(0), [2], [2], geo)
     pool = jnp.zeros(
-        (OLMO_2KV.num_blocks, OLMO_2KV.block_size, *OLMO_2KV.pool_row()),
+        (geo.num_blocks, geo.block_size, *geo.pool_row()),
         dtype=jnp.bfloat16,
     )
     with pytest.raises(NotImplementedError, match="equal key and value head"):
@@ -613,9 +616,9 @@ def test_pooled_kda_rejects_rank_blocked_conv_with_wide_value_heads():
             pool,
             [1],
             jnp.asarray([0, 1, 1], dtype=jnp.int32),
-            pool_block_tokens=OLMO_2KV.pool_block_tokens(),
+            pool_block_tokens=geo.pool_block_tokens(),
             conv_shard_heads=1,
-            geo=OLMO_2KV,
+            geo=geo,
         )
 
 
