@@ -59,6 +59,22 @@ def unpack_half(words: jax.Array, high: bool) -> jax.Array:
     return lax.bitcast_convert_type(bits, jnp.float32)
 
 
+def widen_into(words_ref, out_ref) -> None:
+    """Stores unpack(words_ref[...]) into the f32 ref out_ref.
+
+    The halves go in as shifted words through an int32 view of out_ref: a
+    vector bitcast or lane concat of a [B, 1, N] block asks for another vreg
+    layout than the block's loads and stores, and the compiler relays the
+    whole block out and back for it on every call.
+    """
+    h = words_ref.shape[-1]
+    assert out_ref.shape[-1] == 2 * h, (words_ref.shape, out_ref.shape)
+    out = out_ref.bitcast(PACKED_DTYPE)
+    words = words_ref[...]
+    out[..., :h] = lax.shift_left(words, jnp.int32(16))
+    out[..., h:] = words & jnp.int32(-65536)
+
+
 def unpack(packed: jax.Array) -> jax.Array:
     """[..., B, 1, N / 2] int32 -> [..., B, 1, N] f32."""
     return jnp.concatenate([unpack_half(packed, False), unpack_half(packed, True)], -1)

@@ -105,6 +105,24 @@ def test_requantize_colscale_roundtrip():
     assert np.linalg.norm(back - ref) / np.linalg.norm(ref) < 0.05
 
 
+def test_requantize_colscale_halves(tpu7x):
+    """Scales in [gate | up] order (halves=True) give the same e4m3 tile and
+    column scales as the same scales in the weight's interleave_lane order."""
+    wq, scale = _fp4_weights(jax.random.key(3), 256, 512)
+    gate, up = scale[..., :256], scale[..., 256:]
+    w = G.interleave_lane(wq[:, :256], wq[:, 256:])
+    w8, cs = G.requantize_fp8_colscale(
+        w, G.interleave_lane(gate, up), 128, jnp.bfloat16
+    )
+    w8_h, cs_h = G.requantize_fp8_colscale(
+        w, jnp.concatenate([gate, up], -1), 128, jnp.bfloat16, halves=True
+    )
+    np.testing.assert_array_equal(
+        np.asarray(w8_h, np.float32), np.asarray(w8, np.float32)
+    )
+    np.testing.assert_array_equal(cs_h, cs)
+
+
 def test_quantize_rows():
     x = jax.random.normal(jax.random.key(2), (32, 256), jnp.float32)
     x = x.astype(jnp.bfloat16).at[0].set(0)

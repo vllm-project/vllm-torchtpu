@@ -13,8 +13,10 @@
 # limitations under the License.
 """bf16-pair block scales (MOE_REQUANTIZE_SCALE_DTYPE=bfloat16) on the CPU."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental import pallas as pl
 
 from vllm_torchtpu.kernels.megablox import scale_pairs
 
@@ -51,3 +53,18 @@ def test_unpack_experts_matches_unpack():
             scale_pairs.unpack_experts(packed, interpret=True),
             scale_pairs.unpack(packed),
         )
+
+
+def test_widen_into_matches_unpack():
+    """The in-VMEM widen gmm_v2's tiles run stores unpack()'s values."""
+    packed = scale_pairs.pack(_bf16_exact((24, 1, 512), seed=3))
+
+    def kernel(words_ref, out_ref):
+        scale_pairs.widen_into(words_ref, out_ref)
+
+    out = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((24, 1, 512), jnp.float32),
+        interpret=True,
+    )(packed)
+    np.testing.assert_array_equal(out, scale_pairs.unpack(packed))

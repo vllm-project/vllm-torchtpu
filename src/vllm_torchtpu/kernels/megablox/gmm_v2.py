@@ -261,11 +261,22 @@ class WidenedScaleRef(RhsRef):
 
     rhs: RhsRef
     scale: Any  # f32 [num_quant_blocks, 1, rhs tile_n]
+    # A fused tile's scale columns in [gate | up] order (scale_pairs.unpack)
+    # instead of the weight's interleave_lane order: get_scale interleaves
+    # them, the fp8 x fp8 requant reads them as they are (halves=True).
+    halves: bool = False
 
     def get_weight(self) -> jax.Array:
         return self.rhs.get_weight()
 
     def get_scale(self, replicate_size: int | None = None) -> jax.Array:
+        if self.halves:
+            h = self.scale.shape[-1] // 2
+            rows = slice(None)
+            if replicate_size is not None:
+                rows = pl.ds(0, replicate_size, 0)
+            scale = self.scale[:, rows, :]
+            return interleave_lane(scale[..., :h], scale[..., h:])
         if replicate_size is not None:
             return self.scale[:, pl.ds(0, replicate_size, 0), :]
         return self.scale[...]
@@ -428,6 +439,7 @@ def requantize_fp8_colscale(
     qbs: int,
     work_dtype: jnp.dtype,
     ratio_buf: Any = None,  # f32 VMEM [tile_k // qbs, 1, tile_n]
+    halves: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Re-expresses per-K-block scaled fp4 as e4m3 with one scale per column.
 
@@ -439,6 +451,9 @@ def requantize_fp8_colscale(
     zero-stride load that already fills a packed work_dtype vreg's rows: the
     same values as broadcasting the ratio value, which costs sublane permutes
     per weight vreg instead.
+
+    halves: block_scale (and ratio_buf) hold w's interleave_lane columns as
+    two contiguous halves; ratios and col_scale are interleaved to match w.
     """
     fp8 = jnp.float8_e4m3fn
     w_max = float(jnp.finfo(w.dtype).max)
@@ -446,14 +461,23 @@ def requantize_fp8_colscale(
     col_scale = col_max * (w_max / float(jnp.finfo(fp8).max))
     ratio = block_scale / jnp.where(col_scale == 0, 1.0, col_scale)
     num_blocks, tile_n = block_scale.shape[0], w.shape[1]
+
+    def to_w_order(x):
+        h = tile_n // 2
+        return interleave_lane(x[..., :h], x[..., h:]) if halves else x
+
+    col_scale = to_w_order(col_scale)
     w_work = w.astype(work_dtype)
     if ratio_buf is None:
-        w_blocks = w_work.reshape(num_blocks, qbs, tile_n) * ratio.astype(work_dtype)
+        w_blocks = w_work.reshape(num_blocks, qbs, tile_n) * to_w_order(
+            ratio.astype(work_dtype)
+        )
     else:
         rows = pltpu.get_tpu_info().get_sublane_tiling(work_dtype)
         assert qbs % rows == 0, (qbs, rows)
         ratio_buf[...] = ratio
         ratio_rows = ratio_buf[:, pl.ds(0, rows, 0), :].astype(work_dtype)
+        ratio_rows = to_w_order(ratio_rows)
         w_blocks = w_work.reshape(num_blocks, qbs // rows, rows, tile_n) * (
             ratio_rows[:, None]
         )
@@ -692,11 +716,17 @@ def inner_kernel(
         tiled_lhs_ref, tiled_lhs_scale_ref = tiled_lhs_ref
 
     if scale_buf_ref is not None and cfgs.rhs_cfgs.packed_scale:
-        scale = tiled_rhs_ref.get_scale()
-        if scale_pairs.is_packed(scale):  # an unfused whole-row tile
-            scale = scale_pairs.unpack(scale)
-        scale_buf_ref[...] = scale
-        tiled_rhs_ref = WidenedScaleRef(tiled_rhs_ref, scale_buf_ref)
+        # fp8 x fp8 tiles take the words widened in place (scale_pairs.unpack
+        # order); fused tiles without them keep the weight's lane order.
+        halves = isinstance(tiled_rhs_ref, FusedWeightsRef) and bool(
+            _w8a8_buckets(cfgs)
+        )
+        if isinstance(tiled_rhs_ref, FusedWeightsRef) and not halves:
+            scale_buf_ref[...] = tiled_rhs_ref.get_scale()
+        else:
+            words_ref = tiled_rhs_ref.gate.scale if halves else tiled_rhs_ref.scale
+            scale_pairs.widen_into(words_ref, scale_buf_ref)
+        tiled_rhs_ref = WidenedScaleRef(tiled_rhs_ref, scale_buf_ref, halves)
 
     gm_id = pl.program_id(1)
     m_start = metadata_ref.gm_id_to_m_offset[gm_id]
@@ -956,12 +986,14 @@ def inner_kernel(
         elif fp8_rhs is None and cfgs.uses_fp8_w8a8(bucket_m):
             # Prefill m: the MXU lhs stream binds; fp8 x fp8 halves it.
             # The scale block is read before the ratios overwrite it.
+            split = isinstance(tiled_rhs_ref, WidenedScaleRef) and tiled_rhs_ref.halves
             tiled_rhs, col_scale = requantize_fp8_colscale(
                 tiled_rhs,
-                tiled_rhs_ref.get_scale(),
+                tiled_rhs_ref.scale[...] if split else tiled_rhs_ref.get_scale(),
                 rhs_qbs,
                 cfgs.work_dtype,
                 ratio_buf=scale_buf_ref,
+                halves=split,
             )
             if tiled_lhs_scale_ref is not None:
                 # e4m3 rows already: their scales stand for the row quant.
