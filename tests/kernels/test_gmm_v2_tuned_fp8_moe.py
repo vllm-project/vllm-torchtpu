@@ -12,17 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The grouped matmul's tuned FP8 MoE tiling and rhs-scale hoist are off
-unless a model rule sets gmm_v2.TUNED_FP8_MOE: other models keep the default
+unless the caller passes gmm_v2's tuned_fp8_moe: other callers keep the default
 tiles and the default order of scaling and accumulating.
 
 The expected tiles are what calculate_tiling returns on TPU7x: the default ones
-for the flag off, the tuned schedule for the flag on."""
+with tuned_fp8_moe off, the tuned schedule with it on."""
+
+import inspect
 
 import jax.numpy as jnp
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.megablox import gmm_v2
+from vllm_torchtpu.kernels.megablox import gmm_v2, tuned_block_sizes
 
 FP8 = jnp.float8_e4m3fn
 VMEM = int(64 * 1024 * 1024 * 0.9)
@@ -34,7 +36,7 @@ def _tpu7x(monkeypatch):
     monkeypatch.setattr(gmm_v2.pltpu, "get_tpu_info", lambda: info)
 
 
-def _tiles(rows, k, n, groups, fuse_act):
+def _tiles(rows, k, n, groups, fuse_act, tuned):
     """An FP8 MoE projection with per-channel weight scales and an fp8 lhs."""
     lhs = gmm_v2.InputConfigs(quant_dtype=FP8, quant_block_size=512, dtype=jnp.bfloat16)
     rhs = gmm_v2.InputConfigs(
@@ -48,7 +50,7 @@ def _tiles(rows, k, n, groups, fuse_act):
         size_lhs_group=groups,
         size_lhs_sublane=16,
     )
-    t = gmm_v2.calculate_tiling(dims, lhs, rhs, VMEM, fuse_act)
+    t = gmm_v2.calculate_tiling(dims, lhs, rhs, VMEM, fuse_act, tuned)
     cfgs = gmm_v2.GmmConfigs(
         tiles=t,
         dims=dims,
@@ -58,6 +60,7 @@ def _tiles(rows, k, n, groups, fuse_act):
         acc_dtype=jnp.bfloat16,
         zero_init=False,
         fuse_act=fuse_act,
+        tuned_fp8_moe=tuned,
     )
     return (t.tile_m, t.tile_k, t.tile_n, t.bucket_base), gmm_v2.hoist_rhs_scale(cfgs)
 
@@ -81,50 +84,79 @@ CASES = [
 
 
 def test_the_default_is_mains_tiling_and_order():
-    assert gmm_v2.TUNED_FP8_MOE is False
+    for fn in (gmm_v2.gmm_v2, gmm_v2.calculate_tiling, gmm_v2.make_gmm_configs):
+        assert inspect.signature(fn).parameters["tuned_fp8_moe"].default is False
+    assert gmm_v2.GmmConfigs.__dataclass_fields__["tuned_fp8_moe"].default is False
 
 
 @pytest.mark.parametrize("rows,kn,groups,fuse,main,_tuned", CASES)
 def test_off_keeps_mains_tiles_and_scales_each_block(
-    monkeypatch, rows, kn, groups, fuse, main, _tuned
+    rows, kn, groups, fuse, main, _tuned
 ):
-    monkeypatch.setattr(gmm_v2, "TUNED_FP8_MOE", False)
-    tiles, hoist = _tiles(rows, *kn, groups, fuse)
+    tiles, hoist = _tiles(rows, *kn, groups, fuse, False)
     assert tiles == main
     assert hoist is False
 
 
 @pytest.mark.parametrize("rows,kn,groups,fuse,_main,tuned", CASES)
 def test_on_takes_the_tuned_tiles_and_hoists_the_scale(
-    monkeypatch, rows, kn, groups, fuse, _main, tuned
+    rows, kn, groups, fuse, _main, tuned
 ):
-    monkeypatch.setattr(gmm_v2, "TUNED_FP8_MOE", True)
-    tiles, hoist = _tiles(rows, *kn, groups, fuse)
+    tiles, hoist = _tiles(rows, *kn, groups, fuse, True)
     assert tiles == tuned
     # One per-channel rhs block spans the k tile, which holds several 512-wide
     # lhs blocks: the case where the hoist changes the bf16 rounding.
     assert hoist is True
 
 
-@pytest.mark.parametrize(
-    "table",
-    [gmm_v2._FP8_MOE_GMM1_TILES, gmm_v2._FP8_MOE_GMM2_TILES],
-    ids=["gmm1", "gmm2"],
-)
-def test_every_tuned_table_entry_is_a_row_count_gmm_v2_passes(table):
+def test_every_tuned_table_entry_is_a_row_count_gmm_v2_passes():
     """gmm_v2 pads the bf16 rows to their sublane tile before it asks for tiles,
     and an entry's bucket base must cover that tile, so a key that is not a
     multiple of it, or a smaller bucket base, could never be selected."""
     sublane = gmm_v2.pltpu.get_tpu_info().get_sublane_tiling(jnp.bfloat16)
     assert sublane == 16
-    for rows, (tile_m, bucket_base) in table.items():
+    table = tuned_block_sizes.TUNED_FP8_MOE_TILES
+    assert len(table) == 36
+    for (rows, _, _, _), (tile_m, bucket_base) in table.items():
         assert gmm_v2.align_to(rows, sublane) == rows
         assert bucket_base >= sublane and tile_m <= rows
 
 
-def test_set_tuned_fp8_moe_switches_it(monkeypatch):
-    monkeypatch.setattr(gmm_v2, "TUNED_FP8_MOE", False)
-    gmm_v2.set_tuned_fp8_moe(True)
-    assert gmm_v2.TUNED_FP8_MOE is True
-    gmm_v2.set_tuned_fp8_moe(False)
-    assert gmm_v2.TUNED_FP8_MOE is False
+# rows, k, n, fuse_act: Qwen3.5's fused gate/up (k 4096, n 2048, SiLU) and down
+# (k 1024, n 4096) projections at 80 rows, then that row count with another
+# shape or activation.
+@pytest.mark.parametrize(
+    "rows,k,n,fuse,entry",
+    [
+        (80, 4096, 2048, "silu", (64, 16)),
+        (80, 1024, 4096, None, (16, 16)),
+        (80, 4096, 2048, "swigluoai", None),
+        (80, 4096, 2048, None, None),
+        (80, 1024, 4096, "silu", None),
+        (80, 2048, 4096, None, None),
+        (80, 1024, 2048, None, None),
+        (48, 1024, 4096, None, None),
+    ],
+    ids=[
+        "gate_up",
+        "down",
+        "gate_up_other_activation",
+        "gate_up_unfused",
+        "down_fused",
+        "other_k",
+        "other_n",
+        "no_row_entry",
+    ],
+)
+def test_the_tuned_tiles_are_keyed_on_rows_shape_and_activation(
+    rows, k, n, fuse, entry
+):
+    """A table entry applies only to the projection it was tuned for: its row
+    count, contracting and output widths, and fused activation."""
+    assert tuned_block_sizes.get_tuned_fp8_moe_tiles(rows, k, n, fuse) == entry
+    tiles, _ = _tiles(rows, k, n, 64, fuse, True)
+    if entry is not None:
+        assert (tiles[0], tiles[3]) == entry
+    else:
+        # The tuned regime's own tiles, not either 80-row entry.
+        assert (tiles[0], tiles[3]) not in {(64, 16), (16, 16)}

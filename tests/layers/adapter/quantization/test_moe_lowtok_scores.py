@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.layers.adapter import fused_moe_ep
 from vllm_torchtpu.layers.adapter.quantization import fp8
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores as scores
+from vllm_torchtpu.layers.core import fused_moe_gmm
 
 pytestmark = pytest.mark.cpu_test
 
@@ -426,6 +427,70 @@ def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch)
     top2 = jax.lax.top_k(logits, 2)[0]
     assert weights.dtype == jnp.float32
     np.testing.assert_array_equal(np.asarray(weights), jax.nn.softmax(top2, axis=-1))
+
+
+def test_grouped_fallback_runs_the_gmm_schedule_it_is_given(monkeypatch):
+    """Above the cap the grouped fallback passes the op's grouped matmul
+    schedule to fused_moe_func, off unless given."""
+    monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", "sort")
+    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
+    monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
+    x = jnp.zeros((3, 8), dtype=jnp.bfloat16)
+    logits = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    w13 = jnp.zeros((4, 8, 16), dtype=jnp.float8_e4m3fn)
+    w2 = jnp.zeros((4, 8, 8), dtype=jnp.float8_e4m3fn)
+    s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
+    s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
+    seen = []
+    for schedule in ({}, {"gmm_rhs_stream": True}, {"gmm_tuned_fp8_moe": True}):
+        scores.moe_scores_fn(
+            x, logits, w13, w2, s13, s2, jnp.int32(0), topk=2, **schedule
+        )
+        kwargs = scores.fused_moe_func.call_args.kwargs
+        seen.append((kwargs["gmm_rhs_stream"], kwargs["gmm_tuned_fp8_moe"]))
+    assert seen == [(False, False), (True, False), (False, True)]
+
+
+@pytest.mark.parametrize("copies", [False, True], ids=["plain", "copies"])
+@pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
+def test_the_scores_ops_take_the_gmm_schedule_set_when_built(
+    monkeypatch, copies, stream, tuned
+):
+    """Each scores op gives its grouped fallback the grouped matmul schedule
+    set when the op was built, and the op cache is keyed on it: setting the
+    schedule after an op exists builds a new op under its own name."""
+    built = []
+
+    def jax_op(name, fn):
+        op = Mock()
+        op.name, op.fn = name, fn
+        built.append(op)
+        return op
+
+    calls = []
+    monkeypatch.setattr(scores, "jax_op", jax_op)
+    monkeypatch.setattr(scores, "_OPS", {})
+    monkeypatch.setattr(scores, "moe_scores_fn", lambda *args, **kw: calls.append(kw))
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
+
+    def build():
+        if copies:
+            return scores._build_copies_op(10, 8, 96)
+        return scores._build_op(10, None)
+
+    before = build()
+    assert build() is before
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    after = build()
+    assert after is not before and build() is after
+    assert after.name == before.name + f"_gmm{int(stream)}{int(tuned)}"
+    operands = range(11 if copies else 7)
+    before.fn(*operands)
+    after.fn(*operands)
+    seen = [(kw["gmm_rhs_stream"], kw["gmm_tuned_fp8_moe"]) for kw in calls]
+    assert seen == [(False, False), (stream, tuned)]
 
 
 @pytest.mark.parametrize("skip_padded", [False, True])

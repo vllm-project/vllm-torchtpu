@@ -24,6 +24,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox.tuned_block_sizes import get_tuned_fp8_moe_tiles
+
 # Util.
 
 
@@ -216,44 +218,18 @@ class FusedWeightsRef(RhsRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class RhsStreamRef:
-    """Scratch for streaming whole-expert rhs slabs outside emit_pipeline."""
+    """Scratch for the streamed whole-expert rhs slabs (use_rhs_stream).
+
+    The slots are emit_pipeline's rhs buffers on that path. The kernel fills
+    slot 0 itself, before fill_metadata, and waits for it on `sem`.
+    """
 
     weight: Any  # [RHS_STREAM_SLOTS, size_k, size_n] VMEM
     scale: Any | None  # [RHS_STREAM_SLOTS, num_blocks, 1, size_n] VMEM
-    sems: Any  # DMA[RHS_STREAM_SLOTS]
-    run_to_group: Any  # int32[size_group] SMEM, group id of each run of gm tiles
-    run: Any  # int32[2] SMEM, (current run, number of runs)
+    sem: Any  # DMA[1], the first slab's copy
 
 
 RHS_STREAM_SLOTS = 3
-
-# Stream whole-expert rhs slabs by hand (use_rhs_stream). Off by default, so
-# every model keeps emit_pipeline's rhs path; a model rule turns it on before
-# its kernels are traced (set_rhs_stream). It can be on for every model once
-# the two paths are shown bit-exact on TPU.
-RHS_STREAM: bool = False
-
-
-def set_rhs_stream(enabled: bool) -> None:
-    """Stream whole-expert rhs slabs by hand (True) or by emit_pipeline."""
-    global RHS_STREAM
-    RHS_STREAM = bool(enabled)
-
-
-# The quantized-lhs tiling and rhs-scale placement tuned for Qwen3.5's FP8 MoE
-# (calculate_tiling, hoist_rhs_scale). Off by default, so every model keeps
-# the default tiles and the default order of scaling and accumulating; a model
-# rule turns it on before its kernels are traced (set_tuned_fp8_moe). The
-# hoist changes the bf16 accumulator's rounding, so it is not a free choice for
-# other models.
-TUNED_FP8_MOE: bool = False
-
-
-def set_tuned_fp8_moe(enabled: bool) -> None:
-    """Take the tuned FP8 MoE tiling and rhs-scale hoist (True) or the
-    default tiling and scale order (False)."""
-    global TUNED_FP8_MOE
-    TUNED_FP8_MOE = bool(enabled)
 
 
 def hoist_rhs_scale(cfgs: "GmmConfigs") -> bool:
@@ -262,26 +238,32 @@ def hoist_rhs_scale(cfgs: "GmmConfigs") -> bool:
     With one rhs quant block per k tile the scale is the same for every lhs
     quant block in the tile, so it can multiply the tile's sum instead of each
     block's product. In a bf16 accumulator the two orders round differently,
-    so this holds only while TUNED_FP8_MOE is set.
+    so this holds only when the caller asks for gmm_v2's tuned_fp8_moe.
     """
     return (
-        TUNED_FP8_MOE
+        cfgs.tuned_fp8_moe
         and cfgs.rhs_cfgs.should_dequantize_after_matmul
         and cfgs.rhs_cfgs.quant_block_size >= cfgs.tiles.tile_k
     )
 
 
 def use_rhs_stream(cfgs: "GmmConfigs") -> bool:
-    """Whether rhs slabs are streamed by hand instead of by emit_pipeline.
+    """Whether the rhs slabs are streamed: emit_pipeline's look-ahead buffers,
+    with the first slab's copy started before fill_metadata.
 
     Covers whole-expert tiles (one n tile, one k tile) on non-fused projections
-    (GMM2), where every grid step of a group needs the same slab. Streaming them
-    by hand lets the first slab's DMA start before fill_metadata instead of
-    after it, and queues the second slab after the first LHS copy. Only while
-    RHS_STREAM is set.
+    (GMM2) with more than one weight group, where every grid step of a group
+    needs the same slab and a later group's slab can be fetched ahead (one
+    group has one slab, so there is nothing to stream). The rhs specs take
+    RHS_STREAM_SLOTS look-ahead buffers, so each next slab is fetched as soon
+    as a slot is free however many grid steps ahead it is, and the kernel
+    fills the first slot itself (prefetched_count), so that copy overlaps
+    fill_metadata instead of following it. Only when the caller asks for
+    gmm_v2's rhs_stream.
     """
-    return RHS_STREAM and (
+    return cfgs.rhs_stream and (
         cfgs.fuse_act is None
+        and cfgs.dims.size_group > 1
         and cfgs.tiles.tile_n == cfgs.out_size_n
         and cfgs.tiles.tile_k == cfgs.dims.size_k
         and not cfgs.rhs_cfgs.has_bias
@@ -307,8 +289,8 @@ def first_stream_group(lhs_group_sizes_ref, group_offset, cfgs: "GmmConfigs"):
     return first, bound
 
 
-def rhs_stream_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id, slot):
-    """DMA descriptors that bring rhs[group_id] into stream slot `slot`.
+def first_slab_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id):
+    """DMA descriptors that bring rhs[group_id] into stream slot 0.
 
     Only non-fused projections stream (use_rhs_stream), so the weight moves as
     one whole-expert slab, followed by its scale.
@@ -316,8 +298,8 @@ def rhs_stream_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id,
     copies = [
         pltpu.make_async_copy(
             rhs_ref.weight.at[group_id],
-            stream_ref.weight.at[slot],
-            stream_ref.sems.at[slot],
+            stream_ref.weight.at[0],
+            stream_ref.sem.at[0],
         )
     ]
     if stream_ref.scale is not None:
@@ -325,8 +307,8 @@ def rhs_stream_copies(rhs_ref: "WeightsRef", stream_ref: RhsStreamRef, group_id,
         copies.append(
             pltpu.make_async_copy(
                 rhs_ref.scale.at[group_id],
-                stream_ref.scale.at[slot],
-                stream_ref.sems.at[slot],
+                stream_ref.scale.at[0],
+                stream_ref.sem.at[0],
             )
         )
     return copies
@@ -401,6 +383,10 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    # gmm_v2's static rhs_stream and tuned_fp8_moe (use_rhs_stream,
+    # hoist_rhs_scale, calculate_tiling): off unless the caller asks.
+    rhs_stream: bool = False
+    tuned_fp8_moe: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -414,7 +400,10 @@ class GmmConfigs:
             return self.dims.size_n // 2
 
 
-TileFn = Callable[[Dimensions, InputConfigs, InputConfigs, int, str | None], TileSizes]
+# (dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act, tuned_fp8_moe).
+TileFn = Callable[
+    [Dimensions, InputConfigs, InputConfigs, int, str | None, bool], TileSizes
+]
 
 
 class IndexMaps:
@@ -478,10 +467,16 @@ def generate_block_specs(
         index_map.lhs_index_map,
     )
 
+    # Streamed slabs (use_rhs_stream): look-ahead buffers whose first slot the
+    # kernel fills before the pipeline starts.
+    stream = use_rhs_stream(cfgs)
+    rhs_stream_mode = pl.Buffered(
+        buffer_count=RHS_STREAM_SLOTS, use_lookahead=True, prefetched_count=1
+    )
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=rhs_stream_mode if stream else pl.Buffered(buffer_count=3),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -493,6 +488,7 @@ def generate_block_specs(
         rhs_scale_block_spec = pl.BlockSpec(
             (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
             index_map.rhs_scale_index_map,
+            pipeline_mode=rhs_stream_mode if stream else None,
         )
 
     rhs_block_spec = WeightsRef(
@@ -784,8 +780,7 @@ def fill_metadata(
     metadata_ref: MetadataRef,
     *,
     cfgs: GmmConfigs,
-    run_to_group_ref: jax.Array | None = None,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+) -> jax.Array:
     """Fills the metadata for the given lhs group sizes and group offset.
 
     Iterates over the lhs group sizes and if the group id is valid, determines
@@ -799,13 +794,9 @@ def fill_metadata(
         metadata_ref: Metadata that is used to determine the group id and m offsets
             for each gmm tile.
         cfgs: GmmConfigs.
-        run_to_group_ref: Optional SMEM [size_group]. When given, entry r gets
-            the group id of the r-th run of consecutive gm tiles (one run per
-            group with rows), which the rhs stream reads to prefetch slabs.
 
     Returns:
-        The number of gm tiles to process lhs with given group offset, and with
-        run_to_group_ref, the tuple (num_gm, num_runs).
+        The number of gm tiles to process lhs with given group offset.
     """
 
     group_offset = group_offset_ref[0]
@@ -831,7 +822,7 @@ def fill_metadata(
 
     @jax.named_scope("outer_group_loop")
     def outer_group_loop(lhs_group_id, carry):
-        num_gm, start_m_offset, num_runs = carry
+        num_gm, start_m_offset = carry
 
         group_id = lhs_group_id - group_offset
         group_size = lhs_group_sizes_ref[lhs_group_id]
@@ -869,17 +860,9 @@ def fill_metadata(
         )
         lax.fori_loop(num_gm, next_num_gm, tm_loop_fn, start_m_offset)
 
-        if run_to_group_ref is not None:
-            run_to_group_ref[jnp.minimum(num_runs, cfgs.dims.size_group - 1)] = group_id
-        num_runs += (curr_num_gm > 0).astype(jnp.int32)
+        return next_num_gm, end_m_offset
 
-        return next_num_gm, end_m_offset, num_runs
-
-    num_gm, _, num_runs = lax.fori_loop(
-        0, max_num_group, outer_group_loop, (0, 0, jnp.int32(0))
-    )
-    if run_to_group_ref is not None:
-        return num_gm, num_runs
+    num_gm, _ = lax.fori_loop(0, max_num_group, outer_group_loop, (0, 0))
     return num_gm
 
 
@@ -1002,8 +985,8 @@ def kernel_main(
         metadata_ref: Reference to the metadata.
         zero_ref: Scratch memory for storing zero values used in initialization.
         semaphore_ref: Semaphore for zero initialization DMAs.
-        stream_ref: Scratch for streaming whole-expert rhs slabs by hand
-            (use_rhs_stream), or None when emit_pipeline brings the rhs.
+        stream_ref: The rhs buffers of the streamed whole-expert slabs
+            (use_rhs_stream), or None when emit_pipeline allocates them.
         cfgs: GmmConfigs.
     """
 
@@ -1015,7 +998,11 @@ def kernel_main(
         rhs_ref = dataclasses.replace(rhs_ref, weight=rhs_weight)
 
     rhs_hbm_ref = rhs_ref
+    first_group: Any = None
     if stream_ref is not None:
+        # The first slab's copy overlaps fill_metadata. It is started only
+        # when a local group has rows, and then the pipeline has a first step,
+        # which waits for it.
         with jax.named_scope("gmm_stream_first"):
             first_group, num_local_groups = first_stream_group(
                 lhs_group_sizes_ref, group_offset_ref[0], cfgs
@@ -1023,20 +1010,16 @@ def kernel_main(
 
             @pl.when(first_group < num_local_groups)
             def _():
-                for copy in rhs_stream_copies(rhs_hbm_ref, stream_ref, first_group, 0):
+                for copy in first_slab_copies(rhs_hbm_ref, stream_ref, first_group):
                     copy.start()
 
     # Fill metadata buffer and return number of group & m interations.
-    num_gm: Any = fill_metadata(
+    num_gm = fill_metadata(
         lhs_group_sizes_ref,
         group_offset_ref,
         metadata_ref,
         cfgs=cfgs,
-        run_to_group_ref=None if stream_ref is None else stream_ref.run_to_group,
     )
-    num_runs = 0
-    if stream_ref is not None:
-        num_gm, num_runs = num_gm
 
     if cfgs.zero_init:
         zero_size = zero_out_start(
@@ -1074,126 +1057,54 @@ def kernel_main(
         )
         pipeline_fn(lhs_in, rhs_ref, out_in, scratches=scratches)
     else:
-        assert stream_ref is not None
         stream = stream_ref
-        stream.run[1] = num_runs
 
-        def slot_rhs_ref(slot) -> RhsRef:
-            # use_rhs_stream excludes fused gate/up projections, so a slot holds
-            # one projection's whole-expert slab.
-            n = cfgs.out_size_n
-            return WeightsRef(
-                weight=stream.weight.at[slot, :, 0:n],
-                scale=None
-                if stream.scale is None
-                else stream.scale.at[slot, :, :, 0:n],
-                bias=None,
-            )
-
-        def streamed_kernel(tiled_lhs_ref, tiled_out_ref, *scratch_refs):
-            gm_id = pl.program_id(1)
-            group_id = metadata_ref.gm_id_to_group_id[gm_id]
-            prev_group_id = metadata_ref.gm_id_to_group_id[jnp.maximum(gm_id - 1, 0)]
-            is_new_run = jnp.logical_or(gm_id == 0, group_id != prev_group_id)
-
-            @pl.when(is_new_run)
+        def streamed_kernel(tiled_lhs_ref, tiled_rhs_ref, tiled_out_ref, *scratch_refs):
+            # emit_pipeline does not wait for the slot filled before it started
+            # (prefetched_count), so its first step does. Whole-expert tiles
+            # leave one n and one k step, so the first step is gm 0.
+            @pl.when(pl.program_id(1) == 0)
             def _():
-                run = jnp.where(gm_id == 0, 0, stream.run[0] + 1)
-                stream.run[0] = run
-
-                @pl.when(jnp.logical_and(gm_id == 0, stream.run[1] > 1))
-                def _():
-                    for copy in rhs_stream_copies(
-                        rhs_hbm_ref, stream, stream.run_to_group[1], 1
-                    ):
-                        copy.start()
-
-                ahead = run + (RHS_STREAM_SLOTS - 1)
-
-                @pl.when(ahead < stream.run[1])
-                def _():
-                    for copy in rhs_stream_copies(
-                        rhs_hbm_ref,
-                        stream,
-                        stream.run_to_group[ahead],
-                        ahead % RHS_STREAM_SLOTS,
-                    ):
-                        copy.start()
-
-                for copy in rhs_stream_copies(
-                    rhs_hbm_ref, stream, group_id, run % RHS_STREAM_SLOTS
-                ):
+                for copy in first_slab_copies(rhs_hbm_ref, stream, first_group):
                     copy.wait()
 
-            slot = stream.run[0] % RHS_STREAM_SLOTS
             inner_kernel(
                 tiled_lhs_ref,
-                slot_rhs_ref(slot),
+                tiled_rhs_ref,
                 tiled_out_ref,
                 *scratch_refs,
                 cfgs=cfgs,
             )
 
-        pipeline_fn = pltpu.emit_pipeline(
+        pipeline_fn, make_allocations = pltpu.emit_pipeline_with_allocations(
             streamed_kernel,
             grid=(num_n, num_gm, num_k),
-            in_specs=(lhs_spec,),
+            in_specs=(lhs_spec, rhs_spec),
             out_specs=out_spec,
         )
-        pipeline_fn(lhs_in, out_in, scratches=scratches)
+
+        def run_pipeline(allocations):
+            lhs_bref, rhs_bref, out_bref = allocations
+            # The rhs buffers are the stream's slots, slot 0 already filled.
+            rhs_bref = WeightsRef(
+                weight=rhs_bref.weight.with_window_ref(stream.weight),
+                scale=None
+                if stream.scale is None
+                else rhs_bref.scale.with_window_ref(stream.scale),
+                bias=None,
+            )
+            pipeline_fn(
+                lhs_in,
+                rhs_ref,
+                out_in,
+                scratches=scratches,
+                allocations=(lhs_bref, rhs_bref, out_bref),
+            )
+
+        pl.run_scoped(run_pipeline, make_allocations(lhs_in, rhs_ref, out_in))
 
     if cfgs.zero_init:
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
-
-
-# Empirically tuned (tile_m, bucket_base) schedule on TPU v7x-8 across the
-# Align-8 token buckets (size_m = T * topk, topk = 10) for Qwen3.5 FP8 MoE
-# (GMM1: K=4096, N=2048, fuse_act="silu"; GMM2: K=1024, N=4096, fuse_act=None)
-# under both 80-slot (64 primary + 16 replicated) and 64-slot local expert layouts.
-# Keys are row counts gmm_v2 passes after padding the bf16 rows to their
-# 16-row sublane tile; the 4-token bucket (40 rows, padded to 48) has no entry
-# and takes the heuristic.
-_FP8_MOE_GMM1_TILES: dict[int, tuple[int, int]] = {
-    80: (64, 16),
-    160: (64, 32),
-    240: (64, 32),
-    320: (64, 32),
-    400: (64, 16),
-    480: (256, 64),
-    560: (256, 128),
-    640: (128, 64),
-    720: (64, 16),
-    800: (128, 64),
-    880: (128, 32),
-    960: (128, 64),
-    1120: (128, 128),
-    1280: (128, 64),
-    2560: (256, 64),
-    5120: (256, 64),
-    10240: (256, 64),
-    20480: (256, 128),
-}
-
-_FP8_MOE_GMM2_TILES: dict[int, tuple[int, int]] = {
-    80: (16, 16),
-    160: (64, 32),
-    240: (128, 32),
-    320: (32, 32),
-    400: (256, 64),
-    480: (256, 64),
-    560: (256, 64),
-    640: (64, 16),
-    720: (32, 32),
-    800: (512, 128),
-    880: (512, 64),
-    960: (128, 64),
-    1120: (128, 32),
-    1280: (128, 64),
-    2560: (256, 64),
-    5120: (256, 64),
-    10240: (512, 64),
-    20480: (512, 128),
-}
 
 
 def calculate_tiling(
@@ -1202,8 +1113,13 @@ def calculate_tiling(
     rhs_cfgs: InputConfigs,
     vmem_limit_bytes: int,
     fuse_act: str | None = None,
+    tuned_fp8_moe: bool = False,
 ) -> TileSizes:
-    """Calculate optimal tile sizes for GMM kernel."""
+    """Calculate optimal tile sizes for GMM kernel.
+
+    With tuned_fp8_moe and a quantized lhs, takes the tuned FP8 MoE tiles
+    instead of the default ones.
+    """
 
     lhs_dtype = lhs_cfgs.dtype
     rhs_dtype = rhs_cfgs.quant_dtype or rhs_cfgs.dtype
@@ -1219,7 +1135,7 @@ def calculate_tiling(
     rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
     tile_m = bf16_bf16_tile_m // rhs_mod
     max_num_buckets = 4
-    tuned = TUNED_FP8_MOE and lhs_cfgs.should_quantize
+    tuned = tuned_fp8_moe and lhs_cfgs.should_quantize
     if lhs_cfgs.should_quantize and not tuned:
         tile_m *= 2
     elif tuned:
@@ -1312,11 +1228,9 @@ def calculate_tiling(
         return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
 
     if tuned and dims.size_group >= 16:
-        table_entry = None
-        if fuse_act is not None and (dims.size_k, dims.size_n) == (4096, 2048):
-            table_entry = _FP8_MOE_GMM1_TILES.get(dims.size_m)
-        elif fuse_act is None and (dims.size_k, dims.size_n) == (1024, 4096):
-            table_entry = _FP8_MOE_GMM2_TILES.get(dims.size_m)
+        table_entry = get_tuned_fp8_moe_tiles(
+            dims.size_m, dims.size_k, dims.size_n, fuse_act
+        )
         if table_entry is not None:
             cand_tm, cand_bb = table_entry
             if (
@@ -1486,6 +1400,8 @@ def make_gmm_configs(
     zero_initialize: bool,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    rhs_stream: bool = False,
+    tuned_fp8_moe: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1562,7 +1478,9 @@ def make_gmm_configs(
     if isinstance(tile_info, TileSizes):
         tiles = tile_info
     else:
-        tiles = tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        tiles = tile_info(
+            dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act, tuned_fp8_moe
+        )
 
     return GmmConfigs(
         dims=dims,
@@ -1573,6 +1491,8 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned_fp8_moe,
     )
 
 
@@ -1598,6 +1518,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "rhs_stream",
+        "tuned_fp8_moe",
     ]
 )
 def gmm_v2(
@@ -1617,6 +1539,8 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    rhs_stream: bool = False,
+    tuned_fp8_moe: bool = False,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1642,6 +1566,13 @@ def gmm_v2(
         fuse_act: Activation function to fuse with GMM, None if no fusion.
         rhs_quant_dtype: Quantized dtype encoded by a pre-packed RHS carrier.
             Packed along k-axis
+        rhs_stream: Stream the rhs slabs of whole-expert tiles with the first
+            slab's copy started before the metadata is filled
+            (use_rhs_stream). Off by default; the fused MoE op passes it.
+        tuned_fp8_moe: Take the tuned FP8 MoE tiles (calculate_tiling) and
+            apply the rhs scale once per k tile (hoist_rhs_scale), which
+            rounds the bf16 accumulator differently. Off by default; the fused
+            MoE op passes it.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -1682,6 +1613,8 @@ def gmm_v2(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned_fp8_moe,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
@@ -1746,9 +1679,7 @@ def gmm_v2(
                 scale=None
                 if rhs_scale is None
                 else pltpu.VMEM((RHS_STREAM_SLOTS,) + rhs_scale.shape[1:], jnp.float32),
-                sems=pltpu.SemaphoreType.DMA((RHS_STREAM_SLOTS,)),
-                run_to_group=pltpu.SMEM((dims.size_group,), jnp.int32),
-                run=pltpu.SMEM((2,), jnp.int32),
+                sem=pltpu.SemaphoreType.DMA((1,)),
             )
         )
     else:

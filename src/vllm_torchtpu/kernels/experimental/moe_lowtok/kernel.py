@@ -55,6 +55,13 @@ _NEG = router_topk.NEG  # router scores at or below this never win a pass
 LANE = 128
 _VMEM_FRACTION = 0.75
 _VMEM_MARGIN = 1.50  # over declared scratch and operands, for compiler tiles
+# The least room left over the declared scratch and operands for the
+# compiler's own temporaries. On TPU7x they measure up to 3.5 MiB at 448 rows
+# with ten top-k passes in the kernel and 4.5 MiB with sixteen, so the room is
+# 3 MiB plus 512 bytes a row for each pass. At small widths the 50% margin is
+# less than that; at the served widths it is more, and the margin stays.
+_VMEM_HEADROOM = 3 << 20
+_VMEM_HEADROOM_PER_ROW_PASS = 512
 FP8_DTYPE = jnp.float8_e4m3fn
 _FP8_MAX = 448.0
 
@@ -98,9 +105,11 @@ def can_use_moe_lowtok(hidden, w1, w2, s1, s2, b1, b2, *, activation, rhs_quant_
     return pltpu.get_tpu_info().is_matmul_supported(FP8_DTYPE, FP8_DTYPE)
 
 
-def _vmem_budget(rows, hidden, inter, w13_parts, lanes):
+def _vmem_budget(rows, hidden, inter, w13_parts, lanes, topk=None):
     """Declared scratch and VMEM operands plus a compiler margin, capped.
 
+    The margin is 50% of the declared bytes, and at least the headroom for
+    `rows` and the kernel's `topk` passes (None: the routed-ids entry, none).
     A shape-dependent reservation leaves room for neighbouring ops to
     prefetch their weights.
     """
@@ -111,7 +120,9 @@ def _vmem_budget(rows, hidden, inter, w13_parts, lanes):
     operands = (
         rows * 2 * hidden * 2 + rows * 4 * lanes + 4 * lanes * 8 + 2 * lanes * lanes
     )
-    need = int((weights + scales + accumulators + operands) * _VMEM_MARGIN)
+    declared = weights + scales + accumulators + operands
+    headroom = _VMEM_HEADROOM + rows * (topk or 0) * _VMEM_HEADROOM_PER_ROW_PASS
+    need = max(int(declared * _VMEM_MARGIN), declared + headroom)
     capacity = int(pltpu.get_tpu_info().vmem_capacity_bytes * _VMEM_FRACTION)
     return min(need, capacity)
 
@@ -885,7 +896,9 @@ def moe_lowtok(
                 grid=(),
             ),
             compiler_params=pltpu.CompilerParams(
-                vmem_limit_bytes=_vmem_budget(rows, hidden, inter, w13_parts, lanes)
+                vmem_limit_bytes=_vmem_budget(
+                    rows, hidden, inter, w13_parts, lanes, topk
+                )
             ),
             name="moe_lowtok_copies",
         )(tab, prim_v, copy_v, hot1h_v, x_rows, route, s13, s2, w13, w2)
@@ -919,7 +932,7 @@ def moe_lowtok(
             grid=(),
         ),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=_vmem_budget(rows, hidden, inter, w13_parts, lanes)
+            vmem_limit_bytes=_vmem_budget(rows, hidden, inter, w13_parts, lanes, topk)
         ),
         name="moe_lowtok",
     )(gid, x_rows, route, s13, s2, w13, w2)

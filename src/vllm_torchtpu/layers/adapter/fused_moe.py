@@ -30,8 +30,10 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.core import fused_moe_gmm as moe_gmm_core
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
     armed_lowtok_max_tokens,
     fused_moe_func,
+    gmm_fp8_moe_schedule,
     quantize_to_native_fp4_kmajor,
     requant_unpack_kmajor,
     resolve_onehot_permute_threshold,
@@ -40,7 +42,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, int, int | None, str], Callable
+    tuple[int, str, bool, Any, bool, int, int | None, str, GmmFp8MoeSchedule], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -169,6 +171,7 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     lowtok_max_tokens: int = 0,
     num_primary_experts: int | None = None,
+    gmm_schedule: GmmFp8MoeSchedule,
 ):
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -198,6 +201,8 @@ def _build_fused_moe_custom_op(
         lowtok_max_tokens=lowtok_max_tokens,
         num_primary_experts=num_primary_experts,
         nonep_permute=nonep_permute,
+        gmm_rhs_stream=gmm_schedule.rhs_stream,
+        gmm_tuned_fp8_moe=gmm_schedule.tuned_fp8_moe,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -218,6 +223,7 @@ def _build_fused_moe_custom_op(
         lowtok_max_tokens,
         num_primary_experts,
         nonep_permute,
+        gmm_schedule,
     )
     _fused_moe_kernel_cache[cache_key] = fused_moe_kernel_impl
     return fused_moe_kernel_impl
@@ -234,9 +240,11 @@ def _get_fused_moe_custom_op(
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
-    # The few-token row cap is baked into the op's program, so it is part of
-    # the key: an op built before a model rule armed the kernel is not reused.
+    # The few-token row cap and the grouped matmul schedule are baked into
+    # the op's program, so they are part of the key: an op built before a
+    # model rule armed the kernel or set the schedule is not reused.
     lowtok_max_tokens = armed_lowtok_max_tokens()
+    gmm_schedule = gmm_fp8_moe_schedule()
     cache_key = (
         topk,
         activation,
@@ -246,6 +254,7 @@ def _get_fused_moe_custom_op(
         lowtok_max_tokens,
         num_primary_experts,
         moe_gmm_core.NONEP_PERMUTE,
+        gmm_schedule,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is not None:
@@ -267,6 +276,7 @@ def _get_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         lowtok_max_tokens=lowtok_max_tokens,
         num_primary_experts=num_primary_experts,
+        gmm_schedule=gmm_schedule,
     )
 
 
