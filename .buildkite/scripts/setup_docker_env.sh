@@ -93,6 +93,22 @@ if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${CANARY_LEG}" ]]; then
   exit 1
 fi
 
+# The base image (below) has the vLLM pinned in pyproject.toml at its commit,
+# which (the commits matching) is this checkout's pin. A build asking for
+# another vLLM (VLLM_COMMIT_HASH_OVERRIDE) would test the pinned one, and the
+# wheel build and the verified-commit report would credit it to the other.
+# Checked on every target, so a -prod or -omni build stops here too.
+if [[ -n "${BASE_IMAGE_OVERRIDE:-}" ]]; then
+  PINNED_VLLM="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)" || {
+    echo "[FATAL] Could not read the pinned vLLM from pyproject.toml." >&2
+    exit 1
+  }
+  if [[ "${VLLM_COMMIT_HASH}" != "${PINNED_VLLM}" ]]; then
+    echo "[FATAL] BASE_IMAGE_OVERRIDE ${BASE_IMAGE_OVERRIDE} has the pinned vLLM ${PINNED_VLLM}, but this build asks for vLLM ${VLLM_COMMIT_HASH}. Drop VLLM_COMMIT_HASH_OVERRIDE or BASE_IMAGE_OVERRIDE." >&2
+    exit 1
+  fi
+fi
+
 # A rerun of a commit - a retried build, or a second build of the same commit -
 # finds its image in the registry already: publish it and skip the build, as
 # build_k3_engine_image.sh does for the engine image. The tag names this commit
@@ -196,18 +212,6 @@ if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   }
   if [[ "${BASE_REVISION}" != "${COMMIT_HASH}" ]]; then
     echo "[FATAL] BASE_IMAGE_OVERRIDE ${BASE_IMAGE_TAG} was built from commit '${BASE_REVISION:-<no org.opencontainers.image.revision label>}', but this build is of ${COMMIT_HASH}. Run the canary at the image's commit, so its pipeline files and the image agree." >&2
-    exit 1
-  fi
-  # The image has the vLLM pinned in pyproject.toml at its commit, which (the
-  # commits matching) is this checkout's pin. A build asking for another vLLM
-  # (VLLM_COMMIT_HASH_OVERRIDE) would test the pinned one, and the wheel build
-  # and the verified-commit report would credit it to the other.
-  PINNED_VLLM="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)" || {
-    echo "[FATAL] Could not read the pinned vLLM from pyproject.toml." >&2
-    exit 1
-  }
-  if [[ "${VLLM_COMMIT_HASH}" != "${PINNED_VLLM}" ]]; then
-    echo "[FATAL] BASE_IMAGE_OVERRIDE ${BASE_IMAGE_TAG} has the pinned vLLM ${PINNED_VLLM}, but this build asks for vLLM ${VLLM_COMMIT_HASH}. Drop VLLM_COMMIT_HASH_OVERRIDE or BASE_IMAGE_OVERRIDE." >&2
     exit 1
   fi
   BASE_TAG="base-${BASE_DIGEST:7:12}"

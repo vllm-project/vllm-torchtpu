@@ -528,6 +528,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                     manifest_rc=0,
                     extra_env=extra_env,
                     base_digest=digest,
+                    vllm_commit=_PINNED_VLLM,
                 )
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn(err_substr, proc.stderr)
@@ -548,6 +549,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                     extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
                     base_digest="sha256:" + "0" * 64,
                     base_revision=revision,
+                    vllm_commit=_PINNED_VLLM,
                 )
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn(why, proc.stderr)
@@ -557,25 +559,29 @@ class TestSetupDockerEnv(unittest.TestCase):
 
     def test_base_image_override_needs_the_pinned_vllm(self) -> None:
         # The image has this commit's pinned vLLM; a build asking for another
-        # (VLLM_COMMIT_HASH_OVERRIDE) would credit the pinned one's results to it.
-        proc, calls = self._run(
-            meta_leg="torch-tpu",
-            manifest_rc=0,
-            extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
-            base_digest="sha256:" + "0" * 64,
-            vllm_commit="0123456789abcdef0123456789abcdef01234567",
-        )
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn(f"has the pinned vLLM {_PINNED_VLLM}", proc.stderr)
-        self.assertEqual(_docker_calls(calls, "build"), [])
-        self.assertEqual(_docker_calls(calls, "push"), [])
+        # (VLLM_COMMIT_HASH_OVERRIDE) would credit the pinned one's results to
+        # it. Every target stops, so a NIGHTLY=1 -prod build doesn't run in full.
+        for target in ("dev", "prod", "omni"):
+            with self.subTest(target=target):
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg="torch-tpu",
+                    manifest_rc=0,
+                    extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+                    base_digest="sha256:" + "0" * 64,
+                    vllm_commit="0123456789abcdef0123456789abcdef01234567",
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(f"has the pinned vLLM {_PINNED_VLLM}", proc.stderr)
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
 
     def test_base_image_override_keeps_prod_and_omni_per_commit(self) -> None:
         # A canary's -prod (NIGHTLY=1) and -omni builds ignore the override and
         # layer over this commit's own image.
         for target in ("prod", "omni"):
             with self.subTest(target=target):
-                base = f"{_IMAGE_REPO}:deadbeef-vllmsha123-{target}"
+                base = f"{_IMAGE_REPO}:deadbeef-{_PINNED_VLLM}-{target}"
                 delta = f"{base}-torch-tpu_0.2.0.dev20261122_abc"
                 proc, calls = self._run(
                     target=target,
@@ -583,6 +589,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                     manifest_rc=0,
                     extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
                     base_digest="sha256:" + "0" * 64,
+                    vllm_commit=_PINNED_VLLM,
                 )
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 self.assertEqual(_docker_calls(calls, "buildx"), [])
