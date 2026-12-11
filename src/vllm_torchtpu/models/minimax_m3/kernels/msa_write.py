@@ -594,12 +594,21 @@ def write_fp4_runs(
     max_runs: int,
     interpret: bool = False,
     parts: bool = False,
+    layer: jax.Array | int | None = None,
 ) -> list[jax.Array]:
     """`write_runs` of `msa.write_fp4`'s targets (``Rows(kv_cache, K/V
     nibbles)``, ``Rows(index_cache, index nibbles, 4, index scales)``,
     ``SlotValues(scale_pages, K/V scales, row0)``) from the bf16 ``k`` / ``v``
     ``[T, G, D]`` and ``index_k [T, D]``, rotated and quantized in the kernel:
-    the same cache bytes. For a batch that `fp4_fits`."""
+    the same cache bytes. For a batch that `fp4_fits`. With `layer`, the three
+    caches are ``[L, ...]`` layer stacks written at `layer` in place (the
+    whole stacks are the aliased outputs; `kernels.stacked`; not with parts).
+    """
+    if layer is not None and parts:
+        raise ValueError("parts= hands the body to a parent that indexes the stacks itself")
+    stack_caches = [kv_cache, index_cache, scale_pages]
+    if layer is not None:  # shapes below are a layer's
+        kv_cache, index_cache, scale_pages = (stacked_ops.layer_view(c) for c in stack_caches)
     num_tokens, num_heads, width = k.shape
     num_pages, rows_per_page = kv_cache.shape[:2]
     page_size = rows_per_page * 32 // 4
@@ -628,7 +637,9 @@ def write_fp4_runs(
     scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
     vmem_bytes = sum(x.size * x.dtype.itemsize for x in inputs)
     vmem_bytes += (2 * num_heads + 2) * buffer_rows * _LANES * 4
-    vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
+    vmem_bytes += 2 * sum(
+        _DEPTH * math.prod(c.shape[1:]) * c.dtype.itemsize for c in caches
+    )
     kernel = functools.partial(
         _fp4_kernel,
         row0=row0,
@@ -648,10 +659,17 @@ def write_fp4_runs(
         # the 3 caches in, the 3 caches out, *scratch); in and out may be the same HBM refs (aliased).
         return dict(kern=kernel, scalars=(num_runs[None], *run_tables), inputs=tuple(inputs),
                     scratch=tuple(scratch), vmem_bytes=vmem_bytes)
+    scalars = (num_runs[None], *run_tables)
+    if layer is not None:
+        # refs after the scalar prefetch: k, v, index_k, caches in, caches out
+        kernel = stacked_ops.layer_kernel(kernel, 5, range(len(inputs), len(inputs) + 6))
+        scalars += (stacked_ops.layer_index(layer),)
+        first_cache += 1
+    caches = stack_caches
     return tight_vmem.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
+            num_scalar_prefetch=len(scalars),
             grid=(1,),
             in_specs=[any_spec] * (len(inputs) + len(caches)),
             out_specs=[any_spec] * len(caches),
@@ -665,7 +683,7 @@ def write_fp4_runs(
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
-    )(num_runs[None], *run_tables, *inputs, *caches)
+    )(*scalars, *inputs, *caches)
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):
