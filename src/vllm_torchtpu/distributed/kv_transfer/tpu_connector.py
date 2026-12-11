@@ -89,6 +89,31 @@ from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     SendMeta,
     TPUConnectorMetadata,
 )
+from vllm_torchtpu.distributed.kv_transfer.connector_options import (
+    RaidenTransferOptions,
+    read_options,
+)
+
+# The start-up check and its walk live in raiden_options, which the platform
+# imports without this module; they stay importable from here (re-exported).
+from vllm_torchtpu.distributed.kv_transfer.raiden_options import (
+    _engine_is_pipeline,
+    _get_extra_config,
+    _is_kimi,
+    _pipeline_parallel_size,
+    _stage3_inline_registration_admission,
+    _use_raiden_connector,
+    _use_raiden_dsv4_admission,
+    _use_raiden_glm_admission,
+    _use_raiden_stage3_transport,
+    _uses_tp_stage3_source,
+)
+from vllm_torchtpu.distributed.kv_transfer.raiden_options import (
+    _raiden_worker_configs as _raiden_worker_configs,
+)
+from vllm_torchtpu.distributed.kv_transfer.raiden_options import (
+    check_raiden_connector_options as check_raiden_connector_options,
+)
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
     RaidenSendOutcome,
     RaidenSendResults,
@@ -149,16 +174,23 @@ _STAGE3_REGISTRY_STATUS_CANCELLED = 4
 _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
 _STAGE3_REGISTRATION_CANCELLED_ERROR = "Request block registration was cancelled"
 
-# Attempts per complete_request_blocks RPC under TPU_RAIDEN_ASYNC_COMPLETE (see
-# _submit_stage3_async_complete) before the failure is raised.
+# Attempts per complete_request_blocks RPC under the async_complete option (see
+# _submit_stage3_async_complete) before the failure is raised, and the wait
+# between two attempts.
 _STAGE3_ASYNC_COMPLETE_MAX_ATTEMPTS = 5
+_STAGE3_ASYNC_COMPLETE_RETRY_S = 0.1
+# complete_request_blocks calls slower than this are logged, sync or async.
+_STAGE3_COMPLETE_SLOW_MS = 100.0
+# The async_register side thread starts once the step's forward is dispatched,
+# or after this long, whichever comes first.
+_STAGE3_ASYNC_REGISTER_DELAY_S = 0.010
 
 
 def _log_slow_stage3_complete(
     rank: int, req_id: str, start: float, *, asynchronous: bool
 ) -> None:
     elapsed_ms = (time.perf_counter() - start) * 1000
-    if elapsed_ms >= tpu_envs.TPU_RAIDEN_COMPLETE_SLOW_MS:
+    if elapsed_ms >= _STAGE3_COMPLETE_SLOW_MS:
         logger.info(
             "TPURaidenConnectorWorker rank%d --> complete_request_blocks "
             "took %.1f ms req_id=%s async=%s",
@@ -523,27 +555,6 @@ class _Stage3RegisteredSend:
     finish_pending: bool = False
 
 
-def _get_extra_config(vllm_config: VllmConfig) -> dict[str, Any]:
-    config = vllm_config.kv_transfer_config
-    if config is None:
-        return {}
-    return config.kv_connector_extra_config or {}
-
-
-def _as_bool(value: Any, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        value = value.strip().lower()
-        if value in ("1", "true", "yes", "on"):
-            return True
-        if value in ("0", "false", "no", "off"):
-            return False
-    return bool(value)
-
-
 def _as_int(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -614,25 +625,8 @@ def stage3_fa_raiden_id_fields(
     }
 
 
-def _use_raiden_stage3_transport() -> bool:
-    return str(tpu_envs.TPU_KV_RESHARD_TRANSPORT).strip().lower() == "raiden"
-
-
 def _use_per_layer_pool_tags() -> bool:
     return bool(tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER)
-
-
-def _pipeline_parallel_size(vllm_config: VllmConfig) -> int:
-    parallel_config = vllm_config.parallel_config
-    if parallel_config is None:
-        return 1
-    return int(parallel_config.pipeline_parallel_size or 1)
-
-
-def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
-    """A pipeline-parallel engine: each stage transfers its own layers, so
-    the transfer ranks are the pipeline stages (or their PCP ranks)."""
-    return _pipeline_parallel_size(vllm_config) > 1
 
 
 def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
@@ -726,32 +720,6 @@ def _resolved_reshard_controller_address(dp_rank: int) -> str:
     return str(tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS).strip()
 
 
-def _use_raiden_glm_admission() -> bool:
-    return tpu_envs.use_raiden_glm_admission()
-
-
-def _use_raiden_dsv4_admission() -> bool:
-    return bool(
-        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER and tpu_envs.TPU_RAIDEN_DSV4_ADMISSION
-    )
-
-
-def _is_kimi(vllm_config: VllmConfig) -> bool:
-    return getattr(vllm_config.model_config, "architecture", None) in (
-        "KimiK3ForConditionalGeneration",
-        "KimiLinearForCausalLM",
-    )
-
-
-def _uses_tp_stage3_source(vllm_config: VllmConfig) -> bool:
-    """Whether the producer's TP ranks are transfer ranks."""
-    return (_use_raiden_glm_admission() and not _engine_is_pipeline(vllm_config)) or (
-        bool(tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER)
-        and bool(tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION)
-        and _is_kimi(vllm_config)
-    )
-
-
 def _prefix_aware_load_requested() -> bool:
     return bool(tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD)
 
@@ -779,15 +747,6 @@ def _prefix_aware_load_supported() -> bool:
 def _prefix_aware_load_enabled() -> bool:
     """Whether suffix-only Stage-3 loads are requested and supported."""
     return _prefix_aware_load_requested() and _prefix_aware_load_supported()
-
-
-def _use_raiden_connector(vllm_config: VllmConfig) -> bool:
-    if _use_raiden_stage3_transport():
-        return True
-    extra_config = _get_extra_config(vllm_config)
-    if "use_raiden_connector" in extra_config:
-        return _as_bool(extra_config["use_raiden_connector"])
-    return dist_utils.get_use_raiden_connector()
 
 
 class TPUConnector(KVConnectorBase_V1, SupportsHMA):
@@ -2689,9 +2648,15 @@ class TPURaidenConnectorWorker:
         self._stage3_registered_sends: dict[str, _Stage3RegisteredSend] = {}
         self._stage3_terminal_sends: dict[str, _Stage3RegisteredSend] = {}
         self._stage3_terminal_cleanup: dict[str, bool] = {}
-        # TPU_RAIDEN_ASYNC_COMPLETE: complete_request_blocks RPCs in flight on
-        # a background thread, keyed by req_id -> (future, uuid, attempts).
-        self._stage3_complete_futures: dict[str, tuple[Any, int, int]] = {}
+        # Opt-in connector options; off keeps the synchronous behaviour. The
+        # platform's config check refused, before the model loaded, the ones
+        # this engine cannot apply (check_raiden_connector_options).
+        options = read_options(RaidenTransferOptions, _get_extra_config(vllm_config))
+        self._async_complete = options.async_complete
+        self._async_register = options.async_register
+        # async_complete: complete_request_blocks RPCs in flight on a
+        # background thread, keyed by req_id -> (future, uuid).
+        self._stage3_complete_futures: dict[str, tuple[Any, int]] = {}
         self._stage3_complete_executor: Any | None = None
         self._stage3_complete_local = threading.local()
         self._stage3_reported_sends: set[str] = set()
@@ -2721,6 +2686,11 @@ class TPURaidenConnectorWorker:
         # native terminal (or was cancelled unclaimed) and is drained into
         # the scheduler report exactly once.
         self._stage3_send_outcomes: dict[str, str] = {}
+        # async_register: native send terminals (req_id -> failed) that arrive
+        # while the request's registration is still on the side thread, which
+        # records the registration after its controller RPC returns. The
+        # registration applies the terminal when it lands.
+        self._stage3_early_send_terminals: dict[str, bool] = {}
         # req_id -> next registry status probe time (Unix seconds).
         self._stage3_status_probe_next: dict[str, float] = {}
         # vLLM independently randomizes the internal request ID on the
@@ -2775,6 +2745,26 @@ class TPURaidenConnectorWorker:
         # WAITING_FOR_REMOTE_KVS (or finished); a duplicate/late report (after
         # the req was admitted -> RUNNING) trips that assert.
         self._reported_recving: set[str] = set()
+        # Guards the producer bookkeeping that the async_register side thread
+        # shares with the model-runner thread.
+        self._stage3_poll_lock = threading.RLock()
+        # Producer registrations handed to the side thread (the
+        # async_register option): one future per step, the
+        # request ids it carries, and the thread's own controller client.
+        self._stage3_register_executor: concurrent.futures.ThreadPoolExecutor | None = (
+            None
+        )
+        self._stage3_register_futures: list[
+            tuple[concurrent.futures.Future, frozenset[str]]
+        ] = []
+        # req_id -> side-thread steps that carry it and have not ended yet.
+        # Written under _stage3_poll_lock, so a poll and a step's end never
+        # interleave.
+        self._stage3_pending_registrations: dict[str, int] = {}
+        self._stage3_register_local = threading.local()
+        # Set by get_finished once the step's forward is dispatched; the
+        # side thread starts on it or after the configured delay.
+        self._stage3_register_gate = threading.Event()
         # req_id -> local (device) block ids, retained while a load is in flight
         # so a failed recv can surface the affected blocks for recompute. A
         # scheduler-finished load is pruned only after its native terminal.
@@ -4167,12 +4157,13 @@ class TPURaidenConnectorWorker:
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
             if self._raiden_stage3_enabled():
-                if _use_raiden_dsv4_admission():
+                admission = _stage3_inline_registration_admission(self.vllm_config)
+                if admission == "TPU_RAIDEN_DSV4_ADMISSION":
                     self._register_stage3_request_blocks_dsv4(metadata)
-                elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                    self.vllm_config
-                ):
+                elif admission is not None:
                     self._register_stage3_request_row_spans(metadata)
+                elif self._async_register:
+                    self._submit_stage3_registration(metadata)
                 else:
                     self._register_stage3_request_blocks(metadata)
                 return
@@ -4292,9 +4283,86 @@ class TPURaidenConnectorWorker:
             )
             time.sleep(delay_s)
 
-    def _register_stage3_request_blocks(self, metadata: TPUConnectorMetadata) -> None:
+    def _submit_stage3_registration(self, metadata: TPUConnectorMetadata) -> None:
+        """Hands one step's producer registrations to the side thread.
+
+        The span lowering and the controller RPCs then overlap the forward
+        this step dispatches instead of delaying it. The work holds the GIL,
+        so the thread starts only once the model-runner thread has dispatched
+        the forward (get_finished sets the gate) or after
+        _STAGE3_ASYNC_REGISTER_DELAY_S, whichever comes first.
+        Steps keep their order on the one worker thread. The thread uses its
+        own controller client; the bookkeeping it writes is taken under
+        _stage3_poll_lock, and get_finished waits for the registration of a
+        request before it acts on that request's finish.
+        """
+        if self._stage3_register_executor is None:
+            self._stage3_register_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="raiden-register"
+            )
+        _, address = self._require_stage3_controller()
+        req_ids = frozenset(metadata.reqs_to_send) | frozenset(metadata.reqs_to_release)
+        gate = threading.Event()
+        self._stage3_register_gate = gate
+        delay_s = _STAGE3_ASYNC_REGISTER_DELAY_S
+
+        def _run() -> None:
+            gate.wait(delay_s)
+            try:
+                facade = getattr(self._stage3_register_local, "facade", None)
+                if facade is None:
+                    facade = self._new_raiden_controller_facade(address)
+                    self._stage3_register_local.facade = facade
+                self._register_stage3_request_blocks(metadata, facade=facade)
+            finally:
+                self._settle_stage3_early_send_terminals(req_ids)
+
+        # The step's requests count as pending only once the executor has
+        # taken the step, so a refused submit leaves no count behind. The
+        # step's settle takes the same lock, so it cannot end the count first.
+        with self._stage3_poll_lock:
+            future = self._stage3_register_executor.submit(_run)
+            pending = self._stage3_pending_registrations
+            for req_id in req_ids:
+                pending[req_id] = pending.get(req_id, 0) + 1
+        self._stage3_register_futures.append((future, req_ids))
+
+    def _settle_stage3_early_send_terminals(self, req_ids: frozenset[str]) -> None:
+        """Ends a side-thread registration step under the poll lock: its
+        requests stop counting as pending, and a terminal still kept for one
+        of them is dropped, as an unmatched terminal always was. The record of
+        a registration applies its request's kept terminal in the same
+        critical section, so what is left belongs to a request the step
+        released, met as a tombstoned replay, or failed to register."""
+        with self._stage3_poll_lock:
+            pending = self._stage3_pending_registrations
+            for req_id in req_ids:
+                if pending[req_id] == 1:
+                    del pending[req_id]
+                else:
+                    pending[req_id] -= 1
+                self._stage3_early_send_terminals.pop(req_id, None)
+
+    def _reap_stage3_registrations(self, finished_req_ids: set[str] | None) -> None:
+        """Waits for the registrations of the finished requests and raises
+        any registration error on the model-runner thread."""
+        if not self._stage3_register_futures:
+            return
+        wait_for = set(finished_req_ids or ())
+        kept: list[tuple[concurrent.futures.Future, frozenset[str]]] = []
+        for future, req_ids in self._stage3_register_futures:
+            if not future.done() and not (req_ids & wait_for):
+                kept.append((future, req_ids))
+                continue
+            future.result()
+        self._stage3_register_futures = kept
+
+    def _register_stage3_request_blocks(
+        self, metadata: TPUConnectorMetadata, facade: Any | None = None
+    ) -> None:
         """Registers only this PCP rank's interleaved physical source blocks."""
-        facade, _ = self._require_stage3_controller()
+        if facade is None:
+            facade, _ = self._require_stage3_controller()
         if self._raiden_work_unit is None:
             raise RuntimeError("Stage-3 producer work unit is not registered")
         parallelism = self._raiden_transfer_parallelism()
@@ -4318,25 +4386,27 @@ class TPURaidenConnectorWorker:
             lowering_rank = transfer_rank // self.tp_size
 
         now = time.time()
-        expired_terminal_req_ids = [
-            req_id
-            for req_id, registration in self._stage3_terminal_sends.items()
-            if registration.expiration_time <= now
-        ]
-        for req_id in expired_terminal_req_ids:
-            self._stage3_terminal_sends.pop(req_id, None)
-            self._stage3_reported_sends.discard(req_id)
-            self._stage3_prune_state_send_tracking(req_id)
+        with self._stage3_poll_lock:
+            expired_terminal_req_ids = [
+                req_id
+                for req_id, registration in self._stage3_terminal_sends.items()
+                if registration.expiration_time <= now
+            ]
+            for req_id in expired_terminal_req_ids:
+                self._stage3_terminal_sends.pop(req_id, None)
+                self._stage3_reported_sends.discard(req_id)
+                self._stage3_prune_state_send_tracking(req_id)
 
         # Retires this stage's registration of a uuid the scheduler published
         # ahead of the finish and did not hand to a consumer; no
         # finished_sending is reported for it.
         for req_id, uuid in metadata.reqs_to_release.items():
-            registration = self._stage3_registered_sends.get(req_id)
-            if registration is None or registration.uuid != int(uuid):
-                continue
-            del self._stage3_registered_sends[req_id]
-            self._stage3_status_probe_next.pop(req_id, None)
+            with self._stage3_poll_lock:
+                registration = self._stage3_registered_sends.get(req_id)
+                if registration is None or registration.uuid != int(uuid):
+                    continue
+                del self._stage3_registered_sends[req_id]
+                self._stage3_status_probe_next.pop(req_id, None)
             facade.release_request_blocks(req_id=req_id, uuid=int(uuid))
             logger.info(
                 "%s",
@@ -4451,7 +4521,13 @@ class TPURaidenConnectorWorker:
                     dataclasses.replace(fa_registration, tag=tag)
                     for tag in self._stage3_fa_registration_tags()
                 ]
-            terminal = self._stage3_terminal_sends.get(req_id)
+            # One snapshot of both under the poll lock: the poll retires a
+            # registration (its tombstone, then the delete) under the lock, so
+            # a replay never sees neither entry for a finished request and
+            # registers it again.
+            with self._stage3_poll_lock:
+                terminal = self._stage3_terminal_sends.get(req_id)
+                existing = self._stage3_registered_sends.get(req_id)
             if terminal is not None:
                 if (
                     terminal.uuid != uuid
@@ -4463,7 +4539,6 @@ class TPURaidenConnectorWorker:
                         f"registration for req_id={req_id}"
                     )
                 continue
-            existing = self._stage3_registered_sends.get(req_id)
             if existing is not None:
                 if (
                     existing.uuid != uuid
@@ -4514,13 +4589,14 @@ class TPURaidenConnectorWorker:
                 tombstone_deadline = time.time() + float(
                     dist_utils.get_p2p_wait_pull_timeout()
                 )
-                self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
-                    uuid=uuid,
-                    local_block_ids=local_ids,
-                    num_tokens=num_tokens,
-                    expiration_time=tombstone_deadline,
-                )
-                self._done_sending.add(req_id)
+                with self._stage3_poll_lock:
+                    self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
+                        uuid=uuid,
+                        local_block_ids=local_ids,
+                        num_tokens=num_tokens,
+                        expiration_time=tombstone_deadline,
+                    )
+                    self._done_sending.add(req_id)
                 logger.warning(
                     "TPURaidenConnectorWorker rank%d --> Stage-3 request "
                     "registration was already cancelled req_id=%s uuid=%d",
@@ -4536,19 +4612,31 @@ class TPURaidenConnectorWorker:
             registered_ahead = (
                 pipeline or getattr(req_meta, "registered_ahead", False) is True
             )
-            self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
-                uuid=uuid,
-                local_block_ids=local_ids,
-                num_tokens=num_tokens,
-                expiration_time=(float("inf") if registered_ahead else expiration_time),
-                finish_pending=registered_ahead,
-            )
-            if not any(reg.spans for reg in pool_spans):
-                # This PCP rank owns no physical page for the request. It has
-                # nevertheless published an empty D5 entry so controller
-                # lookup sees the complete source unit set, and is terminal
-                # immediately: there is no native transfer to wait for.
-                self._stage3_send_outcomes.setdefault(req_id, "done")
+            with self._stage3_poll_lock:
+                self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
+                    uuid=uuid,
+                    local_block_ids=local_ids,
+                    num_tokens=num_tokens,
+                    expiration_time=(
+                        float("inf") if registered_ahead else expiration_time
+                    ),
+                    finish_pending=registered_ahead,
+                )
+                # A native terminal that came in before this record (the
+                # transfer can finish before the side thread gets here).
+                early_failed = self._stage3_early_send_terminals.pop(req_id, None)
+                if early_failed is not None:
+                    if early_failed:
+                        self._stage3_send_outcomes[req_id] = "failed"
+                    else:
+                        self._stage3_send_outcomes.setdefault(req_id, "done")
+                if not any(reg.spans for reg in pool_spans):
+                    # This PCP rank owns no physical page for the request. It
+                    # has nevertheless published an empty D5 entry so
+                    # controller lookup sees the complete source unit set, and
+                    # is terminal immediately: there is no native transfer to
+                    # wait for.
+                    self._stage3_send_outcomes.setdefault(req_id, "done")
             logger.info(
                 "%s",
                 json.dumps(
@@ -5321,6 +5409,10 @@ class TPURaidenConnectorWorker:
                 else:
                     self._stage3_send_outcomes.setdefault(req_id, "done")
                 continue
+            if self._stage3_registration_pending(req_id):
+                early = self._stage3_early_send_terminals
+                early[req_id] = failed or early.get(req_id, False)
+                continue
             # Replayed native terminals after the base moved to its tombstone
             # are harmless and must not become duplicate scheduler reports.
             if (
@@ -5330,6 +5422,11 @@ class TPURaidenConnectorWorker:
                 logger.warning(
                     "Ignoring unmapped Stage-3 producer terminal req_id=%s", req_id
                 )
+
+    def _stage3_registration_pending(self, req_id: str) -> bool:
+        """Whether a side-thread registration step that carries the request
+        has not ended yet. The caller holds _stage3_poll_lock."""
+        return req_id in self._stage3_pending_registrations
 
     def _stage3_ready_producer_send_terminals(
         self,
@@ -5354,22 +5451,19 @@ class TPURaidenConnectorWorker:
         cancelled = {r for r, outcome in outcomes.items() if outcome == "cancelled"}
         return done, failed, cancelled
 
-    def _probe_stage3_registrations(self, facade: Any, now: float) -> None:
-        """Observes consumer-side cancellations of this rank's unclaimed
-        request-block registrations.
+    def _stage3_due_probes(self, facade: Any, now: float) -> list[tuple[str, int]]:
+        """The registrations whose consumer-side cancellation the registry
+        status probe should check now. The caller holds _stage3_poll_lock.
 
         cancel_request_blocks_if_unclaimed retires only the source store's
         registry row and no native transfer terminal follows, so without this
         probe the registration (and vLLM's delayed block free that waits on
         every rank's send terminal) would sit until p2p_wait_pull_timeout.
         Registrations older than the probe interval and still without a
-        terminal are batch-queried at most once per interval; a cancelled
-        (or vanished) row is recorded as a cancelled terminal, exactly what
-        the TTL sweep records for its own cancellation."""
+        terminal are batch-queried at most once per interval."""
         probe_s = dist_utils.get_stage3_status_probe_s()
-        probe = getattr(facade, "get_request_block_status", None)
-        if probe_s <= 0 or probe is None:
-            return
+        if probe_s <= 0 or getattr(facade, "get_request_block_status", None) is None:
+            return []
         for req_id in list(self._stage3_status_probe_next):
             if req_id not in self._stage3_registered_sends:
                 del self._stage3_status_probe_next[req_id]
@@ -5388,15 +5482,22 @@ class TPURaidenConnectorWorker:
                 self._stage3_status_probe_next[req_id] = now + probe_s
             elif next_probe <= now:
                 due.append(req_id)
-        if not due:
-            return
         for req_id in due:
             self._stage3_status_probe_next[req_id] = now + probe_s
-        keys = [
+        return [
             (req_id, int(self._stage3_registered_sends[req_id].uuid)) for req_id in due
         ]
+
+    def _probe_stage3_registrations(
+        self, facade: Any, keys: list[tuple[str, int]]
+    ) -> list[int] | None:
+        """Queries the registry status of ``keys``; runs without the poll
+        lock. None when the probe fails: p2p_wait_pull_timeout remains the
+        backstop."""
+        if not keys:
+            return None
         try:
-            statuses = [int(status) for status in probe(keys)]
+            statuses = [int(status) for status in facade.get_request_block_status(keys)]
         except Exception as exc:  # pylint: disable=broad-except
             logger.warning(
                 "Stage-3 registry status probe failed for %d registrations; "
@@ -5404,16 +5505,34 @@ class TPURaidenConnectorWorker:
                 len(keys),
                 exc,
             )
-            return
+            return None
         if len(statuses) != len(keys):
             raise RuntimeError(
                 "Stage-3 registry status probe returned "
                 f"{len(statuses)} statuses for {len(keys)} keys"
             )
-        for req_id, status in zip(due, statuses):
+        return statuses
+
+    def _apply_stage3_probes(
+        self, keys: list[tuple[str, int]], statuses: list[int] | None
+    ) -> None:
+        """Records a cancelled (or vanished) registry row as a cancelled
+        terminal, exactly what the TTL sweep records for its own
+        cancellation, unless the registration has since changed or found an
+        outcome. The caller holds _stage3_poll_lock."""
+        if statuses is None:
+            return
+        for (req_id, uuid), status in zip(keys, statuses):
             if status not in (
                 _STAGE3_REGISTRY_STATUS_CANCELLED,
                 _STAGE3_REGISTRY_STATUS_UNKNOWN,
+            ):
+                continue
+            registration = self._stage3_registered_sends.get(req_id)
+            if (
+                registration is None
+                or int(registration.uuid) != uuid
+                or req_id in self._stage3_send_outcomes
             ):
                 continue
             self._stage3_send_outcomes[req_id] = "cancelled"
@@ -5423,7 +5542,7 @@ class TPURaidenConnectorWorker:
                     {
                         "event": "raiden_stage3_registration_cancelled",
                         "req_id": req_id,
-                        "uuid": int(self._stage3_registered_sends[req_id].uuid),
+                        "uuid": uuid,
                         "registry_status": status,
                         "transfer_rank": self._local_raiden_transfer_rank(),
                     },
@@ -6557,20 +6676,42 @@ class TPURaidenConnectorWorker:
             # and must never contain a collective.
             self._drain_stage3_submit_outcomes()
         if self.is_producer and self._raiden_stage3_enabled():
+            self._stage3_register_gate.set()
+            self._reap_stage3_registrations(finished_req_ids)
             # The scheduler finished these requests: their registrations
             # made ahead of the finish start the TTL clock and the status
-            # probe.
+            # probe. Under the poll lock, as every write to the registrations.
             now = time.time()
-            for req_id in finished_req_ids or ():
-                registration = self._stage3_registered_sends.get(req_id)
-                if registration is not None and registration.finish_pending:
-                    self._stage3_registered_sends[req_id] = dataclasses.replace(
-                        registration,
-                        finish_pending=False,
-                        expiration_time=now
-                        + float(dist_utils.get_p2p_wait_pull_timeout()),
-                    )
-        self._poll_finished(engine)
+            with self._stage3_poll_lock:
+                for req_id in finished_req_ids or ():
+                    registration = self._stage3_registered_sends.get(req_id)
+                    if registration is not None and registration.finish_pending:
+                        self._stage3_registered_sends[req_id] = dataclasses.replace(
+                            registration,
+                            finish_pending=False,
+                            expiration_time=now
+                            + float(dist_utils.get_p2p_wait_pull_timeout()),
+                        )
+        if self.is_producer and self._raiden_stage3_enabled():
+            # The poll holds the poll lock around the send state it shares
+            # with the async_register side thread and runs its controller RPCs
+            # outside it; the rest of the pass reads and resets that state
+            # under the lock.
+            self._poll_finished(engine)
+            with self._stage3_poll_lock:
+                return self._get_finished_locked(finished_req_ids, cleanup_req_ids)
+        # The consumer's poll and the rest of its pass run under the lock
+        # together, as one pass. Nothing else takes the lock on a consumer
+        # here, so it is uncontended.
+        with self._stage3_poll_lock:
+            self._poll_finished(engine)
+            return self._get_finished_locked(finished_req_ids, cleanup_req_ids)
+
+    def _get_finished_locked(
+        self,
+        finished_req_ids: set[str] | None,
+        cleanup_req_ids: set[str],
+    ) -> tuple[set[str], set[str]]:
         done_sending = self._done_sending
         if self.is_producer and self._raiden_stage3_enabled():
             done_sending = done_sending - self._stage3_reported_sends
@@ -6667,6 +6808,168 @@ class TPURaidenConnectorWorker:
         )
 
     def _poll_finished(self, engine: "KVCacheManager") -> None:
+        if self.is_producer and self._raiden_stage3_enabled():
+            self._poll_stage3_producer(engine)
+            return
+        with self._stage3_poll_lock:
+            self._poll_finished_locked(engine)
+
+    def _poll_stage3_producer(self, engine: "KVCacheManager") -> None:
+        """The Stage-3 producer's poll.
+
+        With async_register, the side thread writes the send state
+        (_stage3_registered_sends, _stage3_terminal_sends, the outcomes and
+        kept terminals, _done_sending) under _stage3_poll_lock, so every read
+        and write of that state here holds the lock as well. The controller
+        RPCs (the registry status probe, the unclaimed cancel and a
+        synchronous complete_request_blocks) run outside it on what was read
+        under it, and their results are applied under it again, so the side
+        thread is never held behind an RPC."""
+        with self._stage3_poll_lock:
+            done_sending, done_recving, failed_sending = engine.poll_stats()
+            # The native manager's third tuple is named failed_recving for
+            # historical pull semantics, but ReshardPush sender failures are
+            # reported there too. Native completion is per transfer plan, so
+            # record the connector-private state siblings and collapse them
+            # with FA onto the one base ID known to vLLM.
+            self._stage3_record_producer_send_terminals(done_sending, failed_sending)
+        facade, _ = self._require_stage3_controller()
+        with self._stage3_poll_lock:
+            now = time.time()
+            probe_keys = self._stage3_due_probes(facade, now)
+        statuses = self._probe_stage3_registrations(facade, probe_keys)
+        with self._stage3_poll_lock:
+            self._apply_stage3_probes(probe_keys, statuses)
+            expired = [
+                (req_id, registration.uuid)
+                for req_id, registration in self._stage3_registered_sends.items()
+                if registration.expiration_time <= now
+                and req_id not in self._stage3_terminal_cleanup
+                and req_id not in self._stage3_send_outcomes
+            ]
+        cancelled = [
+            (req_id, uuid)
+            for req_id, uuid in expired
+            if facade.cancel_request_blocks_if_unclaimed(req_id=req_id, uuid=uuid)
+        ]
+        with self._stage3_poll_lock:
+            for req_id, uuid in cancelled:
+                registration = self._stage3_registered_sends.get(req_id)
+                if registration is not None and registration.uuid == uuid:
+                    # T3.1: one registration per request — the base
+                    # cancellation is the whole cancellation.
+                    self._stage3_send_outcomes.setdefault(req_id, "cancelled")
+            done_sending, sender_failures, cancelled_sends = (
+                self._stage3_ready_producer_send_terminals()
+            )
+            if cancelled_sends:
+                logger.warning(
+                    "TPURaidenConnectorWorker rank%d --> safely cancelled "
+                    "unclaimed Stage-3 sends=%s",
+                    self.tp_rank,
+                    sorted(cancelled_sends),
+                )
+            native_terminal_sends = done_sending | sender_failures
+            self._done_sending.update(native_terminal_sends | cancelled_sends)
+            self._done_recving.update(done_recving)
+            transfer_rank = self._local_raiden_transfer_rank()
+            if sender_failures:
+                logger.error(
+                    "TPURaidenConnectorWorker rank%d --> failed_sending=%s",
+                    self.tp_rank,
+                    sender_failures,
+                )
+            for req_id in done_sending:
+                registration = self._stage3_registered_sends.get(req_id)
+                if (
+                    req_id not in self._stage3_reported_sends
+                    and registration is not None
+                ):
+                    logger.info(
+                        "%s",
+                        json.dumps(
+                            {
+                                "event": "raiden_stage3_sender_complete",
+                                "req_id": req_id,
+                                "uuid": registration.uuid,
+                                "num_tokens": registration.num_tokens,
+                                "transfer_rank": transfer_rank,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+            for req_id in sender_failures:
+                registration = self._stage3_registered_sends.get(req_id)
+                logger.error(
+                    "Stage-3 producer native transfer failed req_id=%s "
+                    "uuid=%s transfer_rank=%d",
+                    req_id,
+                    registration.uuid if registration is not None else "unknown",
+                    transfer_rank,
+                )
+            for req_id in native_terminal_sends:
+                self._stage3_terminal_cleanup[req_id] = True
+            for req_id in cancelled_sends:
+                self._stage3_terminal_cleanup[req_id] = False
+            if self._stage3_complete_futures:
+                self._reap_stage3_async_completes()
+            cleanup = [
+                (req_id, force_release, self._stage3_registered_sends.get(req_id))
+                for req_id, force_release in self._stage3_terminal_cleanup.items()
+            ]
+        # Iterate accumulated terminal sends, not only this poll's delta. If
+        # the controller RPC fails, get_finished propagates the error and the
+        # retained entry is retried on the next poll instead of leaking until
+        # registry TTL.
+        for req_id, force_release, registration in cleanup:
+            if registration is None:
+                with self._stage3_poll_lock:
+                    self._stage3_terminal_cleanup.pop(req_id, None)
+                continue
+            # Do not retire D5 state on request finish/submission. Only the
+            # manager's real transfer completion may force-release it. An
+            # expiry is terminal only after the controller atomically confirms
+            # lookup never claimed the request and seals out late
+            # registration. Empty ranks do not issue an early global release.
+            # Active ranks may race the idempotent aggregate cleanup RPC after
+            # genuine native completion.
+            if force_release:
+                if self._async_complete:
+                    self._submit_stage3_async_complete(req_id, registration.uuid)
+                else:
+                    start = time.perf_counter()
+                    with TraceAnnotation(
+                        "KV_Cache_Prefill_Send_Complete",
+                        uuid=registration.uuid,
+                        request_id=str(req_id),
+                        num_tokens=registration.num_tokens,
+                    ):
+                        facade.complete_request_blocks(
+                            req_id=req_id,
+                            uuid=registration.uuid,
+                            unit=self._raiden_work_unit,
+                        )
+                    _log_slow_stage3_complete(
+                        self.tp_rank, req_id, start, asynchronous=False
+                    )
+            tombstone_deadline = time.time() + float(
+                dist_utils.get_p2p_wait_pull_timeout()
+            )
+            with self._stage3_poll_lock:
+                self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
+                    uuid=registration.uuid,
+                    local_block_ids=registration.local_block_ids,
+                    num_tokens=registration.num_tokens,
+                    expiration_time=tombstone_deadline,
+                )
+                # Only the registration this cleanup read is retired; the
+                # scheduler gives a request a new uuid only after releasing
+                # the old one, which deletes it under this lock first.
+                if self._stage3_registered_sends.get(req_id) is registration:
+                    del self._stage3_registered_sends[req_id]
+                self._stage3_terminal_cleanup.pop(req_id, None)
+
+    def _poll_finished_locked(self, engine: "KVCacheManager") -> None:
         if (
             not self.is_producer
             and self._raiden_stage3_enabled()
@@ -6674,8 +6977,6 @@ class TPURaidenConnectorWorker:
         ):
             self._drain_stage3_submit_outcomes()
         done_sending, done_recving, failed_recving = engine.poll_stats()
-        sender_failures: set[str] = set()
-        cancelled_sends: set[str] = set()
         if self.is_producer and not self._raiden_stage3_enabled():
             for req_id in done_sending:
                 self._legacy_registered_sends.discard(str(req_id))
@@ -6686,15 +6987,7 @@ class TPURaidenConnectorWorker:
                 self._legacy_submitted_loads.discard(str(req_id))
             for req_id in failed_recving:
                 self._legacy_submitted_loads.discard(str(req_id))
-        if self.is_producer and self._raiden_stage3_enabled():
-            # The native manager's third tuple is named failed_recving for
-            # historical pull semantics, but ReshardPush sender failures are
-            # reported there too. Native completion is per transfer plan, so
-            # record the connector-private state siblings and collapse them
-            # with FA onto the one base ID known to vLLM.
-            self._stage3_record_producer_send_terminals(done_sending, failed_recving)
-            failed_recving = []
-        elif self._raiden_stage3_enabled():
+        if self._raiden_stage3_enabled():
             # Stage-3 success requires both halves: the synchronous facade RPC
             # has observed the controller's RaidenFuture, and the local manager
             # has observed byte completion. Ignore stale/unrelated manager
@@ -6774,39 +7067,7 @@ class TPURaidenConnectorWorker:
                     self._stage3_pending_controller_failures.pop(req_id, None)
             self._stage3_terminal_loads.update(done_recving)
             self._stage3_terminal_loads.update(failed_recving)
-        if self.is_producer and self._raiden_stage3_enabled():
-            facade, _ = self._require_stage3_controller()
-            now = time.time()
-            self._probe_stage3_registrations(facade, now)
-            expired_candidates = {
-                req_id
-                for req_id, registration in self._stage3_registered_sends.items()
-                if registration.expiration_time <= now
-                and req_id not in self._stage3_terminal_cleanup
-                and req_id not in self._stage3_send_outcomes
-            }
-            if expired_candidates:
-                for req_id in expired_candidates:
-                    registration = self._stage3_registered_sends[req_id]
-                    if facade.cancel_request_blocks_if_unclaimed(
-                        req_id=req_id, uuid=registration.uuid
-                    ):
-                        # T3.1: one registration per request — the base
-                        # cancellation is the whole cancellation.
-                        self._stage3_send_outcomes[req_id] = "cancelled"
-            done_sending, sender_failures, cancelled_sends = (
-                self._stage3_ready_producer_send_terminals()
-            )
-            if cancelled_sends:
-                logger.warning(
-                    "TPURaidenConnectorWorker rank%d --> safely cancelled "
-                    "unclaimed Stage-3 sends=%s",
-                    self.tp_rank,
-                    sorted(cancelled_sends),
-                )
-        native_terminal_sends = set(done_sending) | sender_failures
-        terminal_sends = native_terminal_sends | cancelled_sends
-        self._done_sending.update(terminal_sends)
+        self._done_sending.update(done_sending)
         self._done_recving.update(done_recving)
         newly_failed = set(failed_recving) - self._failed_recving
         self._failed_recving.update(failed_recving)
@@ -6822,43 +7083,7 @@ class TPURaidenConnectorWorker:
                 self.tp_rank,
                 failed_recving,
             )
-        if sender_failures:
-            logger.error(
-                "TPURaidenConnectorWorker rank%d --> failed_sending=%s",
-                self.tp_rank,
-                sender_failures,
-            )
-        if self.is_producer and self._raiden_stage3_enabled():
-            transfer_rank = self._local_raiden_transfer_rank()
-            for req_id in done_sending:
-                registration = self._stage3_registered_sends.get(req_id)
-                if (
-                    req_id not in self._stage3_reported_sends
-                    and registration is not None
-                ):
-                    logger.info(
-                        "%s",
-                        json.dumps(
-                            {
-                                "event": "raiden_stage3_sender_complete",
-                                "req_id": req_id,
-                                "uuid": registration.uuid,
-                                "num_tokens": registration.num_tokens,
-                                "transfer_rank": transfer_rank,
-                            },
-                            sort_keys=True,
-                        ),
-                    )
-            for req_id in sender_failures:
-                registration = self._stage3_registered_sends.get(req_id)
-                logger.error(
-                    "Stage-3 producer native transfer failed req_id=%s "
-                    "uuid=%s transfer_rank=%d",
-                    req_id,
-                    registration.uuid if registration is not None else "unknown",
-                    transfer_rank,
-                )
-        elif self._raiden_stage3_enabled():
+        if self._raiden_stage3_enabled():
             for req_id in done_recving:
                 uuid = self._stage3_submitted_loads.get(req_id)
                 num_tokens = self._stage3_submitted_load_tokens.get(req_id)
@@ -6905,79 +7130,20 @@ class TPURaidenConnectorWorker:
                     req_id,
                     self._stage3_submitted_loads.get(req_id, "unknown"),
                 )
-        if self.is_producer and self._raiden_stage3_enabled():
-            for req_id in native_terminal_sends:
-                self._stage3_terminal_cleanup[req_id] = True
-            for req_id in cancelled_sends:
-                self._stage3_terminal_cleanup[req_id] = False
-        if (
-            self._stage3_complete_futures
-            and self.is_producer
-            and self._raiden_stage3_enabled()
-        ):
-            self._reap_stage3_async_completes()
-        if (
-            self._stage3_terminal_cleanup
-            and self.is_producer
-            and self._raiden_stage3_enabled()
-        ):
-            facade, _ = self._require_stage3_controller()
-            # Iterate accumulated terminal sends, not only this poll's delta.
-            # If the controller RPC fails, get_finished propagates the error
-            # and the retained entry is retried on the next poll instead of
-            # leaking until registry TTL.
-            for req_id, force_release in list(self._stage3_terminal_cleanup.items()):
-                registration = self._stage3_registered_sends.get(req_id)
-                if registration is None:
-                    self._stage3_terminal_cleanup.pop(req_id, None)
-                    continue
-                # Do not retire D5 state on request finish/submission. Only the
-                # manager's real transfer completion may force-release it. An
-                # expiry is terminal only after the controller atomically
-                # confirms lookup never claimed the request and seals out late
-                # registration. Empty ranks do not issue an early global
-                # release. Active ranks may race the idempotent aggregate
-                # cleanup RPC after genuine native completion.
-                if force_release:
-                    if tpu_envs.TPU_RAIDEN_ASYNC_COMPLETE:
-                        self._submit_stage3_async_complete(req_id, registration.uuid)
-                    else:
-                        start = time.perf_counter()
-                        with TraceAnnotation(
-                            "KV_Cache_Prefill_Send_Complete",
-                            uuid=registration.uuid,
-                            request_id=str(req_id),
-                            num_tokens=registration.num_tokens,
-                        ):
-                            facade.complete_request_blocks(
-                                req_id=req_id,
-                                uuid=registration.uuid,
-                                unit=self._raiden_work_unit,
-                            )
-                        _log_slow_stage3_complete(
-                            self.tp_rank, req_id, start, asynchronous=False
-                        )
-                tombstone_deadline = time.time() + float(
-                    dist_utils.get_p2p_wait_pull_timeout()
-                )
-                self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
-                    uuid=registration.uuid,
-                    local_block_ids=registration.local_block_ids,
-                    num_tokens=registration.num_tokens,
-                    expiration_time=tombstone_deadline,
-                )
-                del self._stage3_registered_sends[req_id]
-                del self._stage3_terminal_cleanup[req_id]
 
-    def _submit_stage3_async_complete(
-        self, req_id: str, uuid: int, attempts: int = 0
-    ) -> None:
+    def _submit_stage3_async_complete(self, req_id: str, uuid: int) -> None:
         """Hand one complete_request_blocks RPC to the background thread.
 
         The RPC is idempotent aggregate cleanup issued only after the native
         transfer completed, but it can take seconds (it settles across every
         transfer rank). Issued inline from get_finished it stalls the engine
         step, so the prefill worker stops prefilling queued requests.
+
+        The background task retries a failed call itself, up to
+        _STAGE3_ASYNC_COMPLETE_MAX_ATTEMPTS attempts: the poll that submits
+        it has already reported the send as done, so the engine may run no
+        further step that could retry it. The next poll raises a call that
+        failed every attempt.
         """
         if self._stage3_complete_executor is None:
             self._stage3_complete_executor = concurrent.futures.ThreadPoolExecutor(
@@ -6988,43 +7154,47 @@ class TPURaidenConnectorWorker:
         rank = self.tp_rank
 
         def _run() -> None:
-            # A thread-private client, so this never shares a native client
-            # with register_request_blocks on the engine thread.
-            facade = getattr(self._stage3_complete_local, "facade", None)
-            if facade is None:
-                facade = self._new_raiden_controller_facade(address)
-                self._stage3_complete_local.facade = facade
-            start = time.perf_counter()
-            facade.complete_request_blocks(req_id=req_id, uuid=uuid, unit=unit)
-            _log_slow_stage3_complete(rank, req_id, start, asynchronous=True)
+            for attempt in range(1, _STAGE3_ASYNC_COMPLETE_MAX_ATTEMPTS + 1):
+                # A thread-private client, so this never shares a native
+                # client with register_request_blocks on the engine thread.
+                facade = getattr(self._stage3_complete_local, "facade", None)
+                if facade is None:
+                    facade = self._new_raiden_controller_facade(address)
+                    self._stage3_complete_local.facade = facade
+                start = time.perf_counter()
+                try:
+                    facade.complete_request_blocks(req_id=req_id, uuid=uuid, unit=unit)
+                except Exception as exc:
+                    if attempt == _STAGE3_ASYNC_COMPLETE_MAX_ATTEMPTS:
+                        raise
+                    logger.warning(
+                        "TPURaidenConnectorWorker rank%d --> async "
+                        "complete_request_blocks failed req_id=%s uuid=%d "
+                        "attempt=%d, retrying: %s",
+                        rank,
+                        req_id,
+                        uuid,
+                        attempt,
+                        exc,
+                    )
+                    time.sleep(_STAGE3_ASYNC_COMPLETE_RETRY_S)
+                    continue
+                _log_slow_stage3_complete(rank, req_id, start, asynchronous=True)
+                return
 
         future = self._stage3_complete_executor.submit(_run)
-        self._stage3_complete_futures[req_id] = (future, uuid, attempts)
+        self._stage3_complete_futures[req_id] = (future, uuid)
 
     def _reap_stage3_async_completes(self) -> None:
-        """Retire finished background completes; resubmit failures."""
-        for req_id, (future, uuid, attempts) in list(
-            self._stage3_complete_futures.items()
-        ):
+        """Retire finished background completes; raise one that failed every
+        attempt."""
+        for req_id, (future, _) in list(self._stage3_complete_futures.items()):
             if not future.done():
                 continue
             del self._stage3_complete_futures[req_id]
             exc = future.exception()
-            if exc is None:
-                continue
-            if attempts + 1 >= _STAGE3_ASYNC_COMPLETE_MAX_ATTEMPTS:
+            if exc is not None:
                 raise exc
-            logger.warning(
-                "TPURaidenConnectorWorker rank%d --> async "
-                "complete_request_blocks failed req_id=%s uuid=%d "
-                "attempt=%d, retrying: %s",
-                self.tp_rank,
-                req_id,
-                uuid,
-                attempts + 1,
-                exc,
-            )
-            self._submit_stage3_async_complete(req_id, uuid, attempts + 1)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         # Drain the failed-load block ids for the scheduler to recompute. Paired

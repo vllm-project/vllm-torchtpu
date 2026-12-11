@@ -21,7 +21,9 @@ queries) are mocked at construction time so that all tests run without a real
 TPU.
 """
 
+import concurrent.futures
 import contextlib
+import re
 import sys
 import threading
 import time
@@ -34,7 +36,11 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -55,6 +61,9 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorPromMetrics,
     TpuKVConnectorStats,
 )
+from vllm_torchtpu.platforms.dcp_validation import (
+    _raiden_connector as _dcp_raiden_connector,
+)
 
 from .raiden_test_utils import dsv4_kv_cache_groups, dsv4_materialization
 
@@ -68,13 +77,16 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     TPURaidenConnector,
     TPURaidenConnectorScheduler,
     TPURaidenConnectorWorker,
+    check_raiden_connector_options,
     _KV_PARAMS_ADMITTED,
     _KV_PARAMS_REJECTED,
+    _STAGE3_REGISTRY_STATUS_CANCELLED,
     _CoordRecvEntry,
     _CoordSendEntry,
     _Stage3LoadMeta,
     _Stage3RegisteredSend,
     _Stage3TransferGroup,
+    _raiden_worker_configs,
     _reshard_advertise_host,
     _select_committed_mamba_blocks,
     _stage3_transfer_groups,
@@ -86,6 +98,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
 # ---------------------------------------------------------------------------
 
 _MOD = "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
+_RO = "vllm_torchtpu.distributed.kv_transfer.raiden_options"
 _BASE = "vllm_torchtpu.distributed.kv_transfer.zmq_shm_base"
 # Drops a key from a kv_transfer_params fixture.
 _MISSING = object()
@@ -388,6 +401,8 @@ def _make_raiden_worker(
     kv_ports: Any = 9100,
     send_completion: bool = False,
     load_failure_policy: str = "recompute",
+    extra_config: dict[str, Any] | None = None,
+    kv_role: str | None = None,
 ) -> TPURaidenConnectorWorker:
     cfg = _make_vllm_config(
         is_producer=is_producer,
@@ -403,6 +418,9 @@ def _make_raiden_worker(
     cfg.additional_config = {"raiden_pd_send_completion": send_completion}
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
     cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
+    cfg.kv_transfer_config.kv_connector_extra_config = dict(extra_config or {})
+    if kv_role is not None:
+        cfg.kv_transfer_config.kv_role = kv_role
     with (
         patch(f"{_MOD}.get_tensor_model_parallel_rank", return_value=tp_rank),
         patch(f"{_MOD}.get_tensor_model_parallel_world_size", return_value=tp_size),
@@ -1912,6 +1930,8 @@ class TestTPURaidenConnectorScheduler:
         with (
             patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
             patch(f"{_MOD}._use_raiden_glm_admission", return_value=False),
+            # _uses_tp_stage3_source reads the admission in raiden_options.
+            patch(f"{_RO}._use_raiden_glm_admission", return_value=False),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 32),
@@ -7032,7 +7052,11 @@ def test_glm_dcp_producer_publishes_whole_scheduler_blocks():
     )
     with (
         patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
+        # Scene only: the published blocks come from the DCP block
+        # normalization, which at PCP 1 does not depend on the admission's
+        # TP source.
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        patch(f"{_RO}._use_raiden_glm_admission", return_value=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16),
@@ -7072,6 +7096,12 @@ def test_glm_dcp_producer_registers_its_pages_whole_to_its_dcp_rank(dst_dcp):
 
     with (
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        # _uses_tp_stage3_source, which picks the transfer rank, reads the
+        # admission in raiden_options.
+        patch(f"{_RO}._use_raiden_glm_admission", return_value=True),
+        # PCP rank 1 puts the PCP fallback at rank 19 (1 * 16 + 3), so rank 3
+        # can only come from the TP source the GLM admission selects.
+        patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=1),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16),
         patch(f"{_MOD}._raiden_dst_shards", return_value=16),
     ):
@@ -8761,3 +8791,1416 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+class TestStage3AsyncRegister:
+    """_submit_stage3_registration runs the registration off the model-runner
+    thread with a thread-private client; get_finished waits for it only
+    when the request has finished."""
+
+    def _producer(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True, pp_size=8)
+        worker._raiden_controller_facade = MagicMock(name="runner-facade")
+        worker._raiden_controller_address = "10.0.0.1:27000"
+        return worker
+
+    def test_registration_waits_for_the_dispatch_gate(self):
+        worker = self._producer()
+        started = threading.Event()
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(
+                worker,
+                "_register_stage3_request_blocks",
+                lambda m, facade=None: started.set(),
+            ),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+            patch(f"{_MOD}._STAGE3_ASYNC_REGISTER_DELAY_S", 5.0),
+        ):
+            worker._submit_stage3_registration(meta)
+            assert not started.wait(0.1)
+            worker._stage3_register_gate.set()
+            assert started.wait(5.0)
+            worker._reap_stage3_registrations({"r1"})
+
+    def test_registration_runs_on_the_side_thread(self):
+        worker = self._producer()
+        seen: list[tuple[str, Any]] = []
+        done = threading.Event()
+
+        def fake_register(metadata, facade=None):
+            seen.append((threading.current_thread().name, facade))
+            done.set()
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        side_facade = MagicMock(name="side-facade")
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", fake_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=side_facade
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            assert done.wait(5.0)
+            worker._reap_stage3_registrations({"r1"})
+        assert len(seen) == 1
+        assert seen[0][0].startswith("raiden-register")
+        assert seen[0][1] is side_facade
+        assert worker._stage3_register_futures == []
+
+    def test_reap_keeps_pending_registrations_of_other_requests(self):
+        worker = self._producer()
+        release = threading.Event()
+
+        def slow_register(metadata, facade=None):
+            release.wait(5.0)
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", slow_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            worker._reap_stage3_registrations({"other"})
+            assert len(worker._stage3_register_futures) == 1
+            release.set()
+            worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_register_futures == []
+
+    def test_registration_error_surfaces_on_reap(self):
+        worker = self._producer()
+
+        def bad_register(metadata, facade=None):
+            raise RuntimeError("boom")
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", bad_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            with pytest.raises(RuntimeError, match="boom"):
+                worker._reap_stage3_registrations({"r1"})
+
+
+_CONNECTOR_MODULES = {
+    "TPUConnector": _MOD,
+    "TPURaidenConnector": _MOD,
+    "TPUMultiConnector": "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+    # vLLM's own, by its registry name.
+    "MultiConnector": None,
+}
+# The refusal of a Raiden connector option on a TPUConnector that does not
+# run the Raiden worker.
+_NOT_READ_BY_TPU_CONNECTOR = (
+    "options of TPURaidenConnector, which TPUConnector does not read"
+)
+# A MultiConnector child that never runs the Raiden worker.
+_OFFLOAD_ENTRY = {
+    "kv_connector": "TPURaidenOffloadingConnector",
+    "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+    "kv_role": "kv_both",
+}
+
+
+def _raiden_connector_entry(connector, kv_role, extra_config):
+    """One --kv-transfer-config entry, as a deployment writes it."""
+    return {
+        "kv_connector": connector,
+        "kv_connector_module_path": _CONNECTOR_MODULES[connector],
+        "kv_role": kv_role,
+        "kv_connector_extra_config": extra_config,
+    }
+
+
+def _raiden_entry(connector, extra_config):
+    """A kv_both MultiConnector child entry."""
+    return _raiden_connector_entry(connector, "kv_both", extra_config)
+
+
+def _vllm_child_transfer_configs(vllm_config):
+    """The KV transfer configs vLLM's MultiConnector builds its children
+    from, a nested MultiConnector's children included."""
+    configs = []
+    for connector_cls, child in MultiConnector._get_connector_classes_and_configs(
+        vllm_config
+    ):
+        configs.append(child.kv_transfer_config)
+        if issubclass(connector_cls, MultiConnector):
+            configs.extend(_vllm_child_transfer_configs(child))
+    return configs
+
+
+def _raiden_engine_config(
+    kv_role, extra_config, architecture=None, *, connector="TPURaidenConnector"
+):
+    """The engine config the platform's start-up check reads: a real
+    KVTransferConfig, as vLLM builds it from --kv-transfer-config."""
+    from vllm.config import KVTransferConfig
+
+    return SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            **_raiden_connector_entry(connector, kv_role, extra_config)
+        ),
+        model_config=SimpleNamespace(architecture=architecture),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+
+
+@contextlib.contextmanager
+def _raiden_engine_env(*, transport="raiden", admission="TPU_RAIDEN_QWEN35_ADMISSION"):
+    """The Raiden environment of a Stage-3 engine with one pool admission."""
+    admissions = (
+        "TPU_RAIDEN_QWEN35_ADMISSION",
+        "TPU_RAIDEN_KIMIK3_ADMISSION",
+        "TPU_RAIDEN_GLM_ADMISSION",
+        "TPU_RAIDEN_DSV4_ADMISSION",
+    )
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", transport, create=True)
+        )
+        stack.enter_context(
+            patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True)
+        )
+        for name in admissions:
+            stack.enter_context(
+                patch(f"{_MOD}.tpu_envs.{name}", name == admission, create=True)
+            )
+        yield
+
+
+class TestStage3ConnectorOptions:
+    """async_complete and async_register are opt-in
+    kv_connector_extra_config options: unset, the connector behaves as before."""
+
+    def test_options_default_off(self):
+        worker = _make_raiden_worker(is_producer=True)
+        assert not worker._async_complete
+        assert not worker._async_register
+
+    def test_options_follow_the_connector_extra_config(self):
+        producer = _make_raiden_worker(
+            is_producer=True, extra_config={"async_complete": True}
+        )
+        assert producer._async_complete
+        assert not producer._async_register
+
+    @pytest.mark.parametrize("option", ["async_complete", "async_register"])
+    def test_a_producer_option_is_refused_on_a_consumer(self, option):
+        """Both act on a producer's sends; a consumer would accept them and
+        do nothing (Knob hygiene: an explicit value that cannot work raises)."""
+        with (
+            _raiden_engine_env(),
+            pytest.raises(
+                ValueError,
+                match=rf"\['{option}'\] applies to a KV producer, not to kv_role "
+                "'kv_consumer'",
+            ),
+        ):
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_consumer", {option: True})
+            )
+        with _raiden_engine_env():
+            # Off, or on a producer (kv_both included), the same engines start.
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_consumer", {option: False})
+            )
+            for role in ("kv_producer", "kv_both"):
+                check_raiden_connector_options(
+                    _raiden_engine_config(role, {option: True})
+                )
+
+    @pytest.mark.parametrize("option", ["async_complete", "async_register"])
+    def test_a_producer_option_is_refused_without_the_stage3_transport(self, option):
+        """Only the Stage-3 producer's registration and poll read the two
+        options; the default transport's producer would ignore them."""
+        config = _raiden_engine_config("kv_producer", {option: True})
+        with (
+            _raiden_engine_env(transport="zmq"),
+            pytest.raises(
+                ValueError,
+                match=rf"\['{option}'\] applies to the Stage-3 transport "
+                r"\(TPU_KV_RESHARD_TRANSPORT=raiden\), not to 'zmq'",
+            ),
+        ):
+            check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize(
+        ("admission", "architecture"),
+        [
+            ("TPU_RAIDEN_DSV4_ADMISSION", None),
+            ("TPU_RAIDEN_GLM_ADMISSION", None),
+            ("TPU_RAIDEN_KIMIK3_ADMISSION", "KimiK3ForConditionalGeneration"),
+        ],
+    )
+    def test_async_register_is_refused_where_the_producer_registers_inline(
+        self, admission, architecture
+    ):
+        """DSv4, GLM and Kimi-K3 producers register their request blocks
+        inline, whatever async_register says; async_complete still applies."""
+        with (
+            _raiden_engine_env(admission=admission),
+            pytest.raises(
+                ValueError,
+                match=r"\['async_register'\] applies to the default pool "
+                rf"admission, not to {admission}, whose producer registers its "
+                "request blocks inline",
+            ),
+        ):
+            check_raiden_connector_options(
+                _raiden_engine_config(
+                    "kv_producer", {"async_register": True}, architecture
+                )
+            )
+        with _raiden_engine_env(admission=admission):
+            check_raiden_connector_options(
+                _raiden_engine_config(
+                    "kv_producer", {"async_complete": True}, architecture
+                )
+            )
+
+    @pytest.mark.parametrize(
+        ("admission", "architecture"),
+        [
+            ("TPU_RAIDEN_QWEN35_ADMISSION", None),
+            ("TPU_RAIDEN_DSV4_ADMISSION", None),
+            ("TPU_RAIDEN_GLM_ADMISSION", None),
+            ("TPU_RAIDEN_KIMIK3_ADMISSION", "KimiK3ForConditionalGeneration"),
+        ],
+    )
+    def test_async_register_is_refused_exactly_where_it_is_ignored(
+        self, admission, architecture
+    ):
+        """The start-up check and the producer's registration agree: the
+        option is accepted where process_send_load registers on the side
+        thread, and refused wherever it registers inline."""
+        config = _raiden_engine_config(
+            "kv_producer", {"async_register": True}, architecture
+        )
+        refusal = (
+            r"\['async_register'\] applies to the default pool admission, not "
+            rf"to {admission}, whose producer registers its request blocks inline"
+        )
+        with _raiden_engine_env(admission=admission):
+            try:
+                check_raiden_connector_options(config)
+                accepted = True
+            except ValueError as error:
+                # Only the inline-admission refusal counts as refused.
+                assert re.search(refusal, str(error)), error
+                accepted = False
+            worker = _make_raiden_worker(
+                tp_rank=0,
+                tp_size=1,
+                is_producer=True,
+                architecture=architecture,
+                extra_config={"async_register": True},
+            )
+            meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+            with (
+                patch.object(worker, "_ensure_raiden_transfer_engine"),
+                patch.object(worker, "_register_stage3_request_blocks"),
+                patch.object(worker, "_register_stage3_request_row_spans"),
+                patch.object(worker, "_register_stage3_request_blocks_dsv4"),
+                patch.object(worker, "_submit_stage3_registration") as side,
+            ):
+                worker.process_send_load(meta)
+        assert accepted is side.called
+        assert accepted is (admission == "TPU_RAIDEN_QWEN35_ADMISSION")
+
+    @pytest.mark.parametrize(
+        ("name", "remedy"),
+        [
+            (
+                "TPU_RAIDEN_ASYNC_COMPLETE",
+                r"set kv_connector_extra_config\['async_complete'\] on the "
+                r"TPURaidenConnector instead\.",
+            ),
+            (
+                "TPU_RAIDEN_COMPLETE_SLOW_MS",
+                "a complete_request_blocks call slower than 100 ms is always "
+                r"logged\. Unset it\.",
+            ),
+        ],
+    )
+    def test_a_removed_environment_variable_is_refused(self, name, remedy, monkeypatch):
+        """The async_complete option replaced these variables. Still set,
+        they would be ignored, and a producer would complete its sends on the
+        engine thread again; the start-up check refuses them, naming what to
+        do, on an engine with a Raiden connector."""
+        config = _raiden_engine_config("kv_producer", {})
+        with _raiden_engine_env():
+            check_raiden_connector_options(config)
+        monkeypatch.setenv(name, "1")
+        with (
+            _raiden_engine_env(),
+            pytest.raises(ValueError, match=rf"{name} has been removed; {remedy}"),
+        ):
+            check_raiden_connector_options(config)
+        # An engine without one does not read them.
+        with _raiden_engine_env(transport="zmq"):
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_producer", {}, connector="TPUConnector")
+            )
+
+    @pytest.mark.parametrize("value", ["1", 1, "true", None])
+    def test_option_must_be_a_json_boolean(self, value):
+        with pytest.raises(ValueError, match="async_register"):
+            _make_raiden_worker(extra_config={"async_register": value})
+        with _raiden_engine_env(), pytest.raises(ValueError, match="async_register"):
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_producer", {"async_register": value})
+            )
+
+    @pytest.mark.parametrize(
+        ("child", "use_raiden", "transport", "checked"),
+        [
+            ("TPURaidenConnector", None, "zmq", True),
+            ("TPUConnector", True, "zmq", True),
+            # The Stage-3 transport puts every TPUConnector on Raiden.
+            ("TPUConnector", None, "raiden", True),
+            ("TPUConnector", None, "zmq", False),
+            ("TPUConnector", False, "zmq", False),
+        ],
+    )
+    def test_the_check_reaches_each_connector_that_runs_the_raiden_worker(
+        self, child, use_raiden, transport, checked
+    ):
+        """A MultiConnector child is checked on the config MultiConnector
+        builds it from; a TPUConnector only when it runs the Raiden worker.
+        The parent is kv_both, so only the child's own kv_consumer role can
+        refuse the producer option. A TPUConnector that does not run the
+        worker reads no option, so the option is refused as the Raiden
+        connector's."""
+        extra = {"async_register": True}
+        if use_raiden is not None:
+            extra["use_raiden_connector"] = use_raiden
+        entry = _raiden_connector_entry(child, "kv_consumer", extra)
+        config = _raiden_engine_config(
+            "kv_both",
+            {"connectors": [_OFFLOAD_ENTRY, entry]},
+            connector="TPUMultiConnector",
+        )
+        with (
+            _raiden_engine_env(transport=transport),
+            pytest.raises(
+                ValueError,
+                match="applies to a KV producer, not to kv_role 'kv_consumer'"
+                if checked
+                else _NOT_READ_BY_TPU_CONNECTOR,
+            ),
+        ):
+            check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize(
+        ("env", "use_raiden", "checked"),
+        [
+            ("1", None, True),
+            # The config's use_raiden_connector takes precedence.
+            ("1", False, False),
+            ("0", None, False),
+        ],
+    )
+    def test_tpu_use_raiden_connector_puts_a_tpuconnector_under_the_check(
+        self, env, use_raiden, checked, monkeypatch
+    ):
+        """Without the Stage-3 transport, a TPUConnector whose config does
+        not set use_raiden_connector runs the Raiden worker when
+        TPU_USE_RAIDEN_CONNECTOR is set, so the check reaches it. The check
+        reads the variable directly, as distributed.utils'
+        get_use_raiden_connector does, without importing that module."""
+        from vllm_torchtpu.distributed import utils as dist_utils
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_CONNECTOR", env)
+        assert dist_utils.get_use_raiden_connector() is (env == "1")
+        extra = {"async_register": True}
+        if use_raiden is not None:
+            extra["use_raiden_connector"] = use_raiden
+        entry = _raiden_connector_entry("TPUConnector", "kv_consumer", extra)
+        config = _raiden_engine_config(
+            "kv_both",
+            {"connectors": [_OFFLOAD_ENTRY, entry]},
+            connector="TPUMultiConnector",
+        )
+        with _raiden_engine_env(transport="zmq"):
+            assert len(_raiden_worker_configs(config)) == int(checked)
+            with pytest.raises(
+                ValueError,
+                match="applies to a KV producer, not to kv_role 'kv_consumer'"
+                if checked
+                else _NOT_READ_BY_TPU_CONNECTOR,
+            ):
+                check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize("value", [True, False])
+    @pytest.mark.parametrize(
+        "placement",
+        [
+            "offload_child",
+            "tpu_connector",
+            "tpu_connector_child",
+            "tpu_multi_connector_own",
+            "vllm_multi_connector_own",
+            "nested_offload_child",
+        ],
+    )
+    def test_an_option_is_refused_on_a_connector_that_does_not_read_it(
+        self, placement, value, monkeypatch
+    ):
+        """An option set on a connector that does not read it is refused at
+        start-up, whatever its value, as the docs promise: on the offloading
+        connector next to the Raiden connector, on a TPUConnector that does
+        not run the Raiden worker (alone or as a child), on a MultiConnector's
+        own config (an option goes in the child's entry), and on a child of a
+        nested MultiConnector. In the TPUConnector placements the engine runs
+        no Raiden worker at all, so the refusal does not depend on one."""
+        monkeypatch.delenv("TPU_USE_RAIDEN_CONNECTOR", raising=False)
+        option = {"async_complete": value}
+        raiden = _raiden_entry("TPURaidenConnector", {})
+        offload = {**_OFFLOAD_ENTRY, "kv_connector_extra_config": option}
+        multi = "TPUMultiConnector"
+        reader, kv, connector = {
+            "offload_child": (
+                "TPURaidenOffloadingConnector",
+                {"connectors": [raiden, offload]},
+                multi,
+            ),
+            "tpu_connector": ("TPUConnector", option, "TPUConnector"),
+            "tpu_connector_child": (
+                "TPUConnector",
+                {"connectors": [_OFFLOAD_ENTRY, _raiden_entry("TPUConnector", option)]},
+                multi,
+            ),
+            "tpu_multi_connector_own": (
+                multi,
+                {"connectors": [raiden, _OFFLOAD_ENTRY], **option},
+                multi,
+            ),
+            "vllm_multi_connector_own": (
+                "MultiConnector",
+                {"connectors": [raiden], **option},
+                "MultiConnector",
+            ),
+            "nested_offload_child": (
+                "TPURaidenOffloadingConnector",
+                {
+                    "connectors": [
+                        _raiden_entry(multi, {"connectors": [offload]}),
+                        raiden,
+                    ]
+                },
+                multi,
+            ),
+        }[placement]
+        config = _raiden_engine_config("kv_producer", kv, connector=connector)
+        with (
+            _raiden_engine_env(transport="zmq"),
+            pytest.raises(
+                ValueError,
+                match=rf"^{reader}'s kv_connector_extra_config sets "
+                rf"\['async_complete'\]: options of TPURaidenConnector, which "
+                rf"{reader} does not read$",
+            ),
+        ):
+            check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize("child", ["TPURaidenConnector", "TPUConnector"])
+    def test_a_child_is_checked_with_its_own_kv_role(self, child):
+        """MultiConnector builds each child's worker from the child's own
+        config, so the child's kv_role decides, not the parent's: a
+        kv_producer child under a kv_consumer parent sends, and its producer
+        option is accepted; a kv_consumer child under a kv_producer parent
+        does not, and the option is refused."""
+
+        def engine(parent_role, child_role):
+            entry = _raiden_connector_entry(child, child_role, {"async_register": True})
+            return _raiden_engine_config(
+                parent_role,
+                {"connectors": [_OFFLOAD_ENTRY, entry]},
+                connector="TPUMultiConnector",
+            )
+
+        with _raiden_engine_env():
+            check_raiden_connector_options(engine("kv_consumer", "kv_producer"))
+            with pytest.raises(
+                ValueError,
+                match="applies to a KV producer, not to kv_role 'kv_consumer'",
+            ):
+                check_raiden_connector_options(engine("kv_producer", "kv_consumer"))
+
+    @pytest.mark.parametrize(
+        ("connectors", "on_zmq", "on_raiden"),
+        [
+            ([_OFFLOAD_ENTRY], [], []),
+            (
+                [_OFFLOAD_ENTRY, _raiden_entry("TPURaidenConnector", {})],
+                ["TPURaidenConnector"],
+                ["TPURaidenConnector"],
+            ),
+            (
+                [
+                    _raiden_entry("TPUConnector", {}),
+                    _raiden_entry("TPUConnector", {"use_raiden_connector": True}),
+                ],
+                ["TPUConnector"],
+                # The Stage-3 transport puts every TPUConnector on Raiden.
+                ["TPUConnector", "TPUConnector"],
+            ),
+            (
+                [
+                    _raiden_entry("TPUConnector", {"use_raiden_connector": False}),
+                    _raiden_entry("TPURaidenConnector", {}),
+                ],
+                ["TPURaidenConnector"],
+                ["TPUConnector", "TPURaidenConnector"],
+            ),
+            (
+                [
+                    _raiden_entry(
+                        "TPUMultiConnector",
+                        {
+                            "connectors": [
+                                _raiden_entry("TPURaidenConnector", {}),
+                                _OFFLOAD_ENTRY,
+                            ]
+                        },
+                    ),
+                    _OFFLOAD_ENTRY,
+                ],
+                ["TPURaidenConnector"],
+                ["TPURaidenConnector"],
+            ),
+            (
+                [
+                    _raiden_entry(
+                        "MultiConnector",
+                        {
+                            "connectors": [
+                                _raiden_entry(
+                                    "TPUConnector", {"use_raiden_connector": True}
+                                )
+                            ]
+                        },
+                    )
+                ],
+                ["TPUConnector"],
+                ["TPUConnector"],
+            ),
+        ],
+        ids=[
+            "offload_only",
+            "offload_and_raiden",
+            "tpu_connector_off_and_on",
+            "tpu_connector_off_then_raiden",
+            "nested_multi_connector",
+            "vllm_multi_connector",
+        ],
+    )
+    def test_the_dcp_check_finds_the_same_raiden_connectors(
+        self, connectors, on_zmq, on_raiden, monkeypatch
+    ):
+        """platforms/dcp_validation.py keeps its own copy of this walk
+        (_child_configs, _raiden_connector) for its attention-DP refusal; it
+        resolves the connector classes, while this walk goes by name so that
+        the start-up check loads no connector module. Both must find the same
+        connectors that run the Raiden worker, in the same order, and build
+        each child's config as vLLM's MultiConnector does (its private
+        _get_connector_classes_and_configs, compared here so that a change in
+        vLLM fails this test rather than the check)."""
+        monkeypatch.delenv("TPU_USE_RAIDEN_CONNECTOR", raising=False)
+        config = _raiden_engine_config(
+            "kv_both", {"connectors": connectors}, connector="TPUMultiConnector"
+        )
+        for transport, expected in (("zmq", on_zmq), ("raiden", on_raiden)):
+            with _raiden_engine_env(transport=transport):
+                ours = _raiden_worker_configs(config)
+                names = [
+                    KVConnectorFactory.get_connector_class(
+                        c.kv_transfer_config
+                    ).__name__
+                    for c in ours
+                ]
+                assert names == expected, transport
+                assert _dcp_raiden_connector(config) == (
+                    expected[0] if expected else None
+                ), transport
+                vllms = _vllm_child_transfer_configs(config)
+                assert all(c.kv_transfer_config in vllms for c in ours), transport
+
+    @pytest.mark.parametrize("async_register", [False, True])
+    def test_producer_registration_runs_inline_unless_async_register(
+        self, async_register
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=True,
+            extra_config={"async_register": async_register},
+        )
+        worker.vllm_config.speculative_config = None
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_ensure_raiden_transfer_engine"),
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            # The default admission: the registration gate answers None.
+            patch(f"{_MOD}._stage3_inline_registration_admission", return_value=None),
+            patch.object(worker, "_register_stage3_request_blocks") as inline,
+            patch.object(worker, "_submit_stage3_registration") as side,
+        ):
+            worker.process_send_load(meta)
+        assert side.called is async_register
+        assert inline.called is not async_register
+
+    @pytest.mark.parametrize(
+        ("admission", "registration"),
+        [
+            ("TPU_RAIDEN_DSV4_ADMISSION", "_register_stage3_request_blocks_dsv4"),
+            ("TPU_RAIDEN_GLM_ADMISSION", "_register_stage3_request_row_spans"),
+            ("TPU_RAIDEN_KIMIK3_ADMISSION", "_register_stage3_request_row_spans"),
+            (None, "_submit_stage3_registration"),
+        ],
+    )
+    def test_the_producer_registers_by_the_admission_the_check_reads(
+        self, admission, registration
+    ):
+        """process_send_load picks its registration by
+        _stage3_inline_registration_admission, the gate the start-up check
+        refuses async_register by, so the two cannot disagree. The
+        environment here is the default admission's: only the gate decides."""
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=True,
+            extra_config={"async_register": True},
+        )
+        worker.vllm_config.speculative_config = None
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        paths = (
+            "_register_stage3_request_blocks",
+            "_register_stage3_request_row_spans",
+            "_register_stage3_request_blocks_dsv4",
+            "_submit_stage3_registration",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(worker, "_ensure_raiden_transfer_engine"))
+            stack.enter_context(
+                patch.object(worker, "_raiden_stage3_enabled", return_value=True)
+            )
+            stack.enter_context(
+                patch(
+                    f"{_MOD}._stage3_inline_registration_admission",
+                    return_value=admission,
+                )
+            )
+            mocks = {
+                name: stack.enter_context(patch.object(worker, name)) for name in paths
+            }
+            worker.process_send_load(meta)
+        assert [name for name, mock in mocks.items() if mock.called] == [registration]
+
+
+class TestStage3AsyncComplete:
+    """async_complete hands complete_request_blocks to one background thread
+    with its own controller client and retries a failed RPC."""
+
+    def _producer(self, facade):
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=True,
+            extra_config={"async_complete": True},
+        )
+        worker._raiden_controller_address = "10.0.0.1:27000"
+        worker._raiden_work_unit = "unit"
+        worker._new_raiden_controller_facade = MagicMock(return_value=facade)
+        return worker
+
+    def test_complete_runs_on_the_side_thread_with_its_own_client(self):
+        threads: list[str] = []
+        facade = MagicMock()
+        facade.complete_request_blocks.side_effect = lambda **kw: threads.append(
+            threading.current_thread().name
+        )
+        worker = self._producer(facade)
+        worker._submit_stage3_async_complete("r1", 7)
+        future, uuid = worker._stage3_complete_futures["r1"]
+        future.result(timeout=5)
+        assert uuid == 7
+        facade.complete_request_blocks.assert_called_once_with(
+            req_id="r1", uuid=7, unit="unit"
+        )
+        worker._new_raiden_controller_facade.assert_called_once_with("10.0.0.1:27000")
+        assert threads and threads[0].startswith("raiden-complete")
+        worker._reap_stage3_async_completes()
+        assert not worker._stage3_complete_futures
+
+    def test_failed_complete_is_retried_then_raised(self):
+        facade = MagicMock()
+        facade.complete_request_blocks.side_effect = RuntimeError("rpc down")
+        worker = self._producer(facade)
+        with patch(f"{_MOD}._STAGE3_ASYNC_COMPLETE_RETRY_S", 0.0):
+            worker._submit_stage3_async_complete("r1", 7)
+            future, _ = worker._stage3_complete_futures["r1"]
+            concurrent.futures.wait([future], timeout=5)
+        assert facade.complete_request_blocks.call_count == 5
+        with pytest.raises(RuntimeError, match="rpc down"):
+            worker._reap_stage3_async_completes()
+        assert not worker._stage3_complete_futures
+
+    def test_a_failed_complete_is_retried_with_no_later_poll(self):
+        """The poll that submits the call has reported the send as done, so
+        no later poll may come; the background task retries by itself."""
+        facade = MagicMock()
+        facade.complete_request_blocks.side_effect = [
+            RuntimeError("rpc down"),
+            RuntimeError("rpc down"),
+            None,
+        ]
+        worker = self._producer(facade)
+        with patch(f"{_MOD}._STAGE3_ASYNC_COMPLETE_RETRY_S", 0.0):
+            worker._submit_stage3_async_complete("r1", 7)
+            future, _ = worker._stage3_complete_futures["r1"]
+            # No poll and no reap runs while the call is retried.
+            assert future.exception(timeout=5) is None
+        assert facade.complete_request_blocks.call_count == 3
+        assert {
+            (c.kwargs["req_id"], c.kwargs["uuid"])
+            for c in facade.complete_request_blocks.call_args_list
+        } == {("r1", 7)}
+
+
+def _stage3_option_producer(extra_config):
+    """A Stage-3 producer rank with the given connector options, a fake
+    engine, the runner's controller client and a separate side-thread
+    client (what _new_raiden_controller_facade hands the side threads)."""
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=1,
+        is_producer=True,
+        dp_size=1,
+        pcp_size=8,
+        block_size=4096,
+        extra_config=extra_config,
+    )
+    engine = _FakeRaidenEngine()
+    engine.poll_results = []
+    facade = _FakeRaidenControllerFacade()
+    side = _FakeRaidenControllerFacade()
+    worker._raiden_transfer_engine = engine
+    worker._raiden_controller_facade = facade
+    worker._raiden_controller_address = "prefill-controller.test:27000"
+    worker._raiden_work_unit = SimpleNamespace(
+        job_name="prefill",
+        job_replica_id="rank0",
+        data_name="kv.fa",
+        data_replica_idx=0,
+    )
+    worker._local_raiden_transfer_rank = MagicMock(return_value=0)
+    worker._new_raiden_controller_facade = MagicMock(return_value=side)
+    return worker, engine, facade, side
+
+
+def _stage3_send_meta(req_id, uuid):
+    meta = TPUConnectorMetadata()
+    meta.reqs_to_send[req_id] = MagicMock(
+        uuid=uuid, local_block_ids=[0, 1], num_tokens=65_023, expiration_time=1e20
+    )
+    return meta
+
+
+@contextlib.contextmanager
+def _stage3_option_env():
+    # The FA token bytes registration-time lowering reads from the admitted
+    # pools, as TestTPURaidenConnectorWorker gives its producers.
+    with (
+        _stage3_worker_env(),
+        patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=3600.0),
+        patch.object(
+            TPURaidenConnectorWorker, "_stage3_fa_token_bytes", return_value=1024
+        ),
+    ):
+        yield
+
+
+class TestStage3AsyncOptionsThroughGetFinished:
+    """async_register and async_complete driven through process_send_load and
+    get_finished, the calls the model runner makes."""
+
+    def test_get_finished_opens_the_gate_and_waits_for_a_finished_registration(
+        self,
+    ):
+        worker, engine, facade, side = _stage3_option_producer({"async_register": True})
+        release = threading.Event()
+        threads: list[str] = []
+
+        def slow_register(**kwargs):
+            threads.append(threading.current_thread().name)
+            release.wait(5.0)
+            side.register_request_blocks_calls.append(kwargs)
+
+        side.register_request_blocks = slow_register
+        with (
+            _stage3_option_env(),
+            # Only get_finished's gate starts the side thread in time.
+            patch(f"{_MOD}._STAGE3_ASYNC_REGISTER_DELAY_S", 30.0),
+        ):
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            assert "r1" not in worker._stage3_registered_sends
+            timer = threading.Timer(0.2, release.set)
+            timer.start()
+            assert worker.get_finished({"r1"}) == (set(), set())
+            timer.join()
+            # get_finished opened the gate and returned only once r1's
+            # registration had landed.
+            assert worker._stage3_register_gate.is_set()
+            assert "r1" in worker._stage3_registered_sends
+            assert worker._stage3_register_futures == []
+            engine.poll_results = [(["r1"], [], [])]
+            done_sending, _ = worker.get_finished()
+        assert done_sending == {"r1"}
+        assert threads and threads[0].startswith("raiden-register")
+        assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+        assert facade.register_request_blocks_calls == []
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["done", "failed"])
+    def test_a_terminal_before_the_registration_is_recorded_is_kept(self, failed):
+        """The controller can serve the consumer before the side thread's
+        RPC returns and the registration is recorded; the native terminal
+        that comes in meanwhile is kept, and the record applies it. The
+        step's settle drops what is left, so it cannot apply it instead."""
+        worker, engine, _, side = _stage3_option_producer({"async_register": True})
+        entered, release = threading.Event(), threading.Event()
+
+        def held_register(**kwargs):
+            entered.set()
+            release.wait(5.0)
+
+        side.register_request_blocks = held_register
+        with _stage3_option_env():
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            worker._stage3_register_gate.set()
+            assert entered.wait(5.0)
+            engine.poll_results = [([], [], ["r1"]) if failed else (["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+            release.set()
+            worker._reap_stage3_registrations({"r1"})
+            # get_finished reports a failed send in done_sending too, so the
+            # outcome itself shows which terminal was kept.
+            outcome = "failed" if failed else "done"
+            assert worker._stage3_send_outcomes == {"r1": outcome}
+            done_sending, _ = worker.get_finished()
+        assert done_sending == {"r1"}
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_registered_sends == {}
+
+    @staticmethod
+    def _lock_is_free_for_another_thread(worker):
+        got: list[bool] = []
+
+        def try_lock():
+            locked = worker._stage3_poll_lock.acquire(timeout=1.0)
+            if locked:
+                worker._stage3_poll_lock.release()
+            got.append(locked)
+
+        thread = threading.Thread(target=try_lock)
+        thread.start()
+        thread.join()
+        return got == [True]
+
+    def test_a_registration_recorded_during_the_poll_keeps_its_terminal(self):
+        """The poll records native terminals under the poll lock, so the side
+        thread cannot record a registration between the poll's two checks of
+        a terminal (is the request registered? is its step still pending?).
+        Without the lock, the record found no kept terminal, the poll then
+        kept it, and the step's settle dropped it: the send outcome was lost
+        and the blocks stayed held until the status probe or the TTL."""
+        worker, engine, _, side = _stage3_option_producer({"async_register": True})
+        rpc_entered, rpc_release = threading.Event(), threading.Event()
+        settle_release = threading.Event()
+
+        def held_register(**kwargs):
+            rpc_entered.set()
+            rpc_release.wait(5.0)
+
+        side.register_request_blocks = held_register
+        settle = worker._settle_stage3_early_send_terminals
+
+        def settle_after_the_poll(req_ids):
+            settle_release.wait(5.0)
+            settle(req_ids)
+
+        pending = worker._stage3_registration_pending
+
+        def pending_while_the_side_thread_records(req_id):
+            # Between the poll's two checks, let the side thread's RPC return
+            # and give it the time to record the registration.
+            rpc_release.set()
+            deadline = time.monotonic() + 0.5
+            while (
+                req_id not in worker._stage3_registered_sends
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.005)
+            return pending(req_id)
+
+        with (
+            _stage3_option_env(),
+            patch.object(
+                worker, "_settle_stage3_early_send_terminals", settle_after_the_poll
+            ),
+            patch.object(
+                worker,
+                "_stage3_registration_pending",
+                pending_while_the_side_thread_records,
+            ),
+        ):
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            worker._stage3_register_gate.set()
+            assert rpc_entered.wait(5.0)
+            engine.poll_results = [(["r1"], [], [])]
+            first, _ = worker.get_finished()
+            settle_release.set()
+            worker._reap_stage3_registrations({"r1"})
+            second, _ = worker.get_finished()
+        # The kept terminal is reported once, by this pass or the next,
+        # depending on when the side thread takes the lock back.
+        assert first | second == {"r1"} and not (first & second)
+        assert worker._stage3_early_send_terminals == {}
+
+    @pytest.mark.parametrize("probe", [False, True], ids=["expiry-scan", "probe-scan"])
+    def test_a_registration_recorded_during_a_poll_scan_waits_for_it(self, probe):
+        """The poll scans the registrations (the status probe's due list, the
+        expiry sweep) under the poll lock, where the side thread records
+        them, so a record cannot change the dict while the poll iterates it
+        ("dictionary changed size during iteration")."""
+        worker, _, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        recorders: list[threading.Thread] = []
+
+        def side_thread_record():
+            with worker._stage3_poll_lock:
+                worker._stage3_registered_sends["r2"] = _Stage3RegisteredSend(
+                    uuid=78,
+                    local_block_ids=(2,),
+                    num_tokens=4,
+                    expiration_time=now + 60,
+                )
+
+        class RecordedDuringTheScan(dict):
+            fired = False
+
+            def _record_now(self):
+                if not RecordedDuringTheScan.fired:
+                    RecordedDuringTheScan.fired = True
+                    thread = threading.Thread(target=side_thread_record)
+                    recorders.append(thread)
+                    thread.start()
+                    thread.join(0.3)
+
+            def __iter__(self):
+                for key in super().__iter__():
+                    self._record_now()
+                    yield key
+
+            def items(self):
+                for item in super().items():
+                    self._record_now()
+                    yield item
+
+        worker._stage3_registered_sends = RecordedDuringTheScan(
+            r1=_Stage3RegisteredSend(
+                uuid=77, local_block_ids=(1,), num_tokens=4, expiration_time=now + 60
+            )
+        )
+        if probe:
+            worker._stage3_status_probe_next["r1"] = now - 1
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if probe else 0.0,
+            ),
+        ):
+            worker.get_finished()
+        recorders[0].join(5.0)
+        assert set(worker._stage3_registered_sends) == {"r1", "r2"}
+        assert facade.get_request_block_status_calls == (
+            [[("r1", 77)]] if probe else []
+        )
+
+    def test_a_tombstone_send_added_during_the_swap_is_reported(self):
+        """get_finished reads and resets _done_sending under the poll lock,
+        where the side thread adds a cancelled registration's tombstone send,
+        so the send is reported by this pass or the next and never lost in
+        between."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        adders: list[threading.Thread] = []
+
+        def side_thread_tombstone():
+            with worker._stage3_poll_lock:
+                worker._done_sending.add("r-tomb")
+
+        class ReportedDuringTheSwap(set):
+            fired = False
+
+            def update(self, *others):
+                super().update(*others)
+                if not ReportedDuringTheSwap.fired:
+                    ReportedDuringTheSwap.fired = True
+                    thread = threading.Thread(target=side_thread_tombstone)
+                    adders.append(thread)
+                    thread.start()
+                    thread.join(0.3)
+
+        worker._stage3_reported_sends = ReportedDuringTheSwap()
+        with _stage3_option_env():
+            first, _ = worker.get_finished()
+            adders[0].join(5.0)
+            second, _ = worker.get_finished()
+        assert "r-tomb" in first | second
+
+    @pytest.mark.parametrize("rpc", ["probe", "cancel", "complete"])
+    def test_the_poll_runs_its_controller_rpcs_outside_the_poll_lock(self, rpc):
+        """While the poll waits on a controller RPC (the status probe, the
+        unclaimed cancel, a synchronous complete_request_blocks), the side
+        thread can take the poll lock, so a slow RPC does not hold up the
+        registrations async_register moves off the step."""
+        worker, engine, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        free: list[bool] = []
+        registration = _Stage3RegisteredSend(
+            uuid=77,
+            local_block_ids=(1,),
+            num_tokens=4,
+            expiration_time=now - 1 if rpc == "cancel" else now + 60,
+        )
+        worker._stage3_registered_sends["r1"] = registration
+        if rpc == "probe":
+            worker._stage3_status_probe_next["r1"] = now - 1
+
+            def get_request_block_status(keys):
+                free.append(self._lock_is_free_for_another_thread(worker))
+                return [2 for _ in keys]
+
+            facade.get_request_block_status = get_request_block_status
+        elif rpc == "cancel":
+
+            def cancel_request_blocks_if_unclaimed(**kwargs):
+                free.append(self._lock_is_free_for_another_thread(worker))
+                return True
+
+            facade.cancel_request_blocks_if_unclaimed = (
+                cancel_request_blocks_if_unclaimed
+            )
+        else:
+            engine.poll_results = [(["r1"], [], [])]
+
+            def complete_request_blocks(**kwargs):
+                free.append(self._lock_is_free_for_another_thread(worker))
+
+            facade.complete_request_blocks = complete_request_blocks
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if rpc == "probe" else 0.0,
+            ),
+        ):
+            done_sending, _ = worker.get_finished()
+        assert free == [True]
+        if rpc != "probe":
+            assert done_sending == {"r1"}
+            assert "r1" in worker._stage3_terminal_sends
+            assert "r1" not in worker._stage3_registered_sends
+
+    def test_a_replay_checks_one_snapshot_of_the_tombstones_and_registrations(
+        self,
+    ):
+        """A replayed send of a registered request is skipped. The side thread
+        reads the tombstones and the registrations under the poll lock
+        together, so the poll cannot retire the request (its tombstone, then
+        the delete, under the lock) between the two reads. Read one at a time,
+        the replay saw neither entry and registered a finished request again,
+        which then waited for the status probe or the TTL."""
+        worker, _, _, side = _stage3_option_producer({"async_register": True})
+        meta = _stage3_send_meta("r1", 77)
+        retirers: list[threading.Thread] = []
+        with _stage3_option_env():
+            worker._register_stage3_request_blocks(meta, side)
+            assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+            registration = worker._stage3_registered_sends["r1"]
+
+            def poll_retires_r1():
+                with worker._stage3_poll_lock:
+                    worker._stage3_terminal_sends["r1"] = registration
+                    del worker._stage3_registered_sends["r1"]
+
+            class RetiredAfterThisRead(dict):
+                def get(self, key, default=None):
+                    value = super().get(key, default)
+                    if key == "r1" and not retirers:
+                        thread = threading.Thread(target=poll_retires_r1)
+                        retirers.append(thread)
+                        thread.start()
+                        thread.join(0.3)
+                    return value
+
+            worker._stage3_terminal_sends = RetiredAfterThisRead(
+                worker._stage3_terminal_sends
+            )
+            worker._register_stage3_request_blocks(meta, side)
+            retirers[0].join(5.0)
+        assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+        assert "r1" in worker._stage3_terminal_sends
+        assert "r1" not in worker._stage3_registered_sends
+
+    @pytest.mark.parametrize("rpc", ["probe", "cancel", "complete"])
+    def test_a_registration_changed_during_an_rpc_keeps_it(self, rpc):
+        """The poll applies a controller RPC's result only to the registration
+        it was issued for. Here the side thread replaces r1's registration
+        (a new uuid) while the poll waits in the RPC: the stale result (a
+        cancelled status, a confirmed cancel, the old registration's
+        retirement) leaves the new registration alone."""
+        worker, engine, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        worker._stage3_registered_sends["r1"] = _Stage3RegisteredSend(
+            uuid=77,
+            local_block_ids=(1,),
+            num_tokens=4,
+            expiration_time=now - 1 if rpc == "cancel" else now + 60,
+        )
+        newer = _Stage3RegisteredSend(
+            uuid=78, local_block_ids=(2,), num_tokens=4, expiration_time=now + 60
+        )
+
+        def register_again_during_the_rpc():
+            with worker._stage3_poll_lock:
+                worker._stage3_registered_sends["r1"] = newer
+
+        if rpc == "probe":
+            worker._stage3_status_probe_next["r1"] = now - 1
+
+            def get_request_block_status(keys):
+                register_again_during_the_rpc()
+                return [_STAGE3_REGISTRY_STATUS_CANCELLED for _ in keys]
+
+            facade.get_request_block_status = get_request_block_status
+        elif rpc == "cancel":
+
+            def cancel_request_blocks_if_unclaimed(**kwargs):
+                register_again_during_the_rpc()
+                return True
+
+            facade.cancel_request_blocks_if_unclaimed = (
+                cancel_request_blocks_if_unclaimed
+            )
+        else:
+            engine.poll_results = [(["r1"], [], [])]
+
+            def complete_request_blocks(**kwargs):
+                register_again_during_the_rpc()
+
+            facade.complete_request_blocks = complete_request_blocks
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if rpc == "probe" else 0.0,
+            ),
+        ):
+            done_sending, _ = worker.get_finished()
+        assert worker._stage3_registered_sends["r1"] is newer
+        if rpc == "complete":
+            # The old registration's own terminal is still reported.
+            assert done_sending == {"r1"}
+        else:
+            assert done_sending == set()
+            assert "r1" not in worker._stage3_send_outcomes
+
+    def test_a_kept_terminal_of_a_released_request_is_dropped(self):
+        """A terminal kept while a release-only step was pending matches no
+        registration once the step ends: it is dropped (as an unmatched
+        terminal always was), not left behind."""
+        worker, engine, _, _ = _stage3_option_producer({"async_register": True})
+        entered, release = threading.Event(), threading.Event()
+
+        def held(metadata):
+            entered.set()
+            release.wait(5.0)
+
+        worker._maybe_delay_stage3_registration_for_test = held
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with _stage3_option_env():
+            worker._submit_stage3_registration(meta)
+            worker._stage3_register_gate.set()
+            assert entered.wait(5.0)
+            engine.poll_results = [(["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+            assert worker._stage3_early_send_terminals == {"r1": False}
+            release.set()
+            worker._reap_stage3_registrations({"r1"})
+            assert worker.get_finished() == (set(), set())
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_send_outcomes == {}
+
+    def test_a_terminal_after_the_step_ended_is_not_kept(self):
+        """A step stops counting its requests as pending when it settles,
+        under the poll lock. A terminal polled after that, before the side
+        thread marks the step's future done, finds no pending step and is not
+        kept, so nothing is left behind for a request the step released."""
+        worker, engine, _, _ = _stage3_option_producer({"async_register": True})
+        settled, finish = threading.Event(), threading.Event()
+        settle = worker._settle_stage3_early_send_terminals
+
+        def settle_then_hold(req_ids):
+            settle(req_ids)
+            # The side thread loses the GIL between the settle and the end
+            # of the step's future.
+            settled.set()
+            finish.wait(5.0)
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with (
+            _stage3_option_env(),
+            patch.object(
+                worker, "_settle_stage3_early_send_terminals", settle_then_hold
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            worker._stage3_register_gate.set()
+            assert settled.wait(5.0)
+            ((future, _),) = worker._stage3_register_futures
+            assert not future.done()
+            engine.poll_results = [(["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+            finish.set()
+            worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_step_whose_client_fails_still_ends(self):
+        """Creating the side thread's controller client is part of the step:
+        when it fails, the step still ends (its requests stop counting as
+        pending and their kept terminals are dropped), and the error surfaces
+        when the runner reaps the step."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        worker._new_raiden_controller_facade = MagicMock(
+            side_effect=RuntimeError("no controller")
+        )
+        worker._stage3_early_send_terminals["r1"] = False
+        with _stage3_option_env():
+            worker._submit_stage3_registration(_stage3_send_meta("r1", 77))
+            worker._stage3_register_gate.set()
+            with pytest.raises(RuntimeError, match="no controller"):
+                worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_step_the_executor_refuses_leaves_nothing_pending(self):
+        """A step whose submit raises (here: the executor is shut down)
+        never runs, so it never settles. Its requests must not count as
+        pending, or every later terminal for them would be kept for good."""
+        worker, engine, _, _ = _stage3_option_producer({"async_register": True})
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        executor.shutdown()
+        worker._stage3_register_executor = executor
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with _stage3_option_env():
+            with pytest.raises(RuntimeError, match="shutdown"):
+                worker._submit_stage3_registration(meta)
+            assert worker._stage3_pending_registrations == {}
+            assert worker._stage3_register_futures == []
+            engine.poll_results = [(["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+        assert worker._stage3_early_send_terminals == {}
+
+    def test_a_step_that_runs_at_once_settles_after_it_counts(self):
+        """The submit and the pending count share one poll-lock section, so
+        even a step the executor runs at once cannot settle (and end the
+        count) before its requests count as pending."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+
+        class EagerExecutor:
+            """Starts each step at once and lets it run inside submit, as a
+            fast side thread could."""
+
+            def submit(self, fn):
+                future: concurrent.futures.Future = concurrent.futures.Future()
+
+                def run():
+                    try:
+                        future.set_result(fn())
+                    except BaseException as exc:
+                        future.set_exception(exc)
+
+                thread = threading.Thread(target=run)
+                thread.start()
+                thread.join(0.2)
+                return future
+
+        worker._stage3_register_executor = EagerExecutor()
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with (
+            _stage3_option_env(),
+            patch(f"{_MOD}._STAGE3_ASYNC_REGISTER_DELAY_S", 0.0),
+        ):
+            worker._submit_stage3_registration(meta)
+            worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_request_stays_pending_until_its_last_step_ends(self):
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        worker._stage3_pending_registrations = {"r1": 2}
+        worker._settle_stage3_early_send_terminals(frozenset({"r1"}))
+        assert worker._stage3_registration_pending("r1")
+        worker._settle_stage3_early_send_terminals(frozenset({"r1"}))
+        assert not worker._stage3_registration_pending("r1")
+
+    def test_settling_drops_only_the_step_s_kept_terminals(self):
+        """At the end of a side-thread step, a terminal still kept for one of
+        its requests is dropped; the step's records already applied theirs."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        worker._stage3_pending_registrations = {"r1": 1}
+        worker._stage3_early_send_terminals = {"r1": True, "r2": False}
+        worker._settle_stage3_early_send_terminals(frozenset({"r1"}))
+        assert worker._stage3_early_send_terminals == {"r2": False}
+        assert worker._stage3_send_outcomes == {}
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_completed_send_completes_on_the_side_thread(self):
+        worker, engine, facade, side = _stage3_option_producer({"async_complete": True})
+        threads: list[str] = []
+
+        def complete(**kwargs):
+            threads.append(threading.current_thread().name)
+            side.complete_request_blocks_calls.append(kwargs)
+
+        side.complete_request_blocks = complete
+        with _stage3_option_env():
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            engine.poll_results = [(["r1"], [], [])]
+            done_sending, _ = worker.get_finished()
+            assert done_sending == {"r1"}
+            future, uuid = worker._stage3_complete_futures["r1"]
+            future.result(timeout=5)
+            # The next poll retires the finished background complete.
+            assert worker.get_finished() == (set(), set())
+        assert uuid == 77
+        assert worker._stage3_complete_futures == {}
+        assert side.complete_request_blocks_calls == [
+            {"req_id": "r1", "uuid": 77, "unit": worker._raiden_work_unit}
+        ]
+        assert threads and threads[0].startswith("raiden-complete")
+        assert facade.complete_request_blocks_calls == []

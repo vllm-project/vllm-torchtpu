@@ -162,8 +162,6 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
-    TPU_RAIDEN_ASYNC_COMPLETE: bool = False
-    TPU_RAIDEN_COMPLETE_SLOW_MS: float = 100.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
     TPU_KV_SHM_POOL_GB: float = 128.0
@@ -1124,11 +1122,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S": env_float(
         "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S", 30.0
     ),
-    # Issue the producer's post-transfer complete_request_blocks RPC on a
-    # background thread instead of the engine thread.
-    "TPU_RAIDEN_ASYNC_COMPLETE": env_bool("TPU_RAIDEN_ASYNC_COMPLETE", default=False),
-    # Milliseconds; complete_request_blocks calls at least this slow are logged.
-    "TPU_RAIDEN_COMPLETE_SLOW_MS": env_float("TPU_RAIDEN_COMPLETE_SLOW_MS", 100.0),
     # TEST-ONLY fault injection, in seconds; 0 disables it.
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S": env_float(
         "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S", 0.0
@@ -1383,3 +1376,27 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+# Raiden transfer variables the TPURaidenConnector's async_complete connector
+# option replaced, with what to do instead. Set, they would otherwise be
+# ignored, and a producer that asked for asynchronous completes would run
+# complete_request_blocks on the engine thread again without saying so.
+_REMOVED_RAIDEN_ENVS = {
+    "TPU_RAIDEN_ASYNC_COMPLETE": (
+        "set kv_connector_extra_config['async_complete'] on the "
+        "TPURaidenConnector instead."
+    ),
+    "TPU_RAIDEN_COMPLETE_SLOW_MS": (
+        "a complete_request_blocks call slower than 100 ms is always logged. Unset it."
+    ),
+}
+
+
+def check_removed_raiden_envs() -> None:
+    """Raise ValueError when a removed Raiden transfer variable is still set,
+    naming what to do instead (called from the platform's config check of an
+    engine with a Raiden connector, before the model loads)."""
+    for name, remedy in _REMOVED_RAIDEN_ENVS.items():
+        if name in os.environ:
+            raise ValueError(f"{name} has been removed; {remedy}")
