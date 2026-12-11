@@ -950,11 +950,14 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         if tp == 1 or spec.draft_tensor_parallel_size != tp:
             return False
         # PCP and DCP are unmeasured on SEQ_ALONG_LANE pages, and both legs of
-        # a KV connector must agree on the layout.
+        # a KV connector must agree on the layout. vLLM builds the offloading
+        # connector's kv_transfer_config from kv_offloading_size only after
+        # the platform hook runs.
         if (
             parallel.prefill_context_parallel_size > 1
             or parallel.decode_context_parallel_size > 1
             or vllm_config.kv_transfer_config is not None
+            or vllm_config.cache_config.kv_offloading_size is not None
         ):
             return False
         # SEQ_ALONG_LANE pages need page_size % 128 == 0, which a user

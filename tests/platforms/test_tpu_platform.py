@@ -722,6 +722,7 @@ class TestTpuPlatform:
             pcp=1,
             dcp=1,
             kv_transfer_config=None,
+            kv_offloading_size=None,
             use_mla=False,
             head_sizes=(256, 256),
             draft_head_sizes=(256, 256),
@@ -757,6 +758,7 @@ class TestTpuPlatform:
                 user_specified_block_size=fields["user_block_size"] is not None,
                 block_size=fields["user_block_size"],
                 cache_dtype=fields["cache_dtype"],
+                kv_offloading_size=fields["kv_offloading_size"],
             ),
         )
 
@@ -783,6 +785,8 @@ class TestTpuPlatform:
             ({"pcp": 2}, "tpu7x-8", False),
             ({"dcp": 2}, "tpu7x-8", False),
             ({"kv_transfer_config": object()}, "tpu7x-8", False),
+            # vLLM builds kv_transfer_config from this after the platform hook.
+            ({"kv_offloading_size": 4.0}, "tpu7x-8", False),
             ({"head_sizes": (64, 64)}, "tpu7x-8", False),
             ({"draft_head_sizes": (64, 64)}, "tpu7x-8", False),
             # get_head_size() reports 256 here; one hd64 draft layer still counts.
