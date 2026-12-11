@@ -45,7 +45,10 @@ import torch
 from torch_tpu._internal import pallas
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    quantize_tensor,
+    xla_prequantized_matmul,
+)
 from vllm_torchtpu.layers.adapter.linear_common import (
     FP8_PALLAS_N_ATTR,
     PREQUANT_ATTR,
@@ -71,6 +74,9 @@ _STATICS_ATTR = "_moe_prefill_one_core_statics"
 _SHARED_ATTR = "_moe_prefill_one_core_shared"
 _OP_SHARED_ATTR = "_moe_prefill_one_core_op_shared"
 _OP_SHARED_PREQUANT_ATTR = "_moe_prefill_one_core_op_shared_prequant"
+# FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP: the prequant op that also
+# runs the shared expert's gate/up projection from the norm's shared fp8 rows.
+_OP_SHARED_GATE_UP_ATTR = "_moe_prefill_one_core_op_shared_gate_up"
 # The kernel's admission does not depend on the token count beyond T > 0 (its
 # VMEM plan uses the static maximum tile), so one probe size serves all buckets.
 _ADMISSION_PROBE_TOKENS = 4096
@@ -261,10 +267,24 @@ def _one_kernel_tail(tokens: int, topk: int, hidden: int, inter: int) -> bool:
     )
 
 
+def _shared_mid(
+    x_q: jax.Array, x_scale: jax.Array, w13: jax.Array, w13_scale: jax.Array
+) -> jax.Array:
+    """The shared expert's intermediate from the norm's fp8 rows, as the runner
+    computes it: its gate_up_proj (``xla_prequantized_matmul``) and SiluAndMul."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        shared_gate_up,
+    )
+
+    gate_up = xla_prequantized_matmul(x_q, x_scale, w13, w13_scale, jnp.bfloat16)
+    inter = w13.shape[1] // 2
+    return shared_gate_up.silu_and_mul(gate_up[:, :inter], gate_up[:, inter:])
+
+
 def _shared_body(
     x: jax.Array,
     prequant: tuple[jax.Array, jax.Array] | None,
-    mid: jax.Array,
+    mid: jax.Array | None,
     w2s: jax.Array,
     w2s_scale: jax.Array,
     w1: jax.Array,
@@ -277,13 +297,15 @@ def _shared_body(
     *,
     routed_scale: float,
     gate_edge: int,
+    gate_up: tuple[jax.Array, ...] | None = None,
     **gmm_statics: Any,
 ) -> jax.Array:
     """The layer's output, ``shared + routed_scale * routed``, where shared is
     the shared expert's down projection of its intermediate ``mid`` (the
-    runner's ``down_proj``: ``xla_quantized_matmul``)."""
+    runner's ``down_proj``: ``xla_quantized_matmul``). With ``gate_up`` (the
+    norm's shared rows and the gate/up weight) the op computes ``mid`` itself."""
     tokens, hidden = x.shape
-    topk, inter = topk_ids.shape[1], mid.shape[1]
+    topk, inter = topk_ids.shape[1], w2s.shape[0]
     if tokens > gate_edge and _one_kernel_tail(tokens, topk, hidden, inter):
         from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
             combine_shared_down,
@@ -302,7 +324,14 @@ def _shared_body(
             return_slab=True,
             **rows,
         )
-        mid_q, mid_scale = quantize_tensor(mid, w2s.dtype)
+        if gate_up is None:
+            mid_q, mid_scale = quantize_tensor(mid, w2s.dtype)
+        else:
+            from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+                shared_gate_up,
+            )
+
+            mid_q, mid_scale = shared_gate_up.shared_gate_up_quant(*gate_up)
         return combine_shared_down.build(
             tokens=tokens,
             topk=topk,
@@ -310,6 +339,9 @@ def _shared_body(
             inter=inter,
             routed_scale=routed_scale,
         )(slab, coeff, slab_row, mid_q, mid_scale, w2s, w2s_scale)
+    if mid is None:
+        assert gate_up is not None
+        mid = _shared_mid(*gate_up)
     routed_args = (w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, experts_start)
     if prequant is None:
         routed = _op_body(x, *routed_args, gate_edge=gate_edge, **gmm_statics)
@@ -425,20 +457,63 @@ def _op_body_shared_prequant(
     )
 
 
+def _op_body_shared_gate_up(
+    x: jax.Array,
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    shared_x_q: jax.Array,
+    shared_x_scale: jax.Array,
+    w13s: jax.Array,
+    w13s_scale: jax.Array,
+    w2s: jax.Array,
+    w2s_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    **statics: Any,
+) -> jax.Array:
+    """``_op_body_shared_prequant`` that also runs the shared expert's gate/up
+    projection on the norm's shared fp8 rows."""
+    return _shared_body(
+        x,
+        (x_q, x_scale),
+        None,
+        w2s,
+        w2s_scale,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        gate_up=(shared_x_q, shared_x_scale, w13s, w13s_scale),
+        **statics,
+    )
+
+
 def _get_op(
     gate_edge: int,
     gmm_statics: dict[str, Any],
     prequant: bool = False,
     routed_scale: float | None = None,
+    gate_up: bool = False,
 ):
     """The op of these statics. ``routed_scale`` set: the op that owns the
     shared expert's down projection and the runner's sum
-    (FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN)."""
+    (FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN); ``gate_up``: and its
+    gate/up projection (FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP)."""
     global _op_counter
+    assert not gate_up or (prequant and routed_scale is not None)
     key = (
         gate_edge,
         prequant,
         routed_scale,
+        gate_up,
         tuple(sorted(gmm_statics.items(), key=lambda kv: kv[0])),
     )
     op = _OPS.get(key)
@@ -451,10 +526,12 @@ def _get_op(
         (False, True): _op_body_shared,
         (True, True): _op_body_shared_prequant,
     }[(prequant, shared)]
+    if gate_up:
+        body = _op_body_shared_gate_up
     extra = {"routed_scale": routed_scale} if shared else {}
     op = pallas.jax_op(
         f"pallas::fused_moe_prefill_one_core{'_prequant' * prequant}"
-        f"{'_shared' * shared}_{_op_counter}",
+        f"{'_shared' * shared}{'_gate_up' * gate_up}_{_op_counter}",
         functools.partial(body, gate_edge=gate_edge, **gmm_statics, **extra),
     )
     _op_counter += 1
@@ -621,13 +698,23 @@ def moe_prefill_one_core(
     )
     shared: _SharedDown | None = getattr(layer, _SHARED_ATTR, None)
     head: tuple = ()
+    op_attr = _OP_SHARED_PREQUANT_ATTR
     if shared is not None:
-        # The shared expert up to its down projection, as the runner runs it
-        # (DeepseekV2MLP.forward); its gate_up_proj takes the norm's fp8 rows
-        # from its own slot when the norm left them.
-        gate_up, _ = shared.mlp.gate_up_proj(x)
         down = shared.mlp.down_proj
-        head = (shared.mlp.act_fn(gate_up), down.weight, down.weight_scale)
+        gate_up_proj = shared.mlp.gate_up_proj
+        rows = None if shared.gate_up_slot is None else shared.gate_up_slot.value
+        if rows is not None:
+            # SHARED_GATE_UP: the op takes the norm's shared fp8 rows itself.
+            shared.gate_up_slot.value = None
+            head = (*rows, gate_up_proj.weight, gate_up_proj.weight_scale)
+            head += (down.weight, down.weight_scale)
+            op_attr = _OP_SHARED_GATE_UP_ATTR
+        else:
+            # The shared expert up to its down projection, as the runner runs
+            # it (DeepseekV2MLP.forward); its gate_up_proj takes the norm's fp8
+            # rows from its own slot when the norm left them.
+            gate_up, _ = gate_up_proj(x)
+            head = (shared.mlp.act_fn(gate_up), down.weight, down.weight_scale)
     # TPU_FUSED_ADD_RMSNORM_QUANT_MOE: the norm that produced `x` left this
     # op's own row quantization of it, on the one-core buckets.
     slot = getattr(layer, PREQUANT_MOE_ATTR, None)
@@ -635,10 +722,10 @@ def moe_prefill_one_core(
     if prequant is not None:
         assert slot is not None
         slot.value = None
-        op = getattr(
-            quant_method, _OP_SHARED_PREQUANT_ATTR if head else _OP_PREQUANT_ATTR
-        )
+        op = getattr(quant_method, op_attr if head else _OP_PREQUANT_ATTR)
         return op(x, *prequant, *head, *routed)
+    # The norm leaves the shared rows only beside the op's own (one pass).
+    assert op_attr != _OP_SHARED_GATE_UP_ATTR
     op = getattr(quant_method, _OP_SHARED_ATTR if head else _OP_ATTR)
     return op(x, *head, *routed)
 
@@ -647,9 +734,11 @@ def moe_prefill_one_core(
 class _SharedDown:
     """The shared expert ``arm_shared_down`` took from the runner. A plain
     object, so the routed layer holds the module without registering it as a
-    submodule of its own."""
+    submodule of its own. ``gate_up_slot``: its gate_up_proj's PrequantSlot,
+    when the op runs that projection itself (SHARED_GATE_UP)."""
 
     mlp: Any
+    gate_up_slot: Any = None
 
 
 def shared_down_refusal(runner: Any) -> str | None:
@@ -697,9 +786,34 @@ def shared_down_refusal(runner: Any) -> str | None:
     return None
 
 
-def _take_shared_expert(runner: Any) -> None:
+def gate_up_refusal(mlp: Any, quant_method: Any) -> str | None:
+    """None if the one-core op can also run ``mlp``'s gate/up projection
+    (FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP), else the reason."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        shared_gate_up,
+    )
+
+    if not envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP:
+        return "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP is off"
+    if getattr(quant_method, _OP_PREQUANT_ATTR, None) is None:
+        return "the op takes no norm rows (TPU_FUSED_ADD_RMSNORM_QUANT_MOE)"
+    gate_up = mlp.gate_up_proj
+    if getattr(gate_up, PREQUANT_ATTR, None) is None:
+        return "the norm leaves no fp8 rows for the shared gate_up_proj"
+    if not is_xla_fp8_projection(gate_up) or getattr(gate_up, "tp_size", 1) != 1:
+        return "the shared gate_up_proj is not a plain per-channel fp8 XLA linear"
+    hidden, width = (int(n) for n in gate_up.weight.shape)
+    if width != 2 * int(mlp.down_proj.weight.shape[0]):
+        return f"gate_up width {width} is not twice the down projection's rows"
+    return shared_gate_up.unsupported_reason(
+        _ADMISSION_PROBE_TOKENS, hidden, width // 2
+    )
+
+
+def _take_shared_expert(runner: Any) -> str | None:
     """Give ``runner``'s shared expert and routed scale to its layer's one-core
-    op (``shared_down_refusal`` passed)."""
+    op (``shared_down_refusal`` passed). Returns why the op does not also run
+    its gate/up projection, or None when it does."""
     layer = runner.routed_experts
     method = layer.quant_method
     gate_edge, statics = getattr(method, _STATICS_ATTR)
@@ -711,10 +825,21 @@ def _take_shared_expert(runner: Any) -> None:
             _OP_SHARED_PREQUANT_ATTR,
             _get_op(gate_edge, statics, True, scale),
         )
-    setattr(layer, _SHARED_ATTR, _SharedDown(runner._shared_experts._layer))
+    mlp = runner._shared_experts._layer
+    gate_up_slot = None
+    gate_up_reason = gate_up_refusal(mlp, method)
+    if gate_up_reason is None:
+        setattr(
+            method,
+            _OP_SHARED_GATE_UP_ATTR,
+            _get_op(gate_edge, statics, True, scale, gate_up=True),
+        )
+        gate_up_slot = getattr(mlp.gate_up_proj, PREQUANT_ATTR)
+    setattr(layer, _SHARED_ATTR, _SharedDown(mlp, gate_up_slot))
     runner._shared_experts = None
     runner._forward_entry = runner._select_forward()
     runner.routed_scaling_factor = 1.0
+    return gate_up_reason
 
 
 def arm_shared_down(model: torch.nn.Module) -> int:
@@ -726,6 +851,7 @@ def arm_shared_down(model: torch.nn.Module) -> int:
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     armed, refused = 0, collections.Counter()
+    gate_up, gate_up_refused = 0, collections.Counter()
     for runner in model.modules():
         if not isinstance(runner, MoERunner):
             continue
@@ -733,14 +859,21 @@ def arm_shared_down(model: torch.nn.Module) -> int:
         if reason is not None:
             refused[reason] += 1
             continue
-        _take_shared_expert(runner)
+        reason = _take_shared_expert(runner)
         armed += 1
+        if reason is None:
+            gate_up += 1
+        else:
+            gate_up_refused[reason] += 1
     log = logger.info if armed or not refused else logger.warning
     log(
         "one-core MoE prefill: %d layers own their shared expert's down "
-        "projection (combine_shared_down at T > %d); refused: %s",
+        "projection (combine_shared_down at T > %d); refused: %s; %d also its "
+        "gate/up projection (shared_gate_up); not: %s",
         armed,
         envs.bucket_gate_edge(envs.FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS),
         dict(refused) or "none",
+        gate_up,
+        dict(gate_up_refused) or "none",
     )
     return armed

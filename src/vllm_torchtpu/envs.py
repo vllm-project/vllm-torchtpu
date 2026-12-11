@@ -1934,6 +1934,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN": env_bool(
         "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN"
     ),
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN: where the paired norm left
+    # the shared expert's fp8 rows, the op also runs the shared gate/up
+    # projection, SiLU * up and the intermediate's fp8 quant as one kernel
+    # (fused_moe_prefill_nvfp4/shared_gate_up.py) on the one-kernel buckets,
+    # instead of three XLA fusions. Bit for bit the same rows. Default off.
+    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP": env_bool(
+        "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP"
+    ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.

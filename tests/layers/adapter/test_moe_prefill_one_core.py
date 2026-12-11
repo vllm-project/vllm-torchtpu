@@ -455,8 +455,9 @@ def monolithic(monkeypatch):
     monkeypatch.setattr(
         mod,
         "moe_prefill_one_core",
-        lambda qm, layer, x, w, i: calls.append(("one_core", (qm, layer, x, w, i)))
-        or "one_core",
+        lambda qm, layer, x, w, i: (
+            calls.append(("one_core", (qm, layer, x, w, i))) or "one_core"
+        ),
     )
 
     def run(armed: bool):
@@ -1157,3 +1158,147 @@ def test_shared_down_refuses_a_layer_the_one_core_op_did_not_arm():
     layer = _layer()
     runner = _shared_runner(SimpleNamespace(), layer)
     assert "not armed" in mod.shared_down_refusal(runner)
+
+
+def _gate_up_rows(tokens: int, hidden: int = 256, seed: int = 1):
+    """The norm's shared fp8 rows and scales and a per-channel fp8 gate/up
+    weight whose width is twice the shared down projection's rows."""
+    rng = np.random.default_rng(seed)
+    x_q = jnp.asarray(
+        np.clip(rng.standard_normal((tokens, hidden)) * 30, -448, 448),
+        jnp.float8_e4m3fn,
+    )
+    x_scale = jnp.asarray(rng.uniform(1e-3, 1e-2, (tokens, 1)), jnp.float32)
+    w13 = jnp.asarray(
+        np.clip(rng.standard_normal((hidden, 2 * INTER_S)) * 30, -448, 448),
+        jnp.float8_e4m3fn,
+    )
+    w13_scale = jnp.asarray(rng.uniform(1e-5, 1e-4, (2 * INTER_S,)), jnp.float32)
+    return x_q, x_scale, w13, w13_scale
+
+
+def _gate_up_body(edge: int = 1024):
+    statics = mod._gmm_statics(topk=TOPK, activation="silu")
+    return functools.partial(
+        mod._op_body_shared_gate_up, gate_edge=edge, routed_scale=SCALE, **statics
+    )
+
+
+def test_shared_gate_up_body_runs_its_kernel_on_the_tail(monkeypatch):
+    """On a bucket the tail kernel takes, the shared expert's rows and gate/up
+    weight go to shared_gate_up and its fp8 intermediate to combine_shared_down."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        combine_shared_down,
+        shared_gate_up,
+    )
+
+    tokens = 2048
+    x, _, w2s, w2s_scale, routed_args, routed = _shared_operands(tokens)
+    stub = _SlabKernelStub(routed)
+    monkeypatch.setattr(mod, "_prefill_kernel", lambda: stub)
+    monkeypatch.setattr(mod, "_one_kernel_tail", lambda *shape: True)
+    monkeypatch.setattr(combine_shared_down, "build", lambda **kw: lambda *a: a)
+    seen = []
+    monkeypatch.setattr(
+        shared_gate_up,
+        "shared_gate_up_quant",
+        lambda *a: seen.append(a) or ("mid_q", "mid_scale"),
+    )
+    rows = (jnp.zeros((tokens, 2, 128), jnp.float8_e4m3fn), jnp.ones((tokens,)))
+    gate_up = _gate_up_rows(tokens)
+    args = _gate_up_body()(x, *rows, *gate_up, w2s, w2s_scale, *routed_args)
+    assert seen == [gate_up]
+    assert args[3:] == ("mid_q", "mid_scale", w2s, w2s_scale)
+
+
+def test_shared_gate_up_body_elsewhere_is_the_runners_shared_expert(monkeypatch):
+    """Off the tail, the op runs the shared expert as the runner would: its
+    gate_up_proj on the rows (xla_prequantized_matmul), SiluAndMul, down_proj."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        shared_gate_up,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        xla_prequantized_matmul,
+        xla_quantized_matmul,
+    )
+
+    tokens = 1024
+    x, _, w2s, w2s_scale, routed_args, routed = _shared_operands(tokens)
+    monkeypatch.setattr(mod, "_prefill_kernel", lambda: _SlabKernelStub(routed))
+    monkeypatch.setattr(mod, "fused_moe_func", lambda *a, **k: routed)
+    rows = (jnp.zeros((tokens, 2, 128), jnp.float8_e4m3fn), jnp.ones((tokens,)))
+    gate_up = _gate_up_rows(tokens)
+    out = _gate_up_body()(x, *rows, *gate_up, w2s, w2s_scale, *routed_args)
+    h = xla_prequantized_matmul(*gate_up, jnp.bfloat16)
+    mid = shared_gate_up.silu_and_mul(h[:, :INTER_S], h[:, INTER_S:])
+    want = xla_quantized_matmul(mid, w2s, w2s_scale) + routed * jnp.asarray(
+        SCALE, jnp.bfloat16
+    )
+    assert np.array_equal(np.asarray(out, np.float32), np.asarray(want, np.float32))
+
+
+@needs_fp4
+def test_shared_gate_up_arms_with_the_norms_shared_rows(
+    kernel, captured_jax_op, v7x_vmem, monkeypatch
+):
+    """With the flag on and the norm pairing the shared gate_up_proj, the op
+    takes the norm's shared rows from that slot (and clears it) with the
+    gate/up and down weights, in place of the runner's intermediate."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.layers.adapter.linear_common import PREQUANT_ATTR, PrequantSlot
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import PREQUANT_MOE_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    monkeypatch.setenv("FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP", "1")
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer()
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    assert mod.arm_prequant_op(layer) is not None
+    setattr(layer, PREQUANT_MOE_ATTR, PrequantSlot())  # rmsnorm's pairing
+    runner = _shared_runner(qm, layer)
+    mlp = runner._shared_experts._layer
+    gate_up = SimpleNamespace(
+        quant_method=object.__new__(VllmFp8LinearMethodTPU),
+        weight=torch.zeros((H, 2 * 2048), dtype=torch.float8_e4m3fn),
+        weight_scale=torch.zeros((2 * 2048,), dtype=torch.float32),
+        bias=None,
+        tp_size=1,
+    )
+    slot = PrequantSlot()
+    setattr(gate_up, PREQUANT_ATTR, slot)
+    mlp.gate_up_proj = gate_up
+    assert mod.gate_up_refusal(mlp, qm) is None
+    assert mod._take_shared_expert(runner) is None
+    op = getattr(qm, mod._OP_SHARED_GATE_UP_ATTR)
+    seen = []
+    op.fn = lambda *args: seen.append(args) or "layer output"
+    x = torch.ones((4, H), dtype=torch.bfloat16)
+    moe_rows = (torch.zeros((4, H), dtype=torch.float8_e4m3fn), torch.ones((4, 1)))
+    shared_rows = (torch.ones((4, H), dtype=torch.float8_e4m3fn), torch.ones((4, 1)))
+    getattr(layer, PREQUANT_MOE_ATTR).value = moe_rows
+    slot.value = shared_rows
+    tw = torch.zeros((4, TOPK), dtype=torch.bfloat16)
+    ids = torch.zeros((4, TOPK), dtype=torch.int32)
+    assert mod.moe_prefill_one_core(qm, layer, x, tw, ids) == "layer output"
+    assert slot.value is None
+    (args,) = seen
+    assert args[0] is x and args[1:3] == moe_rows and args[3:5] == shared_rows
+    assert args[5] is gate_up.weight and args[6] is gate_up.weight_scale
+    assert args[7] is mlp.down_proj.weight and args[8] is mlp.down_proj.weight_scale
+    assert args[9] is layer.w13_weight and args[14] is ids
+
+
+@needs_fp4
+def test_shared_gate_up_stays_off_without_its_flag(kernel, captured_jax_op, v7x_vmem):
+    qm = SimpleNamespace(_use_adaptive_fused_moe=False)
+    layer = _layer()
+    assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
+    runner = _shared_runner(qm, layer)
+    assert "is off" in mod._take_shared_expert(runner)
+    assert getattr(qm, mod._OP_SHARED_GATE_UP_ATTR, None) is None
