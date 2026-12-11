@@ -23,10 +23,12 @@ import functools
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import transformers.configuration_utils as _hf_config_utils
+import vllm.envs as vllm_envs
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.logger import init_logger
@@ -164,6 +166,16 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 "Qwen4Exp PLE/QSA does not support block-major unified KV pools; "
                 "unset VLLM_TPU_BLOCK_MAJOR_KV."
             )
+        # Sparse QSA has no attention plan on LBHNC pages, which the platform
+        # may pick for FP8 pages that pad. Left open under
+        # VLLM_TPU_BLOCK_MAJOR_KV, whose FLASH_ATTN layout is BLNHC.
+        if (
+            has_sparse_qsa
+            and vllm_config.cache_config.kv_cache_layout is None
+            and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
+            and not envs.VLLM_TPU_BLOCK_MAJOR_KV
+        ):
+            vllm_config.cache_config.kv_cache_layout = "LBNHC"
         # transformers (>=5.18, see pyproject.toml) labels the checkpoint's
         # full_attention (QSA) layers indexed_attention.
         unsupported_layer_types = sorted(

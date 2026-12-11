@@ -154,7 +154,9 @@ def _vllm_config_for_checks(
             max_model_len=max_model_len,
             is_hybrid=True,
         ),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype="auto", kv_cache_layout=None
+        ),
         parallel_config=SimpleNamespace(
             enable_dbo=False,
             ubatch_size=1,
@@ -338,6 +340,39 @@ def test_config_rejects_block_major_pool(
     )
     with pytest.raises(NotImplementedError, match="block-major"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "env_layout", "config_layout", "expected"),
+    [
+        (4096, None, None, "LBNHC"),
+        # Dense QSA runs on either layout.
+        (2048, None, None, None),
+        # An explicit layout is the user's, and fails at load if it is LBHNC.
+        (4096, "HND", None, None),
+        (4096, None, "LBHNC", "LBHNC"),
+    ],
+    ids=["sparse", "dense", "env_layout", "config_layout"],
+)
+def test_config_pins_lbnhc_for_sparse_qsa(
+    monkeypatch: pytest.MonkeyPatch,
+    max_model_len: int,
+    env_layout: str | None,
+    config_layout: str | None,
+    expected: str | None,
+) -> None:
+    """Sparse QSA has no attention plan on LBHNC pages, so an open layout
+    choice is closed before the platform can prefer LBHNC."""
+    if env_layout is None:
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**_QSA), max_model_len=max_model_len
+    )
+    vllm_config.cache_config.kv_cache_layout = config_layout
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+    assert vllm_config.cache_config.kv_cache_layout == expected
 
 
 # ---------------------------------------------------------------------------
