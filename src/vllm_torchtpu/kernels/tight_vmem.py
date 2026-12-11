@@ -28,6 +28,7 @@ so the kernel body, tiling and results are unchanged.
 
 import dataclasses
 import os
+import re
 from typing import Any
 
 import jax
@@ -38,10 +39,14 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _MIB = 1 << 20
+# Comma-, colon- or slash-separated MiB list ("32:36:40" passes through a
+# recipe's comma-separated server-env list, which splits on commas).
 _CANDIDATES = tuple(
     int(v) * _MIB
-    for v in os.environ.get("TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52").split(",")
-    if v
+    for v in re.split(
+        r"[,:/]", os.environ.get("TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52")
+    )
+    if v.strip()
 )
 _picked: dict[Any, int] = {}
 
