@@ -14,7 +14,7 @@
 """MiniMax M3 (text) on TPU."""
 
 import contextlib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 
 import torch
 from torch import nn
@@ -378,24 +378,6 @@ _ROUTER_ROW_SUFFIXES = (
     ".block_sparse_moe.gate.weight",
     ".block_sparse_moe.e_score_correction_bias",
 )
-
-
-def _piece_major_rows(
-    tokens: int, tp_size: int, pieces: int, x: torch.Tensor
-) -> torch.Tensor:
-    """A step-row tensor ``x`` (at least ``tokens`` rows) in the gathered
-    pieces' order: piece i holds every rank's i-th row block of its shard."""
-    x = x[:tokens].view(tp_size, pieces, -1, *x.shape[1:])
-    return x.transpose(0, 1).flatten(0, 2)
-
-
-def _rows_slice(
-    rows: Callable[[torch.Tensor], torch.Tensor],
-    start: int,
-    length: int,
-    x: torch.Tensor,
-) -> torch.Tensor:
-    return rows(x)[start : start + length]
 
 
 def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
