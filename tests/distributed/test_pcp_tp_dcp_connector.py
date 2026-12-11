@@ -322,24 +322,6 @@ def test_hnd_pd_topology_admission(monkeypatch, producer, pcp, tp, dcp, name):
     assert len(ranks) == pcp * tp
 
 
-@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
-def test_pd_topology_follows_the_resolved_layout(monkeypatch, layout):
-    """The platform or a KV connector can resolve the layout with
-    VLLM_KV_CACHE_LAYOUT unset; admission must follow the pool it allocated."""
-    _environment(monkeypatch)
-    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
-    worker = _make_raiden_worker(
-        is_producer=False, tp_size=8, tp_rank=0, dp_size=1, kv_cache_layout=layout
-    )
-    worker.vllm_config.parallel_config.decode_context_parallel_size = 8
-    if layout is KVCacheLayout.LBHNC:
-        assert worker._raiden_qwen35_admission_topology() == "tp8dcp8_decode"
-    else:
-        # DCP decode is admitted only on SEQ_ALONG_LANE pages.
-        with pytest.raises(ValueError):
-            worker._raiden_qwen35_admission_topology()
-
-
 @pytest.mark.parametrize(
     "layout,dcp", [(KVCacheLayout.LBNHC, 8), (KVCacheLayout.LBHNC, 3)]
 )

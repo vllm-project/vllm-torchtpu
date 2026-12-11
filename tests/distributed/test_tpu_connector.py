@@ -6750,9 +6750,15 @@ class _ManifestBuilt(Exception):
     pass
 
 
-def _block_major_admission_worker():
+def _block_major_admission_worker(kv_cache_layout=KVCacheLayout.LBNHC):
     """A Qwen3.5 producer worker whose runner reports a block-major pool."""
-    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True, pcp_size=8)
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=1,
+        is_producer=True,
+        pcp_size=8,
+        kv_cache_layout=kv_cache_layout,
+    )
     named, groups, raw_tensors = _synthetic_qwen35_unified_pool_materialization(
         tp_size=1, pcp_size=8
     )
@@ -6803,11 +6809,8 @@ def test_seq_on_lane_manifest_rejects_the_block_major_pool(monkeypatch):
     monkeypatch.setattr(
         tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
     )
-    worker, runner = _block_major_admission_worker()
-    with (
-        patch(f"{_MOD}.raiden_seq_on_lane_layout", return_value=True),
-        pytest.raises(NotImplementedError, match="seq-on-lane"),
-    ):
+    worker, runner = _block_major_admission_worker(KVCacheLayout.LBHNC)
+    with pytest.raises(NotImplementedError, match="seq-on-lane"):
         worker._admit_raiden_hybrid_kv_cache(runner)
 
 
@@ -6889,8 +6892,8 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
             hash_indexer=True,
         )
     elif family == "sol":
+        worker.vllm_config.cache_config.kv_cache_layout = "LBHNC"
         with (
-            patch(f"{_MOD}.raiden_seq_on_lane_layout", return_value=True),
             patch(
                 f"{sol_mod}.measured_sol_layout_fingerprint",
                 return_value=("fp", payload),
