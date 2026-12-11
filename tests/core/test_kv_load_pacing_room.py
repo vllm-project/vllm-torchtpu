@@ -71,3 +71,19 @@ def test_room_counts_the_queues_when_not_given():
     assert klp.load_room(s)
     s = _sched(100, [_req(loading)] * 12, seqs=96)
     assert not klp.load_room(s)
+
+
+@pytest.mark.parametrize(
+    "lookahead,running,held,room",
+    [(0, 120, 7, True), (0, 120, 8, False), (8, 128, 7, True), (8, 128, 8, False)],
+)
+def test_room_follows_the_lookahead_knob(lookahead, running, held, room):
+    """VLLM_TPU_KV_LOAD_LOOKAHEAD at 128 seats: the bound is max_num_seqs plus
+    the knob; control: the default 16 lets the 8-held step through."""
+    s = _sched(running, [], seqs=128)
+    try:
+        klp.set_lookahead(lookahead)
+        assert klp.load_room(s, held) is room
+    finally:
+        klp.set_lookahead(klp.LOOKAHEAD)
+    assert klp.load_room(s, held)

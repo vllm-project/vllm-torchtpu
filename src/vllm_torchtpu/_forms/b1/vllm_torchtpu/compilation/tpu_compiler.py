@@ -519,6 +519,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_W0_DRAFTS_PAGE_GUARD",
     # Engine-core cap on remote KV loads started a pass (core/kv_load_pacing.py).
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
+    "VLLM_TPU_KV_LOAD_LOOKAHEAD",
     # New-request prompt arrays (core/prompt_token_array.py).
     "VLLM_TPU_PROMPT_TOKEN_ARRAY",
     # Garbage collections at waits (runner/gc_at_waits.py).
