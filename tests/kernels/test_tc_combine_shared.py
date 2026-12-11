@@ -178,3 +178,43 @@ def test_non_finite_weight_stays_with_its_token():
     w = w.at[1].set(jnp.nan).astype(jnp.bfloat16)  # token 0, slot 1
     got = np.asarray(K.tc_combine(y, pos, w, valid, gs, topk=TOPK, interpret=True))
     assert np.isfinite(got.astype(np.float32)[1:]).all()
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_shared_combine_stacked_layer_is_bitwise(early):
+    """layer=l with shared_w [L, Ks, H] fp8 / shared_scale [L, H] f32 stacks (kernels/stacked) gives the per-layer
+    call's bits on stack[l] (static and traced layer); the layers differ."""
+    t, local, h, ks, L = 512, 16, 1024, 384, 3
+    sets = [_inputs(t, local, h, ks, seed=40 + l) for l in range(L)]
+    y, pos, w, valid, gs, act = sets[0][:6]
+    ws = jnp.stack([s[6] for s in sets])
+    sc = jnp.stack([s[7].astype(jnp.float32) for s in sets])
+    kw = dict(topk=TOPK, routed_scale=2.0, early=early, interpret=True, fallback=False)
+    traced = jax.jit(lambda l: K.tc_combine_shared(y, pos, w, valid, gs, act, ws, sc, layer=l, **kw))
+    firsts = []
+    for l in range(L):
+        want = np.asarray(K.tc_combine_shared(y, pos, w, valid, gs, act, sets[l][6], sets[l][7], **kw))
+        for got in (K.tc_combine_shared(y, pos, w, valid, gs, act, ws, sc, layer=l, **kw), traced(jnp.int32(l))):
+            assert np.array_equal(np.asarray(got).view(np.uint16), want.view(np.uint16))
+        firsts.append(want)
+    assert not np.array_equal(firsts[0], firsts[1])
+
+
+def test_shared_combine_stacked_fallback_reads_the_row():
+    t, local, h, ks, L = 512, 16, 1024, 384, 2
+    sets = [_inputs(t, local, h, ks, seed=50 + l) for l in range(L)]
+    y, pos, w, valid, gs, act = sets[0][:6]
+    ws = jnp.stack([s[6] for s in sets])
+    sc = jnp.stack([s[7].astype(jnp.float32) for s in sets])
+    shared = (act, ws, sc, 2.0, False, jnp.asarray([1], jnp.int32))
+    got = K._shared_epilogue(K._gather_combine(y, pos, w, valid, TOPK), shared)
+    want = K._shared_epilogue(K._gather_combine(y, pos, w, valid, TOPK),
+                              (act, sets[1][6].astype(jnp.bfloat16), sets[1][7].reshape(1, -1), 2.0))
+    assert np.array_equal(np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16))
+
+
+def test_shared_combine_stacked_needs_no_fallback():
+    y, pos, w, valid, gs, act, ws, sc = _inputs(512, 16, 1024, 384, seed=60)
+    with pytest.raises(ValueError, match="fallback"):
+        K.tc_combine_shared(y, pos, w, valid, gs, act, ws[None], sc.astype(jnp.float32)[None], topk=TOPK,
+                            layer=0, interpret=True)
