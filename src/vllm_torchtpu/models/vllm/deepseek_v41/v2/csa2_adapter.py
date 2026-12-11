@@ -353,13 +353,16 @@ def _drive_source_tiles(
         prepared = prepare(jnp.int32(tile + 1)) if tile + 1 < num_tiles else None
         if previous is not None:
             output = write(jnp.int32(tile - 1), previous, output)
-            resolved = resolve(rows * (tile - 1), final(tile - 1, previous))
             # Gate current scores and the next preparation on the previous
-            # selection and its records, so unrolling does not extend every
-            # score buffer's lifetime and the next score does not delay them.
-            previous, current, prepared, resolved = jax.lax.optimization_barrier(
-                (previous, current, prepared, resolved)
+            # selection, so unrolling does not extend every score buffer's
+            # lifetime. Only the next score waits for the previous records, so
+            # it does not delay them; this top-k does not, so the SparseCore
+            # takes it as soon as the previous one ends.
+            previous, current, prepared = jax.lax.optimization_barrier(
+                (previous, current, prepared)
             )
+            resolved = resolve(rows * (tile - 1), final(tile - 1, previous))
+            prepared, resolved = jax.lax.optimization_barrier((prepared, resolved))
         group = group_base + tile
         following = None if prepared is None else score(prepared, group)
         selected = select(jnp.int32(tile), current, group)
