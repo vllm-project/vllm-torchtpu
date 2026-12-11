@@ -1809,6 +1809,57 @@ def rope_q_block(x: jax.Array, tab: jax.Array, fault: str | None = None) -> jax.
     return jnp.where(lane < 64, r, 0.0).astype(x.dtype)
 
 
+# Largest grid step (tokens x heads) the quad body ropes at once
+# (`rope_q_rows`); its [rows, 256] f32 temporary is 1 MiB at this size.
+ROPE_STEP_MAX_ROWS = 1024
+
+
+def rope_q_rows(
+    x: jax.Array, tab: jax.Array, heads: int, fault: str | None = None
+) -> jax.Array:
+    """`rope_q_block` of many tokens at once, its lane moves done by the MXU.
+
+    `x` is bf16 `[tokens * heads, 128]` (each token's `heads` rows of lanes
+    128:256 of the raw q head) and `tab` f32 `[tokens, 2, 128]` as `rope_q_block`
+    takes them. One exact 0/1 permutation matmul moves q_pe (lanes 64:128) and
+    its NeoX rotation into lanes 0:64 of two halves, so the rope runs with no
+    lane rolls of q; then the products are formed, rounded and summed as in
+    `rope_q_block`, bit for bit up to the sign of a zero (each matmul sum has
+    one nonzero term; a -0.0 input sums to +0.0; a non-finite q_nope lane in
+    x poisons every roped lane). `heads` is a multiple of x's sublane tile, so
+    the row reshapes are layout-free.
+    """
+    k = lax.broadcasted_iota(jnp.int32, (128, 256), 0)
+    j = lax.broadcasted_iota(jnp.int32, (128, 256), 1)
+    i = j - 128
+    # rot(q_pe)[i] = q_pe[i + 32] for i < 32, q_pe[i - 32] otherwise.
+    lo, hi = (32, 96) if fault == "rope_swap" else (96, 32)
+    src = jnp.where(j < 128, j + 64, jnp.where(i < 32, i + lo, i + hi))
+    live = (j < 64) | ((j >= 128) & (j < 192))
+    perm = jnp.where(live & (k == src % 128), 1.0, 0.0).astype(x.dtype)
+    y = jnp.dot(x, perm, preferred_element_type=jnp.float32)
+    xs, rot = y[:, :128], y[:, 128:]
+    tokens = tab.shape[0]
+    # The table's lanes 64:128 (q_pe's) moved to lanes 0:64, beside q_pe.
+    tab = pltpu.roll(tab, 64, 2)
+
+    def rows(t):  # [tokens, 1, 128] -> each token's row on its heads' rows
+        return jnp.broadcast_to(t, (tokens, heads, 128)).reshape(tokens * heads, 128)
+
+    c = rows(tab[:, 0:1, :])
+    s = rows(tab[:, 1:2, :])
+    if fault == "skip_q_rope":
+        r = xs
+    elif fault == "rope_f32":
+        r = xs * c + rot * s
+    else:
+        a = (xs * c).astype(x.dtype).astype(jnp.float32)
+        b = (rot * s).astype(x.dtype).astype(jnp.float32)
+        r = a + b
+    lane = lax.broadcasted_iota(jnp.int32, r.shape, 1)
+    return jnp.where(lane < 64, r, 0.0).astype(x.dtype)
+
+
 MIXED_BODY_LEVERS = (
     "tr",
     "zu",
@@ -2948,12 +2999,7 @@ def _attention_kernel(
     def load_q_pe_128(bq_sem_idx, batch_idx):
         assert split_q and bq_pe_x2_ref is not None
         if q_rope:
-            if bq_pe_stage_ref is not None:
-                raw = bq_pe_stage_ref.at[batch_idx][...]
-            elif q128 or pe_narrow:
-                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
-            else:
-                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][:, 128:Q_ROPE_HEAD_DIM]
+            raw = raw_q_pe(bq_sem_idx).at[batch_idx][...]
             tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
             return rope_q_block(raw, tab, fault)
         q_pe_raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
@@ -2961,21 +3007,36 @@ def _attention_kernel(
             return jnp.pad(q_pe_raw, ((0, 0), (0, 128 - q_pe_raw.shape[-1])))
         return q_pe_raw[:, :128]
 
-    def load_bq(bq_sem_idx, batch_idx):
+    def raw_q_pe(bq_sem_idx):
+        """The step's raw q head lanes 128:256 (q_rope): [bsz, heads, 128]."""
+        if bq_pe_stage_ref is not None:
+            return bq_pe_stage_ref
+        if q128 or pe_narrow:
+            return bq_pe_rows(bq_sem_idx)
+        return bq_pe_rows(bq_sem_idx).at[:, :, 128:Q_ROPE_HEAD_DIM]
+
+    def rope_step_q_pe(bq_sem_idx):
+        """Every token's roped `[q_pe | 0]` block of the step (q_rope):
+        [bsz, heads, 128], as `load_bq` builds them one by one."""
+        h = num_q_heads
+        raw = raw_q_pe(bq_sem_idx)[...].reshape(batch_size * h, 128)
+        tab = bq_tab_x2_ref.at[bq_sem_idx][...]
+        return rope_q_rows(raw, tab, h, fault).reshape(batch_size, h, 128)
+
+    def load_bq(bq_sem_idx, batch_idx, q_pe_roped=None):
+        """Token `batch_idx`'s q; `q_pe_roped` its rope block when the caller
+        built the step's at once (`rope_step_q_pe`)."""
         q = (
             bq_stage_ref.at[batch_idx][...]
             if bq_stage_ref is not None
             else bq_rows(bq_sem_idx).at[batch_idx][...]
         )
-        if q_rope:
+        if q_pe_roped is not None:
+            q = jnp.concatenate([q, q_pe_roped], -1)
+        elif q_rope:
             # The caller's rope + concat + zero pad, rebuilt in VMEM: lanes
             # 128:256 of the raw head are one aligned vreg column.
-            if bq_pe_stage_ref is not None:
-                raw = bq_pe_stage_ref.at[batch_idx][...]
-            elif q128 or pe_narrow:
-                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
-            else:
-                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][:, 128:Q_ROPE_HEAD_DIM]
+            raw = raw_q_pe(bq_sem_idx).at[batch_idx][...]
             tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
             q = jnp.concatenate([q, rope_q_block(raw, tab, fault)], -1)
         elif split_q:
@@ -3896,12 +3957,23 @@ def _attention_kernel(
             scores = []
             kv_lens = []
             w = None
+            # The step's q rope at once: no per-token lane rolls.
+            # bf16 q (exact MXU moves) whose heads fill whole sublane tiles,
+            # on steps up to the measured size (16 tokens x 64 heads).
+            step_rope = (
+                q_dtype == jnp.bfloat16
+                and num_q_heads % (8 * q_packing) == 0
+                and batch_size * num_q_heads <= ROPE_STEP_MAX_ROWS
+            )
+            q_pe_roped = rope_step_q_pe(bi_sem_idx) if q_rope and step_rope else None
             for t in range(batch_size):
                 kv_lens.append(kv_lens_ref[batch_start_seq_idx + t])
                 kv = load_bkv(bi_sem_idx, t, rows, levers)
                 w = kv.shape[0]
                 kv_stage_ref.at[0, t, pl.ds(0, w)][...] = kv
-                q = load_bq(bi_sem_idx, t)
+                q = load_bq(
+                    bi_sem_idx, t, None if q_pe_roped is None else q_pe_roped[t]
+                )
                 scores.append(
                     jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
                 )
