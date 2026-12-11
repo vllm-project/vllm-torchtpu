@@ -18,13 +18,12 @@ float64, and attends the selected tokens in float64 (fp8 K / V times their
 scales, gated by the step's own gate rows).
 
 Controls that must fail: a merge missing one rank's list, a merge of each
-rank's first half, the union attention's request coverage on 64 one-row
-requests, the compressed-key writes of a step left out, and a loop step that
-reuses step 0's selection.
+rank's first half, the union kernel's request coverage on 64 one-row requests
+taken without qsa_attention's coverage check, the compressed-key writes of a step
+left out, and a loop step that reuses step 0's selection.
 """
 
 import dataclasses
-import sys
 
 import jax.numpy as jnp
 import ml_dtypes
@@ -814,8 +813,9 @@ def test_controls_fail(stand_in, monkeypatch):
     judged("halves")
     monkeypatch.setattr(pooled_qsa, "compressed_dcp_blocks", real_merge)
 
-    # (5) The union attention's coverage on 64 one-row requests: requests past
-    # union_request_slots are not attended (CPU stand-in of the TPU route).
+    # (5) The union kernel's coverage on 64 one-row requests with
+    # qsa_attention's coverage check taken away: requests past
+    # union_request_slots are not attended.
     covered = qsa_rpa.union_request_slots(64, 64, 4)
     assert covered == 32
 
@@ -863,65 +863,6 @@ UNION_ENV = {
     "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": "1",
     "VLLM_TPU_QSA_DECODE_SLOT_READ": "1",
 }
-
-
-@pytest.mark.skipif(not ON_TPU, reason="the union route runs on TPU only")
-def test_union_route_misses_one_row_requests_past_its_coverage(
-    stand_in, monkeypatch, request
-):
-    """Under the served union settings and the served budget (2048 tokens, the
-    union kernel's), the target's attend step (union) on a loop step of 64
-    one-row requests leaves requests 32..63 off the oracle, while the draft's
-    attend step matches it on all 64. Production kernels only (the reference
-    route does not take the union settings' call form)."""
-    if request.node.callspec.params.get("partial_kernels") != "production":
-        pytest.skip("the union route is a production kernel")
-    topk = 2048
-    monkeypatch.setattr(sys.modules[__name__], "K", topk // RATIO)
-    monkeypatch.setattr(sys.modules[__name__], "OPTS", dict(OPTS, token_topk=topk))
-    monkeypatch.setattr(sys.modules[__name__], "ATT", dict(ATT, token_topk=topk))
-    calls = []
-    real = qsa_rpa.union_decode_attention
-
-    def counted(*a, **kw):
-        calls.append(1)
-        return real(*a, **kw)
-
-    monkeypatch.setattr(qsa_rpa, "union_decode_attention", counted)
-    step = make(5, **_sixty_four(2, 1))
-    rows = jnp.arange(64, dtype=jnp.int32)
-    full_after, rep_outs = replicated(step)
-    (_, got, selected), lengths = run_all(step)
-    orc = oracle(step, full_after, rows, lengths[:64], np.arange(64), rep=rep_outs)
-    check(orc, got, selected, lengths[:64], what="draft")
-    for k, v in UNION_ENV.items():
-        monkeypatch.setenv(k, v)
-    (_, got, selected), lengths = run_all(step)
-    assert not calls, "the draft's attend took the union route"
-    check(orc, got, selected, lengths[:64], what="draft, union settings")
-    (_, got_u, selected_u), lengths_u = run_all(
-        step, attend=pooled_qsa.pooled_qsa_compressed_dcp_attend_step
-    )
-    assert calls, "the union route did not engage on the target's attend"
-    check(
-        orc,
-        got_u,
-        selected_u,
-        lengths_u[:64],
-        rows_checked=range(32),
-        what="union 0..31",
-        rep=None,
-    )
-    with pytest.raises(AssertionError):
-        check(
-            orc,
-            got_u,
-            selected_u,
-            lengths_u[:64],
-            rows_checked=range(32, 64),
-            what="union 32..63",
-            rep=None,
-        )
 
 
 @pytest.mark.skipif(not ON_TPU, reason="the served decode settings run on TPU only")
