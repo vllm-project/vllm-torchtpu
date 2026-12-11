@@ -267,6 +267,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _host_store: HostStoreTuning = HostStoreTuning()
     # `HostStoreTuning.lru_refresh` == 2: refresh a finished request's chain.
     _lru_refresh_on_finish = False
+    # flush_real_reuse only: the scheduler's block pool, and the pool
+    # `block_hash` of each block of a finished request when it finished.
+    _block_pool: Any = None
+    _finished_block_hashes: dict[int, Any] | None = None
 
     def __init__(
         self,
@@ -372,9 +376,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         """The scheduler's block pool (vLLM binds it on every connector):
         its free queue tells write-back which finished requests near
         eviction, and with ``late_store`` its block hashes tell a reallocated
-        held block from a prefix hit. With ``contiguous_alloc_scan_factor``
-        > 1 its fresh blocks come out as consecutive runs
-        (`contiguous_alloc`)."""
+        held block from a prefix hit; ``flush_real_reuse`` tells them apart
+        the same way (`_really_reused`). With
+        ``contiguous_alloc_scan_factor`` > 1 its fresh blocks come out as
+        consecutive runs (`contiguous_alloc`)."""
         policy = self._write_back.policy if self._write_back is not None else None
         # No deeper than the write-back window looks for requests to flush, so
         # a held request's blocks are reused no earlier than write-back can see
@@ -388,6 +393,62 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
         if self._write_back is not None:
             self._write_back.bind_block_pool(gpu_block_pool)
+        if self._host_store.flush_real_reuse:
+            self._block_pool = gpu_block_pool
+            self._finished_block_hashes = {}
+
+    def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
+        """`flush_real_reuse`: the blocks whose pending stores must be flushed
+        this step are the blocks the pool handed out again (their contents
+        are about to be overwritten), not every block a scheduled request
+        lists: a new request's prefix-hit blocks keep their contents, and
+        flushing on them cancels a parked store of the very chain that is
+        being reused, or drains a launched one synchronously."""
+        super()._update_req_states(scheduler_output)
+        if self._finished_block_hashes is not None:
+            self._current_batch_allocated_block_ids = self._really_reused(
+                self._current_batch_allocated_block_ids
+            )
+
+    def _record_finished_block_hashes(self, req_id: str) -> None:
+        """`flush_real_reuse`: record the pool `block_hash` of each block of
+        a finishing request, before the scheduler frees them. vLLM keeps a
+        pending store of a finished request's blocks
+        (`_block_id_to_pending_jobs`) until it completes."""
+        hashes = self._finished_block_hashes
+        req_status = self._req_status.get(req_id)
+        if hashes is None or req_status is None:
+            return
+        pool_blocks = self._block_pool.blocks
+        for group_state in req_status.group_states:
+            for bid in group_state.block_ids:
+                if bid != 0:
+                    hashes[bid] = pool_blocks[bid].block_hash
+
+    def _really_reused(self, block_ids: Set[int]) -> set[int]:
+        """The blocks among `block_ids` (listed as allocated this step) that
+        are not prefix hits on a finished request's blocks.
+
+        The rule of write-back's `late_store` (`WriteBackScheduler.
+        _reallocated`): vLLM's `BlockPool.get_new_blocks` resets a block's
+        `block_hash`, and `touch` (prefix hit) keeps it, so a block whose
+        hash still equals the one recorded at its request's finish is a
+        prefix hit. A new hash set by `cache_blocks` in the same step differs
+        (hashes chain over the prefix, so a block with the old hash would
+        have been a hit). A block recorded without a hash cannot be a prefix
+        hit, and a block not recorded holds no finished request's pending
+        store, so both stay. A block handed out again forgets its record."""
+        hashes = self._finished_block_hashes
+        assert hashes is not None
+        pool_blocks = self._block_pool.blocks
+        reused: set[int] = set()
+        for bid in block_ids:
+            recorded = hashes.get(bid)
+            if recorded is not None and pool_blocks[bid].block_hash == recorded:
+                continue
+            hashes.pop(bid, None)
+            reused.add(bid)
+        return reused
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -555,6 +616,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def request_finished(self, request: Request, *args, **kwargs):
+        self._record_finished_block_hashes(request.request_id)
         # The base adds the keys of the blocks the last step completed
         # (`update_offload_keys`); refresh after it, so the chain has them.
         finished = super().request_finished(request, *args, **kwargs)
