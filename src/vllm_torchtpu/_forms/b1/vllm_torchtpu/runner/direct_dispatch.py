@@ -10,12 +10,11 @@ cache entries, ``site`` checks the arguments against each entry's own guard
 manager (the guards dynamo would check, in dynamo's entry order) and runs the
 first passing entry's transformed bytecode as a plain function over the
 original function's globals, defaults and closure: the same bytecode dynamo
-runs after its guards pass. Any call that no entry's guards accept, or that
-passes keyword arguments or a different argument count, goes through
+runs after its guards pass. Any call that no entry's guards accept, or whose
+arguments do not bind to the function's parameters, goes through
 ``torch.compile`` unchanged (it may compile a new entry); the entry list is
-rebuilt after each such call. A direct call also counts the calls where a
-later entry's guards pass too (dynamo runs its most recently used entry there,
-this module the first in its list).
+rebuilt after each such call. Entries are kept most recently run first, as
+dynamo keeps them, so the steady state checks one entry's guards a call.
 
 Only the labels in ``ALLOWED`` (audited decode-step helpers) can be decorated.
 A site whose entries call more than one graph or resume after a graph break,
@@ -25,6 +24,7 @@ The ``check`` modes run every call through torch.compile and compare entries
 """
 
 import functools
+import inspect
 import types
 from typing import Any
 
@@ -33,9 +33,10 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Label -> [direct calls, dynamo calls, direct calls where several entries
-# passed, check-mode calls compared, check-mode calls whose entry differed from
-# the one dynamo ran].
+# Label -> [direct calls, dynamo calls, check-mode calls where several entries'
+# guards passed, check-mode calls compared, check-mode calls whose entry
+# differed from the one dynamo ran, check-mode calls where the planted control
+# (the most recent entry, no guard check) differed from it].
 STATS: dict[str, list[int]] = {}
 # The decode step's audited call sites: graph-break-free torch.compile'd helpers
 # called on the step thread under no_grad (``site`` refuses any other label).
@@ -55,8 +56,8 @@ ALLOWED = frozenset(
         "glue_assemble",
     }
 )
-_MODES = ("1", "check", "checkfault")
-_LOG_EVERY = 200_000
+_MODES = ("1", "check")
+_LOG_EVERY = 20_000
 
 
 def _mode() -> str:
@@ -71,9 +72,10 @@ def site(label: str, *, mode: str | None = None):
 
     ``1``: direct calls. ``check``: every call runs through torch.compile and
     the entry this module would have run is compared with the one dynamo ran
-    (dynamo moves the entry it runs to the front of its cache list).
-    ``checkfault``: as ``check`` with this module's choice made without the
-    guard check, so a real step mix shows mismatches."""
+    (dynamo moves the entry it runs to the front of its cache list); on the
+    same calls the planted control, the most recently run entry taken with no
+    guard check, is compared too and has to differ whenever the step mix
+    switches entries."""
 
     def deco(compiled):
         m = _mode() if mode is None else mode
@@ -88,15 +90,23 @@ def site(label: str, *, mode: str | None = None):
         from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
 
         code = impl.__code__
-        names = code.co_varnames[: code.co_argcount]
-        nargs = len(names)
-        checking = m in ("check", "checkfault")
-        guarded = m not in ("fault", "checkfault")
+        if code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+            raise ValueError(f"direct dispatch: {label!r} takes *args or **kwargs")
+        pos = code.co_varnames[: code.co_argcount]
+        kwonly = code.co_varnames[
+            code.co_argcount : code.co_argcount + code.co_kwonlyargcount
+        ]
+        defaults = impl.__defaults__ or ()
+        first_default = len(pos) - len(defaults)
+        kwdefaults = impl.__kwdefaults__ or {}
+        simple = not kwonly
+        checking = m == "check"
+        guarded = m != "fault"
         # (guard manager, transformed bytecode as a function, its code) per
-        # cache entry, in dynamo's order at the last refresh.
+        # cache entry, most recently run first (dynamo's order).
         entries: list[tuple[Any, types.FunctionType, types.CodeType]] = []
         refused: list[str] = []
-        stats = STATS.setdefault(label, [0, 0, 0, 0, 0])
+        stats = STATS.setdefault(label, [0, 0, 0, 0, 0, 0])
 
         def refresh() -> None:
             ents = _debug_get_cache_entry_list(code)
@@ -124,6 +134,34 @@ def site(label: str, *, mode: str | None = None):
                 )
                 for e in ents
             ]
+            for _, fn, _ in entries:
+                fn.__kwdefaults__ = impl.__kwdefaults__
+
+        def bind(args, kwargs):
+            """The frame's arguments by name, as dynamo's guards read them, or
+            None when the call does not bind."""
+            n = len(args)
+            if simple and not kwargs and n == len(pos):
+                return dict(zip(pos, args))
+            if n > len(pos):
+                return None
+            frame = dict(zip(pos, args))
+            for k, v in kwargs.items():
+                if k in frame or (k not in pos and k not in kwonly):
+                    return None
+                frame[k] = v
+            for i in range(n, len(pos)):
+                name = pos[i]
+                if name not in frame:
+                    if i < first_default:
+                        return None
+                    frame[name] = defaults[i - first_default]
+            for name in kwonly:
+                if name not in frame:
+                    if name not in kwdefaults:
+                        return None
+                    frame[name] = kwdefaults[name]
+            return frame
 
         def choose(frame):
             """Index of the entry this module runs for the arguments, or -1."""
@@ -136,27 +174,33 @@ def site(label: str, *, mode: str | None = None):
 
         @functools.wraps(compiled)
         def call(*args, **kwargs):
-            if entries and not kwargs and len(args) == nargs:
-                frame = dict(zip(names, args))
+            frame = bind(args, kwargs) if entries else None
+            if frame is not None:
                 k = choose(frame)
                 if checking:
                     want = entries[k][2] if k >= 0 else None
-                    out = compiled(*args)
+                    planted = entries[0][2]
+                    if k >= 0 and any(e[0].check(frame) for e in entries[k + 1 :]):
+                        stats[2] += 1
+                    out = compiled(*args, **kwargs)
                     ran = _debug_get_cache_entry_list(code)
                     stats[3] += 1
                     if want is not None and ran and ran[0].code is not want:
                         stats[4] += 1
+                    if ran and ran[0].code is not planted:
+                        stats[5] += 1
                     refresh()
                     if stats[3] % _LOG_EVERY == 0:
                         _log(label, stats, len(entries))
                     return out
                 if k >= 0:
                     stats[0] += 1
-                    if guarded and any(e[0].check(frame) for e in entries[k + 1 :]):
-                        stats[2] += 1
+                    if k:
+                        # Most recently run first, as dynamo orders its entries.
+                        entries.insert(0, entries.pop(k))
                     if stats[0] % _LOG_EVERY == 0:
                         _log(label, stats, len(entries))
-                    return entries[k][1](*args)
+                    return entries[0][1](*args, **kwargs)
             stats[1] += 1
             out = compiled(*args, **kwargs)
             if not refused:
@@ -181,12 +225,13 @@ def report() -> None:
 def _log(label: str, stats: list[int], n_entries: int) -> None:
     logger.info(
         "q38 DIRECT DISPATCH site=%s direct=%d dynamo=%d several_passed=%d "
-        "checked=%d mismatched=%d entries=%d",
+        "checked=%d mismatched=%d planted_mismatched=%d entries=%d",
         label,
         stats[0],
         stats[1],
         stats[2],
         stats[3],
         stats[4],
+        stats[5],
         n_entries,
     )

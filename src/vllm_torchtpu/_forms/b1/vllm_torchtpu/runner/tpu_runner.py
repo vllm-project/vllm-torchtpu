@@ -152,7 +152,7 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
-from vllm_torchtpu.runner import aot_timing, host_phases
+from vllm_torchtpu.runner import aot_timing, direct_dispatch, host_phases
 from vllm_torchtpu.runner import gc_worker  # q38 SV-KVGC WORKER-GC (VLLM_TPU_GC_WORKER, default off)
 from vllm_torchtpu.runner import hostdiet  # q38 SV-HOSTDIET (VLLM_TPU_HD_*, default off)
 from vllm_torchtpu.runner.ple_prefetch import PLEHostPrefetch
@@ -440,7 +440,11 @@ def _verify_fused_impl(
 # Strip any dynamic-dim marks a caller's tensor carries (see eagle3).
 _verify_fused_compiled = _static_shape_args(_tpu_compile(_verify_fused_impl))
 _verify_candidates_compiled = aot_timing.timed("verify_candidates")(
-    _static_shape_args(_tpu_compile(vocab_shard_verify.verify_candidates_impl))
+    _static_shape_args(
+        direct_dispatch.site("verify_candidates")(
+            _tpu_compile(vocab_shard_verify.verify_candidates_impl)
+        )
+    )
 )
 _check_candidates_compiled = _static_shape_args(
     _tpu_compile(vocab_shard_verify.check_candidates_impl)
@@ -10055,6 +10059,7 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @aot_timing.timed("compute_selected_candidates")
+    @direct_dispatch.site("compute_selected_candidates")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_candidates(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
@@ -10403,16 +10408,22 @@ def _glue_pre_identity_impl(
 # the tensor object, and the folds take positions (sub) and input_ids (pre); a
 # stamped tensor would lift a SymInt the TPU backend refuses (see eagle3).
 _glue_post_verify_compiled = aot_timing.timed("glue_post_verify")(
-    _static_shape_args(_tpu_compile(_glue_post_verify_impl))
+    _static_shape_args(
+        direct_dispatch.site("glue_post_verify")(_tpu_compile(_glue_post_verify_impl))
+    )
 )
 _glue_assemble_compiled = aot_timing.timed("glue_assemble")(
-    _static_shape_args(_tpu_compile(_glue_assemble_impl))
+    _static_shape_args(
+        direct_dispatch.site("glue_assemble")(_tpu_compile(_glue_assemble_impl))
+    )
 )
 _glue_pre_compiled = aot_timing.timed("glue_pre")(
-    _static_shape_args(_tpu_compile(_glue_pre_impl))
+    _static_shape_args(direct_dispatch.site("glue_pre")(_tpu_compile(_glue_pre_impl)))
 )
 _glue_pre_identity_compiled = aot_timing.timed("glue_pre_identity")(
-    _static_shape_args(_tpu_compile(_glue_pre_identity_impl))
+    _static_shape_args(
+        direct_dispatch.site("glue_pre_identity")(_tpu_compile(_glue_pre_identity_impl))
+    )
 )
 _glue_subtract_compiled = None  # built on first use (tpu_runner_async_output)
 _glue_subtract_rows_compiled = None  # built on first use (tpu_runner_async_output)
@@ -10623,7 +10634,11 @@ def _glue_subtract_rows_fn():
         )
 
         _glue_subtract_rows_compiled = aot_timing.timed("subtract_num_rejected_rows")(
-            _static_shape_args(_tpu_compile(subtract_num_rejected_rows))
+            _static_shape_args(
+                direct_dispatch.site("subtract_num_rejected_rows")(
+                    _tpu_compile(subtract_num_rejected_rows)
+                )
+            )
         )
     return _glue_subtract_rows_compiled
 

@@ -40,7 +40,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import aot_timing
+from vllm_torchtpu.runner import aot_timing, direct_dispatch
 
 logger = init_logger(__name__)
 
@@ -280,6 +280,7 @@ def _staged_walk_products(
 
 
 @aot_timing.timed("staged_walk_products")
+@direct_dispatch.site("staged_walk_products")
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,

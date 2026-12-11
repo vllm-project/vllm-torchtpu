@@ -36,7 +36,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.runner import aot_timing, greedy_top_tokens, host_phases
+from vllm_torchtpu.runner import aot_timing, direct_dispatch, greedy_top_tokens, host_phases
 from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (default off)
 from vllm_torchtpu.runner import w0_ring as _w0_ring
 from vllm_torchtpu.spec_decode.utils import (
@@ -199,8 +199,10 @@ def _async_seed_inputs_impl(
 # _static_shape_args.
 _async_seed_inputs_compiled = aot_timing.timed("async_seed_inputs")(
     _static_shape_args(
-        torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
-            _async_seed_inputs_impl
+        direct_dispatch.site("async_seed_inputs")(
+            torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
+                _async_seed_inputs_impl
+            )
         )
     )
 )
@@ -1465,6 +1467,7 @@ class Eagle3Proposer:
 
     @aot_timing.timed("draft_propose_token")
     @_static_shape_args
+    @direct_dispatch.site("draft_propose_token")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one torch.compile region
@@ -1551,6 +1554,7 @@ class Eagle3Proposer:
 
     @aot_timing.timed("draft_gather_positions")
     @_static_shape_args
+    @direct_dispatch.site("draft_gather_positions")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_gather_positions(
         self, positions: torch.Tensor, indices: torch.Tensor

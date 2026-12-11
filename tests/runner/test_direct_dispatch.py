@@ -80,7 +80,7 @@ def test_dtype_change_at_same_shape_goes_through_dynamo():
     direct(x)
     direct(x)
     y = direct(torch.arange(8, dtype=torch.int64))
-    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0]
+    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0, 0]
     assert y.dtype == torch.int64 and torch.equal(y, torch.arange(8) * SCALE)
 
 
@@ -103,7 +103,7 @@ def test_guarded_global_change_is_refused(monkeypatch):
     assert torch.equal(direct(x), x * 2)
     monkeypatch.setattr(__import__(__name__), "SCALE", 5)
     assert torch.equal(direct(x), x * 5)
-    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0]
+    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0, 0]
 
 
 def test_planted_unguarded_dispatch_runs_the_stale_graph(monkeypatch):
@@ -139,12 +139,31 @@ def test_module_method_reads_parameters_at_call_time():
     assert direct_dispatch.STATS["draft_propose_token"][0] == 2
 
 
-def test_keyword_arguments_go_through_dynamo():
+def _mixed(a, b, scale=2, *, shift, bias=1):
+    return a * scale + b + shift + bias
+
+
+def test_keyword_only_and_default_arguments_bind():
+    direct = direct_dispatch.site("fused_step_inputs", mode="1")(_compiled(_mixed))
+    a, b = torch.ones(4), torch.arange(4.0)
+    want = a * 2 + b + 5 + 1
+    assert torch.equal(direct(a, b, shift=5), want)
+    assert torch.equal(direct(a, b, shift=5), want)
+    assert torch.equal(direct(a, b=b, shift=5), want)
+    assert torch.equal(direct(a, b, 2, shift=5, bias=1), want)
+    assert direct_dispatch.STATS["fused_step_inputs"][:2] == [3, 1]
+    # A different value for a Python int argument the graph read: guards refuse.
+    assert torch.equal(direct(a, b, shift=7), a * 2 + b + 7 + 1)
+    assert direct_dispatch.STATS["fused_step_inputs"][1] == 2
+
+
+def test_unbindable_call_goes_through_torch_compile():
     direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
     x = torch.ones(8)
     direct(x)
-    direct(x=x)
-    assert direct_dispatch.STATS["glue_pre"] == [0, 2, 0, 0, 0]
+    with pytest.raises(TypeError):
+        direct(x, y=x)
+    assert direct_dispatch.STATS["glue_pre"][0] == 0
 
 
 def _alternate(direct, rounds):
@@ -159,18 +178,19 @@ def test_check_mode_agrees_with_dynamo():
     direct = direct_dispatch.site("glue_assemble", mode="check")(_compiled(_step))
     outs = _alternate(direct, 6)
     stats = direct_dispatch.STATS["glue_assemble"]
-    assert stats[3] > 10 and stats[4] == 0 and stats[0] == 0
+    assert stats[3] > 10 and stats[4] == 0 and stats[0] == 0 and stats[2] == 0
     torch._dynamo.reset()
     plain = _alternate(_compiled(_step), 6)
     assert all(torch.equal(a, b) for a, b in zip(outs, plain))
 
 
-def test_planted_checkfault_reports_mismatches():
-    """Positive control for check mode: choosing entries without the guard
-    check shows up as mismatches against dynamo on the same step mix."""
-    direct = direct_dispatch.site("glue_assemble", mode="checkfault")(_compiled(_step))
+def test_check_mode_planted_control_fires():
+    """The planted control (the most recent entry, no guard check) differs from
+    dynamo's entry at every switch of shapes, on the same calls."""
+    direct = direct_dispatch.site("glue_assemble", mode="check")(_compiled(_step))
     _alternate(direct, 6)
-    assert direct_dispatch.STATS["glue_assemble"][4] > 0
+    stats = direct_dispatch.STATS["glue_assemble"]
+    assert stats[5] >= 4 and stats[4] == 0
 
 
 def test_direct_mode_alternating_shapes():
