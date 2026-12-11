@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import torch
 from einops import rearrange
 from jax.sharding import PartitionSpec
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
@@ -525,7 +525,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
-        # TODO(kyuyeunk): Add support for performant bf16 conv state.
+        # TODO: Add support for performant bf16 conv state.
         if conv_state_dtype != torch.float32:
             logger.info(
                 "Overriding conv_state_dtype=%s to fp32 due to performance "

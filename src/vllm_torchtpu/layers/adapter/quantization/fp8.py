@@ -853,7 +853,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
           overlap the compute;
         - fp8 all-gather quantizes the activations before the gather, which
           is only ours to do if we are the one issuing it;
-        - the fused EP kernel does the exchange inside its own program.
+        - the fused EP kernel, or the routing MoE kernel, does the exchange
+          inside its own program.
 
         The fused half asks `fused_moe_ep_supported` about this method, not
         `envs.USE_MOE_FUSED_EP_KERNEL`: the env var only says the operator
@@ -864,11 +865,13 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         a weight or routing layout the kernel cannot serve.
         """
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+        from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 
         return (
             enable_pipelined_collective_and_compute()
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
+            or routing_moe_supported(self)
             or envs.TPU_MOE_FP8_ALL_GATHER
         )
 
@@ -1159,6 +1162,16 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # 'score_bias'`. Passing the operand at the call site is not
             # sufficient on its own; it has to exist.
             register_score_bias_buffer(layer)
+        from vllm_torchtpu.layers.adapter.routing_moe import (
+            ROUTING_MOE_OP_ATTR,
+            prebuild_routing_moe,
+        )
+
+        setattr(
+            self,
+            ROUTING_MOE_OP_ATTR,
+            prebuild_routing_moe(layer, activation=activation_str),
+        )
 
     def apply_monolithic(
         self,
@@ -1219,7 +1232,24 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 layer.w2_weight_scale_inv,
                 router_logits,
                 score_bias_operand(layer),
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
+        from vllm_torchtpu.layers.adapter.routing_moe import (
+            routing_moe,
+            routing_moe_supported,
+        )
+
+        if routing_moe_supported(self):
+            # The shared router picks the experts; the op takes this rank's
+            # tokens and returns this rank's tokens.
+            topk_weights, topk_ids = moe_routing.route(
+                layer,
+                x,
+                router_logits,
+                input_ids,
+                topk_weights_float32=self._tpu_topk_weights_float32,
+            )
+            return routing_moe(self, layer, x, topk_weights, topk_ids)
         from vllm_torchtpu.layers.adapter.moe_tp_decode import (
             moe_tp_decode_forward,
             moe_tp_decode_supported,
@@ -1250,6 +1280,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 topk_ids,
                 topk_weights,
                 is_local_tensor=owns_collectives,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
 
         # Step 2: EP global->local remap happens inside fused_moe_gmm via an
@@ -1270,26 +1301,19 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             "activation": activation_str,
         }
         if owns_collectives:
-            return pipelined_fused_moe_gmm(**kwargs)
-
-        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
-            fused_moe_decode,
-            fused_moe_decode_supported,
-        )
-
-        if fused_moe_decode_supported(self):
-            # Armed layer: the runner no longer runs the shared expert or the
-            # all-reduce, so this returns the reduced shared + routed sum.
-            return fused_moe_decode(self, layer, x, topk_weights, topk_ids)
+            return pipelined_fused_moe_gmm(
+                **kwargs,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
 
         return fused_moe_gmm(**kwargs)
 
 
 def moe_owns_collectives() -> bool:
     """Whether the FP8 MoE takes its collectives from vLLM (the pipelined
-    collective-and-compute path, or the FP8 all-gather). apply_monolithic then
-    returns pipelined_fused_moe_gmm before the fused MoE decode branch, so the
-    decode kernel must not arm such a layer."""
+    collective-and-compute path, or the FP8 all-gather). Layers taking vLLM's
+    collectives stay on pipelined_fused_moe_gmm, so fused_moe_decode stands
+    down on them."""
     return enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
 
 
@@ -1693,14 +1717,20 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         weight = fresh_buffer(weight)
         weight_scale = fresh_buffer(weight_scale)
 
-        replace_parameter(
-            layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
-        )
+        # Rebind rather than replace_parameter, which copies a new tensor that
+        # fits into the parameter's existing storage: a weight quantized from a
+        # BF16 checkpoint would keep the BF16-sized buffer, and a reshaped
+        # tensor would be left in the old buffer, undoing fresh_buffer above.
+        layer.weight.data = weight
         if not keep_vllm_layout:
             setattr(layer, WEIGHT_FLIPPED_ATTR, True)
         if hasattr(layer, "weight_scale_inv"):
             delattr(layer, "weight_scale_inv")
-        replace_parameter(layer, "weight_scale", weight_scale)
+        if self.quant_config.is_checkpoint_fp8_serialized:
+            # Registered by create_weights.
+            layer.weight_scale.data = weight_scale
+        else:
+            replace_parameter(layer, "weight_scale", weight_scale)
         # Derive weight_block_size explicitly from weight_scale layout when
         # requant_block_size is unspecified.
         # Setting (1, weight.shape[1]) vs (weight.shape[0], 1) guarantees downstream

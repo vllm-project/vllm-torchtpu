@@ -1290,9 +1290,10 @@ def test_evaluate_aborts_queued_trials_immediately_on_first_fatal_error(make_gat
 
 
 def test_evaluate_caps_in_flight_requests_at_concurrency(make_gateway):
+    cap = 2
     in_flight = 0
     max_in_flight = 0
-    both_running = threading.Event()
+    over_cap = threading.Event()
     lock = threading.Lock()
 
     def reply(_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1300,11 +1301,15 @@ def test_evaluate_caps_in_flight_requests_at_concurrency(make_gateway):
         with lock:
             in_flight += 1
             max_in_flight = max(max_in_flight, in_flight)
-            if in_flight == 2:
-                both_running.set()
-        both_running.wait(timeout=0.1)
-        with lock:
-            in_flight -= 1
+            if in_flight > cap:
+                over_cap.set()
+        try:
+            # Hold every request so a third concurrent request always overlaps
+            # with the first two if evaluate() ignores concurrency.
+            over_cap.wait(timeout=0.2)
+        finally:
+            with lock:
+                in_flight -= 1
         return chat_completion('"ok"')
 
     gateway = make_gateway("", ["any-model"], chat_reply=reply)
@@ -1316,12 +1321,12 @@ def test_evaluate_caps_in_flight_requests_at_concurrency(make_gateway):
     )
 
     trials = eval_json_schema.evaluate(
-        gateway.url, "any-model", [case], api_key=None, concurrency=2
+        gateway.url, "any-model", [case], api_key=None, concurrency=cap
     )
 
     assert len(trials) == 6
     assert all(t.error is None for t in trials)
-    assert max_in_flight <= 2
+    assert max_in_flight == cap
 
 
 @pytest.mark.parametrize("bad_concurrency", [0, -1, True])

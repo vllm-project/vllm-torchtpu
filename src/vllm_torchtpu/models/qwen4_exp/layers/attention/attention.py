@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 from torch import nn
@@ -26,6 +26,11 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.rotary_embedding import get_rope
 
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
+    batched_rpa_attention,
+    load_batched_rpa_op,
+)
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
     AttentionPlan,
@@ -44,6 +49,13 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 
+class _BatchedRPAAttnMetadata(Protocol):
+    seq_lens: torch.Tensor
+    block_tables: torch.Tensor
+    query_start_loc: torch.Tensor
+    request_distribution: torch.Tensor
+
+
 class Qwen4ExpAttention(nn.Module):
     """Gated QK-norm attention with optional QSA sparse core."""
 
@@ -55,6 +67,9 @@ class Qwen4ExpAttention(nn.Module):
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        reduce_results: bool = True,
+        attn_batched_rpa: bool = False,
+        core_attn: CoreAttn | None = None,
     ) -> None:
         super().__init__()
         self.num_heads, self.num_kv_heads = _tp_head_counts(config)
@@ -79,6 +94,7 @@ class Qwen4ExpAttention(nn.Module):
             config.num_attention_heads * self.head_dim,
             config.hidden_size,
             bias=False,
+            reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
@@ -108,8 +124,23 @@ class Qwen4ExpAttention(nn.Module):
             sparse=model_config.max_model_len > self.dense_max_model_len,
             model_config=model_config,
             cache_config=cache_config,
+            batched_rpa=attn_batched_rpa,
         )
-        self.plan = AttentionPlan.resolve(self.desc)
+        self.plan = AttentionPlan.resolve(self.desc, core_attn=core_attn)
+        if self.plan.core_attn is CoreAttn.BATCHED_RPA:
+            # Register the tokamax custom op outside torch.compile tracing.
+            load_batched_rpa_op()
+        if attn_batched_rpa and self.plan.core_attn is not CoreAttn.BATCHED_RPA:
+            init_logger(__name__).warning_once(
+                "additional_config['tpu_attn_batched_rpa']=True fell back to "
+                "core_attn=%s (sparse=%s, kv_layout=%s, kv_cache_dtype=%s, "
+                "head_dim=%s).",
+                self.plan.core_attn,
+                self.desc.sparse,
+                self.desc.kv_layout,
+                self.desc.kv_cache_dtype,
+                self.desc.head_dim,
+            )
 
         # Attribute name "indexer" matches HF checkpoint paths self_attn.indexer.*
         self.indexer: Qwen4ExpQSA | None = (
@@ -167,6 +198,45 @@ class Qwen4ExpAttention(nn.Module):
             case QKVProj.FUSED:
                 raise NotImplementedError("QKVProj.FUSED is wired in a follow-up PR.")
 
+    def _run_rpa_v3(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        out = self.attn(
+            q.reshape(-1, self.q_size),
+            k.reshape(-1, self.kv_size),
+            v.reshape(-1, self.kv_size),
+        )
+        return out.view(-1, self.num_heads, self.head_dim)
+
+    def _run_batched_rpa(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        kv_cache = self.attn.kv_cache
+        if kv_cache.numel() == 0:
+            return torch.zeros_like(q)
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        metadata = cast("_BatchedRPAAttnMetadata", attn_metadata[self.attn.layer_name])
+        k_scale: float | None = None
+        v_scale: float | None = None
+        if kv_cache.dtype != k.dtype:
+            # Upstream vLLM stores static KV scales on private float attrs.
+            k_scale = float(cast("float", self.attn._k_scale_float))  # noqa: SLF001
+            v_scale = float(cast("float", self.attn._v_scale_float))  # noqa: SLF001
+        return batched_rpa_attention(
+            q=q,
+            k=k,
+            v=v,
+            kv_cache=kv_cache,
+            seq_lens=metadata.seq_lens,
+            block_tables=metadata.block_tables,
+            query_start_loc=metadata.query_start_loc,
+            request_distribution=metadata.request_distribution,
+            sm_scale=self.scaling,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
     def _core_attn(
         self,
         positions: torch.Tensor,
@@ -178,16 +248,11 @@ class Qwen4ExpAttention(nn.Module):
             case CoreAttn.RPA_V3:
                 assert isinstance(kv, tuple)
                 k, v = kv
-                out = self.attn(
-                    q.reshape(-1, self.q_size),
-                    k.reshape(-1, self.kv_size),
-                    v.reshape(-1, self.kv_size),
-                )
-                return out.view(-1, self.num_heads, self.head_dim)
+                return self._run_rpa_v3(q, k, v)
             case CoreAttn.BATCHED_RPA:
-                raise NotImplementedError(
-                    "CoreAttn.BATCHED_RPA is wired in a follow-up PR."
-                )
+                assert isinstance(kv, tuple)
+                k, v = kv
+                return self._run_batched_rpa(q, k, v)
             case CoreAttn.QSA:
                 assert self.indexer is not None
                 main_pool = self.attn.kv_cache

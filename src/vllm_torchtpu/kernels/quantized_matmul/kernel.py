@@ -42,7 +42,7 @@ def quantize_array(
     dtype_info = jnp.finfo(quant_dtype) if is_float else jnp.iinfo(quant_dtype)
     dtype_max = float(dtype_info.max)
 
-    # TODO(kyuyeunk): Investigate performance gain from non xlu transpose.
+    # TODO: Investigate performance gain from non xlu transpose.
     scale = jnp.transpose(x_abs_max / dtype_max)
     return (x / scale).astype(quant_dtype), scale.astype(jnp.float32)
 
@@ -54,12 +54,12 @@ def get_vmem_limit(
     batch_block_size: int,
     out_block_size: int,
     in_block_size: int,
-    x_dtype: jnp.dtype,
-    x_q_dtype: jnp.dtype,
-    w_q_dtype: jnp.dtype,
-    scale_dtype: jnp.dtype,
-    out_dtype: jnp.dtype,
-    acc_dtype: jnp.dtype,
+    x_dtype: jax.typing.DTypeLike,
+    x_q_dtype: jax.typing.DTypeLike,
+    w_q_dtype: jax.typing.DTypeLike,
+    scale_dtype: jax.typing.DTypeLike,
+    out_dtype: jax.typing.DTypeLike,
+    acc_dtype: jax.typing.DTypeLike,
     save_acc: bool,
     save_x_q: bool,
     upper_limit_bytes: int,
@@ -221,7 +221,7 @@ def matmul_kernel(
         if is_last_step:
             acc *= w_scale_ref[...]
             if quantize_activation:
-                # TODO(kyuyeunk): Investigate caching broadcast.
+                # TODO: Investigate caching broadcast.
                 acc *= x_scale_tmp
             out_ref[...] = acc.astype(x_ref_dtype)
         else:

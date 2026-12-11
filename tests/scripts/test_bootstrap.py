@@ -19,6 +19,7 @@ import contextlib
 import http.client
 import http.server
 import importlib
+import inspect
 import io
 import json
 import os
@@ -41,7 +42,45 @@ import yaml  # pyrefly: ignore[missing-import]
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = _REPO_ROOT / ".buildkite" / "scripts"
 
-_FAKE_AGENT_BODY = """
+
+def _agent_dry_run(text: str) -> str:
+    """What `buildkite-agent pipeline upload --dry-run --format json` prints for
+    the pipeline YAML `text`: the file without its `x-` keys, with each plugin
+    named by its full source (`tests#v1.0.0` is
+    `github.com/buildkite-plugins/tests-buildkite-plugin#v1.0.0`).
+
+    The fake `buildkite-agent` script below starts with this function's
+    source, so both fakes print the same.
+    """
+
+    def full_source(name: str) -> str:
+        if "/" in name:
+            return name
+        plugin, sep, version = name.partition("#")
+        return f"github.com/buildkite-plugins/{plugin}-buildkite-plugin{sep}{version}"
+
+    def rename_plugins(steps: list[object]) -> None:
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            rename_plugins(step.get("steps") or [])
+            if isinstance(step.get("plugins"), list):
+                step["plugins"] = [
+                    {full_source(k): v for k, v in p.items()}
+                    if isinstance(p, dict)
+                    else p
+                    for p in step["plugins"]
+                ]
+
+    doc = yaml.safe_load(text) or {}
+    doc = {k: v for k, v in doc.items() if not k.startswith("x-")}
+    rename_plugins(doc.get("steps") or [])
+    return json.dumps(doc)
+
+
+_FAKE_AGENT_BODY = (
+    inspect.getsource(_agent_dry_run)
+    + """
 import json
 import os
 import pathlib
@@ -53,6 +92,22 @@ args = sys.argv[1:]
 if args[:2] == ["meta-data", "set"]:
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"meta": [args[2], args[3]]}) + "\\n")
+elif args[:2] == ["meta-data", "get"]:
+    entries = (
+        [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        if log_path.exists()
+        else []
+    )
+    values = {e["meta"][0]: e["meta"][1] for e in entries if "meta" in e}
+    if args[2] in values:
+        sys.stdout.write(values[args[2]])
+    elif "--default" in args:
+        sys.stdout.write(args[args.index("--default") + 1])
+    else:
+        sys.exit(100)
 elif args[:2] == ["meta-data", "exists"]:
     entries = (
         [
@@ -73,14 +128,13 @@ elif args[:2] == ["pipeline", "upload"]:
         if "TEST_DRY_RUN_RAW" in os.environ:
             sys.stdout.write(os.environ["TEST_DRY_RUN_RAW"])
             sys.exit(0)
-        doc = yaml.safe_load(content) or {}
-        clean = {k: v for k, v in doc.items() if not k.startswith("x-")}
-        json.dump(clean, sys.stdout)
+        sys.stdout.write(_agent_dry_run(content))
     else:
         print("agent: pipeline upload", flush=True)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"args": args[2:], "content": content}) + "\\n")
 """
+)
 
 
 def _install_upload_stubs(bin_dir: pathlib.Path) -> None:
@@ -134,6 +188,8 @@ class _RunRecorder:
         self.mq_marker = mq_marker
         self.fail_git_prefixes = fail_git_prefixes
         self.meta: list[tuple[str, str]] = []
+        # Meta-data an earlier stage of the same build set.
+        self.inherited_meta: list[tuple[str, str]] = []
         self.annotations: list[tuple[str, str, str]] = []
         self.uploads: list[tuple[str, str, dict[str, str]]] = []
         self.git_calls: list[tuple[str, ...]] = []
@@ -174,18 +230,23 @@ class _RunRecorder:
         env_map = env or {}
         if args[:2] == ("meta-data", "set"):
             self.meta.append((args[2], args[3]))
+        elif args[:2] == ("meta-data", "get"):
+            # Meta-data is build-wide: a later stage reads what earlier ones set.
+            values = dict([*self.inherited_meta, *self.meta])
+            default = args[4] if args[3:4] == ("--default",) else None
+            value = values.get(args[2], default)
+            if value is None:
+                return subprocess.CompletedProcess(args, 100, stdout="")
+            return subprocess.CompletedProcess(args, 0, stdout=value)
         elif args[:2] == ("meta-data", "exists"):
-            exists = any(k == args[2] for k, _ in self.meta)
+            exists = any(k == args[2] for k, _ in [*self.inherited_meta, *self.meta])
             return subprocess.CompletedProcess(args, 0 if exists else 100, stdout="")
         elif args[:1] == ("annotate",):
             # args: ("annotate", "--style", <style>, "--context", <ctx>, <note>)
             self.annotations.append((args[2], args[4], args[5]))
         elif args[:2] == ("pipeline", "upload") and input_text is not None:
             if "--dry-run" in args:
-                doc = yaml.safe_load(_expand_env(input_text, env_map)) or {}
-                out = json.dumps(
-                    {k: v for k, v in doc.items() if not k.startswith("x-")}
-                )
+                out = _agent_dry_run(_expand_env(input_text, env_map))
                 return subprocess.CompletedProcess(args, 0, stdout=out)
             rendered = (
                 input_text
@@ -254,6 +315,7 @@ class TestBootstrapUnits(unittest.TestCase):
         had_bp = "bootstrap" in sys.modules
         had_cap = "cap_pr_tpu_concurrency" in sys.modules
         had_gens = "tpu_generations" in sys.modules
+        had_select = "select_pr_tests" in sys.modules
         with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
             cls.bp = importlib.import_module("bootstrap")
         cls.pinned = cls.bp.parse_pinned_vllm_commit(
@@ -267,6 +329,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 sys.modules.pop("cap_pr_tpu_concurrency", None)
             if not had_gens:
                 sys.modules.pop("tpu_generations", None)
+            if not had_select:
+                sys.modules.pop("select_pr_tests", None)
 
         cls.addClassCleanup(_cleanup_modules)
 
@@ -310,8 +374,18 @@ class TestBootstrapUnits(unittest.TestCase):
         return rec
 
     def _run_next_stage(
-        self, prev: _RunRecorder, *, expected_key: str = "upload_stage_1"
+        self,
+        prev: _RunRecorder,
+        *,
+        expected_key: str = "upload_stage_1",
+        extra_env: Mapping[str, str] | None = None,
     ) -> _RunRecorder:
+        """Run the next stage's uploader as Buildkite would: a new job with
+        the step's env that sees the meta-data the earlier stages set.
+
+        `extra_env` stands for variables set on the build or pipeline, which
+        the uploader job also gets.
+        """
         bp = self.bp
         self.assertEqual(prev.uploads[0][0], "upload_stages")
         uploader = json.loads(prev.uploads[0][1])
@@ -331,8 +405,12 @@ class TestBootstrapUnits(unittest.TestCase):
         prefix = "python3 .buildkite/scripts/bootstrap.py upload-stages "
         self.assertTrue(step["command"].startswith(prefix))
         raw_args = step["command"].removeprefix(prefix).split()
+        fail_fast = raw_args[:1] == ["--fail-fast"]
+        if fail_fast:
+            raw_args = raw_args[1:]
         stages = tuple(bp._split_labels(arg) for arg in raw_args)
         rec = _RunRecorder(bp)
+        rec.inherited_meta = [*prev.inherited_meta, *prev.meta]
         with (
             mock.patch.object(bp, "_agent", side_effect=rec.agent),
             mock.patch.object(
@@ -344,12 +422,49 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertEqual(
                 bp.upload_stages(
                     stages,
-                    {**step["env"], "BUILDKITE_STEP_KEY": step["key"]},
+                    {
+                        **(extra_env or {}),
+                        **step["env"],
+                        "BUILDKITE_STEP_KEY": step["key"],
+                    },
                     repo_root=_REPO_ROOT,
+                    fail_fast=fail_fast,
                 ),
                 0,
             )
         return rec
+
+    def _assert_fails_fast(
+        self, uploads: list[tuple[str, str, dict[str, str]]]
+    ) -> None:
+        """Every command step of these lane uploads is cancelled once the build
+        fails, and every `tests` plugin step runs `pytest -x`."""
+        bp = self.bp
+        for tag, content, _ in uploads:
+            steps = bp.tpu_generations.own_steps(json.loads(content)["steps"])
+            commands = [
+                s
+                for s in steps
+                if {"command", "commands", "plugins"} & s.keys()
+                and not s.get("allow_dependency_failure")
+            ]
+            self.assertTrue(commands, tag)
+            for step in commands:
+                where = (tag, step.get("label"))
+                self.assertIs(step.get("cancel_on_build_failing"), True, where)
+                for plugin in step.get("plugins") or []:
+                    for name, config in plugin.items():
+                        if name.partition("#")[0] == bp._TESTS_PLUGIN_SOURCE:
+                            self.assertRegex(config["test-cmd"], r"^pytest -x ", where)
+
+    def _assert_no_fail_fast(
+        self, uploads: list[tuple[str, str, dict[str, str]]]
+    ) -> None:
+        """No step of these uploads stops early when the build fails."""
+        for tag, content, _ in uploads:
+            self.assertNotIn("--fail-fast", content, tag)
+            self.assertNotIn("pytest -x ", content, tag)
+            self.assertNotIn("cancel_on_build_failing", content, tag)
 
     def test_build_context_properties_and_priorities(self) -> None:
         bp = self.bp
@@ -844,6 +959,63 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(rendered, 'priority: 12\nif: \'"1" == "1"\'\n')
 
+    def test_add_fail_fast(self) -> None:
+        bp = self.bp
+        tests_plugin = f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0"
+        kube_plugin = "github.com/buildkite-plugins/kubernetes-buildkite-plugin"
+        steps: list[Any] = [
+            {
+                "group": "g",
+                "steps": [
+                    {"key": "lint", "command": "lint"},
+                    {
+                        "key": "unit",
+                        "command": "bktec run",
+                        "plugins": [
+                            {kube_plugin: {"podTemplate": "tpu-launcher"}},
+                            {tests_plugin: {"test-cmd": "pytest -sv -m x"}},
+                        ],
+                    },
+                ],
+            },
+            "wait",
+            {"block": "Release"},
+            {"key": "report", "command": "report", "allow_dependency_failure": True},
+        ]
+        bp._add_fail_fast(steps)
+        # Every command step is cancelled once the build fails, and a `tests`
+        # plugin's pytest stops at its first failure.
+        self.assertEqual(
+            steps[0]["steps"],
+            [
+                {"key": "lint", "command": "lint", "cancel_on_build_failing": True},
+                {
+                    "key": "unit",
+                    "command": "bktec run",
+                    "plugins": [
+                        {kube_plugin: {"podTemplate": "tpu-launcher"}},
+                        {tests_plugin: {"test-cmd": "pytest -x -sv -m x"}},
+                    ],
+                    "cancel_on_build_failing": True,
+                },
+            ],
+        )
+        # A group, a wait, a block, and a step meant to run after a failure are
+        # left as they were.
+        self.assertNotIn("cancel_on_build_failing", steps[0])
+        self.assertEqual(
+            steps[1:],
+            [
+                "wait",
+                {"block": "Release"},
+                {
+                    "key": "report",
+                    "command": "report",
+                    "allow_dependency_failure": True,
+                },
+            ],
+        )
+
     def test_pr_changed_files_deepens_until_merge_base(self) -> None:
         bp = self.bp
         ctx = bp.BuildContext.from_env(
@@ -893,7 +1065,9 @@ class TestBootstrapUnits(unittest.TestCase):
             [c[3] for c in calls if c[:3] == ("fetch", "origin", "main")],
             ["--depth=20", "--depth=200", "--depth=1000"],
         )
-        self.assertIn(("diff", "--name-only", "origin/main...headsha"), calls)
+        self.assertIn(
+            ("diff", "--name-only", "--no-renames", "origin/main...headsha"), calls
+        )
 
         # No merge-base at any depth: run the full build instead of diffing
         # only the (docs-only) head commit.
@@ -1540,9 +1714,34 @@ class TestBootstrapUnits(unittest.TestCase):
                 "with priority 6",
                 upload_cli.stdout,
             )
+            # `--fail-fast` makes the stage's steps stop once the build fails.
+            log_path.unlink()
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(_SCRIPTS_DIR / "bootstrap.py"),
+                    "upload-stages",
+                    "--fail-fast",
+                    "cpu",
+                ],
+                cwd=_REPO_ROOT,
+                env={**env, "JOB_PRIORITY": "6"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            events = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+            ]
+            (cpu_upload,) = [e for e in events if "args" in e]
+            self.assertIn("pytest -x -sv ", cpu_upload["content"])
+            self.assertIn('"cancel_on_build_failing": true', cpu_upload["content"])
             for bad_args, expected_err in (
                 (["upload-stages"], bp._USAGE),
                 (["upload-stages", ""], bp._USAGE),
+                (["upload-stages", "--fail-fast"], bp._USAGE),
+                (["upload-stages", "cpu", "--fail-fast"], bp._USAGE),
                 (
                     ["upload-stages", "bogus"],
                     "ERROR: lane file '.buildkite/pipeline_bogus.yml' not found",
@@ -1602,6 +1801,19 @@ class TestBootstrapUnits(unittest.TestCase):
                 ("JOB_PRIORITY", "6"),
                 ("WORKLOAD_PRIORITY", "pre-merge"),
                 ("VLLM_COMMIT_HASH", self.pinned),
+                (
+                    "diff-aware",
+                    json.dumps(
+                        {
+                            "files": 1,
+                            "full_build_file": "src/vllm_torchtpu/envs.py",
+                            "mode": "shadow",
+                            "rules": ["full build"],
+                            "skipped": [],
+                            "would_skip": [],
+                        }
+                    ),
+                ),
                 ("upload-stages:upload_stage_0:build_wheels", "1"),
                 ("upload-stages:upload_stage_0:cpu", "1"),
                 ("upload-stages:upload_stage_0:build", "1"),
@@ -1661,6 +1873,14 @@ class TestBootstrapUnits(unittest.TestCase):
         # Every TPU upload is in the author's group.
         for tag, content, _ in pr_stage1.uploads[1:]:
             self.assertIn("tpu-pr/alice@example.com", content, tag)
+        # A PR build's steps stop once the build fails, in both stages: the
+        # first stage's uploader passes it on to the second's.
+        self.assertIn(
+            "upload-stages --fail-fast tests,integration,verify", pr.uploads[0][1]
+        )
+        self._assert_fails_fast([*pr.uploads[1:], *pr_stage1.uploads])
+        for tag, content, _ in (pr.uploads[2], pr_stage1.uploads[-1]):
+            self.assertIn("pytest -x -sv ", content, tag)
 
         # Automatic retry after agent loss skips what meta-data records as
         # uploaded: lanes, and each generation of a per-generation lane, so a
@@ -1767,6 +1987,67 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/oncall@example.com", oncall_stage1.uploads[-1][1])
         for _, content, _ in (*oncall_full.uploads[1:], *oncall_stage1.uploads):
             self.assertNotIn('build.env("NIGHTLY")', content)
+        # A nightly-suite PR build needs every failure.
+        self._assert_no_fail_fast([*oncall_full.uploads, *oncall_stage1.uploads])
+
+    def test_wheel_smoke_test_runs_only_on_a_build_that_runs_tpu(self) -> None:
+        # The step is in stage 0, which every suite with the wheel lane uploads,
+        # and holds a TPU chip: its `if` keeps it off the builds that run no TPU.
+        def smoke_step(rec: _RunRecorder) -> dict[str, Any]:
+            (content,) = [c for tag, c, _ in rec.uploads if tag == "build_wheels"]
+            (group,) = yaml.safe_load(content)["steps"]
+            (step,) = [s for s in group["steps"] if s["key"] == "smoke_test_wheels"]
+            return step
+
+        pr = {"BUILDKITE_PULL_REQUEST": "42"}
+        post_merge = {
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_SOURCE": "webhook",
+            "BUILDKITE_MESSAGE": "fix: tweak (#99)",
+        }
+        for name, env, labels, runs_tpu in (
+            ("default", {}, (), True),
+            ("nightly", {"NIGHTLY": "1"}, (), True),
+            ("pr", {**pr, "BUILDKITE_BUILD_AUTHOR_EMAIL": "a@example.com"}, (), True),
+            ("/ci run", {"CI_RUN_TPU": "1"}, (), True),
+            ("post-merge", post_merge, (), True),
+            # pr+cpu-only.
+            (
+                "skip-tpu-ci",
+                {**pr, "BUILDKITE_PULL_REQUEST_LABELS": "ready,skip-tpu-ci"},
+                (),
+                False,
+            ),
+            ("skip-tpu-ci post-merge", post_merge, ("skip-tpu-ci",), False),
+            ("/ci precheck", {"CI_PRECHECK": "1", "CI_RUN_TPU": "1"}, (), False),
+            ("pr push after cutover", {**pr, "CI_PR_PUSH_CPU_ONLY": "1"}, (), False),
+            # CI_SUITE picks the suite whatever the build is: its TPU lanes go
+            # up, and the smoke test with them.
+            (
+                "skip-tpu-ci with CI_SUITE=default",
+                {
+                    **pr,
+                    "BUILDKITE_PULL_REQUEST_LABELS": "ready,skip-tpu-ci",
+                    "CI_SUITE": "default",
+                },
+                (),
+                True,
+            ),
+            (
+                "/ci precheck with CI_SUITE=full",
+                {"CI_PRECHECK": "1", "CI_RUN_TPU": "1", "CI_SUITE": "full"},
+                (),
+                True,
+            ),
+        ):
+            with self.subTest(build=name):
+                step = smoke_step(self._run_bootstrap(env, labels=labels))
+                self.assertEqual(step["if"], f'"{int(runs_tpu)}" == "1"')
+                # On a PR it is one of its author's TPU jobs, like a TPU lane's.
+                self.assertEqual(
+                    step.get("concurrency_group"),
+                    "tpu-pr/a@example.com" if name == "pr" else None,
+                )
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
@@ -1820,6 +2101,8 @@ class TestBootstrapUnits(unittest.TestCase):
             ["verify", *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
         )
         self.assertNotIn("NIGHTLY", main_pm.uploads[0][2])
+        # Post-merge builds show what broke main, so they need every failure.
+        self._assert_no_fail_fast(main_pm.uploads)
 
         # After cutover (CI_PR_PUSH_CPU_ONLY=1) a post-merge build doesn't look up
         # the merged PR's labels, so skip-tpu-ci no longer skips TPU.
@@ -2029,6 +2312,7 @@ class TestBootstrapUnits(unittest.TestCase):
                         "build",
                     ],
                 )
+                self._assert_no_fail_fast(vllm_canary.uploads)
 
         # [skip ci] and docs-only PRs exit 0 before uploading any pipeline steps.
         self.assertEqual(
@@ -2084,6 +2368,9 @@ class TestBootstrapUnits(unittest.TestCase):
             ["verify", *_PERF, *_INTEGRATION, *_TESTS],
         )
         self.assertIn("tpu-pr/alice@example.com", ci_run_stage1.uploads[-1][1])
+        # A /ci run build is a PR build, so it fails fast in both stages.
+        self.assertIn("upload-stages --fail-fast ", ci_run.uploads[0][1])
+        self._assert_fails_fast([*ci_run.uploads[1:], *ci_run_stage1.uploads])
 
         # CI_PRECHECK=1 runs pr+cpu-only even on [skip ci] / docs-only.
         pre = self._run_bootstrap(
@@ -2097,6 +2384,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(("JOB_PRIORITY", "6"), pre.meta)
         self.assertTrue(pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
         self.assertEqual([u[0] for u in pre.uploads], ["build_wheels", "cpu", "build"])
+        self._assert_fails_fast(pre.uploads)
 
         # Merge queue on main: priority 11 (post-merge), ignores PR labels and
         # CI_PR_PUSH_CPU_ONLY, diffs against BUILDKITE_MERGE_QUEUE_BASE_COMMIT, and
@@ -2119,7 +2407,7 @@ class TestBootstrapUnits(unittest.TestCase):
             [
                 ("fetch", "origin", "base111", "--depth=20", "--quiet"),
                 ("fetch", "origin", "deadbeef", "--depth=20", "--quiet"),
-                ("diff", "--name-only", "base111...deadbeef"),
+                ("diff", "--name-only", "--no-renames", "base111...deadbeef"),
             ],
         )
         self.assertIn(("JOB_PRIORITY", "11"), mq_main.meta)
@@ -2132,6 +2420,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         for _, content, _ in mq_main_stage1.uploads:
             self.assertNotIn("tpu-pr/", content)
+        self._assert_no_fail_fast([*mq_main.uploads, *mq_main_stage1.uploads])
 
         # Merge queue on releases/vX.Y.Z always runs pr+nightly-suite [NIGHTLY=1]
         # and does not query GitHub comments for /ci merge extras.
@@ -2172,7 +2461,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     "--quiet",
                 ),
                 ("fetch", "origin", "deadbeef", "--depth=20", "--quiet"),
-                ("diff", "--name-only", "origin/main...deadbeef"),
+                ("diff", "--name-only", "--no-renames", "origin/main...deadbeef"),
             ],
         )
         self.assertTrue(mq_pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
@@ -2311,9 +2600,308 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual(step["agents"], {"queue": "cpu"})
         self.assertNotIn("depends_on", step)
 
+    def test_diff_aware_skips_read_through_the_real_agent(self) -> None:
+        """`_diff_aware_skips` reads the record through the real `_agent`, which
+        must capture `meta-data get`'s stdout, or every skip is silently lost."""
+        bp = self.bp
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            _install_upload_stubs(bin_dir)
+            log_path = pathlib.Path(tmp) / "agent.log"
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "TEST_UPLOAD_LOG": str(log_path),
+            }
+            # No record yet: nothing is skipped.
+            self.assertEqual(bp._diff_aware_skips(env), {})
+            record = {"mode": "on", "skipped": ["unit_tests_general_pr"]}
+            log_path.write_text(
+                json.dumps({"meta": ["diff-aware", json.dumps(record)]}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                bp._diff_aware_skips(env),
+                {"unit_tests_general_pr": bp.select_pr_tests.SKIP_REASON},
+            )
+
+    def test_orchestration_diff_aware_selection(self) -> None:
+        bp = self.bp
+        script = "scripts/vllm/integration/run_qwen35_apc_correctness.sh"
+        pr_env = {
+            "BUILDKITE_PULL_REQUEST": "42",
+            "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+        }
+
+        def skipped_keys(rec: _RunRecorder) -> dict[str, set[str]]:
+            # Only diff-aware skips, under the key before the generation
+            # prefix; the pipeline's own skips (the Omni steps) are left out.
+            out: dict[str, set[str]] = {}
+            for tag, rendered, _ in rec.uploads:
+                lane = tag.split(":")[0]  # "tests:v7x" -> "tests"
+                if lane not in ("tests", "integration"):
+                    continue
+                keys = {
+                    re.sub(r"^v[0-9]+[a-z]*_", "", s["key"])
+                    for g in json.loads(rendered)["steps"]
+                    if isinstance(g, dict)
+                    for s in g.get("steps", [g])
+                    if isinstance(s, dict)
+                    and str(s.get("skip", "")).startswith("Diff-aware selection")
+                }
+                if keys:
+                    out[lane] = keys
+            return out
+
+        # Shadow (the default): records and annotates, skips nothing.
+        shadow = self._run_bootstrap(pr_env, files=[script])
+        record = json.loads(dict(shadow.meta)["diff-aware"])
+        self.assertEqual(record["mode"], "shadow")
+        self.assertEqual(record["skipped"], [])
+        self.assertNotIn("integration_qwen35_apc_correctness", record["would_skip"])
+        self.assertIn("unit_tests_general_pr", record["would_skip"])
+        self.assertIn(
+            ("info", "diff-aware"), [(a[0], a[1]) for a in shadow.annotations]
+        )
+        uploader = json.loads(shadow.uploads[0][1])["steps"][1]
+        self.assertNotIn("CI_DIFF_AWARE_SKIP", uploader["env"])
+        self.assertEqual(skipped_keys(self._run_next_stage(shadow)), {})
+        # Skips come only from this build's diff-aware record, never from the
+        # environment: not the bootstrap job's, nor a variable set on the build
+        # that the stage-2 uploader (which uploads the tests lane) inherits.
+        leaked = {"CI_DIFF_AWARE_SKIP": '{"unit_tests_general_pr": "r"}'}
+        from_env = self._run_bootstrap({**pr_env, **leaked}, files=[script])
+        stage2 = self._run_next_stage(from_env, extra_env=leaked)
+        self.assertIn("tests:v7x", [u[0] for u in stage2.uploads])
+        for rec in (from_env, stage2):
+            for _, content, _ in rec.uploads:
+                self.assertNotIn('"skip": "r"', content)
+
+        # on: the other selectable steps are skipped in the stage-2
+        # uploads, and the script's step runs.
+        on = self._run_bootstrap({**pr_env, "CI_DIFF_AWARE_MODE": "on"}, files=[script])
+        stage1 = self._run_next_stage(on)
+        skipped = skipped_keys(stage1)
+        self.assertIn("unit_tests_general_pr", skipped["tests"])
+        self.assertNotIn("integration_qwen35_apc_correctness", skipped["integration"])
+        self.assertIn(
+            "integration_k3_pruned75_apc_offload_correctness", skipped["integration"]
+        )
+        # Concurrency capping still applies, including to the steps that run
+        # (the integration lane, where the script's step is not skipped).
+        self.assertIn("tpu-pr/alice@example.com", stage1.uploads[2][1])
+        self.assertEqual(stage1.uploads[1][0], "integration:v7x")
+        self.assertIn("tpu-pr/alice@example.com", stage1.uploads[1][1])
+
+        # A shared source file needs the full build, whatever the mode.
+        full = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "on"},
+            files=[script, "src/vllm_torchtpu/envs.py"],
+        )
+        self.assertEqual(skipped_keys(self._run_next_stage(full)), {})
+        self.assertNotIn("diff-aware", [a[1] for a in full.annotations])
+
+        # Off, and builds outside the plain PR suite, never select.
+        off = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "off"}, files=[script]
+        )
+        self.assertNotIn("diff-aware", dict(off.meta))
+        # A value that is not a mode (a mistyped kill switch) is off, warned.
+        typo = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "false"}, files=[script]
+        )
+        self.assertNotIn("diff-aware", dict(typo.meta))
+        self.assertIn("CI_DIFF_AWARE_MODE='false' is not a mode", typo.stderr)
+        nightly_suite = self._run_bootstrap(
+            {
+                **pr_env,
+                "BUILDKITE_PULL_REQUEST_LABELS": "run-full-ci",
+                "CI_DIFF_AWARE_MODE": "on",
+            },
+            files=[script],
+        )
+        self.assertNotIn("diff-aware", dict(nightly_suite.meta))
+        post_merge = self._run_bootstrap(
+            {
+                "BUILDKITE_BRANCH": "main",
+                "BUILDKITE_SOURCE": "webhook",
+                "CI_DIFF_AWARE_MODE": "on",
+            },
+            files=[script],
+        )
+        self.assertNotIn("diff-aware", dict(post_merge.meta))
+        # Merge-queue builds are the merge gate and never select, on main or a
+        # release branch.
+        for base in ("main", "releases/v0.32.0"):
+            mq = self._run_bootstrap(
+                {
+                    "BUILDKITE_BRANCH": f"gh-readonly-queue/{base}/pr-42-deadbeef",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": base,
+                    "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+                    "CI_DIFF_AWARE_MODE": "on",
+                },
+                files=[script],
+            )
+            self.assertNotIn("diff-aware", dict(mq.meta), base)
+            self.assertEqual(skipped_keys(self._run_next_stage(mq)), {}, base)
+        # Nor does a PR build with NIGHTLY=1 set on it, or one that tests
+        # another vLLM commit or a canary wheel.
+        for extra in (
+            {"NIGHTLY": "1"},
+            {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"},
+            {"TORCHTPU_NIGHTLY": "1"},
+        ):
+            other = self._run_bootstrap(
+                {**pr_env, **extra, "CI_DIFF_AWARE_MODE": "on"}, files=[script]
+            )
+            self.assertNotIn("diff-aware", dict(other.meta), extra)
+
+        # A /ci run build of the PR suite selects too: it diffs its commit
+        # against the PR base for selection only, never for the docs-only skip.
+        ci_run = self._run_bootstrap(
+            {
+                "CI_RUN_TPU": "1",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+                "CI_DIFF_AWARE_MODE": "on",
+            },
+            files=[script],
+        )
+        record = json.loads(dict(ci_run.meta)["diff-aware"])
+        self.assertIn("unit_tests_general_pr", record["skipped"])
+        ci_stage1 = self._run_next_stage(ci_run)
+        self.assertIn("unit_tests_general_pr", skipped_keys(ci_stage1)["tests"])
+        ci_docs = self._run_bootstrap(
+            {"CI_RUN_TPU": "1", "CI_DIFF_AWARE_MODE": "on"}, files=["README.md"]
+        )
+        self.assertIn("upload_stages", [u[0] for u in ci_docs.uploads])
+        # A mistyped mode on a /ci run build is warned about and fetches
+        # nothing to diff.
+        ci_typo = self._run_bootstrap(
+            {"CI_RUN_TPU": "1", "CI_DIFF_AWARE_MODE": "false"}, files=[script]
+        )
+        self.assertIn("CI_DIFF_AWARE_MODE='false' is not a mode", ci_typo.stderr)
+        self.assertNotIn("diff-aware", dict(ci_typo.meta))
+        self.assertFalse([c for c in ci_typo.git_calls if c[:1] == ("fetch",)])
+
+        # A selector failure is annotated and runs every step.
+        with mock.patch.object(
+            bp.select_pr_tests, "load_config", side_effect=OSError("boom")
+        ):
+            broken = self._run_bootstrap(
+                {**pr_env, "CI_DIFF_AWARE_MODE": "on"}, files=[script]
+            )
+        self.assertIn(
+            ("warning", "diff-aware"), [(a[0], a[1]) for a in broken.annotations]
+        )
+        self.assertNotIn("diff-aware", dict(broken.meta))
+        self.assertEqual(skipped_keys(self._run_next_stage(broken)), {})
+
+        # An upload whose --dry-run fails goes up unchanged.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "p.yml").write_text(
+                "steps:\n  - key: unit_tests_general_pr\n    command: x\n",
+                encoding="utf-8",
+            )
+            calls: list[tuple[tuple[str, ...], str | None]] = []
+
+            def agent(
+                *args: str, input_text: str | None = None, **_: Any
+            ) -> subprocess.CompletedProcess[str]:
+                calls.append((args, input_text))
+                return subprocess.CompletedProcess(
+                    args, 1 if "--dry-run" in args else 0
+                )
+
+            with (
+                mock.patch.object(bp, "_agent", side_effect=agent),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                bp.upload_with_priority(
+                    "p.yml",
+                    repo_root=root,
+                    job_priority=6,
+                    nightly=False,
+                    pr_tpu_concurrency_group=None,
+                    env={},
+                    diff_aware_skips={"unit_tests_general_pr": "r"},
+                )
+            self.assertIn("could not apply diff-aware skips", err.getvalue())
+            self.assertNotIn("skip:", calls[-1][1] or "")
+
+        # A malformed diff-aware record, a failed meta-data read, or a
+        # mark_skipped error uploads the file capped and without a diff-aware
+        # skip.
+        def upload_capped(
+            agent_meta: str, skips: dict[str, str] | None = None, get_rc: int = 0
+        ) -> tuple[str, str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "p.yml").write_text(
+                    "steps:\n  - key: unit_tests_general_pr\n    command: x\n"
+                    "    agents:\n      queue: kube\n",
+                    encoding="utf-8",
+                )
+                uploaded: list[str] = []
+
+                def agent(
+                    *args: str, input_text: str | None = None, **_: Any
+                ) -> subprocess.CompletedProcess[str]:
+                    if args[:2] == ("meta-data", "get"):
+                        return subprocess.CompletedProcess(
+                            args, get_rc, stdout=agent_meta
+                        )
+                    if "--dry-run" in args:
+                        doc = yaml.safe_load(input_text or "") or {}
+                        return subprocess.CompletedProcess(
+                            args, 0, stdout=json.dumps(doc)
+                        )
+                    uploaded.append(input_text or "")
+                    return subprocess.CompletedProcess(args, 0)
+
+                with (
+                    mock.patch.object(bp, "_agent", side_effect=agent),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    bp.upload_with_priority(
+                        "p.yml",
+                        repo_root=root,
+                        job_priority=6,
+                        nightly=False,
+                        pr_tpu_concurrency_group="tpu-pr/alice@example.com",
+                        env={},
+                        diff_aware_skips=(
+                            bp._diff_aware_skips({}) if skips is None else skips
+                        ),
+                    )
+                return uploaded[-1], err.getvalue()
+
+        content, err_text = upload_capped("{not json")
+        self.assertIn("ignoring malformed diff-aware meta-data", err_text)
+        self.assertIn("tpu-pr/alice@example.com", content)
+        self.assertNotIn("Diff-aware selection", content)
+        content, err_text = upload_capped(
+            '{"skipped": ["unit_tests_general_pr"]}', get_rc=1
+        )
+        self.assertIn("could not read diff-aware meta-data", err_text)
+        self.assertIn("tpu-pr/alice@example.com", content)
+        self.assertNotIn("Diff-aware selection", content)
+        with mock.patch.object(
+            bp.select_pr_tests, "mark_skipped", side_effect=RuntimeError("bad mark")
+        ):
+            content, err_text = upload_capped("", {"unit_tests_general_pr": "r"})
+        self.assertIn("could not apply diff-aware skips", err_text)
+        self.assertIn("bad mark", err_text)
+        self.assertIn("tpu-pr/alice@example.com", content)
+        self.assertNotIn('"skip"', content)
+
     def test_scope_equivalence_across_channels(self) -> None:
         """All channels for a given scope choose the same Suite and upload the same
-        steps; only priority, concurrency_group, and annotation context differ."""
+        steps; only priority, concurrency_group, PR fail-fast, and annotation
+        context differ."""
         bp = self.bp
 
         def _normalize_lane_uploads(
@@ -2327,12 +2915,12 @@ class TestBootstrapUnits(unittest.TestCase):
             ]
             normalized: list[tuple[str, Any]] = []
             for lane, content, _ in all_uploads:
-                raw_doc = yaml.safe_load(content) or {}
-                doc = {
-                    k: v
-                    for k, v in raw_doc.items()
-                    if k != "priority" and not k.startswith("x-")
-                }
+                # A file goes up as it is or as the agent read it, which names
+                # plugins differently, so each is read as the agent reads it.
+                raw_doc = json.loads(
+                    _agent_dry_run(content.replace("pytest -x ", "pytest "))
+                )
+                doc = {k: v for k, v in raw_doc.items() if k != "priority"}
                 for step in doc.get("steps") or []:
                     if isinstance(step, dict):
                         for item in step.get("steps") or [step]:
@@ -2340,6 +2928,7 @@ class TestBootstrapUnits(unittest.TestCase):
                                 item.pop("concurrency", None)
                                 item.pop("concurrency_group", None)
                                 item.pop("concurrency_method", None)
+                                item.pop("cancel_on_build_failing", None)
                 normalized.append((lane, doc))
             return normalized
 
@@ -2643,8 +3232,12 @@ class TestBootstrapUnits(unittest.TestCase):
                         "(extra `tpu-all`).",
                     ),
                 )
+                # The v6e steps are expected to fail, so a PR build too runs
+                # every test.
+                self._assert_no_fail_fast(rec.uploads)
                 if "BUILDKITE_PULL_REQUEST" in env:
                     rec = self._run_next_stage(rec)
+                    self._assert_no_fail_fast(rec.uploads)
                 self.assertEqual([u[0] for u in rec.uploads], uploads)
 
         # Once every generation is a default, the extra adds none and says nothing.
@@ -2803,12 +3396,15 @@ class TestBootstrapUnits(unittest.TestCase):
             dry_run_stdout: str | None,
             group: str | None = None,
             uploads: list[tuple[tuple[str, ...], str]] | None = None,
+            fail_fast: bool = False,
+            stderr: io.StringIO | None = None,
         ) -> list[tuple[tuple[str, ...], str]]:
             """upload_with_priority for `generation` (None: a file that goes up
             once) against an agent whose --dry-run prints `dry_run_stdout` (or
             fails, for None); returns the (flags, content) of what went up.
             Each upload is appended to `uploads` as it happens, so a caller
-            that passes its own list still sees one sent before a raise."""
+            that passes its own list still sees one sent before a raise.
+            Warnings go to `stderr`."""
             sent: list[tuple[tuple[str, ...], str]] = [] if uploads is None else uploads
 
             def agent(
@@ -2824,7 +3420,7 @@ class TestBootstrapUnits(unittest.TestCase):
             with (
                 mock.patch.object(bp, "_agent", side_effect=agent),
                 contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
+                contextlib.redirect_stderr(stderr or io.StringIO()),
             ):
                 bp.upload_with_priority(
                     lane_file,
@@ -2834,6 +3430,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     pr_tpu_concurrency_group=group,
                     env={},
                     tpu_generation=generation,
+                    fail_fast=fail_fast,
                 )
             return sent
 
@@ -2871,6 +3468,33 @@ class TestBootstrapUnits(unittest.TestCase):
         ((flags, content),) = run(None, None)
         self.assertEqual(flags, ())
         self.assertTrue(content.startswith("priority: 6\n"))
+        # Fail-fast alone reads such a file through --dry-run. If that fails,
+        # the file goes up as it is, with a warning, and runs every test.
+        tests_step = {
+            "label": "General",
+            "command": "bktec run",
+            "plugins": [
+                {f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0": {"test-cmd": "pytest -sv t"}}
+            ],
+        }
+        ((flags, content),) = run(
+            None, json.dumps({"steps": [tests_step]}), fail_fast=True
+        )
+        self.assertEqual(flags, ("--no-interpolation",))
+        (step,) = json.loads(content)["steps"]
+        self.assertIs(step["cancel_on_build_failing"], True)
+        self.assertEqual(
+            step["plugins"][0][f"{bp._TESTS_PLUGIN_SOURCE}#v1.0.0"]["test-cmd"],
+            "pytest -x -sv t",
+        )
+        stderr = io.StringIO()
+        ((flags, content),) = run(None, None, fail_fast=True, stderr=stderr)
+        self.assertEqual(flags, ())
+        self.assertTrue(content.startswith("priority: 6\n"))
+        self.assertEqual(
+            stderr.getvalue(),
+            f"WARNING: could not make {lane_file} fail fast: --dry-run exited 1\n",
+        )
         # A cap that fails after the stamp leaves the stamp: v6e's steps go up
         # uncapped under v6e's names.
         uncappable = json.dumps(
@@ -2974,10 +3598,10 @@ class TestBootstrapUnits(unittest.TestCase):
                     for plugin in step.get("plugins", [])
                     if isinstance(plugin, dict)
                     for name, config in plugin.items()
-                    if name.startswith("tests#")
+                    if name.partition("#")[0] == self.bp._TESTS_PLUGIN_SOURCE
                 }
                 if lane == "tests":
-                    self.assertTrue(prefixes, "the tests lane has no tests# plugin")
+                    self.assertTrue(prefixes, "the tests lane has no tests plugin")
                 if prefixes:
                     self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
 

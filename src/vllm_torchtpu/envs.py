@@ -37,6 +37,9 @@ if TYPE_CHECKING:
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
     TPU_WORKER_ID: str | None = None
+    TPU_VISIBLE_DEVICE_PATHS: str = ""
+    LWS_WORKER_INDEX: int | None = None
+    LWS_LEADER_ADDRESS: str = ""
     TPU_MULTIHOST_BACKEND: str = ""
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     PYTHON_TRACER_LEVEL: int = 1
@@ -110,6 +113,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
+    TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -315,6 +319,19 @@ def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
     process runs with a pool size nobody asked for.
     """
     return _nonnegative(env_int(env_name, default), env_name)
+
+
+def env_optional_nonnegative_int(env_name: str) -> Callable[[], int | None]:
+    """Optional integer knob (>= 0 when set; unset or empty reads as ``None``)."""
+    parse_int = env_nonnegative_int(env_name, 0)
+
+    def _get_optional_nonnegative_int_env() -> int | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        return parse_int()
+
+    return _get_optional_nonnegative_int_env
 
 
 def _nonnegative(parse: Callable[[], Any], env_name: str) -> Callable[[], Any]:
@@ -544,6 +561,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_LIBRARY_PATH": lambda: os.getenv("TPU_LIBRARY_PATH", None),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
+    # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
+    "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),
+    # 0-indexed pod ordinal injected by Kubernetes LeaderWorkerSet (LWS)
+    "LWS_WORKER_INDEX": env_optional_nonnegative_int("LWS_WORKER_INDEX"),
+    # Leader pod DNS address injected by Kubernetes LeaderWorkerSet (LWS)
+    "LWS_LEADER_ADDRESS": env_str("LWS_LEADER_ADDRESS", ""),
     # Backend for multi-host communication on TPU. "" auto-detects: "mp" is
     # used whenever --nnodes > 1 and this isn't set to "ray"; set explicitly
     # to "mp" to force it (e.g. to silence the auto-detection log line).
@@ -746,13 +769,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DENSE_EXPERT_THRESHOLD": env_nonnegative_int(
         "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
     ),
-    # Serve eligible MoE layers (TP experts, or EP with TP attention) with the
-    # fused MoE decode kernel: routed experts, shared expert and all-reduce in
-    # one Pallas call (layers/adapter/fused_moe_decode.py). Armed once after
-    # load. Steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens run the GMM
-    # MoE path; arming refuses a cap whose buffers do not fit in VMEM, and
-    # stands down on layers a fused EP MoE kernel serves or that take vLLM's
-    # collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or TPU_MOE_FP8_ALL_GATHER).
+    # Serve eligible MoE layers (VllmMoERunner with TP experts, or EP with TP
+    # attention, dp=1, pcp=1) with the fused MoE decode kernel: routed experts,
+    # shared expert and all-reduce in one Pallas call
+    # (layers/adapter/fused_moe_decode.py). Armed once after load. During
+    # backbone warmup, steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens
+    # dispatch at trace time to stock MoERunner / fused_moe_gmm; modules
+    # compiled outside warmup (such as MTP drafters and profile_run) use the
+    # op's in-op GMM fallback above the cap. Arming refuses a cap whose buffers
+    # do not fit in VMEM, and stands down on layers a fused EP MoE kernel serves
+    # or that take vLLM's collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or
+    # TPU_MOE_FP8_ALL_GATHER).
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
@@ -878,6 +905,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         environment_variables["MOE_FUSED_EP_KERNEL_IMPL"]() is not None
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
     ),
+    # Run expert-parallel MoE layers with tokamax's routing_moe kernel
+    # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
+    "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.
@@ -1097,8 +1127,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
-    # Evict host page cache for checkpoint weight files via posix_fadvise
-    # after loading into TPU HBM.
+    # With DefaultModelLoader (dense and MoE models), evict the host page cache
+    # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
+    # has loaded every model (target and draft). The ranks of this engine's
+    # world group agree on the flag, on or off: if a rank has it off, no rank
+    # evicts. The agreement waits for every rank (one engine: separate engines
+    # on a host, such as data-parallel replicas run as separate engines, are
+    # not coordinated), bounded by the CPU group's timeout
+    # (--cpu-distributed-timeout-seconds; 30 min when unset); if a rank never
+    # arrives, every rank fails the load. Every prefetch thread is stopped
+    # first: the EP range prefetch (either way) and upstream's whole-file
+    # prefetch, which this flag replaces with a stoppable copy.
     "TPU_EVICT_WEIGHTS_PAGE_CACHE": env_bool(
         "TPU_EVICT_WEIGHTS_PAGE_CACHE", default=False
     ),

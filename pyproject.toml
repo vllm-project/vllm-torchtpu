@@ -41,8 +41,9 @@ dependencies = [
     # import name is `tpu_sync`. The wheel bundles one extension per
     # supported torch ABI and dispatches to the variant matching the
     # installed torch at import time. Published to PyPI as nightly .dev
-    # pre-releases, so it needs no registry source below.
-    "tpu-sync-torch==0.0.1.dev20261029081917",
+    # pre-releases, so it needs no registry source below. Currently published
+    # for x86_64 only.
+    "tpu-sync-torch==0.1.1.dev20261130082033; platform_machine == 'x86_64'",
     # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
     # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.
     #
@@ -65,19 +66,21 @@ dependencies = [
     "numba==0.65.0",
     # sentencepiece 0.2.2 wheel is not available in the transient torch-tpu registry
     "sentencepiece<0.2.2",
-    # See the JAX fori-loop lowering monkey-patch in
-    # src/vllm_torchtpu/env_override.py; it works around a Pallas remainder-loop
-    # bloat this JAX pin regresses on (validated on Qwen3.5-397B DP=8 EP).
-    "jax==0.11.2",
-    "jaxlib==0.11.2",
+    "jax==0.12.0",
+    "jaxlib==0.12.0",
     # tpu-sync-torch requires libtpu>=0.0.47. The workarounds in
     # src/vllm_torchtpu/env_override.py (SC-offload threshold gate) and the
     # per-config LIBTPU_INIT_ARGS additions under
     # scripts/vllm/benchmarking/configs/ were tuned against an earlier libtpu;
     # re-verify those runs when bumping.
     "libtpu==0.0.50",
-    "ray[default]",
-    "ray[data]",
+    # Ray 2.61.0 enables token authentication by default and triggeres failure
+    # on pre-existing tests without token authentication. Pin the version while
+    # proper fix is figured out.
+    "ray[default]==2.60.1",
+    "ray[data]==2.60.1",
+    # Pinned latest tokamax version.
+    "tokamax==0.0.19.dev20261205",
 ]
 
 [project.optional-dependencies]
@@ -307,6 +310,7 @@ ignore-missing-imports = [
     "ray", "ray.*",
     "requests", "requests.*",
     "sympy", "sympy.*",
+    "tokamax", "tokamax.*",
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
     "runai_model_streamer", "runai_model_streamer.*",

@@ -12,7 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Loopback HTTP forwarder for remote or authenticated InferenceX eval targets."""
+"""Loopback HTTP forwarder for remote or authenticated InferenceX eval targets.
+
+Bridge for pinned InferenceX `benchmark_lib.sh` revisions that only target
+`127.0.0.1:$PORT` with `OPENAI_API_KEY=EMPTY`. Remove once `IX_REF` moves to an
+upstream InferenceX revision that supports `--endpoint` / remote URLs and
+redacted auth headers directly.
+"""
 
 from __future__ import annotations
 
@@ -202,8 +208,9 @@ def create_server(
                 with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
                     ctype = resp.headers.get("Content-Type", "application/json")
                     clen = resp.headers.get("Content-Length")
-                    if resp.status in (204, 304) or (
-                        clen is not None and not ctype.startswith("text/event-stream")
+                    if resp.status == 204 or (
+                        clen is not None
+                        and not ctype.lower().startswith("text/event-stream")
                     ):
                         payload = resp.read()
                         headers_sent = True
