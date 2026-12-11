@@ -1258,6 +1258,7 @@ def _topk_body(
         active_row = row < b
         safe_row = jnp.minimum(row, b - 1)
         assert lidx_vmem is not None
+        assert local_idxs_hbm is not None
         rank_copy = pltpu.make_async_copy(
             lengths_hbm.at[pl.ds(pl.multiple_of(safe_row * LANES, LANES), LANES)],
             meta_vmem.at[pl.ds(0, LANES)],
