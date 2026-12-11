@@ -28,10 +28,10 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-# Row x column block, measured fastest of 512x512, 1024x256, 256x1024, 512x768
-# for [4096, 16384] x [16384, 6144] fp8 on tpu7x.
+# Row x column block, measured fastest of 512x512, 256x1024, 512x768, 1024x512
+# and 512x1024 for [4096, 16384] x [16384, 6144] fp8 on tpu7x.
 BLOCK_ROWS = 512
-BLOCK_COLS = 768
+BLOCK_COLS = 1024
 
 
 LANES = 128
@@ -41,7 +41,7 @@ def _blocks(m: int, k: int, n: int, itemsize: int, vmem: int) -> tuple[int, int]
     """The largest row and column blocks (in that order of preference) whose
     double-buffered x and w blocks, f32 product and output fit ``vmem``."""
     for tm in (BLOCK_ROWS, BLOCK_ROWS // 2, LANES):
-        for tn in (BLOCK_COLS, 512, 256, LANES):
+        for tn in (BLOCK_COLS, 768, 512, 256, LANES):
             need = 2 * (tm * k + k * tn) * itemsize + 3 * tm * tn * 4
             if m % tm == 0 and n % tn == 0 and need <= vmem:
                 return tm, tn

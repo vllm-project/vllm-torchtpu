@@ -193,11 +193,13 @@ def test_uv_quant_refuses_what_vmem_cannot_hold(monkeypatch):
 
 
 def test_prequantized_matmul_blocks():
-    """o_proj at 64 x 256 heads into 6144 takes the measured 512 x 768 blocks;
+    """o_proj at 64 x 256 heads into 6144 takes the measured 512 x 1024 blocks;
     a bucket of 128 rows takes 128-row blocks; a weight no block fits refuses."""
     vmem = 56 * 1024 * 1024
-    assert _blocks(4096, 16384, 6144, 1, vmem) == (512, 768)
-    assert _blocks(128, 16384, 6144, 1, vmem) == (128, 768)
+    assert _blocks(4096, 16384, 6144, 1, vmem) == (512, 1024)
+    assert _blocks(128, 16384, 6144, 1, vmem) == (128, 1024)
+    # Half the VMEM: the column block steps down to one that fits.
+    assert _blocks(4096, 16384, 6144, 1, vmem // 2) == (512, 256)
     assert can_use_prequantized_matmul_pallas(4096, 16384, 6144)
     assert not can_use_prequantized_matmul_pallas(4100, 16384, 6144)
     with pytest.raises(ValueError, match="fits"):
