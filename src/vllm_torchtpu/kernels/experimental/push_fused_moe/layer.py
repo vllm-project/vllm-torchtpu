@@ -413,6 +413,7 @@ def fused_ep_moe_push(
     shared_chip_pairs=None,
     replica_slots=0,
     copy_split_rows=0,
+    copy_split_self=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -511,9 +512,10 @@ def fused_ep_moe_push(
     the same choice on every shard. In a larger step each shard picks its
     pairs' copies from its own rows when `copy_split_rows` > 0
     (plan_kernel.large_step_copy_slots): the odd rows of a hot expert it
-    routes at least that many rows to go to the copy. With 0 those steps
-    compute on the primaries. Every copy holds the same weights, so outputs
-    are those of the unreplicated layout.
+    routes at least that many rows to go to the copy, and with
+    `copy_split_self` all of those rows of a hot expert the shard owns itself.
+    With 0 those steps compute on the primaries. Every copy holds the same
+    weights, so outputs are those of the unreplicated layout.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -897,6 +899,7 @@ def fused_ep_moe_push(
                 g=g_local,
                 replicas=replica_slots,
                 split_rows=copy_split_rows,
+                me=rank_l[0, 0] if copy_split_self else None,
             )
         local_blocks = topk_idx.astype(jnp.int32).reshape(
             t_local * topk // block, block
@@ -1590,6 +1593,7 @@ def fused_ep_moe_push(
         shared_chip_pairs,
         replica_slots,
         copy_split_rows,
+        bool(copy_split_self),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

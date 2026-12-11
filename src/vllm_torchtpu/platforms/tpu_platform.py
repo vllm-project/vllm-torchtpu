@@ -462,6 +462,7 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL",
         "MOE_FUSED_EP_PUSH_DECODE_COMBINE",
         "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS",
+        "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF",
     ]
 
     # The "Platform" base class has import_kernels() that tries to import

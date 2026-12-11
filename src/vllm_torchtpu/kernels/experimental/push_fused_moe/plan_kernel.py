@@ -402,14 +402,18 @@ def chosen_slots(ids, moved, *, ep, g, replicas):
     return jnp.where(hot & is_moved, host * g + rep0 + k, ids)
 
 
-def large_step_copy_slots(ids, *, ep, g, replicas, split_rows):
+def large_step_copy_slots(ids, *, ep, g, replicas, split_rows, me=None):
     """One shard's [rows, topk] primary slot ids (ids outside [0, ep * g)
     route nowhere and are kept) -> the slot each pair is pushed to in a step
     too large for the exchange's copy choice, decided from this shard's rows
     alone: of a replicated hot expert this shard routes at least
     `split_rows` rows to, the odd rows go to its copy, so the expert's tiles
-    are split between two owners. Every copy holds the same weights, so the
-    outputs do not change."""
+    are split between two owners. With `me` (this shard's rank), every such
+    row of a hot expert `me` itself owns goes to the copy: a shard pushing a
+    large step computes and copies its own rows of an expert on its own
+    TensorCore, after its remote pushes, and a hot one keeps it behind every
+    other rank. Every copy holds the same weights, so the outputs do not
+    change."""
     i32 = jnp.int32
     hot0, rep0 = replica_layout(g, replicas)
     ids = ids.astype(i32)
@@ -424,8 +428,10 @@ def large_step_copy_slots(ids, *, ep, g, replicas, split_rows):
     # A one-hot select, not a gather: an XLA gather here cost ~8 us/layer at
     # 1024 rows (push MoE layer bench, 1024-row bucket).
     big = jnp.any(hit & (rows >= split_rows), axis=-1)
-    odd = (lax.broadcasted_iota(i32, ids.shape, 0) & 1) == 1
-    return jnp.where(big & odd, host * g + rep0 + k, ids)
+    moved = (lax.broadcasted_iota(i32, ids.shape, 0) & 1) == 1
+    if me is not None:
+        moved = moved | (hot & (d == me))
+    return jnp.where(big & moved, host * g + rep0 + k, ids)
 
 
 @functools.cache

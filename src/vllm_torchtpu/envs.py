@@ -150,6 +150,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_DECODE_COMBINE: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
+    MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -1228,6 +1229,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tiles over two owners. 0 keeps every pair of those steps on its primary.
     "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS": env_int(
         "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS", 64
+    ),
+    # With MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: a shard sends ALL its rows of a
+    # hot expert it owns itself to the expert's copy, not just the odd ones:
+    # its own rows otherwise move by local copies that finish behind its
+    # remote pushes. Costs ICI bytes, so link-bound steps with several
+    # prefilling shards get slower (layer bench: +5..+52 us/layer there,
+    # -136 us on a layer whose prefilling shard owns the hot expert).
+    "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF": env_bool(
+        "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF", True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: run the layer's FP8 shared expert as one
     # kernel (kernels/quantized_matmul/shared_expert.py) inside the MoE op,

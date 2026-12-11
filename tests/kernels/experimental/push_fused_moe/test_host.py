@@ -1055,25 +1055,27 @@ def test_tile_height_ladders():
             tile_height_rungs(128, bad)
 
 
-def _large_step_copy_reference(ids, ep, g, replicas, split_rows):
+def _large_step_copy_reference(ids, ep, g, replicas, split_rows, me=None):
     """large_step_copy_slots in numpy: the odd rows of a hot expert this
-    shard routes at least split_rows rows to go to the expert's copy."""
+    shard routes at least split_rows rows to go to the expert's copy; with
+    `me`, all of them for a hot expert rank `me` owns."""
     hot0, rep0 = g - 2 * replicas, g - replicas
     out = ids.copy()
     counts = np.bincount(ids[ids < ep * g], minlength=ep * g)
     for (r, j), slot in np.ndenumerate(ids):
         d, k = divmod(int(slot), g)
         k -= hot0
-        if slot >= ep * g or not 0 <= k < replicas or r % 2 == 0:
+        if slot >= ep * g or not 0 <= k < replicas or (r % 2 == 0 and d != me):
             continue
         if counts[slot] >= split_rows:
             out[r, j] = ((d + 1 + k) % ep) * g + rep0 + k
     return out
 
 
+@pytest.mark.parametrize("me", [None, 0, 3])
 @pytest.mark.parametrize("replicas", [1, 4])
 @pytest.mark.parametrize("split_rows", [1, 64, 10**6])
-def test_large_step_copy_slots_splits_hot_rows(replicas, split_rows):
+def test_large_step_copy_slots_splits_hot_rows(replicas, split_rows, me):
     """plan_kernel.large_step_copy_slots moves exactly the reference's pairs,
     each onto its expert's copy, and leaves unrouted pairs alone."""
     from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
@@ -1098,10 +1100,11 @@ def test_large_step_copy_slots_splits_hot_rows(replicas, split_rows):
             g=g,
             replicas=replicas,
             split_rows=split_rows,
+            me=None if me is None else jnp.int32(me),
         )
     )
     np.testing.assert_array_equal(
-        got, _large_step_copy_reference(ids, ep, g, replicas, split_rows)
+        got, _large_step_copy_reference(ids, ep, g, replicas, split_rows, me)
     )
     assert (got != ids).any() == (split_rows <= 64)
 
