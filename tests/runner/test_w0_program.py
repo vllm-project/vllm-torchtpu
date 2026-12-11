@@ -1520,3 +1520,164 @@ def test_declared_lanes_need_a_writer_among_the_module_kernels(tmp_path):
     with pytest.raises(wp.W0ProgramError, match="not among the module's kernels"):
         wp.check_kernels(program(other), "k", str(module), fake=False)
     wp.check_kernels(program(other), "k", str(module), fake=True)
+
+
+def test_export_w0_program_start_layer_and_fin_entry(tmp_path, monkeypatch):
+    """export_w0_program resolves start_layer and records start_layer + fin_entry."""
+    import importlib.util
+    from pathlib import Path
+
+    from vllm_torchtpu import env_override
+    from vllm_torchtpu.runner import w0_program as wp
+
+    script = Path(__file__).resolve().parents[2] / "tools/export_w0_program.py"
+    spec = importlib.util.spec_from_file_location("export_w0_program", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod._resolve_start_layer({}, None) == 1
+    assert mod._resolve_start_layer({"ple_served": {}}, None) == 0
+    assert mod._resolve_start_layer({"start_layer": 0}, None) == 0
+    assert mod._resolve_start_layer({"start_layer": 0}, 1) == 1
+
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "REV").write_text("2e6116785\n")
+    plan = tmp_path / "plan.json"
+    plan.write_text("{}")
+
+    seen_start = []
+    fin_entry = {"form": "entry_rows", "output": "ex.ent", "lane": 0}
+
+    class FakeServe:
+        def __init__(self, cfg, ranks, root):
+            self.cfg = cfg
+            self.builts = []
+            self.inputs = [("emb_tokens", (128,), "int32")]
+            self.part_ops = {}
+
+        def pack_static(self, rank):
+            return np.zeros((4,), dtype=np.int32), {"serve:rank": (0, 4)}
+
+        def step_fn(self, mesh, axis):
+            return None, ["emb_tokens"], ["out.streams"]
+
+        def module_order(self, order):
+            return order
+
+        def call_order(self, order):
+            return [("emb_tokens", "rows", ["emb_tokens"])]
+
+        def rank_order(self):
+            return [0]
+
+        def export_key_inputs(self, rev, flags, order):
+            return {"rev": rev, "flags": flags, "order": order}
+
+        def export(self, mesh, avals, axis):
+            exp = SimpleNamespace(
+                mlir_module_serialized=b"fake",
+                out_avals=[SimpleNamespace(shape=(128, 16), dtype=np.float32)],
+            )
+            return exp, [], ["out.streams", "ex.ent"], None
+
+        def counter_caps(self):
+            return {
+                "meta_caps": [],
+                "fin_live": None,
+                "fin_entry": fin_entry,
+                "writers": {},
+            }
+
+        def items(self):
+            return {}
+
+        def fill_spec(self, rank):
+            return {}
+
+        def protocol_flags(self):
+            return []
+
+        def binding(self):
+            return {"emb_tokens": ("rows", "tokens")}
+
+        def write_set(self):
+            return []
+
+        def derived_write_set(self):
+            return []
+
+        def live_rows_rules(self):
+            return {}
+
+        def device_fill(self):
+            return False
+
+    fake_ss = SimpleNamespace(
+        STATIC_PACK="serve:static",
+        StepServe=FakeServe,
+        serve_config=lambda base, requests, start_layer, pool_pages, mesh_order: (
+            seen_start.append(start_layer) or {**base, "start_layer": start_layer}
+        ),
+        process_settings=lambda flags, rank_order, torch_tpu: {},
+        export_key=lambda inputs: "abcdef0123456789",
+        counter_rule=lambda *a: {"verdict": "PASS", "why": []},
+        lane_writers=lambda *a: [],
+    )
+    import jax
+    import jax.experimental.topologies as topologies
+
+    monkeypatch.setattr(env_override, "_patch_jax_pallas_fori_lowering", lambda: None)
+    monkeypatch.setattr(wp, "fori_patch_applied", lambda: True)
+    monkeypatch.setattr(wp, "import_snapshot", lambda d, r: fake_ss)
+    monkeypatch.setattr(
+        wp,
+        "plan_config",
+        lambda p, s: {
+            "live_reqs": 32,
+            "ranks": 1,
+            "pool_pages": 8,
+            "mesh_order": [0],
+            "start_layer": 0,
+            "ple_served": {},
+        },
+    )
+    monkeypatch.setattr(wp, "libtpu_flags", lambda: [])
+    monkeypatch.setattr(wp, "torch_tpu_version", lambda: "0.2.0")
+    monkeypatch.setattr(wp, "module_kernels", lambda blob: [])
+    orig_import = mod.importlib.import_module
+    monkeypatch.setattr(
+        mod.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(sanitize=lambda s: s)
+        if name == "bottomup.driver.kernels"
+        else orig_import(name),
+    )
+    monkeypatch.setattr(
+        topologies,
+        "get_topology_desc",
+        lambda platform, topology_name: SimpleNamespace(devices=jax.devices("cpu")[:1]),
+    )
+    args = SimpleNamespace(
+        root_dir=str(tmp_path),
+        snap="snap",
+        rev=None,
+        plan="plan.json",
+        step="tkk32ns0",
+        out_dir="store",
+        manifest=None,
+        requests=None,
+        ranks=None,
+        pool_pages=None,
+        mesh_order=None,
+        start_layer=None,
+        topology="tpu7x:2x2x1",
+        no_verify=True,
+    )
+    manifest_path = mod._export(args)
+    assert seen_start == [0]
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["start_layer"] == 0
+    sidecar = json.loads((tmp_path / manifest["module"]).read_text())
+    assert sidecar["fin_entry"] == fin_entry
