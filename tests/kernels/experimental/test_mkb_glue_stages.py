@@ -76,6 +76,21 @@ def test_oproj_bitwise(t, scale):
     assert _ndiff(bad, ref) > 0
 
 
+@pytest.mark.parametrize("ntile", [2, 6])
+def test_oproj_ntile_bitwise(ntile):
+    """oproj_split(ntile=n): the dot as n column tiles == served (and == ntile 1)."""
+    t = 16
+    x, w, ws = _oproj_inputs(t, seed=5)
+    ref = oproj_stage.served_oproj(x, w, ws)
+    tbl = oproj_stage.scale_table()
+    got = oproj_stage.oproj_standalone(oproj_stage.oproj_parts(t, K, N, ntile=ntile), x, w, ws, tbl,
+                                       interpret=True)
+    assert _ndiff(got, ref) == 0
+    bad = oproj_stage.oproj_standalone(oproj_stage.oproj_parts(t, K, N, ntile=ntile), x,
+                                       w.at[5, N - 3].set(jnp.asarray(2.0, E4M3)), ws, tbl, interpret=True)
+    assert _ndiff(bad, ref) > 0
+
+
 def test_row_scale_table_exhaustive():
     """row_scale_table(scale_table()) == fp8_split._row_scale for every bf16 abs-max >= 2^-100 and 0 (on this
     backend's XLA; the TPU job checks XLA:TPU)."""

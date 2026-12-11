@@ -103,10 +103,12 @@ def row_scale_table(amax, tbl):
     return jnp.sum(jnp.where(hit, tbl, 0.0), axis=1, keepdims=True)
 
 
-def oproj_split(x, w, w_scale, s_table=None, *, scale=None):
+def oproj_split(x, w, w_scale, s_table=None, *, scale=None, ntile=1):
     """Value-level drop-in for layer.oproj_split: fp8_split.split_e4m3_matmul of bf16 x [T, K], e4m3 w [K, N],
     power-of-two w_scale f32 [1, N] -> bf16 [T, N]. s_table: scale_table() (needed by the default, bitwise,
-    scale="table"); scale="pow2" / "xla" without it (not bitwise on TPU, see module doc)."""
+    scale="table"); scale="pow2" / "xla" without it (not bitwise on TPU, see module doc). ntile: the dot as that many
+    N column tiles (same K contraction per output; TPU-bitwise, j-b89e8610: ntile 2 0.52 us vs 1.03 us VMEM-resident
+    at T16). w may be a VMEM ref (sliced per tile) or a value."""
     scale = scale or "table"
     rows = x.shape[0]
     x2 = x.astype(F32)
@@ -122,22 +124,29 @@ def oproj_split(x, w, w_scale, s_table=None, *, scale=None):
     lo = (xs - xs.astype(E4M3).astype(F32)) * _SPLIT_LO
     is_hi = lax.broadcasted_iota(jnp.int32, xs.shape, 0) < rows
     terms = jnp.where(is_hi, xs, lo).astype(E4M3)
-    y = jnp.dot(terms, w, preferred_element_type=F32)
+    if ntile == 1:
+        y = jnp.dot(terms, w[...], preferred_element_type=F32)
+    else:
+        n = w.shape[1]
+        assert n % (128 * ntile) == 0, (n, ntile)
+        cw = n // ntile
+        y = jnp.concatenate([jnp.dot(terms, w[:, j * cw:(j + 1) * cw], preferred_element_type=F32)
+                             for j in range(ntile)], axis=1)
     out = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
     return out.astype(BF16) * w_scale.astype(BF16)
 
 
-def oproj_body(x_ref, w_ref, ws_ref, *refs, scale="table"):
+def oproj_body(x_ref, w_ref, ws_ref, *refs, scale="table", ntile=1):
     """Stage body on VMEM refs: (x, w, ws, tbl, o) for scale="table", else (x, w, ws, o)."""
     if scale == "table":
         tbl_ref, o_ref = refs
-        o_ref[...] = oproj_split(x_ref[...], w_ref[...], ws_ref[...], tbl_ref[...], scale=scale)
+        o_ref[...] = oproj_split(x_ref[...], w_ref, ws_ref[...], tbl_ref[...], scale=scale, ntile=ntile)
     else:
         (o_ref,) = refs
-        o_ref[...] = oproj_split(x_ref[...], w_ref[...], ws_ref[...], scale=scale)
+        o_ref[...] = oproj_split(x_ref[...], w_ref, ws_ref[...], scale=scale, ntile=ntile)
 
 
-def oproj_parts(t, k, n, *, scale="table"):
+def oproj_parts(t, k, n, *, scale="table", ntile=1):
     """Stage declaration for x bf16 [t, k] @ w e4m3 [k, n] (served c16: k 1024, n 6144). Operands x, w, ws f32
     [1, n] (+ tbl f32 [1, 768] for scale="table"); output bf16 [t, n]."""
     assert scale in SCALES, scale
@@ -146,7 +155,7 @@ def oproj_parts(t, k, n, *, scale="table"):
     # x, w, ws, (tbl + one-hot), out + the in-kernel f32 [2t, k] terms / xs and the f32 [2t, n] dot result.
     nbytes = (t * k * 2 + k * n + n * 4 + t * n * 2 + 2 * t * k * (4 + 4 + 1) + 2 * t * n * 4
               + (TABLE_LEN * 4 + t * TABLE_LEN * 4 if nin == 4 else 0))
-    return OprojParts(kern=functools.partial(oproj_body, scale=scale), in_specs=(vmem,) * nin,
+    return OprojParts(kern=functools.partial(oproj_body, scale=scale, ntile=ntile), in_specs=(vmem,) * nin,
                       out_spec=vmem, out_shape=jax.ShapeDtypeStruct((t, n), BF16), scratch=(), vmem=nbytes)
 
 
