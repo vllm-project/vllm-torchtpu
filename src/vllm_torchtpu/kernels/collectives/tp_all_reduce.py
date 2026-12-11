@@ -35,6 +35,7 @@ this unfused call keeps its own, leaner body.
 import dataclasses
 import functools
 import math
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -179,11 +180,25 @@ def _call(n: int, m: int, h: int, estimate: bool = False):
     )
 
 
+# A parent kernel (kernels/experimental/mkb) running the gather body next to
+# other stages sets GATHER_BARRIER_OVERRIDE[0] to a REGULAR semaphore of its own
+# scratch (same address on every rank) owned by this stage while it traces it:
+# barrier counts are fungible, so stages sharing the call's barrier semaphore
+# could consume each other's signals. None = the call's barrier semaphore (the
+# standalone served call).
+GATHER_BARRIER_OVERRIDE = [None]
+
+
 @functools.cache
-def _gather_call(n: int, m: int, w: int, dtype):
+def _gather_parts(n: int, m: int):
+    """`_gather_call`'s body and scratch: kernel(rank_ref, x_ref [m, w],
+    out_ref [n * m, w], send_sem, recv_sem), x and out in VMEM."""
+
     def kernel(rank_ref, x_ref, out_ref, send_sem, recv_sem):
         me = rank_ref[0]
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = GATHER_BARRIER_OVERRIDE[0]
+        if barrier is None:
+            barrier = pltpu.get_barrier_semaphore()
         for d in range(n):
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
         pl.semaphore_wait(barrier, n)
@@ -210,7 +225,15 @@ def _gather_call(n: int, m: int, w: int, dtype):
         for copy in sends:
             copy.wait_send()
 
+    return kernel, tuple(pltpu.SemaphoreType.DMA((n,)) for _ in range(2))
+
+
+@functools.cache
+def _gather_call(n: int, m: int, w: int, dtype, interpret: Any = False):
+    kernel, scratch = _gather_parts(n, m)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    # Passed only when set: tests patch pl.pallas_call with an interpret mode.
+    extra = {"interpret": interpret} if interpret else {}
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((n * m, w), dtype),
@@ -218,10 +241,11 @@ def _gather_call(n: int, m: int, w: int, dtype):
             num_scalar_prefetch=1,
             in_specs=[vmem],
             out_specs=vmem,
-            scratch_shapes=[pltpu.SemaphoreType.DMA((n,)) for _ in range(2)],
+            scratch_shapes=list(scratch),
         ),
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         name=f"tp_all_gather_small-m_{m}-w_{w}-n_{n}",
+        **extra,
     )
 
 
@@ -237,19 +261,47 @@ def gather_view(numel: int, itemsize: int) -> tuple[int, int] | None:
     return rows, _LANES
 
 
-def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
+def gather_unview(out: jax.Array, shape: tuple, n: int) -> jax.Array:
+    """The gather kernel's [n * m, w] output -> the concatenation [n * rows,
+    ...] of the n ranks' x (`shape`: one rank's x)."""
+    out = out.reshape(n, -1)[:, : math.prod(shape)]
+    return out.reshape(n * shape[0], *shape[1:])
+
+
+def all_gather_small(
+    x: jax.Array,
+    rank: jax.Array,
+    n: int,
+    *,
+    interpret: Any = False,
+    parts: bool = False,
+) -> jax.Array | dict:
     """Concatenation over the n ranks (rank order) of a small 32- or 16-bit x
     [rows, ...] along rows: one barrier and one direct copy to every peer, a
     latency-bound replacement for XLA's TensorCore all-gather of a few KiB
-    (16 KiB of row scales: ~20 us there). Call under shard_map."""
+    (16 KiB of row scales: ~20 us there). Call under shard_map.
+
+    parts=True: for a parent kernel (kernels/experimental/mkb), the body
+    kern(rank SMEM [1], x VMEM [m, w], out VMEM [n * m, w], *scratch), its
+    scalars, VMEM input, scratch and out_shape; `gather_unview(out, x.shape,
+    n)` turns its output into this function's result. Its barrier round
+    signals every rank; the parent sets GATHER_BARRIER_OVERRIDE."""
     m, w = gather_view(x.size, x.dtype.itemsize)
     flat = x.reshape(-1)
     flat = jnp.pad(flat, (0, m * w - flat.size))
-    out = _gather_call(n, m, w, x.dtype)(
+    if parts:
+        kernel, scratch = _gather_parts(n, m)
+        return dict(
+            kern=kernel,
+            scalars=(rank.reshape(1).astype(jnp.int32),),
+            inputs=(flat.reshape(m, w),),
+            out_shape=jax.ShapeDtypeStruct((n * m, w), x.dtype),
+            scratch=scratch,
+        )
+    out = _gather_call(n, m, w, x.dtype, interpret)(
         rank.reshape(1).astype(jnp.int32), flat.reshape(m, w)
     )
-    out = out.reshape(n, m * w)[:, : x.size]
-    return out.reshape(n * x.shape[0], *x.shape[1:])
+    return gather_unview(out, x.shape, n)
 
 
 @functools.cache
