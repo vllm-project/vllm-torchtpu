@@ -67,127 +67,76 @@ def _stack_offsets(stack, seg0):
 
 
 @functools.lru_cache(maxsize=None)
-def _ka_jit(cfg, row0, interpret, qkvn, stack):
-    """jit(one MKB KA layer, with or without qkvn, the given STACKABLE groups from stacks)."""
+def _seg_jit(cfg, rows, interpret, qkvn, stack, ep):
+    """jit(len(rows) consecutive MKB layers in one layers_call, layer i at static scale row0 rows[i]): Kernel A
+    layers (ep False; qkvn False = the last KA layer before the XLA front, nl = 1) or EP layers (ep True). The
+    STACKABLE groups come from stacks (row map: _stack_offsets of the segment's first chain layer); per-layer
+    operands: one dict per layer."""
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _ka_parts
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
 
-    def f(smem, shared, per, stacked, meta):
-        kv, idx, sc = per["kv"], per["idx"], per["sc"]
+    nl = len(rows)
+
+    def f(smem, shared, pers, stacked, meta):
+        idx = pers[0]["idx"]
         t, nq = shared["qkv"].shape
         sl, bt, cu, dr = meta["sl"], meta["bt"], meta["cu"], meta["dr"]
         pps = bt.shape[0] // sl.shape[0]
         max_runs = smem["run_page"].shape[0]
         k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
-        wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], meta["pages"], meta["slots"],
-                                      max_runs=max_runs, parts=True)
-        fp = msa_dcp_fused.fused_attend_and_merge(
-            dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
-            msa_fp4.with_row0(sc, row0), meta["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
-            sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True, interpret=interpret)
-        kp = _ka_parts(cfg, t, nq if qkvn else 0, interpret)
+        wps, fps = [], []
+        for row0, per in zip(rows, pers):
+            kv, sc = per["kv"], per["sc"]
+            wps.append(msa_write.write_fp4_runs(kv, per["idx"], sc, row0, k0, k0, k0[:, 0], meta["pages"],
+                                                meta["slots"], max_runs=max_runs, parts=True))
+            fps.append(msa_dcp_fused.fused_attend_and_merge(
+                dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+                msa_fp4.with_row0(sc, row0), meta["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
+                sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True,
+                interpret=interpret))
+        moe, kp = None, None
+        if ep:
+            mv = stacked["ep_rx_moves"]
+            moe = ep_layer.ep_stage(n=cfg.n, t=t, h=cfg.h, f=cases.EP_F, e=cfg.e, is2=2 * cfg.is_,
+                                    num_experts=cfg.e, local=cases.EP_LOCAL, groups=cases.EP_G,
+                                    num_moves=mv.shape[-1] // 2, rank_axis="x", nq=nq, interpret=interpret)
+        else:
+            kp = _ka_parts(cfg, t, nq if qkvn else 0, interpret)
         table = shared["table"]
         isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
         geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
                             q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
-                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_,
-                            oproj_at=getattr(cfg, "oproj_at", "entry"))
+                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_, oproj_at=cfg.oproj_at)
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
-        call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
-                              interpret=interpret, me=me, qkvn=qkvn, stack=stack,
-                              stack_offset=_stack_offsets(stack, 0))
-        per_n, stk_n = ly.operand_groups(None, stack)
-        return call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
-                    *[per[n] for n in per_n], *[stacked[n] for n in stk_n])
-
-    return jax.jit(f)
-
-
-def served_c16(t, cfg):
-    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
-    nka, nep = cfg.layers, cfg.ep_layers
-    nl = nka + nep
-    base = cases.served_layer(t, cfg, layers=nka)
-    pages = base.meta["pages"]
-    ops = list(base.operands)
-    scales = {o.name for o in ops if o.name.startswith("scale_")}
-    for l in range(nka, nl):
-        ops += _attn_ops(cfg, l, pages) + cases.ep_operands(cfg, l)
-        sn = cases._scale_name(cfg, l)
-        if sn not in scales:
-            scales.add(sn)
-            ops.append(cases.Operand(sn, (pages, msa_fp4.SCALE_ROWS, cases.PAGE), F32, True,
-                                     cases.uniform(0.02, 0.1), donate=True))
-
-    xla_front = getattr(cfg, "front", "") == "xla"
-
-    def fn(o):
-        o = dict(o)
-        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
-        qkv, res = o["qkv"], o["residual"]
-        for l in range(nl):
-            sn = cases._scale_name(cfg, l)
-            att, o[f"kv_{l:02d}"], o[f"idx_{l:02d}"], o[sn] = cases.served_attention(
-                qkv, o["cos_sin"], o[f"qkt_{l:02d}"], o[f"kv_{l:02d}"], o[f"idx_{l:02d}"], o[sn],
-                2 * ((cfg.first_layer + l) % 4), meta, o["hadamard"], cfg)
-            xa = cases.o_proj(att, o[f"wo_{l:02d}"], o[f"so_{l:02d}"])
-            nxt = (o[f"nw2_{l:02d}"], o[f"wq_{l:02d}"], o[f"sq_{l:02d}"])
-            if l == nka - 1 and xla_front:  # served: last KA layer without qkvn, then the XLA front of layer nka
-                out, res = cases.ka_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.KA_NAMES}, None, cfg)
-                qkv, res = xla_front_fn(out, res, *nxt)
-            elif l < nka:
-                qkv, res = cases.ka_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.KA_NAMES}, nxt, cfg)
-            else:
-                qkv, res = cases.ep_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.EP_NAMES}, nxt, cfg)
-        out = {"qkv": qkv, "residual": res}
-        out.update({k: o[k] for k in o if k.startswith(("kv_", "idx_", "scale_"))})
-        return out
-
-    donated = [x.name for x in ops if x.donate]
-    return cases.Case("served_c16", t, cfg, ops, fn, tuple(donated), {k: k for k in donated},
-                      compare=tuple(donated), family="ep_chain", meta=dict(base.meta, layers=nl))
-
-
-@functools.lru_cache(maxsize=None)
-def _ep_layer_jit(cfg, row0, interpret, stack):
-    """jit(one MKB EP layer at static scale row0, the given STACKABLE groups from stacks at offset 0 relative to
-    the stack row the caller passes as l0 for them; EP copies / experts at the EP row): see mkb_c16_fn."""
-    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
-
-    def f(smem, shared, per, stacked, meta):
-        kv, idx, sc = per["kv"], per["idx"], per["sc"]
-        t, nq = shared["qkv"].shape
-        sl, bt, cu, dr = meta["sl"], meta["bt"], meta["cu"], meta["dr"]
-        pps = bt.shape[0] // sl.shape[0]
-        max_runs = smem["run_page"].shape[0]
-        k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
-        wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], meta["pages"], meta["slots"],
-                                      max_runs=max_runs, parts=True)
-        fp = msa_dcp_fused.fused_attend_and_merge(
-            dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
-            msa_fp4.with_row0(sc, row0), meta["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
-            sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True, interpret=interpret)
-        mv = stacked["ep_rx_moves"]
-        moe = ep_layer.ep_stage(n=cfg.n, t=t, h=cfg.h, f=cases.EP_F, e=cfg.e, is2=2 * cfg.is_, num_experts=cfg.e,
-                                local=cases.EP_LOCAL, groups=cases.EP_G, num_moves=mv.shape[-1] // 2,
-                                rank_axis="x", nq=nq, interpret=interpret)
-        table = shared["table"]
-        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
-        geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
-                            q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
-                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_,
-                            oproj_at=getattr(cfg, "oproj_at", "entry"))
-        me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
-        # stacks over all layers (o_proj / shared): row = the call's l0 (EP row) + the EP segment's first row
-        call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
-                              interpret=interpret, me=me, moe=moe, stack=stack,
-                              stack_offset=_stack_offsets(stack, cfg.layers))
+        # stacks over all layers (o_proj / shared / norms): row = l0 (the segment's own row) + its first chain row
+        call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
+                              interpret=interpret, me=me, moe=moe, qkvn=qkvn, stack=stack,
+                              stack_offset=_stack_offsets(stack, cfg.layers if ep else 0))
         per_n, stk_n = ly.operand_groups(moe, stack)
-        q2, r2 = call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
-                      *[per[n] for n in per_n], *[stacked[n] for n in stk_n])
-        return q2, r2
+        return call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
+                    *[per[n] for per in pers for n in per_n], *[stacked[n] for n in stk_n])
 
     return jax.jit(f)
+
+
+def groups(first, n, nl, alone=()):
+    """Consecutive chain layers 0..n-1 (served ids first + l) in calls of at most nl layers, each call starting at
+    a served id that is a multiple of 4 (one compiled variant per 4-layer scale-row cycle) except a leading
+    remainder; chain layers in `alone` get a call of their own (c16, nl 4: KA 3 | 4-7 | ... | 24 | 25 (front),
+    EP 26-27 | 28-31 | ... | 56-59)."""
+    out, cur = [], []
+    for l in range(n):
+        lid = first + l
+        if cur and (l in alone or len(cur) == nl or (nl > 1 and lid % 4 == 0)):
+            out.append(cur)
+            cur = []
+        cur.append(l)
+        if l in alone:
+            out.append(cur)
+            cur = []
+    if cur:
+        out.append(cur)
+    return out
 
 
 def _per_layer(ops, cfg, l):
@@ -228,25 +177,28 @@ def mkb_c16_fn(ops, cfg):
     ka_stk = dict(tw=ops["tw"], ts=ops["ts"], **allstk)
     ep_stk = {n: ops[n] for n in EP_STK}
     ep_stk.update(allstk)
-    for l in range(nka + nep):
-        lid = cfg.first_layer + l
-        per = _per_layer(ops, cfg, l)
-        for n in stack:
-            per.pop(n)
-        if l < nka:
-            last_xla = l == nka - 1 and getattr(cfg, "front", "") == "xla"
-            sm = dict(smem, l0=jnp.full((1,), l, I32))
-            a, res = _ka_jit(cfg, 2 * (lid % 4), bool(interpret), not last_xla, stack)(
-                sm, dict(shared, qkv=qkv, res=res), per, ka_stk, jmeta)
-            if last_xla:
-                w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731,B023
-                qkv, res = xla_front_fn(a, res, w("nw2"), w("wq"), w("sq"))
-            else:
-                qkv = a
+    front = getattr(cfg, "front", "") == "xla"
+    nl = max(1, int(getattr(cfg, "nl", 1)))
+    segs = [(False, g) for g in groups(cfg.first_layer, nka, nl, alone=(nka - 1,) if front else ())]
+    segs += [(True, [nka + l for l in g]) for g in groups(cfg.first_layer + nka, nep, nl)]
+    for ep, g in segs:
+        pers = []
+        for l in g:
+            per = _per_layer(ops, cfg, l)
+            for n in stack:
+                per.pop(n)
+            pers.append(per)
+        rows = tuple(2 * ((cfg.first_layer + l) % 4) for l in g)
+        last_xla = not ep and front and g[-1] == nka - 1
+        sm = dict(smem, l0=jnp.full((1,), g[0] - (nka if ep else 0), I32))
+        a, res = _seg_jit(cfg, rows, bool(interpret), not last_xla, stack, ep)(
+            sm, dict(shared, qkv=qkv, res=res), pers, ep_stk if ep else ka_stk, jmeta)
+        if last_xla:
+            l = g[-1]
+            w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731,B023
+            qkv, res = xla_front_fn(a, res, w("nw2"), w("wq"), w("sq"))
         else:
-            sm = dict(smem, l0=jnp.full((1,), l - nka, I32))
-            qkv, res = _ep_layer_jit(cfg, 2 * (lid % 4), bool(interpret), stack)(
-                sm, dict(shared, qkv=qkv, res=res), per, ep_stk, jmeta)
+            qkv = a
     caches = {k: ops[k] for k in ops if k.startswith(("kv_", "idx_", "scale_"))}
     qkv, res, caches = lax.optimization_barrier((qkv, res, caches))
     out = dict(caches)
