@@ -668,6 +668,20 @@ def layer_arg_names(c: SiteCfg) -> tuple:
             + tuple(f"s_{x}" for x in c.stk_names))
 
 
+_LOGGED: set = set()
+
+
+def _log_avals(c: SiteCfg, args) -> None:
+    """Trace time only: one line per op variant and step size with every operand's per-rank aval, for diffing a
+    boot's real geometry against the pre-gate AOT list (ws6/aotgate)."""
+    key = (c.kind, c.row0s if hasattr(c, "row0s") else c.row0, tuple(tuple(a.shape) for a in args))
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.warning("[mkb-avals] %s row0 %s: %s", c.kind, getattr(c, "row0s", None) or c.row0,
+                   " ".join(f"{list(a.shape)}{a.dtype}" for a in args))
+
+
 def layer_body(c: SiteCfg):
     """The per-rank JAX body of one layer op: layer_arg_names(c) operands -> (next qkv, residual) (Tier A:
     (o_proj partial, residual))."""
@@ -689,6 +703,7 @@ def layer_body(c: SiteCfg):
     offsets = dict(c.offsets)
 
     def body(*args):
+        _log_avals(c, args)
         it = iter(args)
         smem = {nm: next(it) for nm in SMEM_NAMES}
         l0 = next(it)
