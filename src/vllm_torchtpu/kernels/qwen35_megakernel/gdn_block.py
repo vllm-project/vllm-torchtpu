@@ -19,6 +19,14 @@ from .context import MKBuildContext
 from .pool_dma import GDNPoolDMA
 
 
+def _pad_rows(x, rows):
+    """Zero-pad `x` [n, 128] to `rows` rows (no zero-size operand when n == rows)."""
+    n = x.shape[0]
+    if n >= rows:
+        return x
+    return jnp.concatenate([x, jnp.zeros((rows - n, x.shape[1]), x.dtype)], axis=0)
+
+
 class GDNBlock:
     """GatedDeltaNet linear-attention recurrence block."""
 
@@ -307,12 +315,8 @@ class GDNBlock:
                                 zz = ybuf[b, QKV : QKV + Z].reshape(vh, VD)
                                 scr["mix"][b, :Z] = rnd(val * jax.nn.silu(zz)).reshape(Z)
                             r1_ = (t + 1) * qkv_128
-                            conv_head = jnp.concatenate(
-                                [
-                                    cq[r1_ : r1_ + LCV_NH, :],
-                                    jnp.zeros((conv_live - LCV_NH, 128), F32),
-                                ],
-                                axis=0,
+                            conv_head = _pad_rows(
+                                cq[r1_ : r1_ + LCV_NH, :], conv_live
                             ).astype(BF16)
                             if typed:
                                 u32_out = pltpu.bitcast(s_bf16.reshape(vh * KD, VD), U32)
@@ -330,13 +334,7 @@ class GDNBlock:
                                 ] = pltpu.bitcast(
                                     u32_p.reshape(REC_PAGES, 2, 64, 1, 128), FP8
                                 )
-                                conv_p = jnp.concatenate(
-                                    [
-                                        conv_head,
-                                        jnp.zeros((conv8_rows - conv_live, 128), BF16),
-                                    ],
-                                    axis=0,
-                                )
+                                conv_p = _pad_rows(conv_head, conv8_rows)
                                 if conv8_rows < 256:
                                     conv_p = jnp.pad(
                                         conv_p, ((0, 256 - conv8_rows), (0, 0))
@@ -561,9 +559,10 @@ class GDNBlock:
                                     for j in range(qkv_128):
                                         rr = r_ * qkv_128 + j
                                         cst[rr:rr + 1, :] = cr[:, j * 128:(j + 1) * 128]
-                                cst[3 * qkv_128:conv_live, :] = jnp.zeros(
-                                    (conv_live - 3 * qkv_128, 128), F32
-                                )
+                                if conv_live > 3 * qkv_128:
+                                    cst[3 * qkv_128:conv_live, :] = jnp.zeros(
+                                        (conv_live - 3 * qkv_128, 128), F32
+                                    )
                                 conv_head = cst[0:conv_live, :].astype(BF16)
                                 w_conv = None
                             else:
@@ -595,13 +594,7 @@ class GDNBlock:
                                     u32_p.reshape(REC_PAGES, 2, 64, 1, 128), FP8
                                 )
                                 if conv_fast:
-                                    conv_p = jnp.concatenate(
-                                        [
-                                            conv_head,
-                                            jnp.zeros((conv8_rows - conv_live, 128), BF16),
-                                        ],
-                                        axis=0,
-                                    )
+                                    conv_p = _pad_rows(conv_head, conv8_rows)
                                 else:
                                     conv_p = w_conv.reshape(conv8_rows, 128)
                                 if conv8_rows < 256:

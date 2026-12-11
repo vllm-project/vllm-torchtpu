@@ -278,7 +278,11 @@ class MKBuildContext:
             assert NBD >= max(nt["att_in"], nt["lin_in"]), (NBD, nt["att_in"], nt["lin_in"])
         G_PER_ATT = max(1, AE - 1)
         qkv_128 = QKV // 128
-        A_conv = 16
+        # Conv page staging rows: the [A_conv, QKV] bf16 window (3 live taps, rest zero) must fit
+        # one 64 KiB kernel page of 256 bf16 rows x 128 lanes. 16 at Qwen3.5-397B TP8 (QKV=1536);
+        # Qwen3.5-35B TP2 (QKV=4096) only fits 8 rows.
+        A_conv = min(16, 256 // qkv_128)
+        assert A_conv >= 3, (A_conv, QKV)
         conv8_rows = A_conv * qkv_128
         ssm_u32_rows = (vh * KD) // 2
         REC_PAGES = c.rec_pages

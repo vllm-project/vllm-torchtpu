@@ -382,6 +382,63 @@ TINY = MKConfig(L=4, H=1024, NH=8, KH=8, VH=16, E=128, TOPK=4, I=1024, IS=1024, 
 TINY_EP = dataclasses.replace(TINY, moe_tp=False)
 
 
+def _cfg_get(cfg, *names, default=None):
+    """First present attribute (or dict key) of `cfg` among `names`."""
+    for n in names:
+        v = cfg.get(n) if isinstance(cfg, dict) else getattr(cfg, n, None)
+        if v is not None:
+            return v
+    return default
+
+
+def geometry_from_hf(hf_config) -> dict:
+    """`MKConfig` geometry fields of a Qwen3.5 MoE HF config (or its `text_config`).
+
+    Covers every Qwen3.5 MoE size (e.g. Qwen3.5-397B-A17B, whose values are the `MKConfig`
+    defaults, and Qwen3.5-35B-A3B: L=40, H=2048, NH=16, VH=32, E=256, TOPK=8, I=IS=512).
+    """
+    t = _cfg_get(hf_config, "text_config", default=None) or hf_config
+    hd = int(_cfg_get(t, "head_dim"))
+    rope = _cfg_get(t, "rope_parameters", "rope_scaling", default=None) or {}
+    prf = _cfg_get(rope, "partial_rotary_factor", default=None)
+    if prf is None:
+        prf = _cfg_get(t, "partial_rotary_factor", default=0.25)
+    theta = _cfg_get(rope, "rope_theta", default=None)
+    if theta is None:
+        theta = _cfg_get(t, "rope_theta", default=1e7)
+    att_every = int(_cfg_get(t, "full_attention_interval", default=4))
+    L = int(_cfg_get(t, "num_hidden_layers"))
+    layer_types = _cfg_get(t, "layer_types", default=None)
+    if layer_types is not None:
+        exp = ["full_attention" if l % att_every == att_every - 1 else "linear_attention"
+               for l in range(L)]
+        assert list(layer_types) == exp, "megakernel needs every att_every-th layer full attention"
+    return dict(
+        L=L,
+        H=int(_cfg_get(t, "hidden_size")),
+        NH=int(_cfg_get(t, "num_attention_heads")),
+        NKV=int(_cfg_get(t, "num_key_value_heads")),
+        HD=hd,
+        ROT=int(round(hd * float(prf))),
+        theta=float(theta),
+        KH=int(_cfg_get(t, "linear_num_key_heads")),
+        VH=int(_cfg_get(t, "linear_num_value_heads")),
+        KD=int(_cfg_get(t, "linear_key_head_dim")),
+        VD=int(_cfg_get(t, "linear_value_head_dim")),
+        E=int(_cfg_get(t, "num_experts")),
+        TOPK=int(_cfg_get(t, "num_experts_per_tok")),
+        I=int(_cfg_get(t, "moe_intermediate_size")),
+        IS=int(_cfg_get(t, "shared_expert_intermediate_size")),
+        eps=float(_cfg_get(t, "rms_norm_eps", default=1e-6)),
+        att_every=att_every,
+    )
+
+
+def config_for_model(hf_config, R: int, **overrides) -> MKConfig:
+    """`MKConfig` for the HF model at `R` ranks (`FULL` field defaults for everything else)."""
+    return dataclasses.replace(FULL, **geometry_from_hf(hf_config), R=int(R), **overrides)
+
+
 @dataclasses.dataclass(frozen=True)
 class Tiles:
     bank: int = 2 << 20  # bytes per dense ring slot

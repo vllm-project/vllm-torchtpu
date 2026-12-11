@@ -151,7 +151,7 @@ def _need(cond: bool, msg: str) -> None:
         raise ValueError(f"Qwen3.5 megakernel: {msg}")
 
 
-def megakernel_dcp_size(vllm_config: Any, tp_size: int) -> int:
+def megakernel_dcp_size(vllm_config: Any, tp_size: int, nkv: int = K.FULL.NKV) -> int:
     """The decode context parallel size the megakernel runs at, checked against its KV groups.
 
     vLLM builds DCP groups as contiguous runs of `dcp` ranks inside TP and gives rank r the KV
@@ -162,7 +162,7 @@ def megakernel_dcp_size(vllm_config: Any, tp_size: int) -> int:
     rank-local one, which is what the kernel's `MKConfig.dcp` reads.
     """
     dcp = int(vllm_config.parallel_config.decode_context_parallel_size)
-    ranks_per_head = tp_size // K.FULL.NKV
+    ranks_per_head = max(1, tp_size // nkv)
     _need(
         dcp >= 1 and ranks_per_head % dcp == 0,
         f"decode_context_parallel_size={dcp} must divide the {ranks_per_head} ranks per KV "
@@ -1017,14 +1017,17 @@ def pack_smalls_layer(
         if ecopy is not None:
             fields["ecopy"] = ecopy.float().reshape(c.E)
 
-    row_16 = torch.zeros((16, c.H), dtype=torch.float32, device=dev)
-    row_16[0] = in_norm_w
-    row_16[1] = post_attention_w = post_norm_w
+    # Diagnostic table: one row per small parameter, wide enough for the widest one (the GDN
+    # in_proj scale row at Qwen3.5-35B TP2 is NLI = 6272 > H = 2048).
+    w16 = max(c.H, max(c.NLI, c.NAI), c.QKV, 2 * c.ISR)
+    row_16 = torch.zeros((16, w16), dtype=torch.float32, device=dev)
+    row_16[0, : c.H] = in_norm_w
+    row_16[1, : c.H] = post_norm_w
     row_16[2, : in_s.numel()] = in_s.float().reshape(-1)
-    row_16[3] = out_s.float().reshape(c.H)
+    row_16[3, : c.H] = out_s.float().reshape(c.H)
     row_16[4, : 2 * c.ISR] = sh13_s.float().reshape(2 * c.ISR)
-    row_16[5] = sh2_s.float().reshape(c.H)
-    row_16[6] = sh_gate.float().reshape(c.H)
+    row_16[5, : c.H] = sh2_s.float().reshape(c.H)
+    row_16[6, : c.H] = sh_gate.float().reshape(c.H)
 
     if getattr(layer, "layer_type", None) == "linear_attention":
         la = layer.linear_attn
@@ -1053,7 +1056,7 @@ def pack_smalls_layer(
         row_16[13, : c.HD] = qn_w
         row_16[14, : c.HD] = kn_w
 
-    row_16[15] = fn_w
+    row_16[15, : c.H] = fn_w
 
     parts = []
     for name, (_, width) in lay.items():
@@ -1120,10 +1123,20 @@ def pack_expert_views_layer(
 
     s13_raw = getattr(experts, "w13_weight_scale_inv", None)
     if s13_raw is None:
-        s13_raw = getattr(experts, "w13_weight_scale")
+        s13_raw = getattr(experts, "w13_weight_scale", None)
     s2_raw = getattr(experts, "w2_weight_scale_inv", None)
     if s2_raw is None:
-        s2_raw = getattr(experts, "w2_weight_scale")
+        s2_raw = getattr(experts, "w2_weight_scale", None)
+    if s13_raw is None or s2_raw is None:
+        names = sorted(
+            [n for n, _ in experts.named_parameters(recurse=False)]
+            + [n for n, _ in experts.named_buffers(recurse=False)]
+        )
+        raise ValueError(
+            f"Qwen3.5 megakernel: no FP8 expert scales on {type(experts).__name__} "
+            f"(w13 {tuple(w13.shape)} {w13.dtype}); params/buffers: {names}; "
+            f"quant_method={type(getattr(experts, 'quant_method', None)).__name__}"
+        )
 
     s13 = s13_raw.data.float().reshape(ew, 2 * c.IR)
     s2 = s2_raw.data.float().reshape(ew, c.H)
@@ -1745,6 +1758,14 @@ def prepare_step_metadata(
 # ---------------------------------------------------------------------------
 
 
+def model_geometry(runner: Any) -> dict[str, Any]:
+    """`MKConfig` geometry of the runner's Qwen3.5 MoE model (from its HF config)."""
+    model_cfg = getattr(runner, "model_config", None)
+    if model_cfg is None:
+        model_cfg = runner.vllm_config.model_config
+    return K.geometry_from_hf(model_cfg.hf_config)
+
+
 class Qwen35Megakernel:
     """Whole-backbone decode/verify megakernel driver for `Qwen3_5MoeForCausalLM`."""
 
@@ -1758,11 +1779,16 @@ class Qwen35Megakernel:
             logger.warning("Qwen3.5 megakernel disabled: %s", exc)
             return None
 
-        if len(backbone.layers) != K.FULL.L:
+        try:
+            geom = model_geometry(runner)
+        except Exception as exc:  # unknown / non-Qwen3.5 config
+            logger.warning("Qwen3.5 megakernel disabled: cannot derive geometry: %s", exc)
+            return None
+        if len(backbone.layers) != geom["L"]:
             logger.warning(
                 "Qwen3.5 megakernel disabled: layer count %d != %d",
                 len(backbone.layers),
-                K.FULL.L,
+                geom["L"],
             )
             return None
 
@@ -1837,29 +1863,55 @@ class Qwen35Megakernel:
 
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
+        self.geom = model_geometry(runner)
+        # Model geometry at this TP size (Qwen3.5-397B: the `K.FULL` defaults).
+        self.model_cfg = dataclasses.replace(K.FULL, **self.geom, R=self.tp_size)
         _need(
-            self.tp_size in (8, 16),
-            f"tp_size={self.tp_size} must be 8 or 16",
+            self.tp_size in (1, 2, 4, 8, 16),
+            f"tp_size={self.tp_size} must be a power of 2 up to 16",
         )
-        self.dcp_size = megakernel_dcp_size(runner.vllm_config, self.tp_size)
+        self.dcp_size = megakernel_dcp_size(
+            runner.vllm_config, self.tp_size, self.model_cfg.NKV
+        )
 
         if mesh is None:
             mesh = _build_tp_rank_mesh(self.tp_size)
         self.mesh = mesh
 
+        loaded_w13 = _get_routed_experts(self.backbone.layers[0].mlp).w13_weight
+        if self.mode == "ep" and int(loaded_w13.shape[0]) >= self.model_cfg.E and (
+            self.tp_size > 1
+        ):
+            # No expert parallelism in the engine (all E experts on every rank, sliced
+            # over the intermediate dim): only the kernel's TP MoE matches that layout.
+            logger.warning(
+                "Qwen3.5 megakernel: experts are TP-sharded (w13 %s); using mode=tp",
+                tuple(loaded_w13.shape),
+            )
+            self.mode = "tp"
+
         with torch.no_grad():
             if self.mode == "tp":
-                logger.info(
-                    "Qwen3.5 megakernel: resharding 60 MoE layers from EP to TP in-place"
+                tp_full = dataclasses.replace(self.model_cfg, moe_tp=True)
+                loaded_ew = int(
+                    _get_routed_experts(self.backbone.layers[0].mlp).w13_weight.shape[0]
                 )
-                tp_full = dataclasses.replace(K.FULL, R=self.tp_size)
+                # Experts loaded EP-sharded ([e_slots, ...] per rank) are resharded to TP in
+                # place; a TP load ([E, H, 2 * I / R], no expert parallelism) is used as is.
+                reshard_ep = loaded_ew < tp_full.E
+                logger.info(
+                    "Qwen3.5 megakernel: TP MoE over %d layers (%s)",
+                    tp_full.L,
+                    "resharding EP -> TP in place" if reshard_ep else "experts already TP-sharded",
+                )
                 for l in range(tp_full.L):
                     layer_l = self.backbone.layers[l]
-                    reshard_layer_experts_ep_to_tp(
-                        layer_l.mlp,
-                        tp_rank=self.tp_rank,
-                        c=tp_full,
-                    )
+                    if reshard_ep:
+                        reshard_layer_experts_ep_to_tp(
+                            layer_l.mlp,
+                            tp_rank=self.tp_rank,
+                            c=tp_full,
+                        )
                     _try_set(layer_l, "use_attn_reduce_scatter_for_moe", False)
                     linear_attn = getattr(layer_l, "linear_attn", None)
                     if linear_attn is not None:
@@ -1881,8 +1933,7 @@ class Qwen35Megakernel:
                 _try_set(self.backbone, "use_sequence_parallel", False)
                 self.e_slots = 0
                 self.base_cfg = dataclasses.replace(
-                    K.FULL,
-                    R=self.tp_size,
+                    self.model_cfg,
                     moe_tp=True,
                     stack_e=False,
                     e_slots=0,
@@ -1895,8 +1946,7 @@ class Qwen35Megakernel:
                 )
                 self.e_slots = e_slots
                 self.base_cfg = dataclasses.replace(
-                    K.FULL_EP,
-                    R=self.tp_size,
+                    self.model_cfg,
                     moe_tp=False,
                     stack_e=False,
                     e_slots=e_slots,
@@ -1968,16 +2018,17 @@ class Qwen35Megakernel:
         """Bind the 15 target UnifiedKVCache raw pool tensors and build bucket ops."""
         raw_list = getattr(runner, "kv_cache_raw_tensors", None)
         pools: list[torch.Tensor] = []
-        if raw_list is not None and len(raw_list) >= K.FULL.NATT:
-            pools = [t for t in raw_list[: K.FULL.NATT]]
+        natt, ae = self.base_cfg.NATT, self.base_cfg.att_every
+        if raw_list is not None and len(raw_list) >= natt:
+            pools = [t for t in raw_list[:natt]]
         else:
-            for r in range(K.FULL.NATT):
-                attn_mod = self.backbone.layers[4 * r + 3].self_attn.attn
+            for r in range(natt):
+                attn_mod = self.backbone.layers[ae * r + ae - 1].self_attn.attn
                 pools.append(_unwrap(attn_mod.kv_cache))
 
         _need(
-            len(pools) == K.FULL.NATT,
-            f"expected {K.FULL.NATT} raw pool tensors, got {len(pools)}",
+            len(pools) == natt,
+            f"expected {natt} raw pool tensors, got {len(pools)}",
         )
         num_pages = int(pools[0].shape[0])
         for r, pool in enumerate(pools):
@@ -1993,8 +2044,8 @@ class Qwen35Megakernel:
                 tuple(pool.shape) == (num_pages, 2, 64, 4, 128),
                 f"pool[{r}] shape {tuple(pool.shape)} != ({num_pages}, 2, 64, 4, 128)",
             )
-            for g in range(3):
-                la_cache = _unwrap(self.backbone.layers[4 * r + g].linear_attn.kv_cache)
+            for g in range(ae - 1):
+                la_cache = _unwrap(self.backbone.layers[ae * r + g].linear_attn.kv_cache)
                 if isinstance(la_cache, torch.Tensor) and la_cache.numel() > 0:
                     _need(
                         la_cache.data_ptr() == pool.data_ptr(),
@@ -2024,9 +2075,9 @@ class Qwen35Megakernel:
                 getattr(runner, "max_num_blocks_per_req", 2050)
             )
         self.mamba_layer_names = [
-            self.backbone.layers[g].linear_attn.prefix for g in range(3)
+            self.backbone.layers[g].linear_attn.prefix for g in range(ae - 1)
         ]
-        self.attn_layer_name = self.backbone.layers[3].self_attn.attn.layer_name
+        self.attn_layer_name = self.backbone.layers[ae - 1].self_attn.attn.layer_name
 
         # The stock GDN op and the KV connectors place manager block b's GDN
         # state at kernel page b * (block_size // page_size), so checkpoint
@@ -3431,7 +3482,12 @@ class Qwen35Megakernel:
     ) -> tuple[bool, int, int, str]:
         """Return `(ok, num_reqs, tokens_per_seq, reason)` in O(1) without device-to-host sync."""
         if runner is not None:
-            comb_key = getattr(runner, "_cached_comb_key", None)
+            # The combined RPA + GDN distribution (and its cache key) is only maintained when
+            # the runner has GDN slot read offsets (speculative decoding / MTP). Without them
+            # (plain T=1 decode, e.g. Qwen3.5-35B TP2 without MTP) only
+            # `_request_distribution_cpu` is current; the combined buffer stays zero.
+            has_roff = getattr(runner, "mamba_slot_read_offsets", None) is not None
+            comb_key = getattr(runner, "_cached_comb_key", None) if has_roff else None
             if isinstance(comb_key, tuple) and len(comb_key) == 3:
                 _, num_windowed, num_reqs = comb_key
                 if num_reqs <= 0:
@@ -3444,8 +3500,10 @@ class Qwen35Megakernel:
                         "stock_prefill" if num_windowed == 0 else "stock_mixed_prefill",
                     )
             else:
-                comb_cpu = getattr(
-                    runner, "_combined_request_distribution_cpu", None
+                comb_cpu = (
+                    getattr(runner, "_combined_request_distribution_cpu", None)
+                    if has_roff
+                    else None
                 )
                 req_dist_cpu = getattr(runner, "_request_distribution_cpu", None)
                 bctx = getattr(runner, "_attn_metadata_builder_ctx", None)
