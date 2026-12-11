@@ -39,7 +39,7 @@ change any supported configuration):
 
 Shared-core hooks it uses: `register_tpu_quant_config`, `TpuOwnedKVCache`,
 `register_kv_head_spanning_dcp_architectures`; through its plan, the model
-attributes `model_all_reduce` / `spec_verify_sampler`.
+attribute `model_all_reduce`.
 
 ## Serving (Experimental)
 
