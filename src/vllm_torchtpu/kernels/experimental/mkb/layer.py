@@ -61,6 +61,7 @@ class LayerGeom:
     pages_per_seq: int = 4096
     max_runs: int = 16
     e: int = 128           # routed experts
+    oproj_at: str = "entry"  # when the o_proj weight DMAs start: entry | idx (after the indexer) | late (at use)
     is2: int = 768         # shared expert gate|up scale width per rank (2 * is_)
     # Indexer q rows: True = f32 of the bf16-rounded rotation (rotate_rows); False = the f32 rotation without the
     # bf16 rounding, as XLA:TPU computes the served pad(rotate_queries(index_q).astype(f32)) when its excess-precision
@@ -177,7 +178,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             # (served XLA overlaps them with the previous calls; on MKB's critical path they cost ~2-4 us).
             pf = [pltpu.make_async_copy(src, dst, psem.at[i]) for i, (src, dst) in
                   enumerate(((w["o_w"], ow_v), (w["o_s"], os_v), (s_table, tab_v)))]
-            if "oproj" not in probe:
+            pf_on = "oproj" not in probe
+            if pf_on and g.oproj_at == "entry":
                 for c in pf:
                     c.start()
             layer_cp = [pltpu.make_async_copy(src, dst, ssem.at[6 + i]) for i, (src, dst) in enumerate(
@@ -229,6 +231,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 lax.fori_loop(0, t, row, 0)
             if "idx" not in probe:
                 pl.run_scoped(idx_region, pltpu.VMEM((g.max_tiles * 8, g.pages_per_seq), F32), *idx_scratch)
+            if pf_on and g.oproj_at == "idx":
+                for c in pf:
+                    c.start()
             # 5. fused DCP attention
             with barrier(msa_dcp_fused, bar.at[0]):
               if "fused" not in probe:
@@ -239,10 +244,14 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                                     w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
 
             # 6. o_proj (weights prefetched at layer entry)
-            if "oproj" not in probe:
+            if pf_on:
+                if g.oproj_at == "late":
+                    for c in pf:
+                        c.start()
                 for c in pf:
                     c.wait()
-                xa_v[...] = oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...])
+                if "oproj_dot" not in probe:  # timing arm: keep the weight DMA, drop the matmul
+                    xa_v[...] = oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...])
             # 7. Kernel A + qkvn -> carry
             if li == 0:
                 shared_cp[5].wait()  # mask
