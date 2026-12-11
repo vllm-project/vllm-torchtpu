@@ -233,7 +233,7 @@ def test_pair_plan_orders_pages_and_local_pairs():
     local[0, :3] = [5, 2, 9]
     limit = np.zeros((1, 128), np.int32)
     limit[0, :3] = [3, 7, 1]
-    info, starts, page_keys, meta, limits = msa_prefill_pairs._plan(
+    info, page_keys, blocks, meta, limits = msa_prefill_pairs._plan(
         jnp.asarray(keys),
         jnp.asarray(local),
         jnp.asarray(limit),
@@ -241,17 +241,22 @@ def test_pair_plan_orders_pages_and_local_pairs():
         heads=HG,
         interpret=True,
     )
-    num_pairs, num_segments, num_local = (int(v) for v in meta)
+    num_pairs, num_segments, num_local, full_blocks, end = (int(v) for v in meta)
+    turn = msa_prefill_pairs._TURN
     assert (num_pairs, num_segments, num_local) == (6, 5, 2)
+    assert (full_blocks, end) == (3, turn + 2)
     words = np.asarray(info)
     # Pages 2, 5, 7 (tokens 0; 1, 2; 1), then the local pairs: page 2 token 1,
     # page 5 token 0.
     np.testing.assert_array_equal(words[:num_pairs] // HG, [0, 1, 2, 1, 1, 0])
     # Past the pairs: the dummy token (a whole chunk).
     np.testing.assert_array_equal(words[num_pairs:], 128 * HG)
-    np.testing.assert_array_equal(
-        np.asarray(starts[: num_segments + 1]), [0, 1, 3, 4, 5, 6]
-    )
+    # One block a segment (first pairs 0, 1, 3; 4, 5), the local ones a turn on.
+    words = np.asarray(blocks)
+    np.testing.assert_array_equal(words[:3], [0, 1 | 1 << 16, 3 | 2 << 16])
+    np.testing.assert_array_equal(words[3:turn], 4 | 2 << 16)
+    np.testing.assert_array_equal(words[turn : turn + 2], [4 | 3 << 16, 5 | 4 << 16])
+    np.testing.assert_array_equal(words[turn + 2 : 3 * turn + 1], 6 | 4 << 16)
     np.testing.assert_array_equal(np.asarray(page_keys[:num_segments]), [2, 5, 7, 2, 5])
     # A token's visible slots at its first row >> 3; the dummy token's: none.
     rows = np.array([0, 1, 2, 128]) * HG >> 3
@@ -323,10 +328,21 @@ def _plan_reference(keys, local_page, key_bound, heads):
     width = c * k + 1024
     info = np.full(width, c * heads)
     info[: pairs.size] = (pairs & ((1 << bits) - 1)) * heads
-    starts = np.full(width, pairs.size)
-    starts[: first.size] = first
-    meta = [pairs.size, first.size, int(np.sum(segment[first] >> key_bits))]
-    return info, starts, (segment & ((1 << key_bits) - 1))[first], meta
+    num_local = int(np.sum(segment[first] >> key_bits))
+    full_pages = first.size - num_local
+    ends = np.append(first[1:], pairs.size)
+    turn, ahead = msa_prefill_pairs._TURN, msa_prefill_pairs._AHEAD
+    blocks, lists = [], []
+    for lo, hi in ((0, full_pages), (full_pages, first.size)):
+        for g in range(lo, hi):
+            blocks += [first[g] + j | g << 16 for j in range(0, ends[g] - first[g], 16)]
+        lists.append(len(blocks))
+        pad = first[full_pages] if lo == 0 and full_pages < first.size else pairs.size
+        whole = -(-len(blocks) // turn) * turn + (ahead * turn + 1 if lo else 0)
+        blocks += [pad | (hi - 1) << 16] * (whole - len(blocks))
+    meta = [pairs.size, first.size, num_local, *lists]
+    page_keys = (segment & ((1 << key_bits) - 1))[first]
+    return info, np.array(blocks, np.int32), page_keys, meta
 
 
 @pytest.mark.parametrize(
@@ -351,7 +367,7 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
     keys[:, : tokens // 7, topk // 2 :] = -1
     keys[-1, -tokens // 5 :] = -1
     limit = rng.integers(0, S + 1, size=(chunks, tokens)).astype(np.int32)
-    info, starts, page_keys, meta, _ = msa_prefill_pairs._plan(
+    info, page_keys, blocks, meta, _ = msa_prefill_pairs._plan(
         jnp.asarray(keys),
         jnp.asarray(local),
         jnp.asarray(limit),
@@ -361,13 +377,16 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
     )
     width = tokens * topk + 1024
     for c in range(chunks):
-        ref_info, ref_starts, ref_keys, ref_meta = _plan_reference(
+        ref_info, ref_blocks, ref_keys, ref_meta = _plan_reference(
             keys[c], local[c], key_bound, HG
         )
         at = slice(c * width, (c + 1) * width)
-        assert np.asarray(meta[3 * c : 3 * c + 3]).tolist() == ref_meta
+        n = msa_prefill_pairs._META
+        assert np.asarray(meta[n * c : n * c + n]).tolist() == ref_meta
         np.testing.assert_array_equal(np.asarray(info[at]), ref_info)
-        np.testing.assert_array_equal(np.asarray(starts[at]), ref_starts)
+        np.testing.assert_array_equal(
+            np.asarray(blocks[at])[: ref_blocks.size], ref_blocks
+        )
         np.testing.assert_array_equal(
             np.asarray(page_keys[at])[: ref_meta[1]], ref_keys
         )
