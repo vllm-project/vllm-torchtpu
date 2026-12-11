@@ -926,6 +926,43 @@ def test_each_chunk_bitwise_equals_shipped_tp_slice(
         assert np.isnan(var_slab[n_valid:routes]).all()
 
 
+@pytest.mark.parametrize("act_mode", ["w4a8", "w4a16"])
+@pytest.mark.parametrize("routing", ["uniform", "zipf", "hot", "same"])
+@pytest.mark.parametrize("cfg", [SHAPE_A, SHAPE_B], ids=["A_ic128x4", "B_ic512x2"])
+def test_skewed_chunk_steps_are_bitwise_the_unskewed_ones(
+    replay: _Replay, cfg, routing: str, act_mode: str
+):
+    """The skewed chunk steps (chunk c's gate/up beside chunk c - 1's down
+    projection, ONE_CORE_NVFP4's default) give the same slab, bit for bit, as
+    the chunk steps run one after the other: only the schedule moves."""
+    w1, w2, s1, s2 = _weights(cfg, seed=11)
+    x, tw, ids = _routing(1000, cfg, routing, seed=12)
+    assert mod.ONE_CORE_NVFP4["skew"]
+    slabs = {}
+    for skew, nb in ((False, 4), (True, mod.ONE_CORE_NVFP4["nb"])):
+        mod.fused_moe_prefill_nvfp4_one_core(
+            jnp.asarray(x, BF16),
+            jnp.asarray(w1, FP4),
+            jnp.asarray(w2, FP4),
+            jnp.asarray(s1, F32),
+            jnp.asarray(s2, F32),
+            jnp.asarray(tw, F32),
+            jnp.asarray(ids, jnp.int32),
+            i_chunk=cfg["ic"],
+            act_mode=act_mode,
+            tile_min=512,
+            w2_n_chunk=512,
+            skew=skew,
+            nb=nb,
+        )
+        assert replay.calls[-1]["name"].endswith("-skew") == skew
+        slabs[skew] = replay.calls[-1]["slab"].reshape(-1, cfg["h"])
+    # Bit patterns: rows no tile writes stay NaN in both.
+    np.testing.assert_array_equal(
+        slabs[True].view(np.uint16), slabs[False].view(np.uint16)
+    )
+
+
 REF_CASES = [
     # (cfg, act_mode, tokens, routing, tile_min, w2_n_chunk)
     ("A", "w4a8", 128, "uniform", 4096, 512),
@@ -1455,7 +1492,7 @@ def test_tpu_lowering_glm52_tp1_one_core(
     tile = 256 if tokens >= 4096 else 128
     tag = (
         f"fused_moe_prefill_nvfp4-t_{tokens}-e_256-i_2048-is_0-m_{tile}"
-        f"-{act_mode}-nb4-nc2048-ic512"
+        f"-{act_mode}-nb{mod.ONE_CORE_NVFP4['nb']}-nc2048-ic512-skew"
     )
     assert tag in hlo
     # The expert kernel, then the local combine in one call over all the tokens:

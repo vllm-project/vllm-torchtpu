@@ -111,10 +111,13 @@ STAGE_A_NVFP4: dict[str, Any] = dict(
 
 # One-core (TP1, whole experts) settings: Stage-A tiling at W4A8 over 512-column
 # I-chunks (TP4's per-rank slice), shared expert outside the kernel, local combine.
+# Chunk steps are skewed (see ``build_expert_kernel_nvfp4``): the 4-slot ring then
+# prefetches two chunk steps ahead, measured as fast as three with a fifth slot.
 ONE_CORE_NVFP4: dict[str, Any] = dict(
     STAGE_A_NVFP4,
     act_mode="w4a8",
     i_chunk=512,
+    skew=True,
 )
 # Rows of zeros the one-core build writes at slab row ``routes`` (the smallest
 # tile); invalid routes point there, since NaN * 0 == NaN. They take the rows in
@@ -182,12 +185,13 @@ def _scratch_vmem_bytes(
     nb: int,
     info,
     i_chunk: int | None = None,
+    skew: bool = False,
 ) -> int:
     """Exact static Pallas VMEM scratch bytes declared in ``grid_spec``.
 
     With ``i_chunk`` (the one-core build) the ring slots hold one I-chunk, the
     shared expert is not resident, and an ``F32 [tile_rows, h]`` accumulator is
-    added.
+    added; ``skew`` adds two chunks' requantized intermediate rows.
     """
     t = functools.partial(all_reduce.tiled_bytes, info=info)
     n_act = _LOOKAHEAD + 1
@@ -212,6 +216,12 @@ def _scratch_vmem_bytes(
             + t((tile_rows, h), F32)
             + t((tile_rows, h), act_dtype)
             + (t((tile_rows, 1), F32) if has_act_scale else 0)
+            + (
+                t((2, tile_rows, i_chunk), act_dtype)
+                + (t((2, tile_rows, 1), F32) if has_act_scale else 0)
+                if skew
+                else 0
+            )
         )
     return (
         common
@@ -239,6 +249,7 @@ def _vmem_plan(
     w2_n_chunk: int,
     info,
     i_chunk: int | None = None,
+    skew: bool = False,
 ) -> int | None:
     """Estimated VMEM bytes (scratch + peak body live values), or ``None``.
 
@@ -259,6 +270,7 @@ def _vmem_plan(
         nb=nb,
         info=info,
         i_chunk=i_chunk,
+        skew=skew,
     )
 
     qb1 = h // b13
@@ -275,6 +287,11 @@ def _vmem_plan(
         + t((bk2, n_chunk), act_dtype)
         + 2 * t((tile_rows, n_chunk), F32)
     )
+    if skew:
+        # The step's own gate/up rows wait across the parked chunk's down.
+        down_live += t((tile_rows, i_live), act_dtype) + (
+            t((tile_rows, 1), F32) if has_act_scale else 0
+        )
     shared_live = (
         t((tile_rows, h), BF16)
         + t((tile_rows, h), FP8)
@@ -306,6 +323,7 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
     nb: int = 4,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     i_chunk: int | None = None,
+    skew: bool = False,
 ) -> str | None:
     """Return a human-readable refusal reason, or ``None`` if admitted.
 
@@ -420,6 +438,8 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
         return f"w2 quantization block {bk2} < {min_block} or unaligned"
     if i_chunk is not None and i_chunk % bk2 != 0:
         return f"i_chunk={i_chunk} does not hold whole w2 scale blocks of {bk2}"
+    if skew and (i_chunk is None or i // i_chunk < 2 or nb < 3):
+        return f"skew needs i_chunk with >= 2 chunks and nb >= 3 (nb={nb})"
 
     if x.dtype != BF16:
         return f"activation dtype {x.dtype} != bfloat16"
@@ -457,6 +477,7 @@ def fused_moe_prefill_nvfp4_unsupported_reason(
         w2_n_chunk=w2_n_chunk,
         info=info,
         i_chunk=i_chunk,
+        skew=skew,
     )
     if plan is None:
         budget_mib = info.vmem_capacity_bytes * _VMEM_ADMISSION_FRACTION / (1 << 20)
@@ -486,6 +507,7 @@ def can_use_fused_moe_prefill_nvfp4(
     nb: int = 4,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     i_chunk: int | None = None,
+    skew: bool = False,
 ) -> bool:
     """Static trace-time admission check (independent of token count ``T``)."""
     return (
@@ -506,6 +528,7 @@ def can_use_fused_moe_prefill_nvfp4(
             nb=nb,
             w2_n_chunk=w2_n_chunk,
             i_chunk=i_chunk,
+            skew=skew,
         )
         is None
     )
@@ -528,6 +551,7 @@ def build_expert_kernel_nvfp4(
     rung_rows: int | None = None,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     i_chunk: int | None = None,
+    skew: bool = False,
 ):
     """Build the per-rank NVFP4 routed + online-FP8 shared expert Pallas call.
 
@@ -535,6 +559,13 @@ def build_expert_kernel_nvfp4(
     operand, each routed tile runs ``i // i_chunk`` chunk steps through the
     weight ring, and the kernel writes ``_ZERO_ROWS`` zero rows at slab row
     ``routes``.
+
+    ``skew`` (one-core build) runs chunk ``c``'s gate/up and chunk ``c - 1``'s
+    down projection in the same chunk step, with chunk ``c - 1``'s requantized
+    rows parked in VMEM, plus one last step for the last chunk's down
+    projection. A step's MXU weight pushes then share their basic block with
+    the other chunk's vector work (SiLU, requant, accumulate) instead of
+    leaving it serialized after them. The arithmetic is unchanged.
     """
     if act_mode not in ("w4a16", "w4a8"):
         raise ValueError(f"Unsupported act_mode={act_mode!r}; expected w4a16 or w4a8")
@@ -583,6 +614,11 @@ def build_expert_kernel_nvfp4(
     assert ic is not None
     n_steps = i // ic
     b2_ring = b2 // n_steps
+    if skew and (not chunked or n_steps < 2 or nb < 3):
+        raise ValueError(f"skew needs i_chunk with >= 2 chunks and nb >= 3 (nb={nb})")
+    # Chunk steps the weight prefetch runs ahead. Skewed, step k still reads
+    # chunk k - 1's w2 slot, so the prefetch fills the slot of step k - 2.
+    ahead = nb - 2 if skew else nb - 1
 
     shared = experts
     slab_rows = routes + tile_rows if chunked else routes + tokens + tile_rows
@@ -638,6 +674,13 @@ def build_expert_kernel_nvfp4(
             if has_act_scale:
                 row_scale_vmem = refs[k0]
                 k0 += 1
+            mid_vmem = mid_scale_vmem = None
+            if skew:
+                mid_vmem = refs[k0]
+                k0 += 1
+                if has_act_scale:
+                    mid_scale_vmem = refs[k0]
+                    k0 += 1
         else:
             (
                 shared_w1_vmem,
@@ -878,10 +921,10 @@ def build_expert_kernel_nvfp4(
                 (_ZERO_ROWS, lane_blocks, _LANES), BF16
             )
             out_copy(routes, 0, _ZERO_ROWS).start()
-            # The first nb - 1 chunk steps; the cursor (vp, tp, cp) then names
+            # The first `ahead` chunk steps; the cursor (vp, tp, cp) then names
             # the next chunk step to prefetch.
             vp = tp = cp = jnp.int32(0)
-            for k in range(nb - 1):
+            for k in range(ahead):
 
                 @pl.when(vp < n_visit)
                 def _(k=k, vp=vp, cp=cp):
@@ -1091,13 +1134,16 @@ def build_expert_kernel_nvfp4(
                             )
 
             def compute_chunk(rows, wslot, first, last):
+                mid, mid_scale = routed_mid(rows, wslot, ic)
+                chunk_down(rows, wslot, mid, mid_scale, first, last)
+
+            def chunk_down(rows, wslot, mid, mid_scale, first, last):
                 # One I-chunk of a routed tile (``first`` / ``last`` static): its
                 # down projection starts the F32 accumulator, is added into it,
                 # or, for the tile's last chunk, completes the sum and packs it
                 # to BF16 straight into out_vmem[p]. Static, so each product
                 # streams into its consumer instead of being held whole across
                 # a branch.
-                mid, mid_scale = routed_mid(rows, wslot, ic)
                 half = lane_blocks // 2
                 out32 = None
                 if last and out_by_pairs:
@@ -1218,7 +1264,7 @@ def build_expert_kernel_nvfp4(
 
                 @pl.when(vp < n_visit)
                 def _():
-                    start_chunk(vp, cp, lax.rem(k + nb - 1, nb))
+                    start_chunk(vp, cp, lax.rem(k + ahead, nb))
 
                 more = vp < n_visit
                 vq, tq, cq = next_chunk(vp, tp, cp)
@@ -1235,6 +1281,55 @@ def build_expert_kernel_nvfp4(
                     jnp.where(more, cq, cp),
                 )
 
+            def skew_step(c, cur, gate, down, down_first, down_last):
+                # Skewed chunk step c (static ``gate`` / ``down``): wait for chunk
+                # c's ring slot and prefetch the step ``ahead`` on, then at the
+                # tile's rung run chunk c's gate/up and chunk c - 1's down
+                # projection from the rows it parked in mid_vmem[(c - 1) % 2].
+                k = g * n_steps + c
+                if gate:
+                    vp, tp, cp = cur
+                    wait_chunk(lax.rem(k, nb))
+
+                    @pl.when(vp < n_visit)
+                    def _():
+                        start_chunk(vp, cp, lax.rem(k + ahead, nb))
+
+                    more = vp < n_visit
+                    vq, tq, cq = next_chunk(vp, tp, cp)
+                    cur = (
+                        jnp.where(more, vq, vp),
+                        jnp.where(more, tq, tp),
+                        jnp.where(more, cq, cp),
+                    )
+                park, parked = lax.rem(c, 2), lax.rem(c + 1, 2)
+                for r, rows in enumerate(rungs):
+                    below = rungs[r - 1] if r else 0
+
+                    @pl.when(jnp.logical_and(live > below, live <= rows))
+                    def _(rows=rows):
+                        if gate:
+                            mid, mid_scale = routed_mid(rows, lax.rem(k, nb), ic)
+                        if down:
+                            chunk_down(
+                                rows,
+                                lax.rem(k + nb - 1, nb),
+                                mid_vmem[parked, pl.ds(0, rows)],
+                                (
+                                    mid_scale_vmem[parked, pl.ds(0, rows)]
+                                    if has_act_scale
+                                    else None
+                                ),
+                                down_first,
+                                down_last,
+                            )
+                        if gate:
+                            mid_vmem[park, pl.ds(0, rows)] = mid
+                            if has_act_scale:
+                                mid_scale_vmem[park, pl.ds(0, rows)] = mid_scale
+
+                return cur
+
             if chunked:
                 for r, rows in enumerate(rungs):
                     below = rungs[r - 1] if r else 0
@@ -1247,18 +1342,32 @@ def build_expert_kernel_nvfp4(
                                 act_scale_vmem[aslot], start, rows
                             )
 
-                # The first and last chunk steps are peeled (static first /
-                # last); the ones between run as a loop.
-                cursor = chunk_step(0, tuple(cursor), True, n_steps == 1)
-                if n_steps > 2:
-                    cursor = lax.fori_loop(
-                        1,
-                        n_steps - 1,
-                        lambda c, cur: chunk_step(c, cur, False, False),
-                        cursor,
-                    )
-                if n_steps > 1:
-                    cursor = chunk_step(n_steps - 1, cursor, False, True)
+                if skew:
+                    # Steps 0, 1 and the last are peeled (static first / last
+                    # down projection); the ones between run as a loop.
+                    cursor = skew_step(0, tuple(cursor), True, False, False, False)
+                    cursor = skew_step(1, cursor, True, True, True, False)
+                    if n_steps > 2:
+                        cursor = lax.fori_loop(
+                            2,
+                            n_steps,
+                            lambda c, cur: skew_step(c, cur, True, True, False, False),
+                            cursor,
+                        )
+                    cursor = skew_step(n_steps, cursor, False, True, False, True)
+                else:
+                    # The first and last chunk steps are peeled (static first /
+                    # last); the ones between run as a loop.
+                    cursor = chunk_step(0, tuple(cursor), True, n_steps == 1)
+                    if n_steps > 2:
+                        cursor = lax.fori_loop(
+                            1,
+                            n_steps - 1,
+                            lambda c, cur: chunk_step(c, cur, False, False),
+                            cursor,
+                        )
+                    if n_steps > 1:
+                        cursor = chunk_step(n_steps - 1, cursor, False, True)
 
             else:
                 for r, rows in enumerate(rungs):
@@ -1311,6 +1420,10 @@ def build_expert_kernel_nvfp4(
         scratch.append(pltpu.VMEM((tile_rows, h), act_dtype))
         if has_act_scale:
             scratch.append(pltpu.VMEM((tile_rows, 1), F32))
+        if skew:
+            scratch.append(pltpu.VMEM((2, tile_rows, ic), act_dtype))
+            if has_act_scale:
+                scratch.append(pltpu.VMEM((2, tile_rows, 1), F32))
     else:
         scratch += [
             pltpu.VMEM((h, 2 * i_s), FP8),
@@ -1323,6 +1436,7 @@ def build_expert_kernel_nvfp4(
         f"{act_mode}-nb{nb}-nc{n_chunk}"
         + ("" if rung_rows is None else f"-r{rung_rows}")
         + ("" if i_chunk is None else f"-ic{i_chunk}")
+        + ("-skew" if skew else "")
     )
     call = pl.pallas_call(
         kernel,
@@ -1409,6 +1523,7 @@ def fused_moe_prefill_nvfp4(
     rs_table=None,
     cs_table=None,
     i_chunk: int | None = None,
+    skew: bool = False,
 ):
     """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR/RS).
 
@@ -1528,6 +1643,7 @@ def fused_moe_prefill_nvfp4(
         rung_rows=rung_rows,
         w2_n_chunk=w2_n_chunk,
         **({} if i_chunk is None else {"i_chunk": i_chunk}),
+        skew=skew,
     )
 
     x_clean = None
@@ -1714,6 +1830,7 @@ def fused_moe_prefill_nvfp4_one_core_unsupported_reason(
     nb: int = ONE_CORE_NVFP4["nb"],
     w2_n_chunk: int = ONE_CORE_NVFP4["w2_n_chunk"],
     i_chunk: int = ONE_CORE_NVFP4["i_chunk"],
+    skew: bool = ONE_CORE_NVFP4["skew"],
 ) -> str | None:
     """``fused_moe_prefill_nvfp4_unsupported_reason`` for the one-core build."""
     return fused_moe_prefill_nvfp4_unsupported_reason(
@@ -1732,4 +1849,5 @@ def fused_moe_prefill_nvfp4_one_core_unsupported_reason(
         nb=nb,
         w2_n_chunk=w2_n_chunk,
         i_chunk=i_chunk,
+        skew=skew,
     )

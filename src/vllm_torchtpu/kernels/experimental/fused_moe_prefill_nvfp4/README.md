@@ -66,6 +66,14 @@ shared expert stays with the caller (`shared_* = None`), invalid routes read the
 zero rows the kernel writes (`_ZERO_ROWS`, in turn), and `axis_name=None` sums
 each token locally.
 
+`skew=True` (the one-core default) runs chunk `c`'s gate/up and chunk `c - 1`'s
+down projection in one chunk step, with chunk `c - 1`'s requantized rows parked
+in VMEM, plus a last step for the last chunk's down projection. The MXU weight
+pushes of one chunk then share a basic block with the other chunk's vector work
+(SiLU, requant, accumulate), which otherwise ran after them with the MXU idle;
+the output is bit-identical. Step `k` still reads chunk `k - 1`'s `w2` slot, so
+the prefetch runs `nb - 2` steps ahead (two at `nb = 4`).
+
 ## Activation Modes
 
 - **`act_mode="w4a16"` (Default / Primary)**: Gathers BF16 token rows into VMEM,
