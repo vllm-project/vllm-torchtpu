@@ -167,6 +167,26 @@ def test_the_op_is_built_with_the_selected_permute(built_ops, permute):
     assert op.fn.keywords["nonep_permute"] == permute
 
 
+def test_the_builder_takes_the_permute_the_lookup_keyed_on(built_ops):
+    """The op's program and its cache key come from the one read the lookup
+    made: the builder takes the permute as an argument and does not read the
+    process-wide setting again."""
+    schedule = fused_moe_gmm.GmmFp8MoeSchedule()
+    op = fused_moe._build_fused_moe_custom_op(
+        topk=TOPK,
+        activation="silu",
+        use_ep=False,
+        skip_padded_tokens=False,
+        nonep_permute="two_sorts",
+        gmm_schedule=schedule,
+    )
+    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
+    assert op.fn.keywords["nonep_permute"] == "two_sorts"
+    assert fused_moe._fused_moe_kernel_cache == {
+        (TOPK, "silu", False, None, False, 0, None, "two_sorts", schedule): op
+    }
+
+
 def test_a_permute_change_builds_a_new_op(built_ops):
     first = _get_op()
     assert _get_op() is first
