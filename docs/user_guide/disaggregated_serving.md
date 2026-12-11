@@ -148,6 +148,22 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 --additional-config '{"abort_on_preemption": true}'
 ```
 
+### Runner Stage Timing
+
+The TPU connectors (`TPUConnector` and `TPURaidenConnector`, alone or inside a multi-connector) report KV-transfer statistics through a `TpuKVConnectorStats` sink. Each step, the model runner adds its per-stage device and host timings to those statistics. `additional_config.tpu_runner.stage_timing` (`bool`, default `true`) controls this:
+
+```bash
+# Skip the runner's per-stage timings
+--additional-config '{"tpu_runner": {"stage_timing": false}}'
+```
+
+| `stage_timing` | Effect on the KV-transfer statistics |
+| :--- | :--- |
+| `true` (default) | With a TPU connector, they carry the runner's per-stage timings, as before this option. With any other connector, or none, the runner records nothing, because no other connector reads the timings. |
+| `false` | They carry no runner timings; the connector's own statistics are unchanged. The runner skips the per-stage event records, which cost host time on every step. |
+
+The runner logs `Runner stage timing: on` or `off` at start-up. The `tpu_runner` section is checked strictly with the rest of the engine configuration, before any worker starts: an unknown key or a wrongly typed value raises `ValueError`. It does not change the compile-cache key.
+
 ---
 
 ## 5. Reference Launch Scripts & GKE Manifests
