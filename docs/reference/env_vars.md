@@ -150,6 +150,26 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
 
+### Automatic KV cache layout
+
+`VLLM_KV_CACHE_LAYOUT` is read by vLLM. When neither it nor `CacheConfig.kv_cache_layout` is set, `--attention-backend CUSTOM` on TPU v7x picks SEQ_ALONG_LANE (`LBHNC`, HND) KV pages over HEAD_ALONG_SUBLANE (`LBNHC`, NHD) pages in two cases:
+
+- **MTP.** Speculative decoding with `method="mtp"`, `TP > 1`, and the draft at the target's TP.
+- **Unpadded pages.** No speculative decoding, and some layer's `2 * KV heads per rank` is not a multiple of the KV cache dtype's packing (4 for FP8 and int8, 2 for BF16), so its `LBNHC` page pads on heads. The platform switches only where `LBHNC` pages shrink the largest attention page. At one KV head per rank, half of each FP8 `LBNHC` page is padding.
+
+The platform keeps `LBNHC` with any of these:
+
+- a chip other than TPU v7x, an MLA model, or a layer with `head_dim` 64
+- PCP or DCP above 1, a KV connector, or `--kv-offloading-size`
+- a `--block-size` that is not a multiple of 128, or a hybrid model off the unified KV pool without `--block-size`
+- a speculative method other than MTP, a draft at another TP, or a draft layer with `head_dim` 64
+- sub-page packing that would pool the attention pages and leave some layer's `LBNHC` page smaller than the largest `LBHNC` page (`LBHNC` turns packing off)
+- Qwen4Exp with sparse QSA, which pins `LBNHC` unless `VLLM_TPU_BLOCK_MAJOR_KV` is set
+
+`VLLM_KV_CACHE_LAYOUT=NHD` keeps `LBNHC`, and `VLLM_KV_CACHE_LAYOUT=HND` selects `LBHNC` where the kernel supports it. The server logs once when it picks `LBHNC`, and once when it keeps padded `LBNHC` pages that cost KV cache.
+
+On a hybrid model, the unified KV pool sizes each block so that its attention page bytes also hold one linear-attention state. The smaller `LBHNC` pages therefore raise the scheduler block size. On Qwen3.5-397B-A17B-FP8 at `TP=8` it grows from 640 to 1152 tokens, and prefix-cache hits align to that block. Dense models keep their block size.
+
 ### Sparse MLA SparseCore gather ring
 
 `--additional-config '{"tpu_sparse_mla_sc_gather_ring": false}'` (default `true`) serves the Sparse MLA SparseCore KV gather with the nested `emit_pipeline` gather instead of the DMA ring. Both produce the same bytes. It is a debug switch for the ring kernel and applies to every sparse MLA path (unsharded, DCP, and PCP split prefill). A non-bool value raises when the attention op is built.
