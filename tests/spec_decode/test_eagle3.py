@@ -27,7 +27,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
     SequenceLayoutPlan,
 )
-from vllm_torchtpu.spec_decode import eagle3 as eagle3_module
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
@@ -259,7 +259,7 @@ def test_load_model_calls_eh_proj_gate_only_when_enabled(enabled, monkeypatch):
     proposer._load_draft_model = load_draft_model
     gate = mock.MagicMock()
     proposer._maybe_shard_draft_eh_proj = gate
-    monkeypatch.setattr(eagle3_module.envs, "TPU_MTP_EH_PROJ_TP", enabled)
+    monkeypatch.setenv("TPU_MTP_EH_PROJ_TP", "1" if enabled else "0")
 
     with mock.patch(
         "vllm_torchtpu.spec_decode.eagle3.get_layers_from_vllm_config", return_value={}
@@ -267,6 +267,13 @@ def test_load_model_calls_eh_proj_gate_only_when_enabled(enabled, monkeypatch):
         proposer.load_model(target)
 
     assert gate.call_count == int(enabled)
+
+
+def test_eh_proj_tp_reaches_remote_workers():
+    """Each worker reads TPU_MTP_EH_PROJ_TP in `load_model`, so the platform passes
+    it to remote workers. A remote worker without it would skip the split, and the
+    ranks that split would wait in an all-gather it never joins."""
+    assert "TPU_MTP_EH_PROJ_TP" in TpuPlatform.additional_env_vars
 
 
 class TestDpLockstepSharded:
