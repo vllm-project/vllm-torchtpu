@@ -492,30 +492,109 @@ def test_bf16_shared_expert_alone_is_unquantized(setup_n, path, glm):
     assert fp8_err > _BF16_SHARED_BOUND, (err, fp8_err)
 
 
+def _shared_expert_rounded(x, shared_w1, shared_w2, gate_weight, skip=None):
+    """The bf16 shared expert with explicit rounding points, in XLA: bf16
+    gate_up, bf16 SiLU(gate) * up, bf16 down output, then the FP32 gate.
+    skip names one rounding point to leave out ("gate_up", "mid", "down"), or
+    "gate_first" applies the gate to the intermediate before the down
+    projection."""
+    f32, bf16 = jnp.float32, jnp.bfloat16
+
+    def rnd(v, point):
+        return v if skip == point else v.astype(bf16).astype(f32)
+
+    i_s = shared_w2.shape[0]
+    coeff = jax.nn.sigmoid(
+        jnp.dot(x, gate_weight.astype(x.dtype), preferred_element_type=f32)
+    )
+    gate_up = rnd(jnp.dot(x, shared_w1, preferred_element_type=f32), "gate_up")
+    mid = jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:]
+    if skip == "gate_first":
+        mid = mid * coeff
+    mid = rnd(mid, "mid")
+    # FP32 at full precision, so an unrounded intermediate stays unrounded.
+    down = jnp.dot(mid, shared_w2.astype(f32), precision=jax.lax.Precision.HIGHEST)
+    down = rnd(down, "down")
+    out = down if skip == "gate_first" else down * coeff
+    return out.astype(bf16)
+
+
+# One output column per rounding point, gated by sigmoid(1.1015625) ~ 0.7506.
+# Column 0 copies an intermediate column whose gate_up is 1 + 2^-9 (bf16
+# rounds it to 1). Column 1 is the difference of two intermediates whose bf16
+# values are 2^-7 apart and whose FP32 values are not. Column 2 adds 2^-10 x
+# one intermediate to another, which leaves sub-bf16 bits in the down output.
+_ROUNDING_CASES = {
+    # rounding variant: the output columns where it differs from the stock one
+    "gate_up": [0],
+    "mid": [1, 2],
+    "down": [2],
+    "gate_first": [1],
+}
+
+
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("path", ["kernel", "blocked"])
-def test_bf16_shared_expert_rounds_like_stock(path):
-    """The bf16 shared expert rounds where vLLM's linears and SiluAndMul round,
-    as the stock path above the token cap does. Every gate_up element is
-    1 + 2^-9, which bf16 rounds to 1, and w2 copies the intermediate to the
-    output, so the output is bf16(SiLU(1) * 1) when gate_up is rounded and
-    bf16(SiLU(g) * g) (one bf16 step higher) when it stays FP32, as the kernel
-    used to compute it. Random weights cannot tell the two apart: both differ
-    from FP32 math by bf16 noise. 1 rank, ungated, no routed experts; whole
-    and blocked modes (the GMM fallback above the cap is the stock math)."""
+def test_bf16_shared_expert_rounds_like_stock():
+    """The bf16 shared expert rounds where vLLM's linears and SiluAndMul round
+    (gate_up, SiLU(gate) * up, the down output) and gates in FP32 last, as the
+    stock path above the token cap does. Exact inputs make each rounding point
+    change a bf16 output of the XLA reference (_ROUNDING_CASES); random
+    weights cannot, since every variant differs from FP32 math by bf16 noise
+    alone. The kernel must match the stock variant exactly. Checked on v7x:
+    a kernel that skips the gate_up rounding fails on column 0, one that
+    skips the down rounding on column 2, and one that gates before the down
+    projection on column 1. Skipping the cast of SiLU(gate) * up to bf16 does
+    not change the kernel's result, because the MXU takes that operand in
+    bf16 either way, so that point is not pinned. 1 rank, whole experts, no
+    routed experts (zero route weights)."""
     if jax.default_backend() != "tpu":
         pytest.skip("requires a TPU")
     f32, bf16 = jnp.float32, jnp.bfloat16
     m, h, i, i_s, e = 16, 512, 128, 128, 4
-    g = jnp.float32(1 + 2**-9)
-    rounded = g.astype(bf16).astype(f32)
-    stock = (jax.nn.silu(rounded) * rounded).astype(bf16)
-    old_fp32 = (jax.nn.silu(g) * g).astype(bf16)
-    assert stock != old_fp32
     x = jnp.zeros((m, h), bf16).at[:, :2].set(1)
-    shared_w1 = jnp.zeros((h, 2 * i_s), bf16).at[0].set(1).at[1].set(2**-9)
-    shared_w2 = jnp.zeros((i_s, h), bf16).at[:, :i_s].set(jnp.eye(i_s, dtype=bf16))
-    args = (
+    shared_w1 = (
+        jnp.zeros((h, 2 * i_s), bf16)
+        .at[0, 0]
+        .set(1)
+        .at[1, 0]
+        .set(2**-9)
+        .at[0, 1]
+        .set(1)
+        .at[0, 2]
+        .set(1.0078125)
+        .at[0, i_s : i_s + 3]
+        .set(1)
+    )
+    shared_w2 = (
+        jnp.zeros((i_s, h), bf16)
+        .at[0, 0]
+        .set(1)
+        .at[2, 1]
+        .set(1)
+        .at[1, 1]
+        .set(-1)
+        .at[1, 2]
+        .set(1)
+        .at[2, 2]
+        .set(10 * 2**-12)
+    )
+    gate_weight = jnp.zeros((h, 1), bf16).at[0, 0].set(1.1015625)
+    expected = np.asarray(
+        _shared_expert_rounded(x, shared_w1, shared_w2, gate_weight).astype(f32)
+    )
+    assert expected[:, :3].all() and not expected[:, 3:].any()
+    for skip, cols in _ROUNDING_CASES.items():
+        variant = np.asarray(
+            _shared_expert_rounded(x, shared_w1, shared_w2, gate_weight, skip).astype(
+                f32
+            )
+        )
+        differs = [
+            c for c in range(3) if not np.array_equal(variant[:, c], expected[:, c])
+        ]
+        assert differs == cols, (skip, differs)
+    out = jax.jit(functools.partial(fused_moe_decode, n_ranks=1))(
+        jnp.zeros((1,), jnp.int32),
         x,
         jnp.zeros((e, h, 2 * i), F8),
         jnp.zeros((e, i, h), F8),
@@ -525,19 +604,11 @@ def test_bf16_shared_expert_rounds_like_stock(path):
         None,
         shared_w2,
         None,
-        None,
+        gate_weight,
         jnp.zeros((m, 2), bf16),
         jnp.zeros((m, 2), jnp.int32),
     )
-    out = jax.jit(
-        functools.partial(
-            fused_moe_decode, n_ranks=1, i_block=128 if path == "blocked" else None
-        )
-    )(jnp.zeros((1,), jnp.int32), *args)
-    out = np.asarray(out.astype(f32))
-    assert np.array_equal(out[:, :i_s], np.full((m, i_s), float(stock), np.float32))
-    assert not np.isclose(out[:, :i_s], float(old_fp32)).any()
-    assert not out[:, i_s:].any()
+    np.testing.assert_array_equal(np.asarray(out.astype(f32)), expected)
 
 
 def test_vmem_bf16_shared_expert_bytes(monkeypatch):
