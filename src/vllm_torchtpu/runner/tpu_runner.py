@@ -4856,12 +4856,14 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self._verify_split_logits(
                             hidden_states, logits_indices, spec_decode_metadata
                         )
-                    elif envs.TPU_SPEC_FUSED_POST_BACKBONE and self._fused_post_eligible(
-                        scheduler_output,
-                        spec_decode_metadata,
-                        target_num_chunks,
-                        num_reqs,
-                        self._attn_metadata_builder_ctx,
+                    elif envs.TPU_SPEC_FUSED_POST_BACKBONE and self._fused_post_tally(
+                        self._fused_post_eligible(
+                            scheduler_output,
+                            spec_decode_metadata,
+                            target_num_chunks,
+                            num_reqs,
+                            self._attn_metadata_builder_ctx,
+                        )
                     ):
                         # The head runs inside the fused post-backbone
                         # program (sample_tokens).
@@ -6242,6 +6244,26 @@ class TPUModelRunner(GPUModelRunner):
         return split
 
     # --- TPU_SPEC_FUSED_POST_BACKBONE ---------------------------------------
+
+    # Steps between the TPU_SPEC_FUSED_POST_BACKBONE tally log lines.
+    _FUSED_POST_TALLY_EVERY = 2000
+
+    def _fused_post_tally(self, fused: bool) -> bool:
+        """Count the spec decode steps that reach the fused-path decision and
+        log the fused / fallback split every `_FUSED_POST_TALLY_EVERY` of them
+        (a high fallback rate hides the fused path's gain). Returns `fused`."""
+        n = getattr(self, "_fused_post_counts", None)
+        if n is None:
+            n = self._fused_post_counts = [0, 0]
+        n[0] += 1
+        n[1] += int(fused)
+        if n[0] % self._FUSED_POST_TALLY_EVERY == 0:
+            logger.info(
+                "TPU_SPEC_FUSED_POST_BACKBONE tally: fused %d / %d spec decode "
+                "steps (fallback %.1f%%)",
+                n[1], n[0], 100.0 * (n[0] - n[1]) / n[0],
+            )
+        return fused
 
     def _fused_post_eligible(
         self,
