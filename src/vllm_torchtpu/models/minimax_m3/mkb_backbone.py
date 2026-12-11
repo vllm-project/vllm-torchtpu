@@ -1395,7 +1395,10 @@ def c32_layer_core(c: C32Cfg):
         o_w = per["o_w"]
         geom = c32_layer.C32Geom(t=t, h=int(o_w.shape[1]), nq_heads=c.hq, d=c.d, rotary=int(cos_sin.shape[1]),
                                  nq=int(qkv.shape[1]), eps=c.eps, n=c.n, dcp=c.dcp, topk=c.topk)
-        me = jax.lax.axis_index(c.axis).astype(I32).reshape(1)
+        # this rank (= lane * dcp + dcp rank on the rank-ordered mesh) from the step plan, not lax.axis_index:
+        # a partition-id outside the kernels does not partition in the served GSPMD graph (XLA "partitionId
+        # instruction is not supported for SPMD partitioning", c32 arms at the first MKB bucket)
+        me = plan.vrank.reshape(1).astype(I32)
         # small_ok: the MKB layer; else (a request in the indexer's large class) the served composition
         return c32_layer.c32_split_or_fallback(
             plan, (sl, bt, cu, dist), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w, per["o_s"],
