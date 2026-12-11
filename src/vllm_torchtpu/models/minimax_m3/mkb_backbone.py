@@ -338,7 +338,6 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
             seen.add(id(t))
             out.append(t)
 
-    from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
     # buffers moved into a norm_hoist stack are no longer read (the stack is, below)
     stacked = {id(m._buffers[n]) for s in plan.sites for m in s.layer.modules()
