@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
 import math
 import os
@@ -284,6 +285,21 @@ def set_mock_attn_to_vllm_config(vllm_config, page_size, min_page_size):
     mock_attn.get_attn_backend.return_value = mock_impl
     new_vllm_config.compilation_config.static_forward_context = {"layer": mock_attn}
     return new_vllm_config, mock_impl
+
+
+@contextlib.contextmanager
+def _live_vllm_envs():
+    """vLLM's envs read live, as in the front end: an engine core earlier in
+    this process may have turned vLLM's env cache on."""
+    from vllm import envs as vllm_envs
+
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        yield
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()
 
 
 class TestTpuPlatform:
@@ -991,6 +1007,24 @@ class TestTpuPlatform:
     @patch(
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
     )
+    def test_check_and_update_config_forwards_knobs_to_ray_dp_actors(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        vllm_config.parallel_config.data_parallel_backend = "ray"
+        # setenv, not delenv: monkeypatch then removes the value the code writes.
+        monkeypatch.setenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+
+        with _live_vllm_envs():
+            TpuPlatform.check_and_update_config(vllm_config)
+
+        names = os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"].split(",")
+        assert "TPU_MOE_SKIP_PADDED_TOKENS" in names
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
     def test_check_and_update_config_rejects_budget_above_compile_sizes(
         self, mock_prepare_env, mock_apply_patches, vllm_config
     ):
@@ -1439,6 +1473,170 @@ class TestTpuPlatform:
         from vllm_torchtpu.utils import get_device_name
 
         assert get_device_name() == expected_name
+
+
+class TestForwardKnobsToRayDpActors:
+    """vLLM's Ray data-parallel engine actors copy only vLLM's own env names,
+    `VLLM_`-prefixed ones and the ones in VLLM_RAY_EXTRA_ENV_VARS_TO_COPY; the
+    platform adds its set knobs there before the front end starts them."""
+
+    @pytest.fixture(autouse=True)
+    def _live_envs(self):
+        with _live_vllm_envs():
+            yield
+
+    @staticmethod
+    def _config(backend="ray"):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_backend=backend)
+        )
+
+    def test_set_knobs_join_the_operators_list(self, monkeypatch):
+        monkeypatch.setenv(
+            "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "NEW_MODEL_DESIGN, TPU_EXPERT_PLACEMENT"
+        )
+        monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/tmp/placement.json")
+        # In additional_env_vars, and only in the registry.
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+        # Written by this package only as a default: the operator's size wins.
+        monkeypatch.setenv("TPU_PREMAPPED_BUFFER_SIZE", str(8 << 30))
+        # Computed again in every process.
+        monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2x2x1")
+        # Each host's own.
+        monkeypatch.setenv("TPU_HOST_BOUNDS", "1,1,1")
+        monkeypatch.setenv("TPU_WORKER_ID", "0")
+        # vLLM copies `VLLM_` names itself.
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        monkeypatch.delenv("TPU_ROPE_CACHE_ROW_MAJOR", raising=False)
+
+        TpuPlatform._forward_knobs_to_ray_dp_actors(self._config())
+
+        names = os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"].split(",")
+        assert names[:2] == ["NEW_MODEL_DESIGN", "TPU_EXPERT_PLACEMENT"]
+        assert names.count("TPU_EXPERT_PLACEMENT") == 1
+        for forwarded in (
+            "TPU_MOE_SKIP_PADDED_TOKENS",
+            "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL",
+            "TPU_PREMAPPED_BUFFER_SIZE",
+        ):
+            assert forwarded in names
+        for kept_out in (
+            "TORCH_TPU_TOPOLOGY",
+            "TPU_HOST_BOUNDS",
+            "TPU_WORKER_ID",
+            "VLLM_TPU_BLOCK_MAJOR_KV",
+            "TPU_ROPE_CACHE_ROW_MAJOR",
+        ):
+            assert kept_out not in names
+
+    def test_vllm_then_copies_the_knob_to_the_actors(self, monkeypatch):
+        from vllm.ray.ray_env import get_env_vars_to_copy
+
+        monkeypatch.setenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+        assert "TPU_MOE_SKIP_PADDED_TOKENS" not in get_env_vars_to_copy()
+        TpuPlatform._forward_knobs_to_ray_dp_actors(self._config())
+        assert "TPU_MOE_SKIP_PADDED_TOKENS" in get_env_vars_to_copy()
+
+    def test_a_cached_copy_list_raises(self, monkeypatch):
+        """With vLLM's env cache on, the copy would read the old list and drop
+        the knobs silently."""
+        from vllm import envs as vllm_envs
+
+        monkeypatch.setenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+        vllm_envs.enable_envs_cache()
+        try:
+            with pytest.raises(RuntimeError, match="TPU_MOE_SKIP_PADDED_TOKENS"):
+                TpuPlatform._forward_knobs_to_ray_dp_actors(self._config())
+        finally:
+            vllm_envs.disable_envs_cache()
+
+    def test_other_data_parallel_backends_are_left_alone(self, monkeypatch):
+        monkeypatch.delenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", raising=False)
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+        TpuPlatform._forward_knobs_to_ray_dp_actors(self._config("mp"))
+        assert "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY" not in os.environ
+
+    def test_every_package_written_name_is_classified(self):
+        """A name this package writes is forwarded only if it only defaults,
+        extends or sets it to one constant everywhere; one it computes per
+        process must be in the exclusion set. A new written name fails here
+        until it is put on one side."""
+        from vllm_torchtpu.env_validation import PACKAGE_WRITTEN_ENV_VARS
+
+        forwarded = {
+            # Defaults (setdefault) or extends (flags not already present).
+            "LIBTPU_INIT_ARGS",
+            # Set to the constant "1" after checking an operator's explicit
+            # off value, which the actors must see to refuse it too.
+            "RAIDEN_DISABLE_SINGLETON_WORKER",
+            "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
+            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
+            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
+            "TORCH_TPU_TIER2_COMPILATION_CACHE",
+            "TPU_PREMAPPED_BUFFER_SIZE",
+            # `VLLM_` names: vLLM copies them itself.
+            "VLLM_CACHE_ROOT",
+            "VLLM_DISABLE_SHARED_EXPERTS_STREAM",
+            "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT",
+            "VLLM_USE_BREAKABLE_CUDAGRAPH",
+            "VLLM_USE_MEGA_AOT_ARTIFACT",
+        }
+        excluded = PACKAGE_WRITTEN_ENV_VARS & TpuPlatform._NOT_FORWARDED_ENV_VARS
+        assert not forwarded & excluded
+        assert forwarded | excluded == PACKAGE_WRITTEN_ENV_VARS
+
+    def test_host_specific_looking_names_are_classified(self):
+        """Every known name that looks host- or process-specific is either
+        excluded or reviewed as the same on every host. A new one fails here
+        until it is put on one side."""
+        import re
+
+        same_on_every_host = {
+            # Ports and port bases: one setting for the deployment; per-rank
+            # offsets are added in each process.
+            "TORCH_TPU_BASE_PORT",
+            "TORCH_TPU_MP_RENDEZVOUS_PORT",
+            "TPU_KV_TRANSFER_PORT",
+            "TPU_RAIDEN_RESHARD_PORT_BASE",
+            "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
+            # One address or id for the whole deployment.
+            "TPU_RAIDEN_CONTROLLER_ADDRESS",
+            "TPU_RAIDEN_ENGINE_ID",
+            "TPU_RAIDEN_JOB_NAME",
+            # Settings that only match the pattern: backend selectors, the
+            # transport choice, a mesh flag, a tracer level.
+            "HOST_TRACER_LEVEL",
+            "TPU_BACKEND_TYPE",
+            "TPU_KV_RESHARD_TRANSPORT",
+            "TPU_MULTIHOST_BACKEND",
+            "TPU_PCP_TOPOLOGY_AWARE_MESH",
+            "VLLM_TPU_DEVICE_ORDER",
+        }
+        pattern = re.compile(
+            r"RANK|PORT|ADDR|HOST|NODE|WORKER_(ID|INDEX)|VISIBLE|BOUNDS|TOPOLOGY|"
+            r"_NAME$|ACCELERATOR|DEVICE_ORDER|ENGINE_ID|SLICEBUILDER|NUM_HOSTS|^LWS_"
+        )
+        unreviewed = sorted(
+            name
+            for name in TpuPlatform.known_env_var_names()
+            if pattern.search(name)
+            and name not in TpuPlatform._NOT_FORWARDED_ENV_VARS
+            and name not in same_on_every_host
+        )
+        assert not unreviewed, (
+            "add each to TpuPlatform._NOT_FORWARDED_ENV_VARS or to this "
+            f"test's same_on_every_host: {unreviewed}"
+        )
+        assert not same_on_every_host & TpuPlatform._NOT_FORWARDED_ENV_VARS
+        # A name dropped from the registry must leave this list too.
+        assert same_on_every_host <= TpuPlatform.known_env_var_names()
+
+    def test_the_exclusion_set_has_no_stale_names(self):
+        stale = TpuPlatform._NOT_FORWARDED_ENV_VARS - TpuPlatform.known_env_var_names()
+        assert not stale
 
 
 class TestPhasedProfilingConfigValidation:
