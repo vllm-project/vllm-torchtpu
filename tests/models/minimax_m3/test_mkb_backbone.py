@@ -354,3 +354,15 @@ def test_kv_rows_offsets(monkeypatch):
         kv_cache = _C(torch.empty((2, 16, 4, 256), dtype=torch.uint8))
     with pytest.raises(RuntimeError, match="not layer-major stacks"):
         mb._kv_rows(_B, 10, 3)
+def test_segment_last_ka_only():
+    """TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: "ka" stops MKB after the last Kernel A layer (EP served)."""
+    from types import SimpleNamespace as S
+
+    sites = [S(idx=i, kind="ka") for i in range(3, 26)] + [S(idx=i, kind="ep") for i in range(26, 60)]
+    assert mb._segment_last(sites, "all") == -1
+    assert mb._segment_last(sites, "ka") == 25
+    assert mb._segment_last(sites[:23], "ka") == -1  # nothing after the KA segment: the full plan
+    with pytest.raises(RuntimeError, match="one of"):
+        mb._segment_last(sites, "ep")
+    groups = mb._groups([s for s in sites if s.idx <= 25], set(), 4)
+    assert groups[-1] == ((sites[22],), False)  # layer 25 alone, qkvn=False: (hidden, residual) to the served 26

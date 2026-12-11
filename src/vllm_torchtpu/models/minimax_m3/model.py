@@ -648,13 +648,22 @@ class MiniMaxM3Model(nn.Module):
                 # Tier A: the layers stay served; their attention reads the step's MKB plan.
                 kwargs["mkb_step"] = mkb_backbone.begin_step(self, positions, inputs_embeds)
                 mkb_on = False
+            skip_to = -1
             for idx, layer in enumerate(self.layers):
+                if idx <= skip_to:
+                    continue
                 if mkb_on and idx == mkb.first:
                     # The decode megakernel runs this layer and every later one.
-                    hidden_states = mkb_backbone.forward(
+                    out = mkb_backbone.forward(
                         self, positions, hidden_states, residual, aux_hidden_states
                     )
-                    break
+                    if not isinstance(out, tuple):
+                        hidden_states = out
+                        break
+                    # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: served from mkb.last + 1
+                    hidden_states, residual = out
+                    skip_to, qkv_in = mkb.last, False
+                    continue
                 if qkv_in:
                     hidden_states, residual = layer(
                         positions, hidden_states, residual, qkv_in=True, **kwargs
