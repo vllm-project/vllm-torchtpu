@@ -172,7 +172,10 @@ def _dense_operands(t, cfg):
     return ops, pages
 
 
-def _served_fn(cfg, o):
+DBG = ("attn", "xa") + ly.DENSE_DEBUG  # stage-by-stage compare (last layer), served_dense_dbg vs mkb_dense_dbg
+
+
+def _served_fn(cfg, o, debug=False):
     from vllm_torchtpu.kernels.experimental.mkb import ep_chain
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     from vllm_torchtpu.models.minimax_m3 import fp8_split
@@ -185,13 +188,16 @@ def _served_fn(cfg, o):
             qkv, o["cos_sin"], _w(o, "qkt", l), _w(o, "kv", l), _w(o, "idx", l), o["scale_00"], 2 * (l % 4), meta,
             o["hadamard"], cfg)
         xa = cases.o_proj(att, _w(o, "wo", l), _w(o, "so", l))
-        x = served_ar(xa, o["ar_tab"], t, cfg)
-        xn, res = dense_stage.ref_add_norm(x, res, _w(o, "norm_w", l).reshape(1, -1), EPS)
+        ar1 = served_ar(xa, o["ar_tab"], t, cfg)
+        xn, res1 = dense_stage.ref_add_norm(ar1, res, _w(o, "norm_w", l).reshape(1, -1), EPS)
         y = fp8_split.split_e4m3_matmul(xn, _w(o, "w1", l), _w(o, "s1", l))
-        m = fp8_split.split_e4m3_matmul(served_act(y), _w(o, "w2", l), _w(o, "s2", l))
-        x = served_ar(m, o["ar_tab"], t, cfg)
-        qkv, res = ep_chain.xla_front_fn(x, res, _w(o, "nw2", l), _w(o, "wq", l), _w(o, "sq", l), EPS)
+        hh = served_act(y)
+        m = fp8_split.split_e4m3_matmul(hh, _w(o, "w2", l), _w(o, "s2", l))
+        ar2 = served_ar(m, o["ar_tab"], t, cfg)
+        qkv, res = ep_chain.xla_front_fn(ar2, res1, _w(o, "nw2", l), _w(o, "wq", l), _w(o, "sq", l), EPS)
     out = {"qkv": qkv, "residual": res}
+    if debug:
+        out.update(attn=att, xa=xa, ar1=ar1, xn=xn, res1=res1, y=y, h=hh, m=m, ar2=ar2)
     out.update({k: o[k] for k in o if k.startswith(("kv_", "idx_", "scale_"))})
     return out
 
@@ -213,7 +219,7 @@ def _small(x):
     return x.reshape(1, -1).astype(F32)
 
 
-def mkb_dense_fn(o, cfg, *, groups=None, negctl=False, **geom_kw):
+def mkb_dense_fn(o, cfg, *, groups=None, negctl=False, debug=False, **geom_kw):
     """Per rank: the served_dense operands -> its outputs through layers_call(moe=DENSE) calls over `groups` (tuples
     of consecutive layers; default one call over all of them). negctl: layer L-1's gate_up weight columns rolled
     (another column's weights) -> qkv / residual must differ."""
@@ -272,12 +278,12 @@ def mkb_dense_fn(o, cfg, *, groups=None, negctl=False, **geom_kw):
                             q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=wpl["max_runs"],
                             e=cfg.e, oproj_at=getattr(cfg, "oproj_at", "idx"), eps=EPS, **kw)
         call = ly.layers_call(geom, len(grp), write_parts=wps, fused_parts=fps, ka_parts=None, idx_scratch=isc,
-                              interpret=interpret, me=me, moe=ly.DENSE)
+                              interpret=interpret, me=me, moe=ly.DENSE, debug=debug)
         smem["l0"] = jnp.full((1,), grp[0], I32)
         shared = dict(qkv=qkv, res=res, cos_sin=o["cos_sin"], partner=partner, factors=factors, table=plan.table,
                       words=plan.words, pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1),
                       s_table=o["s_table"] if "s_table" in o else _s_table(interpret))
-        qkv, res = call(*([] if me is None else [me]), *[smem[n] for n in names], o["ar_tab"], *[shared[n] for n in ly.SHARED],
+        qkv, res, *dbg = call(*([] if me is None else [me]), *[smem[n] for n in names], o["ar_tab"], *[shared[n] for n in ly.SHARED],
                         *[p[n] for p in pers for n in ly.DENSE_PER_LAYER])
         cs = [(p["kv"], p["idx"]) for p in pers]
         qkv, res, cs, sc = lax.optimization_barrier((qkv, res, cs, sc))
@@ -286,6 +292,8 @@ def mkb_dense_fn(o, cfg, *, groups=None, negctl=False, **geom_kw):
         o = dict(o, **caches)
     out = {"qkv": qkv, "residual": res, "scale_00": sc}
     out.update(caches)
+    if debug:
+        out.update(zip(ly.DEBUG_OUTPUTS + ly.DENSE_DEBUG, dbg))
     return out
 
 
@@ -331,3 +339,27 @@ def mkb_dense_act_native(t, cfg):
 def mkb_dense_xp_act(t, cfg):
     """The activation's last product kept in f32 into the down split (XLA excess-precision form)."""
     return _mkb_case(t, cfg, "mkb_dense_xp_act", dense_xp_act=True)
+
+
+def served_dense_dbg(t, cfg):
+    """served_dense + the last layer's stage intermediates (DBG); use --set layers=1 for layer 0."""
+    base = served_dense(t, cfg)
+    base.name, base.fn = "served_dense_dbg", functools.partial(_served_fn, cfg, debug=True)
+    base.compare = tuple(base.compare) + DBG
+    return base
+
+
+def _mkb_dbg(t, cfg, name, **kw):
+    base = served_dense(t, cfg)
+    base.name, base.fn = name, lambda o: mkb_dense_fn(o, cfg, debug=True, **kw)
+    base.compare = tuple(base.compare) + DBG
+    return base
+
+
+def mkb_dense_dbg(t, cfg):
+    return _mkb_dbg(t, cfg, "mkb_dense_dbg")
+
+
+def mkb_dense_dbg_bf16(t, cfg):
+    """debug, activation form bf16 (per-op rounding)."""
+    return _mkb_dbg(t, cfg, "mkb_dense_dbg_bf16", dense_act="bf16")

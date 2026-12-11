@@ -67,13 +67,21 @@ def _terms(x32, s):
     return jnp.concatenate([hi, lo], axis=0)
 
 
-def split_dot_tiles(x_bf16, w_ref, ws_ref, out_ref, *, tn, wait=None):
+def split_dot_tiles(x_bf16, w_ref, ws_ref, out_ref, *, tn, wait=None, tbl=None):
     """out_ref[:, j*tn:(j+1)*tn] = split_e4m3(x, w, ws) per column tile; x [R, K] bf16 value, w_ref [K, N] e4m3,
     ws_ref [1, N] bf16 (or f32 holding bf16 values), out_ref [R, N] bf16 (all VMEM). wait(j), if given, runs before
-    tile j's dot (the parent waits that tile's weight DMA; same math)."""
+    tile j's dot (the parent waits that tile's weight DMA; same math). tbl: oproj_stage.scale_table() [1, 768]
+    (a VMEM ref): the row scale as the SERVED XLA computes it (XLA:TPU's exp2 / ceil(log2) are inexact for some
+    exponents, Mosaic's are exact: in-kernel jnp.exp2 differs from served on ~6% of row abs-max values, WS3);
+    None = the jnp ops (bitwise on the CPU interpreter only)."""
     rows = x_bf16.shape[0]
     x32 = x_bf16.astype(F32)  # an f32 x (excess-precision boundary) passes through unrounded
-    s = _row_scale(x32)
+    if tbl is None:
+        s = _row_scale(x32)
+    else:
+        from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+        s = oproj_stage.row_scale_table(jnp.max(jnp.abs(x32), axis=-1, keepdims=True),
+                                        tbl[...])
     terms = _terms(x32, s)
     n = out_ref.shape[1]
     for j in range(n // tn):

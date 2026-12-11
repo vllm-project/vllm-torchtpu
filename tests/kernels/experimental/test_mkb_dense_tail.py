@@ -24,7 +24,7 @@ from jax.sharding import PartitionSpec as P  # noqa: E402
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat  # noqa: E402
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mkb import dense_stage as D  # noqa: E402
-from vllm_torchtpu.kernels.experimental.mkb import ep_chain, layer as ly  # noqa: E402
+from vllm_torchtpu.kernels.experimental.mkb import ep_chain, layer as ly, oproj_stage  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import fp8_split  # noqa: E402
 
 N, H, I, NQ = 8, 1024, 256, 384
@@ -79,11 +79,13 @@ def _run(t, mode, act="logistic", seed=0, perturb=None, **gkw):
     geom = ly.LayerGeom(t=t, h=H, nq=NQ, dense_i=I, dense_ar=mode, dense_act=act, swiglu=SW, eps=EPS,
                         dense_tn1=128, dense_tn2=256, dense_tnq=128, **gkw)
     call = ly.dense_tail_standalone(geom, interpret=True)
+    stab = jnp.asarray(np.asarray(oproj_stage.scale_table()))  # the served row scale per exponent (eager)
     w1_mk = jnp.roll(w1, 1, axis=2) if perturb == "w1" else w1
 
     def mkb(r, xa, res, w1, s1, w2, s2, wq, sq):
         q, rr = call(r[0], jnp.asarray(TAB), xa[0], res[0], nw, s1[0].reshape(1, -1).astype(F32),
-                     s2[0].reshape(1, -1).astype(F32), n2, sq[0].reshape(1, -1).astype(F32), w1[0], w2[0], wq[0])
+                     s2[0].reshape(1, -1).astype(F32), n2, sq[0].reshape(1, -1).astype(F32), stab, w1[0], w2[0],
+                     wq[0])
         return q[None], rr[None]
 
     def ref(r, xa, res, w1, s1, w2, s2, wq, sq):

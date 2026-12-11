@@ -85,7 +85,7 @@ def dense_shapes(T, NB=21000, di=DI):
     return d, max_tiles, mr
 
 
-def dense_body_fn(T, names, max_tiles, MR, interpret=False, nl=3, ar="flat", **geom_kw):
+def dense_body_fn(T, names, max_tiles, MR, interpret=False, nl=3, ar="flat", debug=False, **geom_kw):
     geom = ly.LayerGeom(t=T, max_tiles=max_tiles, pages_per_seq=PPS, max_runs=MR, dense_ar=ar, **geom_kw)
 
     def body(*a):
@@ -101,8 +101,10 @@ def dense_body_fn(T, names, max_tiles, MR, interpret=False, nl=3, ar="flat", **g
             interpret=interpret)
         isc = indexer_loop.scratch_shapes(v["idx"].shape, v["idx"].dtype, v["table"].shape, v["table"].dtype)[0]
         call = ly.layers_call(geom, nl, write_parts=[wp] * nl, fused_parts=[fp] * nl, ka_parts=None,
-                              idx_scratch=isc, interpret=interpret, moe=ly.DENSE)
+                              idx_scratch=isc, interpret=interpret, moe=ly.DENSE, debug=debug)
         per = [v[n] for n in ly.DENSE_PER_LAYER] * nl
-        q2, r2 = call(*[v[n] for n in SMEM_NAMES], v["ar_tab"], *[v[n] for n in ly.SHARED], *per)
+        q2, r2, *dbg = call(*[v[n] for n in SMEM_NAMES], v["ar_tab"], *[v[n] for n in ly.SHARED], *per)
+        if debug:  # keep the debug outputs live
+            r2 = r2 + sum(x.reshape(-1)[0].astype(r2.dtype) for x in dbg) * 0
         return q2[None], r2[None]
     return body
