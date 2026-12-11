@@ -57,10 +57,14 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 # Tokens of a page scored together: 16 tokens x 16 query heads fill the
 # MXU's 256 rows.
 PAIR_BLOCK = 16
-# Tokens per grid step: the step's queries (as copied, and in f32 rows strided
-# like the accumulators), accumulators (f32) and outputs stay in VMEM, ~34 MiB
-# at 16 query heads.
-CHUNK_TOKENS = 1024
+# Tokens per grid step at 16 query heads: the step's queries, accumulators (f32)
+# and outputs stay in VMEM. A chunk sorts and blocks its own pairs, so a page
+# its tokens share costs a segment (and a part-filled block) in every chunk
+# that sees it. Token-major queries whose heads fill whole bf16 sublane tiles
+# are copied as they are and their rows then take the outputs (`_kernel`
+# `direct`), ~47 MiB at 2048 tokens; other queries go through a staging copy
+# and strided rows, in half as many tokens.
+CHUNK_TOKENS = 2048
 # (Padded) blocks per page segment from which a chunk copies each page once (a
 # loop step per page) rather than each block's page (a turn's straight-line
 # copies): served selections ran page by page 2-5% faster at 3.2-4 blocks a
@@ -86,8 +90,10 @@ _RING = 1 << ((_AHEAD + 1) * _TURN).bit_length()
 _LIST_UNROLL = 4
 # Words per copy of the pair lists into SMEM.
 _COPY_WORDS = 1024
-# A pair's index in its chunk's list (a block word: first pair | page << it).
-_PAIR_BITS = 15
+# A pair's index in its chunk's list (a block word: first pair | page segment
+# << it). A chunk holds at most 2^(_PAIR_BITS - 1) pairs, so its segments are
+# fewer and the int32 word stays non-negative.
+_PAIR_BITS = 16
 # Query heads per kernel call are padded to a multiple of this: a token's
 # rows (t * H + h) must start on an f32 sublane tile.
 _HEAD_ALIGN = 8
@@ -508,42 +514,97 @@ def _kernel(
     # Out
     out_hbm,  # [H, N * C, D] (HBM)
     lse_ref,  # [H, C] block
-    # Scratch
-    q_vmem,  # [(C + 1) * H, D] f32: token t's queries' bits at rows t * H + [0, H / 2)
-    # (indexed like the accumulators; token C: zeros)
-    q_heads,  # [H, C, D] the chunk's queries as copied ([C, H, D] token-major)
-    out_ref,  # [(C + 1) * H, D]: row t * H + h: p @ v of token t, head h
-    sum_ref,  # [(C + 1) * H, D]: its p summed by slot
-    out_vmem,  # [H, C, D]
-    kv_ring,
-    scale_ring,
-    info_smem,
-    starts_smem,
-    page_keys_smem,
-    limit_smem,
-    blocks_smem,  # a block's first pair | its physical page << _PAIR_BITS
-    kt_vmem,  # [_TURN, D, S] a turn's K^T (S == D: page slots number the head dim)
-    ring_sems,
-    copy_sems,
-    *,
+    # Scratch (`msa_sparse_attention_lse_pairs`'s scratch_shapes)
+    *scratch,
     sm_scale: float,
     head: int,
     k_row: int,
     v_row: int,
     q_head_major: bool,
+    direct: bool,
     interpret: bool,
 ):
+    """A pair word (`_plan`) is its token t times the rows a token's queries
+    take in q_vmem (f32 bits of q, H / 2 rows), which also address its
+    accumulator rows: with `direct` (token-major q, ``[N * C * H, D]`` here),
+    the queries are copied as they are, word w = t * H / 2, and each
+    accumulator keeps heads [0, H / 2) at rows w + [0, H / 2) and the others
+    at rows w + (C + 1) * H / 2 + [0, H / 2); else they go through a staging
+    copy into f32 rows at w = t * H (half of those rows unused), and the
+    accumulators keep row w + h for head h."""
+    if direct:
+        # q_vmem [(C + 16) * H / 2, D] f32: token t's queries' bits at rows w
+        # + [0, H / 2) (token C: zeros), until `finish` writes the outputs [H,
+        # C, D] over them.
+        q_vmem, out_ref, sum_ref, *rest = scratch
+        q_heads = None
+        out_vmem = q_vmem.bitcast(q_hbm.dtype).reshape(
+            lse_ref.shape[0], -1, q_vmem.shape[1]
+        )
+    else:
+        # q_heads [H, C, D]: the queries as copied ([C, H, D] token-major).
+        q_vmem, q_heads, out_ref, sum_ref, out_vmem, *rest = scratch
+    # out_ref [(C + 1) * H, D]: p @ v of each token and head; sum_ref the same
+    # rows of its p summed by slot. blocks_smem: a block's first pair | its
+    # page segment << _PAIR_BITS. kt_vmem [_TURN, D, S]: a turn's K^T (S == D:
+    # page slots number the head dim).
+    (
+        kv_ring,
+        scale_ring,
+        info_smem,
+        starts_smem,
+        page_keys_smem,
+        limit_smem,
+        blocks_smem,
+        kt_vmem,
+        ring_sems,
+        copy_sems,
+    ) = rest
     chunk_id = pl.program_id(0)
-    num_heads, chunk, head_dim = out_vmem.shape
+    num_heads, chunk = lse_ref.shape
+    head_dim = out_vmem.shape[2]
     q_dtype = out_vmem.dtype
+    half_heads = num_heads // 2
+    # A token's word multiplier (its rows per accumulator part), and where
+    # its second part starts.
+    word_heads, second = (
+        (half_heads, (chunk + 1) * half_heads) if direct else (num_heads, None)
+    )
     data_rows = msa_fp4.data_rows(kv_ring.shape[2])
     page_size = data_rows * msa_fp4.TOKENS_PER_WORD
     num_pairs = meta_ref[3 * chunk_id]
     num_pages = meta_ref[3 * chunk_id + 1]
     full_pages = num_pages - meta_ref[3 * chunk_id + 2]
 
+    def out_copy(t0):
+        """The chunk's output tokens [t0, t0 + 128) (`finish`) to HBM."""
+        return pltpu.make_async_copy(
+            out_vmem.at[:, pl.ds(t0, 128)],
+            out_hbm.at[:, pl.ds(chunk_id * chunk + t0, 128)],
+            copy_sems.at[2],
+        )
+
+    def wait_outputs():
+        """The previous (or this) chunk's output copies."""
+
+        def one(i, carry):
+            out_copy(0).wait()  # the source only sizes it
+            return carry
+
+        jax.lax.fori_loop(0, chunk // 128, one, 0)
+
     tokens_at = pl.ds(chunk_id * chunk, chunk)
-    if q_head_major:  # head by head; `transpose_queries` makes them token-major
+    if direct:  # into the rows the previous chunk's outputs leave
+        pl.when(chunk_id > 0)(wait_outputs)
+        rows = chunk * half_heads
+        q_copies = [
+            pltpu.make_async_copy(
+                q_hbm.bitcast(jnp.float32).at[pl.ds(chunk_id * rows, rows)],
+                q_vmem.at[pl.ds(0, rows)],
+                copy_sems.at[0],
+            )
+        ]
+    elif q_head_major:  # head by head; `transpose_queries` makes them token-major
         q_copies = [
             pltpu.make_async_copy(q_hbm.at[:, tokens_at], q_heads, copy_sems.at[0])
         ]
@@ -568,7 +629,7 @@ def _kernel(
         (info_hbm, info_smem, num_pairs + PAIR_BLOCK),  # a block reads 16 words
         (starts_hbm, starts_smem, num_pages + 1),
         (page_keys_hbm, page_keys_smem, num_pages),
-        (limit_hbm, limit_smem, (chunk + 1) * num_heads // _HEAD_ALIGN),
+        (limit_hbm, limit_smem, (chunk + 1) * word_heads // _HEAD_ALIGN),
     ):
         count = (words + _COPY_WORDS - 1) // _COPY_WORDS
 
@@ -704,8 +765,6 @@ def _kernel(
     for copy in q_copies:
         copy.wait()
 
-    half_heads = num_heads // 2
-
     def transpose_queries(i, carry):
         tile = pl.ds(pl.multiple_of(i * 16, 16), 16)
         if q_head_major:
@@ -722,8 +781,9 @@ def _kernel(
             ]
         return carry
 
-    jax.lax.fori_loop(0, chunk // 16, transpose_queries, 0)
-    q_vmem[pl.ds(chunk * num_heads, half_heads)] = jnp.zeros(
+    if not direct:
+        jax.lax.fori_loop(0, chunk // 16, transpose_queries, 0)
+    q_vmem[pl.ds(chunk * word_heads, half_heads)] = jnp.zeros(
         (half_heads, head_dim), jnp.float32
     )
     slot_lane = jax.lax.broadcasted_iota(jnp.int32, (num_heads, page_size), 1)
@@ -765,7 +825,7 @@ def _kernel(
         # page's pairs, or the dummy token's past the list) and store nothing
         # (`add`): no per-row compare and select.
         tokens = [
-            pl.multiple_of(info_smem[base + b], num_heads) for b in range(PAIR_BLOCK)
+            pl.multiple_of(info_smem[base + b], word_heads) for b in range(PAIR_BLOCK)
         ]
         q = jnp.concatenate(
             [pltpu.bitcast(q_vmem[pl.ds(t, half_heads)], q_dtype) for t in tokens],
@@ -807,12 +867,17 @@ def _kernel(
         """A block's first `size` rows into their tokens' accumulator rows of
         `ref`. Every load before any store: a page's tokens are distinct, and
         the rows past them (which may repeat a token) store nothing."""
-        rows_at = [pl.ds(t, num_heads) for t in tokens]
-        old = [ref[r, :] for r in rows_at]
-        sizes = jnp.full((num_heads, head_dim), size, jnp.int32)
-        for b, (r, acc) in enumerate(zip(rows_at, old)):
-            new = acc + out[b * num_heads : (b + 1) * num_heads]
-            pltpu.store(ref.at[r, :], new, mask=sizes > b)
+        parts = [(0, 0)] if second is None else [(0, 0), (second, half_heads)]
+        rows_at = [
+            (pl.ds(t + at, word_heads), b * num_heads + h)
+            for b, t in enumerate(tokens)
+            for at, h in parts
+        ]
+        old = [ref[r, :] for r, _ in rows_at]
+        sizes = jnp.full((word_heads, head_dim), size, jnp.int32)
+        for (r, row), acc in zip(rows_at, old):
+            new = acc + out[row : row + word_heads]
+            pltpu.store(ref.at[r, :], new, mask=sizes > row // num_heads)
 
     # A turn: _TURN blocks, each scored, exponentiated, multiplied and added
     # in one step (the steps schedule as one region, so one block's matmuls
@@ -869,17 +934,26 @@ def _kernel(
     token_of_row = jax.lax.broadcasted_iota(jnp.int32, (16, num_heads, head_dim), 0)
     lane = jax.lax.broadcasted_iota(jnp.int32, (16, num_heads, head_dim), 2)
 
+    def group(ref, t0):
+        """Tokens [t0, t0 + 16)'s accumulator rows, row t * H + h."""
+        at = pl.multiple_of(t0 * word_heads, 16 * word_heads)
+        if second is None:
+            return ref[pl.ds(at, 16 * num_heads), :]
+        lo, hi = (ref[pl.ds(at + a, 16 * half_heads), :] for a in (0, second))
+        shape = (16, half_heads, head_dim)
+        both = jnp.concatenate([lo.reshape(shape), hi.reshape(shape)], axis=1)
+        return both.reshape(16 * num_heads, head_dim)
+
     def finish(tile, carry):
-        """128 tokens, 16 at a time: a group's rows are contiguous (t * H + h)."""
+        """128 tokens, 16 at a time."""
         lse = jnp.zeros((num_heads, head_dim), jnp.float32)
         for g in range(8):
             t0 = pl.multiple_of(tile * 128 + g * 16, 16)
-            rows = pl.ds(pl.multiple_of(t0 * num_heads, 16 * num_heads), 16 * num_heads)
             total = jnp.broadcast_to(
-                jnp.sum(sum_ref[rows, :], axis=1, keepdims=True),
+                jnp.sum(group(sum_ref, t0), axis=1, keepdims=True),
                 (16 * num_heads, head_dim),
             )
-            out = out_ref[rows, :] * (1.0 / jnp.maximum(total, tiny))
+            out = group(out_ref, t0) * (1.0 / jnp.maximum(total, tiny))
             out_vmem[:, pl.ds(t0, 16), :] = pltpu.einshape(
                 "thd->htd", out.astype(out_vmem.dtype).reshape(16, num_heads, head_dim)
             )
@@ -894,16 +968,13 @@ def _kernel(
                 axis=0,
             )
         lse_ref[:, pl.ds(pl.multiple_of(tile * 128, 128), 128)] = jnp.log(lse)
+        out_copy(pl.multiple_of(tile * 128, 128)).start()
         return carry
 
-    out_copy = pltpu.make_async_copy(
-        out_vmem, out_hbm.at[:, pl.ds(chunk_id * chunk, chunk), :], copy_sems.at[2]
-    )
-    # The previous chunk's output copy ran under this chunk's blocks.
-    pl.when(chunk_id > 0)(out_copy.wait)
+    if not direct:  # the previous chunk's output copies ran under its blocks
+        pl.when(chunk_id > 0)(wait_outputs)
     jax.lax.fori_loop(0, chunk // 128, finish, 0)
-    out_copy.start()
-    pl.when(chunk_id == pl.num_programs(0) - 1)(out_copy.wait)
+    pl.when(chunk_id == pl.num_programs(0) - 1)(wait_outputs)
 
 
 @functools.partial(
@@ -975,10 +1046,21 @@ def msa_sparse_attention_lse_pairs(
         )
         return out[:num_heads], lse[:num_heads]
     topk = selected.shape[1]
-    # CHUNK_TOKENS at 16 query heads; fewer tokens per step with more heads.
-    chunk = max(128, CHUNK_TOKENS * 16 // num_heads // 128 * 128)
-    chunk = min(chunk, pl.cdiv(num_tokens, 128) * 128)
-    num_chunks = pl.cdiv(num_tokens, chunk)
+    # A token's rows (t * H + h) of q dtype fill whole sublane tiles.
+    tile_rows = 32 // q.dtype.itemsize
+    direct = not q_head_major and num_heads % tile_rows == 0
+    # A pair's word is its token times this (`_kernel`).
+    word_heads = num_heads // 2 if direct else num_heads
+    # CHUNK_TOKENS at 16 query heads; fewer tokens per step with more heads,
+    # more pairs a token (the block word) or more page keys (the plan's pair
+    # word, `_plan`).
+    most = CHUNK_TOKENS * 16 // num_heads // (1 if direct else 2)
+    key_bits = max(1, (page_table_lib.num_keys(page_table) - 1).bit_length())
+    most = min(most, (1 << (_PAIR_BITS - 1)) // topk, 1 << (30 - key_bits))
+    # Chunks of a multiple of 128 tokens and of whole pair-list copies.
+    step = 128 * _COPY_WORDS // math.gcd(128 * topk, _COPY_WORDS)
+    num_chunks = pl.cdiv(num_tokens, max(step, most // step * step))
+    chunk = pl.cdiv(pl.cdiv(num_tokens, num_chunks), step) * step
     pad = num_chunks * chunk - num_tokens
     q = jnp.pad(
         q, ((0, 0), (0, pad), (0, 0)) if q_head_major else ((0, pad), (0, 0), (0, 0))
@@ -991,7 +1073,7 @@ def msa_sparse_attention_lse_pairs(
         local_page.reshape(num_chunks, chunk),
         local_limit.astype(jnp.int32).reshape(num_chunks, chunk),
         page_table_lib.num_keys(page_table),
-        num_heads,
+        word_heads,
         interpret=interpret,
     )
     _, rows_per_page, packing, _ = kv_cache.shape
@@ -1004,11 +1086,31 @@ def msa_sparse_attention_lse_pairs(
         )
     if kv_cache.shape[0] > page_table_lib.MAX_PAGES:
         raise ValueError(f"{kv_cache.shape[0]} cache pages: want at most 2^16")
-    if chunk * topk >= 1 << _PAIR_BITS or chunk * topk % _COPY_WORDS:
+    if chunk * topk > 1 << (_PAIR_BITS - 1) or chunk * topk % _COPY_WORDS:
         raise ValueError(
-            f"{chunk} tokens x top-{topk} pairs: want fewer than 2^{_PAIR_BITS}, "
+            f"{chunk} tokens x top-{topk} pairs: want at most 2^{_PAIR_BITS - 1}, "
             f"in whole {_COPY_WORDS}-word copies"
         )
+    accumulator = pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32)
+    if direct:
+        q_scratch = [
+            pltpu.VMEM(((chunk + tile_rows) * word_heads, head_dim), jnp.float32),
+            accumulator,
+            accumulator,
+        ]
+    else:
+        q_scratch = [
+            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
+            pltpu.VMEM(
+                (num_heads, chunk, head_dim)
+                if q_head_major
+                else (chunk, num_heads, head_dim),
+                q.dtype,
+            ),
+            accumulator,
+            accumulator,
+            pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
+        ]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
@@ -1018,17 +1120,8 @@ def msa_sparse_attention_lse_pairs(
             any_spec,
             pl.BlockSpec((num_heads, chunk), lambda c, *_: (0, c)),
         ],
-        scratch_shapes=[
-            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
-            pltpu.VMEM(
-                (num_heads, chunk, head_dim)
-                if q_head_major
-                else (chunk, num_heads, head_dim),
-                q.dtype,
-            ),
-            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
-            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
-            pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
+        scratch_shapes=q_scratch
+        + [
             pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
             pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
@@ -1036,7 +1129,7 @@ def msa_sparse_attention_lse_pairs(
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM(
                 (
-                    pl.cdiv((chunk + 1) * num_heads // _HEAD_ALIGN, _COPY_WORDS)
+                    pl.cdiv((chunk + 1) * word_heads // _HEAD_ALIGN, _COPY_WORDS)
                     * _COPY_WORDS,
                 ),
                 jnp.int32,
@@ -1065,6 +1158,7 @@ def msa_sparse_attention_lse_pairs(
             k_row=k_scale_row + row0,
             v_row=v_scale_row + row0,
             q_head_major=q_head_major,
+            direct=direct,
             interpret=interpret,
         ),
         grid_spec=grid_spec,
@@ -1085,7 +1179,7 @@ def msa_sparse_attention_lse_pairs(
     )(
         page_table,
         meta,
-        q,
+        q.reshape(-1, head_dim) if direct else q,
         info,
         starts,
         page_keys,
