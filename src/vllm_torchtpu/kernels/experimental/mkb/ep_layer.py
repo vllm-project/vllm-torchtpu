@@ -14,6 +14,7 @@ Operands: the EP expert weights are [L, ...] stacks read at the layer scalar l0 
 norm and shared-expert weights are this layer's own (XLA-consumed elsewhere, so per-layer operands).
 """
 
+import dataclasses
 import functools
 
 import jax
@@ -33,26 +34,66 @@ def _routed_placeholder(*_):  # the _build cache key for "routed on"; the parent
     raise AssertionError("ep_layer binds the routed hook at trace time")
 
 
-def _parent(l0_s, mv_s, *refs, parts, geom, sparts, rank_axis, mp, t):
-    (xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, w13, s13, w2, s2e, out, resout) = refs
-    hbm_kind = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in parts.in_specs]
-    l0 = l0_s[0]
-    g = geom
-    own = epr.scratch_shapes(g, sparts)
+@dataclasses.dataclass(frozen=True)
+class EpMoe:
+    """The EP MoE stage of a parent kernel: Kernel A parts with routed on (ka_parts) + the routed experts' geometry
+    and gmm_decode_stream parts. layers_call(moe=EpMoe) runs it in place of the KA stage."""
+    ka_parts: object
+    geom: epr.EpGeom
+    sparts: dict = dataclasses.field(hash=False, compare=False)
+    rank_axis: str = "x"
+
+
+def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
+             eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
+             sw_dtype=jnp.float8_e4m3fn, interpret=False):
+    """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn)."""
+    mp = mk.padded_rows(t)
+    assert mp == t, "EP MoE stage: T a multiple of the row alignment"
+    geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
+                      num_moves=num_moves, chunk=chunk, slots=slots)
+    sparts = epr.stream_parts(geom, interpret)
+    # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.
+    fs = h // 2
+    parts = mk._build(n, mp, h, e, topk, int(is2), h + fs, 8, 2 * fs, 2, float(eps), float(routed_scale), True,
+                      "f32", False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
+                      jnp.dtype(sw_dtype), bool(interpret), None, None, 1, True, 0, False, None, 1, rank_axis,
+                      frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder)
+    return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis)
+
+
+def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm):
+    """The routed= callable for Kernel A's step 5, on this layer's EP weights (HBM refs, e.g. stack.at[l]) and its
+    replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM)."""
+    g = ep.geom
+    t = g.t
+    own = epr.scratch_shapes(g, ep.sparts)
     n_own = len(own)
 
     def hook(ids_col, w_col, xn_v, part):
-        def region(ids_v, w_v, start_s, rout_v, *scr):
+        def region(ids_v, w_v, start_s, mv_s, msem, rout_v, *scr):
+            c = pltpu.make_async_copy(mv_hbm, mv_s, msem.at[0])
+            c.start()
             ids_v[...] = ids_col[:g.rows]
             w_v[...] = w_col[:g.rows]
-            start_s[0] = lax.axis_index(rank_axis) * g.groups
-            epr.routed(ids_v, w_v, xn_v.at[pl.ds(0, t)], mv_s, start_s, w13.at[l0], s13.at[l0], w2.at[l0],
-                       s2e.at[l0], rout_v, scr[:n_own], scr[n_own:], g=g, skern=sparts["kern"])
+            start_s[0] = lax.axis_index(ep.rank_axis) * g.groups
+            c.wait()
+            epr.routed(ids_v, w_v, xn_v.at[pl.ds(0, t)], mv_s, start_s, w13, s13, w2, s2, rout_v, scr[:n_own],
+                       scr[n_own:], g=g, skern=ep.sparts["kern"])
             # served: shared_output + routed, one bf16 add (vLLM moe_runner)
             part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
         pl.run_scoped(region, pltpu.VMEM((g.rows, 1), I32), pltpu.VMEM((g.rows, 1), F32), pltpu.SMEM((1,), I32),
-                      pltpu.VMEM((t, g.h), BF16), *own, *sparts["scratch"])
+                      pltpu.SMEM((2 * g.num_moves,), I32), pltpu.SemaphoreType.DMA((1,)),
+                      pltpu.VMEM((t, g.h), BF16), *own, *ep.sparts["scratch"])
+    return hook
 
+
+def _parent(l0_s, *refs, ep):
+    (xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, w13, s13, w2, s2e, mv, out, resout) = refs
+    parts = ep.ka_parts
+    hbm_kind = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in parts.in_specs]
+    l0 = l0_s[0]
+    hook = routed_hook(ep, w13.at[l0], s13.at[l0], w2.at[l0], s2e.at[l0], mv.at[l0])
     kern = functools.partial(parts.kern, routed=hook)
     ops = [xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, None, None]
     ops = [o if (o is None or hbm_kind[i]) else stage.ToVmem(o) for i, o in enumerate(ops)]
@@ -65,36 +106,29 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
-    w2 [L, G, F, H] fp4, s2 [L, G, F/128, 1, H] f32; moves [2 * num_moves] i32; layer i32 (traced ok).
-    Returns (all-reduced bf16(shared + routed) [T, H], new residual [T, H])."""
+    w2 [L, G, F, H] fp4, s2 [L, G, F/128, 1, H] f32; moves [L, 2 * num_moves] i32 (or [2 * num_moves]: one layer);
+    layer i32 (traced ok). Returns (all-reduced bf16(shared + routed) [T, H], new residual [T, H])."""
     t, h = xa.shape
     e = gate_w.shape[0]
-    f = w2.shape[2]
-    is2 = sh_w1.shape[1]
-    mp = mk.padded_rows(t)
-    assert mp == t, "ep_moe: T a multiple of the row alignment"
-    geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
-                      num_moves=moves.shape[0] // 2, chunk=chunk, slots=slots)
-    sparts = epr.stream_parts(geom, interpret)
-    # Kernel A parts with routed on: rows / srows / f2 / slots describe the (unused) TP-dense records; any
-    # consistent values (rows - h = nch * fs with nch * 2 fs = h).
-    fs = h // 2
-    parts = mk._build(n, mp, h, e, topk, int(is2), h + fs, 8, 2 * fs, 2, float(eps), float(routed_scale), True,
-                      "f32", False, False, None, act, jnp.dtype(gate_w.dtype), jnp.dtype(jnp.float4_e2m1fn),
-                      jnp.dtype(sh_w1.dtype), bool(interpret), None, None, 1, True, 0, False, None, 1, rank_axis,
-                      frozenset(), False, "entry", 0, 1e-6, parts=True, routed=_routed_placeholder)
-    mask = jnp.ones((mp, 1), F32)
+    if moves.ndim == 1:
+        moves = jnp.broadcast_to(moves, (w13.shape[0],) + moves.shape)
+    ep = ep_stage(n=n, t=t, h=h, f=w2.shape[2], e=e, is2=sh_w1.shape[1], num_experts=num_experts, local=local,
+                  groups=groups, num_moves=moves.shape[1] // 2, rank_axis=rank_axis, topk=topk,
+                  routed_scale=routed_scale, eps=eps, act=act, chunk=chunk, slots=slots,
+                  gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, interpret=interpret)
+    mask = jnp.ones((t, 1), F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
-           sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, w13, s13, w2, s2)
+           sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, w13, s13, w2, s2,
+           moves.astype(I32))
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
-    vmem = parts.vmem_used + sparts["vmem_bytes"] + (16 << 20)
+    vmem = ep.ka_parts.vmem_used + ep.sparts["vmem_bytes"] + (16 << 20)
     return pl.pallas_call(
-        functools.partial(_parent, parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, mp=mp, t=t), **extra,
-        out_shape=(jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)),
+        functools.partial(_parent, ep=ep), **extra,
+        out_shape=(jax.ShapeDtypeStruct((t, h), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2, grid=(1,), in_specs=[anyspec] * len(ops), out_specs=(anyspec, anyspec)),
-        compiler_params=pltpu.CompilerParams(collective_id=parts.collective_id,
+            num_scalar_prefetch=1, grid=(1,), in_specs=[anyspec] * len(ops), out_specs=(anyspec, anyspec)),
+        compiler_params=pltpu.CompilerParams(collective_id=ep.ka_parts.collective_id,
                                              vmem_limit_bytes=min(max(vmem, 32 << 20), 60 << 20)),
         name=f"mkb_ep_moe-t{t}-h{h}-e{e}",
-    )(jnp.reshape(layer, (1,)).astype(I32), moves.astype(I32), *ops)
+    )(jnp.reshape(layer, (1,)).astype(I32), *ops)
