@@ -8,7 +8,10 @@ bit, under the served c48 / c56 decode options (set by the caller's env).
 
 modes: ``empty`` (rows no rank / only rank 0 selects), ``control`` (rank 1
 drops its candidates: the output changes and still matches), ``mutate`` (a
-stage whose page keys skip the ownership test must differ)."""
+stage whose page keys skip the ownership test must differ), ``merge``
+(`attend_merged` vs the partials + all-to-all merge), ``route``
+(TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS routes `msa_dcp_heads.attend_and_merge`
+to the stage, bitwise to the flag-off path with the all-to-all merge)."""
 
 import os
 import sys
@@ -23,7 +26,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dcp4_fused_spmd import DCP, G, HL, ROWS, SCALE, TOPK, D, caches, step  # noqa: E402
 
 from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage  # noqa: E402
-from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+    msa_dcp,
+    msa_dcp_heads,
+    msa_fp4,
+)
 
 
 def mutated_module():
@@ -101,6 +108,52 @@ def main():
         out, lse = res
         return np.asarray(out.astype(jnp.float32)), np.asarray(lse)
 
+    if "route" in modes:
+        # TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS routes attend_and_merge to the
+        # stage (counted); off, the served path with the a2a merge gives the
+        # same bits and the bf16 reduce-scatter merge the last bits only.
+        calls = [0]
+        merged_fn = dcp4_stage.attend_merged
+
+        def counted(*a, **k):
+            calls[0] += 1
+            return merged_fn(*a, **k)
+
+        dcp4_stage.attend_merged = counted
+
+        def routed(rank, q_, kv_, sc, c, sl, bt, cu, *, axis, dcp, sm_scale, topk,
+                   interpret):
+            return msa_dcp_heads.attend_and_merge(
+                rank, q_, kv_, sc, c, sl, bt, cu, jnp.asarray([0, 0, len(ctx)], jnp.int32),
+                axis=axis, dcp=dcp, kv_head_replicas=1, sm_scale=sm_scale, topk=topk,
+                decode_rows=ROWS, rs_out_precision=True, interpret=interpret,
+            )  # fmt: skip
+
+        def with_env(**env):
+            old = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                return run(routed, cand, True)
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k)
+                    else:
+                        os.environ[k] = v
+
+        stage_env, a2a_env = dcp4_stage.STAGE_ENV, "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS"
+        on = with_env(**{stage_env: "512", a2a_env: "0"})
+        assert calls[0] == 1, f"stage not routed ({calls[0]})"
+        off = with_env(**{stage_env: "0", a2a_env: "512"})
+        rs = with_env(**{stage_env: "0", a2a_env: "0"})
+        assert calls[0] == 1, f"stage routed with the flag off ({calls[0]})"
+        same = (on == off) | (np.isnan(on) & np.isnan(off))
+        assert same.all(), f"route differs {int((~same).sum())} of {on.size}"
+        print("route vs rs maxabs", float(np.nanmax(np.abs(on - rs))))
+        dcp4_stage.attend_merged = merged_fn
+        print("OK route", num_tokens)
+        if modes == {"route"}:
+            return
     if "merge" in modes:
         # The stage through the merge vs the partials + all-to-all merge.
         want = run(dcp4_stage.served_merged, cand, True)

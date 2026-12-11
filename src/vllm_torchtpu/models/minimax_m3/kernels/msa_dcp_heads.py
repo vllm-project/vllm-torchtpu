@@ -357,6 +357,27 @@ def _merge_a2a_max_tokens() -> int:
     return limit
 
 
+_stage_logged = False
+
+
+def _stage_max_tokens() -> int:
+    """`TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS` (0 = off)."""
+    global _stage_logged
+    from vllm_torchtpu import envs
+
+    limit = envs.TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS
+    if limit and not _stage_logged:
+        _stage_logged = True
+        init_logger(__name__).warning(
+            "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS=%d: MSA DCP-4 decode-only steps "
+            "of up to %d rows run the gathers, attention and merge as one Pallas "
+            "call (`mkb.dcp4_stage`; bitwise equal to the all-to-all merge).",
+            limit,
+            min(limit, 512),
+        )
+    return limit
+
+
 _fused4_logged = False
 
 
@@ -1904,6 +1925,37 @@ def attend_and_merge(
     fold = small and heads_fold_applies(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
     )
+    stage_limit = _stage_max_tokens() if small and not fold and not q_gathered else 0
+    if stage_limit:
+        from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
+
+        if dcp4_stage.eligible(
+            num_tokens,
+            stage_limit,
+            dcp=dcp,
+            scale_cache=scale_cache,
+            num_kv=candidates.shape[1] // (2 * topk),
+        ):
+            msa_attention_lse._proof(
+                f"DCP4_STAGE_MAX_TOKENS@T{num_tokens}",
+                "MSA DCP-4 decode gathers + attention + merge in one call "
+                "(mkb.dcp4_stage)",
+            )
+            return dcp4_stage.attend_merged(
+                rank,
+                q,
+                kv_cache,
+                scale_cache,
+                candidates,
+                seq_lens,
+                block_tables,
+                cu_q_lens,
+                axis=axis,
+                dcp=dcp,
+                sm_scale=sm_scale,
+                topk=topk,
+                interpret=interpret,
+            )
     if (
         small
         and not fold

@@ -50,6 +50,31 @@ _COLLECTIVE_ID = msa_dcp_fused._COLLECTIVE_ID
 _Q, _CAND = range(2)
 
 
+STAGE_ENV = "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS"
+
+
+def eligible(
+    num_tokens: int, max_tokens: int, *, dcp: int, scale_cache, num_kv: int
+) -> bool:
+    """Whether a decode-only DCP step of `num_tokens` rows takes the stage:
+    DCP 4, 4-bit caches, whole 8-row tiles, at most ``min(max_tokens,
+    MAX_TOKENS)`` rows, under the decode configuration it reuses (one call
+    over the KV heads with the work list kernel; ``pair`` only with
+    ``rows``: the stage streams the table rows, it holds no SMEM table)."""
+    lse = msa_attention_lse
+    tiles = num_tokens // msa_attention.SMALL_BATCH_BLOCK_Q
+    return (
+        dcp == DCP
+        and scale_cache is not None
+        and 0 < num_tokens <= min(max_tokens, MAX_TOKENS)
+        and num_tokens % msa_attention.SMALL_BATCH_BLOCK_Q == 0
+        and lse._env_flag(lse.ONE_CALL_ENV)
+        and lse._env_flag(lse.WORK_LIST_KERNEL_ENV)
+        and num_kv * tiles <= lse._WORK_KERNEL_MAX_TILES
+        and (not lse.decode_pair() or lse.decode_pair_rows())
+    )
+
+
 def _merge_body(num_tokens: int):
     """The candidate merge kernel `msa_dcp.merge_head_candidates` runs on
     `num_tokens` rows, its row block and the rows padded to whole blocks
