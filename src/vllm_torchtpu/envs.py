@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES: bool = False
+    TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
@@ -1239,6 +1240,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (c48/c56 DCP 4 decode: ~4 us per scoring layer). Same scores.
     "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES": env_bool(
         "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES", default=False
+    ),
+    # 4-bit MSA decode steps of 128 to 512 tokens: the query and index-query
+    # rotations (msa_fp4.rotate_queries) run as one Pallas pass that writes
+    # the [T, H, 128] layout the score op returns. XLA's dot writes them
+    # transposed and copies them back with the bf16 convert (c48 T192: ~110
+    # us per step over the layers). The same bf16 products and f32
+    # accumulation as the dot, then the exact 1/128 scale.
+    "TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT": env_bool(
+        "TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT", default=False
     ),
     # MiniMax-M3 sequence parallelism on steps of at least
     # TPU_MINIMAX_M3_SP_MIN_TOKENS tokens (and a multiple of TP; 0 = never)

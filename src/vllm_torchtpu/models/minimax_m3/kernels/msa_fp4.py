@@ -184,6 +184,29 @@ def unrotate_head_major_rows(x: jax.Array) -> jax.Array | None:
     )(x, h)
 
 
+# TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT (envs.py): decode-sized query rotations
+# (the 4-bit score op's rotated q [T, Hl, 128] and index_q [T, G, 128]) run
+# as one Pallas pass over the [T * H, 128] rows, the kernel of K23 "rot". From
+# T = 128 XLA's dot writes ``x @ H`` with T or H minor and the convert to
+# bf16 becomes a relayout copy back to the op's [T, H, 128] output (c48
+# T192, 60 layers: 49 + 60 us of copies; at T96 the copies are ~3 us).
+_DECODE_ROT_MIN_TOKENS = 128
+_DECODE_ROT_MAX_TOKENS = 512
+
+
+def _decode_rot_ok(x: jax.Array) -> bool:
+    from vllm_torchtpu import envs
+
+    return (
+        envs.TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT
+        and x.dtype == jnp.bfloat16
+        and x.ndim == 3
+        and x.shape[-1] == 128
+        and _DECODE_ROT_MIN_TOKENS <= x.shape[0] <= _DECODE_ROT_MAX_TOKENS
+        and x.shape[0] % 8 == 0
+    )
+
+
 def _rot_rows_ok(x: jax.Array, rows: int) -> bool:
     return (
         x.dtype == jnp.bfloat16
@@ -194,10 +217,11 @@ def _rot_rows_ok(x: jax.Array, rows: int) -> bool:
     )
 
 
-def _pallas_hadamard(x: jax.Array, head_major: bool) -> jax.Array:
+def _pallas_hadamard(x: jax.Array, head_major: bool, one_block: bool = False) -> jax.Array:
     """``x @ H / 128`` of token-major ``x [T, Hl, D]`` (same layout out: as
     ``[T * Hl, D]`` rows, a bitcast of XLA's (8, 128)-tiled layout) or of
-    head-major ``x [Hl, T, D]`` (out token-major ``[T, Hl, D]``)."""
+    head-major ``x [Hl, T, D]`` (out token-major ``[T, Hl, D]``).
+    `one_block`: token-major, every row in one block (decode sizes)."""
     h = jnp.asarray(hadamard(x.shape[-1]), jnp.bfloat16)
     n = x.shape[-1]
     if head_major:
@@ -215,7 +239,7 @@ def _pallas_hadamard(x: jax.Array, head_major: bool) -> jax.Array:
             interpret=ROT_INTERPRET,
         )(x, h)
     rows, heads, _ = x.shape
-    block = _ROT_BLOCK * heads
+    block = rows * heads if one_block else _ROT_BLOCK * heads
     out = pl.pallas_call(
         _hadamard_kernel,
         grid=(rows * heads // block,),
@@ -307,6 +331,8 @@ def rotate_queries(x: jax.Array) -> jax.Array:
     """``x @ H / n``: pairs with `rotate_keys` to leave dot products unchanged."""
     if _k23_rot() and _rot_rows_ok(x, x.shape[0]):
         return _pallas_hadamard(x, head_major=False)
+    if _decode_rot_ok(x):
+        return _pallas_hadamard(x, head_major=False, one_block=True)
     n = x.shape[-1]
     return (rotate_keys(x) * (1.0 / n)).astype(x.dtype)
 
