@@ -89,19 +89,17 @@ def _tpu7x(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_engine_config(monkeypatch):
-    """prebuild reads the engine config only through `enabled`, which the tests
-    set; the armed row cap starts unset."""
-    import vllm.config
-
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", SimpleNamespace)
+def _unarmed(monkeypatch):
+    """No model rule has set a row cap, and the armed row cap starts unset."""
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
     monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
     monkeypatch.setattr(scores, "set_lowtok_max_tokens", Mock())
 
 
 @pytest.fixture
 def enabled(monkeypatch):
-    monkeypatch.setattr(scores, "enabled", lambda vllm_config: True)
+    """A model rule set the EP8 cap, as the Qwen3.5 rule does."""
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {8: 448})
     monkeypatch.setattr(
         scores, "enable_pipelined_collective_and_compute", lambda: False
     )
@@ -121,8 +119,11 @@ def _logs(monkeypatch):
     return logs
 
 
-def test_disabled_builds_and_logs_nothing(monkeypatch):
-    monkeypatch.setattr(scores, "enabled", lambda vllm_config: False)
+@pytest.mark.parametrize("caps", [{}, {4: 448}], ids=["no_rule", "other_ep_size"])
+def test_disabled_builds_and_logs_nothing(monkeypatch, caps):
+    """Without a cap for the layer's expert-parallel size (8 here) the layer
+    keeps the default MoE path and is not recorded."""
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", caps)
     monkeypatch.setattr(scores, "_LAYERS", [])
     logs = _logs(monkeypatch)
     assert scores.prebuild(method(), make_layer(use_ep=False), "gelu") is None
@@ -135,7 +136,6 @@ def test_disabled_builds_and_logs_nothing(monkeypatch):
 def test_prebuild_gives_every_layer_the_copy_flag(monkeypatch):
     """The FP8 forward reads the flag directly on every layer it loads, one
     the rule leaves on the default MoE path included."""
-    monkeypatch.setattr(scores, "enabled", lambda vllm_config: False)
     layer = make_layer()
     del layer._lowtok_has_copies
     assert scores.prebuild(method(), layer, "silu") is None

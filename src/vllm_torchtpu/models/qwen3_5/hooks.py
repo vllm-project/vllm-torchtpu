@@ -75,6 +75,9 @@ _CALIBRATED_EXPERT_SLOTS = 80
 # The budget at those slots, reserving about 2.5 GiB of HBM for runtime
 # activations and program-load scratch buffers.
 _CALIBRATED_KV_BYTES = 33_500_000_000
+# The few-token MoE kernel's row cap, in rows per MoE call across the node,
+# per expert-parallel size it was measured at: EP8, the decode legs' size.
+_MOE_LOWTOK_MAX_TOKENS_BY_EP = {8: 448}
 
 
 def _chip_family() -> str | None:
@@ -238,7 +241,7 @@ def is_measured_target(model_config) -> bool:
     stack's kernel levers were measured on: a Qwen3.5 architecture
     (``settings.is_qwen3_5``) with the calibrated checkpoint shape on TPU7x
     (``_is_calibrated``, Qwen3.5-397B-A17B). The kernel numerics below and the
-    few-token MoE kernel (``moe_lowtok_scores.enabled``) apply only there.
+    few-token MoE kernel's row caps apply only there.
 
     Any other Qwen3.5 checkpoint (main's CI model, Qwen3.5-35B-A3B, among
     them) or device keeps main's arithmetic and code: those levers change the
@@ -279,6 +282,7 @@ def apply_kernel_numerics(model_config) -> bool:
 
     util.set_reciprocal_scale(True)
     fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=True, tuned_fp8_moe=True)
+    fused_moe_gmm.set_lowtok_row_caps(_MOE_LOWTOK_MAX_TOKENS_BY_EP)
     return True
 
 

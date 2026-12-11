@@ -13,19 +13,21 @@
 # limitations under the License.
 """When the few-token MoE kernel serves a model, and up to how many rows.
 
-It is a rule, not an option: the expert-parallel MoE layers of the checkpoint
-and device it was measured on (Qwen3.5-397B-A17B on TPU7x), with a row cap per
-measured expert-parallel size (EP8). Every other model, other Qwen3.5
-checkpoints and other expert-parallel sizes included, keeps the default MoE
-path, which is what main does without this kernel. Which layers the rule
-arms at load is tested in tests/models/qwen3_5/test_qwen3_5_measured_levers.py.
+It is a rule, not an option: a model's rule sets a row cap per measured
+expert-parallel size (fused_moe_gmm.set_lowtok_row_caps), and the Qwen3.5 rule
+sets EP8's for the checkpoint and device it was measured on (Qwen3.5-397B-A17B
+on TPU7x). Every other model, other Qwen3.5 checkpoints and other
+expert-parallel sizes included, keeps the default MoE path, which is what main
+does without this kernel. Which layers the rule arms at load is tested in
+tests/models/qwen3_5/test_qwen3_5_measured_levers.py.
 """
 
 from types import SimpleNamespace
 
 import pytest
 
-from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores as scores
+from vllm_torchtpu.kernels.experimental.moe_lowtok import MOE_LOWTOK_MAX_TOKENS
+from vllm_torchtpu.kernels.quantized_matmul import util
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.models.qwen3_5 import hooks
 
@@ -39,52 +41,63 @@ QWEN3_5_35B = {"num_experts": 256, "hidden_size": 2048, "num_hidden_layers": 40}
 
 
 @pytest.fixture(autouse=True)
-def _tpu7x(monkeypatch):
+def _unarmed(monkeypatch):
+    """Every setting the rule changes starts at main's default and is restored
+    after each test."""
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
-
-
-def _config(arch=QWEN3_5, ep=True, shape=None):
-    text = SimpleNamespace(**(QWEN3_5_397B if shape is None else shape))
-    return SimpleNamespace(
-        model_config=SimpleNamespace(architectures=[arch], hf_text_config=text),
-        parallel_config=SimpleNamespace(enable_expert_parallel=ep),
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
+    monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
+
+
+def _model(arch=QWEN3_5, shape=None):
+    text = SimpleNamespace(**(QWEN3_5_397B if shape is None else shape))
+    return SimpleNamespace(architectures=[arch], hf_text_config=text)
+
+
+def _caps() -> dict[int, int]:
+    return {ep: fused_moe_gmm.lowtok_row_cap(ep) for ep in (1, 2, 4, 8, 16)}
+
+
+NONE = {1: 0, 2: 0, 4: 0, 8: 0, 16: 0}
+
+
+def test_no_model_rule_no_row_cap():
+    """Main's grouped path is unchanged until a model's rule sets a cap."""
+    assert _caps() == NONE
+    assert fused_moe_gmm._MOE_LOWTOK_MAX_TOKENS == 0
+
+
+def test_the_qwen3_5_rule_sets_the_ep8_cap_on_the_measured_checkpoint():
+    assert hooks.apply_kernel_numerics(_model()) is True
+    assert _caps() == {**NONE, 8: 448}
 
 
 @pytest.mark.parametrize(
-    "config,expected",
+    "model",
     [
-        (_config(), True),
-        (_config(ep=False), False),
-        (_config(shape=QWEN3_5_35B), False),
-        (_config(arch="DeepseekV3ForCausalLM"), False),
-        (SimpleNamespace(model_config=None, parallel_config=None), False),
+        _model(shape=QWEN3_5_35B),
+        _model(arch="DeepseekV3ForCausalLM"),
+        None,
     ],
-    ids=[
-        "qwen3_5_397b_ep",
-        "qwen3_5_397b_no_ep",
-        "qwen3_5_35b_ep",
-        "other_model",
-        "no_model",
-    ],
+    ids=["qwen3_5_35b", "other_model", "no_model"],
 )
-def test_the_kernel_serves_the_measured_checkpoint_with_expert_parallelism_only(
-    config, expected
-):
-    assert scores.enabled(config) is expected
+def test_the_rule_sets_no_cap_for_another_model(model):
+    assert hooks.apply_kernel_numerics(model) is False
+    assert _caps() == NONE
 
 
 @pytest.mark.parametrize("chip", ["v6e", "v5p", None])
-def test_the_kernel_serves_the_measured_checkpoint_on_tpu7x_only(monkeypatch, chip):
+def test_the_rule_sets_no_cap_on_another_device(monkeypatch, chip):
     monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
-    assert scores.enabled(_config()) is False
+    assert hooks.apply_kernel_numerics(_model()) is False
+    assert _caps() == NONE
 
 
-@pytest.mark.parametrize("ep,cap", [(8, 448), (4, 0), (16, 0), (2, 0), (1, 0)])
-def test_row_cap_only_at_the_measured_expert_parallel_size(ep, cap):
-    assert scores.max_tokens(ep) == cap
-
-
-def test_routed_ids_path_is_off_until_a_model_arms_it():
-    """Main's grouped path is unchanged for a model the rule does not cover."""
-    assert fused_moe_gmm._MOE_LOWTOK_MAX_TOKENS == 0
+@pytest.mark.parametrize("rows", [0, MOE_LOWTOK_MAX_TOKENS + 1])
+def test_a_cap_the_kernel_is_not_built_for_is_refused(rows):
+    with pytest.raises(ValueError, match="few-token MoE row cap at EP8"):
+        fused_moe_gmm.set_lowtok_row_caps({8: rows})
+    assert _caps() == NONE

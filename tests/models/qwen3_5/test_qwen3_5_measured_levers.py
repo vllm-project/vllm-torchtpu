@@ -64,6 +64,7 @@ def _mains_default(monkeypatch):
     monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
     monkeypatch.setattr(scores, "_LAYERS", [])
     monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
 
 
 def _levers() -> tuple[bool, bool, bool]:
@@ -76,19 +77,12 @@ def _model(shape: dict, arch: str = QWEN3_5_ARCHS[0]) -> SimpleNamespace:
     )
 
 
-def _engine(shape: dict, ep: bool = True) -> SimpleNamespace:
-    return SimpleNamespace(
-        model_config=_model(shape),
-        parallel_config=SimpleNamespace(enable_expert_parallel=ep),
-    )
-
-
-def _arm(monkeypatch, engine, ep_size: int, sequence_parallel: bool = False) -> int:
-    """The few-token kernel's prebuild for one MoE layer of `engine` at
-    `ep_size`; returns the row cap the grouped path is armed with."""
-    import vllm.config
-
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: engine)
+def _arm(monkeypatch, model, ep_size: int, sequence_parallel: bool = False) -> int:
+    """The Qwen3.5 rule for `model` (the patch registry runs it before the
+    weights load), then the few-token kernel's prebuild for one MoE layer at
+    `ep_size` (1 without expert parallelism); returns the row cap the grouped
+    path is armed with."""
+    hooks.apply_kernel_numerics(model)
     layer = SimpleNamespace(
         layer_name="model.layers.0.mlp.experts",
         # Not expert-parallel itself, so the prebuild stops at the layer's
@@ -176,13 +170,15 @@ def test_few_token_kernel_is_armed_only_where_it_was_measured(
     monkeypatch, shape, ep_size, chip, cap
 ):
     monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
-    assert _arm(monkeypatch, _engine(shape), ep_size) == cap
+    assert _arm(monkeypatch, _model(shape), ep_size) == cap
     # Unarmed, no layer is recorded either: main's MoE path, no summary line.
     assert len(scores._LAYERS) == (1 if cap else 0)
 
 
 def test_few_token_kernel_needs_expert_parallelism(monkeypatch):
-    assert _arm(monkeypatch, _engine(SHAPE_397B, ep=False), 8) == 0
+    """Without expert parallelism vLLM gives every MoE layer an
+    expert-parallel size of 1, which no rule sets a cap for."""
+    assert _arm(monkeypatch, _model(SHAPE_397B), 1) == 0
     assert scores._LAYERS == []
 
 
@@ -239,7 +235,7 @@ def test_validation_legs_take_the_levers_this_tree_gives_them(monkeypatch, path)
     # fused EP v3 takes the decode legs' sequence-parallel steps from one row,
     # the two kernels cannot meet and the few-token kernel stays off
     # (fused_moe_ep_v3.lowtok_cap_gap): the cap these legs get is 0.
-    engine = _engine(SHAPE_397B)
+    engine = _model(SHAPE_397B)
     assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 0
     assert scores._LAYERS == []
     # A threshold below the fused kernel's gate per rank keeps it off too:

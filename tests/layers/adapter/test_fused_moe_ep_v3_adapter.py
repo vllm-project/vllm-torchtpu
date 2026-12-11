@@ -33,6 +33,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.fused_moe.v3 import ffn_kernel
 from vllm_torchtpu.kernels.fused_moe.v3 import layer as kernel_layer
 from vllm_torchtpu.kernels.fused_moe.v3 import layout as kernel_layout
+from vllm_torchtpu.kernels.quantized_matmul import util
 from vllm_torchtpu.layers.adapter import (
     expert_placement,
     moe_routing,
@@ -41,6 +42,7 @@ from vllm_torchtpu.layers.adapter import (
 )
 from vllm_torchtpu.layers.adapter import fused_moe_ep_v3 as v3
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
+from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.models.qwen3_5 import hooks
 
 pytestmark = pytest.mark.cpu_test
@@ -836,8 +838,6 @@ def qwen3_5_397b_v3_sp(armed, groups, monkeypatch):
     """A Qwen3.5-397B-A17B engine on TPU7x with expert parallelism, fused EP
     v3 and sequence-parallel MoE; returns a function that sets the (dp, tp)
     layout and gives one MoE layer stand-in on an 8-wide EP mesh."""
-    import vllm.config
-
     _setenv(monkeypatch, "MOE_FUSED_EP_KERNEL_IMPL", "v3")
     _setenv(monkeypatch, "TPU_MOE_SEQUENCE_PARALLEL", "1")
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
@@ -849,14 +849,18 @@ def qwen3_5_397b_v3_sp(armed, groups, monkeypatch):
     monkeypatch.setattr(
         moe_lowtok_scores, "_unsupported_reason", lambda layer, act: "a stand-in"
     )
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architectures=["Qwen3_5MoeForConditionalGeneration"],
-            hf_text_config=SimpleNamespace(**hooks._CALIBRATED_SHAPE),
-        ),
-        parallel_config=SimpleNamespace(enable_expert_parallel=True),
+    # The Qwen3.5 rule sets the few-token kernel's caps before the weights
+    # load (with the kernel numerics, restored here after the test).
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
+    model_config = SimpleNamespace(
+        architectures=["Qwen3_5MoeForConditionalGeneration"],
+        hf_text_config=SimpleNamespace(**hooks._CALIBRATED_SHAPE),
+    )
+    assert hooks.apply_kernel_numerics(model_config)
 
     def engine(dp, tp):
         groups(dp, tp)

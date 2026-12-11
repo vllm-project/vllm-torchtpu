@@ -13,8 +13,8 @@
 # limitations under the License.
 """Small-batch MoE with the router in the kernel, for the FP8 MoE method.
 
-On the expert-parallel MoE layers of the Qwen3.5 checkpoint, device and
-expert-parallel size it was measured at (`enabled`, `max_tokens`), a layer whose
+On the expert-parallel MoE layers a model's rule arms it for (a row cap per
+expert-parallel size, fused_moe_gmm.set_lowtok_row_caps), a layer whose
 routing is a plain softmax top-k with renormalized weights hands its router
 scores to `pallas::moe_lowtok_scores_k{k}` (suffixed `_p{n}` when a
 `TPU_EXPERT_PLACEMENT` table with copy slots bounds the layer's grouped
@@ -66,6 +66,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     _get_topk_weights_dtype,
     fused_moe_func,
     gmm_fp8_moe_schedule,
+    lowtok_row_cap,
     resolve_onehot_permute_threshold,
     set_lowtok_max_tokens,
 )
@@ -98,37 +99,9 @@ def _struct(t: torch.Tensor | None) -> jax.ShapeDtypeStruct | None:
     return None if t is None else jax.ShapeDtypeStruct(t.shape, _jax_dtype(t.dtype))
 
 
-# Largest step, in rows per MoE call across the node, the few-token kernel
-# serves, keyed on the expert-parallel size. EP8 is the Qwen3.5 decode layout
-# the kernel was measured at; at any other size it is not armed.
-MAX_TOKENS_BY_EP: dict[int, int] = {8: 448}
-assert max(MAX_TOKENS_BY_EP.values()) <= MOE_LOWTOK_MAX_TOKENS
 # The cap this process armed the kernel with (0: not armed), for the JAX op
 # body, which is traced after the weights load.
 _ARMED_MAX_TOKENS = 0
-
-
-def max_tokens(ep_size: int) -> int:
-    """The row cap for an expert-parallel size; 0 (not armed) at a size the
-    kernel was not measured at."""
-    return MAX_TOKENS_BY_EP.get(int(ep_size), 0)
-
-
-def enabled(vllm_config: Any) -> bool:
-    """Whether the few-token kernel serves this engine's MoE layers: expert
-    parallelism on the checkpoint and device the kernel was measured on
-    (``qwen3_5.hooks.is_measured_target``: Qwen3.5-397B-A17B on TPU7x). Every
-    other model, other Qwen3.5 checkpoints included, keeps the default MoE
-    path, which is main's."""
-    from vllm_torchtpu.models.qwen3_5 import hooks as qwen3_5_hooks
-
-    model_config = getattr(vllm_config, "model_config", None)
-    parallel_config = getattr(vllm_config, "parallel_config", None)
-    return bool(
-        model_config is not None
-        and getattr(parallel_config, "enable_expert_parallel", False)
-        and qwen3_5_hooks.is_measured_target(model_config)
-    )
 
 
 def armed_max_tokens() -> int:
@@ -497,19 +470,15 @@ def prebuild(
     scores op if routing moves into the kernel. log_summary() reports once all
     MoE layers, draft included, are loaded.
     """
-    from vllm.config import get_current_vllm_config_or_none
-
     global _ARMED_MAX_TOKENS
     # Every layer the FP8 method loads carries the flag, so its forward reads
     # it directly; only the copy-table install below turns it on.
     cast("TpuRoutedExperts", layer)._lowtok_has_copies = False
-    # A layer built outside an engine has no current config; the rule then
-    # does not apply.
-    if not enabled(get_current_vllm_config_or_none()):
-        return None
-    cap = max_tokens(int(layer.moe_config.ep_size))
+    # A model's rule sets the caps where the kernel was measured; any other
+    # model or expert-parallel size (1 without expert parallelism) keeps the
+    # default MoE path.
+    cap = lowtok_row_cap(int(layer.moe_config.ep_size))
     if not cap:
-        # Not measured at this expert-parallel size: the default MoE path.
         return None
     from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
 
