@@ -133,6 +133,10 @@ def _load_failed(finished_job: Any) -> bool:
     return finished_job.op == AdmissionOp.LOAD and not finished_job.success
 
 
+# A request with no recorded local hit (_tpu_local_hit_tokens).
+_UNRECORDED = object()
+
+
 def _local_hit_tokens(request: Request) -> int:
     """The local HBM hit that the pipeline chunk scheduler records on a
     request (``_tpu_local_hit_tokens``), with the sub-block tail it strips
@@ -804,8 +808,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         host-tier entries age towards eviction.
 
         The probe changes nothing: lookups take no pin and refresh no recency,
-        no lookup event is emitted, and the lookup state the probe moves is
-        restored. It answers 0 for a request that skips the prefix cache or has
+        no lookup event is emitted, and the lookup state the probe moves, and
+        the request's recorded local hit, are restored. Its partial-tail floor
+        is ``num_local_tokens``, not the hit recorded on an earlier step. It
+        answers 0 for a request that skips the prefix cache or has
         less than a hash block past its local hit. An answer is reused for
         ``_EXTERNAL_HIT_ESTIMATE_TTL_S`` while the request's block hashes and
         chunk-aligned local hit are unchanged, so a request whose load started
@@ -838,13 +844,28 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if req_status is None or req_status.transfer_jobs:
             return 0
         req_status.update_offload_keys()
-        # Callers outside schedule()'s step region hold the manager for the
-        # probe; inside it the region already holds it.
-        if self._step_region is None:
-            with self._manager_locked():
+        # The probe's partial-tail floor (_local_hit_tokens) is the local hit
+        # it is asked from, not a hit recorded on an earlier step: a higher
+        # one would hide a host-tier tail above this hit. The scheduler's
+        # divergent-hit resolution records its hit before it probes for the
+        # same reason. The recorded hit, or its absence, is restored after.
+        # The pipeline chunk scheduler sets the attribute; vLLM has none.
+        req: Any = req_status.req
+        recorded = getattr(req, "_tpu_local_hit_tokens", _UNRECORDED)
+        req._tpu_local_hit_tokens = max(0, int(num_local_tokens))
+        try:
+            # Callers outside schedule()'s step region hold the manager for
+            # the probe; inside it the region already holds it.
+            if self._step_region is None:
+                with self._manager_locked():
+                    ext = self._quiet_lookup(req_status, aligned_local)
+            else:
                 ext = self._quiet_lookup(req_status, aligned_local)
-        else:
-            ext = self._quiet_lookup(req_status, aligned_local)
+        finally:
+            if recorded is _UNRECORDED:
+                del req._tpu_local_hit_tokens
+            else:
+                req._tpu_local_hit_tokens = recorded
         ext_tokens = ext if ext is not None and ext > 0 else 0
         if len(estimates) > 2 * len(self._req_status) + 64:
             # Drop the answers of requests the connector no longer tracks.

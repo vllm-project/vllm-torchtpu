@@ -99,6 +99,34 @@ class TestExternalHitEstimate(unittest.TestCase):
         self.assertEqual(self.scheduler._jobs, {})
         self.assertIsNone(self.scheduler._step_region)
 
+    def test_the_probe_floors_the_partial_tail_at_the_asked_local_hit(self):
+        """The partial-tail lookup under host_tier_recency skips a boundary
+        at or below the recorded local hit (_tpu_local_hit_tokens). A higher
+        hit recorded on an earlier step would hide a host-tier tail above the
+        local hit the estimate is asked from, so the probe reads that local
+        hit instead, and restores the recorded one, or its absence."""
+        from vllm_torchtpu.offload import raiden_connector
+
+        self._host_warm()
+        floors = []
+        lookup = self.scheduler._lookup
+
+        def recording(req_status, *args, **kwargs):
+            floors.append(raiden_connector._local_hit_tokens(req_status.req))
+            return lookup(req_status, *args, **kwargs)
+
+        with patch.object(self.scheduler, "_lookup", side_effect=recording):
+            # Recorded on an earlier step, before HBM evicted its tail.
+            self.request._tpu_local_hit_tokens = 4 * self.BLOCK
+            self.assertEqual(self._estimate(), 3 * self.BLOCK)
+            self.assertEqual(self.request._tpu_local_hit_tokens, 4 * self.BLOCK)
+            del self.request._tpu_local_hit_tokens
+            # A fresh answer (no reuse of the cached one).
+            self.scheduler._external_hit_estimates.clear()
+            self.assertEqual(self._estimate(self.LOCAL + 4), 3 * self.BLOCK - 4)
+            self.assertFalse(hasattr(self.request, "_tpu_local_hit_tokens"))
+        self.assertEqual(floors, [self.LOCAL, self.LOCAL + 4])
+
     def test_the_estimate_holds_the_manager_outside_the_step_region(self):
         """The pipeline chunk scheduler asks for the estimate before vLLM's
         schedule() opens the step region: the probe then takes the manager
