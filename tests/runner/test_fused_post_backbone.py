@@ -87,6 +87,11 @@ class _Drafter(DFlashProposer):
     def _tpu_precompute_and_update_kv_cache(self, hidden_states, positions, md):
         self.calls.append("ctx_kv")
         new = torch.stack(list(hidden_states)).sum(0).sum(-1) + positions
+        # The attention-kernel write reads the layer metadata's query start
+        # locs, seq_lens and request distribution (values unchanged here).
+        m = md[0]
+        reads = (m.query_start_loc, m.seq_lens, m.request_distribution)
+        new = new + sum(t.sum() for t in reads) * 0
         self.cache.copy_(new)
 
     def _dflash_folded_forward_and_sample(
@@ -108,12 +113,16 @@ class _Drafter(DFlashProposer):
         if not self.skip_seq_copy:
             seq_lens_buffer.copy_(target_seq_lens[:rows] + accepted)
         anchor = next_tokens[:rows, :1].to(torch.int64)
+        # The real step reads the query start locs and the live count
+        # (``request_distribution[2]``); values unchanged here.
+        reads = (query_start_loc.sum() + request_distribution[2]) * 0
         drafts = (
             anchor * 7
             + seq_lens_buffer.view(-1, 1).to(torch.int64)
             + torch.round(self.cache.sum()).to(torch.int64)
             + torch.arange(K)
             + mask_token_id
+            + reads.to(torch.int64)
         ) % 600
         return drafts, drafts.to(torch.float32)
 
@@ -189,9 +198,12 @@ def _step_inputs(seed=0):
     )
     aux = [torch.randn(TOKENS, 6, generator=g) for _ in range(2)]
     # As `AttentionMetadataBuilder.build`: the target step's per-layer
-    # metadata holds the chunk context's query start locs and seq_lens.
+    # metadata holds the chunk context's query start locs, seq_lens and
+    # request distribution.
     target_md = SimpleNamespace(
-        query_start_loc=attn_ctx.query_start_loc, seq_lens=attn_ctx.seq_lens
+        query_start_loc=attn_ctx.query_start_loc,
+        seq_lens=attn_ctx.seq_lens,
+        request_distribution=attn_ctx.request_distribution,
     )
     chunk = SimpleNamespace(
         aux_hidden_states=aux,
@@ -651,7 +663,7 @@ def _fused_args(r, hidden, logits_indices, md, chunk, counter):
         hidden, logits_indices, md.bonus_logits_indices, md.target_logits_indices,
         md.draft_token_ids, md.draft_lengths, md.segment_ids, md.group_indices,
         temps, top_k, top_p, counter, None, aux, positions, md_tuple,
-        ctx.request_distribution, buf,
+        buf,
         K, False, 0, True, False, BLOCK, padded_len, d.mask_token_id,
         INVALID_TOKEN_ID, md.draft_lengths.shape[0], SRC_LEN, REJECTED_LEN,
     )
@@ -1018,6 +1030,7 @@ def test_fused_launch_passes_no_tensor_twice(env):
     ctx = state.draft_chunks[0].attn_ctx
     md_ids = set(_tensor_ids(state.draft_chunks[0].attn_metadata, []))
     assert id(ctx.query_start_loc) in md_ids and id(ctx.seq_lens) in md_ids
+    assert id(ctx.request_distribution) in md_ids
 
 
 def _warm_style(md_tuple):
@@ -1027,6 +1040,7 @@ def _warm_style(md_tuple):
     fresh = SimpleNamespace(
         query_start_loc=torch.zeros_like(md.query_start_loc),
         seq_lens=torch.zeros_like(md.seq_lens),
+        request_distribution=torch.zeros_like(md.request_distribution),
     )
     return tuple([fresh] * len(md_tuple))
 
