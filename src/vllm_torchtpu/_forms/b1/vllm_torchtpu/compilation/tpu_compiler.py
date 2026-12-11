@@ -128,7 +128,10 @@ def agree_all_ranks(ok: bool) -> bool:
     """
     import torch.distributed as dist
 
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+    if (
+        not (dist.is_available() and dist.is_initialized())
+        or dist.get_world_size() == 1
+    ):
         return ok
     group = None
     try:
@@ -674,8 +677,14 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
     "VLLM_TPU_MAMBA_DECODE_CHECKPOINT",
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    "VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST",
     # Scheduler-side lookup log only.
     "VLLM_TPU_PREFIX_LOOKUP_LOG",
+    # Engine-core block census and per-process host memory census: logging only
+    # (core/hbm_census.py, runner/host_census.py).
+    "VLLM_TPU_HBM_CENSUS_S",
+    "VLLM_TPU_HOST_CENSUS_S",
+    "VLLM_TPU_HOST_CENSUS_MAPS",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
@@ -831,15 +840,20 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
         factors.update(tp8_ar_decode_fn.compile_factors())
     # q38 IDXX keys (pooled_qsa.IDXX_ENV_KEYS): unregistered, so they key the cache only
     # when set; unset leaves the factors unchanged.
-    for name in ("VLLM_TPU_QSA_INDEXER_KEY_LANES", "VLLM_TPU_QSA_DCP_SC_BOUNDED_COPY",
-                 "VLLM_TPU_QSA_DCP_FUSED_MERGE"):
+    for name in (
+        "VLLM_TPU_QSA_INDEXER_KEY_LANES",
+        "VLLM_TPU_QSA_DCP_SC_BOUNDED_COPY",
+        "VLLM_TPU_QSA_DCP_FUSED_MERGE",
+    ):
         if os.environ.get(name, "").strip():
             factors[name] = os.environ[name].strip()
     # q38 QSAF (kernels/qwen4_exp/qsa_fused_union_keys.py):
     # VLLM_TPU_QSA_DECODE_FUSED_UNION(_ISSUE, _THREADS) are not registered in envs.py
     # either; they key the cache only when the lever is on, so a tree carrying QSAF
     # with it off keeps every key.
-    if os.environ.get("VLLM_TPU_QSA_DECODE_FUSED_UNION", "") or os.environ.get("VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE", ""):
+    if os.environ.get("VLLM_TPU_QSA_DECODE_FUSED_UNION", "") or os.environ.get(
+        "VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE", ""
+    ):
         from vllm_torchtpu.kernels.qwen4_exp import qsa_fused_union_keys
 
         factors.update(qsa_fused_union_keys.compile_factors())
@@ -1012,12 +1026,16 @@ def _p7_twin_check(native_env: dict[str, Any]) -> None:
     if seen[0] == seen[1]:
         logger.info(
             "q38 P7-TWIN check: rank=%d pid=%d p7=%d compile_factor_sha=%s match=1",
-            claim["rank"], os.getpid(), hashed["p7"], hashed["compile_factor_sha"],
+            claim["rank"],
+            os.getpid(),
+            hashed["p7"],
+            hashed["compile_factor_sha"],
         )
     else:
         logger.info(
             "q38 P7-TWIN MISMATCH: rank=%d pid=%d claimed=%s hashed=%s",
-            claim["rank"], os.getpid(),
+            claim["rank"],
+            os.getpid(),
             ",".join(f"{f}:{claim[f]}" for f in fields),
             ",".join(f"{f}:{hashed[f]}" for f in fields),
         )
@@ -1500,9 +1518,13 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             # q38 IDXXLINE: the peer artifact's IDXX trace record (no-op when no
             # IDXX key is set).
-            idxx_record.on_peer(peer_path, save_path, self.cache_dir, handle is not None)
+            idxx_record.on_peer(
+                peer_path, save_path, self.cache_dir, handle is not None
+            )
             # q38 QSAF-INT: the peer artifact's QSAF trace record (no-op with the key off).
-            qsaf_record.on_peer(peer_path, save_path, self.cache_dir, handle is not None)
+            qsaf_record.on_peer(
+                peer_path, save_path, self.cache_dir, handle is not None
+            )
             if was_wrapped:
                 compiled_fn = self._unwrap_compiled_fn(compiled_fn)
             if size is not None:

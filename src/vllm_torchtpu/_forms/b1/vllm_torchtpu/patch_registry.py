@@ -122,6 +122,15 @@ PATCHES = (
     # Arrival-time prefix pins and host-tier refresh (inert unless
     # VLLM_TPU_ARRIVAL_TOUCH), around the final add_request / schedule.
     Patch("vllm_torchtpu.core.arrival_touch:patch_arrival_touch", _ENGINE),
+    # Block-pool census and eviction record (inert unless VLLM_TPU_HBM_CENSUS_S),
+    # outermost around schedule and the free / evict paths.
+    Patch("vllm_torchtpu.core.hbm_census:patch_hbm_census", ("engine_core",)),
+    # Per-process host memory census thread (inert unless VLLM_TPU_HOST_CENSUS_S).
+    Patch("vllm_torchtpu.runner.host_census:start_host_census", _ACTIVE),
+    Patch(
+        "vllm_torchtpu.runner.host_census:start_host_census_engine_core",
+        ("engine_core",),
+    ),
     # Host admission costs (inert unless their flags are on).
     Patch(
         "vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array",
