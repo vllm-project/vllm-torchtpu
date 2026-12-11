@@ -170,6 +170,6 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1, grid=(1,), in_specs=[anyspec] * len(ops), out_specs=(anyspec, anyspec)),
         compiler_params=pltpu.CompilerParams(collective_id=ep.ka_parts.collective_id,
-                                             vmem_limit_bytes=min(max(vmem, 32 << 20), 60 << 20)),
+                                             vmem_limit_bytes=min(max(vmem, 32 << 20), 63 << 20)),
         name=f"mkb_ep_moe-t{t}-h{h}-e{e}",
     )(jnp.reshape(layer, (1,)).astype(I32), *ops)

@@ -132,3 +132,27 @@ def mkb_c32_ep(t, cfg):
 
 def mkb_c32_ep_seq(t, cfg):
     return _case("mkb_c32_ep_seq", t, cfg, functools.partial(mkb_ep_fn, cfg=cfg, seq=True))
+
+
+# ---- the EP MoE block alone: MKB (ep_layer.ep_moe, Kernel A body + EP routed) on served_ep_c32's operands ----------
+
+def mkb_ep_block(t, cfg):
+    """ep_layer.ep_moe on tools.c32b_cases.served_ep_c32's operands / outputs (xa, residual) -> (moe_out, residual):
+    the per-layer EP block cost next to the served one (pair them for timing; bits differ: Kernel A's norm / router /
+    shared / AR forms)."""
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
+    g = S.geom(cfg)
+    ops = S.operands(t, cfg, g)
+
+    def fn(o):
+        w = {nm: o[f"{nm}_00"] for nm in S.W_NAMES}
+        mo, res = ep_layer.ep_moe(o["xa"], o["residual"], w["norm_w"], w["gate_w"], w["bias"], w["sh_w1"], w["sh_s1"],
+                                  w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None],
+                                  w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x",
+                                  num_experts=g.e, local=g.local, groups=g.groups, refine=1, skip_padded=True,
+                                  slots=SLOTS.get(t, 3), interpret=cfg.interpret)
+        return {"moe_out": mo, "residual": res}
+
+    return C.Case("mkb_ep_block", t, cfg, ops, fn, ("moe_out", "residual"), {"moe_out": "xa", "residual": "residual"},
+                  compare=("moe_out", "residual"), family="c32b_ep", meta=dict(layers=1))
