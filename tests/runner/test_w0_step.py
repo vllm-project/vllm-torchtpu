@@ -2777,3 +2777,24 @@ def test_partial_rotary_factor_reads_rope_parameters():
         rope_parameters={"partial_rotary_factor": 0.25}, partial_rotary_factor=0.5
     )
     assert w0_step._partial_rotary_factor(cfg_both) == 0.25
+
+
+def test_init_accepts_ms32_and_checks_min_live_bound(monkeypatch):
+    """W0 accepts max_num_reqs=32 with max_num_tokens=128 (for w32-eng) and
+    bounds VLLM_TPU_W0_MIN_LIVE against max_num_reqs."""
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=K),
+        max_num_reqs=32,
+        max_num_tokens=128,
+        _dp_lockstep_enabled=lambda: False,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0", "serve", raising=False)
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0_MIN_LIVE", 17, raising=False)
+    w = w0_step.maybe_create(runner)
+    assert w is not None and w.not_loaded is None and w.min_live == 17
+
+    monkeypatch.setattr(w0_step.envs, "VLLM_TPU_W0_MIN_LIVE", 33, raising=False)
+    w_bad = w0_step.maybe_create(runner)
+    assert w_bad is not None and w_bad.not_loaded is not None
+    assert "expected 1 to 32" in w_bad.not_loaded[1]
