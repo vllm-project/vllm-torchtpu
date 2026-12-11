@@ -47,7 +47,7 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
-MAX_TOKENS = 32
+MAX_TOKENS = int(envs.TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS)
 MODES = ("full", "attn", "layout")
 PLAN_ATTR = "_mkb_plan"
 SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",

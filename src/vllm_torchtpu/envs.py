@@ -413,6 +413,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
+    TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2947,6 +2948,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "layout": the stacked layout only (no MKB call site).
     "TPU_MINIMAX_M3_MK_BACKBONE_MODE": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full"
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: the largest decode step (rows, a
+    # multiple of 8) the MKB call site takes; larger steps stay served.
+    "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32")
     ),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
