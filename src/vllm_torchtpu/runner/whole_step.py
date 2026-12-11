@@ -67,6 +67,32 @@ def region_active():
         _IN_REGION = saved
 
 
+# The guard source of what the backbone reads off the target step's vLLM
+# forward context (`get_forward_context()` reads its module global).
+TARGET_CONTEXT_SOURCE = "G['__import_vllm_dot_forward_context']._forward_context."
+
+
+def guard_filter(entries) -> list[bool]:
+    """Dynamo guard filter of the regions that trace the backbone: drops the
+    value guards (Python constants, ids, types) on what the backbone reads
+    off the target step's forward context and keeps every other guard, the
+    tensor guards on that metadata included.
+
+    vLLM compiles the backbone from one trace with no guards, so those values
+    are already constants of today's served program, fixed at its trace; a
+    region that kept their guards recompiled whenever one changed (a served
+    step's metadata ints differ from the warm-up's and from step to step).
+    The drafter's metadata, read after the region swaps the step globals in,
+    is guarded through the region's arguments and stays guarded."""
+    return [
+        not (
+            e.name.startswith(TARGET_CONTEXT_SOURCE)
+            and e.guard_type != "TENSOR_MATCH"
+        )
+        for e in entries
+    ]
+
+
 class _DraftPaddingUnset:
     """The token padding state the drafter sees inside a one-program step.
 

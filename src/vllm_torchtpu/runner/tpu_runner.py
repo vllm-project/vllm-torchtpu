@@ -6713,7 +6713,12 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._whole_step_bodies
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @torch.compile(
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"guard_filter_fn": whole_step_lib.guard_filter},
+    )
     def _whole_step_post(
         self,
         input_ids: torch.Tensor,
@@ -6803,7 +6808,12 @@ class TPUModelRunner(GPUModelRunner):
             apply_top_k,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @torch.compile(
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"guard_filter_fn": whole_step_lib.guard_filter},
+    )
     def _whole_step_verify(
         self,
         input_ids: torch.Tensor,

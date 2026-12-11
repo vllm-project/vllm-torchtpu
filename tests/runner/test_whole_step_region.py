@@ -857,3 +857,144 @@ def test_post_reads_the_seq_lens_buffer_off_the_draft_metadata_only(env):
     passed = [id(a) for a in args if isinstance(a, torch.Tensor)]
     assert len(passed) == len(set(passed))
     assert not (set(passed) & (held | {id(buf)}))
+
+
+# --- (6) guards on the target step's metadata values ------------------------
+# vLLM compiles the backbone from one guard-free trace, so the Python values it
+# reads off the forward context are constants of today's program. A region that
+# kept their guards recompiled on served steps whenever one changed (a served
+# run recompiled the "post" program about every 40 s at one key).
+
+
+def _entry(name, guard_type):
+    return SimpleNamespace(name=name, guard_type=guard_type)
+
+
+def test_guard_filter_drops_only_target_context_value_guards():
+    src = W.TARGET_CONTEXT_SOURCE
+    entries = [
+        _entry(src + "attn_metadata['n']", "CONSTANT_MATCH"),
+        _entry(src + "attn_metadata['n']", "EQUALS_MATCH"),
+        _entry(src + "attn_metadata", "TYPE_MATCH"),
+        _entry(src + "attn_metadata['scale']", "TENSOR_MATCH"),
+        _entry("G['__import_vllm_dot_forward_context']._forward_context", "TYPE_MATCH"),
+        _entry("L['draft_globals'].forward_context.attn_metadata['k']", "EQUALS_MATCH"),
+        _entry("L['input_ids']", "TENSOR_MATCH"),
+        _entry("", "GLOBAL_STATE"),
+    ]
+    assert W.guard_filter(entries) == [False, False, False, True, True, True, True, True]
+
+
+def test_backbone_regions_compile_with_the_guard_filter():
+    import inspect
+
+    for name in ("_whole_step_post", "_whole_step_verify"):
+        ctx = inspect.getclosurevars(getattr(TPUModelRunner, name)).nonlocals["self"]
+        assert ctx._hooks.guard_filter_fn is W.guard_filter, name
+    ctx = inspect.getclosurevars(TPUModelRunner._whole_step_draft).nonlocals["self"]
+    assert ctx._hooks.guard_filter_fn is None
+
+
+def _swap_body(x, draft_globals):
+    """A backbone read of the target's metadata int, then a drafter read of
+    its own after the region's global swap."""
+    n = get_forward_context().attn_metadata["n"]
+    y = x * get_forward_context().attn_metadata["scale"] + n
+    saved = W.swap_step_globals(draft_globals)
+    k = get_forward_context().attn_metadata["k"]
+    W.swap_step_globals(saved)
+    return y + k
+
+
+def _swap_frames(filtered, steps):
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("aot_eager")
+    opts = {"guard_filter_fn": W.guard_filter} if filtered else None
+    fn = torch.compile(_swap_body, backend=counter, fullgraph=True, options=opts)
+    outs = []
+    for n, k in steps:
+        ctx = SimpleNamespace(attn_metadata={"scale": torch.tensor(2.0), "n": n})
+        draft = W.StepGlobals(
+            SimpleNamespace(attn_metadata={"k": k}), None, None, None
+        )
+        with override_forward_context(ctx):
+            outs.append(fn(torch.ones(2), draft))
+    torch._dynamo.reset()
+    return counter.frame_count, outs
+
+
+def test_guard_filter_target_ints_do_not_recompile():
+    frames, outs = _swap_frames(True, [(3, 5), (4, 5), (9, 5)])
+    assert frames == 1
+    # The first trace's value is the program's constant, as in vLLM's
+    # guard-free backbone trace.
+    assert all(torch.equal(o, outs[0]) for o in outs)
+
+
+def test_guard_filter_fault_control_unfiltered_recompiles_per_value():
+    frames, outs = _swap_frames(False, [(3, 5), (4, 5), (9, 5)])
+    assert frames == 3
+    assert not torch.equal(outs[0], outs[1])
+
+
+def test_guard_filter_keeps_the_drafter_metadata_guards():
+    frames, outs = _swap_frames(True, [(3, 5), (3, 6)])
+    assert frames == 2
+    assert not torch.equal(outs[0], outs[1])
+
+
+def _int_reading_backbone(base):
+    def backbone(self, input_ids, positions):
+        hidden, aux = base(self, input_ids, positions)
+        n = get_forward_context().attn_metadata["max_seq_len"]
+        return hidden + n * 0, aux
+
+    return backbone
+
+
+@pytest.mark.parametrize("mode", ["post", "post_split"])
+@pytest.mark.parametrize("filtered", [True, False])
+def test_served_metadata_ints_one_compile_per_key(env, mode, filtered):
+    """The real region bodies over steps whose target metadata carries a
+    Python int that changes every step (as a served step's max length does):
+    one compile per key with the filter; the fault control (no filter)
+    compiles once per value."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    torch._dynamo.reset()
+    name = _REGIONS[mode][0]
+    counter = CompileCounterWithBackend("aot_eager")
+    opts = {"guard_filter_fn": W.guard_filter} if filtered else None
+    body = T._uncompiled(getattr(TPUModelRunner, name))
+    region = torch.compile(body, backend=counter, fullgraph=True, options=opts)
+    other = {
+        n: T._uncompiled(getattr(TPUModelRunner, n)) for n in _REGIONS[mode][1:]
+    }
+    steps = (100, 104, 108)
+    for max_seq_len in steps:
+        env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", mode)
+        hidden, logits_indices, md, chunk = F._step_inputs(0)
+        calls = []
+        r = _ws_runner(calls, 0, aux=chunk.aux_hidden_states)
+        base, fused = r._whole_step_bodies
+        r._whole_step_bodies = (_int_reading_backbone(base), fused)
+        setattr(r, name, lambda *a: region(r, *a))
+        for n, fn in other.items():
+            setattr(r, n, lambda *a, _fn=fn: _fn(r, *a))
+        target = _TargetStep()
+        target.ctx.attn_metadata["max_seq_len"] = max_seq_len
+        prep = W.WholeStepPrep(md, NUM_REQS, chunk, logits_indices)
+        with (
+            target(),
+            patch.object(T, "synchronize_tensors", lambda *a, **k: None),
+            patch.object(
+                AsyncTPUCopyState,
+                "from_device_chunks",
+                side_effect=F._host_copy(calls),
+            ),
+        ):
+            r._whole_step_launch(_input_ids(0), prep)
+    assert counter.frame_count == (1 if filtered else len(steps))
+    torch._dynamo.reset()
