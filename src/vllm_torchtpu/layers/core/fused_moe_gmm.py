@@ -137,25 +137,27 @@ class GmmFp8MoeSchedule(NamedTuple):
     tuned_fp8_moe: bool = False
 
 
-# The schedule the fused MoE op asks gmm_v2 for, off until a model rule sets it
-# at load (set_gmm_fp8_moe_schedule). The fused MoE op takes it as
-# fused_moe_func's static `gmm_rhs_stream` and `gmm_tuned_fp8_moe` and keys its
-# cache on it (layers/adapter/fused_moe.py), and the TPU compilation hash
-# covers it, so an op or program built under one schedule is never reused
-# under another. gmm_v2's other callers (the linear layers) never pass it.
+# The schedule the MoE ops ask gmm_v2 for, off until a model rule sets it at
+# load (set_gmm_fp8_moe_schedule). Every op that runs fused_moe_func's grouped
+# path reads it when the op is built, passes it as fused_moe_func's static
+# `gmm_rhs_stream` and `gmm_tuned_fp8_moe` and keys its cache on it (the fused
+# MoE op in layers/adapter/fused_moe.py, and the GMM paths of the fused MoE
+# decode and TP decode ops, for example). The TPU compilation hash covers it
+# too, so an op or program built under one schedule is never reused under
+# another. gmm_v2's other callers (the linear layers) never pass it.
 _GMM_FP8_MOE_SCHEDULE = GmmFp8MoeSchedule()
 
 
 def set_gmm_fp8_moe_schedule(*, rhs_stream: bool, tuned_fp8_moe: bool) -> None:
-    """Set the grouped matmul schedule for the fused MoE ops built from then
-    on: hand-streamed whole-expert rhs slabs (``rhs_stream``) and the tuned
-    FP8 MoE tiles with the rhs-scale hoist (``tuned_fp8_moe``)."""
+    """Set the grouped matmul schedule for the MoE ops built from then on:
+    hand-streamed whole-expert rhs slabs (``rhs_stream``) and the tuned FP8
+    MoE tiles with the rhs-scale hoist (``tuned_fp8_moe``)."""
     global _GMM_FP8_MOE_SCHEDULE
     _GMM_FP8_MOE_SCHEDULE = GmmFp8MoeSchedule(bool(rhs_stream), bool(tuned_fp8_moe))
 
 
 def gmm_fp8_moe_schedule() -> GmmFp8MoeSchedule:
-    """The grouped matmul schedule the fused MoE op passes to gmm_v2."""
+    """The grouped matmul schedule the MoE ops pass to gmm_v2."""
     return _GMM_FP8_MOE_SCHEDULE
 
 
@@ -799,8 +801,8 @@ def fused_moe_func(
     armed when it was built (``set_lowtok_max_tokens``).
 
     ``gmm_rhs_stream`` and ``gmm_tuned_fp8_moe`` (static, default off) are
-    gmm_v2's ``rhs_stream`` and ``tuned_fp8_moe`` for the grouped path; the
-    fused MoE op passes the schedule set when it was built
+    gmm_v2's ``rhs_stream`` and ``tuned_fp8_moe`` for the grouped path; each
+    MoE op that calls it passes the schedule set when the op was built
     (``set_gmm_fp8_moe_schedule``).
     """
 
