@@ -217,8 +217,12 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         def cp(src, dst, i=0):
             c = pltpu.make_async_copy(src, dst, sem.at[i]); c.start(); c.wait()
 
-        cp(res_in, res_v)
-        cp(qkv_in, qkv_c)
+        # carry in: both copies in flight together; qkv waited before rope, the residual before its first reader
+        carry_in = [pltpu.make_async_copy(res_in, res_v, sem.at[0]), pltpu.make_async_copy(qkv_in, qkv_c, sem.at[1])]
+        for c in carry_in:
+            c.start()
+        carry_in[1].wait()
+        res_waited = False
         hmat = _sylvester(d, BF16)
         for li in range(nl):
             w = per[li]
@@ -333,6 +337,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                         c.wait()
                 continue
             # 7. Kernel A + qkvn -> carry (EP: Kernel A with the EP routed experts)
+            if not res_waited:
+                carry_in[0].wait()
+                res_waited = True
             if li == 0:
                 shared_cp[5].wait()  # mask
             for c in layer_cp[1:]:
@@ -358,12 +365,15 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
                 for c in shared_cp[3:5]:
                     c.wait()
-        if attn:
-            cp(xa_v, qkv_out)  # o_proj partial [T, H]
-            cp(res_v, res_out)  # residual unchanged (the served MoE op adds the attention output)
-        else:
-            cp(qkv_c, qkv_out)
-            cp(res_v, res_out)
+        if not res_waited:
+            carry_in[0].wait()
+        # carry out: both copies in flight together
+        outs_cp = [pltpu.make_async_copy(xa_v if attn else qkv_c, qkv_out, sem.at[0]),
+                   pltpu.make_async_copy(res_v, res_out, sem.at[1])]
+        for c in outs_cp:
+            c.start()
+        for c in outs_cp:
+            c.wait()
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
             cp(src, dst)
 
@@ -374,7 +384,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((hl, t, d), BF16), pltpu.VMEM((t + g.q_pad, d), F32), pltpu.VMEM((t, g.pages_per_seq), F32),
         pltpu.VMEM((t, hl * d), BF16), pltpu.VMEM((t, h), BF16), pltpu.VMEM((t, h), BF16),
         pltpu.VMEM((t, g.nq), BF16), pltpu.VMEM((t, h), BF16),
-        pltpu.SemaphoreType.DMA((1,)),
+        pltpu.SemaphoreType.DMA((2,)),
         # one barrier semaphore per stage with a barrier round (fused attention, Kernel A): see barrier()
         pltpu.SemaphoreType.REGULAR((2,)),
         # o_proj prefetch targets (persistent: the copies run under the attention stages)
