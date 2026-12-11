@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 from typing import Any
@@ -34,10 +35,11 @@ _SCRIPT_PATH = (
 )
 _GOLDEN_PATH = (
     pathlib.Path(__file__).resolve().parent
-    / "testdata"
+    / "data"
+    / "ubench_eval"
     / "public_eval_summary_golden.json"
 )
-_WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "ubench_eval.yml"
+_WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "ubench-eval.yml"
 
 _existing = sys.modules.get("format_ubench_eval_summary")
 if (
@@ -492,7 +494,15 @@ def test_render_markdown_sanitizes_table_cells(
         ("Commit [main]", "Commit \\[main\\]"),
         (
             "Click](https://evil.example)[here",
-            "Click\\](https://evil.example)\\[here",
+            "Click\\]\\(https\\:\\/\\/evil\\.example\\)\\[here",
+        ),
+        (
+            r"Click\](https://evil.example)",
+            r"Click\\\]\(https\:\/\/evil\.example\)",
+        ),
+        (
+            '<a href="https://evil.example">Click</a>',
+            r"\<a href\=\"https\:\/\/evil\.example\"\>Click\<\/a\>",
         ),
         ("Commit\nLine2", "Commit Line2"),
         ("Run\r[1]\r\n\t[2]", "Run \\[1\\] \\[2\\]"),
@@ -508,6 +518,170 @@ def test_render_markdown_sanitizes_link_labels(
 
     rendered = formatter.render_markdown(formatter.parse_summary(payload))
     assert f"- [{expected_label}]({url})" in rendered.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("accuracy_status", "speed_status", "expected_rc"),
+    [
+        ("PASS", "NOT_GATED", 0),
+        ("NOT_GATED", "PASS", 0),
+        ("PASS", "PASS", 0),
+        ("FAIL", "PASS", 1),
+        ("PASS", "FAIL", 1),
+        ("ERROR", "PASS", 1),
+        ("PASS", "ERROR", 1),
+        ("NOT_GATED", "NOT_GATED", 1),
+    ],
+)
+def test_pass_verdict_requires_consistent_sub_statuses(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    accuracy_status: str,
+    speed_status: str,
+    expected_rc: int,
+) -> None:
+    payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+    payload["overall_status"] = "PASS"
+    payload["accuracy_status"] = accuracy_status
+    payload["speed_status"] = speed_status
+    summary_file = _write_json(tmp_path / "status_consistency.json", payload)
+    step_summary = tmp_path / "step_summary.md"
+
+    rc = formatter.main(
+        ["--summary-json", str(summary_file), "--step-summary", str(step_summary)]
+    )
+
+    written = step_summary.read_text(encoding="utf-8")
+    assert rc == expected_rc
+    assert capsys.readouterr().out == written
+    if expected_rc == 0:
+        assert "| Overall | **PASS** |" in written
+    else:
+        assert "| Overall | **ERROR** |" in written
+        assert "| Error Code | `INCONSISTENT_STATUS` |" in written
+        assert "**PASS**" not in written
+
+
+@pytest.mark.parametrize(
+    ("case_name", "raw_text", "expected_error_code"),
+    [
+        (
+            "huge_integer_value_error",
+            '{"schema_version": "1.0", "n": ' + ("9" * 5000) + "}",
+            "MALFORMED_JSON",
+        ),
+        (
+            "deep_nesting_recursion_error",
+            ("[" * 2000) + ("]" * 2000),
+            "MALFORMED_JSON",
+        ),
+        (
+            "nfkc_invalid_url_host_value_error",
+            None,
+            "DISALLOWED_PUBLIC_LINK",
+        ),
+    ],
+)
+def test_extreme_json_and_invalid_url_host_fail_closed(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    case_name: str,
+    raw_text: str | None,
+    expected_error_code: str,
+) -> None:
+    summary_file = tmp_path / f"{case_name}.json"
+    if raw_text is None:
+        payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+        payload["public_links"] = [
+            {
+                "label": "NFKC Host",
+                "url": "https://github.com\u2100/vllm-project/vllm-torchtpu/commit/abc",
+            }
+        ]
+        summary_file.write_text(json.dumps(payload), encoding="utf-8")
+    else:
+        summary_file.write_text(raw_text, encoding="utf-8")
+    step_summary = tmp_path / "step_summary.md"
+
+    assert formatter.is_in_progress_file(summary_file) is False
+    rc = formatter.main(
+        ["--summary-json", str(summary_file), "--step-summary", str(step_summary)]
+    )
+
+    written = step_summary.read_text(encoding="utf-8")
+    assert rc == 1
+    assert capsys.readouterr().out == written
+    assert "| Overall | **ERROR** |" in written
+    assert f"| Error Code | `{expected_error_code}` |" in written
+
+
+@pytest.mark.parametrize(
+    ("redacted_hardware", "expect_rendered"),
+    [
+        (True, True),
+        (False, False),
+        (None, False),
+    ],
+)
+def test_render_markdown_renders_hardware_family_only_when_redacted_true(
+    redacted_hardware: bool | None,
+    expect_rendered: bool,
+) -> None:
+    payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+    payload["hardware_family"] = "secret-chip-99"
+    if redacted_hardware is None:
+        payload.pop("redacted_hardware", None)
+    else:
+        payload["redacted_hardware"] = redacted_hardware
+
+    rendered = formatter.render_markdown(formatter.parse_summary(payload))
+    if expect_rendered:
+        assert "| Hardware Family | `secret-chip-99` |" in rendered.splitlines()
+    else:
+        assert "| Hardware Family | n/a |" in rendered.splitlines()
+        assert "secret-chip-99" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("requested_config_id", "expected_rc"),
+    [
+        ("qwen3_5_35b_a3b_fp8_eval", 0),
+        ("qwen3_5_397b_a17b_fp8_disagg_eval", 1),
+    ],
+)
+def test_main_verifies_config_id_against_cli_flag(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    requested_config_id: str,
+    expected_rc: int,
+) -> None:
+    payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+    summary_file = _write_json(tmp_path / "pass.json", payload)
+    step_summary = tmp_path / "step_summary.md"
+
+    rc = formatter.main(
+        [
+            "--summary-json",
+            str(summary_file),
+            "--step-summary",
+            str(step_summary),
+            "--run-id",
+            "19482710421",
+            "--config-id",
+            requested_config_id,
+        ]
+    )
+
+    written = step_summary.read_text(encoding="utf-8")
+    assert rc == expected_rc
+    assert capsys.readouterr().out == written
+    if expected_rc == 0:
+        assert "| Overall | **PASS** |" in written
+    else:
+        assert "| Overall | **ERROR** |" in written
+        assert "| Error Code | `CONFIG_MISMATCH` |" in written
+        assert f"| Config | `{requested_config_id}` |" in written
+        assert "**PASS**" not in written
 
 
 @pytest.mark.parametrize(
@@ -711,6 +885,7 @@ def test_ubench_eval_workflow_input_validation_script(
         "REF_TYPE": ref_type,
         "TARGET_REF": target_ref,
         "RUN_ID": "19482710421",
+        "RUN_ATTEMPT": "2",
         "STATUS_BASE_URL": status_base_url,
     }
     result = subprocess.run(
@@ -721,6 +896,28 @@ def test_ubench_eval_workflow_input_validation_script(
         check=False,
     )
     assert result.returncode == expected_rc
+
+
+@pytest.mark.parametrize("bad_attempt", ["", "abc", "1a", "-1"])
+def test_ubench_eval_workflow_rejects_invalid_run_attempt(bad_attempt: str) -> None:
+    env = {
+        **os.environ,
+        "CONFIG_ID": "qwen3_5_35b_a3b_fp8_eval",
+        "REF_TYPE": "main",
+        "TARGET_REF": "61fafa7",
+        "RUN_ID": "19482710421",
+        "RUN_ATTEMPT": bad_attempt,
+        "STATUS_BASE_URL": "https://example.invalid/ubench-eval",
+    }
+    result = subprocess.run(
+        ["bash", "-c", _load_validate_inputs_script()],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "Invalid GitHub run_attempt." in result.stderr
 
 
 def test_ubench_eval_workflow_input_validation_ignores_cwd_calendar_dir(
@@ -735,6 +932,7 @@ def test_ubench_eval_workflow_input_validation_ignores_cwd_calendar_dir(
         "CONFIG_ID": "qwen3_5_35b_a3b_fp8_eval",
         "REF_TYPE": "nightly",
         "RUN_ID": "19482710421",
+        "RUN_ATTEMPT": "1",
         "STATUS_BASE_URL": "https://example.invalid/ubench-eval",
     }
 
@@ -780,6 +978,11 @@ def test_ubench_eval_workflow_poll_timeout_matches_budget(
     assert poll_budget_seconds % 60 == 0
     assert poll_budget_seconds // 60 < job["timeout-minutes"]
     assert '--timeout-minutes "$(( POLL_BUDGET_SECONDS / 60 ))"' in poll_step["run"]
+    assert poll_env["RUN_ATTEMPT"] == "${{ github.run_attempt }}"
+    assert (
+        'SUMMARY_URL="${STATUS_BASE_URL%/}/${RUN_ID}/${RUN_ATTEMPT}/public_eval_summary.json"'
+        in poll_step["run"]
+    )
 
     step_summary = tmp_path / "step_summary.md"
     static_env = {
@@ -792,6 +995,7 @@ def test_ubench_eval_workflow_poll_timeout_matches_budget(
         **static_env,
         "CONFIG_ID": "qwen3_5_35b_a3b_fp8_eval",
         "RUN_ID": "19482710421",
+        "RUN_ATTEMPT": "2",
         "STATUS_BASE_URL": "https://example.invalid/ubench-eval",
         "POLL_BUDGET_SECONDS": "0",
         "GITHUB_STEP_SUMMARY": str(step_summary),
@@ -808,3 +1012,86 @@ def test_ubench_eval_workflow_poll_timeout_matches_budget(
     written = step_summary.read_text(encoding="utf-8")
     assert "| Error Code | `POLL_TIMEOUT` |" in written
     assert "within the 0-minute poll budget." in written
+
+
+def test_ubench_eval_workflow_poll_loop_retries_then_renders_pass(
+    tmp_path: pathlib.Path,
+) -> None:
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    poll_step = next(
+        step
+        for step in workflow["jobs"]["ubench-eval"]["steps"]
+        if step.get("name") == "Poll evaluation summary and render verdict"
+    )
+
+    running_payload = {"schema_version": "1.0", "overall_status": "RUNNING"}
+    pass_payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+    running_file = _write_json(tmp_path / "running.json", running_payload)
+    pass_file = _write_json(tmp_path / "pass.json", pass_payload)
+    calls_log = tmp_path / "curl_calls.log"
+    step_summary = tmp_path / "step_summary.md"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub_curl = bin_dir / "curl"
+    stub_curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'out_file=""\n'
+        'url=""\n'
+        "while (( $# > 0 )); do\n"
+        '  case "$1" in\n'
+        '    -o) out_file="$2"; shift 2 ;;\n'
+        "    -w|--connect-timeout|--max-time) shift 2 ;;\n"
+        "    -*) shift ;;\n"
+        '    *) url="$1"; shift ;;\n'
+        "  esac\n"
+        "done\n"
+        'echo "${url}" >> "${STUB_CALLS_LOG}"\n'
+        'count="$(wc -l < "${STUB_CALLS_LOG}")"\n'
+        "if (( count == 1 )); then\n"
+        '  : > "${out_file}"\n'
+        '  printf "404"\n'
+        "elif (( count == 2 )); then\n"
+        '  cp "${STUB_RUNNING_JSON}" "${out_file}"\n'
+        '  printf "200"\n'
+        "else\n"
+        '  cp "${STUB_PASS_JSON}" "${out_file}"\n'
+        '  printf "200"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    stub_curl.chmod(stub_curl.stat().st_mode | stat.S_IXUSR)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "CONFIG_ID": "qwen3_5_35b_a3b_fp8_eval",
+        "RUN_ID": "19482710421",
+        "RUN_ATTEMPT": "2",
+        "STATUS_BASE_URL": "https://example.invalid/ubench-eval",
+        "POLL_INTERVAL_SECONDS": "0",
+        "POLL_BUDGET_SECONDS": "10",
+        "GITHUB_STEP_SUMMARY": str(step_summary),
+        "STUB_CALLS_LOG": str(calls_log),
+        "STUB_RUNNING_JSON": str(running_file),
+        "STUB_PASS_JSON": str(pass_file),
+    }
+    result = subprocess.run(
+        ["bash", "-c", str(poll_step["run"])],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    recorded_urls = calls_log.read_text(encoding="utf-8").splitlines()
+    expected_url = (
+        "https://example.invalid/ubench-eval/19482710421/2/public_eval_summary.json"
+    )
+    assert recorded_urls == [expected_url, expected_url, expected_url]
+    written = step_summary.read_text(encoding="utf-8")
+    assert "| Overall | **PASS** |" in written
+    assert "| Config | `qwen3_5_35b_a3b_fp8_eval` |" in written
+    assert "| Hardware Family | `tpu7x` |" in written

@@ -75,6 +75,7 @@ jobs:
           REF_TYPE: ${{ inputs.ref_type }}
           TARGET_REF: ${{ inputs.target_ref }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           STATUS_BASE_URL: ${{ vars.UBENCH_EVAL_STATUS_BASE_URL }}
         run: |
           set -euo pipefail
@@ -86,6 +87,11 @@ jobs:
 
           if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
             echo "::error::Invalid GitHub run_id." >&2
+            exit 1
+          fi
+
+          if [[ ! "${RUN_ATTEMPT}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid GitHub run_attempt." >&2
             exit 1
           fi
 
@@ -122,12 +128,13 @@ jobs:
             exit 1
           fi
 
-          echo "Validated uBench eval request: run_id=${RUN_ID} config_id=${CONFIG_ID} ref_type=${REF_TYPE} target_ref=${TARGET_REF}"
+          echo "Validated uBench eval request: run_id=${RUN_ID} run_attempt=${RUN_ATTEMPT} config_id=${CONFIG_ID} ref_type=${REF_TYPE} target_ref=${TARGET_REF}"
 
       - name: Poll evaluation summary and render verdict
         env:
           CONFIG_ID: ${{ inputs.config_id }}
           RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           STATUS_BASE_URL: ${{ vars.UBENCH_EVAL_STATUS_BASE_URL }}
           POLL_INTERVAL_SECONDS: "60"
           # Leave 20m headroom inside timeout-minutes=300 so --timeout always renders a summary.
@@ -138,7 +145,7 @@ jobs:
           TMP_SUMMARY="$(mktemp)"
           trap 'rm -f "${TMP_SUMMARY}"' EXIT
 
-          SUMMARY_URL="${STATUS_BASE_URL%/}/${RUN_ID}/public_eval_summary.json"
+          SUMMARY_URL="${STATUS_BASE_URL%/}/${RUN_ID}/${RUN_ATTEMPT}/public_eval_summary.json"
           FOUND=0
           SECONDS=0
 

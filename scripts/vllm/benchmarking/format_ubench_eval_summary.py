@@ -25,6 +25,8 @@ import argparse
 import json
 import os
 import pathlib
+import re
+import string
 import sys
 import urllib.parse
 from dataclasses import dataclass
@@ -41,6 +43,7 @@ ALLOWED_LINK_PATH_PREFIX = "/vllm-project/vllm-torchtpu/"
 IN_PROGRESS_STATUSES = frozenset({"PENDING", "QUEUED", "RUNNING"})
 
 _FORBIDDEN_URL_CHARS = frozenset({"\\", "(", ")", "[", "]", "<", ">", '"', "'"})
+_ASCII_PUNCT_RE = re.compile(f"([{re.escape(string.punctuation)}])")
 
 
 class EvalStatus(StrEnum):
@@ -109,7 +112,10 @@ def is_allowed_public_url(url: str) -> bool:
     if any(ch.isspace() or ord(ch) < 0x20 or ch in _FORBIDDEN_URL_CHARS for ch in url):
         return False
 
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
     if parsed.scheme != ALLOWED_LINK_SCHEME:
         return False
     if parsed.netloc != ALLOWED_LINK_NETLOC:
@@ -243,11 +249,29 @@ def parse_summary(payload: object) -> PublicEvalSummary:
             "Field scores must be an object when present.",
         )
 
+    overall_status = _parse_status(payload, "overall_status")
+    accuracy_status = _parse_status(payload, "accuracy_status")
+    speed_status = _parse_status(payload, "speed_status")
+    if overall_status is EvalStatus.PASS:
+        sub_statuses = (accuracy_status, speed_status)
+        if (
+            EvalStatus.FAIL in sub_statuses
+            or EvalStatus.ERROR in sub_statuses
+            or EvalStatus.PASS not in sub_statuses
+        ):
+            raise SummaryValidationError(
+                "INCONSISTENT_STATUS",
+                (
+                    "PASS verdict requires at least one PASS sub-status and no "
+                    "FAIL or ERROR sub-status."
+                ),
+            )
+
     return PublicEvalSummary(
         schema_version=schema_version,
-        overall_status=_parse_status(payload, "overall_status"),
-        accuracy_status=_parse_status(payload, "accuracy_status"),
-        speed_status=_parse_status(payload, "speed_status"),
+        overall_status=overall_status,
+        accuracy_status=accuracy_status,
+        speed_status=speed_status,
         run_id=_require_non_empty_str(payload, "run_id"),
         config_id=_require_non_empty_str(payload, "config_id"),
         generated_at=_require_non_empty_str(payload, "generated_at"),
@@ -272,7 +296,7 @@ def load_summary_file(path: pathlib.Path) -> PublicEvalSummary:
 
     try:
         payload = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise SummaryValidationError(
             "MALFORMED_JSON",
             "Evaluation summary file contains malformed JSON.",
@@ -285,7 +309,13 @@ def is_in_progress_file(path: pathlib.Path) -> bool:
     """Return True iff ``path`` is a v1.0 JSON payload with an in-progress status."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):
         return False
     if not isinstance(payload, dict):
         return False
@@ -328,7 +358,7 @@ def _format_code_cell(value: str | None) -> str:
 
 def _sanitize_link_label(label: str) -> str:
     collapsed = " ".join(label.replace("\r", " ").replace("\n", " ").split())
-    return collapsed.replace("[", "\\[").replace("]", "\\]")
+    return _ASCII_PUNCT_RE.sub(r"\\\1", collapsed)
 
 
 def render_markdown(
@@ -337,6 +367,9 @@ def render_markdown(
     detail: str | None = None,
 ) -> str:
     """Render a verdict-only GitHub Actions Markdown Job Summary."""
+    hardware_family = (
+        summary.hardware_family if summary.redacted_hardware is True else None
+    )
     lines = [
         "## uBench Eval Summary",
         "",
@@ -349,7 +382,7 @@ def render_markdown(
         f"| Run ID | {_format_code_cell(summary.run_id)} |",
         f"| Commit | {_format_code_cell(summary.commit_sha)} |",
         f"| Image Digest | {_format_code_cell(summary.image_digest)} |",
-        f"| Hardware Family | {_format_code_cell(summary.hardware_family)} |",
+        f"| Hardware Family | {_format_code_cell(hardware_family)} |",
         f"| Generated At | {_format_code_cell(summary.generated_at)} |",
     ]
     if summary.error_code is not None:
@@ -419,8 +452,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--config-id",
-        default="unknown",
-        help="Fallback config_id when the summary is missing, invalid, or timed out.",
+        default=None,
+        help=(
+            "Expected config_id to verify against the summary payload and use as "
+            "the fallback config_id when the summary is missing, invalid, or timed out."
+        ),
     )
     parser.add_argument(
         "--is-in-progress",
@@ -437,11 +473,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         return 0 if is_in_progress_file(args.summary_json) else 1
 
+    expected_config_id = (
+        args.config_id.strip()
+        if isinstance(args.config_id, str) and args.config_id.strip()
+        else None
+    )
+    fallback_config_id = expected_config_id or "unknown"
+
     detail: str | None = None
     if args.timeout:
         summary = make_error_summary(
             run_id=args.run_id,
-            config_id=args.config_id,
+            config_id=fallback_config_id,
             error_code="POLL_TIMEOUT",
         )
         if args.timeout_minutes is not None:
@@ -457,7 +500,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.summary_json is None:
         summary = make_error_summary(
             run_id=args.run_id,
-            config_id=args.config_id,
+            config_id=fallback_config_id,
             error_code="MISSING_SUMMARY",
         )
         detail = "Evaluation summary path was not provided."
@@ -467,10 +510,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         except SummaryValidationError as exc:
             summary = make_error_summary(
                 run_id=args.run_id,
-                config_id=args.config_id,
+                config_id=fallback_config_id,
                 error_code=exc.error_code,
             )
             detail = exc.public_message
+        else:
+            if (
+                expected_config_id is not None
+                and summary.config_id != expected_config_id
+            ):
+                summary = make_error_summary(
+                    run_id=args.run_id,
+                    config_id=expected_config_id,
+                    error_code="CONFIG_MISMATCH",
+                )
+                detail = (
+                    "Evaluation summary config_id does not match the requested config."
+                )
 
     markdown = render_markdown(summary, detail=detail)
     sys.stdout.write(markdown)
