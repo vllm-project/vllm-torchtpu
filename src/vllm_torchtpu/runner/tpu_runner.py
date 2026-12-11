@@ -2132,16 +2132,6 @@ class TPUModelRunner(GPUModelRunner):
 
         self.num_xla_graphs += new_compiled_graphs
 
-    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
-        """Skip upstream GPUModelRunner's 4-region batch reorder.
-
-        TPUModelRunner reorders into `[1-token decode][spec verify][prefill]`
-        in `_reorder_batch_for_rpa()`, so running upstream's GPU reorder first
-        inside `super()._update_states()` is redundant and can perform
-        conflicting swaps.
-        """
-        return
-
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
     ) -> tuple[int, int]:

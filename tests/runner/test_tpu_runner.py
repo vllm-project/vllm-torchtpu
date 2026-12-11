@@ -4655,6 +4655,31 @@ def test_kv_transfer_stage_timing_reads_every_multi_connector(multi, children, w
     assert TPUModelRunner._kv_transfer_uses_stage_timing(cfg) is want
 
 
+def test_upstream_batch_reorder_still_runs(monkeypatch):
+    """The runner keeps vLLM's _may_reorder_batch, as main does: upstream's
+    decode/prefill split runs inside _update_states, at the runner's
+    reorder_batch_threshold, before the runner's own reorder, so a step's
+    batch order (and with it each row's sampling noise) is main's."""
+    import vllm.v1.worker.gpu_model_runner as gpu_model_runner
+
+    calls = []
+    monkeypatch.setattr(
+        gpu_model_runner,
+        "reorder_batch_to_split_decodes_and_prefills",
+        lambda batch, output, decode_threshold: calls.append(
+            (batch, output, decode_threshold)
+        ),
+    )
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[object()]),
+        reorder_batch_threshold=4,
+        input_batch=object(),
+    )
+    output = object()
+    TPUModelRunner._may_reorder_batch(runner, output)
+    assert calls == [(runner.input_batch, output, 4)]
+
+
 def test_update_states_clears_prev_draft_len_of_scheduled_cached_requests():
     """The base runner's async draft correction reads prev_num_draft_len of
     every scheduled cached request; one scheduled without drafts after
