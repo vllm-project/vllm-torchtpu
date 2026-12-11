@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import inspect
 from types import SimpleNamespace
 from unittest import mock
@@ -21,6 +22,7 @@ import torch
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.layers.adapter.custom_ops import draft_probs_update_op
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode import dspark as dspark_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -212,7 +214,12 @@ def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False, max_num_reqs=1
         rejection_sample_method="standard",
     )
     p.vllm_config.model_config.get_vocab_size = lambda: V
+    p.vllm_config.model_config.dtype = torch.bfloat16
     p.runner.device = torch.device("cpu")
+    p.runner.speculative_config = p.speculative_config
+    p.runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, p.runner
+    )
     p.runner.input_batch = SimpleNamespace(
         num_reqs=num_reqs,
         req_ids=[f"r{i}" for i in range(num_reqs)],
@@ -367,18 +374,19 @@ def test_run_draft_forward_stays_greedy_for_greedy_batches():
         (16, 16, 21, 64),
     ],
 )
-def test_probabilistic_hbm_reserve_counts_buffer_q_noise_and_gathered_q(
+def test_probabilistic_hbm_reserve_counts_buffer_q_noise_logits_and_gathered_q(
     probabilistic, max_num_reqs, most_reqs, rows, verify_rows
 ):
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=1, K=K, V=V, max_num_reqs=max_num_reqs)
     p.runner.num_reqs_most_model_len = most_reqs
     p.probabilistic = probabilistic
-    # The buffer (max_num_reqs + rows), one chunk's q and noise (rows each),
-    # one verify chunk's q.
-    expected = (
-        4 * V * (K * (max_num_reqs + 3 * rows) + verify_rows) if probabilistic else 0
-    )
+    # float32: the buffer (max_num_reqs + rows), one chunk's q and noise (rows
+    # each), one verify chunk's q. bfloat16: one chunk's draft logits, a
+    # row per query slot (K slots, dense block).
+    q_bytes = 4 * V * (K * (max_num_reqs + 3 * rows) + verify_rows)
+    logits_bytes = 2 * V * rows * K
+    expected = q_bytes + logits_bytes if probabilistic else 0
     assert p.probabilistic_hbm_reserve_bytes() == expected
     if probabilistic:
         # initialize_kv_cache raising the request caps after the reserve

@@ -370,35 +370,26 @@ class DSparkProposer(DFlashProposer):
         return draft_tokens_chunk
 
     def probabilistic_hbm_reserve_bytes(self) -> int:
-        """HBM probabilistic drafting allocates that profile_run, which never
-        drafts, does not see; 0 for greedy drafting.
-
-        The q buffer `[max_num_reqs + rows, K, vocab]` (see
-        `_draft_probs_buffer`), kept from precompile on. Then, at the largest
-        draft bucket, one chunk's q `[rows, K, vocab]` before it is written
-        to the buffer and its noise `[K, rows, vocab]`, and the q a verify
-        chunk gathers, `[padded_logits_length, vocab]` at the longest verify
-        bucket (as `TPUModelRunner._precompile_rejection_sampler` sweeps).
-        All float32.
-        """
+        """What probabilistic drafting holds that profile_run, which never
+        drafts, does not see (0 for greedy drafting); sized at the largest
+        draft bucket and the longest verify chunk."""
         if not self.probabilistic:
             return 0
-        # tpu_runner imports this module when it loads (DSparkProposer), so a
-        # module-level import of tpu_runner here would be circular.
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
-        runner = self.runner
+        model_config = self.vllm_config.model_config
         K = self.speculative_config.num_speculative_tokens
         rows = self._max_draft_rows()
-        paddings = runner.num_tokens_paddings
-        verify_rows = _get_padded_token_len(
-            paddings, min(runner.max_num_reqs * (K + 1), paddings[-1])
+        float32_rows = (
+            # The q buffer, then one chunk's q and its noise.
+            K * (self.runner.max_num_reqs + rows)
+            + 2 * K * rows
+            # The q one verify chunk gathers.
+            + self.runner._max_spec_verify_len()
         )
-        vocab_size = self.vllm_config.model_config.get_vocab_size()
-        return (
-            torch.float32.itemsize
-            * vocab_size
-            * (K * (runner.max_num_reqs + 3 * rows) + verify_rows)
+        # The draft logits the forward returns, held until sampling ends.
+        logits_rows = rows * self.block_size
+        return model_config.get_vocab_size() * (
+            torch.float32.itemsize * float32_rows
+            + model_config.dtype.itemsize * logits_rows
         )
 
     def _max_draft_rows(self) -> int:

@@ -20,6 +20,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import itertools
 import math
 import os
 import time
@@ -7812,6 +7813,20 @@ class TPUModelRunner(GPUModelRunner):
         max_positions = num_reqs * (k + 1)
         return prev_num_reqs < num_tokens and prev_num_tokens < max_positions
 
+    def _max_spec_verify_len(self) -> int:
+        """The longest verify chunk's padded_logits_length.
+
+        A verify chunk samples at most num_reqs * (K + 1) positions, which can
+        exceed max_num_batched_tokens (the largest bucket); logits rows never
+        do, hence the min.
+        """
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        return _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        )
+
     @contextlib.contextmanager
     def _precompile_timed(self, name: str):
         """Times one AOT bucket precompile pass and runs it under no_grad.
@@ -8414,15 +8429,7 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         assert self.rejection_sampler is not None
         k = self.speculative_config.num_speculative_tokens
-        # The verify chunk samples at most num_reqs*(K+1) positions; bound the
-        # padded_logits_length sweep to the bucket that covers the full batch.
-        # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
-        # (which is the largest bucket), and logits rows never exceed the largest
-        # bucket.
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        max_logits_len = self._max_spec_verify_len()
         # The (padded_logits_length, padded_num_reqs) shapes, in the order
         # the runtime buckets follow.
         pairs = []
@@ -8515,10 +8522,21 @@ class TPUModelRunner(GPUModelRunner):
                     dtype=torch.float32,
                 ).to(self.device)
                 # Each graph the random path picks from, as in
-                # _precompile_sample_from_logits.
-                for topk_candidates, apply_topk_topp in random_sampler_variants(
-                    self._topk_candidate_blocks()
+                # _precompile_sample_from_logits, and each again with q
+                # (draft_probs) when the drafter samples its drafts. The
+                # drafter gathers q as a verify chunk does, which compiles
+                # that gather at this length too.
+                warm_draft_probs: list[torch.Tensor | None] = [None]
+                if (
+                    isinstance(self.drafter, DSparkProposer)
+                    and self.drafter.probabilistic
                 ):
+                    warm_draft_probs.append(self.drafter.warmup_draft_probs(num_tokens))
+                passes = itertools.product(
+                    warm_draft_probs,
+                    random_sampler_variants(self._topk_candidate_blocks()),
+                )
+                for draft_probs, (topk_candidates, apply_topk_topp) in passes:
                     out = self.rejection_sampler(
                         draft_token_ids=draft_token_ids,
                         num_draft_tokens=draft_lengths,
@@ -8535,39 +8553,9 @@ class TPUModelRunner(GPUModelRunner):
                         do_sampling=True,
                         topk_candidates=topk_candidates,
                         apply_topk_topp=apply_topk_topp,
+                        draft_probs=draft_probs,
                     )
                     synchronize_tensors(out)
-                if (
-                    isinstance(self.drafter, DSparkProposer)
-                    and self.drafter.probabilistic
-                ):
-                    # Probabilistic drafting hands the sampler q as well: a
-                    # distinct graph per (topk_candidates, apply_topk_topp).
-                    # The drafter gathers it as a verify chunk does, which
-                    # compiles that eager gather at this length too.
-                    warm_draft_probs = self.drafter.warmup_draft_probs(num_tokens)
-                    for topk_candidates, apply_topk_topp in random_sampler_variants(
-                        self._topk_candidate_blocks()
-                    ):
-                        out = self.rejection_sampler(
-                            draft_token_ids=draft_token_ids,
-                            num_draft_tokens=draft_lengths,
-                            target_logits=target_logits_ng,
-                            bonus_token_ids=bonus_token_ids,
-                            segment_ids=segment_ids,
-                            group_indices=group_indices,
-                            max_draft_tokens=k,
-                            temperatures=warm_temps,
-                            top_k=warm_top_k,
-                            top_p=warm_top_p,
-                            accept_u=warm_accept_u,
-                            recover_u=warm_recover_u,
-                            do_sampling=True,
-                            topk_candidates=topk_candidates,
-                            apply_topk_topp=apply_topk_topp,
-                            draft_probs=warm_draft_probs,
-                        )
-                        synchronize_tensors(out)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,

@@ -113,6 +113,9 @@ def _runner():
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, runner
+    )
     return runner, runner.rejection_sampler.calls
 
 
@@ -284,6 +287,9 @@ def test_rotated_sweep_holds_no_collective(
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
+    )
+    runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, runner
     )
     candidate_calls = []
 
