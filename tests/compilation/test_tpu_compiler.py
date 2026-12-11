@@ -2511,6 +2511,8 @@ class TestModelDirectoryCacheKey:
 
 def test_runtime_cache_key_covers_the_qwen3_5_kernel_copies():
     """The Qwen3.5 kernel copies run behind custom-op boundaries like the
-    shared kernels, so their source must be part of the runtime cache key."""
+    shared kernels, so their source must be part of the runtime cache key.
+    `_model_cache_key_relpaths` finds their directory, as it finds every
+    `kernels/` directory under `vllm_torchtpu/models`."""
     _, hashed = _runtime_hashed_files()
     assert "vllm_torchtpu/models/qwen3_5/kernels/gdn/wrapper.py" in hashed
