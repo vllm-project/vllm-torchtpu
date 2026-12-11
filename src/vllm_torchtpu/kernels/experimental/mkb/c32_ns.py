@@ -85,6 +85,9 @@ class NsPlan:
         return dict(self.v3_options)
 
 
+# The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
+LARGE_CLASS_ROWS = 128
+
 def ns_prologue(seq_lens, block_tables, cu_q_lens, distribution, hadamard, *, num_tokens, dcp_rank, kv_cache,
                 index_cache, scale_cache, dcp=2, topk=16, decode_rows=8, q_heads=8, fused_axis=None):
     """The layer-invariant operands of a c32 non-split decode step (msa_write_and_candidates_dcp's chain with one
@@ -386,6 +389,12 @@ def c32_ns_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
                                           alias_caches=alias, debug=debug)
         return (xa, *rest) if alias else xa
 
+    # A request needs more than LARGE_CLASS_ROWS folded index rows for the large class: a step of T rows folded
+    # 1 times that cannot hold one takes the MKB branch statically (T is concrete per bucket here). The
+    # in-op cond costs up to ~19 us/layer (mb16) where it remains.
+    if qkv.shape[0] * (1) <= LARGE_CLASS_ROWS:
+        res = mkb((qkv, kv, idx, sc))
+        return tuple(res) if alias else (res, kv, idx, sc)
     small_ok = jnp.asarray(plan.small_ok).reshape(-1)[0]
     res = lax.cond(small_ok, mkb, fallback, (qkv, kv, idx, sc))
     return tuple(res) if alias else (res, kv, idx, sc)

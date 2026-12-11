@@ -79,6 +79,9 @@ class C32Geom:
         return self.n // self.dcp
 
 
+# The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
+LARGE_CLASS_ROWS = 128
+
 def _bytes(shapes):
     """Bytes of the array-typed entries of a scratch / operand list (semaphores skipped)."""
     total = 0
@@ -516,6 +519,12 @@ def c32_split_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                                        geom=geom, interpret=interpret, alias_caches=alias, debug=debug)
         return (xa, *rest) if alias else xa
 
+    # A request needs more than LARGE_CLASS_ROWS folded index rows for the large class: a step of T rows folded
+    # geom.n // geom.dcp times that cannot hold one takes the MKB branch statically (T is concrete per bucket here). The
+    # in-op cond costs up to ~19 us/layer (mb16) where it remains.
+    if qkv.shape[0] * (geom.n // geom.dcp) <= LARGE_CLASS_ROWS:
+        res = mkb((qkv, kv, idx, sc))
+        return tuple(res) if alias else (res, kv, idx, sc)
     small_ok = jnp.asarray(plan.small_ok).reshape(-1)[0]
     res = lax.cond(small_ok, mkb, fallback, (qkv, kv, idx, sc))
     return tuple(res) if alias else (res, kv, idx, sc)
