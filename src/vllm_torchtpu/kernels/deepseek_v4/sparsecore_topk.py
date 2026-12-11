@@ -1052,6 +1052,7 @@ def _topk_body(
             )(emit_ranked)
 
         if use_filter:
+            # pyrefly: ignore[unbound-name]
             pl.when(~use_rows | fallback)(prefetch)
 
         if merge_coop:

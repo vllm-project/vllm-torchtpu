@@ -13,6 +13,8 @@
 # limitations under the License.
 """`absorb_q` vs the head-major batched matmul it replaces."""
 
+from unittest import mock
+
 import jax
 import jax.export
 import jax.numpy as jnp

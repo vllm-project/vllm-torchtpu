@@ -1022,9 +1022,7 @@ def sparse_mla_attention(
             k_scale=dequant_scale,
             cache_layout=cache_layout,
             sparsecore_gather_ring_buffers=envs.TPU_SPARSE_MLA_GATHER_RING_BUFFERS,
-            plain_body_levers=_plain_body_levers(
-                envs.TPU_SPARSE_MLA_PLAIN_BODY_LEVERS
-            ),
+            plain_body_levers=_plain_body_levers(envs.TPU_SPARSE_MLA_PLAIN_BODY_LEVERS),
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,

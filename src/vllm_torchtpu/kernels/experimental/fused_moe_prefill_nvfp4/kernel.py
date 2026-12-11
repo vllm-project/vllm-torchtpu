@@ -560,7 +560,7 @@ def build_expert_kernel_nvfp4(
             f"tile_rows={tile_rows} cannot hold the {_ZERO_ROWS} zero rows "
             "the one-core build writes from its first output tile"
         )
-    if chunked and (
+    if i_chunk is not None and (
         i_chunk <= 0
         or i % i_chunk != 0
         or i_chunk % _LANES != 0

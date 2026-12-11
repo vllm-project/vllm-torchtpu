@@ -158,8 +158,10 @@ def test_prequantized_matmul_on_host(monkeypatch):
     w_s = jax.random.uniform(k4, (n,), minval=1e-3, maxval=1e-2)
     got = prequantized_matmul_pallas(x_q, x_s, w_q, w_s, jnp.float32)
     want = (
-        np.asarray(x_q, np.float64) @ np.asarray(w_q, np.float64)
-    ) * np.asarray(x_s) * np.asarray(w_s)[None]
+        (np.asarray(x_q, np.float64) @ np.asarray(w_q, np.float64))
+        * np.asarray(x_s)
+        * np.asarray(w_s)[None]
+    )
     np.testing.assert_allclose(np.asarray(got), want, rtol=1e-5, atol=1e-3)
 
 

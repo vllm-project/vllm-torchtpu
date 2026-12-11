@@ -180,9 +180,9 @@ def _rope_pair(
     x = jnp.where(lo, roll(a.astype(jnp.float32), rope), b.astype(jnp.float32))
     # rot(x) = [x2, x1] within each head's rope lanes.
     rot = jnp.where(lane % rope < half, roll(x, lanes - half), roll(x, half))
-    r = (x * c).astype(a.dtype).astype(jnp.float32) + (rot * s).astype(
-        a.dtype
-    ).astype(jnp.float32)
+    r = (x * c).astype(a.dtype).astype(jnp.float32) + (rot * s).astype(a.dtype).astype(
+        jnp.float32
+    )
     return (
         jnp.where(lo, r, 0.0).astype(a.dtype),
         jnp.where(lo, roll(r, rope), 0.0).astype(a.dtype),
