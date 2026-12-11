@@ -39,6 +39,9 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def attention_block_table_width(
@@ -350,6 +353,9 @@ def _fast_reuse_lookup(
         cache = runner._staged_block_tables_fast = {}
     prev = cache.get(tuple(e[0] for e in entries))
     if prev is not None and prev[0] == key:
+        logger.warning_once(
+            "TPU_HOST_PREP_REUSE=1 on: staged block-table upload reused by the live-row key."
+        )
         return prev[1]
     return ("miss", key)
 

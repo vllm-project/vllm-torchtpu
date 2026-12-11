@@ -581,6 +581,23 @@ class TestAttentionMetadataBuilderPlumbing:
         self._prep_walk(runner, 3)
         assert len(runner._unfenced_h2d_sources) == n + 2
 
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_prep_reuse_proof_line_only_on_a_hit(self, monkeypatch, flag):
+        """The served proof line is logged on a fast-key hit only: not on the
+        first (miss) walk, and never with the flag off (negative control)."""
+        from unittest import mock
+
+        import vllm_torchtpu.layers.core.attention_metadata as am
+
+        log = mock.MagicMock()
+        monkeypatch.setattr(am, "logger", log)
+        runner = self._prep_runner(monkeypatch, flag)
+        self._prep_walk(runner, 2)
+        assert not log.warning_once.called
+        self._prep_walk(runner, 2)
+        msgs = [c.args[0] for c in log.warning_once.call_args_list]
+        assert any("TPU_HOST_PREP_REUSE=1 on" in m for m in msgs) == flag
+
     @pytest.mark.parametrize("broken", [False, True])
     @pytest.mark.parametrize("num_groups", [1, 3])
     def test_prep_reuse_matches_the_full_staging(self, monkeypatch, num_groups, broken):
