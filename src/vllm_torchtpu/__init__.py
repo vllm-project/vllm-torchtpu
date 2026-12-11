@@ -180,12 +180,15 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""
+    import functools
+
     from vllm.compilation import caching
 
     original = caching.aot_compile_hash_factors
     if getattr(original, "_tpu_compiler_hash_patch", False):
         return
 
+    @functools.wraps(original)
     def tpu_aot_compile_hash_factors(vllm_config):
         from vllm_torchtpu.compilation import shape_variants
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -510,11 +513,47 @@ def _patch_vllm_compile_all_ranges() -> None:
 
             compile_entry(backend, range_entry)
 
+    def compile_rank_dependent(pairs, local_rank: int) -> None:
+        """A rank-dependent graph's artifacts are salted with the rank (see
+        graph_fingerprint), so no peer replays them: every rank compiles every
+        range itself, then the ranks agree, so one rank failing alone (say, a
+        single-rank VMEM OOM) fails all of them instead of leaving its peers
+        running an SPMD program it never joins."""
+        from vllm_torchtpu.compilation.tpu_compiler import agree_all_ranks
+
+        ok = True
+        try:
+            compile_rotated(pairs, local_rank)
+        except Exception:
+            ok = False
+            agree_all_ranks(False)
+            raise
+        if not agree_all_ranks(ok):
+            raise RuntimeError(
+                "Compiling a rank-dependent graph failed on another rank; "
+                "see that rank's log."
+            )
+
     def compile_ranges(pairs) -> None:
         local_rank = int(os.environ["LOCAL_RANK"])
         if not envs.TPU_PRECOMPILE_PEER_REPLAY:
             compile_rotated(pairs, local_rank)
             return
+        from vllm_torchtpu.compilation.graph_fingerprint import (
+            graph_is_rank_dependent,
+        )
+
+        # Under TPU_PRECOMPILE_TRACE_FIRST one call can bring the ranges of
+        # several graphs: only the rank-dependent ones skip the owner split.
+        backends = {id(b): b for b, _ in pairs}
+        dependent = {k for k, b in backends.items() if graph_is_rank_dependent(b.graph)}
+        if dependent:
+            compile_rank_dependent(
+                [p for p in pairs if id(p[0]) in dependent], local_rank
+            )
+            pairs = [p for p in pairs if id(p[0]) not in dependent]
+            if not pairs:
+                return
         # Peers hand a compiled range over through vLLM's compile cache
         # (TpuCompilerAdaptor saves and replays the cache artifact), so with
         # the cache disabled there is nothing to replay: an owner/waiter split
@@ -536,6 +575,30 @@ def _patch_vllm_compile_all_ranges() -> None:
             return
 
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.runner.utils import peer_replay_scheduler
+
+        scheduler = peer_replay_scheduler(pairs[0][0].vllm_config if pairs else None)
+        if scheduler == "claims":
+            cc = (
+                getattr(pairs[0][0].vllm_config, "compilation_config", None)
+                if pairs
+                else None
+            )
+            cache_dir = getattr(cc, "cache_dir", None)
+            if (
+                cache_dir
+                and os.path.basename(os.path.dirname(cache_dir)) == "profile_cache"
+            ):
+                compile_rotated(pairs, local_rank)
+                return
+
+            from vllm_torchtpu.compilation.peer_replay import compile_claimed
+
+            # Without claims, fall back to the rotated order, which never waits
+            # on a peer: the static deal below can hang a pipeline leg.
+            if not compile_claimed(pairs, compile_entry):
+                compile_rotated(pairs, local_rank)
+            return
 
         host = host_slot()
         if host is None:
@@ -620,12 +683,20 @@ def _patch_vllm_compile_all_ranges() -> None:
         if to_compile:
             compile_ranges(to_compile)
 
-        # Only the last trace stays live (shape_variants.retrace replaced the
-        # earlier ones), so only its refused buckets are handed over; an
-        # earlier trace's would be checked against a graph that never runs.
-        live = max((getattr(b, "_tpu_trace", 0) for b in backends), default=0)
+        # Only the last trace of each compiled module stays live
+        # (shape_variants.retrace replaced the earlier ones), so only its
+        # refused buckets are handed over; an earlier trace's would be checked
+        # against a graph that never runs. Modules are told apart by the
+        # compiled module whose routed call traced them
+        # (compilation/bucket_filter; None for a model that does not route
+        # buckets): a partial retrace keeps the other module's older trace live.
+        live: dict[object, int] = {}
+        for b in backends:
+            module = getattr(b, "_tpu_serves", None)
+            live[module] = max(live.get(module, 0), getattr(b, "_tpu_trace", 0))
         for backend, range_entry in to_hand_over:
-            if getattr(backend, "_tpu_trace", 0) == live:
+            module = getattr(backend, "_tpu_serves", None)
+            if getattr(backend, "_tpu_trace", 0) == live[module]:
                 compile_entry(backend, range_entry)
             else:
                 range_entry.runnable = shape_variants.refusing_runnable(
@@ -745,8 +816,11 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
-    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu import model_features, patch_registry
 
+    # Before the engine-core patches: some install only for the features the
+    # served model directory turns on (model_features).
+    model_features.configure(kwargs.get("vllm_config"))
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered

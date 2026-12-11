@@ -22,7 +22,8 @@
 # A step only v7x can run uses `if: *v7x_only` (or *nightly_v7x_only), so
 # v6e's upload leaves it out: its model does not fit in a v6e 2x4 slice's
 # 256 GB of HBM (a v7x-8 has 768 GB), or one replica of it in a v6e chip's
-# 32 GB; it needs native fp4; or it goes through run_multihost.sh, whose
+# 32 GB; it needs native fp4; it needs a 2-chip v6e slice, which torch_tpu
+# defines no topology for; or it goes through run_multihost.sh, whose
 # topology and JobSets assume 4-chip v7x hosts.
 # Every step that sets TPU_ACCELERATOR_TYPE takes it from the generation, never
 # a fixed chip.
@@ -78,7 +79,6 @@ steps:
       # The General suite, two configs to a slice.
       - label: "Perf/Eval: General suite"
         <<: *perf_step
-        parallelism: 2
         env: *general_suite_env
         plugins:
           - *kube_plugin
@@ -86,14 +86,15 @@ steps:
           - |
             .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_configs.sh \
               qwen3-coder-30b-fp8-tp8-ep \
-              qwen3.5-35b-fp8-tp4-ep \
-              gemma-4-31b-fp8-dp4-tp2-multimodal \
-              gemma-4-26b-fp8-dp4-tp2-multimodal
+              qwen3.5-35b-fp8-tp4-ep
 
-      # The General suite configs only v7x runs: nvfp4 needs native fp4, and
-      # DeepSeek-V2 in bf16 does not fit in a v6e 2x4 slice.
-      - label: "Perf/Eval: General suite (nvfp4, deepseek-v2)"
+      # The General suite configs only v7x runs, two configs to a slice: nvfp4
+      # needs native fp4, DeepSeek-V2 in bf16 does not fit in a v6e 2x4 slice,
+      # and gemma-4 (TP=2 without EP) needs a 2-chip v6e slice, which torch_tpu
+      # has no topology for.
+      - label: "Perf/Eval: General suite (nvfp4, deepseek-v2, gemma-4)"
         <<: *perf_step
+        parallelism: 2
         if: *v7x_only
         env: *general_suite_env
         plugins:
@@ -102,7 +103,9 @@ steps:
           - |
             .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_configs.sh \
               qwen3-30b-a3b-nvfp4-tp8-ep \
-              deepseek-v2-tp8-ep
+              deepseek-v2-tp8-ep \
+              gemma-4-31b-fp8-dp4-tp2-multimodal \
+              gemma-4-26b-fp8-dp4-tp2-multimodal
 
       - label: "Perf/Eval: qwen3-0.6b-tp1"
         <<: *perf_step
@@ -279,6 +282,21 @@ steps:
           - *kube_plugin
         commands:
           - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config kimik-2.6-w4a16-tp8-ep --run-lm-eval
+
+      - label: "Perf/Eval: Nightly beam-1.0-501b-fp8-tp8-ep"
+        <<: *perf_step
+        if: *nightly_v7x_only
+        env:
+          SHAPE: *shape_multi
+          TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+          VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+          BENCHMARK_WARMUP_RUNS: "1"
+          TPU_MAX_RUNTIME_SECONDS: *eval_runtime
+          EVAL_SOFT_FAIL: "1"
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config beam-1.0-501b-fp8-tp8-ep --run-lm-eval
 
       # The v7x-16 step below is a two-host slice, so it goes through
       # run_multihost.sh and the JobSets in manifests/. It depends on nothing but

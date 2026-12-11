@@ -49,6 +49,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_8I_MULTIHOST_TOPOLOGY_MAP,
     TpuPlatform,
+    _validate_artifact_store_config,
     _validate_executable_reload_config,
     _validate_lora_config,
     _validate_peer_replay_config,
@@ -504,6 +505,25 @@ class TestTpuPlatform:
         else:
             with pytest.raises(NotImplementedError, match=message):
                 TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({"fast_compiled_call": 1}, "must be a bool"),
+            ({"fast_call": True}, "unknown keys"),
+            ("on", "must be a JSON object"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_compile_is_refused_at_startup(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """Before any worker arms the options: under a multiprocess executor
+        the workers are spawned only after this check."""
+        vllm_config.additional_config = {"tpu_compile": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
 
     @pytest.mark.parametrize("layout", ["HND", "NHD"])
     @pytest.mark.parametrize(
@@ -1368,7 +1388,7 @@ class TestTpuPlatform:
         assert get_tpu_multihost_topology(64, device_name="TPU v7x") == "2,4,4,2"
         assert get_tpu_multihost_topology(512, device_name="TPU v7") == "4,8,8,2"
 
-        # Test TPU v8i / BoardFly lookup.
+        # Test TPU v8i lookup.
         assert get_tpu_multihost_topology(4, device_name="TPU v8i") == "4,1,1"
         assert get_tpu_multihost_topology(8, device_name="TPU8i") == "4,2,1"
         assert get_tpu_multihost_topology(16, device_name="TPU v8i") == "4,4,1"
@@ -1389,7 +1409,7 @@ class TestTpuPlatform:
             for world_size, topo in topo_map.items():
                 dims = [int(d) for d in topo.split(",")]
                 # For 4D torus topologies, the trailing T dimension is cores per chip,
-                # never devices. For 3D topologies (2D Torus X,Y,T and TPU 8i C,B,G),
+                # never devices. For 3-tuple topologies (2D Torus X,Y,T and TPU v8i),
                 # total chips is the full product.
                 chips = math.prod(dims[:-1]) if len(dims) == 4 else math.prod(dims)
                 assert chips * devices_per_chip == world_size
@@ -1665,6 +1685,39 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
     ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
 
 
+def test_register_tpu_weight_transfer_engines_is_idempotent():
+    """Verify _register_tpu_weight_transfer_engines registers 'raiden' safely."""
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _register_tpu_weight_transfer_engines,
+    )
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
+
+    _register_tpu_weight_transfer_engines()
+    _register_tpu_weight_transfer_engines()
+
+    assert "raiden" in WeightTransferEngineFactory._registry
+    assert WeightTransferEngineFactory._registry["raiden"]() is (
+        RaidenWeightTransferEngine
+    )
+
+
+def test_check_and_update_config_rejects_invalid_raiden_sync_config():
+    """Bad tpu_raiden_rl_* values fail fast at startup before workers spawn."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RAIDEN_RL_PARALLELISM_KEY,
+    )
+
+    vllm_config = MagicMock()
+    vllm_config.additional_config = {RAIDEN_RL_PARALLELISM_KEY: 0}
+    with pytest.raises(ValueError, match=RAIDEN_RL_PARALLELISM_KEY):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
@@ -1682,6 +1735,28 @@ def test_check_and_update_config_accepts_a_config_without_a_model(
     assert vllm_config.parallel_config.is_moe_model is None
     # The hook reached its end rather than short-circuiting.
     assert vllm_config.compilation_config.splitting_ops == []
+
+
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_configures_features_before_activation(
+    mock_prepare_env, monkeypatch
+):
+    """model_features.configure gets this config before the activation
+    patches, so patches gated on a shared feature see it."""
+    calls = []
+    monkeypatch.setattr(
+        tpu_platform.model_features,
+        "configure",
+        lambda cfg: calls.append(("configure", cfg)),
+    )
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kw: calls.append(("apply", stage))
+    )
+    with _device_left_unset():
+        vllm_config = VllmConfig()
+    calls.clear()
+    TpuPlatform.check_and_update_config(vllm_config)
+    assert calls[:2] == [("configure", vllm_config), ("apply", "platform_activation")]
 
 
 @pytest.mark.parametrize("splitting_ops", [None, [], ["test::host_boundary"]])
@@ -1775,10 +1850,14 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
     for (target, name), original in zip(targets, originals):
         monkeypatch.setattr(target, name, original)
     other_model = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="llama"), model="llama"
+        hf_config=SimpleNamespace(model_type="llama"),
+        model="llama",
+        architecture="LlamaForCausalLM",
     )
     qwen_model = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="qwen3_vl"), model="Qwen/Qwen3-VL-4B"
+        hf_config=SimpleNamespace(model_type="qwen3_vl"),
+        model="Qwen/Qwen3-VL-4B",
+        architecture="Qwen3VLForConditionalGeneration",
     )
     reg.apply("platform_activation", model_config=other_model)
     assert [getattr(target, name) for target, name in targets] == originals
@@ -2109,6 +2188,58 @@ def test_peer_replay_requires_the_compile_cache(
         _validate_peer_replay_config()
 
 
+@pytest.mark.parametrize(
+    "parallel, peer_replay, mega_aot, raises",
+    [
+        ("1", "1", "1", True),
+        ("1", "1", "0", False),
+        ("1", "0", "1", False),
+        ("0", "1", "1", False),
+    ],
+)
+def test_peer_replay_rejects_the_mega_aot_artifact(
+    monkeypatch, parallel, peer_replay, mega_aot, raises
+):
+    """A rank warm-started from the mega AOT artifact builds its piecewise
+    backends without compile_all_ranges, so it would never join the
+    agreement a peer compiling a rank-dependent graph waits in: peer replay
+    with VLLM_USE_MEGA_AOT_ARTIFACT=1 fails at startup instead of hanging."""
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", parallel)
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", peer_replay)
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    monkeypatch.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", mega_aot)
+    if raises:
+        with pytest.raises(ValueError, match="VLLM_USE_MEGA_AOT_ARTIFACT"):
+            _validate_peer_replay_config()
+    else:
+        _validate_peer_replay_config()
+
+
+@pytest.mark.parametrize(
+    "additional_config, disable_cache, raises",
+    [
+        ({"tpu_artifact_store": True}, "1", "VLLM_DISABLE_COMPILE_CACHE"),
+        ({"tpu_artifact_store": True}, "0", None),
+        ({"tpu_artifact_store": False}, "1", None),
+        ({}, "1", None),
+        ({"tpu_artifact_store": "yes"}, "0", "must be a bool"),
+    ],
+)
+def test_artifact_store_requires_the_compile_cache(
+    monkeypatch, additional_config, disable_cache, raises
+):
+    """The store keeps and replays vLLM's compile-cache artifacts, so turning
+    it on with VLLM_DISABLE_COMPILE_CACHE=1 fails at startup, as for peer
+    replay; a non-bool value fails too. Off by default."""
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", disable_cache)
+    config = SimpleNamespace(additional_config=additional_config)
+    if raises:
+        with pytest.raises(ValueError, match=raises):
+            _validate_artifact_store_config(config)
+    else:
+        _validate_artifact_store_config(config)
+
+
 @pytest.mark.parametrize("wait", ["-1", "nan", "soon"])
 def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
     """TPU_PRECOMPILE_PEER_WAIT_S is first read by the precompile, after the
@@ -2119,6 +2250,36 @@ def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", wait)
     with pytest.raises(ValueError, match="TPU_PRECOMPILE_PEER_WAIT_S"):
         _validate_peer_replay_config()
+
+
+def test_peer_replay_scheduler_validation(monkeypatch):
+    """additional_config.peer_replay_scheduler rejects unknown values, rejects
+    being set when peer replay is off, and populates a persistent run token."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+
+    bad_cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": "bogus"})
+    with pytest.raises(ValueError, match="peer_replay_scheduler"):
+        _validate_peer_replay_config(bad_cfg)
+
+    for mode in ("static", "claims"):
+        cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": mode})
+        with pytest.raises(ValueError, match="TPU_PRECOMPILE_PEER_REPLAY=1"):
+            _validate_peer_replay_config(cfg)
+
+    monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "1")
+    claims_cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": "claims"})
+    _validate_peer_replay_config(claims_cfg)
+    token = claims_cfg.additional_config.get(PEER_REPLAY_RUN_ID_KEY)
+    assert isinstance(token, str) and len(token) == 12
+    _validate_peer_replay_config(claims_cfg)
+    assert claims_cfg.additional_config[PEER_REPLAY_RUN_ID_KEY] == token
 
 
 def _make_ep_filter_vllm_config(

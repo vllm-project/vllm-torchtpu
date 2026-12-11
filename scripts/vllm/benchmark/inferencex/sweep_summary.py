@@ -14,8 +14,9 @@
 # limitations under the License.
 """Result parsing for the InferenceX benchmark scripts.
 
-Pure functions plus a small CLI, so the summary logic of agentx_client.sh (the
-AgentX replay) and eval_conc_sweep.sh (the lm_eval ladder) can be unit tested
+Pure functions plus a small CLI, so the summary and normalization logic of
+agentx_client.sh (the AgentX replay), eval_conc_sweep.sh (the lm_eval ladder),
+and agentx_eval_client.sh (normalized eval gate files) can be unit tested
 (tests/scripts/test_k3_sweep_summary.py) without a TPU:
 
   lm-eval-score  --output-dir DIR --task TASK
@@ -376,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             normalize_eval_results(a.suite, a.suite_dir, a.output)
         except (OSError, ValueError, json.JSONDecodeError) as e:
-            print(f"{e}", file=sys.stderr)
+            print(f"[k3-sweep-summary] ERROR: {e}", file=sys.stderr)
             return 1
     return 0
 

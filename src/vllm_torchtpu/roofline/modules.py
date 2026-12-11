@@ -62,6 +62,17 @@ _DIST_SAMPLING_SCALAR_BYTES: float = 2.0 * FP32_BYTES
 
 
 @dataclass(frozen=True, slots=True)
+class HfConfigDiff:
+    """Record TPU serving-bound or CLI flag overrides differing from HF config."""
+
+    field: str
+    hf_config: str
+    effective: str
+    source: Literal["tpu_serving_bound", "flag"]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class Dtypes:
     """Element widths in bytes for each tensor role and activation peak."""
 
@@ -76,10 +87,229 @@ class Dtypes:
     act: Literal["a4", "a8", "a16"] = "a8"
     w_dense_source: Literal["quantization_config", "flag", "default"] = "default"
     w_expert_source: Literal["quantization_config", "flag", "default"] = "default"
-    kv_source: Literal["quantization_config", "flag", "default"] = "default"
+    w_aux_source: Literal["quantization_config", "flag", "default"] = "default"
+    kv_source: Literal[
+        "quantization_config", "tpu_serving_bound", "flag", "default"
+    ] = "default"
     w_dense_dtype: str = "bfloat16"
     w_expert_dtype: str = "bfloat16"
+    w_aux_dtype: str = "bfloat16"
     kv_dtype: str = "bfloat16"
+    state_source: Literal[
+        "quantization_config", "config", "tpu_serving_bound", "flag", "default"
+    ] = "default"
+    state_dtype: str = "float32"
+    hf_config_diffs: tuple[HfConfigDiff, ...] = ()
+    w_mtp: float | None = None
+    w_mtp_dtype: str | None = None
+    w_mtp_scope: Literal["whole", "mlp", "experts"] | None = None
+    w_mtp_dense: float | None = None
+    w_mtp_dense_dtype: str | None = None
+    w_mtp_expert: float | None = None
+    w_mtp_expert_dtype: str | None = None
+    w_mtp_aux: float | None = None
+    w_mtp_aux_dtype: str | None = None
+    w_mtp_ffn_dense: float | None = None
+    w_mtp_ffn_dense_dtype: str | None = None
+    # Width of the dense FFN and shared-expert weights when it differs from
+    # ``w_dense`` (the attention and other dense projections). Set only on
+    # draft dtypes whose MTP MLP is kept at a wider format.
+    w_ffn_dense: float | None = None
+    w_ffn_dense_dtype: str | None = None
+    # Roles the checkpoint quantizes exactly as the dense weights, so a dense
+    # weight flag moves them too.
+    tied_to_dense: tuple[Literal["lm_head", "router", "conv"], ...] = ()
+
+
+def ffn_dense_weight_bytes(dtypes: Dtypes) -> float:
+    """Return the dense FFN and shared-expert weight width in bytes.
+
+    Args:
+        dtypes: Resolved dtypes.
+
+    Returns:
+        ``w_ffn_dense`` when set, else ``w_dense``.
+    """
+    return dtypes.w_ffn_dense if dtypes.w_ffn_dense is not None else dtypes.w_dense
+
+
+def ffn_dense_weight_dtype(dtypes: Dtypes) -> str:
+    """Return the dense FFN and shared-expert weight dtype label.
+
+    Args:
+        dtypes: Resolved dtypes.
+
+    Returns:
+        ``w_ffn_dense_dtype`` when set, else ``w_dense_dtype``.
+    """
+    return (
+        dtypes.w_ffn_dense_dtype
+        if dtypes.w_ffn_dense_dtype is not None
+        else dtypes.w_dense_dtype
+    )
+
+
+def _infer_mtp_role_label(
+    width_bytes: float,
+    explicit_label: str | None,
+    fallback_label: str,
+) -> str:
+    """Return explicit or width-inferred dtype label for an MTP role."""
+    if explicit_label:
+        return explicit_label
+    if width_bytes >= BF16_BYTES:
+        return "bfloat16"
+    if width_bytes >= FP8_BYTES:
+        return "fp8"
+    return fallback_label
+
+
+_ACTIVATION_MODE_RANK: dict[str, int] = {"a4": 0, "a8": 1, "a16": 2}
+
+
+def required_activation_mode(
+    dense_weight_bytes: float,
+    expert_weight_bytes: float,
+) -> Literal["a4", "a8", "a16"]:
+    """Return the narrowest activation mode the matmul weights allow.
+
+    A matmul runs at the wider of its two operand formats: ``a16`` when both
+    dense and expert weights are at BF16 width, ``a8`` when neither is narrower
+    than FP8, and ``a4`` otherwise.
+
+    Args:
+        dense_weight_bytes: Dense projection weight width in bytes per element.
+        expert_weight_bytes: Routed expert weight width in bytes per element.
+
+    Returns:
+        The narrowest activation mode the weights allow.
+    """
+    narrowest_weight_bytes = min(dense_weight_bytes, expert_weight_bytes)
+    if narrowest_weight_bytes >= BF16_BYTES:
+        return "a16"
+    if narrowest_weight_bytes >= FP8_BYTES:
+        return "a8"
+    return "a4"
+
+
+def raise_activation_mode(
+    act: Literal["a4", "a8", "a16"],
+    required: Literal["a4", "a8", "a16"],
+) -> Literal["a4", "a8", "a16"]:
+    """Return the wider of an activation mode and a required mode.
+
+    Args:
+        act: Current activation mode.
+        required: Mode the weights require.
+
+    Returns:
+        ``act`` when it is at least ``required``, else ``required``.
+    """
+    if _ACTIVATION_MODE_RANK[act] >= _ACTIVATION_MODE_RANK[required]:
+        return act
+    return required
+
+
+def resolve_mtp_dtypes(dtypes: Dtypes) -> Dtypes:
+    """Resolve effective role weights, labels, and activations for MTP draft passes.
+
+    Args:
+        dtypes: Resolved main-model dtypes, including any MTP role overrides.
+
+    Returns:
+        Dtypes for the draft pass. The draft keeps the main activation mode
+        unless its weights require a wider mode than the main weights do; then
+        the mode is raised to what the draft weights require.
+    """
+    if dtypes.w_mtp is not None:
+        mtp_label = _infer_mtp_role_label(
+            dtypes.w_mtp, dtypes.w_mtp_dtype, dtypes.w_expert_dtype
+        )
+        eff_ffn_dense: float | None = None
+        eff_ffn_dense_dtype: str | None = None
+        if dtypes.w_mtp_scope in ("experts", "mlp"):
+            eff_dense = dtypes.w_dense
+            eff_expert = dtypes.w_mtp
+            eff_aux = dtypes.w_aux
+            dense_label = dtypes.w_dense_dtype
+            expert_label = mtp_label
+            aux_label = dtypes.w_aux_dtype
+            if dtypes.w_mtp_scope == "mlp":
+                eff_ffn_dense = dtypes.w_mtp
+                eff_ffn_dense_dtype = mtp_label
+        else:
+            eff_dense = dtypes.w_mtp
+            eff_expert = dtypes.w_mtp
+            eff_aux = dtypes.w_mtp
+            dense_label = mtp_label
+            expert_label = mtp_label
+            aux_label = mtp_label
+            eff_ffn_dense = dtypes.w_mtp
+            eff_ffn_dense_dtype = mtp_label
+    elif (
+        dtypes.w_mtp_dense is not None
+        or dtypes.w_mtp_expert is not None
+        or dtypes.w_mtp_aux is not None
+        or dtypes.w_mtp_ffn_dense is not None
+    ):
+        eff_ffn_dense = dtypes.w_mtp_ffn_dense
+        eff_ffn_dense_dtype = (
+            _infer_mtp_role_label(
+                dtypes.w_mtp_ffn_dense,
+                dtypes.w_mtp_ffn_dense_dtype,
+                dtypes.w_dense_dtype,
+            )
+            if dtypes.w_mtp_ffn_dense is not None
+            else None
+        )
+        eff_dense = (
+            dtypes.w_mtp_dense if dtypes.w_mtp_dense is not None else dtypes.w_dense
+        )
+        eff_expert = (
+            dtypes.w_mtp_expert if dtypes.w_mtp_expert is not None else dtypes.w_expert
+        )
+        eff_aux = dtypes.w_mtp_aux if dtypes.w_mtp_aux is not None else dtypes.w_aux
+        dense_label = (
+            _infer_mtp_role_label(
+                eff_dense, dtypes.w_mtp_dense_dtype, dtypes.w_dense_dtype
+            )
+            if dtypes.w_mtp_dense is not None
+            else dtypes.w_dense_dtype
+        )
+        expert_label = (
+            _infer_mtp_role_label(
+                eff_expert, dtypes.w_mtp_expert_dtype, dtypes.w_expert_dtype
+            )
+            if dtypes.w_mtp_expert is not None
+            else dtypes.w_expert_dtype
+        )
+        aux_label = (
+            _infer_mtp_role_label(eff_aux, dtypes.w_mtp_aux_dtype, dtypes.w_aux_dtype)
+            if dtypes.w_mtp_aux is not None
+            else dtypes.w_aux_dtype
+        )
+    else:
+        return dtypes
+
+    main_required = required_activation_mode(dtypes.w_dense, dtypes.w_expert)
+    draft_required = required_activation_mode(eff_dense, eff_expert)
+    mtp_act = (
+        dtypes.act
+        if _ACTIVATION_MODE_RANK[draft_required] <= _ACTIVATION_MODE_RANK[main_required]
+        else raise_activation_mode(dtypes.act, draft_required)
+    )
+    return replace(
+        dtypes,
+        w_dense=eff_dense,
+        w_expert=eff_expert,
+        w_aux=eff_aux,
+        w_dense_dtype=dense_label,
+        w_expert_dtype=expert_label,
+        w_aux_dtype=aux_label,
+        w_ffn_dense=eff_ffn_dense,
+        w_ffn_dense_dtype=eff_ffn_dense_dtype,
+        act=mtp_act,
+    )
 
 
 def activation_wire_bytes(act: str) -> float:
@@ -266,7 +496,7 @@ class ModuleCost:
         )
 
 
-def experts_touched(num_experts: int, top_k: int, rows: int) -> float:
+def experts_touched(num_experts: int, top_k: int, rows: float) -> float:
     """Expected distinct routed experts touched under uniform routing."""
     return bernoulli_expected_experts(num_experts, top_k, rows)
 
@@ -341,7 +571,7 @@ def _route_matmul_flops(
 
 
 def _subchannel_scale_vector_flops(
-    rows: int,
+    rows: float,
     weight_elems: float,
     weight_bytes: float,
     weight_block_size: tuple[int, int] = (1, 1),
@@ -414,7 +644,7 @@ def _make_coll(
 
 
 def _embed_collectives(
-    rows: int, hidden: int, parallel: Parallel
+    rows: float, hidden: int, parallel: Parallel
 ) -> tuple[Collective, ...]:
     """Return TP collectives for embedding lookup (RS under SP, 1-phase AG else)."""
     if parallel.tp <= 1 or hidden <= 0:
@@ -438,9 +668,9 @@ def _repeat_colls(
 class _StepContext:
     """Internal evaluation context for one forward step."""
 
-    rows: int
+    rows: float
     decode_rows: int
-    eff_prefill: int
+    eff_prefill: int | float
     cached_prefix: int
     pp_scale: float
     context: int
@@ -455,6 +685,7 @@ class _StepContext:
     activation_model: ExpertActivationModel = field(
         default_factory=ExpertActivationModel
     )
+    unpadded_linear: bool = False
     chip: ChipSpec = field(default_factory=lambda: CHIPS["tpu7x"])
 
 
@@ -468,7 +699,7 @@ class _AttnCollSpec:
     num_q_heads: int
     head_dim: int
     is_full_attention: bool = True
-    extra_rows: int = 0
+    extra_rows: int | float = 0
     block_parallel: int = 1
     kv_bytes_per_tok: float = 0.0
     act_bytes: float = ACTIVATION_BYTES_BF16
@@ -481,13 +712,13 @@ class _AttnCollSpec:
 class _MoeLayerSpec:
     """Layer dimensions for MoE/MLP collective derivation."""
 
-    rows: int
+    rows: float
     hidden: int
     num_experts: int
     top_k: int
     block_parallel: int = 1
     decode_rows: int = 0
-    eff_prefill: int = 0
+    eff_prefill: int | float = 0
     dispatch_bytes: float = ACTIVATION_BYTES_BF16
     shared_inter: int = 0
     has_tp_latent_proj: bool = False
@@ -623,7 +854,7 @@ def _moe_ep_global_rows(
     spec: _MoeLayerSpec,
     parallel: Parallel,
     ep_ranks: int,
-) -> int:
+) -> float:
     """Return EP-group global token rows using exact pcp_per_ep and dp_per_ep."""
     pcp_per_ep, dp_per_ep = _ep_local_dims(parallel, ep_ranks)
     if parallel.moe != "ep" or parallel.ep <= 1:
@@ -1175,7 +1406,7 @@ def _compute_gqa_cost(
     )
 
 
-def _capped_causal_pairs(cached_prefix: int, prefill_global: int, cap: int) -> float:
+def _capped_causal_pairs(cached_prefix: int, prefill_global: float, cap: int) -> float:
     """Closed-form causal query-key pairs over [C + 1, C + P_g] capped by window."""
     if prefill_global <= 0:
         return 0.0
@@ -2085,8 +2316,8 @@ class _RoutedEnvelopeSpec:
 
     ep_shards: int
     decode_tokens: int
-    prefill_tokens: int
-    routed_rows: int
+    prefill_tokens: int | float
+    routed_rows: int | float
     routed_unit: float
     non_routed_weight_bytes: float
     routed_base_flops: float
@@ -2205,8 +2436,76 @@ class _RoutedMoeLayout:
     per_rank_moe_inter: float
     routed_act_elems: float
     routed_act_elems_min: float
-    routed_rows: int
-    sh_rows: int
+    routed_rows: int | float
+    sh_rows: int | float
+
+
+def _routed_moe_min_elems(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    n_m_eff: float,
+    *,
+    has_rows: bool,
+) -> tuple[float, float, float]:
+    """Compute (min_active_experts, routed_unit, routed_elems_min) for routed MoE."""
+    tp = parallel.tp
+    ep_ranks = (parallel.ep if parallel.ep > 1 else tp) if parallel.moe == "ep" else 1
+    if parallel.moe == "ep":
+        min_active_experts = (
+            float(math.ceil(min(geometry.num_experts, geometry.top_k) / ep_ranks))
+            if has_rows
+            else 0.0
+        )
+        tp_sub = max(1, tp // max(1, ep_ranks)) if ep_ranks < tp else 1
+        width_exact = float(geometry.moe_inter) / float(tp_sub)
+    else:
+        min_active_experts = (
+            float(min(geometry.num_experts, geometry.top_k)) if has_rows else 0.0
+        )
+        width_exact = float(geometry.moe_inter) / float(max(1, tp))
+    expert_hidden = (
+        geometry.routed_expert_hidden
+        if geometry.routed_expert_hidden > 0
+        else geometry.hidden
+    )
+    routed_unit = (
+        float(n_m_eff * geometry.ffn_num_matrices * expert_hidden) * width_exact
+    )
+    return min_active_experts, routed_unit, min_active_experts * routed_unit
+
+
+def routed_moe_min_unpack_vector_flops(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    dtypes: Dtypes,
+    *,
+    chip: ChipSpec | None = None,
+    active_rows: int = 1,
+) -> float:
+    """Return strict routed-MoE weight-unpack vector FLOPs from one shared formula."""
+    if dtypes.w_expert >= FP8_BYTES or geometry.num_experts <= 0 or active_rows <= 0:
+        return 0.0
+    num_moe_layers = layer_ffn_kinds(geometry).count("moe")
+    if num_moe_layers <= 0:
+        return 0.0
+    pp_s = (
+        float(math.ceil(geometry.num_layers / max(1, parallel.pp)))
+        / float(geometry.num_layers)
+        if geometry.num_layers > 0 and parallel.pp > 1
+        else 1.0
+    )
+    n_m_eff = float(num_moe_layers) * pp_s
+    _, _, routed_elems_min = _routed_moe_min_elems(
+        geometry, parallel, n_m_eff, has_rows=active_rows > 0
+    )
+    unpack_vector = _sub_byte_unpack_vector_flops(
+        routed_elems_min,
+        dtypes.w_expert,
+        chip=chip,
+        weight_dtype=dtypes.w_expert_dtype,
+        act=dtypes.act,
+    )
+    return _strict_sub_byte_unpack_vector_flops(unpack_vector)
 
 
 def _routed_moe_layout(
@@ -2231,21 +2530,11 @@ def _routed_moe_layout(
         active_experts = ep_busiest_experts(
             geometry.num_experts, geometry.top_k, global_rows, ep_ranks
         )
-        min_active_experts = (
-            float(math.ceil(min(geometry.num_experts, geometry.top_k) / ep_ranks))
-            if global_rows > 0
-            else 0.0
-        )
         tp_sub = max(1, tp // max(1, ep_ranks)) if ep_ranks < tp else 1
         width_exact = float(geometry.moe_inter) / float(tp_sub)
     else:
         active_experts = experts_touched(
             geometry.num_experts, geometry.top_k, eval_context.rows
-        )
-        min_active_experts = (
-            float(min(geometry.num_experts, geometry.top_k))
-            if eval_context.rows > 0
-            else 0.0
         )
         width_exact = float(geometry.moe_inter) / float(max(1, tp))
     width = math.ceil(width_exact)
@@ -2255,9 +2544,11 @@ def _routed_moe_layout(
         else geometry.hidden
     )
     ffn_mats = geometry.ffn_num_matrices
-    routed_unit = float(n_m_eff * ffn_mats * expert_hidden) * width_exact
+    has_rows = (global_rows > 0) if parallel.moe == "ep" else (eval_context.rows > 0)
+    min_active_experts, routed_unit, routed_elems_min = _routed_moe_min_elems(
+        geometry, parallel, n_m_eff, has_rows=has_rows
+    )
     routed_elems = active_experts * routed_unit
-    routed_elems_min = min_active_experts * routed_unit
     shared_tp_width = (
         max(1, geometry.shared_inter // tp) if geometry.shared_inter > 0 else 0
     )
@@ -2274,12 +2565,12 @@ def _routed_moe_layout(
     router_elems = float(n_m_eff * geometry.hidden * geometry.num_experts)
     moe_w_bytes = (
         routed_elems * dtypes.w_expert
-        + shared_elems * dtypes.w_dense
+        + shared_elems * ffn_dense_weight_bytes(dtypes)
         + router_elems * dtypes.router
     )
     moe_w_bytes_min = (
         routed_elems_min * dtypes.w_expert
-        + shared_elems * dtypes.w_dense
+        + shared_elems * ffn_dense_weight_bytes(dtypes)
         + router_elems * dtypes.router
     )
     latent_proj_elems = (
@@ -2293,8 +2584,8 @@ def _routed_moe_layout(
         latent_proj_elems / tp if geometry.routed_expert_hidden > 0 else 0.0
     )
     if geometry.routed_expert_hidden > 0:
-        moe_w_bytes += latent_proj_sharded * dtypes.w_dense
-        moe_w_bytes_min += latent_proj_sharded * dtypes.w_dense
+        moe_w_bytes += latent_proj_sharded * ffn_dense_weight_bytes(dtypes)
+        moe_w_bytes_min += latent_proj_sharded * ffn_dense_weight_bytes(dtypes)
     eff_moe_div = max(tp * pcp_per_ep, ep_ranks) if is_ep else tp
     width_mxu = _align_mxu(width, eval_context)
     unsharded_moe_inter_mxu = width_mxu * (
@@ -2314,10 +2605,14 @@ def _routed_moe_layout(
         * (geometry.moe_inter / eff_moe_div)
     )
     routed_rows = global_rows if is_ep else eval_context.rows
-    sh_rows = (
-        math.ceil(eval_context.rows / tp)
-        if parallel.residual == "sp"
-        else eval_context.rows
+    sh_rows: int | float = (
+        float(eval_context.rows) / float(tp)
+        if (eval_context.unpadded_linear and parallel.residual == "sp")
+        else (
+            math.ceil(eval_context.rows / tp)
+            if parallel.residual == "sp"
+            else eval_context.rows
+        )
     )
     return _RoutedMoeLayout(
         tp=tp,
@@ -2400,7 +2695,7 @@ def _routed_moe_vector_flops(
     ) + _subchannel_scale_vector_flops(
         layout.sh_rows,
         layout.shared_elems,
-        dtypes.w_dense,
+        ffn_dense_weight_bytes(dtypes),
         geometry.weight_block_size,
         block_k_floor=eval_context.chip.subchannel_block_k_floor,
     )
@@ -2413,15 +2708,15 @@ def _routed_moe_vector_flops(
     ) + _subchannel_scale_vector_flops(
         layout.sh_rows,
         layout.shared_elems,
-        dtypes.w_dense,
+        ffn_dense_weight_bytes(dtypes),
         geometry.weight_block_size,
         block_k_floor=eval_context.chip.subchannel_block_k_floor,
     )
     shared_unpack = _sub_byte_unpack_vector_flops(
         layout.shared_elems + layout.latent_proj_sharded,
-        dtypes.w_dense,
+        ffn_dense_weight_bytes(dtypes),
         chip=eval_context.chip,
-        weight_dtype=dtypes.w_dense_dtype,
+        weight_dtype=ffn_dense_weight_dtype(dtypes),
         act=dtypes.act,
     )
     vector_flops = (
@@ -2484,10 +2779,10 @@ def _compute_routed_moe_cost(
         latent_buckets = _route_matmul_flops(
             eval_context.rows,
             latent_flops_elems,
-            dtypes.w_dense,
+            ffn_dense_weight_bytes(dtypes),
             dtypes.act,
             chip=eval_context.chip,
-            weight_dtype=dtypes.w_dense_dtype,
+            weight_dtype=ffn_dense_weight_dtype(dtypes),
         )
     if (
         eval_context.mxu_m_tile > 1
@@ -2532,10 +2827,10 @@ def _compute_routed_moe_cost(
     routed_buckets = routed_buckets + latent_buckets
     routed_min_buckets = routed_min_buckets + latent_buckets
     non_routed_weight_bytes = (
-        layout.shared_elems * dtypes.w_dense
+        layout.shared_elems * ffn_dense_weight_bytes(dtypes)
         + layout.router_elems * dtypes.router
         + (
-            layout.latent_proj_sharded * dtypes.w_dense
+            layout.latent_proj_sharded * ffn_dense_weight_bytes(dtypes)
             if geometry.routed_expert_hidden > 0
             else 0.0
         )
@@ -2571,18 +2866,18 @@ def _compute_routed_moe_cost(
     shared_buckets = _route_matmul_flops(
         layout.sh_rows,
         layout.shared_mxu_elems,
-        dtypes.w_dense,
+        ffn_dense_weight_bytes(dtypes),
         dtypes.act,
         chip=eval_context.chip,
-        weight_dtype=dtypes.w_dense_dtype,
+        weight_dtype=ffn_dense_weight_dtype(dtypes),
     )
     shared_min_buckets = _route_matmul_flops(
         layout.sh_rows,
         layout.shared_elems,
-        dtypes.w_dense,
+        ffn_dense_weight_bytes(dtypes),
         dtypes.act,
         chip=eval_context.chip,
-        weight_dtype=dtypes.w_dense_dtype,
+        weight_dtype=ffn_dense_weight_dtype(dtypes),
     )
     router_buckets = _route_matmul_flops(
         eval_context.rows,
@@ -2672,18 +2967,18 @@ def _compute_moe_mlp_costs(
         mlp_buckets = _route_matmul_flops(
             eval_context.rows,
             mlp_mxu_elems,
-            dtypes.w_dense,
+            ffn_dense_weight_bytes(dtypes),
             dtypes.act,
             chip=eval_context.chip,
-            weight_dtype=dtypes.w_dense_dtype,
+            weight_dtype=ffn_dense_weight_dtype(dtypes),
         )
         mlp_min_buckets = _route_matmul_flops(
             eval_context.rows,
             mlp_elems,
-            dtypes.w_dense,
+            ffn_dense_weight_bytes(dtypes),
             dtypes.act,
             chip=eval_context.chip,
-            weight_dtype=dtypes.w_dense_dtype,
+            weight_dtype=ffn_dense_weight_dtype(dtypes),
         )
         eff_ranks = (
             parallel.ranks_per_chip
@@ -2725,9 +3020,9 @@ def _compute_moe_mlp_costs(
         )
         dense_unpack = _sub_byte_unpack_vector_flops(
             mlp_elems,
-            dtypes.w_dense,
+            ffn_dense_weight_bytes(dtypes),
             chip=eval_context.chip,
-            weight_dtype=dtypes.w_dense_dtype,
+            weight_dtype=ffn_dense_weight_dtype(dtypes),
             act=dtypes.act,
         )
         vector_flops = (
@@ -2736,7 +3031,7 @@ def _compute_moe_mlp_costs(
             + _subchannel_scale_vector_flops(
                 eval_context.rows,
                 mlp_elems,
-                dtypes.w_dense,
+                ffn_dense_weight_bytes(dtypes),
                 geometry.weight_block_size,
                 block_k_floor=eval_context.chip.subchannel_block_k_floor,
             )
@@ -2750,7 +3045,7 @@ def _compute_moe_mlp_costs(
         out.append(
             ModuleCost(
                 name="mlp",
-                hbm_bytes=mlp_elems * dtypes.w_dense,
+                hbm_bytes=mlp_elems * ffn_dense_weight_bytes(dtypes),
                 fp8_flops=mlp_buckets.fp8,
                 bf16_flops=mlp_buckets.bf16,
                 collectives=mlp_colls,
@@ -2887,7 +3182,7 @@ def _compute_lm_head_cost(
     sampled_rows = (
         eval_context.decode_rows
         if eval_context.decode_rows > 0
-        else max(1, eval_context.batch)
+        else (0 if eval_context.rows == 0 else max(1, eval_context.batch))
     )
     # Last pipeline stage holds lm_head whole (sharded only across TP).
     lm_elems = float(geometry.vocab * geometry.hidden // tp)
@@ -2934,6 +3229,7 @@ class PassCostOptions(TypedDict, total=False):
     mxu_lhs_rows_fp8: int | None
     fp8_to_bf16_ratio: float | None
     activation_model: ExpertActivationModel
+    unpadded_linear: bool
     chip: ChipSpec | None
 
 
@@ -2962,6 +3258,7 @@ def pass_costs(
     )
     fp8_to_bf16_ratio = default_fp8_ratio if raw_fp8_ratio is None else raw_fp8_ratio
     activation_model = options.get("activation_model", _DEFAULT_ACTIVATION_MODEL)
+    unpadded_linear = options.get("unpadded_linear", False)
     eff_ranks = (
         parallel.ranks_per_chip
         if parallel.ranks_per_chip is not None
@@ -2981,15 +3278,13 @@ def pass_costs(
         else 1.0
     )
     decode_rows = shape.batch * shape.rows_per_seq
+    raw_uncached = (
+        shape.prefill_tokens
+        * max(0.0, 1.0 - shape.prefix_hit_rate)
+        / max(1, eff_parallel.pcp)
+    )
     eff_prefill = (
-        max(
-            1,
-            math.ceil(
-                shape.prefill_tokens
-                * max(0.0, 1.0 - shape.prefix_hit_rate)
-                / max(1, eff_parallel.pcp)
-            ),
-        )
+        (raw_uncached if unpadded_linear else max(1, math.ceil(raw_uncached)))
         if shape.prefill_tokens > 0
         else 0
     )
@@ -3016,6 +3311,7 @@ def pass_costs(
         mxu_lhs_rows_fp8=mxu_lhs_rows_fp8,
         fp8_to_bf16_ratio=fp8_to_bf16_ratio,
         activation_model=activation_model,
+        unpadded_linear=unpadded_linear,
         chip=eff_chip,
     )
 
@@ -3079,3 +3375,31 @@ def pass_costs(
     out.append(_compute_lm_head_cost(geometry, eff_parallel, dtypes, eval_context))
 
     return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutAxes:
+    """Parallelism axis degrees formatted into a canonical layout label."""
+
+    tp: int = 1
+    dp: int = 1
+    ep: int = 1
+    pp: int = 1
+    pcp: int = 1
+    kv_split: int = 1
+
+
+def format_layout_label(axes: LayoutAxes | Parallel) -> str:
+    """Format non-1 parallelism axes joined with ' x ' (returns 'TP1' when all 1)."""
+    parts: list[str] = []
+    for prefix, degree in (
+        ("TP", axes.tp),
+        ("DP", axes.dp),
+        ("EP", axes.ep),
+        ("PP", axes.pp),
+        ("PCP", axes.pcp),
+        ("DCP", axes.kv_split),
+    ):
+        if degree > 1:
+            parts.append(f"{prefix}{degree}")
+    return " x ".join(parts) if parts else "TP1"

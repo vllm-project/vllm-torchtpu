@@ -19,6 +19,7 @@ import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 import importlib.util
 import os
 import time
+import uuid
 from typing import TYPE_CHECKING, Protocol, Union, cast
 
 import portpicker
@@ -34,9 +35,11 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    model_features,
     patch_registry,
     rope_in_graph_flag,
 )
+from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -63,6 +66,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -108,8 +112,8 @@ logger = init_logger(__name__)
 #     as a single device, so key == X*Y*Z and the trailing T=2 is not counted.
 #   - 3D Torus (v7x / Ironwood): two cores per chip exposed as two separate
 #     devices, so key == X*Y*Z*T, twice the chip count.
-#   - Hierarchical BoardFly (TPU v8i): 4 chips per board,
-#     up to 8 boards per group, up to 32 groups per slice, so key == C*B*G.
+#   - TPU v8i: 3-tuple slice mesh topology with one device per chip, so key ==
+#     the product of the three mesh dimensions.
 #
 # Multi-host TPU slice mesh topologies for 2D Torus architectures.
 TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
@@ -145,10 +149,7 @@ TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP = {
     512: "4,8,8,2",
 }
 
-# Multi-host TPU slice mesh topologies for TPU v8i, which uses a hierarchical
-# BoardFly topology: (Chips per Board) x (Boards per Group) x (Groups per Slice),
-# noted as C x B x G (4 chips per board, up to 8 boards per group,
-# up to 32 groups per slice).
+# Multi-host TPU slice mesh topologies for TPU v8i.
 TPU_8I_MULTIHOST_TOPOLOGY_MAP = {
     4: "4,1,1",
     8: "4,2,1",
@@ -323,6 +324,7 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
 
 
 _tpu_kv_connectors_registered = False
+_tpu_weight_transfer_engines_registered = False
 
 
 def _configure_torchtpu_eager_mode() -> None:
@@ -428,13 +430,32 @@ def _patch_api_server_kernel_reload_endpoint() -> None:
     )
 
 
-def _validate_peer_replay_config() -> None:
-    """Fail fast on TPU_PRECOMPILE_PEER_REPLAY with vLLM's compile cache off.
+def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> None:
+    """Fail fast on invalid peer-replay settings.
 
     Peer replay hands a compiled range to the host's other ranks through the
     compile cache (TpuCompilerAdaptor saves and replays the cache artifact),
-    so with VLLM_DISABLE_COMPILE_CACHE=1 there is nothing to replay.
+    so with VLLM_DISABLE_COMPILE_CACHE=1 there is nothing to replay; with
+    VLLM_USE_MEGA_AOT_ARTIFACT=1 a warm rank would skip the rank-dependent
+    compile agreement (see below).
+    `additional_config.peer_replay_scheduler` selects `'static'` (default) or
+    `'claims'` and requires both `TPU_PARALLEL_PRECOMPILE=1` and
+    `TPU_PRECOMPILE_PEER_REPLAY=1`.
     """
+    from vllm_torchtpu.runner.utils import (
+        PEER_REPLAY_RUN_ID_KEY,
+        peer_replay_scheduler,
+    )
+
+    scheduler = peer_replay_scheduler(vllm_config)
+    if (
+        scheduler == "claims"
+        and vllm_config is not None
+        and isinstance(vllm_config.additional_config, dict)
+    ):
+        vllm_config.additional_config.setdefault(
+            PEER_REPLAY_RUN_ID_KEY, uuid.uuid4().hex[:12]
+        )
     if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
         return
     # Parse it now, so a bad value fails the launch rather than the precompile
@@ -447,6 +468,41 @@ def _validate_peer_replay_config() -> None:
             "VLLM_DISABLE_COMPILE_CACHE=1. Unset VLLM_DISABLE_COMPILE_CACHE "
             "(point VLLM_CACHE_ROOT at a temporary directory for a cold start "
             "with nothing kept across runs) or set TPU_PRECOMPILE_PEER_REPLAY=0."
+        )
+    # The ranks agree after compiling a rank-dependent graph (agree_all_ranks
+    # in compile_all_ranges). A rank whose ranges are in vLLM's compile cache
+    # still runs compile_all_ranges (each range loads there) and so joins
+    # that collective; only a mega AOT warm start builds the piecewise
+    # backends from the artifact without it, which would leave its cold peers
+    # waiting in the collective.
+    if vllm_envs.VLLM_USE_MEGA_AOT_ARTIFACT:
+        raise ValueError(
+            "TPU_PRECOMPILE_PEER_REPLAY=1 does not work with "
+            "VLLM_USE_MEGA_AOT_ARTIFACT=1: a rank that loads the mega artifact "
+            "skips compile_all_ranges, so a peer compiling a rank-dependent "
+            "graph would wait for it forever. Set VLLM_USE_MEGA_AOT_ARTIFACT=0 "
+            "(the TPU default) or TPU_PRECOMPILE_PEER_REPLAY=0."
+        )
+
+
+def _validate_artifact_store_config(vllm_config: "VllmConfig") -> None:
+    """Fail fast on `additional_config["tpu_artifact_store"]` with vLLM's
+    compile cache off, as for peer replay.
+
+    The store holds links to the artifacts vLLM's compile cache saves and
+    replays them through it, so with VLLM_DISABLE_COMPILE_CACHE=1 it would do
+    nothing. Also rejects a non-bool value.
+    """
+    from vllm_torchtpu.compilation.tpu_compiler import artifact_store_enabled
+
+    if not artifact_store_enabled(vllm_config):
+        return
+    if vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
+        raise ValueError(
+            "additional_config.tpu_artifact_store needs vLLM's compile cache: "
+            "the store keeps and replays the artifacts it saves, so it does "
+            "nothing with VLLM_DISABLE_COMPILE_CACHE=1. Unset "
+            "VLLM_DISABLE_COMPILE_CACHE or set tpu_artifact_store to false."
         )
 
 
@@ -662,6 +718,28 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+def _register_tpu_weight_transfer_engines() -> None:
+    """Register TPU weight transfer engines in vLLM's factory registry.
+
+    Invoked from ``check_and_update_config()`` in processes that build a
+    ``VllmConfig`` and from ``TPUWorker.load_model()`` in spawned worker
+    processes. Defers imports lazily until a configured backend is created.
+    """
+    global _tpu_weight_transfer_engines_registered
+    if _tpu_weight_transfer_engines_registered:
+        return
+    _tpu_weight_transfer_engines_registered = True
+
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    if "raiden" not in WeightTransferEngineFactory._registry:
+        WeightTransferEngineFactory.register_engine(
+            "raiden",
+            "vllm_torchtpu.weight_sync.raiden_worker_sync",
+            "RaidenWeightTransferEngine",
+        )
+
+
 class TpuPlatform(Platform):
     # Registered via the `vllm.platform_plugins` entry point in pyproject.toml.
     _enum = PlatformEnum.OOT
@@ -724,6 +802,7 @@ class TpuPlatform(Platform):
         "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
+        "TPU_RAIDEN_DATA_NICS",
     ]
 
     @classmethod
@@ -1073,8 +1152,15 @@ class TpuPlatform(Platform):
             "Legacy additional_config['sharding'] is no longer supported. "
             "Use --data-parallel-size and --enable-expert-parallel instead."
         )
+        from vllm_torchtpu.compilation import helper_cache
+
         _validate_phased_profiling_config(vllm_config)
-        _validate_peer_replay_config()
+        _validate_peer_replay_config(vllm_config)
+        helper_cache.helper_compile_cache_enabled(vllm_config)
+        _validate_artifact_store_config(vllm_config)
+        # A malformed tpu_compile section fails here, where the config is first
+        # known, not in each worker that arms the options.
+        compile_options.get(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
@@ -1087,19 +1173,40 @@ class TpuPlatform(Platform):
                 "and pass --additional-config "
                 "'{\"tpu_moe_topk_weights_float32\": true}' instead."
             )
+        if envs.TPU_USE_ROUTING_MOE and envs.USE_MOE_FUSED_EP_KERNEL:
+            raise ValueError(
+                "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
+                "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
+            )
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for a non-bool in-graph RoPE or dense SP value.
+        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
-        additional_config_flags.additional_config_bool(
-            vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+        for key in (
+            additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
+            additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+            additional_config_flags.ATTN_BATCHED_RPA_KEY,
+        ):
+            additional_config_flags.additional_config_bool(vllm_config, key)
+        # Likewise for a non-bool CPU pinning value.
+        cpu_pinning.enabled(vllm_config)
+        # Validate RL Raiden additional_config keys before any worker starts
+        # (deferred import keeps weight_sync out of early platform load).
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            get_raiden_sync_config,
         )
+
+        get_raiden_sync_config(vllm_config)
+        # Before the activation patches: some install only for the features
+        # the served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
             vllm_config=vllm_config,
         )
         _register_tpu_kv_connectors()
+        _register_tpu_weight_transfer_engines()
         # Apply before VllmConfig is pickled so EngineCore and all workers see
         # the same setting.
         apply_eagle_block_drop_override(vllm_config)
@@ -1286,6 +1393,8 @@ class TpuPlatform(Platform):
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
+        _validate_moe_remote_scatter(vllm_config)
+        _validate_attn_batched_rpa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -1908,6 +2017,12 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
             "TPU_MOE_SEQUENCE_PARALLEL=1 does not support pipeline parallelism "
             f"(pipeline_parallel_size={parallel_config.pipeline_parallel_size})."
         )
+    if parallel_config.prefill_context_parallel_size > 1:
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL=1 does not support prefill context "
+            "parallelism (prefill_context_parallel_size="
+            f"{parallel_config.prefill_context_parallel_size})."
+        )
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         logger.warning(
             "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1 "
@@ -1992,6 +2107,43 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
             f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
             "which uses no draft model or auxiliary hidden states, is "
             "compatible)."
+        )
+
+
+def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_moe_remote_scatter` is set without `TPU_USE_ROUTING_MOE`."""
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
+    ):
+        return
+    if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    logger.warning_once(
+        "tpu_moe_remote_scatter has no effect on model_type=%s "
+        "without TPU_USE_ROUTING_MOE=1.",
+        model_type,
+    )
+
+
+# Text model types whose Qwen4Exp attention layer reads `tpu_attn_batched_rpa`.
+_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+
+
+def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_attn_batched_rpa` is set on a model that ignores it."""
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.ATTN_BATCHED_RPA_KEY
+    ):
+        return
+    if vllm_config.model_config is None:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "tpu_attn_batched_rpa has no effect on model_type=%s "
+            "(only Qwen4Exp is supported).",
+            model_type,
         )
 
 

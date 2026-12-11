@@ -134,21 +134,21 @@
 /tests/kernels/test_batched_rpa_config.py @kwang3939 @a1yssan13 @Nanfang-Li
 
 # Context Parallelism
-/src/vllm_torchtpu/distributed/pcp*.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/platforms/pcp_validation.py @wenxindongwork @weiyu0824 @Nanfang-Li
-/src/vllm_torchtpu/layers/core/pcp_sequence_layout.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/layers/adapter/cp_attention.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/layers/adapter/cp_mla_attention.py @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824
-/src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824
-/tests/runner/test_pcp_*.py @wenxindongwork @weiyu0824
-/tests/platforms/test_*pcp*.py @wenxindongwork @weiyu0824 @Nanfang-Li
-/tests/distributed/test_pcp_*.py @wenxindongwork @weiyu0824
-/tests/layers/core/test_*pcp*.py @wenxindongwork @weiyu0824
-/tests/layers/adapter/test_cp_*.py @wenxindongwork @weiyu0824
-/tests/layers/adapter/test_*pcp*.py @wenxindongwork @weiyu0824
-/tests/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824
-/tests/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824
+/src/vllm_torchtpu/distributed/pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/platforms/pcp_validation.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
+/src/vllm_torchtpu/layers/core/pcp_sequence_layout.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/layers/adapter/cp_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/layers/adapter/cp_mla_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/src/vllm_torchtpu/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/runner/test_pcp_*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/platforms/test_*pcp*.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
+/tests/distributed/test_pcp_*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/layers/core/test_*pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/layers/adapter/test_cp_*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/layers/adapter/test_*pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
+/tests/kernels/experimental/pcp_streaming_rpa/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 
 # Kernels & Models: DeepSeek v4
 /src/vllm_torchtpu/kernels/deepseek_v4/ @gxd3 @patemotter @annyan09023 @gpolovets1 @jrplatin
@@ -169,32 +169,40 @@
 /tests/models/vllm/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 
 # Models: MiniMax M3
-/src/vllm_torchtpu/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215
-/tests/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215
+/src/vllm_torchtpu/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215 @Nanfang-Li
+/tests/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215 @Nanfang-Li
 
 # Models: Kimi-K3
 /src/vllm_torchtpu/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
 /tests/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
 
+# Models: OLMo 3.5
+/src/vllm_torchtpu/models/olmo35/ @sierraisland @wenxindongwork
+/tests/models/olmo35/ @sierraisland @wenxindongwork
+
 # Models: Qwen3.5 MoE
-/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
-/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
+/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
+/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
 
 # Models: Qwen4 Experimental
 /src/vllm_torchtpu/models/qwen4_exp/ @kyuyeunk @BirdsOfAFthr
 /tests/models/qwen4_exp/ @kyuyeunk @BirdsOfAFthr
 # Entry shared by the supported and experimental tiers (register()).
-/src/vllm_torchtpu/models/qwen4_exp/__init__.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
-/src/vllm_torchtpu/models/qwen4_exp/entry.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
-/tests/models/qwen4_exp/test_registration.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
+/src/vllm_torchtpu/models/qwen4_exp/__init__.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
+/src/vllm_torchtpu/models/qwen4_exp/entry.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
+/tests/models/qwen4_exp/test_registration.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
 
 # Models: Qwen4 Experimental (experimental tier)
-/src/vllm_torchtpu/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
-/tests/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
+/src/vllm_torchtpu/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
+/tests/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
 
 # Models: Qwen4 Experimental (Alibaba)
 /src/vllm_torchtpu/models/qwen4_exp/alibaba/ @HandsomeHow @zwzmzd @acczz @zhubin086 @enkidu-214
 /tests/models/qwen4_exp/alibaba/ @HandsomeHow @zwzmzd @acczz @zhubin086 @enkidu-214
+
+# Models: Reflection Beam
+/src/vllm_torchtpu/models/beam/ @foxxyanya @HazyRaven
+/tests/models/beam/ @foxxyanya @HazyRaven
 
 # Megakernel (root package and shared test setup)
 /src/vllm_torchtpu/megakernel/ @caojx-google @annyan09023 @weinan1997 @hhb @brianseung-google @mshrihari3
@@ -249,3 +257,7 @@
 # Serving Roofline Planner
 /src/vllm_torchtpu/roofline/ @brianseung-google @annyan09023 @bigeye @guowei-dev @benliangw
 /tests/roofline/ @brianseung-google @annyan09023 @bigeye @guowei-dev @benliangw
+
+# RL Weight Conversion & Sync
+/src/vllm_torchtpu/weight_sync/ @wenxindongwork @pv97
+/tests/weight_sync/ @wenxindongwork @pv97

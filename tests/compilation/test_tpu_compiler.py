@@ -132,9 +132,33 @@ class TestTpuCompilerCache:
             different_kv = compute_tpu_compilation_hash(
                 self._config(num_gpu_blocks=2048)
             )
+            no_kv_base = compute_tpu_compilation_hash(self._config(), include_kv=False)
+            no_kv_diff = compute_tpu_compilation_hash(
+                self._config(num_gpu_blocks=2048), include_kv=False
+            )
 
         assert base != different_batch
         assert base != different_kv
+        assert no_kv_base == no_kv_diff
+
+    def test_tpu_hash_covers_vllm_kv_cache_layout(self, monkeypatch):
+        """vLLM resolves HND and LBHNC to one layout (one config hash), but the
+        pooled GDN op reads the raw value and builds a different program."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def layout_hash(value):
+            if value is None:
+                monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+            else:
+                monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", value)
+            return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            hashes = {layout_hash(v) for v in (None, "HND", "LBHNC")}
+        assert len(hashes) == 3
 
     def test_tpu_hash_covers_gdn_prefill_checkpoint_gate_only(self):
         """The hash follows prefill_checkpoint_enabled, not its raw inputs."""
@@ -158,6 +182,47 @@ class TestTpuCompilerCache:
         assert disabled != enabled
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
+
+    def test_tpu_hash_covers_shared_features_turned_on(self, monkeypatch):
+        """A feature a model directory turns on can change a graph without
+        changing the config; with every feature at its default the key is
+        the one main computes."""
+        import dataclasses
+
+        from vllm_torchtpu import model_features
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        @dataclasses.dataclass(frozen=True)
+        class Features(model_features.SharedFeatures):
+            graph_feature: bool = False
+
+        hashed = []
+        real_dumps = tpu_compiler_module.json.dumps
+
+        def recording_dumps(obj, **kwargs):
+            hashed.append(obj)
+            return real_dumps(obj, **kwargs)
+
+        monkeypatch.setattr(model_features, "SharedFeatures", Features)
+        monkeypatch.setattr(
+            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+        )
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.setattr(model_features, "_current", Features())
+            default = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                model_features, "_current", Features(graph_feature=True)
+            )
+            turned_on = compute_tpu_compilation_hash(self._config())
+
+        default_factors, turned_on_factors = hashed
+        # All features at their defaults: no key at all, as on main.
+        assert "model_features" not in default_factors
+        assert turned_on_factors["model_features"] == {"graph_feature": True}
+        assert turned_on != default
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -282,6 +347,7 @@ class TestTpuCompilerCache:
             "jax": "1",
             "jaxlib": "1",
             "libtpu": "1",
+            "tokamax": "1",
         }
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
@@ -395,7 +461,7 @@ class TestTpuCompilerCache:
         custom_op_boundaries = {
             path.relative_to(source_root).as_posix()
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
-            if "pallas.jax_op" in path.read_text()
+            if re.search(r"\bjax_op\s*\(", path.read_text())
         }
         excluded_files = set(tpu_compiler._RUNTIME_CACHE_KEY_EXCLUDED_PATHS)
         excluded_dirs = tuple(
@@ -418,6 +484,7 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
             "vllm_torchtpu/kernels/pool_adapters.py",
+            "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
             "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
         } <= hashed
@@ -509,6 +576,9 @@ class TestTpuCompilerCache:
             "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
             "TPU_LIBRARY_PATH",
+            "TPU_VISIBLE_DEVICE_PATHS",
+            "LWS_WORKER_INDEX",
+            "LWS_LEADER_ADDRESS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
@@ -1209,7 +1279,7 @@ class TestTpuCompilerCache:
         assert path == os.path.join(b.cache_dir, key)
         assert os.path.samefile(path, os.path.join(a.cache_dir, key))
         assert sorted(os.listdir(tmp_path / "hash")) == ["rank_0_0", "rank_1_0"]
-        assert os.listdir(b.cache_dir) == [key]
+        assert sorted(os.listdir(b.cache_dir)) == [key, f"{key}.fp"]
 
     def test_a_compiled_bucket_runs_from_its_saved_artifact(
         self, tmp_path, monkeypatch
@@ -1556,6 +1626,711 @@ class TestTpuCompilerCache:
         assert a.cache_dir is not None
         assert os.path.samefile(path, os.path.join(a.cache_dir, key))
 
+    def test_replay_from_peer_tries_later_candidates_and_honors_allowed_dirs(
+        self, tmp_path, monkeypatch
+    ):
+        """When the first peer's artifact belongs to another graph (or is
+        excluded by allowed_dirs), _replay_from_peer skips it without
+        unpickling and replays a matching peer's artifact instead."""
+        import pickle
+
+        import torch
+
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (r0, r1, r2, r3), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=4
+        )
+        other_graph = torch.fx.symbolic_trace(lambda x: x * 3 - 1)
+        same_graph = torch.fx.symbolic_trace(lambda x: x + 1)
+
+        compile(r0, graph=other_graph)
+        compile(r1, graph=same_graph)
+
+        real_load = pickle.load
+        loaded_paths = []
+
+        def spy_load(f, *a, **kw):
+            loaded_paths.append(getattr(f, "name", None))
+            return real_load(f, *a, **kw)
+
+        monkeypatch.setattr(pickle, "load", spy_load)
+        fn, _ = compile(r2, graph=same_graph)
+        assert compiled == [0, 1]
+        assert fn() == "entry-from-rank-1"
+        # r0's mismatched artifact was rejected by its .fp sidecar before pickle.load.
+        assert len(loaded_paths) == 1
+        assert "rank_1_0" in (loaded_paths[0] or "")
+
+        # With allowed_dirs={"rank_0_0"}, r3 ignores r1's matching artifact
+        # and skips r0's non-matching artifact, so r3 compiles locally.
+        with wait_for_peer_artifact(0.0, allowed_dirs={"rank_0_0"}):
+            compile(r3, graph=same_graph)
+        assert compiled == [0, 1, 3]
+        assert replayed == [
+            "entry-from-rank-0",
+            "entry-from-rank-1",
+            "entry-from-rank-1",
+            "entry-from-rank-3",
+        ]
+
+    def test_peer_replay_sidecar_ordering_and_missing_or_stale_fp(
+        self, tmp_path, monkeypatch
+    ):
+        """Sidecar `.fp` is written/linked before the artifact, removed when
+        fingerprint is None, and missing `.fp` skips unpickling."""
+        import os
+        import pickle
+
+        import torch
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        (r0, r1), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=2
+        )
+        graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+
+        order: list[str] = []
+        orig_replace = os.replace
+
+        def spy_replace(src, dst):
+            order.append(os.path.basename(dst))
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", spy_replace)
+        compile(r0, graph=graph)
+        assert order == ["artifact_bucket.fp", "artifact_bucket"]
+
+        order.clear()
+        with tpu_compiler.wait_for_peer_artifact(0.0):
+            compile(r1, graph=graph)
+        assert order == ["artifact_bucket.fp", "artifact_bucket"]
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
+
+        # Removing .fp causes a fresh peer to skip the artifact without unpickling.
+        fp_path = tmp_path / "hash" / "rank_0_0" / "backbone" / "artifact_bucket.fp"
+        fp_path.unlink()
+        (tmp_path / "hash" / "rank_1_0" / "backbone" / "artifact_bucket").unlink()
+        (tmp_path / "hash" / "rank_1_0" / "backbone" / "artifact_bucket.fp").unlink()
+        unpickled = []
+        orig_load = pickle.load
+        monkeypatch.setattr(
+            pickle, "load", lambda f: unpickled.append(f.name) or orig_load(f)
+        )
+        fp = tpu_compiler._graph_fingerprint(graph)
+        assert fp is not None
+        with tpu_compiler.wait_for_peer_artifact(0.0):
+            assert r1._replay_from_peer("artifact_bucket", graph, False, fp) is None
+        assert unpickled == []
+
+        # _save_handle removes any stale .fp when fingerprint is None.
+        fp_path.write_text("stale_fp")
+        r0._save_handle(
+            "artifact_bucket", str(fp_path.with_suffix("")), "e", graph, False, None
+        )
+        assert not fp_path.exists()
+
+        # Hard-linked peers sharing an inode are only unpickled once if _replay refuses.
+        r2 = self._peer_compilers(tmp_path, monkeypatch, n=3)[0][2]
+        r0._save_handle(
+            "shared_inode",
+            str(tmp_path / "hash" / "rank_0_0" / "backbone" / "shared_inode"),
+            "e",
+            graph,
+            False,
+            fp,
+        )
+        assert r1._link_artifact(
+            str(tmp_path / "hash" / "rank_0_0" / "backbone" / "shared_inode"),
+            str(tmp_path / "hash" / "rank_1_0" / "backbone" / "shared_inode"),
+        )
+        replay_calls = []
+        monkeypatch.setattr(
+            r2, "_replay", lambda *args, **kwargs: replay_calls.append(args[0]) or None
+        )
+        with tpu_compiler.wait_for_peer_artifact(0.0):
+            assert r2._replay_from_peer("shared_inode", graph, False, fp) is None
+        assert len(replay_calls) == 1
+
+        # Failed .fp replace cleans up fp_tmp instead of leaving it behind.
+        def fail_fp_replace(src, dst):
+            if dst.endswith(".fp"):
+                raise OSError("disk full")
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_fp_replace)
+        r0._save_handle(
+            "fp_cleanup",
+            str(tmp_path / "hash" / "rank_0_0" / "backbone" / "fp_cleanup"),
+            "e",
+            graph,
+            False,
+            fp,
+        )
+        assert not list((tmp_path / "hash" / "rank_0_0" / "backbone").glob("*.tmp"))
+
+    @pytest.mark.parametrize("peer_replay", ["1", None])
+    def test_load_refuses_another_ranks_rank_dependent_artifact(
+        self, tmp_path, monkeypatch, peer_replay
+    ):
+        """A cache written before rank salting can hold rank 0's artifact of
+        a rank-dependent graph hard-linked into rank 1's dir. `load` on rank 1
+        recompiles instead of serving rank 0's shard and overwrites the entry;
+        rank 0 still replays its own artifact."""
+        import pickle
+
+        import torch
+        import torch.distributed as dist
+        from vllm.config.utils import Range
+
+        from tests.compilation.test_rank_dependent_fingerprint import SP
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, peer_replay=peer_replay
+        )
+        rank = {"value": 0}
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda: rank["value"])
+
+        _, handle_a = compile(a, torch.fx.symbolic_trace(SP()))
+        key, path_a, was_wrapped = handle_a
+        with open(path_a, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
+        assert b.cache_dir is not None
+        os.makedirs(b.cache_dir)
+        path_b = os.path.join(b.cache_dir, key)
+        os.link(path_a, path_b)
+
+        def load(compiler, path):
+            return compiler.load(
+                (key, path, was_wrapped),
+                torch.fx.symbolic_trace(SP()),
+                [],
+                0,
+                Range(start=1, end=4096),
+            )
+
+        rank["value"] = 0
+        assert load(a, path_a)() == "entry-from-rank-0"
+        assert compiled == [0]
+
+        class Rank1Entry:
+            def __call__(self, *args):
+                return (1,)
+
+            def serialize(self):
+                return "entry-from-rank-1"
+
+        rank["value"] = 1
+        b.rank = 1
+        monkeypatch.setattr(
+            "vllm_torchtpu.compilation.tpu_compiler._tpu_backend",
+            lambda graph, example_inputs: compiled.append(1) or Rank1Entry(),
+        )
+        replayed.clear()
+        assert load(b, path_b)() == "entry-from-rank-1"
+        assert compiled == [0, 1]
+        # The overwrite replaced rank 1's entry, not the file it shared with
+        # rank 0.
+        assert not os.path.samefile(path_a, path_b)
+
+        # Next start: each rank replays its own entry, nothing compiles.
+        assert load(b, path_b)() == "entry-from-rank-1"
+        rank["value"] = 0
+        assert load(a, path_a)() == "entry-from-rank-0"
+        assert compiled == [0, 1]
+        assert replayed == [
+            "entry-from-rank-1",
+            "entry-from-rank-1",
+            "entry-from-rank-0",
+        ]
+
+    def test_load_recompiles_a_rank_dependent_artifact_without_fingerprint(
+        self, tmp_path, monkeypatch
+    ):
+        """An artifact saved before rank salting carries no fingerprint, so
+        `load` cannot tell whose shard it holds and recompiles it."""
+        import pickle
+
+        import torch
+        from vllm.config.utils import Range
+
+        from tests.compilation.test_rank_dependent_fingerprint import SP
+
+        (a, _), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, peer_replay=None
+        )
+        _, (key, path, was_wrapped) = compile(a, torch.fx.symbolic_trace(SP()))
+        # `compile` runs the artifact it just saved; only `load` matters here.
+        replayed.clear()
+        with open(path, "rb") as f:
+            payload = pickle.load(f)
+        payload.fingerprint = None
+        with open(path, "wb") as f:
+            pickle.dump(payload, f)
+
+        a.load(
+            (key, path, was_wrapped),
+            torch.fx.symbolic_trace(SP()),
+            [],
+            0,
+            Range(start=1, end=4096),
+        )
+        assert compiled == [0, 0]
+        # Only the recompiled artifact runs, reloaded after it is overwritten.
+        assert replayed == ["entry-from-rank-0"]
+        with open(path, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
+
+    def test_load_replays_a_rank_dependent_graph_without_fingerprint(
+        self, tmp_path, monkeypatch
+    ):
+        """A rank-dependent graph that cannot be fingerprinted (a rooted
+        collective, an unresolved group) is never peer-replayed or stored, so
+        its artifact is this rank's own: `load` replays it on every warm start
+        instead of recompiling each time."""
+        import pickle
+
+        import torch
+        from vllm.config.utils import Range
+
+        from tests.compilation.test_rank_dependent_fingerprint import SP
+
+        (a, _), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, peer_replay="1"
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.compilation.tpu_compiler._graph_fingerprint",
+            lambda graph: None,
+        )
+        _, (key, path, was_wrapped) = compile(a, torch.fx.symbolic_trace(SP()))
+        with open(path, "rb") as f:
+            assert pickle.load(f).fingerprint is None
+        replayed.clear()
+
+        for _ in range(2):
+            out = a.load(
+                (key, path, was_wrapped),
+                torch.fx.symbolic_trace(SP()),
+                [],
+                0,
+                Range(start=1, end=4096),
+            )
+            assert out() == "entry-from-rank-0"
+        assert compiled == [0]
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
+
+
+class TestTpuArtifactStore:
+    """additional_config["tpu_artifact_store"]: a bucket compiled under one
+    vLLM cache directory is replayed under another, as long as what decides
+    the program is the same."""
+
+    @staticmethod
+    def _setup(tmp_path, monkeypatch, peer_replay="0"):
+        """`compile(...)` builds a fresh adaptor (as a new process would),
+        sets its hashes through compile_factors, and compiles one bucket."""
+        import torch
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        fb = _install_fake_backend(monkeypatch)
+        root = tmp_path / "vllm"
+        monkeypatch.setenv("VLLM_CACHE_ROOT", str(root))
+        monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", peer_replay)
+        # compile_factors' TPU hash: the stub config carries it, unless a test
+        # passes a real config to hash.
+        real_hash = tpu_compiler.compute_tpu_compilation_hash
+        monkeypatch.setattr(
+            tpu_compiler,
+            "compute_tpu_compilation_hash",
+            lambda config: getattr(config, "tpu_hash", None) or real_hash(config),
+        )
+
+        def config(tpu_hash="tpu1", config_hash="cfg1", store=True, base=None):
+            cfg = base if base is not None else SimpleNamespace(tpu_hash=tpu_hash)
+            cfg.compile_factors = lambda: {"config": config_hash}
+            cfg.additional_config = {"tpu_artifact_store": store}
+            return cfg
+
+        def compile(
+            vllm_hash="hashA",
+            graph=None,
+            inputs=None,
+            key="artifact_compile_range_8_8_subgraph_0",
+            rank="rank_0_0",
+            cache_dir=None,
+            cfg=None,
+            hash_it=True,
+            tag=0,
+            disable_cache=False,
+        ):
+            from vllm.config.utils import Range
+
+            compiler = tpu_compiler.TpuCompilerAdaptor()
+            compiler.initialize_cache(
+                cache_dir=cache_dir
+                or str(root / "torch_compile_cache" / vllm_hash / rank / "backbone"),
+                disable_cache=disable_cache,
+            )
+            if hash_it:
+                compiler.compile_factors(cfg if cfg is not None else config())
+            if graph is None:
+                graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+            if inputs is None:
+                inputs = [torch.zeros(8, 4)]
+            fb.set_tag(tag)
+            fn, handle = compiler.compile(
+                graph, inputs, {}, Range(start=8, end=8), key=key
+            )
+            return compiler, fn, handle
+
+        return SimpleNamespace(
+            compile=compile,
+            config=config,
+            fb=fb,
+            root=root,
+            store=root / "tpu_artifact_store",
+        )
+
+    def test_a_new_vllm_cache_dir_replays_from_the_store(self, tmp_path, monkeypatch):
+        t = self._setup(tmp_path, monkeypatch)
+        _, _, first = t.compile(vllm_hash="hashA")
+        _, fn, handle = t.compile(vllm_hash="hashB")
+
+        assert t.fb.compiled == [0]
+        # The reload of the freshly compiled bucket, then the store replay.
+        assert t.fb.replayed == ["entry-from-rank-0", "entry-from-rank-0"]
+        assert fn() == "entry-from-rank-0"
+        # vLLM's new directory gets the artifact too, as the same file.
+        assert os.path.samefile(handle[1], first[1])
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
+        assert os.path.samefile(t.store / entry, first[1])
+
+    @pytest.mark.parametrize(
+        "change",
+        ["tpu_hash", "config_hash", "graph", "inputs", "key"],
+    )
+    def test_anything_that_decides_the_program_misses_the_store(
+        self, tmp_path, monkeypatch, change
+    ):
+        import torch
+
+        t = self._setup(tmp_path, monkeypatch)
+        t.compile(vllm_hash="hashA")
+        changed = {
+            "tpu_hash": {"cfg": t.config(tpu_hash="tpu2")},
+            "graph": {"graph": torch.fx.symbolic_trace(lambda x: x * 3 + 1)},
+            "inputs": {"inputs": [torch.zeros(16, 4)]},
+            "key": {"key": "artifact_compile_range_16_16_subgraph_0"},
+            # Same graph and inputs, a config value a custom op bakes in
+            # (e.g. another attention soft cap or KV scale), or another
+            # parallel layout: vLLM's config hash differs.
+            "config_hash": {"cfg": t.config(config_hash="cfg2")},
+        }[change]
+        t.compile(vllm_hash="hashB", **changed)
+
+        assert t.fb.compiled == [0, 0]
+
+    def test_a_larger_kv_pool_misses_the_store(self, tmp_path, monkeypatch):
+        """The KV extent is a literal in the program: a start that sizes more
+        blocks gets a new TPU hash through compile_factors and compiles again."""
+        t = self._setup(tmp_path, monkeypatch)
+        monkeypatch.setattr(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            lambda repo_root: [],
+        )
+
+        def kv_config(num_gpu_blocks):
+            base = TestTpuCompilerCache._config(num_gpu_blocks=num_gpu_blocks)
+            return t.config(base=base)
+
+        t.compile(vllm_hash="hashA", cfg=kv_config(1024))
+        t.compile(vllm_hash="hashB", cfg=kv_config(1024))
+        assert t.fb.compiled == [0]
+        t.compile(vllm_hash="hashC", cfg=kv_config(2048))
+        assert t.fb.compiled == [0, 0]
+
+    def test_store_off_compiles_under_a_new_vllm_cache_dir(self, tmp_path, monkeypatch):
+        t = self._setup(tmp_path, monkeypatch)
+        t.compile(vllm_hash="hashA", cfg=t.config(store=False))
+        t.compile(vllm_hash="hashB", cfg=t.config(store=False))
+
+        assert t.fb.compiled == [0, 0]
+        assert not t.store.exists()
+
+    @pytest.mark.parametrize(
+        "where", ["profile_cache", "custom_under_root", "torch_compile_cache_elsewhere"]
+    )
+    def test_only_vllms_compile_cache_uses_the_store(
+        self, tmp_path, monkeypatch, where
+    ):
+        """The profile run compiles under <VLLM_CACHE_ROOT>/profile_cache,
+        which stays off persistent storage so the free-HBM probe runs fresh;
+        a cache_dir set elsewhere, even one named torch_compile_cache, is not
+        under VLLM_CACHE_ROOT/torch_compile_cache. None of them may write
+        into, or replay from, a store."""
+        t = self._setup(tmp_path, monkeypatch)
+        parent = {
+            "profile_cache": t.root / "profile_cache",
+            "custom_under_root": t.root / "my_cache",
+            "torch_compile_cache_elsewhere": tmp_path / "data" / "torch_compile_cache",
+        }[where]
+        for vllm_hash in ("hashA", "hashB"):
+            t.compile(cache_dir=str(parent / vllm_hash / "rank_0_0" / "backbone"))
+
+        assert t.fb.compiled == [0, 0]
+        assert not t.store.exists()
+        assert not (parent.parent / "tpu_artifact_store").exists()
+
+    def test_a_dynamic_shape_graph_does_not_use_the_store(self, tmp_path, monkeypatch):
+        """Symbolic input sizes cannot be keyed (int() on a SymInt fails or
+        specializes), so such a graph compiles under each vLLM directory and
+        writes no store entry."""
+        import torch
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import (
+            DimDynamic,
+            ShapeEnv,
+            StatelessSymbolicContext,
+        )
+
+        t = self._setup(tmp_path, monkeypatch)
+        mode = FakeTensorMode(shape_env=ShapeEnv())
+        dynamic = mode.from_tensor(
+            torch.zeros(8, 4),
+            symbolic_context=StatelessSymbolicContext(
+                dynamic_sizes=[DimDynamic.DYNAMIC, DimDynamic.STATIC]
+            ),
+        )
+        assert isinstance(dynamic.shape[0], torch.SymInt)
+        t.compile(vllm_hash="hashA", inputs=[dynamic])
+        t.compile(vllm_hash="hashB", inputs=[dynamic])
+
+        assert t.fb.compiled == [0, 0]
+        assert not t.store.exists()
+
+    def test_no_store_without_compile_factors(self, tmp_path, monkeypatch):
+        """compile_factors has not run, so the key would miss what lies behind
+        custom ops (and the switch is unread): do not use the store at all."""
+        t = self._setup(tmp_path, monkeypatch)
+        t.compile(vllm_hash="hashA", hash_it=False)
+        t.compile(vllm_hash="hashB", hash_it=False)
+
+        assert t.fb.compiled == [0, 0]
+        assert not t.store.exists()
+
+    @pytest.mark.parametrize("store", [True, False])
+    def test_a_disabled_compile_cache_warns_once_with_the_store_on(
+        self, tmp_path, monkeypatch, store
+    ):
+        """vLLM can turn its compile cache off (e.g. force_disable_caches)
+        after startup's VLLM_DISABLE_COMPILE_CACHE check: the store cannot
+        work then, so say so instead of compiling every bucket silently."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        warnings = []
+        monkeypatch.setattr(
+            tpu_compiler.logger,
+            "warning_once",
+            lambda msg, *args, **kwargs: warnings.append(msg),
+        )
+        t = self._setup(tmp_path, monkeypatch)
+        t.compile(vllm_hash="hashA", cfg=t.config(store=store), disable_cache=True)
+        t.compile(vllm_hash="hashB", cfg=t.config(store=store), disable_cache=True)
+
+        assert t.fb.compiled == [0, 0]
+        assert not t.store.exists()
+        store_warnings = [w for w in warnings if "tpu_artifact_store" in w]
+        if store:
+            assert store_warnings
+            assert "compile cache is disabled" in store_warnings[0]
+        else:
+            assert not store_warnings
+
+    def test_compile_factors_records_the_hashes_and_the_switch(self, monkeypatch):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        monkeypatch.setattr(
+            tpu_compiler, "compute_tpu_compilation_hash", lambda config: "tpu1"
+        )
+
+        def hashed(additional_config):
+            compiler = tpu_compiler.TpuCompilerAdaptor()
+            cfg = SimpleNamespace(
+                compile_factors=lambda: {"config": "cfg1"},
+                additional_config=additional_config,
+            )
+            assert compiler.compile_factors(cfg) == {"tpu": "tpu1"}
+            return compiler
+
+        from vllm.config.utils import hash_config
+
+        compiler = hashed({"tpu_artifact_store": True})
+        assert compiler._tpu_hash == "tpu1"
+        assert compiler._config_hash == hash_config(
+            SimpleNamespace(compile_factors=lambda: {"config": "cfg1"})
+        )
+        assert compiler._store_enabled
+        assert not hashed({})._store_enabled
+        assert hashed({})._config_hash is None
+        assert not hashed({"tpu_artifact_store": False})._store_enabled
+        with pytest.raises(ValueError, match="must be a bool"):
+            hashed({"tpu_artifact_store": "true"})
+
+    def test_the_switch_changes_no_cache_hash(self):
+        from vllm_torchtpu.runner.utils import (
+            HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
+            TPU_ARTIFACT_STORE_KEY,
+        )
+
+        assert TPU_ARTIFACT_STORE_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+
+    def test_a_refused_store_entry_is_compiled_and_replaced(
+        self, tmp_path, monkeypatch
+    ):
+        t = self._setup(tmp_path, monkeypatch)
+        t.compile(vllm_hash="hashA")
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
+        # A damaged entry, as a new file: the vLLM directory keeps its own.
+        os.remove(t.store / entry)
+        (t.store / entry).write_bytes(b"corrupt")
+
+        _, _, handle = t.compile(vllm_hash="hashB")
+        assert t.fb.compiled == [0, 0]
+        assert os.path.samefile(t.store / entry, handle[1])
+
+        t.compile(vllm_hash="hashC")
+        assert t.fb.compiled == [0, 0]
+
+    def test_another_rank_replays_from_the_store_without_peer_replay(
+        self, tmp_path, monkeypatch
+    ):
+        """Two ranks under one vLLM directory, peer replay off: the second
+        replays the first rank's bucket through the store (the cold seed's
+        store replays)."""
+        t = self._setup(tmp_path, monkeypatch, peer_replay="0")
+        _, _, first = t.compile(rank="rank_0_0", tag=0)
+        _, fn, second = t.compile(rank="rank_1_0", tag=1)
+
+        assert t.fb.compiled == [0]
+        assert t.fb.replayed[-1] == "entry-from-rank-0"
+        assert fn() == "entry-from-rank-0"
+        assert os.path.samefile(second[1], first[1])
+
+    def test_load_refreshes_the_store_after_recompiling_a_stale_entry(
+        self, tmp_path, monkeypatch
+    ):
+        """load() recompiles a stale artifact and replaces vLLM's file; the
+        store entry, a link to the stale file, must follow it so the next
+        miss does not read the broken artifact and compile a second time."""
+        import torch
+        from vllm.config.utils import Range
+
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        t = self._setup(tmp_path, monkeypatch)
+        _, _, handle = t.compile(vllm_hash="hashA")
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
+        # Damage the shared file: both names now hold the stale artifact.
+        with open(handle[1], "wb") as f:
+            f.write(b"corrupt")
+
+        compiler = tpu_compiler.TpuCompilerAdaptor()
+        compiler.initialize_cache(cache_dir=os.path.dirname(handle[1]))
+        compiler.compile_factors(t.config())
+        graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        compiler.load(handle, graph, [torch.zeros(8, 4)], 0, Range(start=8, end=8))
+        assert t.fb.compiled == [0, 0]
+        assert os.path.samefile(t.store / entry, handle[1])
+
+        t.compile(vllm_hash="hashB")
+        assert t.fb.compiled == [0, 0]
+
+    def test_a_peer_replayed_bucket_is_linked_into_the_store(
+        self, tmp_path, monkeypatch
+    ):
+        """With peer replay on, a bucket replayed from another rank's artifact
+        also lands in the store, so a later vLLM cache dir replays it too."""
+        t = self._setup(tmp_path, monkeypatch, peer_replay="1")
+        # The owner saves its artifact with the graph fingerprint, as under
+        # peer replay; the store is still off.
+        _, _, peer = t.compile(rank="rank_1_0", cfg=t.config(store=False), tag=1)
+        assert not t.store.exists()
+
+        t.compile(rank="rank_0_0")
+        assert t.fb.compiled == [1]
+        (entry,) = [n for n in os.listdir(t.store) if not n.endswith(".fp")]
+        assert os.path.samefile(t.store / entry, peer[1])
+
+        t.compile(vllm_hash="hashB", rank="rank_0_0")
+        assert t.fb.compiled == [1]
+
+    def test_save_handle_uses_a_unique_temp_name(self, tmp_path, monkeypatch):
+        """Pods sharing a cache root can share a PID: two writers of one path
+        must not interleave into one temp file."""
+        import torch
+
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        temps = []
+        real_replace = os.replace
+
+        def replace(src, dst):
+            temps.append(os.path.basename(src))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", replace)
+        path = tmp_path / "artifact"
+        graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        for _ in range(2):
+            assert TpuCompilerAdaptor()._save_handle(
+                "k", str(path), "entry", graph, False, None
+            )
+
+        assert len(set(temps)) == 2
+        assert not any(f".{os.getpid()}.tmp" in name for name in temps)
+
+    def test_link_artifact_uses_a_unique_temp_name(self, tmp_path, monkeypatch):
+        """Two ranks with one PID (on two hosts sharing a cache root) must not
+        share a temp file: the copy fallback would write through a link."""
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        src = tmp_path / "src"
+        src.write_bytes(b"artifact")
+        temps = []
+        real_link = os.link
+
+        def link(a, b):
+            temps.append(b)
+            real_link(a, b)
+
+        monkeypatch.setattr(os, "link", link)
+        dst = tmp_path / "store" / "entry"
+        assert TpuCompilerAdaptor._link_artifact(str(src), str(dst))
+        dst.unlink()
+        assert TpuCompilerAdaptor._link_artifact(str(src), str(dst))
+
+        assert len(set(temps)) == 2
+        assert dst.read_bytes() == b"artifact"
+        assert os.listdir(dst.parent) == ["entry"]
+
+    def test_relinking_the_same_file_leaves_no_temp_file(self, tmp_path):
+        """rename(2) onto a link of the same file is a no-op that keeps both
+        names, so relinking must not leave its temp file behind."""
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        src = tmp_path / "src"
+        src.write_bytes(b"artifact")
+        dst = tmp_path / "store" / "entry"
+        for _ in range(3):
+            assert TpuCompilerAdaptor._link_artifact(str(src), str(dst))
+
+        assert os.path.samefile(src, dst)
+        assert os.listdir(dst.parent) == ["entry"]
+
 
 def test_deserialize_entry_does_not_copy_the_entry():
     """Replay rebuilds the runnable from the entry itself: a deepcopy would load
@@ -1589,3 +2364,137 @@ def test_compile_factors_carry_the_tpu_compilation_hash(monkeypatch):
     factors = tpu_compiler.TpuCompilerAdaptor().compile_factors(object())
 
     assert factors == {"tpu": "tpu-hash"}
+
+
+class TestModelDirectoryCacheKey:
+    """`register_compile_cache_key`, through `compute_tpu_compilation_hash`.
+
+    The autouse `_reset_compile_cache_key_registry` fixture (tests/conftest.py)
+    restores the registry and the computed-hash flag after each test.
+    """
+
+    @pytest.fixture
+    def tree(self, tmp_path, monkeypatch):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        root = tmp_path.resolve()
+        for rel in (
+            "vllm_torchtpu/compilation/tpu_compiler.py",
+            "vllm_torchtpu/models/foo/README.md",
+            "vllm_torchtpu/models/foo/model.py",
+            "vllm_torchtpu/models/foo/pool_layout.py",
+            "vllm_torchtpu/models/foo/layout/blocks.py",
+            "vllm_torchtpu/models/foo/experimental/kernels/k.py",
+            "vllm_torchtpu/models/foo/experimental/ops/op.py",
+        ):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# x\n")
+        # The source root (cache key paths are relative to it) comes from
+        # __file__.
+        monkeypatch.setattr(
+            tpu_compiler,
+            "__file__",
+            str(root / "vllm_torchtpu/compilation/tpu_compiler.py"),
+        )
+        monkeypatch.setattr(tpu_compiler, "_RUNTIME_CACHE_KEY_PATHS", ())
+        return root
+
+    @staticmethod
+    def _key(config=None):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        return tpu_compiler.compute_tpu_compilation_hash(
+            config or TestTpuCompilerCache._config()
+        )
+
+    def test_registered_paths_and_settings_change_the_key(self, tree, monkeypatch):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        unregistered = self._key()
+        # A new process: the registration hook runs before the first hash.
+        monkeypatch.setattr(tpu_compiler, "_COMPILE_HASH_COMPUTED", False)
+
+        def factors(vllm_config):
+            # Derived from the config, not from process state.
+            return {"MAMBA_BLOCK": vllm_config.cache_config.mamba_block_size}
+
+        tpu_compiler.register_compile_cache_key(
+            "foo",
+            paths=("vllm_torchtpu/models/foo/pool_layout.py",),
+            env_factors=factors,
+        )
+        hashed = {
+            p.relative_to(tree).as_posix()
+            for p in tpu_compiler._iter_runtime_cache_key_files(tree)
+        }
+        assert "vllm_torchtpu/models/foo/pool_layout.py" in hashed
+        assert "vllm_torchtpu/models/foo/model.py" not in hashed
+
+        keys = [unregistered, self._key()]
+        (tree / "vllm_torchtpu/models/foo/pool_layout.py").write_text("# y\n")
+        keys.append(self._key())
+        config = TestTpuCompilerCache._config()
+        config.cache_config.mamba_block_size = 1024  # not in the base key
+        keys.append(self._key(config))
+        assert len(set(keys)) == len(keys)
+
+        # The hash is computed: a new owner would miss the keys in use.
+        with pytest.raises(RuntimeError, match="after the compile hash was computed"):
+            tpu_compiler.register_compile_cache_key("bar")
+        # Repeating the same registration stays harmless.
+        tpu_compiler.register_compile_cache_key(
+            "foo",
+            paths=("vllm_torchtpu/models/foo/pool_layout.py",),
+            env_factors=factors,
+        )
+
+    def test_conflicting_owner_and_bad_paths_raise(self, tree):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        def factors(vllm_config):
+            return {"FOO_FLAG": 1}
+
+        tpu_compiler.register_compile_cache_key("foo", env_factors=factors)
+        # Two directories that use one owner name: the second must not
+        # silently replace the first, also before the first hash.
+        # Only the paths differ, so the paths comparison alone must raise.
+        with pytest.raises(RuntimeError, match="already registered"):
+            tpu_compiler.register_compile_cache_key(
+                "foo",
+                paths=("vllm_torchtpu/models/foo/pool_layout.py",),
+                env_factors=factors,
+            )
+        with pytest.raises(RuntimeError, match="already registered"):
+            tpu_compiler.register_compile_cache_key(
+                "foo", env_factors=lambda vllm_config: {}
+            )
+        # Paths are relative to the directory holding `vllm_torchtpu`, so a
+        # repo-relative `src/...` path (or a typo) would hash nothing.
+        for bad in (
+            "src/vllm_torchtpu/models/foo/pool_layout.py",
+            "vllm_torchtpu/models/foo/missing.py",
+        ):
+            with pytest.raises(ValueError, match="not a file or directory"):
+                tpu_compiler.register_compile_cache_key("bar", paths=(bad,))
+        assert "bar" not in tpu_compiler._MODEL_CACHE_KEY_PATHS
+        # The conflicts left the first registration in place.
+        assert tpu_compiler._model_env_factors(TestTpuCompilerCache._config()) == {
+            "model:foo": {"FOO_FLAG": 1}
+        }
+
+    def test_registered_directory_without_settings(self, tree, monkeypatch):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        unregistered = self._key()
+        monkeypatch.setattr(tpu_compiler, "_COMPILE_HASH_COMPUTED", False)
+
+        # A directory (not a kernels/, ops/ or adapter/ one) and no settings.
+        tpu_compiler.register_compile_cache_key(
+            "foo", paths=("vllm_torchtpu/models/foo/layout",)
+        )
+        assert "foo" not in tpu_compiler._MODEL_ENV_FACTORS
+        registered = self._key()
+        (tree / "vllm_torchtpu/models/foo/layout/blocks.py").write_text("# y\n")
+        edited = self._key()
+        assert len({unregistered, registered, edited}) == 3
