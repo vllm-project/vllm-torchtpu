@@ -227,6 +227,7 @@ def compute_batched_seq_metadata(
     cp_size: int = 1,
     interleave_c: int = 1,
     branchless: bool = False,
+    causal_blocks: bool = False,
 ) -> MetadataRef:
     max_num_seqs = seq_lens.shape[0]
     max_seq_tiles = pl.cdiv(max_num_seqs, seq_batch_size)
@@ -385,7 +386,27 @@ def compute_batched_seq_metadata(
         # on one flat axis, so chunk m owns the max_seq_tiles segments starting at
         # m * max_seq_tiles, and everything below reads per segment exactly as it
         # used to read per sequence tile.
-        seg_num_bkv = jnp.tile(s_num_bkv, num_chunks)
+        if chunked and causal_blocks and seq_batch_size == 1:
+            # A segment's rows see keys only up to its last row's causal limit,
+            # the bound the top-k reads each row to (`_effective_row_lengths`),
+            # so a chunk before a sequence's last one skips the KV blocks past it.
+            tile_q_lens = cu_q_lens[tile_last_seq] - cu_q_lens[tile_first_seq]
+            last_pos = (
+                (valid_seq_lens - tile_q_lens)[None, :] + (hi - tile_tok_start) - 1
+            )
+            visible = jnp.minimum(
+                valid_seq_lens[None, :] // compression_ratio,
+                last_pos // compression_ratio + 1,
+            )
+            if cp_size > 1:
+                visible = cp_local_length(visible, cp_rank, cp_size, interleave_c)
+            seg_num_bkv = jnp.where(
+                is_valid_seq_tile[None, :] & (hi > lo),
+                jnp.maximum(1, pl.cdiv(visible, bkv_sz)),
+                s_num_bkv[None, :],
+            ).astype(jnp.int32).reshape(-1)
+        else:
+            seg_num_bkv = jnp.tile(s_num_bkv, num_chunks)
         seg_seq_tiles = jnp.tile(all_seq_tiles, num_chunks)
         seg_num_steps = num_bq.reshape(-1) * seg_num_bkv
         seg_start_step_id = jnp.cumulative_sum(seg_num_steps, include_initial=True)
@@ -463,13 +484,16 @@ def compute_metadata(
     cp_size: int = 1,
     interleave_c: int = 1,
     branchless: bool = False,
+    causal_blocks: bool = False,
 ) -> MetadataRef:
     """Unified metadata calculation for batch_tile_idx, bq_idx, and bkv_idx.
 
     Passing a tuple of `chunk_token_start` values builds one schedule holding
     every chunk back to back, with `num_steps[m]` steps for chunk `m`.
     `branchless` builds it without the empty-pass `lax.cond` (same arrays), so
-    identical calls in one program can be CSE'd into one.
+    identical calls in one program can be CSE'd into one. `causal_blocks`
+    gives each (chunk, sequence) segment of a chunked single-sequence-tile
+    schedule only the KV blocks its last row can see.
     """
     return compute_batched_seq_metadata(
         seq_lens=seq_lens,
@@ -490,4 +514,5 @@ def compute_metadata(
         cp_size=cp_size,
         interleave_c=interleave_c,
         branchless=branchless,
+        causal_blocks=causal_blocks,
     )

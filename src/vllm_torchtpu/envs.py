@@ -262,6 +262,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_DECODE_RING: bool = False
     TPU_STREAMIDX_SHARED_META: bool = True
     TPU_STREAMIDX_CHUNK_TABLES: bool = False
+    TPU_STREAMIDX_CAUSAL_BLOCKS: bool = False
     TPU_SC_TOPK_DCP_MERGE_FLAT: bool = True
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
@@ -2422,6 +2423,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (max_num_seqs * pages_per_seq words) and every chunk's schedule as scalar
     # prefetch. Same scores bit for bit.
     "TPU_STREAMIDX_CHUNK_TABLES": env_bool("TPU_STREAMIDX_CHUNK_TABLES", default=False),
+    # Chunked StreamIndex scoring: each (chunk, sequence) segment scores only
+    # the KV blocks its last row can see; a chunk before a sequence's last one
+    # skips the blocks past its causal limit. The SparseCore top-k reads every
+    # row only up to that limit, so the same indices and scores.
+    "TPU_STREAMIDX_CAUSAL_BLOCKS": env_bool(
+        "TPU_STREAMIDX_CAUSAL_BLOCKS", default=False
+    ),
     # KV pages per block of the StreamIndex top-k MIXED (multi-token) pass for
     # every bucket that does not take the small-bucket sizes (with
     # TPU_STREAMIDX_SMALL_BUCKET_BQ set, buckets above

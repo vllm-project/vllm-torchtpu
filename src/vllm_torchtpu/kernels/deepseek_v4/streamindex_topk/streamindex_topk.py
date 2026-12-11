@@ -1593,6 +1593,7 @@ def _effective_row_lengths(
         "decode_ring",
         "shared_meta",
         "chunk_tables",
+        "causal_blocks",
         "dcp_axis_name",
         "overlap_fn",
     ),
@@ -1631,6 +1632,7 @@ def streamindex_topk(
     decode_ring: int = 0,
     shared_meta: bool = False,
     chunk_tables: bool = False,
+    causal_blocks: bool = False,
     dcp_axis_name: str | None = None,
     overlap_fn=None,
     overlap_args: tuple = (),
@@ -1739,6 +1741,11 @@ def streamindex_topk(
         scoring call copies only its own rows of the page table and schedule
         into SMEM (`chunk_tables_kernel`) instead of taking both whole as
         scalar prefetch. Same scores bit for bit.
+      causal_blocks: with `chunk_tokens`, each (chunk, sequence) segment of a
+        single-sequence-tile pass scores only the KV blocks its last row can
+        see, instead of every block of the sequence: a chunk before the
+        sequence's last skips the blocks past its causal limit. The top-k
+        reads each row only up to that limit, so the same indices and scores.
       dcp_axis_name: with `cp_size > 1`, inside a `shard_map` over this axis:
         each chunk's top-k is the exact top-k over every rank's shard
         (`sparsecore_topk_dcp`, which sums the radix histograms over the
@@ -2166,6 +2173,7 @@ def streamindex_topk(
             cp_size=cp_size,
             interleave_c=interleave_c,
             branchless=shared_meta and spec["case"] == MlaCase.MIXED,
+            causal_blocks=causal_blocks,
         )
 
     def _scores_for_chunk(

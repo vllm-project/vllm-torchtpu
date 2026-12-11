@@ -1752,27 +1752,42 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
 
 # fmt: off
 @pytest.mark.parametrize(
-    "T_list,S_list,cp_size,cp_rank,chunk",
+    "flags",
+    [
+        pytest.param(dict(chunk_tables=True), id="chunk_tables"),
+        pytest.param(dict(causal_blocks=True), id="causal_blocks"),
+        pytest.param(dict(chunk_tables=True, causal_blocks=True), id="both"),
+    ],
+)
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank,bkv_p,chunk",
     [
         # Prefill at the served block sizes: requests cut by chunks, 16-page
         # KV blocks past a sequence's last page.
-        pytest.param((300, 600, 124), (9001, 7000, 3021), 1, 0, 256, id="prefill"),
+        pytest.param((300, 600, 124), (9001, 7000, 3021), 1, 0, 16, 256, id="prefill"),
+        # Block boundaries (4096 keys) inside requests: early chunks see fewer
+        # blocks than the sequence holds.
+        pytest.param((300, 600, 124), (8300, 4500, 3021), 1, 0, 16, 64,
+                     id="causal_cuts"),
         # Four sequences in every chunk, short and long.
-        pytest.param((16,) * 16, tuple(260 + 613 * i for i in range(16)), 1, 0, 64,
-                     id="many_seqs_per_chunk"),
+        pytest.param((16,) * 16, tuple(260 + 613 * i for i in range(16)), 1, 0, 16,
+                     64, id="many_seqs_per_chunk"),
         # q_len-1 rows: the DECODE remainder pass is chunked too.
-        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 64,
+        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 16, 64,
                      id="decode_rows"),
-        pytest.param((4, 4, 120), (8 * 1200 + 3, 9, 8 * 1100), 8, 3, 32,
+        pytest.param((4, 4, 120), (8 * 1200 + 3, 9, 8 * 1100), 8, 3, 2, 32,
                      id="dcp8_rank3"),
     ],
 )
 # fmt: on
-def test_chunk_tables_is_bitwise(T_list, S_list, cp_size, cp_rank, chunk):
+def test_chunk_tables_and_causal_blocks_are_bitwise(
+    T_list, S_list, cp_size, cp_rank, bkv_p, chunk, flags
+):
     """TPU_STREAMIDX_CHUNK_TABLES (per-chunk page table and schedule rows
-    copied into SMEM in the kernel) is exact.
+    copied into SMEM in the kernel) and TPU_STREAMIDX_CAUSAL_BLOCKS (segments
+    score only the KV blocks their last row sees) are exact.
 
-    Indices and scores bitwise against the same call with the flag off. The
+    Indices and scores bitwise against the same call with the flags off. The
     lowered programs must differ, or the comparison is vacuous.
     """
     B = len(T_list)
@@ -1782,7 +1797,7 @@ def test_chunk_tables_is_bitwise(T_list, S_list, cp_size, cp_rank, chunk):
         T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
     )
     kwargs = _chunk_call_kwargs(
-        inputs, T_list, S_list, 2048, 1, (1, 128, 256), (8, 2, 16), _SAL, chunk,
+        inputs, T_list, S_list, 2048, 1, (1, 128, 256), (8, 2, bkv_p), _SAL, chunk,
         return_scores=True,
     )
     kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
@@ -1792,18 +1807,18 @@ def test_chunk_tables_is_bitwise(T_list, S_list, cp_size, cp_rank, chunk):
     if cp_size > 1:
         kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
     off_hlo = streamindex_topk.lower(**kwargs).as_text()
-    on_hlo = streamindex_topk.lower(**kwargs, chunk_tables=True).as_text()
-    assert on_hlo != off_hlo, "chunk_tables built the same program"
+    on_hlo = streamindex_topk.lower(**kwargs, **flags).as_text()
+    assert on_hlo != off_hlo, f"{flags} built the same program"
 
     off_idx, off_scores = streamindex_topk(**kwargs)
-    on_idx, on_scores = streamindex_topk(**kwargs, chunk_tables=True)
+    on_idx, on_scores = streamindex_topk(**kwargs, **flags)
     n_tok = sum(T_list)
     assert (np.array(off_idx)[:n_tok] >= 0).any(), "vacuous: no index selected"
     np.testing.assert_array_equal(
-        np.array(on_idx), np.array(off_idx), err_msg="chunk_tables changed indices")
+        np.array(on_idx), np.array(off_idx), err_msg=f"{flags} changed indices")
     np.testing.assert_array_equal(
         np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
-        err_msg="chunk_tables changed scores")
+        err_msg=f"{flags} changed scores")
 
 
 # =====================================================================
