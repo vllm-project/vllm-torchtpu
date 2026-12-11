@@ -141,7 +141,11 @@ FALLBACK_SHAPES = [(6144, 2624), (1024, 6144)]
 def test_fallback_path_reads_the_original_weight(monkeypatch, k, n, m):
     """M > 16 stays on XLA and reads the original (unpadded) weight, so it is the
     incumbent's computation exactly, with or without a padded kernel copy. The
-    shapes are tuned, so only the row count keeps these calls off the kernel."""
+    shapes are tuned, so only the row count keeps these calls off the kernel.
+
+    The kernel copy here holds zero weights and unit scales, values that differ
+    from `(w, s)`. A fallback that read the kernel copy would return zeros, so the
+    compare with `ref` fails for it."""
     monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: True)
     rng = np.random.default_rng(0)
     x = jnp.asarray(rng.standard_normal((m, k), dtype=np.float32), jnp.bfloat16)
@@ -149,12 +153,12 @@ def test_fallback_path_reads_the_original_weight(monkeypatch, k, n, m):
     w = jnp.asarray(w, jnp.float8_e4m3fn)
     s = jnp.asarray(rng.random(n) + 0.5, jnp.float32)
     n_pad = fp8_skinny.padded_n(n)
-    wp = jnp.pad(w.astype(jnp.float32), ((0, 0), (0, n_pad - n)))
-    wp = wp.astype(jnp.float8_e4m3fn)
-    sp = jnp.pad(s, (0, n_pad - n), constant_values=1.0)
+    wp = jnp.zeros((k, n_pad), jnp.float8_e4m3fn)
+    sp = jnp.ones((n_pad,), jnp.float32)
     # Control: the kernel takes this weight at 16 rows but not at m rows.
     assert fp8_skinny.supports(x[:16], wp, sp) and not fp8_skinny.supports(x, wp, sp)
     ref = np.asarray(jax.jit(xla_quantized_matmul)(x, w, s), np.float32)
+    assert np.any(ref != 0)
     y1 = jax.jit(_fp8_linear_pallas_jax)(x, w, s, wp, sp)
     y0 = jax.jit(_fp8_linear_pallas_jax)(x, w, s)
     np.testing.assert_array_equal(np.asarray(y1, np.float32), ref)
@@ -262,11 +266,12 @@ def test_post_load_hook_selects_and_pads(monkeypatch, n_out, copy):
         assert torch.equal(p.view(torch.uint8), after[n].detach().view(torch.uint8))
 
 
-def test_reload_rebuilds_the_padded_copy(monkeypatch):
-    """A reload of an FP8-serialized checkpoint writes new bytes into the flipped
-    weight and runs the post-load hook again. The hook must rebuild the padded
-    kernel copy from the new bytes, or calls of at most 16 rows would read the old
-    weight."""
+def _serialized_fp8_layer(monkeypatch, g):
+    """Builds a `ReplicatedLinear(32, 16)` with prefix "proj" on an FP8-serialized
+    per-channel config, selected by `TPU_FP8_LINEAR_PALLAS_SITES`, and loads a
+    random checkpoint weight `[16, 32]` with scale `[16, 1]` into it. The shape
+    `(32, padded_n(16))` is registered in `TUNED` for the test, so the layer gets
+    a padded kernel copy when the post-load hook runs."""
     monkeypatch.setattr(
         parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
     )
@@ -289,12 +294,21 @@ def test_reload_rebuilds_the_padded_copy(monkeypatch):
         disable_tp=True,
     )
     assert isinstance(layer.quant_method, fp8_mod.VllmFp8LinearMethodTPU)
-    g = torch.Generator().manual_seed(0)
     # Checkpoint layout: weight [n_out, n_in], scale [n_out, 1].
     layer.weight.data.copy_(
         (torch.randn(16, 32, generator=g) * 10).to(torch.float8_e4m3fn)
     )
     layer.weight_scale.data.copy_(torch.rand(16, 1, generator=g) + 0.5)
+    return layer
+
+
+def test_reload_rebuilds_the_padded_copy(monkeypatch):
+    """A reload of an FP8-serialized checkpoint writes new bytes into the flipped
+    weight and runs the post-load hook again. The hook must rebuild the padded
+    kernel copy from the new bytes, or calls of at most 16 rows would read the old
+    weight."""
+    g = torch.Generator().manual_seed(0)
+    layer = _serialized_fp8_layer(monkeypatch, g)
     layer.quant_method.process_weights_after_loading(layer)
     assert getattr(layer, WEIGHT_FLIPPED_ATTR) and layer.weight.shape == (32, 16)
     assert getattr(layer, FP8_PALLAS_N_ATTR) == 16
@@ -309,6 +323,67 @@ def test_reload_rebuilds_the_padded_copy(monkeypatch):
     assert raw.shape == (32, 128)
     assert torch.equal(raw[:, :16], new.view(torch.uint8))
     assert torch.all(raw[:, 16:] == 0)
+
+
+def test_selected_layer_with_w8a16_warns(monkeypatch):
+    """A selected layer with a W8A16 row limit above 0 still takes the kernel
+    path, and the load logs that W8A16 does not apply to it."""
+    warnings = []
+    monkeypatch.setattr(
+        fp8_mod.logger,
+        "warning_once",
+        lambda msg, *a, **kw: warnings.append(msg % a),
+    )
+    layer = _serialized_fp8_layer(monkeypatch, torch.Generator().manual_seed(1))
+    layer.quant_method.w8a16_max_rows = 8
+    layer.quant_method.process_weights_after_loading(layer)
+    assert getattr(layer, FP8_PALLAS_N_ATTR) == 16
+    w8a16 = [w for w in warnings if "W8A16" in w]
+    assert len(w8a16) == 1 and "here 8" in w8a16[0]
+
+
+# A layer of n_in=1024, n_out=6144 (a TUNED shape), as (weight, scale) pairs the
+# kernel cannot take, with the part of the refusal reason each one gives.
+REFUSED_WEIGHTS = {
+    "blockwise scale": (
+        torch.zeros(1024, 6144, dtype=torch.float8_e4m3fn),
+        torch.ones(1, 8, 1, 6144),
+        "not one value per output column",
+    ),
+    "per-tensor scale": (
+        torch.zeros(1024, 6144, dtype=torch.float8_e4m3fn),
+        torch.ones(1),
+        "not one value per output column",
+    ),
+    "e5m2 weight": (
+        torch.zeros(1024, 6144, dtype=torch.float8_e5m2),
+        torch.ones(6144),
+        "is not float8_e4m3fn",
+    ),
+    "int8 weight": (
+        torch.zeros(1024, 6144, dtype=torch.int8),
+        torch.ones(6144),
+        "is not float8_e4m3fn",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED_WEIGHTS))
+def test_refusal_reasons(monkeypatch, case):
+    """Each weight or scale the kernel cannot read is refused at load, on a TUNED
+    shape and a tuned TPU, so only the checked property causes the refusal."""
+    monkeypatch.setattr(fp8_skinny, "_on_tuned_generation", lambda: True)
+    weight, scale, reason_part = REFUSED_WEIGHTS[case]
+    reason = fp8_mod._fp8_linear_pallas_refusal(False, weight, scale, 1024, 6144)
+    assert reason is not None and reason_part in reason
+    # Control: the same shape with a per-channel E4M3 weight is accepted.
+    ok_weight = torch.zeros(1024, 6144, dtype=torch.float8_e4m3fn)
+    assert (
+        fp8_mod._fp8_linear_pallas_refusal(
+            False, ok_weight, torch.ones(6144), 1024, 6144
+        )
+        is None
+    )
 
 
 def test_refusal_keep_vllm_layout():
