@@ -143,9 +143,7 @@ def test_forward_tables_and_program_args_bind_the_fill_inputs_by_name():
     }
     spec = SimpleNamespace(operands=tuple(slots))
     ops = SimpleNamespace(bound=bound)
-    args = w0_step.program_args(
-        spec, streams=None, tables=got, host={}, weights={}, ops=ops
-    )
+    args = w0_step.program_args(spec, rows={}, tables=got, host={}, weights={}, ops=ops)
     assert [a is got.get(o.name, bound.get(o.name)) for o, a in zip(slots, args)] == [
         True
     ] * 6

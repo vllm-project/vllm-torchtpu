@@ -430,6 +430,13 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         valid = torch.arange(ids.shape[0], device=ids.device) < valid_tokens
         return torch.where(valid[:, None], ids, -1)
 
+    def local_lookup_ids(
+        self, inputs: PLEInputs, valid_tokens: torch.Tensor
+    ) -> torch.Tensor:
+        """The step's n-gram table rows, int32 [tokens, heads], -1 past
+        ``valid_tokens`` (the W0 program's ple_ids)."""
+        return self._lookup_ids(inputs, valid_tokens)
+
     def lookup_for_model(
         self, inputs: PLEInputs, valid_tokens: torch.Tensor
     ) -> torch.Tensor:
