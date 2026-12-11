@@ -53,7 +53,10 @@ request with context, and no debug hook that reads inside the forward
 (SEL_DUMP, MOE_ROUTE_DUMP, LAYER_DIGEST, DCP_MERGE_CHECK). The verification
 mode is not looked at, so real verification goes through. An eligible step
 runs in the 256-token, 64-request bucket (M-host's override); steps of 128
-rows or fewer keep their own bucket and run stock.
+rows or fewer keep their own bucket and run stock. The engine may hold more
+requests than the program's slots (max_num_seqs above 64): a step of more
+live requests than the slots keeps its own bucket and runs stock, or runs a
+128-slot program in the 512-row bucket where one is set (``DualW0``).
 
 Modes:
 
@@ -2096,10 +2099,22 @@ class W0:
             why.append("VLLM_TPU_W0_STANDIN is set too")
         if spec is None or spec.method != "mtp" or spec.num_speculative_tokens != _K:
             why.append(f"speculative config {spec!r}: needs MTP with K={_K}")
-        if int(runner.max_num_reqs) != _MAX_REQS:
-            why.append(f"max_num_reqs {runner.max_num_reqs} != {_MAX_REQS}")
-        if int(runner.max_num_tokens) != _MAX_TOKENS:
-            why.append(f"max_num_tokens {runner.max_num_tokens} != {_MAX_TOKENS}")
+        # The engine may hold more requests than the program's slots: a step
+        # of more live requests than the slots is stock's (``classify``), in
+        # its own bucket.
+        slots, rows = self._slots(runner), self._rows(runner)
+        if int(runner.max_num_reqs) < slots:
+            why.append(
+                f"max_num_reqs {runner.max_num_reqs} < the program's {slots} "
+                "request slots"
+            )
+        if rows != int(runner.max_num_tokens) and rows not in [
+            int(t) for t in runner.num_tokens_paddings
+        ]:
+            why.append(
+                f"no {rows}-token bucket for the program's steps in "
+                f"{list(runner.num_tokens_paddings)}"
+            )
         if runner._dp_lockstep_enabled():
             why.append("DP lockstep (the token bucket hook is the DP bucket)")
         if runner.parallel_config.pipeline_parallel_size != 1:
@@ -2360,6 +2375,7 @@ class W0:
         self.watch.fin_live = program.fin_live
         self.watch.timeout_lane = program.timeout_lane
         self.watch.marker = program.marker
+        self.watch.meta_rows = int(binding.rows)
         self.watch.fill_over = program.fill_over
         self.watch.span_clamp = getattr(program, "span_clamp", None)
         self.capacity_check = program.capacity
@@ -4282,7 +4298,11 @@ class W0:
                 names = [n for n, b in self.fill_over[1].items() if word & int(b)]
                 cls, why = "fill_over", f"fill-over word {word} {names}"
             elif dead := w0_check.meta_not_live(
-                words, w.marker is None and not invalid, w.marker, bounds=not invalid
+                words,
+                w.marker is None and not invalid,
+                w.marker,
+                bounds=not invalid,
+                rows=w.meta_rows,
             ):
                 cls, why = "meta", f"meta not live: {dead}"
             elif not invalid and row[S_FIN]:
@@ -4333,7 +4353,8 @@ class W0:
         if cls == "meta":
             if w.marker is not None:
                 return w.marker[0], w.marker[1] + 1
-            return w0_check.META_ENTRIES, w0_check.SLOTS_CAP + 1
+            entries_hi = w0_check.meta_live_bounds(w.meta_rows)[0][1]
+            return w0_check.META_ENTRIES, entries_hi + 1
         if cls == "fill_over" and self.fill_over is not None:
             return self.fill_over[0], int(min(self.fill_over[1].values()))
         lanes = {
@@ -6176,7 +6197,7 @@ class W0:
 
 class DualW0:
     """Several programs in one process (``VLLM_TPU_W0_PROGRAM_<slots>`` set for
-    8, 16 or 32 slots beside the 64-slot ``VLLM_TPU_W0_PROGRAM``): each serves
+    8, 16, 32 or 128 slots beside the 64-slot ``VLLM_TPU_W0_PROGRAM``): each serves
     the live counts of its band (core/w0_core.py ``programs_of``: a live count
     goes to the smallest program that holds it) in its own token bucket (slots
     x 4 rows). Each is a W0 of its own (model tags, operands, shadow programs,
@@ -6194,13 +6215,13 @@ class DualW0:
     decides_steps = True
 
     def __init__(self, runner: Any) -> None:
-        from vllm_torchtpu.core.w0_core import band_of, small_programs
+        from vllm_torchtpu.core.w0_core import band_of, large_programs, small_programs
 
         def band(slots):
             return lambda: band_of(slots)
 
-        small = [
-            W0(
+        def other(s, f):
+            return W0(
                 runner,
                 slots=s,
                 program_file=f,
@@ -6208,12 +6229,15 @@ class DualW0:
                 min_live=band(s),
                 label=f"{s}-slot",
             )
-            for s, f in sorted(small_programs().items())
-        ]
-        self.big = W0(runner, slots=_MAX_REQS, min_live=band(_MAX_REQS), label="64-slot")
+
+        small = [other(s, f) for s, f in sorted(small_programs().items())]
+        large = [other(s, f) for s, f in sorted(large_programs().items())]
+        self.big = W0(
+            runner, slots=_MAX_REQS, min_live=band(_MAX_REQS), label="64-slot"
+        )
         # The smallest program (its floor starts the bands).
-        self.small = small[0]
-        self.programs = (*small, self.big)
+        self.small = (small or [self.big])[0]
+        self.programs = (*small, self.big, *large)
         self.cur: W0 | None = None
         self.capacity_sent = False
         self.warm = False
@@ -6439,8 +6463,8 @@ def maybe_create(runner: Any) -> W0 | DualW0 | None:
         return None
     if mode == "off":
         return None
-    from vllm_torchtpu.core.w0_core import small_programs
+    from vllm_torchtpu.core.w0_core import large_programs, small_programs
 
-    if small_programs():
+    if small_programs() or large_programs():
         return DualW0(runner)
-    return W0(runner)
+    return W0(runner, slots=_MAX_REQS)

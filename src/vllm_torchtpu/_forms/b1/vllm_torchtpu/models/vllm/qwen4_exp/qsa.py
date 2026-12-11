@@ -73,20 +73,30 @@ def _log_row_shard_bind(tp_rank: int, tp_size: int, dcp: int, min_rows: int) -> 
 
 
 def compressed_row_shard_applies(
-    tokens: int, slots: int, shards: int, max_query_len: int, min_rows: int = 0
+    tokens: int,
+    slots: int,
+    shards: int,
+    max_query_len: int,
+    min_rows: int = 0,
+    budget: int = 0,
 ) -> bool:
     """q38 BLSTACK-IDX: whether a graph of ``tokens`` rows over ``slots``
     request slots takes the row-sharded owned-group indexer
     (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): decode / verify-shaped (at most
     ``max_query_len`` rows per slot, the decode indexer's own routing in
     ``select_blocks``), ``tokens`` divisible by the ``shards`` (TP / DCP), and
-    at least ``min_rows`` (0 = no gate). Static per graph."""
-    return (
-        shards > 1
-        and tokens % shards == 0
-        and tokens <= slots * max_query_len
-        and tokens >= min_rows
+    at least ``min_rows`` (0 = no gate). Static per graph.
+
+    ``budget``: the engine's token budget (max_num_batched_tokens, 0 =
+    unknown). Where it is at most ``slots`` x ``max_query_len`` every graph is
+    decode-shaped and the token count is not compared: the inclusive bound
+    ``tokens <= budget`` next to a ``tokens >= budget`` gate elsewhere in the
+    model pins the trace at the budget (compilation/shape_variants.py; a 512
+    budget at 128 slots against the fused HC mix's ``tokens < 512``)."""
+    decode_shaped = (0 < budget <= slots * max_query_len) or (
+        tokens <= slots * max_query_len
     )
+    return shards > 1 and tokens % shards == 0 and decode_shaped and tokens >= min_rows
 
 
 @dataclass(frozen=True)
@@ -340,6 +350,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         pooled: bool = False,
         max_query_len: int = 1,
         max_num_seqs: int = 0,
+        max_num_batched_tokens: int = 0,
     ):
         super().__init__()
         if not 0 <= tp_rank < tp_size:
@@ -349,6 +360,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         # Tokens a decoding request carries per step (num_speculative_tokens
         # + 1): the pooled op routes steps within it to the decode kernels.
         self.max_query_len = max_query_len
+        # The engine's token budget: no graph holds more tokens (0 = unknown).
+        self.max_num_batched_tokens = int(max_num_batched_tokens)
         self.fp8_kv = cache_dtype in ("fp8", "fp8_e4m3")
         self.cache_dtype = cache_dtype
         self.config = config
@@ -1307,6 +1320,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.tp_size // self.main_kv_dcp,
             self.max_query_len,
             int(getattr(self, "row_shard_min_rows", 0)),
+            self.max_num_batched_tokens,
         )
 
     def select_for_kernel(self, hidden, positions, metadata: QSAMetadata):
