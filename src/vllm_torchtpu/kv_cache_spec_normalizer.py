@@ -208,7 +208,7 @@ def _subpage_packing_blocker(
         else vllm_config.cache_config.get_resolved_kv_cache_layout()
     )
     if resolved_layout != VllmKVCacheLayout.LBNHC:
-        return f"the {resolved_layout.value} KV cache layout"
+        return f"the {resolved_layout.name} KV cache layout"
     return None
 
 

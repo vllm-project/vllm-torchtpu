@@ -1273,6 +1273,35 @@ class TestTpuPlatform:
         )
         assert tpu_platform._subpage_packing_beats_seq_along_lane(config) is False
 
+    def test_subpage_packing_blocker_names_the_layout(self, monkeypatch):
+        """The log names the layout, not the enum's dimension order."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+        from vllm_torchtpu.kv_cache_spec_normalizer import _subpage_packing_blocker
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.setattr(
+            PallasBatchedRPAAttentionBackend,
+            "supports_subpage_packing",
+            classmethod(lambda cls: True),
+        )
+        config = self._spec_layout_config(
+            no_spec=True,
+            cache_dtype="fp8",
+            head_sizes=(128, 512),
+            layer_kv_heads=(1, 1),
+        )
+        assert (
+            _subpage_packing_blocker(
+                config, PallasBatchedRPAAttentionBackend, layout=VllmKVCacheLayout.LBHNC
+            )
+            == "the LBHNC KV cache layout"
+        )
+
     @pytest.mark.parametrize("subpage_packing", [True, False])
     @pytest.mark.parametrize("gate", ["open", "hma_disabled", "unified_pool"])
     @pytest.mark.parametrize(
