@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
     TPU_MINIMAX_M3_AR_NORM_MIN_ROWS: int = 128
     TPU_MINIMAX_M3_AR_NORM_MAX_ROWS: int = 512
+    TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = "qkv_proj@97-448;o_proj@97-448"
@@ -1057,10 +1058,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # run each decoder layer's residual add + RMSNorm in that kernel's
     # epilogue (models/minimax_m3/ar_norm.py): the add runs per column chunk
     # under the all-gather. Other steps keep the same math in XLA after the
-    # same all-reduce. Not armed when TPU_MINIMAX_M3_FUSED_RESIDUAL_AR or
-    # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS is.
+    # same all-reduce. Not armed with TPU_MINIMAX_M3_FUSED_RESIDUAL_AR,
+    # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS, TPU_MINIMAX_M3_FP8_CAST_NORM, or a
+    # decode MoE kernel that reduces its own output (fused_moe_decode,
+    # moe_tp_decode).
     "TPU_MINIMAX_M3_AR_NORM_MIN_ROWS": env_int("TPU_MINIMAX_M3_AR_NORM_MIN_ROWS", 128),
     "TPU_MINIMAX_M3_AR_NORM_MAX_ROWS": env_int("TPU_MINIMAX_M3_AR_NORM_MAX_ROWS", 512),
+    # Those epilogue calls state their duration to XLA
+    # (`tp_all_reduce.cost_estimate`), so it can schedule weight prefetches
+    # under them.
+    "TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE": env_bool(
+        "TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE", default=False
+    ),
     # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
     # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
     # and weight fit a 32 MiB VMEM limit (the TP8 weight is 9 MiB). XLA then

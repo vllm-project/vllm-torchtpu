@@ -31,7 +31,10 @@ epilogue where the armed op reduces those rows with the int8 RH kernel and
 they are within the armed rows, else the armed op's own reduction and the
 same math in XLA, so every bucket traces the same graph. Armed layers stop
 reducing o_proj and the FFN (the model owns those reductions, as in a
-sequence-parallel trace).
+sequence-parallel trace), so on every other step, of any size, the FFN
+returns its partial sum and the op reduces it (paths that read
+skip_final_all_reduce, such as `MiniMaxM3MoE._shared_in_combine` on steps of
+TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS rows, then see an armed layer).
 """
 
 import faulthandler
@@ -84,6 +87,7 @@ def kernel_args(armed, rows: int, hidden: int, lo: int, hi: int) -> dict | None:
 
 def _op_bodies(armed, hidden: int, eps: float, lo: int, hi: int):
     reduce = pallas_all_reduce.reduce_body(armed)
+    estimate = envs.TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE
 
     def add(y, residual):
         return (y.astype(F32) + residual.astype(F32)).astype(BF16)
@@ -95,14 +99,18 @@ def _op_bodies(armed, hidden: int, eps: float, lo: int, hi: int):
     def body_stats(x, residual, rank):
         args = kernel_args(armed, x.shape[0], hidden, lo, hi)
         if args is not None:
-            return rh.all_reduce_add_stats(x, residual, rank, eps=eps, **args)
+            return rh.all_reduce_add_stats(
+                x, residual, rank, eps=eps, estimate=estimate, **args
+            )
         r = add(reduce(x, rank), residual)
         return r, inv_rms(r)
 
     def body_norm(x, residual, weight, rank):
         args = kernel_args(armed, x.shape[0], hidden, lo, hi)
         if args is not None:
-            return rh.all_reduce_add_norm(x, residual, weight, rank, eps=eps, **args)
+            return rh.all_reduce_add_norm(
+                x, residual, weight, rank, eps=eps, estimate=estimate, **args
+            )
         r = add(reduce(x, rank), residual)
         normed = r.astype(F32) * inv_rms(r)[:, None] * weight.astype(F32)
         return normed.astype(BF16), r
@@ -305,4 +313,3 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         hi,
     )
     return len(layers)
-
