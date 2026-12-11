@@ -501,6 +501,7 @@ if TYPE_CHECKING:
     VLLM_TPU_HOST_COPY_CHECK: bool = False
     VLLM_TPU_HOST_PHASES: int = 0
     VLLM_TPU_AOT_TIMING: bool = False
+    VLLM_TPU_DIRECT_DISPATCH: str = ""
     VLLM_TPU_ENVS_FREEZE: bool = False
     VLLM_TPU_HOST_LEAN: bool = False
     VLLM_TPU_DECHOST_SPIN_US: int = 0
@@ -3435,6 +3436,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the step thread (AOT runtime wrapper and its input-mutation epilogue) by
     # host phase and call site every N steps (runner/aot_timing.py).
     "VLLM_TPU_AOT_TIMING": env_bool("VLLM_TPU_AOT_TIMING", default=False),
+    # "1": steady-state calls of the step's torch.compile'd helpers check each
+    # dynamo cache entry's guards themselves and run its compiled bytecode
+    # directly, skipping dynamo's frame entry; "check" also counts calls where
+    # more than one entry's guards pass (runner/direct_dispatch.py).
+    "VLLM_TPU_DIRECT_DISPATCH": env_str("VLLM_TPU_DIRECT_DISPATCH", ""),
     # Each knob's value is read once when the worker finishes its warm-up (and
     # when the engine core finishes __init__) and kept as a module attribute, so
     # a read in the serving loop is an attribute lookup instead of an
