@@ -489,6 +489,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: str = "all"
     TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_DEBUG_STEPS: int = 0
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -3532,6 +3533,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # form (the fused stage picks them from the scores in-call). Same picks.
     "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS", default=False
+    ),
+    # Debug: log the layout of the first N steps of <= 64 tokens (rows per
+    # request, request_distribution, seq_lens) from the runner. 0 = off.
+    "TPU_MINIMAX_M3_MK_BACKBONE_DEBUG_STEPS": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_DEBUG_STEPS", "0")
     ),
     # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
     # weights and q/k tables are stacked into one tensor per shape, read by row

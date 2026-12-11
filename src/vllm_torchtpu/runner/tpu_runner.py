@@ -3872,6 +3872,8 @@ class TPUModelRunner(GPUModelRunner):
             self._request_distribution_cpu[0] = chunk_num_decode
             self._request_distribution_cpu[1] = chunk_static_verify_end
             self._request_distribution_cpu[2] = num_reqs
+        if envs.TPU_MINIMAX_M3_MK_BACKBONE_DEBUG_STEPS:
+            self._mk_debug_step(num_reqs)
 
         if (
             can_cache_decode_metadata
@@ -4066,6 +4068,27 @@ class TPUModelRunner(GPUModelRunner):
             for _, release_cb in self._fenced_h2d_sources:
                 release_cb()
             self._fenced_h2d_sources.clear()
+
+    def _mk_debug_step(self, num_reqs: int) -> None:
+        """TPU_MINIMAX_M3_MK_BACKBONE_DEBUG_STEPS: log the first N small
+        steps' layout (rows per request, request_distribution, seq_lens,
+        block-table row 0 of each request) on host, for the MKB A/B."""
+        n = getattr(self, "_mk_debug_n", 0)
+        qsl = self.query_start_loc_np[: num_reqs + 1]
+        total = int(qsl[-1])
+        if total > 64 or n >= envs.TPU_MINIMAX_M3_MK_BACKBONE_DEBUG_STEPS:
+            return
+        self._mk_debug_n = n + 1
+        rows = np.diff(qsl).tolist()
+        bt = self.input_batch.block_table[0].get_cpu_tensor() if hasattr(
+            self.input_batch, "block_table") else None
+        bt0 = bt[:num_reqs, 0].tolist() if bt is not None else None
+        logger.warning(
+            "MKDBG step=%d tokens=%d rows=%s dist=%s seq_lens=%s bt0=%s qsl_pad=%d",
+            n, total, rows, self._request_distribution_cpu.tolist(),
+            self.seq_lens_np[: num_reqs + 1].tolist(), bt0,
+            int(self.query_start_loc_np[num_reqs + 1]) if num_reqs + 1 < len(self.query_start_loc_np) else -1,
+        )
 
     def _upload_request_distribution(self) -> torch.Tensor:
         """The device copy of `_request_distribution_cpu`; TPU_HOST_PREP_REUSE
