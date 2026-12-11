@@ -154,6 +154,81 @@ def test_tensor_parallel_gate_is_checked_at_the_first_sliced_bucket(
     v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
 
 
+def _gap_layer(ep=8, sequence_parallel=True, pcp=1):
+    return SimpleNamespace(
+        moe_config=SimpleNamespace(
+            ep_size=ep,
+            is_sequence_parallel=sequence_parallel,
+            moe_parallel_config=SimpleNamespace(pcp_size=pcp),
+        )
+    )
+
+
+@pytest.fixture
+def v3_requested(monkeypatch):
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_KERNEL_IMPL", "v3")
+    monkeypatch.setattr(sequence_parallel, "enabled", lambda: True)
+
+
+@pytest.mark.parametrize(
+    "layout,threshold",
+    [
+        ((8, 1), 0),
+        ((1, 8), 0),
+        ((1, 8), 263),
+        ((1, 8), 264),
+        ((4, 2), 63),
+        ((4, 2), 64),
+    ],
+)
+@pytest.mark.parametrize("cap", [448, 503, 504])
+def test_the_gap_check_refuses_exactly_what_the_load_check_refuses(
+    groups, monkeypatch, v3_requested, layout, threshold, cap
+):
+    """lowtok_cap_gap, which the few-token prebuild asks before arming, names
+    a rule exactly when check_kernel_threshold, at v3's weight load, would
+    raise for that cap: DP8 x TP1 needs 8 x 63 rows, TP8 a threshold of 8 x 33
+    and DP4 x TP2 one of 2 x 32."""
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", threshold)
+    groups(*layout)
+    tp = layout[1]
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: tp)
+    gap = v3.lowtok_cap_gap(_gap_layer(), cap)
+    try:
+        v3.check_kernel_threshold(ep=8, tp=tp, lowtok_cap=cap)
+    except ValueError as e:
+        assert gap is not None and f"({gap})" in str(e)
+    else:
+        assert gap is None
+
+
+@pytest.mark.parametrize(
+    "case", ["no_fused_ep", "impl_v2", "pcp", "tp_without_sequence_parallel"]
+)
+def test_no_gap_where_v3_would_not_take_the_layer(
+    groups, monkeypatch, v3_requested, case
+):
+    """At DP8 x TP1 a 448-row cap does not meet v3's gate, but where v3 would
+    not arm (the checks prebuild_fused_moe_ep makes before its threshold
+    check) there is nothing to meet."""
+    groups(8, 1)
+    tp = 1
+    layer = _gap_layer()
+    if case == "no_fused_ep":
+        monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+    elif case == "impl_v2":
+        monkeypatch.setattr(envs, "MOE_FUSED_EP_KERNEL_IMPL", "v2")
+    elif case == "pcp":
+        layer = _gap_layer(pcp=2)
+    else:
+        groups(1, 8)
+        tp = 8
+        layer = _gap_layer(sequence_parallel=False)
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: tp)
+    assert v3.lowtok_cap_gap(layer, 448) is None
+
+
 def _layer(slots, primaries=None, hidden=128, inter=256):
     layer = SimpleNamespace(
         w13_weight=torch.zeros(slots, hidden, 2 * inter, dtype=torch.float8_e4m3fn),

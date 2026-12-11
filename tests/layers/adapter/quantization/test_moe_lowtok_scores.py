@@ -54,7 +54,8 @@ def make_layer(experts=64, hidden=512, inter=256, use_ep=True):
             experts_per_token=10,
             ep_size=8,
             in_dtype=torch.bfloat16,
-            moe_parallel_config=SimpleNamespace(use_ep=use_ep),
+            is_sequence_parallel=False,
+            moe_parallel_config=SimpleNamespace(use_ep=use_ep, pcp_size=1),
         ),
         w13_weight=meta(experts, hidden, 2 * inter),
         w2_weight=meta(experts, inter, hidden),
@@ -136,6 +137,33 @@ def test_plain_softmax_router_moves_into_the_kernel(enabled):
     grouped fallback gets no bound (expert_placement.primary_experts)."""
     assert scores.prebuild(method(), make_layer(), "silu") is enabled
     scores._build_op.assert_called_once_with(10, None)
+
+
+def test_v3_at_dp8_tp1_keeps_the_kernel_off_with_one_warning(enabled, monkeypatch):
+    """Under MOE_FUSED_EP_KERNEL_IMPL=v3 at DP8 x TP1 the 448-row cap does not
+    reach v3's gate across the node (8 x 63 rows), so the kernel stays off on
+    every layer with one warning, and v3's check at weight load then sees no
+    cap instead of raising."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+
+    monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v3")
+    monkeypatch.setattr(fused_moe_ep_v3, "_tensor_parallel_size", lambda: 1)
+    warning_once = Mock()
+    monkeypatch.setattr(scores.logger, "warning_once", warning_once)
+    for _ in range(2):
+        assert scores.prebuild(method(), make_layer(), "silu") is None
+    assert scores.armed_max_tokens() == 0
+    scores.set_lowtok_max_tokens.assert_not_called()
+    assert scores._LAYERS == []
+    first, second = warning_once.call_args_list
+    assert first == second
+    message = first.args[0] % first.args[1:]
+    assert "up to 448 rows across the node" in message
+    assert "(512 across the node)" in message
+    fused_moe_ep_v3.check_kernel_threshold(
+        ep=8, tp=1, lowtok_cap=scores.armed_max_tokens()
+    )
 
 
 @pytest.mark.parametrize(

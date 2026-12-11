@@ -504,13 +504,15 @@ def prebuild(
         return None
     from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
 
-    if fused_moe_ep_v3.sequence_parallel_threshold_unset(layer):
+    gap = fused_moe_ep_v3.lowtok_cap_gap(layer, cap)
+    if gap is not None:
+        # The few-token kernel is on by rule, so thresholds that do not meet
+        # fused EP v3's gate keep it off rather than fail the load.
         logger.warning_once(
-            "moe_lowtok: not armed. Fused EP v3 takes the sequence-parallel MoE "
-            "steps under tensor parallelism, and the sequence-parallel row "
-            "threshold is 0 until the model follows each step's form, so the "
-            "two kernels cannot meet (fused_moe_ep_v3.check_kernel_threshold). "
-            "The default MoE path serves the steps below the fused kernel's gate."
+            "moe_lowtok: not armed. Under MOE_FUSED_EP_KERNEL_IMPL=v3 the "
+            "thresholds leave steps between the two kernels (%s); the default "
+            "MoE path serves the steps below the fused kernel's gate.",
+            gap,
         )
         return None
     if _ARMED_MAX_TOKENS not in (0, cap):

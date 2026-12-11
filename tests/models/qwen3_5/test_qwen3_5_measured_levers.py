@@ -236,16 +236,22 @@ def test_validation_legs_take_the_levers_this_tree_gives_them(monkeypatch, path)
     monkeypatch.setattr(fused_moe_ep_v3, "_tensor_parallel_size", lambda: tp)
     assert tp > 1 and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"
     # In this tree the sequence-parallel row threshold is 0 on every layout, so
-    # fused EP v3 takes the decode legs' sequence-parallel steps from one row
-    # and the few-token kernel stays off (fused_moe_ep_v3.
-    # sequence_parallel_threshold_unset): the cap these legs get is 0.
+    # fused EP v3 takes the decode legs' sequence-parallel steps from one row,
+    # the two kernels cannot meet and the few-token kernel stays off
+    # (fused_moe_ep_v3.lowtok_cap_gap): the cap these legs get is 0.
     engine = _engine(SHAPE_397B)
     assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 0
     assert scores._LAYERS == []
-    # With a nonzero threshold, which the model sets once it follows each
-    # step's form, the same leg arms the kernel at 448 rows.
-    monkeypatch.setattr(sequence_parallel, "min_rows", lambda *args: 1)
+    # A threshold below the fused kernel's gate per rank keeps it off too:
+    # armed, fused EP v3's check would refuse the cap at weight load.
+    gate = fused_moe_ep_v3.step_min_tokens()
+    monkeypatch.setattr(sequence_parallel, "min_rows", lambda *args: gate * tp - 1)
+    assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 0
+    # Once every sequence-parallel step reaches the gate, which the model sets
+    # when it follows each step's form, the same leg arms the kernel at 448.
+    monkeypatch.setattr(sequence_parallel, "min_rows", lambda *args: gate * tp)
     assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 448
+    fused_moe_ep_v3.check_kernel_threshold(decode_ep, tp, scores.armed_max_tokens())
     # The prefill leg is PP8 x TP1, one expert-parallel rank: no expert
     # parallelism, so the kernel does not serve it.
     assert _expert_parallel_size(legs["prefill"]["serve_args"]) == 1

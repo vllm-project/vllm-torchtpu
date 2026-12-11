@@ -448,35 +448,19 @@ def sequence_parallel_rows_per_rank(tp: int) -> int:
     return _sp.min_rows() // tp
 
 
-def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
-    """Refuse thresholds that leave a gap between the few-token kernel and the
-    fused EP kernel. Without tensor parallelism the two meet at one row
-    count, so no step falls to the grouped-matmul path between them. Under
-    tensor parallelism the fused kernel takes only the sequence-parallel
-    steps, and a step between the few-token cap and the sequence-parallel
-    threshold takes the routed grouped-matmul path (the rule logged below
-    names that range); what must meet is the first sequence-parallel step's
-    share per rank and the fused kernel's gate. Row counts are per MoE call
-    across the node: the few-token cap is in those units already (a step's
-    rows replicated under tensor parallelism, an engine's rows gathered from
-    every engine under data parallelism). ``lowtok_cap`` is the few-token
-    kernel's row cap, 0 when that kernel is not armed; then the
-    grouped-matmul path is the kernel below the fused one by choice."""
-    if lowtok_cap <= 0:
-        return
-    cap = int(lowtok_cap)
+def _kernel_threshold_rule(ep: int, tp: int, cap: int) -> tuple[bool, str]:
+    """Whether the few-token kernel at ``cap`` rows meets this kernel's step
+    gate, and the rule that names both ranges. Row counts are per MoE call
+    across the node, the few-token cap's units."""
     gate = _step_min_tokens()
     if tp > 1:
         from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
+        # Under tensor parallelism this kernel takes only the sequence-parallel
+        # steps (at least `start` rows, split over `tp` ranks); a smaller step
+        # stays replicated and takes the few-token kernel up to `cap` rows and
+        # the routed grouped-matmul path above it.
         start = _sp.min_rows()
-        # Under tensor parallelism the fused kernel takes only the
-        # sequence-parallel steps. A step below `start` rows keeps its rows
-        # replicated and is served by the few-token kernel up to `cap` rows and
-        # by the routed grouped-matmul path between `cap` and `start`. A sliced
-        # step has at least `start` rows, split over `tp` ranks; the kernels
-        # meet when that share reaches the fused kernel's per-rank gate. With
-        # `start` at 0 every step is sliced and no few-token cap meets the gate.
         meets = gate <= sequence_parallel_rows_per_rank(tp)
         if cap * 2 >= start:
             rule = (
@@ -489,14 +473,24 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
                 f"in ({cap}, {start}), and sequence parallelism + fused EP "
                 f"from {start} rows ({gate} per rank)"
             )
-    else:
-        # an engine's rows below the gate are gathered from all ep engines
-        meets = cap >= ep * max(gate - 1, 0)
-        rule = (
-            f"the few-token kernel up to {cap} rows across the node, the "
-            f"fused EP kernel from {gate} rows per engine "
-            f"({ep * gate} across the node)"
-        )
+        return meets, rule
+    # An engine's rows below the gate are gathered from all ep engines.
+    meets = cap >= ep * max(gate - 1, 0)
+    rule = (
+        f"the few-token kernel up to {cap} rows across the node, the "
+        f"fused EP kernel from {gate} rows per engine "
+        f"({ep * gate} across the node)"
+    )
+    return meets, rule
+
+
+def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
+    """Refuse a few-token cap that leaves steps between the few-token kernel
+    and this one. ``lowtok_cap`` is 0 when the few-token kernel is not armed;
+    then the grouped-matmul path is the kernel below this one by choice."""
+    if lowtok_cap <= 0:
+        return
+    meets, rule = _kernel_threshold_rule(ep, tp, int(lowtok_cap))
     if not meets:
         raise ValueError(
             "The MoE kernel thresholds leave steps between the two kernels ("
@@ -507,26 +501,22 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
     logger.info_once("MoE kernels: %s.", rule)
 
 
-def sequence_parallel_threshold_unset(layer) -> bool:
-    """Whether this kernel would take ``layer``'s sequence-parallel steps under
-    tensor parallelism while the layout's sequence-parallel row threshold
-    (``sequence_parallel.min_rows``) is still 0.
-
-    The first sequence-parallel bucket is then one row, below every layout's
-    step gate, so the few-token kernel cannot meet this one there
-    (``check_kernel_threshold``) and must stay off; the threshold is 0 until
-    the model follows each step's form. The checks are the ones
-    ``prebuild_fused_moe_ep`` makes before it calls ``check_kernel_threshold``.
-    """
+def lowtok_cap_gap(layer, cap: int) -> str | None:
+    """The rule ``check_kernel_threshold`` would refuse for the few-token kernel
+    at ``cap`` rows and this kernel on ``layer``, or None: when they meet, or
+    when this kernel would not take the layer's steps (the checks
+    ``prebuild_fused_moe_ep`` makes before it calls the check)."""
     if not (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"):
-        return False
-    if _pcp_size(layer) > 1 or _tensor_parallel_size() <= 1:
-        return False
+        return None
+    if _pcp_size(layer) > 1:
+        return None
+    tp = _tensor_parallel_size()
     from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
-    return (
-        _sp.enabled() and layer.moe_config.is_sequence_parallel and _sp.min_rows() == 0
-    )
+    if tp > 1 and not (_sp.enabled() and layer.moe_config.is_sequence_parallel):
+        return None
+    meets, rule = _kernel_threshold_rule(int(layer.moe_config.ep_size), tp, cap)
+    return None if meets else rule
 
 
 def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) -> None:
