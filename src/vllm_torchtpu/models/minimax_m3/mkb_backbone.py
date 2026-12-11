@@ -183,6 +183,39 @@ def applies(model: Any, num_tokens: int) -> bool:
     return not msa_indexer.is_prefill_step(num_tokens, num_seqs, attn.decode_rows)
 
 
+_HOLDER: dict = {}
+_TALLY: dict = {"mkb": {}, "served": {}, "n": 0}
+TALLY_EVERY = 2000
+
+
+def plan_holder(model: Any) -> Any:
+    """The module carrying the MKB plan: ``model`` itself, or (the runner's top-level model) the inner submodule
+    arm() put it on (looked up once per model)."""
+    if PLAN_ATTR in model.__dict__:
+        return model
+    key = id(model)
+    if key not in _HOLDER:
+        mods = getattr(model, "modules", None)
+        _HOLDER[key] = next((m for m in mods() if PLAN_ATTR in m.__dict__), None) if callable(mods) else None
+    return _HOLDER[key]
+
+
+def tally(model: Any, num_tokens: int) -> None:
+    """Host-side step count by padded token count: MKB vs served (inside the step's forward context, as the
+    trace's applies()); one "[mkb] step tally" line every TALLY_EVERY steps."""
+    holder = plan_holder(model)
+    if holder is None or plan_of(holder) is None:
+        return
+    side = _TALLY["mkb" if applies(holder, num_tokens) else "served"]
+    side[num_tokens] = side.get(num_tokens, 0) + 1
+    _TALLY["n"] += 1
+    if _TALLY["n"] % TALLY_EVERY == 0:
+        m = sum(_TALLY["mkb"].values())
+        logger.warning("[mkb] step tally: MKB %d / %d steps (%.1f%%), MKB by T %s, served by T %s", m, _TALLY["n"],
+                       100.0 * m / _TALLY["n"], dict(sorted(_TALLY["mkb"].items())),
+                       dict(sorted(_TALLY["served"].items())))
+
+
 # ------------------------------------------------------------------------------------------------ env prerequisites
 def _on(env: Mapping[str, str], name: str) -> bool:
     return str(env.get(name, "")).strip().lower() in ("1", "true", "yes", "on")

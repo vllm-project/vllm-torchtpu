@@ -4845,6 +4845,10 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 self._stage_timing.stage("main_forward"),
             ):
+                if envs.TPU_MINIMAX_M3_MK_BACKBONE:
+                    from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+                    mkb_backbone.tally(self.model, num_tokens_padded)
                 if whole_step_prep is not None:
                     whole_step = self._whole_step_launch(input_ids, whole_step_prep)
                     if whole_step is None:

@@ -419,3 +419,20 @@ def test_dense_env_refusals():
     assert any("DENSE needs TPU_MINIMAX_M3_MK_BACKBONE_MODE=full" in b for b in bad), bad
     # the RH / qar items only matter with the dense flag on
     assert mb.env_refusals(dict(_DASH, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS="32")) == []
+
+
+def test_step_tally_finds_plan_on_inner_model(monkeypatch):
+    """The runner passes its top-level model; the plan sits on the inner MiniMaxM3Model (plan_holder)."""
+    import torch
+
+    inner = torch.nn.Module()
+    setattr(inner, mb.PLAN_ATTR, object())
+    outer = torch.nn.Module()
+    outer.model = inner
+    assert mb.plan_holder(outer) is inner and mb.plan_holder(inner) is inner
+    monkeypatch.setattr(mb, "plan_of", lambda m: object() if m is inner else None)
+    monkeypatch.setattr(mb, "applies", lambda m, t: m is inner and t <= 32)
+    mb._TALLY.update(mkb={}, served={}, n=0)
+    for t in (8, 16, 64):
+        mb.tally(outer, t)
+    assert mb._TALLY["mkb"] == {8: 1, 16: 1} and mb._TALLY["served"] == {64: 1} and mb._TALLY["n"] == 3
