@@ -556,9 +556,9 @@ def _normalize_delta_layers(
 def _resolve_delta_layers(
     job_name: str,
     delta_layers: Mapping[str, dict[str, Any]],
-    names: Sequence[str],
+    variables: Sequence[BoundVariable],
 ) -> dict[int, dict[str, Any]]:
-    """Map normalized ``delta_layers`` onto positions in ``names``.
+    """Map normalized ``delta_layers`` onto positions in ``variables``.
 
     Accepts either exact bound parameter names or canonical dotted keys
     matching ``_param_key(name)`` (as published by the trainer).
@@ -569,8 +569,10 @@ def _resolve_delta_layers(
 
     Raises:
         RuntimeError: If a delta-encoded weight is not among the bound ones,
-            matches multiple bound weights, or is specified twice.
+            matches multiple bound weights, is specified twice, or its
+            ``trainer_shards`` rank differs from the weight's rank.
     """
+    names = [v.name for v in variables]
     exact_index = {name: idx for idx, name in enumerate(names)}
     canonical_indices: dict[str, list[int]] = {}
     for idx, name in enumerate(names):
@@ -599,6 +601,14 @@ def _resolve_delta_layers(
             raise RuntimeError(
                 f"{job_name}: delta_layers specifies duplicate entries for "
                 f"bound weight {names[idx]!r}"
+            )
+        rank = len(variables[idx].global_shape)
+        if len(spec["trainer_shards"]) != rank:
+            raise RuntimeError(
+                f"{job_name}: delta_layers[{delta_name!r}]['trainer_shards']="
+                f"{spec['trainer_shards']} has rank {len(spec['trainer_shards'])}, "
+                f"but bound weight {names[idx]!r} has rank {rank} "
+                f"(global shape {variables[idx].global_shape})."
             )
         native[idx] = {
             "patch_capacity": spec["capacity"],
@@ -727,6 +737,34 @@ class RaidenWorkerSync:
     def delta_layers(self) -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in self._delta_layers.items()}
 
+    def resolve_delta_layers(
+        self, delta_layers: Mapping[str, Any] | None
+    ) -> dict[int, dict[str, Any]]:
+        """Validate ``delta_layers`` against the currently bound variables.
+
+        Raises ``ValueError`` on a malformed spec and ``RuntimeError`` when an
+        entry is unbound, ambiguous, duplicated, or of the wrong rank, without
+        touching the native synchronizer. Returns the native layer-index form
+        (``{}`` when unbound, since nothing can be resolved yet).
+        """
+        normalized = _normalize_delta_layers(delta_layers)
+        if not self.variables:
+            return {}
+        return _resolve_delta_layers(self.job_name, normalized, self.variables)
+
+    def _same_delta_layers(self, delta_layers: Mapping[str, Any]) -> bool:
+        """Whether ``delta_layers`` names the same layers and options as ours."""
+        normalized = _normalize_delta_layers(delta_layers)
+        if not self.variables:
+            return normalized == self._delta_layers
+        try:
+            requested = _resolve_delta_layers(self.job_name, normalized, self.variables)
+        except RuntimeError:
+            return False
+        return requested == _resolve_delta_layers(
+            self.job_name, self._delta_layers, self.variables
+        )
+
     def matches_binding(
         self,
         *,
@@ -745,13 +783,11 @@ class RaidenWorkerSync:
         """Whether this binding can be reused for the given parameters.
 
         ``delta_layers=None`` keeps the existing delta configuration; a mapping
-        (including ``{}``) must normalize to the same configuration.
+        (including ``{}``) must resolve to the same bound layers and options
+        (so exact vs canonical keys, or tuple vs list shards, still match).
         """
         norm_bind_ip = (bind_ip or "").strip() or None
-        if (
-            delta_layers is not None
-            and _normalize_delta_layers(delta_layers) != self._delta_layers
-        ):
+        if delta_layers is not None and not self._same_delta_layers(delta_layers):
             return False
         if coords is not None:
             target_coords = coords
@@ -833,7 +869,7 @@ class RaidenWorkerSync:
         delta_kwargs: dict[str, Any] = {}
         if self._delta_layers:
             delta_kwargs["delta_layers"] = _resolve_delta_layers(
-                self.job_name, self._delta_layers, [v.name for v in variables]
+                self.job_name, self._delta_layers, variables
             )
         if self._sync is not None and specs != self._bound_specs:
             self.shutdown()
@@ -969,19 +1005,10 @@ class RaidenWorkerSync:
 
         Filters ``get_metrics()`` down to finite H2H/H2D/delta timings so they
         can ride along with checksums without an extra RPC. Keys absent on
-        older ``tpu_sync`` wheels are simply omitted.
+        older ``tpu_sync`` wheels are simply omitted; ``get_metrics()`` itself
+        exists on every wheel, so its errors propagate.
         """
-        try:
-            raw = self.metrics()
-        except Exception:
-            logger.warning(
-                "[raiden_sync] %s: get_metrics() failed; skipping round metrics.",
-                self.job_name,
-                exc_info=True,
-            )
-            return {}
-        if not isinstance(raw, Mapping):
-            return {}
+        raw = self.metrics()
         out: dict[str, float] = {}
         for src_key, dst_key in _ROUND_METRIC_KEYS:
             val = raw.get(src_key)
@@ -1078,8 +1105,9 @@ class RaidenWorkerSync:
         """
         if not self._delta_layers or self._sync is None:
             return []
-        names = [var["name"] for var in variables]
-        native = _resolve_delta_layers(self.job_name, self._delta_layers, names)
+        native = _resolve_delta_layers(
+            self.job_name, self._delta_layers, self.variables
+        )
         patch_variables: list[dict[str, Any]] = []
         for info in self._sync.delta_patch_layers():
             weight_idx = int(info["weight_layer_idx"])
@@ -1281,9 +1309,6 @@ class RaidenWeightTransferEngine(
             if init_info.verify_weights is None
             else bool(init_info.verify_weights)
         )
-        # Validate before any teardown so a bad spec leaves the binding intact.
-        if init_info.delta_layers is not None:
-            _normalize_delta_layers(init_info.delta_layers)
         coords = self._coords
         if coords is None:
             raise RuntimeError(
@@ -1291,6 +1316,21 @@ class RaidenWeightTransferEngine(
             )
 
         sync = self._sync
+        # Validate the requested delta spec before any teardown so a malformed,
+        # unbound, ambiguous, duplicate, or wrong-rank entry leaves the working
+        # binding intact. Against an existing binding this resolves names to
+        # the bound variables; a fresh bind resolves (and fails) in bind().
+        delta_layers = init_info.delta_layers
+        if delta_layers is not None:
+            if sync is not None:
+                sync.resolve_delta_layers(delta_layers)
+            else:
+                _normalize_delta_layers(delta_layers)
+        elif sync is not None and sync.delta_enabled:
+            # None keeps the existing delta configuration, including when
+            # another field forces the synchronizer to be recreated.
+            delta_layers = sync.delta_layers
+
         if sync is not None and not sync.matches_binding(
             job_name=init_info.job_name,
             worker_index=int(init_info.worker_index),
@@ -1306,11 +1346,11 @@ class RaidenWeightTransferEngine(
 
         created = sync is None
         if created:
-            # Only forwarded when given so delta-OFF callers see the exact
-            # legacy constructor call.
+            # Only forwarded when set so delta-OFF callers see the exact legacy
+            # constructor call.
             sync_kwargs: dict[str, Any] = {}
-            if init_info.delta_layers is not None:
-                sync_kwargs["delta_layers"] = init_info.delta_layers
+            if delta_layers is not None:
+                sync_kwargs["delta_layers"] = delta_layers
             sync = RaidenWorkerSync(
                 job_name=init_info.job_name,
                 worker_index=int(init_info.worker_index),

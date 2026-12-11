@@ -1907,9 +1907,11 @@ class TestRaidenRLWeightSync:
         _, worker = self._make_raiden_worker(tp_size=1)
         fake_sync = MagicMock()
         fake_sync.auto_h2d = False
+        fake_sync.delta_enabled = False
         fake_sync.matches_binding.return_value = True
         fake_sync.checksums.return_value = {"__grand_total__": 1.0}
         fake_sync.round_metrics.return_value = {"h2d_tail_ms": 2.5}
+        fake_sync.resolve_delta_layers.side_effect = ValueError("bad delta_layers")
         delta = {"model.norm.weight": {"capacity": 8, "trainer_shards": [1]}}
         with (
             patch(
@@ -1934,10 +1936,14 @@ class TestRaidenRLWeightSync:
                 {"job_name": "rollout", "delta_layers": delta}
             )
             assert mock_cls.call_args.kwargs["delta_layers"] == delta
+            # A re-init spec is validated against the live binding before any
+            # teardown.
+            bad = {"x": {"capacity": 1}}
             with pytest.raises(ValueError, match="delta_layers"):
                 worker.init_weight_transfer_engine(
-                    {"job_name": "rollout", "delta_layers": {"x": {"capacity": 1}}}
+                    {"job_name": "rollout", "delta_layers": bad}
                 )
+            fake_sync.resolve_delta_layers.assert_called_once_with(bad)
             fake_sync.shutdown.assert_not_called()
 
         # Metrics ride along with (and without) verification checksums.
