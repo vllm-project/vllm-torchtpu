@@ -31,6 +31,9 @@ from .tuned import PACKED_FP8_MQA_CONFIG, paged_mqa_key_tile, paged_mqa_query_ti
 # topping up for later groups, instead of whole tiles whose dead pages all read
 # the one null page.
 _LIVE_FILL = envs.TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES
+# Resident tiles score partial tiles in this many steps per tile (halves for
+# streamed tiles, whose K prefetch interleaves with the half tile's stages).
+_RESIDENT_STEPS = 4
 
 
 def _page_address(pages, layout, first_bank_rows):
@@ -137,10 +140,21 @@ class _DenseKernel:
         self.half_pages = half_pages if self.half < self.fragments else self.tile_pages
         self.rest_pages = self.tile_pages - self.half_pages
         self.rest_chunk = next(c for c in (8, 6, 4, 2, 1) if self.rest_pages % c == 0)
+        # Each step scores its fragments as the half or whole tile covering
+        # them (see `emit_tile`), so scores do not depend on the step taken.
+        step = pl.cdiv(pl.cdiv(self.fragments, _RESIDENT_STEPS), 4) * 4
+        steps = {i * step for i in range(1, _RESIDENT_STEPS)} | {self.half}
+        self.resident_steps = self.steps(steps)
+        self.streamed_steps = self.steps({self.half})
         owners = jnp.repeat(jnp.arange(self.q_tile), self.heads)[:, None]
         owners = _head_order(owners, self.q_tile, self.sublanes)[:, 0]
         selector = jnp.arange(self.q_tile)[:, None] == owners[None, :]
         self.selector = selector.astype(jnp.bfloat16)
+
+    def steps(self, partial_steps):
+        """Fragment counts a tile may score: whole, or a partial step."""
+        partial = {c for c in partial_steps if c < self.fragments}
+        return (*sorted(partial), self.fragments)
 
     def page_record(self, i, slot):
         # Keep SMEM flat: 2D indexing adds scalar address work in masked tiles.
@@ -459,6 +473,9 @@ class _QueryBlock:
     def emit_tile(self, tile, prefetch, count):
         """Score the first `count` fragments of `tile`; the rest are -inf."""
         k = self.k
+        # Head sums follow the half or whole tile's MXU/VPU split: a step
+        # between them scores its fragments exactly as the covering one.
+        covering = k.half if count <= k.half else k.fragments
         metadata, following = self.page_slot(tile + 2), self.key_slot(tile + 2)
         if prefetch:
             self.load_table(tile + 2, wait=True)
@@ -484,7 +501,7 @@ class _QueryBlock:
                 # Keyed to the tuned depth, so another issue depth keeps each
                 # fragment's head-sum arithmetic.
                 tuned = fragment + PACKED_FP8_MQA_CONFIG.issue_depth
-                mxu = _reduce_on_mxu(fragment, tuned, count, every=4, drain=4)
+                mxu = _reduce_on_mxu(fragment, tuned, covering, every=4, drain=4)
                 products = pending.pop(fragment)
                 values = _reduce_heads(
                     products, *self.reduction, sublanes=k.sublanes, use_mxu=mxu
@@ -507,12 +524,18 @@ class _QueryBlock:
         # Every tile takes the masked path: the extra selects are free next
         # to the MXU/VPOP bound, and one emit family halves code.
         k = self.k
-        if k.half >= k.fragments:
-            self.emit_tile(tile, prefetch, k.fragments)
-        else:
-            short = self.maximum_length - tile * k.key_tile <= k.half * k.mxu_size
-            emit = partial(self.emit_tile, tile, prefetch)
-            lax.cond(short, partial(emit, k.half), partial(emit, k.fragments))
+        steps = k.resident_steps if k.reuse_keys else k.streamed_steps
+        if len(steps) == 1:
+            self.emit_tile(tile, prefetch, steps[0])
+            return
+        remaining = self.maximum_length - tile * k.key_tile
+        emit = partial(self.emit_tile, tile, prefetch)
+        if len(steps) == 2:
+            short = remaining <= steps[0] * k.mxu_size
+            lax.cond(short, partial(emit, steps[0]), partial(emit, steps[1]))
+            return
+        step = sum((remaining > c * k.mxu_size).astype(jnp.int32) for c in steps[:-1])
+        lax.switch(step, [partial(emit, c) for c in steps])
 
     def step_tile(self, tile, _):
         # Four slots retain the current mask while prefetching metadata

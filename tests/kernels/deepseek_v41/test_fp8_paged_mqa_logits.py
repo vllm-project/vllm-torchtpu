@@ -207,8 +207,21 @@ def test_unfilled_tiles_keep_every_visible_score():
         assert np.isneginf(filled[row, length:]).all()
 
 
+# Requests span several query groups and grow, shrink and change tiles. The
+# "steps" bases end their last tile in each quarter, so resident groups take
+# every partial step (quarter, half, three quarters, whole).
+_RESIDENT_REQUESTS = {
+    "tiles": ([13, 1, 20, 7, 6], [65536 - 6, 200000, 1000, 131072 + 9, 0]),
+    "steps": (
+        [9, 17, 8, 12, 3],
+        [10000, 16384 + 100, 32768 + 5000, 49152 + 100, 65536 + 40000],
+    ),
+}
+
+
+@pytest.mark.parametrize("requests", ["tiles", "steps"])
 @pytest.mark.parametrize("live_fill", [False, True])
-def test_resident_tiles_match_streamed_scores(live_fill, monkeypatch):
+def test_resident_tiles_match_streamed_scores(live_fill, requests, monkeypatch):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
     # Resident tiles load whole tiles, or only the pages each group reaches.
@@ -216,9 +229,7 @@ def test_resident_tiles_match_streamed_scores(live_fill, monkeypatch):
     jax.clear_caches()
     rng = np.random.default_rng(5)
     page_size, max_model_len = 256, 262144  # Four 64K tiles, all resident.
-    # Requests span several query groups and grow, shrink and change tiles.
-    counts = np.array([13, 1, 20, 7, 6])
-    bases = np.array([65536 - 6, 200000, 1000, 131072 + 9, 0])
+    counts, bases = (np.array(x) for x in _RESIDENT_REQUESTS[requests])
     lengths = np.concatenate([b + 2 * np.arange(c) for b, c in zip(bases, counts)])
     per_request = max_model_len // page_size
     layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
