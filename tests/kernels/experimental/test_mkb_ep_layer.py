@@ -63,8 +63,27 @@ def _moves():
     return jnp.asarray(rxa.moves_table(rep_l, rep_p, N, RED), jnp.int32)
 
 
-def _run(t, layer, seed=0, ref_layer=None):
+def _rh_tab():
+    import dataclasses
+
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
+
+    @dataclasses.dataclass(frozen=True)
+    class _Dev:
+        id: int
+        coords: tuple
+        core_on_chip: int
+
+    return rh.layout_table([_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)])
+
+
+def _run(t, layer, seed=0, ref_layer=None, rh_mode=None):
+    """rh_mode (bf16 | i8): both all-reduces in the RH form (ep_moe ar="rh_<mode>"); the reference's Kernel A debug
+    run uses the same form (mega_moe rh=) and its final sum is the served tp_all_reduce_rh kernel (interpret)."""
     ref_layer = layer if ref_layer is None else ref_layer
+    tab = _rh_tab() if rh_mode else None
+    ar_kw = dict(ar=f"rh_{rh_mode}", ar_tab=tab) if rh_mode else {}
+    ka_kw = dict(rh=(tab, rh_mode, 2, 8)) if rh_mode else {}
     rng = np.random.default_rng(seed)
     common, ep, tw, ts = _weights(rng)
     moves = _moves()
@@ -78,14 +97,14 @@ def _run(t, layer, seed=0, ref_layer=None):
         c = {k: (v if k in REP else v[0]) for k, v in zip(cn, cw)}
         o, r = epl.ep_moe(xa[0], res[0], c["norm_w"], c["gate_w"], c["bias"], c["sh_w1"], c["sh_s1"], c["sh_w2"],
                           c["sh_s2"], w13[0], s13[0], w2[0], s2[0], moves, jnp.int32(layer), n=N, rank_axis="x",
-                          num_experts=E, local=LOCAL, groups=G, chunk=256, interpret=True)
+                          num_experts=E, local=LOCAL, groups=G, chunk=256, interpret=True, **ar_kw)
         return o[None], r[None]
 
     def ka_body(xa, res, tw, ts, *cw):
         c = {k: (v if k in REP else v[0]) for k, v in zip(cn, cw)}
         outs = mk.mega_moe(xa[0], res[0], c["norm_w"], c["gate_w"], c["bias"], c["sh_w1"], c["sh_s1"], c["sh_w2"],
-                           c["sh_s2"], tw[0], ts[0], None, None, n=N, rank_axis="x", router_prec="f32", wdma=True,
-                           debug=True, interpret=True)
+                           c["sh_s2"], tw[0], ts[0], None, None, n=N, rank_axis="x", router_prec="bf16", wdma=True,
+                           debug=True, interpret=True, **ka_kw)
         return tuple(o[None] for o in jax.tree.leaves(outs))
 
     cspecs = [P() if k in REP else P("x") for k in cn]
@@ -107,6 +126,17 @@ def _run(t, layer, seed=0, ref_layer=None):
                                       jnp.int32(r * G), ep["w13"][r, ref_layer], ep["s13"][r, ref_layer],
                                       ep["w2"][r, ref_layer], ep["s2"][r, ref_layer], g=g, interpret=True)
         parts.append((jnp.asarray(sh[r]).astype(F32) + routed.astype(F32)).astype(BF16))
+    if rh_mode:
+        from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
+
+        def ar_body(x, r):
+            return rh.all_reduce(x[0], r[0], tab, rh_mode, 2)[None]
+
+        want = jax.jit(jax.shard_map(ar_body, mesh=mesh, in_specs=(P("x"), P("x")), out_specs=P("x"),
+                                     check_vma=False))(jnp.stack(parts), jnp.arange(N, dtype=jnp.int32).reshape(N, 1))
+        want = np.asarray(want)
+        assert all(np.array_equal(want[r].view(np.uint16), want[0].view(np.uint16)) for r in range(N))
+        return [np.asarray(a) for a in got], want[0], ka_res
     acc = parts[0].astype(F32)
     for p in parts[1:]:
         acc = acc + p.astype(F32)
@@ -125,3 +155,33 @@ def test_ep_moe_bitwise(t, layer):
 def test_ep_moe_wrong_layer_is_caught():
     (out, _), want, _ = _run(8, 1, seed=8, ref_layer=2)
     assert not np.array_equal(out[0].view(np.uint16), want.view(np.uint16))
+
+
+@pytest.mark.parametrize("t,mode", [(16, "bf16"), (64, "i8")])
+def test_ep_moe_rh_bitwise(monkeypatch, t, mode):
+    """ar="rh_<mode>": AR1 bitwise with Kernel A's RH form (residual vs the mega_moe rh debug run, itself checked
+    against the served RH kernel in test_mega_moe_rh) and AR2 == the served tp_all_reduce_rh kernel on the
+    composition's bf16(shared + routed) per rank."""
+    import functools
+
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
+    monkeypatch.setattr(rh.pl, "pallas_call", functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()))
+    rh._call.cache_clear()
+    rh._call_q.cache_clear()
+    try:
+        (out, resout), want, ka_res = _run(t, 1, seed=t + 1, rh_mode=mode)
+    finally:
+        rh._call.cache_clear()
+        rh._call_q.cache_clear()
+    for r in range(N):
+        assert np.array_equal(out[r].view(np.uint16), want.view(np.uint16)), r
+        assert np.array_equal(resout[r].view(np.uint16), ka_res[r].view(np.uint16)), r
+
+
+def test_ep_moe_rh_refuses_qkvn():
+    with pytest.raises(ValueError, match="qkvn"):
+        epl.ep_stage(n=N, t=16, h=H, f=F, e=E, is2=2 * IS, num_experts=E, local=LOCAL, groups=G, num_moves=N * RED,
+                     rank_axis="x", chunk=256, nq=H, hier="rh_bf16", interpret=True)

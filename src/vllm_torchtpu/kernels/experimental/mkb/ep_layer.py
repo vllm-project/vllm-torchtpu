@@ -47,7 +47,8 @@ class EpMoe:
     # (WS6 mkb_layout.stats()["ep_moe_offset"]: depends on TPU_MOE_TP_DENSE_FP4_LAYERS), never hard-coded.
     moe_offset: int = 0
     # Kernel A's all-reduces: None = the flat protocol; "full" / "ag" = tp_all_reduce_hier's two-level protocol (the
-    # served form at c32 T32 / T48); its layout table is then the body's tab_ref (lead).
+    # served form at c32 T32 / T48); "rh_bf16@p" / "rh_i8@p" = tp_all_reduce_rh's (c32 T96 / T64, p column parts);
+    # its layout table is then the body's tab_ref (lead).
     hier: object = None
 
 
@@ -59,10 +60,16 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
     served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
     p0_ep_numerics.md: logits within ~1e-7, 0 top-k flips in 98K rows). "f32" (HIGHEST) is more exact than served
-    and flips near-tie picks (0.6-0.8% of tokens per layer)."""
+    and flips near-tie picks (0.6-0.8% of tokens per layer).
+    hier: Kernel A's AR form (EpMoe.hier): None (flat), "full" / "ag" (two-level), "rh_bf16" / "rh_i8" / "rh_i8rs"
+    with an optional "@parts" (default 2; tp_all_reduce_rh; int8 modes on T % 64 != 0 run bf16, as served)."""
     assert router_prec in ("bf16", "f32"), router_prec
     mp = mk.padded_rows(t)
     assert mp == t, "EP MoE stage: T a multiple of the row alignment"
+    if mk.rh_form(hier) is not None:
+        if nq:
+            raise ValueError("ep_stage: the rh all-reduce does not support qkvn (nq > 0); use the flat form")
+        hier = mk.rh_normalize(hier, mp, h, n)
     geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
                       num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
                       refine=int(refine), skip_padded=bool(skip_padded))
@@ -148,13 +155,29 @@ def _parent(l0_s, *refs, ep, qkvn):
 def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, layer, *,
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
            chunk=1536, slots=3, qkv_next=None, refine=0, skip_padded=False, valid=None, hier_tab=None,
-           hier_mode="full", interpret=False):
+           hier_mode="full", ar=None, ar_tab=None, interpret=False):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
     w2 [L, G, F, H] fp4, s2 [L, G, F/128, 1, H] f32; moves [L, 2 * num_moves] i32 (or [2 * num_moves]: one layer);
     layer i32 (traced ok). Returns (all-reduced bf16(shared + routed) [T, H], new residual [T, H]); with
-    qkv_next = (nw2 [H], wq [H, Nq] e4m3, sq [Nq]) Kernel A's qkvn: (next layer's qkv [T, Nq], next residual)."""
+    qkv_next = (nw2 [H], wq [H, Nq] e4m3, sq [Nq]) Kernel A's qkvn: (next layer's qkv [T, Nq], next residual).
+    AR form of both in-kernel all-reduces: hier_tab (tp_all_reduce_hier.layout_table) + hier_mode, or ar = "flat" |
+    "hier_full" | "hier_ag" | "rh_bf16" | "rh_i8" | "rh_i8rs" (rh: optional "@parts", default 2) with ar_tab its layout
+    table (tp_all_reduce_hier / tp_all_reduce_rh.layout_table). Default: flat."""
+    if ar is not None:
+        if hier_tab is not None:
+            raise ValueError("ep_moe: pass either ar / ar_tab or hier_tab")
+        if ar == "flat":
+            ar_tab = None
+        elif ar_tab is None:
+            raise ValueError(f"ep_moe: ar={ar!r} needs ar_tab")
+        elif ar.startswith("hier_"):
+            hier_tab, hier_mode, ar_tab = ar_tab, ar[5:], None
+        elif mk.rh_form(ar) is None:
+            raise ValueError(f"ep_moe: unknown ar form {ar!r}")
+    form = ar if ar_tab is not None else (hier_mode if hier_tab is not None else None)
+    tab = ar_tab if ar_tab is not None else hier_tab
     t, h = xa.shape
     e = gate_w.shape[0]
     if moves.ndim == 1:
@@ -164,7 +187,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
                   routed_scale=routed_scale, eps=eps, act=act, chunk=chunk, slots=slots,
                   gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1],
                   scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
-                  hier=hier_mode if hier_tab is not None else None, interpret=interpret)
+                  hier=form, interpret=interpret)
     # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)
     mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
@@ -182,9 +205,9 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
         functools.partial(_parent, ep=ep, qkvn=qkv_next is not None), **extra,
         out_shape=(jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1 + (hier_tab is not None), grid=(1,), in_specs=[anyspec] * len(ops),
+            num_scalar_prefetch=1 + (tab is not None), grid=(1,), in_specs=[anyspec] * len(ops),
             out_specs=(anyspec, anyspec)),
         compiler_params=pltpu.CompilerParams(collective_id=ep.ka_parts.collective_id,
                                              vmem_limit_bytes=min(max(vmem, 32 << 20), 63 << 20)),
         name=f"mkb_ep_moe-t{t}-h{h}-e{e}",
-    )(jnp.reshape(layer, (1,)).astype(I32), *(() if hier_tab is None else (jnp.asarray(hier_tab, I32),)), *ops)
+    )(jnp.reshape(layer, (1,)).astype(I32), *(() if tab is None else (jnp.asarray(tab, I32),)), *ops)
