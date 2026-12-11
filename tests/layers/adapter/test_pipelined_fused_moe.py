@@ -964,6 +964,7 @@ class TestMoEForwardPrecisionBranches:
         layer.w2_weight_scale = torch.ones(4, 1, 1, dtype=torch.float32)
 
         method = MagicMock(spec=VllmCompressedTensorsW4A16MoEMethod)
+        method._use_routing_moe_layout = False
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
         topk_weights = torch.ones(4, 8, dtype=torch.bfloat16) * 0.125

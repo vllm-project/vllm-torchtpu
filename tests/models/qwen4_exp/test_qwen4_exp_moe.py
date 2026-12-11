@@ -873,6 +873,116 @@ def test_bitcast_weight_same_bitwidth_and_mismatch() -> None:
         moe_adapter._bitcast_weight(w_u8, jnp.dtype(jnp.int4))
 
 
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_build_moe_wires_effective_plan_bitcast_and_distinct_op_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered: list[tuple[str, Callable[..., jnp.ndarray]]] = []
+    modular_calls: list[dict[str, object]] = []
+
+    def _fake_spec(**kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            activation=kwargs["activation"],
+            tp_axis=kwargs["tp_axis"],
+            ep_axis=kwargs["ep_axis"],
+            use_sp=kwargs["sequence_parallel"],
+            reduce_output=kwargs["reduce_output"],
+            act_pspec=None,
+            w1_pspec=None,
+            w2_pspec=None,
+            w1_scale_pspec=None,
+            w2_scale_pspec=None,
+            ep_shard_idx_pspec=None,
+            out_pspec=None,
+        )
+
+    def _fake_jax_op(
+        name: str,
+        fn: Callable[..., jnp.ndarray],
+        **_kwargs: object,
+    ) -> SimpleNamespace:
+        registered.append((name, fn))
+        return SimpleNamespace(register_fake=lambda _f: None)
+
+    def _fake_modular(**kwargs: object) -> jnp.ndarray:
+        modular_calls.append(kwargs)
+        hidden = kwargs["hidden_states"]
+        assert isinstance(hidden, jnp.ndarray)
+        return hidden
+
+    monkeypatch.setattr(moe_adapter, "_representative_spec", _fake_spec)
+    monkeypatch.setattr(moe_adapter.pallas, "jax_op", _fake_jax_op)
+    monkeypatch.setattr(moe_adapter.modular, "routing_moe", _fake_modular)
+
+    mesh = jax.sharding.AbstractMesh((2,), ("ep",))
+    moe_adapter._build_moe_cached.cache_clear()
+    try:
+        moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=False,
+            scale_ndim=4,
+            moe_plan=None,
+        )
+        moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=False,
+            scale_ndim=4,
+            moe_plan=None,
+            weight_quant_dtype="int4",
+            acc_dtype="float32",
+        )
+        moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=False,
+            scale_ndim=4,
+            moe_plan=None,
+            weight_quant_dtype="int4",
+            acc_dtype="bfloat16",
+        )
+    finally:
+        moe_adapter._build_moe_cached.cache_clear()
+
+    names = [name for name, _ in registered]
+    assert len(set(names)) == 3
+
+    _, int4_f32_fn = registered[1]
+    raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
+    raw_w2 = jnp.array([[[-8, 1], [2, -1]]], dtype=jnp.int4)
+    int4_f32_fn(
+        jnp.zeros((1, 2), jnp.bfloat16),
+        jnp.ones((1, 1), jnp.bfloat16),
+        jnp.zeros((1, 1), jnp.int32),
+        jax.lax.bitcast_convert_type(raw_w1, jnp.float4_e2m1fn),
+        jax.lax.bitcast_convert_type(raw_w2, jnp.float4_e2m1fn),
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.ones((1, 1, 1, 2), jnp.float32),
+        jnp.zeros((1,), jnp.int32),
+    )
+
+    assert len(modular_calls) == 1
+    call = modular_calls[0]
+    w1_passed = call["w1"]
+    w2_passed = call["w2"]
+    assert isinstance(w1_passed, jnp.ndarray)
+    assert isinstance(w2_passed, jnp.ndarray)
+    assert w1_passed.dtype == jnp.dtype(jnp.int4)
+    assert w2_passed.dtype == jnp.dtype(jnp.int4)
+    np.testing.assert_array_equal(np.asarray(w1_passed), np.asarray(raw_w1))
+    np.testing.assert_array_equal(np.asarray(w2_passed), np.asarray(raw_w2))
+    assert call["plan"] == moe_plan_lib.RoutingMoEPlan(
+        gmm_plan=gmm_plan_lib.RoutingGmmPlan(acc_dtype=jnp.dtype(jnp.float32))
+    )
+
+
 # ---------------------------------------------------------------------------
 # TPU kernel-vs-reference tests
 # ---------------------------------------------------------------------------

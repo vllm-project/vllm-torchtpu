@@ -328,6 +328,7 @@ class TestW4MoECorrectness:
 
         layer.activation = "silu"
         method = MagicMock(spec=VllmCompressedTensorsW4A16MoEMethod)
+        method._use_routing_moe_layout = False
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
 
@@ -875,6 +876,7 @@ def _setup_routing_moe_w4_layer(
     layer.activation = FakeActivation("silu")
     layer.moe_config = moe_config
     layer.renormalize = True
+    layer.expert_placement_strategy = "linear"
     layer._map_global_expert_id_to_local_expert_id = lambda e: e
 
     weight_quant = FakeQuantArgs(num_bits=4, strategy="group", group_size=group_size)
@@ -1025,7 +1027,6 @@ def test_routing_moe_int4_zero_requant():
 
 def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
     """TPU_USE_ROUTING_MOE=1 runs W4A8 INT4 through routing_moe instead of gmm_v2."""
-    from vllm_torchtpu.layers.adapter import routing_moe as routing_moe_bridge
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
         compressed_tensors_moe_w4a16 as w4a16_mod,
     )
@@ -1057,48 +1058,60 @@ def test_tpu_use_routing_moe_arms_and_runs_routing_moe():
         return "armed_op"
 
     def _fake_routing_moe(owner, lyr, x, topk_w, topk_ids):
-        forward_calls.append((owner, lyr, x.shape, topk_w.shape, topk_ids.shape))
+        forward_calls.append((owner, lyr, x.shape, topk_w.shape, topk_ids.clone()))
         return x
 
     with (
         patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
-        patch.object(routing_moe_bridge, "check_routing_moe_supported"),
         patch.object(
-            routing_moe_bridge, "prebuild_routing_moe", side_effect=_fake_prebuild
-        ),
-        patch.object(routing_moe_bridge, "routing_moe", side_effect=_fake_routing_moe),
+            w4a16_mod,
+            "check_routing_moe_supported",
+            wraps=w4a16_mod.check_routing_moe_supported,
+        ) as check_spy,
+        patch.object(w4a16_mod, "prebuild_routing_moe", side_effect=_fake_prebuild),
+        patch.object(w4a16_mod, "routing_moe", side_effect=_fake_routing_moe),
         patch.object(
             w4a16_mod,
             "fused_moe_gmm",
             side_effect=AssertionError("gmm_v2 should not run"),
         ),
     ):
+        layer.moe_config.pcp_size = 1
+        layer.moe_config.skip_final_all_reduce = False
         method.process_weights_after_loading(layer)
+        check_spy.assert_called_once_with(layer)
         assert method.supports_internal_mk is True
         assert prebuild_calls == [(layer, "silu", "int4", "float32")]
 
+        layer.hash_indices_table = torch.tensor([[1, 0], [0, 1], [1, 1]])
         x = torch.zeros(3, 256, dtype=torch.bfloat16)
-        out = method.apply_monolithic(layer, x, torch.randn(3, 2))
+        out = method.apply_monolithic(
+            layer, x, torch.zeros(3, 2), input_ids=torch.tensor([2, 0, 1])
+        )
         assert out is x
         assert len(forward_calls) == 1
+        assert forward_calls[0][4].tolist() == [[1, 1], [1, 0], [0, 1]]
 
 
-def test_cpu_weight_loader_forwards_global_expert_id_under_ep():
-    """Non-main weights forward global_expert_id to orig_loader under EP."""
-    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.utils import (  # noqa: E501
-        get_cpu_weight_loader_hook,
+def test_tpu_use_routing_moe_rejects_nonlinear_ep_placement():
+    """TPU_USE_ROUTING_MOE=1 refuses non-linear EP placement before packing."""
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a16 as w4a16_mod,
     )
 
-    layer = FakeRoutedExperts()
-    layer._map_global_expert_id_to_local_expert_id = lambda e: e - 4 if e >= 4 else -1
-    seen = []
+    method, layer = _setup_routing_moe_w4_layer(
+        num_experts=2,
+        hidden_size=256,
+        inter_local=256,
+        group_size=128,
+        use_ep=True,
+    )
+    layer.moe_config.pcp_size = 1
+    layer.moe_config.skip_final_all_reduce = False
+    layer.expert_placement_strategy = "round_robin"
 
-    def _orig_loader(param, loaded, name, shard_id, expert_id):
-        seen.append((name, shard_id, expert_id))
-        return True
-
-    hook = get_cpu_weight_loader_hook(layer, _orig_loader, tp_size=1, tp_rank=0)
-    param = torch.nn.Parameter(torch.empty(4, 2), requires_grad=False)
-    assert hook(param, torch.zeros(2), "w13_weight_shape", "w1", 5) is True
-    assert seen == [("w13_weight_shape", "w1", 5)]
-    assert hook(param, torch.zeros(2), "w13_weight_shape", "w1", 1) is False
+    with (
+        patch.object(w4a16_mod.envs, "TPU_USE_ROUTING_MOE", True),
+        pytest.raises(NotImplementedError, match="linear EP placement"),
+    ):
+        method.process_weights_after_loading(layer)
