@@ -100,7 +100,13 @@ DECODE_STEP_WIDTHS = (8, 16)
 # count, small tiles share bodies, so a 4-page width pays (bench at 24-tile
 # steps, whole call vs widths 8 / 12 / 16: T96 -2.4%, T192 -1.6%, wide unions
 # ~0).
-PAIR_DECODE_STEP_WIDTHS = (4, 8, 12, 16)
+PAIR_DECODE_STEP_WIDTHS = (4, 8, 12, 16, 24)
+# Paired calls run a grid step's tiles in bodies only when each tile holds one
+# group: a tile past 24 rank pages (wide top-k unions) would unpair its whole
+# 24-tile step. 32-page groups keep tiles of up to 32 pages paired (kernel
+# bench, unions of ~22-28 pages a tile: -11..-25% a call vs 24-page groups;
+# ~1 point slower than them at ~6-10 pages a tile).
+PAIR_DECODE_PAGES_PER_STEP = 32
 # TPU_MINIMAX_M3_MSA_DECODE_OPT (`msa_attention_lse.decode_opt`) applies to
 # decode batches of at least this many tokens.
 _DECODE_OPT_MIN_TOKENS = 129
@@ -2259,7 +2265,16 @@ def _attend_selected(
             if num_tokens >= _DECODE_OPT_MIN_TOKENS
             else {}
         )
-        pages_per_step = decode_opt.get("pages_per_step", _SMALL_BATCH_PAGES_PER_STEP)
+        # Only the calls `_chunked_call` pairs (one decode chunk).
+        paired = (
+            scale_cache is not None
+            and msa_attention_lse.decode_pair()
+            and num_tokens <= msa_attention_lse._DECODE_MAX_TOKENS
+        )
+        pages_per_step = decode_opt.get(
+            "pages_per_step",
+            PAIR_DECODE_PAGES_PER_STEP if paired else _SMALL_BATCH_PAGES_PER_STEP,
+        )
     elif scale_cache is not None:
         block_q = msa_attention.PREFILL_BLOCK_Q_4BIT
         pages_per_step = msa_attention.PREFILL_PAGES_PER_STEP_4BIT
@@ -2274,12 +2289,6 @@ def _attend_selected(
         interpret=interpret,
     )
     if small:
-        # Only the calls `_chunked_call` pairs (one decode chunk).
-        paired = (
-            scale_cache is not None
-            and msa_attention_lse.decode_pair()
-            and num_tokens <= msa_attention_lse._DECODE_MAX_TOKENS
-        )
         common["step_widths"] = decode_opt.get(
             "step_widths", PAIR_DECODE_STEP_WIDTHS if paired else DECODE_STEP_WIDTHS
         )
