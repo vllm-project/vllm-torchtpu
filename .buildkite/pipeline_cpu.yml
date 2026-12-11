@@ -35,6 +35,14 @@ x-cpu-unit-test-defaults: &cpu_unit_test_defaults
     # Without it JAX looks for a TPU.
     JAX_PLATFORMS: "cpu"
 
+# The `if` of the experimental model-folder PR steps. bootstrap.py sets
+# CI_EXPERIMENTAL_MODEL_TESTS=0 for a PR (and its merge-queue build) whose
+# changes touch no file under
+# src/vllm_torchtpu/models/*/experimental/ or tests/models/*/experimental/, so
+# those steps are not created for it; any other build (and a PR whose changes
+# bootstrap.py cannot read) runs them.
+x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" && "${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"'
+
 x-tests-plugin-defaults: &tests_plugin_defaults
   suite-slug: tpu-ci
   test-runner: pytest
@@ -72,6 +80,30 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              # Experimental model-folder tests run in the step below.
+              test-file-exclude-pattern: "tests/models/*/experimental/**"
+              test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # The tests under tests/models/<model>/experimental/ belong to the
+      # Experimental tier: their model-folder owners own them. They run in
+      # pods of their own, and soft_fail reports a failure without failing the
+      # build, so a broken or memory-heavy test there cannot fail other PRs.
+      # Only a PR that changes experimental model-folder code gets the step
+      # (pr_experimental_models). The nightly step still runs them as part of
+      # tests/.
+      - label: "Unit Tests - Experimental Models - CPU (PR)"
+        key: "unit_tests_experimental_models_cpu_pr"
+        <<: *cpu_unit_test_defaults
+        if: *pr_experimental_models
+        soft_fail: true
+        parallelism: 3
+        commands:
+          - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - CPU (Nightly)"

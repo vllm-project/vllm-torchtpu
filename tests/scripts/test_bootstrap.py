@@ -1990,6 +1990,74 @@ class TestBootstrapUnits(unittest.TestCase):
                     "tpu-pr/a@example.com" if name == "pr" else None,
                 )
 
+    def test_experimental_model_steps_go_up_only_for_experimental_changes(
+        self,
+    ) -> None:
+        bp = self.bp
+        self.assertTrue(
+            bp.touches_experimental_models(
+                [
+                    "README.md",
+                    "src/vllm_torchtpu/models/m/experimental/layer.py",
+                ]
+            )
+        )
+        self.assertTrue(
+            bp.touches_experimental_models(["tests/models/m/experimental/conftest.py"])
+        )
+        self.assertFalse(
+            bp.touches_experimental_models(
+                [
+                    "src/vllm_torchtpu/models/m/layer.py",
+                    "tests/models/m/test_layer.py",
+                    "tests/kernels/experimental/test_x.py",
+                ]
+            )
+        )
+        keys = {
+            "cpu": {"unit_tests_experimental_models_cpu_pr"},
+            "tests:v7x": {
+                "v7x_unit_tests_experimental_models_pr",
+                "v7x_unit_tests_experimental_models_multichip_pr",
+            },
+        }
+
+        def experimental_ifs(*recs: Any) -> dict[str, str]:
+            found = {}
+            for rec in recs:
+                for tag, content, _ in rec.uploads:
+                    if tag not in keys:
+                        continue
+                    for step in bp.tpu_generations.own_steps(
+                        json.loads(content)["steps"]
+                    ):
+                        if step.get("key") in keys[tag]:
+                            found[step["key"]] = step["if"]
+            self.assertEqual(set(found), set().union(*keys.values()))
+            return found
+
+        pr = {"BUILDKITE_PULL_REQUEST": "42"}
+        ci_run = {**pr, "CI_RUN_TPU": "1"}
+        for env, files, runs in (
+            (pr, ["src/vllm_torchtpu/envs.py"], False),
+            (pr, ["tests/models/m/experimental/test_x.py"], True),
+            (pr, ["src/vllm_torchtpu/models/m/experimental/x.py", "a.py"], True),
+            (ci_run, ["src/vllm_torchtpu/envs.py"], False),
+            (ci_run, ["tests/models/m/experimental/test_x.py"], True),
+        ):
+            stage0 = self._run_bootstrap(env, files=files)
+            stage1 = self._run_next_stage(stage0)
+            uploader_env = json.loads(stage0.uploads[0][1])["steps"][1]["env"]
+            where = (env, files)
+            if runs:
+                self.assertNotIn(bp.EXPERIMENTAL_MODELS_ENV, uploader_env, where)
+            else:
+                self.assertEqual(uploader_env[bp.EXPERIMENTAL_MODELS_ENV], "0", where)
+                self.assertIn("No experimental model-folder changes", stage0.stdout)
+            want = '"1" == "1"' if runs else '"0" == "1"'
+            for key, cond in experimental_ifs(stage0, stage1).items():
+                self.assertTrue(cond.endswith(want), (where, key, cond))
+
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
         # ["build_wheels", "cpu", "build"].
@@ -2690,6 +2758,10 @@ class TestBootstrapUnits(unittest.TestCase):
                     self.assertEqual(suite.nightly, expected_nightly)
                     s0 = self._run_bootstrap(
                         env,
+                        # A change to experimental code, so that every channel
+                        # uploads the experimental model-folder PR steps (a
+                        # /ci build here has no PR whose changes it can read).
+                        files=["tests/models/m/experimental/test_x.py"],
                         labels=gh_labels,
                         mq_marker=(mq_extras, "alice" if mq_extras else "", None),
                     )

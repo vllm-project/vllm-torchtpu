@@ -144,6 +144,11 @@ class SelectPrTestsTest(unittest.TestCase):
                 "tests/foo/test_tpu.py": "@pytest.mark.tpu_test\ndef test_x(): ...\n",
                 "tests/foo/helpers.py": "X = 1\n",
                 sp.SPEC_DECODE_E2E: "def test_spec(): ...\n",
+                "tests/models/m/experimental/test_exp.py": "def test_x(): ...\n",
+                "tests/models/m/experimental/test_exp_base.py": "TOL = 1e-3\n",
+                "tests/models/m/experimental/sub/test_exp_user.py": (
+                    "from tests.models.m.experimental.test_exp_base import TOL\n"
+                ),
                 # Test modules other tests import from, in each import form.
                 "tests/foo/test_base.py": "TOL = 1e-3\n",
                 "tests/foo/test_user.py": "from tests.foo.test_base import TOL\n",
@@ -259,6 +264,13 @@ class SelectPrTestsTest(unittest.TestCase):
             self.assertEqual(steps(path), sp.UNIT_TEST_STEPS, path)
         self.assertEqual(steps("tests/foo/test_deleted.py"), frozenset())
         self.assertEqual(steps(sp.SPEC_DECODE_E2E), sp.SPEC_DECODE_STEPS)
+        # Experimental model-folder tests run only in their own steps, which
+        # always run; the unit-test steps do not collect them.
+        for path in (
+            "tests/models/m/experimental/test_exp.py",
+            "tests/models/m/experimental/sub/test_exp_user.py",
+        ):
+            self.assertEqual(steps(path), frozenset(), path)
         # A module named only in a docstring or comment is not imported.
         self.assertEqual(steps("tests/foo/test_named.py"), sp.UNIT_TEST_STEPS)
         # Anything else needs the full build: shared source, test helpers,
@@ -274,6 +286,9 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/test_base5.py",
             "tests/foo/test_base6.py",
             "tests/foo/test_base7.py",
+            # Imported by another test, which can sit outside experimental/.
+            "tests/models/m/experimental/test_exp_base.py",
+            "tests/models/m/experimental/conftest.py",
             # Deleted, but another test still runs it by filename.
             "tests/foo/test_gone.py",
             "tests/conftest.py",
@@ -558,11 +573,12 @@ class SelectPrTestsTest(unittest.TestCase):
             for s in _pipeline_steps("tests")
             if _runs_on_prs(s)
         }
-        # Both collect every test file under tests/ but the spec-decode file.
+        # Both collect every test file under tests/ but the spec-decode file
+        # and the experimental model-folder tests.
         for key in sp.UNIT_TEST_STEPS:
             self.assertEqual(steps[key].get("test-file-pattern"), _UNIT_TEST_PATTERN)
             self.assertEqual(
-                steps[key].get("test-file-exclude-pattern"), sp.SPEC_DECODE_E2E
+                steps[key].get("test-file-exclude-pattern"), sp.UNIT_TEST_EXCLUDE
             )
         for key in sp.SPEC_DECODE_STEPS:
             self.assertEqual(steps[key].get("test-file-pattern"), sp.SPEC_DECODE_E2E)
@@ -571,6 +587,42 @@ class SelectPrTestsTest(unittest.TestCase):
         for key in set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS:
             pattern = steps[key].get("test-file-pattern", "")
             self.assertFalse(pattern.startswith("tests/"), key)
+
+    def test_experimental_model_tests_run_only_in_their_own_steps(self) -> None:
+        # classify sends a changed experimental test to no selectable step, so
+        # the steps that run those tests must not be selectable (bootstrap.py
+        # uploads them for any change to experimental code) and every other PR
+        # step that collects tests/ must leave them out.
+        config = sp.load_config(_REPO_ROOT)
+        experimental = {
+            "cpu": {"unit_tests_experimental_models_cpu_pr"},
+            "tests": {
+                "unit_tests_experimental_models_pr",
+                "unit_tests_experimental_models_multichip_pr",
+            },
+        }
+        for lane, keys in experimental.items():
+            pr_steps = [s for s in _pipeline_steps(lane) if _runs_on_prs(s)]
+            for step in pr_steps:
+                plugin = _tests_plugin(step)
+                pattern = plugin.get("test-file-pattern", "")
+                if step.get("key") in keys:
+                    self.assertEqual(pattern, sp.EXPERIMENTAL_MODEL_TEST_FILES)
+                    self.assertNotIn(step.get("key"), config.selectable)
+                    self.assertIs(step.get("soft_fail"), True, step.get("key"))
+                    # Created only for a change to experimental code.
+                    self.assertIn(
+                        '"${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"',
+                        step.get("if", ""),
+                        step.get("key"),
+                    )
+                elif pattern == _UNIT_TEST_PATTERN:
+                    self.assertIn(
+                        sp.EXPERIMENTAL_MODEL_TESTS,
+                        plugin.get("test-file-exclude-pattern", ""),
+                        step.get("key"),
+                    )
+            self.assertLessEqual(keys, {s.get("key") for s in pr_steps})
 
     def test_selectable_steps_besides_unit_tests_run_nothing_under_tests(
         self,

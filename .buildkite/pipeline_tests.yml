@@ -68,12 +68,22 @@ x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 x-pr-v7x-only: &pr_v7x_only 'build.env("NIGHTLY") != "1" && "${TPU_GENERATION:-v7x}" == "v7x"'
 x-nightly-v7x-only: &nightly_v7x_only 'build.env("NIGHTLY") == "1" && "${TPU_GENERATION:-v7x}" == "v7x"'
 
+# The `if` of the experimental model-folder PR steps. bootstrap.py sets
+# CI_EXPERIMENTAL_MODEL_TESTS=0 for a PR (and its merge-queue build) whose
+# changes touch no file under
+# src/vllm_torchtpu/models/*/experimental/ or tests/models/*/experimental/, so
+# those steps are not created for it; any other build (and a PR whose changes
+# bootstrap.py cannot read) runs them.
+x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" && "${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"'
+
 steps:
   - group: "Unit Tests on TPU"
     steps:
       # test_speculative_decoding.py gets steps of its own so it runs on its
       # own chips rather than serializing behind everything else; the general
-      # steps exclude the file so it is not run twice.
+      # steps exclude the file so it is not run twice. They also exclude the
+      # experimental model-folder tests, which run in the soft_fail steps
+      # further down.
       #
       # Split by file, not by example, so a file that shares one engine
       # across its tests starts it in one shard only.
@@ -88,7 +98,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - Multichip (PR)"
@@ -102,7 +112,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
+              test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
               test-cmd: "pytest -sv --timeout=600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       # Representative correctness cases run on PRs; the full parameter matrix
@@ -140,6 +150,42 @@ steps:
               <<: *tests_plugin_defaults
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=3600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # The tests under tests/models/<model>/experimental/ belong to the
+      # Experimental tier: their model-folder owners own them. They run on
+      # chips of their own, and soft_fail reports a failure without failing
+      # the build, so a broken or memory-heavy test there cannot fail other
+      # PRs. Only a PR that changes experimental model-folder code gets these
+      # steps (pr_experimental_models). The nightly steps still run them as
+      # part of tests/.
+      - label: "Unit Tests - Experimental Models (PR)"
+        key: "unit_tests_experimental_models_pr"
+        <<: *tpu_step
+        if: *pr_experimental_models
+        soft_fail: true
+        parallelism: 3
+        env:
+          SHAPE: *shape_single
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
+              test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      - label: "Unit Tests - Experimental Models Multichip (PR)"
+        key: "unit_tests_experimental_models_multichip_pr"
+        <<: *tpu_step
+        if: *pr_experimental_models
+        soft_fail: true
+        env:
+          SHAPE: *shape_multi
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
+              test-cmd: "pytest -sv --timeout=600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
       # Omni multimodal and diffusion models, on the -omni image. The FLUX and
       # Qwen tests compare against golden files under $HF_HOME/golden; only
