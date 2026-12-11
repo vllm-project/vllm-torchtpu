@@ -193,7 +193,9 @@ def _bias_case(rows, n, seed):
         (16, GLM_EXPERTS, GLM_TOPK),
         (17, GLM_EXPERTS, GLM_TOPK),
         (4096, GLM_EXPERTS, GLM_TOPK),
+        (2560, GLM_EXPERTS, GLM_TOPK),  # transposed kernel, partial last block
         (1040, EXPERTS, TOPK),
+        (1024, EXPERTS, TOPK),  # transposed kernel, top-k not a sublane multiple
     ],
 )
 def test_select_bias_matches_gather_path(rows, n, k):
@@ -204,10 +206,11 @@ def test_select_bias_matches_gather_path(rows, n, k):
     np.testing.assert_array_equal(np.asarray(kw), rw)
 
 
-def test_select_bias_ties_match_gather_path():
+@pytest.mark.parametrize("rows", [5, 128])  # the row kernel, the transposed one
+def test_select_bias_ties_match_gather_path(rows):
     """Ties in the biased score break to the lowest id; weights unbiased."""
     n, k = GLM_EXPERTS, GLM_TOPK
-    scores = np.zeros((5, n), dtype=np.float32)
+    scores = np.zeros((rows, n), dtype=np.float32)
     bias = np.zeros(n, dtype=np.float32)
     scores[0] = 0.5  # all tied
     scores[1, 10:30] = 0.75  # tie across the top-k boundary
