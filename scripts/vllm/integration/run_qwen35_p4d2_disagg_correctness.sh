@@ -57,6 +57,13 @@ default_prefill_speculative_config='{"method":"mtp","num_speculative_tokens":1}'
 default_decode_speculative_config='{"method":"mtp","num_speculative_tokens":3}'
 PREFILL_SPECULATIVE_CONFIG="${PREFILL_SPECULATIVE_CONFIG-${default_prefill_speculative_config}}"
 DECODE_SPECULATIVE_CONFIG="${DECODE_SPECULATIVE_CONFIG-${default_decode_speculative_config}}"
+# The decode engine's Raiden connector reports the loads that land during a
+# step with that step's output (late_poll), which needs async scheduling.
+default_decode_transfer_options='"late_poll":true'
+if [[ "${ASYNC_SCHEDULING}" != "1" ]]; then
+  default_decode_transfer_options=""
+fi
+DECODE_TRANSFER_OPTIONS="${DECODE_TRANSFER_OPTIONS-${default_decode_transfer_options}}"
 # Candidate regression floor for this fixed PCP4/DP4 workload; configurable
 # for other models/geometries. Validate each cold start independently.
 MIN_MTP_ACCEPTANCE_RATE="${MIN_MTP_ACCEPTANCE_RATE:-0.50}"
@@ -138,6 +145,7 @@ export PREFILL_COMPILE_SIZES
 export DECODE_COMPILE_SIZES
 export PREFILL_SPECULATIVE_CONFIG
 export DECODE_SPECULATIVE_CONFIG
+export DECODE_TRANSFER_OPTIONS
 
 export P4D2_SHORT_REPEAT_LINES="${P4D2_SHORT_REPEAT_LINES:-32}"
 export P4D2_SHORT_REPEAT_COUNT="${P4D2_SHORT_REPEAT_COUNT:-3}"
@@ -176,6 +184,26 @@ if ! grep -Fqx \
   exit 1
 fi
 echo "RAIDEN_PREFIX_AWARE_LOAD_OK ${TPU_RAIDEN_PREFIX_AWARE_LOAD}"
+
+if [[ -n "${DECODE_TRANSFER_OPTIONS}" ]]; then
+  if ! python3 - "${RUN_DIR}/decode_vllm_args.quoted" "${DECODE_TRANSFER_OPTIONS}" <<'PY'
+import json
+import shlex
+import sys
+
+args = shlex.split(open(sys.argv[1]).read())
+config = json.loads(args[args.index("--kv-transfer-config") + 1])
+transfer = config["kv_connector_extra_config"]["connectors"][0]
+assert transfer["kv_connector"] == "TPURaidenConnector", transfer
+want = json.loads("{" + sys.argv[2] + "}")
+assert transfer["kv_connector_extra_config"] == want, transfer
+PY
+  then
+    echo "The decode engine's Raiden connector did not get ${DECODE_TRANSFER_OPTIONS}" >&2
+    exit 1
+  fi
+fi
+echo "DECODE_TRANSFER_OPTIONS_OK ${DECODE_TRANSFER_OPTIONS:-<none>}"
 
 expected_prefill_scheduler_block_size=$((PREFILL_BLOCK_SIZE * PREFILL_PCP))
 expected_decode_scheduler_block_size="${DECODE_BLOCK_SIZE}"
@@ -267,6 +295,16 @@ if [[ "${RUN_PREFIX_CACHE_E2E_DIVERGENCE}" == "1" ]]; then
 else
   echo "RUN_PREFIX_CACHE_E2E_DIVERGENCE=${RUN_PREFIX_CACHE_E2E_DIVERGENCE}; skip prefix-cache E2E divergence smoke"
 fi
+
+# Observability only: how many loads the decode engine's late poll reported.
+# Every TP rank logs its own raiden_stage3_receiver_complete line, so this
+# counts distinct destination requests among the lines with "late": true, and
+# prints the line count beside it. Whether a load lands during a step depends
+# on timing, so the count is printed, not asserted.
+late_lines="$(grep -F '"late": true' "${RUN_DIR}/logs/decode.log" || true)"
+late_loads="$(printf '%s\n' "${late_lines}" |
+  { grep -oE '"destination_req_id": "[^"]*"' || true; } | sort -u | wc -l)"
+echo "DECODE_LATE_POLL_REPORTS ${late_loads} loads ($(printf '%s\n' "${late_lines}" | grep -c . || true) report lines over the TP ranks)"
 
 # --- MTP (speculative decoding) health -------------------------------------
 if [[ -z "${DECODE_SPECULATIVE_CONFIG}" ]]; then
