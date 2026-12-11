@@ -14,7 +14,8 @@
 """MiniMax M3 (text) on TPU."""
 
 import contextlib
-from collections.abc import Iterable, Iterator
+import functools
+from collections.abc import Callable, Iterable, Iterator
 
 import torch
 from torch import nn
@@ -42,6 +43,7 @@ from vllm.model_executor.models.utils import (
 )
 
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.experimental import (
     envs,
@@ -304,14 +306,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         if n == 1:
             return shard, _reduce_scatter_rows(ffn(gathered))
-        # The MoE's padding mask is indexed by row, and the shared token
-        # padding cannot hand it piece-major rows yet.
-        raise NotImplementedError(
-            "MiniMax M3 SP FFN gather pieces (TPU_MINIMAX_M3_SP_FFN_PIECES > 1 "
-            "with TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES) need the token padding "
-            "mask in piece-major row order, which vllm-torchtpu does not offer "
-            "yet; set TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES=0."
-        )
+        # The MoE's padding mask is indexed by row: give it piece-major rows.
+        tokens = shard.shape[0] * tp
+        rows = functools.partial(_piece_major_rows, tokens, tp, n)
+        if envs.TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE and not self.is_moe_layer:
+            per = tokens // n
+            out_updates = []
+            for i, piece in enumerate(gathered):
+                piece_rows = functools.partial(_rows_slice, rows, i * per, per)
+                with token_padding.padding_of_rows(piece_rows):
+                    out = ffn(piece)
+                out_updates.append(_reduce_scatter_rows(out))
+            return shard, torch.cat(out_updates)
+        with token_padding.padding_of_rows(rows):
+            out = ffn(gathered)
+        return shard, torch.cat([_reduce_scatter_rows(o) for o in out.chunk(n)])
 
     def _norm_gather_pieces(
         self,
@@ -378,6 +387,24 @@ _ROUTER_ROW_SUFFIXES = (
     ".block_sparse_moe.gate.weight",
     ".block_sparse_moe.e_score_correction_bias",
 )
+
+
+def _piece_major_rows(
+    tokens: int, tp_size: int, pieces: int, x: torch.Tensor
+) -> torch.Tensor:
+    """A step-row tensor ``x`` (at least ``tokens`` rows) in the gathered
+    pieces' order: piece i holds every rank's i-th row block of its shard."""
+    x = x[:tokens].view(tp_size, pieces, -1, *x.shape[1:])
+    return x.transpose(0, 1).flatten(0, 2)
+
+
+def _rows_slice(
+    rows: Callable[[torch.Tensor], torch.Tensor],
+    start: int,
+    length: int,
+    x: torch.Tensor,
+) -> torch.Tensor:
+    return rows(x)[start : start + length]
 
 
 def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
