@@ -110,3 +110,61 @@ def test_c32split_layer_op_constructs():
     c = mb.C32Cfg(axis="x", n=8, dcp=2, hq=8, d=128, topk=16, decode_rows=8, eps=1e-6, row0=2)
     op = mb.build_c32_layer_op(_mesh(), c, "pallas::gate_mkb_c32")
     assert op is not None
+
+
+# ------------------------------------------------------------------------------- server-env prerequisites (desc)
+_C4_DESC = ("EXTRA_SERVER_ENV=TPU_TOKEN_BUCKET_EXTRA=4,8,24,48,TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=32,"
+            "TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16+norank+dsc+wdma+qkvn,TPU_MOE_TP_DENSE_FP4_MAX_TOKENS=24\n")
+_MK = ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=24", "TPU_MINIMAX_M3_NORM_STACK=1")
+
+
+def test_env_gate_parses_list_values():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    env = env_gate.parse_env(_C4_DESC)
+    assert env["TPU_TOKEN_BUCKET_EXTRA"] == "4,8,24,48"
+    assert env["TPU_MINIMAX_M3_MEGA_MOE_OPTS"] == "gate_bf16+norank+dsc+wdma+qkvn"
+    assert env["TPU_MOE_TP_DENSE_FP4_MAX_TOKENS"] == "24"
+
+
+def test_env_gate_refuses_mk_without_hoist():
+    """The c4 stack2 boot failure (MK + NORM_STACK on the c4 dash env, which has no hoist) is caught on CPU."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    bad = env_gate.check(_C4_DESC, _MK)
+    assert any("MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST" in b for b in bad), bad
+    assert any("NORM_STACK needs" in b for b in bad), bad
+    assert env_gate.check(_C4_DESC, _MK + ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1",)) == []
+
+
+@pytest.mark.parametrize("drop,needle", [("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=32", "MEGA_MOE_MAX_TOKENS"),
+                                         ("+qkvn", "qkvn")])
+def test_env_gate_refuses_missing_kernel_a(drop, needle):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    bad = env_gate.check(_C4_DESC.replace(drop, ""), _MK + ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1",))
+    assert any(needle in b for b in bad), bad
+
+
+def test_env_gate_mk_off_and_layout_mode_pass():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    assert env_gate.check(_C4_DESC) == []
+    assert env_gate.check(_C4_DESC, ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MODE=layout")) == []
+
+
+_C32 = ("EXTRA_SERVER_ENV=TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1,TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS=1,"
+        "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS=224\n")
+_C32_MK = ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn",
+           "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND=c32split", "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=224")
+
+
+def test_env_gate_c32split():
+    """The c32 split arm: attn mode needs no Kernel A; the split window must cover the MKB window; no TRACE_ENV."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    assert env_gate.check(_C32, _C32_MK) == []
+    bad = env_gate.check(_C32.replace("MAX_TOKENS=224", "MAX_TOKENS=128"), _C32_MK)
+    assert any("split window" in b for b in bad), bad
+    bad = env_gate.check(_C32, _C32_MK + ("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV=X=1",))
+    assert any("TRACE_ENV" in b for b in bad), bad

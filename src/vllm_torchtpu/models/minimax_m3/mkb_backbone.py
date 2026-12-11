@@ -39,7 +39,9 @@ import contextlib
 import dataclasses
 import functools
 import os
+import re
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import jax
@@ -275,6 +277,42 @@ def tally(model: Any, num_tokens: int) -> None:
                        dict(sorted(_TALLY["mkb"].items())), dict(sorted(_TALLY["served"].items())))
 
 
+# ------------------------------------------------------------------------------------------------ env prerequisites
+def _on(env: Mapping[str, str], name: str) -> bool:
+    return str(env.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def env_refusals(env: Mapping[str, str]) -> list[str]:
+    """The server-env prerequisites of TPU_MINIMAX_M3_MK_BACKBONE / TPU_MINIMAX_M3_NORM_STACK that `arm` (or the
+    hoist) would only find on TPU after the weights load, checked on the env alone so a job desc can be gated on
+    CPU (mkb/tools/env_gate.py). Returns one line per missing item; empty = OK."""
+    out = []
+    if _on(env, "TPU_MINIMAX_M3_NORM_STACK") and not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
+        out.append("TPU_MINIMAX_M3_NORM_STACK needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (without it the stacks are "
+                   "never built and the flag is silently a no-op)")
+    if not _on(env, "TPU_MINIMAX_M3_MK_BACKBONE") or env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") == "layout":
+        return out
+    if not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (the q/k table)")
+    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") != "attn":
+        if int(env.get("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", "0") or 0) <= 0:
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0 (Kernel A layers)")
+        opts = {o.strip() for o in re.split(r"[,+]", env.get("TPU_MINIMAX_M3_MEGA_MOE_OPTS", "")) if o.strip()}
+        if "qkvn" not in opts:
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE needs qkvn in TPU_MINIMAX_M3_MEGA_MOE_OPTS")
+    elif env.get("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16") == "c32split":
+        lo = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS", "0") or 0)
+        hi = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32") or 32)
+        s_lo = max(1, int(env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", "0") or 0))
+        s_hi = int(env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "0") or 0)
+        if not s_lo <= max(lo, 1) or hi > s_hi:
+            out.append(f"ATTN_KIND=c32split needs the served split window (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS "
+                       f"= {s_lo}..{s_hi}) to cover MIN..MAX_TOKENS = {lo}..{hi}")
+        if env.get("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV", ""):
+            out.append("ATTN_KIND=c32split runs the served kernels: unset TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV")
+    return out
+
+
 # ------------------------------------------------------------------------------------------------------- arming
 def arm(model: Any) -> int:
     """After mkb_layout.arm and mega_moe.arm (Kernel A statics, qkvn links, the bf16 router copies). Builds the
@@ -289,6 +327,8 @@ def arm(model: Any) -> int:
     if mode() == "layout":
         return 0
     t0 = time.perf_counter()
+    if bad := env_refusals(os.environ):
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: " + "; ".join(bad))
     inner = next((m for m in model.modules() if isinstance(m, MiniMaxM3Model)), None)
     if inner is None:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMaxM3Model")
