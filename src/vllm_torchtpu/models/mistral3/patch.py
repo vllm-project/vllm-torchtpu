@@ -44,7 +44,9 @@ the MLP's with the next layer's input norm and `qkv_proj`. Every layer but
 the last therefore returns its MLP output before the all-reduce. A
 weight-streaming `o_proj` runs in the MLP's call too, each rank's column
 chunk of it sent to that rank as soon as it is done, so the all-reduce's
-first round runs under the `o_proj` weight stream.
+first round runs under the `o_proj` weight stream. The down projection's
+column chunks go to their ranks the same way, so the next layer's call
+starts from the all-reduce's second round.
 
 `_attention_output` is adapted from upstream vLLM
 `vllm/model_executor/models/mistral.py` (`MistralAttention.forward` at
@@ -320,6 +322,33 @@ def _folds_o_proj(layer: MistralDecoderLayer) -> bool:
     )
 
 
+def _mlp_output_in_parts(layer: MistralDecoderLayer) -> bool:
+    """Whether `_norm_linear_forward` returns a layer's MLP output (all but
+    the last layer's) as the all-reduce's first round, each rank's column
+    chunk sent to it while the down weight streams, for the next layer's
+    `qkv_proj` call to finish. Every layer decides alike: it reads only
+    what all layers of a model share."""
+    attn, mlp = layer.self_attn, layer.mlp
+    ranks = tuple(int(r) for r in get_tp_group().ranks)
+    hidden = layer.input_layernorm.weight.shape[0]
+    kx = attn.o_proj.weight.shape[0] if _folds_o_proj(layer) else None
+    return small_all_reduce.norm_linear_supported(
+        ranks,
+        layer.input_layernorm.variance_epsilon,
+        hidden,
+        attn.qkv_proj.weight.shape[1],
+        parts=True,
+    ) and small_all_reduce.norm_linear_supported(
+        ranks,
+        layer.post_attention_layernorm.variance_epsilon,
+        hidden,
+        mlp.gate_up_proj.weight.shape[1],
+        mlp.down_proj.weight.shape[1],
+        kx,
+        parts=True,
+    )
+
+
 def _norm_linear_forward(
     layer: MistralDecoderLayer,
     positions: torch.Tensor,
@@ -328,10 +357,12 @@ def _norm_linear_forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The upstream layer with each all-reduce, the residual add, RMSNorm and
     linear after it in one call. `hidden_states` is the previous layer's MLP
-    output before its all-reduce, except the first layer's embedding; every
-    layer but the last returns its own that way."""
+    output before its all-reduce (as its first round, given
+    `_mlp_output_in_parts`), except the first layer's embedding; every layer
+    but the last returns its own that way."""
     attn, mlp = layer.self_attn, layer.mlp
     norm = layer.input_layernorm
+    parts = _mlp_output_in_parts(layer)
     if residual is None:
         residual = hidden_states
         qkv = attn.qkv_proj(norm(hidden_states))[0]
@@ -343,6 +374,7 @@ def _norm_linear_forward(
             norm.variance_epsilon,
             attn.qkv_proj.weight,
             attn.qkv_proj.weight_scale,
+            parts=parts,
         )
     attn_out = _attention_output(attn, positions, qkv)
     o_proj = attn.o_proj
@@ -354,6 +386,7 @@ def _norm_linear_forward(
         attn_out = o_proj.quant_method.apply(o_proj, attn_out, None)
     norm = layer.post_attention_layernorm
     gate_up, down = mlp.gate_up_proj, mlp.down_proj
+    last = cast("Any", layer)._tpu_sp_last
     out, residual = small_all_reduce.all_reduce_norm_linear(
         attn_out,
         residual,
@@ -364,8 +397,9 @@ def _norm_linear_forward(
         down.weight,
         down.weight_scale,
         *front,
+        parts=parts and not last,
     )
-    if cast("Any", layer)._tpu_sp_last:
+    if last:
         out = tensor_model_parallel_all_reduce(out)
     return out, residual
 

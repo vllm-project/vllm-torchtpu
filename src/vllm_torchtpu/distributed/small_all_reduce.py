@@ -34,7 +34,8 @@ kernels/collectives/all_reduce_fp8_stream (the all-reduce, residual add,
 RMSNorm and an FP8 weight-streaming linear in one call, optionally after the
 row-parallel FP8 linear whose output is all-reduced) for each RMSNorm epsilon
 a model asked for while it was built (`request_norm_linear`); a decoder layer
-calls them through `all_reduce_norm_linear`.
+calls them through `all_reduce_norm_linear`. A gated MLP call can return its
+output as the all-reduce's first round (`parts`), reduced by the next call.
 """
 
 import faulthandler
@@ -61,9 +62,9 @@ class _Armed(NamedTuple):
     ranks: tuple[int, ...]
     n: int
     rank: torch.Tensor  # int32 [1]: this process's mesh index
-    # (epsilon, gated MLP, front linear) -> op, for
+    # (epsilon, gated MLP, front linear, parts) -> op, for
     # TPU_SMALL_ALL_REDUCE_NORM_LINEAR.
-    norm_linear: dict[tuple[float, bool, bool], Any] | None = None
+    norm_linear: dict[tuple[float, bool, bool, bool], Any] | None = None
 
 
 _ARMED: _Armed | None = None
@@ -155,7 +156,13 @@ def _build_op(mesh: Any, axis_name: str, max_bytes: int) -> Any:
 
 
 def _build_norm_linear_op(
-    mesh: Any, axis_name: str, eps: float, gated: bool, front: bool, index: int
+    mesh: Any,
+    axis_name: str,
+    eps: float,
+    gated: bool,
+    front: bool,
+    parts: bool,
+    index: int,
 ) -> Any:
     import functools
 
@@ -168,7 +175,13 @@ def _build_norm_linear_op(
     n = int(mesh.shape[axis_name])
     spec = P(axis_name)
     num_inputs = (8 if gated else 6) + (2 if front else 0)
-    body = functools.partial(kernel.all_reduce_norm_linear, n=n, eps=eps)
+    body = functools.partial(
+        kernel.all_reduce_norm_linear,
+        n=n,
+        eps=eps,
+        out_parts=parts and gated,
+        x_parts=parts and not gated,
+    )
     sharded = jax.shard_map(
         body,
         mesh=mesh,
@@ -222,6 +235,8 @@ def _build_norm_linear_op(
         kind, fn = "front_gated_mlp", front_gated_mlp
     else:
         kind, fn = ("gated_mlp", gated_mlp) if gated else ("linear", linear)
+    if parts:
+        kind += "_parts"
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"{NORM_LINEAR_OP_NAME}_{kind}_{index}",
@@ -259,14 +274,16 @@ def norm_linear_supported(
     n1: int,
     n2: int | None = None,
     kx: int | None = None,
+    parts: bool = False,
 ) -> bool:
     """Whether `all_reduce_norm_linear` takes every decode bucket (up to
     fp8_stream.MAX_ROWS rows) of an all-reduce over `ranks` of width
     `hidden`, into an [hidden, n1] FP8 linear or, given n2, a gated MLP,
-    after (given kx) a front [kx, hidden] FP8 linear: the largest bucket must
-    be one the plain op would also run on the kernel (at most
-    TPU_SMALL_ALL_REDUCE_MAX_BYTES). Evaluated eagerly under Dynamo: the
-    kernel's checks read the TPU info."""
+    after (given kx) a front [kx, hidden] FP8 linear, with (given parts) the
+    gated MLP's output returned as, or the linear's input taken as, the next
+    all-reduce's first round: the largest bucket must be one the plain op
+    would also run on the kernel (at most TPU_SMALL_ALL_REDUCE_MAX_BYTES).
+    Evaluated eagerly under Dynamo: the kernel's checks read the TPU info."""
     from vllm_torchtpu.kernels.collectives import all_reduce_fp8_stream as kernel
     from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 
@@ -274,11 +291,11 @@ def norm_linear_supported(
     return (
         armed is not None
         and armed.norm_linear is not None
-        and (float(eps), n2 is not None, kx is not None) in armed.norm_linear
+        and (float(eps), n2 is not None, kx is not None, parts) in armed.norm_linear
         and ranks == armed.ranks
         and fp8_stream.MAX_ROWS * hidden * 2 <= envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES
         and all(
-            kernel.supports(armed.n, m, hidden, n1, n2, kx)
+            kernel.supports(armed.n, m, hidden, n1, n2, kx, parts and n2 is not None)
             for m in (1, fp8_stream.MAX_ROWS)
         )
     )
@@ -295,16 +312,19 @@ def all_reduce_norm_linear(
     s2: torch.Tensor | None = None,
     wx: torch.Tensor | None = None,
     sx: torch.Tensor | None = None,
+    parts: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """(linear(rms_norm(residual + all_reduce(t))), residual + all_reduce(t))
     in one call, where t is x or, given the K-major front weight `wx`, the
     per-channel FP8 matmul of x by `wx` (the row-parallel linear before the
     all-reduce), and linear is the per-channel FP8 matmul by the K-major `w1`
-    or, given `w2`, down(SiluAndMul(gate_up)). Only for an all-reduce
+    or, given `w2`, down(SiluAndMul(gate_up)). Given parts, a gated MLP's
+    output is the next all-reduce's first round (kernel `out_parts`), which
+    only a linear call given parts takes as x. Only for an all-reduce
     `norm_linear_supported` accepted, at most fp8_stream.MAX_ROWS rows."""
     armed = _ARMED
     assert armed is not None and armed.norm_linear is not None
-    op = armed.norm_linear[(float(eps), w2 is not None, wx is not None)]
+    op = armed.norm_linear[(float(eps), w2 is not None, wx is not None, parts)]
     front = () if wx is None else (wx, sx)
     weights = (w1, s1) if w2 is None else (w1, s1, w2, s2)
     return op(
@@ -406,11 +426,12 @@ def prebuild_small_all_reduce(
         n=int(mesh.shape[EP_AXIS_NAME]),
         rank=torch.tensor([mesh_index], dtype=torch.int32, device=device),
         norm_linear={
-            (eps, gated, front): _build_norm_linear_op(
-                mesh, EP_AXIS_NAME, eps, gated, front, i
+            (eps, gated, front, parts): _build_norm_linear_op(
+                mesh, EP_AXIS_NAME, eps, gated, front, parts, i
             )
             for i, eps in enumerate(sorted(_NORM_LINEAR_EPS))
             for gated, front in ((False, False), (True, False), (True, True))
+            for parts in (False, True)
         },
     )
     n = armed.n

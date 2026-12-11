@@ -183,3 +183,62 @@ def test_plan_fills_the_vmem_limit_with_the_built_scratch(m):
     assert vmem <= arf._MAX_VMEM_BYTES
     assert arf._MAX_VMEM_BYTES - vmem < rows1 * n1  # no further tile fits
     assert fp8_stream._NBUF <= prefix <= tiles1 - fp8_stream._NBUF
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("m", [16, 32])
+def test_mlp_output_in_parts_matches_the_whole_output(m):
+    # A gated MLP call (o_proj in front) whose output goes out as the next
+    # all-reduce's first round, then the qkv call that finishes it: the same
+    # bits as the gated MLP's whole output all-reduced by the qkv call.
+    _needs_tpus()
+    mesh = _mesh()
+    n = mesh.devices.size
+    h, n1, kx, nqkv = n * 256, 1024, 512, 512
+    rng = np.random.default_rng(m)
+    sharding = jax.sharding.NamedSharding(mesh, P("d"))
+
+    def put(a, dtype):
+        return jax.device_put(jnp.asarray(a, dtype), sharding)
+
+    def fp8(rows, cols):
+        w = np.clip(rng.standard_normal((n * rows, cols)) * 64.0, -448.0, 448.0)
+        return put(w, jnp.float8_e4m3fn)
+
+    def scale(cols):
+        return put(rng.uniform(0.5, 1.5, n * cols) * 1e-3, jnp.float32)
+
+    def norm_w():
+        return put(np.tile(rng.uniform(0.5, 1.5, h), n), jnp.bfloat16)
+
+    args = [
+        put(rng.standard_normal((n * m, kx)), jnp.bfloat16),
+        put(np.tile(rng.standard_normal((m, h)), (n, 1)), jnp.bfloat16),
+        norm_w(),
+        put(np.arange(n), jnp.int32),
+        fp8(h, n1),
+        scale(n1),
+        fp8(n1 // 2, h),
+        scale(h),
+        fp8(kx, h),
+        scale(h),
+        norm_w(),
+        fp8(h, nqkv),
+        scale(nqkv),
+    ]
+
+    def chain(parts):
+        def body(x, res, nw2, rank, w1, s1, w2, s2, wx, sx, nw1, wq, sq):
+            fused = functools.partial(arf.all_reduce_norm_linear, n=n, eps=EPS)
+            out, res = fused(
+                x, res, nw2, rank, w1, s1, w2, s2, wx, sx, out_parts=parts
+            )
+            return fused(out, res, nw1, rank, wq, sq, x_parts=parts)
+
+        return body
+
+    want_out, want_res = _run(mesh, chain(False), args)
+    out, res = _run(mesh, chain(True), args)
+    np.testing.assert_array_equal(res, want_res)
+    np.testing.assert_array_equal(out, want_out)
