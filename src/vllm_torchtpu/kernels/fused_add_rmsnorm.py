@@ -55,6 +55,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
+
 # Rows per grid step. One [256, 6144] bf16 tile is 3 MiB. This value was tuned
 # on TPU v7x at [4096, 6144] bf16, where 256 rows ran faster than 128.
 DEFAULT_BLOCK_ROWS = 256
@@ -114,6 +116,40 @@ def _vmem_working_set_bytes(
 # cannot read the chip's capacity because it runs inside torch.compile traces.
 SUPPORTS_VMEM_BYTES = 64 * 1024 * 1024
 
+# VMEM that a call asks for on top of ``_vmem_working_set_bytes``. It covers
+# what the estimate does not count: the weight block, Mosaic's internal
+# scratch, and the error of the estimate itself. With 6 MiB, the largest
+# shape that ``supports()`` admits at 256 rows (hidden 7168, 62 MiB) stays
+# below the largest limit that the TPU v7x compiler accepts, which is 64 KiB
+# less than 64 MiB. A margin of 8 MiB asked for exactly 64 MiB there.
+_VMEM_MARGIN_BYTES = 6 * 1024 * 1024
+
+
+def _vmem_limit_bytes(
+    block_rows: int, hidden: int, itemsize: int, has_residual: bool
+) -> int:
+    """Returns the VMEM limit of one ``fused_add_rms_norm`` call.
+
+    The limit is the estimated working set plus ``_VMEM_MARGIN_BYTES``. The
+    wrapper passes it to Mosaic as ``vmem_limit_bytes``, and both the wrapper
+    and ``supports()`` reject a block whose limit is larger than the VMEM
+    they assume. So one formula decides both the request and the admission.
+
+    Example: bf16 with a residual and 256 rows. The limit is 54 MiB at hidden
+    6144, 62 MiB at hidden 7168 and 70 MiB at hidden 8192.
+
+    Args:
+        block_rows: Rows per grid step.
+        hidden: Size of the normalized (last) dimension.
+        itemsize: Bytes per element of ``x``.
+        has_residual: Whether the call has a residual input and output.
+
+    Returns:
+        The limit in bytes.
+    """
+    need = _vmem_working_set_bytes(block_rows, hidden, itemsize, has_residual)
+    return need + _VMEM_MARGIN_BYTES
+
 
 def _vmem_capacity_bytes() -> int | None:
     """Returns the VMEM capacity of one TensorCore, or None on a host without a TPU."""
@@ -145,33 +181,75 @@ def _check_shape(rows: int, hidden: int, block_rows: int) -> None:
         raise ValueError(f"{block_rows=} must be a multiple of 8 or equal {rows=}")
 
 
-def supports(num_rows: int, hidden: int, block_rows: int = DEFAULT_BLOCK_ROWS) -> bool:
+def supports(
+    num_rows: int,
+    hidden: int,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    itemsize: int = 2,
+) -> bool:
     """Returns whether ``fused_add_rms_norm`` accepts a ``[num_rows, hidden]`` input.
 
-    The VMEM check assumes bf16 inputs with a residual, the larger working set,
-    and compares it with ``SUPPORTS_VMEM_BYTES``, not with the chip's own
-    capacity. Callers run this function inside ``torch.compile`` traces, where
-    ``pltpu.get_tpu_info()`` cannot be traced.
+    The VMEM check assumes a call with a residual, the larger working set, and
+    compares ``_vmem_limit_bytes`` with ``SUPPORTS_VMEM_BYTES``, not with the
+    chip's own capacity. Callers run this function inside ``torch.compile``
+    traces, where ``pltpu.get_tpu_info()`` cannot be traced.
 
     Args:
         num_rows: Number of rows of ``x``.
         hidden: Size of the normalized (last) dimension.
         block_rows: Rows per grid step.
+        itemsize: Bytes per element of ``x``, 2 for bf16.
 
     Returns:
         True when ``num_rows`` is a positive multiple of ``block_rows``,
         ``hidden`` is a multiple of 128 (the TPU lane width), ``block_rows``
-        is a multiple of 8 or equals ``num_rows``, and the estimated VMEM
-        working set fits in ``SUPPORTS_VMEM_BYTES``. For example,
-        ``supports(4096, 6144)`` is True (48 MiB), ``supports(4100, 6144)``
-        is False, and ``supports(4096, 16384)`` is False (128 MiB).
+        is a multiple of 8 or equals ``num_rows``, and the VMEM limit fits in
+        ``SUPPORTS_VMEM_BYTES``. For example, with bf16:
+        ``supports(4096, 6144)`` is True (54 MiB), ``supports(4096, 7168)``
+        is True (62 MiB), ``supports(4096, 8192)`` is False (70 MiB),
+        ``supports(4096, 8192, block_rows=128)`` is True (38 MiB), and
+        ``supports(4100, 6144)`` is False.
     """
     if num_rows < block_rows or num_rows % block_rows or hidden % 128:
         return False
     if block_rows % 8 and block_rows != num_rows:
         return False
-    need = _vmem_working_set_bytes(block_rows, hidden, 2, has_residual=True)
-    return need <= SUPPORTS_VMEM_BYTES
+    limit = _vmem_limit_bytes(block_rows, hidden, itemsize, has_residual=True)
+    return limit <= SUPPORTS_VMEM_BYTES
+
+
+def _check_operands(
+    x: jax.Array, residual: jax.Array | None, weight: jax.Array
+) -> None:
+    """Raises ValueError when ``residual`` or ``weight`` does not match ``x``.
+
+    The kernel writes its outputs in the dtype of ``x``, and the VMEM estimate
+    uses the itemsize of ``x``. A residual of another dtype would come back
+    cast to the dtype of ``x`` without an error, so the wrapper rejects it.
+
+    Args:
+        x: ``[rows, hidden]`` input.
+        residual: Residual stream, or None.
+        weight: Scale.
+
+    Raises:
+        ValueError: If ``x`` is not 2-D, if ``residual`` is not None and its
+            shape or dtype differs from ``x``, or if ``weight`` is not
+            ``[hidden]`` in the dtype of ``x``.
+    """
+    if x.ndim != 2:
+        raise ValueError(f"x must be [rows, hidden], got shape {x.shape}")
+    if residual is not None and (
+        residual.shape != x.shape or residual.dtype != x.dtype
+    ):
+        raise ValueError(
+            f"residual {residual.dtype}{list(residual.shape)} must match "
+            f"x {x.dtype}{list(x.shape)}"
+        )
+    if weight.shape != (x.shape[1],) or weight.dtype != x.dtype:
+        raise ValueError(
+            f"weight {weight.dtype}{list(weight.shape)} must be {x.dtype}[{x.shape[1]}]"
+        )
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret"))
@@ -204,21 +282,25 @@ def fused_add_rms_norm(
         only ``y``.
 
     Raises:
-        ValueError: If ``rows`` is not a multiple of ``block_rows``, if
-            ``hidden`` is not a multiple of 128, if ``block_rows`` is not a
-            multiple of 8 and not equal to ``rows``, or, when ``interpret``
-            is False on a TPU host, if the estimated VMEM working set of one
-            grid step is larger than the VMEM of one TensorCore.
+        ValueError: If ``residual`` or ``weight`` does not match the shape
+            and dtype of ``x``, if ``rows`` is not a multiple of
+            ``block_rows``, if ``hidden`` is not a multiple of 128, if
+            ``block_rows`` is not a multiple of 8 and not equal to ``rows``,
+            or, when ``interpret`` is False on a TPU host, if the VMEM limit
+            of one grid step (``_vmem_limit_bytes``) is larger than the VMEM
+            of one TensorCore.
     """
+    _check_operands(x, residual, weight)
     rows, hidden = x.shape
     _check_shape(rows, hidden, block_rows)
     has_residual = residual is not None
     capacity = None if interpret else _vmem_capacity_bytes()
-    need = _vmem_working_set_bytes(block_rows, hidden, x.dtype.itemsize, has_residual)
-    if capacity is not None and need > capacity:
+    vmem_limit = _vmem_limit_bytes(block_rows, hidden, x.dtype.itemsize, has_residual)
+    if capacity is not None and vmem_limit > capacity:
         raise ValueError(
-            f"{block_rows=} and {hidden=} need about {need} bytes of VMEM, more "
-            f"than the {capacity} bytes of one TensorCore; use a smaller block_rows"
+            f"{block_rows=} and {hidden=} need about {vmem_limit} bytes of VMEM, "
+            f"more than the {capacity} bytes of one TensorCore; use a smaller "
+            "block_rows"
         )
     row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
@@ -233,9 +315,6 @@ def fused_add_rms_norm(
         out_specs.append(row_spec)
     in_specs.append(w_spec)
     args.append(weight.reshape(1, hidden))
-    # 2 (or 4) row tiles double-buffered plus about 4 f32 tile temporaries.
-    tile = block_rows * hidden * 4
-    vmem_limit = min(100 * 1024 * 1024, max(32 * 1024 * 1024, 12 * tile))
     outs = pl.pallas_call(
         functools.partial(_kernel, eps=eps, has_residual=has_residual),
         grid=(rows // block_rows,),
@@ -254,20 +333,21 @@ def fused_add_rms_norm(
     return outs[0]
 
 
-def _quant_kernel(*refs, eps: float, emit_y: bool, q_max: float):
+def _quant_kernel(*refs, eps: float, emit_y: bool):
     """``_kernel`` plus a per-row quantization of the bf16-rounded ``y``.
 
-    The quantization is the one of ``quantized_matmul.util.quantize_block``:
+    The quantization is ``quantized_matmul.util.quantize_block(y, -1,
+    quant_dtype)``, the function that ``quantize_tensor`` calls, so ``y_q``
+    and the scale are the ones ``quantize_tensor(y)`` computes:
 
         amax  = max|y|                       (exact, because y is bf16)
         scale = f32(amax) / q_max;  0 -> 1
         y_q   = fp8(clip(f32(y) / scale, -q_max, q_max))
     """
-    if emit_y:
-        x_ref, r_ref, w_ref, y_ref, q_ref, s_ref, ro_ref = refs
-    else:
-        x_ref, r_ref, w_ref, q_ref, s_ref, ro_ref = refs
-        y_ref = None
+    # refs: x, residual, weight, then y (only with emit_y), y_q, scale and
+    # the new residual.
+    x_ref, r_ref, w_ref = refs[:3]
+    q_ref, s_ref, ro_ref = refs[-3:]
     s = x_ref[...].astype(jnp.float32) + r_ref[...].astype(jnp.float32)
     ro_ref[...] = s.astype(ro_ref.dtype)
     var = jnp.mean(s * s, axis=-1, keepdims=True)
@@ -276,13 +356,86 @@ def _quant_kernel(*refs, eps: float, emit_y: bool, q_max: float):
         x_ref.dtype
     )
     if emit_y:
-        y_ref[...] = y
-    yf = y.astype(jnp.float32)
-    amax = jnp.max(jnp.abs(yf), axis=-1, keepdims=True)
-    scale = amax / jnp.float32(q_max)
-    scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
-    s_ref[...] = scale
-    q_ref[...] = jnp.clip(yf / scale, -q_max, q_max).astype(q_ref.dtype)
+        refs[3][...] = y
+    y_q, scale = quantize_block(y, -1, q_ref.dtype)
+    s_ref[...] = scale.astype(jnp.float32)
+    q_ref[...] = y_q
+
+
+def _quant_vmem_limit_bytes(
+    block_rows: int, hidden: int, itemsize: int, q_itemsize: int, emit_y: bool
+) -> int:
+    """Returns the VMEM limit of one ``fused_add_rms_norm_quant`` call.
+
+    The count follows ``_vmem_working_set_bytes``: the Pallas pipeline
+    double-buffers each row block, and the body keeps ``_F32_TEMPORARIES``
+    f32 values of the block size live. The row blocks are ``x``, the
+    residual, the new residual, ``y`` when ``emit_y`` is True, and ``y_q``
+    in ``q_itemsize`` bytes. The ``[block_rows, 1]`` scale block and the
+    weight block are small and fall within ``_VMEM_MARGIN_BYTES``, which is
+    added as in ``_vmem_limit_bytes``.
+
+    Example: bf16 input, fp8 ``y_q``, 256 rows, hidden 6144. One bf16 row
+    block is 3 MiB. With ``y``: 4 bf16 blocks double-buffered (24 MiB), the
+    fp8 block double-buffered (3 MiB), 4 f32 temporaries (24 MiB) and the
+    margin (6 MiB) give 57 MiB. Without ``y`` the limit is 51 MiB.
+
+    Args:
+        block_rows: Rows per grid step.
+        hidden: Size of the normalized (last) dimension.
+        itemsize: Bytes per element of ``x``.
+        q_itemsize: Bytes per element of ``y_q``.
+        emit_y: Whether the call also writes ``y``.
+
+    Returns:
+        The limit in bytes.
+    """
+    block = block_rows * hidden
+    row_arrays = 4 if emit_y else 3
+    need = (
+        2 * row_arrays * block * itemsize
+        + 2 * block * q_itemsize
+        + _F32_TEMPORARIES * block * 4
+    )
+    return need + _VMEM_MARGIN_BYTES
+
+
+def supports_quant(
+    num_rows: int,
+    hidden: int,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    emit_y: bool = True,
+    itemsize: int = 2,
+    q_itemsize: int = 1,
+) -> bool:
+    """Returns whether ``fused_add_rms_norm_quant`` accepts the input shape.
+
+    The shape rules are the ones of ``supports()``. The VMEM check compares
+    ``_quant_vmem_limit_bytes`` with ``SUPPORTS_VMEM_BYTES`` and, like
+    ``supports()``, does not read the chip, so callers can run it inside
+    ``torch.compile`` traces.
+
+    Args:
+        num_rows: Number of rows of ``x``.
+        hidden: Size of the normalized (last) dimension.
+        block_rows: Rows per grid step.
+        emit_y: Whether the call also writes ``y``.
+        itemsize: Bytes per element of ``x``, 2 for bf16.
+        q_itemsize: Bytes per element of ``y_q``, 1 for fp8.
+
+    Returns:
+        True when the shape rules hold and the VMEM limit fits in
+        ``SUPPORTS_VMEM_BYTES``. For example, with bf16 and fp8 at 256 rows
+        per block: hidden 6144 is True (57 MiB with ``y``), hidden 7168 is
+        False with ``y`` (65.5 MiB) and True without it (58.5 MiB), and
+        hidden 8192 is False with or without ``y`` (74 or 66 MiB).
+    """
+    if num_rows < block_rows or num_rows % block_rows or hidden % 128:
+        return False
+    if block_rows % 8 and block_rows != num_rows:
+        return False
+    limit = _quant_vmem_limit_bytes(block_rows, hidden, itemsize, q_itemsize, emit_y)
+    return limit <= SUPPORTS_VMEM_BYTES
 
 
 @functools.partial(
@@ -331,11 +484,16 @@ def fused_add_rms_norm_quant(
         ``quantize_tensor(y, quant_dtype)``.
 
     Raises:
-        ValueError: If ``rows`` is not a multiple of ``block_rows``, if
-            ``hidden`` is not a multiple of 128, if ``block_rows`` is not a
-            multiple of 8 and not equal to ``rows``, or if ``quant_dtype`` is
-            not a floating dtype.
+        ValueError: If ``residual`` or ``weight`` does not match the shape
+            and dtype of ``x``, if ``rows`` is not a multiple of
+            ``block_rows``, if ``hidden`` is not a multiple of 128, if
+            ``block_rows`` is not a multiple of 8 and not equal to ``rows``,
+            if ``quant_dtype`` is not a floating dtype, or, when
+            ``interpret`` is False on a TPU host, if the VMEM limit of one
+            grid step (``_quant_vmem_limit_bytes``) is larger than the VMEM
+            of one TensorCore.
     """
+    _check_operands(x, residual, weight)
     rows, hidden = x.shape
     _check_shape(rows, hidden, block_rows)
     if not jnp.issubdtype(quant_dtype, jnp.floating):
@@ -343,7 +501,16 @@ def fused_add_rms_norm_quant(
             f"{quant_dtype=} is not supported; use a floating fp8 dtype such as "
             "jnp.float8_e4m3fn"
         )
-    q_max = float(jnp.finfo(quant_dtype).max)
+    capacity = None if interpret else _vmem_capacity_bytes()
+    vmem_limit = _quant_vmem_limit_bytes(
+        block_rows, hidden, x.dtype.itemsize, jnp.dtype(quant_dtype).itemsize, emit_y
+    )
+    if capacity is not None and vmem_limit > capacity:
+        raise ValueError(
+            f"{block_rows=} and {hidden=} need about {vmem_limit} bytes of VMEM, "
+            f"more than the {capacity} bytes of one TensorCore; use a smaller "
+            "block_rows"
+        )
     row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
     s_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
@@ -358,14 +525,8 @@ def fused_add_rms_norm_quant(
         jax.ShapeDtypeStruct((rows, hidden), x.dtype),
     ]
     out_specs += [row_spec, s_spec, row_spec]
-    # 14 f32 tiles, counted as in fused_add_rms_norm: each row block counts as
-    # one f32 tile and is double-buffered, so x, residual, new residual, y and
-    # y_q give 10 tiles; the f32 temporaries give about 4 more. The bf16 and
-    # fp8 blocks are smaller than an f32 tile, so the count is an upper bound.
-    tile = block_rows * hidden * 4
-    vmem_limit = min(100 * 1024 * 1024, max(32 * 1024 * 1024, 14 * tile))
     outs = pl.pallas_call(
-        functools.partial(_quant_kernel, eps=eps, emit_y=emit_y, q_max=q_max),
+        functools.partial(_quant_kernel, eps=eps, emit_y=emit_y),
         grid=(rows // block_rows,),
         in_specs=[row_spec, row_spec, w_spec],
         out_specs=out_specs,
@@ -405,8 +566,9 @@ def reference(x, residual, weight, eps):
     s = x.astype(jnp.float32)
     if residual is not None:
         s = s + residual.astype(jnp.float32)
-        new_res = s.astype(orig)
     var = jnp.mean(s * s, axis=-1, keepdims=True)
     y = (s * jax.lax.rsqrt(var + eps)).astype(weight.dtype) * weight
     y = y.astype(orig)
-    return (y, new_res) if residual is not None else y
+    if residual is None:
+        return y
+    return y, s.astype(orig)

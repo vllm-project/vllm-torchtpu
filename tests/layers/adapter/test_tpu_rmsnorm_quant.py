@@ -15,12 +15,24 @@
 per-channel FP8 linear hands it (y_q, scale), and the linear's output and the
 residual are bit-identical to the unpaired path, eager and under
 ``torch.compile(fullgraph=True)``. Decode-sized rows keep the old path.
+
+As in ``test_tpu_rmsnorm.py``, the tests set the IR priority of
+``fused_add_rms_norm`` to ``native`` and install ``TpuRMSNorm`` with
+``monkeypatch``, so the registration does not outlive each test.
 """
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
+from vllm import ir  # noqa: E402
+from vllm.model_executor.custom_op import op_registry_oot  # noqa: E402
+from vllm.model_executor.layers.layernorm import RMSNorm  # noqa: E402
+
+from vllm_torchtpu.kernels.fused_add_rmsnorm_tuned_rows import (  # noqa: E402
+    MIN_ROWS_WITH_RESIDUAL,
+    TunedRowsKey,
+)
 from vllm_torchtpu.layers.adapter import rmsnorm as tpu_rmsnorm  # noqa: E402
 from vllm_torchtpu.layers.adapter.linear_common import PREQUANT_ATTR  # noqa: E402
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (  # noqa: E402
@@ -31,25 +43,35 @@ pytestmark = pytest.mark.tpu_test
 
 H = 6144
 N = 2624
+# Tuned smallest row count of the Pallas RMSNorm at hidden 6144 (bf16, v7x).
+MIN_ROWS = MIN_ROWS_WITH_RESIDUAL[TunedRowsKey(7, H, "bfloat16")]
 
 
-def _norm():
-    from vllm.model_executor.layers.layernorm import RMSNorm
+@pytest.fixture
+def installed(vllm_config_context, monkeypatch):
+    """TpuRMSNorm installed for this test only, with TPU_FUSED_ADD_RMSNORM set
+    and ``native`` as the IR provider of ``fused_add_rms_norm``."""
+    monkeypatch.setattr(tpu_rmsnorm.envs, "TPU_FUSED_ADD_RMSNORM", True)
+    monkeypatch.setitem(op_registry_oot, RMSNorm.__name__, tpu_rmsnorm.TpuRMSNorm)
+    with ir.ops.fused_add_rms_norm.set_priority(["native"]):
+        yield
 
-    n = RMSNorm(H, eps=1e-5)
+
+def _norm(hidden=H):
+    n = RMSNorm(hidden, eps=1e-5, dtype=torch.bfloat16)
     assert isinstance(n, tpu_rmsnorm.TpuRMSNorm)
     with torch.no_grad():
-        n.weight.copy_(1 + 0.2 * torch.randn(H))
-    return n.to(torch.bfloat16).to("tpu")
+        n.weight.copy_(1 + 0.2 * torch.randn(hidden))
+    return n.to("tpu")
 
 
 class _Linear(torch.nn.Module):
     """The attributes VllmFp8LinearMethodTPU.apply reads: (k, n) fp8 weight,
     1-D f32 per-channel scale, no bias."""
 
-    def __init__(self):
+    def __init__(self, hidden=H):
         super().__init__()
-        w = (64 * torch.randn(H, N)).to(torch.float8_e4m3fn)
+        w = (64 * torch.randn(hidden, N)).to(torch.float8_e4m3fn)
         self.weight = torch.nn.Parameter(w.to("tpu"), requires_grad=False)
         self.weight_scale = torch.nn.Parameter(
             (1e-4 + 9e-4 * torch.rand(N)).to("tpu"), requires_grad=False
@@ -97,8 +119,8 @@ def _spy_paired_ops(monkeypatch, n):
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("rows", [1024, 4096])
-def test_paired_matches_unpaired(vllm_config_context, monkeypatch, rows, compiled):
+@pytest.mark.parametrize("rows", [MIN_ROWS, 4096])
+def test_paired_matches_unpaired(installed, monkeypatch, rows, compiled):
     torch.manual_seed(rows)
     torch._dynamo.reset()
     n, lin = _norm(), _Linear()
@@ -121,7 +143,7 @@ def test_paired_matches_unpaired(vllm_config_context, monkeypatch, rows, compile
     assert int(d) == 0
 
 
-def test_decode_rows_keep_old_path(vllm_config_context):
+def test_decode_rows_keep_old_path(installed):
     n, lin = _norm(), _Linear()
     assert tpu_rmsnorm._pair(n, lin, True)
     x = torch.randn(16, H).to(torch.bfloat16).to("tpu")
@@ -129,14 +151,14 @@ def test_decode_rows_keep_old_path(vllm_config_context):
     assert getattr(lin, PREQUANT_ATTR).value is None
 
 
-def test_w8a16_buckets_are_not_paired(vllm_config_context):
+def test_w8a16_buckets_are_not_paired(installed):
     n, lin = _norm(), _Linear()
     lin.quant_method.w8a16_max_rows = n._min_rows
     assert not tpu_rmsnorm._pair(n, lin, False)
     assert getattr(lin, PREQUANT_ATTR, None) is None
 
 
-def test_compiled_first_uses_op_built_at_arming(vllm_config_context, monkeypatch):
+def test_compiled_first_uses_op_built_at_arming(installed, monkeypatch):
     """The consumer op is built by arming, not lazily under Dynamo (a Lock in
     the compiled region fails the capture): run the compiled forward first."""
     from vllm_torchtpu.layers.adapter import linear_common
@@ -145,8 +167,8 @@ def test_compiled_first_uses_op_built_at_arming(vllm_config_context, monkeypatch
     torch._dynamo.reset()
     linear_common._prequantized_matmul_op = None
     n, lin = _norm(), _Linear()
-    x = (0.7 * torch.randn(1024, H)).to(torch.bfloat16).to("tpu")
-    r = (4 * torch.randn(1024, H)).to(torch.bfloat16).to("tpu")
+    x = (0.7 * torch.randn(MIN_ROWS, H)).to(torch.bfloat16).to("tpu")
+    r = (4 * torch.randn(MIN_ROWS, H)).to(torch.bfloat16).to("tpu")
     ref_out, ref_res = _layer(n, lin, x.clone(), r.clone())  # unpaired, eager
     linear_common._prequantized_matmul_op = None
     assert tpu_rmsnorm._pair(n, lin, False)
@@ -173,7 +195,7 @@ class _Layer(torch.nn.Module):
         return self.mlp.gate_up_proj(y), res
 
 
-def test_both_rows_branches_lift_the_same_named_inputs(vllm_config_context):
+def test_both_rows_branches_lift_the_same_named_inputs(installed):
     """The paired (rows >= the norm's `_min_rows`) and unpaired (decode) traces
     lift the same inputs under the same names, so a bucket can be handed
     between the traces.
@@ -198,16 +220,16 @@ def test_both_rows_branches_lift_the_same_named_inputs(vllm_config_context):
 
         return backend
 
-    for rows in (16, 1024):
+    for rows in (16, MIN_ROWS):
         torch._dynamo.reset()
         x = torch.randn(rows, H).to(torch.bfloat16).to("tpu")
         fn = torch.compile(layer, backend=capture(rows), fullgraph=True, dynamic=False)
         fn(x, x.clone())
     strip = lambda ns: [n for n in ns if not n.startswith(("l_x_", "l_r_"))]  # noqa: E731
-    assert strip(names[16]) == strip(names[1024])
-    assert not any("prequant" in n for n in names[1024])
-    # The 1024-row trace takes the paired branch; the 16-row trace does not.
-    assert any("fused_add_rmsnorm_quant" in t for t in targets[1024])
+    assert strip(names[16]) == strip(names[MIN_ROWS])
+    assert not any("prequant" in n for n in names[MIN_ROWS])
+    # The MIN_ROWS trace takes the paired branch; the 16-row trace does not.
+    assert any("fused_add_rmsnorm_quant" in t for t in targets[MIN_ROWS])
     assert not any("fused_add_rmsnorm_quant" in t for t in targets[16])
 
 
@@ -263,7 +285,7 @@ def _decoder_layer(*, moe=False, attn=True, indexer=False, sp_moe=False):
     return layer
 
 
-def test_arm_prequant_pairs_by_layer_kind(vllm_config_context):
+def test_arm_prequant_pairs_by_layer_kind(installed):
     """Pairs made per layer kind, out of 3 eligible pairs in 4 layers.
 
     - Dense layer: input_layernorm -> fused_qkv_a_proj (no indexer, so y is not
@@ -305,7 +327,7 @@ def test_arm_prequant_pairs_by_layer_kind(vllm_config_context):
     assert slot(sp_moe.self_attn.mla_attn.fused_qkv_a_proj) is None
 
 
-def test_lora_wrapped_linear_is_not_paired(vllm_config_context):
+def test_lora_wrapped_linear_is_not_paired(installed):
     """A LoRA wrapper forwards quant_method, weight and weight_scale to its
     base_layer, so the FP8 check alone would pass. apply() receives the
     base_layer, which would never see a slot set on the wrapper, and the LoRA
@@ -332,15 +354,15 @@ def _transformed_layer(n, lin, x, r):
 
 @pytest.mark.parametrize("compiled", [False, True])
 def test_linear_with_transformed_input_quantizes_its_own_input(
-    vllm_config_context, monkeypatch, compiled
+    installed, monkeypatch, compiled
 ):
     """The linear uses the norm's (y_q, scale) only when its input is y itself.
     For another tensor it clears the slot and quantizes that tensor."""
     torch.manual_seed(11)
     torch._dynamo.reset()
     n, lin = _norm(), _Linear()
-    x = (0.7 * torch.randn(1024, H)).to(torch.bfloat16).to("tpu")
-    r = (4 * torch.randn(1024, H)).to(torch.bfloat16).to("tpu")
+    x = (0.7 * torch.randn(MIN_ROWS, H)).to(torch.bfloat16).to("tpu")
+    r = (4 * torch.randn(MIN_ROWS, H)).to(torch.bfloat16).to("tpu")
     assert tpu_rmsnorm._pair(n, lin, True)
     calls = _spy_paired_ops(monkeypatch, n)
     fn = _transformed_layer
@@ -352,3 +374,27 @@ def test_linear_with_transformed_input_quantizes_its_own_input(
     # The slot is empty now, so this call quantizes z on the unpaired path.
     ref = lin(z)
     assert torch.equal(got.cpu(), ref.cpu())
+
+
+@pytest.mark.parametrize("emit_y", [False, True])
+def test_pairing_follows_supports_quant(installed, emit_y):
+    """At hidden 7168 the quantizing kernel fits VMEM without y and not with
+    it (supports_quant), so only the pair that does not write y is made."""
+    n, lin = _norm(7168), _Linear(7168)
+    assert n._pallas_ok
+    assert tpu_rmsnorm._pair(n, lin, emit_y) == (not emit_y)
+
+
+def test_platform_priority_makes_no_pair(vllm_config_context, monkeypatch):
+    """Under the TPU platform's default priority (``tpu`` first) the norm keeps
+    vLLM's path, so it is not paired."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    monkeypatch.setattr(tpu_rmsnorm.envs, "TPU_FUSED_ADD_RMSNORM", True)
+    monkeypatch.setitem(op_registry_oot, RMSNorm.__name__, tpu_rmsnorm.TpuRMSNorm)
+    priority = TpuPlatform.get_default_ir_op_priority(vllm_config=None)
+    with ir.ops.fused_add_rms_norm.set_priority(priority.fused_add_rms_norm):
+        n = _norm()
+    lin = _Linear()
+    assert not tpu_rmsnorm._pair(n, lin, False)
+    assert getattr(lin, PREQUANT_ATTR, None) is None

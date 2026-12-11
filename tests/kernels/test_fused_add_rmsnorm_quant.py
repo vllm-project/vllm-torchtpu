@@ -64,8 +64,8 @@ def _quant(y):
     return quantize_tensor(y, FP8)
 
 
-def _incumbent(x, r, w):
-    y, res = K.fused_add_rms_norm(x, r, w, eps=EPS)
+def _incumbent(x, r, w, block_rows=K.DEFAULT_BLOCK_ROWS):
+    y, res = K.fused_add_rms_norm(x, r, w, eps=EPS, block_rows=block_rows)
     q, s = _quant(y)
     return y, q, s, res
 
@@ -89,12 +89,16 @@ def _mismatch(got, ref):
     return out
 
 
-# Row counts and hidden sizes, plus edge cells.
+# Row counts, hidden sizes and blocks, plus edge cells. At 256 rows per block,
+# hidden 7168 with y and hidden 8192 need more VMEM than a TPU v7x TensorCore
+# has (64 MiB); on such a chip the test checks that the wrapper raises.
 CELLS = {
     "T512": dict(rows=512),
     "T4096": dict(rows=4096),
     "H4096": dict(rows=1024, hidden=4096),
     "H7168": dict(rows=1024, hidden=7168),
+    "H8192": dict(rows=256, hidden=8192),
+    "H8192_b128": dict(rows=256, hidden=8192, block_rows=128),
     "zero_rows": dict(rows=1024, zero_rows=(0, 3, 257, 1023)),
     "large_res": dict(rows=1024, res_scale=1500.0),
 }
@@ -106,14 +110,22 @@ def test_tpu_bitexact_vs_two_pass(cell, emit_y):
     _require_tpu()
     kw = dict(CELLS[cell])
     rows = kw.pop("rows")
+    block = kw.pop("block_rows", K.DEFAULT_BLOCK_ROWS)
     hidden = kw.get("hidden", HIDDEN)
     x, r, w = _inputs(rows, seed=rows + 7 * int(emit_y), **kw)
+    limit = K._quant_vmem_limit_bytes(block, hidden, 2, 1, emit_y)
+    if limit > K._vmem_capacity_bytes():
+        with pytest.raises(ValueError, match="bytes of VMEM"):
+            K.fused_add_rms_norm_quant(
+                x, r, w, eps=EPS, emit_y=emit_y, block_rows=block
+            )
+        return
     got = jax.block_until_ready(
-        K.fused_add_rms_norm_quant(x, r, w, eps=EPS, emit_y=emit_y)
+        K.fused_add_rms_norm_quant(x, r, w, eps=EPS, emit_y=emit_y, block_rows=block)
     )
     assert got[1].shape == (rows, hidden) and got[1].dtype == FP8
     assert got[2].shape == (rows, 1) and got[2].dtype == jnp.float32
-    mm = _mismatch(got, _incumbent(x, r, w))
+    mm = _mismatch(got, _incumbent(x, r, w, block))
     assert all(v == 0 for v in mm.values()), mm
 
 

@@ -11,42 +11,61 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""``TPU_FUSED_ADD_RMSNORM_MIN_TOKENS``: prefill-sized RMSNorm as one Pallas pass.
+"""``TPU_FUSED_ADD_RMSNORM``: prefill-sized add + RMSNorm as one Pallas pass.
 
 At prefill/mixed token counts XLA splits ``fused_add_rms_norm`` into a row
 reduction and an apply pass that re-reads both inputs (and recomputes the
 add), so each norm moves 1.5x the bytes it needs (6 tensors instead of 4).
-Rows at or above ``TPU_FUSED_ADD_RMSNORM_MIN_TOKENS`` go to
-``kernels/fused_add_rmsnorm``, which reads ``x``/``residual`` once and writes
-``y``/``residual`` once. Smaller (decode) batches keep the upstream path
-untouched.
+``TpuRMSNorm`` sends these calls to ``kernels/fused_add_rmsnorm``, which reads
+``x``/``residual`` once and writes ``y``/``residual`` once. Calls below the
+measured crossover (``kernels/fused_add_rmsnorm_tuned_rows.py``), calls
+without a residual, and decode batches keep the upstream path.
 
-Imported only when the variable is above 0, so the default model builds the
-stock ``RMSNorm`` class.
+The kernel rounds like vLLM's ``native`` provider of ``fused_add_rms_norm``.
+On TPU the default provider is ``tpu`` (``layers/adapter/ir_ops.py``), which
+rounds at other points. So the routing is active only when ``native`` is the
+first provider in the op's priority list; otherwise prefill and decode steps
+would use different rounding.
+
+``register()`` installs ``TpuRMSNorm`` in place of vLLM's ``RMSNorm``.
+``layers/__init__.py`` calls it only when the variable is set, so the default
+model builds the stock ``RMSNorm`` class.
 """
 
+import functools
 from threading import Lock
 
 import jax
 import torch
 from torch_tpu._internal import pallas
+from vllm import ir
+from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.layernorm import RMSNorm
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import fused_add_rmsnorm as kernel
+from vllm_torchtpu.kernels.fused_add_rmsnorm_tuned_rows import (
+    MIN_ROWS_WITH_RESIDUAL,
+    TunedRowsKey,
+)
+from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import get_tpu_version
 from vllm_torchtpu.layers.adapter.linear_common import PREQUANT_ATTR, PrequantSlot
+from vllm_torchtpu.logger import init_logger
 
-# Only the residual-stream norms: the narrower q/kv latent norms read strided
-# slices that XLA fuses into their neighbours.
-_MIN_HIDDEN = 4096
+logger = init_logger(__name__)
 
-_ops: dict[tuple[float, bool], object] = {}
+# Norms at most this wide are not looked up: the kernel did not gain at hidden
+# 2048 (see kernels/fused_add_rmsnorm_tuned_rows.py), and the q/kv latent
+# norms of MLA models (hidden 2048 and 512) fall in this range.
+_MAX_HIDDEN_WITHOUT_GAIN = 2048
+
+_ops: dict[float, object] = {}
 _ops_lock = Lock()
 
 
-def _get_op(eps: float, has_residual: bool):
+def _get_op(eps: float):
     """Build (once, at model construction -- outside Dynamo) the torch op."""
-    key = (float(eps), has_residual)
+    key = float(eps)
     op = _ops.get(key)
     if op is not None:
         return op
@@ -54,29 +73,61 @@ def _get_op(eps: float, has_residual: bool):
         op = _ops.get(key)
         if op is not None:
             return op
-        tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
-        if has_residual:
+        tag = f"{key:.3e}".replace(".", "p").replace("-", "m").replace("+", "")
 
-            def fn(
-                x: jax.Array, residual: jax.Array, weight: jax.Array
-            ) -> tuple[jax.Array, jax.Array]:
-                return kernel.fused_add_rms_norm(x, residual, weight, eps=float(eps))
+        def fn(
+            x: jax.Array, residual: jax.Array, weight: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return kernel.fused_add_rms_norm(x, residual, weight, eps=key)
 
-            def fake(x, residual, weight):
-                return torch.empty_like(x), torch.empty_like(residual)
+        def fake(x, residual, weight):
+            return torch.empty_like(x), torch.empty_like(residual)
 
-        else:
-
-            def fn(x: jax.Array, weight: jax.Array) -> jax.Array:
-                return kernel.fused_add_rms_norm(x, None, weight, eps=float(eps))
-
-            def fake(x, weight):
-                return torch.empty_like(x)
-
-        op = pallas.jax_op(f"pallas::fused_add_rmsnorm_r{int(has_residual)}_{tag}", fn)
+        op = pallas.jax_op(f"pallas::fused_add_rmsnorm_r1_{tag}", fn)
         op.register_fake(fake)
         _ops[key] = op
         return op
+
+
+@functools.cache
+def _tpu_version() -> int:
+    return get_tpu_version()
+
+
+def _min_rows(hidden: int, dtype: torch.dtype) -> int | None:
+    """Returns the tuned smallest row count, or None when vLLM's path is kept.
+
+    Args:
+        hidden: Size of the normalized (last) dimension.
+        dtype: Activation dtype; the norm's weight has the same dtype.
+
+    Returns:
+        The smallest row count from which the kernel is faster than XLA for a
+        call with a residual, or None when the table has no entry.
+    """
+    if hidden <= _MAX_HIDDEN_WITHOUT_GAIN:
+        return None
+    key = TunedRowsKey(_tpu_version(), hidden, str(dtype).removeprefix("torch."))
+    min_rows = MIN_ROWS_WITH_RESIDUAL.get(key)
+    if min_rows is None:
+        logger.warning_once(
+            "TPU_FUSED_ADD_RMSNORM: no tuned row count for %s; this RMSNorm keeps "
+            "vLLM's path. Add an entry to kernels/fused_add_rmsnorm_tuned_rows.py.",
+            key,
+        )
+    return min_rows
+
+
+def _native_is_active() -> bool:
+    """Returns whether ``fused_add_rms_norm`` currently dispatches to ``native``.
+
+    The worker installs the priority list before it builds the model. An empty
+    list also dispatches to ``native``. The check assumes that the first
+    provider in the list accepts every argument, which holds for the ``tpu``
+    and ``native`` providers.
+    """
+    priority = ir.ops.fused_add_rms_norm.get_priority()
+    return not priority or priority[0] == "native"
 
 
 _quant_ops: dict[tuple[float, bool], object] = {}
@@ -152,6 +203,14 @@ def _pair(norm, linear, emit_y: bool) -> bool:
     if linear.quant_method.w8a16_max_rows >= norm._min_rows:
         # Buckets the norm's Pallas path takes would run the linear as W8A16
         # (no activation quant), so the prequantized input would change it.
+        return False
+    if not kernel.supports_quant(
+        kernel.DEFAULT_BLOCK_ROWS, norm.hidden_size, emit_y=emit_y
+    ):
+        # The row rules of supports_quant() are those of supports(), which the
+        # norm's forward already checks, and its VMEM estimate does not depend
+        # on the row count. So this check at load covers every call. Example:
+        # hidden 7168 fits without y (58.5 MiB) but not with y (65.5 MiB).
         return False
     # Both ops are built here, at load, outside Dynamo: the forward only calls them.
     from vllm_torchtpu.layers.adapter.linear_common import get_prequantized_matmul_op
@@ -230,40 +289,42 @@ def keep_upstream_path(model: torch.nn.Module) -> int:
     return n
 
 
-@RMSNorm.register_oot
 class TpuRMSNorm(RMSNorm):
-    """RMSNorm whose prefill-sized calls run the one-pass Pallas kernel."""
+    """RMSNorm whose prefill-sized add + norm calls run the one-pass Pallas kernel."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._min_rows = max(
-            envs.TPU_FUSED_ADD_RMSNORM_MIN_TOKENS, kernel.DEFAULT_BLOCK_ROWS
-        )
-        self._pallas_ok = (
-            self.has_weight
+        self._min_rows = None
+        if (
+            envs.TPU_FUSED_ADD_RMSNORM
+            and self.has_weight
             and self.variance_size_override is None
-            and self.hidden_size % 128 == 0
-            and self.hidden_size >= _MIN_HIDDEN
-        )
+        ):
+            self._min_rows = _min_rows(self.hidden_size, self.weight.dtype)
+        self._pallas_ok = self._min_rows is not None
         # TPU_FUSED_ADD_RMSNORM_QUANT: set by arm_prequant.
         self._prequant_slot = None
         self._op_quant = None
+        if self._pallas_ok and not _native_is_active():
+            logger.warning_once(
+                "TPU_FUSED_ADD_RMSNORM has no effect: the kernel rounds like the "
+                "'native' provider of fused_add_rms_norm, and the active priority "
+                'is %s. Set --kernel-config \'{"ir_op_priority": '
+                '{"fused_add_rms_norm": "native"}}\' to use it.',
+                ",".join(ir.ops.fused_add_rms_norm.get_priority()),
+            )
+            self._pallas_ok = False
         if self._pallas_ok:
-            self._op_res = _get_op(self.variance_epsilon, True)
-            self._op_nores = _get_op(self.variance_epsilon, False)
+            self._op_res = _get_op(self.variance_epsilon)
 
     def _use_pallas(self, x: torch.Tensor, residual: torch.Tensor | None) -> bool:
-        if not self._pallas_ok or x.device.type != "tpu":
+        if not self._pallas_ok or residual is None or x.device.type != "tpu":
             return False
         if x.dtype != self.weight.dtype or x.shape[-1] != self.hidden_size:
             return False
-        if not x.is_contiguous():
+        if not (x.is_contiguous() and residual.is_contiguous()):
             return False
-        if residual is not None and (
-            residual.dtype != x.dtype
-            or residual.shape != x.shape
-            or not residual.is_contiguous()
-        ):
+        if residual.dtype != x.dtype or residual.shape != x.shape:
             return False
         rows = x.numel() // self.hidden_size
         return rows >= self._min_rows and kernel.supports(rows, self.hidden_size)
@@ -271,7 +332,7 @@ class TpuRMSNorm(RMSNorm):
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         if not self._use_pallas(x, residual):
             return super().forward(x, residual)
-        if self._prequant_slot is not None and residual is not None and x.dim() == 2:
+        if self._prequant_slot is not None and x.dim() == 2:
             # The same rows predicate as the plain Pallas path above: no new
             # token-count branch. The paired linear takes (y_q, scale) when its
             # input is this y.
@@ -281,14 +342,21 @@ class TpuRMSNorm(RMSNorm):
         if x.dim() == 2:
             # No view ops on the 2-D residual stream: a view the backend
             # lowers as a relayout would cost a full pass at these sizes.
-            if residual is None:
-                return self._op_nores(x, self.weight.data)
             return self._op_res(x, residual, self.weight.data)
         shape = x.shape
-        x2 = x.reshape(-1, self.hidden_size)
-        if residual is None:
-            return self._op_nores(x2, self.weight.data).reshape(shape)
         y, new_res = self._op_res(
-            x2, residual.reshape(-1, self.hidden_size), self.weight.data
+            x.reshape(-1, self.hidden_size),
+            residual.reshape(-1, self.hidden_size),
+            self.weight.data,
         )
         return y.reshape(shape), new_res.reshape(shape)
+
+
+def register() -> None:
+    """Install ``TpuRMSNorm`` in place of vLLM's ``RMSNorm`` for models built later.
+
+    Idempotent. Call it before the model is constructed.
+    """
+    if op_registry_oot.get(RMSNorm.__name__) is TpuRMSNorm:
+        return
+    RMSNorm.register_oot(TpuRMSNorm)

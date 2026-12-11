@@ -20,10 +20,12 @@ from vllm_torchtpu.layers.adapter import linear as linear
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.tokenizers import register_tokenizers
 
-if _envs.TPU_FUSED_ADD_RMSNORM_MIN_TOKENS > 0:
+if _envs.TPU_FUSED_ADD_RMSNORM:
     # Out-of-tree RMSNorm; like `linear`, it must be registered before the
-    # model is built. At 0, the default, vLLM's class is used.
-    from vllm_torchtpu.layers.adapter import rmsnorm as rmsnorm  # noqa: F401
+    # model is built. Unset, the default, vLLM's class is used.
+    from vllm_torchtpu.layers.adapter import rmsnorm as _rmsnorm
+
+    _rmsnorm.register()
 
 
 def register_layers() -> None:
