@@ -324,6 +324,15 @@ def shared_stacked() -> bool:
     return "sh_gu_w" in _STACKS
 
 
+def shared_down_operands(dn: Any) -> tuple:
+    """The shared down_proj (weight, scale) for the SHARED_IN_COMBINE TensorCore combine: the whole [L, ...] stacks
+    under XLA_STACKS=shared (tc_combine_shared reads the EP layer row in place: a slice ahead of a Pallas op would
+    copy the stack), else the layer's tensors."""
+    if dn.__dict__.get(ROWS_ATTR, {}).get("sh_dn_w") is None:
+        return dn.weight, dn.weight_scale
+    return _STACKS["sh_dn_w"], _STACKS["sh_dn_s"]
+
+
 def shared_operands(gu: Any, dn: Any) -> tuple:
     """Kernel A's shared-expert operands (gate_up weight, scale, down weight, scale): the whole [L, ...] stacks
     under XLA_STACKS=shared (read at the layer row in-kernel), else the layer's tensors."""

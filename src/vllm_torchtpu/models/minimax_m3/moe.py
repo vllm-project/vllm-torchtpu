@@ -279,6 +279,8 @@ class MiniMaxM3MoE(nn.Module):
         down_proj run inside the TensorCore combine (same roundings).
         ``rows``: the e4m3 rows of TPU_MINIMAX_M3_SP_E4M3_SHARED, which the
         shared gate_up contracts as the runner's shared expert would."""
+        from vllm_torchtpu.layers.adapter import mkb_layout
+
         down = self.shared_experts.down_proj
         act = self.shared_experts.activation(hidden_states if rows is None else rows)
         # Consume the shared down_proj weight and scale here, right after the
@@ -290,8 +292,9 @@ class MiniMaxM3MoE(nn.Module):
         # different order than the small-bucket trace, which refuses the
         # bucket hand-over (ShapeSpecializationError at startup). The views
         # are free.
-        shared_w = down.weight.view(down.weight.shape)
-        shared_scale = down.weight_scale.view(down.weight_scale.shape)
+        shared_w, shared_scale = mkb_layout.shared_down_operands(down)
+        shared_w = shared_w.view(shared_w.shape)
+        shared_scale = shared_scale.view(shared_scale.shape)
         routed = self.experts.routed_experts
         return routed.quant_method.apply_monolithic_shared(
             routed,
