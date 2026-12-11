@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = -1
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 512
+    TPU_SPARSE_MLA_GATHER_BUFFERS: int = 2
     TPU_SPARSE_MLA_LIVE_GATHER: bool = True
     TPU_DCP_LSE_MERGE_A2A: bool = True
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 32
@@ -712,6 +713,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # are written. Default 512 (trial 6 served it; bit-identical to 256 on the
     # served mixed config).
     "TPU_DCP_MLA_TOPK_CAP_CHUNK": env_int("TPU_DCP_MLA_TOPK_CAP_CHUNK", 512),
+    # Live-group (mixed / prefill / >32-token decode) DCP sparse MLA chunks'
+    # native SparseCore gather: atoms whose indirect row gathers each subcore
+    # keeps in flight. 2 = double buffering: one atom's ~36 KB of rows in
+    # flight while the previous one is transposed and stored. Must divide the
+    # bucket's TPU_DCP_MLA_MIXED_GATHER_ATOMS; other gathers keep 2. Same rows
+    # gathered (0-ULP).
+    "TPU_SPARSE_MLA_GATHER_BUFFERS": env_int("TPU_SPARSE_MLA_GATHER_BUFFERS", 2),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.
     "TPU_SPARSE_MLA_LIVE_GATHER": env_bool("TPU_SPARSE_MLA_LIVE_GATHER", default=True),
