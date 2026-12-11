@@ -432,6 +432,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PRECISION: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -3151,6 +3152,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_MSA_PREFILL_PRECISION": env_str(
         "TPU_MINIMAX_M3_MSA_PREFILL_PRECISION", ""
+    ),
+    # MiniMax M3 MSA decode attention on 4-bit caches: calls of at least this
+    # many tokens run the QK dot on fp8 queries x fp8 keys (the "qk8" lever of
+    # TPU_MINIMAX_M3_MSA_PREFILL_PRECISION; not bit-identical). 0 (default) =
+    # off: bf16 queries at every decode size. On, the max-free score bound of
+    # every MSA kernel carries the fp8 query rounding (x 1.0625), as prefill
+    # "qk8" makes it: a bound pushed past TPU_MINIMAX_M3_MSA_MAX_FREE_BOUND
+    # turns max-free off.
+    "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS", 0
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights

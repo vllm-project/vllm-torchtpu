@@ -3878,6 +3878,26 @@ _DECODE_SORT_SETS = True
 # one-call call at DCP 8 (4 KV heads), -5% at 48 tokens, -9..-11% at 96..192,
 # -7..-9% at 288..448, flat at 16.
 DECODE_PRECISION = frozenset({"k16:pv1"})
+DECODE_QK8_ENV = "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS"
+
+
+def decode_qk8_min_tokens() -> int:
+    """TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS (read when the program is
+    traced): 4-bit decode calls of at least this many tokens take fp8 queries
+    and keys into the QK dot ("qk8", as 4-bit prefill calls may: int4 keys are
+    exact in fp8, queries round by at most `_QK8_ROUNDING`, which the
+    max-free score bound carries, `decode_fp8_queries`); 0 = off. Kernel
+    bench at DCP 8: -5..-10% at 128..512 tokens, but +4.4% at 64 (the fp8
+    cast of q and K costs about what the shorter QK chain saves when a set's
+    bodies are short)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS
+
+
+def decode_fp8_queries() -> bool:
+    """Whether some 4-bit decode calls take fp8 queries (`decode_qk8_min_tokens`)."""
+    return 0 < decode_qk8_min_tokens() <= _DECODE_MAX_TOKENS
 
 
 def _chunked_call(
@@ -3996,11 +4016,19 @@ def _chunked_call(
         # (measured faster at 128..512 rows; at 16 / 32 rows the copy is cheap
         # and the VMEM q faster).
         q_in_hbm = num_tokens >= _Q_IN_HBM_MIN_TOKENS
+        qk8_min = decode_qk8_min_tokens()
+        qk8 = frozenset({"qk8"} if 0 < qk8_min <= num_tokens else ())
+        if qk8:
+            _proof(
+                DECODE_QK8_ENV, f"MSA decode QK dots in fp8 from {qk8_min} tokens"
+            )
         call = functools.partial(
             call,
             carry_full_width=True,
             q_in_hbm=q_in_hbm,
-            precision=call.keywords.get("precision", frozenset()) | DECODE_PRECISION,
+            precision=(
+                call.keywords.get("precision", frozenset()) | DECODE_PRECISION | qk8
+            ),
         )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS

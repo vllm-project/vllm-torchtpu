@@ -263,3 +263,33 @@ def test_chain_paired_same_bits_close_to_unchained(served, reqs, pool, pps):
         np.asarray(paired[1]), np.asarray(unchained[1]), rtol=1e-5, atol=1e-5
     )
     jax.clear_caches()
+
+
+# TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: decode calls from that many tokens
+# take fp8 queries and keys into the QK dot ("qk8"), smaller calls and the
+# default (0) do not; the output stays close to the bf16-query call's.
+@pytest.mark.parametrize(
+    "min_tokens,reqs,qk8", [(0, 16, False), (128, 8, False), (128, 16, True)]
+)
+def test_decode_qk8_from_min_tokens(served, min_tokens, reqs, qk8):
+    served.setenv(msa_attention_lse.DECODE_QK8_ENV, str(min_tokens))
+    seen = _spy_precision(served)
+    args = _inputs(np.random.default_rng(reqs), 2, 4, reqs, 512, 12)
+    _run(args, 16, served, "pair+rows")
+    assert seen and all(("qk8" in p) == qk8 for p in seen), seen
+    assert msa_attention_lse.decode_fp8_queries() == (min_tokens > 0)
+
+
+def test_decode_qk8_close_to_bf16_queries(served):
+    args = _inputs(np.random.default_rng(24), 2, 16, 24, 640, 14)
+    served.setenv(msa_attention_lse.DECODE_QK8_ENV, "128")
+    fp8 = _run(args, 16, served, "pair+rows")
+    served.delenv(msa_attention_lse.DECODE_QK8_ENV)
+    bf16 = _run(args, 16, served, "pair+rows")
+    out, ref = (np.asarray(x[0], np.float32) for x in (fp8, bf16))
+    assert not np.array_equal(out, ref), "qk8 must reach the decode call"
+    assert np.max(np.abs(out - ref)) <= 2e-2 * np.max(np.abs(ref))
+    lse, lse_ref = (np.asarray(x[1], np.float32) for x in (fp8, bf16))
+    live = np.isfinite(lse_ref)
+    assert np.max(np.abs(lse - lse_ref)[live]) <= 1e-2
+    jax.clear_caches()
