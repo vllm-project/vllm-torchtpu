@@ -116,7 +116,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE: bool = False
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
-    TPU_MINIMAX_M3_COMBINE_RS: bool = False
+    TPU_MINIMAX_M3_COMBINE_RS: bool = True
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
@@ -1144,7 +1144,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # combine and the reduce-scatter run as one kernel
     # (kernels/collectives/combine_reduce_scatter.py), the combine under the
     # ring's transfers, with the same bits as the two kernels.
-    "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=False),
+    "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=True),
     # "full" SP steps of at least TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS
     # tokens norm and all-gather each layer's FFN input per row piece of the
     # token shard (the FFN's entry work, e.g. the router, starts on a piece as
