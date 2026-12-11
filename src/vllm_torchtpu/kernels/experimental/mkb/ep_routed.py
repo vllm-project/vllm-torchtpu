@@ -34,6 +34,8 @@ BF16, F32, I32 = jnp.bfloat16, jnp.float32, jnp.int32
 # gmm_decode_stream's row DMAs (lhs reads, out slabs) can reach up to a bucket past the [M, ...] array (in HBM, the
 # served call reads / writes past its buffer); in VMEM that would touch the neighbouring scratch, so the lhs / out
 # buffers carry this many extra rows (lhs zeroed).
+# MKB_EP_COMBINE=seq: the combine as a fixed-order f32 sum (localization of the T16 context diff).
+COMBINE = os.environ.get("MKB_EP_COMBINE", "dot")
 PAD_ROWS = 0  # 128 did not change the T16 seed-0 one-token diff (WS5 ledger); kept as a knob
 _LANE = 128
 
@@ -142,7 +144,20 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
     o = o_v[pl.ds(0, rows), :]
     o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
-    out_v[...] = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
+    if COMBINE == "seq":
+        # Fixed-order combine: acc += comb[:, m] * out[m] for m ascending, f32 (bf16 x bf16 products are exact),
+        # so the sum order does not depend on how the MXU dot is lowered in a given parent kernel.
+        comb = comb_v[...].astype(F32)
+        lane_m = lax.broadcasted_iota(I32, comb.shape, 1)
+
+        def body(m, acc):
+            cm = jnp.sum(jnp.where(lane_m == m, comb, 0.0), axis=1, keepdims=True)  # [T, 1] (exact: one term)
+            om = o_v[pl.ds(m, 1), :].astype(F32) * (mask_v[pl.ds(m, 1), :] != 0).astype(F32)
+            return acc + cm * om
+        acc = lax.fori_loop(0, rows, body, jnp.zeros((g.t, g.h), F32))
+        out_v[...] = acc.astype(BF16)
+    else:
+        out_v[...] = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
 
 
 def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False,
