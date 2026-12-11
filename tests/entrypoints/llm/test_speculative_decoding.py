@@ -920,6 +920,61 @@ def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
     )
 
 
+def _cached_context_state(self, turn_on: bool | None = None) -> tuple[bool, int]:
+    """In this worker: turn the cached forward context on or off when asked
+    (either way its cached contexts are dropped), then report whether it is on
+    and how many contexts it holds for the target model's config."""
+    from vllm_torchtpu.runner import fast_forward_context
+
+    if turn_on is not None:
+        fast_forward_context.set_enabled(turn_on)
+    config = self.model_runner.vllm_config
+    target = sum(1 for cfg, _ in fast_forward_context._CACHE.values() if cfg is config)
+    return fast_forward_context.enabled(), target
+
+
+@pytest.mark.timeout(1800)
+def test_qwen35_mtp_batch1_trims_keep_greedy_tokens(
+    monkeypatch: pytest.MonkeyPatch, sampling_config: SamplingParams
+):
+    """At ``max_num_seqs`` 1 the batch-1 rule (``runner.host_trims``) turns
+    on the cached forward context when the runner is built. The same engine
+    must give Qwen3.5 MTP's greedy tokens with it on exactly as with vLLM's
+    ``set_forward_context``: the same programs run on the same batches."""
+    prompts = get_mtp_test_prompts()
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 1,
+        "tensor_parallel_size": _get_tensor_parallel_size(),
+        "async_scheduling": True,
+        **QWEN35_KWARGS,
+    }
+    speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=2)
+    results = {}
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        with _engine(QWEN35_MTP_MODEL, speculative_config, kwargs) as engine:
+            # The rule turned the cached context on in every worker.
+            built = engine.collective_rpc(_cached_context_state)
+            assert built and all(on for on, _ in built), built
+            for arm, turn_on in (("on", True), ("off", False)):
+                engine.collective_rpc(_cached_context_state, args=(turn_on,))
+                outputs = engine.generate_outputs(prompts, sampling_config)
+                results[arm] = (
+                    [list(output.outputs[0].token_ids) for output in outputs],
+                    engine.collective_rpc(_cached_context_state),
+                )
+    on_tokens, on_state = results["on"]
+    off_tokens, off_state = results["off"]
+    assert on_tokens == off_tokens
+    # Generation took the cached context for the target model's forward in
+    # every worker, and none with it off (the tokens matched either way).
+    assert on_state and all(on and n > 0 for on, n in on_state), on_state
+    assert off_state and all(not on and n == 0 for on, n in off_state), off_state
+
+
 def _test_performance_helper(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,
