@@ -126,6 +126,8 @@ def test_batched_inputs_bitwise_on_tpu(nreq, n_req, monkeypatch):
         for a, b in zip(jax.tree.leaves(want[k]), jax.tree.leaves(got[k]), strict=True):
             a, b = np.asarray(a), np.asarray(b)
             assert a.shape == b.shape and a.dtype == b.dtype, k
+            # Some leaves come back strided; a byte view needs a contiguous last axis.
+            a, b = np.ascontiguousarray(a), np.ascontiguousarray(b)
             np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8), err_msg=k)
 
 
