@@ -1147,6 +1147,13 @@ def sparse_mla_attention_dcp(
             f"dcp_size={dcp_size} does not match mesh axis "
             f"{dcp_axis_name!r} of size {mesh.shape[dcp_axis_name]}."
         )
+    if envs.TPU_DCP_MLA_FUSED_PREP and not envs.TPU_DCP_MLA_MASK_IN_KERNEL:
+        # The fused prep hands rows with kv_len 0 to the kernel as they are,
+        # so it runs only where the kernel masks such rows itself. Fail
+        # instead of silently serving the unfused path.
+        raise ValueError(
+            "TPU_DCP_MLA_FUSED_PREP=1 requires TPU_DCP_MLA_MASK_IN_KERNEL=1"
+        )
     num_tokens = ql_nope.shape[0]
     if local_topk_indices.shape[0] != dcp_size * num_tokens:
         raise ValueError(
@@ -1224,21 +1231,6 @@ def sparse_mla_attention_dcp(
             interleave_size=interleave_size,
         )
 
-        # A rank owning none of a token's top-k still has to be handed one
-        # valid entry: the kernel derives `kv_len` from the `-1` tail and
-        # requires `kv_len >= 1`. Position 0 always exists, so it is the
-        # cheapest dummy; the softmax it produces is real but meaningless, and
-        # `owns` below is what keeps it out of the merge.
-        owns = jnp.any(topk_idx >= 0, axis=-1)
-        topk_idx = topk_idx.at[:, 0].set(jnp.where(owns, topk_idx[:, 0], jnp.int32(0)))
-
-        # Split q: the kernel joins q_nope and q_pe in VMEM (no padded
-        # [T, H, 640] concat). The merge below needs the lse, so it also comes
-        # out lane-dense as f32[T, H] rather than f32[T, H, 1].
-        if split_q:
-            q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
-        else:
-            q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
         # The capped path (and its chunk) applies only where the kernel takes
         # it: SparseCore caches and a top-k wider than the cap.
         topk_cap = envs.TPU_DCP_MLA_TOPK_CAP
@@ -1248,6 +1240,34 @@ def sparse_mla_attention_dcp(
             and topk_idx.shape[-1] > topk_cap
         ):
             topk_cap = None
+        # Decode buckets on the capped path with TPU_DCP_MLA_MASK_IN_KERNEL:
+        # the kernel takes the true kv_len (0 = this rank owns none of the
+        # token's top-k) and writes that token's lse as -inf itself, so none
+        # of the glue below runs.
+        mask_in_kernel = (
+            envs.TPU_DCP_MLA_MASK_IN_KERNEL
+            and topk_cap is not None
+            and topk_idx.shape[0] <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+        )
+        fused_prep = mask_in_kernel and envs.TPU_DCP_MLA_FUSED_PREP
+        if not mask_in_kernel:
+            # A rank owning none of a token's top-k still has to be handed one
+            # valid entry: the kernel derives `kv_len` from the `-1` tail and
+            # requires `kv_len >= 1`. Position 0 always exists, so it is the
+            # cheapest dummy; the softmax it produces is real but meaningless,
+            # and `owns` below is what keeps it out of the merge.
+            owns = jnp.any(topk_idx >= 0, axis=-1)
+            topk_idx = topk_idx.at[:, 0].set(
+                jnp.where(owns, topk_idx[:, 0], jnp.int32(0))
+            )
+
+        # Split q: the kernel joins q_nope and q_pe in VMEM (no padded
+        # [T, H, 640] concat). The merge below needs the lse, so it also comes
+        # out lane-dense as f32[T, H] rather than f32[T, H, 1].
+        if split_q:
+            q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
+        else:
+            q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
         chunk_kwargs = (
             {"gather_and_attention_chunk_size": envs.TPU_DCP_MLA_TOPK_CAP_CHUNK}
             if topk_cap
@@ -1272,10 +1292,13 @@ def sparse_mla_attention_dcp(
             # Ranks own ~topk/dcp of each row: a static top-k width with an
             # exact in-kernel overflow pass for the rows that need more.
             topk_cap=topk_cap,
+            lse_mask_empty=mask_in_kernel,
+            fused_window_prep=fused_prep,
             **chunk_kwargs,
             **split_kwargs,
         )
-        lse = jnp.where(owns[:, None], lse, -jnp.inf)
+        if not mask_in_kernel:
+            lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
         return (kv_cache_nope, kv_cache_rope, output[..., : ql_nope.shape[-1]], lse)
 
