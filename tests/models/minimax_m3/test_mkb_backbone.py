@@ -430,3 +430,52 @@ def test_plan_last_field():
     kw = dict(first=0, sites=[], mesh=None, axis="x", n=8, mode="full", stack=())
     assert mb.Plan(**kw).last == -1
     assert mb.Plan(**kw, last=25).last == 25
+
+
+@pytest.fixture
+def c4_env(monkeypatch):
+    """The c4 dash's attention env (mkb/c4_chain.py C4_ENV / C4_UNSET): no cs, pv1/g32, 256-page indexer groups."""
+    from vllm_torchtpu.kernels.experimental.mkb import c4_chain
+
+    for k, v in c4_chain.C4_ENV.items():
+        monkeypatch.setenv(k, v)
+    for k in c4_chain.C4_UNSET:
+        monkeypatch.delenv(k, raising=False)
+    yield monkeypatch
+
+
+def _plan_out(t):
+    meta = _meta(t)
+    ins = [_sds(*meta[nm]) for nm in mb.META_IN]
+    return dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), _mesh(), len(ins),
+                                                       len(mb.PLAN_OUT)), *ins)))
+
+
+@pytest.mark.parametrize("t", [8, 16, 24])
+@pytest.mark.parametrize("row0s", [(6,), (0, 2, 4, 6)])
+def test_c4_prologue_and_ka_body_trace(c4_env, t, row0s):
+    """c4 (KA on every MoE layer, decode T8/16/24): the prologue takes the non-cs fused options and hands the layer
+    ops the 256-page indexer group width; one-layer and 4-layer Kernel A bodies trace."""
+    import dataclasses
+
+    p = _plan_out(t)
+    assert p["idx_pps"].shape == (256 * N,)
+    c = dataclasses.replace(_cfg("ka"), row0s=row0s)
+    args = _body_args(c, t)
+    assert len(args) == len(mb.layer_arg_names(c))
+    q2, r2 = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
+    assert q2.shape == (t * N, 1536) and r2.shape == (t * N, H)
+
+
+def test_c16_env_keeps_the_128_page_indexer_groups():
+    """Negative control for the c4 width: the c16 served env (no pages<N>) keeps 128-page groups."""
+    assert _plan_out(16)["idx_pps"].shape == (128 * N,)
+
+
+def test_groups_c4_layout():
+    """c4: Kernel A on layers 3-59 (no TP_DENSE_FP4_LAYERS), no EP segment: layer 3 alone, then 4-layer groups
+    aligned to layer % 4, every call with qkvn (the last one feeds the final norm's stand-in)."""
+    S_ = mb.LayerSite
+    sites = [S_(i, None, "ka", 2 * (i % 4), i - 3, None, ()) for i in range(3, 60)]
+    spans = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in mb._groups(sites, set(), 4)]
+    assert spans == [(3, 3, True)] + [(i, i + 3, True) for i in range(4, 60, 4)]

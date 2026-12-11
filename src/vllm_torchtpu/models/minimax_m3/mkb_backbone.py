@@ -271,7 +271,8 @@ PLAN_ATTR = "_mkb_plan"
 SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
               "col", "sp")
 # Prologue op outputs, in order: the SMEM plan, then the step-shared arrays, then the static-geometry dummies.
-PLAN_OUT = SMEM_NAMES + ("cos_sin", "table", "words", "pos", "mask", "pages", "slots", "q_pad", "max_tiles")
+PLAN_OUT = SMEM_NAMES + ("cos_sin", "table", "words", "pos", "mask", "pages", "slots", "q_pad", "max_tiles",
+                          "idx_pps")
 META_IN = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "positions", "dcp_rank",
            "cos_sin_cache", "is_padding", "kv0", "idx0")
 # mkb operand name -> mkb_layout stack name (XLA_STACKS groups, and the EP stacks / MKB-only copies)
@@ -1646,7 +1647,9 @@ def _prologue_fn(dcp: int, topk: int, decode_rows: int):
         smem = (*wpl["tables"], plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col, plan.sp)
         return (*smem, plan.cos_sin, plan.table, plan.words, plan.attn_pos,
                 plan.ka_valid.astype(F32).reshape(t, 1), wpl["pages"], wpl["slots"],
-                jnp.zeros((plan.q_pad,), I32), jnp.zeros((plan.max_tiles,), I32))
+                jnp.zeros((plan.q_pad,), I32), jnp.zeros((plan.max_tiles,), I32),
+                # the indexer group width (DECODE_OPT pages<N>) as a shape, so the layer ops build the same stage
+                jnp.zeros((plan.pages_per_step,), I32))
 
     return fn
 
@@ -1784,7 +1787,7 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
 
 
 LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
-                            "hadamard", "pages", "slots", "q_pad", "max_tiles")
+                            "hadamard", "pages", "slots", "q_pad", "max_tiles", "idx_pps")
 
 
 # The op's schema: the fixed operands, then the per-layer operands of every layer as ONE Tensor[] argument and the
@@ -1853,7 +1856,7 @@ def layer_body(c: SiteCfg):
         smem = {nm: next(it) for nm in SMEM_NAMES}
         l0 = next(it)
         qkv, res, cos_sin, table, words, pos, mask = (next(it) for _ in range(7))
-        sl, bt, cu, dr, hadamard, pages, slots, q_pad, max_tiles = (next(it) for _ in range(9))
+        sl, bt, cu, dr, hadamard, pages, slots, q_pad, max_tiles, idx_pps = (next(it) for _ in range(10))
         nl = _nl(c)
         row0s = c.row0s or (c.row0,)
         pers = [{nm: next(it) for nm in c.per_names} for _ in range(nl)]
@@ -1904,7 +1907,8 @@ def layer_body(c: SiteCfg):
                 sm_scale=c.sm_scale, topk=c.topk, from_scores=dict(c.from_scores), parts=True,
                 interpret=c.interpret))
         idx = cache(per, "idx")
-        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
+        isc, idx_opts = indexer_loop.stage_config(idx.shape, idx.dtype, table.shape, table.dtype,
+                                                  idx_pps.shape[0])
         w1 = per["w1"] if "w1" in per else stk.get("w1")
 
         def grp(nm):  # a STACKED / EP_STACKED group's one-layer view (stacked: drop the leading L)
@@ -1931,7 +1935,8 @@ def layer_body(c: SiteCfg):
                            axis=c.axis, interpret=c.interpret, hier=mhier)
         geom = ly.LayerGeom(t=t, h=h, nq_heads=c.hq, d=c.d, rotary=cos_sin.shape[1], nq=nq, q_pad=q_pad.shape[0],
                             max_tiles=max_tiles.shape[0], pages_per_seq=pps, max_runs=max_runs, e=mk_e(per, stk),
-                            is2=int(w1.shape[-1]) if w1 is not None else 0, moe_hier=mhier or "")
+                            is2=int(w1.shape[-1]) if w1 is not None else 0, moe_hier=mhier or "",
+                            idx_opts=idx_opts)
         me = jax.lax.axis_index(c.axis).reshape(1).astype(I32) if c.interpret else None
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=c.interpret, me=me, moe=moe, stack=c.stack,
@@ -2158,7 +2163,7 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
         op = plan.ops[_group_key(plan, (sites, qkvn), moe_offset)]
         out_a, out_b = op(*[p[nm] for nm in SMEM_NAMES], l0, qkv, res, p["cos_sin"], p["table"], p["words"],
                           p["pos"], p["mask"], md_l.seq_lens, md_l.block_tables, md_l.query_start_loc, attn.dcp_rank,
-                          attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"],
+                          attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"], p["idx_pps"],
                           [per[nm] for per in pers for nm in per_names], [stk[nm] for nm in stk_names])
         if qkvn:
             qkv, res = out_a, out_b
@@ -2239,7 +2244,7 @@ def attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
     op = plan.ops[_site_key(plan, s, 0)]
     partial, _ = op(*[p[nm] for nm in SMEM_NAMES], l0, qkv, step["res0"], p["cos_sin"], p["table"], p["words"],
                     p["pos"], p["mask"], md.seq_lens, md.block_tables, md.query_start_loc, attn.dcp_rank,
-                    attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"],
+                    attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"], p["idx_pps"],
                     *[per[nm] for nm in per_names], *[stk[nm] for nm in stk_names])
     if attn.o_proj.reduce_results:
         partial = tensor_model_parallel_all_reduce(partial)
