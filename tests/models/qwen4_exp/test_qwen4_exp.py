@@ -343,26 +343,38 @@ def test_config_rejects_block_major_pool(
 
 
 @pytest.mark.parametrize(
-    ("max_model_len", "env_layout", "config_layout", "expected"),
+    ("max_model_len", "env_layout", "config_layout", "block_major", "expected"),
     [
-        (4096, None, None, "LBNHC"),
+        (4096, None, None, False, "LBNHC"),
         # Dense QSA runs on either layout.
-        (2048, None, None, None),
+        (2048, None, None, False, None),
         # An explicit layout is the user's, and fails at load if it is LBHNC.
-        (4096, "HND", None, None),
-        (4096, None, "LBHNC", "LBHNC"),
+        (4096, "HND", None, False, None),
+        (4096, None, "LBHNC", False, "LBHNC"),
+        # Block-major KV off the unified pool keeps FLASH_ATTN's BLNHC.
+        (4096, None, None, True, None),
     ],
-    ids=["sparse", "dense", "env_layout", "config_layout"],
+    ids=["sparse", "dense", "env_layout", "config_layout", "block_major"],
 )
 def test_config_pins_lbnhc_for_sparse_qsa(
     monkeypatch: pytest.MonkeyPatch,
     max_model_len: int,
     env_layout: str | None,
     config_layout: str | None,
+    block_major: bool,
     expected: str | None,
 ) -> None:
     """Sparse QSA has no attention plan on LBHNC pages, so an open layout
     choice is closed before the platform can prefer LBHNC."""
+    if block_major:
+        monkeypatch.setattr(
+            "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL",
+            False,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
+        )
     if env_layout is None:
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     else:
