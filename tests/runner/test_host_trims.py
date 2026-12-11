@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The batch-1 host trims (``runner.host_trims``): the rule that turns them
-on, the connector predicate cache, the connector stats cadence, the DP-size
-cache, the process-wide ``tpu_runner`` settings and the drafter's cached
-forward context. CPU only: compiled functions use the eager backend.
+on, the ``envs`` cache after warm-up, the connector stats cadence, the
+DP-size cache, the process-wide ``tpu_runner`` settings and the drafter's
+cached forward context. CPU only: compiled functions use the eager backend.
 """
 
 from __future__ import annotations
@@ -34,21 +34,48 @@ from vllm_torchtpu.runner import fast_forward_context as ffc
 from vllm_torchtpu.runner import host_trims, runner_options
 
 
-def test_connector_env_cache(monkeypatch):
-    monkeypatch.setattr(tc, "_env_predicate_cache", {})
+@pytest.fixture
+def restore_envs_cache(monkeypatch):
+    """Put back vllm_torchtpu.envs' uncached __getattr__ after the test."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "__getattr__", envs.__getattr__)
+    yield
+
+
+@pytest.mark.parametrize("rule_on", [False, True], ids=["off", "rule"])
+def test_after_warm_up_caches_envs_under_the_rule(
+    monkeypatch, restore_envs_cache, restore_process_settings, rule_on
+):
+    from vllm_torchtpu import envs
+
     monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
-    monkeypatch.setattr(host_trims, "ENABLED", False)
+    host_trims.after_warm_up(_config(1 if rule_on else 2))
     assert tc._use_raiden_stage3_transport() is True
     monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "zmq")
-    assert tc._use_raiden_stage3_transport() is False  # off: follows env
-    monkeypatch.setattr(host_trims, "ENABLED", True)
-    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
-    assert tc._use_raiden_stage3_transport() is True
-    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "zmq")
-    assert tc._use_raiden_stage3_transport() is True  # on: first answer kept
-    glm = tc._use_raiden_glm_admission()
-    assert tc._use_raiden_glm_admission() is glm
-    assert set(tc._env_predicate_cache) == {"stage3", "glm"}
+    # Off the rule each read follows the environment; under it, the
+    # connector's transport check keeps the value read at warm-up.
+    assert tc._use_raiden_stage3_transport() is rule_on
+    assert hasattr(envs.__getattr__, "cache_info") is rule_on
+    if rule_on:
+        cached = envs.__getattr__
+        host_trims.after_warm_up(_config(1))
+        assert envs.__getattr__ is cached  # wrapped once
+
+
+def test_a_malformed_variable_does_not_stop_warm_up(
+    monkeypatch, restore_envs_cache, restore_process_settings
+):
+    # enable_envs_cache() reads every variable. One the engine never reads may
+    # be malformed: warm-up goes on, and the variable raises when read, as it
+    # did before the cache.
+    from vllm_torchtpu import envs
+
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "not-a-transport")
+    host_trims.after_warm_up(_config(1))
+    assert hasattr(envs.__getattr__, "cache_info")
+    with pytest.raises(ValueError, match="TPU_KV_RESHARD_TRANSPORT"):
+        envs.TPU_KV_RESHARD_TRANSPORT  # noqa: B018
 
 
 # --- KV connector stats cadence ----------------------------------------------

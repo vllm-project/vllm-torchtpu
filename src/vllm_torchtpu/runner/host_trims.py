@@ -24,8 +24,10 @@ with :func:`configure` when the runner is built:
 * the cached forward context (``runner.fast_forward_context``);
 * the KV connector's stats polled every :data:`CONN_STATS_EVERY_ON` steps
   instead of every step;
-* cached answers for process-constant predicates: the KV connector's transport
-  checks and ``utils.get_dp_size``.
+* ``utils.get_dp_size`` answered from a per-config cache;
+* after warm-up, ``vllm_torchtpu.envs``' own cache (``enable_envs_cache``), so
+  the KV connector's per-step transport checks, and every other read of an
+  ``envs`` variable, reuse the value read then (:func:`after_warm_up`).
 
 **Process-wide settings** are separate, because they change the interpreter
 for every thread of the process. They come from
@@ -53,7 +55,7 @@ import os
 import sys
 from typing import Any
 
-from vllm_torchtpu import utils
+from vllm_torchtpu import envs, utils
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import fast_forward_context, runner_options
 
@@ -118,5 +120,24 @@ def apply_process_settings(vllm_config: Any) -> None:
 def after_warm_up(vllm_config: Any) -> None:
     """The worker's call once warm-up is done, right after vLLM's
     ``freeze_gc_heap()`` (``TPUWorker.compile_or_warm_up_model``): applies
-    the process-wide settings."""
+    the process-wide settings and, under the batch-1 rule, turns on
+    ``vllm_torchtpu.envs``' cache. vLLM caches its own ``envs`` at the same
+    point of start-up, on the same assumption: no environment variable
+    changes after it."""
     apply_process_settings(vllm_config)
+    if rule(vllm_config) and not hasattr(envs.__getattr__, "cache_info"):
+        # enable_envs_cache() wraps the module's __getattr__ in
+        # functools.cache (once is enough for the process), then reads every
+        # variable. A malformed value of one this engine never reads must not
+        # stop it here: the wrapper is already in place, and that variable
+        # still raises when it is read, as it did before.
+        try:
+            envs.enable_envs_cache()
+        except ValueError as e:
+            logger.warning(
+                "Batch-1 host trims: vllm_torchtpu.envs cache on, but a "
+                "variable did not parse at warm-up (it raises when read): %s",
+                e,
+            )
+        else:
+            logger.info("Batch-1 host trims: vllm_torchtpu.envs values cached")
