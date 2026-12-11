@@ -1,0 +1,164 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_MINIMAX_M3_WHOLE_STEP: the backbone forward and the fused
+post-backbone program of a decode step as one compiled program.
+
+The backbone reads the target step's contexts (vLLM forward context, the
+model-wrapper context, the KV connector agent, the token padding state); the
+drafter reads its own (`DFlashProposer.fold_contexts`). One program holds
+both, so the region switches these module globals in the traced body: the
+drafter's values are captured on the host before the launch
+(`capture_step_globals`) and passed in, and `swap_step_globals` sets them
+between the verify and the drafter and restores the target's after it.
+Dynamo replays the stores after the graph runs, so the host sees the target
+step's globals again once the region returns.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from typing import Any, NamedTuple
+
+import torch
+
+from vllm_torchtpu import envs
+
+
+def mode() -> str:
+    """Off ("0"), one program ("post") or two launches ("post_split")."""
+    return envs.TPU_MINIMAX_M3_WHOLE_STEP
+
+
+def enabled() -> bool:
+    return mode() != "0"
+
+
+# Set while a whole-step region traces or runs, so model code can leave out
+# what only the bucket-ladder trace needs (e.g. an MKB anchor op that pins the
+# ladder's input order: a static per-key trace has no ladder). Read it with
+# `in_region()`; Dynamo guards on its value, so the region's graphs and the
+# vLLM-compiled backbone's never mix.
+_IN_REGION = False
+
+
+def in_region() -> bool:
+    return _IN_REGION
+
+
+@contextlib.contextmanager
+def region_active():
+    global _IN_REGION
+    saved = _IN_REGION
+    _IN_REGION = True
+    try:
+        yield
+    finally:
+        _IN_REGION = saved
+
+
+class _DraftPaddingUnset:
+    """The token padding state the drafter sees inside a one-program step.
+
+    The padding mask is one device buffer shared by every forward on the
+    rank, written from the host before a forward. Inside one program it can
+    hold only the target step's rows, so the drafter's `mark_padding` is
+    skipped and a drafter that reads the mask (a MoE draft layer) fails the
+    trace here instead of reading the target's rows."""
+
+    def _refuse(self, *args: Any, **kwargs: Any):
+        raise RuntimeError(
+            "TPU_MINIMAX_M3_WHOLE_STEP=post: the drafter read the token "
+            "padding mask; use post_split (the drafter keeps its own mask)"
+        )
+
+    get_local_padding_mask = _refuse
+    update = _refuse
+
+    @property
+    def local_padding_mask(self) -> torch.Tensor:
+        return self._refuse()
+
+
+DRAFT_PADDING_UNSET = _DraftPaddingUnset()
+
+
+class StepGlobals(NamedTuple):
+    forward_context: Any
+    wrapper_context: Any
+    kv_connector_agent: Any
+    padding_state: Any
+
+
+def _modules():
+    import vllm.distributed.kv_transfer.kv_transfer_state as kv_transfer_state
+    import vllm.forward_context as forward_context
+
+    from vllm_torchtpu.layers.adapter import token_padding
+    from vllm_torchtpu.models.vllm import vllm_model_wrapper_context
+
+    return forward_context, vllm_model_wrapper_context, kv_transfer_state, token_padding
+
+
+def read_step_globals() -> StepGlobals:
+    fc, wrapper, kv, padding = _modules()
+    return StepGlobals(
+        fc._forward_context,
+        wrapper._vllm_model_wrapper_context,
+        kv._KV_CONNECTOR_AGENT,
+        padding._padding_state,
+    )
+
+
+def capture_step_globals(
+    contexts: contextlib.AbstractContextManager, padding_state: Any
+) -> StepGlobals:
+    """The module globals a forward sees inside ``contexts`` (entered and
+    left here, on the host), with ``padding_state`` as its token padding
+    state."""
+    with contexts:
+        values = read_step_globals()
+    return values._replace(padding_state=padding_state)
+
+
+def swap_step_globals(values: StepGlobals) -> StepGlobals:
+    """Set the step globals to ``values``; returns the previous ones.
+    Traceable: inside a compiled region Dynamo records the stores."""
+    fc, wrapper, kv, padding = _modules()
+    saved = read_step_globals()
+    fc._forward_context = values.forward_context
+    wrapper._vllm_model_wrapper_context = values.wrapper_context
+    kv._KV_CONNECTOR_AGENT = values.kv_connector_agent
+    padding._padding_state = values.padding_state
+    return saved
+
+
+class WholeStepPrep(NamedTuple):
+    """What execute_model decided before the forward of a whole-step decode
+    step: the chunk's verify metadata, request count and draft inputs."""
+
+    md: Any  # SpecDecodeMetadata
+    num_reqs: int
+    chunk: Any  # DraftChunkInputs
+    logits_indices: torch.Tensor
+
+
+class WholeStepLaunch(NamedTuple):
+    """The device outputs of a whole-step decode step and the started D2H of
+    its verified tokens, handed from execute_model to sample_tokens."""
+
+    out: torch.Tensor
+    drafts: torch.Tensor
+    src: torch.Tensor
+    num_rejected: torch.Tensor
+    copy_state: Any  # AsyncTPUCopyState

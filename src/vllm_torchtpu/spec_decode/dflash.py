@@ -726,6 +726,19 @@ class DFlashProposer:
         draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
         return target_hidden, positions, draft_md_tuple
 
+    def fused_context_kv_host_args(
+        self, chunk: DraftChunkInputs, num_tokens: int
+    ) -> tuple[torch.Tensor, tuple[AttentionMetadata, ...]]:
+        """`fused_context_kv_args` before the target forward has run
+        (TPU_MINIMAX_M3_WHOLE_STEP): the positions of the ``num_tokens``
+        aux hidden rows and the draft layers' metadata; the aux hidden
+        states come from the backbone in the same program. Host only."""
+        positions = chunk.position_ids
+        if positions.dim() > 1:
+            positions = positions[0]
+        positions = positions[:num_tokens]
+        return positions, self._build_draft_layer_metadata(chunk.attn_metadata)
+
     def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
         """
         Projects the target model's hidden states into the draft model's KV cache.
@@ -1697,19 +1710,23 @@ class DFlashProposer:
             )
 
     def fused_draft_host_prep(
-        self, chunk: DraftChunkInputs, block_size: int
+        self, chunk: DraftChunkInputs, block_size: int, mark_padding: bool = True
     ) -> tuple[int, torch.Tensor, dict]:
         """The host work of `_folded_draft_step` before its program, in its
         order: ``(padded_len, seq_lens_buffer, draft attention metadata)``.
         The metadata holds the buffer object, whose values the program
-        writes; nothing here waits on device values."""
+        writes; nothing here waits on device values. Without
+        ``mark_padding`` the token padding mask keeps the target step's rows
+        (TPU_MINIMAX_M3_WHOLE_STEP=post: the backbone runs in the same
+        program)."""
         self._fold_step_body = self._draft_step_body()
         padded_len = self._get_padded_len(chunk.num_reqs * block_size)
         seq_lens_buffer = self._fold_seq_lens_buffer(padded_len // block_size)
         draft_attn_metadata = self._build_draft_attn_metadata(
             chunk, padded_len, seq_lens_buffer
         )
-        token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
+        if mark_padding:
+            token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
         return padded_len, seq_lens_buffer, draft_attn_metadata
 
     @contextlib.contextmanager
