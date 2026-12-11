@@ -213,6 +213,41 @@ def write_kv(
 _RUN_WRITE_MIN_TOKENS = 1024
 
 
+def write_runs_body(
+    n_ref, page_ref, lo_ref, hi_ref, tok0_ref, rows_hbm, cache_in, cache_out, sem, *, pieces
+):
+    """`write_runs_batched`'s body: start every run's power-of-two DMA pieces
+    (rows -> cache pages), then wait for all. `pieces`: the piece sizes,
+    largest first."""
+    del cache_in
+
+    def run_copies(r):
+        count = hi_ref[r] - lo_ref[r]
+        copies = []
+        for size in pieces:
+            off = count & ~(2 * size - 1)  # after the larger pieces
+            copy = pltpu.make_async_copy(
+                rows_hbm.at[pl.ds(tok0_ref[r] + off, size)],
+                cache_out.at[page_ref[r], pl.ds(lo_ref[r] + off, size)],
+                sem.at[0],
+            )
+            copies.append(((count & size) != 0, copy))
+        return copies
+
+    def start(r, carry):
+        for todo, copy in run_copies(r):
+            pl.when(todo)(copy.start)
+        return carry
+
+    def wait(r, carry):
+        for todo, copy in run_copies(r):
+            pl.when(todo)(copy.wait)
+        return carry
+
+    jax.lax.fori_loop(0, n_ref[0], start, 0)
+    jax.lax.fori_loop(0, n_ref[0], wait, 0)
+
+
 def write_runs_batched(
     kv_cache: jax.Array,
     rows: jax.Array,
@@ -221,9 +256,11 @@ def write_runs_batched(
     *,
     max_runs: int,
     interpret: bool = False,
-) -> jax.Array:
+    parts: bool = False,
+) -> jax.Array | dict:
     """`write_runs` from a single grid step: every run's power-of-two DMA
-    pieces are started back to back, then all are waited for."""
+    pieces are started back to back, then all are waited for. With `parts`,
+    the body, run tables and scratch for an MKB parent kernel instead."""
     from vllm_torchtpu.models.minimax_m3.kernels.msa_write import token_runs
 
     num_pages, page_size = kv_cache.shape[:2]
@@ -234,36 +271,15 @@ def write_runs_batched(
         pages.astype(jnp.int32), slots.astype(jnp.int32), num_pages, max_runs
     )
 
-    def kernel(
-        n_ref, page_ref, lo_ref, hi_ref, tok0_ref, rows_hbm, cache_in, cache_out, sem
-    ):
-        del cache_in
-
-        def run_copies(r):
-            count = hi_ref[r] - lo_ref[r]
-            copies = []
-            for size in pieces:
-                off = count & ~(2 * size - 1)  # after the larger pieces
-                copy = pltpu.make_async_copy(
-                    rows_hbm.at[pl.ds(tok0_ref[r] + off, size)],
-                    cache_out.at[page_ref[r], pl.ds(lo_ref[r] + off, size)],
-                    sem.at[0],
-                )
-                copies.append(((count & size) != 0, copy))
-            return copies
-
-        def start(r, carry):
-            for todo, copy in run_copies(r):
-                pl.when(todo)(copy.start)
-            return carry
-
-        def wait(r, carry):
-            for todo, copy in run_copies(r):
-                pl.when(todo)(copy.wait)
-            return carry
-
-        jax.lax.fori_loop(0, n_ref[0], start, 0)
-        jax.lax.fori_loop(0, n_ref[0], wait, 0)
+    kernel = functools.partial(write_runs_body, pieces=tuple(pieces))
+    if parts:
+        # For a parent kernel (kernels/experimental/mkb): the body takes (5 SMEM run tables, rows, cache in,
+        # cache out, DMA sem (1,)); cache in and out may be the same HBM ref (write-through, no aliasing).
+        return dict(
+            kern=kernel,
+            scalars=(num_runs[None], run_page, run_lo, run_hi, run_tok0),
+            scratch=(pltpu.SemaphoreType.DMA((1,)),),
+        )
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     return pl.pallas_call(
