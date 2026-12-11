@@ -33,11 +33,12 @@ admission never exceeds ``max_num_seqs``. A hold whose target is not
 admitted backs off exponentially for that target.
 
 Anti-starvation: a running prefill chunk that goes
-``VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS`` steps in a row without getting at least
-one KV block of tokens in a step, whether it was held or crowded out by shorter
-prefills, is stalled: it moves ahead of the other prefill chunks and is not
-held until it gets a block. Decodes still go first, so a stalled chunk can
-still wait while decodes fill the budget.
+``VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS`` steps in a row without progress, whether
+it was held or crowded out by shorter prefills, is stalled: it moves ahead of
+the other prefill chunks and is not held until it progresses again. Progress
+is one KV block of tokens in a step, or, when less, all the step leaves for
+prefill after the decodes, capped at the long-prefill threshold. Decodes still
+go first, so a stalled chunk can still wait while decodes fill the budget.
 
 Under KV pressure upstream preempts ``running[-1]``, which is the longest
 non-stalled prefill chunk, so a long prompt can be preempted repeatedly.
@@ -212,10 +213,13 @@ class SrptPrefillScheduler(AsyncScheduler):
         held: list[Request] = []
         target = None
         prefilling: list[Request] = []
+        progress_tokens = 0
         if not throttle_prefills and self.policy == SchedulingPolicy.FCFS:
             self._prune_hold_state()
             self._order_running()
             prefilling = [r for r in self.running if r.is_prefill_chunk]
+            if prefilling:
+                progress_tokens = self._progress_tokens()
             held, target = self._select_chunks_to_hold()
 
         held_ids = {r.request_id for r in held}
@@ -229,10 +233,6 @@ class SrptPrefillScheduler(AsyncScheduler):
             self.max_num_active_reqs += len(held)
             self.running.extend(held)
 
-        # One KV cache block of the main attention group; not self.block_size,
-        # which for hybrid models is the LCM of all group block sizes and can
-        # exceed a whole chunk.
-        progress_tokens = self.cache_config.block_size
         for r in prefilling:
             if (
                 output.num_scheduled_tokens.get(r.request_id, 0) >= progress_tokens
@@ -255,6 +255,22 @@ class SrptPrefillScheduler(AsyncScheduler):
         return (
             self._stalled_steps.get(request.request_id, 0) >= self.max_consecutive_holds
         )
+
+    def _progress_tokens(self) -> int:
+        """Tokens a running prefill chunk must get in this step to count as
+        progress: one KV cache block, or all the step leaves for prefill once
+        the decodes have run when that is less (a small load budget less the
+        drafting slots can hold less than a block)."""
+        # One KV cache block of the main attention group; not self.block_size,
+        # which for hybrid models is the LCM of all group block sizes and can
+        # exceed a whole chunk.
+        progress = self.cache_config.block_size
+        lptt = self._long_prefill_threshold(sum(self.get_request_counts()))
+        if lptt > 0:
+            progress = min(progress, lptt)
+        decoding = [r for r in self.running if not r.is_prefill_chunk]
+        _, room = self._plan_running(decoding, lptt)
+        return max(1, min(progress, room))
 
     def _order_running(self) -> None:
         decoding = [r for r in self.running if not r.is_prefill_chunk]

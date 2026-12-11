@@ -582,3 +582,25 @@ def test_load_budget_never_delays_a_decode(shared_model_config):
     # Eight decodes need eight tokens, above the 4-token level: they all run,
     # and the prompt gets nothing in this step.
     assert out.num_scheduled_tokens == {f"d{i}": 1 for i in range(8)}
+
+
+def test_step_budget_below_a_block_still_counts_progress(shared_model_config):
+    # A one-block step budget less the drafting slots leaves a chunk 14 tokens
+    # a step, never a whole block, even when it runs alone.
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        max_num_batched_tokens=BLOCK_SIZE,
+    )
+    scheduler.max_consecutive_holds = 2
+    req_long = _running_long_prefill(scheduler, hasher, num_tokens=96)
+    scheduler.vllm_config.speculative_config = SimpleNamespace(
+        max_num_new_slots_for_drafting=2
+    )
+    for _ in range(3):
+        assert scheduler.schedule().num_scheduled_tokens == {"long": 14}
+
+    # `long` took all the step had room for, so it is not stalled and is held
+    # for the shorter waiting request.
+    scheduler.add_request(_make_real_request("short", 16, hasher, seed=2))
+    assert scheduler.schedule().num_scheduled_tokens == {"short": 14}
+    assert req_long.num_computed_tokens == 16 + 3 * 14
