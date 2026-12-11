@@ -592,6 +592,14 @@ _SLOTS = 32
 # indexer's tile rows (`_tile_candidates`, with slot candidates on); smaller
 # ones gather their few score rows first.
 _TILE_PICKS_MIN_TOKENS = 128
+# Rows of `_tile_candidates`' slot picks run as straight-line code; the
+# blocks past them run in the kernel's loop. Each straight-line pair of
+# blocks adds ~5.6k bundles, and the in-model kernel's time follows its code
+# size more than its blocks: all-straight-line, the same 6-block kernel cost
+# 4.8 or 11.4 us at T=192 in two builds of the c128 plan (VMEM scores in
+# both); at 2 straight-line blocks it is 4.9 us at T=192 and 7.4-11.8 us at
+# T=256..448 (was 9.3-17.2; c128 plan twin j-c41d7970 vs j-90ea5903).
+_SLOT_STATIC_MAX_ROWS = 2 * _SLOT_ROWS
 # XLA runs a row gather of more indices than this as a SparseCore offload
 # waited inline (f32[1152, 32] picks: 5.0 us + a 1.9 us relayout of its
 # result, twin j-7254758b); up to it, a TensorCore gather fusion.
@@ -1976,7 +1984,9 @@ def _tile_candidates(
     of the large class (a short prefill chunk) score and pick as in
     `_class_candidates`, under a conditional a decode step skips, unless
     `DecodeOpt.one_class` puts them in the small tiles. Same bits as the
-    gathered path. None where it does not apply (the small tiles are
+    gathered path, except a large-class request's under `one_class` (the
+    two paths pad its decode tiles differently: scores may move by an
+    ulp). None where it does not apply (the small tiles are
     not token-major, or the slot kernel does not take them)."""
     num_tokens, num_heads, _ = index_q.shape
     depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
@@ -2048,8 +2058,9 @@ def _tile_candidates(
         depth=depth,
         live_rows=pad_row + has_pad.astype(jnp.int32),
         # A decode step's live rows: its G * T rows, when no tile starts
-        # unaligned (each request's rows a multiple of the alignment).
-        static_rows=num_heads * num_tokens,
+        # unaligned (each request's rows a multiple of the alignment), up to
+        # `_SLOT_STATIC_MAX_ROWS`.
+        static_rows=min(num_heads * num_tokens, _SLOT_STATIC_MAX_ROWS),
         interpret=interpret,
     )  # [tiles * bq, 2 * topk]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
