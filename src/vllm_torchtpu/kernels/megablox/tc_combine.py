@@ -225,9 +225,14 @@ def _kernel(
     routed_scale: float = 1.0,
     early: bool = False,
     convert_w: bool = False,
+    scale_f32: bool = False,
 ):
     sbuf = None
     ws_stage = None
+    scale_v = scale_sem = None
+    if shared and scale_f32:
+        # VMEM [1, H] f32 + its DMA semaphore: the stacked scale row (wscale_ref is its HBM ref).
+        *rest, scale_v, scale_sem = rest
     if shared and convert_w:
         # VMEM [Ks, H] in the weight's own (fp8) dtype, converted once.
         *rest, ws_stage = rest
@@ -241,6 +246,14 @@ def _kernel(
         out_ref, buf, acc, sems = rest
     b = pl.program_id(0)
     nb = pl.num_programs(0)
+
+    if shared and scale_f32:
+        @pl.when(b == 0)
+        def _():
+            c = pltpu.make_async_copy(wscale_ref, scale_v, scale_sem.at[0])
+            c.start()
+            c.wait()
+        wscale_ref = scale_v
 
     if shared:
         # The shared expert's down weight stays in VMEM for the whole grid
@@ -323,7 +336,10 @@ def _kernel(
         for n0 in range(0, buf.shape[-1], _SHARED_N_CHUNK):
             sl0 = slice(n0, n0 + _SHARED_N_CHUNK)
             s0 = jnp.dot(act0, ws_vmem[:, sl0], preferred_element_type=jnp.float32)
-            sbuf[:, sl0] = s0.astype(jnp.bfloat16) * wscale_ref[:, sl0]
+            ws_s0 = wscale_ref[:, sl0]
+            if scale_f32:
+                ws_s0 = ws_s0.astype(jnp.bfloat16)
+            sbuf[:, sl0] = s0.astype(jnp.bfloat16) * ws_s0
 
     lax.fori_loop(0, n // _TILES_PER_CHUNK, wait_tiles(_TILES_PER_CHUNK), 0)
     lax.fori_loop(0, n % _TILES_PER_CHUNK, wait_tiles(1), 0)
@@ -417,7 +433,10 @@ def _kernel(
                 s = sbuf[:, sl]
             else:
                 s = jnp.dot(act, ws_vmem[:, sl], preferred_element_type=jnp.float32)
-                s = s.astype(jnp.bfloat16) * wscale_ref[:, sl]
+                ws_s = wscale_ref[:, sl]
+                if scale_f32:  # stacked f32 scale row: the unfused graph's bf16 cast (exact)
+                    ws_s = ws_s.astype(jnp.bfloat16)
+                s = s.astype(jnp.bfloat16) * ws_s
             r = routed(sl).astype(jnp.bfloat16)
             if routed_scale != 1.0:
                 r = r * jnp.asarray(routed_scale, jnp.bfloat16)
@@ -518,6 +537,7 @@ def tc_combine_shared(
     early: bool | None = None,
     fallback: bool = True,
     interpret=False,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array:
     """`tc_combine` with the shared expert's down projection in its output
     pass: bf16(bf16(combine) * routed_scale + bf16(shared_act @ shared_w) *
@@ -526,7 +546,33 @@ def tc_combine_shared(
 
     `shared_act` [T, Ks] bf16, `shared_w` [Ks, H] (fp8 is converted to bf16
     in VMEM, once), and `shared_scale` [H]. The shared [T, H] partial never
-    round-trips HBM."""
+    round-trips HBM.
+
+    `layer` (kernels/stacked): `shared_w` [L, Ks, H] (fp8) and `shared_scale`
+    [L, H] f32 are layer stacks; the kernel reads row `layer` in place (the
+    weight by DMA of w.at[layer], the scale row DMA'd into VMEM and cast to
+    bf16 there: exact, the scales are powers of two as the unfused graph's cast
+    assumes). Same bits. Needs fallback=False."""
+    if layer is not None:
+        from vllm_torchtpu.kernels import stacked as stacked_ops
+
+        if shared_w.dtype not in _FP8_WEIGHTS:
+            raise ValueError(f"stacked shared_w must be fp8, got {shared_w.dtype}")
+        if fallback:
+            # The gather fallback's lax.cond takes the stack as a branch operand: XLA re-tiles (copies) it.
+            raise ValueError("layer= needs fallback=False (the served SHARED_IN_COMBINE call's setting)")
+        stacked_ops.check_dtype(jnp.float32, shared_scale)
+        shared = (
+            shared_act.astype(jnp.bfloat16),
+            shared_w,
+            shared_scale,
+            float(routed_scale),
+            _SHARED_EARLY if early is None else bool(early),
+            stacked_ops.layer_index(layer),
+        )
+        return _tc_combine(
+            x, pos, weights, valid, group_sizes, shared, topk, interpret, fallback
+        )
     shared = (
         shared_act.astype(jnp.bfloat16),
         shared_w if shared_w.dtype in _FP8_WEIGHTS else shared_w.astype(jnp.bfloat16),
@@ -539,8 +585,26 @@ def tc_combine_shared(
     )
 
 
+def _stacked_shared_kernel(kernel):
+    """layer kernel for tc_combine_shared(layer=): the layer is the last of 4 scalar-prefetch operands; the body
+    sees ws.at[layer] ([Ks, H]) and the scale stack's row ref wscale.at[pl.ds(layer, 1)] ([1, H], HBM)."""
+
+    def wrapped(t_ref, c_ref, v_ref, layer_ref, *refs, **kw):
+        layer = layer_ref[0]
+        refs = list(refs)
+        refs[4] = refs[4].at[layer]
+        refs[5] = refs[5].at[pl.ds(layer, 1)]
+        return kernel(t_ref, c_ref, v_ref, *refs, **kw)
+
+    return wrapped
+
+
 def _shared_epilogue(routed, shared):
     act, w, scale, routed_scale = shared[:4]
+    if len(shared) > 5:  # stacked: this layer's rows (an XLA dynamic slice reads only the row)
+        layer = shared[5][0]
+        w = lax.dynamic_index_in_dim(w, layer, keepdims=False)
+        scale = lax.dynamic_index_in_dim(scale, layer, keepdims=True).astype(jnp.bfloat16)
     w = w.astype(jnp.bfloat16)
     s = jnp.dot(act, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     s = s * scale
@@ -582,13 +646,18 @@ def _tc_combine(
     operands = [tiles, counts, valid_rows, rows, w, x]
     vmem_limit = _VMEM_LIMIT_BYTES
     kernel_kw = {"maxt": maxt, "topk": topk}
+    layer_op = None
     if shared is not None:
-        act, ws, wscale, routed_scale, early = shared
+        act, ws, wscale, routed_scale, early = shared[:5]
+        stacked = len(shared) > 5
+        if stacked:
+            layer_op = shared[5]
         shared_k = act.shape[1]
         in_specs += [
             pl.BlockSpec((token_block, shared_k), lambda b, *_: (b, 0)),
             pl.BlockSpec(memory_space=pl.ANY),
-            pl.BlockSpec((1, hidden), lambda b, *_: (0, 0)),
+            # stacked: the [L, H] scale stack in HBM, its row DMA'd once into VMEM scratch (below)
+            pl.BlockSpec(memory_space=pl.ANY) if stacked else pl.BlockSpec((1, hidden), lambda b, *_: (0, 0)),
         ]
         scratch += [
             pltpu.VMEM((shared_k, hidden), jnp.bfloat16),
@@ -600,21 +669,31 @@ def _tc_combine(
         vmem_limit = _SHARED_VMEM_LIMIT_BYTES
         if ws.dtype != jnp.bfloat16:
             scratch.append(pltpu.VMEM((shared_k, hidden), ws.dtype))
+        if stacked:  # the scale row (f32), loaded at the first block, kept for the grid
+            scratch += [pltpu.VMEM((1, hidden), jnp.float32), pltpu.SemaphoreType.DMA((1,))]
         kernel_kw.update(
             shared=True,
             routed_scale=routed_scale,
             early=early,
             convert_w=ws.dtype != jnp.bfloat16,
+            scale_f32=stacked,
         )
+    kernel = functools.partial(_kernel, **kernel_kw)
+    if layer_op is not None:
+        from vllm_torchtpu.kernels import stacked as stacked_ops
+
+        # refs after the scalar prefetch: rows, w, x, act, ws, wscale -> ws.at[layer], wscale.at[layer:layer+1]
+        kernel = _stacked_shared_kernel(kernel)
+        operands = operands[:3] + [layer_op] + operands[3:]
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3,
+        num_scalar_prefetch=3 + (layer_op is not None),
         grid=(nb,),
         in_specs=in_specs,
         out_specs=pl.BlockSpec((token_block, hidden), lambda b, *_: (b, 0)),
         scratch_shapes=scratch,
     )
     combine = pl.pallas_call(
-        functools.partial(_kernel, **kernel_kw),
+        kernel,
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
