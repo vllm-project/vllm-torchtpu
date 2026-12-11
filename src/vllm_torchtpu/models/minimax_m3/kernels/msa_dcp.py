@@ -107,6 +107,21 @@ def rank_array(rank: int | jax.Array) -> jax.Array:
     return jnp.asarray(rank, dtype=jnp.int32).reshape(1)
 
 
+def _stk(layer, scale_share: int) -> dict:
+    """The stacked-cache kwargs (`layer`, `scale_share`) for a callee, only
+    with stacked caches: callees without them keep working per layer."""
+    return {} if layer is None else dict(layer=layer, scale_share=scale_share)
+
+
+def _view(cache, layer):
+    """A cache's per-layer shape for shape reads: with `layer`, the caches
+    are ``[L, ...]`` layer stacks (the scale pages ``[L / scale_share, ...]``),
+    each layer's view drops the leading dim."""
+    if layer is None or cache is None:
+        return cache
+    return jax.ShapeDtypeStruct(cache.shape[1:], cache.dtype)
+
+
 def owner_pages(
     block_tables_2d: jax.Array,
     seq_id: jax.Array,
@@ -1293,6 +1308,8 @@ def _class_candidates(
     interpret: bool,
     scale_cache: jax.Array | None,
     scale_row: int | None,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> jax.Array:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
     head-major) of a prefill-sized step: each `msa_indexer` tile class picks
@@ -1324,6 +1341,7 @@ def _class_candidates(
         scale_row=scale_row,
         interpret=interpret,
         fp8_q=msa_indexer.fp8_queries_enabled(),
+        **_stk(layer, scale_share),
     )
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     max_num_seqs = q_lens.shape[0]
@@ -1395,10 +1413,13 @@ def _write_tokens(
     *,
     max_num_seqs: int,
     interpret: bool,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Write a step's K/V rows and index keys at their owner `pages`
     (4-bit caches with `scale_cache`): ``(kv_cache, index_cache,
-    scale_cache)``."""
+    scale_cache)``. With `layer`, the caches are ``[L, ...]`` layer stacks
+    written at row `layer` (the scale pages at ``layer // scale_share``)."""
     if scale_cache is not None:
         return msa.write_fp4(
             kv_cache,
@@ -1411,6 +1432,8 @@ def _write_tokens(
             pos,
             max_num_seqs=max_num_seqs,
             interpret=interpret,
+            layer=layer,
+            scale_share=scale_share,
         )
     kv_rows = jnp.concatenate([k, v], axis=-1).reshape(k.shape[0], -1)
     kv_cache, index_cache = msa.write_caches(
@@ -1419,6 +1442,8 @@ def _write_tokens(
         pos,
         max_num_seqs=max_num_seqs,
         interpret=interpret,
+        layer=layer,
+        scale_share=scale_share,
     )
     return kv_cache, index_cache, None
 
@@ -1437,14 +1462,19 @@ def msa_write_dcp(
     dcp: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, ...]:
     """The writes of `msa_write_and_candidates_dcp` alone, the same cache
     bytes, for a Shared layer of MSA index reuse (`index_reuse`: it attends
     over a Full layer's selection, so it scores nothing). Returns
-    ``(kv_cache, index_cache[, scale_cache])``."""
+    ``(kv_cache, index_cache[, scale_cache])``. With `layer` (int or traced
+    int32), the caches are ``[L, ...]`` layer stacks written at row `layer`
+    and the scale pages ``[L / scale_share, ...]`` at ``layer //
+    scale_share`` (its `msa_fp4.SharedScales` row0 static)."""
     num_tokens = k.shape[0]
     rank = rank_array(rank)[0]
-    block_size = msa.page_size(kv_cache)
+    block_size = msa.page_size(_view(kv_cache, layer))
     max_num_seqs = seq_lens.shape[0]
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
@@ -1468,6 +1498,8 @@ def msa_write_dcp(
         pos,
         max_num_seqs=max_num_seqs,
         interpret=interpret,
+        layer=layer,
+        scale_share=scale_share,
     )
     if scale_cache is None:
         return kv_cache, index_cache
@@ -1495,6 +1527,8 @@ def msa_write_and_candidates_dcp(
     interpret: bool = False,
     return_scores: bool = False,
     decode_rows: int | None = None,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, ...]:
     """First half of the DCP forward: write this rank's tokens, score its
     blocks and pick its candidates.
@@ -1510,11 +1544,12 @@ def msa_write_and_candidates_dcp(
     index_cache, candidates [T, G * 2 * topk] f32)``: `pack_candidates` per
     head, head-major. `return_scores` (a decode step of one index head, the
     fused DCP call's "cs"): this rank's block scores ``[T, 1, P]`` in place
-    of the candidates (the fused call picks them).
+    of the candidates (the fused call picks them). With `layer`, stacked
+    caches as `msa_write_dcp`.
     """
     num_tokens, num_heads, _ = k.shape
     rank = rank_array(rank)[0]
-    block_size = msa.page_size(kv_cache)
+    block_size = msa.page_size(_view(kv_cache, layer))
     max_num_seqs = seq_lens.shape[0]
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
@@ -1539,6 +1574,8 @@ def msa_write_and_candidates_dcp(
         pos,
         max_num_seqs=max_num_seqs,
         interpret=interpret,
+        layer=layer,
+        scale_share=scale_share,
     )
     packed = candidates_dcp(
         index_q,
@@ -1558,6 +1595,8 @@ def msa_write_and_candidates_dcp(
         tokens=(seq_id, pos, valid),
         return_scores=return_scores,
         decode_rows=decode_rows,
+        layer=layer,
+        scale_share=scale_share,
     )
     if fp4:
         return kv_cache, index_cache, scale_cache, packed
@@ -1583,6 +1622,8 @@ def candidates_dcp(
     tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     return_scores: bool = False,
     decode_rows: int | None = None,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> jax.Array:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
@@ -1591,7 +1632,8 @@ def candidates_dcp(
     per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
     rows of a decode request (1 + speculative tokens); a step with more tokens
     than ``max_num_seqs`` such requests scores per tile class, with no
-    conditional (`msa_indexer.is_prefill_step`)."""
+    conditional (`msa_indexer.is_prefill_step`). With `layer`, stacked
+    caches as `msa_write_dcp` (forwarded to the indexer calls)."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -1641,6 +1683,8 @@ def candidates_dcp(
             interpret=interpret,
             scale_cache=scale_cache,
             scale_row=scale_row,
+            layer=layer,
+            scale_share=scale_share,
         )
         return packed
     if num_heads == 1:
@@ -1654,6 +1698,7 @@ def candidates_dcp(
             interpret,
             scale_cache,
             scale_row,
+            **_stk(layer, scale_share),
         )
     else:
         # All heads in one pass over this rank's index pages: [G, T, P],
@@ -1669,6 +1714,7 @@ def candidates_dcp(
             interpret=interpret,
             scale_cache=scale_cache,
             scale_row=scale_row,
+            **_stk(layer, scale_share),
         ).reshape(num_heads * num_tokens, 1, -1)
     depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
     if return_scores:
@@ -1743,17 +1789,20 @@ def split_candidates(
     cache_heads: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> jax.Array:
     """Part `part` of `parts` of a decode step's local candidates, for every
     index head: ``index_q [T, H, D]`` (all ``H = parts * G`` index heads,
     unrotated) -> packed ``[H, T, 2 * topk]`` (`pack_candidates`) over this
     rank's columns ``c % parts == part``. `cache_heads` is ``G`` (the KV
     heads this rank's caches hold; it sets the 4-bit index scale row).
-    Decode-sized steps only (the transposed indexer tiles)."""
+    Decode-sized steps only (the transposed indexer tiles). With `layer`,
+    stacked caches as `msa_write_dcp`."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     part = rank_array(part)[0]
-    block_size = msa.page_size(index_cache)
+    block_size = msa.page_size(_view(index_cache, layer))
     max_num_seqs = seq_lens.shape[0]
     _, pos, _ = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     vrank, vdcp = part * dcp + rank, parts * dcp
@@ -1773,6 +1822,7 @@ def split_candidates(
         interpret=interpret,
         scale_cache=scale_cache,
         scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
+        **_stk(layer, scale_share),
     )  # [H, T, P']
     cand_scores, cand_blocks = local_candidates(
         scores.reshape(num_heads * num_tokens, 1, -1),
@@ -1845,6 +1895,8 @@ def msa_attend_dcp(
     q_head_major: bool = False,
     interpret: bool = False,
     return_selected: bool = False,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, ...]:
     """Second half of the DCP forward: attend over the selected blocks this
     rank holds.
@@ -1863,11 +1915,11 @@ def msa_attend_dcp(
     leading axis (`ops.msa.merge_head_partials`), or the merge's all-to-all
     sends each rank its block (`attend_and_merge`). With `return_selected`
     the merged selection ``[T, G, topk]`` int32 follows (MSA index reuse,
-    `index_reuse`).
+    `index_reuse`). With `layer`, stacked caches as `msa_write_dcp`.
     """
     num_tokens = q.shape[1 if q_head_major else 0]
     rank = rank_array(rank)[0]
-    block_size = msa.page_size(kv_cache)
+    block_size = msa.page_size(_view(kv_cache, layer))
     max_num_seqs = seq_lens.shape[0]
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     pages_per_seq = block_tables_2d.shape[1]
@@ -1888,6 +1940,8 @@ def msa_attend_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        layer=layer,
+        scale_share=scale_share,
     )
     if return_selected:
         return (*out, selected)
@@ -1908,13 +1962,16 @@ def msa_attend_selected_dcp(
     scale_cache: jax.Array | None = None,
     q_head_major: bool = False,
     interpret: bool = False,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attend_dcp` after the candidate merge: attend over the merged
     ``selected [T, G, topk]`` int32 (the same on every rank of the group; MSA
-    index reuse hands a Full layer's to the Shared layers after it)."""
+    index reuse hands a Full layer's to the Shared layers after it). With
+    `layer`, stacked caches as `msa_write_dcp`."""
     num_tokens = q.shape[1 if q_head_major else 0]
     rank = rank_array(rank)[0]
-    block_size = msa.page_size(kv_cache)
+    block_size = msa.page_size(_view(kv_cache, layer))
     max_num_seqs = seq_lens.shape[0]
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     pages_per_seq = block_tables_2d.shape[1]
@@ -1934,6 +1991,8 @@ def msa_attend_selected_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        layer=layer,
+        scale_share=scale_share,
     )
 
 
@@ -1953,6 +2012,8 @@ def _attend_selected(
     scale_cache: jax.Array | None,
     q_head_major: bool,
     interpret: bool,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """The attention of `msa_attend_dcp` over a merged selection."""
     seq_id, pos, valid = tokens
@@ -2004,13 +2065,15 @@ def _attend_selected(
             common["page_cache_bf16"] = msa_attention_lse.PREFILL_PAGE_CACHE_BF16
         elif _fp8_opt():
             common["prefill_precision"] = _fp8_opt()
-    table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
+    table = page_table_lib.prefetch(block_tables, _view(kv_cache, layer).shape[0])
     args = (local_key, pos % block_size + 1, table)
     tiles = functools.partial(
         _attend_tiles,
         common=common,
         num_heads=num_heads,
         prefill=num_tokens >= _MIN_CANDIDATE_TOKENS,
+        layer=layer,
+        scale_share=scale_share,
     )
     threshold = msa_prefill_pairs.threshold()
     if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
@@ -2026,6 +2089,8 @@ def _attend_selected(
         sm_scale=sm_scale,
         q_head_major=q_head_major,
         interpret=interpret,
+        layer=layer,
+        scale_share=scale_share,
     )
     # Page-major attention costs per selected pair, the tiles per page of
     # each tile's union: steps whose tokens share most pages keep the tiles.
@@ -2041,7 +2106,7 @@ def _attend_selected(
 
 def _attend_pairs(
     q, kv_cache, keys, scale_cache, args, *, num_heads, sm_scale, q_head_major,
-    interpret,
+    interpret, layer=None, scale_share=1,
 ):
     """`_attend_selected` page-major (`msa_prefill_pairs`), KV head by KV head."""
     q_per_head = q.shape[0 if q_head_major else 1] // num_heads
@@ -2061,6 +2126,7 @@ def _attend_pairs(
                 v_scale_row=2 * h + 1,
                 q_head_major=q_head_major,
                 interpret=interpret,
+                **_stk(layer, scale_share),
             )
         )
     if num_heads == 1:
@@ -2069,10 +2135,12 @@ def _attend_pairs(
 
 
 def _attend_tiles(
-    q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill
+    q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill,
+    layer=None, scale_share=1,
 ):
     """`_attend_selected` by query tiles over their pages' unions
-    (`msa_attention_lse`)."""
+    (`msa_attention_lse`). With `layer`, stacked caches (`msa_write_dcp`)."""
+    common = dict(common, **_stk(layer, scale_share))
     tiers = (
         msa_attention_lse.adaptive_tiers()
         if scale_cache is not None
@@ -2394,6 +2462,8 @@ def attend_and_merge(
     topk: int,
     interpret: bool = False,
     selection: str = "candidates",
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """The attention half of the DCP forward over one KV head, inside a
     ``shard_map`` over `axis` (the DCP group): this rank's head-major query
@@ -2412,7 +2482,8 @@ def attend_and_merge(
     "return" this rank's copy of the merged selection ``[T, 1, topk]`` int32
     follows the output (a Full layer); with "given", ``candidates`` is that
     merged selection (the same on every rank) and is attended as it is (a
-    Shared layer: no candidate gather, no merge)."""
+    Shared layer: no candidate gather, no merge). With `layer`, stacked
+    caches as `msa_write_dcp`."""
     if selection not in SELECTIONS:
         raise ValueError(f"selection must be one of {SELECTIONS}, got {selection!r}")
     num_heads, num_tokens, head_dim = q.shape
@@ -2436,6 +2507,8 @@ def attend_and_merge(
             scale_cache=scale_cache,
             q_head_major=True,
             interpret=interpret,
+            layer=layer,
+            scale_share=scale_share,
         )
     else:
         if small:
@@ -2457,6 +2530,8 @@ def attend_and_merge(
             q_head_major=True,
             interpret=interpret,
             return_selected=selection == "return",
+            layer=layer,
+            scale_share=scale_share,
         )
         if rest:
             (selected,) = rest
