@@ -157,13 +157,19 @@ def _build_op(mesh: Any, axis_name: str, max_bytes: int) -> Any:
 
 
 def _mesh_chips(mesh: Any, axis_name: str) -> tuple[int, ...] | None:
-    """The chip of each rank of a 1-D mesh, if the devices report it."""
+    """The chip of each rank of a 1-D mesh, if the devices report it.
+
+    get_pallas_mesh's devices carry only ids, so the coordinates come from
+    torch_tpu's attributes of every device of the job."""
+    from torch_tpu._internal.distributed import tpu_distributed
+
     from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
 
     devices = list(mesh.devices.flat)
     if len(devices) != int(mesh.shape[axis_name]):
         return None
-    return kernel.device_chips(devices)
+    by_id = {int(d.id): d for d in tpu_distributed.global_device_attributes()}
+    return kernel.device_chips([by_id[int(d.id)] for d in devices])
 
 
 def _build_norm_linear_op(
@@ -175,6 +181,7 @@ def _build_norm_linear_op(
     parts: bool,
     tail: bool,
     index: int,
+    chips: tuple[int, ...] | None,
 ) -> Any:
     import functools
 
@@ -193,7 +200,7 @@ def _build_norm_linear_op(
         eps=eps,
         out_parts=parts and gated,
         x_parts=parts and not gated,
-        chips=_mesh_chips(mesh, axis_name),
+        chips=chips,
     )
 
     def body(*args):
@@ -492,6 +499,7 @@ def prebuild_small_all_reduce(
         mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
         mesh_index = ep_mesh_index()
     assert mesh is not None and mesh_index is not None
+    chips = _mesh_chips(mesh, EP_AXIS_NAME) if _NORM_LINEAR_EPS else None
     armed = _Armed(
         op=_build_op(mesh, EP_AXIS_NAME, max_bytes),
         ranks=tuple(int(r) for r in tp.ranks),
@@ -499,7 +507,7 @@ def prebuild_small_all_reduce(
         rank=torch.tensor([mesh_index], dtype=torch.int32, device=device),
         norm_linear={
             (eps, gated, front, parts, tail): _build_norm_linear_op(
-                mesh, EP_AXIS_NAME, eps, gated, front, parts, tail, i
+                mesh, EP_AXIS_NAME, eps, gated, front, parts, tail, i, chips
             )
             for i, eps in enumerate(sorted(_NORM_LINEAR_EPS))
             for gated, front in ((False, False), (True, False), (True, True))
@@ -537,10 +545,17 @@ def prebuild_small_all_reduce(
         tested,
     )
     if armed.norm_linear:
+        from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
+
         logger.info(
             "TPU_SMALL_ALL_REDUCE_NORM_LINEAR: all-reduce + residual add + RMSNorm "
-            "+ FP8 linear ops built for RMSNorm epsilons %s.",
+            "+ FP8 linear ops built for RMSNorm epsilons %s; the ranks' chips "
+            "are %s, so their all-reduces gather %s.",
             sorted(_NORM_LINEAR_EPS),
+            chips,
+            "directly"
+            if chips is None or kernel.chip_routes(chips) is None
+            else "by chip",
         )
     return True
 

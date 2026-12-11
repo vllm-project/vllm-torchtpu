@@ -25,6 +25,7 @@ import torch
 
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import small_all_reduce as sar
+from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel_sar
 
 RANKS = tuple(range(8))
 HIDDEN = 4096
@@ -171,6 +172,26 @@ def test_communicator_uses_small_all_reduce(monkeypatch):
     comm = object.__new__(tpu_communicator.TpuDeviceCommunicator)
     comm.ranks = list(RANKS)
     assert comm.all_reduce(torch.ones(16, HIDDEN, dtype=torch.bfloat16)) is sentinel
+
+
+def test_mesh_chips_reads_the_coordinates_of_the_mesh_devices(monkeypatch):
+    """get_pallas_mesh's devices carry ids only: the chips come from
+    torch_tpu's attributes of each id, in mesh order."""
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    # Two TensorCores per chip, the job's devices listed out of id order.
+    attrs = [SimpleNamespace(id=i, coords=[i // 2 % 2, i // 4, 0]) for i in range(8)]
+    monkeypatch.setattr(
+        tpu_distributed, "global_device_attributes", lambda: attrs[::-1]
+    )
+    ids = [0, 1, 4, 5, 2, 3, 6, 7]
+    mesh = SimpleNamespace(
+        devices=np.array([SimpleNamespace(id=i) for i in ids], dtype=object),
+        shape={"ep": 8},
+    )
+    chips = sar._mesh_chips(mesh, "ep")
+    assert chips == (0, 0, 1, 1, 2, 2, 3, 3)
+    assert kernel_sar.chip_routes(chips) is not None
 
 
 def test_selftest_sums_are_exact_in_bf16():
