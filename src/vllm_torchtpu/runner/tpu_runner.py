@@ -161,6 +161,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
+    AllSequenceLayoutPlanner,
     SequenceLayoutKind,
     create_sequence_layout_planner,
 )
@@ -174,6 +175,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabl
 from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
+from vllm_torchtpu.runner import whole_step as whole_step_lib
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
@@ -260,6 +262,9 @@ class ExecuteModelState:
     # TPU_SPEC_FUSED_POST_BACKBONE: the verify head's inputs, left for the
     # fused post-backbone program (logits_list then holds None).
     fused_post: "FusedPostHead | None" = None
+    # TPU_MINIMAX_M3_WHOLE_STEP: the step's program already ran in
+    # execute_model; sample_tokens does the host tail only.
+    whole_step: "whole_step_lib.WholeStepLaunch | None" = None
 
 
 def _uncompiled(fn):
@@ -896,6 +901,9 @@ class TPUModelRunner(GPUModelRunner):
     # fused path stays off until then.
     _fused_post_logits_dtype: torch.dtype | None = None
     _fused_post_bodies: tuple | None = None
+    # TPU_MINIMAX_M3_WHOLE_STEP: armed by `_precompile_whole_step`.
+    _whole_step_ready: bool = False
+    _whole_step_bodies: tuple | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -4535,6 +4543,7 @@ class TPUModelRunner(GPUModelRunner):
             else None
         )
         fused_post: FusedPostHead | None = None
+        whole_step: whole_step_lib.WholeStepLaunch | None = None
         while chunk_index < target_num_chunks:
             if start_index >= self.input_batch.num_reqs:
                 assert self._dp_target_bucket is not None
@@ -4677,6 +4686,48 @@ class TPUModelRunner(GPUModelRunner):
                 intermediate_tensors = self._pp_wave.start_forward(num_tokens_padded)
                 self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
 
+            whole_step_prep = None
+            if whole_step_lib.enabled():
+                whole_step_prep = self._whole_step_prep(
+                    scheduler_output,
+                    spec_decode_metadata,
+                    target_num_chunks,
+                    num_reqs,
+                    top_tokens,
+                    synthetic_verify,
+                    split_head,
+                    num_tokens_padded,
+                    logits_indices,
+                    nan_check,
+                    input_ids,
+                    inputs_embeds,
+                    intermediate_tensors,
+                    DraftChunkInputs(
+                        input_ids=(
+                            request_major_input_ids
+                            if request_major_input_ids is not None
+                            else draft_input_ids_src
+                        ),
+                        position_ids=self.position_ids,
+                        query_start_loc_np=self.query_start_loc_np[
+                            : num_reqs + 1
+                        ].copy(),
+                        attn_ctx=self._attn_metadata_builder_ctx,
+                        start_index=start_index,
+                        num_reqs=num_reqs,
+                        aux_hidden_states=[],
+                        draft_lengths=(
+                            spec_decode_metadata.draft_lengths
+                            if spec_decode_metadata is not None
+                            else None
+                        ),
+                        attn_metadata=attn_metadata,
+                        sequence_layout_plan=draft_sequence_layout_plan,
+                    )
+                    if is_draft_model
+                    else None,
+                )
+
             trace_kwargs: dict[str, Any] = {}
             if TraceAnnotation.is_enabled():
                 trace_kwargs.update(
@@ -4734,12 +4785,27 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 self._stage_timing.stage("main_forward"),
             ):
-                hidden_states, aux_hidden_states = self.forward_model(
-                    input_ids=input_ids,
-                    positions=self.position_ids,
-                    inputs_embeds=inputs_embeds,
-                    intermediate_tensors=intermediate_tensors,
-                )
+                if whole_step_prep is not None:
+                    whole_step = self._whole_step_launch(input_ids, whole_step_prep)
+                else:
+                    hidden_states, aux_hidden_states = self.forward_model(
+                        input_ids=input_ids,
+                        positions=self.position_ids,
+                        inputs_embeds=inputs_embeds,
+                        intermediate_tensors=intermediate_tensors,
+                    )
+
+            if whole_step_prep is not None:
+                # The head, the verify and the drafter ran in the step's
+                # program; only this chunk's bookkeeping is left.
+                logits_list.append(None)
+                num_reqs_list.append(num_reqs)
+                spec_decode_metadata_list.append(spec_decode_metadata)
+                mamba_state_indices_list.append(None)
+                draft_chunks.append(whole_step_prep.chunk)
+                start_index = end_index
+                chunk_index += 1
+                continue
 
             if nan_check is not None:
                 assert isinstance(hidden_states, (torch.Tensor, IntermediateTensors)), (
@@ -4942,6 +5008,7 @@ class TPUModelRunner(GPUModelRunner):
             top_tokens=top_tokens,
             kv_save_nan_check=nan_check,
             fused_post=fused_post,
+            whole_step=whole_step,
         )
 
         if self.is_pooling_model:
@@ -6552,21 +6619,428 @@ class TPUModelRunner(GPUModelRunner):
         )
         state.fused_post = None
 
+    # --- TPU_MINIMAX_M3_WHOLE_STEP ------------------------------------------
+
+    def _whole_step_prep(
+        self,
+        scheduler_output: "SchedulerOutput",
+        md: "SpecDecodeMetadata | None",
+        num_chunks: int,
+        num_reqs: int,
+        top_tokens: bool,
+        synthetic_verify: bool,
+        split_head: bool,
+        num_tokens_padded: int,
+        logits_indices: torch.Tensor | None,
+        nan_check: Any,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor | None,
+        intermediate_tensors: Any,
+        chunk: DraftChunkInputs | None,
+    ) -> "whole_step_lib.WholeStepPrep | None":
+        """Before the forward: whether this step runs its backbone and its
+        fused post-backbone program as one program (TPU_MINIMAX_M3_WHOLE_STEP).
+        Takes exactly the steps that would reach the fused post-backbone
+        branch after the forward, in that branch chain's order (no fine
+        verify rows, top tokens or synthetic verify; the split head first),
+        that `_fused_post_eligible` admits. Counts the step in the
+        TPU_SPEC_FUSED_POST_BACKBONE tally (the post-forward branch is then
+        not reached); a step it refuses is tallied there as today. Host
+        state only. ``chunk`` is the step's draft inputs (None without an
+        async drafter)."""
+        if not self._whole_step_ready:
+            return None
+        if (
+            chunk is None
+            or md is None
+            or logits_indices is None
+            or nan_check is not None
+            or input_ids is None
+            or inputs_embeds is not None
+            or intermediate_tensors is not None
+            or self._pp_wave is not None
+            or not self._pp_is_last
+            or self.is_pooling_model
+        ):
+            return None
+        # The ALL layout: the head reads the forward's rows as they are.
+        if not isinstance(
+            _get_sequence_layout_planner_for_runner(self), AllSequenceLayoutPlanner
+        ):
+            return None
+        if md.fine_logits_indices is not None or top_tokens or synthetic_verify:
+            return None
+        if split_head and self._verify_split_head_applies(
+            md, num_tokens_padded, logits_indices.shape[0]
+        ):
+            return None
+        if not self._fused_post_eligible(
+            scheduler_output,
+            md,
+            num_chunks,
+            num_reqs,
+            self._attn_metadata_builder_ctx,
+        ):
+            return None
+        self._fused_post_tally(True)
+        return whole_step_lib.WholeStepPrep(md, num_reqs, chunk, logits_indices)
+
+    def _whole_step_body_fns(self) -> tuple:
+        """The uncompiled bodies the whole-step regions trace inline: the
+        backbone forward (`forward_model`, whose vLLM-decorated model
+        returns its plain forward while Dynamo compiles) and the fused
+        post-backbone body."""
+        self._fused_post_body_fns()
+        if self._whole_step_bodies is None:
+            cls = type(self)
+            self._whole_step_bodies = (
+                cls.forward_model,
+                _uncompiled(cls._fused_post_backbone),
+            )
+        return self._whole_step_bodies
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _whole_step_post(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        draft_globals: "whole_step_lib.StepGlobals",
+        verify_args: tuple,
+        draft_args: tuple,
+    ) -> tuple[torch.Tensor, ...]:
+        """TPU_MINIMAX_M3_WHOLE_STEP=post: the backbone forward under the
+        target step's contexts, then the fused post-backbone body
+        (`_fused_post_backbone`: head, row gather, keyed verify, draft
+        context-KV write, folded draft step, glue) under the drafter's, as
+        one program. ``verify_args`` and ``draft_args`` are
+        `_fused_post_backbone`'s arguments before and after its aux hidden
+        states. Returns its outputs."""
+        forward, fused = self._whole_step_bodies
+        hidden_states, aux_hidden_states = forward(self, input_ids, positions)
+        target_globals = whole_step_lib.swap_step_globals(draft_globals)
+        result = fused(
+            self, hidden_states, *verify_args, aux_hidden_states, *draft_args
+        )
+        whole_step_lib.swap_step_globals(target_globals)
+        return result
+
+    def _whole_step_verify_body(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        req_temperatures: torch.Tensor,
+        req_top_k: torch.Tensor,
+        req_top_p: torch.Tensor,
+        rng_counter: torch.Tensor,
+        synthetic_conditional_rates: torch.Tensor | None,
+        max_draft_tokens: int,
+        synthetic_mode: bool,
+        topk_candidates: int,
+        apply_topk_topp: bool,
+        apply_top_k: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The verify half of `_fused_post_backbone`, in its order: head,
+        row gather, keyed verify. Returns (verify tokens, RNG counter)."""
+        head, gather, _, _ = self._fused_post_bodies
+        logits = head(self, hidden_states, logits_indices)
+        bonus_logits, target_logits = gather(
+            self, logits, bonus_logits_indices, target_logits_indices
+        )
+        return _random_rejection_sample_keyed_impl(
+            draft_token_ids,
+            target_logits,
+            bonus_logits,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            rng_counter,
+            synthetic_conditional_rates,
+            synthetic_mode,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _whole_step_verify(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        verify_args: tuple,
+        verify_consts: tuple,
+    ) -> tuple:
+        """TPU_MINIMAX_M3_WHOLE_STEP=post_split, launch 1: the backbone
+        forward, the verify head, the row gather and the keyed verify.
+        Returns (verify tokens, RNG counter, aux hidden states) so the
+        tokens' D2H starts before the drafter runs."""
+        forward, _ = self._whole_step_bodies
+        hidden_states, aux_hidden_states = forward(self, input_ids, positions)
+        out, rng_counter = self._whole_step_verify_body(
+            hidden_states, *verify_args, *verify_consts
+        )
+        return out, rng_counter, aux_hidden_states
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _whole_step_draft(
+        self,
+        out: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor],
+        positions: torch.Tensor,
+        draft_md_tuple: tuple,
+        query_start_loc: torch.Tensor,
+        target_seq_lens: torch.Tensor,
+        request_distribution: torch.Tensor,
+        seq_lens_buffer: torch.Tensor,
+        block_size: int,
+        padded_len: int,
+        mask_token_id: int,
+        invalid_token_id: int,
+        rows: int,
+        src_len: int,
+        rejected_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """TPU_MINIMAX_M3_WHOLE_STEP=post_split, launch 2: the draft half of
+        `_fused_post_backbone`, in its order: draft context-KV write, folded
+        draft step, glue. Returns (drafts, substitution source, rejected
+        count)."""
+        _, _, context_kv, folded_draft = self._fused_post_bodies
+        drafter = self.drafter
+        context_kv(drafter, aux_hidden_states, positions, draft_md_tuple)
+        drafts, _ = folded_draft(
+            drafter,
+            out,
+            query_start_loc,
+            target_seq_lens,
+            draft_lengths,
+            request_distribution,
+            seq_lens_buffer,
+            block_size,
+            padded_len,
+            mask_token_id,
+            invalid_token_id,
+        )
+        src, num_rejected = _spec_substitution_glue_impl(
+            out, drafts, draft_lengths, rows, None, src_len, rejected_len
+        )
+        return drafts, src, num_rejected
+
+    def _whole_step_launch(
+        self, input_ids: torch.Tensor, prep: "whole_step_lib.WholeStepPrep"
+    ) -> "whole_step_lib.WholeStepLaunch":
+        """The host prep of `_fused_post_launch`, the step's program(s)
+        under the target step's contexts (the caller's), the RNG counter
+        rebind and the D2H start of the verified tokens right after the
+        launch that produces them. The first launch of each key is timed and
+        logged (Dynamo trace of the backbone + compile + run)."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        assert self._fused_post_logits_dtype is not None
+        md, num_reqs, chunk, logits_indices = prep
+        assert md.draft_token_ids is not None
+        drafter = self._async_drafter
+        assert isinstance(drafter, DFlashProposer)
+        k = self.speculative_config.num_speculative_tokens
+        mode = whole_step_lib.mode()
+        self._log_spec_glue_once(f"TPU_MINIMAX_M3_WHOLE_STEP={mode}")
+        req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
+            0,
+            num_reqs,
+            md.bonus_logits_indices.shape[0],
+            self._fused_post_logits_dtype,
+            self.device,
+        )
+        topk_candidates = self._sampler_topk_candidates(0, num_reqs, None)
+        counter = self._get_synthetic_rng_counter()
+        positions = self.position_ids
+        kv_positions, draft_md_tuple = drafter.fused_context_kv_host_args(
+            chunk, input_ids.shape[0]
+        )
+        block_size = drafter.block_size
+        self._whole_step_body_fns()
+        ctx = chunk.attn_ctx
+        verify_args = (
+            logits_indices,
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            counter,
+            self.rejection_sampler.synthetic_conditional_rates,
+        )
+        verify_consts = (
+            k,
+            self.rejection_sampler.synthetic_mode,
+            topk_candidates,
+            self._sampler_applies_topk_topp(),
+            self._sampler_applies_top_k(),
+        )
+        rows = md.draft_lengths.shape[0]
+        glue_consts = (
+            rows,
+            self.max_num_reqs * (1 + k),
+            self._spec_glue_rejected_len(),
+        )
+        key = (
+            mode,
+            input_ids.shape[0],
+            rows,
+            logits_indices.shape[0],
+            *verify_consts[2:],
+            getattr(ctx, "use_max_model_len", None),
+        )
+        seen = self.__dict__.setdefault("_whole_step_keys", set())
+        first = key not in seen
+        started = time.perf_counter()
+        if mode == "post":
+            # One program: the token padding mask keeps the target's rows.
+            padded_len, seq_lens_buffer, draft_attn_metadata = (
+                drafter.fused_draft_host_prep(chunk, block_size, mark_padding=False)
+            )
+            draft_globals = whole_step_lib.capture_step_globals(
+                drafter.fold_contexts(draft_attn_metadata, padded_len),
+                whole_step_lib.DRAFT_PADDING_UNSET,
+            )
+            draft_args = (
+                kv_positions,
+                draft_md_tuple,
+                ctx.query_start_loc,
+                ctx.seq_lens,
+                ctx.request_distribution,
+                seq_lens_buffer,
+                *verify_consts,
+                block_size,
+                padded_len,
+                drafter.mask_token_id,
+                INVALID_TOKEN_ID,
+                *glue_consts,
+            )
+            with (
+                whole_step_lib.region_active(),
+                self._stage_timing.stage("whole_step"),
+            ):
+                out, counter, drafts, src, num_rejected = self._compiled_call(
+                    "whole_step_post",
+                    self._whole_step_post,
+                    input_ids,
+                    positions,
+                    draft_globals,
+                    verify_args,
+                    draft_args,
+                )
+            self._synthetic_rng_counter = counter
+            copy_state = self._whole_step_token_d2h(out, num_reqs)
+        else:
+            with (
+                whole_step_lib.region_active(),
+                self._stage_timing.stage("whole_step_verify"),
+            ):
+                out, counter, aux_hidden_states = self._compiled_call(
+                    "whole_step_verify",
+                    self._whole_step_verify,
+                    input_ids,
+                    positions,
+                    verify_args,
+                    verify_consts,
+                )
+            self._synthetic_rng_counter = counter
+            # The verified tokens leave while the drafter runs.
+            copy_state = self._whole_step_token_d2h(out, num_reqs)
+            padded_len, seq_lens_buffer, draft_attn_metadata = (
+                drafter.fused_draft_host_prep(chunk, block_size)
+            )
+            with (
+                drafter.fold_contexts(draft_attn_metadata, padded_len),
+                whole_step_lib.region_active(),
+                self._stage_timing.stage("whole_step_draft"),
+            ):
+                drafts, src, num_rejected = self._compiled_call(
+                    "whole_step_draft",
+                    self._whole_step_draft,
+                    out,
+                    md.draft_lengths,
+                    aux_hidden_states,
+                    kv_positions,
+                    draft_md_tuple,
+                    ctx.query_start_loc,
+                    ctx.seq_lens,
+                    ctx.request_distribution,
+                    seq_lens_buffer,
+                    block_size,
+                    padded_len,
+                    drafter.mask_token_id,
+                    INVALID_TOKEN_ID,
+                    *glue_consts,
+                )
+        if first:
+            seen.add(key)
+            synchronize_tensors([out, src])
+            logger.info(
+                "TPU_MINIMAX_M3_WHOLE_STEP: first launch at key %s (mode, "
+                "tokens, padded reqs, verify rows, topk candidates, top-k/top-p, "
+                "top-k, max-model-len geometry) took %.1f s (backbone trace + "
+                "compile + run)",
+                key,
+                time.perf_counter() - started,
+            )
+        return whole_step_lib.WholeStepLaunch(
+            out, drafts, src, num_rejected, copy_state
+        )
+
+    def _whole_step_token_d2h(self, out: torch.Tensor, num_reqs: int):
+        """The D2H start of a whole-step program's verified tokens, as
+        `_sample_tokens_fused_post` starts it."""
+        with self._stage_timing.stage("sampled_token_d2h"):
+            return AsyncTPUCopyState.from_device_chunks(
+                [out],
+                [num_reqs],
+                spec_logprobs=[],
+                handoff=self._token_copy_handoff,
+            )
+
     def _sample_tokens_fused_post(
-        self, state: ExecuteModelState
+        self,
+        state: ExecuteModelState,
+        launched: "whole_step_lib.WholeStepLaunch | None" = None,
     ) -> AsyncTPUModelRunnerOutput:
         """`_sample_tokens` of a TPU_SPEC_FUSED_POST_BACKBONE step: the host
         prep and the one fused launch, then the host steps of today's path
         in their order: request bookkeeping, the token D2H start, the
         previous step's rollback (its wait now overlaps the fused program),
         the KV connector (after the drafter's KV writes are enqueued) and
-        the placeholders with the glue's host dicts."""
+        the placeholders with the glue's host dicts. With ``launched``
+        (TPU_MINIMAX_M3_WHOLE_STEP) the program ran in execute_model and its
+        token D2H is already started: the host steps only."""
         assert self.speculative_config is not None
         scheduler_output = state.scheduler_output
         md = state.spec_decode_metadata_list[0]
         assert md is not None
         chunk_num_reqs = state.num_reqs_list[0]
-        out, _drafts, src, spec_num_rejected = self._fused_post_launch(state)
+        copy_state = None
+        if launched is None:
+            out, _drafts, src, spec_num_rejected = self._fused_post_launch(state)
+        else:
+            out, src, spec_num_rejected = (
+                launched.out,
+                launched.src,
+                launched.num_rejected,
+            )
+            copy_state = launched.copy_state
 
         mamba_indices = (state.mamba_state_indices_list or [None])[0]
         self._update_mamba_slot_read_offsets(mamba_indices, out, chunk_num_reqs)
@@ -6592,13 +7066,14 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 request_seq_lens.append((i, req_state, seq_len, req_id))
 
-        with self._stage_timing.stage("sampled_token_d2h"):
-            copy_state = AsyncTPUCopyState.from_device_chunks(
-                [out],
-                [chunk_num_reqs],
-                spec_logprobs=[],
-                handoff=self._token_copy_handoff,
-            )
+        if copy_state is None:
+            with self._stage_timing.stage("sampled_token_d2h"):
+                copy_state = AsyncTPUCopyState.from_device_chunks(
+                    [out],
+                    [chunk_num_reqs],
+                    spec_logprobs=[],
+                    handoff=self._token_copy_handoff,
+                )
 
         self._modify_prev_results()
 
@@ -6711,6 +7186,17 @@ class TPUModelRunner(GPUModelRunner):
         # Hand the per-chunk draft inputs to the drafter.
         if self._is_async_drafter:
             self._async_drafter.draft_chunks = state.draft_chunks
+
+        launched = getattr(state, "whole_step", None)
+        if launched is not None:
+            if grammar_output is not None or min_toks:
+                # execute_model's eligibility excludes both (structured
+                # output requests, tracked min_tokens); the program ran.
+                raise RuntimeError(
+                    "TPU_MINIMAX_M3_WHOLE_STEP: a grammar or min_tokens step "
+                    "reached sample_tokens after its whole-step program"
+                )
+            return self._sample_tokens_fused_post(state, launched)
 
         if getattr(state, "fused_post", None) is not None:
             if grammar_output is None and not min_toks:
@@ -9646,6 +10132,39 @@ class TPUModelRunner(GPUModelRunner):
                 )
         self._fused_post_logits_dtype = logits_dtype
 
+    def _precompile_whole_step(self) -> None:
+        """Arms TPU_MINIMAX_M3_WHOLE_STEP once the fused post-backbone
+        program is warm. The whole-step programs are not traced here on
+        dummies: they trace the backbone with Dynamo's guards kept, so a
+        dummy forward context (`_dummy_run`'s request count, ``num_tokens``
+        and metadata Python values) could differ from a served step's and
+        compile again when serving. The spec-decode real warm-up that
+        follows (`_warmup_spec_decode`) runs served-shaped decode steps
+        through execute_model and so traces them at the served step's
+        forward context; `_whole_step_launch` logs each key's first launch
+        time."""
+        if not whole_step_lib.enabled():
+            return
+        mode = whole_step_lib.mode()
+        if self._fused_post_logits_dtype is None:
+            logger.warning(
+                "TPU_MINIMAX_M3_WHOLE_STEP=%s needs TPU_SPEC_FUSED_POST_BACKBONE"
+                "=1 and its prerequisites; every step keeps today's path.",
+                mode,
+            )
+            return
+        self._whole_step_body_fns()
+        self._whole_step_ready = True
+        logger.info(
+            "TPU_MINIMAX_M3_WHOLE_STEP=%s armed at the fused post-backbone keys "
+            "%s (tokens, verify rows, padded reqs, draft bucket); traced by the "
+            "spec-decode warm-up%s.",
+            mode,
+            self._fused_post_warm_keys(),
+            "" if envs.SPEC_WARMUP else " -- SPEC_WARMUP=0: at the first served "
+            "step of each key instead",
+        )
+
     def _precompile_top_token_verify(
         self,
         num_tokens: int,
@@ -9861,6 +10380,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._precompile_spec_logprobs()
                 self._precompile_spec_glue()
                 self._precompile_fused_post_backbone()
+                self._precompile_whole_step()
                 # The isolated precompiles above emit standalone fused
                 # programs; the real per-step propose+verify+sampling
                 # dispatch fuses them differently, so the first real
