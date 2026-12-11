@@ -111,6 +111,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# A hybrid pool's block IDs are only unique within a group, so vLLM rejects
+# invalid_block_ids for it (multiple KV cache groups); where vLLM carries
+# request-level receive failures, a failed load is reported per request instead.
+_REQUEST_LEVEL_LOAD_FAILURES = "failed_recving" in getattr(
+    KVConnectorOutput, "__dataclass_fields__", {}
+)
+
 
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     """Asynchronously dispatches graph execution for KV pool buffers without blocking.
@@ -166,6 +173,9 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     finished_load_jobs: dict[int, str] = field(default_factory=dict)
     # Destination device blocks of failed loads, reported for scheduler recompute.
     failed_load_device_block_ids: list[int] = field(default_factory=list)
+    # Requests of failed load jobs (also in finished_load_jobs), reported as
+    # request-level receive failures where vLLM carries them.
+    failed_load_req_ids: list[str] = field(default_factory=list)
     # Tier check mode (offload/tier_check.py): (class, key, block) of entries
     # saved and of keys restored, for every worker to hash before the forward.
     tier_check_stores: list[tuple[str, bytes, int]] = field(default_factory=list)
@@ -1212,6 +1222,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         finished_store_ids: list[int] = []
         finished_loads: dict[int, str] = {}
         failed_load_block_ids: list[int] = []
+        failed_load_req_ids: list[str] = []
         drained: list = []
 
         def submit_loads() -> None:
@@ -1306,6 +1317,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 assert finished_job.req_id is not None
                 finished_loads[finished_job.job_id] = finished_job.req_id
                 failed_load_block_ids.extend(finished_job.failed_device_block_ids)
+                if not finished_job.success:
+                    failed_load_req_ids.append(finished_job.req_id)
                 self.telemetry["loads_done"] += 1
                 self.telemetry["failed_load_blocks"] += len(
                     finished_job.failed_device_block_ids
@@ -1331,6 +1344,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_store_job_ids=finished_store_ids,
             finished_load_jobs=finished_loads,
             failed_load_device_block_ids=failed_load_block_ids,
+            failed_load_req_ids=failed_load_req_ids,
             tier_check_stores=check_stores,
             tier_check_loads=check_loads,
         )
@@ -1482,6 +1496,8 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             self._fenced_jobs: dict[int, int] = {}
             self._completed_jobs: dict[int, int] = {}
             self._load_error_block_ids: set[int] = set()
+            # Requests whose load failed, from the last get_finished.
+            self._failed_recving: set[str] = set()
             # Registered KV pool byte views whose deferred writes are dispatched before
             # recording fence events.
             self._pool_sync_tensors: list[torch.Tensor] = []
@@ -1683,11 +1699,37 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         for job_id, req_id in meta.finished_load_jobs.items():
             self._completed_jobs[job_id] = 1
             finished_recving.add(req_id)
-        self._load_error_block_ids.update(meta.failed_load_device_block_ids)
+        self._failed_recving = set(meta.failed_load_req_ids) & finished_recving
+        if not _REQUEST_LEVEL_LOAD_FAILURES:
+            self._load_error_block_ids.update(meta.failed_load_device_block_ids)
 
         return set(), finished_recving
 
+    if _REQUEST_LEVEL_LOAD_FAILURES:
+
+        def get_transfer_results(self, finished_req_ids: set[str]):
+            """Completed receives, with the requests whose load failed among them.
+
+            vLLM reports a failed request once every worker has reported it
+            finished, and recomputes it (kv_load_failure_policy "recompute") or
+            ends it with an error ("fail").
+            """
+            from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+                KVConnectorTransferResults,
+            )
+
+            sending, recving = self.get_finished(finished_req_ids)
+            return KVConnectorTransferResults(
+                finished_sending=set(sending),
+                finished_recving=set(recving),
+                failed_recving=set(self._failed_recving),
+            )
+
     def get_block_ids_with_load_errors(self) -> set[int]:
+        """Returns failed loads' blocks where vLLM has no request-level failures.
+
+        Empty where it has them: get_transfer_results reports the requests.
+        """
         block_ids = self._load_error_block_ids
         self._load_error_block_ids = set()
         return block_ids

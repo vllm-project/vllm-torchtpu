@@ -1500,13 +1500,19 @@ class TestWorkerSideConnector(unittest.TestCase):
         fake_sync.synchronize.assert_called_once_with(pools, wait=False)
 
     def test_echoes_completions_and_finished_recving(self):
+        # The block-id report of a vLLM without request-level load failures
+        # (test_offload_load_failure_hybrid_b1.py covers the request-level one).
         conn = self._make_worker_connector()
         conn._connector_metadata = self._meta(
             finished_store_job_ids=[1, 2],
             finished_load_jobs={3: "req-a"},
             failed_load_device_block_ids=[10, 11],
         )
-        sending, recving = conn.get_finished(set())
+        with patch(
+            "vllm_torchtpu.offload.raiden_connector._REQUEST_LEVEL_LOAD_FAILURES",
+            False,
+        ):
+            sending, recving = conn.get_finished(set())
         self.assertEqual(sending, set())
         self.assertEqual(recving, {"req-a"})
         self.assertEqual(conn._completed_jobs, {1: 1, 2: 1, 3: 1})
@@ -1519,7 +1525,11 @@ class TestWorkerSideConnector(unittest.TestCase):
         conn._connector_metadata = self._meta(
             failed_load_device_block_ids=[10, 11],
         )
-        conn.get_finished(set())
+        with patch(
+            "vllm_torchtpu.offload.raiden_connector._REQUEST_LEVEL_LOAD_FAILURES",
+            False,
+        ):
+            conn.get_finished(set())
         self.assertEqual(conn.get_block_ids_with_load_errors(), {10, 11})
         self.assertIsNone(conn.get_block_ids_with_load_errors_group_index())
 
