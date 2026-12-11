@@ -11,21 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Install Bailing's TPU KDA layer after platform activation."""
-
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+"""Bailing MoE (Ling 3.x) on TPU; see README.md."""
 
 
-def maybe_patch_bailing_moe_v3(
-    model_config: "ModelConfig | None" = None,
-) -> bool | None:
-    if model_config is None or model_config.architecture not in (
-        "BailingMoeV3ForCausalLM",
-        "BailingMoeV3VLForConditionalGeneration",
-    ):
-        return False
+def register() -> None:
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    from vllm_torchtpu.models.bailing_moe_v3 import attention  # noqa: F401
+    from vllm_torchtpu.models.bailing_moe.config import TPUBailingMoeV3Config
+    from vllm_torchtpu.models.bailing_moe.model import ARCHITECTURES
+
+    for architecture in ARCHITECTURES:
+        MODELS_CONFIG_MAP[architecture] = TPUBailingMoeV3Config

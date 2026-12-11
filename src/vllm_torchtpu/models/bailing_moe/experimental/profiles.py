@@ -11,16 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bailing V3 TPU configuration registration."""
+"""Launch profiles, chosen with
+``--additional-config '{"model_plan": {"profile": "<name>"}}'``.
 
+Each profile names a variant and the overrides it applies.
+"""
 
-def register() -> None:
-    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
-
-    from vllm_torchtpu.models.bailing_moe_v3.config import TPUBailingMoeV3Config
-
-    for architecture in (
-        "BailingMoeV3ForCausalLM",
-        "BailingMoeV3VLForConditionalGeneration",
-    ):
-        MODELS_CONFIG_MAP[architecture] = TPUBailingMoeV3Config
+PROFILES = {
+    "baseline": {"variant": "ling_32_flash", "overrides": {}},
+}
