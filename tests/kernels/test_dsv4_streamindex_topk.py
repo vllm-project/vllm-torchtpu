@@ -1760,28 +1760,31 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
     ],
 )
 @pytest.mark.parametrize(
-    "T_list,S_list,cp_size,cp_rank,bkv_p,chunk",
+    "T_list,S_list,cp_size,cp_rank,bkv_p,chunk,kv_layout",
     [
         # Prefill at the served block sizes: requests cut by chunks, 16-page
         # KV blocks past a sequence's last page.
-        pytest.param((300, 600, 124), (9001, 7000, 3021), 1, 0, 16, 256, id="prefill"),
+        pytest.param((300, 600, 124), (9001, 7000, 3021), 1, 0, 16, 256, _SAL,
+                     id="prefill"),
         # Block boundaries (4096 keys) inside requests: early chunks see fewer
         # blocks than the sequence holds.
-        pytest.param((300, 600, 124), (8300, 4500, 3021), 1, 0, 16, 64,
+        pytest.param((300, 600, 124), (8300, 4500, 3021), 1, 0, 16, 64, _SAL,
                      id="causal_cuts"),
         # Four sequences in every chunk, short and long.
         pytest.param((16,) * 16, tuple(260 + 613 * i for i in range(16)), 1, 0, 16,
-                     64, id="many_seqs_per_chunk"),
+                     64, _SAL, id="many_seqs_per_chunk"),
         # q_len-1 rows: the DECODE remainder pass is chunked too.
-        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 16, 64,
+        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 16, 64, _SAL,
                      id="decode_rows"),
-        pytest.param((4, 4, 120), (8 * 1200 + 3, 9, 8 * 1100), 8, 3, 2, 32,
+        pytest.param((4, 4, 120), (8 * 1200 + 3, 9, 8 * 1100), 8, 3, 2, 32, _SAL,
                      id="dcp8_rank3"),
+        pytest.param((300, 600, 124), (8300, 4500, 3021), 1, 0, 16, 64,
+                     KVLayout.HEAD_ALONG_SUBLANE, id="causal_cuts_head_along_sublane"),
     ],
 )
 # fmt: on
 def test_chunk_tables_and_causal_blocks_are_bitwise(
-    T_list, S_list, cp_size, cp_rank, bkv_p, chunk, flags
+    T_list, S_list, cp_size, cp_rank, bkv_p, chunk, flags, kv_layout
 ):
     """TPU_STREAMIDX_CHUNK_TABLES (per-chunk page table and schedule rows
     copied into SMEM in the kernel) and TPU_STREAMIDX_CAUSAL_BLOCKS (segments
@@ -1792,13 +1795,14 @@ def test_chunk_tables_and_causal_blocks_are_bitwise(
     """
     B = len(T_list)
     page_size, H_I, D = 256, 32, 128
-    pages_per_seq = 40
+    # Chunk tables copy 128-word pieces: the page table must be a multiple.
+    pages_per_seq = 128
     inputs = _chunk_inputs(
         T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
     )
     kwargs = _chunk_call_kwargs(
-        inputs, T_list, S_list, 2048, 1, (1, 128, 256), (8, 2, bkv_p), _SAL, chunk,
-        return_scores=True,
+        inputs, T_list, S_list, 2048, 1, (1, 128, 256), (8, 2, bkv_p), kv_layout,
+        chunk, return_scores=True,
     )
     kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
     kwargs["distribution"] = jnp.array(kwargs["distribution"], jnp.int32)

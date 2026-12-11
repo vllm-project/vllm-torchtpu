@@ -1167,14 +1167,21 @@ def kernel(
     ### ------- Kernel end ------- ###
 
 
-# Words per HBM -> SMEM copy of a table piece (`chunk_tables_kernel`).
+# Words per HBM -> SMEM copy of a table piece (`chunk_tables_kernel`): a DMA's
+# contiguous run must be a multiple of 512 bytes, so the tables it copies from
+# must be too (`_chunk_tables_fit`).
 _TABLE_PIECE_WORDS = 128
+
+
+def _chunk_tables_fit(*tables) -> bool:
+    return all(t.shape[0] % _TABLE_PIECE_WORDS == 0 for t in tables)
 
 
 def _copy_table_rows(src_hbm, dst_smem, lo, hi, sem):
     """Starts copies of words [lo, hi) of `src_hbm` into `dst_smem`, in whole
     pieces; returns how many it started (`_wait_table_rows` takes that)."""
-    piece = math.gcd(_TABLE_PIECE_WORDS, src_hbm.shape[0])
+    piece = _TABLE_PIECE_WORDS
+    assert src_hbm.shape[0] % piece == 0, src_hbm.shape
     first = lo // piece
     last = jnp.maximum(first, (hi + piece - 1) // piece)
 
@@ -1188,8 +1195,7 @@ def _copy_table_rows(src_hbm, dst_smem, lo, hi, sem):
 
 
 def _wait_table_rows(src_hbm, dst_smem, count, sem):
-    piece = math.gcd(_TABLE_PIECE_WORDS, src_hbm.shape[0])
-    rows = pl.ds(0, piece)
+    rows = pl.ds(0, _TABLE_PIECE_WORDS)
 
     def wait(_, carry):
         pltpu.make_async_copy(src_hbm.at[rows], dst_smem.at[rows], sem).wait()
@@ -1740,7 +1746,8 @@ def streamindex_topk(
       chunk_tables: with `chunk_tokens`, each chunk's single-sequence-tile
         scoring call copies only its own rows of the page table and schedule
         into SMEM (`chunk_tables_kernel`) instead of taking both whole as
-        scalar prefetch. Same scores bit for bit.
+        scalar prefetch, when the page table's length is a multiple of 128
+        words (the schedule's always is). Same scores bit for bit.
       causal_blocks: with `chunk_tokens`, each (chunk, sequence) segment of a
         single-sequence-tile pass scores only the KV blocks its last row can
         see, instead of every block of the sequence: a chunk before the
@@ -2000,7 +2007,11 @@ def streamindex_topk(
 
         cp_rank_arr = jnp.asarray([cp_rank], jnp.int32)
         use_chunk_tables = (
-            chunk_tables and chunked and seq_batch_size == 1 and not ring
+            chunk_tables
+            and chunked
+            and seq_batch_size == 1
+            and not ring
+            and _chunk_tables_fit(page_indices, pass_meta.batch_tile_idx)
         )
         if use_chunk_tables:
             scalar_prefetches = (
