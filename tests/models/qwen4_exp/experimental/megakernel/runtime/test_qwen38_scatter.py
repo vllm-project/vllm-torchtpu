@@ -36,7 +36,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-# TODO(DRZDONG): drop this guard once #2608, #4212 are on main. Until then the shared
+# TODO: drop this guard once #2608, #4212 are on main. Until then the shared
 # code this module needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.compilation.graph_fingerprint import (

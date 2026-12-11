@@ -1714,7 +1714,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             block_major=use_block_major,
         )
 
-        # TODO (geyuhao) the support of this API is pending discussion.
+        # TODO: the support of this API is pending discussion.
         # This line will only influence performance, not functionality
         # # Mark kv_cache avaliable for donation
         # pallas.set_buffer_donor_(kv_cache, True)
@@ -1749,7 +1749,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Drop the padding added above so callers see the layer's own width.
         if outputs.shape[-1] > self.head_size:
             outputs = outputs[..., : self.head_size]
-        # TODO (geyuhao) ideally we don't want this
+        # TODO: ideally we don't want this
         if not torch.compiler.is_compiling():
             synchronize_tensors(target_kv_cache, wait=False)
 
