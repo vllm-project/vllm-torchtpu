@@ -1655,7 +1655,7 @@ def q_exchange_token_major() -> bool:
 
 
 def _rotate_exchange_kernel(
-    rank_ref, x_ref, h_ref, out_hbm, buf, *scratch, axis, token_major
+    rank_ref, x_ref, h_ref, out_hbm, buf, *scratch, axis, dcp, token_major
 ):
     """One block of ``x [rows, Hl * 128]`` (token-major query rows): each
     row ``(x @ H) / 128`` per head (`msa_fp4._hadamard_kernel`'s bits) into
@@ -1708,16 +1708,18 @@ def _rotate_exchange_kernel(
 
     @pl.when(step == 0)
     def _():
+        # Every rank, not only the head's replicas: the barrier semaphore is
+        # shared with the page exchange, which signals every rank.
         barrier = pltpu.get_barrier_semaphore()
-        for k in range(1, replicas):
+        for d in range(dcp):
             pl.semaphore_signal(
                 barrier,
                 inc=1,
-                device_id={axis: me - mine + (mine + k) % replicas},
+                device_id={axis: jnp.int32(d)},
                 device_id_type=pl.DeviceIdType.MESH,
             )
-        # The head's replicas have entered the call: their outputs are live.
-        pl.semaphore_wait(barrier, replicas - 1)
+        # Every rank has entered the call: the replicas' outputs are live.
+        pl.semaphore_wait(barrier, dcp)
 
     slot = step % 2
     pl.when(step >= 2)(lambda: retire(slot, step - 2))
@@ -1799,7 +1801,12 @@ def rotate_queries_exchange(
         out_shape = (replicas, heads, tiles, run, n)
     h = jnp.asarray(msa_fp4.hadamard(n), jnp.bfloat16)
     out = pl.pallas_call(
-        functools.partial(_rotate_exchange_kernel, axis=axis, token_major=token_major),
+        functools.partial(
+            _rotate_exchange_kernel,
+            axis=axis,
+            dcp=jax.lax.axis_size(axis),
+            token_major=token_major,
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(rows // block,),
@@ -2442,10 +2449,7 @@ def attend_and_merge(
     else:
         dcp_out = decode_rows_attend(q, candidates)
         hp_out = _head_parallel_attend(
-            *hp_args,
-            kv_head_replicas=kv_head_replicas,
-            q_sent=q_sent,
-            **common,
+            *hp_args, kv_head_replicas=kv_head_replicas, q_sent=q_sent, **common
         )
     hp_rows = msa_fp4.unrotate_head_major_rows(hp_out)
     if hp_rows is not None:
