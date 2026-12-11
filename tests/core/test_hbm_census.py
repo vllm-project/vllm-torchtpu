@@ -215,3 +215,51 @@ def test_host_census_once_reads_this_process(monkeypatch):
     text = "\n".join(lines)
     assert "HOST census n=6" in text and "Rss_mb=" in text and "gc_frozen=" in text
     assert "HOST census maps n=6" in text and "HOST census node (MiB)" in text and "MemTotal=" in text
+
+
+def _summary(*storages):
+    return {"storages": [dict(bounded=b, num_slots=n, free_slots=f) for b, n, f in storages]}
+
+
+def test_staging_window_takes_the_tightest_storage():
+    w = host_census.StagingWindow()
+    assert not w.add(_summary((False, 0, 0)))
+    for free in (2688, 1500, 0, 900):
+        assert w.add(_summary((True, 2688, free), (True, 5376, 5000), (False, 0, 0)))
+    line = w.line(3)
+    assert "slots=2688 storages=2 samples=4" in line
+    assert "used_max=2688" in line and "min_free=0 zero_free=1" in line and "used_p50=1788" in line
+
+
+def test_staging_loop_logs_per_period_and_stops_without_staging(monkeypatch):
+    lines = []
+    monkeypatch.setattr(host_census, "logger", SimpleNamespace(info=lambda fmt, *a: lines.append(fmt % a)))
+    frees = iter([100, 50, 0, 70])
+
+    class Impl:
+        def pool_staging_summary_native(self):
+            free = next(frees, None)
+            return _summary((True, 200, free)) if free is not None else _summary((False, 0, 0))
+
+    monkeypatch.setattr(host_census, "_staging_impl", lambda: Impl())
+    host_census._staging_loop(0.0, 0.0)
+    staged = [line for line in lines if line.startswith("HOST census staging n=")]
+    assert len(staged) == 4 and "used_max=200" in staged[2] and "zero_free=1" in staged[2]
+    assert "no bounded staging storage" in lines[-1]
+
+
+def test_staging_sampler_off_without_its_knob(monkeypatch):
+    started = []
+    monkeypatch.setenv("VLLM_TPU_HOST_CENSUS_S", "60")
+    monkeypatch.delenv("VLLM_TPU_HOST_CENSUS_STAGING_S", raising=False)
+    monkeypatch.setattr(host_census, "_STARTED_PID", None)
+    monkeypatch.setattr(host_census, "logger", SimpleNamespace(info=lambda *a: None))
+    monkeypatch.setattr(
+        host_census.threading, "Thread", lambda target, args, name, daemon: SimpleNamespace(start=lambda: started.append(name))
+    )
+    host_census.start_host_census()
+    assert started == ["host-census"]
+    monkeypatch.setenv("VLLM_TPU_HOST_CENSUS_STAGING_S", "0.5")
+    monkeypatch.setattr(host_census, "_STARTED_PID", None)
+    host_census.start_host_census()
+    assert started == ["host-census", "host-census", "host-census-staging"]

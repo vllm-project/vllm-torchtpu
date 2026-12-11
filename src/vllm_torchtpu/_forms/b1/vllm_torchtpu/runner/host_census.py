@@ -21,6 +21,13 @@ The engine core also logs ``HOST census node`` with the node's ``/proc/meminfo``
 Cached, Shmem, AnonPages, Mapped, Mlocked, HugePages, SUnreclaim), its cgroup's ``memory.stat`` (anon, file,
 shmem, kernel, slab, sock) when readable, and the resident set of every process the pod's /proc shows.
 
+With ``VLLM_TPU_HOST_CENSUS_STAGING_S=S`` (> 0) a P/D producer worker with bounded host staging
+(QWEN4_EXP_PD_STAGING_LEASES) also samples the arena's free slots every S seconds (tpu_sync's
+``pool_staging_summary_native``, one mutex-guarded read) and logs a ``HOST census staging`` line every P
+seconds: the slots in lease on the tightest storage at p50 / p90 / p99 / max over the period, the fewest free
+slots and how many samples found none free (a transfer then waits for a lease while its HBM blocks stay held).
+Processes without a P/D producer stop sampling once they find none (or after an hour without a connector).
+
 Reading smaps walks the process's page tables under its mmap lock (read side); with P in minutes the
 cost is a few hundred ms of one background thread per process every few lines. Nothing here allocates device
 memory or changes a code path.
@@ -310,6 +317,81 @@ def _loop(period: float, maps_every: int, node: bool) -> None:
             return
 
 
+def _staging_impl():
+    """The native tpu_sync manager of this process's P/D connector worker, or None."""
+    from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+
+    if not has_kv_transfer_group():
+        return None
+    connector = get_kv_transfer_group()
+    for candidate in (connector, *(getattr(connector, "_connectors", None) or ())):
+        engine = getattr(getattr(candidate, "connector_worker", None), "_raiden_transfer_engine", None)
+        impl = getattr(engine, "_impl", None)
+        if impl is not None and hasattr(impl, "pool_staging_summary_native"):
+            return impl
+    return None
+
+
+class StagingWindow:
+    """Occupancy of the bounded P/D staging arena over one census period, from free-slot samples.
+
+    Each sample takes the bounded storage with the fewest free slots; ``used`` is its slots in lease."""
+
+    def __init__(self) -> None:
+        self.used: list[int] = []
+        self.slots = 0
+        self.storages = 0
+        self.min_free: int | None = None
+        self.zero_free = 0
+
+    def add(self, summary: dict) -> bool:
+        bounded = [s for s in summary.get("storages", ()) if s.get("bounded")]
+        if not bounded:
+            return False
+        tight = min(bounded, key=lambda s: (int(s["free_slots"]) / max(1, int(s["num_slots"])), int(s["free_slots"])))
+        free, slots = int(tight["free_slots"]), int(tight["num_slots"])
+        self.used.append(slots - free)
+        self.slots = slots
+        self.storages = len(bounded)
+        self.min_free = free if self.min_free is None else min(self.min_free, free)
+        self.zero_free += free == 0
+        return True
+
+    def line(self, n: int) -> str:
+        used = sorted(self.used)
+        q = lambda f: used[min(len(used) - 1, int(f * len(used)))] if used else 0  # noqa: E731
+        return (
+            f"HOST census staging n={n} pid={os.getpid()} role={_role()} slots={self.slots} "
+            f"storages={self.storages} samples={len(used)} used_p50={q(0.5)} used_p90={q(0.9)} "
+            f"used_p99={q(0.99)} used_max={used[-1] if used else 0} min_free={self.min_free} "
+            f"zero_free={self.zero_free}"
+        )
+
+
+def _staging_loop(period: float, sample_s: float) -> None:
+    give_up = time.monotonic() + 3600.0
+    impl = None
+    while impl is None:
+        time.sleep(sample_s)
+        impl = _staging_impl()
+        if impl is None and time.monotonic() > give_up:
+            return
+    window, n, next_line = StagingWindow(), 0, time.monotonic() + period
+    while True:
+        time.sleep(sample_s)
+        try:
+            if not window.add(dict(impl.pool_staging_summary_native())):
+                logger.info("HOST census staging: no bounded staging storage in this process; sampling off.")
+                return
+            if time.monotonic() >= next_line:
+                n += 1
+                logger.info("%s", window.line(n))
+                window, next_line = StagingWindow(), next_line + period
+        except Exception:
+            logger.exception("HOST census staging failed; sampling off in this process.")
+            return
+
+
 def _start(node: bool) -> None:
     global _STARTED_PID
     period = float(envs.VLLM_TPU_HOST_CENSUS_S)
@@ -320,6 +402,11 @@ def _start(node: bool) -> None:
     threading.Thread(
         target=_loop, args=(period, maps_every, node), name="host-census", daemon=True
     ).start()
+    sample_s = float(envs.VLLM_TPU_HOST_CENSUS_STAGING_S)
+    if sample_s > 0 and not node:
+        threading.Thread(
+            target=_staging_loop, args=(period, sample_s), name="host-census-staging", daemon=True
+        ).start()
     logger.info(
         "Applied TPU patch: host memory census every %g s, maps every %d lines%s (VLLM_TPU_HOST_CENSUS_S).",
         period,
