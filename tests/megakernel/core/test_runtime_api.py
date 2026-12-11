@@ -71,7 +71,9 @@ from vllm_torchtpu.megakernel.core.runtime import (
     check_compile_hlo_mesh,
     check_post_mesh_eligibility,
     check_startup_eligibility,
+    check_step_eligibility,
     explicit_profile_settings,
+    inspect_batch_shape,
     ir_required_buckets,
     pack_step_meta,
     parse_runtime_options,
@@ -1210,6 +1212,518 @@ def test_verify_sentinel_step_pass_and_failures():
         )
     with pytest.raises(ValueError, match="differ in length"):
         verify_sentinel_step(out, kv0, kv1[:1], kv0, kv1, **kw)
+
+
+def _random_hf_from_model_def(
+    key: jax.Array, mdef: type[ModelDef], g: mk.ModelGeometry, R: int
+) -> dict[str, jax.Array]:
+    """Generate canonical HF weights purely from `mdef`'s `hf_params()` declarations."""
+    ms = mdef.to_model_spec(g, R=R)
+    sched = mdef.schedule
+    assert sched is not None
+    pre_n = sched.pre_norm.resolve(g) if sched.pre_norm is not None else None
+    post_n = sched.post_norm.resolve(g) if sched.post_norm is not None else None
+    final_n = mdef.final_norm.resolve(g) if mdef.final_norm is not None else None
+    embed_n = (
+        mdef.embed.resolve(mdef.default_hf_config)
+        if mdef.embed is not None and mdef.default_hf_config is not None
+        else None
+    )
+    lm_head_m = mdef.lm_head
+
+    mod_groups: list[tuple[Any, tuple[int, ...]]] = [
+        (pre_n, (g.L,)),
+        (post_n, (g.L,)),
+        (final_n, ()),
+        (embed_n, ()),
+    ]
+    for mod in ms.all_modules():
+        if isinstance(mod, mk.GQAModule):
+            mod_groups.append((mod, (g.NATT,)))
+        elif isinstance(mod, mk.GDNModule):
+            mod_groups.append((mod, (g.NGDN,)))
+        else:
+            mod_groups.append((mod, (g.L,)))
+
+    hf: dict[str, jax.Array] = {}
+    idx = 0
+    for mod, lead in mod_groups:
+        if mod is None:
+            continue
+        decls = (
+            mod.hf_params()
+            if mod in (pre_n, post_n, final_n, embed_n)
+            else mod.hf_params(g=g)
+        )
+        for d in decls:
+            if d.name in hf:
+                continue
+            idx += 1
+            subkey = jax.random.fold_in(key, idx)
+            full_shape = (*lead, *d.shape)
+            if d.transform.scale_for is not None:
+                hf[d.name] = jnp.full(full_shape, 0.02, dtype=d.dtype)
+            elif d.dtype == jnp.float8_e4m3fn:
+                w_f32 = jax.random.normal(subkey, full_shape, dtype=jnp.float32) * 0.2
+                hf[d.name] = w_f32.astype(jnp.float8_e4m3fn)
+            else:
+                w_f32 = jax.random.normal(subkey, full_shape, dtype=jnp.float32) * 0.05
+                hf[d.name] = w_f32.astype(d.dtype)
+    if lm_head_m is not None and lm_head_m.tied_to is None and embed_n is not None:
+        idx += 1
+        subkey = jax.random.fold_in(key, idx)
+        vocab = int(embed_n.vocab)
+        w_f32 = jax.random.normal(subkey, (vocab, g.H), dtype=jnp.float32) * 0.05
+        hf[lm_head_m.prefix] = w_f32.astype(jnp.bfloat16)
+    return hf
+
+
+def test_second_framework_plain_jax_adapter_on_synthetic_model_def(
+    isolated_model_registry, monkeypatch
+):
+    """Plain-JAX second framework adapter on a non-Qwen `Every(n=2)` `ModelDef`."""
+    synth_hf_cfg = {
+        "model_type": "synth_jax_rt",
+        "architectures": ["SynthJaxRtForCausalLM"],
+        "vocab_size": 256,
+        "hidden_size": 256,
+        "num_hidden_layers": 4,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 500_000.0,
+        "partial_rotary_factor": 0.25,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 128,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
+    }
+
+    @register_model(
+        name="synth_jax_rt",
+        hf_architectures=("SynthJaxRtForCausalLM",),
+        hf_model_type="synth_jax_rt",
+    )
+    class SynthJaxRt(ModelDef):
+        display_name = "SynthJaxRt"
+        supported_tp_sizes = (2,)
+        default_hf_config = synth_hf_cfg
+        geometry = FromHF(
+            hidden="hidden_size",
+            layers="num_hidden_layers",
+            vocab="vocab_size",
+            eps="rms_norm_eps",
+            rope_theta="rope_theta",
+            rope_partial=("partial_rotary_factor", 1.0),
+        )
+        attn = GQA.bind(
+            prefix="self_attn",
+            heads="num_attention_heads",
+            kv_heads="num_key_value_heads",
+            head_dim="head_dim",
+            qk_norm=True,
+            output_gate=True,
+        )
+        linear = GDN.bind(
+            prefix="linear_attn",
+            k_heads="linear_num_key_heads",
+            v_heads="linear_num_value_heads",
+            k_dim="linear_key_head_dim",
+            v_dim="linear_value_head_dim",
+            conv_kernel="linear_conv_kernel_dim",
+        )
+        moe = MoE.bind(
+            prefix="mlp",
+            experts="num_experts",
+            top_k="num_experts_per_tok",
+            inter="moe_intermediate_size",
+            shared_inter="shared_expert_intermediate_size",
+            shared_gate=True,
+        )
+        schedule = Schedule(
+            mixer=Every(n=2, last=attn, rest=linear),
+            ffn=moe,
+            pre_norm=Norm.bind("input_layernorm", zero_centered=True),
+            post_norm=Norm.bind("post_attention_layernorm", zero_centered=True),
+        )
+        embed = Embedding.bind(
+            "model.embed_tokens", vocab="vocab_size", hidden="hidden_size"
+        )
+        final_norm = Norm.bind("model.norm", zero_centered=True)
+        lm_head = LMHead("lm_head", tied_to=None)
+
+    # 1. Startup & HF config validation via library runtime API
+    assert SynthJaxRt.validate_hf_config(synth_hf_cfg).eligible
+    g = SynthJaxRt.derive_geometry(synth_hf_cfg)
+    ms = SynthJaxRt.to_model_spec(g, R=2)
+    pinfo = pool_schedule_info(ms)
+    assert (pinfo.num_pools, pinfo.recurrent_slots_per_pool, pinfo.att_every) == (
+        2,
+        1,
+        2,
+    )
+
+    prof = resolve_driver_profile(
+        DEFAULT_PROFILE, model_name=ms.name, fused_pool_io=False, pool_gather=False
+    )
+    pol = BucketPolicy.resolve(
+        prof,
+        buckets=(2,),
+        verify_buckets=(),
+        buckets_explicit=True,
+        verify_buckets_explicit=True,
+    )
+    el = check_startup_eligibility(
+        num_layers=g.L,
+        expected_num_layers=g.L,
+        unified_cache_layout=True,
+        tp_size=2,
+        supported_tp_sizes=SynthJaxRt.supported_tp_sizes,
+    )
+    assert el.eligible
+    el_post = check_post_mesh_eligibility(
+        tp_size=2,
+        mesh_size=2,
+        device_kind="cpu",
+        bucket_policy=pol,
+    )
+    assert el_post.eligible
+
+    # 2. Build base ExecSpec, hf_params()-driven weights, and pools
+    num_pages, page_size, max_pages_per_seq = 96, 128, 2
+    base_ex = ExecSpec(
+        R=2,
+        B=2,
+        T=1,
+        ctx=256,
+        interpret=True,
+        stack_e=False,
+        tiles=dataclasses.replace(TINY_TILES, bank=512 << 10, nbd=6).with_modules(
+            {"gqa": {"kv_blk": 128}}
+        ),
+        cache=CacheExec(
+            paged_kv=True,
+            num_pages=num_pages,
+            page_size=page_size,
+            max_pages_per_seq=max_pages_per_seq,
+        ),
+    )
+    base_ex = align_cache_exec(
+        base_ex,
+        prof,
+        g,
+        num_pages=num_pages,
+        page_size=page_size,
+        max_pages_per_seq=max_pages_per_seq,
+    )
+    ex_b2, use_fused, use_gpr = bucket_exec_spec(
+        ms,
+        base_ex,
+        prof,
+        bucket_t=2,
+        tokens_per_seq=1,
+        fused_pool_io=False,
+        fused_pool_io_max_b=prof.fused_pool_io_max_b,
+        fused_pool_io_min_b_hi=prof.fused_pool_io_min_b_hi,
+    )
+    assert (use_fused, use_gpr) == (False, False)
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:2]), ("tp",))
+    vocab_size = int(synth_hf_cfg["vocab_size"])
+    hf_raw = _random_hf_from_model_def(jax.random.PRNGKey(7), SynthJaxRt, g, R=2)
+    assert "embed_tokens" in hf_raw and hf_raw["embed_tokens"].shape == (
+        vocab_size,
+        g.H,
+    )
+    assert "lm_head" in hf_raw and hf_raw["lm_head"].shape == (vocab_size, g.H)
+
+    w_l = mk.load_logical_weights(SynthJaxRt, ex_b2, hf_raw, g=g)
+    w_mk = mk.pack_logical_weights(SynthJaxRt, ex_b2, w_l, g=g)
+    w_rank0 = mk.load_weights(
+        SynthJaxRt, ex_b2, mk.MappingWeightSource(w_l), g=g, tp_rank=0
+    )
+
+    assert ms.cache_backend is not None
+    pool_shape = (num_pages, *ms.cache_backend.layout.kv_page_shape)
+    assert pool_shape == (num_pages, 2, g.HD // 4, 4, page_size)
+    tp_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("tp", None, None, None, None)
+    )
+    raw_pools_rank0 = [
+        jnp.zeros(pool_shape, dtype=jnp.float8_e4m3fn) for _ in range(pinfo.num_pools)
+    ]
+    raw_pools = [
+        jax.device_put(
+            jnp.zeros((ex_b2.R * num_pages, *pool_shape[1:]), dtype=jnp.float8_e4m3fn),
+            tp_sharding,
+        )
+        for _ in range(pinfo.num_pools)
+    ]
+
+    ok_hlo, msg_hlo = verify_pooled_step_hlo(
+        mesh,
+        ms,
+        ex_b2,
+        w_rank0["w_flat"],
+        raw_pools_rank0,
+        max_pages_per_seq=max_pages_per_seq,
+        ckpt_cols=2,
+    )
+    assert ok_hlo, msg_hlo
+    # `paged_kv=False, fused_pool_io=True`: `make_flat_pooled_step` builds the
+    # fused paged step (no `scatter_pool_states`), and the HLO check follows
+    # that same decision (on CPU interpret either check passes, so record it).
+    real_check, fio_seen = mk_cache.check_pooled_step_hlo, []
+
+    def _check(*args: Any, **kw: Any) -> tuple[bool, str]:
+        fio_seen.append(kw["fused_pool_io"])
+        return real_check(*args, **kw)
+
+    monkeypatch.setattr(mk_cache, "check_pooled_step_hlo", _check)
+    ok_fused, msg_fused = verify_pooled_step_hlo(
+        mesh,
+        ms,
+        with_cache(ex_b2, paged_kv=False, fused_pool_io=True),
+        w_rank0["w_flat"],
+        raw_pools_rank0,
+        max_pages_per_seq=max_pages_per_seq,
+        ckpt_cols=2,
+    )
+    assert ok_fused, msg_fused
+    assert fio_seen == [True]
+
+    # 3. Warmup plan + sentinel check via `make_pooled_step` + `pack_step_meta`
+    warmup_steps, warmed_bkts, n_save = build_warmup_plan(
+        ms,
+        tuple(pol.iter_buckets()),
+        {(1, 2): False},
+        {(1, 2): False},
+        num_pages=num_pages,
+        max_pages_per_seq=max_pages_per_seq,
+        ckpt_window=2,
+        is_eager=True,
+    )
+    assert warmed_bkts == [(1, 2)] and n_save > 0
+    sent = warmup_steps[0].sentinel
+    assert sent is not None
+
+    step_fn, _ = mk.make_pooled_step(
+        mesh, ms, ex_b2, donate_pools=False, fused_pool_io=False
+    )
+    ops = JaxStepMetaOps()
+    ids_b = jnp.asarray([1, 0], dtype=jnp.int32)
+    pos_b = jnp.zeros((2,), dtype=jnp.int32)
+    bt_b = jnp.asarray([[sent.kv_page, 0], [0, 0]], dtype=jnp.int32)
+    s_g0 = jnp.asarray([sent.gdn_base, 0], dtype=jnp.int32)
+    c_g0 = jnp.asarray([[sent.gdn_base, sent.gdn_base + 1], [0, 0]], dtype=jnp.int32)
+    r_neg = jnp.full((32,), -1, dtype=jnp.int32)
+
+    bs = inspect_batch_shape(
+        num_reqs=1,
+        has_slot_read_offsets=True,
+        decode_and_total_reqs=(1, 1),
+        query_start_loc=np.array([0, 1], dtype=np.int32),
+    )
+    dec = check_step_eligibility(bs, pol, {(1, 2): step_fn}, input_rows=2)
+    assert dec.eligible and dec.reason == "mk_t1_b2"
+
+    meta = pack_step_meta(
+        ids_b,
+        pos_b,
+        bt_b,
+        ((s_g0, c_g0, r_neg),),
+        bucket_t=2,
+        tokens_per_seq=1,
+        max_pages_per_seq=max_pages_per_seq,
+        has_roff=True,
+        use_ckpt_2d=True,
+        ops=ops,
+    )
+    assert meta.ckpt_b.shape == (1, 2, 2)
+    assert meta.roff_b.shape == (1, 2)
+    kv_before = [np.asarray(p[sent.kv_page]).view(np.uint8).copy() for p in raw_pools]
+    gdn_before = [
+        np.asarray(p[sent.gdn_p0 : sent.gdn_p0 + pinfo.rec_pages_per_slot])
+        .view(np.uint8)
+        .copy()
+        for p in raw_pools
+    ]
+    tp_hid_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("tp", None)
+    )
+    hid_sent = jax.device_put(
+        jnp.ones((ex_b2.R * ex_b2.M, g.H), dtype=jnp.bfloat16) * 0.05, tp_hid_sharding
+    )
+    w_mk_sharded = {}
+    for k, v in w_mk.items():
+        if k in ("plan", "w_flat"):
+            continue
+        if isinstance(v, tuple):
+            w_mk_sharded[k] = tuple(
+                jax.device_put(
+                    x,
+                    jax.sharding.NamedSharding(
+                        mesh, jax.sharding.PartitionSpec("tp", *([None] * (x.ndim - 1)))
+                    ),
+                )
+                for x in v
+            )
+        else:
+            w_mk_sharding = jax.sharding.NamedSharding(
+                mesh, jax.sharding.PartitionSpec("tp", *([None] * (v.ndim - 1)))
+            )
+            w_mk_sharded[k] = jax.device_put(v, w_mk_sharding)
+
+    out_sent, pools_after = step_fn(
+        meta.pos_b,
+        hid_sent,
+        w_mk_sharded,
+        tuple(raw_pools),
+        meta.pt_b,
+        meta.ckpt_b,
+        meta.roff_b,
+    )
+    kv_after = [np.asarray(p[sent.kv_page]).view(np.uint8).copy() for p in pools_after]
+    gdn_after = [
+        np.asarray(p[sent.gdn_p0 : sent.gdn_p0 + pinfo.rec_pages_per_slot])
+        .view(np.uint8)
+        .copy()
+        for p in pools_after
+    ]
+    verify_sentinel_step(
+        np.asarray(out_sent[:2], dtype=np.float32),
+        kv_before,
+        kv_after,
+        gdn_before,
+        gdn_after,
+        tokens_per_seq=1,
+        bucket_t=2,
+        variant_key=sent.variant_key,
+    )
+
+    # 4. Real serving step with Embedding + MakePooledStep + LMHead vs reference_step
+    # Use generic module state declarations (`mod.states`) and `raw_pools`.
+    ex_unpaged = with_cache(ex_b2, paged_kv=False)
+    st_l = {
+        s.name: jnp.zeros((ex_b2.R, g.NATT, *s.shape), dtype=s.dtype)
+        for mod in ms.all_modules()
+        if isinstance(mod, mk.GQAModule)
+        for s in mod.states(g, ex_unpaged)
+        if s.name in ("kc", "vc")
+    }
+    pt_step = jnp.asarray([[70, 71], [72, 73]], dtype=jnp.int32)
+    pools_step = tuple(raw_pools)
+
+    step_ids = jnp.asarray([7, 13], dtype=jnp.int32)
+    step_pos = jnp.zeros((2,), dtype=jnp.int32)  # each sequence's first token
+    s_live = jnp.asarray([1, 5], dtype=jnp.int32)
+    c_live = jnp.asarray([[1, 2], [5, 6]], dtype=jnp.int32)
+    r_live = jnp.zeros((16,), dtype=jnp.int32)
+    meta_live = pack_step_meta(
+        step_ids,
+        step_pos,
+        pt_step.reshape(-1),
+        ((s_live, c_live, r_live),),
+        bucket_t=2,
+        tokens_per_seq=1,
+        max_pages_per_seq=max_pages_per_seq,
+        has_roff=True,
+        use_ckpt_2d=True,
+        ops=ops,
+    )
+
+    # Embed via SynthJaxRt's declared `embed` weight, run step, project via `lm_head`
+    assert SynthJaxRt.embed is not None and SynthJaxRt.lm_head is not None
+    embed_mod = SynthJaxRt.embed.resolve(synth_hf_cfg)
+    hid_l, _ = embed_mod.reference(
+        {"embed_tokens": hf_raw["embed_tokens"]}, meta_live.ids_b
+    )
+    hid_pad = jnp.pad(hid_l, ((0, ex_b2.M - 2), (0, 0)))
+    hid_sharded = jax.device_put(jnp.tile(hid_pad, (ex_b2.R, 1)), tp_hid_sharding)
+
+    out_mk, pools_after_live = step_fn(
+        meta_live.pos_b,
+        hid_sharded,
+        w_mk_sharded,
+        pools_step,
+        meta_live.pt_b,
+        meta_live.ckpt_b,
+        meta_live.roff_b,
+    )
+    out_ref, st_after_0 = SynthJaxRt.reference_step(
+        g, ex_b2, meta_live.pos_b, hid_l, w_l, st_l, paged_kv=True, pool_io=True
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_mk[:2], dtype=np.float32),
+        np.asarray(out_ref, dtype=np.float32),
+        atol=8e-2,
+        rtol=8e-2,
+    )
+
+    # Step 2 reads back the KV and GDN state written into `pools_after_live` by step 1
+    st_l2 = {
+        "kc": st_after_0["kc"],
+        "vc": st_after_0["vc"],
+        "conv": st_after_0["conv"][:, :, : 3 * ex_b2.B].reshape(
+            ex_b2.R, g.NGDN, ex_b2.NS, 3, -1
+        ),
+        "rec": st_after_0["rec"].reshape(
+            ex_b2.R, g.NGDN, ex_b2.NS, g.VH // ex_b2.R, g.KD, g.VD
+        ),
+    }
+    step_ids_2 = jnp.asarray([19, 23], dtype=jnp.int32)
+    step_pos_2 = jnp.ones((2,), dtype=jnp.int32)  # each sequence's second token
+    meta_live_2 = pack_step_meta(
+        step_ids_2,
+        step_pos_2,
+        pt_step.reshape(-1),
+        ((s_live, c_live, r_live),),
+        bucket_t=2,
+        tokens_per_seq=1,
+        max_pages_per_seq=max_pages_per_seq,
+        has_roff=True,
+        use_ckpt_2d=True,
+        ops=ops,
+    )
+    hid_l2, _ = embed_mod.reference(
+        {"embed_tokens": hf_raw["embed_tokens"]}, meta_live_2.ids_b
+    )
+    hid_pad2 = jnp.pad(hid_l2, ((0, ex_b2.M - 2), (0, 0)))
+    hid_sharded2 = jax.device_put(jnp.tile(hid_pad2, (ex_b2.R, 1)), tp_hid_sharding)
+    out_mk2, _ = step_fn(
+        meta_live_2.pos_b,
+        hid_sharded2,
+        w_mk_sharded,
+        pools_after_live,
+        meta_live_2.pt_b,
+        meta_live_2.ckpt_b,
+        meta_live_2.roff_b,
+    )
+    out_ref2, _ = SynthJaxRt.reference_step(
+        g, ex_b2, meta_live_2.pos_b, hid_l2, w_l, st_l2, paged_kv=True, pool_io=True
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_mk2[:2], dtype=np.float32),
+        np.asarray(out_ref2, dtype=np.float32),
+        atol=8e-2,
+        rtol=8e-2,
+    )
+    w_lm = hf_raw["lm_head"].astype(jnp.float32)
+    logits_mk = jnp.matmul(out_mk2[:2].astype(jnp.float32), w_lm.T)
+    logits_ref = jnp.matmul(out_ref2.astype(jnp.float32), w_lm.T)
+    assert logits_mk.shape == (2, vocab_size)
+    np.testing.assert_allclose(
+        np.asarray(logits_mk, dtype=np.float32),
+        np.asarray(logits_ref, dtype=np.float32),
+        atol=1e-1,
+        rtol=1e-1,
+    )
 
 
 def test_no_kw_rejects_legacy_and_unknown_kwargs():
