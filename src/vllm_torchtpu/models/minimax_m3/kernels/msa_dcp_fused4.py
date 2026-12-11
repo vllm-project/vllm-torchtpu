@@ -89,7 +89,7 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int) -> bool:
         and num_tokens % _BLOCK_Q == 0
         and not msa_attention_lse.decode_pair()
         and (
-            num_tokens < msa_dcp._WIDE_GROUP_MIN_TOKENS
+            num_tokens < msa_dcp._DECODE_OPT_MIN_TOKENS
             or not msa_attention_lse.decode_opt()
         )
     )
@@ -166,7 +166,7 @@ def _body(*refs, axis, dcp, sm_scale, topk, num_kv, gathered, interpret, scale_r
     num_heads = o_ref.shape[1] // head_dim  # Hl
     q_per_kv = dcp * num_heads // g_  # Hg
     tiles, groups_per_tile, offsets, _ = msa_dcp_fused._layout(num_tokens, topk)
-    pages_per_step = msa_dcp_fused._pages_per_step(num_tokens)
+    pages_per_step = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
     max_groups = tiles * groups_per_tile
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
@@ -288,6 +288,11 @@ def _body(*refs, axis, dcp, sm_scale, topk, num_kv, gathered, interpret, scale_r
             tiles_per_step=tiles,
             groups_per_tile=groups_per_tile,
             transposed=False,
+            # The unfused decode call's groups (`msa_dcp._attend_selected`:
+            # `DECODE_STEP_WIDTHS`, carried groups at the full width), so the
+            # fused call stays bitwise to it.
+            step_widths=msa_dcp.DECODE_STEP_WIDTHS,
+            carry_full_width=True,
             pages_per_step=pages_per_step,
             precision=precision,
         )
@@ -400,7 +405,7 @@ def vmem_bytes(
 
     t, hl, d = num_tokens, num_heads, head_dim
     tiles, _, _, length = msa_dcp_fused._layout(t, topk)
-    pps = msa_dcp_fused._pages_per_step(t)
+    pps = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
     gh = dcp * hl
     hg = gh // kv_heads
     width = kv_heads * 2 * topk
@@ -498,7 +503,7 @@ def fused_attend_and_merge(
     local_limit = pos % block_size + 1
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     tiles, _, _, length = msa_dcp_fused._layout(num_tokens, topk)
-    pages_per_step = msa_dcp_fused._pages_per_step(num_tokens)
+    pages_per_step = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
     rows = q_per_kv * _BLOCK_Q
