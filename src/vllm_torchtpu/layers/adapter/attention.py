@@ -681,7 +681,11 @@ class PallasAttentionBackend(AttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
+        layout: VllmKVCacheLayout | None = None,
     ) -> tuple[int, ...]:
+        """`layout` stands in for the resolved KV cache layout."""
+        # Every layout this backend offers has the same HEAD_ALONG_SUBLANE page.
+        del layout
         padded_head_size = (
             cdiv(head_size, TPU_HEAD_SIZE_ALIGNMENT) * TPU_HEAD_SIZE_ALIGNMENT
         )
@@ -738,10 +742,12 @@ class PallasAttentionBackend(AttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
+        layout: VllmKVCacheLayout | None = None,
     ) -> int:
         """Return one Pallas KV-cache page size including layout padding.
 
         Sized through `cls` so a subclass reports what it actually allocates.
+        `layout` stands in for the resolved KV cache layout.
         """
         dtype = _resolve_kv_cache_dtype(cache_dtype_str)
         shape = cls.get_kv_cache_shape(
@@ -750,6 +756,7 @@ class PallasAttentionBackend(AttentionBackend):
             num_kv_heads,
             head_size,
             dtype,
+            layout,
         )
         num_elements = functools.reduce(lambda x, y: x * y, shape, 1)
         return num_elements * torch.empty((), dtype=dtype).element_size()
@@ -910,7 +917,9 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         num_kv_heads: int,
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
+        layout: VllmKVCacheLayout | None = None,
     ) -> tuple[int, ...]:
+        """`layout` stands in for the resolved KV cache layout."""
         is_auto = (
             isinstance(cache_dtype_str, str)
             and cache_dtype_str.lower().strip() == "auto"
@@ -921,28 +930,15 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return PallasAttentionBackend.get_kv_cache_shape(
                 num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
             )
-        kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
-            get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
-        ]
+        if layout is None:
+            layout = (
+                get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
+            )
+        kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[layout]
         if not uses_seq_along_lane_kv_page(kv_layout, head_size):
             return PallasAttentionBackend.get_kv_cache_shape(
                 num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
             )
-        return PallasBatchedRPAAttentionBackend.get_seq_along_lane_kv_cache_shape(
-            num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
-        )
-
-    @staticmethod
-    def get_seq_along_lane_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str | torch.dtype,
-    ) -> tuple[int, ...]:
-        """The SEQ_ALONG_LANE page shape whatever layout is resolved, for a
-        caller that compares layouts before one is (not for hd64, whose
-        kernel takes only HEAD_ALONG_SUBLANE pages)."""
         torch_dtype = _resolve_kv_cache_dtype(cache_dtype_str)
         # Resolve the chip here rather than in the kernel: the scheduler
         # process calls this and owns no chip, so the wrapper must not query a
@@ -953,7 +949,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             actual_num_kv_heads=num_kv_heads,
             actual_head_dim=head_size,
             kv_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP[torch_dtype],
-            kv_layout=batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
+            kv_layout=kv_layout,
             chip_version=get_chip_version(),
         )
 

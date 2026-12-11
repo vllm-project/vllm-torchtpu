@@ -1373,6 +1373,7 @@ class TestTpuPlatform:
         """The per-layer reads go through vLLM's own ModelConfig and its
         per-layer arch configs, not a stub."""
         from vllm.config import ModelConfig
+        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
         config = SimpleNamespace(
             model_config=ModelConfig(model=model, skip_tokenizer_init=True),
@@ -1380,8 +1381,14 @@ class TestTpuPlatform:
             cache_config=SimpleNamespace(cache_dtype="fp8"),
         )
         assert tpu_platform._padded_kv_heads_per_rank(config) == padded_heads
-        assert tpu_platform._head_along_sublane_page_sizes(config) == page_sizes
-        assert tpu_platform._seq_along_lane_page_sizes(config) == seq_page_sizes
+        assert (
+            tpu_platform._attention_page_sizes(config, VllmKVCacheLayout.LBNHC)
+            == page_sizes
+        )
+        assert (
+            tpu_platform._attention_page_sizes(config, VllmKVCacheLayout.LBHNC)
+            == seq_page_sizes
+        )
         assert tpu_platform._padded_kv_heads_costing_capacity(config) == (
             padded_heads if costly else None
         )

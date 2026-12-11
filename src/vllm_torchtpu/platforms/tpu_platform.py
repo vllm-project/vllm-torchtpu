@@ -17,7 +17,6 @@
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import importlib.util
-import math
 import os
 import time
 import uuid
@@ -79,6 +78,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
     class _TpuAttentionBackend(Protocol):
         """Typing-only view of the TPU classmethods on our attention backends."""
@@ -804,34 +804,11 @@ def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
     return min(padded) if padded else None
 
 
-def _head_along_sublane_page_sizes(vllm_config: VllmConfig) -> set[int]:
-    """Bytes per token of each attention layer geometry's HEAD_ALONG_SUBLANE
-    page, at the resolved KV cache dtype.
-
-    `PallasAttentionBackend.get_kv_cache_shape` reads no config, so this works
-    before the layout is resolved. Every layer shares one block size, so
-    comparing per-token sizes compares page sizes.
-    """
-    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
-    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
-
-    model_config = vllm_config.model_config
-    assert model_config is not None
-    cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
-    return {
-        PallasAttentionBackend.get_kv_cache_page_size_bytes(
-            1, heads, head_size, cache_dtype
-        )
-        for heads, head_size in _attention_layer_geometries(
-            model_config, vllm_config.parallel_config
-        )
-    }
-
-
-def _seq_along_lane_page_sizes(vllm_config: VllmConfig) -> set[int]:
-    """Bytes per token of each attention layer geometry's SEQ_ALONG_LANE
-    page, at the resolved KV cache dtype, sized by the shape the CUSTOM
-    backend allocates."""
+def _attention_page_sizes(
+    vllm_config: VllmConfig, layout: "VllmKVCacheLayout"
+) -> set[int]:
+    """Bytes per token of each attention layer geometry's CUSTOM page under
+    `layout`, at the resolved KV cache dtype."""
     from vllm_torchtpu.layers.adapter.attention import (
         PallasBatchedRPAAttentionBackend,
     )
@@ -841,12 +818,9 @@ def _seq_along_lane_page_sizes(vllm_config: VllmConfig) -> set[int]:
     assert model_config is not None
     cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
     return {
-        math.prod(
-            PallasBatchedRPAAttentionBackend.get_seq_along_lane_kv_cache_shape(
-                1, 1, heads, head_size, cache_dtype
-            )
+        PallasBatchedRPAAttentionBackend.get_kv_cache_page_size_bytes(
+            1, heads, head_size, cache_dtype, layout
         )
-        * cache_dtype.itemsize
         for heads, head_size in _attention_layer_geometries(
             model_config, vllm_config.parallel_config
         )
@@ -865,11 +839,13 @@ def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
     pages (2048 bytes per token at FP8); SEQ_ALONG_LANE pages would shrink
     the global pages only, so the capacity would not grow.
     """
+    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
     heads = _padded_kv_heads_per_rank(vllm_config)
     if heads is None:
         return None
-    if max(_seq_along_lane_page_sizes(vllm_config)) >= max(
-        _head_along_sublane_page_sizes(vllm_config)
+    if max(_attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)) >= max(
+        _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
     ):
         return None
     return heads
@@ -909,7 +885,9 @@ def _subpage_packing_would_serve(vllm_config: VllmConfig) -> bool:
         vllm_config.scheduler_config, unified_kv_layout_enabled(vllm_config)
     ):
         return False
-    if not subpage_page_sizes_packable(_head_along_sublane_page_sizes(vllm_config)):
+    if not subpage_page_sizes_packable(
+        _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
+    ):
         return False
     blocker = _subpage_packing_blocker(
         vllm_config, PallasBatchedRPAAttentionBackend, layout=VllmKVCacheLayout.LBNHC
