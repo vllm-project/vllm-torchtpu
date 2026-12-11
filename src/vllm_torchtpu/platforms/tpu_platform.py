@@ -42,6 +42,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.runner import runner_options
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -858,6 +859,7 @@ class TpuPlatform(Platform):
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config()
         collectives_options.validate(vllm_config)
+        runner_options.validate(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "

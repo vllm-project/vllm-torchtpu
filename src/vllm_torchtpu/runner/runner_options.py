@@ -17,7 +17,8 @@
 
 The options only steer host-side telemetry and never change a compiled
 program, so the section stays out of the compile-cache key
-(``HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``). Parse once at init with :func:`get`.
+(``HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``). The platform's config check
+calls :func:`validate`; the runner parses once at init with :func:`get`.
 """
 
 from dataclasses import dataclass
@@ -53,3 +54,13 @@ def parse(raw: Any) -> RunnerOptions:
 def get(vllm_config: Any) -> RunnerOptions:
     """The engine's runner options."""
     return config_section.get(RunnerOptions, SECTION, vllm_config)
+
+
+def validate(vllm_config: Any) -> None:
+    """Parse the section while the platform checks the config, so a typo or
+    a wrongly typed value fails before the workers start.
+
+    Raises:
+      ValueError: the section does not parse.
+    """
+    get(vllm_config)

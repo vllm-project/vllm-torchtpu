@@ -473,6 +473,26 @@ class TestTpuPlatform:
         mock_apply_patches.assert_not_called()
 
     @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({"stage_timeing": False}, "stage_timeing"),
+            ({"stage_timing": 0}, "stage_timing"),
+            ("off", "tpu_runner"),
+        ],
+        ids=["unknown_key", "wrong_type", "not_a_mapping"],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_check_and_update_config_refuses_a_bad_runner_section(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """The tpu_runner section is parsed at the config check, before any
+        worker starts, as the tpu_collectives section is."""
+        vllm_config.additional_config = {"tpu_runner": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
         ("mamba_cache_mode", "speculative_config", "async_scheduling", "message"),
         [
             ("all", None, False, "mamba_cache_mode='align'"),
