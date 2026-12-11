@@ -7564,7 +7564,7 @@ class TPUModelRunner(GPUModelRunner):
             # qkvn links and router copies) and the stacked layout.
             from vllm_torchtpu.models.minimax_m3 import mkb_backbone
 
-            mkb_backbone.arm(self.model)
+            mkb_backbone.arm(self.model, self.vllm_config)
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR > 0:
             from vllm_torchtpu.models.minimax_m3 import residual_ar
 

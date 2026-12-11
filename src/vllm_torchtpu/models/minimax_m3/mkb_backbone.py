@@ -275,7 +275,7 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
 
 
 # ------------------------------------------------------------------------------------------------------- arming
-def arm(model: Any) -> int:
+def arm(model: Any, vllm_config: Any = None) -> int:
     """After mkb_layout.arm and mega_moe.arm (Kernel A statics, qkvn links, the bf16 router copies). Builds the
     plan and every op (Dynamo cannot build a jax_op inside a traced forward). Returns the MKB layer count."""
     from vllm.distributed import get_tp_group
@@ -291,9 +291,11 @@ def arm(model: Any) -> int:
     if bad := env_refusals(os.environ):
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: " + "; ".join(bad))
     if envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
-        from vllm.config import get_current_vllm_config
+        if vllm_config is None:  # arm runs in load_model, outside set_current_vllm_config
+            from vllm.config import get_current_vllm_config_or_none
 
-        ktc = getattr(get_current_vllm_config(), "kv_transfer_config", None)
+            vllm_config = get_current_vllm_config_or_none()
+        ktc = getattr(vllm_config, "kv_transfer_config", None)
         if ktc is not None and getattr(ktc, "kv_connector", None):
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: refuses the KV connector {ktc.kv_connector} "
                                "until a Raiden save / restore TPU bitwise smoke of the per-row stack registration")
