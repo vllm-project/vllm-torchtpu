@@ -60,11 +60,12 @@ CONV_END_TOK = CONV_GRANULES * GRANULE // TOK_BYTES  # 18
 
 
 class TestKernelPackageStaysPoolAgnostic:
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
     kernel = V3
 
     def test_v3_kernel_package_stays_pool_agnostic(self):
-        """The V3 kernel package addresses state by granule offset only and
-        never imports the pool adapters (pool knowledge lives in the pooled
+        """The kernel package under test addresses state by granule offset only
+        and never imports the pool adapters (pool knowledge lives in the pooled
         caller)."""
         package = importlib.import_module(self.kernel.package)
 
