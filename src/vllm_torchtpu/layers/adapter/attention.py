@@ -265,6 +265,33 @@ def _has_head_size_64_layer(model_config: ModelConfig) -> bool:
     )
 
 
+def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
+    """The fewest KV heads per rank among layers whose HEAD_ALONG_SUBLANE pages
+    pad on heads at the KV cache dtype, or None. MLA, hd64 and
+    attention-free models return None."""
+    model_config = vllm_config.model_config
+    if (
+        model_config is None
+        or model_config.use_mla
+        or model_config.is_attention_free
+        or _has_head_size_64_layer(model_config)
+    ):
+        return None
+
+    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
+
+    # PallasAttentionBackend.get_kv_cache_shape rounds a token's 2 * heads K/V
+    # heads up to a multiple of the dtype's packing.
+    packing = get_dtype_packing(_resolve_tpu_cache_dtype(vllm_config))
+    arch_config = model_config.model_arch_config
+    layer_heads = (
+        model_config.get_num_kv_heads(vllm_config.parallel_config, arch_config[i])
+        for i in range(arch_config.total_num_hidden_layers)
+    )
+    padded = [heads for heads in layer_heads if (2 * heads) % packing]
+    return min(padded) if padded else None
+
+
 # TODO(#2953): add EAGLE and EAGLE3, also chain drafters on the target's
 # kernel, once measured on SEQ_ALONG_LANE pages.
 _SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
@@ -922,9 +949,8 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         # kv_layout (see _build_rpa_kernel).
         if tp == 1 or spec.draft_tensor_parallel_size != tp:
             return False
-        # PCP streaming on SEQ_ALONG_LANE pages needs an FP8 KV cache
-        # (_validate_pcp_streaming_support), DCP's draft kernels are unmeasured
-        # on them, and both legs of a KV connector must agree on the layout.
+        # PCP and DCP are unmeasured on SEQ_ALONG_LANE pages, and both legs of
+        # a KV connector must agree on the layout.
         if (
             parallel.prefill_context_parallel_size > 1
             or parallel.decode_context_parallel_size > 1
@@ -941,10 +967,14 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         elif model_config.is_hybrid and not unified_kv_layout_enabled(vllm_config):
             return False
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
-        return not any(
+        if any(
             config is not None and _has_head_size_64_layer(config)
             for config in (model_config, spec.draft_model_config)
-        )
+        ):
+            return False
+        # Most of the measured gain is the KV capacity that padded
+        # HEAD_ALONG_SUBLANE pages lose. BF16 pages never pad.
+        return _padded_kv_heads_per_rank(vllm_config) is not None
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:

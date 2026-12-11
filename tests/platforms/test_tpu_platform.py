@@ -658,6 +658,9 @@ class TestTpuPlatform:
         vllm_config.attention_config.backend = AttentionBackendEnum[backend_name]
         vllm_config.model_config.get_head_size = lambda: 128
         vllm_config.model_config.use_mla = False
+        # FP8 pads one KV head per rank on HEAD_ALONG_SUBLANE pages.
+        vllm_config.model_config.get_num_kv_heads = lambda *args: 1
+        vllm_config.cache_config.cache_dtype = "fp8"
         vllm_config.parallel_config.tensor_parallel_size = 8
         vllm_config.speculative_config = SimpleNamespace(
             method=method,
@@ -681,20 +684,35 @@ class TestTpuPlatform:
 
     @staticmethod
     def _spec_layout_config(**overrides):
-        """MTP K=3 at TP8 on a dense (non-hybrid) model with hd256 attention."""
+        """MTP K=3 at TP8 on a dense (non-hybrid) BF16 model with hd256
+        attention, an FP8 KV cache and one KV head per rank."""
 
-        def model(layer_head_sizes, use_mla=False, is_hybrid=False, arch=None):
+        def model(
+            layer_head_sizes,
+            use_mla=False,
+            is_hybrid=False,
+            arch=None,
+            kv_heads_per_rank=1,
+            layer_kv_heads=None,
+        ):
+            # KV heads per rank for each layer; one count for all by default.
+            kv_heads = layer_kv_heads or (kv_heads_per_rank,) * len(layer_head_sizes)
             arch_config = MagicMock(total_num_hidden_layers=len(layer_head_sizes))
             arch_config.__getitem__.side_effect = lambda i: SimpleNamespace(
-                head_size=layer_head_sizes[i]
+                head_size=layer_head_sizes[i], kv_heads=kv_heads[i]
             )
             return SimpleNamespace(
                 use_mla=use_mla,
                 is_hybrid=is_hybrid,
+                is_attention_free=False,
                 architecture=arch,
                 model_arch_config=arch_config,
+                dtype=torch.bfloat16,
                 # ModelConfig collapses differing layers with max().
                 get_head_size=lambda: max(layer_head_sizes),
+                get_num_kv_heads=lambda parallel_config, arch_config=None: (
+                    max(kv_heads) if arch_config is None else arch_config.kv_heads
+                ),
             )
 
         fields = dict(
@@ -710,6 +728,9 @@ class TestTpuPlatform:
             user_block_size=None,
             is_hybrid=False,
             arch="Qwen3MoeForCausalLM",
+            cache_dtype="fp8",
+            kv_heads_per_rank=1,
+            layer_kv_heads=None,
         )
         fields.update(overrides)
         return SimpleNamespace(
@@ -718,6 +739,8 @@ class TestTpuPlatform:
                 fields["use_mla"],
                 fields["is_hybrid"],
                 fields["arch"],
+                fields["kv_heads_per_rank"],
+                layer_kv_heads=fields["layer_kv_heads"],
             ),
             speculative_config=SimpleNamespace(
                 method=fields["method"],
@@ -733,6 +756,7 @@ class TestTpuPlatform:
             cache_config=SimpleNamespace(
                 user_specified_block_size=fields["user_block_size"] is not None,
                 block_size=fields["user_block_size"],
+                cache_dtype=fields["cache_dtype"],
             ),
         )
 
@@ -782,6 +806,15 @@ class TestTpuPlatform:
                 "tpu7x-8",
                 True,
             ),
+            # Only pages HEAD_ALONG_SUBLANE pads on heads qualify. FP8 packs 4
+            # values per lane, so an odd count per rank pads; BF16, which
+            # "auto" resolves to for this model, packs 2.
+            ({"kv_heads_per_rank": 3}, "tpu7x-8", True),
+            ({"kv_heads_per_rank": 2}, "tpu7x-8", False),
+            ({"cache_dtype": "bfloat16"}, "tpu7x-8", False),
+            ({"cache_dtype": "auto"}, "tpu7x-8", False),
+            # One padded layer is enough.
+            ({"layer_kv_heads": (2, 1)}, "tpu7x-8", True),
         ],
     )
     def test_prefers_seq_along_lane_for_spec(
