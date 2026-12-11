@@ -186,11 +186,14 @@ def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked
         # the experts. Each operand's first read is a node, in that order.
         partial = layer.self_attn(positions, x)
         rank = pallas_all_reduce.armed_rank(vllm.distributed.get_tp_group().ranks)
-        # Lazily: a read is a node (XLA_STACKS=shared: a slice of the stack), and must land in this order.
+        # The norm row (NORM_STACK: a slice node of the stack) is read up front, as Kernel A's wrapper reads it
+        # before the op that first uses the residual; the rest lazily, in order (XLA_STACKS=shared: a property
+        # slice of the stack is a node, and Kernel A takes those stacks as op operands after the residual).
+        pnw = post_norm_w()
         first_reads = [
             lambda: residual,
             lambda: rank,
-            post_norm_w,
+            lambda: pnw,
             lambda: served_gate,
             lambda: shared.gate_up_proj.weight,
             lambda: shared.gate_up_proj.weight_scale,

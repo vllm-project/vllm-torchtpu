@@ -118,7 +118,7 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     c0.start(); c1.start(); c0.wait(); c1.wait()
     # 2. replica moves (served body).
     rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, num_experts=e, ep=g.ep,
-                      local=g.local, slots=g.groups, k=g.num_moves)
+                      local=g.local, slots=g.groups, k=g.num_moves, refine=0)
     # 3. route prep (served body).
     mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
     c2 = pltpu.make_async_copy(sz_v, sz_s, sem.at[2])
