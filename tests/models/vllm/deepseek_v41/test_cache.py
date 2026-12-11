@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 import torch
 
+from vllm_torchtpu.layers.adapter.dsv41_kv_cache import DsV41CacheLayer
 from vllm_torchtpu.models.vllm.deepseek_v41 import (
     DsV41CacheMixin,
     PagedCacheRows,
@@ -27,7 +28,7 @@ from vllm_torchtpu.models.vllm.deepseek_v41 import (
 from vllm_torchtpu.models.vllm.deepseek_v41 import (
     cache as cache_mod,
 )
-from vllm_torchtpu.runner.kv_cache_dsv41 import DsV41CacheLayer, is_cache_for_ds_v41
+from vllm_torchtpu.runner.kv_cache_dsv41 import is_cache_for_ds_v41
 
 
 @pytest.fixture
@@ -46,7 +47,10 @@ def mock_cache_ops(monkeypatch: pytest.MonkeyPatch) -> None:
         after: torch.Tensor | None = None,
         page_tokens: int = 16,
     ) -> torch.Tensor:
-        del after, page_tokens
+        del after
+        assert page_tokens > 0 and (page_tokens & (page_tokens - 1)) == 0, (
+            f"page_tokens must be a positive power of two; got {page_tokens}"
+        )
         sub = bank.view(-1, updates.shape[1])
         loc = slots.long()
         valid = (loc >= 0) & (loc < sub.shape[0])
@@ -240,7 +244,7 @@ def test_should_dispatch_paged_rows_and_dense_tensors_when_calling_write_cache(
     assert torch.allclose(t_3d[0, 0], vals_records[1]) and torch.all(t_3d[1, 1] == 0)
 
 
-def test_should_forward_and_reset_read_dependency_when_writing_after_read(
+def test_should_forward_explicit_after_dependency_and_power_of_two_page_tokens(
     mock_cache_ops: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     del mock_cache_ops
@@ -268,28 +272,32 @@ def test_should_forward_and_reset_read_dependency_when_writing_after_read(
     slots = torch.tensor([0, 1], dtype=torch.int32)
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
-    _ = pcr[torch.tensor([0]), torch.tensor([0])]
-    cache_mod.write_cache(pcr, slots, vals, valid, after_read=True)
+    pre_eager = pcr[torch.tensor([0]), torch.tensor([0])]
+    cache_mod.write_cache(pcr, slots, vals, valid, after=pre_eager)
     assert seen_after[-1] is None
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    _ = pcr[torch.tensor([1]), torch.tensor([0])]
-    cache_mod.write_cache(pcr, slots, vals, valid, after_read=True)
-    assert seen_after[-1] is not None and int(seen_after[-1].item()) == 42
-    cache_mod.write_cache(pcr, slots, vals, valid, after_read=True)
+    pre_compiled = pcr[torch.tensor([1]), torch.tensor([0])]
+    cache_mod.write_cache(pcr, slots, vals, valid, after=pre_compiled)
+    assert seen_after[-1] is not None and torch.equal(seen_after[-1], pre_compiled)
+    # A subsequent write without explicit `after` passes None (no stale state).
+    cache_mod.write_cache(pcr, slots, vals, valid)
     assert seen_after[-1] is None
 
-    _ = pcr[torch.tensor([1]), torch.tensor([1])]
-    cache_mod.write_cache(pcr, slots, vals, valid, after_read=False)
-    assert seen_after[-1] is None
-    cache_mod.write_cache(pcr, slots, vals, valid, after_read=True)
-    assert seen_after[-1] is None
-    assert seen_page_tokens == [4, 4, 4, 4, 4]
+    # Non-power-of-two page sizes (96 and 12 * 2 = 24) reduce to their largest
+    # power-of-two divisor (32 and 8) so `write_sub_rows` validation passes.
+    raw_96 = torch.zeros((96, 128), dtype=torch.int32)
+    pcr_96 = PagedCacheRows(raw_96, ((1, 96, 256), torch.bfloat16, 96 * 512, 0))
+    pcr_96.write(slots, torch.ones((2, 256), dtype=torch.bfloat16))
+
+    raw_24 = torch.zeros((24, 128), dtype=torch.int32)
+    pcr_12_multi = PagedCacheRows(raw_24, ((1, 12, 512), torch.bfloat16, 24 * 512, 0))
+    pcr_12_multi.write(slots, torch.ones((2, 512), dtype=torch.bfloat16))
+
+    assert seen_page_tokens == [4, 4, 4, 32, 8]
 
 
-def test_should_emit_ordered_gather_and_write_after_when_compiled_fullgraph(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_should_emit_ordered_gather_and_write_after_when_compiled_fullgraph() -> None:
     raw = torch.zeros((8, 128), dtype=torch.int32)
     pcr = PagedCacheRows(raw, ((2, 4, 256), torch.bfloat16, 2048, 0))
     vals = torch.ones((2, 256), dtype=torch.bfloat16)
@@ -307,7 +315,7 @@ def test_should_emit_ordered_gather_and_write_after_when_compiled_fullgraph(
         vals_in: torch.Tensor, s_in: torch.Tensor, v_in: torch.Tensor
     ) -> torch.Tensor:
         pre = pcr[s_in[:1], s_in[:1]]
-        cache_mod.write_cache(pcr, s_in, vals_in, v_in, after_read=True)
+        cache_mod.write_cache(pcr, s_in, vals_in, v_in, after=pre)
         return pre
 
     torch.compiler.reset()
@@ -321,16 +329,6 @@ def test_should_emit_ordered_gather_and_write_after_when_compiled_fullgraph(
     assert captured_ops.index(
         "pallas.dsv41_gather_cache_rows.default"
     ) < captured_ops.index("pallas.dsv41_write_sub_rows_after.default")
-
-    seen_after: list[torch.Tensor | None] = []
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    monkeypatch.setattr(
-        cache_mod.cache_op,
-        "dsv41_write_sub_rows_in_place",
-        lambda _bank, _u, _s, *, after=None, page_tokens=16: seen_after.append(after),
-    )
-    cache_mod.write_cache(pcr, slots, vals, valid, after_read=True)
-    assert seen_after == [None]
 
 
 def test_should_bind_3d_single_bank_pools_when_using_dsv41_cache_mixin(
@@ -453,7 +451,7 @@ def test_tpu_should_donate_paged_cache_writes_on_tpu() -> None:
             s_in,
             v_in,
             torch.ones(4, dtype=torch.bool, device=dev),
-            after_read=True,
+            after=gathered,
         )
         return gathered
 

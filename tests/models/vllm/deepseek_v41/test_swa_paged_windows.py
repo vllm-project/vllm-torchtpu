@@ -207,7 +207,7 @@ def test_should_size_row_granular_pages_per_window_when_one_record_per_page(
     np.testing.assert_array_equal(got_bits[valid], expected[valid])
 
 
-def test_should_record_last_read_barrier_when_gathering_paged_windows_under_compile(
+def test_should_forward_explicit_after_barrier_when_writing_after_paged_windows(
     stub_window_op: list[tuple[torch.Tensor, tuple[int, ...], torch.Tensor]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -231,13 +231,13 @@ def test_should_record_last_read_barrier_when_gathering_paged_windows_under_comp
     window_base = torch.tensor([0], dtype=torch.int32)
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    _ = cache.gather_paged_windows(table, window_base, 32)
+    pre_window = cache.gather_paged_windows(table, window_base, 32)
     cache.write(
         torch.tensor([16], dtype=torch.int32),
         torch.ones((1, HEAD_DIM), dtype=torch.bfloat16),
-        after_read=True,
+        after=pre_window,
     )
-    assert seen_after[-1] is not None and seen_after[-1].shape == (1,)
+    assert seen_after[-1] is not None and torch.equal(seen_after[-1], pre_window)
 
 
 def test_should_report_unsupported_when_pool_is_not_row_aligned_bf16() -> None:

@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn as nn
 from torch import Tensor
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.kv_cache_interface import (
@@ -37,6 +36,15 @@ from vllm.v1.kv_cache_interface import (
 from vllm_torchtpu.core.zeroing_circular_buffer import (
     to_zeroing_circular_buffer_spec,
 )
+from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
+    ROW_BYTES,
+    ROW_WORDS,
+)
+from vllm_torchtpu.layers.adapter.dsv41_kv_cache import (
+    ROPE_COMPANION_DIVISOR,
+    DsV41CacheLayer,
+    RawCachePool,
+)
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
@@ -46,13 +54,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-type RawCachePool = Tensor
-
-ROW_WORDS: int = 128
-ROPE_WORDS: int = 32
-WORD_BYTES: int = torch.int32.itemsize
-ROW_BYTES: int = ROW_WORDS * WORD_BYTES
-ROPE_COMPANION_DIVISOR: int = ROW_WORDS // ROPE_WORDS
 SPARSECORE_MAX_TENSOR_BYTES: int = 16 << 30
 
 # Both MLA and Indexer layers emit MLAAttentionSpec; suffix matching separates
@@ -63,20 +64,6 @@ _MIN_MOSAIC_SUBLANES: int = 8
 _MIN_MLA_STATES_FOR_ROPE_SUBLANES: int = _MIN_MOSAIC_SUBLANES * ROPE_COMPANION_DIVISOR
 _TARGET_ROWS_PER_BLOCK: int = 64
 _MAX_AUTO_MLA_BLOCK_SIZE: int = 256
-
-
-class DsV41CacheLayer(nn.Module):
-    """Base marker class for DeepSeek-V4.1 layers bound to word-pool caches."""
-
-    def bind_kv_cache(
-        self,
-        kv_cache: Any,
-        *,
-        raw_cache: RawCachePool | None = None,
-        layout: tuple[tuple[int, ...], torch.dtype, int, int] | None = None,
-        rope_pool: RawCachePool | None = None,
-    ) -> None:
-        raise NotImplementedError
 
 
 @dataclass(frozen=True)
@@ -390,6 +377,44 @@ class DsV41KVCacheAllocator:
         per_layer_spec: Callable[[str], KVCacheSpec],
         kv_caches: dict[str, Any],
     ) -> None:
+        """Allocate and alias DeepSeek-V4.1's single-bank word-pool KV caches.
+
+        vLLM plans DSv4.1's KV cache groups as a shared per-block byte slab,
+        assuming MLA, Indexer, SWA, and Compressor State layers reuse the same
+        physical block pool. TPU tensors cannot be arbitrary byte views into a
+        single untyped slab, so the allocator rebuilds the layout from the specs
+        using contiguous 3D ``int32`` word pools (``storage_offset == 0``), where
+        each row holds ``ROW_WORDS = 128`` words (``ROW_BYTES = 512`` bytes):
+
+            MLA NoPE          int32 (N, rows_per_block, 128)       512 B/state (fp8)
+            MLA RoPE          int32 (N, rows_per_block // 4, 128)  128 B/state (bf16),
+                                                                   1:4 companion pool
+            Indexer k_cache   int32 (N, rows_per_block, 128)       256 B/state (bf16)
+            SWA cache         aliased into non-RoPE pools          bf16 overlay, 4D view
+            Compressor state  aliased into non-RoPE pools          f32 ring overlay
+
+        Bin packing & limits:
+
+        - MLA NoPE and Indexer layers are homogeneously packed into power-of-two
+          pools up to ``_TARGET_ROWS_PER_BLOCK = 64`` rows/block (widened for
+          Indexer if needed to host one SWA/State page).
+        - Each MLA NoPE pool is capped at ``SPARSECORE_MAX_TENSOR_BYTES`` (16 GiB)
+          so SparseCore gathers stay within single-bank addressing limits; every
+          MLA NoPE bin gets a matching 1:4 RoPE companion pool so ``csa_gather``
+          shares one physical page table across NoPE and RoPE banks.
+        - SWA and Compressor State groups overlay disjoint byte slices inside
+          non-RoPE pools (zero extra HBM). Overflow pools are allocated only as a
+          fallback; total allocated bytes/block are validated against vLLM's
+          ``kv_cache_tensors[0].block_stride`` and per-group disjointness is
+          enforced by ``_validate_group_disjointness``.
+
+        All-zero ``null_block = 0`` invariant:
+
+        - Every root pool is zero-initialized and bound with ``null_block=True``
+          (writes mask out block 0). ``zero_block_ids`` clears newly claimed ring
+          blocks by copying block 0 onto target block IDs via precompiled ``4^k``
+          seed-copy buckets.
+        """
         self._pending_bindings.clear()
         self._zero_src_by_bucket.clear()
         num_blocks = kv_cache_config.num_blocks
@@ -443,11 +468,16 @@ class DsV41KVCacheAllocator:
             nope_rows = _mla_nope_rows(spec)
             if nope_rows > raw_max_sc_rows:
                 req_gib = (num_blocks * nope_rows * ROW_BYTES) / (1 << 30)
+                max_legal_blocks = SPARSECORE_MAX_TENSOR_BYTES // (
+                    nope_rows * ROW_BYTES
+                )
                 raise ValueError(
                     f"MLA layer {name!r} requires {req_gib:.2f} GiB "
                     f"({num_blocks} blocks x {nope_rows} rows), exceeding the "
                     f"16 GiB single-bank SparseCore limit "
-                    f"(max_sc_rows={raw_max_sc_rows})"
+                    f"(max_sc_rows={raw_max_sc_rows}); "
+                    f"largest legal num_blocks is {max_legal_blocks} "
+                    f"(pass --num-gpu-blocks-override={max_legal_blocks} or lower)"
                 )
             mla_packable.append((name, nope_rows))
 
@@ -584,9 +614,21 @@ class DsV41KVCacheAllocator:
                         ),
                     )
 
+        if kv_cache_config.kv_cache_tensors:
+            allocated_bytes_per_block = sum(
+                int(t.shape[1]) * ROW_BYTES for t in raw_tensors
+            )
+            block_stride = kv_cache_config.kv_cache_tensors[0].block_stride
+            if allocated_bytes_per_block > block_stride:
+                raise ValueError(
+                    f"DeepSeek-V4.1 allocated {allocated_bytes_per_block} bytes/block "
+                    f"across {len(raw_tensors)} root pools, exceeding vLLM's "
+                    f"budgeted block_stride ({block_stride} bytes/block)"
+                )
+
         self._validate_group_disjointness(kv_cache_config)
         self.runner.kv_cache_raw_tensors = raw_tensors
-        self.runner.ds_v41_zero_owner = self
+        self.runner._kv_block_zeroer = self
         if raw_tensors:
             synchronize_tensors(raw_tensors)
         if raw_tensors and not self.runner.enforce_eager:
@@ -625,16 +667,11 @@ class DsV41KVCacheAllocator:
                     rope_pool=binding.rope_pool,
                 )
 
-    def zero_blocks(
-        self,
-        block_ids: list[int],
-        *,
-        split: int = 1,
-        copy_blocks_fn: Callable[[list[Tensor], Tensor, Tensor], Any] | None = None,
-    ) -> None:
+    def zero_block_ids(self, block_ids: list[int]) -> None:
         raws = self.runner.kv_cache_raw_tensors
         if not block_ids or not raws:
             return
+        split = self.runner._pool_block_split
         num_pool_blocks = int(raws[0].shape[0])
         dst_ids = [
             bid * split + sub
@@ -655,19 +692,11 @@ class DsV41KVCacheAllocator:
                     )
                 raw[idx] = raw[0].clone()
             return
-        if copy_blocks_fn is None:
-            raise ValueError("copy_blocks_fn is required for non-CPU DSv4.1 pools")
-        num_groups = (
-            len(self.runner.kv_cache_config.kv_cache_groups)
-            if self.runner.kv_cache_config is not None
-            else 1
-        )
-        raw_cap = max(1, num_groups) * max(1, self.runner.max_num_reqs) * split
         # Reuse runner's layout-agnostic block-copy program (named after Mamba
         # but valid on any `(num_blocks, ...)` pool list) at precompiled 4^k
         # bucket sizes: copy all-zero `null_block=0` onto `dst_ids`, padding
         # tail lanes with `0` (`block 0 -> block 0` is a harmless no-op).
-        chunk_cap = self.runner._bucket_len(raw_cap)
+        chunk_cap = self.runner._mamba_seed_copy_bucket_limit()
         for offset in range(0, len(dst_ids), chunk_cap):
             padded = self.runner._pad_to_bucket(
                 dst_ids[offset : offset + chunk_cap], pad=0
@@ -682,7 +711,7 @@ class DsV41KVCacheAllocator:
             dst_t = stage_h2d_upload(
                 self.runner, torch.tensor(padded, dtype=torch.int32)
             )
-            copy_blocks_fn(raws, src_t, dst_t)
+            self.runner._copy_mamba_state_blocks(raws, src_t, dst_t)
 
     def _validate_group_disjointness(self, kv_cache_config: KVCacheConfig) -> None:
         for group in kv_cache_config.kv_cache_groups:

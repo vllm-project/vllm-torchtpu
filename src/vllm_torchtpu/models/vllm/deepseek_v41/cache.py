@@ -21,16 +21,18 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
-    cache_op,
-    swa_window_op,
-)
-from vllm_torchtpu.runner.kv_cache_dsv41 import (
-    ROPE_COMPANION_DIVISOR,
+from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
     ROPE_WORDS,
     ROW_BYTES,
     ROW_WORDS,
     WORD_BYTES,
+)
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
+    cache_op,
+    swa_window_op,
+)
+from vllm_torchtpu.layers.adapter.dsv41_kv_cache import (
+    ROPE_COMPANION_DIVISOR,
     DsV41CacheLayer,
     RawCachePool,
 )
@@ -80,7 +82,6 @@ class PagedCacheRows:
         *,
         null_block: bool = False,
     ) -> None:
-        self._last_read: Tensor | None = None
         self.null_block: bool = null_block
         self.raw: Tensor = raw
         self.rope: Tensor | None = rope
@@ -189,10 +190,6 @@ class PagedCacheRows:
                 batch_iota, sub_col
             ]
 
-        # Avoid dropping _last_read during torch.compile: XLA can otherwise
-        # reorder donated in-place writes ahead of prior SWA/state gathers.
-        if torch.compiler.is_compiling():
-            self._last_read = raw_words.reshape(-1)[:1]
         if self.dtype == torch.float32:
             values = words.view(torch.float32)
         else:
@@ -243,8 +240,6 @@ class PagedCacheRows:
             page_row_stride=self.page_record_stride * rows_per_record,
             page_row_offset=self.record_offset * rows_per_record,
         )
-        if torch.compiler.is_compiling():
-            self._last_read = words.reshape(-1)[:1]
         record_words = self.record_bytes // WORD_BYTES
         values = _unpack_bf16_record_words(words.reshape(-1, record_words))
         return values.reshape(base.shape[0], window_records, *self.shape[2:])
@@ -262,6 +257,9 @@ class PagedCacheRows:
             records = _expand_chunks(records, chunks_per_record)
             words = words.reshape(-1, ROW_WORDS)
             page_tokens *= chunks_per_record
+        # `write_sub_rows` requires a positive power-of-two `page_tokens`; use
+        # the largest power-of-two divisor for non-power-of-two layouts (e.g., 96, 384).
+        page_tokens &= -page_tokens
         cache_op.dsv41_write_sub_rows_in_place(
             bank,
             words,
@@ -277,12 +275,10 @@ class PagedCacheRows:
         *,
         records: Tensor | None = None,
         valid: Tensor | None = None,
-        after_read: bool = False,
+        after: Tensor | None = None,
     ) -> None:
-        last_read = self._last_read
-        self._last_read = None
         dependency = (
-            last_read if (after_read and torch.compiler.is_compiling()) else None
+            after if (after is not None and torch.compiler.is_compiling()) else None
         )
         if records is None:
             min_slot = self.shape[1] if self.null_block else 0
@@ -372,9 +368,9 @@ def write_cache(
     slots: Tensor,
     values: Tensor,
     valid: Tensor,
-    after_read: bool = False,
     *,
     records: Tensor | None = None,
+    after: Tensor | None = None,
 ) -> None:
     num_records = values.shape[0]
     valid_mask = valid[:num_records]
@@ -389,7 +385,7 @@ def write_cache(
             values,
             records=masked_records,
             valid=valid_mask,
-            after_read=after_read,
+            after=after,
         )
         return
     keep = valid_mask & (slots[:num_records] >= 0)
