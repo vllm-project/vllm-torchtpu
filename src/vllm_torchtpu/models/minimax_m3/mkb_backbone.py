@@ -999,7 +999,9 @@ def begin_step(inner: Any, positions: torch.Tensor, like: torch.Tensor) -> dict:
                           mega_moe._padding(t, positions.device), attn0.kv_cache.kv_cache,
                           attn0.index_cache.kv_cache)
     # the call reads (and returns) a residual it does not change in attention-only mode: any [T, H] rows
-    res0 = torch.zeros((t, like.shape[-1]), dtype=like.dtype, device=like.device)
+    # (an existing [T, H] activation: allocating from the symbolic T would add a SymInt graph input only this trace
+    # has, and the compile range's traces would take different inputs)
+    res0 = like
     return {"plan": plan, "p": dict(zip(PLAN_OUT, po)), "res0": res0}
 
 
