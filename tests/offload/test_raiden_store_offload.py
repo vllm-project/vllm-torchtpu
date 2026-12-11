@@ -6357,7 +6357,7 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
             ),
             (
                 "a hit past the aligned hit that ends at the reconciled hit",
-                (78, 76, [(AM, [72])], []),
+                (78, 72, [(AM, [72])], []),
                 (None, [(64, None)], None),
             ),
             (

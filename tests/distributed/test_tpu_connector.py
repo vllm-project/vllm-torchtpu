@@ -1931,6 +1931,8 @@ class TestTPURaidenConnectorScheduler:
         with (
             patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
             patch(f"{_MOD}._use_raiden_glm_admission", return_value=False),
+            # _uses_tp_stage3_source reads the admission in raiden_options.
+            patch(f"{_RO}._use_raiden_glm_admission", return_value=False),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 32),
@@ -7093,6 +7095,12 @@ def test_glm_dcp_producer_registers_its_pages_whole_to_its_dcp_rank(dst_dcp):
 
     with (
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        # _uses_tp_stage3_source, which picks the transfer rank, reads the
+        # admission in raiden_options.
+        patch(f"{_RO}._use_raiden_glm_admission", return_value=True),
+        # PCP rank 1 puts the PCP fallback at rank 19 (1 * 16 + 3), so rank 3
+        # can only come from the TP source the GLM admission selects.
+        patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=1),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16),
         patch(f"{_MOD}._raiden_dst_shards", return_value=16),
     ):
@@ -9555,6 +9563,47 @@ class TestStage3ConnectorOptions:
             connector="TPUMultiConnector",
         )
         with _raiden_engine_env(transport=transport):
+            if checked:
+                with pytest.raises(
+                    ValueError,
+                    match="applies to a KV producer, not to kv_role 'kv_consumer'",
+                ):
+                    check_raiden_connector_options(config)
+            else:
+                check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize(
+        ("env", "use_raiden", "checked"),
+        [
+            ("1", None, True),
+            # The config's use_raiden_connector takes precedence.
+            ("1", False, False),
+            ("0", None, False),
+        ],
+    )
+    def test_tpu_use_raiden_connector_puts_a_tpuconnector_under_the_check(
+        self, env, use_raiden, checked, monkeypatch
+    ):
+        """Without the Stage-3 transport, a TPUConnector whose config does
+        not set use_raiden_connector runs the Raiden worker when
+        TPU_USE_RAIDEN_CONNECTOR is set, so the check reaches it. The check
+        reads the variable directly, as distributed.utils'
+        get_use_raiden_connector does, without importing that module."""
+        from vllm_torchtpu.distributed import utils as dist_utils
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_CONNECTOR", env)
+        assert dist_utils.get_use_raiden_connector() is (env == "1")
+        extra = {"async_register": True}
+        if use_raiden is not None:
+            extra["use_raiden_connector"] = use_raiden
+        entry = _raiden_connector_entry("TPUConnector", "kv_consumer", extra)
+        config = _raiden_engine_config(
+            "kv_both",
+            {"connectors": [_OFFLOAD_ENTRY, entry]},
+            connector="TPUMultiConnector",
+        )
+        with _raiden_engine_env(transport="zmq"):
+            assert len(_raiden_worker_configs(config)) == int(checked)
             if checked:
                 with pytest.raises(
                     ValueError,

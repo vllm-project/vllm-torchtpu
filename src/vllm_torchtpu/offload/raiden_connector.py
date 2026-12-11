@@ -926,12 +926,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if ext_above > 0 and fa_aligned + ext_above > num_reconciled:
             return fa_aligned
 
-        # 2. Common case: FullAttention in HBM covers all full blocks of the
-        #    previous turn (or its partial tail), and the host tier holds the
-        #    Mamba boundary in that final block [fa_aligned - block_size, fa_aligned].
-        #    Back off by 1 block so get_num_new_matched_tokens loads only the
-        #    final block (1 FA block + 1 Mamba block) while keeping the other
-        #    (fa_aligned // block_size - 1) FA blocks in HBM.
+        # 2. Scan down from one block below fa_aligned (one_back) to
+        #    reconciled_aligned for the highest chunk where the host tier can
+        #    supply both the Mamba boundary and its FA chunk. The first probe,
+        #    at one_back, is the common case: FullAttention in HBM covers all
+        #    full blocks of the previous turn (or its partial tail), and the
+        #    host tier holds the Mamba boundary in that final block
+        #    [one_back, fa_aligned], so get_num_new_matched_tokens loads only
+        #    that block (1 FA block + 1 Mamba block) while the other
+        #    (fa_aligned // block_size - 1) FA blocks stay in HBM. The lower
+        #    probes find a deeper boundary, when FullAttention in HBM extends
+        #    past the latest Mamba boundary stored in the host tier (e.g. a
+        #    shared prefix from a longer request). The scan probes nothing
+        #    when one_back is below reconciled_aligned (or below 0).
         one_back = fa_aligned - block_size
         # Each probe below looks only one block past its base: a ready hit
         # that ends higher is also a hit from the probe one block up, which
@@ -949,15 +956,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # base, and the answer is that base: get_num_new_matched_tokens
         # loads the block from there.
         probe_bound = block_size + 1
-
-        # 3. General case: FullAttention in HBM extends past the latest Mamba
-        #    boundary stored in the host tier (e.g. shared prefix from a longer
-        #    request). Scan downward from one_back - block_size to
-        #    reconciled_aligned to find the highest chunk where the host tier can
-        #    supply both the Mamba boundary and its corresponding FA chunk.
-        #    The loop starts one block higher, with step 2's probe at
-        #    one_back, which runs only when one_back is at or above
-        #    reconciled_aligned (and so at or above 0).
         min_chunk = max(0, reconciled_aligned // block_size)
         max_chunk = one_back // block_size
         for chunk_idx in range(max_chunk, min_chunk - 1, -1):
