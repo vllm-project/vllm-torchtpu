@@ -23,6 +23,7 @@ TPU.
 
 import concurrent.futures
 import contextlib
+import re
 import sys
 import threading
 import time
@@ -35,7 +36,11 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -55,6 +60,9 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     METRIC_TYPE_HISTOGRAM,
     TpuKVConnectorPromMetrics,
     TpuKVConnectorStats,
+)
+from vllm_torchtpu.platforms.dcp_validation import (
+    _raiden_connector as _dcp_raiden_connector,
 )
 
 from .raiden_test_utils import dsv4_kv_cache_groups, dsv4_materialization
@@ -78,6 +86,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     _Stage3LoadMeta,
     _Stage3RegisteredSend,
     _Stage3TransferGroup,
+    _raiden_worker_configs,
     _reshard_advertise_host,
     _select_committed_mamba_blocks,
     _stage3_transfer_groups,
@@ -8871,6 +8880,14 @@ _CONNECTOR_MODULES = {
     "TPUConnector": _MOD,
     "TPURaidenConnector": _MOD,
     "TPUMultiConnector": "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+    # vLLM's own, by its registry name.
+    "MultiConnector": None,
+}
+# A MultiConnector child that never runs the Raiden worker.
+_OFFLOAD_ENTRY = {
+    "kv_connector": "TPURaidenOffloadingConnector",
+    "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+    "kv_role": "kv_both",
 }
 
 
@@ -8882,6 +8899,24 @@ def _raiden_connector_entry(connector, kv_role, extra_config):
         "kv_role": kv_role,
         "kv_connector_extra_config": extra_config,
     }
+
+
+def _raiden_entry(connector, extra_config):
+    """A kv_both MultiConnector child entry."""
+    return _raiden_connector_entry(connector, "kv_both", extra_config)
+
+
+def _vllm_child_transfer_configs(vllm_config):
+    """The KV transfer configs vLLM's MultiConnector builds its children
+    from, a nested MultiConnector's children included."""
+    configs = []
+    for connector_cls, child in MultiConnector._get_connector_classes_and_configs(
+        vllm_config
+    ):
+        configs.append(child.kv_transfer_config)
+        if issubclass(connector_cls, MultiConnector):
+            configs.extend(_vllm_child_transfer_configs(child))
+    return configs
 
 
 def _raiden_engine_config(
@@ -9031,11 +9066,17 @@ class TestStage3ConnectorOptions:
         config = _raiden_engine_config(
             "kv_producer", {"async_register": True}, architecture
         )
+        refusal = (
+            r"\['async_register'\] applies to the default pool admission, not "
+            rf"to {admission}, whose producer registers its request blocks inline"
+        )
         with _raiden_engine_env(admission=admission):
             try:
                 check_raiden_connector_options(config)
                 accepted = True
-            except ValueError:
+            except ValueError as error:
+                # Only the inline-admission refusal counts as refused.
+                assert re.search(refusal, str(error)), error
                 accepted = False
             worker = _make_raiden_worker(
                 tp_rank=0,
@@ -9115,27 +9156,148 @@ class TestStage3ConnectorOptions:
         self, child, use_raiden, transport, checked
     ):
         """A MultiConnector child is checked on the config MultiConnector
-        builds it from; a TPUConnector only when it runs the Raiden worker."""
+        builds it from; a TPUConnector only when it runs the Raiden worker.
+        The parent is kv_both, so only the child's own kv_consumer role can
+        refuse the producer option."""
         extra = {"async_register": True}
         if use_raiden is not None:
             extra["use_raiden_connector"] = use_raiden
         entry = _raiden_connector_entry(child, "kv_consumer", extra)
-        offload = {
-            "kv_connector": "TPURaidenOffloadingConnector",
-            "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
-            "kv_role": "kv_both",
-        }
         config = _raiden_engine_config(
-            "kv_consumer",
-            {"connectors": [offload, entry]},
+            "kv_both",
+            {"connectors": [_OFFLOAD_ENTRY, entry]},
             connector="TPUMultiConnector",
         )
         with _raiden_engine_env(transport=transport):
             if checked:
-                with pytest.raises(ValueError, match="applies to a KV producer"):
+                with pytest.raises(
+                    ValueError,
+                    match="applies to a KV producer, not to kv_role 'kv_consumer'",
+                ):
                     check_raiden_connector_options(config)
             else:
                 check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize("child", ["TPURaidenConnector", "TPUConnector"])
+    def test_a_child_is_checked_with_its_own_kv_role(self, child):
+        """MultiConnector builds each child's worker from the child's own
+        config, so the child's kv_role decides, not the parent's: a
+        kv_producer child under a kv_consumer parent sends, and its producer
+        option is accepted; a kv_consumer child under a kv_producer parent
+        does not, and the option is refused."""
+
+        def engine(parent_role, child_role):
+            entry = _raiden_connector_entry(child, child_role, {"async_register": True})
+            return _raiden_engine_config(
+                parent_role,
+                {"connectors": [_OFFLOAD_ENTRY, entry]},
+                connector="TPUMultiConnector",
+            )
+
+        with _raiden_engine_env():
+            check_raiden_connector_options(engine("kv_consumer", "kv_producer"))
+            with pytest.raises(
+                ValueError,
+                match="applies to a KV producer, not to kv_role 'kv_consumer'",
+            ):
+                check_raiden_connector_options(engine("kv_producer", "kv_consumer"))
+
+    @pytest.mark.parametrize(
+        ("connectors", "on_zmq", "on_raiden"),
+        [
+            ([_OFFLOAD_ENTRY], [], []),
+            (
+                [_OFFLOAD_ENTRY, _raiden_entry("TPURaidenConnector", {})],
+                ["TPURaidenConnector"],
+                ["TPURaidenConnector"],
+            ),
+            (
+                [
+                    _raiden_entry("TPUConnector", {}),
+                    _raiden_entry("TPUConnector", {"use_raiden_connector": True}),
+                ],
+                ["TPUConnector"],
+                # The Stage-3 transport puts every TPUConnector on Raiden.
+                ["TPUConnector", "TPUConnector"],
+            ),
+            (
+                [
+                    _raiden_entry("TPUConnector", {"use_raiden_connector": False}),
+                    _raiden_entry("TPURaidenConnector", {}),
+                ],
+                ["TPURaidenConnector"],
+                ["TPUConnector", "TPURaidenConnector"],
+            ),
+            (
+                [
+                    _raiden_entry(
+                        "TPUMultiConnector",
+                        {
+                            "connectors": [
+                                _raiden_entry("TPURaidenConnector", {}),
+                                _OFFLOAD_ENTRY,
+                            ]
+                        },
+                    ),
+                    _OFFLOAD_ENTRY,
+                ],
+                ["TPURaidenConnector"],
+                ["TPURaidenConnector"],
+            ),
+            (
+                [
+                    _raiden_entry(
+                        "MultiConnector",
+                        {
+                            "connectors": [
+                                _raiden_entry(
+                                    "TPUConnector", {"use_raiden_connector": True}
+                                )
+                            ]
+                        },
+                    )
+                ],
+                ["TPUConnector"],
+                ["TPUConnector"],
+            ),
+        ],
+        ids=[
+            "offload_only",
+            "offload_and_raiden",
+            "tpu_connector_off_and_on",
+            "tpu_connector_off_then_raiden",
+            "nested_multi_connector",
+            "vllm_multi_connector",
+        ],
+    )
+    def test_the_dcp_check_finds_the_same_raiden_connectors(
+        self, connectors, on_zmq, on_raiden, monkeypatch
+    ):
+        """platforms/dcp_validation.py keeps its own copy of this walk
+        (_child_configs, _raiden_connector) for its attention-DP refusal.
+        Both must find the same connectors that run the Raiden worker, in the
+        same order, and build each child's config as vLLM's MultiConnector
+        does (its private _get_connector_classes_and_configs, compared here
+        so that a change in vLLM fails this test rather than the check)."""
+        monkeypatch.delenv("TPU_USE_RAIDEN_CONNECTOR", raising=False)
+        config = _raiden_engine_config(
+            "kv_both", {"connectors": connectors}, connector="TPUMultiConnector"
+        )
+        for transport, expected in (("zmq", on_zmq), ("raiden", on_raiden)):
+            with _raiden_engine_env(transport=transport):
+                ours = _raiden_worker_configs(config)
+                names = [
+                    KVConnectorFactory.get_connector_class(
+                        c.kv_transfer_config
+                    ).__name__
+                    for c in ours
+                ]
+                assert names == expected, transport
+                assert _dcp_raiden_connector(config) == (
+                    expected[0] if expected else None
+                ), transport
+                vllms = _vllm_child_transfer_configs(config)
+                assert all(c.kv_transfer_config in vllms for c in ours), transport
 
     @pytest.mark.parametrize("async_register", [False, True])
     def test_producer_registration_runs_inline_unless_async_register(
@@ -9161,6 +9323,53 @@ class TestStage3ConnectorOptions:
             worker.process_send_load(meta)
         assert side.called is async_register
         assert inline.called is not async_register
+
+    @pytest.mark.parametrize(
+        ("admission", "registration"),
+        [
+            ("TPU_RAIDEN_DSV4_ADMISSION", "_register_stage3_request_blocks_dsv4"),
+            ("TPU_RAIDEN_GLM_ADMISSION", "_register_stage3_request_row_spans"),
+            ("TPU_RAIDEN_KIMIK3_ADMISSION", "_register_stage3_request_row_spans"),
+            (None, "_submit_stage3_registration"),
+        ],
+    )
+    def test_the_producer_registers_by_the_admission_the_check_reads(
+        self, admission, registration
+    ):
+        """process_send_load picks its registration by
+        _stage3_inline_registration_admission, the gate the start-up check
+        refuses async_register by, so the two cannot disagree. The
+        environment here is the default admission's: only the gate decides."""
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=True,
+            extra_config={"async_register": True},
+        )
+        worker.vllm_config.speculative_config = None
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        paths = (
+            "_register_stage3_request_blocks",
+            "_register_stage3_request_row_spans",
+            "_register_stage3_request_blocks_dsv4",
+            "_submit_stage3_registration",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(worker, "_ensure_raiden_transfer_engine"))
+            stack.enter_context(
+                patch.object(worker, "_raiden_stage3_enabled", return_value=True)
+            )
+            stack.enter_context(
+                patch(
+                    f"{_MOD}._stage3_inline_registration_admission",
+                    return_value=admission,
+                )
+            )
+            mocks = {
+                name: stack.enter_context(patch.object(worker, name)) for name in paths
+            }
+            worker.process_send_load(meta)
+        assert [name for name, mock in mocks.items() if mock.called] == [registration]
 
 
 class TestStage3AsyncComplete:

@@ -858,7 +858,11 @@ class TpuPlatform(Platform):
         _register_tpu_kv_connectors()
         if vllm_config.kv_transfer_config is not None:
             # Before the model loads: a Raiden connector setting the worker
-            # would ignore fails here, not when the worker is built.
+            # would ignore fails here, not when the worker is built. Lazy:
+            # tpu_connector's imports, the model runner among them, need
+            # vllm.platforms while it is still loading, so importing it at
+            # the top of this module is a cycle; and an engine without a KV
+            # transfer config does not load them here.
             from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
                 check_raiden_connector_options,
             )

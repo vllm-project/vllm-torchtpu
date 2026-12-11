@@ -2682,8 +2682,10 @@ def _raiden_worker_configs(vllm_config: VllmConfig) -> list[VllmConfig]:
 
 def _stage3_inline_registration_admission(vllm_config: VllmConfig) -> str | None:
     """The pool admission whose Stage-3 producer registers its request blocks
-    inline in ``process_send_load``, which ``async_register`` does not cover,
-    or None for the default admission path."""
+    inline, or None for the default admission path. ``process_send_load``
+    branches on it (DSv4 registers its request blocks, GLM and Kimi-K3 their
+    row spans), and the start-up check refuses ``async_register``, which
+    covers only the default path, where it is not None."""
     if _use_raiden_dsv4_admission():
         return "TPU_RAIDEN_DSV4_ADMISSION"
     if _use_raiden_glm_admission():
@@ -4295,11 +4297,10 @@ class TPURaidenConnectorWorker:
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
             if self._raiden_stage3_enabled():
-                if _use_raiden_dsv4_admission():
+                admission = _stage3_inline_registration_admission(self.vllm_config)
+                if admission == "TPU_RAIDEN_DSV4_ADMISSION":
                     self._register_stage3_request_blocks_dsv4(metadata)
-                elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                    self.vllm_config
-                ):
+                elif admission is not None:
                     self._register_stage3_request_row_spans(metadata)
                 elif self._async_register:
                     self._submit_stage3_registration(metadata)
