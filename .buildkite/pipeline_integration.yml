@@ -216,8 +216,8 @@ steps:
 
       # The same rig with staged transfers and every Raiden host-store tuning
       # key on (offload/raiden_store.py HostStoreTuning): real-store DMA
-      # ordering, run allocation, in-flight bounds and LRU refresh reload the
-      # bytes they stored. Nightly only, like the step above.
+      # ordering, run allocation, in-flight bounds, LRU refresh and staged
+      # rescue reload the bytes they stored. Nightly only, like the step above.
       # The rig's switches go on the command line: run.sh forwards only the
       # names common.sh lists.
       - label: "Integration: Nightly dsv4-offload-correctness-host-store-tuning"

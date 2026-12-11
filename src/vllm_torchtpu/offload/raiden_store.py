@@ -220,6 +220,16 @@ class HostStoreTuning:
       policy: at the request's finish (write-through) or at its write-back
       flush.
     - flush_real_reuse: local prefix-hit blocks do not flush pending stores.
+    - staged_rescue (with staging_blocks): a flush of a staged store job
+      cancels only the parts that lose data. A queued part none of whose
+      blocks this step writes (local prefix hits excluded, as with
+      flush_real_reuse) stays queued; a queued part with such a block takes
+      free rows and packs before the forward (only without free rows is it
+      cancelled); a packed part is kept.
+    - staged_rescue_split (with staged_rescue): rescue a flushed queued part
+      block by block; only its reallocated blocks pack before the forward,
+      the rest stays queued, and without enough free rows only the blocks
+      that do not fit are cancelled.
     """
 
     host_order_dma: bool = False
@@ -230,6 +240,8 @@ class HostStoreTuning:
     lru_refresh: int = 0
     touch_on_finish: bool = False
     flush_real_reuse: bool = False
+    staged_rescue: bool = False
+    staged_rescue_split: bool = False
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
@@ -264,6 +276,8 @@ class HostStoreTuning:
             raise ValueError(
                 f"{where}.lru_refresh must be 0, 1 or 2, got {self.lru_refresh}"
             )
+        if self.staged_rescue_split and not self.staged_rescue:
+            raise ValueError(f"{where}.staged_rescue_split needs staged_rescue")
         if self.max_inflight_load_runs and not self.max_inflight_load_mib:
             raise ValueError(
                 f"{where}.max_inflight_load_runs needs max_inflight_load_mib "

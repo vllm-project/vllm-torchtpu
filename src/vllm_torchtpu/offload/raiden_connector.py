@@ -131,6 +131,7 @@ from vllm_torchtpu.offload.raiden_store import (
 from vllm_torchtpu.offload.raiden_write_back import (
     WriteBackPolicy,
     WriteBackScheduler,
+    copy_destinations,
 )
 
 if TYPE_CHECKING:
@@ -268,6 +269,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _host_store: HostStoreTuning = HostStoreTuning()
     # `HostStoreTuning.lru_refresh` == 2: refresh a finished request's chain.
     _lru_refresh_on_finish = False
+    # `HostStoreTuning.staged_rescue` with staging rows: per-part flushes.
+    _staged_rescue = False
+    # staged_rescue: the blocks this step writes, set by `_update_req_states`
+    # for the staged flush.
+    _staged_reallocated: set[int] | None = None
 
     def __init__(
         self,
@@ -322,6 +328,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
         # Staged multi-shape offload: the scheduler owns the staging rows.
         staging_blocks = spec.staging_blocks
+        # Per-part flushes of staged stores; needs the pool's fresh blocks.
+        if self._host_store.staged_rescue and not staging_blocks:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: kv_connector_extra_config."
+                "staged_rescue needs staging_blocks"
+            )
+        self._staged_rescue = self._host_store.staged_rescue
         if staging_blocks:
             # The scheduler's KV cache config is flattened (no per-array
             # pages), so the row size for the stats is the mean per-rank
@@ -335,14 +348,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 self.config.num_workers,
                 row_bytes=row_bytes,
                 host_order=self._host_store.host_order_dma,
+                rescue_split=self._staged_rescue
+                and self._host_store.staged_rescue_split,
             )
             logger.info(
                 "TPURaidenOffloadingConnector: staged offload on (scheduler): "
                 "%d staging rows of ~%d bytes per rank, parts of <= %d blocks; "
-                "transfer stats every 60 s",
+                "transfer stats every 60 s; staged rescue %s (split %s)",
                 staging_blocks,
                 row_bytes,
                 self._staged.max_part_rows,
+                self._staged_rescue,
+                self._staged.rescue_split,
             )
 
     def _finished_storable_chunks(self, req_status: Any) -> list[int]:
@@ -390,16 +407,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if self._write_back is not None:
             self._write_back.bind_block_pool(gpu_block_pool)
 
-    # TODO(https://github.com/vllm-project/vllm/pull/67486): delete this
-    # override and `flush_real_reuse` once the vLLM pin has that fix.
+    # TODO(https://github.com/vllm-project/vllm/pull/67486): delete
+    # `flush_real_reuse` once the vLLM pin has that fix.
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """`flush_real_reuse`: local prefix-hit blocks hold no new writes, so
-        they do not flush pending stores."""
+        they do not flush pending stores. `staged_rescue` rescues staged parts
+        against the same written blocks (`_staged_reallocated`)."""
         super()._update_req_states(scheduler_output)
+        if not (self._host_store.flush_real_reuse or self._staged_rescue):
+            return
+        written = self._current_batch_allocated_block_ids - self._local_hit_block_ids(
+            scheduler_output
+        )
         if self._host_store.flush_real_reuse:
-            self._current_batch_allocated_block_ids -= self._local_hit_block_ids(
-                scheduler_output
-            )
+            self._current_batch_allocated_block_ids = written
+        if self._staged_rescue:
+            self._staged_reallocated = written
 
     def _local_hit_block_ids(self, scheduler_output: SchedulerOutput) -> set[int]:
         """The local prefix-cache hit blocks of the step's new and resumed
@@ -421,6 +444,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 group_blocks = block_id_groups[group_config.group_idx][:num_blocks]
                 hits.update(bid for bid in group_blocks if bid != 0)
         return hits
+
+    def _preempted_job_ids(self, scheduler_output: SchedulerOutput) -> set[int]:
+        """Transfer jobs of the requests this step preempts; vLLM flushes
+        them and drops the requests' transfer state."""
+        return {
+            job_id
+            for req_id in scheduler_output.preempted_req_ids or ()
+            if (req_status := self._req_status.get(req_id)) is not None
+            for job_id in req_status.transfer_jobs
+        }
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -471,6 +504,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        # Jobs of requests preempted this step: the staged flush cancels
+        # their queued parts (`StagedTransferScheduler.flush`).
+        preempted = (
+            self._preempted_job_ids(scheduler_output)
+            if self._staged_rescue
+            else frozenset()
+        )
+        # Blocks this step's KV block copies overwrite before an urgent pack
+        # could read them; the staged flush never rescues them.
+        copied = (
+            copy_destinations(scheduler_output) if self._staged_rescue else frozenset()
+        )
         write_back = self._write_back
         urgent_reqs: Set[str] = frozenset()
         if write_back is None:
@@ -482,8 +527,19 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             meta = write_back.build(scheduler_output, super().build_connector_meta)
             urgent_reqs = write_back.take_urgent()
         assert isinstance(meta, OffloadingConnectorMetadata)
+        # This step's really reused blocks (`staged_rescue`), set by the
+        # base build's `_update_req_states`.
+        reallocated = self._staged_reallocated
+        self._staged_reallocated = None
         if self._staged is not None:
-            return self._build_staged_meta(meta, self._staged, urgent_reqs)
+            return self._build_staged_meta(
+                meta,
+                self._staged,
+                urgent_reqs,
+                reallocated=reallocated,
+                preempted=preempted,
+                copied=copied,
+            )
 
         manager = self._raiden_manager
 
@@ -703,6 +759,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         meta: OffloadingConnectorMetadata,
         staged: StagedTransferScheduler,
         urgent_reqs: Set[str] = frozenset(),
+        reallocated: set[int] | None = None,
+        preempted: Set[int] = frozenset(),
+        copied: Set[int] = frozenset(),
     ) -> RaidenOffloadingConnectorMetadata:
         """`build_connector_meta` with staging rows between HBM and Raiden.
 
@@ -716,6 +775,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         step) takes rows at once and packs in the workers' start_load_kv,
         before the forward; without free rows it queues and the flush cancels
         it, as any store of reused blocks.
+
+        `reallocated` (`staged_rescue`): the blocks this step writes (listed
+        as allocated, not a local prefix hit, `_update_req_states`); the flush
+        then cancels only parts that lose data (`StagedTransferScheduler.flush`),
+        so a late store that does not fit the free rows as a whole still packs
+        the parts that do. `preempted`: jobs of requests preempted this step,
+        whose queued parts the flush cancels. `copied`: this step's
+        `kv_cache_block_copies` destinations, which the flush never rescues.
         """
         out = StagedStepOutput()
         for job_id, job in meta.store_jobs.items():
@@ -742,7 +809,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 pinned=src_spec.pinned,
                 host_block_ids=src_spec.host_block_ids,
             )
-        staged.flush(set(meta.jobs_to_flush or ()), out)
+        staged.flush(
+            set(meta.jobs_to_flush or ()),
+            out,
+            reallocated=reallocated,
+            preempted=preempted,
+            copied=copied,
+        )
         staged.step(out)
         return RaidenOffloadingConnectorMetadata(
             load_jobs={},  # pyrefly: ignore[unexpected-keyword]
