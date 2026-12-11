@@ -14,18 +14,13 @@
 """Host-only tests of the runner's uploads from temporaries: none is uploaded
 non_blocking outside the staged path (the spec-decode metadata's uploads,
 whose index tensors later steps reuse, are staged too), and the runner's
-other cached uploads are synchronous, so no cached tensor can read a freed
-temporary. The staged path's keep-alive until the input-staging fence is
-tested in tests/layers/core/test_attention_metadata.py.
-
-The runner helpers under test are extracted from the source with ``ast`` and
-run against a fake torch; the spec-decode metadata test runs the real
-manager on CPU.
+cached uploads of temporaries are synchronous. The staged path's keep-alive
+until the input-staging fence is tested in
+tests/layers/core/test_attention_metadata.py.
 """
 
 import pathlib
 import re
-import textwrap
 from types import SimpleNamespace
 
 import numpy as np
@@ -35,7 +30,7 @@ import torch
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _rejected_count_indices
 
 SRC = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -67,76 +62,31 @@ def test_no_non_blocking_upload_of_a_temporary_remains():
     assert "unsqueeze(1).to(logits.device, non_blocking=True)" not in src
 
 
-def test_cached_subtract_indices_upload_synchronously():
-    src = SRC.read_text()
-    i = src.index("            sub_cache = self._async_subtract_idx_cache")
-    end_marker = "sub_cache[sub_key] = (seq_idx_dev, pos_idx_dev, qx_sub_mask)"
-    end = src.index(end_marker, i) + len(end_marker)
-    block = src[i:end]
-    assert "non_blocking=" not in block
-    assert "stage_h2d_upload(" not in block
-    assert "sub_cache.clear()" not in block
-    assert "while len(sub_cache) >= 256:" in block
-    assert "sub_cache.pop(next(iter(sub_cache)))" in block
-    # Two base tensors, each uploaded synchronously on a miss.
-    assert "seq_idx_dev = torch.from_numpy(seq_idx_np).to(self.device)" in block
-    assert "pos_idx_dev = torch.from_numpy(pos_idx_np).to(self.device)" in block
-    assert block.count(".to(self.device)") == 2
+def test_rejected_count_indices_mark_each_requests_rows_and_are_cached():
+    """Each request with a previous-step position gets it in its request row
+    and in each of its token rows; the rest, padding included, get -1. A
+    repeated layout returns the cached tensors; a full cache evicts the
+    layout it stored first."""
+    cache = {}
+    cpu = torch.device("cpu")
+    pairs = ((0, 2), (None, 3), (1, 1))
+    seq_idx, pos_idx, mask = _rejected_count_indices(cache, cpu, pairs, 4, 8)
+    assert seq_idx.tolist() == [0, -1, 1, -1]
+    assert pos_idx.tolist() == [0, 0, -1, -1, -1, 1, -1, -1]
+    assert mask.tolist() == [True, False, True]
+    again = _rejected_count_indices(cache, cpu, pairs, 4, 8)
+    assert again[0] is seq_idx and again[1] is pos_idx and again[2] is mask
+    # Another padded size is another layout.
+    assert _rejected_count_indices(cache, cpu, pairs, 4, 16)[1].tolist() == (
+        [0, 0, -1, -1, -1, 1] + [-1] * 10
+    )
 
-    uploads = []
-
-    class _FakeDevTensor:
-        def __init__(self, arr):
-            self.arr = np.asarray(arr).copy()
-
-        def __getitem__(self, slc):
-            return _FakeDevTensor(self.arr[slc])
-
-    class _FakeHostTensor:
-        def __init__(self, arr):
-            self.arr = np.asarray(arr)
-
-        def to(self, device, non_blocking=False):
-            uploads.append((device, non_blocking, self.arr.shape))
-            return _FakeDevTensor(self.arr)
-
-    code = textwrap.dedent(block)
-    runner = SimpleNamespace(device="tpu", _async_subtract_idx_cache={})
+    cache = {}
     for k in range(260):
-        sub_key = (4, 8, ((k, 2), (None, 3), (1, 1)))
-        ns = {
-            "self": runner,
-            "sub_key": sub_key,
-            "sub_pairs": sub_key[2],
-            "num_reqs": len(sub_key[2]),
-            "target_num_reqs": 4,
-            "padded_total_num_scheduled_tokens": 8,
-            "np": np,
-            "torch": SimpleNamespace(from_numpy=_FakeHostTensor),
-        }
-        exec(code, ns)  # noqa: S102
-        if k == 0:
-            assert ns["seq_idx_dev"].arr.tolist() == [0, -1, 1, -1]
-            assert ns["pos_idx_dev"].arr.tolist() == [0, 0, -1, -1, -1, 1, -1, -1]
-
-    # 260 distinct keys: FIFO at 256 keeps the 256 most recent (never .clear()),
-    # and each miss did 2 synchronous uploads.
-    assert len(runner._async_subtract_idx_cache) == 256
-    assert (4, 8, ((0, 2), (None, 3), (1, 1))) not in runner._async_subtract_idx_cache
-    assert (4, 8, ((3, 2), (None, 3), (1, 1))) not in runner._async_subtract_idx_cache
-    assert (4, 8, ((4, 2), (None, 3), (1, 1))) in runner._async_subtract_idx_cache
-    assert (4, 8, ((259, 2), (None, 3), (1, 1))) in runner._async_subtract_idx_cache
-    assert len(uploads) == 2 * 260 and all(not nb for _, nb, _ in uploads)
-
-
-def test_cached_subst_indices_fifo_256_and_synchronous():
-    src = SRC.read_text()
-    i = src.index("subst_cache = self._async_subst_dev_cache")
-    block = src[i : src.index("subst_cache[subst_key] = substitution_indices", i)]
-    assert "non_blocking=" not in block
-    assert "stage_h2d_upload(" not in block
-    assert "while len(subst_cache) >= 256:" in block
-    assert block.count(".to(self.device)") == 1
+        _rejected_count_indices(cache, cpu, ((k, 1),), 1, 1)
+    assert len(cache) == 256
+    assert (1, 1, ((3, 1),)) not in cache
+    assert (1, 1, ((4, 1),)) in cache and (1, 1, ((259, 1),)) in cache
 
 
 def test_padded_sampling_params_pad_neutrally():

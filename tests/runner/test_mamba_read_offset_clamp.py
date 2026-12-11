@@ -13,49 +13,24 @@
 # limitations under the License.
 """Host-only test: the runner's read-offset scatters clamp host-provided
 indices into the read-offset buffer before the (unchecked) scatter uses them.
-
-The runner module needs torch-tpu, so the helpers are extracted with ``ast``.
 """
 
-import ast
-import pathlib
-import textwrap
+import torch
 
-import pytest
-
-RUNNER = (
-    pathlib.Path(__file__).resolve().parents[2]
-    / "src/vllm_torchtpu/runner/tpu_runner.py"
+from vllm_torchtpu.runner.tpu_runner import (
+    _rollback_offsets_migrate_impl,
+    _rollback_offsets_seed_impl,
+    _spec_seed_and_rollback_impl,
 )
 
 
-def _extract(path, names):
-    src = path.read_text()
-    out = {}
-    for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and node.name in names:
-            out[node.name] = textwrap.dedent(ast.get_source_segment(src, node))
-    assert set(out) == set(names), set(names) - set(out)
-    return out
-
-
 def test_read_offset_scatters_clamp_indices():
-    torch = pytest.importorskip("torch")
-    names = [
-        "_clamp_offsets_index",
-        "_rollback_offsets_seed_impl",
-        "_rollback_offsets_migrate_impl",
-        "_spec_seed_and_rollback_impl",
-    ]
-    g = {"torch": torch}
-    for code in _extract(RUNNER, names).values():
-        exec(code, g)  # noqa: S102
     offs = torch.arange(8, dtype=torch.int32) + 100
     bad = torch.tensor([3, 1 << 20, -5], dtype=torch.long)
-    g["_rollback_offsets_seed_impl"](offs, bad)
+    _rollback_offsets_seed_impl(offs, bad)
     assert offs.tolist() == [0, 101, 102, 0, 104, 105, 106, 0]
     offs = torch.arange(8, dtype=torch.int32) + 100
-    g["_rollback_offsets_migrate_impl"](
+    _rollback_offsets_migrate_impl(
         offs,
         torch.tensor([1, 99], dtype=torch.long),
         torch.tensor([2, -3], dtype=torch.long),
@@ -65,7 +40,7 @@ def test_read_offset_scatters_clamp_indices():
     # (1 << 20 -> 7, -5 -> 0) and the rollback ids it zeroes.
     offs = torch.tensor([0, 1, 2, 0, 1, 2, 0, 2], dtype=torch.int32)
     ckpt = torch.tensor([[10, 11, 12], [20, 21, 22], [30, 31, 32]], dtype=torch.int32)
-    src = g["_spec_seed_and_rollback_impl"](
+    src = _spec_seed_and_rollback_impl(
         offs,
         torch.tensor([1 << 20, -5, 4], dtype=torch.long),
         ckpt,

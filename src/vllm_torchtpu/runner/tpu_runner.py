@@ -644,6 +644,51 @@ def _padded_substitution_indices(
     return indices
 
 
+def _rejected_count_indices(
+    cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, np.ndarray]],
+    device: torch.device,
+    sub_pairs: tuple[tuple[int | None, int], ...],
+    target_num_reqs: int,
+    padded_total_num_scheduled_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, np.ndarray]:
+    """Device request and token indices for the rejected-token subtraction,
+    and the mask of requests that have a previous-step position.
+
+    `sub_pairs` holds each request's previous-step position (None if it has
+    none) and scheduled token count. Rows and tokens without a position get
+    -1, padding included. Results are cached in `cache` by content.
+    """
+    key = (target_num_reqs, padded_total_num_scheduled_tokens, sub_pairs)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    qx_sub_mask = np.fromiter(
+        (pos is not None for pos, _ in sub_pairs),
+        dtype=np.bool_,
+        count=len(sub_pairs),
+    )
+    seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
+    pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
+    acc = 0
+    for i, (pos, n_sched) in enumerate(sub_pairs):
+        if pos is not None:
+            seq_idx_np[i] = pos
+            pos_idx_np[acc : acc + n_sched] = pos
+        acc += n_sched
+    # Synchronous: later steps reuse these copies of temporary host arrays.
+    # Two base tensors, not slices of one buffer: on TPU a slice view costs
+    # an as_strided program in every compiled call that reads it.
+    out = (
+        torch.from_numpy(seq_idx_np).to(device),
+        torch.from_numpy(pos_idx_np).to(device),
+        qx_sub_mask,
+    )
+    while len(cache) >= 256:
+        cache.pop(next(iter(cache)))
+    cache[key] = out
+    return out
+
+
 logger = init_logger(__name__)
 
 
@@ -4378,9 +4423,6 @@ class TPUModelRunner(GPUModelRunner):
                 subtract_num_rejected_tokens,
             )
 
-            # Device copies of the rejected-token seq/pos indices are cached
-            # by content (up to 256 keys), which also covers main's one-slot
-            # `_upload_unless_unchanged` reuse for these two tensors.
             req_id_to_idx = self._pre_async_results.req_id_to_index_copy
             req_ids_batch = self.input_batch.req_ids
             sub_pairs = tuple(
@@ -4390,45 +4432,13 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 for i in range(num_reqs)
             )
-            sub_key = (
+            seq_idx_dev, pos_idx_dev, qx_sub_mask = _rejected_count_indices(
+                self._async_subtract_idx_cache,
+                self.device,
+                sub_pairs,
                 target_num_reqs,
                 padded_total_num_scheduled_tokens,
-                sub_pairs,
             )
-            sub_cache = self._async_subtract_idx_cache
-            cached_sub = sub_cache.get(sub_key)
-            if cached_sub is not None:
-                seq_idx_dev, pos_idx_dev, qx_sub_mask = cached_sub
-            else:
-                qx_sub_mask = np.fromiter(
-                    (pos is not None for pos, _ in sub_pairs),
-                    dtype=np.bool_,
-                    count=num_reqs,
-                )
-                seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
-                pos_idx_np = np.full(
-                    padded_total_num_scheduled_tokens, -1, dtype=np.int32
-                )
-                acc = 0
-                for i, (pos, n_sched) in enumerate(sub_pairs):
-                    if pos is not None:
-                        seq_idx_np[i] = pos
-                        pos_idx_np[acc : acc + n_sched] = pos
-                    acc += n_sched
-                while len(sub_cache) >= 256:
-                    sub_cache.pop(next(iter(sub_cache)))
-                # Synchronous: temporary host arrays whose device copies are
-                # cached for every later step with this key; a non_blocking
-                # transfer that runs after they are freed (e.g. behind a long
-                # step or a runtime compile) would pin garbage positions into
-                # the cache (same failure as the substitution-index cache).
-                # Upload two base tensors rather than slices of one packed
-                # buffer: a slice view is re-materialized by a
-                # tt_jit_execute_as_strided program on every compiled call
-                # that consumes it, while a miss is rare in steady state.
-                seq_idx_dev = torch.from_numpy(seq_idx_np).to(self.device)
-                pos_idx_dev = torch.from_numpy(pos_idx_np).to(self.device)
-                sub_cache[sub_key] = (seq_idx_dev, pos_idx_dev, qx_sub_mask)
             num_rejected_dev = self._pre_async_results.spec_decode_num_rejected_tokens
             if seq_lens.device.type == "tpu":
                 if num_rejected_dev.shape[0] < self.max_num_reqs:
