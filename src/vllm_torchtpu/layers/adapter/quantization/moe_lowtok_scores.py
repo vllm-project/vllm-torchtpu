@@ -135,63 +135,64 @@ def armed_max_tokens() -> int:
     return _ARMED_MAX_TOKENS
 
 
-def _layer_has_placement_copies(layer: RoutedExperts) -> bool:
-    """Whether `layer` holds copy slots from a copy-enabled `expert_placement`."""
+def _copy_placement(layer: RoutedExperts) -> expert_placement.Placement | None:
+    """The copy-enabled placement table that places `layer` with copy slots,
+    or None."""
     layer = cast("TpuRoutedExperts", layer)
-    if not expert_placement.has_copies():
-        return False
-    prefix = getattr(layer, "layer_name", "") or ""
-    if not expert_placement.placed(prefix):
-        return False
-    return (
-        int(layer.w13_weight.shape[0]) == int(expert_placement.slots())
-        and int(layer.global_num_experts) == int(expert_placement.global_count())
-        and int(layer.moe_config.ep_size) == int(expert_placement.shards())
-    )
+    placement = expert_placement.current()
+    if placement is None or placement.copies_per_rank == 0:
+        return None
+    layer_idx = expert_placement.layer_index(layer.layer_name)
+    if layer_idx is None or placement.ranks(layer_idx) is None:
+        return None
+    if (
+        int(layer.w13_weight.shape[0]) != placement.slots_per_rank
+        or int(layer.global_num_experts) != placement.experts
+        or int(layer.moe_config.ep_size) != placement.shards
+    ):
+        return None
+    return placement
 
 
-def _set_layer_buffer(layer: Any, name: str, tensor: torch.Tensor) -> None:
-    if hasattr(layer, "register_buffer"):
-        layer.register_buffer(name, tensor, persistent=False)
-    else:
-        setattr(layer, name, tensor)
-
-
-def _install_copy_tables(layer: RoutedExperts) -> None:
+def _install_copy_tables(
+    layer: RoutedExperts, placement: expert_placement.Placement
+) -> None:
     """Attach per-layer holder tables as buffers on `layer`."""
     layer = cast("TpuRoutedExperts", layer)
-    layer_idx = expert_placement.layer_index(getattr(layer, "layer_name", "") or "")
+    layer_idx = expert_placement.layer_index(layer.layer_name)
     assert layer_idx is not None
     rank = int(layer.moe_config.ep_rank)
-    owned = int(expert_placement.owned())
+    owned = placement.per_rank
     n_global = int(layer.global_num_experts)
-    gid, prim, copy = expert_placement.holder_tables(layer_idx, rank)
-    order = expert_placement.hot_order(layer_idx)
+    gid, prim, copy = placement.holder_tables(layer_idx, rank)
+    order = placement.hot_order(layer_idx)
     hot, hprim, hcopy = (np.asarray(t) for t in hot_tables(prim, copy, order))
     dev = (
         torch.device("cpu")
         if layer.w13_weight.device.type == "meta"
         else layer.w13_weight.device
     )
-    layer._lowtok_owned = owned
     layer._lowtok_has_copies = True
-    _set_layer_buffer(
-        layer, "_lowtok_prim", torch.tensor(prim, dtype=torch.int32, device=dev)
+    layer.register_buffer(
+        "_lowtok_prim",
+        torch.tensor(prim, dtype=torch.int32, device=dev),
+        persistent=False,
     )
-    _set_layer_buffer(
-        layer, "_lowtok_copy", torch.tensor(copy, dtype=torch.int32, device=dev)
+    layer.register_buffer(
+        "_lowtok_copy",
+        torch.tensor(copy, dtype=torch.int32, device=dev),
+        persistent=False,
     )
-    _set_layer_buffer(
-        layer,
+    layer.register_buffer(
         "_lowtok_hot1h",
         torch.tensor(
             np.asarray(hot_onehot(hot, n_global)).astype(np.float32),
             dtype=torch.bfloat16,
             device=dev,
         ),
+        persistent=False,
     )
-    _set_layer_buffer(
-        layer,
+    layer.register_buffer(
         "_lowtok_tables",
         torch.tensor(
             pack_tables(
@@ -205,6 +206,7 @@ def _install_copy_tables(layer: RoutedExperts) -> None:
             dtype=torch.int32,
             device=dev,
         ),
+        persistent=False,
     )
 
 
@@ -275,9 +277,11 @@ def _routing_unsupported_reason(layer: RoutedExperts) -> str | None:
         return "MoE chunk pipelining keeps the router input rank-local"
     if envs.TPU_MOE_FP8_ALL_GATHER:
         return "TPU_MOE_FP8_ALL_GATHER keeps the router input rank-local"
-    if int(layer.w13_weight.shape[0]) * int(layer.moe_config.ep_size) != int(
-        layer.global_num_experts
-    ) and not _layer_has_placement_copies(layer):
+    if (
+        int(layer.w13_weight.shape[0]) * int(layer.moe_config.ep_size)
+        != int(layer.global_num_experts)
+        and _copy_placement(layer) is None
+    ):
         return "the layer holds extra copy slots"
     return None
 
@@ -530,12 +534,13 @@ def prebuild(
     _LAYERS.append(_Verdict(method, layer.layer_name, entry, unsupported or routing))
     if entry != "scores":
         return None
-    if _layer_has_placement_copies(layer):
-        _install_copy_tables(layer)
+    placement = _copy_placement(layer)
+    if placement is not None:
+        _install_copy_tables(layer, placement)
         return _build_copies_op(
             layer.moe_config.experts_per_token,
             int(layer.moe_config.ep_size),
-            int(expert_placement.owned()),
+            placement.per_rank,
         )
     return _build_op(
         layer.moe_config.experts_per_token, expert_placement.primary_experts(layer)

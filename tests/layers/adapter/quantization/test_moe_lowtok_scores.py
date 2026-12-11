@@ -33,11 +33,21 @@ from vllm_torchtpu.layers.core import fused_moe_gmm
 pytestmark = pytest.mark.cpu_test
 
 
+class _Layer(torch.nn.Module):
+    """A stand-in MoE layer: a module, so prebuild can register a placed
+    layer's copy tables on it as buffers."""
+
+    def __init__(self, **attrs):
+        super().__init__()
+        for name, value in attrs.items():
+            setattr(self, name, value)
+
+
 def make_layer(experts=64, hidden=512, inter=256, use_ep=True):
     def meta(*shape, dtype=torch.float8_e4m3fn):
         return torch.empty(shape, dtype=dtype, device="meta")
 
-    return SimpleNamespace(
+    return _Layer(
         layer_name="model.layers.0.mlp.experts",
         hidden_size=hidden,
         global_num_experts=512,
@@ -678,7 +688,11 @@ def test_copy_enabled_placement_arms_60_backbone_plus_1_mtp_draft_layer(
         layer.moe_config.ep_rank = 3
         assert scores.prebuild(method(), layer, "silu") is copies_op
         assert layer._lowtok_has_copies is True
-        assert layer._lowtok_owned == 64
+        # Registered as the layer's non-persistent buffers: they move with
+        # the module and stay out of its state dict.
+        tables = {"_lowtok_prim", "_lowtok_copy", "_lowtok_hot1h", "_lowtok_tables"}
+        assert set(dict(layer.named_buffers())) == tables
+        assert not tables & set(layer.state_dict())
         assert layer._lowtok_prim.shape == (512,)
         assert layer._lowtok_copy.shape == (512,)
         assert layer._lowtok_hot1h.shape == (512, 128)
