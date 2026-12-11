@@ -647,6 +647,7 @@ def test_register_kv_caches_canonicalizes_the_merged_pool(monkeypatch):
     fake = SimpleNamespace(
         connector_worker=SimpleNamespace(
             kv_cache_config=cfg,
+            spec=SimpleNamespace(skip_draft_kv=False),
             _init_worker=lambda canonical: captured.setdefault("c", canonical),
         ),
         _vllm_config=None,  # single-shape layout: the K/V leaf check returns early
