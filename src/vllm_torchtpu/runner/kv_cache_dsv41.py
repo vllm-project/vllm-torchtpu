@@ -402,7 +402,7 @@ class DsV41KVCacheAllocator:
         - Every root pool is zero-initialized and bound with ``null_block=True``
           (writes mask out block 0). ``zero_block_ids`` clears newly allocated
           mixed-dtype attention/indexer/SWA blocks by copying block 0 onto target
-          block IDs via precompiled ``4^k`` seed-copy buckets.
+          block IDs via precompiled ``8 * 4^k`` seed-copy buckets.
         - ``CircularBufferSpec`` compressor ring blocks follow upstream vLLM's
           default (not zeroed on claim), because every cross-step ring read is
           guarded by ``torch.where`` and only reads slots written by the same
