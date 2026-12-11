@@ -21,6 +21,7 @@ Operand groups (all HBM / ANY unless noted; SMEM = scalar prefetch):
 import contextlib
 import dataclasses
 import functools
+from math import prod as np_prod
 
 import jax
 import jax.numpy as jnp
@@ -63,12 +64,16 @@ class LayerGeom:
     e: int = 128           # routed experts
     oproj_mode: str = "value"  # value: whole weight loaded as a value | ref: weight ref, per-column-tile loads | stage
     oproj_ntile: int = 1
-    oproj_at: str = "entry"  # when the o_proj weight DMAs start: entry | idx (after the indexer) | late (at use)
+    oproj_at: str = "idx"  # when the o_proj weight DMAs start: entry | idx (after the indexer; default, mkb_overlap.md) | late
     is2: int = 768         # shared expert gate|up scale width per rank (2 * is_)
     # Indexer q rows: True = f32 of the bf16-rounded rotation (rotate_rows); False = the f32 rotation without the
     # bf16 rounding, as XLA:TPU computes the served pad(rotate_queries(index_q).astype(f32)) when its excess-precision
     # simplification drops the f32 -> bf16 -> f32 convert pair (mkb_bitwise.md).
     iq_round: bool = True
+    # Kernel A weights (router gate, shared w1 / w2, next layer's qkv wq; ~18 MB at c16) prestaged by the parent:
+    # "" = Kernel A DMAs them itself (wdma_at, from its entry); "entry" / "idx" = the parent starts the DMAs at layer
+    # entry / after the indexer into its own VMEM and Kernel A only waits them (mega_moe.PRESTAGE). Kernel A only.
+    ka_prestage: str = ""
 
 
 @contextlib.contextmanager
@@ -189,6 +194,21 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     n_fused_sp = fused_parts[0].num_sp
     tw = int(write_parts[0]["inputs"][0].shape[0])  # write rows (16-padded for T8 / T24, see write_rows)
     assert tw == write_rows(t), (tw, t)
+    assert len(write_parts) == nl and len(fused_parts) == nl, (len(write_parts), len(fused_parts), nl)
+    pre = g.ka_prestage if (moe is None and not attn and qkvn) else ""  # prestage needs the qkvn wq slot
+    assert pre in ("", "entry", "idx"), pre
+    ka_scratch = ka_parts.scratch if ka_parts is not None else ()
+    pre_specs, pre_bytes = [], 0
+    if pre:  # KA's own weight scratch (qkvn wq at 1; wdma gate / w1 / w2 ahead of its 4 + 1 DMA semaphores)
+        ksc = list(ka_scratch)
+        pre_idx = (len(ksc) - 8, len(ksc) - 7, len(ksc) - 6, 1)
+        pre_specs = [ksc[i] for i in pre_idx]
+        exp = [(g.e, h), (h, g.is2), (g.is2 // 2, h), (h, g.nq)]
+        assert [tuple(x.shape) for x in pre_specs] == exp, ([x.shape for x in pre_specs], exp)
+        for i in pre_idx:
+            ksc[i] = pltpu.VMEM((8, 128), BF16)  # unused stand-in (the body takes the parent's refs)
+        ka_scratch = tuple(ksc)
+        pre_bytes = sum(int(np_prod(x.shape)) * jnp.dtype(x.dtype).itemsize for x in pre_specs)
 
     def parent(*refs):
         it = iter(refs)
@@ -221,6 +241,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         # serially at its stage's entry, on the critical path).
         (cs_v, pa_v, fa_v, wo_v, po_v, mk_v, qt_v, nw_v, bi_v, s1_v, s2_v, n2_v, sq_v, ssem) = take(14)
         kp_v, vp_v, ikp_v = take(3) if tw != t else (None, None, None)
+        if pre:
+            kg_v, kw1_v, kw2_v, kwq_v, ksem = take(5)
         mo_v = None if qkvn else next(it)
         shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
             ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
@@ -230,8 +252,12 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         def cp(src, dst, i=0):
             c = pltpu.make_async_copy(src, dst, sem.at[i]); c.start(); c.wait()
 
-        cp(res_in, res_v)
-        cp(qkv_in, qkv_c)
+        # carry in: both copies in flight together; qkv waited before rope, the residual before its first reader
+        carry_in = [pltpu.make_async_copy(res_in, res_v, sem.at[0]), pltpu.make_async_copy(qkv_in, qkv_c, sem.at[1])]
+        for c in carry_in:
+            c.start()
+        carry_in[1].wait()
+        res_waited = False
         hmat = _sylvester(d, BF16)
         for li in range(nl):
             w = per[li]
@@ -244,6 +270,12 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if pf_on and g.oproj_at == "entry":
                 for c in pf:
                     c.start()
+            if pre:  # Kernel A's weights for this layer, into the parent's VMEM (waited inside Kernel A)
+                kcp = [pltpu.make_async_copy(src, dst, ksem.at[i]) for i, (src, dst) in enumerate(
+                    ((w["gate_w"], kg_v), (w["w1"], kw1_v), (w["w2"], kw2_v), (w["wq"], kwq_v)))]
+                if pre == "entry":
+                    for c in kcp:
+                        c.start()
             layer_cp = [pltpu.make_async_copy(src, dst, ssem.at[6 + i]) for i, (src, dst) in enumerate(
                 ((w["qk_tab"], qt_v),) if attn else ((w["qk_tab"], qt_v), (w["norm_w"], nw_v),
                  (w["bias"] if moe is None else stk["ep_bias"].at[l0_s[0] + li], bi_v), (w["s1"], s1_v), (w["s2"], s2_v),
@@ -309,6 +341,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if pf_on and g.oproj_at == "idx":
                 for c in pf:
                     c.start()
+            if pre == "idx":
+                for c in kcp:
+                    c.start()
             # 5. fused DCP attention
             with barrier(msa_dcp_fused, bar.at[0]):
               if "fused" not in probe:
@@ -346,6 +381,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                         c.wait()
                 continue
             # 7. Kernel A + qkvn -> carry (EP: Kernel A with the EP routed experts)
+            if not res_waited:
+                carry_in[0].wait()
+                res_waited = True
             if li == 0:
                 shared_cp[5].wait()  # mask
             for c in layer_cp[1:]:
@@ -364,21 +402,31 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                    tw_op, ts_op, n2_v, w["wq"], sq_v]
             if not qkvn:
                 ops = ops[:12]
-            with barrier(mk, bar.at[1]):
-              if "ka" not in probe:
-                stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_parts.scratch, lead=(None, None))
-              else:
-                res_n[...] = res_v[...]
+            if pre:
+                mk.PRESTAGE[0] = {"w": ((kg_v, kw1_v, kw2_v), kcp[:3]), "wq": (kwq_v, kcp[3])}
+            try:
+              with barrier(mk, bar.at[1]):
+                if "ka" not in probe:
+                  stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_scratch, lead=(None, None))
+                else:
+                  res_n[...] = res_v[...]
+                  for c in (kcp if pre else ()):
+                      c.wait()
+            finally:
+                mk.PRESTAGE[0] = None
             res_v[...] = res_n[...]
             if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
                 for c in shared_cp[3:5]:
                     c.wait()
-        if attn:
-            cp(xa_v, qkv_out)  # o_proj partial [T, H]
-            cp(res_v, res_out)  # residual unchanged (the served MoE op adds the attention output)
-        else:
-            cp(qkv_c if qkvn else mo_v, qkv_out)
-            cp(res_v, res_out)
+        if not res_waited:
+            carry_in[0].wait()
+        # carry out: both copies in flight together
+        outs_cp = [pltpu.make_async_copy(xa_v if attn else (qkv_c if qkvn else mo_v), qkv_out, sem.at[0]),
+                   pltpu.make_async_copy(res_v, res_out, sem.at[1])]
+        for c in outs_cp:
+            c.start()
+        for c in outs_cp:
+            c.wait()
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
             cp(src, dst)
 
@@ -389,7 +437,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((hl, t, d), BF16), pltpu.VMEM((t + g.q_pad, d), F32), pltpu.VMEM((t, g.pages_per_seq), F32),
         pltpu.VMEM((t, hl * d), BF16), pltpu.VMEM((t, h), BF16), pltpu.VMEM((t, h), BF16),
         pltpu.VMEM((t, g.nq), BF16), pltpu.VMEM((t, h), BF16),
-        pltpu.SemaphoreType.DMA((1,)),
+        pltpu.SemaphoreType.DMA((2,)),
         # one barrier semaphore per stage with a barrier round (fused attention, Kernel A): see barrier()
         pltpu.SemaphoreType.REGULAR((2,)),
         # o_proj prefetch targets (persistent: the copies run under the attention stages)
@@ -401,9 +449,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((11, d), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, g.e), F32),
         pltpu.VMEM((1, g.is2), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32),
         pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
-        [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)])
+        [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + (
+        [*pre_specs, pltpu.SemaphoreType.DMA((4,))] if pre else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)])
     ka_vmem = 0 if attn else ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0)
-    vmem = max(ka_vmem, fused_parts[0].vmem_limit) + (24 << 20)
+    vmem = max(ka_vmem - pre_bytes, fused_parts[0].vmem_limit) + (24 << 20) + pre_bytes
     extra = {"interpret": True} if interpret else {}
     dbg_shapes = []
     if debug:
