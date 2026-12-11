@@ -22,9 +22,6 @@ producer) and its ``max_num_seqs`` is 1 (:func:`rule`). The worker applies it
 with :func:`configure` when the runner is built:
 
 * the cached forward context (``runner.fast_forward_context``);
-* the guard memo of the direct compiled-call dispatch
-  (``compilation.fast_dispatch``; it only acts when
-  ``tpu_compile.fast_compiled_call`` is on);
 * the AOT guard skip of the MTP draft programs (:func:`maybe_skip_aot_guards`);
 * the KV connector's stats polled every :data:`CONN_STATS_EVERY_ON` steps
   instead of every step;
@@ -60,7 +57,6 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 from vllm_torchtpu import utils
-from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import fast_forward_context, runner_options
 
@@ -108,7 +104,6 @@ def configure(vllm_config: Any) -> None:
     AOT_SKIP_GUARDS = enabled
     CONN_STATS_EVERY = CONN_STATS_EVERY_ON if enabled else 1
     fast_forward_context.set_enabled(enabled)
-    compile_options.set_guard_memo(enabled)
     utils.cache_dp_size(enabled)
     SWITCH_US = options.switch_interval_us
     GC_FREEZE = options.gc_freeze
