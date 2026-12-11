@@ -897,7 +897,6 @@ def test_the_fingerprint_declares_the_tag_table_only_when_grouped():
         page_tokens=PAGE,
         hash_indexer=False,
         indexer_seq_along_lane=True,
-        nope_tokens_per_row=1,
         mla_rope_half_split=False,
         indexer_rope_half_split=False,
         pool_tag_layers=GLM_PP8_TAG_LAYERS,
