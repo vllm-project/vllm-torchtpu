@@ -30,6 +30,10 @@ step by step:
 Only the f32 summation order of ``mean(s^2)`` is free. So the new residual is
 bit-identical to the upstream op, and ``y`` can differ by at most 2 bf16 ulp.
 
+``fused_add_rms_norm_quant`` also writes the per-row fp8 quantization of
+``y``, which the FP8 matmul that reads ``y`` would otherwise compute in two
+more passes over ``y``.
+
 Example for one row with hidden size 4 (the arithmetic only; the kernel needs
 a hidden size that is a multiple of 128), ``eps`` = 1e-6 and a weight of ones:
 ``x`` = [1, 1, 1, 1] and ``residual`` = [1, -1, 3, -3] give ``s`` =
@@ -50,6 +54,8 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
 # Rows per grid step. One [256, 6144] bf16 tile is 3 MiB. This value was tuned
 # on TPU v7x at [4096, 6144] bf16, where 256 rows ran faster than 128.
@@ -325,3 +331,244 @@ def fused_add_rms_norm(
     if has_residual:
         return outs[0], outs[1]
     return outs[0]
+
+
+def _quant_kernel(*refs, eps: float, emit_y: bool):
+    """``_kernel`` plus a per-row quantization of the bf16-rounded ``y``.
+
+    The quantization is ``quantized_matmul.util.quantize_block(y, -1,
+    quant_dtype)``, the function that ``quantize_tensor`` calls, so ``y_q``
+    and the scale are the ones ``quantize_tensor(y)`` computes:
+
+        amax  = max|y|                       (exact, because y is bf16)
+        scale = f32(amax) / q_max;  0 -> 1
+        y_q   = fp8(clip(f32(y) / scale, -q_max, q_max))
+    """
+    # refs: x, residual, weight, then y (only with emit_y), y_q, scale and
+    # the new residual.
+    x_ref, r_ref, w_ref = refs[:3]
+    q_ref, s_ref, ro_ref = refs[-3:]
+    s = x_ref[...].astype(jnp.float32) + r_ref[...].astype(jnp.float32)
+    ro_ref[...] = s.astype(ro_ref.dtype)
+    var = jnp.mean(s * s, axis=-1, keepdims=True)
+    normed = (s * jax.lax.rsqrt(var + eps)).astype(x_ref.dtype)
+    y = (normed.astype(jnp.float32) * w_ref[...].astype(jnp.float32)).astype(
+        x_ref.dtype
+    )
+    if emit_y:
+        refs[3][...] = y
+    y_q, scale = quantize_block(y, -1, q_ref.dtype)
+    s_ref[...] = scale.astype(jnp.float32)
+    q_ref[...] = y_q
+
+
+def _quant_vmem_limit_bytes(
+    block_rows: int, hidden: int, itemsize: int, q_itemsize: int, emit_y: bool
+) -> int:
+    """Returns the VMEM limit of one ``fused_add_rms_norm_quant`` call.
+
+    The count follows ``_vmem_working_set_bytes``: the Pallas pipeline
+    double-buffers each row block, and the body keeps ``_F32_TEMPORARIES``
+    f32 values of the block size live. The row blocks are ``x``, the
+    residual, the new residual, ``y`` when ``emit_y`` is True, and ``y_q``
+    in ``q_itemsize`` bytes. The ``[block_rows, 1]`` scale block and the
+    weight block are small and fall within ``_VMEM_MARGIN_BYTES``, which is
+    added as in ``_vmem_limit_bytes``.
+
+    Example: bf16 input, fp8 ``y_q``, 256 rows, hidden 6144. One bf16 row
+    block is 3 MiB. With ``y``: 4 bf16 blocks double-buffered (24 MiB), the
+    fp8 block double-buffered (3 MiB), 4 f32 temporaries (24 MiB) and the
+    margin (6 MiB) give 57 MiB. Without ``y`` the limit is 51 MiB.
+
+    Args:
+        block_rows: Rows per grid step.
+        hidden: Size of the normalized (last) dimension.
+        itemsize: Bytes per element of ``x``.
+        q_itemsize: Bytes per element of ``y_q``.
+        emit_y: Whether the call also writes ``y``.
+
+    Returns:
+        The limit in bytes.
+    """
+    block = block_rows * hidden
+    row_arrays = 4 if emit_y else 3
+    need = (
+        2 * row_arrays * block * itemsize
+        + 2 * block * q_itemsize
+        + _F32_TEMPORARIES * block * 4
+    )
+    return need + _VMEM_MARGIN_BYTES
+
+
+def supports_quant(
+    num_rows: int,
+    hidden: int,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    emit_y: bool = True,
+    itemsize: int = 2,
+    q_itemsize: int = 1,
+) -> bool:
+    """Returns whether ``fused_add_rms_norm_quant`` accepts the input shape.
+
+    The shape rules are the ones of ``supports()``. The VMEM check compares
+    ``_quant_vmem_limit_bytes`` with ``SUPPORTS_VMEM_BYTES`` and, like
+    ``supports()``, does not read the chip, so callers can run it inside
+    ``torch.compile`` traces.
+
+    Args:
+        num_rows: Number of rows of ``x``.
+        hidden: Size of the normalized (last) dimension.
+        block_rows: Rows per grid step.
+        emit_y: Whether the call also writes ``y``.
+        itemsize: Bytes per element of ``x``, 2 for bf16.
+        q_itemsize: Bytes per element of ``y_q``, 1 for fp8.
+
+    Returns:
+        True when the shape rules hold and the VMEM limit fits in
+        ``SUPPORTS_VMEM_BYTES``. For example, with bf16 and fp8 at 256 rows
+        per block: hidden 6144 is True (57 MiB with ``y``), hidden 7168 is
+        False with ``y`` (65.5 MiB) and True without it (58.5 MiB), and
+        hidden 8192 is False with or without ``y`` (74 or 66 MiB).
+    """
+    if num_rows < block_rows or num_rows % block_rows or hidden % 128:
+        return False
+    if block_rows % 8 and block_rows != num_rows:
+        return False
+    limit = _quant_vmem_limit_bytes(block_rows, hidden, itemsize, q_itemsize, emit_y)
+    return limit <= SUPPORTS_VMEM_BYTES
+
+
+@functools.partial(
+    jax.jit, static_argnames=("eps", "quant_dtype", "emit_y", "block_rows", "interpret")
+)
+def fused_add_rms_norm_quant(
+    x: jax.Array,
+    residual: jax.Array,
+    weight: jax.Array,
+    *,
+    eps: float,
+    quant_dtype=jnp.float8_e4m3fn,
+    emit_y: bool = True,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    interpret: bool = False,
+):
+    """Computes add + RMSNorm and also the per-row quantization of its output.
+
+    An FP8 matmul that reads ``y`` first quantizes it per row, which reads
+    ``y`` twice: once for the row maximum and once for the conversion. This
+    kernel computes the same quantization while the row is still in VMEM.
+
+    Example for one row: if ``y`` = [0.5, -2.0, 1.0] and ``quant_dtype`` is
+    float8_e4m3fn (``q_max`` = 448), then ``scale`` = 2.0 / 448 = 0.0044643
+    and ``y_q`` = [112, -448, 224].
+
+    Args:
+        x: ``[rows, hidden]`` input, for example bf16.
+        residual: ``[rows, hidden]`` residual stream of the same dtype as
+            ``x``.
+        weight: ``[hidden]`` scale of the same dtype as ``x``.
+        eps: Constant added to the mean of the squares before the rsqrt.
+        quant_dtype: Dtype of ``y_q``, a floating dtype such as
+            ``jnp.float8_e4m3fn``.
+        emit_y: Also write ``y``, for callers with a second consumer of it.
+        block_rows: Rows per grid step. ``rows`` must be a multiple of it.
+            A value that is not a multiple of 8 is valid only when it equals
+            ``rows``.
+        interpret: Run the kernel in the Pallas interpreter.
+
+    Returns:
+        ``(y, y_q, scale, new_residual)``. ``y`` and ``new_residual`` are as
+        in ``fused_add_rms_norm``; ``y`` is None when ``emit_y`` is False.
+        ``y_q`` is ``[rows, hidden]`` in ``quant_dtype`` and ``scale`` is
+        ``[rows, 1]`` f32. ``(y_q, scale)`` are bit for bit
+        ``quantize_tensor(y, quant_dtype)``.
+
+    Raises:
+        ValueError: If ``residual`` or ``weight`` does not match the shape
+            and dtype of ``x``, if ``rows`` is not a multiple of
+            ``block_rows``, if ``hidden`` is not a multiple of 128, if
+            ``block_rows`` is not a multiple of 8 and not equal to ``rows``,
+            if ``quant_dtype`` is not a floating dtype, or, when
+            ``interpret`` is False on a TPU host, if the VMEM limit of one
+            grid step (``_quant_vmem_limit_bytes``) is larger than the VMEM
+            of one TensorCore.
+    """
+    _check_operands(x, residual, weight)
+    rows, hidden = x.shape
+    _check_shape(rows, hidden, block_rows)
+    if not jnp.issubdtype(quant_dtype, jnp.floating):
+        raise ValueError(
+            f"{quant_dtype=} is not supported; use a floating fp8 dtype such as "
+            "jnp.float8_e4m3fn"
+        )
+    capacity = None if interpret else _vmem_capacity_bytes()
+    vmem_limit = _quant_vmem_limit_bytes(
+        block_rows, hidden, x.dtype.itemsize, jnp.dtype(quant_dtype).itemsize, emit_y
+    )
+    if capacity is not None and vmem_limit > capacity:
+        raise ValueError(
+            f"{block_rows=} and {hidden=} need about {vmem_limit} bytes of VMEM, "
+            f"more than the {capacity} bytes of one TensorCore; use a smaller "
+            "block_rows"
+        )
+    row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
+    w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
+    s_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
+    out_shape = []
+    out_specs = []
+    if emit_y:
+        out_shape.append(jax.ShapeDtypeStruct((rows, hidden), x.dtype))
+        out_specs.append(row_spec)
+    out_shape += [
+        jax.ShapeDtypeStruct((rows, hidden), quant_dtype),
+        jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        jax.ShapeDtypeStruct((rows, hidden), x.dtype),
+    ]
+    out_specs += [row_spec, s_spec, row_spec]
+    outs = pl.pallas_call(
+        functools.partial(_quant_kernel, eps=eps, emit_y=emit_y),
+        grid=(rows // block_rows,),
+        in_specs=[row_spec, row_spec, w_spec],
+        out_specs=out_specs,
+        out_shape=out_shape,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=vmem_limit,
+        ),
+        name=f"fused_add_rmsnorm_quant_y{int(emit_y)}_b{block_rows}_h{hidden}",
+        interpret=interpret,
+    )(x, residual, weight.reshape(1, hidden))
+    if emit_y:
+        return outs[0], outs[1], outs[2], outs[3]
+    return None, outs[0], outs[1], outs[2]
+
+
+def reference(x, residual, weight, eps):
+    """Computes (fused add +) RMSNorm with plain JAX ops, lowered by XLA.
+
+    The arithmetic is the one of ``fused_add_rms_norm``. On CPU, a test checks
+    it against the bound of the kernel: the new residual is bit-identical to
+    the host oracle of the kernel tests, and ``y`` differs by at most 2 bf16
+    ulp on at most 0.1% of the elements. On TPU, XLA can keep f32 where the
+    kernel rounds to bf16, so ``y`` can differ on more elements. No test
+    checks that case.
+
+    Args:
+        x: ``[rows, hidden]`` input.
+        residual: ``[rows, hidden]`` residual stream, or None.
+        weight: ``[hidden]`` scale.
+        eps: Constant added to the mean of the squares before the rsqrt.
+
+    Returns:
+        ``(y, new_residual)``, or ``y`` alone when ``residual`` is None.
+    """
+    orig = x.dtype
+    s = x.astype(jnp.float32)
+    if residual is not None:
+        s = s + residual.astype(jnp.float32)
+    var = jnp.mean(s * s, axis=-1, keepdims=True)
+    y = (s * jax.lax.rsqrt(var + eps)).astype(weight.dtype) * weight
+    y = y.astype(orig)
+    if residual is None:
+        return y
+    return y, s.astype(orig)
