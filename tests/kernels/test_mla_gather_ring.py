@@ -153,3 +153,96 @@ def test_ring_rejects_ragged_atom_groups():
             atoms_per_batch=16,
             in_buffers=3,
         )
+
+
+def _mark_dead(flat, rng, fraction):
+    """`flat` with a random `fraction` of its 16-slot streams marked dead."""
+    streams = flat.reshape(-1, native_sc_gather.NUM_LANES).copy()
+    dead = rng.random(streams.shape[0]) < fraction
+    streams[dead] = native_sc_gather.DEAD_STREAM
+    return streams.reshape(-1), np.repeat(dead, native_sc_gather.NUM_LANES)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["live", "live_ragged", "two_rounds", "full", "packed_out", "kv_write"],
+)
+def test_skip_dead_matches_ring_on_live_streams(case):
+    """`skip_dead`: every row of a stream not marked dead (within the live bound)
+    is the ring's row, byte for byte, whatever the owner each atom lands on."""
+    _require_tpu()
+    nope, rope, _, rng = _caches(True, seed=11 + len(case))
+    flat = rng.integers(0, PAGES * PAGE_SIZE, COUNT, dtype=np.int32)
+    marked, dead = _mark_dead(flat, rng, 0.4)
+    live = {"live_ragged": 37 * 1024, "two_rounds": COUNT, "full": COUNT}.get(
+        case, LIVE
+    )
+    kw = dict(
+        linear_indices=True,
+        packed_rope=True,
+        packed_out=case == "packed_out",
+        early_dma=case != "full",
+    )
+    if case != "full":
+        kw.update(num_live_indices=jnp.int32(live), live_multiple=1024)
+    if case == "kv_write":
+        t = 96
+        dst = np.unique(flat[:LIVE:300])[:t].astype(np.int32)
+        kw["kv_write"] = native_sc_gather.pack_write_rows(
+            jnp.asarray(np.pad(dst, (0, t - dst.size), constant_values=-1)),
+            jnp.asarray(rng.integers(0, 2**32, (t, 128), dtype=np.uint32)),
+            jnp.asarray(rng.integers(0, 2**32, (t, 16), dtype=np.uint32)),
+        )
+    ref = _gather(nope, rope, flat.reshape(TOKENS, TOPK), 4, **kw)
+    got = _gather(nope, rope, marked.reshape(TOKENS, TOPK), 4, skip_dead=True, **kw)
+    rows = np.flatnonzero(~dead[:live])
+    np.testing.assert_array_equal(np.asarray(got[0])[rows], np.asarray(ref[0])[rows])
+    # A stream's 16 tokens fill 4 rope quads; under packed_out row p of an
+    # atom holds quads p and p + 8 (streams p // 4 and p // 4 + 2).
+    stream_dead = dead[:live:16].reshape(-1, 4)
+    if kw["packed_out"]:
+        p = np.arange(native_sc_gather.PACKED_OUT_ROWS)
+        group_dead = stream_dead[:, p // 4] | stream_dead[:, p // 4 + 2]
+    else:
+        group_dead = np.repeat(stream_dead, 4, axis=1)
+    groups = np.flatnonzero(~group_dead.reshape(-1))
+    np.testing.assert_array_equal(
+        np.asarray(got[1])[groups], np.asarray(ref[1])[groups]
+    )
+    if case == "kv_write":
+        np.testing.assert_array_equal(np.asarray(got[2]), np.asarray(ref[2]))
+        np.testing.assert_array_equal(np.asarray(got[3]), np.asarray(ref[3]))
+
+
+def test_skip_dead_does_not_gather_a_dead_stream():
+    """Positive control: a stream marked dead whose index row is live elsewhere
+    is not gathered (its output rows are not the cache rows)."""
+    _require_tpu()
+    nope, rope, _, rng = _caches(True, seed=29)
+    flat = rng.integers(0, PAGES * PAGE_SIZE, COUNT, dtype=np.int32)
+    marked = flat.copy()
+    victim = 3 * 1024 + 5 * 64  # stream 0 of atom 5 of batch 3: a whole dead atom
+    marked[victim : victim + 64] = native_sc_gather.DEAD_STREAM
+    kw = dict(linear_indices=True, packed_rope=True, early_dma=True)
+    ref = _gather(nope, rope, flat.reshape(TOKENS, TOPK), 4, **kw)
+    got = _gather(nope, rope, marked.reshape(TOKENS, TOPK), 4, skip_dead=True, **kw)
+    flat_nope = native_sc_cache_layout.flatten_nope_rows(nope)
+    rows = np.arange(victim, victim + 64)
+    np.testing.assert_array_equal(np.asarray(ref[0])[rows], flat_nope[flat[rows]])
+    assert not np.array_equal(np.asarray(got[0])[rows], flat_nope[flat[rows]])
+    keep = np.setdiff1d(np.arange(COUNT), rows)
+    np.testing.assert_array_equal(np.asarray(got[0])[keep], np.asarray(ref[0])[keep])
+    del ref, got
+
+
+def test_skip_dead_rejects_the_pipeline():
+    with pytest.raises(ValueError, match="skip_dead needs"):
+        native_sc_gather.dsa_gather_native_sc(
+            jnp.zeros((1024, 128), jnp.uint32),
+            jnp.zeros((256, 128), jnp.uint32),
+            jnp.zeros((TOKENS, TOPK), jnp.int32),
+            out_size=COUNT,
+            atoms_per_batch=16,
+            linear_indices=True,
+            skip_dead=True,
+        )
