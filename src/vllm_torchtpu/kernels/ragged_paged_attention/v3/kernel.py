@@ -2072,6 +2072,10 @@ def ragged_paged_attention(
         q.size * q.dtype.itemsize + kv.size * kv.dtype.itemsize
         <= RPA_SMALL_CALL_MAX_BYTES
     )
+    # A small call's new kv rows (16 KiB at 32 tokens for 1 KV head of 128) stay
+    # in VMEM, where XLA builds them, instead of making a round trip through HBM
+    # before the kernel copies them into its KV buffer.
+    kv_space = pltpu.VMEM if small_call and tpu_version >= 7 else pltpu.HBM
 
     # (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     init_sem_ids = jnp.zeros((3,), jnp.int32)
@@ -2096,7 +2100,7 @@ def ragged_paged_attention(
     ):
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=kv_space),
             pl.BlockSpec(memory_space=pltpu.HBM),
         ]
 
@@ -2261,7 +2265,7 @@ def ragged_paged_attention(
                 return kernel(
                     *scalar_prefetches,
                     pltpu.with_memory_space_constraint(q, pltpu.HBM),
-                    pltpu.with_memory_space_constraint(kv, pltpu.HBM),
+                    pltpu.with_memory_space_constraint(kv, kv_space),
                     pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
                 )
         else:
