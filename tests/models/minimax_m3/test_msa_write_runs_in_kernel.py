@@ -170,3 +170,36 @@ def test_write_fp4_runs_stacked_layer():
                 np.testing.assert_array_equal(g[l].view(np.uint8), r.view(np.uint8))
                 others = [i for i in range(L) if i != l]
                 np.testing.assert_array_equal(g[others].view(np.uint8), orig[others].view(np.uint8))
+
+
+def test_write_runs_stacked_scale_share():
+    """scale_share=2: the SlotValues (scale page) target's stack has one row per 2 layers: layer l writes scale row
+    l // 2 (its values rows), kv / index rows at l; every other row untouched."""
+    rng = np.random.default_rng(13)
+    L = 4
+    layers = []
+    for _ in range(L):
+        caches, (k, v, ik), pages, pos = _case(rng, 1, [8, 8], [3, 120])
+        layers.append(caches)
+    kv, idx = (jnp.stack([c[i] for c in layers]) for i in range(2))
+    sc = jnp.stack([layers[0][2], layers[2][2]])
+    t = pages.shape[0]
+    slots = pos % PAGE
+    rows = jnp.asarray(rng.integers(0, 16, (t, 2 * D)), jnp.uint8)
+    irows = jnp.asarray(rng.integers(0, 16, (t, D)), jnp.uint8)
+    iscale = jnp.asarray(rng.uniform(0.1, 1.0, (t,)), jnp.float32)
+    vals = jnp.asarray(rng.uniform(0.1, 1.0, (t, 2)), jnp.float32)
+
+    def targets(a, b, c, row0=0):
+        return [msa_write.Rows(a, rows, bits=4), msa_write.Rows(b, irows, bits=4, scales=iscale),
+                msa_write.SlotValues(c, vals, row0)]
+
+    for l in range(L):
+        row0 = 2 * (l % 2)
+        ref = msa_write.write_runs(targets(kv[l], idx[l], sc[l // 2], row0), pages, slots, max_runs=8, interpret=True)
+        got = msa_write.write_runs(targets(kv, idx, sc, row0), pages, slots, max_runs=8, interpret=True,
+                                   layer=l, scale_share=2)
+        np.testing.assert_array_equal(np.asarray(got[0])[l].view(np.uint8), np.asarray(ref[0]).view(np.uint8))
+        np.testing.assert_array_equal(np.asarray(got[2])[l // 2].view(np.uint8), np.asarray(ref[2]).view(np.uint8))
+        other = 1 - l // 2
+        np.testing.assert_array_equal(np.asarray(got[2])[other].view(np.uint8), np.asarray(sc)[other].view(np.uint8))

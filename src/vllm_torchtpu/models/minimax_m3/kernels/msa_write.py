@@ -355,6 +355,7 @@ def write_runs(
     interpret: bool = False,
     runs_in_kernel: bool = False,
     layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> list[jax.Array]:
     """Write token ``t``'s rows / values of every target at ``(pages[t],
     slots[t])`` of its cache; returns the caches in `targets` order.
@@ -371,9 +372,11 @@ def write_runs(
     `max_runs` bounds the number of runs (see `max_write_runs`).
     With `layer`, every target's cache is an ``[L, ...]`` layer stack written
     at `layer` in place (the whole stack is the aliased output;
-    `kernels.stacked`).
+    `kernels.stacked`); a SlotValues target's stack (the KV scale pages) is read at
+    row layer // scale_share (one page row per `scale_share` layers).
     """
     stack_caches = [t.cache for t in targets]
+    is_values = [isinstance(t, SlotValues) for t in targets]
     if layer is not None:  # shapes below are a layer's
         targets = [t._replace(cache=stacked_ops.layer_view(t.cache)) for t in targets]
     num_tokens = pages.shape[0]
@@ -478,7 +481,8 @@ def write_runs(
         # refs after the scalar prefetch: inputs, caches in, caches out
         n_in, n_c = len(inputs), len(caches)
         kernel = stacked_ops.layer_kernel(
-            kernel, len(scalars), range(n_in, n_in + 2 * n_c)
+            kernel, len(scalars),
+            [(n_in + k * n_c + i, scale_share if is_values[i] else 1) for k in range(2) for i in range(n_c)],
         )
         scalars += (stacked_ops.layer_index(layer),)
     caches = stack_caches
@@ -595,6 +599,7 @@ def write_fp4_runs(
     interpret: bool = False,
     parts: bool = False,
     layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> list[jax.Array]:
     """`write_runs` of `msa.write_fp4`'s targets (``Rows(kv_cache, K/V
     nibbles)``, ``Rows(index_cache, index nibbles, 4, index scales)``,
@@ -662,7 +667,9 @@ def write_fp4_runs(
     scalars = (num_runs[None], *run_tables)
     if layer is not None:
         # refs after the scalar prefetch: k, v, index_k, caches in, caches out
-        kernel = stacked_ops.layer_kernel(kernel, 5, range(len(inputs), len(inputs) + 6))
+        n_in = len(inputs)
+        kernel = stacked_ops.layer_kernel(
+            kernel, 5, [(n_in + k * 3 + i, scale_share if i == 2 else 1) for k in range(2) for i in range(3)])
         scalars += (stacked_ops.layer_index(layer),)
         first_cache += 1
     caches = stack_caches

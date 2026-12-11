@@ -54,16 +54,18 @@ def layer_kernel(kernel, num_prefetch: int, stacked: Iterable[int]):
     The wrapped kernel takes ``num_prefetch`` scalar-prefetch refs, then the
     int32[1] layer ref, then the kernel's other refs. ``stacked`` indexes the
     refs after the scalar prefetch (inputs, then outputs, then scratch) that
-    carry a leading ``[L]`` dim; the body sees them as ``ref.at[layer]``.
+    carry a leading ``[L]`` dim; the body sees them as ``ref.at[layer]``. An entry
+    ``(i, div)`` reads row ``layer // div`` (a stack shared by `div` layers per
+    row, e.g. the KV scale pages: one page row per `share` layers).
     """
-    stacked = tuple(stacked)
+    stacked = tuple((i, 1) if isinstance(i, int) else tuple(i) for i in stacked)
 
     def wrapped(*refs, **kw):
         pre = refs[:num_prefetch]
         layer = refs[num_prefetch][0]
         rest = list(refs[num_prefetch + 1:])
-        for i in stacked:
-            rest[i] = at_layer(rest[i], layer)
+        for i, div in stacked:
+            rest[i] = at_layer(rest[i], layer if div == 1 else layer // div)
         return kernel(*pre, *rest, **kw)
 
     return wrapped
