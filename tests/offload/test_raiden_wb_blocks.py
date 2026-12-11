@@ -388,7 +388,24 @@ def test_late_store_job_skips_the_fence():
     assert order == [("drain", {7}), ("load", 8)]
 
 
-def _staged_late_step(num_rows, taken=0, store_blocks=(6,)):
+def _staged_late_step(
+    num_rows,
+    taken=0,
+    rescue=False,
+    store_blocks=(6,),
+    rescue_split=False,
+    prefix_hit=False,
+    preempted=False,
+    copies=(),
+):
+    """One staged step with write-back's late store; block 6 is listed as
+    allocated this step. The stand-in base build first runs the connector's
+    real `_update_req_states` (on the real base), as the real base
+    `build_connector_meta` does before it builds the jobs. `prefix_hit`:
+    block 6 keeps the hash recorded at its request's finish (a prefix hit),
+    else it was handed out again. `preempted`: the step preempts a request
+    whose transfer job is the store. `copies`: the step's
+    `kv_cache_block_copies` as (src, dst) pairs."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         OffloadingConnectorMetadata,
     )
@@ -403,11 +420,19 @@ def _staged_late_step(num_rows, taken=0, store_blocks=(6,)):
     s, wb = _late_scheduler(window_blocks=1)
     keys, _ = _held(wb, "r", [5, 6, 7])
     _step(wb)
-    wb.block_pool.blocks[6].reset_hash()  # handed out again
+    s._staged_rescue = rescue
+    if rescue:
+        # As `bind_gpu_block_pool` does with staged_rescue.
+        s._block_pool = wb.block_pool
+        s._finished_block_hashes = {}
+    if prefix_hit:
+        s._finished_block_hashes[6] = wb.block_pool.blocks[6].block_hash
+    else:
+        wb.block_pool.blocks[6].reset_hash()  # handed out again
     mgr = MagicMock()
     mgr.poll_finished_jobs.return_value = []
     _with_manager(s, wb, mgr)
-    s._staged = StagedTransferScheduler(mgr, num_rows, 1)
+    s._staged = StagedTransferScheduler(mgr, num_rows, 1, rescue_split=rescue_split)
     if taken:
         s._staged.rows.take(taken)  # rows busy with other transfers
     blocks = list(store_blocks)
@@ -420,10 +445,17 @@ def _staged_late_step(num_rows, taken=0, store_blocks=(6,)):
         load_jobs={}, store_jobs={7: job}, jobs_to_flush={7}
     )
     s._current_batch_allocated_block_ids = {6}
-    with patch.object(
-        OffloadingConnectorScheduler, "build_connector_meta", lambda self, o: meta
-    ):
-        res = s.build_connector_meta(_output())
+
+    def base_build(self, scheduler_output):
+        self._update_req_states(scheduler_output)
+        return meta
+
+    output = _output(copies=copies)
+    if preempted:
+        output.preempted_req_ids = {"p"}
+        s._req_status["p"] = SimpleNamespace(transfer_jobs={7})
+    with patch.object(OffloadingConnectorScheduler, "build_connector_meta", base_build):
+        res = s.build_connector_meta(output)
     return s, mgr, keys, res
 
 
@@ -448,6 +480,106 @@ def test_late_store_under_staging_without_rows_is_cancelled():
     assert res.staging_urgent_packs == {} and res.staging_packs == {}
     mgr.submit_store_job.assert_not_called()
     mgr.on_store_job_cancelled.assert_called_once_with([keys[1]])
+
+
+def test_staged_rescue_packs_the_reallocated_part_of_a_late_store():
+    """staged_rescue: a late store that does not fit the free rows as a whole
+    still packs its reallocated part before the forward; the part whose block
+    is not reallocated stays queued instead of being cancelled."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=2, taken=1, rescue=True, store_blocks=(6, 7)
+    )
+    ((part_id, (blocks, rows)),) = res.staging_urgent_packs.items()
+    assert blocks == [6] and len(rows) == 1
+    assert part_id in res.fence_job_ids
+    mgr.on_store_job_cancelled.assert_not_called()
+    assert s._staged.stats["store_urgent_no_rows"] == 1
+    assert s._staged.stats["store_kept_queued_parts"] == 1
+    # Without the key the same step cancels the whole job.
+    s, mgr, keys, res = _staged_late_step(num_rows=2, taken=1, store_blocks=(6, 7))
+    assert res.staging_urgent_packs == {}
+    cancelled = [c.args[0] for c in mgr.on_store_job_cancelled.call_args_list]
+    assert sorted(cancelled) == [[keys[1]], [keys[2]]]
+
+
+def test_staged_rescue_keeps_a_prefix_hit_part_queued():
+    """Block 6 is listed as allocated but keeps the hash recorded at its
+    request's finish (a prefix hit, `_really_reused`): no part of the store
+    is reallocated, so nothing packs before the forward and nothing is
+    cancelled."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=2, taken=1, rescue=True, store_blocks=(6, 7), prefix_hit=True
+    )
+    assert res.staging_urgent_packs == {}
+    mgr.on_store_job_cancelled.assert_not_called()
+    assert s._staged.stats["store_kept_queued_parts"] >= 1
+
+
+def test_staged_rescue_split_packs_only_the_reallocated_block():
+    """staged_rescue_split: one free row, a queued part [6, 7] of which only 6
+    is reallocated: 6 packs before the forward, 7 stays queued (without the
+    split the part needs 2 rows and is cancelled)."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=4, taken=3, rescue=True, store_blocks=(6, 7), rescue_split=True
+    )
+    ((part_id, (blocks, rows)),) = res.staging_urgent_packs.items()
+    assert blocks == [6] and len(rows) == 1
+    assert part_id in res.fence_job_ids
+    mgr.on_store_job_cancelled.assert_not_called()
+    assert s._staged.stats["store_split_queued_parts"] == 1
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=4, taken=3, rescue=True, store_blocks=(6, 7)
+    )
+    assert res.staging_urgent_packs == {}
+    mgr.on_store_job_cancelled.assert_called_once_with([keys[1], keys[2]])
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_staged_rescue_cancels_the_queued_parts_of_a_preempted_request(split):
+    """A preempted request's store: the queued part whose block is not fresh
+    this step is cancelled too, as is the fresh one that found no rows."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=2,
+        taken=2,
+        rescue=True,
+        store_blocks=(6, 7),
+        rescue_split=split,
+        preempted=True,
+    )
+    assert res.staging_urgent_packs == {}
+    cancelled = [c.args[0] for c in mgr.on_store_job_cancelled.call_args_list]
+    assert sorted(cancelled) == [[keys[1]], [keys[2]]]
+    assert s._staged.stats["store_kept_queued_parts"] == 0
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_staged_rescue_never_packs_a_block_copy_destination(split):
+    """Block 6 is fresh and this step's copy destination: the runner copies
+    into it before start_load_kv, so the rescue must not pack it."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=4,
+        taken=2,
+        rescue=True,
+        store_blocks=(6, 7),
+        rescue_split=split,
+        copies=[(3, 6)],
+    )
+    assert res.staging_urgent_packs == {}
+    cancelled = [c.args[0] for c in mgr.on_store_job_cancelled.call_args_list]
+    # The split cancels only block 6; without it the whole part [6, 7] goes.
+    assert cancelled == ([[keys[1]]] if split else [[keys[1], keys[2]]])
+
+
+def test_staged_rescue_records_finished_block_hashes():
+    """With staged_rescue the bound pool's hashes are recorded at finish, as
+    with flush_real_reuse (`_really_reused`); no class patch is installed."""
+    get_new_blocks = BlockPool.get_new_blocks
+    s = _write_back_scheduler(granularity="block", window_blocks=1)
+    pool2 = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    s._staged_rescue = True
+    s.bind_gpu_block_pool(pool2)
+    assert s._finished_block_hashes == {}
+    assert BlockPool.get_new_blocks is get_new_blocks
 
 
 def test_worker_start_load_kv_packs_urgent_rows_first():
@@ -567,3 +699,35 @@ def test_connector_forwards_the_block_pool_to_its_scheduler():
     c.connector_scheduler.bind_gpu_block_pool.assert_called_once_with(pool)
     c.connector_scheduler = None
     c.bind_gpu_block_pool(pool)  # worker side: nothing to do
+
+
+def test_staged_rescue_keys_default_off_and_need_staging_rows():
+    from tests.offload.test_raiden_store_offload import (
+        FakeKVCacheStore,
+        _make_scheduler_args,
+        make_manager,
+    )
+    from vllm_torchtpu.offload.raiden_store import HostStoreTuning
+
+    tuning = HostStoreTuning.from_extra_config({})
+    assert not tuning.staged_rescue and not tuning.staged_rescue_split
+    tuning = HostStoreTuning.from_extra_config(
+        {"staged_rescue": "1", "staged_rescue_split": True}
+    )
+    assert tuning.staged_rescue and tuning.staged_rescue_split
+    # Without staging rows the key has nothing to rescue: it raises.
+    spec, vllm_config, kv_cache_config = _make_scheduler_args(
+        make_manager(FakeKVCacheStore())
+    )
+    spec.extra_config = {"staged_rescue": True}
+    with pytest.raises(ValueError, match="staged_rescue needs staging_blocks"):
+        TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+    # With staging rows both keys reach the staged scheduler.
+    spec.staging_blocks = 4
+    spec.bytes_per_block_all_ranks = 2 * 8192
+    spec.world_size = 2
+    for split in (False, True):
+        spec.extra_config = {"staged_rescue": True, "staged_rescue_split": split}
+        s = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+        assert s._staged_rescue is True
+        assert s._staged.rescue_split is split

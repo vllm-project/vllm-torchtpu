@@ -122,6 +122,7 @@ def test_bad_values_raise(extra):
         ({"max_inflight_store_mib": -1}, "max_inflight_store_mib must be >= 0"),
         ({"contiguous_alloc_scan_factor": "-3"}, "contiguous_alloc_scan_factor"),
         ({"lru_refresh": 3}, "lru_refresh must be 0, 1 or 2"),
+        ({"staged_rescue_split": True}, "staged_rescue_split needs staged_rescue"),
         ({"max_inflight_load_runs": 12}, "max_inflight_load_runs needs"),
     ],
 )
@@ -559,6 +560,8 @@ _SERVED = {
     "lru_refresh": 2,
     "touch_on_finish": True,
     "flush_real_reuse": True,
+    "staged_rescue": True,
+    "staged_rescue_split": True,
 }
 
 
