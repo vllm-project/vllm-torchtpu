@@ -20,7 +20,10 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_flags import (
+    ATTN_BATCHED_RPA_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.additional_config_sections import (
     DENSE_SEQUENCE_PARALLEL_KEY,
     MOE_REMOTE_SCATTER_KEY,
@@ -34,7 +37,9 @@ def _config(**additional_config: object) -> VllmConfig:
     return cast("VllmConfig", SimpleNamespace(additional_config=additional_config))
 
 
-@pytest.mark.parametrize("key", [DENSE_SEQUENCE_PARALLEL_KEY, MOE_REMOTE_SCATTER_KEY])
+@pytest.mark.parametrize(
+    "key", [DENSE_SEQUENCE_PARALLEL_KEY, MOE_REMOTE_SCATTER_KEY, ATTN_BATCHED_RPA_KEY]
+)
 @pytest.mark.parametrize(
     "vllm_config",
     [
@@ -50,13 +55,17 @@ def test_additional_config_bool_defaults_false(
     assert additional_config_bool(vllm_config, key) is False
 
 
-@pytest.mark.parametrize("key", [DENSE_SEQUENCE_PARALLEL_KEY, MOE_REMOTE_SCATTER_KEY])
+@pytest.mark.parametrize(
+    "key", [DENSE_SEQUENCE_PARALLEL_KEY, MOE_REMOTE_SCATTER_KEY, ATTN_BATCHED_RPA_KEY]
+)
 @pytest.mark.parametrize("value", [False, True])
 def test_additional_config_bool_accepts_bool(key: str, value: bool) -> None:
     assert additional_config_bool(_config(**{key: value}), key) is value
 
 
-@pytest.mark.parametrize("key", [DENSE_SEQUENCE_PARALLEL_KEY, MOE_REMOTE_SCATTER_KEY])
+@pytest.mark.parametrize(
+    "key", [DENSE_SEQUENCE_PARALLEL_KEY, MOE_REMOTE_SCATTER_KEY, ATTN_BATCHED_RPA_KEY]
+)
 @pytest.mark.parametrize("value", ["true", "false", 1, None])
 def test_additional_config_bool_rejects_non_bool(key: str, value: object) -> None:
     with pytest.raises(ValueError, match=key):

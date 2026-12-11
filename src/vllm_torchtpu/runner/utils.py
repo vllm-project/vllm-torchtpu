@@ -35,6 +35,12 @@ from vllm_torchtpu.additional_config_sections import (
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+    RAIDEN_RL_AUTO_H2D_KEY,
+    RAIDEN_RL_BIND_IP_KEY,
+    RAIDEN_RL_PARALLELISM_KEY,
+    RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+)
 
 logger = init_logger(__name__)
 
@@ -62,10 +68,10 @@ PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
 RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
 
 # Keys that steer profiling, caching, scheduling, telemetry, host CPU pinning,
-# standalone sampling subgraphs, or startup host-side loading and do not
-# directly change the compiled backbone graph (any downstream KV block-count
-# shift is hashed through cache_config.num_gpu_blocks), so
-# `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
+# standalone sampling subgraphs, startup host-side loading, or RL weight-sync
+# runtime options and do not directly change the compiled backbone graph (any
+# downstream KV block-count shift is hashed through cache_config.num_gpu_blocks),
+# so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
@@ -84,6 +90,10 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         # TpuCompilerAdaptor._store_path), not what is compiled.
         TPU_ARTIFACT_STORE_KEY,
         TPU_CPU_PINNING_KEY,
+        RAIDEN_RL_AUTO_H2D_KEY,
+        RAIDEN_RL_PARALLELISM_KEY,
+        RAIDEN_RL_BIND_IP_KEY,
+        RAIDEN_RL_VERIFY_WEIGHTS_KEY,
     }
 )
 
