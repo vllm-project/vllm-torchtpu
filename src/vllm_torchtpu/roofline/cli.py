@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CLI entrypoint for solve, plan, and explain subcommands."""
+"""CLI entrypoint for physics lower bounds, ceiling export, and explain."""
 
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ import json
 import math
 import sys
 from dataclasses import asdict, replace
-from typing import Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 from .chips import (
     CHIPS,
@@ -37,6 +38,7 @@ from .constants import (
     EXPERT_DTYPE_BYTES,
     KV_DTYPE_BYTES,
     MIN_DISAGG_INSTANCES,
+    NO_FEASIBLE_LAYOUT_WARNING,
     STATE_DTYPE_BYTES,
     UNIT_GIGA,
     UNIT_KILO,
@@ -44,7 +46,19 @@ from .constants import (
     UNIT_MICRO,
     WEIGHT_DTYPE_BYTES,
 )
+from .emit import (
+    build_solve_payload,
+    emit_ceiling_rows,
+    format_solve_json,
+    slice_per_concurrency,
+)
+from .families import (
+    attach_reference_report,
+    parse_layout,
+    reference_layout_report,
+)
 from .geometry import (
+    ModelGeometry,
     UnsupportedArchitectureError,
     config_has_routed_experts,
     from_hf_config,
@@ -60,6 +74,8 @@ from .modules import (
     raise_activation_mode,
     required_activation_mode,
 )
+from .occupancy import ExpertActivationModel, parse_activation_spec
+from .report import write_html
 from .serving import ServingRequest, plan
 from .solver import (
     DISAGG_PAIRS_NOT_EVALUATED_CODE,
@@ -72,9 +88,16 @@ from .solver import (
     SolveOptions,
     TrafficScenario,
     build_example_scenario,
+    explain_layout_rejection,
+    resolve_solve_topologies,
     solve_serving_plan,
 )
 from .step import FloorOptions, SpecShape, spec_cycle_floor, step_floor
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from .schema import ReferenceLayoutReport
 
 _DTYPE_BYTES_TOL: float = 1e-12
 
@@ -257,14 +280,42 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         choices=("auto", "mixed", "disagg"),
         help=(
             "Serving evaluation mode: auto evaluates mixed candidates and disagg "
-            "pool tables (pass --pairs to also enumerate paired disagg candidates)."
+            "pool tables; solve requires --pairs for paired disaggregated rows, "
+            "whereas ceiling enables pairs automatically in auto/disagg when "
+            "--max-chips is set."
         ),
     )
     parser.add_argument(
         "--max-chips",
+        "--num-chips",
+        dest="max_chips",
         type=int,
         default=None,
-        help="Total chip budget across all evaluated pool slices or disagg pairs.",
+        help=(
+            "Total chip budget across all evaluated pool slices or disagg pairs "
+            "(--num-chips is an alias)."
+        ),
+    )
+    parser.add_argument(
+        "--prefill-topology",
+        type=str,
+        default=None,
+        help="Pin prefill pool slice topology name (e.g., 2x2x1).",
+    )
+    parser.add_argument(
+        "--decode-topology",
+        type=str,
+        default=None,
+        help="Pin decode pool slice topology name (e.g., 2x2x2).",
+    )
+    parser.add_argument(
+        "--pd",
+        type=str,
+        default=None,
+        help=(
+            "Pin disaggregated prefill:decode instance ratio as PREFILL:DECODE "
+            "(e.g., 1:1)."
+        ),
     )
     parser.add_argument(
         "--max-instances",
@@ -328,7 +379,9 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         "--think-time-s",
         type=float,
         default=None,
-        help="Closed-loop client think pause between turns in seconds (>= 0.0).",
+        help=(
+            "Optional closed-loop client think pause between turns in seconds (>= 0.0)."
+        ),
     )
     parser.add_argument(
         "--max-num-batched-tokens",
@@ -367,6 +420,17 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--collective-latency-us",
+        type=float,
+        default=0.0,
+        help="Optional per-collective dispatch latency calibration in microseconds.",
+    )
+    parser.add_argument(
+        "--moe-activation",
+        default="bernoulli",
+        help="MoE expert activation regime: bernoulli, pigeonhole, or hull:<path>.",
+    )
+    parser.add_argument(
         "--sort-by",
         default="throughput",
         choices=("throughput", "interactivity"),
@@ -382,8 +446,9 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Keep at most top-K ranked candidates per concurrency (frontier "
-            "preserves the full Pareto set)."
+            "Keep at most top-K ranked rows per concurrency (tables, ceiling, "
+            "concurrency_top_k) and at most top-K global top_layouts in top_k "
+            "(frontier preserves the full Pareto set)."
         ),
     )
     parser.add_argument(
@@ -394,33 +459,74 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build argument parser for solve, plan, and explain subcommands."""
-    parser = argparse.ArgumentParser(prog="python -m vllm_torchtpu.roofline")
+    """Build argument parser for physics bounds, ceiling export, and explain."""
+    parser = argparse.ArgumentParser(
+        prog="python -m vllm_torchtpu.roofline",
+        description=(
+            "Compute physical lower bounds and uncalibrated serial-phase "
+            "layout rankings across TPU parallel configurations."
+        ),
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     solve_parser = sub.add_parser(
         "solve",
-        help="Solve hardware-legal mixed and disagg layouts against SLOs.",
+        help=(
+            "Prune with physical HBM bounds and order all physically legal "
+            "layouts against SLOs."
+        ),
         description=(
-            "TPU theoretical serving-bound solver. Evaluates all hardware-legal "
-            "parallel layouts using full per-core HBM (--hbm-reserve-gb 0.0 default), "
-            "unpadded KV cache capacity fit, 1 recurrent state slot per sequence, "
-            "and TPU serving-bound cache precision defaults (FP8 KV on FP8-capable "
-            "chips and BF16 GDN recurrent state, overridable via --kv-dtype and "
-            "--state-dtype; text output prints explicit # HF config diffs)."
+            "Prune parallel layouts via physical HBM bounds and order all "
+            "uncalibrated serial-phase candidates against traffic SLOs under TPU "
+            "theoretical serving bounds: full per-core HBM (--hbm-reserve-gb 0.0 "
+            "default), unpadded KV cache capacity fit, 1 recurrent state slot "
+            "per sequence, and TPU serving-bound cache precision defaults "
+            "(FP8 KV on FP8-capable chips and BF16 GDN recurrent state, "
+            "overridable via --kv-dtype and --state-dtype; text output prints "
+            "explicit # HF config diffs)."
         ),
     )
     _add_scenario_args(solve_parser)
+    solve_parser.add_argument(
+        "--html",
+        type=Path,
+        default=None,
+        help="Write an offline HTML report to PATH.",
+    )
+    solve_parser.add_argument(
+        "--reference-layout",
+        default=None,
+        help=(
+            "Compare a reference layout (e.g. 'TP8 x EP8' or "
+            "'P: PP4 / D: TP8') against solver candidates."
+        ),
+    )
 
-    plan_parser = sub.add_parser(
-        "plan",
-        help="Evaluate step floors across concurrencies for one parallel layout.",
+    ceiling_parser = sub.add_parser(
+        "ceiling",
+        help="Export uncalibrated physics candidate ceiling rows from solve.",
         description=(
-            "Evaluate hard physical step floors and uncalibrated serial-phase "
-            "decode estimates for one parallel layout under TPU theoretical "
+            "Export uncalibrated serial-phase physics candidate rows along the "
+            "estimated throughput-interactivity envelope under TPU theoretical "
             "serving bounds (FP8 KV on FP8-capable chips and BF16 GDN recurrent "
             "state, overridable via --kv-dtype and --state-dtype; HF config "
             "diffs print to stderr)."
+        ),
+    )
+    _add_scenario_args(ceiling_parser)
+
+    plan_parser = sub.add_parser(
+        "plan",
+        help=(
+            "Compute hard physical step floors and uncalibrated serial "
+            "decode estimates."
+        ),
+        description=(
+            "Compute per-concurrency hard physical step floors and "
+            "uncalibrated serial-phase decode estimates for one parallel layout "
+            "under TPU theoretical serving bounds (FP8 KV on FP8-capable chips "
+            "and BF16 GDN recurrent state, overridable via --kv-dtype and "
+            "--state-dtype; HF config diffs print to stderr)."
         ),
     )
     _add_common_args(plan_parser)
@@ -444,12 +550,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     explain_parser = sub.add_parser(
         "explain",
-        help="Emit per-module HBM, compute, and collective costs for one step.",
+        help=(
+            "Break down per-module physical HBM, FLOP, and ICI volumes for one step."
+        ),
         description=(
-            "Emit per-module physical HBM, compute, and collective costs for "
-            "one step under TPU theoretical serving bounds (FP8 KV on "
-            "FP8-capable chips and BF16 GDN recurrent state, overridable via "
-            "--kv-dtype and --state-dtype; HF config diffs print to stderr)."
+            "Report per-module physical HBM, FLOP, and ICI collective "
+            "volumes for one decode or speculative cycle step under TPU "
+            "theoretical serving bounds (FP8 KV on FP8-capable chips and "
+            "BF16 GDN recurrent state, overridable via --kv-dtype and "
+            "--state-dtype; HF config diffs print to stderr)."
         ),
     )
     _add_common_args(explain_parser)
@@ -496,8 +605,8 @@ def _require_positive_int(name: str, value: int | None) -> None:
 
 
 def _parse_concurrencies(raw: str) -> tuple[int, ...]:
-    """Parse a non-empty comma-separated list of positive concurrency ints."""
-    values = tuple(int(item) for item in raw.split(",") if item.strip())
+    """Parse a non-empty comma-separated list of positive unique concurrency ints."""
+    values = tuple(dict.fromkeys(int(item) for item in raw.split(",") if item.strip()))
     if not values or any(val < 1 for val in values):
         msg = f"--concurrency must contain positive integers (>= 1), got {raw!r}"
         raise ValueError(msg)
@@ -539,12 +648,10 @@ def _resolve_scenario(
         or args.osl is None
         or args.prefix_hit_rate is None
         or args.accept_len is None
-        or args.think_time_s is None
     ):
         parser.error(
             "Either --example-scenario or all of --isl, --osl, "
-            "--prefix-hit-rate, --accept-len, and --think-time-s "
-            "are required."
+            "--prefix-hit-rate, and --accept-len are required."
         )
     return TrafficScenario(
         name="custom",
@@ -579,6 +686,12 @@ def _format_pool_axes(pool: PoolMeshPlan) -> str:
             kv_split=pool.kv_split,
         )
     )
+
+
+def _write_warnings(warnings: Sequence[str]) -> None:
+    """Write formatted warning lines to stderr."""
+    for warning in warnings:
+        sys.stderr.write(f"WARNING: {warning}\n")
 
 
 def _format_hf_config_diffs(dtypes: Dtypes) -> str:
@@ -653,13 +766,73 @@ def _format_solve_settings(serving_plan: ServingPlan) -> str:
     return "".join(lines)
 
 
+def _dispatch_ceiling(
+    args: argparse.Namespace,
+    serving_plan: ServingPlan,
+    *,
+    dtypes: Dtypes | None = None,
+) -> int:
+    """Write uncalibrated candidate ceiling rows as JSON array or JSON lines."""
+    ceiling_rows = emit_ceiling_rows(serving_plan, top_k=args.top_k)
+    if dtypes is not None and dtypes.hf_config_diffs:
+        sys.stderr.write(_format_hf_config_diffs(dtypes))
+    if serving_plan.warnings:
+        _write_warnings(serving_plan.warnings)
+    if not ceiling_rows:
+        if not serving_plan.warnings:
+            _write_warnings((NO_FEASIBLE_LAYOUT_WARNING,))
+        if args.json:
+            sys.stdout.write("[]\n")
+        return 1
+    if args.json:
+        sys.stdout.write(json.dumps(ceiling_rows, allow_nan=False) + "\n")
+        return 0
+    for ceiling_row in ceiling_rows:
+        sys.stdout.write(json.dumps(ceiling_row, allow_nan=False) + "\n")
+    return 0
+
+
+def _parse_pd_ratio(
+    raw_pd: str | None,
+    parser: argparse.ArgumentParser,
+) -> tuple[int, int] | None:
+    """Parse optional --pd PREFILL:DECODE string into positive integer pair."""
+    if raw_pd is None:
+        return None
+    parts = raw_pd.split(":")
+    expected_parts = 2
+    if len(parts) != expected_parts:
+        parser.error(f"--pd must be PREFILL:DECODE, got {raw_pd!r}")
+    try:
+        prefill_instances, decode_instances = int(parts[0]), int(parts[1])
+    except ValueError:
+        parser.error(f"--pd must contain integer counts, got {raw_pd!r}")
+    if prefill_instances < 1 or decode_instances < 1:
+        parser.error(f"--pd counts must be >= 1, got {raw_pd!r}")
+    return (prefill_instances, decode_instances)
+
+
+def _parse_cli_activation(
+    spec: str,
+    parser: argparse.ArgumentParser,
+    geometry: ModelGeometry,
+) -> ExpertActivationModel:
+    """Parse --moe-activation CLI spec, reporting usage errors via parser."""
+    try:
+        return parse_activation_spec(spec, geometry)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
 def _write_solve_text_output(
     serving_plan: ServingPlan,
     dtypes: Dtypes | None = None,
+    ref_report: ReferenceLayoutReport | None = None,
+    *,
+    top_k: int | None = None,
 ) -> int:
     """Write solve warnings to stderr and formatted table rows to stdout."""
-    for warning in serving_plan.warnings:
-        sys.stderr.write(f"WARNING: {warning}\n")
+    _write_warnings(serving_plan.warnings)
     if dtypes is not None:
         sys.stdout.write(
             f"# Dtypes: w_dense={dtypes.w_dense_dtype} ({dtypes.w_dense_source}), "
@@ -670,13 +843,25 @@ def _write_solve_text_output(
         if dtypes.hf_config_diffs:
             sys.stdout.write(_format_hf_config_diffs(dtypes))
     sys.stdout.write(_format_solve_settings(serving_plan))
-    if serving_plan.candidates:
+    if serving_plan.ruled_out_candidates:
+        ruled_concs = ",".join(
+            str(conc)
+            for conc in sorted(
+                {pt.concurrency for pt in serving_plan.ruled_out_candidates}
+            )
+        )
+        sys.stdout.write(
+            f"# Ruled out by SLO: {len(serving_plan.ruled_out_candidates)} "
+            f"candidate(s) (concurrencies: {ruled_concs})\n"
+        )
+    visible_candidates = slice_per_concurrency(serving_plan.candidates, top_k)
+    if visible_candidates:
         sys.stdout.write(
             f"{'mode':<7}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pools':<32}  "
             f"{'est_int_tok_s':>13}  {'out_tok_chip':>12}  {'out_tok_slice':>13}  "
             f"{'est_qps':>9}  {'est_ttft_ms':>11}  {'est_tpot_ms':>11}\n"
         )
-        for point in serving_plan.candidates:
+        for point in visible_candidates:
             pools = _format_pool_label(point)
             mark = "*" if point.is_pareto else ""
             sys.stdout.write(
@@ -687,9 +872,7 @@ def _write_solve_text_output(
                 f"{point.request_rate_qps:>9.3f}  "
                 f"{point.est_ttft_ms:>11.1f}  {point.est_tpot_ms:>11.2f}\n"
             )
-    has_paired = any(
-        point.prefill_pool is not None for point in serving_plan.candidates
-    )
+    has_paired = any(point.prefill_pool is not None for point in visible_candidates)
     pool_rows = len(serving_plan.prefill_pools) + len(serving_plan.decode_pools)
     if pool_rows and has_paired:
         sys.stdout.write(
@@ -697,14 +880,16 @@ def _write_solve_text_output(
             "shown; pass --json for the pool tables.\n"
         )
     if pool_rows and not has_paired:
-        if serving_plan.candidates:
+        if visible_candidates:
             sys.stdout.write("\n")
         sys.stdout.write(
             f"{'role':<8}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pool':<28}  "
             f"{'out_tok_chip':>12}  {'out_tok_slice':>13}  {'qps_inst':>9}  "
             f"{'ttft_ms':>10}  {'tpot_ms':>10}\n"
         )
-        for record in (*serving_plan.prefill_pools, *serving_plan.decode_pools):
+        visible_prefill = slice_per_concurrency(serving_plan.prefill_pools, top_k)
+        visible_decode = slice_per_concurrency(serving_plan.decode_pools, top_k)
+        for record in (*visible_prefill, *visible_decode):
             mark = "*" if record.is_pareto else ""
             pool_lbl = f"{record.pool.topology}({_format_pool_axes(record.pool)})"
             ttft_text = (
@@ -725,6 +910,7 @@ def _write_solve_text_output(
                 f"{record.request_rate_per_instance:>9.3f}  "
                 f"{ttft_text}  {tpot_text}\n"
             )
+    _write_reference_summary(ref_report)
     return 0
 
 
@@ -735,30 +921,41 @@ def _dispatch_solve(
     *,
     model_ref: str | None = None,
 ) -> int:
-    """Execute the solve subcommand and write JSON or table output."""
+    """Execute the solve or ceiling subcommand and write JSON or table output."""
     if args.max_num_batched_tokens is not None and args.mode == "disagg":
         parser.error(
             "--max-num-batched-tokens only bounds mixed-mode chunked prefill; "
             "disagg prefill sizes pipeline chunks automatically."
         )
     scenario = _resolve_scenario(args, parser)
+    pd_ratio = _parse_pd_ratio(args.pd, parser)
+    has_pins = bool(args.prefill_topology and args.decode_topology and pd_ratio)
     if not (
         args.max_chips is not None
-        or (args.mode == "disagg" and args.pairs and args.max_instances is not None)
+        or has_pins
+        or (
+            args.mode == "disagg"
+            and (args.pairs or args.cmd == "ceiling")
+            and args.max_instances is not None
+        )
     ):
         parser.error(
-            "--max-chips is required unless running --mode disagg --pairs "
-            "with --max-instances."
+            "--max-chips or complete pins (--prefill-topology, "
+            "--decode-topology, --pd) is required unless running "
+            "--mode disagg --pairs with --max-instances."
         )
     _require_positive_int("--max-chips", args.max_chips)
     _require_positive_int("--max-instances", args.max_instances)
     if args.pairs and args.mode == "mixed":
         parser.error("--pairs needs --mode auto or --mode disagg.")
-    if args.max_instances is not None and not args.pairs:
+    include_pairs = bool(args.pairs) or (
+        args.cmd == "ceiling" and args.mode in ("auto", "disagg")
+    )
+    if args.max_instances is not None and not include_pairs:
         parser.error("--max-instances only bounds pair search; pass --pairs.")
     if args.max_instances is not None and args.max_instances < MIN_DISAGG_INSTANCES:
         parser.error(
-            f"--max-instances must be >= {MIN_DISAGG_INSTANCES} with --pairs "
+            f"--max-instances must be >= {MIN_DISAGG_INSTANCES} with pairs "
             "(one prefill and one decode instance)."
         )
     _require_positive_int("--top-k", args.top_k)
@@ -766,27 +963,118 @@ def _dispatch_solve(
     chip, custom_topos = _resolve_chip_and_topos(args)
     chip = _apply_chip_overrides(chip, args)
     resolved_dtypes = resolve_dtypes_from_args(args, config, chip=chip)
+    if args.cmd == "solve" and args.reference_layout is not None:
+        try:
+            parse_layout(args.reference_layout)
+        except ValueError as err:
+            parser.error(f"invalid --reference-layout: {err}")
+    geometry = from_hf_config(config, model_ref=model_ref)
+    _require_non_negative_finite("--collective-latency-us", args.collective_latency_us)
+    activation_model = _parse_cli_activation(args.moe_activation, parser, geometry)
+    solve_opts = SolveOptions(
+        mode=args.mode,
+        max_chips=args.max_chips,
+        max_instances=args.max_instances,
+        hbm_reserve_gb=args.hbm_reserve_gb,
+        collective_latency_s=args.collective_latency_us * UNIT_MICRO,
+        activation_model=activation_model,
+        topologies=tuple(custom_topos.values()) if custom_topos else None,
+        sort_by=args.sort_by,
+        include_pairs=include_pairs,
+        prefill_topology=args.prefill_topology,
+        decode_topology=args.decode_topology,
+        pd_ratio=pd_ratio,
+        hbm_utilization=args.hbm_utilization,
+    )
     serving_plan = solve_serving_plan(
-        from_hf_config(config, model_ref=model_ref),
+        geometry,
         resolved_dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode=args.mode,
-            max_chips=args.max_chips,
-            max_instances=args.max_instances,
-            hbm_reserve_gb=args.hbm_reserve_gb,
-            topologies=tuple(custom_topos.values()) if custom_topos else None,
-            sort_by=args.sort_by,
-            include_pairs=args.pairs,
-            top_k=args.top_k,
-            hbm_utilization=args.hbm_utilization,
-        ),
+        solve_opts,
     )
-    if args.json:
-        sys.stdout.write(json.dumps(asdict(serving_plan), allow_nan=False) + "\n")
+    if args.cmd == "ceiling":
+        return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
+    model_source = args.model if args.model is not None else (model_ref or args.config)
+    ref_report = _build_reference_report_for_cli(
+        args.reference_layout, geometry, serving_plan, chip, solve_opts
+    )
+    payload = (
+        build_solve_payload(
+            serving_plan,
+            chip=chip,
+            dtypes=resolved_dtypes,
+            model=model_source,
+            top_k=args.top_k,
+            topologies=custom_topos,
+        )
+        if (args.html is not None or args.json)
+        else None
+    )
+    if payload is not None and ref_report is not None:
+        payload = attach_reference_report(payload, ref_report)
+    if args.html is not None and payload is not None:
+        write_html(payload, args.html)
+    if args.json and payload is not None:
+        sys.stdout.write(format_solve_json(payload) + "\n")
         return 0
-    return _write_solve_text_output(serving_plan, dtypes=resolved_dtypes)
+    return _write_solve_text_output(
+        serving_plan,
+        dtypes=resolved_dtypes,
+        ref_report=ref_report,
+        top_k=args.top_k,
+    )
+
+
+def _build_reference_report_for_cli(
+    ref_layout: str | None,
+    geometry: ModelGeometry,
+    serving_plan: ServingPlan,
+    chip: ChipSpec,
+    solve_opts: SolveOptions,
+) -> ReferenceLayoutReport | None:
+    """Build optional reference-layout diagnostic report for solve CLI."""
+    if ref_layout is None:
+        return None
+    resolved_ref = parse_layout(ref_layout)
+    ref_opts = (
+        replace(solve_opts, max_chips=serving_plan.budget)
+        if solve_opts.max_chips is None and serving_plan.budget > 0
+        else solve_opts
+    )
+    topos = resolve_solve_topologies(ref_opts, chip=chip)
+    rejected_by = explain_layout_rejection(geometry, resolved_ref, topos, solve_opts)
+    return reference_layout_report(
+        serving_plan,
+        ref_layout,
+        rejected_by,
+    )
+
+
+def _write_reference_summary(ref_report: ReferenceLayoutReport | None) -> None:
+    """Write reference-layout summary line to stdout in text mode."""
+    if ref_report is None:
+        return
+    if bool(ref_report.get("ruled_out")):
+        sys.stdout.write(
+            f"reference {ref_report['layout']}: enumerated, ruled out by SLO\n"
+        )
+        return
+    if ref_report["found"]:
+        concurrency = ref_report["concurrency"]
+        concurrency_part = f"c={concurrency}, " if concurrency is not None else ""
+        sys.stdout.write(
+            f"reference {ref_report['layout']}: "
+            f"{concurrency_part}"
+            f"tpot_bound_rank={ref_report['rank_by_tpot_bound']}/"
+            f"{ref_report['candidates']}, "
+            f"tput_rank={ref_report['rank_by_estimated_throughput']}/"
+            f"{ref_report['candidates']}\n"
+        )
+        return
+    sys.stdout.write(
+        f"reference {ref_report['layout']}: not found ({ref_report['rejected_by']})\n"
+    )
 
 
 def _apply_chip_overrides(chip: ChipSpec, args: argparse.Namespace) -> ChipSpec:
@@ -1098,7 +1386,12 @@ def resolve_dtypes_from_args(
         dtypes.w_aux,
     ):
         aux_bytes = WEIGHT_DTYPE_BYTES[args.aux_dtype]
-        dtypes = replace(dtypes, w_aux=aux_bytes, w_aux_dtype=args.aux_dtype)
+        dtypes = replace(
+            dtypes,
+            w_aux=aux_bytes,
+            w_aux_source="flag",
+            w_aux_dtype=args.aux_dtype,
+        )
         if _update_cli_diff_for_role(
             diffs,
             "w_aux_dtype",
@@ -1297,7 +1590,7 @@ def _dispatch_explain(
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Run the roofline CLI subcommand."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -1309,7 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
         overrides = _parse_hf_overrides(args.hf_overrides)
         config, identity = load_hf_config_with_identity(src, hf_overrides=overrides)
         model_ref = identity.hf_repo
-        if args.cmd == "solve":
+        if args.cmd in ("solve", "ceiling"):
             return _dispatch_solve(args, parser, config, model_ref=model_ref)
         if args.cmd == "plan":
             return _dispatch_plan(args, parser, config, model_ref=model_ref)
