@@ -25,6 +25,9 @@ CASES = {
     # misaligned against their contexts, crossing pages, plus decode rows.
     "prefill_mixed": ([250, 4, 4, 126], [3, 509, 0, 1001]),
     "prefill_aligned": ([256, 128], [0, 512]),
+    # Above 8192 tokens the run writer passes the half mask as one word a
+    # writer: misaligned requests, each filling its four pages.
+    "prefill_over_8192": ([2040, 2040, 2040, 2040, 416], [3, 5, 0, 7, 1]),
 }
 
 
