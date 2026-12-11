@@ -92,6 +92,20 @@ def stats() -> dict[str, Any]:
 # ------------------------------------------------------------------ restack
 _PUT_OP = None
 _INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+_RETYPE = tuple(getattr(torch, n) for n in ("float4_e2m1fn_x2", "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu")
+                if hasattr(torch, n))
+
+
+def _retype(base: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``base`` (an integer buffer) as ``dtype`` without a copy and without a view chain (``_base`` None): a new
+    tensor over the same storage, so graph inputs see one plain tensor."""
+    try:
+        t = torch.empty((0,), dtype=dtype, device=base.device)
+        t.set_(base.untyped_storage(), 0, base.shape, base.stride())
+        return t
+    except (RuntimeError, TypeError) as e:
+        logger.warning("[mkb-layout] retype via set_ refused (%s): a dtype view", e)
+        return base.view(dtype)
 _PUT_COMPILED = None
 
 
@@ -131,8 +145,8 @@ def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
     # A bitwise copy through a same-width integer view: torch_tpu maps packed sub-byte dtypes (float4_e2m1fn_x2,
     # one byte = 2 values) to JAX's unpacked float4 (2x the elements), so the put's output would not fit the
     # stack's storage (IndexError in copy_ at arm on TPU).
-    iv = _INT_VIEW[stack_.element_size()]
-    _PUT_COMPILED(stack_.view(iv), piece.view(iv), idx)
+    # the stack is a plain (integer) buffer here: written in place, never through a view (see restack)
+    _PUT_COMPILED(stack_, piece.view(stack_.dtype) if piece.dtype != stack_.dtype else piece, idx)
     return stack_
 
 
@@ -192,7 +206,11 @@ def restack(
     if put is None:
         put = _tpu_put if dev.type == "tpu" else _cpu_put
     t0 = time.monotonic()
-    out = torch.empty((len(holders),) + shape, dtype=dt, device=dev)
+    # Packed / fp8 dtypes are stacked into a same-width integer buffer, retyped once at the end (_retype):
+    # torch_tpu maps float4_e2m1fn_x2 to 2x JAX elements, and a typed stack written through an integer view
+    # makes the compiled write-back copy the whole stack (as_strided_inverse, 18 GiB temp on the EP w13 stack).
+    base_dt = _INT_VIEW[first.element_size()] if (put is _tpu_put and dt in _RETYPE) else dt
+    out = torch.empty((len(holders),) + shape, dtype=base_dt, device=dev)
     del first
     for r, (m, a) in enumerate(holders):
         out = put(out, getattr(m, a), r)
@@ -210,6 +228,8 @@ def restack(
             # next one: the transient never holds two pending originals.
             _release_device_memory(dev, out)
     _release_device_memory(dev)
+    if out.dtype != dt:
+        out = _retype(out, dt)
     secs = time.monotonic() - t0
     _STACKS[group] = out
     nbytes = out.numel() * out.element_size()
