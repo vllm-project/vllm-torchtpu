@@ -625,10 +625,12 @@ def _size_copy_slots(manager, prefix: str) -> None:
             f"has {manager.ep_size} x {manager.global_num_experts}"
         )
     held = ranks[manager.ep_rank]
+    # Without vLLM's map there is no device to take: the default one, which
+    # vLLM computes its maps under, as `apply` falls back to.
     device = (
         manager._expert_map.device
         if manager._expert_map is not None
-        else torch.device("cpu")
+        else torch.get_default_device()
     )
     # Built on the host, as `apply` builds its map: vLLM computes the maps
     # under the model's device, where the scatter would run on the chip.
