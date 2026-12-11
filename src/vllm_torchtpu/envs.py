@@ -1332,7 +1332,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Data-parallel front end: send a request to the least loaded engine that
     # took its longest remembered prompt prefix (core/dp_prefix_affinity.py),
     # so that engine's prefix cache serves it, unless that engine is more than
-    # LOAD_MARGIN requests busier than the least loaded one.
+    # LOAD_MARGIN requests busier than the least loaded one and, with
+    # VLLM_TPU_DP_PROMPT_BACKLOG, its prompt backlog over the least backlogged
+    # engine's is larger than the prefix it holds.
     "VLLM_TPU_DP_PREFIX_AFFINITY": env_bool(
         "VLLM_TPU_DP_PREFIX_AFFINITY", default=False
     ),

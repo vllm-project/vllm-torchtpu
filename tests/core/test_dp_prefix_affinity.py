@@ -220,6 +220,54 @@ def test_prefix_choice_falls_back_to_the_backlog_choice(monkeypatch):
     assert client.get_core_engine_for_request(request("d", other_prompt + [7])) == moved
 
 
+def test_busy_holder_keeps_a_prefix_worth_more_than_its_backlog(monkeypatch):
+    """With the backlog switch on, a holder over the load margin keeps the
+    request while its pending prompt tokens exceed the least backlogged
+    engine's by no more than the prefix it holds."""
+    stock = DPLBAsyncMPClient.get_core_engine_for_request
+    monkeypatch.setattr(
+        DPLBAsyncMPClient,
+        "lb_engines",
+        property(backlog._get_lb_engines, backlog._set_lb_engines),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        DPLBAsyncMPClient,
+        "get_core_engine_for_request",
+        affinity.make_router(
+            backlog.make_router(stock, margin=1.0), CHUNK, load_margin=2, capacity=4096
+        ),
+    )
+    client = Client()
+    prompt = list(range(4 * CHUNK))
+    first = client.get_core_engine_for_request(request("a", prompt))
+    owner = client.core_engines.index(first)
+    client.finish("a")
+
+    def rows(owner_pending: int) -> list[list[float]]:
+        return [
+            [0, 5, float(owner_pending)] if idx == owner else [0, 0, 0.0]
+            for idx in range(ENGINES)
+        ]
+
+    client.lb_engines = rows(len(prompt))
+    assert client.get_core_engine_for_request(request("b", prompt + [7])) == first
+    # Its local backlog estimate grows by what the holder computes: one token.
+    assert backlog.pending_prompt_tokens(client)[owner] == len(prompt) + 1
+    client.finish("b")
+    client.lb_engines = rows(len(prompt) + 1)
+    assert client.get_core_engine_for_request(request("c", prompt + [8])) != first
+
+
+def test_busy_holder_without_the_backlog_switch_loses_the_prefix(routed):
+    client = Client()
+    prompt = list(range(64 * CHUNK))
+    first = client.get_core_engine_for_request(request("a", prompt))
+    client.finish("a")
+    client.lb_engines[client.core_engines.index(first)] = [0, 3, 0.0]
+    assert client.get_core_engine_for_request(request("b", prompt + [7])) != first
+
+
 def test_prefix_every_engine_holds_leaves_the_backlog_choice(monkeypatch):
     """A prefix all engines hold favors none, so the backlog choice decides."""
     stock = DPLBAsyncMPClient.get_core_engine_for_request
@@ -255,7 +303,7 @@ def test_table_is_bounded():
     table = affinity.PrefixTable(capacity=10)
     for i in range(30):
         table.remember([i], i % ENGINES)
-    assert len(table.engines) == 10 and table.deepest([29]) == {29 % ENGINES}
+    assert len(table.engines) == 10 and table.deepest([29]) == (1, {29 % ENGINES})
     assert table.deepest([0]) is None
 
 

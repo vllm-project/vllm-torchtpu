@@ -33,7 +33,13 @@ prefix-cache hit.
 
 With VLLM_TPU_DP_PROMPT_BACKLOG=1 as well, the stock choice is the backlog one
 (core/dp_prompt_backlog.py): it is installed first and this choice wraps it,
-so the table records the engine a request finally went to.
+so the table records the engine a request finally went to. The front end then
+also knows each engine's pending prompt tokens, and a holder over the load
+margin still keeps the request while its pending prompt tokens exceed the
+least backlogged engine's by no more than the prefix it holds: anywhere else
+the request computes that prefix again, which is more prompt work than it
+waits for on the holder. A request count is a poor measure of that wait: a
+decoding request barely slows a step.
 
 Run with one API server process (--api-server-count 1): each API server
 process has its own client and table, and the stock front end spreads a
@@ -43,6 +49,7 @@ conversation's turns over all of them.
 from collections import OrderedDict
 from collections.abc import Sequence
 
+from vllm_torchtpu.core.dp_prompt_backlog import pending_prompt_tokens
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -67,12 +74,13 @@ class PrefixTable:
         self.capacity = capacity
         self.engines: OrderedDict[int, set[int]] = OrderedDict()
 
-    def deepest(self, hashes: list[int]) -> set[int] | None:
-        """The engine indices of the deepest remembered boundary, or None."""
-        for h in reversed(hashes):
-            engines = self.engines.get(h)
+    def deepest(self, hashes: list[int]) -> tuple[int, set[int]] | None:
+        """(how many boundaries deep, the engine indices) of the deepest
+        remembered boundary, or None."""
+        for depth in range(len(hashes), 0, -1):
+            engines = self.engines.get(hashes[depth - 1])
             if engines:
-                return engines
+                return depth, engines
         return None
 
     def remember(self, hashes: list[int], engine: int) -> None:
@@ -117,10 +125,18 @@ def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
         hashes = boundary_hashes(token_ids, chunk_tokens)
         match = table.deepest(hashes)
         chosen_index = None
-        if match is not None and len(match) < len(self.core_engines):
+        pending = None
+        held_tokens = 0
+        if match is not None and len(match[1]) < len(self.core_engines):
+            depth, holders = match
+            held_tokens = depth * chunk_tokens
             scores = load_scores(self)
-            engine_index = min(match, key=scores.__getitem__)
-            if scores[engine_index] - min(scores) <= load_margin:
+            engine_index = min(holders, key=scores.__getitem__)
+            pending = pending_prompt_tokens(self)
+            if scores[engine_index] - min(scores) <= load_margin or (
+                pending is not None
+                and pending[engine_index] - min(pending) <= held_tokens
+            ):
                 chosen_index = engine_index
 
         if chosen_index is None:
@@ -131,6 +147,9 @@ def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
             self.lb_engines[chosen_index][0] += self.client_count
             self.reqs_in_flight[request.request_id] = chosen
             self.engine_inflight[chosen] += 1
+            if pending is not None:
+                # As the backlog choice does, until the engine republishes.
+                pending[chosen_index] += max(0, len(token_ids) - held_tokens)
 
         table.remember(hashes, chosen_index)
         return chosen
