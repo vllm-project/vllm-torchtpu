@@ -63,15 +63,18 @@ def flash_attention_qk_softmax(
         )
     qk = qk.reshape(b, k_heads, tq, s)
 
-    qk *= cfgs.model.sm_scale
+    use_exp2 = cfgs.model.soft_cap is None
+    log2e = 1.4426950408889634
+    ln2 = 0.6931471805599453
+    scale = cfgs.model.sm_scale * (log2e if use_exp2 else 1.0)
     if cfgs.serve.scale_q is not None:
-        qk *= cfgs.serve.scale_q
+        scale *= cfgs.serve.scale_q
+    qk *= scale
     if k_scale is not None:
         qk *= k_scale
 
-    # We convert to the output dtype after scaling, because especially for very
-    # low precision, we want to have 32-bit scale factors and do scaling in fp32.
-    qk = qk.astype(cfgs.serve.dtype_out)
+    # Keep online-softmax state in fp32 (dtype_acc) to avoid BF16 drift across KV tiles.
+    qk = qk.astype(cfgs.serve.dtype_acc)
 
     if cfgs.model.soft_cap is not None:
         qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
@@ -86,18 +89,29 @@ def flash_attention_qk_softmax(
 
     alpha_list = []
     m_next_list = []
+    exp_fn = jnp.exp2 if use_exp2 else jnp.exp
 
     for b_idx in range(cfgs.block.batch_size):
         m_curr_b = m_curr[b_idx]
         m_next_b = jnp.maximum(m_prev, m_curr_b)
-        alpha_b = jnp.exp(m_prev - m_next_b)
+        alpha_b = exp_fn(m_prev - m_next_b)
         alpha_list.append(alpha_b)
         m_next_list.append(m_next_b)
         m_prev = jnp.where(is_last_k[step, b_idx], -jnp.inf, m_next_b)
 
     m_next = jnp.stack(m_next_list, axis=0)
-    p = jnp.exp(qk - utils.broadcast_minor(m_next, qk.shape))
-    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out)
+    p = exp_fn(qk - utils.broadcast_minor(m_next, qk.shape))
+    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_acc)
+    # Downcast P to bfloat16 strictly for bfloat16 queries without per-token
+    # scaling or quantize_p; never truncate P to 8-bit FP8 when quantize_p=False.
+    if (
+        cfgs.serve.dtype_q == jnp.bfloat16
+        and not cfgs.serve.per_token_scale
+        and not getattr(cfgs.serve, "quantize_p", False)
+    ):
+        p = p.astype(jnp.bfloat16)
+    if use_exp2:
+        m_next = m_next * ln2
 
     l_next_list = []
     for b_idx in range(cfgs.block.batch_size):
@@ -160,7 +174,7 @@ def flash_attention_pv(
             dimension_numbers=(([2], [1]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
-    pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
+    pv = pv.astype(cfgs.serve.dtype_acc).reshape(b, k_heads, tq, h_size)
 
     if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None:
         pv *= cfgs.serve.scale_v
