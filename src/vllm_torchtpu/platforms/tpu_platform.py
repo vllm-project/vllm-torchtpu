@@ -112,8 +112,8 @@ logger = init_logger(__name__)
 #     as a single device, so key == X*Y*Z and the trailing T=2 is not counted.
 #   - 3D Torus (v7x / Ironwood): two cores per chip exposed as two separate
 #     devices, so key == X*Y*Z*T, twice the chip count.
-#   - Hierarchical BoardFly (TPU v8i): 4 chips per board,
-#     up to 8 boards per group, up to 32 groups per slice, so key == C*B*G.
+#   - TPU v8i: 3-tuple slice mesh topology with one device per chip, so key ==
+#     the product of the three mesh dimensions.
 #
 # Multi-host TPU slice mesh topologies for 2D Torus architectures.
 TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
@@ -149,10 +149,7 @@ TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP = {
     512: "4,8,8,2",
 }
 
-# Multi-host TPU slice mesh topologies for TPU v8i, which uses a hierarchical
-# BoardFly topology: (Chips per Board) x (Boards per Group) x (Groups per Slice),
-# noted as C x B x G (4 chips per board, up to 8 boards per group,
-# up to 32 groups per slice).
+# Multi-host TPU slice mesh topologies for TPU v8i.
 TPU_8I_MULTIHOST_TOPOLOGY_MAP = {
     4: "4,1,1",
     8: "4,2,1",
