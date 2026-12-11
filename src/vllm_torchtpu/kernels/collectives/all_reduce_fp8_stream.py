@@ -282,12 +282,14 @@ class _Local:
         pass
 
 
-def _front(me, refs, recv, ar, *, n, w, kx, rows_x):
+def _front(me, refs, recv, ar, *, n, w, kx, rows_x, drain):
     """The all-reduce's first round for a row-parallel front linear: every
     column chunk of x @ wx is computed in the order its owner rank comes
     after this one (the own chunk last) and sent to the owner as soon as it
-    is done, while the next chunks' weight streams. Returns what
-    `sar.finish` takes."""
+    is done, while the next chunks' weight streams. The copies in `drain`
+    take the ring's free places once the front's own copies have all
+    started, so HBM keeps streaming through the front's last pieces.
+    Returns what `sar.finish` takes."""
     x_hbm, sx_hbm, wx_hbm, x_v, xq_v, xs_v, sx_v, xbuf, xsem, acc_x, send_v, fsem = refs
     _, _, rs_send, rs_recv, _, _, _ = ar
     piece = kx // _FRONT_PIECES
@@ -338,6 +340,8 @@ def _front(me, refs, recv, ar, *, n, w, kx, rows_x):
                     acc_x[...] += y
             if q + _NBUF < pieces:
                 weight_copy(q + _NBUF).start()
+            elif q + _NBUF - pieces < len(drain):
+                drain[q + _NBUF - pieces].start()
         small[1 + i].wait()
         part = (acc_x[...] * xs_v[...] * sx_v[pl.ds(i, 1), :]).astype(BF16)
         if i == n - 1:
@@ -467,9 +471,11 @@ def _kernel(
         c.start()
     started = prefix
     if kx:
-        # The front weight streams first; the prefix copies start once it has
-        # landed, under the all-reduce's second round.
+        # The front weight streams first; the prefix copies start as its ring
+        # drains, the rest once it has landed, under the all-reduce's second
+        # round.
         sx_hbm, wx_hbm = refs[n_in - 2 : n_in]
+        drained = min(_NBUF, started)
         started_ar = _front(
             me,
             (x_hbm, sx_hbm, wx_hbm, *scratch),
@@ -479,8 +485,9 @@ def _kernel(
             w=w,
             kx=kx,
             rows_x=rows_x,
+            drain=[weight_copy(g) for g in range(drained)],
         )
-        for g in range(started):
+        for g in range(drained, started):
             weight_copy(g).start()
     else:
 
