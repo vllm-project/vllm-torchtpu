@@ -196,6 +196,16 @@ DFLASH_DP_MIN_ACCEPTANCE_RATE = 0.45
 DFLASH_DP_SIZE = 2
 DFLASH_DP_TP_SIZE = 4
 
+# Probabilistic DSpark under EP-DP lockstep needs an MoE target with a DSpark
+# draft, and DeepSeek-V4-Flash is the one there is (Qwen3-4B has no experts,
+# so vLLM rejects expert parallelism for it). dp=8 x tp=1 with expert
+# parallelism pairs every engine's draft forward.
+DSPARK_DP_SIZE = 8
+DSPARK_DP_TP_SIZE = 1
+# The sampled rows' acceptance measured 98.2% (1684 of 1715 draft tokens) on
+# v7x. The floor is 0.9 x that, as the single-engine test's.
+DSPARK_DP_MIN_ACCEPTANCE_RATE = 0.88
+
 
 def _qwen35_dflash_dp_kwargs() -> dict:
     return {
@@ -840,6 +850,70 @@ def test_dspark_probabilistic_mixed_batch(
         prompts,
         [o.outputs[0].text for o in ref_outputs],
         [o.outputs[0].text for o in spec_outputs],
+        group_keys=[(prompts[i], i in greedy_rows) for i in range(len(prompts))],
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_dspark_probabilistic_mixed_batch_dp_ep():
+    """test_dspark_probabilistic_mixed_batch under EP-DP lockstep.
+
+    Expert parallelism pairs the DP engines' draft forwards, so an engine
+    whose batch is all greedy, or that replays a padding chunk, must run the
+    program a sampling engine runs; a mismatch hangs until the timeout.
+    """
+    _require_chips_for_dp(DSPARK_DP_SIZE, DSPARK_DP_TP_SIZE)
+    # Two rows per engine on average, alternating greedy and sampled.
+    prompts = get_dspark_test_prompts() * 2
+    greedy_rows = set(range(0, len(prompts), 2))
+    sampled_rows = [i for i in range(len(prompts)) if i not in greedy_rows]
+    params = [
+        _make_sampling_config(temperature=0)
+        if i in greedy_rows
+        else _make_sampling_config(temperature=1.0, top_k=1)
+        for i in range(len(prompts))
+    ]
+    kwargs = {
+        **_dsv4_dspark_kwargs(),
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": len(prompts),
+        "tensor_parallel_size": DSPARK_DP_TP_SIZE,
+        "data_parallel_size": DSPARK_DP_SIZE,
+        # As in the other DeepSeek-V4 DSpark tests.
+        "async_scheduling": False,
+    }
+    speculative_config = {
+        **_dsv4_dspark_speculative_config(),
+        "draft_sample_method": "probabilistic",
+    }
+    with _serve(DSV4_DSPARK_MODEL, None, kwargs) as ref_engine:
+        ref_texts = ref_engine.generate_each(prompts, params)
+    with _serve(DSV4_DSPARK_MODEL, speculative_config, kwargs) as spec_engine:
+        spec_texts = spec_engine.generate_each(prompts, params)
+        drafted_before, accepted_before, _ = spec_engine.spec_counters()
+        spec_engine.generate_each(
+            [prompts[i] for i in sampled_rows], [params[i] for i in sampled_rows]
+        )
+        drafted, accepted, _ = spec_engine.spec_counters()
+        with open(spec_engine.log_path) as log:
+            server_log = log.read()
+
+    assert "probabilistic drafting enabled" in server_log, (
+        "the drafter fell back to greedy drafting"
+    )
+    _assert_acceptance_rate(
+        drafted - drafted_before,
+        accepted - accepted_before,
+        DSPARK_DP_MIN_ACCEPTANCE_RATE,
+        "dspark (probabilistic, DP + EP)",
+    )
+    _assert_no_spec_divergence(
+        prompts,
+        ref_texts,
+        spec_texts,
         group_keys=[(prompts[i], i in greedy_rows) for i in range(len(prompts))],
     )
 
@@ -2098,6 +2172,9 @@ _SERVE_TRANSLATED_KEYS = {
     "disable_log_stats",
     "enable_expert_parallel",
     "kv_cache_dtype",
+    "quantization",
+    "gpu_memory_utilization",
+    "trust_remote_code",
 }
 
 
@@ -2122,6 +2199,8 @@ def _serve_args(kwargs: dict) -> list[str]:
         "tensor_parallel_size",
         "data_parallel_size",
         "kv_cache_dtype",
+        "quantization",
+        "gpu_memory_utilization",
     ):
         if kwargs.get(key) is not None:
             args += [f"--{key.replace('_', '-')}", str(kwargs[key])]
@@ -2137,6 +2216,8 @@ def _serve_args(kwargs: dict) -> list[str]:
         args.append("--language-model-only")
     if kwargs.get("enable_expert_parallel"):
         args.append("--enable-expert-parallel")
+    if kwargs.get("trust_remote_code"):
+        args.append("--trust-remote-code")
     if kwargs.get("limit_mm_per_prompt") is not None:
         args += ["--limit-mm-per-prompt", json.dumps(kwargs["limit_mm_per_prompt"])]
     # Stats are on by default, which is what /metrics needs; only the
@@ -2219,6 +2300,35 @@ class _ServedEngine:
 
         with ThreadPoolExecutor(max_workers=DP_CONCURRENCY) as pool:
             return list(pool.map(one, prompts))
+
+    def generate_each(
+        self, prompts: list[str], params: list[SamplingParams]
+    ) -> list[str]:
+        """As `generate`, with each prompt's own temperature and top-k."""
+
+        def one(prompt: str, sampling: SamplingParams) -> str:
+            body = {
+                "model": self._model,
+                "prompt": prompt,
+                "max_tokens": sampling.max_tokens,
+                "temperature": sampling.temperature,
+                "ignore_eos": sampling.ignore_eos,
+            }
+            if sampling.top_k > 0:
+                body["top_k"] = sampling.top_k
+            request = urllib.request.Request(
+                f"{self._base}/v1/completions",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(
+                request, timeout=DP_REQUEST_TIMEOUT_S
+            ) as response:
+                return json.loads(response.read().decode())["choices"][0]["text"]
+
+        with ThreadPoolExecutor(max_workers=DP_CONCURRENCY) as pool:
+            return list(pool.map(one, prompts, params))
 
     def prompt_top1_logprobs(self, prompt: str) -> list[tuple[int, float]]:
         """(top-1 token id, its logprob) at each prompt position after the first."""
