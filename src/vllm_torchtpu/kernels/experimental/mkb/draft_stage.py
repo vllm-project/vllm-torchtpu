@@ -105,3 +105,49 @@ def kv_write_standalone(parts: dict, rows: jax.Array, caches, *, alias: bool = T
         interpret=interpret,
         name="mkb_draft_kv_write",
     )(*parts["scalars"], rows, *caches)
+
+
+# ---- Stage 2: the draft attention's pair merge (pair_lse_merge.exchange_block) ---------------------------------
+# One served call per draft layer: exchange the head-group partials with the pair peer by remote DMA, run the draft
+# block's own attention while they cross, merge. Its barrier round (signal / wait the pair peer) runs on a REGULAR
+# semaphore of the parent (pair_lse_merge.BARRIER_OVERRIDE), not the call's barrier semaphore, so a parent with other
+# barrier-owning stages needs no collective id for it and no other stage can consume its signal.
+
+
+def pair_merge_parts(out, lse, meta, q, k, v, **kw) -> dict:
+    """Body, scalars (meta [2] = peer, block), VMEM inputs and scratch of one exchange_block call (kw as
+    exchange_block: q_block, sm_scale, causal, k_scale, v_scale, cache_dtype)."""
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
+    return plm.exchange_block(out, lse, meta, q, k, v, parts=True, **kw)
+
+
+def pair_merge_run(parts, meta_ref, in_refs, o_ref, barrier):
+    """Inside a parent: one pair merge with its barrier round on `barrier` (a REGULAR semaphore ref of the parent,
+    the same scratch address on every rank, owned by this stage)."""
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
+    plm.BARRIER_OVERRIDE[0] = barrier
+    try:
+        stage.run(parts["kern"], list(in_refs), [o_ref], parts["scratch"], lead=(meta_ref,))
+    finally:
+        plm.BARRIER_OVERRIDE[0] = None
+
+
+def pair_merge_standalone(parts, *, interpret=False):
+    """A gridless parent around the stage (tests, AOT): VMEM inputs, VMEM output, no collective id."""
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    n_in = len(parts["inputs"])
+
+    def parent(meta_ref, *refs):
+        ins, o_ref, barrier = refs[:n_in], refs[n_in], refs[n_in + 1]
+        pair_merge_run(parts, meta_ref, ins, o_ref, barrier)
+
+    return pl.pallas_call(
+        parent,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, in_specs=[vmem] * n_in, out_specs=vmem,
+            scratch_shapes=[pltpu.SemaphoreType.REGULAR(())]),
+        out_shape=parts["out_shape"],
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=32 << 20),
+        interpret=interpret,
+        name="mkb_draft_pair_merge",
+    )(*parts["scalars"], *parts["inputs"])

@@ -50,6 +50,15 @@ def collective_id() -> int:
 
     return int(envs.TPU_DRAFT_PAIR_COLLECTIVE_ID)
 _MESH = pl.DeviceIdType.MESH
+# A parent kernel (kernels/experimental/mkb) running the block body next to other stages sets BARRIER_OVERRIDE[0] to a
+# REGULAR semaphore of its own scratch (same address on every rank) owned by this stage while it traces it: barrier
+# counts are fungible, so stages sharing the call's barrier semaphore could consume each other's signals. None = the
+# call's barrier semaphore (the standalone served call).
+BARRIER_OVERRIDE = [None]
+
+
+def _barrier_semaphore():
+    return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
 # Partial bytes the kernel takes: draft decode blocks (64 rows at 16 heads of
 # 128). VMEM holds ~24x this: the partials, the f32 LSEs whose 1-wide lane
 # dim pads to 128 (twice a bf16 partial each) and the f32 temporaries.
@@ -212,6 +221,125 @@ def _rows_to_column(row, rows: int):
     )
 
 
+def block_body(
+    meta_ref,
+    out_ref,
+    lse_ref,
+    q_ref,
+    k_ref,
+    v_ref,
+    o_ref,
+    lse_me,
+    r_out,
+    r_lse,
+    send,
+    recv,
+    *,
+    t,
+    two_h,
+    heads,
+    rows,
+    valid_rows,
+    num_reqs,
+    q_block,
+    sm_scale,
+    causal,
+    k_scale,
+    v_scale,
+    cache_dtype,
+    dtype,
+):
+    """`exchange_block`'s body (refs after the scalar meta: out, lse, q, k, v,
+    o, then the scratch of `_block_scratch`)."""
+    peer, block = meta_ref[0], meta_ref[1]
+    # The attention kernel's per-request lane-major LSEs as [T, 2H, 1].
+    for r in range(num_reqs):
+        column = _rows_to_column(lse_ref[r], rows)
+        lse_me[pl.ds(r * q_block, q_block)] = column.reshape(q_block, two_h, 1)
+    if valid_rows < t:
+        lse_me[pl.ds(valid_rows, t - valid_rows)] = jnp.full(
+            (t - valid_rows, two_h, 1), -jnp.inf, F32
+        )
+    barrier = _barrier_semaphore()
+    pl.semaphore_signal(barrier, inc=1, device_id=(peer,), device_id_type=_MESH)
+    pl.semaphore_wait(barrier, 1)
+    copies = [
+        pltpu.make_async_remote_copy(
+            src,
+            dst,
+            send.at[k],
+            recv.at[k],
+            device_id=(peer,),
+            device_id_type=_MESH,
+        )
+        for k, (src, dst) in enumerate(((out_ref, r_out), (lse_me, r_lse)))
+    ]
+    for copy in copies:
+        copy.start()
+    # The block's own attention runs while the partials cross.
+    key = _round_trip(k_ref[...].astype(F32), k_scale, cache_dtype, dtype)
+    value = _round_trip(v_ref[...].astype(F32), v_scale, cache_dtype, dtype)
+    out_b, lse_b = _block_partial(
+        q_ref[...].astype(F32),
+        key,
+        value,
+        q_block=q_block,
+        valid_rows=valid_rows,
+        sm_scale=sm_scale,
+        causal=causal,
+    )
+    for copy in copies:
+        copy.wait_recv()
+    ctx, ctx_lse = _merge(
+        out_ref[...].astype(F32),
+        lse_me[...],
+        r_out[...].astype(F32),
+        r_lse[...],
+        block,
+        heads,
+    )
+    # Rounded where the unfused path hands bf16 tensors between ops.
+    ctx = ctx.astype(dtype).astype(F32)
+    out_b = out_b.astype(dtype).astype(F32)
+    merged = _merge_two(ctx, ctx_lse, out_b, lse_b)
+    o_ref[...] = merged.astype(o_ref.dtype)
+    for copy in copies:
+        copy.wait_send()
+
+
+def _block_scratch(shape, dtype):
+    t, two_h, _ = shape
+    return (
+        pltpu.VMEM((t, two_h, 1), F32),
+        pltpu.VMEM(shape, dtype),
+        pltpu.VMEM((t, two_h, 1), F32),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+
+
+def _block_parts(shape, dtype, num_reqs, q_block, sm_scale, causal, k_scale, v_scale, cache_dtype):
+    """The block body bound to its statics, and its scratch."""
+    t, two_h, _ = shape
+    kernel = functools.partial(
+        block_body,
+        t=t,
+        two_h=two_h,
+        heads=two_h // 2,
+        rows=q_block * two_h,
+        valid_rows=num_reqs * q_block,
+        num_reqs=num_reqs,
+        q_block=q_block,
+        sm_scale=sm_scale,
+        causal=causal,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        cache_dtype=cache_dtype,
+        dtype=dtype,
+    )
+    return kernel, _block_scratch(shape, dtype)
+
+
 @functools.cache
 def _call_block(
     shape: tuple[int, int, int],
@@ -227,94 +355,18 @@ def _call_block(
     collective: int = COLLECTIVE_ID,
 ):
     t, two_h, d = shape
-    heads = two_h // 2
-    rows = q_block * two_h
-    valid_rows = num_reqs * q_block
-
-    def kernel(
-        meta_ref,
-        out_ref,
-        lse_ref,
-        q_ref,
-        k_ref,
-        v_ref,
-        o_ref,
-        lse_me,
-        r_out,
-        r_lse,
-        send,
-        recv,
-    ):
-        peer, block = meta_ref[0], meta_ref[1]
-        # The attention kernel's per-request lane-major LSEs as [T, 2H, 1].
-        for r in range(num_reqs):
-            column = _rows_to_column(lse_ref[r], rows)
-            lse_me[pl.ds(r * q_block, q_block)] = column.reshape(q_block, two_h, 1)
-        if valid_rows < t:
-            lse_me[pl.ds(valid_rows, t - valid_rows)] = jnp.full(
-                (t - valid_rows, two_h, 1), -jnp.inf, F32
-            )
-        barrier = pltpu.get_barrier_semaphore()
-        pl.semaphore_signal(barrier, inc=1, device_id=(peer,), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, 1)
-        copies = [
-            pltpu.make_async_remote_copy(
-                src,
-                dst,
-                send.at[k],
-                recv.at[k],
-                device_id=(peer,),
-                device_id_type=_MESH,
-            )
-            for k, (src, dst) in enumerate(((out_ref, r_out), (lse_me, r_lse)))
-        ]
-        for copy in copies:
-            copy.start()
-        # The block's own attention runs while the partials cross.
-        key = _round_trip(k_ref[...].astype(F32), k_scale, cache_dtype, dtype)
-        value = _round_trip(v_ref[...].astype(F32), v_scale, cache_dtype, dtype)
-        out_b, lse_b = _block_partial(
-            q_ref[...].astype(F32),
-            key,
-            value,
-            q_block=q_block,
-            valid_rows=valid_rows,
-            sm_scale=sm_scale,
-            causal=causal,
-        )
-        for copy in copies:
-            copy.wait_recv()
-        ctx, ctx_lse = _merge(
-            out_ref[...].astype(F32),
-            lse_me[...],
-            r_out[...].astype(F32),
-            r_lse[...],
-            block,
-            heads,
-        )
-        # Rounded where the unfused path hands bf16 tensors between ops.
-        ctx = ctx.astype(dtype).astype(F32)
-        out_b = out_b.astype(dtype).astype(F32)
-        merged = _merge_two(ctx, ctx_lse, out_b, lse_b)
-        o_ref[...] = merged.astype(o_ref.dtype)
-        for copy in copies:
-            copy.wait_send()
-
+    kernel, scratch = _block_parts(
+        shape, dtype, num_reqs, q_block, sm_scale, causal, k_scale, v_scale, cache_dtype
+    )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((t, heads, d), dtype),
+        out_shape=jax.ShapeDtypeStruct((t, two_h // 2, d), dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[vmem] * 5,
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((t, two_h, 1), F32),
-                pltpu.VMEM(shape, dtype),
-                pltpu.VMEM((t, two_h, 1), F32),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((2,)),
-            ],
+            scratch_shapes=list(scratch),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective,
@@ -340,7 +392,8 @@ def exchange_block(
     v_scale: float | None = None,
     cache_dtype=None,
     interpret: Any = False,
-) -> jax.Array:
+    parts: bool = False,
+) -> jax.Array | dict:
     """`exchange`, then this rank's heads merged with the attention of the
     draft block's own K/V (cp_draft_attention.attend_block + merge), in one
     kernel; call under shard_map. ``out [T, 2H, D]`` and ``lse [R, 1, Q *
@@ -353,6 +406,19 @@ def exchange_block(
     t, two_h, d = out.shape
     num_reqs = lse.shape[0]
     assert lse.shape[1:] == (1, q_block * two_h), (lse.shape, q_block, two_h)
+    if parts:
+        # For a parent kernel (kernels/experimental/mkb): body(meta SMEM [2], out, lse, q, k, v (VMEM), o (VMEM),
+        # *scratch). Its barrier round signals and waits for the pair peer only; the parent sets BARRIER_OVERRIDE.
+        kernel, scratch = _block_parts(
+            out.shape, out.dtype, num_reqs, q_block, sm_scale, causal, k_scale, v_scale, cache_dtype
+        )
+        return dict(
+            kern=kernel,
+            scalars=(meta.reshape(2).astype(jnp.int32),),
+            inputs=(out, lse.astype(F32), q, k.reshape(t, d), v.reshape(t, d)),
+            out_shape=jax.ShapeDtypeStruct((t, two_h // 2, d), out.dtype),
+            scratch=scratch,
+        )
     call = _call_block(
         out.shape,
         out.dtype,
