@@ -99,6 +99,8 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         setattr(layer, WEIGHT_FLIPPED_ATTR, True)
         if layer.weight.device.type == "tpu":
             synchronize_tensors([layer.weight])
+        from vllm_torchtpu.layers.vllm import small_all_reduce_op
+        small_all_reduce_op.prebuild()
 
     def apply(
         self,
@@ -122,6 +124,18 @@ class VllmUnquantizedLinearMethod(UnquantizedLinearMethod):
         orig_out_shape = (*x.shape[:-1], weight.shape[-1])
         x_2d = x.reshape(-1, x.shape[-1])
         return torch.addmm(bias, x_2d, weight).reshape(orig_out_shape)
+
+    def apply_prequant(
+        self,
+        layer: torch.nn.Module,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Apply linear method when inputs are prequantized (FP8 rows + scales).
+        Dequantizes to layer weight dtype before dense multiplication."""
+        x = (x_q.to(torch.float32) * x_s).to(layer.weight.dtype)
+        return self.apply(layer, x, bias)
 
 
 @register_quantization_config(get_tpu_quant_method(UNQUANTIZED))
@@ -289,6 +303,8 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin,
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(
             layer, device=layer.w13_weight.device)
+        from vllm_torchtpu.layers.vllm import small_all_reduce_op
+        small_all_reduce_op.prebuild()
         prebuild_fused_moe_kernel(
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
