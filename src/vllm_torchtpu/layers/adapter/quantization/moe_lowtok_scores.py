@@ -500,8 +500,9 @@ def prebuild(
     scores op if routing moves into the kernel. log_summary() reports once all
     MoE layers, draft included, are loaded.
     """
-    # Every layer the FP8 method loads carries the flag, so its forward reads
-    # it directly; only the copy-table install below turns it on.
+    # Every layer the FP8 method prebuilds carries the flag (adaptive fused
+    # MoE's are not prebuilt here), so its forward reads it directly; only the
+    # copy-table install below turns it on.
     cast("TpuRoutedExperts", layer)._lowtok_has_copies = False
     # A model's rule sets the caps where the kernel was measured; any other
     # model or expert-parallel size (1 without expert parallelism) keeps the
@@ -553,17 +554,16 @@ def prebuild(
 def _owner(method: Any, entry: str | None) -> str | None:
     """The fused path that serves the layer's steps instead of ``entry``.
 
-    Adaptive fused MoE and fused EP v2 take every step before either entry is
-    reached. Fused EP v3 takes only the steps at or above its row gate; the
-    steps below it reach an armed entry, so v3 owns only a layer without one.
+    Fused EP v2 takes every step before either entry is reached. Fused EP v3
+    takes only the steps at or above its row gate; the steps below it reach an
+    armed entry, so v3 owns only a layer without one. (The FP8 method does not
+    call prebuild for a layer adaptive fused MoE serves.)
     """
     from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
     from vllm_torchtpu.layers.adapter.fused_moe_ep_v3 import (
         fused_moe_ep_supported as fused_moe_ep_v3_supported,
     )
 
-    if method._use_adaptive_fused_moe:
-        return "adaptive fused MoE owns the layer"
     if fused_moe_ep_supported(method) or (
         entry is None and fused_moe_ep_v3_supported(method)
     ):

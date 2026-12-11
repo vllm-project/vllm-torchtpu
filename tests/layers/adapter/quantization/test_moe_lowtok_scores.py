@@ -212,25 +212,86 @@ def test_layer_the_kernel_cannot_serve_is_reported_at_the_summary(
     assert re.search(f"cannot serve.*{match}", message % tuple(args))
 
 
-@pytest.mark.parametrize(
-    "owner, reason",
-    [
-        ("adaptive", "adaptive fused MoE owns the layer"),
-        ("v2", "the fused EP kernel owns the layer"),
-    ],
-)
-def test_layer_a_fused_path_owns_is_declined_not_refused(
-    enabled, monkeypatch, owner, reason
-):
-    """A layer the kernel cannot serve but a fused path owns is counted as
+def test_layer_a_fused_path_owns_is_declined_not_refused(enabled, monkeypatch):
+    """A layer the kernel cannot serve but fused EP v2 owns is counted as
     declined in the summary line, not warned about as unservable."""
     logs = _logs(monkeypatch)
-    scores.prebuild(method(owner), make_layer(use_ep=False), "silu")
+    scores.prebuild(method("v2"), make_layer(use_ep=False), "silu")
     scores.log_summary()
     logs.warning.assert_not_called()
     (message, *args), _ = logs.info.call_args
     line = message % tuple(args)
-    assert "0/1 MoE layers armed" in line and f"1 x {reason}" in line
+    assert "0/1 MoE layers armed" in line
+    assert "1 x the fused EP kernel owns the layer" in line
+
+
+@pytest.mark.parametrize("impl", [None, "v3", "adaptive"])
+def test_fp8_weight_processing_prebuilds_the_entry_except_under_adaptive(
+    monkeypatch, impl
+):
+    """process_weights_after_loading prebuilds the few-token scores entry for a
+    layer the grouped path or fused EP serves, but not under adaptive fused
+    MoE, which serves every step: arming there would set the cap and allocate
+    copy tables that nothing reads. It does not build the small collectives
+    either; the runner builds them once after the models load."""
+    from vllm_torchtpu.layers.adapter import (
+        fused_moe_ep,
+        fused_moe_ep_v3,
+        small_all_reduce_op,
+    )
+
+    if impl is not None:
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", impl)
+    w13 = torch.zeros(4, 128, 512, dtype=torch.float8_e4m3fn)
+    w2 = torch.zeros(4, 256, 128, dtype=torch.float8_e4m3fn)
+    s13, s2 = torch.ones(4, 1, 1, 512), torch.ones(4, 1, 1, 128)
+    monkeypatch.setattr(
+        fp8,
+        "_process_fp8_moe_weights",
+        lambda layer, **kw: (w13, s13, w2, s2, "float8_e4m3fn", None),
+    )
+    monkeypatch.setattr(fp8.moe_routing, "validate_linear_ep_placement", Mock())
+    monkeypatch.setattr(fp8.moe_routing, "register_experts_start_buffer", Mock())
+    # With an engine config the removed call would build the collectives.
+    import vllm.config
+
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", object)
+    small_ar = Mock(name="small_all_reduce_op.prebuild")
+    monkeypatch.setattr(small_all_reduce_op, "prebuild", small_ar)
+    adaptive = Mock(name="prebuild_adaptive_fused_moe")
+    monkeypatch.setattr(fp8.adaptive_moe, "prebuild_adaptive_fused_moe", adaptive)
+    entry = Mock(name="moe_lowtok_scores.prebuild", return_value=None)
+    monkeypatch.setattr(fp8.moe_lowtok_scores, "prebuild", entry)
+    monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", Mock(return_value=None))
+
+    def v3_prebuild(layer, **kw):
+        layer._tpu_fused_ep_eligible = False
+
+    monkeypatch.setattr(fused_moe_ep_v3, "prebuild_fused_moe_ep", v3_prebuild)
+    method = object.__new__(fp8.VllmFp8MoEMethodTPU)
+    method.moe = SimpleNamespace(has_bias=False)
+    method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+    method.weight_block_size = None
+    method.weight_scale_name = "weight_scale_inv"
+    method._resolve_tpu_activation = lambda layer: "silu"
+    method._prebuild_grouped_path = Mock(name="_prebuild_grouped_path")
+    layer = fp8.RoutedExperts.__new__(fp8.RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.renormalize = True
+    layer.moe_config = SimpleNamespace(
+        experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=True)
+    )
+    method.process_weights_after_loading(layer)
+    small_ar.assert_not_called()
+    if impl == "adaptive":
+        adaptive.assert_called_once()
+        entry.assert_not_called()
+        method._prebuild_grouped_path.assert_not_called()
+        assert method._moe_lowtok_scores_op is None
+    else:
+        adaptive.assert_not_called()
+        entry.assert_called_once_with(method, layer, "silu")
+        method._prebuild_grouped_path.assert_called_once_with(layer, "silu")
 
 
 @pytest.mark.parametrize(
