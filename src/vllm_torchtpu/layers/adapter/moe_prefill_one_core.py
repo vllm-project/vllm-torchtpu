@@ -697,6 +697,26 @@ def shared_down_refusal(runner: Any) -> str | None:
     return None
 
 
+def _take_shared_expert(runner: Any) -> None:
+    """Give ``runner``'s shared expert and routed scale to its layer's one-core
+    op (``shared_down_refusal`` passed)."""
+    layer = runner.routed_experts
+    method = layer.quant_method
+    gate_edge, statics = getattr(method, _STATICS_ATTR)
+    scale = float(runner.routed_scaling_factor)
+    setattr(method, _OP_SHARED_ATTR, _get_op(gate_edge, statics, False, scale))
+    if getattr(method, _OP_PREQUANT_ATTR, None) is not None:
+        setattr(
+            method,
+            _OP_SHARED_PREQUANT_ATTR,
+            _get_op(gate_edge, statics, True, scale),
+        )
+    setattr(layer, _SHARED_ATTR, _SharedDown(runner._shared_experts._layer))
+    runner._shared_experts = None
+    runner._forward_entry = runner._select_forward()
+    runner.routed_scaling_factor = 1.0
+
+
 def arm_shared_down(model: torch.nn.Module) -> int:
     """FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN: hand each one-core layer's
     shared expert to its op (after load and after ``rmsnorm.arm_prequant_moe``,
@@ -713,21 +733,7 @@ def arm_shared_down(model: torch.nn.Module) -> int:
         if reason is not None:
             refused[reason] += 1
             continue
-        layer = runner.routed_experts
-        method = layer.quant_method
-        gate_edge, statics = getattr(method, _STATICS_ATTR)
-        scale = float(runner.routed_scaling_factor)
-        setattr(method, _OP_SHARED_ATTR, _get_op(gate_edge, statics, False, scale))
-        if getattr(method, _OP_PREQUANT_ATTR, None) is not None:
-            setattr(
-                method,
-                _OP_SHARED_PREQUANT_ATTR,
-                _get_op(gate_edge, statics, True, scale),
-            )
-        setattr(layer, _SHARED_ATTR, _SharedDown(runner._shared_experts._layer))
-        runner._shared_experts = None
-        runner._forward_entry = runner._select_forward()
-        runner.routed_scaling_factor = 1.0
+        _take_shared_expert(runner)
         armed += 1
     log = logger.info if armed or not refused else logger.warning
     log(
