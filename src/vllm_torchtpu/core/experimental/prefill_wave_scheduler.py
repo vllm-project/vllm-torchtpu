@@ -121,14 +121,9 @@ class PrefillWaveScheduler(AsyncScheduler):
     @staticmethod
     def _restrict_queue(queue: RequestQueue, approved_ids: set[str]) -> list[Request]:
         """Keep only ``approved_ids`` in ``queue`` and return removed tail."""
-        items = list(queue)
-        kept = [r for r in items if r.request_id in approved_ids]
-        removed = [r for r in items if r.request_id not in approved_ids]
-        if not removed:
-            return []
-        queue.clear()
-        for r in kept:
-            queue.add_request(r)
+        removed = [r for r in queue if r.request_id not in approved_ids]
+        if removed:
+            queue.remove_requests(removed)
         return removed
 
     @staticmethod
