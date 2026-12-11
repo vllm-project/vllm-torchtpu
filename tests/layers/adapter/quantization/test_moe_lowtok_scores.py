@@ -753,6 +753,52 @@ def test_a_768_expert_copies_layer_gets_tables_of_its_width(
     assert layer._lowtok_tables[0].item() == 2 * 96
 
 
+@pytest.mark.parametrize("copies, served", [(16, True), (17, False)])
+def test_copies_past_the_hot_table_keep_the_ids_entry(
+    enabled, monkeypatch, tmp_path, copies, served
+):
+    """The copy-aware kernel holds at most HOT_SLOTS (128) copied experts in
+    its hot table. At EP8, 16 copies per rank fill it and the layer takes the
+    copy-aware op; 17 (136 copied experts, 81 local slots, inside the
+    kernel's 128-slot envelope) would fail building the tables, so the layer
+    declines the scores entry and keeps the routed-ids one."""
+    import json
+
+    from vllm_torchtpu.kernels.experimental.moe_lowtok import HOT_SLOTS
+
+    assert HOT_SLOTS == 128
+    table = {
+        "experts": 512,
+        "shards": 8,
+        "copies_per_rank": copies,
+        "layers": {
+            "0": [
+                list(range(r * 64, (r + 1) * 64))
+                + [((r + 1) % 8) * 64 + j for j in range(copies)]
+                for r in range(8)
+            ]
+        },
+    }
+    pfile = tmp_path / f"copies{copies}.json"
+    pfile.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(pfile))
+    monkeypatch.setattr(scores.expert_placement, "_target_layers", lambda: 60)
+    copies_op = Mock(name="copies_op")
+    monkeypatch.setattr(scores, "_build_copies_op", Mock(return_value=copies_op))
+    info = Mock()
+    monkeypatch.setattr(scores.logger, "info", info)
+    layer = make_layer(experts=64 + copies)
+    layer.layer_name = "language_model.model.layers.0.mlp.experts"
+    layer.moe_config.ep_rank = 1
+    out = scores.prebuild(method(), layer, "silu")
+    assert out is (copies_op if served else None)
+    assert layer._lowtok_has_copies is served
+    scores.log_summary()
+    line = info.call_args.args[0] % info.call_args.args[1:]
+    entry = "(scores 1, ids 0)" if served else "(scores 0, ids 1)"
+    assert line.startswith(f"moe_lowtok: 1/1 MoE layers armed {entry}")
+
+
 @pytest.mark.parametrize("rows, lowtok", [(64, True), (65, False)])
 def test_in_op_row_cap_dispatches_copy_aware_lowtok_or_fused_moe_func(
     monkeypatch, rows, lowtok

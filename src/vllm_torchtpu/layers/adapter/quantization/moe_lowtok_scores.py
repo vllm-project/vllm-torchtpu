@@ -47,6 +47,7 @@ from torch_tpu._internal.pallas import jax_op
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.moe_lowtok import (
+    HOT_SLOTS,
     MOE_LOWTOK_MAX_TOKENS,
     can_use_moe_lowtok,
     hot_onehot,
@@ -150,6 +151,10 @@ def _copy_placement(layer: RoutedExperts) -> expert_placement.Placement | None:
         or int(layer.global_num_experts) != placement.experts
         or int(layer.moe_config.ep_size) != placement.shards
     ):
+        return None
+    # The kernel serves a copied expert only through its hot table, and
+    # hot_tables refuses more copied experts than the table's HOT_SLOTS.
+    if placement.copies_per_rank * placement.shards > HOT_SLOTS:
         return None
     return placement
 
