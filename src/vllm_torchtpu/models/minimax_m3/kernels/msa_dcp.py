@@ -100,7 +100,8 @@ DECODE_STEP_WIDTHS = (8, 16)
 DECODE_PAIR_STEP_WIDTHS = (4, 8, 12, 16)
 # Calls of at least `msa_attention_lse._LEAN_MIN_TOKENS` tokens add a 6-page
 # width for sets of 5-6 pages (bench at DCP 8, ~4.7 pages a tile: -1.3% a
-# 192-token call, -1.0% at 384); smaller calls keep the fewer bodies.
+# 192-token call, -1.0% at 384; with the lean sets -2.2% at 64, -4.4% at 96);
+# smaller calls keep the fewer bodies.
 DECODE_PAIR_STEP_WIDTHS_LARGE = (4, 6, 8, 12, 16)
 # Pages per group of those paired calls from DCP 8 on: a rank's 8-token tile
 # holds 1-9 pages there, so a 24-page group never fills and only adds a 24-page
