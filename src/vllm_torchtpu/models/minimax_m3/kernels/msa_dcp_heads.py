@@ -1542,7 +1542,6 @@ def pairs_or_tiles(
 
     from vllm_torchtpu import envs
 
-    sc_arr, _ = msa_fp4.split_scales(scale_cache)
     use_v2 = (
         envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2
         and msa_attention_pairs.supports(
@@ -1550,7 +1549,6 @@ def pairs_or_tiles(
             q.shape[2],
             msa_attention.page_tokens(kv),
             page_table.shape[0],
-            num_pages=sc_arr.shape[0],
             return_lse=True,
         )
     )

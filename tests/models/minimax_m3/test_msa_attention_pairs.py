@@ -96,7 +96,7 @@ def test_window_fits_16k_keys():
     # bits.
     for num_keys, window in ((16384, 2048), (16385, 1024)):
         assert window == msa_attention_pairs._max_window(
-            16, D, S, num_keys, num_pages=128, return_lse=True
+            16, D, S, num_keys, return_lse=True
         )
 
 
