@@ -1156,4 +1156,5 @@ class TPUWorker(WorkerBase):
         # None until init_device builds it.
         if self.model_runner is not None:
             self.model_runner.close_routed_experts()
+            self.model_runner.close_dp_shm_reducer()
         super().shutdown()

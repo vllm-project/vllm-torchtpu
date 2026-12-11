@@ -186,6 +186,7 @@ from vllm_torchtpu.runner import (
     bounded_replay,
     chunk_processors,
     distributed_sampling,
+    dp_shm_reduce,
     greedy_top_tokens,
     prompt_logprobs,
     routed_experts,
@@ -787,6 +788,8 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
+    _dp_shm_reducer: dp_shm_reduce.DPShmMaxReducer | None = None
+    _dp_shm_reducer_initialized: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
@@ -1062,6 +1065,8 @@ class TPUModelRunner(GPUModelRunner):
         # Whether another DP rank ran a decode this step; SrptPrefillScheduler
         # applies VLLM_TPU_SRPT_ATTN_WORK_CAP only while some rank decodes.
         self._dp_step_other_decode = False
+        self._dp_shm_reducer = None
+        self._dp_shm_reducer_initialized = False
         self.check_recompilation = vllm_envs.VLLM_XLA_CHECK_RECOMPILATION
         self.use_spmd = vllm_envs.VLLM_XLA_USE_SPMD
 
@@ -2146,6 +2151,12 @@ class TPUModelRunner(GPUModelRunner):
         does."""
         if self._routed_experts is not None:
             self._routed_experts.close()
+
+    def close_dp_shm_reducer(self) -> None:
+        """Closes the shared-memory DP step reducer mapping at shutdown."""
+        if self._dp_shm_reducer is not None:
+            self._dp_shm_reducer.close()
+            self._dp_shm_reducer = None
 
     def _init_prefill_checkpoint_units(self, kv_cache_config: KVCacheConfig) -> None:
         """Initializes the units the worker places prefill checkpoints with.
@@ -4454,41 +4465,52 @@ class TPUModelRunner(GPUModelRunner):
 
         dp_group = get_dp_group()
         dp_rank, dp_size = dp_group.rank_in_group, dp_group.world_size
-        # Token/chunk metadata is synchronized on vLLM's CPU DP group. The
-        # model forward below receives this result explicitly as
-        # num_tokens_across_dp, so set_forward_context does not run a second
-        # DP synchronization.
-        t = torch.tensor(
-            [
-                int(local_num_tokens),
-                int(local_num_chunks),
-                int(local_num_reqs),
-                int(has_encoder_inputs),
-                # The highest and the lowest decoding rank, so each rank can
-                # tell under a MAX reduction whether another one decodes.
-                int(local_any_decode) * (dp_rank + 1),
-                int(local_any_decode) * (dp_size - dp_rank),
-                int(local_prompt_logprob_rows),
-            ],
-            dtype=torch.int64,
-            device="cpu",
-        )
-        torch.distributed.all_reduce(
-            t, op=torch.distributed.ReduceOp.MAX, group=dp_group.cpu_group
-        )
-        bucket = _get_padded_token_len(self.num_tokens_paddings, int(t[0].item()))
+        # Token/chunk metadata is synchronized across DP ranks via a lock-free
+        # /dev/shm spin-reduce when all ranks share one host, falling back to
+        # vLLM's Gloo CPU DP group otherwise. The model forward below receives
+        # this result explicitly as num_tokens_across_dp, so set_forward_context
+        # does not run a second DP synchronization.
+        values = [
+            int(local_num_tokens),
+            int(local_num_chunks),
+            int(local_num_reqs),
+            int(has_encoder_inputs),
+            # The highest and the lowest decoding rank, so each rank can
+            # tell under a MAX reduction whether another one decodes.
+            int(local_any_decode) * (dp_rank + 1),
+            int(local_any_decode) * (dp_size - dp_rank),
+            int(local_prompt_logprob_rows),
+        ]
+        reducer = self._get_dp_shm_reducer(dp_group)
+        if reducer is not None:
+            reduced = reducer.all_reduce_max(values)
+        else:
+            t = torch.tensor(values, dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.MAX, group=dp_group.cpu_group
+            )
+            reduced = t.tolist()
+        bucket = _get_padded_token_len(self.num_tokens_paddings, reduced[0])
         # Spec-decode draft forwards size themselves off the step's DP-wide
         # max per-chunk request count (see DFlashProposer), riding this same
         # all-reduce instead of paying the theoretical max bucket or a
         # second collective.
-        self._dp_step_max_reqs = int(t[2].item())
-        self._dp_step_has_encoder_inputs = bool(t[3].item())
-        self._dp_step_prompt_logprob_rows = int(t[6].item())
-        highest, lowest = int(t[4].item()) - 1, dp_size - int(t[5].item())
+        self._dp_step_max_reqs = reduced[2]
+        self._dp_step_has_encoder_inputs = bool(reduced[3])
+        self._dp_step_prompt_logprob_rows = reduced[6]
+        highest, lowest = reduced[4] - 1, dp_size - reduced[5]
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
         )
-        return bucket, int(t[1].item())
+        return bucket, reduced[1]
+
+    def _get_dp_shm_reducer(
+        self, dp_group: Any
+    ) -> dp_shm_reduce.DPShmMaxReducer | None:
+        if not self._dp_shm_reducer_initialized:
+            self._dp_shm_reducer_initialized = True
+            self._dp_shm_reducer = dp_shm_reduce.DPShmMaxReducer.try_create(dp_group)
+        return self._dp_shm_reducer
 
     def _any_decode(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether this step schedules a request past its prompt; computed
