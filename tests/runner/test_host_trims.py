@@ -80,15 +80,25 @@ def test_a_malformed_variable_does_not_stop_warm_up(
 # --- KV connector stats cadence ----------------------------------------------
 
 
-def _get_finished(monkeypatch, every, samples=((), ())):
+def _get_finished(monkeypatch, every, samples=((), ()), finish_at=None):
+    """Eight steps of get_finished_kv_transfers on a stand-in runner and
+    connector; finish_at maps a step index to what finishes in it ("sending",
+    "recving" or "request"). Returns each step's stats and the poll count."""
     from vllm_torchtpu.runner import tpu_runner as tr
 
     calls = {"stats": 0}
+    finish_at = finish_at or {}
+    step = {"i": 0}
+
+    def finished(kind):
+        return {"req-1"} if finish_at.get(step["i"]) == kind else set()
 
     class Conn:
-        def get_transfer_results(self, finished):
+        def get_transfer_results(self, finished_req_ids):
             return types.SimpleNamespace(
-                finished_sending=set(), finished_recving=set(), failed_recving=set()
+                finished_sending=finished("sending"),
+                finished_recving=finished("recving"),
+                failed_recving=set(),
             )
 
         def get_block_ids_with_load_errors(self):
@@ -113,10 +123,11 @@ def _get_finished(monkeypatch, every, samples=((), ())):
         kv_cache_config=types.SimpleNamespace(kv_cache_groups=[1]),
         _conn_stats_step=0,
     )
-    so = types.SimpleNamespace(finished_req_ids=set())
-    outs = [
-        tr.TPUModelRunner.get_finished_kv_transfers(runner, so)[6] for _ in range(8)
-    ]
+    outs = []
+    for i in range(8):
+        step["i"] = i
+        so = types.SimpleNamespace(finished_req_ids=finished("request"))
+        outs.append(tr.TPUModelRunner.get_finished_kv_transfers(runner, so)[6])
     return outs, calls["stats"]
 
 
@@ -134,6 +145,25 @@ def test_conn_stats_throttled(monkeypatch):
 def test_conn_stats_polled_when_runner_timings_pending(monkeypatch):
     outs, n = _get_finished(monkeypatch, 4, samples=([1.0], []))
     assert n == 8 and all(o is not None for o in outs)
+
+
+@pytest.mark.parametrize("what", ["sending", "recving", "request"])
+def test_conn_stats_polled_on_a_step_that_finishes_something(monkeypatch, what):
+    # A step that finishes a send, a receive or a request polls at once, so
+    # an engine that goes idle after its last request has flushed its stats;
+    # the every-4 cadence carries on.
+    outs, n = _get_finished(monkeypatch, 4, finish_at={1: what})
+    assert [o is not None for o in outs] == [
+        False,
+        True,
+        False,
+        True,
+        False,
+        False,
+        False,
+        True,
+    ]
+    assert n == 3
 
 
 # --- process-wide tpu_runner settings ------------------------------------------

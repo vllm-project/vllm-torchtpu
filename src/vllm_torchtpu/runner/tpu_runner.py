@@ -1714,12 +1714,20 @@ class TPUModelRunner(GPUModelRunner):
         # KVConnectorModelRunnerMixin._get_kv_connector_output.
         worker_meta = kv_connector.build_connector_worker_meta()
         if host_trims.CONN_STATS_EVERY > 1:
-            # Batch-1 rule (runner.host_trims): poll connector stats every N
-            # steps. Samples accumulate in the connector until the next poll,
-            # so the totals the scheduler sees are unchanged; only their
-            # cadence is.
+            # Batch-1 rule (runner.host_trims): poll the connector's stats
+            # every N steps, and at once on a step that finishes a transfer
+            # or a request, so an engine that goes idle after its last request
+            # has flushed that request's stats. Transfer counts and timings
+            # accumulate in the connector until the next poll, so their totals
+            # are unchanged; the connector takes one queue-length sample per
+            # poll, so there are fewer of those samples.
             self._conn_stats_step += 1
-            stats_due = self._conn_stats_step % host_trims.CONN_STATS_EVERY == 0
+            stats_due = (
+                self._conn_stats_step % host_trims.CONN_STATS_EVERY == 0
+                or bool(finished_sending)
+                or bool(finished_recving)
+                or bool(scheduler_output.finished_req_ids)
+            )
             kv_connector_stats = (
                 kv_connector.get_kv_connector_stats() if stats_due else None
             )

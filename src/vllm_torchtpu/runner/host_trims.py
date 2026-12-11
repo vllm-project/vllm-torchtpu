@@ -23,7 +23,8 @@ with :func:`configure` when the runner is built:
 
 * the cached forward context (``runner.fast_forward_context``);
 * the KV connector's stats polled every :data:`CONN_STATS_EVERY_ON` steps
-  instead of every step;
+  instead of every step, and on every step that finishes a transfer or a
+  request;
 * after warm-up, ``vllm_torchtpu.envs``' own cache (``enable_envs_cache``), so
   the KV connector's per-step transport checks, and every other read of an
   ``envs`` variable, reuse the value read then (:func:`after_warm_up`).
@@ -61,7 +62,8 @@ from vllm_torchtpu.runner import fast_forward_context, runner_options
 logger = init_logger(__name__)
 
 CONN_STATS_EVERY_ON = 16
-"""KV connector stats are polled every this many decode steps under the rule."""
+"""Under the rule, the KV connector's stats are polled every this many decode
+steps, and on each step that finishes a transfer or a request."""
 
 # Set by configure(); off until a runner applies the rule.
 ENABLED = False
