@@ -195,6 +195,7 @@ def test_dspark_forward_and_sample_matches_the_tpu_runner(
         sample_from_anchor=from_anchor,
         use_confidence_head=False,
         _draft_markov_argmax=False,
+        _draft_markov_chain=False,
     )
     runner_fn = inspect.unwrap(DSparkProposer._dflash_forward_and_sample)
     expected, _ = runner_fn(proposer, ids, positions, block)
