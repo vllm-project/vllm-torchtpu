@@ -428,6 +428,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MAMBA_DECODE_CHECKPOINT: bool = True
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
     VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS: bool = False
+    VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST: bool = False
     VLLM_TPU_HBM_CENSUS_S: float = 0.0
     VLLM_TPU_HOST_CENSUS_S: float = 0.0
     VLLM_TPU_HOST_CENSUS_MAPS: int = 6
@@ -923,7 +924,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (qwen4_exp): hand the pooled GDN op the whole in_proj_qkvz output and let
     # the PER_SEQ kernel DMA the q|k|v columns from it, instead of copying the
     # [tokens, qkv] slice out at the op boundary (as_strided.qkv_ref).
-    "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool("VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"),
+    "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool(
+        "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"
+    ),
     # GDN v3 prefill, PER_SEQ chunked tile only (config.ChunkedOpts; each
     # option is part of the kernel metadata, so it keys the compile cache).
     # The unit lower triangular solve in place of the block-2 forward
@@ -1498,7 +1501,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # issues before the query prep). Same tiles, order and per-tile compute: bitwise the double-buffered walk. Read inside
     # the compiled forward: a compile key. Kernel name gains _ring<R>; one engagement line per trace.
     "VLLM_TPU_QSA_PREFILL_UNION_WALK_RING": lambda: int(
-        env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_WALK_RING", "0", ["0", "3", "4"])()),
+        env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_WALK_RING", "0", ["0", "3", "4"])()
+    ),
     # q38 PREFQSA2 class walk (default 0 = off; the gathered listed in-place lean walk with BF16_SOFTMAX, FOS=2 and
     # LEAN_TILE): CLASS_WALK = S rows a sub-group (16 or 32; the walk group splits into 2 or 4 sub-groups). Each query
     # group's union is listed in sub-group class order (the set of sub-groups whose rows select a group, Gray order) and
@@ -1507,13 +1511,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # another order). Read inside the compiled forward: a compile key. Kernel name gains _cw<S>; one engagement line
     # per trace.
     "VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK": lambda: int(
-        env_with_choices("VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK", "0", ["0", "16", "32"])()),
+        env_with_choices(
+            "VLLM_TPU_QSA_PREFILL_UNION_CLASS_WALK", "0", ["0", "16", "32"]
+        )()
+    ),
     # q38 PREFQSA2 token-packed tiles (default off; COMPACT_REQS and the gathered walk): the per-step compact pool is
     # written token-packed (each 32-bit word holds one vector of 4 consecutive tokens, the MXU's FP8 operand layout) with
     # zeros past each request's longest row, so a walk tile reads K / V as stride-4 row loads bitcast to FP8 instead of
     # unpacking words and zeroing unwritten slots. The same products on a finite pool. Read inside the compiled forward: a
     # compile key. Kernel names gain _tp; one engagement line per trace.
-    "VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED": env_bool("VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED", False),
+    "VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_UNION_TOKEN_PACKED", False
+    ),
     # GATHERED ("", "reference", "sparsecore"; with LISTED): the walk-free kernel on chunked gathered tiles.
     "VLLM_TPU_QSA_PREFILL_UNION_GATHERED": env_str(
         "VLLM_TPU_QSA_PREFILL_UNION_GATHERED", ""
@@ -1757,7 +1766,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # writes and later reads only its own stream. A no-op on every engine that has a
     # kv_transfer_config (same admission or refusal as without it) and without the flag; every
     # other refusal stays. STEP bench cars only, never a served car. Default off. Hashed.
-    "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT": env_bool("VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT"),
+    "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT": env_bool(
+        "VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT"
+    ),
     # q38 prefstage0: on steps of at least 1024 tokens the PLE short conv builds
     # its taps from static row shifts (kernels/qwen4_exp/ple_prefill.py,
     # conv_pre_static) and patches each request's first state_len tokens with
@@ -3184,6 +3195,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # entries then go to chains' newest boundaries. Host-only.
     "VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS": env_bool(
         "VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS", default=False
+    ),
+    # Scheduler: a superseded checkpoint (above) goes to the evict-first end of
+    # the free queue when freed, so its IDs return to the cache at once
+    # (core/mamba_checkpoint_retention.py). Needs the pin and the marks above.
+    "VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST": env_bool(
+        "VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST", default=False
     ),
     # Engine core: every this many seconds (> 0), log one census of the KV block
     # pool's IDs by holder and content, and the evictions since the last one

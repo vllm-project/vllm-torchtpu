@@ -37,7 +37,6 @@ from __future__ import annotations
 import bisect
 import time
 from collections import Counter, defaultdict
-from typing import Any
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -49,7 +48,15 @@ _clock = time.monotonic
 
 # Age histogram bucket upper edges, seconds; the last bucket is open.
 AGE_EDGES = (10.0, 30.0, 60.0, 120.0, 240.0, 480.0, 960.0)
-HELD_CLASSES = ("running", "loading", "pd_held", "waiting", "ckpt_pinned", "touch_pin", "ref_other")
+HELD_CLASSES = (
+    "running",
+    "loading",
+    "pd_held",
+    "waiting",
+    "ckpt_pinned",
+    "touch_pin",
+    "ref_other",
+)
 FREE_CLASSES = ("parked", "free")
 KINDS = ("attn", "ckpt", "ckpt_super")
 
@@ -64,7 +71,9 @@ class Census:
         self.freed_at: dict[int, float] = {}
         # (cause, kind) -> count, and age histograms (len(AGE_EDGES) + 1 buckets plus unknown age).
         self.evicted: Counter = Counter()
-        self.evict_age: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0] * (len(AGE_EDGES) + 2))
+        self.evict_age: dict[tuple[str, str], list[int]] = defaultdict(
+            lambda: [0] * (len(AGE_EDGES) + 2)
+        )
         self.evict_age_sum: Counter = Counter()
         self.in_topup = 0
         self.lines = 0
@@ -287,7 +296,9 @@ def census_line(scheduler, census: Census, now: float) -> str:
             f"{cls}:" + ",".join(f"g{g}={n}" for g, n in sorted(c.items()))
             for cls, c in sorted(per_group.items())
         )
-        hashed_part = ",".join(f"{k}={v}" for k, v in sorted(hashed_held.items())) or "none"
+        hashed_part = (
+            ",".join(f"{k}={v}" for k, v in sorted(hashed_held.items())) or "none"
+        )
         age_part = " ".join(
             f"age.{kind}[{_quantiles(ages[kind])} hist={'/'.join(str(h) for h in age_hist[kind])}]"
             for kind in KINDS
@@ -314,12 +325,14 @@ def census_line(scheduler, census: Census, now: float) -> str:
     if pins is not None:
         nreq["touch_pins"] = len(getattr(pins, "pins", {}) or {})
     req_part = " ".join(f"{k}={v}" for k, v in sorted(nreq.items()))
+    from vllm_torchtpu.core import mamba_checkpoint_retention as retention
+
     us = int((time.perf_counter() - t0) * 1e6)
     census.lines += 1
     return (
         f"HBM census n={census.lines} t={time.time():.1f} reqs[{req_part}] "
         + " | ".join(lines)
-        + f" | evictions[{census.take_evictions()}] us={us}"
+        + f" | evictions[{census.take_evictions()}] ckpt_super_fronted={retention.superseded_fronted} us={us}"
     )
 
 
@@ -409,4 +422,7 @@ def patch_hbm_census() -> None:
 
     setattr(schedule, _PATCH_FLAG, True)
     Scheduler.schedule = schedule
-    logger.info("Applied TPU patch: HBM block census every %g s (VLLM_TPU_HBM_CENSUS_S).", period)
+    logger.info(
+        "Applied TPU patch: HBM block census every %g s (VLLM_TPU_HBM_CENSUS_S).",
+        period,
+    )

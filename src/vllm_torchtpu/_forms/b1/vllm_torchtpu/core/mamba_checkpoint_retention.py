@@ -57,6 +57,15 @@ them. A checkpoint the request published below its own newest is a shared-prefix
 junction: it is remembered and never marked. A resumed checkpoint the request did
 not pass is unmarked.
 
+``VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST=1`` (with the pin and the superseded marks)
+also puts a superseded checkpoint at the evict-first end of the free queue when its
+last holder frees it, instead of beside the request's newest checkpoint at the most
+recently used end: allocations take it before any other cached block, and the victim
+tier does not store it, so its IDs go back to the cache within a few allocations. It
+keeps its hash until then, so a request that still resumes from it in that window
+hits. The free queue's ``append`` / ``append_n`` (every free path ends there, the
+LIFO free patch's included) move the block after the append.
+
 ``VLLM_TPU_MAMBA_CHECKPOINT_RETENTION=0`` disables the whole patch;
 ``VLLM_TPU_MAMBA_DECODE_CHECKPOINT=0`` disables only the decode checkpoints.
 """
@@ -80,6 +89,8 @@ _skip_superseded = False
 _superseded: "OrderedDict[object, None]" = OrderedDict()
 _junctions: "OrderedDict[object, None]" = OrderedDict()
 _MARK_CAP = 1 << 20
+# VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST: blocks moved to the evict-first end.
+superseded_fronted = 0
 
 
 def _remember(marks: OrderedDict, block_hash) -> None:
@@ -120,6 +131,54 @@ def _mark_superseded(taken: list, own: dict) -> None:
             _remember(_superseded, b.block_hash)
         elif boundary(b) >= newest:
             _superseded.pop(b.block_hash, None)
+
+
+def front_superseded(queue, blocks) -> int:
+    """Moves the superseded checkpoints among ``blocks`` that ``queue`` now holds (reference count 0,
+    hash kept) to its evict-first end; returns how many moved."""
+    global superseded_fronted
+    if not _superseded:
+        return 0
+    front = [
+        b
+        for b in blocks
+        if b.ref_cnt == 0 and not b.is_null and b.block_hash is not None and b.block_hash in _superseded
+    ]
+    if not front:
+        return 0
+    from vllm_torchtpu.offload import load_fence
+
+    # Blocks already in the queue move within it: they keep their free stamps.
+    with load_fence.requeue():
+        for b in front:
+            queue.remove(b)
+        queue.prepend_n(front)
+    superseded_fronted += len(front)
+    return len(front)
+
+
+def _patch_superseded_evict_first() -> None:
+    """Wraps FreeKVCacheBlockQueue.append and append_n (VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST). Idempotent."""
+    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue
+
+    if FreeKVCacheBlockQueue.__dict__.get("_q38_superseded_front", False):
+        return
+    orig_append = FreeKVCacheBlockQueue.append
+    orig_append_n = FreeKVCacheBlockQueue.append_n
+
+    def append(self, block):
+        out = orig_append(self, block)
+        front_superseded(self, (block,))
+        return out
+
+    def append_n(self, blocks):
+        out = orig_append_n(self, blocks)
+        front_superseded(self, blocks)
+        return out
+
+    FreeKVCacheBlockQueue.append = append
+    FreeKVCacheBlockQueue.append_n = append_n
+    FreeKVCacheBlockQueue._q38_superseded_front = True
 
 
 def _own(manager) -> dict[str, dict[int, tuple[object, bool]]]:
@@ -235,6 +294,14 @@ def patch_mamba_checkpoint_retention() -> None:
     global _pin_hit_checkpoint, _skip_superseded
     _pin_hit_checkpoint = envs.VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT
     _skip_superseded = bool(envs.VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS)
+    evict_first = bool(envs.VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST)
+    if evict_first and not (_pin_hit_checkpoint and _skip_superseded):
+        raise ValueError(
+            "VLLM_TPU_MAMBA_SUPERSEDED_EVICT_FIRST=1 needs VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 and "
+            "VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS=1 (they mark the superseded checkpoints)"
+        )
+    if evict_first:
+        _patch_superseded_evict_first()
 
     original_cache_blocks = MambaManager.cache_blocks
     original_remove_range = MambaManager._remove_blocks_in_range
@@ -396,6 +463,7 @@ def patch_mamba_checkpoint_retention() -> None:
         "on (no spec decode)" if decode_checkpoints else "off",
         (
             "pinned, superseded ones kept out of the host tier"
+            + (" and evicted first" if evict_first else "")
             if _pin_hit_checkpoint and _skip_superseded
             else "pinned"
         )
