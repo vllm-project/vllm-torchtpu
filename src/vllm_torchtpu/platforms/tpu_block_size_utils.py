@@ -27,6 +27,7 @@ from vllm_torchtpu.gdn_pool_layout import (
     unified_kv_layout_enabled_for_architecture,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -75,6 +76,9 @@ _TPU_CACHE_DTYPE_TO_TORCH_DTYPE = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
+    # Per-token FP4 KV cache. Two e2m1 values per byte, plus
+    # the per-token scale bytes the batched RPA kernel stores in each row.
+    FP4_PER_TOKEN_HEAD: torch.uint8,
 }
 
 _SLOT_ALIGNMENT_BYTES = 16

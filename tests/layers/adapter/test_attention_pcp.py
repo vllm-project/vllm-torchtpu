@@ -603,6 +603,7 @@ def test_pcp_streaming_rejects_non_causal_layers():
     impl.sliding_window = None
     impl.sinks = None
     impl.logits_soft_cap = None
+    impl._per_token_fp4 = False
     impl.use_causal_mask = False
     with pytest.raises(NotImplementedError, match="non-causal attention"):
         impl._validate_pcp_streaming_support(skip_kv_update=False)
