@@ -1193,7 +1193,7 @@ class TpuPlatform(Platform):
         for key in (
             additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_sections.MOE_REMOTE_SCATTER_KEY,
-            additional_config_flags.ATTN_BATCHED_RPA_KEY,
+            additional_config_sections.ATTN_BATCHED_RPA_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
@@ -2141,7 +2141,7 @@ _QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
     """Warns when `tpu_attn_batched_rpa` is set on a model that ignores it."""
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.ATTN_BATCHED_RPA_KEY
+        vllm_config, additional_config_sections.ATTN_BATCHED_RPA_KEY
     ):
         return
     if vllm_config.model_config is None:

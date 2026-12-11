@@ -56,10 +56,8 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     HyperConnectionConfig,
 )
 
-from vllm_torchtpu.additional_config_flags import (
-    ATTN_BATCHED_RPA_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import ATTN_BATCHED_RPA_KEY
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,

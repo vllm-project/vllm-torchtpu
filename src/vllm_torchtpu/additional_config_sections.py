@@ -36,6 +36,11 @@ from typing import Any
 # The key of each section, defined once here and imported by the modules that
 # read it. The comment on each names the module that parses the section.
 # keep-sorted start
+# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers, off by
+# default: read with additional_config_flags.additional_config_bool by
+# platforms/tpu_platform.py, models/qwen4_exp/config.py and
+# models/qwen4_exp/model.py.
+ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # Sequence parallelism for dense tensor-parallel decoder layers (wired for dense
 # per-channel or per-tensor FP8 Gemma 4), off by default: read with
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
@@ -80,6 +85,7 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 KNOWN_SECTIONS: frozenset[str] = frozenset(
     {
         # keep-sorted start
+        ATTN_BATCHED_RPA_KEY,
         DENSE_SEQUENCE_PARALLEL_KEY,
         MOE_REMOTE_SCATTER_KEY,
         QWEN4_EXP_KEY,

@@ -22,9 +22,6 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
-ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
-
 
 def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:
     """Returns `additional_config[key]` (default `False`); a non-bool raises."""

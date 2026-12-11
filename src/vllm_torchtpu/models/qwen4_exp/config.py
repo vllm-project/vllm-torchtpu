@@ -27,10 +27,8 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfi
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
-from vllm_torchtpu.additional_config_flags import (
-    ATTN_BATCHED_RPA_KEY,
-    additional_config_bool,
-)
+from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import ATTN_BATCHED_RPA_KEY
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.logger import init_logger
