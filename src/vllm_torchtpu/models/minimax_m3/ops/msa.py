@@ -580,17 +580,15 @@ def _gather_group_rows(
     kv_head_replicas: int,
     dcp_rank: torch.Tensor,
     gather_op: Callable[..., torch.Tensor] | None = None,
+    route: str = "rows",
 ) -> tuple[torch.Tensor, ...]:
     """`gather_group_kv` of any ``n`` rows ``[T, 1, D]`` (a Shared layer of
-    MSA index reuse gathers only its ``k``/``v``). `gather_op`
-    (`_get_dcp_rows_gather_op`) gathers the rows of steps of at most
-    TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS tokens."""
+    MSA index reuse gathers only its ``k``/``v``, `route` "shared").
+    `gather_op` (`_get_dcp_rows_gather_op`) gathers the rows of the steps
+    `msa_dcp_gather.routes` gives to `route`."""
     num_tokens, _, head_dim = tensors[0].shape
     n = len(tensors)
-    pallas = (
-        gather_op is not None
-        and 0 < num_tokens <= envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS
-    )
+    pallas = gather_op is not None and msa_dcp_gather.routes(route, num_tokens)
     # Lane-dense [T, n * D] rows for the Pallas gather: [T, n, D] pads n to a
     # sublane tile, which its DMAs would move too.
     rows = torch.cat(tensors, dim=-1 if pallas else 1)
@@ -644,7 +642,7 @@ def _get_dcp_rows_gather_op(dcp: int) -> Callable[..., torch.Tensor]:
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::minimax_m3_msa_dcp_rows_gather",
+        f"pallas::minimax_m3_msa_dcp_rows_gather_dcp{dcp}",
         _gather_jax,
         mesh=mesh,
         input_partition_specs=specs,
@@ -684,10 +682,7 @@ def gather_group_kv_head_major(
     rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D], lane-dense
     part = num_tokens // reps
     mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
-    if (
-        gather_op is not None
-        and 0 < num_tokens <= envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS
-    ):
+    if gather_op is not None and msa_dcp_gather.routes("rows", num_tokens):
         parts = gather_op(dcp_rank, mine[0].contiguous())  # [dcp, part, 3D]
     else:
         parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
@@ -1509,9 +1504,10 @@ def _get_msa_dcp_fp4_op(
         if kv_heads > 1
         else None
     )
+    pallas_rows = msa_dcp_gather.token_ranges(envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER)
     rows_gather_op = (
         _get_dcp_rows_gather_op(dcp)
-        if kv_heads > 1 and envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS
+        if kv_heads > 1 and ("rows" in pallas_rows or "shared" in pallas_rows)
         else None
     )
     early_q_op = early_dec_op = None
@@ -1805,7 +1801,13 @@ def _get_msa_dcp_fp4_op(
             # Shared layer, several KV heads: the group's K/V only (no index
             # queries), the writes, and the Full layer's local candidates.
             k, v = _gather_group_rows(
-                (k, v), group, dcp, kv_head_replicas, dcp_rank, rows_gather_op
+                (k, v),
+                group,
+                dcp,
+                kv_head_replicas,
+                dcp_rank,
+                rows_gather_op,
+                route="shared",
             )
             new_kv_cache, new_index_cache, new_scale_cache, q = write_op(
                 k,

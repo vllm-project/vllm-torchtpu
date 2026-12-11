@@ -33,6 +33,33 @@ from jax.experimental.pallas import tpu as pltpu
 
 _COLLECTIVE_ID = 0
 
+GATHERS = ("rows", "shared", "cand", "q")
+
+
+def token_ranges(spec: str) -> dict[str, tuple[int, int]]:
+    """``{gather: (lo, hi)}`` of a TPU_MINIMAX_M3_DCP_PALLAS_GATHER spec
+    (``"rows=352-512,q=1-48"``)."""
+    ranges = {}
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        name, _, span = item.partition("=")
+        lo, _, hi = span.partition("-")
+        if name not in GATHERS or not lo.isdigit() or not hi.isdigit():
+            raise ValueError(
+                f"TPU_MINIMAX_M3_DCP_PALLAS_GATHER={spec!r}: want "
+                f"<gather>=<lo>-<hi> items, gather one of {GATHERS}"
+            )
+        ranges[name] = (int(lo), int(hi))
+    return ranges
+
+
+def routes(gather: str, num_tokens) -> bool:
+    """Whether a step of `num_tokens` takes `all_gather` for `gather`
+    (TPU_MINIMAX_M3_DCP_PALLAS_GATHER, read when a program is traced)."""
+    from vllm_torchtpu import envs
+
+    span = token_ranges(envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER).get(gather)
+    return span is not None and max(1, span[0]) <= num_tokens <= span[1]
+
 
 @functools.cache
 def _gather_call(shape: tuple[int, ...], dtype, axis: str, dcp: int, interpret: bool):

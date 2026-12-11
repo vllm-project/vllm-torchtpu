@@ -411,8 +411,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
-    TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS: int = 512
-    TPU_MINIMAX_M3_DCP_PALLAS_Q_GATHER_MAX_TOKENS: int = 48
+    TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=352-512"
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
@@ -2970,18 +2969,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0
     ),
-    # MiniMax M3 DCP over several KV heads: steps of at most this many tokens
-    # gather the group's K/V/index-query rows and the candidates with the
-    # one-shot Pallas all-gather (`msa_dcp_gather`) instead of XLA's
-    # all-gather, which costs ~10 us per call at any decode payload. 0 = off.
-    "TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS": env_nonnegative_int(
-        "TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS", 512
-    ),
-    # The same for the DCP-attention query-head gather, on steps of at most
-    # this many tokens (larger query gathers reach libtpu's SparseCore
-    # all-gather offload and run asynchronously there). 0 = off.
-    "TPU_MINIMAX_M3_DCP_PALLAS_Q_GATHER_MAX_TOKENS": env_nonnegative_int(
-        "TPU_MINIMAX_M3_DCP_PALLAS_Q_GATHER_MAX_TOKENS", 48
+    # MiniMax M3 DCP over several KV heads: which DCP gathers take the one-shot
+    # Pallas all-gather (`msa_dcp_gather`) instead of XLA's all-gather, as
+    # comma-separated `<gather>=<lo>-<hi>` token intervals of the step:
+    # `rows` (a Full layer's K/V/index-query rows), `shared` (a Shared layer's
+    # K/V rows), `cand` (the DCP attention's candidates), `q` (its query
+    # heads). The default keeps a Full layer's K/V rows off libtpu's
+    # SparseCore all-gather offload, where from 352 tokens (1 MiB gathered)
+    # they queue behind the layer's query gather. "" = off.
+    "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
+        "TPU_MINIMAX_M3_DCP_PALLAS_GATHER", "rows=352-512"
     ),
     # MiniMax M3 DCP attention over several KV heads at DCP 8 on a 2x2x1 (4
     # chips x 2 cores): DCP-attention steps of at most this many rows merge the

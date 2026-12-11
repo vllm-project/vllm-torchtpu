@@ -198,20 +198,6 @@ def decode_row_plan(
     return dcp_req, hp_req, cu_d, src_row
 
 
-def pallas_gather_max_tokens() -> int:
-    """TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS (read when a program is traced)."""
-    from vllm_torchtpu import envs
-
-    return envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS
-
-
-def pallas_q_gather_max_tokens() -> int:
-    """TPU_MINIMAX_M3_DCP_PALLAS_Q_GATHER_MAX_TOKENS (read when a program is traced)."""
-    from vllm_torchtpu import envs
-
-    return envs.TPU_MINIMAX_M3_DCP_PALLAS_Q_GATHER_MAX_TOKENS
-
-
 def heads_fold_max_tokens() -> int:
     """TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS (read when a program is traced)."""
     from vllm_torchtpu import envs
@@ -2184,8 +2170,8 @@ def attend_and_merge(
             fold=fold,
             q_rotated=q_rotated,
             rh_table=rh_table,
-            pallas_gather=0 < num_tokens <= pallas_gather_max_tokens(),
-            pallas_q_gather=0 < num_tokens <= pallas_q_gather_max_tokens(),
+            pallas_gather=msa_dcp_gather.routes("cand", num_tokens),
+            pallas_q_gather=msa_dcp_gather.routes("q", num_tokens),
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.

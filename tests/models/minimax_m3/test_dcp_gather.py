@@ -91,3 +91,19 @@ def test_dcp_gather_matches_all_gather(shape, dtype):
         timeout=600,
     )
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
+
+
+def test_token_ranges():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("msa_dcp_gather", KERNEL)
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    assert g.token_ranges("") == {}
+    assert g.token_ranges("rows=352-512, q=1-48") == {
+        "rows": (352, 512),
+        "q": (1, 48),
+    }
+    for bad in ("kv=1-2", "rows=352", "rows=a-b"):
+        with pytest.raises(ValueError):
+            g.token_ranges(bad)
