@@ -666,7 +666,8 @@ def _tables_after_exchange(
         t["plan"] = (pull(rb), pull(mb), run)
         moved_o[...] = _moved_flags(moved, ep=ep, replicas=replicas)
     _store_tables(t, outs, ep=ep, g=g)
-    pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
+    if dst_hbm is not None:
+        pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
 
 
 def _table_scratch(ep, n_cnt):
@@ -690,6 +691,7 @@ def _build_exchange_rows_tables(
     single_barrier=False,
     scatter_rows=False,
     replicas=0,
+    copy_rows=True,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = _count_rows(count_at, ep, g)[1]
@@ -704,7 +706,12 @@ def _build_exchange_rows_tables(
     )
     n_outs = N_TABLE_OUTS + bool(replicas)
 
-    def kernel(rank_sm, idx_sm, x_hbm, src_hbm, seg3_vm, out_hbm, dst_hbm, *rest):
+    def kernel(rank_sm, idx_sm, x_hbm, *refs):
+        if copy_rows:
+            src_hbm, seg3_vm, out_hbm, dst_hbm, *rest = refs
+        else:
+            seg3_vm, out_hbm, *rest = refs
+            src_hbm = dst_hbm = None
         outs = rest[:N_TABLE_OUTS]
         moved_o = rest[N_TABLE_OUTS] if replicas else None
         send_sem, recv_sem, lsem, gsem, csem, cnt_vm, r3_vm = rest[n_outs:]
@@ -717,8 +724,14 @@ def _build_exchange_rows_tables(
             send_sem,
             recv_sem,
             lsem,
-            lambda: _issue_row_copies(
-                src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter_rows
+            (
+                (
+                    lambda: _issue_row_copies(
+                        src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter_rows
+                    )
+                )
+                if copy_rows
+                else (lambda: None)
             ),
             single_barrier=single_barrier,
         )
@@ -731,20 +744,23 @@ def _build_exchange_rows_tables(
         idx = idx.astype(jnp.int32).reshape(-1)
         r, slab = tx._payload(packed, rank, width)
         vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
-        out, gathered, *tables = pl.pallas_call(
+        gathered_shape = (
+            (jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),)
+            if copy_rows
+            else ()
+        )
+        out, *tables = pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
-                in_specs=[tx._HBM, tx._HBM, vmem],
-                out_specs=(tx._HBM, tx._HBM) + (vmem,) * n_outs,
+                in_specs=[tx._HBM] * (1 + copy_rows) + [vmem],
+                out_specs=(tx._HBM,) * (1 + copy_rows) + (vmem,) * n_outs,
                 scratch_shapes=(pltpu.SemaphoreType.DMA,) * 5
                 + _table_scratch(ep, n_cnt),
                 grid=(),
             ),
-            out_shape=(
-                jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),
-                jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
-            )
+            out_shape=(jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),)
+            + gathered_shape
             + _table_out_shapes(ep, g)
             + _moved_out_shapes(replicas),
             compiler_params=tx._compiler_params(),
@@ -754,10 +770,12 @@ def _build_exchange_rows_tables(
                 n_rows,
                 light_prepush,
                 single_barrier,
+                "" if copy_rows else "_norows",
                 scatter_rows=scatter_rows,
                 replicas=replicas,
             ),
-        )(r, idx, slab, rows, _seg3(seg_start_local, ep, g))
+        )(r, idx, slab, *((rows,) if copy_rows else ()), _seg3(seg_start_local, ep, g))
+        gathered = tables.pop(0) if copy_rows else None
         moved = (tables.pop(),) if replicas else ()
         # The raw [ep, rows, 128] payload, for build_pair_tables, then the
         # copy choice's flags with `replicas`.
@@ -784,6 +802,7 @@ def build_exchange_rows_tables(
     single_barrier=False,
     scatter_rows=False,
     replicas=0,
+    copy_rows=True,
 ):
     """tc_exchange.build_tc_exchange_all_gather_rows' kernel that also builds
     build_push_tables' tables from the exchanged counts (words
@@ -794,7 +813,10 @@ def build_exchange_rows_tables(
     ones it maps. With `replicas` (spare slots per rank, see replica_layout)
     the tables follow `_copy_choice`, the plan's arrival and mirror bases are
     per primary slot, and a last output [1, 128] holds the moved flags
-    (`_moved_flags`, build_pair_tables' `moved`)."""
+    (`_moved_flags`, build_pair_tables' `moved`). With `copy_rows=False` the
+    kernel copies no rows and returns None in their place: the caller copies
+    them elsewhere (the fused shared expert, layer.fused_ep_moe_push's
+    `shared_row_copies`)."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
@@ -810,6 +832,7 @@ def build_exchange_rows_tables(
         bool(single_barrier),
         bool(scatter_rows),
         _replicas(replicas, ep, g),
+        bool(copy_rows),
     )
 
 

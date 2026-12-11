@@ -126,6 +126,7 @@ from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     fp8_swiglu_gate_up_pair,
     fp8_swiglu_mlp,
     fp8_swiglu_mlp_pair,
+    fused_shared_expert,
 )
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     is_pair_supported as shared_expert_pair_supported,
@@ -414,6 +415,7 @@ def fused_ep_moe_push(
     replica_slots=0,
     copy_split_rows=0,
     copy_split_self=False,
+    shared_row_copies=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -499,6 +501,13 @@ def fused_ep_moe_push(
     decode-sized step's shared-expert gate_up projection between the cores of
     each chip (`shared_expert.fp8_swiglu_gate_up_pair`): same outputs, half of
     w13 streamed per core.
+
+    `shared_row_copies`, on the exchange-tables path where the shared expert
+    runs as one fused kernel (shared_expert.is_supported: the prefill
+    buckets), moves the routing exchange's expert-sorted row copies into that
+    kernel: their per-row descriptor issue runs beside its MXU-bound matmuls
+    instead of after the exchange's barrier. The SparseCore pre-push, which
+    reads those rows, then follows the shared expert. Same rows, same outputs.
 
     `replica_slots` R > 0 places the weights' e_total slots as
     plan_kernel.replica_layout lays them out: each shard's first g_local - R
@@ -1060,6 +1069,8 @@ def fused_ep_moe_push(
         # The shared expert's rows come out of the same barrier as the
         # pre-push operands, so it cannot be scheduled ahead of them.
         shared_x = (x_l,) if shared_fn is not None else ()
+        # q_sorted is None when the fused shared expert copies the rows
+        # (shared_row_copies): an empty pytree through the barrier.
         (
             q_sorted,
             seg,
@@ -1077,6 +1088,12 @@ def fused_ep_moe_push(
         shared_x, barriered_runs = rest[: len(shared_x)], rest[len(shared_x) :]
         if not slim_prepush_barrier:
             runs = barriered_runs
+        shared_out = ()
+        if q_sorted is None:
+            # The shared expert's kernel copies the rows the pre-push reads.
+            with jax.named_scope("moe_shared_expert"):
+                shared_res, q_sorted = shared_fn(*shared_x)
+            shared_out = (shared_res,)
         slab = sc_dispatch_chunk_2core(
             q_sorted,
             seg,
@@ -1089,8 +1106,7 @@ def fused_ep_moe_push(
             name=f"moe_sc_prepush_2c_s{n_pre}",
             rank=me,
         )
-        shared_out = ()
-        if shared_fn is not None:
+        if shared_fn is not None and not shared_out:
             with jax.named_scope("moe_shared_expert"):
                 shared_out = (shared_fn(*shared_x),)
         plan_kw = dict(
@@ -1386,6 +1402,16 @@ def fused_ep_moe_push(
             and shared_l is not None
             and shared_expert_pair_supported(x_l, *shared_l)
         )
+        # The fused shared expert copies the exchange's sorted rows itself.
+        rows_in_shared = bool(
+            shared_row_copies
+            and exchange_row_gather
+            and exchange_tables
+            and shared_l is not None
+            and not split_shared
+            and not pair_shared
+            and shared_expert_fused(x_l, *shared_l)
+        )
         gate_up, mlp = fp8_swiglu_gate_up, fp8_swiglu_mlp
         if pair_shared:
             pair_kw = dict(rank=rank_l[0, 0], pairs=chip_pair_ids)
@@ -1439,9 +1465,21 @@ def fused_ep_moe_push(
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 outs = done(handle, q_l, seg_start)
             elif exchange_tables:
-                outs = build_exchange_rows_tables(**table_kw)(
-                    packed, rank_l[0, 0], q_l, tok, seg_start
-                )
+                outs = build_exchange_rows_tables(
+                    **table_kw, copy_rows=not rows_in_shared
+                )(packed, rank_l[0, 0], q_l, tok, seg_start)
+                if rows_in_shared:
+                    shared_fn = functools.partial(
+                        fused_shared_expert,
+                        w13=w13,
+                        s13=s13,
+                        w2=w2,
+                        s2=s2,
+                        limit=shared_limit,
+                        rows=q_l,
+                        row_map=tok,
+                        scatter_rows=wide_pairs,
+                    )
             else:
                 outs = None
                 exchange, q_sorted = build_tc_exchange_all_gather_rows(
@@ -1594,6 +1632,7 @@ def fused_ep_moe_push(
         replica_slots,
         copy_split_rows,
         bool(copy_split_self),
+        bool(shared_row_copies),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

@@ -41,6 +41,10 @@ from vllm_torchtpu.kernels.quantized_matmul.util import (
 )
 
 _FP8_MAX = 448.0
+# A kernel that asks for more scoped VMEM than this issues its local
+# HBM -> HBM DMAs on a ~30x slower, blocking path (v7x, 6144 5 KB row copies:
+# 37 us at <= 48 MiB, 970 us at >= 50 MiB, whatever VMEM the kernel uses).
+_LOCAL_COPY_VMEM_LIMIT = 48 * 1024**2
 
 
 def is_supported(
@@ -98,6 +102,34 @@ def silu_and_mul_with_clamp(gate, up, limit):
 
 
 def _kernel(
+    *refs,
+    width,
+    down_width,
+    depth,
+    split,
+    quant_rows,
+    limit,
+    n_copies=0,
+    scatter_rows=False,
+):
+    if n_copies:
+        # The row copies' table rides scalar prefetch, their source and
+        # destination after the weights and the output.
+        idx_sm, x, rows_hbm, w13, s13, w2, s2, out, rows_out, *scratch = refs
+        *scratch, rsem = scratch
+        copies = (idx_sm, rows_hbm, rows_out, rsem)
+    else:
+        x, w13, s13, w2, s2, out, *scratch = refs
+        copies = None
+    _mlp(
+        x, w13, s13, w2, s2, out, *scratch,
+        copies=copies, n_copies=n_copies, scatter_rows=scatter_rows,
+        width=width, down_width=down_width, depth=depth, split=split,
+        quant_rows=quant_rows, limit=limit,
+    )  # fmt: skip
+
+
+def _mlp(
     x,
     w13,
     s13,
@@ -126,6 +158,9 @@ def _kernel(
     w2sem,
     osem,
     *,
+    copies,
+    n_copies,
+    scatter_rows,
     width,
     down_width,
     depth,
@@ -177,6 +212,26 @@ def _kernel(
             ob.at[j % 2], out.at[:, pl.ds(j * down_width, down_width)], osem.at[j % 2]
         )
 
+    # The row copies go out in one batch per weight window, beside that
+    # window's matmuls: their descriptor issue takes the scalar slots the
+    # MXU-bound windows leave free.
+    batch = -(-n_copies // n_stream)
+    issued = [0]
+
+    def copy_batch():
+        lo, issued[0] = issued[0], min(n_copies, issued[0] + batch)
+        if copies is None:
+            return
+        idx_sm, rows_hbm, rows_out, rsem = copies
+        for j in range(lo, issued[0]):
+            if scatter_rows:
+                src, dst = idx_sm[j] >> 16, idx_sm[j] & 0xFFFF
+            else:
+                src, dst = idx_sm[j], j
+            pltpu.make_async_copy(
+                rows_hbm.at[pl.ds(src, 1)], rows_out.at[pl.ds(dst, 1)], rsem
+            ).start()
+
     scales = (
         pltpu.make_async_copy(s13, s13b, ssem.at[0]),
         pltpu.make_async_copy(s2, s2b, ssem.at[1]),
@@ -203,6 +258,7 @@ def _kernel(
     # epilogue, in one basic block, so the scheduler overlaps MXU and VPU work.
     # The raw f32 products park in VMEM between the two (exact).
     def gate_up_dots(i):
+        copy_batch()
         wait(i)
         zb[i % 2, 0] = dot(q[...], gb[i % depth])
         zb[i % 2, 1] = dot(q[...], ub[i % depth])
@@ -221,6 +277,7 @@ def _kernel(
         hmax[...] = m if i == 0 else jnp.maximum(hmax[...], m)
 
     def down_dot(j):
+        copy_batch()
         wait(n_up + j)
         zd[j % 2] = dot(hq[...], w2b[j % depth])
         start(n_up + j + depth)
@@ -256,6 +313,11 @@ def _kernel(
     with jax.named_scope("se_drain"):
         for j in range(max(n_down - 2, 0), n_down):
             output(j).wait()
+        if copies is not None:
+            # DMA semaphores count bytes: one wait the size of the whole
+            # destination retires every row copy.
+            rows_out = copies[2]
+            pltpu.make_async_copy(rows_out, rows_out, copies[3]).wait()
 
 
 def fused_shared_expert(
@@ -267,13 +329,22 @@ def fused_shared_expert(
     *,
     limit: float,
     tuning: tuple[int, int, int, int, int, int] | None = None,
-) -> jax.Array:
+    rows: jax.Array | None = None,
+    row_map: jax.Array | None = None,
+    scatter_rows: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """``down(silu_and_mul_with_clamp(gate_up(x)))`` for per-channel FP8 weights.
 
     `w13` is the merged gate/up weight `[k, 2 * inter]` (gate columns first),
     `w2` the down weight `[inter, k]`, both (k, n) with per-output-channel f32
     scales. `tuning` = (width, down_width, depth, split, quant_rows,
     vmem_bytes) overrides the table (for measurement only).
+
+    With `rows` and `row_map` [n] i32 the kernel also copies rows, one local
+    DMA a row issued between its matmul windows, and returns (out, copied):
+    copied[j] = rows[row_map[j]], or with `scatter_rows`
+    copied[m & 0xFFFF] = rows[m >> 16] for each m in row_map (the push MoE
+    routing exchange's two row-map forms, plan_kernel._issue_row_copies).
     """
     if not is_supported(x, w13, s13, w2, s2):
         raise ValueError("Fused shared expert requires qualified v7 inputs")
@@ -290,60 +361,100 @@ def fused_shared_expert(
     w13, s13, w2, s2 = (
         pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in (w13, s13, w2, s2)
     )
+    if (rows is None) != (row_map is None):
+        raise ValueError("rows and row_map are given together or neither is")
+    n_copies = 0 if row_map is None else int(row_map.shape[0])
+    kernel = functools.partial(
+        _kernel,
+        width=width,
+        down_width=down_width,
+        depth=depth,
+        split=split,
+        quant_rows=quant_rows,
+        limit=limit,
+        n_copies=n_copies,
+        scatter_rows=scatter_rows,
+    )
+    scratch_shapes = (
+        pltpu.VMEM((t, k), x.dtype),  # xb
+        pltpu.VMEM((t, k), w13.dtype),  # q
+        pltpu.VMEM((t, 1), jnp.float32),  # xs
+        pltpu.VMEM((t, inter), x.dtype),  # h
+        pltpu.VMEM((t, 1), jnp.float32),  # hmax
+        pltpu.VMEM((t, inter), w2.dtype),  # hq
+        pltpu.VMEM((t, 1), jnp.float32),  # hs
+        pltpu.VMEM((depth, k, width), w13.dtype),  # gb
+        pltpu.VMEM((depth, k, width), w13.dtype),  # ub
+        pltpu.VMEM((2 * inter,), jnp.float32),  # s13b
+        pltpu.VMEM((depth, inter, down_width), w2.dtype),  # w2b
+        pltpu.VMEM((k,), jnp.float32),  # s2b
+        pltpu.VMEM((2, t, down_width), x.dtype),  # ob
+        pltpu.VMEM((2, 2, t, width), jnp.float32),  # zb
+        pltpu.VMEM((2, t, down_width), jnp.float32),  # zd
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((depth,)),
+        pltpu.SemaphoreType.DMA((depth,)),
+        pltpu.SemaphoreType.DMA((depth,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    if n_copies:
+        # Bounds and semaphore checks would add ~5 ns to each row copy's
+        # issue, as the routing exchange's kernel also leaves them out.
+        compiler_params = pltpu.CompilerParams(
+            vmem_limit_bytes=min(vmem_budget, _LOCAL_COPY_VMEM_LIMIT),
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        )
+        out, copied = pl.pallas_call(
+            kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                in_specs=(any_spec, any_spec) + (hbm_spec,) * 4,
+                out_specs=(hbm_spec, hbm_spec),
+                scratch_shapes=scratch_shapes + (pltpu.SemaphoreType.DMA,),
+                grid=(),
+            ),
+            out_shape=(
+                jax.ShapeDtypeStruct((t, k), x.dtype),
+                jax.ShapeDtypeStruct((n_copies, *rows.shape[1:]), rows.dtype),
+            ),
+            compiler_params=compiler_params,
+            cost_estimate=_cost_estimate(x, w13, s13, w2, s2),
+            name=f"fused_shared_expert_fp8_rows{n_copies}",
+        )(row_map.astype(jnp.int32), x, rows, w13, s13, w2, s2)
+        return out, copied
     return pl.pallas_call(
-        functools.partial(
-            _kernel,
-            width=width,
-            down_width=down_width,
-            depth=depth,
-            split=split,
-            quant_rows=quant_rows,
-            limit=limit,
-        ),
+        kernel,
         out_shape=jax.ShapeDtypeStruct((t, k), x.dtype),
-        in_specs=(pl.BlockSpec(memory_space=pl.ANY),)
-        + (pl.BlockSpec(memory_space=pltpu.HBM),) * 4,
-        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-        scratch_shapes=(
-            pltpu.VMEM((t, k), x.dtype),  # xb
-            pltpu.VMEM((t, k), w13.dtype),  # q
-            pltpu.VMEM((t, 1), jnp.float32),  # xs
-            pltpu.VMEM((t, inter), x.dtype),  # h
-            pltpu.VMEM((t, 1), jnp.float32),  # hmax
-            pltpu.VMEM((t, inter), w2.dtype),  # hq
-            pltpu.VMEM((t, 1), jnp.float32),  # hs
-            pltpu.VMEM((depth, k, width), w13.dtype),  # gb
-            pltpu.VMEM((depth, k, width), w13.dtype),  # ub
-            pltpu.VMEM((2 * inter,), jnp.float32),  # s13b
-            pltpu.VMEM((depth, inter, down_width), w2.dtype),  # w2b
-            pltpu.VMEM((k,), jnp.float32),  # s2b
-            pltpu.VMEM((2, t, down_width), x.dtype),  # ob
-            pltpu.VMEM((2, 2, t, width), jnp.float32),  # zb
-            pltpu.VMEM((2, t, down_width), jnp.float32),  # zd
-            pltpu.SemaphoreType.DMA,
-            pltpu.SemaphoreType.DMA((2,)),
-            pltpu.SemaphoreType.DMA((depth,)),
-            pltpu.SemaphoreType.DMA((depth,)),
-            pltpu.SemaphoreType.DMA((depth,)),
-            pltpu.SemaphoreType.DMA((2,)),
-        ),
+        in_specs=(any_spec,) + (hbm_spec,) * 4,
+        out_specs=hbm_spec,
+        scratch_shapes=scratch_shapes,
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_budget),
         # Without a cost the scheduler treats the call as free and placed it
         # after the routed expert kernel (DP16 C768, ledger ag5xm86g-53),
         # where nothing overlaps it, instead of under the SparseCore pre-push
         # the XLA gate/up matmul it replaces used to cover.
-        cost_estimate=pl.CostEstimate(
-            flops=2 * t * (k * 2 * inter + inter * k),
-            transcendentals=t * inter,
-            bytes_accessed=(
-                w13.size * w13.dtype.itemsize
-                + w2.size * w2.dtype.itemsize
-                + 2 * t * k * x.dtype.itemsize
-                + 4 * (s13.size + s2.size)
-            ),
-        ),
+        cost_estimate=_cost_estimate(x, w13, s13, w2, s2),
         name="fused_shared_expert_fp8",
     )(x, w13, s13, w2, s2)
+
+
+def _cost_estimate(x, w13, s13, w2, s2):
+    t, k = x.shape
+    inter = w2.shape[0]
+    return pl.CostEstimate(
+        flops=2 * t * (k * 2 * inter + inter * k),
+        transcendentals=t * inter,
+        bytes_accessed=(
+            w13.size * w13.dtype.itemsize
+            + w2.size * w2.dtype.itemsize
+            + 2 * t * k * x.dtype.itemsize
+            + 4 * (s13.size + s2.size)
+        ),
+    )
 
 
 def fp8_swiglu_mlp(

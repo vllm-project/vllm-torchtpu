@@ -1146,3 +1146,72 @@ def test_served_dims_wide_pair_kernel_is_bit_exact():
     for want, got in zip(*outs):
         assert np.isfinite(got.astype(np.float32)).all()
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_served_dims_shared_row_copies_are_bit_exact(wide):
+    """Copying the exchange's sorted rows inside the fused shared expert
+    (1024 rows a shard: the prefill bucket where that kernel runs) changes no
+    arithmetic: with padded rows routed nowhere and a few hot experts, routed
+    and shared outputs match the exchange kernel's copies bit for bit, in
+    both row-map forms (the local sort's, and the wide pair kernel's)."""
+    g_local, rows, topk = 48, 1024, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 111, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 112, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    rng = np.random.default_rng(113)
+    pad = np.zeros((EP * rows, 1), bool)
+    pad[rng.random(EP * rows) < 0.05] = True
+    gating = jnp.where(jnp.asarray(pad), -jnp.inf, gating)
+    bias = np.zeros(e_total, np.float32)
+    bias[rng.choice(e_total, EP, replace=False)] = 3.0
+    shared = _shared_expert_weights(mesh, 114)
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=1.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=2,
+        tc_exchange=True,
+        exchange_row_gather=True,
+        table_kernel=True,
+        exchange_tables=True,
+        kernel_plan_tables=True,
+        light_prepush=2,
+        single_barrier=True,
+        split_exchange=True,
+        early_scale_scatter=2,
+        pair_kernel=True,
+        wide_pair_kernel=wide,
+        shared_expert=shared,
+        shared_limit=10.0,
+    )
+
+    def layer(x, gating, weights, in_shared):
+        return fused_ep_moe_push(
+            x, *weights, gating, shared_row_copies=in_shared, **common
+        )
+
+    outs = [
+        [
+            np.asarray(o)
+            for o in jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)(
+                x, gating, weights, in_shared
+            )
+        ]
+        for in_shared in (False, True)
+    ]
+    for want, got in zip(*outs):
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))

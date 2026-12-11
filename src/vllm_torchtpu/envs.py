@@ -1184,6 +1184,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE": env_bool(
         "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE", default=True
     ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with EXCHANGE_TABLES and the in-op shared
+    # expert on its fused kernel (the prefill buckets): that kernel issues the
+    # routing exchange's expert-sorted row copies between its matmul windows,
+    # instead of the exchange kernel after its barrier.
+    "MOE_FUSED_EP_PUSH_SHARED_ROW_COPIES": env_bool(
+        "MOE_FUSED_EP_PUSH_SHARED_ROW_COPIES", default=True
+    ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
     # tokens a shard, each chip's two cores split the shared expert's
