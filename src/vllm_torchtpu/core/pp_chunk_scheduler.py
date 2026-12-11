@@ -437,12 +437,17 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         num_tokens = int(request.num_tokens)
         block_size = self._get_block_size()
         fits_hbm = self._blocks_to_admit(request) <= free_blocks
-        ext_warmth = self._external_warmth(request, local_warmth)
-        if ext_warmth > 0 and not (
-            fits_hbm and math.ceil(ext_warmth / block_size) <= free_blocks_for_ext
-        ):
-            # vLLM would refuse the load: rank the request by its local hit.
-            ext_warmth = 0
+        # A host-tier hit counts only when vLLM would admit the request and
+        # take the load; otherwise the request is ranked by its local hit,
+        # and the estimate is not asked for.
+        ext_warmth = 0
+        if fits_hbm and free_blocks_for_ext > 0:
+            ext_warmth = self._external_warmth(request, local_warmth)
+            if (
+                ext_warmth > 0
+                and math.ceil(ext_warmth / block_size) > free_blocks_for_ext
+            ):
+                ext_warmth = 0
         warmth = local_warmth + ext_warmth
         uncached = max(num_tokens - warmth, 0)
         eff_uncached = self._quad_cost(uncached, warmth)
@@ -477,13 +482,11 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
 
     def _external_warmth(self, request: Any, local_warmth: int) -> int:
         """Prompt tokens past ``local_warmth`` the connector expects to load
-        from its external tier (``_hit_estimator``); 0 on a KV consumer,
-        without an estimating connector, or with less than a block past the
+        from its external tier (``_hit_estimator``); 0 without an estimating
+        connector (a KV consumer has none), or with less than a block past the
         local hit. A failing estimate counts as 0; it is logged once per
         exception type (``warning_once`` keys on the arguments, so the request
         and the exception text go to the debug log instead)."""
-        if self._is_kv_consumer:
-            return 0
         estimator = self._hit_estimator
         if estimator is None:
             return 0

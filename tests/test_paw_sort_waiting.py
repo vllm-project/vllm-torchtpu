@@ -22,15 +22,17 @@ does not sort.
 """
 
 import importlib.util
+import json
 import logging
+import math
 import pathlib
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
@@ -367,9 +369,8 @@ class _Estimator:
         return self.answer
 
 
-def _warmth_scheduler(estimator, consumer=False):
+def _warmth_scheduler(estimator):
     s = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
-    s._is_kv_consumer = consumer
     s._hit_estimator = estimator
     s.block_size = 2176
     return s
@@ -388,11 +389,35 @@ def test_the_estimate_is_asked_past_the_local_hit():
     req = _req("r", 100_000, time.time())
     assert s._external_warmth(req, 10_000) == 88_000
     assert estimator.calls == [("r", 10_000)]
-    # Less than a block past the local hit, or a KV consumer: not asked.
+    # Less than a block past the local hit, or no estimator (a KV consumer
+    # has none: test_pp_scheduler_options checks __init__): not asked.
     assert s._external_warmth(req, 100_000 - 2_000) == 0
-    assert _warmth_scheduler(estimator, consumer=True)._external_warmth(req, 0) == 0
     assert _warmth_scheduler(None)._external_warmth(req, 0) == 0
     assert estimator.calls == [("r", 10_000)]
+
+
+@pytest.mark.parametrize("free_blocks_for_ext", [-3, 0, 1, 40, 41])
+@pytest.mark.parametrize("fits", [False, True])
+def test_the_sort_asks_for_no_estimate_it_would_not_count(fits, free_blocks_for_ext):
+    """The waiting sort counts a host-tier hit only when the request fits the
+    free blocks and the load fits the room for it (88,000 tokens are 41
+    blocks of 2,176), so it asks the estimator only when the request fits
+    and there is room. The key is the one it was when the sort asked and
+    then dropped the answer."""
+    now = time.time()
+    req = _req("dram_small", 100_000, now - 1)
+    s = _scheduler([req], {})
+    estimator = _Estimator()
+    s._hit_estimator = estimator
+    s._prefix_warmth = lambda r: 10_000
+    s._blocks_to_admit = lambda r: 10
+    key = s._paw_sort_key(req, now, 10 if fits else 9, free_blocks_for_ext)
+    asked = fits and free_blocks_for_ext > 0
+    assert estimator.calls == ([("dram_small", 10_000)] if asked else [])
+    # The key as the sort computed it when it always asked.
+    counted = fits and math.ceil(88_000 / 2176) <= free_blocks_for_ext
+    uncached = 100_000 - 10_000 - (88_000 if counted else 0)
+    assert key == (0 if fits else 1, 1, float(uncached), req.arrival_time)
 
 
 def test_a_failing_estimate_is_logged_and_counts_as_zero():
@@ -421,26 +446,41 @@ def test_a_failing_estimate_is_logged_and_counts_as_zero():
         assert warn.call_count == 2 and "ValueError" in warn.call_args.args
 
 
-def test_the_host_time_benchmark_runs_every_configuration():
+def test_the_host_time_benchmark_runs_every_configuration(tmp_path):
     """scripts/benchmark_pp_chunk_scheduler_host_time.py builds the scheduler
-    over its own stand-in for vLLM's Scheduler.__init__. One step of each of
-    its configurations must run, as its default command line runs them all;
-    the entries configuration (prefix_aware, quadratic_cost, aging) must run
-    the waiting sort and the promotion on a KV producer with prefix_aware on,
-    so the stand-in cannot fall behind the scheduler unnoticed."""
+    over its own stand-in for vLLM's Scheduler.__init__. Its command line,
+    main() with the engine-start patches it applies, must run one step of
+    each of its configurations; it runs in a fresh interpreter, so those
+    patches stay out of this one. The entries configuration (prefix_aware,
+    quadratic_cost, aging) must run the waiting sort and the promotion on a
+    KV producer with prefix_aware on, so the stand-in cannot fall behind the
+    scheduler unnoticed."""
     path = (
         pathlib.Path(__file__).resolve().parents[1]
         / "scripts"
         / "benchmark_pp_chunk_scheduler_host_time.py"
     )
+    # The configurations, read without running main().
     spec = importlib.util.spec_from_file_location("pp_host_time_benchmark", path)
     assert spec is not None and spec.loader is not None
     benchmark = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(benchmark)
-    init_none_hash(sha256)
-    results = {
-        name: benchmark.run(name, waiting=150, steps=1) for name in benchmark.CONFIGS
-    }
+    out = tmp_path / "results.json"
+    run = subprocess.run(
+        [sys.executable, str(path), "--waiting", "150", "--steps", "1"]
+        + ["--json", str(out)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr[-3000:]
+    # One console line per configuration.
+    lines = [line for line in run.stdout.splitlines() if "estimates," in line]
+    assert len(lines) == len(benchmark.CONFIGS), run.stdout[-3000:]
+    ordered = json.loads(out.read_text())
+    results = {result["config"]: result for result in ordered}
+    assert list(results) == list(benchmark.CONFIGS)
     for name, result in results.items():
         assert result["config"] == name and result["steps"] == 1
         assert result["kv_producer"]
@@ -450,6 +490,7 @@ def test_the_host_time_benchmark_runs_every_configuration():
             # Neither the sort nor the promotion runs: there are no counts.
             assert result["sort_steps"] is None and result["promotions"] is None
     # The default command line runs main, without prefix_aware, first.
+    assert ordered[0]["config"] == "main"
     assert not results["main"]["prefix_aware"]
     entries = results["entries"]
     assert entries["prefix_aware"]

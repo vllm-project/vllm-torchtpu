@@ -480,15 +480,18 @@ def test_the_connector_hooks_are_read_through_named_interfaces():
     poller = _PollerOnly()
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=poller)
     assert (s._transfer_poller, s._hit_resolver) == (poller, None)
+    assert s._hit_estimator is None
     resolver = _ResolverOnly()
     s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=resolver)
     assert (s._transfer_poller, s._hit_resolver) == (None, resolver)
+    assert s._hit_estimator is None
 
 
 def test_a_connector_without_the_hooks_is_named_in_a_warning(caplog):
-    """The prefix-aware admission runs without the poll and the divergent-hit
-    decision when the connector has neither, and says so instead of skipping
-    them silently; a connector with all of them is not named."""
+    """The prefix-aware admission runs without the host-tier estimate, the
+    poll and the divergent-hit decision when the connector has none of them,
+    and says so instead of skipping them silently; a connector with all of
+    them is not named."""
     with caplog.at_level("WARNING"):
         _built(
             {"tpu_pp_scheduler": {"prefix_aware": True}}, connector=_HookedConnector()
@@ -1044,6 +1047,14 @@ def test_the_ext_room_reads_the_reservation_and_changes_nothing():
     assert s._free_blocks_for_ext() == 58
     assert s._free_blocks_for_ext() == 58
     assert vars(s) == before
+    # The reservation is vLLM's: the pipeline chunk scheduler is no
+    # PrefixAwareScheduler, and no _kv_prefetch_* state is read or set.
+    assert not issubclass(TpuPipelineChunkScheduler, PrefixAwareScheduler)
+    assert (
+        TpuPipelineChunkScheduler._inflight_prefill_reserved_blocks
+        is Scheduler._inflight_prefill_reserved_blocks
+    )
+    assert not [name for name in vars(s) if name.startswith("_kv_prefetch")]
 
 
 def test_prefix_aware_answers_the_admission_lookup_from_the_memo():
