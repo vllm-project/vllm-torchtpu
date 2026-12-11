@@ -50,8 +50,13 @@ class EpMoe:
 
 def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
-             sw_dtype=jnp.float8_e4m3fn, moe_offset=0, interpret=False):
-    """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn)."""
+             sw_dtype=jnp.float8_e4m3fn, moe_offset=0, interpret=False, router_prec="bf16"):
+    """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
+    router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
+    served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
+    p0_ep_numerics.md: logits within ~1e-7, 0 top-k flips in 98K rows). "f32" (HIGHEST) is more exact than served
+    and flips near-tie picks (0.6-0.8% of tokens per layer)."""
+    assert router_prec in ("bf16", "f32"), router_prec
     mp = mk.padded_rows(t)
     assert mp == t, "EP MoE stage: T a multiple of the row alignment"
     geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
@@ -60,7 +65,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.
     fs = h // 2
     parts = mk._build(n, mp, h, e, topk, int(is2), h + fs, 8, 2 * fs, 2, float(eps), float(routed_scale), True,
-                      "f32", False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
+                      router_prec, False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
                       jnp.dtype(sw_dtype), bool(interpret), None, None, 1, True, 0, False, None, 1, rank_axis,
                       frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder)
     return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset))
