@@ -19,6 +19,7 @@ The expected tiles are what calculate_tiling returns on TPU7x: the default ones
 with tuned_fp8_moe off, the tuned schedule with it on."""
 
 import inspect
+from unittest.mock import Mock
 
 import jax.numpy as jnp
 import pytest
@@ -160,3 +161,34 @@ def test_the_tuned_tiles_are_keyed_on_rows_shape_and_activation(
     else:
         # The tuned regime's own tiles, not either 80-row entry.
         assert (tiles[0], tiles[3]) not in {(64, 16), (16, 16)}
+
+
+def test_a_tuned_table_miss_is_logged_with_its_key(monkeypatch):
+    """A shape without an entry takes the heuristic tiles and says so once,
+    with its key; a shape with an entry logs nothing."""
+    log = Mock()
+    monkeypatch.setattr(tuned_block_sizes, "logger", log)
+    assert tuned_block_sizes.get_tuned_fp8_moe_tiles(80, 1024, 4096, None) == (16, 16)
+    log.warning_once.assert_not_called()
+    assert tuned_block_sizes.get_tuned_fp8_moe_tiles(48, 1024, 4096, None) is None
+    log.warning_once.assert_called_once()
+    assert "(48, 1024, 4096, None)" in log.warning_once.call_args.args[0]
+
+
+def test_a_tuned_entry_that_does_not_fit_is_logged(monkeypatch):
+    """An entry calculate_tiling cannot take (here a tile taller than the
+    rows) falls back to the heuristic tiles and says so once, with the entry
+    and its key; an entry that fits logs nothing."""
+    log = Mock()
+    monkeypatch.setattr(gmm_v2, "logger", log)
+    tiles, _ = _tiles(80, 1024, 4096, 64, None, True)
+    assert (tiles[0], tiles[3]) == (16, 16)
+    log.warning_once.assert_not_called()
+    monkeypatch.setitem(
+        tuned_block_sizes.TUNED_FP8_MOE_TILES, (80, 1024, 4096, None), (96, 16)
+    )
+    tiles, _ = _tiles(80, 1024, 4096, 64, None, True)
+    assert (tiles[0], tiles[3]) != (96, 16)
+    log.warning_once.assert_called_once()
+    message = log.warning_once.call_args.args[0]
+    assert "(96, 16)" in message and "(80, 1024, 4096, None)" in message

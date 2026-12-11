@@ -398,6 +398,20 @@ def test_a_tp8_layer_is_sized_to_68_slots_with_its_copies(monkeypatch, rank):
     assert sum(slot >= 0 for slot in expert_map) == 68
 
 
+def test_without_vllms_map_the_sized_map_takes_the_default_device(
+    tmp_path, monkeypatch
+):
+    """With no vLLM map to take the device from, the sized map goes to the
+    default device, where vLLM computes its maps and `apply` puts its map."""
+    _use(tmp_path, monkeypatch, _copies())
+    manager = _manager(rank=1)
+    manager._expert_map = None
+    with torch.device("meta"):
+        ep._size_copy_slots(manager, LAYER)
+    assert manager._expert_map.device == torch.device("meta")
+    assert manager._local_num_experts == 5
+
+
 def test_other_layers_keep_vllms_map(tmp_path, monkeypatch):
     _use(tmp_path, monkeypatch, _copies())
     for prefix in ("model.layers.2.mlp.experts", ""):

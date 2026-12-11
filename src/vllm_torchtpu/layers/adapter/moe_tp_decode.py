@@ -18,8 +18,9 @@ routed output, and all-reduces the sum over the TP group. For an armed layer
 one torch op does all of it: at the token counts the kernel admits (16, 32 and 64)
 one Pallas call per rank covers routing, the shared expert, the routed experts
 and the all-reduce; every other count runs the usual TP path (router top-k,
-fused_moe_func, the shared expert's linears) and a psum in the same exported
-program. The token count is static there, so one torch op serves every bucket.
+fused_moe_func with the grouped matmul schedule set at load, the shared
+expert's linears) and a psum in the same exported program. The token count is
+static there, so one torch op serves every bucket.
 The op's output is reduced, so arming also takes the shared expert and the
 routed scale off the runner, and VllmMoERunner._fused_output_is_reduced turns
 the runner's all-reduce off for that layer.
@@ -54,7 +55,9 @@ from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.kernels.router_topk import select as router_select
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
     fused_moe_func,
+    gmm_fp8_moe_schedule,
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
@@ -97,6 +100,8 @@ class _OpStatics:
     activation: str
     use_sparse_core: bool
     onehot_threshold: int
+    # The grouped matmul schedule the GMM custom op takes, read at arming.
+    gmm_schedule: GmmFp8MoeSchedule
 
 
 @dataclasses.dataclass(frozen=True)
@@ -283,6 +288,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         activation=qm._tpu_activation_str,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_threshold=resolve_onehot_permute_threshold(),
+        gmm_schedule=gmm_fp8_moe_schedule(),
     )
     return _Admitted(shared=shared, rows=rows, hidden=hidden, statics=statics)
 
@@ -290,8 +296,9 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
 def _tp_chain(x, scores, bias, is_pad, w13, w2, s13, s2, sw13, ss13, sw2, ss2, st):
     """This rank's partial as the unarmed TP path computes it: select_experts
     (ids from the biased scores, renormalized unbiased weights in bf16),
-    zero_routing_weights_for_padding, fused_moe_func, the shared expert's two
-    quantized linears around SiluAndMul, and shared + scale * routed in bf16."""
+    zero_routing_weights_for_padding, fused_moe_func with the GMM custom op's
+    grouped matmul schedule, the shared expert's two quantized linears around
+    SiluAndMul, and shared + scale * routed in bf16."""
     _, ids = router_select(scores + bias.astype(jnp.float32)[None, :], st.topk)
     w = jnp.take_along_axis(scores, ids, axis=-1)
     total = jnp.sum(w, axis=-1, keepdims=True)
@@ -317,6 +324,8 @@ def _tp_chain(x, scores, bias, is_pad, w13, w2, s13, s2, sw13, ss13, sw2, ss2, s
         onehot_moe_permute_threshold=st.onehot_threshold,
         rhs_quant_dtype=None,
         skip_padded_tokens=True,  # admission requires TPU_MOE_SKIP_PADDED_TOKENS
+        gmm_rhs_stream=st.gmm_schedule.rhs_stream,
+        gmm_tuned_fp8_moe=st.gmm_schedule.tuned_fp8_moe,
     )
     gate_up = xla_quantized_matmul(x, sw13, ss13)
     fs = sw2.shape[0]
