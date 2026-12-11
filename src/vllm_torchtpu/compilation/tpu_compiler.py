@@ -248,6 +248,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_SHARDED_LOAD_SYNC_EVERY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
+    "VLLM_TPU_OFFLOAD_TELEMETRY_S",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.

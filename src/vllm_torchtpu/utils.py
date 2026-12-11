@@ -259,11 +259,30 @@ def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget
     )
 
 
+def _class_hbm_reserve_bytes(
+    module_path: Any, class_name: Any, vllm_config: Any
+) -> int:
+    if (
+        not isinstance(module_path, str)
+        or not isinstance(class_name, str)
+        or not module_path
+        or not class_name
+    ):
+        return 0
+    try:
+        cls = getattr(importlib.import_module(module_path), class_name)
+    except (ImportError, AttributeError):
+        return 0
+    estimator = getattr(cls, "estimate_hbm_reserve_bytes", None)
+    return 0 if estimator is None else int(estimator(vllm_config))
+
+
 def estimate_kv_connector_hbm_reserve(vllm_config: Any) -> int:
     """Return HBM allocated after profiling by the configured KV connector.
 
-    Offloading specs can advertise an estimate_hbm_reserve_bytes classmethod
-    through the same metadata used by vLLM's spec factory. Keep this lookup
+    Offloading specs (via ``spec_module_path`` / ``spec_name``) and connectors
+    (including ``MultiConnector`` children) can advertise an
+    ``estimate_hbm_reserve_bytes(vllm_config)`` classmethod. Keep this lookup
     shared so worker budgeting and runner block-count overrides cannot
     disagree about the available KV-cache memory.
     """
@@ -271,19 +290,31 @@ def estimate_kv_connector_hbm_reserve(vllm_config: Any) -> int:
     if kv_tc is None:
         return 0
     extra = kv_tc.kv_connector_extra_config or {}
-    spec_name = extra.get("spec_name")
-    spec_module_path = extra.get("spec_module_path")
-    if not spec_name or not spec_module_path:
-        return 0
-    try:
-        spec_module = importlib.import_module(spec_module_path)
-        spec_cls = getattr(spec_module, spec_name)
-    except (ImportError, AttributeError):
-        return 0
-    estimator = getattr(spec_cls, "estimate_hbm_reserve_bytes", None)
-    if estimator is None:
-        return 0
-    return int(estimator(vllm_config))
+    total = _class_hbm_reserve_bytes(
+        extra.get("spec_module_path"), extra.get("spec_name"), vllm_config
+    )
+    children = extra.get("connectors")
+    if isinstance(children, Sequence):
+        for child in children:
+            if isinstance(child, Mapping):
+                child_extra = child.get("kv_connector_extra_config") or {}
+                total += _class_hbm_reserve_bytes(
+                    child_extra.get("spec_module_path"),
+                    child_extra.get("spec_name"),
+                    vllm_config,
+                )
+                total += _class_hbm_reserve_bytes(
+                    child.get("kv_connector_module_path"),
+                    child.get("kv_connector"),
+                    vllm_config,
+                )
+    else:
+        total += _class_hbm_reserve_bytes(
+            kv_tc.kv_connector_module_path,
+            kv_tc.kv_connector,
+            vllm_config,
+        )
+    return total
 
 
 def get_padded_head_dim(head_dim: int) -> int:
