@@ -693,7 +693,7 @@ def partial_block_scores(
     tile = block_score_options(num_heads)["transposed_tile_q"]
     if (
         "heads" in index_fold_opt()
-        and scale_row is None
+        and (scale_row is None or _heads_scales_in_page(index_cache))
         and tile == _DECODE_ROWS * num_heads
         and msa_indexer.heads_layout_supported(index_cache)
         and num_tokens % _DECODE_ROWS == 0
@@ -761,6 +761,29 @@ def partial_block_scores(
         post_args=post_args,
         **extra,
     )
+
+
+_heads_scales_logged = False
+
+
+def _heads_scales_in_page(index_cache: jax.Array) -> bool:
+    """TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES: a 4-bit index cache whose
+    pages hold their own scales ignores the caller's scale row
+    (`msa_indexer.class_plan`), so it does not bar the heads layout."""
+    from vllm_torchtpu import envs
+
+    global _heads_scales_logged
+    ok = bool(envs.TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES) and (
+        msa_fp4.is_fp4(index_cache)
+        and msa_fp4.scales_in_page(index_cache.shape[1], index_cache.dtype)
+    )
+    if ok and not _heads_scales_logged:
+        _heads_scales_logged = True
+        init_logger(__name__).warning(
+            "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES: heads layout armed on a "
+            "4-bit index cache with in-page scales (scale row ignored)."
+        )
+    return ok
 
 
 def _partial_block_scores_folded(

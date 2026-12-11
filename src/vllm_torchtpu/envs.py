@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
+    TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
@@ -1230,6 +1231,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (3-6 us per scoring layer at c48/c64). Same indices.
     "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP": env_bool(
         "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP", default=False
+    ),
+    # TPU_MINIMAX_M3_INDEX_FOLD_OPT "heads" also on 4-bit index caches whose
+    # pages carry their scales (msa_fp4.scales_in_page): the caller's scale
+    # row is then unused (class_plan drops it), so the uniform-decode heads
+    # layout applies and the [H*T, P] row gather of the folded path goes
+    # (c48/c56 DCP 4 decode: ~4 us per scoring layer). Same scores.
+    "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES": env_bool(
+        "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES", default=False
     ),
     # MiniMax-M3 sequence parallelism on steps of at least
     # TPU_MINIMAX_M3_SP_MIN_TOKENS tokens (and a multiple of TP; 0 = never)

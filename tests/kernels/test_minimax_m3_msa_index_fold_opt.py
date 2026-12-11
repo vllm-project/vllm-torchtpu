@@ -110,3 +110,84 @@ def test_heads_layout_same_bits(monkeypatch, case, base_opt):
         b = base[:, cu[i] : cu[i + 1], :pages]
         assert np.isfinite(b).all()
         np.testing.assert_array_equal(got[:, cu[i] : cu[i + 1], :pages], b)
+
+
+def _run_scaled(monkeypatch, opt, args, scales, flag):
+    """`_run` as the DCP candidates call it on an int4 KV cache: a scale
+    cache and the index scale row are passed, though the pages hold their
+    own scales."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEX_FOLD_OPT", opt)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES", "1" if flag else "0")
+    jax.clear_caches()
+    f = jax.jit(
+        functools.partial(
+            msa.partial_block_scores,
+            shards=1,
+            interpret=True,
+            scale_row=msa_fp4.index_scale_row(H),
+        )
+    )
+    return np.asarray(f(*args, scale_cache=scales), np.float32)
+
+
+def _scale_pages(args, shared):
+    pool = args[1].shape[0]
+    pages = jax.random.uniform(jax.random.PRNGKey(7), (pool, 8, 128), jnp.float32)
+    return msa_fp4.with_row0(pages, 2) if shared else pages
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("case", range(len(CASES)))
+def test_heads_folded_scales_same_bits(monkeypatch, case, shared):
+    """TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES: with a scale row given (the
+    served int4 DCP call) the heads layout still applies and gives the
+    folded path's bits on every request's rows."""
+    monkeypatch.setenv(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+lanes+ds+spread+pages256+even"
+    )
+    ctx, q_lens, num_tokens = CASES[case]
+    args, cu = _case(5 + case, ctx, q_lens, num_tokens, 6, 512)
+    scales = _scale_pages(args, shared)
+    base = _run_scaled(monkeypatch, "gather+compose+lookup", args, scales, False)
+    got = _run_scaled(monkeypatch, "gather+compose+lookup+heads", args, scales, True)
+    assert got.shape == base.shape
+    for i, c in enumerate(ctx):
+        pages = -(-c // S)
+        b = base[:, cu[i] : cu[i + 1], :pages]
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(got[:, cu[i] : cu[i + 1], :pages], b)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_heads_folded_scales_gate(monkeypatch, flag):
+    """The flag is what lets a scale row through: off, a uniform decode step
+    with a scale row never traces the heads layout (no `q_heads` call); on,
+    it does. Negative control for the same-bits test above."""
+    monkeypatch.setenv(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp+lanes+ds+spread+pages256+even"
+    )
+    ctx, q_lens, num_tokens = CASES[0]
+    args, _ = _case(5, ctx, q_lens, num_tokens, 6, 512)
+    scales = _scale_pages(args, False)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEX_FOLD_OPT", "gather+compose+lookup+heads")
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES", "1" if flag else "0")
+    seen = []
+    real = msa._block_scores
+
+    def spy(*a, **kw):
+        seen.append(kw.get("q_heads") is not None)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(msa, "_block_scores", spy)
+    jax.clear_caches()
+    jax.make_jaxpr(
+        functools.partial(
+            msa.partial_block_scores,
+            shards=1,
+            interpret=True,
+            scale_row=msa_fp4.index_scale_row(H),
+            scale_cache=scales,
+        )
+    )(*args)
+    assert any(seen) == flag
+    assert msa._heads_scales_in_page(args[1]) == flag
