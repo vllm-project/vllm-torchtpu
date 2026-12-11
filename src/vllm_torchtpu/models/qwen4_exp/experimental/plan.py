@@ -96,6 +96,8 @@ REFERENCE_ENV: dict[str, tuple[str, Any]] = {
     "VLLM_TPU_QSA_DECODE_SLOT_READ": (_BOOL, False),
     "VLLM_TPU_QSA_RING_SELECT": (_BOOL, False),
     "VLLM_TPU_QSA_RING_DMA_BATCH": (_UINT, 0),
+    # Opt-in only: draft layers must run their own QSA indexer by default.
+    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION": (_BOOL, False),
 }
 _TRUE_STRINGS = ("true", "1", "yes", "on")
 _FALSE_STRINGS = ("false", "0", "no", "off")

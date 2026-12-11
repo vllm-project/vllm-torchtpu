@@ -78,3 +78,29 @@ def test_off_when_the_plan_disables_it(monkeypatch):
     target, draft = _models()
     assert not draft.bind_shared_selection(target, TOKENS)
     assert not hasattr(target.model.layers[2].self_attn, "_selection_sink")
+
+
+def test_default_off_in_served_plan_and_env_overridable(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan
+
+    monkeypatch.delenv("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION", raising=False)
+    assert (
+        plan.features(plan.UNBOUND_PLAN, plain=False)[
+            "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"
+        ]
+        is False
+    )
+    monkeypatch.setenv("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION", "1")
+    assert (
+        plan.features(plan.UNBOUND_PLAN, plain=False)[
+            "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"
+        ]
+        is True
+    )
+    monkeypatch.setenv("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION", "0")
+    assert (
+        plan.features(plan.UNBOUND_PLAN, plain=False)[
+            "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"
+        ]
+        is False
+    )

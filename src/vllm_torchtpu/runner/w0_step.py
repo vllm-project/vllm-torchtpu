@@ -1825,13 +1825,40 @@ class W0:
             for m in runner.model.modules()
             if isinstance(getattr(m, "_selection_sink", None), torch.Tensor)
         ]
-        if len(sinks) != 1:
+        if len(sinks) > 1:
             raise RuntimeError(
                 f"{ENV}: {len(sinks)} modules hold a selection sink "
-                "(needs VLLM_TPU_QSA_DRAFT_SHARED_SELECTION and one target layer)"
+                "(expected at most one target layer)"
             )
-        self.sink_owner = sinks[0]
-        self.sink = self.sink_owner._selection_sink
+        if len(sinks) == 1:
+            self.sink_owner = sinks[0]
+            self.sink = self.sink_owner._selection_sink
+        else:
+            qsa_attns = [
+                layer.self_attn
+                for layer in layers
+                if getattr(layer, "layer_type", None) == "full_attention"
+            ]
+            if not qsa_attns:
+                raise RuntimeError(f"{ENV}: model has no full_attention layer")
+            if self.mode == "shadow":
+                raise RuntimeError(
+                    f"{ENV}: shadow mode compares qsa.sink against the target's "
+                    "_selection_sink, which is absent when "
+                    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION is off"
+                )
+            self.sink_owner = qsa_attns[-1]
+            sink_width = (
+                int(self.sink_owner.token_topk)
+                + int(self.sink_owner.compress_ratio)
+                - 1
+            )
+            self.sink = torch.full(
+                (int(runner.max_num_tokens) + 1, sink_width),
+                -1,
+                dtype=torch.int32,
+                device=runner.device,
+            )
         self.pool = max(runner.kv_caches, key=lambda t: t.numel())
         if self.pool.dtype != torch.float8_e4m3fn or tuple(self.pool.shape[1:]) != (
             512,
