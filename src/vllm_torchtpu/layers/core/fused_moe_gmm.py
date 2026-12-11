@@ -1276,6 +1276,10 @@ def fused_moe_func(
     containers are supported. Weights must be packed along the contracting dimension
     (K-axis) in LSB-first order.
     """
+    if layer is not None:  # TPU_MINIMAX_M3_MK_BACKBONE: fp4 expert stacks arrive as uint8 bytes
+        from vllm_torchtpu.kernels import stacked as _stk
+
+        w1, w2 = _stk.as_fp4(w1), _stk.as_fp4(w2)
 
     stacked = layer is not None
     if stacked:

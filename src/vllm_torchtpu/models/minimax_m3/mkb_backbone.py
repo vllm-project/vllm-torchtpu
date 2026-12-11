@@ -600,6 +600,7 @@ def layer_body(c: SiteCfg):
         indexer_loop,
     )
     from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
     from vllm_torchtpu.models.minimax_m3.kernels import (
         msa_dcp_fused,
@@ -631,6 +632,9 @@ def layer_body(c: SiteCfg):
         for per in pers:
             _cast_small(per, h, c)
         per = pers[0]
+        for nm in ("tw", "ep_w13", "ep_w2"):  # fp4 stacks arrive as uint8 bytes (mkb_layout)
+            if nm in stk:
+                stk[nm] = stacked_ops.as_fp4(stk[nm])
         pps = bt.shape[0] // sl.shape[0]
         max_runs = smem["run_page"].shape[0]
         k0 = jnp.zeros((ly.write_rows(t), 1, c.d), BF16)

@@ -153,6 +153,10 @@ def _jax_body(n, statics, hier=None, axis=None, qkvn=None, stacked=False, shared
         del rx_table, w13, w2, w13s, w2s, start  # the served path's EP operands (graph input order)
         # TPU_MINIMAX_M3_MK_BACKBONE: the layer row, then tw / ts as [L, ...] stacks read at that row.
         layer, (tpd_w, tpd_s, *nxt) = (rest[0].reshape(-1)[0], rest[1:]) if stacked else (None, rest)
+        if stacked:  # the TP-dense fp4 stack arrives as uint8 bytes (mkb_layout)
+            from vllm_torchtpu.kernels import stacked as stk
+
+            tpd_w = stk.as_fp4(tpd_w)
         nw = norm_w.astype(jnp.float32) + (1.0 if plus_one else 0.0)
         # is_padding is the step's whole mask buffer (`_padding`): its rows here.
         valid = jnp.logical_not(is_padding.reshape(-1)[:x_attn.shape[0]])

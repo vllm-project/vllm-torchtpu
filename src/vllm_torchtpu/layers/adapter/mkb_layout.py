@@ -92,8 +92,8 @@ def stats() -> dict[str, Any]:
 # ------------------------------------------------------------------ restack
 _PUT_OP = None
 _INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
-_RETYPE = tuple(getattr(torch, n) for n in ("float4_e2m1fn_x2", "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu")
-                if hasattr(torch, n))
+# fp4 x2 only: its JAX consumers bitcast (kernels/stacked.as_fp4); fp8 stacks stay typed (no packing mismatch)
+_RETYPE = tuple(getattr(torch, n) for n in ("float4_e2m1fn_x2",) if hasattr(torch, n))
 
 
 def _retype(base: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -228,8 +228,9 @@ def restack(
             # next one: the transient never holds two pending originals.
             _release_device_memory(dev, out)
     _release_device_memory(dev)
-    if out.dtype != dt:
-        out = _retype(out, dt)
+    # fp4 / fp8 stacks stay as their integer bytes: a retyped (set_ / view) stack used as a compiled graph input
+    # copies the whole stack (exos j-9bce2597; the 134 GB profile_run OOM); the JAX consumers bitcast
+    # (kernels/stacked.as_fp4)
     secs = time.monotonic() - t0
     _STACKS[group] = out
     nbytes = out.numel() * out.element_size()
