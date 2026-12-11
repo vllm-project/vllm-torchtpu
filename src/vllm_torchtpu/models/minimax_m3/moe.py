@@ -15,6 +15,7 @@
 
 from typing import NamedTuple
 
+import jax.numpy as jnp
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
@@ -28,9 +29,15 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.distributed import pallas_all_reduce
+from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permute, moe_routing
+from vllm_torchtpu.layers.core.fused_moe_gmm import tc_combine_min_tokens
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
+
+logger = init_logger(__name__)
 
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
@@ -214,20 +221,32 @@ class MiniMaxM3MoE(nn.Module):
             gate_weight=self.gate.weight,
             e_score_correction_bias=self.e_score_correction_bias,
         )
+        # Set by `arm_combine_rs` once this layer's fused combine
+        # reduce-scatter op is built: the fewest tokens its steps take it at.
+        self._combine_rs_min_tokens: int | None = None
 
     def forward(
-        self, hidden_states: Rows | list[Rows], route: GatherRoute | None = None
+        self,
+        hidden_states: Rows | list[Rows],
+        route: GatherRoute | None = None,
+        reduce_scatter=None,
     ) -> torch.Tensor:
         """``hidden_states`` may come as e4m3 rows with per-row f32 scales (an
         SP step's e4m3 all-gather): the router and the experts (shared expert
         included) take them dequantized to bf16. An SP step with row pieces
         (TPU_MINIMAX_M3_SP_FFN_PIECES) hands the gathered pieces as a list
         (`_join_pieces`). ``route``: the gathered rows' routing from
-        `route_before_gather`, which replaces the router here."""
+        `route_before_gather`, which replaces the router here.
+        ``reduce_scatter``: `combine_rs_armed`'s record, with ``route``: the
+        output is then this rank's TP reduce-scattered rows of the sum."""
         if route is not None:
             q8, row_scale = hidden_states
             x = (q8.float() * row_scale).to(torch.bfloat16)
-            return self._forward_shared_in_combine(x, None, hidden_states, route)
+            return self._forward_shared_in_combine(
+                x, None, hidden_states, route, reduce_scatter
+            )
+        if reduce_scatter is not None:
+            raise ValueError("the fused combine reduce-scatter takes routed rows")
         rows = None
         router_logits = None
         if isinstance(hidden_states, list):
@@ -306,22 +325,76 @@ class MiniMaxM3MoE(nn.Module):
         weights, ids = moe_routing.route(routed, x, router_logits)
         return GatherRoute(weights, ids, gate_up, shared_down)
 
+    def arm_combine_rs(self, armed) -> bool:
+        """Build this layer's fused combine reduce-scatter op over the armed
+        qar_reduce_scatter record ``armed`` (`pallas_all_reduce.arm`) when the
+        layer runs the shared-in-combine TensorCore combine with expert
+        parallelism; returns whether it did."""
+        routed = self.experts.routed_experts
+        if not self._shared_in_combine_layer() or routed._experts_start is None:
+            return False
+        min_tokens = tc_combine_min_tokens(routed.moe_config.experts_per_token)
+        if min_tokens is None:
+            return False
+        routed.quant_method.prebuild_shared_rs(
+            routed, armed, envs.TPU_MINIMAX_M3_SP_QRS_PARTS
+        )
+        self._combine_rs_min_tokens = min_tokens
+        return True
+
+    def combine_rs_armed(self, rows: Rows, route: GatherRoute, tp_ranks):
+        """The armed qar_reduce_scatter record (`pallas_all_reduce`) when this
+        layer's routed SP step (gathered e4m3 ``rows`` with
+        `route_before_gather`'s ``route``) can run its combine fused with
+        the TP row reduce-scatter of its output (`arm_combine_rs`,
+        `combine_reduce_scatter.supported`), so `forward` returns reduced
+        rows; else None."""
+        num_tokens, hidden = rows[0].shape
+        min_tokens = self._combine_rs_min_tokens
+        if min_tokens is None or num_tokens < min_tokens:
+            return None
+        routed = self.experts.routed_experts
+        armed = pallas_all_reduce.qrs_armed_for(tp_ranks, num_tokens, hidden)
+        if armed is None:
+            return None
+        shared_w = route.shared_down[0]
+        w_dtype = (
+            jnp.float8_e4m3fn if shared_w.dtype == torch.float8_e4m3fn else jnp.bfloat16
+        )
+        if not combine_rs.supported(
+            num_tokens,
+            hidden,
+            routed.moe_config.experts_per_token,
+            routed.w13_weight.shape[0],
+            jnp.bfloat16,
+            shared_w.shape[0],
+            w_dtype,
+        ):
+            return None
+        return armed
+
     def _shared_in_combine(self, num_tokens: int) -> bool:
         """TPU_MINIMAX_M3_SHARED_IN_COMBINE on a step whose layer reduces the
         MoE output itself (SP steps: the runner would return shared + routed
         unreduced), with the plain GMM path, routing weights carrying the
         routed scale, an e4m3 per-channel shared down_proj, and a token count
         the TensorCore combine tiles (other steps keep the runner's graph)."""
-        if not envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE or not envs.TPU_MOE_TC_COMBINE:
-            return False
         if (
             num_tokens % tc_combine.TOKEN_BLOCK
             or num_tokens < envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS
         ):
             return False
-        runner = self.experts
-        if not runner.moe_config.skip_final_all_reduce:
+        return (
+            self.experts.moe_config.skip_final_all_reduce
+            and self._shared_in_combine_layer()
+        )
+
+    def _shared_in_combine_layer(self) -> bool:
+        """`_shared_in_combine`'s conditions that hold for the layer's life
+        (skip_final_all_reduce is set only while an SP step traces)."""
+        if not envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE or not envs.TPU_MOE_TC_COMBINE:
             return False
+        runner = self.experts
         down = self.shared_experts.down_proj
         qm = runner.routed_experts.quant_method
         return (
@@ -340,6 +413,7 @@ class MiniMaxM3MoE(nn.Module):
         router_logits: torch.Tensor | None,
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         route: GatherRoute | None = None,
+        reduce_scatter=None,
     ) -> torch.Tensor:
         """The runner's unreduced shared + routed sum, with the shared
         down_proj run inside the TensorCore combine (same roundings).
@@ -356,6 +430,7 @@ class MiniMaxM3MoE(nn.Module):
                 act,
                 *route.shared_down,
                 picks=(route.weights, route.ids),
+                reduce_scatter=reduce_scatter,
             )
         down = self.shared_experts.down_proj
         act = self.shared_experts.activation(hidden_states if rows is None else rows)
@@ -378,3 +453,30 @@ class MiniMaxM3MoE(nn.Module):
             shared_w,
             shared_scale,
         )
+
+
+def arm_combine_rs(model: nn.Module) -> int:
+    """TPU_MINIMAX_M3_COMBINE_RS: build every qualifying MoE layer's fused
+    combine reduce-scatter op (`MiniMaxM3MoE.arm_combine_rs`); returns the
+    count. Needs qar_reduce_scatter armed on the TP group
+    (`pallas_all_reduce.arm`, TPU_MINIMAX_M3_SP_QRS)."""
+    from vllm.distributed import get_tp_group
+
+    layers = [m for m in model.modules() if isinstance(m, MiniMaxM3MoE)]
+    if not layers:
+        return 0
+    armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
+    if armed is None or armed.qrs_tab is None:
+        logger.info(
+            "TPU_MINIMAX_M3_COMBINE_RS not armed: qar_reduce_scatter is not armed "
+            "on the TP group (TPU_MINIMAX_M3_SP_QRS)"
+        )
+        return 0
+    count = sum(layer.arm_combine_rs(armed) for layer in layers)
+    logger.info(
+        "TPU_MINIMAX_M3_COMBINE_RS: fused combine reduce-scatter armed on %d of %d "
+        "MoE layers",
+        count,
+        len(layers),
+    )
+    return count

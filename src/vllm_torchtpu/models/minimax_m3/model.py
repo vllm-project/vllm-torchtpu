@@ -352,6 +352,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
             envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
         )
         if isinstance(gathered, _RoutedRows):
+            armed = ffn.combine_rs_armed(
+                gathered.rows, gathered.route, get_tp_group().ranks
+            )
+            if armed is not None:  # combine and reduce-scatter as one kernel
+                return shard, ffn(
+                    gathered.rows, route=gathered.route, reduce_scatter=armed
+                )
             out = ffn(gathered.rows, route=gathered.route)
             return shard, _reduce_scatter_rows(out)
         if n == 1:

@@ -21,6 +21,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels import moe_replica_assign
+from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
@@ -190,6 +191,25 @@ def resolve_onehot_permute_threshold() -> int:
     threshold = min(block_rows - 1, _ONEHOT_AUTO_CAP)
 
     return threshold
+
+
+def tc_combine_min_tokens(topk: int) -> int | None:
+    """The fewest tokens from which an EP ``fused_moe_func`` step (no dual
+    layout) passes every token-count route before moe_gmm's TensorCore
+    combine: above the one-hot threshold and the dense-expert caps. None when
+    no step combines on the TensorCore (no SparseCore movement or no
+    TPU_MOE_TC_COMBINE)."""
+    if not envs.USE_MOE_SPARSE_CORE or not envs.TPU_MOE_TC_COMBINE:
+        return None
+    return (
+        max(
+            resolve_onehot_permute_threshold() // topk,
+            _DENSE_EXPERT_THRESHOLD,
+            _DENSE_FP4_MAX_TOKENS,
+            _DENSE_FP4_SPARSE_MAX_TOKENS,
+        )
+        + 1
+    )
 
 
 def unpack_fp4_to_e2m1(w_packed: jax.Array) -> jax.Array:
@@ -823,8 +843,14 @@ def moe_gmm(
     shared: tuple | None = None,
     valid_count: jax.Array | None = None,
     combine_experts: int | None = None,
+    reduce_scatter: tuple | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    ``reduce_scatter`` (rank, ``combine_reduce_scatter.RowScatter``), with
+    ``shared``: the TensorCore combine and the row reduce-scatter of its
+    output over the TP mesh run as one kernel, and the result is this
+    rank's [num_tokens / 8, H] rows of the sum over ranks.
 
     ``combine_experts``: the TensorCore combine takes only the first that
     many groups (the trailing ones are known empty); None = all.
@@ -840,6 +866,10 @@ def moe_gmm(
     True) and keeps the single code path uniform for both EP and non-EP.
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
+    if reduce_scatter is not None and shared is None:
+        raise ValueError(
+            "the fused combine reduce-scatter needs the shared-in-combine path"
+        )
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
@@ -1024,6 +1054,24 @@ def moe_gmm(
         if shared is not None or (
             envs.TPU_MOE_TC_COMBINE and tc_combine_mod.supported(num_tokens, *tc_args)
         ):
+            if reduce_scatter is not None:
+                rank, spec = reduce_scatter
+                act, ws, wscale, routed_scale = shared
+                return combine_rs.combine_reduce_scatter(
+                    gmm2_res,
+                    argsort_revert_indices,
+                    topk_weights_flat,
+                    valid_mask_flat,
+                    combine_sizes,
+                    act,
+                    ws,
+                    wscale,
+                    rank,
+                    spec.tab(),
+                    topk=topk,
+                    routed_scale=routed_scale,
+                    parts=spec.parts,
+                ).astype(x.dtype)
             pieces = _combine_pieces(num_tokens, tc_args)
             per = num_tokens // pieces
             out = []
@@ -1179,6 +1227,7 @@ def _tc_shared_applies(
         "skip_padded_tokens",
         "shared_routed_scale",
         "native_experts",
+        "reduce_scatter",
     ),
 )
 def fused_moe_func(
@@ -1205,8 +1254,16 @@ def fused_moe_func(
     shared_routed_scale: float = 1.0,
     native_experts: int | None = None,
     tp_experts: "TpSlicedExperts | None" = None,
+    reduce_scatter: "combine_rs.RowScatter | None" = None,
+    rs_rank: jax.Array | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
+
+    ``reduce_scatter`` (static) with ``rs_rank`` (this rank's mesh index):
+    the shared-in-combine TensorCore combine runs fused with the TP row
+    reduce-scatter of its output (``combine_reduce_scatter``) and the result
+    is this rank's [T / 8, H] rows of the sum over ranks; a step that would
+    take another path raises.
 
     ``tp_experts`` is the dual layout of EP weights (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS,
     layers/adapter/dense_fp4_dual.py): this rank's TP slice of every routed
@@ -1512,6 +1569,11 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
     ) and padded_hidden_size == hidden_size
+    if reduce_scatter is not None and not tc_shared:
+        raise ValueError(
+            "the fused combine reduce-scatter needs the shared-in-combine "
+            "TensorCore combine"
+        )
     x = moe_gmm(
         x,
         w1,
@@ -1535,7 +1597,10 @@ def fused_moe_func(
         shared=shared if tc_shared else None,
         valid_count=sorted_valid_count[0] if sorted_valid_count else None,
         combine_experts=combine_experts,
+        reduce_scatter=None if reduce_scatter is None else (rs_rank, reduce_scatter),
     )
+    if reduce_scatter is not None:
+        return x
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
 

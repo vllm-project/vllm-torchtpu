@@ -77,6 +77,10 @@ class _Armed:
     # Row reduce-scatter op (TPU_MINIMAX_M3_SP_QRS, TPU_MINIMAX_M3_SP_HIER_RS
     # or TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES), or None.
     rs_op: Any = None
+    # When rs_op is qar_reduce_scatter: its layout table and minimum rows
+    # (kernels that fold that reduce-scatter in, `qrs_armed_for`).
+    qrs_tab: np.ndarray | None = None
+    qrs_min_rows: int = 0
     # Small 32-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
     # Its group forms over the DCP groups' lanes (`tp_group_exchange`): the
@@ -874,6 +878,7 @@ def arm(hidden: int, device: torch.device) -> bool:
             qdq_min_rows,
         )
     rs_op = None
+    qrs_tab, qrs_min_rows = None, 0
     if envs.TPU_MINIMAX_M3_SP_QRS:
         rs_min = envs.TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS
         test_rows = max(-(-rs_min // 8) * 8, 8 * qrs.TILE)
@@ -888,6 +893,7 @@ def arm(hidden: int, device: torch.device) -> bool:
             seen = _gather(_qrs_selftest(rs_op, rank, n, hidden, device, test_rows))
             if max(r["rel"] for r in seen) >= 0.03:
                 raise RuntimeError(f"qar_reduce_scatter: self-test failed: {seen}")
+            qrs_tab, qrs_min_rows = qrs.layout_table(_qar_devices(mesh)), rs_min
             logger.info(
                 "tp_reduce_scatter: qar_reduce_scatter (int8 ICI payload) on SP row"
                 " reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS);"
@@ -974,6 +980,8 @@ def arm(hidden: int, device: torch.device) -> bool:
         rank=rank,
         rank_ordered=rank_ordered,
         rs_op=rs_op,
+        qrs_tab=qrs_tab,
+        qrs_min_rows=qrs_min_rows,
         gather_op=gather_op,
         group_stride=group_stride,
         group_ops=group_ops,
@@ -1196,6 +1204,19 @@ def reduce_body(armed: _Armed):
     shard_map over `armed.mesh`: for kernels that fold this all-reduce in
     (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
     return _op_body(*armed.op_args)
+
+
+def qrs_armed_for(ranks, rows: int, hidden: int) -> _Armed | None:
+    """The armed op's record when its row reduce-scatter op is
+    qar_reduce_scatter for the group of `ranks` and takes a [rows, hidden]
+    reduce-scatter (`qrs_applies`), else None: for kernels that fold that
+    reduce-scatter in and must give the same rows."""
+    armed = armed_for(ranks)
+    if armed is None or armed.qrs_tab is None:
+        return None
+    if not qrs_applies(rows, hidden, armed.qrs_min_rows):
+        return None
+    return armed
 
 
 def armed_for(ranks) -> _Armed | None:

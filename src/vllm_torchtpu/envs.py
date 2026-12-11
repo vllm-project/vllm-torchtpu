@@ -116,6 +116,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE: bool = False
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
+    TPU_MINIMAX_M3_COMBINE_RS: bool = False
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
@@ -1137,6 +1138,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER": env_bool(
         "TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER", default=True
     ),
+    # SP steps whose MoE runs the shared-in-combine TensorCore combine on
+    # routed rows (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER) and whose row
+    # reduce-scatter is qar_reduce_scatter (TPU_MINIMAX_M3_SP_QRS): the
+    # combine and the reduce-scatter run as one kernel
+    # (kernels/collectives/combine_reduce_scatter.py), the combine under the
+    # ring's transfers, with the same bits as the two kernels.
+    "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=False),
     # "full" SP steps of at least TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS
     # tokens norm and all-gather each layer's FFN input per row piece of the
     # token shard (the FFN's entry work, e.g. the router, starts on a piece as

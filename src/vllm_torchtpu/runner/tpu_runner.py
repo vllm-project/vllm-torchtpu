@@ -6688,6 +6688,11 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
+            if envs.TPU_MINIMAX_M3_COMBINE_RS and envs.TPU_MINIMAX_M3_SP_QRS:
+                # After the Pallas all-reduce: the op runs over its qrs mesh.
+                from vllm_torchtpu.models.minimax_m3 import moe as minimax_m3_moe
+
+                minimax_m3_moe.arm_combine_rs(self.model)
         if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0:
             # After the Pallas all-reduce: Kernel A runs over its mesh and rank.
             from vllm_torchtpu.models.minimax_m3 import mega_moe

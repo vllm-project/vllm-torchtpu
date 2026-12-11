@@ -90,6 +90,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
     prebuild_fused_moe_shared_kernel,
+    prebuild_fused_moe_shared_rs_kernel,
     requant_load_kmajor_fp4,
 )
 from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul_fp4
@@ -720,6 +721,21 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             or enable_pipelined_collective_and_compute()
         )
 
+    def prebuild_shared_rs(self, layer: RoutedExperts, armed, parts: int) -> None:
+        """Build the op `apply_monolithic_shared` takes with ``reduce_scatter``
+        (the armed qar_reduce_scatter record ``armed``), outside a traced
+        forward."""
+        layer = cast("TpuRoutedExperts", layer)
+        assert self._tpu_activation_str is not None
+        prebuild_fused_moe_shared_rs_kernel(
+            armed,
+            parts=parts,
+            topk=layer.moe_config.experts_per_token,
+            activation=self._tpu_activation_str,
+            tp_dense=moe_tp_dense.active(layer),
+            native_experts=moe_redundant.native_experts(layer),
+        )
+
     def apply_monolithic_shared(
         self,
         layer: RoutedExperts,
@@ -729,10 +745,13 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         shared_w: torch.Tensor,
         shared_scale: torch.Tensor,
         picks: tuple[torch.Tensor, torch.Tensor] | None = None,
+        reduce_scatter=None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
-        (TPU_MINIMAX_M3_SHARED_IN_COMBINE). ``picks`` as `_gmm_route_ids`."""
+        (TPU_MINIMAX_M3_SHARED_IN_COMBINE). ``picks`` as `_gmm_route_ids`;
+        ``reduce_scatter`` as `fused_moe_gmm_shared`'s (its op built by
+        `prebuild_shared_rs`)."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
@@ -756,6 +775,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 (layer._tpd_w, layer._tpd_s) if moe_tp_dense.active(layer) else None
             ),
             native_experts=moe_redundant.native_experts(layer),
+            reduce_scatter=reduce_scatter,
         )
 
 
