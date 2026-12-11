@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -187,6 +188,40 @@ def test_point_late_poll_legs_are_async_consumers(path):
                 assert env.get("TPU_RAIDEN_INLINE_LOAD", "0") in ("0", "false"), (
                     leg_name
                 )
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_point_legs_pass_the_raiden_connector_start_up_check(path, monkeypatch):
+    """Each leg, with its own environment and serve arguments, passes the
+    check the platform runs on the Raiden connector options before the model
+    loads; an option the engine would ignore stops the engine there."""
+    from vllm.config import KVTransferConfig
+
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        check_raiden_connector_options,
+    )
+
+    for leg_name, leg in _load(path)["legs"].items():
+        raw = _serve_arg(leg, "--kv-transfer-config")
+        assert raw is not None, leg_name
+        pipeline = _serve_arg(leg, "--pipeline-parallel-size")
+        config = SimpleNamespace(
+            kv_transfer_config=KVTransferConfig(**json.loads(raw)),
+            model_config=SimpleNamespace(architecture=None),
+            parallel_config=SimpleNamespace(pipeline_parallel_size=int(pipeline or 1)),
+            scheduler_config=SimpleNamespace(
+                async_scheduling="--async-scheduling" in leg["serve_args"]
+            ),
+        )
+        with monkeypatch.context() as m:
+            for name in envs.environment_variables:
+                m.delenv(name, raising=False)
+            for name, value in leg["env"].items():
+                m.setenv(name, value)
+            try:
+                check_raiden_connector_options(config)
+            except ValueError as e:
+                pytest.fail(f"{leg_name}: {e}")
 
 
 def _qwen3_5_sections(entry: dict):
