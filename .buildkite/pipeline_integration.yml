@@ -214,6 +214,32 @@ steps:
             && MODEL=deepseek-ai/DeepSeek-V4-Flash
             bash ./scripts/vllm/integration/run_dsv4_offload_correctness.sh'
 
+      # The same rig with staged transfers and every Raiden host-store tuning
+      # key on (offload/raiden_store.py HostStoreTuning): real-store DMA
+      # ordering reloads the bytes it stored. Nightly only, like the step
+      # above.
+      # The rig's switches go on the command line: run.sh forwards only the
+      # names common.sh lists.
+      - label: "Integration: Nightly dsv4-offload-correctness-host-store-tuning"
+        key: "integration_nightly_dsv4_offload_correctness_host_store_tuning"
+        if: *nightly_v7x_only
+        env:
+          SHAPE: *shape_multi
+          TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+          RUN_ROOT: "perf_eval_results/dsv4_offload_tuning_ci"
+        <<: *integration_step
+        plugins:
+          - *kube_plugin
+        commands:
+          - >-
+            .buildkite/kubernetes/run.sh bash -c
+            'bash .buildkite/scripts/stage_model_snapshot.sh
+            gs://tpu-commons-ci/models--deepseek-ai--DeepSeek-V4-Flash/
+            /cache/hf/hub
+            && MODEL=deepseek-ai/DeepSeek-V4-Flash
+            STAGING_BLOCKS=64 HOST_STORE_TUNING=1
+            bash ./scripts/vllm/integration/run_dsv4_offload_correctness.sh'
+
       # Nightly only, like its DSv4 sibling and for the same reason: the boot
       # dominates. Streams from GCS and stages nothing - at ~433 GiB the
       # checkpoint does not fit an agent's disk, and a gs:// MODEL makes the rig

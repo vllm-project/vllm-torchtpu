@@ -32,6 +32,21 @@
 # This is the CI entry point. Trailing arguments are forwarded to the smoke:
 #
 #   ./run_dsv4_offload_correctness.sh --settle-s 10
+#
+# STAGING_BLOCKS=N runs the same smoke with staged multi-shape transfers
+# (kv_connector_extra_config "staging_blocks": N, offload/raiden_staging.py):
+# every stored block is packed into an HBM staging row, saved and reloaded by
+# Raiden as one DMA of that row, and unpacked into its blocks. The rig then
+# also fails unless the server logged that staging is on.
+#
+#   STAGING_BLOCKS=64 ./run_dsv4_offload_correctness.sh
+#
+# HOST_STORE_TUNING=1 also turns on every host-store tuning key
+# (HostStoreTuning in offload/raiden_store.py, see
+# docs/reference/kv_offload_config.md): host-order DMA.
+# The rig then also fails unless the server logged that the tuning is on.
+#
+#   STAGING_BLOCKS=64 HOST_STORE_TUNING=1 ./run_dsv4_offload_correctness.sh
 set -uo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -110,7 +125,29 @@ GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.9}"
 # Decode is one token (max-num-seqs=1); prefill chunks pad up to the budget.
 COMPILE_SIZES="${COMPILE_SIZES:-16,${MAX_NUM_BATCHED_TOKENS}}"
 
-KVT='{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":'"${CPU_BYTES_TO_USE}"',"raiden_controller_port":'"${RAIDEN_CONTROLLER_PORT}"',"raiden_job_name":"dsv4-offload-probe"}}'
+# 0 (default): per-array transfers. N > 0: N staging rows per rank.
+STAGING_BLOCKS="${STAGING_BLOCKS:-0}"
+[[ "${STAGING_BLOCKS}" =~ ^[0-9]+$ ]] || {
+  echo "DSV4_OFFLOAD_RIG_FAIL: STAGING_BLOCKS must be a non-negative integer"
+  exit 1
+}
+STAGING_KV=""
+if [[ "${STAGING_BLOCKS}" -gt 0 ]]; then
+  STAGING_KV=',"staging_blocks":'"${STAGING_BLOCKS}"
+fi
+
+# 0 (default): host-store tuning keys unset. 1: all of them on.
+HOST_STORE_TUNING="${HOST_STORE_TUNING:-0}"
+[[ "${HOST_STORE_TUNING}" =~ ^[01]$ ]] || {
+  echo "DSV4_OFFLOAD_RIG_FAIL: HOST_STORE_TUNING must be 0 or 1"
+  exit 1
+}
+TUNING_KV=""
+if [[ "${HOST_STORE_TUNING}" -eq 1 ]]; then
+  TUNING_KV=',"host_order_dma":true'
+fi
+
+KVT='{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":'"${CPU_BYTES_TO_USE}"',"raiden_controller_port":'"${RAIDEN_CONTROLLER_PORT}"',"raiden_job_name":"dsv4-offload-probe"'"${STAGING_KV}${TUNING_KV}"'}}'
 
 # max-num-seqs 1 gives every pass identical single-request batch geometry, so
 # a cold/warm difference is the cache and nothing else.
@@ -200,6 +237,22 @@ until curl -sf --max-time 300 -X POST "${BASE}/v1/completions" \
   sleep 30
 done
 echo "engine is ready"
+
+if [[ "${STAGING_BLOCKS}" -gt 0 ]]; then
+  # Every worker logs this once its staging rows are allocated and compiled;
+  # without it the smoke would test the per-array path.
+  staged_workers="$(grep -c "staged offload on: ${STAGING_BLOCKS} staging rows" \
+    "${SERVER_LOG}")"
+  echo "staging rows allocated on ${staged_workers} worker(s)"
+  [[ "${staged_workers}" -gt 0 ]] \
+    || fail "STAGING_BLOCKS=${STAGING_BLOCKS} but no worker logged staged offload on"
+fi
+
+if [[ "${HOST_STORE_TUNING}" -eq 1 ]]; then
+  # The scheduler-side connector logs the keys it parsed once at startup.
+  grep -m1 "host-store tuning on:" "${SERVER_LOG}" \
+    || fail "HOST_STORE_TUNING=1 but the server never logged host-store tuning on"
+fi
 
 SMOKE_ARGS=(--base "${BASE}" --model "${SERVED_MODEL_NAME}"
             --dp-rank "${DP_RANK}")
