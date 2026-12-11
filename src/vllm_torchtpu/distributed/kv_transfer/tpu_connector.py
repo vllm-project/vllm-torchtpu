@@ -30,6 +30,7 @@ either via the dedicated ``TPUConnectorHMA`` connector class or via
 """
 
 import concurrent.futures
+import copy
 import dataclasses
 import importlib
 import json
@@ -2647,6 +2648,91 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         )
 
 
+def _raiden_worker_configs(vllm_config: VllmConfig) -> list[VllmConfig]:
+    """The engine configs this engine builds a ``TPURaidenConnectorWorker``
+    from: its own if its connector runs one, else each MultiConnector child's
+    that does. The classes resolve as vLLM resolves them, and a child's config
+    is its entry with the engine's ``engine_id``, as MultiConnector builds it.
+    """
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None or not transfer.kv_connector:
+        return []
+    connector_cls = KVConnectorFactory.get_connector_class(transfer)
+    if issubclass(connector_cls, MultiConnector):
+        configs = []
+        for entry in transfer.kv_connector_extra_config.get("connectors", []):
+            child = copy.copy(vllm_config)
+            child.kv_transfer_config = KVTransferConfig(
+                **entry, engine_id=transfer.engine_id
+            )
+            configs.extend(_raiden_worker_configs(child))
+        return configs
+    if issubclass(connector_cls, TPUConnector) and (
+        connector_cls.force_raiden_connector or _use_raiden_connector(vllm_config)
+    ):
+        return [vllm_config]
+    return []
+
+
+def _stage3_inline_registration_admission(vllm_config: VllmConfig) -> str | None:
+    """The pool admission whose Stage-3 producer registers its request blocks
+    inline in ``process_send_load``, which ``async_register`` does not cover,
+    or None for the default admission path."""
+    if _use_raiden_dsv4_admission():
+        return "TPU_RAIDEN_DSV4_ADMISSION"
+    if _use_raiden_glm_admission():
+        return "TPU_RAIDEN_GLM_ADMISSION"
+    if _uses_tp_stage3_source(vllm_config):
+        return "TPU_RAIDEN_KIMIK3_ADMISSION"
+    return None
+
+
+def check_raiden_connector_options(vllm_config: VllmConfig) -> None:
+    """Raise ValueError, before the model loads, for a setting the engine's
+    ``TPURaidenConnectorWorker`` would ignore: a removed environment variable
+    that is still set, or a connector option this engine cannot apply. Run
+    from ``TpuPlatform.check_and_update_config``; ``read_options`` also refuses
+    an option of the wrong type or of another connector here."""
+    configs = _raiden_worker_configs(vllm_config)
+    if not configs:
+        return
+    # The variables async_complete replaced, still set, are refused.
+    tpu_envs.check_removed_raiden_envs()
+    for config in configs:
+        transfer = config.kv_transfer_config
+        assert transfer is not None
+        options = read_options(RaidenTransferOptions, _get_extra_config(config))
+        for name in ("async_complete", "async_register"):
+            if not getattr(options, name):
+                continue
+            if not transfer.is_kv_producer:
+                # Both act on a producer's sends; a consumer would ignore them.
+                raise ValueError(
+                    f"kv_connector_extra_config[{name!r}] applies to a KV "
+                    f"producer, not to kv_role {transfer.kv_role!r}"
+                )
+            if not _use_raiden_stage3_transport():
+                # Only the Stage-3 producer's registration and poll read them.
+                raise ValueError(
+                    f"kv_connector_extra_config[{name!r}] applies to the "
+                    "Stage-3 transport (TPU_KV_RESHARD_TRANSPORT=raiden), "
+                    f"not to {str(tpu_envs.TPU_KV_RESHARD_TRANSPORT)!r}"
+                )
+        admission = _stage3_inline_registration_admission(config)
+        if options.async_register and admission is not None:
+            raise ValueError(
+                "kv_connector_extra_config['async_register'] applies to the "
+                f"default pool admission, not to {admission}, whose producer "
+                "registers its request blocks inline"
+            )
+
+
 class TPURaidenConnectorWorker:
     """Worker-side integration for the opt-in Raiden transfer backend.
 
@@ -2700,24 +2786,14 @@ class TPURaidenConnectorWorker:
         self._stage3_registered_sends: dict[str, _Stage3RegisteredSend] = {}
         self._stage3_terminal_sends: dict[str, _Stage3RegisteredSend] = {}
         self._stage3_terminal_cleanup: dict[str, bool] = {}
-        # The variables async_complete replaced, still set, are refused.
-        tpu_envs.check_removed_raiden_envs()
-        # Opt-in connector options; off keeps the synchronous behaviour.
+        # Opt-in connector options; off keeps the synchronous behaviour. The
+        # platform's config check refused, before the model loaded, the ones
+        # this engine cannot apply (check_raiden_connector_options).
         options = read_options(RaidenTransferOptions, _get_extra_config(vllm_config))
         self._async_complete = options.async_complete
         self._async_register = options.async_register
         # Public: TPUWorker reads it to find the connectors it late-polls.
         self.late_poll_enabled = options.late_poll
-        for name, on in (
-            ("async_complete", self._async_complete),
-            ("async_register", self._async_register),
-        ):
-            if on and not self.is_producer:
-                # Both act on a producer's sends; a consumer would ignore them.
-                raise ValueError(
-                    f"kv_connector_extra_config[{name!r}] applies to a KV "
-                    f"producer, not to kv_role {self.config.kv_role!r}"
-                )
         if self.late_poll_enabled and self.is_producer:
             # A producer loads nothing, so late_poll_finished_recving would
             # always answer an empty set.

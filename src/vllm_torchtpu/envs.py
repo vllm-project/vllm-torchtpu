@@ -1395,7 +1395,8 @@ _REMOVED_RAIDEN_ENVS = {
 
 def check_removed_raiden_envs() -> None:
     """Raise ValueError when a removed Raiden transfer variable is still set,
-    naming what to do instead (called when a Raiden connector worker starts)."""
+    naming what to do instead (called from the platform's config check of an
+    engine with a Raiden connector, before the model loads)."""
     for name, remedy in _REMOVED_RAIDEN_ENVS.items():
         if name in os.environ:
             raise ValueError(f"{name} has been removed; {remedy}")

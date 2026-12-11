@@ -69,6 +69,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     TPURaidenConnector,
     TPURaidenConnectorScheduler,
     TPURaidenConnectorWorker,
+    check_raiden_connector_options,
     _KV_PARAMS_ADMITTED,
     _KV_PARAMS_REJECTED,
     _STAGE3_REGISTRY_STATUS_CANCELLED,
@@ -9150,6 +9151,62 @@ class TestStage3AsyncRegister:
                 worker._reap_stage3_registrations({"r1"})
 
 
+_CONNECTOR_MODULES = {
+    "TPUConnector": _MOD,
+    "TPURaidenConnector": _MOD,
+    "TPUMultiConnector": "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+}
+
+
+def _raiden_connector_entry(connector, kv_role, extra_config):
+    """One --kv-transfer-config entry, as a deployment writes it."""
+    return {
+        "kv_connector": connector,
+        "kv_connector_module_path": _CONNECTOR_MODULES[connector],
+        "kv_role": kv_role,
+        "kv_connector_extra_config": extra_config,
+    }
+
+
+def _raiden_engine_config(
+    kv_role, extra_config, architecture=None, *, connector="TPURaidenConnector"
+):
+    """The engine config the platform's start-up check reads: a real
+    KVTransferConfig, as vLLM builds it from --kv-transfer-config."""
+    from vllm.config import KVTransferConfig
+
+    return SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            **_raiden_connector_entry(connector, kv_role, extra_config)
+        ),
+        model_config=SimpleNamespace(architecture=architecture),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+
+
+@contextlib.contextmanager
+def _raiden_engine_env(*, transport="raiden", admission="TPU_RAIDEN_QWEN35_ADMISSION"):
+    """The Raiden environment of a Stage-3 engine with one pool admission."""
+    admissions = (
+        "TPU_RAIDEN_QWEN35_ADMISSION",
+        "TPU_RAIDEN_KIMIK3_ADMISSION",
+        "TPU_RAIDEN_GLM_ADMISSION",
+        "TPU_RAIDEN_DSV4_ADMISSION",
+    )
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", transport, create=True)
+        )
+        stack.enter_context(
+            patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True)
+        )
+        for name in admissions:
+            stack.enter_context(
+                patch(f"{_MOD}.tpu_envs.{name}", name == admission, create=True)
+            )
+        yield
+
+
 class TestStage3ConnectorOptions:
     """async_complete, async_register and late_poll are opt-in
     kv_connector_extra_config options: unset, the connector behaves as before."""
@@ -9176,20 +9233,118 @@ class TestStage3ConnectorOptions:
     def test_a_producer_option_is_refused_on_a_consumer(self, option):
         """Both act on a producer's sends; a consumer would accept them and
         do nothing (Knob hygiene: an explicit value that cannot work raises)."""
-        with pytest.raises(
-            ValueError,
-            match=rf"\['{option}'\] applies to a KV producer, not to kv_role "
-            "'kv_consumer'",
+        with (
+            _raiden_engine_env(),
+            pytest.raises(
+                ValueError,
+                match=rf"\['{option}'\] applies to a KV producer, not to kv_role "
+                "'kv_consumer'",
+            ),
         ):
-            _make_raiden_worker(is_producer=False, extra_config={option: True})
-        # Off, or on a producer (kv_both included), the same engines start.
-        _make_raiden_worker(is_producer=False, extra_config={option: False})
-        # The helper's config stands in for vLLM's KVTransferConfig, whose
-        # is_kv_producer is True for kv_both.
-        worker = _make_raiden_worker(
-            is_producer=True, kv_role="kv_both", extra_config={option: True}
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_consumer", {option: True})
+            )
+        with _raiden_engine_env():
+            # Off, or on a producer (kv_both included), the same engines start.
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_consumer", {option: False})
+            )
+            for role in ("kv_producer", "kv_both"):
+                check_raiden_connector_options(
+                    _raiden_engine_config(role, {option: True})
+                )
+
+    @pytest.mark.parametrize("option", ["async_complete", "async_register"])
+    def test_a_producer_option_is_refused_without_the_stage3_transport(self, option):
+        """Only the Stage-3 producer's registration and poll read the two
+        options; the default transport's producer would ignore them."""
+        config = _raiden_engine_config("kv_producer", {option: True})
+        with (
+            _raiden_engine_env(transport="zmq"),
+            pytest.raises(
+                ValueError,
+                match=rf"\['{option}'\] applies to the Stage-3 transport "
+                r"\(TPU_KV_RESHARD_TRANSPORT=raiden\), not to 'zmq'",
+            ),
+        ):
+            check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize(
+        ("admission", "architecture"),
+        [
+            ("TPU_RAIDEN_DSV4_ADMISSION", None),
+            ("TPU_RAIDEN_GLM_ADMISSION", None),
+            ("TPU_RAIDEN_KIMIK3_ADMISSION", "KimiK3ForConditionalGeneration"),
+        ],
+    )
+    def test_async_register_is_refused_where_the_producer_registers_inline(
+        self, admission, architecture
+    ):
+        """DSv4, GLM and Kimi-K3 producers register their request blocks
+        inline, whatever async_register says; async_complete still applies."""
+        with (
+            _raiden_engine_env(admission=admission),
+            pytest.raises(
+                ValueError,
+                match=r"\['async_register'\] applies to the default pool "
+                rf"admission, not to {admission}, whose producer registers its "
+                "request blocks inline",
+            ),
+        ):
+            check_raiden_connector_options(
+                _raiden_engine_config(
+                    "kv_producer", {"async_register": True}, architecture
+                )
+            )
+        with _raiden_engine_env(admission=admission):
+            check_raiden_connector_options(
+                _raiden_engine_config(
+                    "kv_producer", {"async_complete": True}, architecture
+                )
+            )
+
+    @pytest.mark.parametrize(
+        ("admission", "architecture"),
+        [
+            ("TPU_RAIDEN_QWEN35_ADMISSION", None),
+            ("TPU_RAIDEN_DSV4_ADMISSION", None),
+            ("TPU_RAIDEN_GLM_ADMISSION", None),
+            ("TPU_RAIDEN_KIMIK3_ADMISSION", "KimiK3ForConditionalGeneration"),
+        ],
+    )
+    def test_async_register_is_refused_exactly_where_it_is_ignored(
+        self, admission, architecture
+    ):
+        """The start-up check and the producer's registration agree: the
+        option is accepted where process_send_load registers on the side
+        thread, and refused wherever it registers inline."""
+        config = _raiden_engine_config(
+            "kv_producer", {"async_register": True}, architecture
         )
-        assert getattr(worker, f"_{option}")
+        with _raiden_engine_env(admission=admission):
+            try:
+                check_raiden_connector_options(config)
+                accepted = True
+            except ValueError:
+                accepted = False
+            worker = _make_raiden_worker(
+                tp_rank=0,
+                tp_size=1,
+                is_producer=True,
+                architecture=architecture,
+                extra_config={"async_register": True},
+            )
+            meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+            with (
+                patch.object(worker, "_ensure_raiden_transfer_engine"),
+                patch.object(worker, "_register_stage3_request_blocks"),
+                patch.object(worker, "_register_stage3_request_row_spans"),
+                patch.object(worker, "_register_stage3_request_blocks_dsv4"),
+                patch.object(worker, "_submit_stage3_registration") as side,
+            ):
+                worker.process_send_load(meta)
+        assert accepted is side.called
+        assert accepted is (admission == "TPU_RAIDEN_QWEN35_ADMISSION")
 
     @pytest.mark.parametrize(
         ("name", "remedy"),
@@ -9209,16 +9364,68 @@ class TestStage3ConnectorOptions:
     def test_a_removed_environment_variable_is_refused(self, name, remedy, monkeypatch):
         """The async_complete option replaced these variables. Still set,
         they would be ignored, and a producer would complete its sends on the
-        engine thread again; the worker refuses them, naming what to do."""
-        _make_raiden_worker(is_producer=True)
+        engine thread again; the start-up check refuses them, naming what to
+        do, on an engine with a Raiden connector."""
+        config = _raiden_engine_config("kv_producer", {})
+        with _raiden_engine_env():
+            check_raiden_connector_options(config)
         monkeypatch.setenv(name, "1")
-        with pytest.raises(ValueError, match=rf"{name} has been removed; {remedy}"):
-            _make_raiden_worker(is_producer=True)
+        with (
+            _raiden_engine_env(),
+            pytest.raises(ValueError, match=rf"{name} has been removed; {remedy}"),
+        ):
+            check_raiden_connector_options(config)
+        # An engine without one does not read them.
+        with _raiden_engine_env(transport="zmq"):
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_producer", {}, connector="TPUConnector")
+            )
 
     @pytest.mark.parametrize("value", ["1", 1, "true", None])
     def test_option_must_be_a_json_boolean(self, value):
         with pytest.raises(ValueError, match="async_register"):
             _make_raiden_worker(extra_config={"async_register": value})
+        with _raiden_engine_env(), pytest.raises(ValueError, match="async_register"):
+            check_raiden_connector_options(
+                _raiden_engine_config("kv_producer", {"async_register": value})
+            )
+
+    @pytest.mark.parametrize(
+        ("child", "use_raiden", "transport", "checked"),
+        [
+            ("TPURaidenConnector", None, "zmq", True),
+            ("TPUConnector", True, "zmq", True),
+            # The Stage-3 transport puts every TPUConnector on Raiden.
+            ("TPUConnector", None, "raiden", True),
+            ("TPUConnector", None, "zmq", False),
+            ("TPUConnector", False, "zmq", False),
+        ],
+    )
+    def test_the_check_reaches_each_connector_that_runs_the_raiden_worker(
+        self, child, use_raiden, transport, checked
+    ):
+        """A MultiConnector child is checked on the config MultiConnector
+        builds it from; a TPUConnector only when it runs the Raiden worker."""
+        extra = {"async_register": True}
+        if use_raiden is not None:
+            extra["use_raiden_connector"] = use_raiden
+        entry = _raiden_connector_entry(child, "kv_consumer", extra)
+        offload = {
+            "kv_connector": "TPURaidenOffloadingConnector",
+            "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+            "kv_role": "kv_both",
+        }
+        config = _raiden_engine_config(
+            "kv_consumer",
+            {"connectors": [offload, entry]},
+            connector="TPUMultiConnector",
+        )
+        with _raiden_engine_env(transport=transport):
+            if checked:
+                with pytest.raises(ValueError, match="applies to a KV producer"):
+                    check_raiden_connector_options(config)
+            else:
+                check_raiden_connector_options(config)
 
     @pytest.mark.parametrize("async_register", [False, True])
     def test_producer_registration_runs_inline_unless_async_register(

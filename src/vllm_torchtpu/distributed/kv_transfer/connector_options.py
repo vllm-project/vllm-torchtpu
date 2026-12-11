@@ -25,18 +25,22 @@ import dataclasses
 from collections.abc import Mapping
 from typing import Any
 
+from vllm_torchtpu import config_section
+
 
 @dataclasses.dataclass(frozen=True)
 class RaidenTransferOptions:
     """``TPURaidenConnector``'s options.
 
     Attributes:
-        async_complete: On a KV producer, issue the post-transfer
+        async_complete: On a KV producer with the Stage-3 transport
+            (``TPU_KV_RESHARD_TRANSPORT=raiden``), issue the post-transfer
             ``complete_request_blocks`` RPC on a background thread, which
             retries a failed call.
-        async_register: On a KV producer, register a step's request blocks on
-            a side thread that starts once the forward is dispatched. Only the
-            default admission path does; DSv4, GLM and Kimi-K3 admission
+        async_register: On a KV producer with the Stage-3 transport, register
+            a step's request blocks on a side thread that starts once the
+            forward is dispatched. Only the default admission path does, so
+            it is refused with DSv4, GLM and Kimi-K3 admission, which
             register synchronously.
         late_poll: On a KV consumer with async scheduling, report loads that
             land during a step with that step's output.
@@ -76,21 +80,16 @@ def read_options[T](options_cls: type[T], extra_config: Mapping[str, Any] | None
                 f"{reader}'s kv_connector_extra_config sets {misplaced}: "
                 f"options of {name}, which {reader} does not read"
             )
-    values: dict[str, Any] = {}
-    # dataclasses.fields is typed for DataclassInstance, which a type
-    # parameter cannot name; every caller passes a frozen dataclass.
-    # pyrefly: ignore[bad-argument-type]
-    for field in dataclasses.fields(options_cls):
-        if field.name not in extra_config:
-            continue
-        value = extra_config[field.name]
-        want = field.type
-        assert isinstance(want, type)  # the annotations are classes, not strings
-        if type(value) is not want or (want is int and value < 0):
-            kind = "true or false" if want is bool else "a non-negative integer"
-            raise ValueError(
-                f"kv_connector_extra_config[{field.name!r}] must be {kind}, "
-                f"got {value!r}"
-            )
-        values[field.name] = value
+    values = config_section.typed_fields(
+        options_cls,
+        extra_config,
+        must_be=_must_be,
+        # A connector's integer options are counts, so a negative one is refused.
+        non_negative_ints=True,
+    )
     return options_cls(**values)
+
+
+def _must_be(name: str, want: type) -> str:
+    kind = "true or false" if want is bool else "a non-negative integer"
+    return f"kv_connector_extra_config[{name!r}] must be {kind}"
