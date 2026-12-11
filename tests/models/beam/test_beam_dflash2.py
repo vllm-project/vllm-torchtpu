@@ -11,54 +11,91 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests of the TPU Beam DFlash2 drafter decoder layer."""
+"""Tests of the TPU Beam DFlash2 drafter decoder layer and model."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
+from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
 import vllm_torchtpu.models.beam.dflash2 as dflash2
-from tests.models.beam.test_beam import BF16, FP8_QUANTIZATION_CONFIG, _randn
+from tests.models.beam.test_beam import BF16, FP8_QUANTIZATION_CONFIG, FP32, _randn
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     VllmCompressedTensorsConfig,
 )
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.beam import ops
 from vllm_torchtpu.models.beam.dflash2 import (
     DFlash2BeamDecoderLayer,
+    DFlash2BeamForCausalLM,
     conv_residual_norm,
 )
 from vllm_torchtpu.spec_decode.dflash2_layers import grouped_conv
 
 NUM_SPEC_TOKENS = 3
 BLOCK_SIZE = 1 + NUM_SPEC_TOKENS
+TARGET_LAYERS = 52
 
 
 def _cfg(**overrides):
     layers = overrides.get("num_hidden_layers", 2)
+    vocab = overrides.get("vocab_size", 100)
+    dflash = dict(
+        block_size=16,
+        mask_token_id=vocab - 1,
+        final_logit_softcapping=30.0,
+        target_layer_ids=[1, 3],
+        selector_rank=8,
+        selector_top_k=3,
+        conv_kernel_size=2,
+        conv_group_size=16,
+    )
+    if "dflash_config" in overrides:
+        dflash = overrides.pop("dflash_config")
     base = dict(
+        vocab_size=vocab,
         hidden_size=64, intermediate_size=128, num_hidden_layers=layers,
         num_attention_heads=4, num_key_value_heads=2, head_dim=16,
         max_position_embeddings=1048576, rms_norm_eps=1e-6,
         rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
         is_causal=False, layer_types=["sliding_attention"] * layers,
-        sliding_window=64, dflash_config=dict(conv_kernel_size=2, conv_group_size=16),
+        sliding_window=64, dflash_config=dflash,
     )  # fmt: skip
     return SimpleNamespace(**(base | overrides))
 
 
 SMALL = _cfg()
 RELEASED = _cfg(
+    vocab_size=151936,
     hidden_size=5120, intermediate_size=17408, num_hidden_layers=5,
     num_attention_heads=40, num_key_value_heads=8, head_dim=128, sliding_window=4096,
+    dflash_config=dict(
+        block_size=16, mask_token_id=151935, final_logit_softcapping=30.0,
+        target_layer_ids=[4, 16, 28, 40, 46], selector_rank=256, selector_top_k=16,
+        conv_kernel_size=2, conv_group_size=16,
+    ),
 )  # fmt: skip
+
+
+class _RecordingImpl:
+    def __init__(self):
+        self.calls = []
+
+    def forward(self, **kwargs):
+        self.calls.append(kwargs)
 
 
 class _BlockAttention(nn.Module):
@@ -71,6 +108,8 @@ class _BlockAttention(nn.Module):
         self.head_size = head_size
         self.per_layer_sliding_window = kw.get("per_layer_sliding_window")
         self.quant_config = kw.get("quant_config")
+        self.kv_cache = torch.zeros(1)
+        self.impl = _RecordingImpl()
 
     def forward(self, q, k, v):
         t, group, dtype = q.shape[0], self.num_heads // self.num_kv_heads, q.dtype
@@ -87,8 +126,28 @@ class _BlockAttention(nn.Module):
         return torch.einsum("hts,shd->thd", scores.softmax(-1), v).flatten(1).to(dtype)
 
 
-@pytest.fixture
-def build_layer(monkeypatch, request):
+def _param_sig(mod):
+    return {n: (p.shape, p.dtype, p.requires_grad) for n, p in mod.named_parameters()}
+
+
+def _init_weights(module, gen, *, dummy=False):
+    with torch.no_grad():
+        for name, param in module.named_parameters():
+            if dummy:
+                param.zero_()
+            else:
+                scale = (
+                    0.1
+                    if param.ndim == 1 or "base_kernel" in name
+                    else param.shape[-1] ** -0.5
+                )
+                param.copy_(
+                    _randn(gen, *param.shape, scale=scale)
+                    + (1.0 if param.ndim == 1 else 0.0)
+                )
+
+
+def _setup_builder(monkeypatch, request):
     import vllm.model_executor.layers.rotary_embedding as rope_mod
 
     monkeypatch.setattr(rope_mod, "_ROPE_DICT", {})
@@ -97,10 +156,13 @@ def build_layer(monkeypatch, request):
     request.getfixturevalue("dist_ctx")
     monkeypatch.setattr(dflash2, "Attention", _BlockAttention)
 
-    def build(hf_config, *, device="cpu", quant_config=None, layer_idx=0, prefix=None):
+    def make(hf_config, *, device="cpu", quant_config=None, ctor):
         vc = VllmConfig(device_config=DeviceConfig(device="cpu"))
         vc.model_config = SimpleNamespace(
-            dtype=BF16, head_dtype=None, max_model_len=256
+            dtype=BF16,
+            head_dtype=None,
+            max_model_len=256,
+            get_total_num_hidden_layers=lambda: TARGET_LAYERS,
         )
         vc.speculative_config = SimpleNamespace(
             draft_model_config=SimpleNamespace(hf_config=hf_config),
@@ -112,9 +174,39 @@ def build_layer(monkeypatch, request):
             set_default_torch_dtype(BF16),
             torch.device(device),
         ):
-            return DFlash2BeamDecoderLayer(
+            return ctor(vc), vc
+
+    return make
+
+
+@pytest.fixture
+def build_layer(monkeypatch, request):
+    make = _setup_builder(monkeypatch, request)
+
+    def build(hf_config, *, device="cpu", quant_config=None, layer_idx=0, prefix=None):
+        return make(
+            hf_config,
+            device=device,
+            quant_config=quant_config,
+            ctor=lambda vc: DFlash2BeamDecoderLayer(
                 vc, hf_config, layer_idx, prefix or f"layers.{layer_idx}"
-            ), vc
+            ),
+        )
+
+    return build
+
+
+@pytest.fixture
+def build_drafter(monkeypatch, request):
+    make = _setup_builder(monkeypatch, request)
+
+    def build(hf_config, *, device="cpu", quant_config=None):
+        return make(
+            hf_config,
+            device=device,
+            quant_config=quant_config,
+            ctor=lambda vc: DFlash2BeamForCausalLM(vllm_config=vc),
+        )
 
     return build
 
@@ -123,13 +215,7 @@ def build_layer(monkeypatch, request):
 def small_layer(build_layer):
     layer, vc = build_layer(SMALL)
     gen = torch.Generator().manual_seed(0)
-    for name, param in layer.named_parameters():
-        scale = (
-            0.1 if param.ndim == 1 or "base_kernel" in name else param.shape[-1] ** -0.5
-        )
-        param.data.copy_(
-            _randn(gen, *param.shape, scale=scale) + (1.0 if param.ndim == 1 else 0.0)
-        )
+    _init_weights(layer, gen)
     starts = torch.arange(3) * 37 + 5
     args = (
         (starts[:, None] + torch.arange(BLOCK_SIZE)).flatten(),
@@ -273,29 +359,28 @@ def test_decoder_layer_stays_unquantized_bf16_under_fp8(build_layer):
     assert {p.dtype for p in layer.parameters()} == {BF16}
 
 
-def test_decoder_layer_matches_upstream_on_meta(build_layer, monkeypatch):
-    """Imports on CPU and matches upstream parameters, RoPE, and attention config."""
+def _upstream_meta(vc, monkeypatch, cls_name, *args, **kwargs):
     import vllm.models.beam.nvidia.dflash2 as upstream_dflash2
 
     monkeypatch.setattr(upstream_dflash2, "Attention", _BlockAttention)
-    tpu_layer, vc = build_layer(
-        RELEASED, device="meta", layer_idx=4, prefix="layers.56"
-    )
     with (
         set_current_vllm_config(vc),
         set_default_torch_dtype(BF16),
         torch.device("meta"),
     ):
-        up_layer = upstream_dflash2.DFlash2BeamDecoderLayer(
-            vc, RELEASED, 4, "layers.56"
-        )
+        return getattr(upstream_dflash2, cls_name)(*args, **kwargs)
 
-    def sig(mod):
-        return {
-            n: (p.shape, p.dtype, p.requires_grad) for n, p in mod.named_parameters()
-        }
 
-    assert sig(tpu_layer) == sig(up_layer)
+def test_decoder_layer_matches_upstream_on_meta(build_layer, monkeypatch):
+    """Imports on CPU and matches upstream parameters, RoPE, and attention config."""
+    tpu_layer, vc = build_layer(
+        RELEASED, device="meta", layer_idx=4, prefix="layers.56"
+    )
+    up_layer = _upstream_meta(
+        vc, monkeypatch, "DFlash2BeamDecoderLayer", vc, RELEASED, 4, "layers.56"
+    )
+
+    assert _param_sig(tpu_layer) == _param_sig(up_layer)
     tpu_attn, up_attn = tpu_layer.self_attn, up_layer.self_attn
     assert (
         tpu_attn.attn.layer_name
@@ -331,3 +416,322 @@ def test_decoder_layer_on_tpu_matches_cpu(small_layer):
         # conv_residual_norm's residual is bit-exact; its norm and RoPE can
         # differ by 1 ULP in BF16, and BF16 linears/softmax accumulate rounding.
         assert error.item() <= 2e-2
+
+
+def _derive_checkpoint_shapes(up_model, config) -> dict[str, tuple[int, ...]]:
+    """Inverts ``hf_to_vllm_mapper`` over upstream params (skipping embed_tokens)."""
+    stacked = up_model.model.hf_to_vllm_mapper.orig_to_new_stacked
+    q_size = config.num_attention_heads * config.head_dim
+    kv_size = config.num_key_value_heads * config.head_dim
+    shapes: dict[str, tuple[int, ...]] = {}
+    for name, param in up_model.model.named_parameters():
+        if name == "embed_tokens.weight":
+            continue
+        for orig, (new, shard) in stacked.items():
+            if name.endswith(f"{new}.weight"):
+                rows = (
+                    (q_size if shard == "q" else kv_size)
+                    if new == ".qkv_proj"
+                    else param.shape[0] // 2
+                )
+                shapes[f"{name[: -len(f'{new}.weight')]}{orig}.weight"] = (
+                    rows,
+                    param.shape[1],
+                )
+        if not any(name.endswith(f"{new}.weight") for new, _ in stacked.values()):
+            shapes[name] = tuple(param.shape)
+    return shapes
+
+
+def test_drafter_matches_upstream_and_loads_on_meta(build_drafter, monkeypatch):
+    """Full-size meta drafter matches upstream params/mapper and loads all weights."""
+    tpu_model, vc = build_drafter(RELEASED, device="meta")
+    up_model = _upstream_meta(vc, monkeypatch, "DFlash2BeamForCausalLM", vllm_config=vc)
+
+    assert _param_sig(tpu_model) == _param_sig(up_model)
+    # 6 top-level + 5 * 12 per layer + 2 aliased (embed_tokens, lm_head) = 68.
+    assert len(dict(tpu_model.named_parameters())) == 68
+    assert tpu_model.model.hf_to_vllm_mapper == up_model.model.hf_to_vllm_mapper
+    assert tpu_model.has_own_embed_tokens is False
+    assert tpu_model.has_own_lm_head is False
+    assert tpu_model.speculator_config_class is DFlash2SpeculatorConfig
+    assert not hasattr(tpu_model, "precompute_and_store_context_kv")
+    assert not getattr(tpu_model, "owns_context_kv", False)
+
+    shapes = _derive_checkpoint_shapes(up_model, RELEASED)
+    # 6 top-level + 5 * 15 unstacked per layer (q/k/v + gate/up split) = 81.
+    assert len(shapes) == 81
+    loaded = tpu_model.load_weights(
+        (name, torch.zeros(shape, dtype=BF16, device="meta"))
+        for name, shape in shapes.items()
+    )
+    assert loaded == {name for name, _ in tpu_model.named_parameters()}
+    assert tpu_model.get_draft_kv_cache_layer_names() == [
+        f"model.layers.{layer}.self_attn.attn" for layer in range(52, 57)
+    ]
+    assert tpu_model.get_draft_attn_causal() == [False] * 5
+
+
+def test_drafter_stays_unquantized_and_leaves_fp8_config_untouched(
+    build_drafter, monkeypatch
+):
+    """Shared FP8 target quant_config is never mutated; draft stays BF16."""
+    quant_config = VllmCompressedTensorsConfig.from_config(FP8_QUANTIZATION_CONFIG)
+    model, vc = build_drafter(SMALL, quant_config=quant_config)
+    for cls in (VllmCompressedTensorsConfig, VllmFp8Config):
+        monkeypatch.setattr(cls, "vllm_config", vc, raising=False)
+    mapper_calls = []
+    monkeypatch.setattr(quant_config, "apply_vllm_mapper", mapper_calls.append)
+    packed_before = quant_config.packed_modules_mapping
+
+    configure_quant_config(quant_config, DFlash2BeamForCausalLM)
+
+    assert mapper_calls == []
+    assert quant_config.packed_modules_mapping is packed_before
+    linears = [m for m in model.modules() if isinstance(m, LinearBase)]
+    assert linears
+    for linear in linears:
+        assert type(linear.quant_method) is UnquantizedLinearMethod, linear.prefix
+    for mod in (model.model.embed_tokens, model.lm_head):
+        assert type(mod.quant_method) is UnquantizedEmbeddingMethod
+    assert {p.dtype for p in model.parameters()} == {BF16}
+
+
+def _loaded_small_drafter(build_drafter, *, dummy=False):
+    model, vc = build_drafter(SMALL)
+    gen = torch.Generator().manual_seed(0)
+    _init_weights(model, gen, dummy=dummy)
+    model.process_weights_after_loading()
+    return model, vc, gen
+
+
+def _assert_context_weights_unaliased(model):
+    kv_w = model.model._context_kv_weight
+    kn_w = model.model._context_k_norm_weight
+    assert kv_w.is_contiguous() and kn_w.is_contiguous()
+    source_ptrs = {
+        p.untyped_storage().data_ptr()
+        for layer in model.model.layers
+        for p in (layer.self_attn.qkv_proj.weight, layer.self_attn.k_norm.weight)
+    }
+    assert kv_w.untyped_storage().data_ptr() not in source_ptrs
+    assert kn_w.untyped_storage().data_ptr() not in source_ptrs
+
+
+def _hook_inputs(gen):
+    tokens = 5
+    width = SMALL.hidden_size * len(SMALL.dflash_config["target_layer_ids"])
+    positions = torch.tensor([3, 4, 5, 40, 41], dtype=torch.int32)
+    return _randn(gen, tokens, width), positions
+
+
+def _ref_candidates(model, hidden, cap, top_k):
+    raw = F.linear(hidden.to(BF16), model.lm_head.weight.to(BF16))
+    raw[:, SMALL.vocab_size :] = -torch.inf
+    vals, ids = raw.topk(top_k + 1, dim=-1)
+    assert torch.all(vals[:, :-1] > vals[:, 1:])
+    vals, ids = vals[:, :top_k], ids[:, :top_k]
+    return ids.to(torch.int64), torch.tanh(vals.float() / cap) * cap, vals.float()
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "compiled"),
+    [(1, False), (1, True), (2, False)],
+    ids=["tp1-eager", "tp1-compiled", "tp2-eager"],
+)
+@torch.no_grad()
+def test_context_kv_hook_writes_every_layer(
+    build_drafter, monkeypatch, tp_size, compiled
+):
+    """Hook runs fc -> hidden_norm -> matmul -> context_kv and writes each layer."""
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=tp_size)
+    )
+    # Also checks dummy-weight process_weights_after_loading avoids aliasing.
+    dummy_model, _, _ = _loaded_small_drafter(build_drafter, dummy=True)
+    _assert_context_weights_unaliased(dummy_model)
+    model, _, gen = _loaded_small_drafter(build_drafter)
+    _assert_context_weights_unaliased(model)
+    target_hidden, positions = _hook_inputs(gen)
+    tokens, width = target_hidden.shape
+    kv_heads_local = SMALL.num_key_value_heads // tp_size
+    assert model.model._context_kv_weight.shape == (
+        SMALL.hidden_size,
+        SMALL.num_hidden_layers * 2 * kv_heads_local * SMALL.head_dim,
+    )
+    metadata = tuple(object() for _ in range(SMALL.num_hidden_layers))
+    fn = model.tpu_precompute_and_store_context_kv
+    if compiled:
+        torch._dynamo.reset()
+        fn = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)
+    out = fn(target_hidden, positions, metadata)
+
+    normed = ops.beam_rms_norm(
+        F.linear(target_hidden, model.model.fc.weight),
+        model.model.hidden_norm.weight,
+        model.model.hidden_norm.variance_epsilon,
+    )
+    torch.testing.assert_close(out, normed, rtol=0, atol=0)
+    # ops.context_kv is pinned separately in test_beam_dflash2_ops.py.
+    expected_kv = torch.cat(
+        [
+            layer.self_attn.qkv_proj.weight[layer.self_attn.q_size :]
+            for layer in model.model.layers
+        ]
+    )
+    kv = F.linear(normed, expected_kv).view(
+        tokens, SMALL.num_hidden_layers, 2, kv_heads_local, SMALL.head_dim
+    )
+    k_norm = torch.stack(
+        [layer.self_attn.k_norm.weight for layer in model.model.layers]
+    )
+    keys, values = ops.context_kv(
+        kv,
+        k_norm,
+        eps=model.model.layers[0].self_attn.k_norm.variance_epsilon,
+        positions=positions,
+        rotary_emb=model.model.layers[0].self_attn.rotary_emb,
+    )
+    q_heads_local = SMALL.num_attention_heads // tp_size
+    for i, layer in enumerate(model.model.layers):
+        attn = layer.self_attn.attn
+        (call,) = attn.impl.calls
+        assert call["layer"] is attn and call["kv_cache"] is attn.kv_cache
+        assert call["attn_metadata"] is metadata[i]
+        assert torch.equal(
+            call["query"],
+            torch.zeros(tokens, q_heads_local, SMALL.head_dim, dtype=BF16),
+        )
+        torch.testing.assert_close(call["key"], keys[i], rtol=0, atol=0)
+        torch.testing.assert_close(call["value"], values[i], rtol=0, atol=0)
+
+    if tp_size == 2:
+        vocab_local = model.lm_head.num_embeddings_per_partition
+        assert vocab_local < SMALL.vocab_size
+        assert model.candidate_head_hbm_bytes(4, 2) == (
+            4 * vocab_local * (2 * 2 + 2 * torch.int32.itemsize)
+        )
+    else:
+        with pytest.raises(ValueError, match=f"expects {width} concatenated target"):
+            model.combine_hidden_states(target_hidden[:, : SMALL.hidden_size])
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@torch.no_grad()
+def test_drafter_contract_and_forward_trace(build_drafter, compiled):
+    """Checks forward vs hand composition, embeds, compiled top-k softcap."""
+    model, vc, gen = _loaded_small_drafter(build_drafter)
+    tokens = 2 * BLOCK_SIZE
+    input_ids = torch.randint(SMALL.vocab_size, (tokens,), generator=gen)
+    positions = torch.arange(tokens, dtype=torch.int32)
+    fn = model.forward
+    if compiled:
+        torch._dynamo.reset()
+        fn = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)
+    hidden = fn(input_ids, positions)
+    assert hidden.shape == (tokens, SMALL.hidden_size) and hidden.dtype == BF16
+
+    embeds = model.embed_input_ids(input_ids)
+    torch.testing.assert_close(
+        model(input_ids, positions, inputs_embeds=embeds), hidden, rtol=0, atol=0
+    )
+    layers = model.model.layers
+    ref_h = ops.beam_rms_norm(
+        embeds,
+        layers[0].input_layernorm.weight,
+        layers[0].input_layernorm.variance_epsilon,
+    )
+    ref_r = embeds
+    next_ws = [layer.input_layernorm.weight for layer in layers[1:]] + [
+        model.model.norm.weight
+    ]
+    for layer, next_w in zip(layers, next_ws, strict=True):
+        ref_h, ref_r = layer(positions, ref_h, ref_r, next_w)
+    torch.testing.assert_close(hidden, ref_h, rtol=0, atol=0)
+
+    # Scale so raw top logits exceed soft_cap=30 without saturating to 30.0.
+    scaled_hidden = hidden * 12.0
+    cap = float(SMALL.dflash_config["final_logit_softcapping"])
+    top_k = model.model.candidate_selector.top_k
+    assert top_k == SMALL.dflash_config["selector_top_k"]
+    cand_fn = model.compute_candidates
+    if compiled:
+        torch._dynamo.reset()
+        cand_fn = torch.compile(cand_fn, backend="eager", fullgraph=True, dynamic=False)
+    with set_current_vllm_config(vc):
+        ids, values = cand_fn(scaled_hidden)
+        full_logits = model.compute_logits(scaled_hidden[:1])
+    assert full_logits is not None and full_logits.shape == (1, SMALL.vocab_size)
+    exp_ids, exp_vals, raw_top_vals = _ref_candidates(model, scaled_hidden, cap, top_k)
+    assert raw_top_vals.abs().max().item() > cap and values.abs().max().item() < cap
+    assert ids.shape == (tokens, top_k) and ids.dtype == torch.int64
+    assert values.shape == (tokens, top_k) and values.dtype == FP32
+    assert torch.all(values[:, :-1] >= values[:, 1:])
+    torch.testing.assert_close(values, exp_vals, rtol=1e-5, atol=1e-5)
+    assert torch.equal(ids, exp_ids)
+
+
+@pytest.mark.tpu_test
+@torch.no_grad()
+def test_drafter_forward_and_context_hook_on_tpu_matches_cpu(build_drafter):
+    """Compiled on TPU, drafter forward and context hook match CPU within tol."""
+    model, _, gen = _loaded_small_drafter(build_drafter)
+    tokens = 2 * BLOCK_SIZE
+    input_ids = torch.randint(SMALL.vocab_size, (tokens,), generator=gen)
+    positions = torch.arange(tokens, dtype=torch.int32)
+    exp_hidden = model(input_ids, positions)
+
+    target_hidden, ctx_positions = _hook_inputs(gen)
+    ctx_tokens = target_hidden.shape[0]
+    cpu_md = tuple(object() for _ in range(SMALL.num_hidden_layers))
+    exp_normed = model.tpu_precompute_and_store_context_kv(
+        target_hidden, ctx_positions, cpu_md
+    )
+    exp_kvs = [
+        (layer.self_attn.attn.impl.calls[-1]["key"],
+         layer.self_attn.attn.impl.calls[-1]["value"])
+        for layer in model.model.layers
+    ]  # fmt: skip
+
+    model = model.to("tpu")
+    model.process_weights_after_loading()
+    _assert_context_weights_unaliased(model)
+    for layer in model.model.layers:
+        layer.self_attn.attn.impl.calls.clear()
+
+    torch._dynamo.reset()
+    fwd_tpu = torch.compile(model.forward, backend="tpu", fullgraph=True, dynamic=False)
+    act_hidden = fwd_tpu(input_ids.to("tpu"), positions.to("tpu")).cpu()
+    # BF16 linears, softmax, and RoPE accumulate small rounding diffs vs CPU.
+    err = (act_hidden.float() - exp_hidden.float()).norm() / exp_hidden.float().norm()
+    assert err.item() <= 2e-2
+
+    tpu_md = tuple(object() for _ in range(SMALL.num_hidden_layers))
+    torch._dynamo.reset()
+    ctx_tpu = torch.compile(
+        model.tpu_precompute_and_store_context_kv,
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    act_normed = ctx_tpu(target_hidden.to("tpu"), ctx_positions.to("tpu"), tpu_md).cpu()
+    norm_err = (
+        act_normed.float() - exp_normed.float()
+    ).norm() / exp_normed.float().norm()
+    assert norm_err.item() <= 5e-4
+    for i, (layer, (exp_k, exp_v)) in enumerate(
+        zip(model.model.layers, exp_kvs, strict=True)
+    ):
+        (call,) = layer.self_attn.attn.impl.calls
+        assert call["attn_metadata"] is tpu_md[i]
+        assert torch.equal(
+            call["query"].cpu(),
+            torch.zeros(
+                ctx_tokens, SMALL.num_attention_heads, SMALL.head_dim, dtype=BF16
+            ),
+        )
+        act_k, act_v = call["key"].cpu(), call["value"].cpu()
+        # TPU RoPE can leave 1-ULP BF16 diffs; GEMM rounding keeps K and V <= 5e-4.
+        k_err = (act_k.float() - exp_k.float()).norm() / exp_k.float().norm()
+        v_err = (act_v.float() - exp_v.float()).norm() / exp_v.float().norm()
+        assert k_err.item() <= 5e-4 and v_err.item() <= 5e-4

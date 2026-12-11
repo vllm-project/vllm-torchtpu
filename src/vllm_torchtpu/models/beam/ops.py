@@ -15,8 +15,8 @@
 
 Each public function is named after the upstream wrapper it replaces in
 vllm/models/beam/nvidia/ (``layernorm.py``, ``activation.py``,
-``attention_ops.py``; vLLM v0.34.0) and reproduces the kernel's FP32 math and
-activation-dtype rounding points.
+``attention_ops.py``, ``dflash2_context_ops.py``; vLLM v0.34.0) and reproduces
+the kernel's FP32 math and activation-dtype rounding points.
 """
 
 from typing import NamedTuple
@@ -122,6 +122,32 @@ def beam_softcap_logits(logits: torch.Tensor, cap: float) -> torch.Tensor:
     return logits.copy_(capped)
 
 
+def _apply_rope(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    rotary_emb: RotaryEmbedding,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if getattr(rotary_emb, "_in_graph_spec", None) is not None:
+        # In-graph RoPE (Tier 1 and Tier 2): forward_native dispatches to
+        # in_graph_spec_forward, which never reads or mutates cos_sin_cache
+        # (Tier 2 removes that attribute).
+        return rotary_emb.forward_native(positions, query, key)
+    # Call forward_static rather than forward_native: forward_native mutates a
+    # BF16 cos_sin_cache to FP32 in place in eager mode and casts the full
+    # cache under torch.compile; forward_static indexes first and casts only
+    # the selected slice.
+    return rotary_emb.forward_static(
+        positions,
+        query,
+        key,
+        rotary_emb.head_size,
+        rotary_emb.rotary_dim,
+        rotary_emb.cos_sin_cache,
+        rotary_emb.is_neox_style,
+    )
+
+
 def beam_qk_norm_rope(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -155,31 +181,60 @@ def beam_qk_norm_rope(
     q_normed = _head_rms_norm(q, q_weight, eps)
     k_normed = _head_rms_norm(k, k_weight, eps)
     if rotary_emb is not None:
-        if getattr(rotary_emb, "_in_graph_spec", None) is not None:
-            # In-graph RoPE (Tier 1 and Tier 2): forward_native dispatches to
-            # in_graph_spec_forward, which never reads or mutates cos_sin_cache
-            # (Tier 2 removes that attribute).
-            q_normed, k_normed = rotary_emb.forward_native(
-                positions, q_normed, k_normed
-            )
-        else:
-            # Call forward_static rather than forward_native: forward_native
-            # mutates a BF16 cos_sin_cache to FP32 in place in eager mode and
-            # casts the full cache under torch.compile; forward_static indexes
-            # first and casts only the selected slice.
-            q_normed, k_normed = rotary_emb.forward_static(
-                positions,
-                q_normed,
-                k_normed,
-                rotary_emb.head_size,
-                rotary_emb.rotary_dim,
-                rotary_emb.cos_sin_cache,
-                rotary_emb.is_neox_style,
-            )
+        q_normed, k_normed = _apply_rope(positions, q_normed, k_normed, rotary_emb)
         assert k_normed is not None
     else:
         q_normed = q_normed * _ssmax_scale(positions)[:, None, None]
     return q_normed.to(dtype).flatten(-2), k_normed.to(dtype).flatten(-2)
+
+
+def context_kv(
+    kv: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    *,
+    eps: float,
+    positions: torch.Tensor,
+    rotary_emb: RotaryEmbedding,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-layer K RMSNorm, rounded, then NeoX RoPE in FP32; V passes through.
+
+    Reproduces ``_context_kv_kernel`` in
+    ``vllm/models/beam/nvidia/dflash2_context_ops.py`` (vLLM v0.34.0). The KV
+    cache write is left to the TPU attention backend.
+
+    Args:
+        kv: ``[T, layers, 2, num_kv_heads, head_dim]`` projected context K/V.
+        k_norm_weight: ``[layers, head_dim]`` per-layer K norm weights.
+        eps: Epsilon of the K norm.
+        positions: ``[T]`` context token positions.
+        rotary_emb: The drafter's NeoX RoPE module.
+
+    Returns:
+        ``(keys, values)`` each of shape ``[layers, T, num_kv_heads, head_dim]``
+        in ``kv.dtype``.
+    """
+    assert kv.ndim == 5 and kv.shape[2] == 2, kv.shape
+    assert kv.dtype == torch.bfloat16, kv.dtype
+    num_tokens, num_layers, _, num_heads, head_dim = kv.shape
+    assert k_norm_weight.shape == (num_layers, head_dim), k_norm_weight.shape
+    assert rotary_emb.is_neox_style, "context_kv requires NeoX RoPE"
+    assert rotary_emb.head_size == head_dim and rotary_emb.rotary_dim == head_dim, (
+        rotary_emb.head_size,
+        rotary_emb.rotary_dim,
+        head_dim,
+    )
+    # One norm weight per layer, so compute per-layer K RMSNorm in FP32 directly.
+    k = kv[:, :, 0].float()
+    k = k * torch.rsqrt(k.square().mean(-1, keepdim=True) + eps)
+    k_normed = _round_to_dtype_fp32(k * k_norm_weight.float()[:, None], kv.dtype)
+    k_roped, _ = _apply_rope(
+        positions,
+        k_normed.reshape(num_tokens, num_layers * num_heads, head_dim),
+        None,
+        rotary_emb,
+    )
+    k_roped = k_roped.to(kv.dtype).view(num_tokens, num_layers, num_heads, head_dim)
+    return k_roped.transpose(0, 1), kv[:, :, 1].transpose(0, 1)
 
 
 def beam_output_gate(
