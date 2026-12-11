@@ -168,6 +168,10 @@ class BoundVariable:
     num_shards: int
     shard_domain: str
     global_shape: tuple[int, ...]
+    # True when `tensor` is a uint8 staging buffer for an fp4 parameter (see
+    # `_stage_fp4`): Raiden writes the staging bytes, `finalize_staged` copies
+    # them into the parameter.
+    staged_fp4: bool = False
 
     @classmethod
     def create(
@@ -354,33 +358,96 @@ def collect_variables_from_manifest(
 _FP4_ABS_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0) * 2
 
 
-def _fp4_l1_sum(t: torch.Tensor) -> torch.Tensor:
-    """float32 L1 sum of the fp4 values in a `float4_e2m1fn_x2` tensor.
+def _fp4_bytes_l1_sum(b: torch.Tensor) -> torch.Tensor:
+    """float32 L1 sum of the fp4 values held in packed uint8 bytes.
 
     Sums the logical (unpacked, unscaled) 4-bit values, as tunix's
     `compute_checksums(packed_4bit=...)` does for the float8 byte view a
     source publishes, so source and destination totals compare.
     """
-    if t.device.type != "tpu":
-        codes = t.view(torch.uint8).reshape(-1).to(torch.int64)
+    if b.device.type != "tpu":
+        codes = b.reshape(-1).to(torch.int64)
         lut = torch.tensor(_FP4_ABS_VALUES, dtype=torch.float64)
         total = lut[codes & 0x0F].sum() + lut[codes >> 4].sum()
         return total.to(torch.float32)
     # Lazy: keeps this package free of torch_tpu / JAX imports.
-    from vllm_torchtpu.layers.adapter.fused_moe import fp4_l1_sum_torch
+    from vllm_torchtpu.layers.adapter.fused_moe import (
+        packed_fp4_bytes_l1_sum_torch,
+    )
 
-    return fp4_l1_sum_torch(t)
-
-
-def _l1_sum(t: torch.Tensor) -> torch.Tensor:
-    if t.dtype == FP4_PACKED_DTYPE:
-        return _fp4_l1_sum(t)
-    return t.abs().sum(dtype=torch.float32)
+    return packed_fp4_bytes_l1_sum_torch(b)
 
 
-def _logical_numel(t: torch.Tensor) -> int:
-    """Element count, with two values per `float4_e2m1fn_x2` element."""
-    return t.numel() * (2 if t.dtype == FP4_PACKED_DTYPE else 1)
+def _fp4_to_bytes(t: torch.Tensor) -> torch.Tensor:
+    """`float4_e2m1fn_x2` [..., N/2] -> uint8 [..., N/2] (same bytes), in a
+    buffer of its own."""
+    if t.device.type != "tpu":
+        return t.view(torch.uint8).clone()
+    from vllm_torchtpu.layers.adapter.fused_moe import fp4_to_packed_bytes_torch
+
+    return fp4_to_packed_bytes_torch(t)
+
+
+def _bytes_to_fp4(b: torch.Tensor) -> torch.Tensor:
+    if b.device.type != "tpu":
+        return b.clone().view(FP4_PACKED_DTYPE)
+    from vllm_torchtpu.layers.adapter.fused_moe import packed_bytes_to_fp4_torch
+
+    return packed_bytes_to_fp4_torch(b)
+
+
+def _stage_fp4(
+    variables: list[BoundVariable],
+    previous: list[BoundVariable] | None = None,
+) -> list[BoundVariable]:
+    """Swap each fp4 variable's tensor for a uint8 staging buffer.
+
+    torch_tpu backs a `float4_e2m1fn_x2` tensor with a storage that reports
+    twice its bytes, which tpu_sync refuses to bind ("does not span its entire
+    base storage"). A uint8 buffer with the same [.., N/2] bytes spans its
+    storage and matches what the source publishes for a 4-bit leaf (its
+    float8 byte view), so Raiden binds that instead.
+
+    A re-bind reuses the staging buffers in `previous` (same name and shape)
+    so their pointers, and the Raiden binding, stay put. Their bytes already
+    equal the parameter's: `finalize_staged` builds the parameter from them.
+    """
+    reuse = {
+        v.name: v.tensor
+        for v in previous or ()
+        if v.staged_fp4 and v.tensor.data_ptr() != 0
+    }
+    out = []
+    for v in variables:
+        if v.tensor.dtype == FP4_PACKED_DTYPE:
+            staging = reuse.get(v.name)
+            if staging is None or tuple(staging.shape) != tuple(v.tensor.shape):
+                staging = _fp4_to_bytes(v.tensor)
+            v = BoundVariable(
+                name=v.name,
+                tensor=staging,
+                shard_dim=v.shard_dim,
+                num_shards=v.num_shards,
+                shard_domain=v.shard_domain,
+                global_shape=v.global_shape,
+                staged_fp4=True,
+            )
+        out.append(v)
+    return out
+
+
+def _l1_sum(v: BoundVariable, param: torch.Tensor | None = None) -> torch.Tensor:
+    """L1 of what the model serves: for a staged fp4 variable, the installed
+    parameter (its bytes), not the staging buffer Raiden writes."""
+    if v.staged_fp4:
+        src = v.tensor if param is None else _fp4_to_bytes(param.detach())
+        return _fp4_bytes_l1_sum(src.detach())
+    return v.tensor.detach().abs().sum(dtype=torch.float32)
+
+
+def _logical_numel(v: BoundVariable) -> int:
+    """Element count, with two fp4 values per staged byte."""
+    return v.tensor.numel() * (2 if v.staged_fp4 else 1)
 
 
 def _get_ws_lib() -> Any:
@@ -440,7 +507,8 @@ def _check_bindable(var: BoundVariable) -> None:
     t = var.tensor
     if t.device.type != "tpu":
         raise ValueError(f"{var.name}: expected TPU tensor, got device={t.device}")
-    if t.dtype not in SYNCABLE_DTYPES:
+    allowed = {torch.uint8} if var.staged_fp4 else SYNCABLE_DTYPES
+    if t.dtype not in allowed:
         raise ValueError(f"{var.name}: unsupported tensor dtype {t.dtype}.")
     if not t.is_contiguous() or t.storage_offset() != 0:
         raise ValueError(
@@ -583,6 +651,7 @@ class RaidenWorkerSync:
             model_config=model_config,
             vllm_config=vllm_config,
         )
+        variables = _stage_fp4(variables, self.variables)
         ep_size_phys = self.dp_size * self.tp_size
         for v in variables:
             _check_bindable(v)
@@ -672,7 +741,9 @@ class RaidenWorkerSync:
         )
         for v, expected_ptr in zip(self.variables, self._bound_ptrs, strict=True):
             tensor_ptr = v.tensor.data_ptr()
-            if self._bound_model is not None:
+            # Raiden owns only a staged fp4 parameter's staging buffer;
+            # `finalize_staged` copies it into the parameter.
+            if self._bound_model is not None and not v.staged_fp4:
                 live_obj = params_by_name.get(v.name)
                 if live_obj is None:
                     raise RuntimeError(
@@ -716,12 +787,100 @@ class RaidenWorkerSync:
         from vllm_torchtpu.utils import synchronize_device
 
         synchronize_device()
+        self.finalize_staged()
         logger.info(
             "[raiden_sync] %s: h2d complete in %.2fs (uuid=%s).",
             self.job_name,
             time.monotonic() - t0,
             uuid,
         )
+
+    def finalize_staged(self, *, max_retries: int = 3) -> None:
+        """Install the staged fp4 bytes into their parameters.
+
+        Runs after the h2d wait and device sync, and again from
+        `finish_weight_update`, before serving resumes. The staging bytes are
+        converted to `float4_e2m1fn_x2` and copied into each parameter in
+        place, so parameters keep their storage. The staging buffers Raiden
+        writes do not move, so the binding stays valid.
+
+        Raiden writes the staging buffers out of band, so after installing,
+        the parameter bytes are compared with the staging bytes on device; a
+        mismatch (a DMA still landing) is re-installed, and raises if it
+        persists.
+        """
+        staged = [v for v in self.variables if v.staged_fp4]
+        if not staged:
+            return
+        if self._bound_model is None:
+            raise RuntimeError(f"{self.job_name}: no bound model to finalize.")
+        t0 = time.monotonic()
+        pending = staged
+        retries = 0
+        while True:
+            self._install_staged(pending)
+            pending = self._staged_mismatches(pending)
+            if not pending:
+                break
+            if retries >= max_retries:
+                raise RuntimeError(
+                    f"{self.job_name}: {len(pending)} fp4 parameters still differ "
+                    f"from their staging bytes after {retries} retries "
+                    f"(e.g. {pending[0].name})."
+                )
+            retries += 1
+            from vllm_torchtpu.utils import synchronize_device
+
+            synchronize_device()
+            time.sleep(0.05 * retries)
+        log = logger.warning if retries else logger.info
+        log(
+            "[raiden_sync] %s: installed %d staged fp4 tensors in %.3fs (%d retries).",
+            self.job_name,
+            len(staged),
+            time.monotonic() - t0,
+            retries,
+        )
+
+    def _install_staged(self, staged: list[BoundVariable]) -> None:
+        assert self._bound_model is not None
+        params = dict(self._bound_model.named_parameters(remove_duplicate=False))
+        updated = []
+        with torch.no_grad():
+            for v in staged:
+                param = params[v.name]
+                new = _bytes_to_fp4(v.tensor)
+                if tuple(new.shape) != tuple(param.shape) or new.dtype != param.dtype:
+                    raise RuntimeError(
+                        f"{v.name}: staged fp4 {tuple(new.shape)} {new.dtype} != "
+                        f"parameter {tuple(param.shape)} {param.dtype}."
+                    )
+                # In place: the parameter keeps its storage, so nothing that
+                # holds it (or its device buffer) can go stale, and no
+                # parameter-sized buffers are freed and reused every round.
+                ptr = param.data_ptr()
+                if param.device.type == "tpu":
+                    param.data.copy_(new)
+                else:  # CPU has no fp4 copy kernel; same bytes via uint8.
+                    param.data.view(torch.uint8).copy_(new.view(torch.uint8))
+                if param.data_ptr() != ptr:
+                    raise RuntimeError(f"{v.name}: in-place fp4 install moved storage.")
+                updated.append(param.data)
+        if any(t.device.type == "tpu" for t in updated):
+            from vllm_torchtpu.utils import synchronize_tensors
+
+            synchronize_tensors(updated, wait=True)
+
+    def _staged_mismatches(self, staged: list[BoundVariable]) -> list[BoundVariable]:
+        """Staged variables whose parameter bytes differ from the staging."""
+        assert self._bound_model is not None
+        params = dict(self._bound_model.named_parameters(remove_duplicate=False))
+        with torch.no_grad():
+            return [
+                v
+                for v in staged
+                if not torch.equal(_fp4_to_bytes(params[v.name].data), v.tensor)
+            ]
 
     def metrics(self) -> dict[str, Any]:
         return dict(self._sync.get_metrics()) if self._sync is not None else {}
@@ -733,8 +892,13 @@ class RaidenWorkerSync:
                 "__tensor_count__": 0,
                 "__element_count__": 0,
             }
+        params = (
+            dict(self._bound_model.named_parameters(remove_duplicate=False))
+            if self._bound_model is not None
+            else {}
+        )
         per_tensor = (
-            torch.stack([_l1_sum(v.tensor.detach()) for v in self.variables])
+            torch.stack([_l1_sum(v, params.get(v.name)) for v in self.variables])
             .cpu()
             .tolist()
         )
@@ -745,9 +909,7 @@ class RaidenWorkerSync:
         out["__grand_total__"] = float(math.fsum(per_tensor))
         out["__tensor_count__"] = len(self.variables)
         # tunix counts a 4-bit byte view as two values per element.
-        out["__element_count__"] = int(
-            sum(_logical_numel(v.tensor) for v in self.variables)
-        )
+        out["__element_count__"] = int(sum(_logical_numel(v) for v in self.variables))
         return out
 
     def describe(self) -> str:
@@ -1113,6 +1275,10 @@ class RaidenWeightTransferEngine(
                 "out of band. Call update_weights(uuid) to commit or set "
                 "auto_h2d=False for explicit abortable H2H + H2D."
             )
+        if self._h2d_completed_in_session and self._sync is not None:
+            # Re-install staged fp4 experts now that every Raiden write of this
+            # round has landed (no-op without staged variables).
+            self._sync.finalize_staged()
         self._weight_update_active = False
         self._h2d_completed_in_session = False
 

@@ -24,8 +24,10 @@ from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
-    fp4_l1_sum,
+    fp4_to_packed_bytes,
     fused_moe_func,
+    packed_bytes_to_fp4,
+    packed_fp4_bytes_l1_sum,
     quantize_nmajor_to_packed_fp4_kmajor,
     quantize_to_native_fp4_kmajor,
     requant_unpack_kmajor,
@@ -51,7 +53,31 @@ _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
 _unpack_packed_fp4_kmajor_op = None
 _quantize_nmajor_packed_fp4_ops: dict[int, Callable] = {}
-_fp4_l1_sum_op = None
+_fp4_byte_ops: dict[str, Callable] = {}
+
+
+def _fp4_byte_op(name: str, fn: Callable) -> Callable:
+    op = _fp4_byte_ops.get(name)
+    if op is None:
+        op = pallas.jax_op(f"pallas::{name}", fn)
+        _fp4_byte_ops[name] = op
+    return op
+
+
+def fp4_to_packed_bytes_torch(w: torch.Tensor) -> torch.Tensor:
+    """TPU ``float4_e2m1fn_x2`` [..., N/2] -> uint8 [..., N/2] with the same
+    bytes, in a buffer of its own (see ``fp4_to_packed_bytes``)."""
+    return _fp4_byte_op("fp4_to_packed_bytes", fp4_to_packed_bytes)(w)
+
+
+def packed_bytes_to_fp4_torch(b: torch.Tensor) -> torch.Tensor:
+    """TPU uint8 [..., N/2] -> ``float4_e2m1fn_x2`` [..., N/2], same bytes."""
+    return _fp4_byte_op("packed_bytes_to_fp4", packed_bytes_to_fp4)(b)
+
+
+def packed_fp4_bytes_l1_sum_torch(b: torch.Tensor) -> torch.Tensor:
+    """float32 L1 sum (0-d) of the fp4 values in TPU packed bytes."""
+    return _fp4_byte_op("packed_fp4_bytes_l1_sum", packed_fp4_bytes_l1_sum)(b)
 
 
 def resolve_activation_name(activation: Any) -> str:
@@ -222,15 +248,6 @@ def quantize_nmajor_to_packed_fp4_kmajor_torch(
         )
         _quantize_nmajor_packed_fp4_ops[block] = op
     return op(w)
-
-
-def fp4_l1_sum_torch(w: torch.Tensor) -> torch.Tensor:
-    """float32 L1 sum of the fp4 values in a TPU ``float4_e2m1fn_x2`` tensor,
-    as a 0-d tensor (used by RL weight-sync checksums)."""
-    global _fp4_l1_sum_op
-    if _fp4_l1_sum_op is None:
-        _fp4_l1_sum_op = pallas.jax_op("pallas::fp4_l1_sum", fp4_l1_sum)
-    return _fp4_l1_sum_op(w)
 
 
 def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
