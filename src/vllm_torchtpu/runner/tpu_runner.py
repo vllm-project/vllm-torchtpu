@@ -3480,35 +3480,15 @@ class TPUModelRunner(GPUModelRunner):
             ids = scheduled_spec_tokens.get(req_id)
             idx = input_batch.req_id_to_index.get(req_id)
             if not ids or idx is None:
-                if idx is not None:
-                    input_batch.spec_token_ids[idx].clear()
-                    request.prev_num_draft_len = 0
-                    return None
                 return orig(request, scheduled_spec_tokens)
 
-            start_idx = int(input_batch.num_tokens_no_spec[idx])
-            room = max(0, input_batch.token_ids_cpu.shape[1] - start_idx)
-            n_ids = len(ids)
-            if n_ids <= room:
-                end_idx = start_idx + n_ids
-                row_tok = input_batch.token_ids_cpu[idx]
-                if n_ids == 3:
-                    row_tok[start_idx] = ids[0]
-                    row_tok[start_idx + 1] = ids[1]
-                    row_tok[start_idx + 2] = ids[2]
-                elif n_ids == 1:
-                    row_tok[start_idx] = ids[0]
-                elif n_ids == 2:
-                    row_tok[start_idx] = ids[0]
-                    row_tok[start_idx + 1] = ids[1]
-                else:
-                    row_tok[start_idx:end_idx] = ids
-                input_batch.is_token_ids[idx, start_idx:end_idx] = True
-                request.prev_num_draft_len = n_ids
-                cur_spec = input_batch.spec_token_ids[idx]
-                cur_spec.clear()
-                cur_spec.extend(ids)
-                return None
+            room = max(
+                0,
+                input_batch.token_ids_cpu.shape[1]
+                - int(input_batch.num_tokens_no_spec[idx]),
+            )
+            if len(ids) <= room:
+                return orig(request, scheduled_spec_tokens)
 
             # Fires routinely for a request's final steps near max_model_len:
             # async placeholder accounting overshoots the scheduler-side bound
@@ -3519,7 +3499,7 @@ class TPUModelRunner(GPUModelRunner):
                 "the context limit.",
                 req_id,
                 room,
-                n_ids,
+                len(ids),
             )
             scheduled_spec_tokens[req_id] = ids[:room]
             try:
@@ -3528,7 +3508,7 @@ class TPUModelRunner(GPUModelRunner):
                 scheduled_spec_tokens[req_id] = ids
 
             # orig() recorded the clamped length; restore the scheduled one.
-            request.prev_num_draft_len = n_ids
+            request.prev_num_draft_len = len(ids)
             cur_spec_token_ids = getattr(input_batch, "spec_token_ids", None)
             if cur_spec_token_ids is not None:
                 cur_spec_token_ids[idx].clear()
