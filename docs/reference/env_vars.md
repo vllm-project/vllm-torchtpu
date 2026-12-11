@@ -82,6 +82,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 `--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
 
+### Prefix-aware scheduling: connector warmth
+
+`--additional-config '{"paw_connector_warmth": true}'` (default `false`) makes `PrefixAwareScheduler` (`--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler`) also count the prompt tokens the KV connector could load from its own tier as warm, not only the tokens resident in HBM. Only a connector that implements `ExternalPrefixProbe` (`core/external_prefix_probe.py`) answers; today that is the Raiden offloading connector (`TPURaidenOffloadingConnector`, host-DRAM KV offload). The scheduler asks the connector for up to `PrefixAwareScheduler.WINDOW` (64) waiting requests per step and caches each answer for 8 scheduler steps; the estimate is clamped to the request's cache hit limit, and a request with a hit limit gets no connector warmth. Only the top-level connector is checked: a probing connector inside `MultiConnector` / `TPUMultiConnector` is not found, and requests then rank by HBM warmth only. If the probe raises, the scheduler logs it once and ranks by HBM warmth from then on. A non-bool value fails at startup. Off by default because host tokens still need new HBM blocks when the request is admitted; it becomes the default (and the key goes away) once an on/off A/B at high KV usage on a host-offload config shows a p90 E2EL and TPS gain.
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |
