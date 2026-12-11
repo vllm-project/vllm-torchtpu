@@ -428,6 +428,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MAMBA_DECODE_CHECKPOINT: bool = True
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
     VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS: bool = False
+    VLLM_TPU_HBM_CENSUS_S: float = 0.0
+    VLLM_TPU_HOST_CENSUS_S: float = 0.0
+    VLLM_TPU_HOST_CENSUS_MAPS: int = 6
     VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
     VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
@@ -3182,6 +3185,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS": env_bool(
         "VLLM_TPU_OFFLOAD_SKIP_SUPERSEDED_CHECKPOINTS", default=False
     ),
+    # Engine core: every this many seconds (> 0), log one census of the KV block
+    # pool's IDs by holder and content, and the evictions since the last one
+    # (core/hbm_census.py). Logging only.
+    "VLLM_TPU_HBM_CENSUS_S": env_nonnegative_float("VLLM_TPU_HBM_CENSUS_S", 0.0),
+    # Every process: every this many seconds (> 0), log the process's memory by
+    # kind (smaps rollup, malloc, gc) and, in the engine core, the node's
+    # (runner/host_census.py). Logging only.
+    "VLLM_TPU_HOST_CENSUS_S": env_nonnegative_float("VLLM_TPU_HOST_CENSUS_S", 0.0),
+    # VLLM_TPU_HOST_CENSUS_S: also log the resident memory by mapping every this
+    # many census lines (0: never).
+    "VLLM_TPU_HOST_CENSUS_MAPS": env_nonnegative_int("VLLM_TPU_HOST_CENSUS_MAPS", 6),
     # Offload connector: one line per request at its first lookup with the HBM
     # and tier hits and what each level held of its blocks
     # (offload/lookup_log.py). Host-only.

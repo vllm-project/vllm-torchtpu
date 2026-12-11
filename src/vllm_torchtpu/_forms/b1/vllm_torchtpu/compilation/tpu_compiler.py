@@ -671,6 +671,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
     # Scheduler-side lookup log only.
     "VLLM_TPU_PREFIX_LOOKUP_LOG",
+    # Engine-core block census and per-process host memory census: logging only
+    # (core/hbm_census.py, runner/host_census.py).
+    "VLLM_TPU_HBM_CENSUS_S",
+    "VLLM_TPU_HOST_CENSUS_S",
+    "VLLM_TPU_HOST_CENSUS_MAPS",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
