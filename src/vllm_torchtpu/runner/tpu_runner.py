@@ -1036,10 +1036,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         with _torch_tpu_wrapper():
             super().__init__(vllm_config, device)
-        # The DP size is fixed once the runner is built (the worker settles it
-        # in init_device), so the per-step DP checks read these two.
-        self._dp_size = utils.get_dp_size(self.parallel_config)
-        self._dp_lockstep = utils.dp_engines_in_lockstep(self.parallel_config)
+        self._settle_dp()
         self.pcp_manager = pcp_manager
         self.sequence_layout_planner = sequence_layout_planner
         _validate_libtpu_version()
@@ -4890,6 +4887,17 @@ class TPUModelRunner(GPUModelRunner):
             # multimodal models, it is not desirable for performance since
             # then the embedding layer is not included in the CUDA graph.
             return input_ids, None
+
+    def _settle_dp(self) -> None:
+        """Read the DP size and whether EP couples the DP engines, once.
+
+        The worker settles the DP size in init_device, before the runner is
+        built, so ``__init__`` calls this right after the parent's
+        ``__init__`` (which sets ``parallel_config``), and the per-step DP
+        checks read the two values instead of asking ``utils`` each step.
+        """
+        self._dp_size = utils.get_dp_size(self.parallel_config)
+        self._dp_lockstep = utils.dp_engines_in_lockstep(self.parallel_config)
 
     def _dp_lockstep_enabled(self) -> bool:
         return self._dp_lockstep
