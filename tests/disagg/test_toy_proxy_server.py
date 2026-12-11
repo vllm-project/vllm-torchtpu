@@ -37,6 +37,8 @@ _AsciiSafeStreamEncoder = _toy_proxy_server._AsciiSafeStreamEncoder
 _replace_prompt_with_rendered_token_ids = (
     _toy_proxy_server._replace_prompt_with_rendered_token_ids
 )
+_opener_affinity_key = _toy_proxy_server._opener_affinity_key
+_LegRouter = _toy_proxy_server._LegRouter
 
 
 def test_ascii_safe_stream_encoder_handles_split_utf8() -> None:
@@ -105,3 +107,37 @@ def test_replace_prompt_with_rendered_token_ids_rejects_bad_response() -> None:
         assert "token_ids" in str(exc)
     else:
         raise AssertionError("malformed render response should fail")
+
+
+def test_opener_affinity_key_stable_across_turns() -> None:
+    turn1 = {
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        ]
+    }
+    turn2 = {
+        "messages": [
+            *turn1["messages"],
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "follow-up"},
+        ]
+    }
+    k1, msgs1, chars1 = _opener_affinity_key(turn1)
+    k2, msgs2, chars2 = _opener_affinity_key(turn2)
+    assert k1 is not None and len(k1) == 16
+    assert (k1, msgs1, chars1) == (k2, msgs2, chars2) == (k1, 2, 8)
+    assert _opener_affinity_key({"prompt": "raw"}) == (None, 0, 0)
+
+
+def test_leg_router_sticky_spill_full_and_nokey() -> None:
+    router = _LegRouter(
+        "decode", num_instances=2, policy="sticky", max_inflight=1, log_interval_s=0
+    )
+    assert router.acquire("conv-a") == (0, "new")
+    assert router.acquire("conv-a") == (1, "spill")
+    assert router.acquire("conv-a") == (1, "full")
+    router.release(1)
+    router.release(1)
+    assert router.acquire("conv-a") == (1, "sticky")
+    assert router.acquire(None) == (0, "nokey")
