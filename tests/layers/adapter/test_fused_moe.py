@@ -18,7 +18,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_torchtpu.layers.adapter import fused_moe as bridge
 from vllm_torchtpu.layers.adapter.fused_moe import get_fused_moe_activation
+from vllm_torchtpu.layers.core import fused_moe_gmm
 
 
 class _Activation(Enum):
@@ -87,9 +89,6 @@ def test_the_op_bakes_the_gmm_schedule_into_the_op_it_builds(
     each part into its own keyword, and its cache is keyed on it: setting the
     schedule after an op exists builds a new op, and the op built before keeps
     the default schedule."""
-    from vllm_torchtpu.layers.adapter import fused_moe as bridge
-    from vllm_torchtpu.layers.core import fused_moe_gmm
-
     monkeypatch.setattr(bridge, "_fused_moe_kernel_cache", {})
     monkeypatch.setattr(bridge.pallas, "jax_op", _Op)
     monkeypatch.setattr(
