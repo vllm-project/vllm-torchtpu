@@ -19,6 +19,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from vllm import envs as vllm_envs
 from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
     Qwen3_5ForConditionalGenerationConfig,
@@ -103,6 +104,8 @@ def _vllm_config(
             prefix_match_unit=None,
             prefix_cache_retention_interval=0,
             mamba_ssm_cache_dtype="auto",
+            # vLLM resolves the layout after the config hooks run.
+            kv_cache_layout=None,
             # vLLM's CacheConfig: the default block size unless --block-size.
             block_size=16 if block_size is None else block_size,
             user_specified_block_size=block_size is not None,
@@ -205,6 +208,42 @@ def test_vllms_qwen3_5_check_still_runs():
 def test_unknown_setting_fails_at_engine_start():
     with pytest.raises(ValueError, match="Unknown Qwen3.5 setting"):
         _run_hook(_vllm_config(additional={"qwen3_5": {"typo": True}}))
+
+
+@pytest.mark.parametrize("field", ["num_experts", "hidden_size", "num_hidden_layers"])
+def test_a_text_config_without_a_shape_field_fails_at_engine_start(field):
+    """The kernel page default reads the shape fields directly, so on a KV
+    producer or consumer a text config that lacks one (an upstream rename)
+    fails at engine start instead of silently keeping vLLM's page on the
+    calibrated checkpoint. An engine without KV transfer never reads them."""
+    for kv_role in ("kv_producer", "kv_consumer"):
+        cfg = _vllm_config(kv_role=kv_role)
+        delattr(cfg.model_config.hf_text_config, field)
+        with pytest.raises(AttributeError, match=field):
+            _run_hook(cfg)
+    cfg = _vllm_config()
+    delattr(cfg.model_config.hf_text_config, field)
+    _run_hook(cfg)
+
+
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
+def test_kv_transfer_legs_get_the_kernel_page_through_the_hook(monkeypatch, kv_role):
+    """Through the hook class vLLM calls, a KV producer or consumer of the
+    calibrated shape without prefill context parallelism gets the 128-token
+    kernel page under VLLM_KV_CACHE_LAYOUT=HND (seq-along-lane), and no section
+    without a layout set (vLLM then resolves a head-along-sublane one)."""
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+        cfg = _run_hook(_vllm_config(kv_role=kv_role))
+        assert cfg.additional_config["tpu_kv_transfer"] == {"kernel_page_tokens": 128}
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT")
+        cfg = _run_hook(_vllm_config(kv_role=kv_role))
+        assert "tpu_kv_transfer" not in cfg.additional_config
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()
 
 
 def _snapshot(obj):

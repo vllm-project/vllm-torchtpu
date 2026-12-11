@@ -168,23 +168,24 @@ With `VLLM_KV_CACHE_LAYOUT=HND` (step 2), the two legs of a pair must also
 run the same attention kernel page. Raiden's KV-transfer layout fingerprint
 includes the page, and every transfer between legs whose pages differ is
 refused ("Layout fingerprint mismatch between source and destination").
-vLLM takes the largest page that the legs' attention backend offers here,
-128 or 256 tokens, and that divides the leg's block, so on this tree:
+Unless a leg's `additional_config` pins its page (`tpu_kv_transfer`), vLLM
+takes the largest page that the leg's attention backend offers here, 128 or
+256 tokens, and that divides the leg's block. By that rule alone, the legs
+of p08, `gate-tp8-dcp4-1p1d` and the AgentX points p05, p10 and p12, which
+run p08's legs, would differ: the prefill leg's block (2304 tokens; 4352
+with the float32 SSM state of the gate's `tradeoffs_off` arm) takes
+256-token pages, and the TP8 + DCP4 decode leg's block (640 tokens; 1152
+with that state) takes 128-token pages.
 
-- p01 and `gate-dp4tp2-1p1d` pair as written: both legs take 256-token
-  pages, in both gate arms.
-- p08, `gate-tp8-dcp4-1p1d` and the AgentX points p05, p10 and p12, which
-  run p08's legs, do not pair as written. The prefill leg's block (2304
-  tokens; 4352 with the float32 SSM state of the gate's `tradeoffs_off`
-  arm) takes 256-token pages, and the TP8 + DCP4 decode leg's block (640
-  tokens; 1152 with that state) takes 128-token pages.
-
-They pair once both legs run 128-token pages.
-[#3079](https://github.com/vllm-project/vllm-torchtpu/pull/3079) makes that
-the default for both legs of this checkpoint. On a tree with
-[#3476](https://github.com/vllm-project/vllm-torchtpu/pull/3476) but
-without #3079, add `"tpu_kv_transfer": {"kernel_page_tokens": 128}` to both
-legs' `additional_config` (step 3's `--additional-config`).
+On this tree every entry pairs as written. The Qwen3.5 serving defaults
+(`hooks.py`) pin `"tpu_kv_transfer": {"kernel_page_tokens": 128}` for a
+prefill (`kv_producer`) or decode (`kv_consumer`) engine of this checkpoint
+with a seq-along-lane KV cache layout, which HND is, and no prefill context
+parallelism, unless its `additional_config` already has a `tpu_kv_transfer`
+section. Every entry's legs qualify and every block they run is a multiple
+of 128 tokens, so both legs of each point, and of both gates in both arms,
+run 128-token pages. A leg given its own `tpu_kv_transfer` section keeps
+it, and then both legs must give the same page.
 
 ## Reading a gate entry
 
