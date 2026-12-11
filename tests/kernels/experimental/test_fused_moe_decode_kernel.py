@@ -32,6 +32,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     vmem_bytes,
 )
 from vllm_torchtpu.layers.adapter import fused_moe_decode as adapter
+from vllm_torchtpu.layers.core.fused_moe_gmm import GmmFp8MoeSchedule
 
 pytestmark = pytest.mark.multichip
 
@@ -200,7 +201,8 @@ def _fallback(
     glm=False,
 ):
     """The adapter's per-rank body with every token count above its cap: the GMM
-    MoE + shared expert + psum path that replaces the kernel above it."""
+    MoE + shared expert + psum path that replaces the kernel above it, run with
+    the default grouped matmul schedule."""
     return adapter._layer(
         jnp.concatenate([rank, rank * E], axis=1),  # [[mesh index, first expert]]
         x,
@@ -219,6 +221,7 @@ def _fallback(
         topk=TOPK,
         expert_parallel=ep,
         max_tokens=1,
+        gmm_schedule=GmmFp8MoeSchedule(),
         shared_gated=not glm,
         routed_scale=GLM_SCALE if glm else 1.0,
     )

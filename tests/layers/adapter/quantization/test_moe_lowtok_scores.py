@@ -24,6 +24,7 @@ import pytest
 import torch
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import router_topk as router_kernel
 from vllm_torchtpu.layers.adapter import fused_moe_ep
 from vllm_torchtpu.layers.adapter.quantization import fp8
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores as scores
@@ -449,6 +450,48 @@ def test_grouped_fallback_runs_the_gmm_schedule_it_is_given(monkeypatch):
         kwargs = scores.fused_moe_func.call_args.kwargs
         seen.append((kwargs["gmm_rhs_stream"], kwargs["gmm_tuned_fp8_moe"]))
     assert seen == [(False, False), (True, False), (False, True)]
+
+
+@pytest.mark.parametrize("router", ["rowmax", "sort"])
+def test_grouped_fallback_routes_by_the_option_and_zeroes_padded_rows(
+    monkeypatch, router
+):
+    """Above the cap the fallback takes the top k from the router kernel under
+    TPU_MOE_ROUTER_TOPK=rowmax (the default; the kernel runs here in interpret
+    mode) and from jax.lax.top_k under "sort". A padded row, all -inf as apply()
+    writes it under TPU_MOE_SKIP_PADDED_TOKENS, comes out of the kernel as NaN
+    and out of the sort as -inf, and its softmax is NaN either way; it reaches
+    fused_moe_func with zero weights, and the real rows with their softmax."""
+    monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", router)
+    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
+    monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
+    selected = []
+
+    def router_topk(logits, topk):
+        selected.append((logits.shape, str(logits.dtype), topk))
+        return router_kernel.select(logits, topk, interpret=True)
+
+    monkeypatch.setattr(scores, "router_topk", router_topk)
+    rows, experts, topk, real = 8, 128, 4, [0, 1, 2, 3, 4, 5]
+    # Distinct logits in each row, so both selections agree without ties.
+    keys = jax.random.split(jax.random.key(0), rows)
+    logits = jnp.stack([jax.random.permutation(k, experts) for k in keys]) / 8.0
+    logits = logits.at[6:].set(-jnp.inf)  # the two padded rows at the tail
+    x = jnp.zeros((rows, 8), dtype=jnp.bfloat16)
+    w13 = jnp.zeros((4, 8, 16), dtype=jnp.float8_e4m3fn)
+    w2 = jnp.zeros((4, 8, 8), dtype=jnp.float8_e4m3fn)
+    s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
+    s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
+    out = scores._moe_scores_fn(x, logits, w13, w2, s13, s2, jnp.int32(0), topk=topk)
+    assert out == "gmm"
+    rowmax = [((rows, experts), "float32", topk)]
+    assert selected == (rowmax if router == "rowmax" else [])
+    args = scores.fused_moe_func.call_args.args
+    weights, ids = np.asarray(args[7]), np.asarray(args[8])
+    top, top_ids = jax.lax.top_k(logits[:6], topk)
+    np.testing.assert_array_equal(ids[real], top_ids)
+    np.testing.assert_allclose(weights[real], jax.nn.softmax(top, axis=-1), rtol=1e-6)
+    assert weights[6:].tolist() == [[0.0] * topk] * 2
 
 
 @pytest.mark.parametrize("copies", [False, True], ids=["plain", "copies"])
