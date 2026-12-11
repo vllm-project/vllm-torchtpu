@@ -84,6 +84,7 @@ if not CS_MODE:
 MKB_FUSED_OPT = "rows+mt+pk+rp+et+cs" if CS_MODE else "pair+rows+mt+rls+one+pv1+g32+pk"
 
 import jax  # noqa: E402
+import numpy as np  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 from jax import lax  # noqa: E402
 
@@ -114,9 +115,51 @@ def _row0(cfg, l=0):
 
 # ---- operands ----------------------------------------------------------------------------------------------------
 
-def _operands(t, cfg):
+def mixed_step_meta(t, cfg, seed, big=None):
+    """A mixed decode step of T rows (C.step_meta's layout rules): (T - big) / 8 verify requests of 8 rows, then one
+    request's big-row prefill tail (vLLM's order: decode, verify, mixed). big > 128 rows puts that request in the
+    non-split indexer's large class (one index head, block_q 128): the c32ns op's fallback branch."""
+    big = MIXED_BIG if big is None else big
+    rng = np.random.default_rng(seed + 1000 * t)
+    ndec = (t - big) // C.ROWS
+    if ndec < 0 or ndec * C.ROWS + big != t:
+        raise ValueError(f"mixed step: T={t} is not {big} + a multiple of {C.ROWS}")
+    rows = np.array([C.ROWS] * ndec + [big])
+    reqs = len(rows)
+    lo, hi = cfg.ctx
+    seq = rng.integers(lo, hi + 1, reqs) + rows
+    logical = -(-seq // (C.DCP * C.PAGE))
+    max_seqs = max(cfg.max_seqs, reqs)
+    pps = max(cfg.pages_per_seq, int(logical.max()))
+    pages = int(logical.sum()) + 2
+    tables = np.zeros((max_seqs, pps), np.int32)
+    perm = rng.permutation(np.arange(1, pages))
+    at = 0
+    for j in range(reqs):
+        tables[j, :logical[j]] = perm[at:at + logical[j]]
+        at += logical[j]
+    sl = np.zeros(max_seqs, np.int32)
+    sl[:reqs] = seq
+    cu = np.full(max_seqs + 1, t, np.int32)
+    cu[:reqs + 1] = np.concatenate([[0], np.cumsum(rows)])
+    dist = np.array([0, ndec, reqs], np.int32)
+    return (sl, tables.reshape(-1), cu, dist), pages
+
+
+MIXED_BIG = int(os.environ.get("C32A_MIXED_BIG", "136"))  # the mixed arms' prefill-tail rows (> 128: large class)
+
+
+def _operands(t, cfg, mixed=False):
     from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
-    meta_ops, pages = C._meta_operands(t, cfg)
+    if mixed:
+        step_meta = C.step_meta
+        C.step_meta = mixed_step_meta
+        try:
+            meta_ops, pages = C._meta_operands(t, cfg)
+        finally:
+            C.step_meta = step_meta
+    else:
+        meta_ops, pages = C._meta_operands(t, cfg)
     ops = [C.Operand("qkv", (t, (HQ + 4) * D), BF16, True, C.normal(1.0)),
            C.Operand("residual", (t, cfg.h), BF16, True, C.normal(1.0))] + meta_ops
     ops += [C.Operand("qkt_00", (HQ + 3, D), F32, False, C.normal(0.1, 1.0)),
@@ -128,8 +171,8 @@ def _operands(t, cfg):
     return ops, pages
 
 
-def _case(name, t, cfg, fn, pages):
-    ops = _operands(t, cfg)[0]
+def _case(name, t, cfg, fn, pages, mixed=False):
+    ops = _operands(t, cfg, mixed)[0]
     sn = C._scale_name(cfg, 0)
     outs = ("xa", "residual", "kv_00", "idx_00", sn)
     # xa feeds the next call's residual (never read by attention): without it the chain keeps only the cache
@@ -298,10 +341,7 @@ def served_nosplit_attend(dr, qr, kv, cand, sc, row0, meta, had, cfg, axis=None)
     return o.reshape(t, -1)
 
 
-def served_c32_nosplit(t, cfg):
-    """The served c32 composition at T past the split window (T256: fused; T288: attend_and_merge): same operands /
-    outputs / carry as served_c32 and mkb_c32_split."""
-    _, pages = _operands(t, cfg)
+def _served_nosplit_fn(cfg):
     sn = C._scale_name(cfg, 0)
 
     def fn(o):
@@ -312,7 +352,21 @@ def served_c32_nosplit(t, cfg):
         att = served_nosplit_attend(C._dcp_rank(), qr, kv, cand, sc, row0, meta, o["hadamard"], cfg)
         xa = served_c32_oproj(att, o["wo_00"], o["so_00"], cfg)
         return {"xa": xa, "residual": o["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
-    return _case("served_c32_nosplit", t, cfg, fn, pages)
+    return fn
+
+
+def served_c32_nosplit(t, cfg):
+    """The served c32 composition at T past the split window (T256: fused; T288: attend_and_merge): same operands /
+    outputs / carry as served_c32 and mkb_c32_split."""
+    _, pages = _operands(t, cfg)
+    return _case("served_c32_nosplit", t, cfg, _served_nosplit_fn(cfg), pages)
+
+
+def served_c32_nosplit_mixed(t, cfg):
+    """served_c32_nosplit on a mixed step (mixed_step_meta: a MIXED_BIG-row request + 8-row requests; T160 / 192 /
+    224 with 136): the served non-split composition, its indexer's lax.cond taking the large class."""
+    _, pages = _operands(t, cfg, mixed=True)
+    return _case("served_c32_nosplit_mixed", t, cfg, _served_nosplit_fn(cfg), pages, mixed=True)
 
 
 # ---- MKB Tier A, non-split indexer + fused pk ------------------------------------------------------------------
@@ -450,3 +504,52 @@ def mkb_c32_nsx(t, cfg):
     """MKB non-split c32 layer: same operands / outputs / carry as served_c32_nosplit (bitwise pair with it)."""
     _, pages = _operands(t, cfg)
     return _case("mkb_c32_nsx", t, cfg, functools.partial(mkb_attn_nsx, cfg=cfg), pages)
+
+
+# ---- the c32ns call-site op (mkb_backbone ATTN_KIND=c32ns: padded prologue op body + lax.cond layer op body) --------
+
+C32NS_MAX_T = int(os.environ.get("C32NS_MAX_T", "224"))  # the served MK_BACKBONE_MAX_TOKENS (prologue padding)
+
+
+def mkb_attn_c32ns_op(ops, cfg):
+    """Per rank: the _operands dict -> served_c32_nosplit's outputs through the c32ns call site's two op bodies as
+    served (mkb_backbone.ns_prologue_padded(_ns_prologue_fn) padded to C32NS_MAX_T, then ns_layer_core =
+    c32_ns.c32_ns_or_fallback: lax.cond(small_ok, c32_ns_layer, the served non-split composition))."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+    sn = C._scale_name(cfg, 0)
+    qkv = ops["qkv"]
+    t = qkv.shape[0]
+    me = lax.axis_index("x").astype(I32).reshape(1)  # the bench's rank (served: the armed all-reduce rank operand)
+    c = mb.C32Cfg(axis="x", n=cfg.n, dcp=DCP, hq=HQ, d=D, topk=TOPK, decode_rows=C.ROWS, eps=1e-6, row0=_row0(cfg),
+                  interpret=cfg.interpret)
+    old = mb.MAX_TOKENS
+    mb.MAX_TOKENS = max(t, C32NS_MAX_T)  # trace-time static (the served op's padded sizes)
+    try:
+        pro = mb.ns_prologue_padded(mb._ns_prologue_fn(dcp=DCP, topk=TOPK, decode_rows=C.ROWS, q_heads=HQ))
+        meta = dict(seq_lens=ops["seq_lens"], block_tables=ops["block_tables"], query_start_loc=ops["cu_q_lens"],
+                    request_distribution=ops["distribution"], positions=jnp.arange(t, dtype=I32),
+                    dcp_rank=C._dcp_rank(), cos_sin_cache=ops["cos_sin"], hadamard=ops["hadamard"],
+                    kv0=ops["kv_00"], idx0=ops["idx_00"], sc0=ops[sn])
+        p = dict(zip(mb.NS_PLAN_OUT, pro(*[meta[nm] for nm in mb.NS_META_IN])))
+        la = dict(p, qkv=qkv, sl=ops["seq_lens"], bt=ops["block_tables"], cu=ops["cu_q_lens"],
+                  dist=ops["distribution"], tp_rank=me.reshape(1, 1), qk_tab=ops["qkt_00"], kv=ops["kv_00"],
+                  idx=ops["idx_00"], sc=ops[sn], o_w=ops["wo_00"], o_s=ops["so_00"])
+        xa, kv, idx, sc = mb.ns_layer_core(c)(*[la[nm] for nm in mb.NS_LAYER_ARGS])
+    finally:
+        mb.MAX_TOKENS = old
+    if not cfg.interpret:  # write-through: the caches leave tied to the call
+        xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))
+    return {"xa": xa, "residual": ops["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
+
+
+def mkb_c32ns_op(t, cfg):
+    """The c32ns call-site op on a pure decode step (small_ok 1, the MKB branch): pair with served_c32_nosplit."""
+    _, pages = _operands(t, cfg)
+    return _case("mkb_c32ns_op", t, cfg, functools.partial(mkb_attn_c32ns_op, cfg=cfg), pages)
+
+
+def mkb_c32ns_mixed(t, cfg):
+    """The c32ns call-site op on served_c32_nosplit_mixed's step (small_ok 0, the fallback branch): pair with
+    served_c32_nosplit_mixed (same operands)."""
+    _, pages = _operands(t, cfg, mixed=True)
+    return _case("mkb_c32ns_mixed", t, cfg, functools.partial(mkb_attn_c32ns_op, cfg=cfg), pages, mixed=True)

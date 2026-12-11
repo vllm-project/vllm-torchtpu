@@ -120,3 +120,47 @@ def test_c32ns_op_decode_t32_takes_mkb():
     got, ok = _op_body(cfg, mesh, case, ops, max_tokens=64)
     assert (ok == 1).all(), ok
     _check(want, got)
+
+
+# ---- the mb bench arms (c32_attn.mkb_c32ns_mixed / served_c32_nosplit_mixed, mkb_c32ns_op) -------------------------
+
+def _arm_body(cfg, mesh, case):
+    """An arm's per-rank fn through shard_map on the 8-rank mesh (what mb runs; the fused body sits in a parent
+    call, so the CPU interpreter runs it) -> outputs keyed as served."""
+    names = case.names()
+    sn = C._scale_name(cfg, 0)
+
+    def body(*arrs):
+        out = case.fn(dict(zip(names, arrs)))
+        return out["xa"], out["kv_00"], out["idx_00"], out[sn]
+
+    f = jax.shard_map(body, mesh=mesh, in_specs=tuple(harness.specs(case)), out_specs=(P("x"),) * 4,
+                      check_vma=False)
+    return f
+
+
+@pytest.mark.parametrize("t,arm,ref", [(160, "mkb_c32ns_mixed", "served_c32_nosplit_mixed"),
+                                       (32, "mkb_c32ns_op", "served_c32_nosplit")])
+def test_c32ns_bench_arm_bitwise(t, arm, ref):
+    """The mb pair's arms: same operands as their served reference (so mb --pairs compares them), and the c32ns
+    arm's xa / caches equal the served non-split composition (computed per DCP pair, NS._nosplit) bitwise."""
+    import numpy as _np
+    from jax.sharding import Mesh
+
+    ctx = (2000, 6000) if t > 128 else S.CTX
+    cfg = C.served(layers=1, interpret=True, ctx=ctx)
+    mesh = Mesh(_np.array(jax.devices()[:N]), ("x",))
+    case, rcase = getattr(M, arm)(t, cfg), getattr(M, ref)(t, cfg)
+    assert [(o.name, o.shape, o.dtype) for o in case.operands] == [(o.name, o.shape, o.dtype) for o in rcase.operands]
+    pool = harness.Pool(mesh, seed=0)
+    ops = {n: _np.asarray(a) for n, a in zip(case.names(), pool.args(case))}
+    rops = {n: _np.asarray(a) for n, a in zip(rcase.names(), harness.Pool(mesh, seed=0).args(rcase))}
+    assert all(_np.array_equal(ops[n], rops[n]) for n in ops)
+    if arm.endswith("mixed"):
+        assert (_np.diff(ops["cu_q_lens"]) > 128).any()  # the large class: the op's fallback branch
+    want = NS._nosplit(cfg, mesh, rcase, ops)
+    xa, kv, idx, sc = jax.jit(_arm_body(cfg, mesh, case))(*[ops[n] for n in case.names()])
+    got = dict(xa=_np.asarray(xa).reshape(N, -1, xa.shape[-1]), kv_00=kv, idx_00=idx, sc=sc)
+    bad = S._compare(want, got, keys=("xa", "kv_00", "idx_00", "sc"), xa_frac=S.XA_MIXED_MAX_FRAC,
+                     xa_ulp=S.XA_MIXED_MAX_ULP)
+    assert not bad, bad
