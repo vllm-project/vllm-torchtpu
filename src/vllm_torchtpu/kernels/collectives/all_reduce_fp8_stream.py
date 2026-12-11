@@ -364,11 +364,13 @@ def _cols(ref, t, w):
     return ref.at[:, pl.ds(pl.multiple_of(t * w, w), w)]
 
 
-def _start_from_parts(me, x_ref, ar, *, n, w):
+def _start_from_parts(me, x_ref, ar, then, *, n, w):
     """What `sar.start` returns when x_ref already holds, in column chunk s,
     the partial rank s sent this rank (an `out_parts` call's output): each
     chunk is copied into its receive slot, and the barrier is waited, since
-    `sar.finish` writes to every rank."""
+    `sar.finish` writes to every rank. `then()` starts the call's other
+    copies once these are queued: queued after a weight's copies from HBM,
+    the partials' copies wait for them (+6 us per call at 16 rows)."""
     recv, _, _, rs_recv, _, _, loc = ar
     barrier = pltpu.get_barrier_semaphore()
     for d in range(n):
@@ -382,6 +384,7 @@ def _start_from_parts(me, x_ref, ar, *, n, w):
             # Waited in sar.finish by the receive descriptor of the slot.
             pltpu.make_async_copy(_cols(x_ref, s, w), recv.at[s], rs_recv.at[s]).start()
 
+    then()
     pl.semaphore_wait(barrier, n)
     return own, []
 
@@ -480,10 +483,16 @@ def _kernel(
         for g in range(started):
             weight_copy(g).start()
     else:
-        for g in range(started):
-            weight_copy(g).start()
-        start = _start_from_parts if x_parts else sar.start
-        started_ar = start(me, x_hbm, ar, n=n, w=w)
+
+        def start_prefix():
+            for g in range(started):
+                weight_copy(g).start()
+
+        if x_parts:
+            started_ar = _start_from_parts(me, x_hbm, ar, start_prefix, n=n, w=w)
+        else:
+            start_prefix()
+            started_ar = sar.start(me, x_hbm, ar, n=n, w=w)
     sends = list(sar.finish(me, total_v, ar, started_ar, n=n, w=w))
     small[0].wait()
     small[1].wait()
@@ -656,7 +665,8 @@ def _build(
     any_space = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The residual crosses attention: kept in HBM, XLA adds no copy around it.
-    in_specs = [any_space, hbm, hbm, hbm, hbm]
+    # So are x_parts' partials, written to HBM by the previous call's peers.
+    in_specs = [hbm if x_parts else any_space, hbm, hbm, hbm, hbm]
     in_specs += [hbm, hbm] if gated else []
     in_specs += [hbm, hbm] if kx is not None else []
     kind = f"gated_mlp_i{n1 // 2}_n{n2}_p{prefix}" if gated else f"matmul_n{n1}"
@@ -776,7 +786,7 @@ def all_reduce_norm_linear(
     )
     out, res = call(
         rank.reshape((1,)).astype(jnp.int32),
-        x,
+        pin(x) if x_parts else x,
         pin(residual),
         pin(norm_w),
         *weights,
