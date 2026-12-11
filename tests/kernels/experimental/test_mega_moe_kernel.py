@@ -468,3 +468,31 @@ def test_stacked_tw_ts_layer_is_bitwise(t, wdma):
             assert np.array_equal(a, b), (li, name)
         firsts.append(want[0])
     assert not np.array_equal(firsts[0], firsts[1])
+
+
+@pytest.mark.parametrize("t,stacked_tw", [(8, True), (16, False)])
+def test_shared_stacked_layer_is_bitwise(t, stacked_tw):
+    """shared_stacked: sh_w1 / sh_w2 and their f32 scales as [L, ...] stacks read at row layer + shared_offset (tw / ts
+    stacked at layer, or per-layer) give the per-layer call's bits; the layers differ."""
+    L, off = 3, 1
+    sets = [_weights(seed=30 + i) for i in range(L + off)]
+    base = sets[0]
+    stk = dict(base,
+               sh_w1=jnp.stack([s["sh_w1"] for s in sets], axis=1),
+               sh_w2=jnp.stack([s["sh_w2"] for s in sets], axis=1),
+               sh_s1=jnp.stack([s["sh_s1"].astype(F32) for s in sets], axis=1),
+               sh_s2=jnp.stack([s["sh_s2"].astype(F32) for s in sets], axis=1))
+    if stacked_tw:
+        stk.update(tw=jnp.stack([s["tw"] for s in sets[:L]], axis=1), ts=jnp.stack([s["ts"] for s in sets[:L]], axis=1))
+    firsts = []
+    for li in range(L):
+        sh = sets[li + off]
+        per = dict(base, sh_w1=sh["sh_w1"], sh_w2=sh["sh_w2"], sh_s1=sh["sh_s1"], sh_s2=sh["sh_s2"],
+                   tw=sets[li]["tw"] if stacked_tw else base["tw"], ts=sets[li]["ts"] if stacked_tw else base["ts"])
+        want, _ = _run(t, per, mk_kw=dict(wdma=True), ref_run=False)
+        got, _ = _run(t, stk, mk_kw=dict(wdma=True, layer=li, shared_stacked=True, shared_offset=off,
+                                         stacked_tw=stacked_tw), ref_run=False)
+        for a, b, name in zip(got, want, STAGES):
+            assert np.array_equal(a, b), (li, name)
+        firsts.append(want[0])
+    assert not np.array_equal(firsts[0], firsts[1])

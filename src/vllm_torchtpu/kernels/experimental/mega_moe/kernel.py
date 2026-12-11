@@ -783,11 +783,38 @@ def _kernel_qkvn(rank_ref, tab_ref, *refs, **kw):
     _kernel(rank_ref, tab_ref, *ins, y2, resout, *scr, qkvn=(nw2, wq_hbm, sq, qkv_out, wq_v, wqsem), **kw)
 
 
+def _shared_rows(kern, npre, stacked, offset, is2, h):
+    """layer kernel for shared_stacked (and tw / ts stacked): the call's last scalar-prefetch operand is the layer;
+    the shared-expert weights sh_w1 / sh_w2 ([L, H, 2 Is] / [L, Is, H], HBM, wdma) are read at row layer + offset in
+    place, their f32 scales sh_s1 / sh_s2 ([L, 2 Is] / [L, H], HBM) have that row DMA'd into VMEM ([1, ...]) before
+    the body runs; tw / ts (stacked) at row layer. One layer scalar, the body's operands as without stacks."""
+
+    def wrapped(*refs, **kw):
+        pre, layer = refs[:npre], refs[npre][0]
+        rest = list(refs[npre + 1:])
+        row = layer + offset
+        s1h, s2h = rest[5], rest[6]
+        rest[8], rest[9] = rest[8].at[row], rest[9].at[row]
+        if stacked:
+            rest[10], rest[11] = rest[10].at[layer], rest[11].at[layer]
+
+        def body(s1v, s2v, sem):
+            c1 = pltpu.make_async_copy(s1h.at[pl.ds(row, 1)], s1v, sem.at[0])
+            c2 = pltpu.make_async_copy(s2h.at[pl.ds(row, 1)], s2v, sem.at[1])
+            c1.start(); c2.start(); c1.wait(); c2.wait()
+            rest[5], rest[6] = s1v, s2v
+            kern(*pre, *rest, **kw)
+        pl.run_scoped(body, pltpu.VMEM((1, is2), F32), pltpu.VMEM((1, h), F32), pltpu.SemaphoreType.DMA((2,)))
+
+    return wrapped
+
+
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
-           wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None):
+           wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None, shared_stacked=False,
+           shared_offset=0):
     """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
     megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped.
     stacked: tw / ts are [L, ...] stacks and the call takes the layer as its LAST scalar-prefetch operand; the body
@@ -882,19 +909,27 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         return StageParts(kern=kern, outs=tuple(outs), in_specs=tuple(in_specs), out_specs=out_specs,
                           scratch=tuple(scratch), vmem_used=used, collective_id=COLLECTIVE_ID)
     assert not (stacked and (layers != 1 or "inany" in parse_probe(probe)[0])), "stacked: one layer, tw/ts in HBM"
+    assert not shared_stacked or (wdma and layers == 1 and not parse_probe(probe)[0]), \
+        "shared_stacked: wdma, one layer, no probe"
     kern = functools.partial(_scalars, kern, rank_axis is None, bool(hier))
     npre = int(bool(hier)) + int(rank_axis is None)
-    if stacked:
+    if shared_stacked:
+        kern = _shared_rows(kern, npre, stacked, int(shared_offset), is2, h)
+    elif stacked:
         from vllm_torchtpu.kernels import stacked as stk
 
         kern = stk.layer_kernel(kern, npre, (10, 11))  # tw, ts (operand order of mega_moe.operands)
+    if shared_stacked:  # s1 / s2 stacks are HBM refs (their row DMA'd into VMEM by _shared_rows)
+        in_specs = list(in_specs)
+        in_specs[5] = in_specs[6] = hbm
+        in_specs = tuple(in_specs)
     return pl.pallas_call(
         kern, **extra,
         out_shape=tuple(outs),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             # The layout table is a second scalar-prefetch operand only with hier: without it the call has the
             # flat kernel's operand list (an extra SMEM operand per call measured ~+1.4 us/layer, L1 twin c4).
-            num_scalar_prefetch=npre + int(bool(stacked)),
+            num_scalar_prefetch=npre + int(bool(stacked or shared_stacked)),
             in_specs=in_specs,
             out_specs=out_specs,
             scratch_shapes=scratch,
@@ -915,7 +950,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
              wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, second=None, rank_axis=None,
-             copts=(), x2w=False, wdma_at="entry", qkv_next=None, layer=None):
+             copts=(), x2w=False, wdma_at="entry", qkv_next=None, layer=None, shared_stacked=False,
+             shared_offset=0, stacked_tw=True):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -957,7 +993,10 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     (not the bits of the split-e4m3 qkv_proj).
 
     layer (int or traced int32; TPU_MINIMAX_M3_MK_BACKBONE): tw / ts are [L, E, ...] stacks read in place at that
-    layer (the call's last scalar-prefetch operand); one layer only (no second), same bits."""
+    layer (the call's last scalar-prefetch operand); one layer only (no second), same bits. shared_stacked (needs
+    layer and wdma): the shared expert's sh_w1 [L, H, 2 Is] / sh_w2 [L, Is, H] and its f32 scales sh_s1 [L, 2 Is] /
+    sh_s2 [L, H] are stacks too, read at row layer + shared_offset; stacked_tw=False keeps tw / ts per-layer. Same
+    bits."""
     t, h = x_attn.shape
     e = gate_w.shape[0] if gate_ek else gate_w.shape[1]
     mp = padded_rows(t)
@@ -967,8 +1006,14 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     if layer is not None:
         if second is not None:
             raise ValueError("layer: one layer per call (no second)")
-        if ts.dtype != F32:
+        if stacked_tw and ts.dtype != F32:
             raise ValueError(f"stacked ts must be float32, got {ts.dtype}")  # an astype would copy the stack
+    if shared_stacked:
+        if layer is None or not wdma:
+            raise ValueError("shared_stacked needs layer and wdma")
+        for nm, sc in (("sh_s1", sh_s1), ("sh_s2", sh_s2)):
+            if sc.dtype != F32:
+                raise ValueError(f"stacked {nm} must be float32, got {sc.dtype}")  # an astype would copy the stack
     _, rows, f2 = tw.shape[-3:]
     bd2_ok = (h // QB) % 2 == 0 and f2 // 2 // QB >= 2
     if auto_bd2:
@@ -988,8 +1033,12 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
             # copies these weights into VMEM ahead of the call (serial copy-start/done, measured c1 j-d05e4aa8) and
             # the in-kernel DMA is then VMEM -> VMEM. Pin them in HBM so the kernel's DMA is the only copy.
             gate_w, sh_w1, sh_w2 = (pltpu.with_memory_space_constraint(w, pltpu.HBM) for w in (gate_w, sh_w1, sh_w2))
+        if shared_stacked:
+            s1, s2 = sh_s1, sh_s2  # [L, 2 Is] / [L, H] f32 stacks, read in place
+        else:
+            s1, s2 = sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32)
         return (xa, res, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
-                sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)
+                s1, s2, gate_w, sh_w1, sh_w2, tw, ts)
     hier_mode = None
     tab = None
     if hier is not None:
@@ -998,20 +1047,21 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
             raise ValueError(h_mode)
         if n == hier_ar._N and h_min <= mp <= h_max and h % (n * 128) == 0:
             hier_mode, tab = h_mode, jnp.asarray(h_tab, jnp.int32)
-    call = _build(n, mp, h, e, topk, int(sh_w1.shape[1]), rows, int(ts.shape[-2]), f2, slots, float(eps),
+    call = _build(n, mp, h, e, topk, int(sh_w1.shape[-1]), rows, int(ts.shape[-2]), f2, slots, float(eps),
                   float(routed_scale), bool(gate_ek), router_prec, bool(bd2), bool(debug), mutate, act,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
                   hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"),
                   None if ar2l is None or hier_mode is not None else int(ar2l), 1 if second is None else 2,
                   rank_axis, frozenset(copts), bool(x2w and second is not None),
                   wdma_at if wdma else "entry", 0 if qkv_next is None else int(qkv_next[1].shape[1]),
-                  1e-6 if qkv_next is None else float(qkv_next[3]), stacked=layer is not None)
+                  1e-6 if qkv_next is None else float(qkv_next[3]), stacked=layer is not None and stacked_tw,
+                  shared_stacked=bool(shared_stacked), shared_offset=int(shared_offset))
     if wdma_at not in ("entry", "bar", "ar1"):
         raise ValueError(wdma_at)
     if set(copts) - {"sdb", "dsc", "dbc"}:
         raise ValueError(copts)
     pre = (() if rank_axis is not None else (rank.reshape(1).astype(jnp.int32),)) + ((tab,) if hier_mode else ())
-    if layer is not None:
+    if layer is not None and (stacked_tw or shared_stacked):
         from vllm_torchtpu.kernels import stacked as stk
 
         pre += (stk.layer_index(layer),)
