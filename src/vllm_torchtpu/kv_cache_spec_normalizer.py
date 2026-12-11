@@ -173,15 +173,8 @@ def subpage_page_sizes_packable(page_sizes: Collection[int]) -> bool:
 def subpage_packing_config_allows(
     scheduler_config: SchedulerConfig, unified_kv_layout: bool
 ) -> bool:
-    """Whether the deployment lets the runner ask
-    `resolve_subpage_packing_block_size` to pack. That needs the hybrid KV
-    cache manager on, and the per-layer KV caches rather than the unified
-    pool, which binds one geometry to every attention layer.
-
-    `disable_hybrid_kv_cache_manager` is still None when the platform asks.
-    vLLM resolves it after `check_and_update_config`, and None resolves to
-    on unless a KV connector or chunked local attention turns it off.
-    """
+    """Whether the runner may pack: the hybrid KV cache manager is not
+    disabled (still None when the platform asks) and the unified pool is off."""
     return not (scheduler_config.disable_hybrid_kv_cache_manager or unified_kv_layout)
 
 
@@ -191,10 +184,7 @@ def _subpage_packing_blocker(
     layout: VllmKVCacheLayout | None = None,
 ) -> str | None:
     """Return why sub-page packing is off for `vllm_config`, or None.
-
-    `layout` stands in for the resolved KV cache layout, for a caller that
-    asks before the layout is resolved.
-    """
+    `layout` stands in for the resolved KV cache layout."""
     parallel_config = vllm_config.parallel_config
     if not attention_backend.supports_subpage_packing():
         return f"the {attention_backend.get_name()} backend on this TPU generation"

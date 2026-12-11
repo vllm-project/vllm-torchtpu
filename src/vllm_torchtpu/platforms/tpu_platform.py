@@ -722,12 +722,8 @@ def _register_tpu_kv_connectors() -> None:
 
 
 def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
-    """Whether any layer has head_dim 64, whose RPA kernel takes only
-    HEAD_ALONG_SUBLANE pages.
-
-    `ModelConfig.get_head_size()` collapses differing layers with max(), so this
-    also checks each layer's typed ModelArchitectureConfig view.
-    """
+    """Whether any layer has head_dim 64, read per layer since
+    `ModelConfig.get_head_size()` is the max over layers."""
     arch_config = model_config.model_arch_config
     return model_config.get_head_size() == 64 or any(
         arch_config[i].head_size == 64
@@ -736,11 +732,8 @@ def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
 
 
 def _is_tpu7x() -> bool:
-    """Whether this host is a TPU7x.
-
-    Not get_chip_version: it falls back to TPU7x for a host it cannot
-    identify.
-    """
+    """Whether this host is a TPU7x. Unlike `get_chip_version`, a host it
+    cannot identify is not."""
     from jax.experimental.pallas import tpu as pltpu
 
     from vllm_torchtpu.tpu_info import get_tpu_type, parse_chip_version
@@ -755,12 +748,8 @@ def _is_tpu7x() -> bool:
 def _attention_layer_geometries(
     model_config: "ModelConfig", parallel_config: "ParallelConfig"
 ) -> set[tuple[int, int]]:
-    """Distinct `(KV heads per rank, head size)` pairs over the model's layers.
-
-    Read per layer: the whole-model values collapse differing layers with
-    max(), and Gemma 4's global layers have fewer KV heads and a larger head
-    size than its sliding-window ones.
-    """
+    """Distinct `(KV heads per rank, head size)` pairs, read per layer since
+    the whole-model values are the max over layers."""
     arch_config = model_config.model_arch_config
     layers = (arch_config[i] for i in range(arch_config.total_num_hidden_layers))
     return {
@@ -770,17 +759,9 @@ def _attention_layer_geometries(
 
 
 def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
-    """KV heads per rank of a layer whose HEAD_ALONG_SUBLANE pages pad on
-    heads, or None if no layer's do.
-
-    `PallasAttentionBackend.get_kv_cache_shape` packs
-    `2 * num_kv_heads_per_rank` up to the KV cache dtype's packing: 4 for
-    FP8 and int8, so an odd count wastes up to half the page, and 2 for BF16,
-    which never pads. This mirrors that math through the same packing helper,
-    so the two never disagree. hd64 layers are left out because their kernel
-    cannot use SEQ_ALONG_LANE pages, and an attention-free model has no KV
-    pages.
-    """
+    """The fewest KV heads per rank among layers whose HEAD_ALONG_SUBLANE pages
+    pad on heads at the KV cache dtype, or None. MLA, hd64 and
+    attention-free models return None."""
     model_config = vllm_config.model_config
     if (
         model_config is None
@@ -828,17 +809,9 @@ def _attention_page_sizes(
 
 
 def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
-    """`_padded_kv_heads_per_rank`, or None where SEQ_ALONG_LANE pages would
-    not shrink the largest per-token page.
-
-    Without sub-page packing the runner pads every attention layer's page up
-    to the largest, so only the largest attention page sets the KV cache
-    capacity. This compares attention pages only: a hybrid model off the
-    unified pool also pads to its Mamba page, which neither layout changes. At
-    TP2, Gemma-4-26B's global pages pad on heads, yet they match its sliding
-    pages (2048 bytes per token at FP8); SEQ_ALONG_LANE pages would shrink
-    the global pages only, so the capacity would not grow.
-    """
+    """`_padded_kv_heads_per_rank`, or None unless SEQ_ALONG_LANE pages would
+    shrink the largest attention page, which every layer pads to without
+    sub-page packing."""
     from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
     heads = _padded_kv_heads_per_rank(vllm_config)
@@ -892,31 +865,9 @@ _SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
 
 
 def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
-    """Why `PallasBatchedRPAAttentionBackend` should prefer SEQ_ALONG_LANE
-    (HND) pages for `vllm_config` when no layout is set, or None to leave
-    HEAD_ALONG_SUBLANE pages.
-
-    Two reasons:
-      - "verify": the speculative verify forward runs batched RPA's DECODE
-        stage with K+1 query tokens per request. On HEAD_ALONG_SUBLANE pages
-        each of those queries re-reads the request's KV pages; SEQ_ALONG_LANE
-        pages stream them once through the triple-buffered KV DMA pipeline.
-      - "unpadded": `_padded_kv_heads_costing_capacity` says this config's
-        KV pages would be padded on HEAD_ALONG_SUBLANE, and SEQ_ALONG_LANE
-        pages, which do not pad on heads, would shrink the largest page. Not
-        for a model that sub-page packing serves.
-
-    The checks below are grouped in two parts:
-      - Hard blockers that apply no matter the reason: they keep a config off
-        a kernel that reads only HEAD_ALONG_SUBLANE pages, off a path with
-        its own layout rules, or off a chip the preference has not been
-        measured on.
-      - Checks that only matter when speculation is on: the draft's own TP
-        and head size, and the method allowlist. Without speculation, only
-        "unpadded" can apply. With speculation, a method not measured on
-        SEQ_ALONG_LANE pages keeps HEAD_ALONG_SUBLANE pages even when its FP8
-        pages would pad (an EAGLE3 config, say).
-    """
+    """Why CUSTOM should prefer SEQ_ALONG_LANE (LBHNC) pages when no layout is
+    set: "verify" for a measured speculative method, "unpadded" where they
+    grow the KV cache. None keeps HEAD_ALONG_SUBLANE pages."""
     model_config = vllm_config.model_config
     if model_config is None or model_config.use_mla:
         return None
@@ -1007,11 +958,8 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
 
 
 def _move_seq_along_lane_first(layouts: list[str]) -> list[str]:
-    """Stably reorder `layouts` so SEQ_ALONG_LANE layout names sort first.
-
-    Never adds a name the backend did not offer, so a filter applied to the
-    list earlier (block-major KV, say) still holds.
-    """
+    """Stably move SEQ_ALONG_LANE names to the front of `layouts`, adding none
+    the backend did not offer."""
     from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
     from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_layout
