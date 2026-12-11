@@ -190,7 +190,7 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
     verify_logits_paddings,
 )
 from vllm_torchtpu.runner.bucket_stats import BucketStats
-from vllm_torchtpu.runner.host_path import GuardEvalSkipper
+from vllm_torchtpu.runner.host_path import SKIP_GUARD_MISS, GuardEvalSkipper
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_pooling import (
     StaticPoolerChunkOutput,
@@ -4794,7 +4794,10 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 if whole_step_prep is not None:
                     whole_step = self._whole_step_launch(input_ids, whole_step_prep)
-                else:
+                    if whole_step is None:
+                        # A warm key missed its program: today's path.
+                        whole_step_prep = None
+                if whole_step_prep is None:
                     hidden_states, aux_hidden_states = self.forward_model(
                         input_ids=input_ids,
                         positions=self.position_ids,
@@ -6661,6 +6664,8 @@ class TPUModelRunner(GPUModelRunner):
         async drafter)."""
         if not self._whole_step_ready:
             return None
+        if md is not None:
+            self._whole_step_tally(0)
         if (
             chunk is None
             or md is None
@@ -6877,14 +6882,84 @@ class TPUModelRunner(GPUModelRunner):
         )
         return drafts, src, num_rejected
 
+    def _whole_step_tally(self, slot: int) -> None:
+        """Count spec decode steps (slot 0), whole-step launches (1) and warm
+        key misses that took today's path (2); log the split every
+        `_FUSED_POST_TALLY_EVERY` spec decode steps (an arm measures the
+        whole step only if nearly every decode step takes it)."""
+        n = self.__dict__.setdefault("_whole_step_counts", [0, 0, 0])
+        n[slot] += 1
+        if slot == 0 and n[0] % self._FUSED_POST_TALLY_EVERY == 0:
+            logger.info(
+                "TPU_MINIMAX_M3_WHOLE_STEP tally: whole-step %d / %d spec decode "
+                "steps (%.1f%%), warm-key misses %d, misses by key %s",
+                n[1],
+                n[0],
+                100.0 * n[1] / n[0],
+                n[2],
+                dict(self.__dict__.get("_whole_step_misses", {})),
+            )
+
+    def _whole_step_call(self, name: str, fn, key: tuple, first: bool, *args):
+        """``fn(*args)``, the step's first (backbone-holding) launch. At a key
+        not launched before it compiles (minutes for the backbone). At a key
+        already launched, a Dynamo cache miss does not compile a program
+        inside serving: the lookup fails before anything runs, the miss is
+        logged with Dynamo's guard failures and None is returned, and the
+        step takes today's path (the fused post-backbone program, warm). The
+        skip-guard stance in force is kept for the lookup."""
+        if first:
+            return self._compiled_call(name, fn, *args)
+        skip = torch._dynamo.eval_frame._is_skip_guard_eval_unsafe_stance()
+        try:
+            with torch.compiler.set_stance(
+                "fail_on_recompile", skip_guard_eval_unsafe=skip
+            ):
+                return fn(*args)
+        except RuntimeError as e:
+            reason = str(e)
+            if SKIP_GUARD_MISS not in reason and "fail_on_recompile" not in reason:
+                raise
+        if SKIP_GUARD_MISS in reason:
+            # The skip stance's lookup checks only a subset of the guards, so
+            # a miss there misses the full set too; the full lookup runs
+            # nothing and names the failed guards.
+            try:
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    fn(*args)
+            except RuntimeError as e:
+                reason = str(e)
+            else:  # pragma: no cover - a subset miss implies a full miss
+                raise RuntimeError(f"{name}: skip-stance miss ran the program")
+        misses = self.__dict__.setdefault("_whole_step_misses", {})
+        misses[key] = misses.get(key, 0) + 1
+        self._whole_step_tally(2)
+        if misses[key] in (1, 10, 100, 1000):
+            logger.warning(
+                "TPU_MINIMAX_M3_WHOLE_STEP: %s missed its programs at warm key "
+                "%s (%d times); the step takes today's path. %s",
+                name,
+                key,
+                misses[key],
+                reason,
+            )
+        counts = getattr(self, "_fused_post_counts", None)
+        if counts is not None:
+            # `_whole_step_prep` tallied the step; today's path tallies it.
+            counts[0] -= 1
+            counts[1] -= 1
+        return None
+
     def _whole_step_launch(
         self, input_ids: torch.Tensor, prep: "whole_step_lib.WholeStepPrep"
-    ) -> "whole_step_lib.WholeStepLaunch":
+    ) -> "whole_step_lib.WholeStepLaunch | None":
         """The host prep of `_fused_post_launch`, the step's program(s)
         under the target step's contexts (the caller's), the RNG counter
         rebind and the D2H start of the verified tokens right after the
         launch that produces them. The first launch of each key is timed and
-        logged (Dynamo trace of the backbone + compile + run)."""
+        logged (Dynamo trace of the backbone + compile + run). None when a
+        warm key missed its program before anything ran (`_whole_step_call`):
+        the caller runs the step on today's path."""
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         assert self._fused_post_logits_dtype is not None
@@ -6974,9 +7049,11 @@ class TPUModelRunner(GPUModelRunner):
                 whole_step_lib.region_active(),
                 self._stage_timing.stage("whole_step"),
             ):
-                out, counter, drafts, src, num_rejected = self._compiled_call(
+                result = self._whole_step_call(
                     "whole_step_post",
                     self._whole_step_post,
+                    key,
+                    first,
                     input_ids,
                     positions,
                     draft_globals,
@@ -6984,6 +7061,9 @@ class TPUModelRunner(GPUModelRunner):
                     draft_md_tuple,
                     draft_consts,
                 )
+            if result is None:
+                return None
+            out, counter, drafts, src, num_rejected = result
             self._synthetic_rng_counter = counter
             copy_state = self._whole_step_token_d2h(out, num_reqs)
         else:
@@ -6991,14 +7071,19 @@ class TPUModelRunner(GPUModelRunner):
                 whole_step_lib.region_active(),
                 self._stage_timing.stage("whole_step_verify"),
             ):
-                out, counter, aux_hidden_states = self._compiled_call(
+                result = self._whole_step_call(
                     "whole_step_verify",
                     self._whole_step_verify,
+                    key,
+                    first,
                     input_ids,
                     positions,
                     verify_args,
                     verify_consts,
                 )
+            if result is None:
+                return None
+            out, counter, aux_hidden_states = result
             self._synthetic_rng_counter = counter
             # The verified tokens leave while the drafter runs.
             copy_state = self._whole_step_token_d2h(out, num_reqs)
@@ -7025,6 +7110,7 @@ class TPUModelRunner(GPUModelRunner):
                     INVALID_TOKEN_ID,
                     *glue_consts,
                 )
+        self._whole_step_tally(1)
         if first:
             seen.add(key)
             synchronize_tensors([out, src])
@@ -10925,6 +11011,7 @@ class TPUModelRunner(GPUModelRunner):
                     for R in paddings:
                         self._warmup_spec_batch(R, prompt_buckets[-1], greedy=True)
                         self._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
+                self._warmup_whole_step_sampler_variants(prompt_buckets[0])
         logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
@@ -11011,6 +11098,39 @@ class TPUModelRunner(GPUModelRunner):
                 counts.append(N)
         return counts
 
+    # Sampling params of the keyed verify's sampler variants the warm-up's
+    # requests (temperature only) do not reach: top-p alone, top-k and top-p.
+    _WHOLE_STEP_WARM_SAMPLING = ({"top_p": 0.95}, {"top_p": 0.95, "top_k": 20})
+
+    def _whole_step_warm_counts(self) -> list[int]:
+        """The smallest request count of each token bucket the whole step
+        takes (`_fused_post_warm_keys`)."""
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        buckets = {key[0] for key in self._fused_post_warm_keys()}
+        counts, done = [], set()
+        for num_reqs in range(1, max(buckets, default=0) // (1 + k) + 2):
+            n = num_reqs * (1 + k)
+            if n > self.num_tokens_paddings[-1]:
+                break
+            tokens = _get_padded_token_len(self.num_tokens_paddings, n)
+            if tokens in buckets and tokens not in done:
+                done.add(tokens)
+                counts.append(num_reqs)
+        return counts
+
+    def _warmup_whole_step_sampler_variants(self, P: int) -> None:
+        """TPU_MINIMAX_M3_WHOLE_STEP: the whole-step programs hold the keyed
+        verify, whose sampler variant is part of their key, and the warm-up's
+        requests trace one variant. One decode batch per whole-step token
+        bucket and other variant, so a served top-p / top-k request does not
+        compile a backbone program (minutes) inside serving."""
+        if not (whole_step_lib.enabled() and self._whole_step_ready):
+            return
+        for R in self._whole_step_warm_counts():
+            for sampling in self._WHOLE_STEP_WARM_SAMPLING:
+                self._warmup_spec_batch(R, P, greedy=False, sampling=sampling)
+
     def _warmup_spec_batch(
         self,
         R: int,
@@ -11020,6 +11140,7 @@ class TPUModelRunner(GPUModelRunner):
         short: bool = False,
         mixed: bool = False,
         sweep_token_buckets: bool = False,
+        sampling: dict | None = None,
     ) -> None:
         """Warm an nr=R decode batch: prefill R synthetic requests then decode
         them together so the multi-request fused programs are compiled.
@@ -11079,8 +11200,14 @@ class TPUModelRunner(GPUModelRunner):
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
         mix_rid = f"__spec_warmup_b{R}_mix"
         mix_ids: list[str] = []
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
-        logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
+        sp = SamplingParams(temperature=0.0 if greedy else 1.0, **(sampling or {}))
+        logger.info(
+            "spec-decode warmup batch: R=%d P=%d greedy=%s sampling=%s",
+            R,
+            P,
+            greedy,
+            sampling,
+        )
         try:
             # Match the low-block working set used by the LIFO BlockPool
             # workaround. High physical block ids can trigger the v7x SC2
