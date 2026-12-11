@@ -197,11 +197,14 @@ def bind_pools(slots, pool: torch.Tensor) -> dict[str, torch.Tensor]:
     return {o.name: pool for o in slots}
 
 
-def check_outputs(spec: Any, sink: torch.Tensor) -> dict[str, str]:
+def check_outputs(
+    spec: Any, sink: torch.Tensor, unattached_sink: bool = False
+) -> dict[str, str]:
     """The call's outputs by role: one each of the streams, the mixed rows
     and the sink, at the shapes the tail reads and the engine's sink takes
     (the program's sink rows past ``rows`` are never written and not
-    copied); returns {role: output name}."""
+    copied); returns {role: output name}. ``unattached_sink`` (no MTP draft
+    reads the engine's sink): a program may return no sink."""
     b = spec.binding
     unknown = sorted({o.role for o in spec.outputs} - set(OUTPUT_ROLES))
     if unknown:
@@ -213,9 +216,17 @@ def check_outputs(spec: Any, sink: torch.Tensor) -> dict[str, str]:
     names = {}
     for role in ROW_OUTPUT_ROLES:
         slots = [o for o in spec.outputs if o.role == role]
+        if role == "sink" and not slots and unattached_sink:
+            continue
         if len(slots) != 1:
             raise W0BindError(
                 f"W0 needs one {role} output, the program declares {len(slots)}"
+                + (
+                    " (the MTP draft reads it under "
+                    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION)"
+                    if role == "sink"
+                    else ""
+                )
             )
         (o,) = slots
         if role == "sink":
@@ -275,6 +286,7 @@ def bind(
     rank: int = 0,
     tensors: Any = None,
     constants: tuple | None = None,
+    unattached_sink: bool = False,
 ) -> Operands:
     """Binds the engine's pool to every pool operand and the outputs by role,
     checks every per-step operand's filler, packs the non-expert weights
@@ -282,7 +294,8 @@ def bind(
     w0_weights.py), collects the experts in place, makes the rank's static
     tables, uploads the bind operands made from ``constants`` (the QSA layers'
     KV scale pair and rotary rows, runner/w0_tables.py ``qsa_constants``) and
-    allocates the scratch, the plants and the zero."""
+    allocates the scratch, the plants and the zero. ``unattached_sink``: see
+    ``check_outputs``."""
     spec = program.spec
     unknown = sorted({o.role for o in spec.operands} - set(ROLES))
     if unknown:
@@ -294,7 +307,7 @@ def bind(
             f"{len(by_role['streams'])}"
         )
     pools = bind_pools(by_role["pool"], pool)
-    check_outputs(spec, sink)
+    check_outputs(spec, sink, unattached_sink)
     check_fills(program)
     weights = dict(program.pack_weights(model, tensors))
     experts = dict(program.expert_tensors(model))

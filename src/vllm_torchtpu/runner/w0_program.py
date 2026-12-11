@@ -504,10 +504,13 @@ class StepServeProgram:
         ]
         roles = {**ROW_OUTPUTS, **COUNTER_OUTPUTS}
         unknown = [n for n in want if n not in roles]
-        if not set(ROW_OUTPUTS) <= set(want) or unknown:
+        # qsa.sink is optional: a store without it binds only beside an
+        # unattached sink (w0_operands.check_outputs).
+        needed = set(ROW_OUTPUTS) - {"qsa.sink"}
+        if not needed <= set(want) or unknown:
             raise W0ProgramError(
-                f"the call returns {want}: needs {sorted(ROW_OUTPUTS)}, binds also "
-                f"{sorted(COUNTER_OUTPUTS)}, not {unknown}"
+                f"the call returns {want}: needs {sorted(needed)}, binds also "
+                f"qsa.sink and {sorted(COUNTER_OUTPUTS)}, not {unknown}"
             )
         b = binding
         shapes = {

@@ -617,7 +617,7 @@ def shadow_verdict(
     mixed: tuple[np.ndarray, np.ndarray],
     streams: tuple[np.ndarray, np.ndarray],
     top1: tuple[np.ndarray, np.ndarray],
-    sink: tuple[np.ndarray, np.ndarray],
+    sink: tuple[np.ndarray, np.ndarray] | None,
     written: Sequence[tuple[str, np.ndarray, int, Sequence[float]]],
     live_rows: int,
     ctx: Sequence[int],
@@ -630,7 +630,8 @@ def shadow_verdict(
     """The verdict of one shadow step on its ``judged`` live rows (every live
     row when None; Flash Ruling 210 L968): (W0, stock) pairs of each output
     (the sink's W0 side the step's rows, pad rows included, checked by
-    ``sink_check`` with ``sink_lens`` and ``sink_ratio``), per
+    ``sink_check`` with ``sink_lens`` and ``sink_ratio``; ``sink`` None
+    when the stock step writes no selection to compare, its metrics None), per
     row class ``(name, compare stats, used spans, region bounds)``, per
     row-norm class ``(name, compare_rows stats, layer of each span, used
     spans, row kinds)`` (``row_norm_errors``: a bf16 row fails past
@@ -647,7 +648,7 @@ def shadow_verdict(
     def pick(pair):
         return tuple(np.asarray(a)[rows] for a in pair)
 
-    m = {
+    m: dict[str, Any] = {
         "mixed_row_max_rel": row_max_rel(*pick(mixed), n),
         "streams_row_max_rel": row_max_rel(*pick(streams), n),
         "top1_agree": top1_agree(*pick(top1), n),
@@ -655,8 +656,16 @@ def shadow_verdict(
         "live_rows": live_rows,
         "judged_rows": n,
     }
-    m["sink"], sink_fails = sink_check(
-        *sink, live_rows, sink_lens, sink_ratio, rows=None if judged is None else rows
+    m["sink"], sink_fails = (
+        (None, [])
+        if sink is None
+        else sink_check(
+            *sink,
+            live_rows,
+            sink_lens,
+            sink_ratio,
+            rows=None if judged is None else rows,
+        )
     )
     if not m["mixed_row_max_rel"] <= ROW_MAX_REL:
         reasons.append(

@@ -356,6 +356,27 @@ def test_counter_outputs_bound_by_name():
         _program(serve)
 
 
+def test_a_call_without_qsa_sink_binds_beside_an_unattached_sink_only():
+    """A call returning no qsa.sink builds (the step writes no selection when
+    no MTP draft reads it); its bind needs an unattached sink. A call without
+    out.mixed is refused."""
+    serve = FakeServe()
+    jax_fn = serve.jax_fn
+    serve.jax_fn = lambda mesh, axis: (
+        *jax_fn(mesh, axis)[:2],
+        ["out.streams", "out.mixed", "ex.meta"],
+    )
+    p = _program(serve)
+    assert [o.role for o in p.spec.outputs] == ["out_streams", "out_mixed", "meta"]
+    sink = torch.full((257, 2051), -1, dtype=torch.int32)
+    assert "sink" not in wo.check_outputs(p.spec, sink, unattached_sink=True)
+    with pytest.raises(wo.W0BindError, match="one sink output"):
+        wo.check_outputs(p.spec, sink)
+    serve.jax_fn = lambda mesh, axis: (*jax_fn(mesh, axis)[:2], ["out.streams"])
+    with pytest.raises(wp.W0ProgramError, match="needs"):
+        _program(serve)
+
+
 def test_a_build_without_owned_rows_or_at_other_pages_is_refused():
     with pytest.raises(wp.W0ProgramError, match="owned_rows"):
         _program(FakeServe(owned=False))

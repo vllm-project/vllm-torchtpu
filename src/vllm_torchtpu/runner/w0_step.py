@@ -671,7 +671,9 @@ def _ple_held_off(layer):
 def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
     """The step past the front and the fill: the planted tables, the entry
     rows, the program call over the operands by role, the sink's rows into
-    ``sink``. Returns (mixed, streams, sink rows, *other outputs)."""
+    ``sink`` (a program without a sink output, bound beside an unattached
+    sink only, writes none and returns the buffer's rows). Returns (mixed,
+    streams, sink rows, *other outputs)."""
     tables = w0_tables.plant_tables(tables, plant, w0.k + 1)
     args = program_args(
         w0.program.spec,
@@ -683,8 +685,11 @@ def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
     )
     check_operands(w0.program, args)
     got = outputs_by_role(w0.program.spec, w0.program_op(args))
-    rows = got["sink"][: x.shape[0]]
-    update_rows_(sink, rows)
+    if "sink" in got:
+        rows = got["sink"][: x.shape[0]]
+        update_rows_(sink, rows)
+    else:
+        rows = sink[: x.shape[0]]
     return (got["out_mixed"], got["out_streams"], rows, *got["others"])
 
 
@@ -1611,6 +1616,10 @@ class W0:
     capacity_sent: bool = False
     # The fewest live requests of a step W0 takes (``VLLM_TPU_W0_MIN_LIVE``).
     min_live: int = _MAX_REQS // 2 + 1
+    # No MTP draft reads the program's sink rows (no target layer holds a
+    # ``_selection_sink``): they go to a discard buffer, and shadow steps
+    # compare no sink.
+    unattached_sink: bool = False
 
     @property
     def reports(self) -> bool:
@@ -1858,12 +1867,7 @@ class W0:
             ]
             if not qsa_attns:
                 raise RuntimeError(f"{ENV}: model has no full_attention layer")
-            if self.mode == "shadow":
-                raise RuntimeError(
-                    f"{ENV}: shadow mode compares qsa.sink against the target's "
-                    "_selection_sink, which is absent when "
-                    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION is off"
-                )
+            self.unattached_sink = True
             self.sink_owner = qsa_attns[-1]
             sink_width = (
                 int(self.sink_owner.token_topk)
@@ -1996,6 +2000,7 @@ class W0:
             rank=int(tp.rank_in_group),
             tensors=tensors,
             constants=(self.kv_scales, self.rope_rows),
+            unattached_sink=self.unattached_sink,
         )
         free_after = hbm_free(device)
         if free_before is not None and free_after is not None:
@@ -3568,7 +3573,10 @@ class W0:
             mixed=mixed,
             streams=streams,
             top1=(t_w.cpu().numpy(), t_s.cpu().numpy()),
-            sink=(_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
+            # An unattached sink: the stock step writes no selection to compare.
+            sink=None
+            if self.unattached_sink
+            else (_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
             written=[
                 (
                     "gdn",
@@ -4222,6 +4230,8 @@ class W0:
             verdict.metrics,
         )
         sk = verdict.metrics["sink"]
+        if sk is None:
+            return
         low = sk["lowest"]
         logger.info(
             "q38 W0 SHADOW SINK (%s, shadow %d): rows equal %.4f; %d rows with at "
