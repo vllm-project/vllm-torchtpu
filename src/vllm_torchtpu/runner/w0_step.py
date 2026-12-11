@@ -668,6 +668,23 @@ def _ple_held_off(layer):
         layer.ple = saved
 
 
+def require_split_keys(layers) -> None:
+    """Refuses a target whose QSA layers keep whole compressed keys on every
+    rank: the programs write each rank's owned compressed-key units only
+    (w0_tables.KeySource), so the other ranks' copies would go stale."""
+    whole = [
+        layer.self_attn.prefix
+        for layer in layers
+        if getattr(layer, "layer_type", None) == "full_attention"
+        and not getattr(layer.self_attn, "_compressed_dcp", False)
+    ]
+    if whole:
+        raise RuntimeError(
+            f"{ENV}: {len(whole)} QSA layers keep whole compressed keys ({whole[0]} "
+            "first); the programs need VLLM_TPU_QSA_COMPRESSED_DCP"
+        )
+
+
 def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
     """The step past the front and the fill: the planted tables, the entry
     rows, the program call over the operands by role, the sink's rows into
@@ -1846,6 +1863,7 @@ class W0:
             or not backbone.last_stage
         ):
             raise RuntimeError(f"{ENV}: needs every layer in one stage")
+        require_split_keys(layers)
         sinks = [
             m
             for m in runner.model.modules()
