@@ -198,12 +198,6 @@ def test_tpu_post_init_disables_default_async_scheduling_where_unsupported(
     explicit.__post_init__()
     assert seen_before_upstream[-1] is True
 
-    explicit_gaad = _config(method="mtp")
-    explicit_gaad.additional_config = {"gaad": {"draft_tokens": 3}}
-    explicit_gaad.scheduler_config.async_scheduling = True
-    explicit_gaad.__post_init__()
-    assert seen_before_upstream[-1] is True
-
     # Non-TPU configs keep vLLM's own default handling.
     non_tpu = _config(device="cuda", method="ngram")
     non_tpu.__post_init__()

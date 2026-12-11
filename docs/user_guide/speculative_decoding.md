@@ -140,7 +140,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 Grammar-as-a-Drafter (GaaD) combines speculative decoding with structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`). When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row alongside model-drafted tokens.
 
-Enable GaaD by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`:
+Enable GaaD by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`. For example:
 
 ```bash
 vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
