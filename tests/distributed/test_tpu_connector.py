@@ -8793,6 +8793,376 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert "destination" not in worker._failed_recving
 
 
+class TestStage3LatePoll:
+    """late_poll_finished_recving reports accepted loads off the step and
+    hands every other manager record to the next model-runner poll."""
+
+    def _consumer(self, tp_size=2):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=tp_size, is_producer=False)
+        engine = MagicMock()
+        worker._raiden_transfer_engine = engine
+        worker._stage3_destination_req_ids = {"src-a": "dst-a", "src-b": "dst-b"}
+        worker._stage3_source_req_ids = {"dst-a": "src-a", "dst-b": "src-b"}
+        worker._stage3_submitted_loads = {"dst-a": 1, "dst-b": 2}
+        worker._stage3_submitted_load_tokens = {"dst-a": 10, "dst-b": 20}
+        worker._stage3_load_start_times = {"dst-a": time.perf_counter()}
+        worker._stage3_controller_accepted = {"dst-a"}
+        worker._stage3_inflight_submits = {"dst-b"}
+        return worker, engine
+
+    @staticmethod
+    def _annotation_recorder(annotations):
+        class _Recorder:
+            def __init__(self, name, **kwargs):
+                annotations.append((name, kwargs))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return _Recorder
+
+    @pytest.mark.parametrize("late", [True, False])
+    def test_both_polls_annotate_a_completed_load(self, late):
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        annotations: list = []
+        with (
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            patch(f"{_MOD}.TraceAnnotation", self._annotation_recorder(annotations)),
+        ):
+            if late:
+                assert worker.late_poll_finished_recving() == {"dst-a"}
+                # The next model-runner poll writes it, once.
+                assert annotations == []
+                engine.poll_stats.return_value = ([], [], [])
+                worker._poll_finished(engine)
+                worker._poll_finished(engine)
+            else:
+                worker._poll_finished(engine)
+                assert worker._done_recving == {"dst-a"}
+        assert [
+            (name, kwargs["request_id"], kwargs["uuid"], kwargs["num_tokens"])
+            for name, kwargs in annotations
+        ] == [("KV_Cache_Decode_Recv_Complete", "dst-a", 1, 10)]
+
+    # TP2 is a head-sharded consumer; TP1 is not (a DP x TP1 decode leg).
+    @pytest.mark.parametrize("tp_size", [1, 2])
+    def test_a_late_reported_load_is_annotated_on_the_model_runner_thread(
+        self, tp_size
+    ):
+        """The late poll runs on vLLM's async output thread; the annotation of
+        a load it reports is entered on the thread of the next regular poll."""
+        worker, engine = self._consumer(tp_size)
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        entered: list = []
+
+        class _Recorder:
+            def __init__(self, name, **kwargs):
+                self.name, self.kwargs = name, kwargs
+
+            def __enter__(self):
+                entered.append(
+                    (self.name, self.kwargs["request_id"], threading.current_thread())
+                )
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        reported: list = []
+        with (
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            patch(f"{_MOD}.TraceAnnotation", _Recorder),
+        ):
+            late = threading.Thread(
+                target=lambda: reported.append(worker.late_poll_finished_recving())
+            )
+            late.start()
+            late.join(5.0)
+            assert reported == [{"dst-a"}]
+            assert entered == []
+            engine.poll_stats.return_value = ([], [], [])
+            with patch.object(worker, "_drain_stage3_submit_outcomes"):
+                worker.get_finished(set())
+        assert entered == [
+            ("KV_Cache_Decode_Recv_Complete", "dst-a", threading.current_thread())
+        ]
+
+    def test_the_profiler_records_a_load_the_late_poll_reports(self):
+        """The profiler runs on this thread, as TPUWorker.profile starts it on
+        the worker's main thread, and the late poll on another one: the trace
+        holds the load's annotation once."""
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        with (
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profile,
+        ):
+            late = threading.Thread(target=worker.late_poll_finished_recving)
+            late.start()
+            late.join(5.0)
+            engine.poll_stats.return_value = ([], [], [])
+            with patch.object(worker, "_drain_stage3_submit_outcomes"):
+                worker.get_finished(set())
+        names = [
+            event.name
+            for event in profile.events()
+            if event.name.startswith("KV_Cache_Decode_Recv_Complete")
+        ]
+        assert len(names) == 1, names
+        assert "request_id=dst-a," in names[0]
+
+    def test_an_accepted_load_whose_submission_is_in_flight_waits(self):
+        worker, engine = self._consumer()
+        # dst-b's submission RPC is still in flight on a submit worker.
+        worker._stage3_controller_accepted.add("dst-b")
+        engine.poll_stats.return_value = ([], ["src-b"], [])
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            assert worker.late_poll_finished_recving() == set()
+        assert worker._stage3_late_native == [([], ["src-b"], [])]
+
+    def test_reports_accepted_loads_and_keeps_the_rest(self):
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = (
+            ["sent"],
+            ["src-a", "src-b", "src-x"],
+            ["src-f"],
+        )
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            ready = worker.late_poll_finished_recving()
+        assert ready == {"dst-a"}
+        assert "dst-a" in worker._reported_recving
+        assert "dst-a" in worker._stage3_terminal_loads
+        assert worker._stage3_late_native == [(["sent"], ["src-b", "src-x"], ["src-f"])]
+
+    def test_next_poll_replays_kept_records(self):
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = ([], ["src-a", "src-b"], [])
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            worker.late_poll_finished_recving()
+            engine.poll_stats.return_value = ([], [], [])
+            worker._poll_finished(engine)
+        assert worker._stage3_late_native == []
+        # dst-b's coordination was still in flight: parked, not reported.
+        assert worker._stage3_deferred_native_failures == {"dst-b": False}
+        assert "dst-b" not in worker._done_recving
+
+    def test_regular_poll_does_not_report_a_late_reported_load_again(self):
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            assert worker.late_poll_finished_recving() == {"dst-a"}
+            engine.poll_stats.return_value = ([], [], [])
+            with patch.object(worker, "_drain_stage3_submit_outcomes"):
+                _, done_recving = worker.get_finished(set())
+        assert done_recving == set()
+
+    def test_producer_reports_nothing(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True)
+        worker._raiden_transfer_engine = MagicMock()
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            assert worker.late_poll_finished_recving() == set()
+        worker._raiden_transfer_engine.poll_stats.assert_not_called()
+
+    def test_a_load_in_the_tp_submit_fan_out_waits_for_the_regular_poll(self):
+        # On a sharded consumer the leader applies the submit outcome, then
+        # fans the decision out; a load it marked terminal in between would
+        # be fanned out as failed to the other ranks.
+        worker, engine = self._consumer()
+        worker._stage3_tp_submits = {"dst-a"}
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            assert worker.late_poll_finished_recving() == set()
+        assert "dst-a" not in worker._stage3_terminal_loads
+        assert worker._stage3_late_native == [([], ["src-a"], [])]
+
+    def test_the_regular_poll_holds_the_receive_lock(self):
+        # _wait_for_recving (inline load) calls _poll_finished without
+        # get_finished's lock; the late poll must never run inside it.
+        worker, engine = self._consumer()
+        held: list[bool] = []
+
+        def try_lock_from_another_thread():
+            got = worker._stage3_poll_lock.acquire(blocking=False)
+            if got:
+                worker._stage3_poll_lock.release()
+            held.append(not got)
+
+        def poll_stats():
+            probe = threading.Thread(target=try_lock_from_another_thread)
+            probe.start()
+            probe.join()
+            return [], [], []
+
+        engine.poll_stats.side_effect = poll_stats
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            worker._poll_finished(engine)
+        assert held == [True]
+
+    def test_an_uncertain_load_it_reports_is_not_failed_at_its_deadline(self):
+        # The controller RPC's outcome was uncertain, so the load waits for
+        # its native terminal under a deadline. The late poll reports it done.
+        worker, engine = self._consumer()
+        worker._load_block_ids = {"dst-a": [41, 43]}
+        worker._stage3_pending_controller_failures = {"dst-a": time.time() - 1.0}
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
+            assert worker.late_poll_finished_recving() == {"dst-a"}
+            engine.poll_stats.return_value = ([], [], [])
+            worker._poll_finished(engine)
+        assert worker._stage3_pending_controller_failures == {}
+        assert "dst-a" not in worker._failed_recving
+        assert worker.get_block_ids_with_load_errors() == set()
+
+    def test_a_follower_fans_out_an_uncertain_load_before_the_late_poll_sees_it(
+        self,
+    ):
+        # A follower TP rank marks the load accepted and sets its deadline
+        # from the leader's fan-out. A late poll that ran between the two
+        # would report the load and find no deadline to clear; the deadline
+        # set after it would then fail a load that succeeded. The late poll
+        # starts as the load is accepted and runs as soon as it can take the
+        # receive lock: before the fan-out goes on past releasing it.
+        worker = _make_raiden_worker(tp_rank=1, tp_size=2, is_producer=False)
+        engine = MagicMock()
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        worker._raiden_transfer_engine = engine
+        worker._stage3_destination_req_ids = {"src-a": "dst-a"}
+        worker._stage3_source_req_ids = {"dst-a": "src-a"}
+        worker._stage3_submitted_loads = {"dst-a": 1}
+        worker._stage3_submitted_load_tokens = {"dst-a": 10}
+        worker._stage3_tp_submits = {"dst-a"}
+        worker._stage3_inflight_submits = {"dst-a"}
+        reported: list[set[str]] = []
+        pollers: list[threading.Thread] = []
+
+        class LatePollOnAccept(set):
+            """Runs a late poll on another thread as each load is accepted."""
+
+            def add(self, req_id):
+                super().add(req_id)
+                poller = threading.Thread(
+                    target=lambda: reported.append(worker.late_poll_finished_recving())
+                )
+                poller.start()
+                # Long enough for an unblocked poll to finish.
+                poller.join(0.1)
+                pollers.append(poller)
+
+        fan_out = threading.current_thread()
+
+        class HandOverLock:
+            """The receive lock. When the fan-out thread releases its
+            outermost hold, the pending late poll runs before the fan-out
+            goes on."""
+
+            def __init__(self):
+                self._lock = threading.RLock()
+                self._depth = 0
+
+            def __enter__(self):
+                self._lock.acquire()
+                if threading.current_thread() is fan_out:
+                    self._depth += 1
+                return self
+
+            def __exit__(self, *exc):
+                outermost = False
+                if threading.current_thread() is fan_out:
+                    self._depth -= 1
+                    outermost = self._depth == 0
+                self._lock.release()
+                if outermost:
+                    for poller in pollers:
+                        poller.join(5.0)
+                return False
+
+        worker._stage3_poll_lock = HandOverLock()
+        worker._stage3_controller_accepted = LatePollOnAccept()
+        tp_group = MagicMock()
+        tp_group.broadcast_object.return_value = {"dst-a": "uncertain"}
+        with (
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            patch(f"{_MOD}.get_tp_group", return_value=tp_group),
+        ):
+            worker._sync_stage3_tp_submit_states()
+            for poller in pollers:
+                poller.join(5.0)
+        assert reported == [{"dst-a"}]
+        assert worker._stage3_pending_controller_failures == {}
+
+
+def test_late_poll_is_refused_with_inline_load(monkeypatch):
+    monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: True)
+    with (
+        _raiden_engine_env(),
+        pytest.raises(
+            ValueError,
+            match=r"\['late_poll'\] cannot be combined with TPU_RAIDEN_INLINE_LOAD",
+        ),
+    ):
+        check_raiden_connector_options(
+            _raiden_engine_config("kv_consumer", {"late_poll": True})
+        )
+    with _raiden_engine_env():
+        check_raiden_connector_options(_raiden_engine_config("kv_consumer", {}))
+
+
+@pytest.mark.parametrize(
+    ("kv_role", "async_scheduling", "transport", "refusal"),
+    [
+        ("kv_producer", True, "raiden", "not to kv_role 'kv_producer'"),
+        # kv_both is a producer too (is_kv_producer).
+        ("kv_both", True, "raiden", "not to kv_role 'kv_both'"),
+        ("kv_consumer", False, "raiden", "needs async scheduling"),
+        ("kv_producer", False, "raiden", "applies to a KV consumer"),
+        # The default transport's late poll has no Stage-3 load to report.
+        (
+            "kv_consumer",
+            True,
+            "zmq",
+            r"applies to the Stage-3 transport \(TPU_KV_RESHARD_TRANSPORT=raiden\), "
+            "not to 'zmq'",
+        ),
+    ],
+)
+def test_late_poll_is_refused_where_it_cannot_report(
+    kv_role, async_scheduling, transport, refusal, monkeypatch
+):
+    monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
+    with (
+        _raiden_engine_env(transport=transport),
+        pytest.raises(ValueError, match=refusal),
+    ):
+        check_raiden_connector_options(
+            _raiden_engine_config(
+                kv_role, {"late_poll": True}, async_scheduling=async_scheduling
+            )
+        )
+    # Without the option, the same engines start.
+    with _raiden_engine_env(transport=transport):
+        check_raiden_connector_options(
+            _raiden_engine_config(kv_role, {}, async_scheduling=async_scheduling)
+        )
+
+
+def test_late_poll_starts_on_an_async_consumer(monkeypatch):
+    monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
+    with _raiden_engine_env():
+        check_raiden_connector_options(
+            _raiden_engine_config("kv_consumer", {"late_poll": True})
+        )
+    worker = _make_raiden_worker(
+        tp_rank=0, tp_size=1, is_producer=False, extra_config={"late_poll": True}
+    )
+    assert worker.late_poll_enabled is True
+
+
 class TestStage3AsyncRegister:
     """_submit_stage3_registration runs the registration off the model-runner
     thread with a thread-private client; get_finished waits for it only
@@ -8938,7 +9308,12 @@ def _vllm_child_transfer_configs(vllm_config):
 
 
 def _raiden_engine_config(
-    kv_role, extra_config, architecture=None, *, connector="TPURaidenConnector"
+    kv_role,
+    extra_config,
+    architecture=None,
+    *,
+    connector="TPURaidenConnector",
+    async_scheduling=True,
 ):
     """The engine config the platform's start-up check reads: a real
     KVTransferConfig, as vLLM builds it from --kv-transfer-config."""
@@ -8950,6 +9325,7 @@ def _raiden_engine_config(
         ),
         model_config=SimpleNamespace(architecture=architecture),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
     )
 
 
@@ -8977,13 +9353,14 @@ def _raiden_engine_env(*, transport="raiden", admission="TPU_RAIDEN_QWEN35_ADMIS
 
 
 class TestStage3ConnectorOptions:
-    """async_complete and async_register are opt-in
+    """async_complete, async_register and late_poll are opt-in
     kv_connector_extra_config options: unset, the connector behaves as before."""
 
     def test_options_default_off(self):
         worker = _make_raiden_worker(is_producer=True)
         assert not worker._async_complete
         assert not worker._async_register
+        assert not worker.late_poll_enabled
 
     def test_options_follow_the_connector_extra_config(self):
         producer = _make_raiden_worker(
@@ -8991,6 +9368,11 @@ class TestStage3ConnectorOptions:
         )
         assert producer._async_complete
         assert not producer._async_register
+        consumer = _make_raiden_worker(
+            is_producer=False, extra_config={"late_poll": True}
+        )
+        assert consumer.late_poll_enabled
+        assert not consumer._async_complete
 
     @pytest.mark.parametrize("option", ["async_complete", "async_register"])
     def test_a_producer_option_is_refused_on_a_consumer(self, option):

@@ -15,6 +15,7 @@
 
 import multiprocessing
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -23,12 +24,18 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.outputs import AsyncModelRunnerOutput
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.worker.tpu_worker import TPUWorker, _configure_tpu_process_env
+from vllm_torchtpu.worker.tpu_worker import (
+    TPUWorker,
+    _configure_tpu_process_env,
+    _DeferredNoForwardOutput,
+    _LatePollModelRunnerOutput,
+)
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -768,6 +775,328 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
     tpu_worker._release_free_host_heap()
     assert calls == [0]
+
+
+class TestLatePollModelRunnerOutput:
+    """The late-poll wrapper adds landed loads to the step's output."""
+
+    def _output(self, kv_connector_output=None):
+        inner_output = SimpleNamespace(kv_connector_output=kv_connector_output)
+
+        class _Inner(AsyncModelRunnerOutput):
+            def get_output(self):
+                return inner_output
+
+            def get_kv_connector_output(self):
+                return inner_output.kv_connector_output
+
+        return _Inner()
+
+    def test_creates_connector_output_when_the_step_had_none(self):
+        wrapped = _LatePollModelRunnerOutput(self._output(), [lambda: {"r1"}])
+        out = wrapped.get_output()
+        assert out.kv_connector_output.finished_recving == {"r1"}
+
+    def test_merges_into_the_step_output(self):
+        from vllm.v1.outputs import KVConnectorOutput
+
+        kv = KVConnectorOutput(finished_recving={"r0"}, finished_sending={"s0"})
+        wrapped = _LatePollModelRunnerOutput(
+            self._output(kv), [lambda: {"r1"}, lambda: set()]
+        )
+        out = wrapped.get_output()
+        assert out.kv_connector_output.finished_recving == {"r0", "r1"}
+        assert out.kv_connector_output.finished_sending == {"s0"}
+
+    def test_nothing_landed_leaves_the_output_alone(self):
+        wrapped = _LatePollModelRunnerOutput(self._output(), [lambda: set()])
+        assert wrapped.get_output().kv_connector_output is None
+
+
+class TestDeferredNoForwardOutput:
+    """The zero-token step output waits for the dummy batch, then polls."""
+
+    def _worker(self):
+        worker = object.__new__(TPUWorker)
+        worker._dummy_batch_cv = threading.Condition()
+        worker._dummy_batch_count = 0
+        worker._stage3_late_poller_list = None
+        return worker
+
+    def test_polls_after_the_dummy_batch(self):
+        worker = self._worker()
+        seen_count: list[int] = []
+
+        def poll():
+            seen_count.append(worker._dummy_batch_count)
+            return {"r1"}
+
+        out = _DeferredNoForwardOutput(
+            SimpleNamespace(kv_connector_output=None), worker, [poll], 0
+        )
+        out.timeout_s = 5.0
+        timer = threading.Timer(0.05, worker._note_dummy_batch_done)
+        timer.start()
+        result = out.get_output()
+        timer.join()
+        assert seen_count == [1]
+        assert result.kv_connector_output.finished_recving == {"r1"}
+
+    def test_merges_into_the_step_s_connector_output(self):
+        """A disaggregated engine's zero-token step carries its own connector
+        output when the step-start poll or the metadata build found
+        something; the late-polled loads join it and its other fields stay."""
+        from vllm.v1.outputs import KVConnectorOutput
+
+        worker = self._worker()
+        worker._dummy_batch_count = 1  # The dummy batch has already run.
+        kv = KVConnectorOutput(finished_recving={"r0"}, finished_sending={"s0"})
+        out = _DeferredNoForwardOutput(
+            SimpleNamespace(kv_connector_output=kv),
+            worker,
+            [lambda: {"r1"}, lambda: set()],
+            0,
+        )
+        result = out.get_output()
+        assert result.kv_connector_output is kv
+        assert kv.finished_recving == {"r0", "r1"}
+        assert kv.finished_sending == {"s0"}
+
+    def test_timeout_bounds_the_wait(self):
+        worker = self._worker()
+        waits: list[float] = []
+
+        def wait(timeout=None):
+            waits.append(timeout)
+            return False  # The timeout passed with no dummy batch.
+
+        worker._dummy_batch_cv.wait = wait
+        seen_count: list[int] = []
+
+        def poll():
+            seen_count.append(worker._dummy_batch_count)
+            return set()
+
+        out = _DeferredNoForwardOutput(
+            SimpleNamespace(kv_connector_output=None), worker, [poll], 0
+        )
+        out.timeout_s = 5.0
+        result = out.get_output()
+        # One wait, bounded by timeout_s; then the poll runs without a dummy
+        # batch and the output comes back unchanged.
+        assert len(waits) == 1 and 0 < waits[0] <= 5.0
+        assert seen_count == [0]
+        assert result.kv_connector_output is None
+
+
+class TestStage3LatePollers:
+    """Only a connector worker with the late_poll option on is polled late, so
+    with the option unset no step output is wrapped."""
+
+    @staticmethod
+    def _worker():
+        worker = object.__new__(TPUWorker)
+        worker._stage3_late_poller_list = None
+        return worker
+
+    @staticmethod
+    def _raiden(late_poll):
+        """A Raiden connector whose worker has the late_poll option."""
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            TPURaidenConnector,
+            TPURaidenConnectorWorker,
+        )
+
+        connector = object.__new__(TPURaidenConnector)
+        connector.connector_worker = object.__new__(TPURaidenConnectorWorker)
+        connector.connector_worker.late_poll_enabled = late_poll
+        return connector
+
+    @staticmethod
+    def _multi(*children):
+        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+            TPUMultiConnector,
+        )
+
+        connector = object.__new__(TPUMultiConnector)
+        connector._connectors = list(children)
+        return connector
+
+    def test_pollers_follow_the_connector_option(self, monkeypatch):
+        import vllm_torchtpu.worker.tpu_worker as tpu_worker_mod
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
+
+        on, off = self._raiden(True), self._raiden(False)
+        # Connectors whose worker has the same attributes are not polled: one
+        # that is no TPUConnector, and a TPUConnector whose worker is no
+        # TPURaidenConnectorWorker.
+        look_alike = SimpleNamespace(
+            late_poll_finished_recving=lambda: set(), late_poll_enabled=True
+        )
+        other = SimpleNamespace(connector_worker=look_alike)
+        other_tpu = object.__new__(TPUConnector)
+        other_tpu.connector_worker = look_alike
+        monkeypatch.setattr(tpu_worker_mod, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(
+            tpu_worker_mod,
+            "get_kv_transfer_group",
+            lambda: self._multi(off, other, other_tpu, on),
+        )
+        worker = self._worker()
+        assert worker._stage3_late_pollers() == [
+            on.connector_worker.late_poll_finished_recving
+        ]
+
+    def test_a_raiden_connector_alone_is_polled(self, monkeypatch):
+        import vllm_torchtpu.worker.tpu_worker as tpu_worker_mod
+
+        on = self._raiden(True)
+        monkeypatch.setattr(tpu_worker_mod, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(tpu_worker_mod, "get_kv_transfer_group", lambda: on)
+        assert self._worker()._stage3_late_pollers() == [
+            on.connector_worker.late_poll_finished_recving
+        ]
+
+    def test_sample_tokens_left_alone_without_the_option(self, monkeypatch):
+        import vllm_torchtpu.worker.tpu_worker as tpu_worker_mod
+
+        off = self._raiden(False)
+        monkeypatch.setattr(tpu_worker_mod, "has_kv_transfer_group", lambda: True)
+        monkeypatch.setattr(
+            tpu_worker_mod, "get_kv_transfer_group", lambda: self._multi(off)
+        )
+
+        class _Out(AsyncModelRunnerOutput):
+            def get_output(self):
+                return SimpleNamespace(kv_connector_output=None)
+
+            def get_kv_connector_output(self):
+                return None
+
+        out = _Out()
+        worker = self._worker()
+        worker.model_runner = SimpleNamespace(sample_tokens=lambda g: out)
+        assert worker.sample_tokens(None) is out
+
+
+class TestLatePollWorkerGates:
+    """TPUWorker wraps a step's output for the late poll only where it
+    applies: sample_tokens with the option on, execute_model for a
+    zero-token step of an async DP engine, and execute_dummy_batch counts
+    the dummy batches the deferred output waits for."""
+
+    @staticmethod
+    def _worker(pollers):
+        worker = object.__new__(TPUWorker)
+        worker._stage3_late_poller_list = pollers
+        worker._dummy_batch_cv = threading.Condition()
+        worker._dummy_batch_count = 0
+        worker.scheduler_config = SimpleNamespace(async_scheduling=True)
+        worker.parallel_config = SimpleNamespace(data_parallel_size=2)
+        return worker
+
+    def test_sample_tokens_adds_the_late_loads_with_the_option(self):
+        class _Out(AsyncModelRunnerOutput):
+            def get_output(self):
+                return SimpleNamespace(kv_connector_output=None)
+
+            def get_kv_connector_output(self):
+                return None
+
+        worker = self._worker([lambda: {"r1"}])
+        worker.model_runner = SimpleNamespace(sample_tokens=lambda g: _Out())
+        wrapped = worker.sample_tokens(None)
+        assert isinstance(wrapped, _LatePollModelRunnerOutput)
+        assert wrapped.get_output().kv_connector_output.finished_recving == {"r1"}
+
+    @pytest.mark.parametrize(
+        ("tokens", "async_scheduling", "dp", "pollers", "deferred"),
+        [
+            (0, True, 2, [set], True),
+            (8, True, 2, [set], False),
+            (0, False, 2, [set], False),
+            (0, True, 1, [set], False),
+            (0, True, 2, [], False),
+        ],
+        ids=["zero-token-dp", "tokens", "sync", "dp1", "no-option"],
+    )
+    def test_execute_model_defers_only_a_zero_token_async_dp_step(
+        self, tokens, async_scheduling, dp, pollers, deferred
+    ):
+        output = SimpleNamespace(kv_connector_output=None)
+        worker = self._worker(pollers)
+        worker.scheduler_config.async_scheduling = async_scheduling
+        worker.parallel_config.data_parallel_size = dp
+        worker._dummy_batch_count = 3
+        worker.model_runner = SimpleNamespace(execute_model=lambda so: output)
+        result = worker.execute_model(
+            SimpleNamespace(total_num_scheduled_tokens=tokens)
+        )
+        if deferred:
+            assert isinstance(result, _DeferredNoForwardOutput)
+            assert result._generation == 3
+        else:
+            assert result is output
+
+    @pytest.mark.parametrize("bucket", [None, 8])
+    def test_execute_dummy_batch_counts_the_dummy_batch(self, bucket):
+        calls = []
+        worker = self._worker([])
+        worker.model_runner = SimpleNamespace(
+            _dp_coordinated_step=lambda tokens, chunks: (bucket, 2),
+            num_tokens_paddings=[16],
+            num_reqs_max_model_len=4,
+            max_num_blocks_per_req=32,
+            _dummy_run=lambda *a, **k: calls.append("dummy_run"),
+            _run_dp_idle_pairing=lambda b, n: calls.append("idle_pairing"),
+        )
+        worker.execute_dummy_batch()
+        assert calls == (["dummy_run"] if bucket is None else ["idle_pairing"])
+        assert worker._dummy_batch_count == 1
+
+    def test_a_zero_token_step_polls_after_the_dummy_batch_that_follows(self):
+        seen_count: list[int] = []
+
+        def poll():
+            seen_count.append(worker._dummy_batch_count)
+            return {"r1"}
+
+        worker = self._worker([poll])
+        worker.model_runner = SimpleNamespace(
+            execute_model=lambda so: SimpleNamespace(kv_connector_output=None),
+            _dp_coordinated_step=lambda tokens, chunks: (8, 2),
+            _run_dp_idle_pairing=lambda b, n: None,
+        )
+        deferred = worker.execute_model(SimpleNamespace(total_num_scheduled_tokens=0))
+        deferred.timeout_s = 5.0
+        timer = threading.Timer(0.05, worker.execute_dummy_batch)
+        timer.start()
+        output = deferred.get_output()
+        timer.join()
+        assert seen_count == [1]
+        assert output.kv_connector_output.finished_recving == {"r1"}
+
+
+class TestLatePollSalvage:
+    """vLLM 0.33 salvages a failed step's connector output through
+    get_kv_connector_output(); the wrappers pass the wrapped one through."""
+
+    def test_wrappers_return_the_wrapped_connector_output(self):
+        kv = object()
+
+        class _Inner(AsyncModelRunnerOutput):
+            def get_output(self):
+                raise RuntimeError("step failed")
+
+            def get_kv_connector_output(self):
+                return kv
+
+        late = _LatePollModelRunnerOutput(_Inner(), [lambda: {"r1"}])
+        assert late.get_kv_connector_output() is kv
+        deferred = _DeferredNoForwardOutput(
+            SimpleNamespace(kv_connector_output=kv), object(), [lambda: {"r1"}], 0
+        )
+        assert deferred.get_kv_connector_output() is kv
 
 
 if __name__ == "__mp_main__":

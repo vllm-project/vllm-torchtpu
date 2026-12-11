@@ -44,10 +44,14 @@ class RaidenTransferOptions:
             forward is dispatched. Only the default admission path does, so
             it is refused with DSv4, GLM and Kimi-K3 admission, which
             register synchronously.
+        late_poll: On a KV consumer with the Stage-3 transport and async
+            scheduling, report loads that land during a step with that
+            step's output.
     """
 
     async_complete: bool = False
     async_register: bool = False
+    late_poll: bool = False
 
 
 # The options of each connector, by the class name --kv-transfer-config gives.

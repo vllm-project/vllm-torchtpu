@@ -37,7 +37,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -2654,6 +2654,8 @@ class TPURaidenConnectorWorker:
         options = read_options(RaidenTransferOptions, _get_extra_config(vllm_config))
         self._async_complete = options.async_complete
         self._async_register = options.async_register
+        # Public: TPUWorker reads it to find the connectors it late-polls.
+        self.late_poll_enabled = options.late_poll
         # async_complete: complete_request_blocks RPCs in flight on a
         # background thread, keyed by req_id -> (future, uuid).
         self._stage3_complete_futures: dict[str, tuple[Any, int]] = {}
@@ -2745,9 +2747,15 @@ class TPURaidenConnectorWorker:
         # WAITING_FOR_REMOTE_KVS (or finished); a duplicate/late report (after
         # the req was admitted -> RUNNING) trips that assert.
         self._reported_recving: set[str] = set()
-        # Guards the producer bookkeeping that the async_register side thread
-        # shares with the model-runner thread.
+        # Guards the receive bookkeeping that late_poll_finished_recving (the
+        # async output thread) shares with the model-runner thread's poll.
         self._stage3_poll_lock = threading.RLock()
+        # Native terminal records a late poll consumed but did not report;
+        # the next model-runner poll replays them ahead of its own.
+        self._stage3_late_native: list[tuple[list, list, list]] = []
+        # The trace annotations of the loads a late poll reported; the next
+        # model-runner poll writes them (_report_stage3_load_complete).
+        self._stage3_late_annotations: list[dict[str, Any]] = []
         # Producer registrations handed to the side thread (the
         # async_register option): one future per step, the
         # request ids it carries, and the thread's own controller client.
@@ -6270,9 +6278,17 @@ class TPURaidenConnectorWorker:
     def _apply_stage3_submit_outcome(self, outcome: _Stage3SubmitOutcome) -> None:
         """Applies one RPC outcome to the scheduler-visible tables.
 
-        Model-runner thread only: every table it touches pairs with the
-        get_finished/get_block_ids_with_load_errors drain of the same pass.
+        Called on the model-runner thread: every table it touches pairs with
+        the get_finished/get_block_ids_with_load_errors drain of the same
+        pass. It takes the receive lock because the late poll reads these
+        tables on the async output thread.
         """
+        with self._stage3_poll_lock:
+            self._apply_stage3_submit_outcome_locked(outcome)
+
+    def _apply_stage3_submit_outcome_locked(
+        self, outcome: _Stage3SubmitOutcome
+    ) -> None:
         task = outcome.task
         pending = task.pending
         destination_req_id = pending.destination_req_id
@@ -6466,19 +6482,25 @@ class TPURaidenConnectorWorker:
                 elif req_id in self._stage3_controller_accepted:
                     states[req_id] = "accepted"
         states = cast(dict[str, str], get_tp_group().broadcast_object(states, src=0))
-        for req_id, state in states.items():
-            self._stage3_tp_submits.remove(req_id)
-            if self.tp_rank == 0:
-                continue
-            self._stage3_inflight_submits.remove(req_id)
-            if state == "failed":
-                self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
-            else:
-                self._stage3_controller_accepted.add(req_id)
-                if state == "uncertain":
-                    self._stage3_pending_controller_failures[req_id] = (
-                        time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
+        # The late poll (async output thread) reads these tables under the
+        # receive lock; a follower must not let it see a load accepted before
+        # its deadline is set, or the deadline set after the report fails it.
+        with self._stage3_poll_lock:
+            for req_id, state in states.items():
+                self._stage3_tp_submits.remove(req_id)
+                if self.tp_rank == 0:
+                    continue
+                self._stage3_inflight_submits.remove(req_id)
+                if state == "failed":
+                    self._record_stage3_load_failure(
+                        req_id, self._load_block_ids[req_id]
                     )
+                else:
+                    self._stage3_controller_accepted.add(req_id)
+                    if state == "uncertain":
+                        self._stage3_pending_controller_failures[req_id] = (
+                            time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
+                        )
 
     def _drain_stage3_pending_submits(self, finished_req_ids: set[str] | None) -> None:
         """Re-attempts parked Stage-3 loads once per scheduler step, paced
@@ -6700,9 +6722,9 @@ class TPURaidenConnectorWorker:
             self._poll_finished(engine)
             with self._stage3_poll_lock:
                 return self._get_finished_locked(finished_req_ids, cleanup_req_ids)
-        # The consumer's poll and the rest of its pass run under the lock
-        # together, as one pass. Nothing else takes the lock on a consumer
-        # here, so it is uncontended.
+        # The late poll reads the receive state on the async output thread, so
+        # the consumer's poll and the rest of its pass run under the lock
+        # together.
         with self._stage3_poll_lock:
             self._poll_finished(engine)
             return self._get_finished_locked(finished_req_ids, cleanup_req_ids)
@@ -6811,6 +6833,8 @@ class TPURaidenConnectorWorker:
         if self.is_producer and self._raiden_stage3_enabled():
             self._poll_stage3_producer(engine)
             return
+        # get_finished already holds the lock (reentrant); the inline-load
+        # wait (_wait_for_recving) polls without it.
         with self._stage3_poll_lock:
             self._poll_finished_locked(engine)
 
@@ -6976,7 +7000,32 @@ class TPURaidenConnectorWorker:
             and not self._stage3_sharded_consumer()
         ):
             self._drain_stage3_submit_outcomes()
+        if self._stage3_late_annotations:
+            # The trace annotations of the loads a late poll reported, written
+            # on this thread, where the profiler records them. Each is an empty
+            # span at the start of this poll, not at the time its load landed:
+            # only its reshard_e2e_latency_ms field, measured when the late
+            # poll reported the load, gives the load's completion latency.
+            annotations = self._stage3_late_annotations
+            self._stage3_late_annotations = []
+            for annotation in annotations:
+                with TraceAnnotation("KV_Cache_Decode_Recv_Complete", **annotation):
+                    pass
         done_sending, done_recving, failed_recving = engine.poll_stats()
+        if self._stage3_late_native:
+            # Records a late poll took off the manager and left for this
+            # poll, oldest first, ahead of the fresh ones.
+            late_sending: list = []
+            late_recving: list = []
+            late_failed: list = []
+            for sending, recving, failed in self._stage3_late_native:
+                late_sending.extend(sending)
+                late_recving.extend(recving)
+                late_failed.extend(failed)
+            self._stage3_late_native = []
+            done_sending = late_sending + list(done_sending)
+            done_recving = late_recving + list(done_recving)
+            failed_recving = late_failed + list(failed_recving)
         if self.is_producer and not self._raiden_stage3_enabled():
             for req_id in done_sending:
                 self._legacy_registered_sends.discard(str(req_id))
@@ -7041,20 +7090,14 @@ class TPURaidenConnectorWorker:
                 if req_id in self._stage3_inflight_submits:
                     self._stage3_deferred_native_failures[req_id] = True
             done_recving = [
-                req_id
-                for req_id in done_recving
-                if req_id in self._stage3_controller_accepted
-                and req_id not in self._stage3_inflight_submits
+                req_id for req_id in done_recving if self._stage3_load_accepted(req_id)
             ]
             failed_recving = [
                 req_id
                 for req_id in failed_recving
-                if req_id in self._stage3_controller_accepted
-                and req_id not in self._stage3_inflight_submits
+                if self._stage3_load_accepted(req_id)
             ]
-            terminal_recvs = set(done_recving) | set(failed_recving)
-            for req_id in terminal_recvs:
-                self._stage3_pending_controller_failures.pop(req_id, None)
+            self._end_stage3_loads(set(done_recving) | set(failed_recving))
             now = time.time()
             expired_uncertain = {
                 req_id
@@ -7063,10 +7106,7 @@ class TPURaidenConnectorWorker:
             }
             if expired_uncertain:
                 failed_recving = list(set(failed_recving) | expired_uncertain)
-                for req_id in expired_uncertain:
-                    self._stage3_pending_controller_failures.pop(req_id, None)
-            self._stage3_terminal_loads.update(done_recving)
-            self._stage3_terminal_loads.update(failed_recving)
+                self._end_stage3_loads(expired_uncertain)
         self._done_sending.update(done_sending)
         self._done_recving.update(done_recving)
         newly_failed = set(failed_recving) - self._failed_recving
@@ -7085,42 +7125,8 @@ class TPURaidenConnectorWorker:
             )
         if self._raiden_stage3_enabled():
             for req_id in done_recving:
-                uuid = self._stage3_submitted_loads.get(req_id)
-                num_tokens = self._stage3_submitted_load_tokens.get(req_id)
-                source_req_id = self._stage3_source_request_id(req_id)
-                if (
-                    req_id not in self._reported_recving
-                    and uuid is not None
-                    and num_tokens is not None
-                ):
-                    start_time = self._stage3_load_start_times.get(req_id)
-                    latency_ms = None
-                    if start_time is not None:
-                        latency_ms = (time.perf_counter() - start_time) * 1000
-                    with TraceAnnotation(
-                        "KV_Cache_Decode_Recv_Complete",
-                        uuid=uuid,
-                        request_id=str(req_id),
-                        source_req_id=str(source_req_id),
-                        num_tokens=num_tokens,
-                        reshard_e2e_latency_ms=(
-                            round(latency_ms, 3) if latency_ms is not None else 0.0
-                        ),
-                    ):
-                        logger.info(
-                            "%s",
-                            json.dumps(
-                                {
-                                    "event": "raiden_stage3_receiver_complete",
-                                    "req_id": source_req_id,
-                                    "destination_req_id": req_id,
-                                    "uuid": uuid,
-                                    "num_tokens": num_tokens,
-                                    "reshard_e2e_latency_ms": latency_ms,
-                                },
-                                sort_keys=True,
-                            ),
-                        )
+                if req_id not in self._reported_recving:
+                    self._report_stage3_load_complete(req_id, late=False)
             for req_id in failed_recving:
                 source_req_id = self._stage3_source_request_id(req_id)
                 logger.error(
@@ -7130,6 +7136,118 @@ class TPURaidenConnectorWorker:
                     req_id,
                     self._stage3_submitted_loads.get(req_id, "unknown"),
                 )
+
+    def late_poll_finished_recving(self) -> set[str]:
+        """Reports Stage-3 loads that completed since the step's poll.
+
+        Called from the async output thread when a step's output is
+        materialized, so a load that landed during the step rides that
+        step's output instead of the next one's. Only loads the model-runner
+        thread has already accepted are reported; every other record the
+        manager hands out is kept for its next poll. No collectives run
+        here, so the TP ranks may report a request on different steps and
+        the executor's aggregator waits for the last one.
+        """
+        if self.is_producer or not self._raiden_stage3_enabled():
+            return set()
+        engine = self._raiden_transfer_engine
+        if engine is None:
+            return set()
+        with self._stage3_poll_lock:
+            done_sending, done_recving, failed_recving = engine.poll_stats()
+            ready: set[str] = set()
+            deferred: list = []
+            for native_req_id in done_recving:
+                req_id = self._stage3_destination_request_id(native_req_id)
+                if (
+                    req_id is not None
+                    and self._stage3_load_accepted(req_id)
+                    # Still in the leader's fan-out of the submit outcome:
+                    # marked terminal now, it would be fanned out as failed.
+                    and req_id not in self._stage3_tp_submits
+                    and req_id not in self._stage3_terminal_loads
+                    and req_id not in self._reported_recving
+                    and req_id not in self._suppress_done_recving
+                    and req_id not in self._stage3_finished_loads_pending_cleanup
+                    and req_id in self._stage3_submitted_loads
+                ):
+                    ready.add(req_id)
+                else:
+                    deferred.append(native_req_id)
+            if done_sending or deferred or failed_recving:
+                self._stage3_late_native.append(
+                    (list(done_sending), deferred, list(failed_recving))
+                )
+            # As the regular poll does with a native done record.
+            self._end_stage3_loads(ready)
+            self._reported_recving.update(ready)
+            for req_id in ready:
+                self._report_stage3_load_complete(req_id, late=True)
+            return ready
+
+    def _stage3_load_accepted(self, req_id: str) -> bool:
+        """Whether a native terminal record may end ``req_id``'s load: the
+        controller accepted its submission and no submission RPC for it is
+        still in flight on a submit worker. Both polls filter with it."""
+        return (
+            req_id in self._stage3_controller_accepted
+            and req_id not in self._stage3_inflight_submits
+        )
+
+    def _end_stage3_loads(self, req_ids: Iterable[str]) -> None:
+        """Marks loads terminal. A load accepted with an uncertain controller
+        outcome leaves the deadline list, which would otherwise fail it."""
+        for req_id in req_ids:
+            self._stage3_pending_controller_failures.pop(req_id, None)
+            self._stage3_terminal_loads.add(req_id)
+
+    def _report_stage3_load_complete(self, req_id: str, *, late: bool) -> None:
+        """Writes a completed load's log line and trace annotation, for the
+        regular poll or the late poll (``late``).
+
+        The late poll runs on vLLM's async output thread. PyTorch keeps the
+        profiler's state per thread and TPUWorker.profile starts the
+        profiler on the worker's main thread, so an annotation written there
+        would not be recorded: the late poll logs the load and leaves its
+        annotation to the next regular poll (_poll_finished_locked), which
+        runs on the model-runner thread. Both callers hold the poll lock.
+        """
+        uuid = self._stage3_submitted_loads.get(req_id)
+        num_tokens = self._stage3_submitted_load_tokens.get(req_id)
+        if uuid is None or num_tokens is None:
+            return
+        source_req_id = self._stage3_source_request_id(req_id)
+        start_time = self._stage3_load_start_times.get(req_id)
+        latency_ms = None
+        if start_time is not None:
+            latency_ms = (time.perf_counter() - start_time) * 1000
+        annotation = {
+            "uuid": uuid,
+            "request_id": str(req_id),
+            "source_req_id": str(source_req_id),
+            "num_tokens": num_tokens,
+            "reshard_e2e_latency_ms": (
+                round(latency_ms, 3) if latency_ms is not None else 0.0
+            ),
+        }
+        log_line = json.dumps(
+            {
+                "event": "raiden_stage3_receiver_complete",
+                "req_id": source_req_id,
+                "destination_req_id": req_id,
+                "uuid": uuid,
+                "num_tokens": num_tokens,
+                "reshard_e2e_latency_ms": latency_ms,
+                "late": late,
+            },
+            sort_keys=True,
+        )
+        if late:
+            logger.info("%s", log_line)
+            self._stage3_late_annotations.append(annotation)
+            return
+        with TraceAnnotation("KV_Cache_Decode_Recv_Complete", **annotation):
+            logger.info("%s", log_line)
 
     def _submit_stage3_async_complete(self, req_id: str, uuid: int) -> None:
         """Hand one complete_request_blocks RPC to the background thread.
