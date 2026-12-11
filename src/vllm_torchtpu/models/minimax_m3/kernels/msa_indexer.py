@@ -566,6 +566,12 @@ def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.A
     (``[S, num_pages]`` f32, unscaled 4-bit keys) scales each key's score
     after the dot, one page's rows at a time: one multiply over the whole
     product made Mosaic store and reload it before the maxima.
+
+    The scaling and the page maxima run on packed bf16 (two values per 32-bit
+    lane): each popped f32 score is rounded to bf16 and multiplied by its
+    slot's scale rounded to bf16, so a page maximum carries three bf16
+    roundings (2^-8 relative each), well under the 4-bit keys' own
+    quantization error.
     """
     keys = [page_keys(j) for j in range(num_pages)]
     page_size = keys[0].shape[0]
@@ -577,20 +583,26 @@ def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.A
     )  # [num_pages * S, Bq]
     if scale_cols is None:
         return jnp.max(s.reshape(num_pages, page_size, q_split.shape[0]), axis=1)
+    scales = scale_cols.astype(jnp.bfloat16)
     scaled = [
-        s[j * page_size : (j + 1) * page_size] * scale_cols[:, j : j + 1]
+        s[j * page_size : (j + 1) * page_size].astype(jnp.bfloat16)
+        * scales[:, j : j + 1]
         for j in range(num_pages)
     ]
-    if num_pages % _SUBLANES or page_size % _SUBLANES:
+    if num_pages % _SUBLANES or page_size % _BF16_SUBLANES:
         return jnp.concatenate(
-            [jnp.max(x, axis=0, keepdims=True) for x in scaled], axis=0
+            [jnp.max(x, axis=0, keepdims=True).astype(jnp.float32) for x in scaled],
+            axis=0,
         )
-    # Each page's rows folded to one vreg row block, then eight pages' blocks
-    # reduced together across sublanes (`_sublane_maxima`).
-    parts = [
-        jnp.max(x.reshape(page_size // _SUBLANES, _SUBLANES, x.shape[1]), axis=0)
-        for x in scaled
-    ]
+    # Each page's rows folded to one packed bf16 vreg row block, widened to
+    # f32 and its two halves folded, then eight pages' blocks reduced together
+    # across sublanes (`_sublane_maxima`).
+    parts = []
+    for x in scaled:
+        folded = jnp.max(
+            x.reshape(page_size // _BF16_SUBLANES, _BF16_SUBLANES, x.shape[1]), axis=0
+        ).astype(jnp.float32)
+        parts.append(jnp.maximum(folded[:_SUBLANES], folded[_SUBLANES:]))
     return jnp.concatenate(
         [
             _sublane_maxima(parts[g : g + _SUBLANES])
@@ -601,6 +613,8 @@ def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.A
 
 
 _SUBLANES = 8
+# Rows of one packed bf16 vreg.
+_BF16_SUBLANES = 16
 
 
 def _sublane_maxima(parts: list[jax.Array]) -> jax.Array:
@@ -1639,7 +1653,7 @@ def _class_scores(
             dopt = dopt._replace(full=True)
         if v3_fp8_q:
             # The fp8 prefill tiles' per-token scale and page max over each
-            # chunk's f32 product bind the vector slots; the LP list scheduler
+            # chunk's product bind the vector slots; the LP list scheduler
             # packs them with fewer spills (same instructions, same outputs).
             params = pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),

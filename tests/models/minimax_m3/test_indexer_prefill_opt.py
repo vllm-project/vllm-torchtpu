@@ -70,8 +70,10 @@ def test_candidates_bitwise(dcp, g, opt, monkeypatch):
 
 def test_split_query_maxima():
     """fp8 queries split into hi + lo against exact 4-bit keys, token scales
-    after the dot: each page's maxima of its own scaled scores, to well under
-    the error of one fp8 query (3 mantissa bits)."""
+    after the dot in packed bf16: each page's maxima of its own scaled
+    scores, to the split query's error (2e-3) plus three bf16 roundings
+    (score, scale, product: 3 x 2^-8), well under the error of one fp8 query
+    (3 mantissa bits)."""
     rng = np.random.default_rng(0)
     pages, S, D, bq = 8, 128, 128, 64
     keys = rng.integers(-8, 8, (pages, S, D)).astype(np.float32)
@@ -85,7 +87,7 @@ def test_split_query_maxima():
     )
     want = (np.einsum("psd,qd->psq", keys, q) * scales.T[:, :, None]).max(axis=1)
     err = np.abs(np.asarray(got) - want).max() / np.abs(want).max()
-    assert err < 2e-3, err
+    assert err < 2e-3 + 3 * 2.0**-8, err
 
 
 @pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
