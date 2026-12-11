@@ -13,9 +13,10 @@
 # limitations under the License.
 """Token-cap dispatch of the fused-MoE-decode op's per-rank body: up to
 FUSED_MOE_DECODE_KERNEL_MAX_TOKENS the kernel serves it; above, the GMM MoE
-fallback. Admission and fallback of GLM-5.2's convention (ungated shared
-expert, routed scale). Which modules arm_runner_models arms, with and without
-a draft model. No TPU needed: the kernels are stubs."""
+fallback, with the grouped matmul schedule set when the op is built.
+Admission and fallback of GLM-5.2's convention (ungated shared expert, routed
+scale). Which modules arm_runner_models arms, with and without a draft model.
+No TPU needed: the kernels are stubs."""
 
 from types import SimpleNamespace
 
@@ -23,12 +24,14 @@ import jax
 import numpy as np
 import pytest
 import torch
+from jax.sharding import Mesh
 from vllm.model_executor.layers.activation import SiluAndMul
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
 from vllm_torchtpu.layers.adapter import fused_moe_decode as bridge
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+from vllm_torchtpu.layers.core import fused_moe_gmm
 
 H = 8
 
@@ -71,6 +74,7 @@ def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
         topk=2,
         expert_parallel=expert_parallel,
         max_tokens=256,
+        gmm_schedule=fused_moe_gmm.GmmFp8MoeSchedule(),
     )
     path, start = calls[0]
     assert len(calls) == 1
@@ -198,6 +202,7 @@ def test_glm_fallback_scales_routed_only(monkeypatch):
             topk=2,
             expert_parallel=False,
             max_tokens=1,
+            gmm_schedule=fused_moe_gmm.GmmFp8MoeSchedule(),
             shared_gated=False,
             routed_scale=2.5,
         )
@@ -267,3 +272,59 @@ def test_arm_runner_models_skips_a_draft_that_is_the_target(monkeypatch):
     runner.drafter = SimpleNamespace(draft_model=runner.model)
     assert bridge.arm_runner_models(runner) == 1
     assert armed == [(runner.model, "target model")]
+
+
+@pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
+def test_the_fallback_runs_the_gmm_schedule_set_when_the_op_is_built(
+    monkeypatch, stream, tuned
+):
+    """Above the cap the op's program runs the GMM MoE as the GMM custom op
+    does, with the grouped matmul schedule set when the op is built, each part
+    in its own keyword. The op cache is keyed on it: a schedule set later
+    builds another op, and the op built before keeps the default schedule."""
+    monkeypatch.setattr(bridge, "_OPS", {})
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
+    registered = {}
+
+    def register(name, fn, **kwargs):
+        registered[name] = fn
+        return SimpleNamespace(name=name, register_fake=lambda fake: None)
+
+    seen = []
+
+    def gmm(x, *args, gmm_rhs_stream, gmm_tuned_fp8_moe, **kwargs):
+        seen.append((gmm_rhs_stream, gmm_tuned_fp8_moe))
+        return x
+
+    monkeypatch.setattr(bridge, "jax_op", register)
+    monkeypatch.setattr(bridge, "fused_moe_func", gmm)
+    monkeypatch.setattr(bridge, "_quantized_matmul_jax", lambda a, w, s: a @ (w * s))
+    monkeypatch.setattr(bridge, "resolve_onehot_permute_threshold", lambda: 0)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), (EP_AXIS_NAME,))
+
+    def build():
+        return bridge._build_op(mesh, 1, 2, False, 1)
+
+    before = build()
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    after = build()
+    assert after is not before and build() is after
+    # Four tokens, above the cap of one: each op's program takes the GMM MoE.
+    w = np.zeros((1, 1), np.float32)
+    operands = (
+        np.ones((4, H), np.float32),
+        *([w] * 4),
+        np.ones((H, 4), np.float32),
+        np.ones(4, np.float32),
+        np.ones((2, H), np.float32),
+        np.ones(H, np.float32),
+        np.ones((1, H), np.float32),
+        np.zeros((4, 2), np.float32),
+        np.zeros((4, 2), np.int32),
+        np.array([[0, 0]], np.int32),
+    )
+    for op in (before, after):
+        registered[op.name](*operands)
+    assert seen == [(False, False), (stream, tuned)]

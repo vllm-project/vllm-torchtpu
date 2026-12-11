@@ -28,8 +28,9 @@ and ``MoERunner._fused_output_is_reduced`` reports True (see ``VllmMoERunner``
 in ``layers/adapter/custom_ops/moe_runner.py``), so vLLM issues neither the
 shared MLP nor any all-reduce. Above the token cap the same exported program
 computes what the runner would have with the kernel off: the regular GMM MoE
-(``fused_moe_func``, as the GMM custom op calls it), the shared expert and one
-all-reduce of their sum. The token count is static there, so the branch costs
+(``fused_moe_func``, as the GMM custom op calls it, with the grouped matmul
+schedule a model rule set before arming), the shared expert and one all-reduce
+of their sum. The token count is static there, so the branch costs
 nothing at run time; branching in torch instead gives the two sides different
 graph inputs, which vLLM's per-bucket specialization of one traced graph
 refuses (``compilation.shape_variants``).
@@ -69,7 +70,9 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
     fused_moe_func,
+    gmm_fp8_moe_schedule,
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
@@ -121,10 +124,12 @@ def _gmm_layer(
     topk,
     shared_gated,
     routed_scale,
+    gmm_schedule: GmmFp8MoeSchedule,
 ):
     """Above the cap: the layer as the runner computes it with the kernel off,
     shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
-    rank, inside shard_map."""
+    rank, inside shard_map. The routed GMM MoE takes the grouped matmul
+    schedule the GMM custom op would (``gmm_schedule``)."""
     routed = fused_moe_func(
         x,
         w1,
@@ -143,6 +148,8 @@ def _gmm_layer(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=None,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
+        gmm_rhs_stream=gmm_schedule.rhs_stream,
+        gmm_tuned_fp8_moe=gmm_schedule.tuned_fp8_moe,
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
@@ -184,6 +191,7 @@ def _layer(
     topk,
     expert_parallel,
     max_tokens,
+    gmm_schedule: GmmFp8MoeSchedule,
     shared_gated=True,
     routed_scale=1.0,
 ):
@@ -209,6 +217,7 @@ def _layer(
             topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
+            gmm_schedule=gmm_schedule,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -256,6 +265,10 @@ def _build_op(
     shared_gated: bool = True,
     routed_scale: float = 1.0,
 ):
+    # The GMM MoE above the cap runs the grouped matmul schedule set at load,
+    # as the GMM custom op does; it is baked into the program, so it is part
+    # of the key.
+    gmm_schedule = gmm_fp8_moe_schedule()
     key = (
         id(mesh),
         n_ranks,
@@ -264,6 +277,7 @@ def _build_op(
         max_tokens,
         shared_gated,
         routed_scale,
+        gmm_schedule,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -275,6 +289,7 @@ def _build_op(
         topk=topk,
         expert_parallel=expert_parallel,
         max_tokens=max_tokens,
+        gmm_schedule=gmm_schedule,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
     )
