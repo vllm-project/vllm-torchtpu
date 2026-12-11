@@ -98,6 +98,10 @@ DECODE_STEP_WIDTHS = (8, 16)
 # narrower widths. At DCP 8 most 8-token tiles hold 2-7 of a rank's pages
 # (bench: -4..-6.5% a call against (8, 16) at 64..512 tokens, flat at 16).
 DECODE_PAIR_STEP_WIDTHS = (4, 8, 12, 16)
+# Calls of at least `msa_attention_lse._LEAN_MIN_TOKENS` tokens add a 6-page
+# width for sets of 5-6 pages (bench at DCP 8, ~4.7 pages a tile: -1.3% a
+# 192-token call, -1.0% at 384); smaller calls keep the fewer bodies.
+DECODE_PAIR_STEP_WIDTHS_LARGE = (4, 6, 8, 12, 16)
 # TPU_MINIMAX_M3_MSA_DECODE_OPT (`msa_attention_lse.decode_opt`) applies to
 # decode batches of at least this many tokens.
 _DECODE_OPT_MIN_TOKENS = 129
@@ -2389,8 +2393,13 @@ def _attend_selected(
             msa_attention_lse.decode_pair()
             and num_tokens <= msa_attention_lse._DECODE_MAX_TOKENS
         )
+        pair_widths = (
+            DECODE_PAIR_STEP_WIDTHS_LARGE
+            if num_tokens >= msa_attention_lse._LEAN_MIN_TOKENS
+            else DECODE_PAIR_STEP_WIDTHS
+        )
         common["step_widths"] = decode_opt.get(
-            "step_widths", DECODE_PAIR_STEP_WIDTHS if paired else DECODE_STEP_WIDTHS
+            "step_widths", pair_widths if paired else DECODE_STEP_WIDTHS
         )
     if num_tokens >= _MIN_CANDIDATE_TOKENS:  # prefill-sized steps only
         common["step_widths"] = msa_attention_lse.PREFILL_STEP_WIDTHS
