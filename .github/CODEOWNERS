@@ -169,8 +169,8 @@
 /tests/models/vllm/deepseek_v41/ @yuyanpeng-google @fro11o @wenqini
 
 # Models: MiniMax M3
-/src/vllm_torchtpu/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215
-/tests/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215
+/src/vllm_torchtpu/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215 @Nanfang-Li
+/tests/models/minimax_m3/ @DRZDONG @caojx-google @qizzzh @Annie215 @Nanfang-Li
 
 # Models: Kimi-K3
 /src/vllm_torchtpu/models/kimi_k3/ @yiw-wang @QiliangCui @qizzzh
@@ -181,20 +181,20 @@
 /tests/models/olmo35/ @sierraisland @wenxindongwork
 
 # Models: Qwen3.5 MoE
-/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
-/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
+/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
+/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
 
 # Models: Qwen4 Experimental
 /src/vllm_torchtpu/models/qwen4_exp/ @kyuyeunk @BirdsOfAFthr
 /tests/models/qwen4_exp/ @kyuyeunk @BirdsOfAFthr
 # Entry shared by the supported and experimental tiers (register()).
-/src/vllm_torchtpu/models/qwen4_exp/__init__.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
-/src/vllm_torchtpu/models/qwen4_exp/entry.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
-/tests/models/qwen4_exp/test_registration.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
+/src/vllm_torchtpu/models/qwen4_exp/__init__.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
+/src/vllm_torchtpu/models/qwen4_exp/entry.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
+/tests/models/qwen4_exp/test_registration.py @kyuyeunk @BirdsOfAFthr @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
 
 # Models: Qwen4 Experimental (experimental tier)
-/src/vllm_torchtpu/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
-/tests/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb
+/src/vllm_torchtpu/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
+/tests/models/qwen4_exp/experimental/ @caojx-google @DRZDONG @benliangw @mshrihari3 @hhb @Nanfang-Li
 
 # Models: Qwen4 Experimental (Alibaba)
 /src/vllm_torchtpu/models/qwen4_exp/alibaba/ @HandsomeHow @zwzmzd @acczz @zhubin086 @enkidu-214

@@ -107,7 +107,7 @@ def hbm_usage_bytes(devices: Any) -> list[tuple[int, int]]:
     if multihost_backend == "ray":
         # MemoryStats is only supported for addressable PjRt devices.
         # Assume all the devices have similar memory usage for now.
-        # TODO(ranlihao): find a proper way to get the memory usage of each device.
+        # TODO: find a proper way to get the memory usage of each device.
         for device in devices:
             try:
                 hbm_used = device.memory_stats()["bytes_in_use"]
@@ -440,6 +440,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
     substitute: the result is a dtype view, and a model loaded that way halted
     at its first warmup step in torch_tpu's `tt_jit_execute_as_strided`
     programs.
+
+    TODO: a plain clone once the pinned torch_tpu has the fix for
+    https://github.com/google-pytorch/torch_tpu/issues/7425.
     """
     out = torch.clone(t, memory_format=torch.contiguous_format)
     if out.device.type == "tpu":

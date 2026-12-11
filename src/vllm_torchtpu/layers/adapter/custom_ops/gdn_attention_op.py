@@ -528,7 +528,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
-        # TODO(kyuyeunk): Add support for performant bf16 conv state.
+        # TODO: Add support for performant bf16 conv state.
         if conv_state_dtype != torch.float32:
             logger.info(
                 "Overriding conv_state_dtype=%s to fp32 due to performance "
