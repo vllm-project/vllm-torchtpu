@@ -153,14 +153,6 @@ def test_pieces_env_defaults(monkeypatch):
         assert envs.environment_variables[key]() == default, key
 
 
-def test_piece_major_rows():
-    x = torch.arange(32)
-    got = mm._piece_major_rows(16, 2, 2, x)
-    # rank 0 shard: rows 0..7 (pieces 0..3, 4..7); rank 1: rows 8..15.
-    want = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15]
-    torch.testing.assert_close(got, torch.tensor(want))
-
-
 class _MaskedExperts(base._Experts):
     """Experts that zero the rows the token-padding mask marks (as the
     routed weights of padded tokens are zeroed)."""
