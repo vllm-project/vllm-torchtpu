@@ -121,10 +121,29 @@ def served_c4(t, cfg):
     return c
 
 
+# Exposure arms (timing only, wrong numbers; OVERLAP RULES): cfg.probe tokens besides the layer's removal stages.
+#   xch: the fused call's DCP exchanges by local stand-ins (DCP_FUSED_DECODE_PROBE noxin+noxout+nobar)
+# (Kernel A's all-reduces have no removal arm: mega_moe refuses probes with qkvn, served and MKB alike.)
+# exposed collective = t(none) - t(arm); exposed o_proj weight DMA = t(oproj_zero) - t(oproj) (both feed xa = 0).
+EXPOSURE_ARMS = {"xch": ("TPU_MINIMAX_M3_DCP_FUSED_DECODE_PROBE", "noxin+noxout+nobar")}
+
+
+def _exposure(cfg):
+    import dataclasses
+    toks = [x for x in str(cfg.probe or "").split("+") if x]
+    for x in toks:
+        if x in EXPOSURE_ARMS:
+            k, v = EXPOSURE_ARMS[x]
+            os.environ[k] = v
+    return dataclasses.replace(cfg, probe="+".join(x for x in toks if x not in EXPOSURE_ARMS))
+
+
 def mkb_c4(t, cfg):
-    """chain_adapter.mkb_chain_pc(stack=STACK) on the same operands, under the c4 env."""
+    """chain_adapter.mkb_chain_pc(stack=STACK) on the same operands, under the c4 env (cfg.probe: layer removal
+    stages and EXPOSURE_ARMS, timing only)."""
     from vllm_torchtpu.kernels.experimental.mkb import chain_adapter
     apply_env()
+    cfg = _exposure(cfg)
     c = chain_adapter.mkb_chain_pc(t, cfg, stack=STACK)
     c.name, c.compare, c.family = "mkb_c4", tuple(c.outputs), "c4_chain"
     return c

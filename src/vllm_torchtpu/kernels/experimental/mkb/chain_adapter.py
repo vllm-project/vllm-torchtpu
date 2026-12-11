@@ -27,7 +27,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, layer as ly, prologue
-from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _ka_parts, _s_table
+from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _ka_parts, _probe, _s_table
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_fp4, msa_write
 from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
 
@@ -83,7 +83,8 @@ def _layer_jit(cfg, rows, interpret, stack=(), wdma_at=None, prestage=""):
                             idx_opts=idx_opts)
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
-                              interpret=interpret, me=me, stack=stack, stack_offset={n: 0 for n in stack})
+                              interpret=interpret, me=me, stack=stack, stack_offset={n: 0 for n in stack},
+                              probe=_probe(cfg))
         per_n, stk_n = ly.operand_groups(None, stack)
         lead = () if me is None else (me,)  # the interpreter's rank operand (layers_call me=)
         q2, r2 = call(*lead, *[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
