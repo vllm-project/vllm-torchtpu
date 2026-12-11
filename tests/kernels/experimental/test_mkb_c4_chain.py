@@ -182,3 +182,115 @@ def test_c4_cases(restore_env):
     assert neg.name == "mkb_c4_negctl" and neg.fn is not mkb.fn
     assert c4_chain._exposure(cases.served(probe="oproj_zero+xch")).probe == "oproj_zero"
     assert os.environ["TPU_MINIMAX_M3_DCP_FUSED_DECODE_PROBE"] == "noxin+noxout+nobar"
+
+
+# ---- the candidates form (LayerGeom.cands, TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS) ----
+
+def _cand_inputs(t, cols, seed):
+    """Block scores [T, cols] and positions like a c4 decode step (8 rows per request, long and short contexts)."""
+    rng = np.random.default_rng(seed)
+    ctx = rng.integers(200, cols * 2 * 128 - 16, size=t // 8)
+    ctx[0] = 150  # a request seeing fewer blocks than topk
+    pos = np.concatenate([c + np.arange(8) for c in ctx]).astype(np.int32)
+    scores = rng.standard_normal((t, cols)).astype(np.float32)
+    scores[:, 5] = scores[:, 7]  # ties: lower column first
+    return jnp.asarray(scores), jnp.asarray(pos)
+
+
+def _stage_candidates(scores, pos, rank, **kw):
+    """The MKB candidates stage (stage.run of layer.cands_parts) in one gridless parent call (interpret)."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from vllm_torchtpu.kernels.experimental.mkb import layer as ly, stage
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+    t, cols = scores.shape
+    cc = ly.cands_config(num_rows=t, num_cols=cols, **kw)
+    kern, scr = ly.cands_parts(cc)
+    p = jnp.pad(pos, (0, msa_dcp._SLOT_ROWS - t), constant_values=-kw["block_size"])[None]  # = StepPlan.attn_pos
+
+    def parent(rank_s, pos_hbm, sc_hbm, out_hbm):
+        def body(pos_v, sc_v, out_v, sem):
+            for i, (a, b) in enumerate(((pos_hbm, pos_v), (sc_hbm, sc_v))):
+                c = pltpu.make_async_copy(a, b, sem.at[i]); c.start(); c.wait()
+            # as layers_call: positions and scores already in the parent's VMEM, the output a VMEM scratch
+            stage.run(kern, [pos_v, sc_v], [out_v], scr, lead=(rank_s.at[pl.ds(0, 1)],))
+            c = pltpu.make_async_copy(out_v, out_hbm, sem.at[0]); c.start(); c.wait()
+        pl.run_scoped(body, pltpu.VMEM(p.shape, jnp.int32), pltpu.VMEM((t, cols), jnp.float32),
+                      pltpu.VMEM((t, 2 * kw["topk"]), jnp.float32), pltpu.SemaphoreType.DMA((2,)))
+
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        parent, interpret=True,
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=1, grid=(1,), in_specs=[anyspec] * 2,
+                                               out_specs=anyspec),
+        out_shape=jax.ShapeDtypeStruct((t, 2 * kw["topk"]), jnp.float32))(
+            jnp.asarray([rank, 0, 0, 0], jnp.int32), p, scores)
+
+
+CAND_KW = dict(block_size=128, topk=16, init_blocks=0, local_blocks=1, dcp=2, depth=6)
+
+
+@pytest.mark.parametrize("T", [8, 16, 24])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_cands_stage_bitwise_to_served_call(T, rank):
+    """The MKB candidates stage == the served separate candidates call (msa_dcp.decode_candidates_packed) bit for
+    bit, and both == pack_candidates(local_candidates(...)), at the c4 decode buckets."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+    scores, pos = _cand_inputs(T, 256, seed=T + rank)
+    got = np.asarray(_stage_candidates(scores, pos, rank, **CAND_KW))
+    served = np.asarray(msa_dcp.decode_candidates_packed(scores[:, None], pos, rank=rank, interpret=True,
+                                                         **CAND_KW))
+    np.testing.assert_array_equal(got, served)
+    kw = {k: v for k, v in CAND_KW.items() if k != "depth"}
+    ref = msa_dcp.pack_candidates(*msa_dcp.local_candidates(scores[:, None], pos, rank=rank, interpret=True, **kw))
+    np.testing.assert_array_equal(got, np.asarray(ref))
+    assert (got[:, 16:] >= 0).any()  # real picks, not an all-empty list
+
+
+def test_cands_stage_negative_control():
+    """A perturbed score (row 9's best visible block dropped) must change the stage's candidates: the comparison
+    above can fail."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+    scores, pos = _cand_inputs(16, 256, seed=3)
+    served = np.asarray(msa_dcp.decode_candidates_packed(scores[:, None], pos, rank=0, interpret=True, **CAND_KW))
+    top = int(served[9, 16])  # row 9's first picked block (packed: scores then blocks)
+    col = top // 2  # rank 0 holds the even blocks: local column
+    bad = scores.at[9, col].set(-1e30)
+    got = np.asarray(_stage_candidates(bad, pos, 0, **CAND_KW))
+    assert not np.array_equal(got, served)
+    np.testing.assert_array_equal(np.delete(got, 9, 0), np.delete(served, 9, 0))
+
+
+def test_cands_config_refuses():
+    from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+    with pytest.raises(ValueError):
+        ly.cands_config(num_rows=8, num_cols=200, **CAND_KW)  # not whole 128-column chunks
+    with pytest.raises(ValueError):
+        ly.cands_config(num_rows=136, num_cols=256, **CAND_KW)  # more than one 128-row block
+    kw = dict(ly.cands_config(num_rows=24, num_cols=256, **CAND_KW))
+    assert kw["pair"] == 2 and kw["depth"] == 6 and kw["num_rows"] == 24
+
+
+def test_c4_cands_cases(restore_env):
+    """mkb_c4_cands switches the form through TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS and keeps the pair's operands;
+    its negative control perturbs the residual."""
+    import os
+    from vllm_torchtpu.kernels.experimental.mkb import c4_chain
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    os.environ.pop(c4_chain.CANDS_ENV, None)
+    cfg = cases.served(layers=57)
+    served = c4_chain.served_c4(8, cfg)
+    cs = c4_chain.mkb_c4(8, cfg)
+    assert c4_chain.CANDS_ENV not in os.environ and "_cands" not in cs.fn.func.__name__ + str(cs.fn.keywords)
+    assert cs.fn.keywords["cands"] is False
+    mkb = c4_chain.mkb_c4_cands(8, cfg)
+    neg = c4_chain.mkb_c4_cands_negctl(8, cfg)
+    assert os.environ[c4_chain.CANDS_ENV] == "1"
+    assert mkb.name == "mkb_c4_cands" and mkb.fn.keywords["cands"] is True
+    assert neg.name == "mkb_c4_cands_negctl" and neg.fn.keywords["inner"].keywords["cands"] is True
+    assert c4_chain.mkb_c4_cands_nl4(8, cfg).fn.keywords["nl"] == 4
+    names = set(served.names())
+    for o in mkb.operands:
+        srcs = o.stack or (o.derive[1] if o.derive else ())
+        assert o.name in names or (srcs and {x.name for x in srcs} <= names) or o.name == "s_table", o.name
+    assert set(mkb.compare) == set(cs.compare)

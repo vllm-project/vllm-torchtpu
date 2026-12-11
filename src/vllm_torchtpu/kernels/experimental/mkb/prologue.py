@@ -123,8 +123,10 @@ def _fused_operands(rank, seq_id, pos, valid, block_tables, *, num_tokens, max_n
     local_limit = pos % block_size + 1
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     opt = msa_dcp_fused.effective_opt(num_tokens)
-    # MKB always hands the fused stage the block scores (from_scores, the served "cs" form; "cs" is a bitwise
-    # option, so a served config without it - c4: a separate candidates call - is matched by the same stage).
+    # The fused stage takes either the block scores (from_scores, the served "cs" form) or this rank's candidates
+    # from MKB's candidates stage (LayerGeom.cands, the served c4 form: a separate candidates call). The operands
+    # here are the same for both (sp / words / table; attn_pos is the candidates kernel's padded positions in
+    # either form).
     if "pk" not in opt or "ai" in opt:
         raise NotImplementedError(f"prologue: the fused call's packed from-scores operands, got OPT {sorted(opt)}")
     pages_per_step, _ = msa_dcp_fused._groups(opt)

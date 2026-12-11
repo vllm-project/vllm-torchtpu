@@ -479,3 +479,60 @@ def test_groups_c4_layout():
     sites = [S_(i, None, "ka", 2 * (i % 4), i - 3, None, ()) for i in range(3, 60)]
     spans = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in mb._groups(sites, set(), 4)]
     assert spans == [(3, 3, True)] + [(i, i + 3, True) for i in range(4, 56, 4)] + [(56, 58, True), (59, 59, False)]
+
+
+C4_FUSED = "rows+mt+pk+rp+et+rls+one+pv1+g32"  # the c4 served fused set: no "cs"
+
+
+@pytest.mark.parametrize("t", [8, 16, 24])
+@pytest.mark.parametrize("cands", [True, False])
+def test_c4_cands_body_traces(monkeypatch, t, cands):
+    """TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS=1 reaches the kernel: SiteCfg.cands -> layers_call gets
+    LayerGeom.cands and fused parts without from_scores (the served candidates form), and the candidates stage
+    traces once per layer; off (negative control): the "cs" form, no candidates stage. Under the c4 fused set."""
+    from vllm_torchtpu.kernels.experimental.mkb import layer as lyr
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT", C4_FUSED)
+    if cands:
+        monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS", "1")
+    else:
+        monkeypatch.delenv("TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS", raising=False)
+    assert bool(mb.envs.TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS) is cands
+    seen, calls = [], []
+    real_lc, real_slot = lyr.layers_call, msa_dcp._slot_candidates_kernel
+
+    def spy_lc(geom, nl, **kw):
+        seen.append((geom, kw["fused_parts"]))
+        return real_lc(geom, nl, **kw)
+
+    def spy_slot(*a, **kw):
+        calls.append(kw.get("pair"))
+        return real_slot(*a, **kw)
+    monkeypatch.setattr(lyr, "layers_call", spy_lc)
+    monkeypatch.setattr(msa_dcp, "_slot_candidates_kernel", spy_slot)
+    c = mb.dataclasses.replace(_cfg("ka"), row0s=(0, 2, 4, 6),
+                               cands=bool(mb.envs.TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS))
+    args = _body_args(c, t)
+    q2, r2 = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
+    assert q2.shape == (t * N, 1536) and r2.shape == (t * N, H)
+    (geom, fps), = seen
+    kws = [fp.kern.keywords for fp in fps]
+    if cands:
+        cc = dict(geom.cands)
+        assert cc["num_rows"] == t and cc["num_cols"] == PPS and cc["depth"] == 6 and cc["topk"] == 16
+        assert all("from_scores" not in k for k in kws) and all(len(fp.in_specs) == 6 for fp in fps)
+    else:
+        assert geom.cands == () and all("from_scores" in k for k in kws)
+    # one candidates pick per layer either way: the stage (cands) or the fused body's cand_fill (cs, pair 1)
+    assert len(calls) == 4, calls
+
+
+def test_c4_cands_env_refusals():
+    base = {"TPU_MINIMAX_M3_MK_BACKBONE": "1", "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS": "1"}
+    bad = mb.env_refusals(dict(base, TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT="rows+mt+pk+rp+et+cs"))
+    assert any("C4_CANDS" in x and "cs" in x for x in bad)
+    ok = mb.env_refusals(dict(base, TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT=C4_FUSED))
+    assert not any("C4_CANDS" in x for x in ok)
+    assert not any("C4_CANDS" in x for x in mb.env_refusals(
+        {"TPU_MINIMAX_M3_MK_BACKBONE": "1", "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT": "rows+mt+pk+rp+et+cs"}))

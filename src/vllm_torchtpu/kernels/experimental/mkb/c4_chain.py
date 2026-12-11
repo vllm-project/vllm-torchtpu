@@ -19,6 +19,11 @@ the in-call pick give the same candidates). pv1 / g32 are not bitwise against th
 build the fused body with them: the env does that.
 mkb_c4_negctl: mkb_c4 with one residual row perturbed (row T - 1 scaled by 1 + 2^-6) before the first layer: the
 pair must show differences (a comparison that cannot fail proves nothing).
+mkb_c4_cands: mkb_c4 with the fused attention in the served c4 form (TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS=1,
+LayerGeom.cands): a candidates stage (msa_dcp.decode_candidates_parts, the body of the served separate candidates
+call) picks this rank's top-k from the gathered block scores, and the fused stage, built without from_scores, takes
+those candidates as the served msa_dcp_fused call does: the same kernel bodies in the same order as served_c4.
+mkb_c4_cands_negctl: mkb_c4_cands with mkb_c4_negctl's perturbation. *_nl4: 4 layers per call.
 """
 
 import functools
@@ -138,15 +143,29 @@ def _exposure(cfg):
     return dataclasses.replace(cfg, probe="+".join(x for x in toks if x not in EXPOSURE_ARMS))
 
 
-def mkb_c4(t, cfg):
+CANDS_ENV = "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS"
+
+
+def mkb_c4(t, cfg, cands=False, nl=1, name="mkb_c4"):
     """chain_adapter.mkb_chain_pc(stack=STACK) on the same operands, under the c4 env (cfg.probe: layer removal
-    stages and EXPOSURE_ARMS, timing only)."""
+    stages and EXPOSURE_ARMS, timing only). cands: the served candidates form, switched on through CANDS_ENV (the
+    MKB call site's switch) and read back from envs."""
+    from vllm_torchtpu import envs
     from vllm_torchtpu.kernels.experimental.mkb import chain_adapter
     apply_env()
+    if cands:
+        os.environ[CANDS_ENV] = "1"
+        cands = bool(envs.TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS)
+        assert cands, f"{CANDS_ENV}=1 not read back"
     cfg = _exposure(cfg)
-    c = chain_adapter.mkb_chain_pc(t, cfg, stack=STACK)
-    c.name, c.compare, c.family = "mkb_c4", tuple(c.outputs), "c4_chain"
+    c = chain_adapter.mkb_chain_pc(t, cfg, stack=STACK, nl=nl, cands=cands)
+    c.name, c.compare, c.family = name, tuple(c.outputs), "c4_chain"
     return c
+
+
+mkb_c4_cands = functools.partial(mkb_c4, cands=True, name="mkb_c4_cands")
+mkb_c4_nl4 = functools.partial(mkb_c4, nl=4, name="mkb_c4_nl4")
+mkb_c4_cands_nl4 = functools.partial(mkb_c4, cands=True, nl=4, name="mkb_c4_cands_nl4")
 
 
 def _negctl_fn(ops, cfg, inner):
@@ -156,9 +175,12 @@ def _negctl_fn(ops, cfg, inner):
     return inner(ops)
 
 
-def mkb_c4_negctl(t, cfg):
+def mkb_c4_negctl(t, cfg, cands=False, name="mkb_c4_negctl"):
     """mkb_c4 with residual row T - 1 perturbed: the pair served_c4:mkb_c4_negctl must differ."""
-    c = mkb_c4(t, cfg)
-    c.name = "mkb_c4_negctl"
+    c = mkb_c4(t, cfg, cands=cands)
+    c.name = name
     c.fn = functools.partial(_negctl_fn, cfg=cfg, inner=c.fn)
     return c
+
+
+mkb_c4_cands_negctl = functools.partial(mkb_c4_negctl, cands=True, name="mkb_c4_cands_negctl")

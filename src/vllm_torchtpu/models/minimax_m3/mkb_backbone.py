@@ -968,6 +968,13 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
         out.append("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS must be empty (o_proj / shared property views pending)")
     if _on(env, "TPU_HOST_PARAMS_AS_GRAPH_ATTRS"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_HOST_PARAMS_AS_GRAPH_ATTRS off (vLLM piecewise get_attr)")
+    if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS"):
+        fopt = {o.strip() for o in re.split(r"[,+]", env.get("TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT", "")) if o.strip()}
+        if "cs" in fopt:
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS=1 is the served no-cs (c4) form, but "
+                       "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT has cs (drop one: the served chain picks in-call)")
+        if "ip" in fopt or "ai" in fopt:
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS needs TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT without ip / ai")
     if args is not None:
         if not re.search(r"int4_per_token_head", args):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs the int4_per_token_head KV cache")
@@ -1754,6 +1761,7 @@ class SiteCfg:
     qkvn: bool = True  # False: the call returns (MoE output, residual) for a served front / the final norm
     ar_tab: tuple = ()  # MK_MOE_AR full|ag: Plan.ar_tab (the served hier all-reduce layout table), () = flat only
     rh_tab: tuple = ()  # MK_MOE_AR rh*: Plan.rh_tab
+    cands: bool = False  # TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS: the fused attention in the served candidates form
 
 
 def _nl(c: SiteCfg) -> int:
@@ -1783,7 +1791,8 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
         plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None,
         moe_offset=int(moe_offset), decode_rows=int(attn.decode_rows),
         unstack=tuple(x for x in per_names if x in ("tw", "ts") or x.startswith("ep_")),
-        ar_tab=plan.ar_tab if s.kind in ("ka", "ep") else (), rh_tab=plan.rh_tab if s.kind in ("ka", "ep") else ())
+        ar_tab=plan.ar_tab if s.kind in ("ka", "ep") else (), rh_tab=plan.rh_tab if s.kind in ("ka", "ep") else (),
+        cands=bool(envs.TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS))
 
 
 LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
@@ -1842,7 +1851,6 @@ def layer_body(c: SiteCfg):
     from vllm_torchtpu.kernels.experimental.mkb import layer as ly
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
     from vllm_torchtpu.models.minimax_m3.kernels import (
-        msa_dcp_fused,
         msa_fp4,
         msa_write,
     )
@@ -1896,16 +1904,17 @@ def layer_body(c: SiteCfg):
         pps = bt.shape[0] // sl.shape[0]
         max_runs = smem["run_page"].shape[0]
         k0 = jnp.zeros((ly.write_rows(t), 1, c.d), BF16)
-        wps, fps = [], []
+        wps, fps, cands = [], [], ()
         for pl_, r0 in zip(pers, row0s):
             kv_l, idx_l, sc_l = (cache(pl_, nm) for nm in ("kv", "idx", "sc"))
             wps.append(msa_write.write_fp4_runs(kv_l, idx_l, sc_l, r0, k0, k0, k0[:, 0], pages,
                                                 slots, max_runs=max_runs, parts=True))
-            fps.append(msa_dcp_fused.fused_attend_and_merge(
-                dr, jnp.zeros((c.hq, t, c.d), BF16), kv_l, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
-                msa_fp4.with_row0(sc_l, r0), hadamard, axis=attn_stage.dcp_partner(c.axis), dcp=c.dcp,
-                sm_scale=c.sm_scale, topk=c.topk, from_scores=dict(c.from_scores), parts=True,
-                interpret=c.interpret))
+            # c.cands: the served c4 candidates form (candidates stage + fused call on candidates), else "cs"
+            fp, cands = ly.fused_parts_for(
+                dr, kv_l, msa_fp4.with_row0(sc_l, r0), sl, bt, cu, hadamard, t=t, hq=c.hq, d=c.d,
+                axis=attn_stage.dcp_partner(c.axis), dcp=c.dcp, sm_scale=c.sm_scale, topk=c.topk,
+                from_scores=dict(c.from_scores), cands=c.cands, interpret=c.interpret)
+            fps.append(fp)
         idx = cache(per, "idx")
         isc, idx_opts = indexer_loop.stage_config(idx.shape, idx.dtype, table.shape, table.dtype,
                                                   idx_pps.shape[0])
@@ -1936,7 +1945,7 @@ def layer_body(c: SiteCfg):
         geom = ly.LayerGeom(t=t, h=h, nq_heads=c.hq, d=c.d, rotary=cos_sin.shape[1], nq=nq, q_pad=q_pad.shape[0],
                             max_tiles=max_tiles.shape[0], pages_per_seq=pps, max_runs=max_runs, e=mk_e(per, stk),
                             is2=int(w1.shape[-1]) if w1 is not None else 0, moe_hier=mhier or "",
-                            idx_opts=idx_opts)
+                            idx_opts=idx_opts, cands=cands)
         me = jax.lax.axis_index(c.axis).reshape(1).astype(I32) if c.interpret else None
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=c.interpret, me=me, moe=moe, stack=c.stack,

@@ -82,6 +82,59 @@ class LayerGeom:
     # Indexer stage options (indexer_loop.decode_options of the served DECODE_OPT, as sorted (name, value) items;
     # () = SERVED_V3_OPTIONS, the c16 tiles). The caller's idx_scratch must use the same pages per step / slots.
     idx_opts: tuple = ()
+    # Candidates form of the fused attention (the served c4 decode chain: OPT without "cs"): () = the "cs" form (the
+    # fused stage takes the block scores and picks this rank's top-k in-call, between its barrier signal and wait);
+    # else cands_config(...) items: a candidates stage (msa_dcp.decode_candidates_parts, the served separate
+    # candidates call's body) picks them from the gathered scores into VMEM, and the fused stage, built without
+    # from_scores (fused_attend_and_merge on [T, 2 * topk] candidates), takes them as the served call does.
+    cands: tuple = ()
+
+
+def cands_config(*, num_rows, num_cols, block_size, topk, init_blocks, local_blocks, dcp, depth):
+    """LayerGeom.cands of the candidates form: the served `msa_dcp.candidates_dcp` decode call's statics (its
+    decode_candidates_packed default pair, 2)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+    if not msa_dcp.slot_candidates_supported(num_cols, topk, depth):
+        raise ValueError(f"cands: the slot candidates call does not take {num_cols} columns / topk {topk} / "
+                         f"depth {depth} (served picks with local_candidates there)")
+    if num_rows > msa_dcp._SLOT_ROWS:
+        raise ValueError(f"cands: one {msa_dcp._SLOT_ROWS}-row block at most, got {num_rows}")
+    return tuple(sorted(dict(num_rows=int(num_rows), num_cols=int(num_cols), block_size=int(block_size),
+                             topk=int(topk), init_blocks=int(init_blocks), local_blocks=int(local_blocks),
+                             dcp=int(dcp), depth=int(depth), pair=2).items()))
+
+
+def fused_parts_for(dr, kv, sc, sl, bt, cu, hadamard, *, t, hq, d, axis, sm_scale, topk, from_scores, cands,
+                    interpret=False, dcp=2):
+    """One layer's fused-attention FusedParts and the LayerGeom.cands of its form. cands False: the "cs" form
+    (fused_attend_and_merge from_scores on [T, 1, P] block scores); True: the served c4 candidates form (the fused
+    call on [T, 2 * topk] candidates, no from_scores) plus the candidates stage's statics. sc: the scale cache with
+    its static row0 (msa_fp4.with_row0). The operands only carry shapes (parts=True)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa
+    pps = bt.shape[0] // sl.shape[0]
+    fs = dict(from_scores)
+    q0 = jnp.zeros((hq, t, d), BF16)
+    if not cands:
+        fp = msa_dcp_fused.fused_attend_and_merge(
+            dr, q0, kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu, sc, hadamard, axis=axis, dcp=dcp, sm_scale=sm_scale,
+            topk=topk, from_scores=fs, parts=True, interpret=interpret)
+        return fp, ()
+    if msa_dcp_fused.takes_parts(t):
+        raise NotImplementedError("cands: the fused call on candidate parts (OPT ip) is not an MKB form")
+    fp = msa_dcp_fused.fused_attend_and_merge(
+        dr, q0, kv, jnp.zeros((t, 2 * topk), F32), sl, bt, cu, sc, hadamard, axis=axis, dcp=dcp, sm_scale=sm_scale,
+        topk=topk, parts=True, interpret=interpret)
+    cc = cands_config(num_rows=t, num_cols=pps, block_size=msa.page_size(kv), topk=topk,
+                      init_blocks=fs["init_blocks"], local_blocks=fs["local_blocks"], dcp=dcp, depth=fs["depth"])
+    return fp, cc
+
+
+def cands_parts(cands: tuple):
+    """(kernel, scratch) of the candidates stage (LayerGeom.cands)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+    kw = dict(cands)
+    parts = msa_dcp.decode_candidates_parts(kw.pop("num_rows"), kw.pop("num_cols"), **kw)
+    return parts["kern"], parts["scratch"]
 
 
 @contextlib.contextmanager
@@ -232,6 +285,20 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         ka_scratch = tuple(ksc)
         pre_bytes = sum(int(np_prod(x.shape)) * jnp.dtype(x.dtype).itemsize for x in pre_specs)
 
+    cand_kern, cand_scr, cand_topk = None, (), 0
+    if g.cands:
+        ck = dict(g.cands)
+        cand_topk = ck["topk"]
+        assert ck["num_rows"] == t and ck["num_cols"] == g.pages_per_seq, (ck, t, g.pages_per_seq)
+        cand_kern, cand_scr = cands_parts(g.cands)
+        for fp_ in fused_parts:  # the fused stage of the candidates form: built without from_scores
+            assert "from_scores" not in fp_.kern.keywords and fp_.kern.keywords.get("topk") == cand_topk, \
+                "cands: fused parts must be fused_attend_and_merge(parts=True) on [T, 2 * topk] candidates"
+            assert len(fp_.in_specs) == 6, ("cands: q, candidates, words, table, kv, scales", len(fp_.in_specs))
+    else:
+        for fp_ in fused_parts:
+            assert "from_scores" in fp_.kern.keywords, "cs form: fused parts built with from_scores (or set cands)"
+
     def parent(*refs):
         it = iter(refs)
         take = lambda n: [next(it) for _ in range(n)]  # noqa: E731
@@ -270,6 +337,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         if pre:
             kg_v, kw1_v, kw2_v, kwq_v, ksem = take(5)
         mo_v = None if qkvn else next(it)
+        cand_v = next(it) if g.cands else None
         shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
             ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
         for c in shared_cp:
@@ -372,14 +440,26 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if pre == "idx":
                 for c in kcp:
                     c.start()
-            # 5. fused DCP attention
-            with barrier(msa_dcp_fused, bar.at[0]):
-              if "fused" not in probe:
+            # 4b. candidates form: this rank's top-k from the scores (the served separate candidates call's body)
+            if g.cands:
                 if li == 0:
                     for c in shared_cp[3:5]:  # words, pos
                         c.wait()
-                stage.run(fp.kern, [qrot_v, scores_v, wo_v, po_v, table, w["kv"],
-                                    w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
+                if "cands" not in probe:
+                    stage.run(cand_kern, [po_v, scores_v], [cand_v], cand_scr, lead=(fsp[0].at[pl.ds(0, 1)],))
+                else:  # timing arm: a valid stand-in (every pick (-inf, -1): no block attended)
+                    cand_v[...] = jnp.zeros(cand_v.shape, F32)
+            # 5. fused DCP attention
+            with barrier(msa_dcp_fused, bar.at[0]):
+              if "fused" not in probe:
+                if li == 0 and not g.cands:
+                    for c in shared_cp[3:5]:  # words, pos
+                        c.wait()
+                if g.cands:  # the served candidates form: q, candidates, words, table, kv, scales
+                    fops = [qrot_v, cand_v, wo_v, table, w["kv"], w["sc"]]
+                else:  # "cs": the block scores and the padded positions in, the pick in-call
+                    fops = [qrot_v, scores_v, wo_v, po_v, table, w["kv"], w["sc"]]
+                stage.run(fp.kern, fops, [attn_v], fp.scratch, lead=tuple(fsp))
               else:
                 attn_v[...] = jnp.zeros(attn_v.shape, BF16)
 
@@ -404,7 +484,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if attn:  # Tier A: the o_proj partial is the output; the served MoE op takes it from here
                 if li == 0:
                     shared_cp[5].wait()  # mask (staged with the step-shared group; unused here)
-                if "fused" in probe and li == 0:
+                if "fused" in probe and li == 0 and not g.cands:
                     for c in shared_cp[3:5]:
                         c.wait()
                 continue
@@ -444,7 +524,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             finally:
                 mk.PRESTAGE[0] = None
             res_v[...] = res_n[...]
-            if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
+            if "fused" in probe and li == 0 and not g.cands:  # timing arm: drain the staged copies its consumer would wait
                 for c in shared_cp[3:5]:
                     c.wait()
         if not res_waited:
@@ -479,7 +559,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((1, g.is2), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32),
         pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
         [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + (
-        [*pre_specs, pltpu.SemaphoreType.DMA((4,))] if pre else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)])
+        [*pre_specs, pltpu.SemaphoreType.DMA((4,))] if pre else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)]) + (
+        [pltpu.VMEM((t, 2 * cand_topk), F32)] if g.cands else [])
     ka_vmem = 0 if attn else ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0)
     vmem = max(ka_vmem - pre_bytes, fused_parts[0].vmem_limit) + (24 << 20) + pre_bytes
     extra = {"interpret": True} if interpret else {}

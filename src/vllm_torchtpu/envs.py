@@ -488,6 +488,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: str = "all"
+    TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS: bool = False
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -3523,6 +3524,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # aligned to layer id % NL (one compiled variant per segment).
     "TPU_MINIMAX_M3_MK_BACKBONE_NL": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_NL", "4")
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: the MKB fused attention in the served c4
+    # decode form (DCP_FUSED_DECODE_OPT without "cs"): a candidates stage (the
+    # served separate candidates call's body) picks each rank's top-k from the
+    # block scores and the fused stage takes them as candidates. Off: the "cs"
+    # form (the fused stage picks them from the scores in-call). Same picks.
+    "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS", default=False
     ),
     # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
     # weights and q/k tables are stacked into one tensor per shape, read by row
