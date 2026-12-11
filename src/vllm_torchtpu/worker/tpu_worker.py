@@ -21,7 +21,7 @@ import gc
 import os
 import time
 import types
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import torch
@@ -38,8 +38,11 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
+    get_dp_group,
+    get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
     get_world_group,
     init_distributed_environment,
     model_parallel_is_initialized,
@@ -61,6 +64,12 @@ from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
+    from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
 
 logger = init_logger(__name__)
 
@@ -180,10 +189,38 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
+def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
+    """Return local ``ShardingCoords`` for ``tp``, ``dp``, ``ep``, and ``moe_tp``."""
+    from vllm_torchtpu.weight_sync.weight_installer import resolve_sharding_coords
+
+    pc = worker.parallel_config
+    tp_size = int(get_tensor_model_parallel_world_size())
+    tp_rank = int(get_tensor_model_parallel_rank())
+    dp_size = int(worker._dp_size)
+    dp_rank = int(worker._dp_rank)
+    ep_group = None
+    if pc.enable_expert_parallel:
+        ep_group = get_ep_group()
+        # Under EP, expert sharding reads DP group position rather than the
+        # data_parallel_index label, which Ray slices may permute.
+        dp_group = get_dp_group()
+        dp_size = int(dp_group.world_size)
+        dp_rank = int(dp_group.rank_in_group)
+    return resolve_sharding_coords(
+        parallel_config=pc,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+        ep_group=ep_group,
+    )
+
+
 class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
     model_runner_cls: type[TPUModelRunner] = TPUModelRunner
+    weight_transfer_engine: "RaidenWeightTransferEngine | None" = None
 
     def __init__(
         self,
@@ -199,8 +236,11 @@ class TPUWorker(WorkerBase):
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
 
-        from vllm_torchtpu import patch_registry
+        from vllm_torchtpu import model_features, patch_registry
 
+        # Before the worker patches: some install only for the features the
+        # served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
@@ -270,6 +310,9 @@ class TPUWorker(WorkerBase):
             logger.info(
                 "Profiling enabled. Traces will be saved to: %s", self.profile_dir
             )
+        self._dp_rank: int = 0
+        self._dp_size: int = 1
+        self.weight_transfer_engine = None
 
     def set_kv_cache_layout(
         self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
@@ -318,6 +361,8 @@ class TPUWorker(WorkerBase):
         # takes these at construction time.
         self.profile_rank = binding.rank
         self.profile_world_size = binding.world_size
+        self._dp_rank = int(binding.dp_rank)
+        self._dp_size = int(binding.dp_size)
         if dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
@@ -967,6 +1012,27 @@ class TPUWorker(WorkerBase):
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
         _release_free_host_heap()
+        weight_transfer_config = self.vllm_config.weight_transfer_config
+        if weight_transfer_config is not None:
+            from vllm.distributed.weight_transfer import WeightTransferEngineFactory
+
+            from vllm_torchtpu.platforms.tpu_platform import (
+                _register_tpu_weight_transfer_engines,
+            )
+
+            # Spawned worker processes do not re-run check_and_update_config(),
+            # so ensure TPU engines are registered in this process's factory.
+            _register_tpu_weight_transfer_engines()
+            wt_device = self.devices[0] if self.devices else torch.device("tpu")
+            engine = WeightTransferEngineFactory.create_engine(
+                weight_transfer_config,
+                self.vllm_config,
+                wt_device,
+                self.model_runner.get_model(),
+            )
+            self.weight_transfer_engine = self._ensure_raiden_weight_transfer_engine(
+                engine, shutdown_on_error=True
+            )
         # Switch to the serving thread count right after weight loading so
         # profile_run(), initialize_kv_cache(), and capture_model() all trace
         # under the runtime GLOBAL_STATE guard.
@@ -1062,19 +1128,139 @@ class TPUWorker(WorkerBase):
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
 
-    def sync_weights(
-        self,
-        updated_weights,
-        mappings: dict[str, tuple[str, tuple[str]]],
-        transpose_keys: dict[str, tuple[int]],
-        reshard_fn=None,
-    ) -> None:
-        return self.model_runner._sync_weights(
-            updated_weights=updated_weights,
-            mappings=mappings,
-            transpose_keys=transpose_keys,
-            reshard_fn=reshard_fn,
+    def get_weight_mapping_manifest(self, *, expert_axis_grouped: bool = True) -> str:
+        """Return the serialized ``weight_mapping`` JSON manifest for this model."""
+        from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest
+
+        return generate_manifest(
+            self.get_model(),
+            parallel_config=self.parallel_config,
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+            expert_axis_grouped=expert_axis_grouped,
         )
+
+    def apply_converted_weights(
+        self,
+        weights_path: str,
+        manifest_json: str | None = None,
+    ) -> None:
+        """Local test/debug RPC: load converted safetensors and install in place.
+
+        Guards against active megakernels and delegates manifest validation,
+        rank slicing, in-place copy, and per-parameter TPU synchronization to
+        :func:`vllm_torchtpu.weight_sync.weight_installer.install_converted_weights`.
+        """
+        from vllm_torchtpu.megakernel.adapter import guard_weight_update
+        from vllm_torchtpu.weight_sync.weight_installer import (
+            install_converted_weights,
+        )
+
+        guard_weight_update(self.model_runner)
+        manifest_str = (
+            manifest_json
+            if manifest_json is not None
+            else self.get_weight_mapping_manifest()
+        )
+        install_converted_weights(
+            self.get_model(),
+            weights_path,
+            manifest_str,
+            _resolve_sharding_coords(self),
+        )
+
+    # ------------------------------------------------------------------
+    # Upstream vLLM WeightTransferEngine lifecycle hooks
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ensure_raiden_weight_transfer_engine(
+        engine: Any, *, shutdown_on_error: bool = False
+    ) -> "RaidenWeightTransferEngine":
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            RaidenWeightTransferEngine,
+        )
+
+        if not isinstance(engine, RaidenWeightTransferEngine):
+            if shutdown_on_error:
+                engine.shutdown()
+            raise NotImplementedError(
+                f"Unsupported TPU weight transfer engine "
+                f"{type(engine).__name__!r}; only RaidenWeightTransferEngine "
+                "is supported on TPU."
+            )
+        return engine
+
+    def _require_weight_transfer_engine(self) -> "RaidenWeightTransferEngine":
+        engine = self.weight_transfer_engine
+        if engine is None:
+            raise RuntimeError(
+                "Weight transfer not configured. "
+                "Please set weight_transfer_config to enable weight transfer."
+            )
+        return self._ensure_raiden_weight_transfer_engine(engine)
+
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        """Initialize the configured ``WeightTransferEngine`` on this worker."""
+        from vllm_torchtpu.megakernel.adapter import guard_weight_update
+
+        engine = self._require_weight_transfer_engine()
+        guard_weight_update(self.model_runner)
+        engine.set_sharding_coords(_resolve_sharding_coords(self))
+        typed_init_info = engine.parse_init_info(init_info or {})
+        engine.init_transfer_engine(typed_init_info)
+
+    def shutdown_weight_transfer_engine(self) -> None:
+        """Release weight-transfer resources without stopping inference."""
+        if self.weight_transfer_engine is None:
+            return
+        engine = self._require_weight_transfer_engine()
+        if engine.weight_update_active:
+            raise RuntimeError(
+                "Cannot release a trainer connection during an active weight update; "
+                "call finish_weight_update first."
+            )
+        engine.shutdown()
+
+    def has_incomplete_weight_update(self) -> bool:
+        """Whether an in-place weight update session is active or failed."""
+        if self.weight_transfer_engine is None:
+            return False
+        return self._require_weight_transfer_engine().has_incomplete_weight_update
+
+    def start_weight_update(self) -> None:
+        """Open a weight update session on the configured transfer engine."""
+        self._require_weight_transfer_engine().start_weight_update()
+
+    def update_weights(
+        self, update_info: dict[str, Any] | list[dict[str, Any]]
+    ) -> None:
+        """Receive and commit one weight update chunk on the transfer engine."""
+        engine = self._require_weight_transfer_engine()
+        if isinstance(update_info, list):
+            pc = self.vllm_config.parallel_config
+            local_update_info = update_info[
+                pc.data_parallel_index * pc.world_size + self.rank
+            ]
+        else:
+            local_update_info = update_info
+        engine.update_weights(local_update_info)
+
+    def finish_weight_update(self) -> None:
+        """Close the active weight update session on the transfer engine."""
+        self._require_weight_transfer_engine().finish_weight_update()
+
+    def get_weight_transfer_metadata(self) -> dict[str, Any]:
+        """Return backend rendezvous metadata (e.g. Raiden ``WorkUnitMetadata``)."""
+        return self._require_weight_transfer_engine().metadata_dict()
+
+    def get_weight_transfer_metrics(self) -> dict[str, Any]:
+        """Return transfer metrics from the configured transfer engine."""
+        return self._require_weight_transfer_engine().metrics()
+
+    def get_weight_transfer_checksums(self) -> dict[str, float | int]:
+        """Return post-H2D verification checksums from the transfer engine."""
+        return self._require_weight_transfer_engine().last_checksums
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
@@ -1086,7 +1272,15 @@ class TPUWorker(WorkerBase):
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
 
     def shutdown(self) -> None:
-        # None until init_device builds it.
-        if self.model_runner is not None:
-            self.model_runner.close_routed_experts()
-        super().shutdown()
+        engine = self.weight_transfer_engine
+        self.weight_transfer_engine = None
+        try:
+            if engine is not None:
+                engine.shutdown()
+        finally:
+            try:
+                # None until init_device builds it.
+                if self.model_runner is not None:
+                    self.model_runner.close_routed_experts()
+            finally:
+                super().shutdown()

@@ -102,6 +102,12 @@ Pass `--roofline-targets <file>` and `--config-name <config>` in perf check mode
 to print each measured cell as a percentage of its target. `--baseline` is then
 optional, so one run can check the baseline, check speed targets, or do both.
 Speed checks stay advisory (`exit 0`) until a ratio flag is passed.
+`run_eval_flow.sh` runs the roofline check as a separate advisory
+`check_regression.py` call with `--roofline-targets
+baselines/perf/<chip>/roofline_targets.json` and `--config-name <config>`
+whenever that chip's targets file exists, writing its report to
+`$RESULTS_DIR/roofline_check.md`, and skips it under `--skip-perf-check` or in
+runs without `bench_serve`.
 
 - The measured value is the cell's `output_throughput` divided by the physical
   chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit
