@@ -115,3 +115,17 @@ def test_supported():
     assert not sar.supported(8, tr + 1, 4096, jnp.bfloat16)
     assert not sar.supported(8, tr, 1000, jnp.bfloat16)
     assert not sar.supported(1, tr, 4096, jnp.bfloat16)
+
+
+def test_chip_routes_cross_each_chip_once():
+    # Ranks 2k and 2k + 1 on chip k (tpu7x 2x2x1): every rank receives each
+    # other rank's chunk exactly once, directly or forwarded by its sibling.
+    chips = (0, 0, 1, 1, 2, 2, 3, 3)
+    sib, cps, scps = sar.chip_routes(chips)
+    assert sib == (1, 0, 3, 2, 5, 4, 7, 6)
+    assert cps[0] == (2, 4, 6) and cps[1] == (3, 5, 7)
+    for r in range(len(chips)):
+        got = sorted([sib[r], *cps[r], *scps[r]])
+        assert got == [s for s in range(len(chips)) if s != r]
+    assert sar.chip_routes((0, 1, 2, 3)) is None
+    assert sar.chip_routes((0, 0, 0, 1)) is None

@@ -156,6 +156,16 @@ def _build_op(mesh: Any, axis_name: str, max_bytes: int) -> Any:
     return op
 
 
+def _mesh_chips(mesh: Any, axis_name: str) -> tuple[int, ...] | None:
+    """The chip of each rank of a 1-D mesh, if the devices report it."""
+    from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
+
+    devices = list(mesh.devices.flat)
+    if len(devices) != int(mesh.shape[axis_name]):
+        return None
+    return kernel.device_chips(devices)
+
+
 def _build_norm_linear_op(
     mesh: Any,
     axis_name: str,
@@ -183,6 +193,7 @@ def _build_norm_linear_op(
         eps=eps,
         out_parts=parts and gated,
         x_parts=parts and not gated,
+        chips=_mesh_chips(mesh, axis_name),
     )
 
     def body(*args):

@@ -126,10 +126,92 @@ def start(me, x_ref, scratch, *, n, w):
     return own, scatter
 
 
-def finish(me, out_ref, scratch, started, *, n, w):
+def device_chips(devices) -> tuple[int, ...] | None:
+    """The chip of each of `devices` (an index per distinct `coords`), or
+    None when a device does not report its coordinates."""
+    coords = [getattr(d, "coords", None) for d in devices]
+    if None in coords:
+        return None
+    index: dict[tuple[int, ...], int] = {}
+    return tuple(index.setdefault(tuple(c), len(index)) for c in coords)
+
+
+@functools.cache
+def chip_routes(chips: tuple[int, ...]):
+    """For ranks on chips of two TensorCores each (`chips[r]`, rank r's chip),
+    per rank: its sibling (the chip's other rank), its counterparts (the
+    rank of its core index on each other chip) and its sibling's
+    counterparts; None for any other layout."""
+    by_chip: dict[int, list[int]] = {}
+    for r, c in enumerate(chips):
+        by_chip.setdefault(c, []).append(r)
+    groups = list(by_chip.values())
+    if len(groups) < 2 or any(len(g) != 2 for g in groups):
+        return None
+    sib = [g[1 - g.index(r)] for r in range(len(chips)) for g in groups if r in g]
+    core = [by_chip[chips[r]].index(r) for r in range(len(chips))]
+    cps = [tuple(g[core[r]] for g in groups if r not in g) for r in range(len(chips))]
+    return tuple(sib), tuple(cps), tuple(cps[sib[r]] for r in range(len(chips)))
+
+
+def _pick(me, table):
+    """table[me] for a static table, on the scalar unit."""
+    v = table[0]
+    for r in range(1, len(table)):
+        v = jnp.where(me == r, table[r], v)
+    return v
+
+
+def _gather_by_chip(me, red, out_ref, scratch, routes, *, w):
+    """The gather with each chunk crossing to each other chip once: to the
+    rank of this rank's core index there, which forwards it to its sibling
+    (half the inter-chip bytes of a copy to every rank). Every receive slot
+    still gets one copy. Returns the sends."""
+    _, _, _, _, ag_send, ag_recv, loc = scratch
+    sib, cps, scps = routes
+    sb = _pick(me, sib)
+    cp = [_pick(me, [c[j] for c in cps]) for j in range(len(cps[0]))]
+    scp = [_pick(me, [c[j] for c in scps]) for j in range(len(scps[0]))]
+    own_ag = pltpu.make_async_copy(red, _cols(out_ref, me, w), loc.at[1])
+    own_ag.start()
+    sends = []
+    for t in [sb, *cp]:
+        copy = pltpu.make_async_remote_copy(
+            red,
+            _cols(out_ref, me, w),
+            ag_send.at[1 + len(sends)],
+            ag_recv.at[me],
+            device_id=(t,),
+            device_id_type=_MESH,
+        )
+        copy.start()
+        sends.append(copy)
+    for o in cp:
+        dst = _cols(out_ref, o, w)
+        pltpu.make_async_copy(dst, dst, ag_recv.at[o]).wait_recv()
+        copy = pltpu.make_async_remote_copy(
+            dst,
+            dst,
+            ag_send.at[1 + len(sends)],
+            ag_recv.at[o],
+            device_id=(sb,),
+            device_id_type=_MESH,
+        )
+        copy.start()
+        sends.append(copy)
+    own_ag.wait()
+    for o in [sb, *scp]:
+        dst = _cols(out_ref, o, w)
+        pltpu.make_async_copy(dst, dst, ag_recv.at[o]).wait_recv()
+    return sends
+
+
+def finish(me, out_ref, scratch, started, *, n, w, chips=None):
     """Reduce this rank's chunk and gather every chunk into out_ref (HBM or
-    VMEM) on every rank; returns once out_ref holds the sum. Returns the
-    sends, which must be waited before the kernel exits."""
+    VMEM) on every rank; returns once out_ref holds the sum. Given `chips`
+    (each rank's chip) with two ranks per chip, the gather goes by chip
+    (`_gather_by_chip`). Returns the sends, which must be waited before the
+    kernel exits."""
     recv, red, _, rs_recv, ag_send, ag_recv, loc = scratch
     own, scatter = started
     acc = None
@@ -148,6 +230,9 @@ def finish(me, out_ref, scratch, started, *, n, w):
         acc = v if acc is None else acc + v
     red[...] = acc.astype(red.dtype)
 
+    routes = None if chips is None else chip_routes(chips)
+    if routes is not None:
+        return (*scatter, *_gather_by_chip(me, red, out_ref, scratch, routes, w=w))
     own_ag = pltpu.make_async_copy(red, _cols(out_ref, me, w), loc.at[1])
     own_ag.start()
     gather = []

@@ -238,9 +238,11 @@ def test_mlp_output_in_parts_matches_the_whole_output(m):
         scale(nqkv),
     ]
 
-    def chain(parts):
+    def chain(parts, chips=None):
         def body(x, res, nw2, rank, w1, s1, w2, s2, wx, sx, nw1, wq, sq):
-            fused = functools.partial(arf.all_reduce_norm_linear, n=n, eps=EPS)
+            fused = functools.partial(
+                arf.all_reduce_norm_linear, n=n, eps=EPS, chips=chips
+            )
             out, res = fused(
                 x, res, nw2, rank, w1, s1, w2, s2, wx, sx, out_parts=parts
             )
@@ -250,5 +252,37 @@ def test_mlp_output_in_parts_matches_the_whole_output(m):
 
     want_out, want_res = _run(mesh, chain(False), args)
     out, res = _run(mesh, chain(True), args)
+    np.testing.assert_array_equal(res, want_res)
+    np.testing.assert_array_equal(out, want_out)
+    # Gathered by chip (two TensorCores per chip on tpu7x), and with the
+    # second all-reduce and the qkv linear in the MLP call (`tail`): the
+    # same bits.
+    chips = sar.device_chips(list(mesh.devices.flat))
+    if chips is None or sar.chip_routes(chips) is None:
+        pytest.skip("needs two devices per chip")
+    out, res = _run(mesh, chain(True, chips), args)
+    np.testing.assert_array_equal(res, want_res)
+    np.testing.assert_array_equal(out, want_out)
+
+    def tail_call(x, res, nw2, rank, w1, s1, w2, s2, wx, sx, nw1, wq, sq):
+        return arf.all_reduce_norm_linear(
+            x,
+            res,
+            nw2,
+            rank,
+            w1,
+            s1,
+            w2,
+            s2,
+            wx,
+            sx,
+            n=n,
+            eps=EPS,
+            out_parts=True,
+            tail=(nw1, wq, sq),
+            chips=chips,
+        )
+
+    out, res = _run(mesh, tail_call, args)
     np.testing.assert_array_equal(res, want_res)
     np.testing.assert_array_equal(out, want_out)

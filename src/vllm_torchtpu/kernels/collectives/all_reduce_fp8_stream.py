@@ -461,6 +461,7 @@ def _kernel(
     rows3,
     tiles3,
     scoped,
+    chips,
 ):
     gated = tiles2 > 0
     tail = tiles3 > 0
@@ -655,7 +656,7 @@ def _kernel(
             else:
                 start_prefix()
                 started_ar = sar.start(me, x_hbm, ar, n=n, w=w)
-        sends.extend(sar.finish(me, total_v, ar, started_ar, n=n, w=w))
+        sends.extend(sar.finish(me, total_v, ar, started_ar, n=n, w=w, chips=chips))
         small[0].wait()
         small[1].wait()
         _add_norm_quant(total_v, res_v, nw_v, xq_v, xs_v, eps)
@@ -761,7 +762,9 @@ def _kernel(
         while started < tiles:
             weight_copy(started).start()
             started += 1
-        sends.extend(sar.finish(ids["me"], total_v, ar, (_Local(), []), n=n, w=w))
+        sends.extend(
+            sar.finish(ids["me"], total_v, ar, (_Local(), []), n=n, w=w, chips=chips)
+        )
         tail_small[0].wait()
         _add_norm_quant(total_v, res_v, nw3_v, xq_v, xs_v, eps)
         res_copy = pltpu.make_async_copy(res_v, res_out_hbm, io_sem.at[4])
@@ -822,6 +825,7 @@ def _build(
     out_parts=False,
     x_parts=False,
     n3=None,
+    chips=None,
 ):
     rows1, tiles1, rows2, tiles2, prefix, vmem = _plan(
         m, h, n1, n2, max_prefix, kx, n, out_parts, n3
@@ -867,6 +871,7 @@ def _build(
             rows3=rows3,
             tiles3=0 if n3 is None else h // rows3,
             scoped=None if n3 is None else _scoped(m, h, n1, n3, slots1),
+            chips=chips,
         ),
         out_shape=(
             pltpu.MemorySpace.HBM((m, nout), BF16)
@@ -911,6 +916,7 @@ def all_reduce_norm_linear(
     out_parts=False,
     x_parts=False,
     tail=None,
+    chips=None,
 ):
     """Per-rank body (inside shard_map over the n ranks of the all-reduce):
     with t the sum over the ranks of x or, given the front weight wx [kx, h],
@@ -930,7 +936,10 @@ def all_reduce_norm_linear(
     finishes that all-reduce itself and returns (linear3(rms_norm(r + u)),
     r + u), with r the residual above, u the all-reduced MLP output and
     linear3 the per-channel FP8 matmul by w3: the next layer's first call,
-    whose weight streams once the down weight has."""
+    whose weight streams once the down weight has.
+
+    chips[r] is the chip of rank r (mesh index), if known: with two ranks
+    per chip, the all-reduces gather by chip (`sar.finish`)."""
     if x_parts and wx is not None:
         raise ValueError("x_parts takes no front weight")
     if not _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail):
@@ -980,6 +989,7 @@ def all_reduce_norm_linear(
         out_parts,
         x_parts,
         n3,
+        chips,
     )
     out, res = call(
         rank.reshape((1,)).astype(jnp.int32),
