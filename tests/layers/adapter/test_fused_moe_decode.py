@@ -165,7 +165,7 @@ def test_admission_declines_a_layer_with_copy_slots(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "path", ["scores", "v3", "adaptive", "v2", "collectives", "none"]
+    "path", ["scores", "v3", "adaptive", "v2", "tp_decode", "collectives", "none"]
 )
 def test_admission_declines_a_layer_another_path_serves(monkeypatch, path):
     """One MoE decision per layer: apply_monolithic serves these layers by
@@ -174,7 +174,7 @@ def test_admission_declines_a_layer_another_path_serves(monkeypatch, path):
     path returns only this rank's routed partial."""
     import vllm.distributed
 
-    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3, moe_tp_decode
     from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
 
     monkeypatch.setattr(
@@ -192,6 +192,9 @@ def test_admission_declines_a_layer_another_path_serves(monkeypatch, path):
         qm._use_adaptive_fused_moe = True
     elif path == "v2":
         setattr(qm, FUSED_MOE_EP_OP_ATTR, object())
+    elif path == "tp_decode":
+        # The TP decode MoE kernel armed on this layer (moe_tp_decode.arm).
+        setattr(qm, moe_tp_decode._OP_ATTR, object())
     elif path == "collectives":
         _setenv(monkeypatch, "TPU_MOE_FP8_ALL_GATHER", "1")
     admitted = bridge._admit(runner, 2)
