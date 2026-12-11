@@ -182,7 +182,6 @@ class _BlockedPrefillConfig:
 
 def kernel(
     # Prefetch
-    seq_lens_ref,  # [max_num_seqs]
     page_indices_ref,  # [max_num_seqs * pages_per_seq]
     cu_q_lens_ref,  # [max_num_seqs + 1]
     start_end_seq_idx_ref,  # [3] (start_seq, end_seq, chunk_token_start)
@@ -229,7 +228,7 @@ def kernel(
         kv_sublane_groups = None
         kv_head_dim_groups = None
 
-    max_num_seqs = seq_lens_ref.shape[0]
+    max_num_seqs = cu_q_lens_ref.shape[0] - 1
     num_page_indices = page_indices_ref.shape[0]
 
     pages_per_seq = num_page_indices // max_num_seqs
@@ -276,11 +275,12 @@ def kernel(
         kv_spec = pl.BlockSpec(
             (
                 pl.BoundedSlice(seq_batch_size),
+                bkv_p,
                 kv_sublane_groups,
                 kv_packing,
-                bkv_sz,
+                page_size,
             ),
-            lambda p_id: (seq_tile(p_id), 0, 0, bkv_block(p_id)),
+            lambda p_id: (seq_tile(p_id), bkv_block(p_id), 0, 0, 0),
             pipeline_mode=pl.Buffered(buffer_count=buffer_cnt, use_lookahead=True),
         )
     else:
@@ -359,41 +359,57 @@ def kernel(
     # ------------------------------------------------------------------------
     # SEQ_ALONG_LANE block access.
     #
-    # The VMEM block is u8[seq_batch, kv_sublane_groups, kv_packing, bkv_sz]:
-    # packed group g holds key dims [4g, 4g + 4) of every token, one byte per
-    # dim, and group `kv_head_dim_groups` holds the UE8M0 scale in byte 0.
-    # Viewed as u32, row `g * nt + j` (nt = bkv_sz // 128) is group g of lane
-    # tile j, so a sublane-strided load of rows `j, j + nt, ...` yields the
-    # [head_dim // 4, 128] words of lane tile j. Bitcasting those words to FP8
-    # gives [head_dim, 128] with key dim 4g + i taken from byte i -- exactly the
-    # MXU-native packed layout -- so no relayout is needed on the key path.
+    # The VMEM block is u8[seq_batch, bkv_p, kv_sublane_groups, kv_packing,
+    # page_size]: each page keeps its own HBM layout, so it lands with one
+    # contiguous DMA. Packed group g holds key dims [4g, 4g + 4) of every token,
+    # one byte per dim, and group `kv_head_dim_groups` holds the UE8M0 scale in
+    # byte 0. Viewed as u32 per page, row `g * nt + j` (nt = page_size // 128)
+    # is group g of lane tile j within that page, so a sublane-strided load of
+    # rows `j, j + nt, ...` yields the [head_dim // 4, 128] words of lane tile
+    # j. Bitcasting those words to FP8 gives [head_dim, 128] with key dim
+    # 4g + i taken from byte i -- exactly the MXU-native packed layout -- so no
+    # relayout is needed on the key path.
     # ------------------------------------------------------------------------
     num_lane_tiles_bkv = bkv_sz // 128
+    num_lane_tiles_page = page_size // 128
 
     def seq_along_lane_block_rows(bkv_vmem):
+        assert kv_sublane_groups is not None
         return bkv_vmem.bitcast(jnp.uint32).reshape(
-            seq_batch_size, kv_sublane_groups * num_lane_tiles_bkv, 128
+            seq_batch_size, bkv_p, kv_sublane_groups * num_lane_tiles_page, 128
         )
 
-    def seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx):
-        """[head_dim, 128] FP8 keys of lane tile `lane_tile_idx`."""
+    def _sal_key_tile(rows, batch_idx, page, tile):
+        """[head_dim, 128] FP8 keys at `(page, tile)` of a SAL block."""
         words = rows[
             batch_idx,
-            pl.ds(lane_tile_idx, kv_head_dim_groups, stride=num_lane_tiles_bkv),
+            page,
+            pl.ds(tile, kv_head_dim_groups, stride=num_lane_tiles_page),
             :,
         ]
         return pltpu.bitcast(words, jnp.float8_e4m3fn)
 
-    def seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx):
-        """[1, 128] f32 dequantization scales of lane tile `lane_tile_idx`."""
-        row = kv_head_dim_groups * num_lane_tiles_bkv + lane_tile_idx
-        words = rows[batch_idx, pl.ds(row, 1), :]
+    def _sal_scale_tile(rows, batch_idx, page, tile):
+        """[1, 128] f32 dequantization scales at `(page, tile)` of a SAL block."""
+        assert kv_head_dim_groups is not None
+        row = kv_head_dim_groups * num_lane_tiles_page + tile
+        words = rows[batch_idx, page, pl.ds(row, 1), :]
         # UE8M0 holds a bare biased exponent, which is where f32 keeps its own:
         # moving byte 0 into the f32 exponent field yields 2^(e - 127) exactly
         # for every code the quantizer writes. The codes it never writes, 0 and
         # 0xFF, decode to 0 and +inf instead of e8m0's 2^-127 and NaN; selecting
         # those out is ~4% of SAL decode at batch 32.
         return pltpu.bitcast((words & 0xFF) << 23, jnp.float32)
+
+    def seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx):
+        """[head_dim, 128] FP8 keys of lane tile `lane_tile_idx`."""
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
+        return _sal_key_tile(rows, batch_idx, page, tile)
+
+    def seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx):
+        """[1, 128] f32 dequantization scales of lane tile `lane_tile_idx`."""
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
+        return _sal_scale_tile(rows, batch_idx, page, tile)
 
     def transpose_to_head_major(bq_rows, n_tok):
         """[n_tok*H, D] head-minor rows -> [H*n_tok, D] head-major rows."""
@@ -1295,7 +1311,6 @@ def streamindex_topk(
         prepared_indexer_weights,
         cache_kv,
         scores_init,
-        seq_lens,
         page_indices,
         cu_q_lens,
         start_seq_idx,
@@ -1345,7 +1360,6 @@ def streamindex_topk(
 
         chunk_start = 0 if chunk_token_start is None else chunk_token_start
         scalar_prefetches = (
-            seq_lens,
             page_indices,
             cu_q_lens,
             jnp.array([start_seq_idx, end_seq_idx, chunk_start], jnp.int32),
@@ -1512,7 +1526,6 @@ def streamindex_topk(
                 prepared_indexer_weights,
                 cache_kv,
                 scores,
-                seq_lens,
                 page_indices,
                 cu_q_lens,
                 pass_meta=pass_meta,
