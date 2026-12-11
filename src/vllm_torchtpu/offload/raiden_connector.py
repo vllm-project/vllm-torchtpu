@@ -79,6 +79,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.utils.math_utils import round_down
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import (
@@ -118,6 +119,10 @@ _LOAD_POLL_INTERVAL_S = 0.0001
 # How often a failing poll is logged at most: every failure falls back to the
 # worker echo, and the first one in each interval is logged with the count.
 _POLL_FAILURE_LOG_INTERVAL_S = 60.0
+# How long estimate_external_hit_tokens reuses a request's answer while the
+# request's block hashes and local hit stay the same. The prefix-aware waiting
+# sort asks for every request in its window on every step.
+_EXTERNAL_HIT_ESTIMATE_TTL_S = 0.25
 
 
 def _load_failed(finished_job: Any) -> bool:
@@ -126,6 +131,10 @@ def _load_failed(finished_job: Any) -> bool:
     through the worker echo; a failed store finishes as a successful one does
     (the manager has already unwound it)."""
     return finished_job.op == AdmissionOp.LOAD and not finished_job.success
+
+
+# A request with no recorded local hit (_tpu_local_hit_tokens).
+_UNRECORDED = object()
 
 
 def _local_hit_tokens(request: Request) -> int:
@@ -270,6 +279,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # build_connector_meta: vLLM takes load failures only from a step's
         # output (failed_recving).
         self._pending_failed_jobs: list[Any] = []
+        # request id -> (number of block hashes, local hit, time, host-tier
+        # tokens past the chunk-aligned local hit) of the last
+        # estimate_external_hit_tokens answer.
+        self._external_hit_estimates: dict[str, tuple[int, int, float, int]] = {}
         self._max_async_loads = options.max_async_loads
         self._host_tier_recency = options.host_tier_recency
 
@@ -783,6 +796,88 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             req_status.num_locally_computed_tokens = orig_local
             req_status.partial_tail_boundary = orig_boundary
 
+    def estimate_external_hit_tokens(
+        self, request: Request, num_local_tokens: int
+    ) -> int:
+        """Host-tier tokens past ``num_local_tokens`` that a lookup would load.
+
+        The pipeline chunk scheduler's ``_external_warmth`` asks it for its
+        waiting sort, its warmest-first promotion and its pending-work
+        estimate. Without an
+        answer, a request whose prefix is in the host tier but no longer in HBM
+        is ranked as a cold prompt and waits behind cheaper work while its
+        host-tier entries age towards eviction.
+
+        The probe changes nothing: lookups take no pin and refresh no recency,
+        no lookup event is emitted, and the lookup state the probe moves, and
+        the request's recorded local hit, are restored. Its partial-tail floor
+        is ``num_local_tokens``, not the hit recorded on an earlier step; a
+        negative ``num_local_tokens`` counts as 0, there and in the answer.
+        It answers 0 for a request that skips the prefix cache or has
+        less than a hash block past its local hit. An answer is reused for
+        ``_EXTERNAL_HIT_ESTIMATE_TTL_S`` while the request's block hashes and
+        local hit are unchanged (the local hit, not its chunk, because it is
+        the probe's floor), so a request whose load started within that time
+        keeps its last answer. Otherwise a request the connector does not
+        track, or one with a transfer in flight, answers 0.
+        """
+        if request.skip_reading_prefix_cache:
+            return 0
+        if not self.config.kv_group_configs:
+            return 0
+        tokens_per_chunk = self.config.kv_group_configs[0].tokens_per_chunk
+        if tokens_per_chunk <= 0:
+            return 0
+        local = max(0, int(num_local_tokens))
+        aligned_local = round_down(local, tokens_per_chunk)
+        if request.num_tokens - aligned_local < self.config.tokens_per_hash:
+            return 0
+        estimates = self._external_hit_estimates
+        req_id = request.request_id
+        num_hashes = len(request.block_hashes)
+        now = time.monotonic()
+        cached = estimates.get(req_id)
+        if (
+            cached is not None
+            and cached[0] == num_hashes
+            and cached[1] == local
+            and now - cached[2] < _EXTERNAL_HIT_ESTIMATE_TTL_S
+        ):
+            return max(0, aligned_local + cached[3] - local)
+        req_status = self._req_status.get(req_id)
+        if req_status is None or req_status.transfer_jobs:
+            return 0
+        req_status.update_offload_keys()
+        # The probe's partial-tail floor (_local_hit_tokens) is the local hit
+        # it is asked from, not a hit recorded on an earlier step: a higher
+        # one would hide a host-tier tail above this hit. The scheduler's
+        # divergent-hit resolution records its hit before it probes for the
+        # same reason. The recorded hit, or its absence, is restored after.
+        # The pipeline chunk scheduler sets the attribute; vLLM has none.
+        req: Any = req_status.req
+        recorded = getattr(req, "_tpu_local_hit_tokens", _UNRECORDED)
+        req._tpu_local_hit_tokens = local
+        try:
+            # Callers outside schedule()'s step region hold the manager for
+            # the probe; inside it the region already holds it.
+            if self._step_region is None:
+                with self._manager_locked():
+                    ext = self._quiet_lookup(req_status, aligned_local)
+            else:
+                ext = self._quiet_lookup(req_status, aligned_local)
+        finally:
+            if recorded is _UNRECORDED:
+                del req._tpu_local_hit_tokens
+            else:
+                req._tpu_local_hit_tokens = recorded
+        ext_tokens = ext if ext is not None and ext > 0 else 0
+        if len(estimates) > 2 * len(self._req_status) + 64:
+            # Drop the answers of requests the connector no longer tracks.
+            for stale in [r for r in estimates if r not in self._req_status]:
+                del estimates[stale]
+        estimates[req_id] = (num_hashes, local, now, ext_tokens)
+        return max(0, aligned_local + ext_tokens - local)
+
     def resolve_divergent_local_hit_tokens(
         self,
         request: Request,
@@ -893,6 +988,15 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         return self.connector_scheduler.resolve_divergent_local_hit_tokens(
             request, num_local, num_reconciled, block_size
         )
+
+    def estimate_external_hit_tokens(
+        self, request: Request, num_local_tokens: int
+    ) -> int:
+        """The scheduler side's host-tier hit estimate; 0 on a worker."""
+        scheduler = self.connector_scheduler
+        if not isinstance(scheduler, TPURaidenOffloadingScheduler):
+            return 0
+        return scheduler.estimate_external_hit_tokens(request, num_local_tokens)
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
