@@ -442,6 +442,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
+    TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_NORM_STACK: bool = False
@@ -3224,6 +3225,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # multiple of 8) the MKB call site takes; larger steps stay served.
     "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32")
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: "NAME=value;NAME=;..." applied (empty
+    # value unsets) only while the MKB ops are traced (mkb_backbone.trace_env),
+    # so the MKB steps can take other kernel options than the served ones
+    # (c32: c16 fused / indexer options for T <= MAX_TOKENS).
+    "TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV", ""
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE: restack the all-Pallas weight groups at
     # load (mkb_layout). 0: keep the served per-layer layout; each MKB call

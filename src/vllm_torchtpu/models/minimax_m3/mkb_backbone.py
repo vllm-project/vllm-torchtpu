@@ -32,7 +32,10 @@ in one canonical order, so each is first used there in every trace, whatever pat
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
+import os
 import time
 from typing import Any
 
@@ -108,9 +111,70 @@ def _annotated(names: tuple[str, ...], body, nout: int, list_names: tuple[str, .
     return ns["fn"]
 
 
+def trace_env() -> dict[str, str | None]:
+    """TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV ("NAME=value;NAME=;..."): environment the MKB ops are traced under
+    (an empty value unsets NAME). The served ops of the same step keep the process environment: e.g. c32 serves
+    T > MAX_TOKENS with its split-indexer / fused "ip" options while the MKB attention takes the c16 ones."""
+    out: dict[str, str | None] = {}
+    for item in envs.TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV.split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        name, sep, value = item.partition("=")
+        if not sep or not name.strip():
+            raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: bad item {item!r} (NAME=value)")
+        out[name.strip()] = value.strip() or None
+    return out
+
+
+@contextlib.contextmanager
+def env_scope(over: dict[str, str | None]):
+    """os.environ with `over` applied (None unsets), restored on exit; the envs module cache (if enabled) is
+    cleared on entry and exit so envs.* reads see the scope."""
+    if not over:
+        yield
+        return
+    saved = {k: os.environ.get(k) for k in over}
+
+    def clear():
+        cc = getattr(envs.__getattr__, "cache_clear", None)
+        if cc is not None:
+            cc()
+
+    try:
+        for k, v in over.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        clear()
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        clear()
+
+
+def _scoped(fn, over):
+    if not over:
+        return fn
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        with env_scope(over):
+            return fn(*args, **kwargs)
+
+    return wrapped
+
+
 def _jax_op(name: str, mesh, body, names, in_specs, out_specs, fake, list_names: tuple[str, ...] = ()):
     from torch_tpu._internal import pallas
 
+    over = trace_env()
+    body, fake = _scoped(body, over), _scoped(fake, over)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs, check_vma=False)
     nout = len(out_specs) if isinstance(out_specs, tuple) else 1
     fn = _annotated(tuple(names), sharded, nout, tuple(list_names))
