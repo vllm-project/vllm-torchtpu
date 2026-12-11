@@ -223,8 +223,10 @@ def replicated(monkeypatch):
     monkeypatch.setattr(sequence_parallel, "_ACTIVE", False)
 
 
-def _layer(copies=False):
-    return SimpleNamespace(_lowtok_has_copies=copies)
+def _layer(fused_op=None):
+    """A layer as the FP8 method's weight processing leaves it: the op
+    maybe_prebuild kept on it, if any."""
+    return SimpleNamespace(_lowtok_fused_op=fused_op)
 
 
 @pytest.fixture
@@ -417,26 +419,25 @@ def test_the_program_runs_the_kernel_only_where_its_vmem_plan_fits(monkeypatch, 
     )
 
 
-def test_serves_a_replicated_step_of_a_scores_layer(monkeypatch, replicated):
+def test_serves_a_replicated_step_of_a_layer_with_its_op(monkeypatch, replicated):
     monkeypatch.setattr(op, "_ARMED", True)
-    assert op.serves(_layer(), object(), is_sequence_parallel=True) is True
+    assert op.serves(_layer(object()), is_sequence_parallel=True) is True
 
 
 @pytest.mark.parametrize(
-    "armed,scores_op,copies,sp,active",
+    "armed,fused_op,sp,active",
     [
-        (False, object(), False, True, False),
-        (True, None, False, True, False),
-        (True, object(), True, True, False),
-        (True, object(), False, False, False),
-        (True, object(), False, True, True),
+        (False, object(), True, False),
+        (True, None, True, False),
+        (True, object(), False, False),
+        (True, object(), True, True),
     ],
-    ids=["unarmed", "no_scores_entry", "copy_slots", "not_sp_layer", "sliced_step"],
+    ids=["unarmed", "no_op_on_the_layer", "not_sp_layer", "sliced_step"],
 )
-def test_does_not_serve(monkeypatch, armed, scores_op, copies, sp, active):
+def test_does_not_serve(monkeypatch, armed, fused_op, sp, active):
     monkeypatch.setattr(op, "_ARMED", armed)
     monkeypatch.setattr(sequence_parallel, "_ACTIVE", active)
-    assert op.serves(_layer(copies), scores_op, is_sequence_parallel=sp) is False
+    assert op.serves(_layer(fused_op), is_sequence_parallel=sp) is False
 
 
 def test_retain_is_the_identity_when_unarmed(monkeypatch):
@@ -459,9 +460,11 @@ def test_retain_reads_the_rank_buffer_in_the_warmup(monkeypatch):
     torch.testing.assert_close(op.retain(out), out, rtol=0, atol=0)
 
 
-def _served_layer():
-    """A MoE layer with distinct weight, scale and experts_start tensors."""
+def _served_layer(fused_op):
+    """A MoE layer with distinct weight, scale and experts_start tensors, and
+    the op maybe_prebuild kept on it."""
     return SimpleNamespace(
+        _lowtok_fused_op=fused_op,
         moe_config=SimpleNamespace(experts_per_token=TOPK),
         w13_weight=torch.zeros(2, 8, 4),
         w2_weight=torch.zeros(2, 2, 8),
@@ -473,26 +476,27 @@ def _served_layer():
 
 @pytest.fixture
 def recorded_op(monkeypatch):
-    """The op apply() builds, replaced by one that returns its operands, and a
-    rank buffer."""
-    build = Mock(name="_build_op", return_value=lambda *operands: operands)
-    monkeypatch.setattr(op, "_build_op", build)
+    """The op on the layer, one that returns its operands; a rank buffer; and
+    _build_op replaced by one that fails the test: apply() builds nothing."""
+    monkeypatch.setattr(
+        op, "_build_op", Mock(name="_build_op", side_effect=AssertionError)
+    )
     rank = torch.tensor([2, 1], dtype=torch.int32)
     monkeypatch.setattr(op, "_RANK", rank)
-    return build, rank
+    return (lambda *operands: operands), rank
 
 
 @pytest.mark.parametrize("skip_padded", [True, False], ids=["skip_padded", "keep"])
 def test_apply_masks_padded_rows_and_passes_the_programs_operand_order(
     monkeypatch, recorded_op, skip_padded
 ):
-    """apply() calls the op for the layer's top-k with program()'s operands:
-    this engine's rows; the router logits, with each padded row at -inf under
-    TPU_MOE_SKIP_PADDED_TOKENS (this engine's own mask, no DP gather);
-    w13, w2, their scales; experts_start as [1]; the rank buffer."""
+    """apply() calls the op maybe_prebuild kept on the layer with program()'s
+    operands: this engine's rows; the router logits, with each padded row at
+    -inf under TPU_MOE_SKIP_PADDED_TOKENS (this engine's own mask, no DP
+    gather); w13, w2, their scales; experts_start as [1]; the rank buffer."""
     _set_env(monkeypatch, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded)
-    build, rank = recorded_op
-    layer = _served_layer()
+    fused_op, rank = recorded_op
+    layer = _served_layer(fused_op)
     x = torch.randn(4, 8)
     logits = torch.randn(4, 16)
     with token_padding.use_padding_state(
@@ -501,7 +505,6 @@ def test_apply_masks_padded_rows_and_passes_the_programs_operand_order(
         # Rows 0..2 are this step's tokens, row 3 is padding.
         token_padding.mark_padding(3, 4)
         operands = op.apply(layer, x, logits)
-    build.assert_called_once_with(TOPK)
     got_x, got_logits, w13, w2, s13, s2, start, got_rank = operands
     assert got_x is x
     assert w13 is layer.w13_weight
@@ -555,7 +558,7 @@ def test_v3_entry_hands_a_served_step_to_the_fused_op(monkeypatch, v3_method):
     logits = torch.randn(4, 16, dtype=torch.bfloat16)
     out = call(x, logits)
     torch.testing.assert_close(out, fused, rtol=0, atol=0)
-    serves.assert_called_once_with(layer, method._moe_lowtok_scores_op, True)
+    serves.assert_called_once_with(layer, True)
     apply.assert_called_once_with(layer, x, logits)
     ep.dispatch_router_logits.assert_not_called()
     ep.combine.assert_not_called()
@@ -576,10 +579,25 @@ def test_v3_entry_keeps_vllms_dispatch_otherwise(monkeypatch, v3_method):
     method.apply_monolithic_external_dispatch.assert_called_once()
 
 
-def _moe_layer(use_ep=True, topk=TOPK, copies=False):
-    """A MoE layer as the scores entry's prebuild leaves it."""
+def _moe_layer(
+    use_ep=True,
+    topk=TOPK,
+    copies=False,
+    *,
+    experts=64,
+    hidden=4096,
+    inter=1024,
+    global_experts=512,
+):
+    """A MoE layer as the scores entry's prebuild and the FP8 method leave it
+    (the Qwen3.5-397B EP8 sizes by default; only the weights' shapes are
+    read)."""
     return SimpleNamespace(
         _lowtok_has_copies=copies,
+        _lowtok_fused_op=None,
+        w13_weight=SimpleNamespace(shape=(experts, hidden, 2 * inter)),
+        w2_weight=SimpleNamespace(shape=(experts, inter, hidden)),
+        global_num_experts=global_experts,
         moe_config=SimpleNamespace(
             experts_per_token=topk,
             moe_parallel_config=SimpleNamespace(use_ep=use_ep),
@@ -593,6 +611,8 @@ def prebuild(monkeypatch):
 
     def arm():
         monkeypatch.setattr(op, "_ARMED", True)
+        monkeypatch.setattr(op, "_DP", 4)
+        monkeypatch.setattr(op, "_TP", 2)
 
     record = Mock(name="prebuild", side_effect=arm)
     monkeypatch.setattr(op, "prebuild", record)
@@ -602,10 +622,13 @@ def prebuild(monkeypatch):
 def test_maybe_prebuild_arms_for_a_scores_layer_under_ep(fresh, prebuild):
     """A layer the scores entry serves without copy slots under EP (offered
     by the FP8 method when its decision is fused EP v3): the steps v3's
-    kernel leaves reach the op, so it is armed and built."""
-    op.maybe_prebuild(_moe_layer(), object())
+    kernel leaves reach the op, so it is armed, and the op is built and kept
+    on the layer."""
+    layer = _moe_layer()
+    op.maybe_prebuild(layer, object())
     prebuild.assert_called_once_with()
     fresh.assert_called_once_with(TOPK)
+    assert layer._lowtok_fused_op is fresh.return_value
 
 
 def test_maybe_prebuild_builds_each_top_k_while_armed(fresh, prebuild):
@@ -620,9 +643,39 @@ def test_maybe_prebuild_builds_each_top_k_while_armed(fresh, prebuild):
 def test_maybe_prebuild_builds_nothing_on_an_unarmed_layout(monkeypatch, fresh):
     prebuild = Mock(name="prebuild")
     monkeypatch.setattr(op, "prebuild", prebuild)
-    op.maybe_prebuild(_moe_layer(), object())
+    layer = _moe_layer()
+    op.maybe_prebuild(layer, object())
     prebuild.assert_called_once_with()
     fresh.assert_not_called()
+    assert layer._lowtok_fused_op is None
+
+
+@pytest.mark.parametrize(
+    "sizes,reason",
+    [
+        (dict(hidden=384), "hidden 384"),
+        (dict(inter=640), "intermediate width 640"),
+        (dict(experts=96, global_experts=768), "do not divide 128"),
+        (dict(global_experts=520), "router logits over 520"),
+    ],
+    ids=["hidden", "intermediate", "experts_cross_a_lane_block", "logits"],
+)
+def test_maybe_prebuild_keeps_the_op_off_a_layer_the_kernel_cannot_run(
+    monkeypatch, fresh, prebuild, sizes, reason
+):
+    """Armed, a layer whose sizes the fused kernel refuses
+    (fused_collectives.unsupported_reason, the kernel's own checks) gets no
+    op, so its steps keep the XLA collectives instead of raising in the
+    trace; that is logged once with the kernel's reason."""
+    logger = Mock(name="logger")
+    monkeypatch.setattr(op, "logger", logger)
+    layer = _moe_layer(**sizes)
+    op.maybe_prebuild(layer, object())
+    prebuild.assert_called_once_with()
+    fresh.assert_not_called()
+    assert layer._lowtok_fused_op is None
+    logger.warning_once.assert_called_once()
+    assert reason in logger.warning_once.call_args.args[1]
 
 
 @pytest.mark.parametrize(
@@ -717,6 +770,8 @@ def test_fp8_moe_weight_processing_offers_a_v3_layer_to_the_op(monkeypatch):
     method.process_weights_after_loading(layer)
     assert calls == ["fused EP v3 prebuild", ("fused op", layer, scores_op)]
     assert method._moe_lowtok_scores_op is scores_op
+    # Set before the offer; maybe_prebuild (recorded here) would replace it.
+    assert layer._lowtok_fused_op is None
     assert method._tpu_fused_ep_eligible is True
 
 
@@ -740,3 +795,4 @@ def test_fp8_moe_weight_processing_keeps_a_layer_v3_refused_from_the_op(monkeypa
     method.process_weights_after_loading(layer)
     assert calls == ["fused EP v3 prebuild"]
     assert method._tpu_fused_ep_eligible is False
+    assert layer._lowtok_fused_op is None

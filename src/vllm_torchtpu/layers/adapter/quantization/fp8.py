@@ -1148,7 +1148,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
             # After v3's prebuild, from the layer's one MoE decision: the fused
             # few-token op serves only steps of a layer fused EP v3 serves
-            # (_apply_owning_dispatch_v3).
+            # (_apply_owning_dispatch_v3), and maybe_prebuild keeps the op on
+            # each layer it can run.
+            layer._lowtok_fused_op = None
             if self.served_before_fused_decode(layer) is MoePath.FUSED_EP_V3:
                 moe_lowtok_fused_op.maybe_prebuild(layer, self._moe_lowtok_scores_op)
         else:
@@ -1340,9 +1342,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
         ep = get_ep_group()
         sequence_parallel_flag = layer.moe_config.is_sequence_parallel
-        if moe_lowtok_fused_op.serves(
-            layer, self._moe_lowtok_scores_op, sequence_parallel_flag
-        ):
+        if moe_lowtok_fused_op.serves(layer, sequence_parallel_flag):
             out = moe_lowtok_fused_op.apply(layer, x, router_logits)
             out = small_all_reduce_op.retain(out)
             return retain_fused_ep_graph_inputs(out)

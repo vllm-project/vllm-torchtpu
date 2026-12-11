@@ -79,8 +79,10 @@ _STATICS: moe_lowtok_scores.OpStatics | None = None
 
 
 def maybe_prebuild(layer, scores_op) -> None:
-    """:func:`prebuild` for a MoE layer whose steps can reach the op, then the
-    op for the layer's top-k once armed; nothing for any other layer.
+    """:func:`prebuild` for a MoE layer whose steps can reach the op, then,
+    once armed, the op for the layer's top-k on ``layer._lowtok_fused_op``
+    when the fused kernel can run the layer's sizes; nothing for any other
+    layer.
 
     The op's only caller is the FP8 method's fused EP v3 entry
     (``_apply_owning_dispatch_v3``), so the FP8 method calls this only for a
@@ -88,7 +90,7 @@ def maybe_prebuild(layer, scores_op) -> None:
     (``served_before_fused_decode``), after v3's prebuild. There the op serves
     the steps v3's kernel does not take when the few-token kernel's scores
     entry (``scores_op``, from ``moe_lowtok_scores.prebuild``) serves the
-    layer without copy slots under expert parallelism (:func:`serves`).
+    layer without copy slots under expert parallelism.
     Elsewhere nothing can call the op, so nothing is checked, allocated,
     built or logged for it.
     """
@@ -99,10 +101,26 @@ def maybe_prebuild(layer, scores_op) -> None:
     ):
         return
     prebuild()
-    if _ARMED:
-        # Every top-k the forward can ask for is built here, outside the
-        # traced region (a drafter's layer can differ from the target's).
-        _build_op(int(layer.moe_config.experts_per_token))
+    if not _ARMED:
+        return
+    reason = fused_collectives.unsupported_reason(
+        hidden=int(layer.w13_weight.shape[1]),
+        inter=int(layer.w2_weight.shape[1]),
+        n_experts=int(layer.w13_weight.shape[0]),
+        n_logits=int(layer.global_num_experts),
+        dp=_DP,
+        tp=_TP,
+    )
+    if reason is not None:
+        logger.warning_once(
+            "moe_lowtok fused collectives not used for a MoE layer: %s; its "
+            "steps keep the XLA collectives",
+            reason,
+        )
+        return
+    # Built here, outside the traced region, for each layer's own top-k (a
+    # drafter's layer can differ from the target's); apply() calls it.
+    layer._lowtok_fused_op = _build_op(int(layer.moe_config.experts_per_token))
 
 
 def prebuild() -> None:
@@ -304,15 +322,14 @@ def _build_op(topk: int) -> torch.library.CustomOpDef:
     return op
 
 
-def serves(layer, scores_op, is_sequence_parallel: bool) -> bool:
-    """Whether this layer's step takes the fused op: the op is armed, the layer
-    is served by the plain scores entry (no copy slots), and the step's rows
-    are replicated over TP. ``moe_lowtok_scores.prebuild`` sets
-    ``_lowtok_has_copies`` on every layer it returns a scores op for."""
+def serves(layer, is_sequence_parallel: bool) -> bool:
+    """Whether this layer's step takes the fused op: the op is armed,
+    :func:`maybe_prebuild` kept an op on the layer, and the step's rows are
+    replicated over TP. The FP8 method sets ``_lowtok_fused_op`` on every
+    layer of its fused EP v3 path."""
     return (
         _ARMED
-        and scores_op is not None
-        and not layer._lowtok_has_copies
+        and layer._lowtok_fused_op is not None
         and sequence_parallel.rows_are_replicated(is_sequence_parallel)
     )
 
@@ -339,8 +356,7 @@ def apply(layer, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
             logits = torch.where(
                 is_padding[:, None], torch.full_like(logits, float("-inf")), logits
             )
-    op = _build_op(int(layer.moe_config.experts_per_token))
-    return op(
+    return layer._lowtok_fused_op(
         x,
         logits,
         layer.w13_weight,

@@ -149,6 +149,7 @@ def _layer(sequence_parallel_flag):
         w2_weight_scale_inv=torch.ones(2, 1, 1, 8),
         _experts_start=torch.zeros((), dtype=torch.int32),
         _lowtok_has_copies=False,
+        _lowtok_fused_op=None,
         moe_config=SimpleNamespace(
             is_sequence_parallel=sequence_parallel_flag, experts_per_token=2
         ),
@@ -367,15 +368,16 @@ def test_dp4_tp2_warmup_hands_over_across_the_fused_few_token_branch(
     from vllm_torchtpu.compilation import shape_variants
     from vllm_torchtpu.layers.adapter import moe_lowtok_fused_op
 
-    method, _, step = dp4_tp2_leg
+    method, layer, step = dp4_tp2_leg
     for name, value in (
         ("_ARMED", True),
         ("_RANK", torch.tensor([2, 1], dtype=torch.int32)),
         ("_DP", 4),
         ("_TP", 2),
-        ("_build_op", lambda topk: _read_every_operand),
     ):
         monkeypatch.setattr(moe_lowtok_fused_op, name, value)
+    # The op maybe_prebuild keeps on the layer, which the forward calls.
+    layer._lowtok_fused_op = _read_every_operand
     method._moe_lowtok_scores_op = _read_every_operand
     graphs = []
 
