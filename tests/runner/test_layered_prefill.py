@@ -229,3 +229,182 @@ def test_first_stage_sends_completed_prefill_in_wire_order_before_decode():
         assert layered.execute(runner, output) is None
     assert not layered.activations
     handoff.begin_step.assert_not_called()
+
+
+@requires_layered_scheduler
+def test_empty_transfer_and_empty_decode_completion():
+    layered = LayeredPrefill(Decoder(0, 3), 2, eager=True)
+    stage0 = plan(1)  # total_num_scheduled_tokens == 0
+    stage1 = plan(1, a=2)
+    decode = plan(None)  # empty decode
+    completion = plan(None, a=2)
+    output = replace(
+        completion,
+        layered_prefill_outputs=[stage0, stage1],
+        layered_decode_output=decode,
+        layered_completion_output=completion,
+    )
+    prefill_batch, decode_batch = Mock(), Mock()
+    prefill_batch.req_ids = ["a"]
+    handoff = Mock()
+    runner = SimpleNamespace(
+        _prefill_batch=prefill_batch,
+        input_batch=decode_batch,
+        _pp_is_first=True,
+        _pp_handoff=handoff,
+        num_tokens_paddings=[4],
+        execute_model_state=None,
+        requests={"a": "a"},
+    )
+
+    def execute(step, *, joint_sampling):
+        assert not joint_sampling
+        if step is stage0:
+            runner.execute_model_state = ExecuteModelState(
+                scheduler_output=step,
+                logits_list=[torch.tensor([9])],
+                pooler_output_list=[],
+                num_reqs_list=[1],
+                spec_decode_metadata_list=[None],
+                distributed_sampling_modes=[None],
+                mamba_state_indices_list=[None],
+                mamba_boundary_plans=[None],
+            )
+        else:
+            runner.execute_model_state = None
+
+    runner.execute_model = execute
+    with patch.object(parallel_state, "_PP", rank(0, 2)):
+        assert layered.execute(runner, output) is None
+    handoff.begin_step.assert_not_called()
+    handoff.start_forward.assert_not_called()
+    assert runner.execute_model_state.scheduler_output is completion
+
+
+@requires_layered_scheduler
+def test_cached_prefill_prep_invalidates_on_group_zero_and_chunk2():
+    layered = LayeredPrefill(Decoder(0, 6), 3, eager=True)
+    # Chunk 1 of req "a" has num_computed_tokens=0; chunk 2 has num_computed_tokens=512
+    req_a = SimpleNamespace(num_computed_tokens=0)
+    runner = SimpleNamespace(requests={"a": req_a})
+    stage_c1 = plan(0, a=512)
+    sig1 = layered._prefill_sig(runner, stage_c1)
+    req_a.num_computed_tokens = 512
+    stage_c2 = plan(0, a=512)
+    sig2 = layered._prefill_sig(runner, stage_c2)
+    assert sig1 != sig2
+
+
+@requires_layered_scheduler
+def test_cached_prefill_prep_hits_on_group_one_after_new_req_at_group_zero():
+    import contextlib
+    import sys
+
+    layered = LayeredPrefill(Decoder(0, 6), 3, eager=True)
+    new_req = SimpleNamespace(req_id="a", num_computed_tokens=0)
+    stage0 = replace(plan(0, a=4), scheduled_new_reqs=[new_req])
+    stage1 = plan(1, a=4)
+    decode = plan(None, d=1)
+    completion = plan(None, a=4)
+
+    class _Runner:
+        def __init__(self):
+            self._prefill_batch = Mock()
+            self._prefill_batch.req_ids = []
+            self.input_batch = Mock()
+            self._pp_is_first = True
+            self._pp_is_last = True
+            self._pp_handoff = None
+            self.num_tokens_paddings = [4]
+            self.execute_model_state = None
+            self.requests = {}
+            self.supports_mm_inputs = False
+            self.num_prompt_logprobs = {}
+            self.is_pooling_model = False
+            self.model_adapter = None
+            self._routed_experts = None
+            self._adaptive_verification = None
+            self.speculative_config = None
+            self.phase_based_profiler = None
+            self._pcp_enabled = False
+            self._layered_capture_prep = False
+            self._layered_captured_prep = None
+            self.vllm_config = SimpleNamespace()
+            self.mesh = None
+            self._kv_cache_bundle = None
+            self._stage_timing = SimpleNamespace(
+                stage=lambda name: contextlib.nullcontext()
+            )
+            self.calls = []
+
+        def _apply_layered_housekeeping(self, step):
+            pass
+
+        def _token_padding_update(self, n):
+            pass
+
+        def _dp_num_tokens_across_dp(self, n):
+            return None
+
+        def execute_model(self, step, *, joint_sampling=False):
+            self.calls.append(step.layer_group_idx)
+            if step is stage0:
+                self.requests["a"] = SimpleNamespace(num_computed_tokens=0)
+                if self._layered_capture_prep:
+                    self._layered_captured_prep = {
+                        "req_ids": ("a",),
+                        "input_ids": torch.tensor([1, 2, 3, 4]),
+                        "position_ids": torch.tensor([0, 1, 2, 3]),
+                        "attn_metadata": {},
+                        "logits_indices": torch.tensor([3]),
+                        "layout_plan": None,
+                        "attn_ctx": None,
+                        "num_tokens_padded": 4,
+                        "num_reqs": 1,
+                    }
+                layered.save(
+                    IntermediateTensors(
+                        {
+                            "hidden_states": torch.ones((4, 2)),
+                            "residual": torch.zeros((4, 2)),
+                        }
+                    ),
+                    ("a",),
+                    {"a": 4},
+                )
+            self.execute_model_state = None
+
+    runner = _Runner()
+    lp_mod = sys.modules[LayeredPrefill.__module__]
+    with (
+        patch.object(parallel_state, "_PP", rank(0, 1)),
+        patch.object(
+            lp_mod, "set_forward_context", lambda *a, **kw: contextlib.nullcontext()
+        ),
+        patch.object(
+            lp_mod,
+            "set_vllm_model_wrapper_context",
+            lambda *a, **kw: contextlib.nullcontext(),
+        ),
+    ):
+        layered.execute(
+            runner,
+            replace(
+                completion,
+                layered_prefill_outputs=[stage0],
+                layered_decode_output=decode,
+                layered_completion_output=completion,
+            ),
+        )
+        assert runner.calls == [0, None]
+        assert layered._prefill_cache is not None
+        layered.execute(
+            runner,
+            replace(
+                completion,
+                layered_prefill_outputs=[stage1],
+                layered_decode_output=decode,
+                layered_completion_output=completion,
+            ),
+        )
+        assert runner.calls == [0, None, None]

@@ -595,11 +595,14 @@ def _make_kv_connector_output(
 MIN_NUM_SEQS = 8
 
 
-def _step_has_min_tokens_or_rep_pen(runner: Any) -> bool:
+def _step_has_min_tokens_or_rep_pen(
+    runner: Any, input_batch: Any | None = None
+) -> bool:
     """True when any active request needs full logits for min_tokens or penalties."""
+    batch = runner.input_batch if input_batch is None else input_batch
     return runner._min_tokens.any_in(
-        runner.input_batch.req_id_to_index
-    ) or runner._repetition_penalty.active(runner.input_batch)
+        batch.req_id_to_index
+    ) or runner._repetition_penalty.active(batch)
 
 
 def _compute_num_reqs_in_chunk(
@@ -870,6 +873,9 @@ class TPUModelRunner(GPUModelRunner):
         # instead of sampling; stages after the first take them as input.
         self.layered_prefill = None
         self._prefill_batch = None
+        self._layered_capture_prep = False
+        self._layered_captured_prep: dict[str, Any] | None = None
+        self._layered_joint_batches: tuple[Any, ...] | None = None
         self._pp_is_first, self._pp_is_last = pp_rank_flags(vllm_config.parallel_config)
         self._mtp_prefill_only = self._prefill_only_mtp(
             vllm_config.parallel_config, self._pcp_enabled, self._mtp_enabled
@@ -3126,6 +3132,34 @@ class TPUModelRunner(GPUModelRunner):
         # pyrefly: ignore[missing-attribute]
         input_batch._tpu_spec_room_guard = True
 
+    def _apply_layered_housekeeping(self, scheduler_output: "SchedulerOutput") -> None:
+        invalidated_req_ids = scheduler_output.finished_req_ids | (
+            scheduler_output.preempted_req_ids or set()
+        )
+        for req_id in invalidated_req_ids:
+            req_state = self.requests.pop(req_id, None)
+            self._on_request_state_removed(req_id, req_state)
+            self.num_prompt_logprobs.pop(req_id, None)
+            self._mamba_state_pos.pop(req_id, None)
+            slot = self._mamba_slot_by_req_id.pop(req_id, None)
+            if slot is not None:
+                self._free_mamba_slots.append(slot)
+            self.input_batch.remove_request(req_id)
+        if invalidated_req_ids:
+            self._mamba_offset_seeded.difference_update(invalidated_req_ids)
+            if self._bounded_replay is not None:
+                self._bounded_replay.discard(invalidated_req_ids)
+            self.late_interaction_runner.on_requests_finished(
+                scheduler_output.finished_req_ids
+            )
+            self._min_tokens.discard(scheduler_output.finished_req_ids)
+        copies = scheduler_output.kv_cache_block_copies
+        if copies:
+            if self.is_unified_pool_used():
+                self._apply_kv_cache_block_copies(copies)
+            elif self._dense_kv_copy_supported():
+                self._apply_dense_kv_cache_block_copies(copies)
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Any:
         # A resumed request was reported in preempted_req_ids in an earlier
         # step (vLLM schedules no waiting request in a step that preempts), so
@@ -4803,12 +4837,20 @@ class TPUModelRunner(GPUModelRunner):
         is_draft_model = self._is_async_drafter
         # A shared sampling pass needs a common logits representation even
         # when only one of its two batches requests grammar or logprobs.
-        top_tokens = not joint_sampling and self._greedy_top_tokens_this_step()
-        can_use_distributed = (
-            not joint_sampling
-            and not top_tokens
-            and self._distributed_sampling_step_eligible()
-        )
+        joint_batches = self._layered_joint_batches if joint_sampling else None
+        if joint_batches is not None:
+            top_tokens = self._greedy_top_tokens_this_step_for_batches(joint_batches)
+            can_use_distributed = (
+                not top_tokens
+                and self._distributed_sampling_step_eligible_for_batches(joint_batches)
+            )
+        else:
+            top_tokens = not joint_sampling and self._greedy_top_tokens_this_step()
+            can_use_distributed = (
+                not joint_sampling
+                and not top_tokens
+                and self._distributed_sampling_step_eligible()
+            )
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
         ] = []
@@ -5010,6 +5052,26 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 if layered is not None:
                     assert input_ids is not None
+                    if (
+                        self._layered_capture_prep
+                        and target_num_chunks == 1
+                        and not self.supports_mm_inputs
+                        and not self.num_prompt_logprobs
+                        and not self.is_pooling_model
+                    ):
+                        self._layered_captured_prep = {
+                            "req_ids": tuple(
+                                self.input_batch.req_ids[start_index:end_index]
+                            ),
+                            "input_ids": input_ids,
+                            "position_ids": self.position_ids,
+                            "attn_metadata": attn_metadata,
+                            "logits_indices": logits_indices,
+                            "layout_plan": self._last_sequence_layout_plan,
+                            "attn_ctx": self._attn_metadata_builder_ctx,
+                            "num_tokens_padded": num_tokens_padded,
+                            "num_reqs": num_reqs,
+                        }
                     hidden_states = layered.execute_group(
                         scheduler_output,
                         self.input_batch.req_ids[start_index:end_index],
@@ -6807,7 +6869,7 @@ class TPUModelRunner(GPUModelRunner):
                     "index table across intervening decode steps."
                 )
             self.layered_prefill = LayeredPrefill(
-                model, groups, self.model_config.enforce_eager
+                model, groups, self.model_config.enforce_eager, self.vllm_config
             )
         if self.model_adapter is not None:
             self.model_adapter.bind_model(model)
@@ -7234,7 +7296,8 @@ class TPUModelRunner(GPUModelRunner):
         profile_prefix: int | None = None,
         through_handoff: bool = False,
         profile_decode_query_lens: Sequence[int] | None = None,
-    ) -> float | None:
+        layered_group: tuple[str, int, IntermediateTensors | None] | None = None,
+    ) -> float | IntermediateTensors | None:
         """Run the forward at one bucket shape.
 
         With ``profile_prefix`` the batch is one prefill request of
@@ -7470,7 +7533,9 @@ class TPUModelRunner(GPUModelRunner):
             )
         self._record_input_staging_fence()
         intermediate_tensors = None
-        if through_handoff:
+        if layered_group is not None:
+            intermediate_tensors = layered_group[2]
+        elif through_handoff:
             assert self._pp_handoff is not None and not profiling
             intermediate_tensors = self._pp_handoff.start_forward(num_tokens)
             self._pp_take_topk_indices(intermediate_tensors, num_tokens)
@@ -7510,6 +7575,17 @@ class TPUModelRunner(GPUModelRunner):
                     inputs.append(self._pp_topk_buffer)
                 synchronize_tensors(inputs)
             started = time.perf_counter()
+            if layered_group is not None:
+                assert self.layered_prefill is not None
+                _, grp_idx, prev_interm = layered_group
+                out = self.layered_prefill.forward_group(
+                    grp_idx, input_ids, position_ids, prev_interm
+                )
+                if isinstance(out, IntermediateTensors):
+                    synchronize_tensors(list(out.tensors.values()))
+                    return out
+                synchronize_tensors([out])
+                return None
             out, _ = self.forward_model(
                 input_ids=input_ids,
                 positions=position_ids,
@@ -8788,6 +8864,9 @@ class TPUModelRunner(GPUModelRunner):
         with self.maybe_setup_dummy_loras(self.lora_config):
             with self._precompile_timed("model backbone"):
                 self._precompile_backbone()
+            if self.layered_prefill is not None:
+                with self._precompile_timed("layered prefill"):
+                    self.layered_prefill.precompile(self)
 
             self._precompile_sampling_subgraphs()
             self._precompile_pooler_subgraphs()
@@ -10270,7 +10349,10 @@ class TPUModelRunner(GPUModelRunner):
         if getattr(self.scheduler_config, "num_layer_groups", 1) > 1:
             # Prefill revisits the same requests across groups. A separate
             # batch keeps decode rows, prompt IDs and page tables persistent.
-            self._prefill_batch = self._new_input_batch()
+            self._prefill_batch = self._new_input_batch(
+                self.input_batch.logitsprocs,
+                self.input_batch.logitsprocs_need_output_token_ids,
+            )
             install_kernel_block_tables(
                 self._prefill_batch.block_table, kernel_block_sizes
             )
@@ -10565,19 +10647,63 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         return self.model.compute_logits(hidden_states)
 
-    def _distributed_sampling_step_eligible(self) -> bool:
-        return (
-            self._distributed_sampling_owner is not None
-            and distributed_sampling.step_eligible(self.input_batch, self.requests)
-            and not _step_has_min_tokens_or_rep_pen(self)
+    def _distributed_sampling_step_eligible_for_batches(
+        self, batches: Sequence[Any]
+    ) -> bool:
+        return self._distributed_sampling_owner is not None and all(
+            distributed_sampling.step_eligible(batch, self.requests)
+            and not _step_has_min_tokens_or_rep_pen(self, batch)
             and not (
                 self._thinking_budget
                 and any(
                     req_id in self._thinking_budget.requests
-                    for req_id in self.input_batch.req_id_to_index
+                    for req_id in batch.req_id_to_index
                 )
             )
+            for batch in batches
         )
+
+    def _distributed_sampling_step_eligible(self) -> bool:
+        return self._distributed_sampling_step_eligible_for_batches((self.input_batch,))
+
+    def _logits_for_step_chunk(
+        self,
+        scheduler_output: "SchedulerOutput",
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+        start_index: int,
+        num_reqs: int,
+        layout_plan: Any,
+        top_tokens: bool,
+        can_use_distributed: bool,
+        *,
+        batch: Any | None = None,
+    ) -> tuple[torch.Tensor, distributed_sampling_ops.DistributedSamplingMode | None]:
+        active_batch = self.input_batch if batch is None else batch
+        end_index = start_index + num_reqs
+        chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = None
+        if can_use_distributed:
+            chunk_dist_mode = distributed_sampling.select_chunk_mode(
+                active_batch, start_index, end_index, self.vocab_size
+            )
+        sample_hidden_states = self._maybe_select_logits_hidden_states(
+            hidden_states, layout_plan, logits_indices
+        )
+        if sample_hidden_states is None:
+            hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
+            if top_tokens:
+                logits = self.compute_selected_top_tokens(hidden_states, logits_indices)
+            elif chunk_dist_mode is not None:
+                logits = self.select_sample_hidden_states(hidden_states, logits_indices)
+            else:
+                logits = self._logits_at_dp_vocab_rows(hidden_states, logits_indices)
+        elif top_tokens:
+            logits = self.compute_top_tokens_from_hidden_states(sample_hidden_states)
+        elif chunk_dist_mode is not None:
+            logits = sample_hidden_states
+        else:
+            logits = self.compute_logits_from_hidden_states(sample_hidden_states)
+        return logits, chunk_dist_mode
 
     @tpu_compile
     def select_sample_hidden_states(
@@ -10687,14 +10813,17 @@ class TPUModelRunner(GPUModelRunner):
         )
         return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
 
+    def _greedy_top_tokens_this_step_for_batches(self, batches: Sequence[Any]) -> bool:
+        return self._greedy_head_owner is not None and all(
+            greedy_top_tokens.step_eligible(batch, self.requests)
+            and not _step_has_min_tokens_or_rep_pen(self, batch)
+            for batch in batches
+        )
+
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full
         # logits before picking a token.
-        return (
-            self._greedy_head_owner is not None
-            and greedy_top_tokens.step_eligible(self.input_batch, self.requests)
-            and not _step_has_min_tokens_or_rep_pen(self)
-        )
+        return self._greedy_top_tokens_this_step_for_batches((self.input_batch,))
 
     @helper_compile("compute_selected_top_tokens")
     def compute_selected_top_tokens(
