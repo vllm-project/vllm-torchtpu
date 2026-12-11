@@ -141,6 +141,13 @@ def _no_guards() -> dict[str, Any]:
     return {"guard_filter_fn": fn or (lambda guards: [False for _ in guards])}
 
 
+def _partial_rotary_factor(text: Any) -> float:
+    rope_params = getattr(text, "rope_parameters", None)
+    if isinstance(rope_params, dict) and "partial_rotary_factor" in rope_params:
+        return rope_params["partial_rotary_factor"]
+    return text.partial_rotary_factor
+
+
 def _upload_i32(values: Any, device: Any) -> torch.Tensor:
     """Create an int32 device tensor via host upload (no queued device op)."""
     return torch.from_numpy(np.asarray(values, dtype=np.int32)).to(device)
@@ -1955,7 +1962,7 @@ class W0:
         self.owners = w0_tables.owner_tables(attns)
         text = runner.model_config.hf_text_config
         self.kv_scales, self.rope_rows = w0_tables.qsa_constants(
-            attns, int(attns[0].head_dim * text.partial_rotary_factor)
+            attns, int(attns[0].head_dim * _partial_rotary_factor(text))
         )
         self.fill_export = program.fill_export
         self.forward_ops = tuple(

@@ -2765,3 +2765,15 @@ def test_binding_normalizes_qsa_layer_types():
         "full_attention",
     )
     assert binding.qsa_layers == (1, 2, 3)
+
+
+def test_partial_rotary_factor_reads_rope_parameters():
+    """Qwen4ExpTextConfig stores partial_rotary_factor inside rope_parameters."""
+    cfg_dict = SimpleNamespace(rope_parameters={"partial_rotary_factor": 0.25})
+    assert w0_step._partial_rotary_factor(cfg_dict) == 0.25
+    cfg_attr = SimpleNamespace(partial_rotary_factor=0.5)
+    assert w0_step._partial_rotary_factor(cfg_attr) == 0.5
+    cfg_both = SimpleNamespace(
+        rope_parameters={"partial_rotary_factor": 0.25}, partial_rotary_factor=0.5
+    )
+    assert w0_step._partial_rotary_factor(cfg_both) == 0.25
