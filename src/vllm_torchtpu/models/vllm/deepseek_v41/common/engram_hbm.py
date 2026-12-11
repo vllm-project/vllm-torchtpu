@@ -222,6 +222,11 @@ def make_lookup(
             & (ids >= vocab_start[me])
             & (ids < vocab_end[me])
         )
+        merged = num_tokens <= MERGED_EXCHANGE_MAX_TOKENS
+        if not merged:
+            # Head-major [source rank, heads, T]: the gathered rows reshape to
+            # the exchange's operand for free, with no 3-head tile padding.
+            ids, valid = jnp.swapaxes(ids, 1, 2), jnp.swapaxes(valid, 1, 2)
         # Ids with no row here (padding tokens, dead n-grams) read distinct
         # rows, dropped below by their invalid scale: lockstep pads decode
         # ranks to a prefill chunk's bucket, and gathering one row for all of
@@ -229,21 +234,19 @@ def make_lookup(
         # 24,576 rows).
         distinct = jnp.arange(ids.size, dtype=jnp.int32).reshape(ids.shape) % rows
         row = jnp.where(valid, ids - vocab_start[me], distinct).reshape(-1)
-        raw = jnp.take(table, row, axis=0, mode="clip").reshape(
-            node_size, num_tokens, part_cols, dim
-        )
-        scale = jnp.take(scales, row, axis=0, mode="clip").reshape(
-            node_size, num_tokens, part_cols, blocks
-        )
+        raw = jnp.take(table, row, axis=0, mode="clip").reshape(*ids.shape, dim)
+        scale = jnp.take(scales, row, axis=0, mode="clip").reshape(*ids.shape, blocks)
         scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
 
         def exchange(x):
-            # [source rank, T, heads, ...] -> [T, source rank * heads, ...]:
-            # the head shard order of the host exchange.
+            # [source rank, T, heads, ...] (or head-major [source rank, heads,
+            # T, ...]) -> [T, source rank * heads, ...]: the head shard order
+            # of the host exchange.
             x = jax.lax.all_to_all(x, _AXIS, 0, 0, tiled=True, axis_index_groups=groups)
-            return jnp.transpose(x, (1, 0, 2, 3)).reshape(num_tokens, cols, -1)
+            order = (1, 0, 2, 3) if merged else (2, 0, 1, 3)
+            return jnp.transpose(x, order).reshape(num_tokens, cols, -1)
 
-        if num_tokens <= MERGED_EXCHANGE_MAX_TOKENS:
+        if merged:
             # Latency-bound: one all-to-all of rows with their scales appended
             # instead of two.
             rows_with_scales = exchange(jnp.concatenate([raw, scale], axis=-1))
