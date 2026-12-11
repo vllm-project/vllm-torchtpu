@@ -860,8 +860,9 @@ class TpuPlatform(Platform):
         )
         _register_tpu_kv_connectors()
         if vllm_config.kv_transfer_config is not None:
-            # Before the model loads: a Raiden connector setting the worker
-            # would ignore fails here, not when the worker is built. The
+            # Before the model loads: a connector option set on a connector
+            # that does not read it, or a Raiden connector setting the worker
+            # would ignore, fails here, not when the connector is built. The
             # check loads neither the connector nor the model runner.
             check_raiden_connector_options(vllm_config)
         # Apply before VllmConfig is pickled so EngineCore and all workers see

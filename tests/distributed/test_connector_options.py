@@ -82,3 +82,26 @@ def test_a_stand_in_integer_option_must_be_a_non_negative_integer(
 def test_zero_and_positive_integers_are_read(stand_in_connector):
     assert read_options(stand_in_connector, {"stand_in_count": 0}).stand_in_count == 0
     assert read_options(stand_in_connector, {"stand_in_count": 7}).stand_in_count == 7
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_a_connector_refuses_every_option_but_its_own(stand_in_connector, value):
+    """refuse_other_options, which the platform's start-up check runs on every
+    connector of the config: a connector refuses another connector's option,
+    whatever its value, and one that reads no option (None) refuses them all.
+    Settings that are no connector's option belong to their own readers."""
+    refuse = connector_options.refuse_other_options
+    with pytest.raises(
+        ValueError,
+        match=r"^TPUConnector's kv_connector_extra_config sets \['async_register'\]: "
+        "options of TPURaidenConnector, which TPUConnector does not read$",
+    ):
+        refuse("TPUConnector", None, {"async_register": value, "cpu_bytes_to_use": 8})
+    with pytest.raises(ValueError, match="options of StandInConnector"):
+        refuse("TPUConnector", None, {"stand_in_flag": value})
+    with pytest.raises(ValueError, match="options of TPURaidenConnector"):
+        refuse("StandInConnector", stand_in_connector, {"async_complete": value})
+    refuse("StandInConnector", stand_in_connector, {"stand_in_flag": value})
+    refuse("TPURaidenConnector", RaidenTransferOptions, {"async_complete": value})
+    refuse("TPUConnector", None, None)
+    refuse("TPUConnector", None, {"cpu_bytes_to_use": 8, "use_raiden_connector": True})

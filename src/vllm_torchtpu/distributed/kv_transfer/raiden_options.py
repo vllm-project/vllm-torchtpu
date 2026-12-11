@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The Raiden transfer connector's start-up check of its options, and the
-transport and admission helpers it shares with the connector.
+"""The start-up check of the KV connector options (the Raiden transfer
+connector's, and an option set on a connector that does not read it), and the
+transport and admission helpers it shares with the Raiden connector.
 
 ``TpuPlatform.check_and_update_config`` runs ``check_raiden_connector_options``
 in every process that builds an engine's config, the API server of
@@ -30,8 +31,10 @@ from typing import TYPE_CHECKING, Any
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_names import MULTI_CONNECTORS
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
+    CONNECTOR_OPTIONS,
     RaidenTransferOptions,
     read_options,
+    refuse_other_options,
 )
 
 if TYPE_CHECKING:
@@ -118,35 +121,47 @@ def _use_raiden_connector(vllm_config: VllmConfig) -> bool:
     return tpu_envs.TPU_USE_RAIDEN_CONNECTOR
 
 
-def _raiden_worker_configs(vllm_config: VllmConfig) -> list[VllmConfig]:
-    """The engine configs this engine builds a ``TPURaidenConnectorWorker``
-    from: its own if its connector runs one, else each MultiConnector child's
-    that does. Connectors are told apart by the name the config gives, which
-    is how vLLM's factory looks up a registered connector, so no connector
-    module is imported: ``TPURaidenConnector`` always runs the worker,
-    ``TPUConnector`` when its Raiden backend is on, and a name in
-    ``MULTI_CONNECTORS`` lists children. A child's config is its entry with
-    the engine's ``engine_id``, as MultiConnector builds it.
+def _connector_configs(vllm_config: VllmConfig) -> list[VllmConfig]:
+    """The engine config of each connector this engine builds: its own, and
+    under a name in ``MULTI_CONNECTORS``, each child's, depth first in the
+    order of ``connectors``. A child's config is its entry with the engine's
+    ``engine_id``, as MultiConnector builds it. Empty without a connector.
     """
     transfer = vllm_config.kv_transfer_config
     if transfer is None or not transfer.kv_connector:
         return []
-    name = transfer.kv_connector
-    if name in MULTI_CONNECTORS:
-        configs = []
+    configs = [vllm_config]
+    if transfer.kv_connector in MULTI_CONNECTORS:
         for entry in transfer.kv_connector_extra_config.get("connectors", []):
             child = copy.copy(vllm_config)
             # The engine's own config class (vLLM's KVTransferConfig).
             child.kv_transfer_config = type(transfer)(
                 **entry, engine_id=transfer.engine_id
             )
-            configs.extend(_raiden_worker_configs(child))
-        return configs
-    if name == RAIDEN_CONNECTOR or (
+            configs.extend(_connector_configs(child))
+    return configs
+
+
+def _runs_raiden_worker(vllm_config: VllmConfig) -> bool:
+    """Whether the connector of ``vllm_config`` (one of ``_connector_configs``)
+    runs ``TPURaidenConnectorWorker``. Connectors are told apart by the name
+    the config gives, which is how vLLM's factory looks up a registered
+    connector, so no connector module is imported: ``TPURaidenConnector``
+    always runs the worker, and ``TPUConnector`` when its Raiden backend is
+    on."""
+    transfer = vllm_config.kv_transfer_config
+    assert transfer is not None
+    name = transfer.kv_connector
+    return name == RAIDEN_CONNECTOR or (
         name == OPT_IN_RAIDEN_CONNECTOR and _use_raiden_connector(vllm_config)
-    ):
-        return [vllm_config]
-    return []
+    )
+
+
+def _raiden_worker_configs(vllm_config: VllmConfig) -> list[VllmConfig]:
+    """The engine configs this engine builds a ``TPURaidenConnectorWorker``
+    from: its own if its connector runs one, else each MultiConnector child's
+    that does (``_runs_raiden_worker``)."""
+    return [c for c in _connector_configs(vllm_config) if _runs_raiden_worker(c)]
 
 
 def _stage3_inline_registration_admission(vllm_config: VllmConfig) -> str | None:
@@ -165,11 +180,25 @@ def _stage3_inline_registration_admission(vllm_config: VllmConfig) -> str | None
 
 
 def check_raiden_connector_options(vllm_config: VllmConfig) -> None:
-    """Raise ValueError, before the model loads, for a setting the engine's
-    ``TPURaidenConnectorWorker`` would ignore: a removed environment variable
-    that is still set, or a connector option this engine cannot apply. Run
-    from ``TpuPlatform.check_and_update_config``; ``read_options`` also refuses
-    an option of the wrong type or of another connector here."""
+    """Raise ValueError, before the model loads, for a setting a connector
+    would ignore: an option set on a connector that does not read it (on
+    every connector of the config, MultiConnector children included), and,
+    for the engine's ``TPURaidenConnectorWorker``, a removed environment
+    variable that is still set or a connector option this engine cannot
+    apply. Run from ``TpuPlatform.check_and_update_config``; ``read_options``
+    also refuses an option of the wrong type here."""
+    for config in _connector_configs(vllm_config):
+        assert config.kv_transfer_config is not None
+        name = config.kv_transfer_config.kv_connector
+        assert name  # _connector_configs keeps the configs that name one.
+        # A connector reads its own options; a TPUConnector reads the Raiden
+        # connector's when it runs the Raiden worker, and none otherwise.
+        reads = (
+            RaidenTransferOptions
+            if _runs_raiden_worker(config)
+            else CONNECTOR_OPTIONS.get(name)
+        )
+        refuse_other_options(name, reads, _get_extra_config(config))
     configs = _raiden_worker_configs(vllm_config)
     if not configs:
         return

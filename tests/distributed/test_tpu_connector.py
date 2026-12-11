@@ -7052,8 +7052,10 @@ def test_glm_dcp_producer_publishes_whole_scheduler_blocks():
     )
     with (
         patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
+        # Scene only: the published blocks come from the DCP block
+        # normalization, which at PCP 1 does not depend on the admission's
+        # TP source.
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
-        # _uses_tp_stage3_source reads the admission in raiden_options.
         patch(f"{_RO}._use_raiden_glm_admission", return_value=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
@@ -8894,6 +8896,11 @@ _CONNECTOR_MODULES = {
     # vLLM's own, by its registry name.
     "MultiConnector": None,
 }
+# The refusal of a Raiden connector option on a TPUConnector that does not
+# run the Raiden worker.
+_NOT_READ_BY_TPU_CONNECTOR = (
+    "options of TPURaidenConnector, which TPUConnector does not read"
+)
 # A MultiConnector child that never runs the Raiden worker.
 _OFFLOAD_ENTRY = {
     "kv_connector": "TPURaidenOffloadingConnector",
@@ -9169,7 +9176,9 @@ class TestStage3ConnectorOptions:
         """A MultiConnector child is checked on the config MultiConnector
         builds it from; a TPUConnector only when it runs the Raiden worker.
         The parent is kv_both, so only the child's own kv_consumer role can
-        refuse the producer option."""
+        refuse the producer option. A TPUConnector that does not run the
+        worker reads no option, so the option is refused as the Raiden
+        connector's."""
         extra = {"async_register": True}
         if use_raiden is not None:
             extra["use_raiden_connector"] = use_raiden
@@ -9179,15 +9188,16 @@ class TestStage3ConnectorOptions:
             {"connectors": [_OFFLOAD_ENTRY, entry]},
             connector="TPUMultiConnector",
         )
-        with _raiden_engine_env(transport=transport):
-            if checked:
-                with pytest.raises(
-                    ValueError,
-                    match="applies to a KV producer, not to kv_role 'kv_consumer'",
-                ):
-                    check_raiden_connector_options(config)
-            else:
-                check_raiden_connector_options(config)
+        with (
+            _raiden_engine_env(transport=transport),
+            pytest.raises(
+                ValueError,
+                match="applies to a KV producer, not to kv_role 'kv_consumer'"
+                if checked
+                else _NOT_READ_BY_TPU_CONNECTOR,
+            ),
+        ):
+            check_raiden_connector_options(config)
 
     @pytest.mark.parametrize(
         ("env", "use_raiden", "checked"),
@@ -9221,14 +9231,85 @@ class TestStage3ConnectorOptions:
         )
         with _raiden_engine_env(transport="zmq"):
             assert len(_raiden_worker_configs(config)) == int(checked)
-            if checked:
-                with pytest.raises(
-                    ValueError,
-                    match="applies to a KV producer, not to kv_role 'kv_consumer'",
-                ):
-                    check_raiden_connector_options(config)
-            else:
+            with pytest.raises(
+                ValueError,
+                match="applies to a KV producer, not to kv_role 'kv_consumer'"
+                if checked
+                else _NOT_READ_BY_TPU_CONNECTOR,
+            ):
                 check_raiden_connector_options(config)
+
+    @pytest.mark.parametrize("value", [True, False])
+    @pytest.mark.parametrize(
+        "placement",
+        [
+            "offload_child",
+            "tpu_connector",
+            "tpu_connector_child",
+            "tpu_multi_connector_own",
+            "vllm_multi_connector_own",
+            "nested_offload_child",
+        ],
+    )
+    def test_an_option_is_refused_on_a_connector_that_does_not_read_it(
+        self, placement, value, monkeypatch
+    ):
+        """An option set on a connector that does not read it is refused at
+        start-up, whatever its value, as the docs promise: on the offloading
+        connector next to the Raiden connector, on a TPUConnector that does
+        not run the Raiden worker (alone or as a child), on a MultiConnector's
+        own config (an option goes in the child's entry), and on a child of a
+        nested MultiConnector. In the TPUConnector placements the engine runs
+        no Raiden worker at all, so the refusal does not depend on one."""
+        monkeypatch.delenv("TPU_USE_RAIDEN_CONNECTOR", raising=False)
+        option = {"async_complete": value}
+        raiden = _raiden_entry("TPURaidenConnector", {})
+        offload = {**_OFFLOAD_ENTRY, "kv_connector_extra_config": option}
+        multi = "TPUMultiConnector"
+        reader, kv, connector = {
+            "offload_child": (
+                "TPURaidenOffloadingConnector",
+                {"connectors": [raiden, offload]},
+                multi,
+            ),
+            "tpu_connector": ("TPUConnector", option, "TPUConnector"),
+            "tpu_connector_child": (
+                "TPUConnector",
+                {"connectors": [_OFFLOAD_ENTRY, _raiden_entry("TPUConnector", option)]},
+                multi,
+            ),
+            "tpu_multi_connector_own": (
+                multi,
+                {"connectors": [raiden, _OFFLOAD_ENTRY], **option},
+                multi,
+            ),
+            "vllm_multi_connector_own": (
+                "MultiConnector",
+                {"connectors": [raiden], **option},
+                "MultiConnector",
+            ),
+            "nested_offload_child": (
+                "TPURaidenOffloadingConnector",
+                {
+                    "connectors": [
+                        _raiden_entry(multi, {"connectors": [offload]}),
+                        raiden,
+                    ]
+                },
+                multi,
+            ),
+        }[placement]
+        config = _raiden_engine_config("kv_producer", kv, connector=connector)
+        with (
+            _raiden_engine_env(transport="zmq"),
+            pytest.raises(
+                ValueError,
+                match=rf"^{reader}'s kv_connector_extra_config sets "
+                rf"\['async_complete'\]: options of TPURaidenConnector, which "
+                rf"{reader} does not read$",
+            ),
+        ):
+            check_raiden_connector_options(config)
 
     @pytest.mark.parametrize("child", ["TPURaidenConnector", "TPUConnector"])
     def test_a_child_is_checked_with_its_own_kv_role(self, child):
