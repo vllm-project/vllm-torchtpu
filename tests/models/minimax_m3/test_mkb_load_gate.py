@@ -95,3 +95,44 @@ def test_group_op_with_list_operands_constructs(kind):
     op = mb._jax_op(f"pallas::gate_mkb_{kind}4", _mesh(), mb.group_body(c), mb.GROUP_ARGS, mb.group_specs(c),
                     (P("x"), P("x")), lambda *a: (torch.empty(1), torch.empty(1)), list_names=mb.GROUP_LISTS)
     assert op is not None
+
+
+# ------------------------------------------------------------------------------- server-env prerequisites (desc)
+_C4_DESC = ("EXTRA_SERVER_ENV=TPU_TOKEN_BUCKET_EXTRA=4,8,24,48,TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=32,"
+            "TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16+norank+dsc+wdma+qkvn,TPU_MOE_TP_DENSE_FP4_MAX_TOKENS=24\n")
+_MK = ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=24", "TPU_MINIMAX_M3_NORM_STACK=1")
+
+
+def test_env_gate_parses_list_values():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    env = env_gate.parse_env(_C4_DESC)
+    assert env["TPU_TOKEN_BUCKET_EXTRA"] == "4,8,24,48"
+    assert env["TPU_MINIMAX_M3_MEGA_MOE_OPTS"] == "gate_bf16+norank+dsc+wdma+qkvn"
+    assert env["TPU_MOE_TP_DENSE_FP4_MAX_TOKENS"] == "24"
+
+
+def test_env_gate_refuses_mk_without_hoist():
+    """The c4 stack2 boot failure (MK + NORM_STACK on the c4 dash env, which has no hoist) is caught on CPU."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    bad = env_gate.check(_C4_DESC, _MK)
+    assert any("MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST" in b for b in bad), bad
+    assert any("NORM_STACK needs" in b for b in bad), bad
+    assert env_gate.check(_C4_DESC, _MK + ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1",)) == []
+
+
+@pytest.mark.parametrize("drop,needle", [("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=32", "MEGA_MOE_MAX_TOKENS"),
+                                         ("+qkvn", "qkvn")])
+def test_env_gate_refuses_missing_kernel_a(drop, needle):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    bad = env_gate.check(_C4_DESC.replace(drop, ""), _MK + ("TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1",))
+    assert any(needle in b for b in bad), bad
+
+
+def test_env_gate_mk_off_and_layout_mode_pass():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    assert env_gate.check(_C4_DESC) == []
+    assert env_gate.check(_C4_DESC, ("TPU_MINIMAX_M3_MK_BACKBONE=1", "TPU_MINIMAX_M3_MK_BACKBONE_MODE=layout")) == []
