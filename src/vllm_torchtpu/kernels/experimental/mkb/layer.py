@@ -119,9 +119,17 @@ EP_PER_LAYER = tuple(x for x in PER_LAYER if x not in ("bias", "gate_w"))
 EP_STACKED = ("ep_gate", "ep_bias", "ep_w13", "ep_s13", "ep_w2", "ep_s2", "ep_rx_moves")
 
 
-def operand_groups(moe=None):
-    """(PER_LAYER names, STACKED names) of a layers_call segment: Kernel A (moe None) or EP (moe an EpMoe)."""
-    return (PER_LAYER, STACKED) if moe is None else (EP_PER_LAYER, EP_STACKED)
+# Per-layer groups that may instead come as [L, ...] stacks (row = the call's l0 + i), when every consumer of the
+# group indexes the stack (WS8: o_proj, then the shared expert; qkv's wq and the router stay per-layer).
+STACKABLE = ("o_w", "o_s", "w1", "w2", "s1", "s2")
+
+
+def operand_groups(moe=None, stack=()):
+    """(PER_LAYER names, STACKED names) of a layers_call segment: Kernel A (moe None) or EP (moe an EpMoe), with the
+    `stack` subset of STACKABLE moved from the per-layer operands to the stacked ones."""
+    assert set(stack) <= set(STACKABLE), stack
+    per, stk = (PER_LAYER, STACKED) if moe is None else (EP_PER_LAYER, EP_STACKED)
+    return tuple(x for x in per if x not in stack), stk + tuple(stack)
 # layers_call(debug=True) extra outputs: rope q [Hl,T,D], k, v, index q, index k [T,D], indexer q rows f32 [T+pad,D],
 # gathered scores f32 [T,P], fused attention out [T,Hl*D], o_proj partial [T,H].
 DEBUG_OUTPUTS = ("q", "k", "v", "iq", "ik", "qrows", "scores", "attn", "xa")
@@ -134,7 +142,7 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
 
 
 def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False,
-                probe=frozenset(), moe=None):
+                probe=frozenset(), moe=None, stack=()):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
@@ -144,7 +152,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     debug (bitwise localization only): also output the last layer's stage intermediates, DEBUG_OUTPUTS.
     moe (EP segment, layers 31-59): an ep_layer.EpMoe; step 7 runs its Kernel A parts with the EP routed experts
     (ka_parts is unused) and the operand groups are operand_groups(moe)."""
-    per_names, stacked_names = operand_groups(moe)
+    per_names, stacked_names = operand_groups(moe, stack)
     if moe is not None:
         from vllm_torchtpu.kernels.experimental.mkb import ep_layer
         ka_parts = moe.ka_parts
@@ -167,6 +175,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm, s_table) = take(len(SHARED))
         per = [dict(zip(per_names, take(len(per_names)))) for _ in range(nl)]
         stk = dict(zip(stacked_names, take(len(stacked_names))))
+        for li in range(nl):  # stacked per-layer groups: this layer's row of the stack
+            per[li].update({n: stk[n].at[l0_s[0] + li] for n in stack})
         qkv_out, res_out = take(2)
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,

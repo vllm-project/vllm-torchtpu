@@ -18,7 +18,7 @@ SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "t
               "col", "sp", "l0")
 
 
-def shapes(T, NB=21000, nl=1):
+def shapes(T, NB=21000, nl=1, stack=()):
     max_tiles = indexer_loop.decode_max_tiles(T, S)
     MR = msa_write.max_write_runs(ly.write_rows(T), S, 128)
     return dict(
@@ -35,7 +35,11 @@ def shapes(T, NB=21000, nl=1):
         seq_lens=((S,), I32), cu=((S + 1,), I32)), max_tiles, MR
 
 
-def body_fn(T, names, max_tiles, MR, interpret=False, nl=1):
+def stacked_shapes(shp, nl, stack):
+    return {k: (((nl,) + v[0]) if k in stack else v[0], v[1]) for k, v in shp.items()}
+
+
+def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=()):
     geom = ly.LayerGeom(t=T, max_tiles=max_tiles, pages_per_seq=PPS, max_runs=MR)
 
     def body(*a):
@@ -55,8 +59,9 @@ def body_fn(T, names, max_tiles, MR, interpret=False, nl=1):
                        0, False, None, 1, "x", frozenset({"dsc"}), False, "entry", NQ, 1e-6, parts=True)
         isc = indexer_loop.scratch_shapes(v["idx"].shape, v["idx"].dtype, v["table"].shape, v["table"].dtype)[0]
         call = ly.layers_call(geom, nl, write_parts=[wp] * nl, fused_parts=[fp] * nl, ka_parts=kp, idx_scratch=isc,
-                              interpret=interpret)
-        per = [v[n] for n in ly.PER_LAYER] * nl
-        q2, r2 = call(*[v[n] for n in SMEM_NAMES], *[v[n] for n in ly.SHARED], *per, *[v[n] for n in ly.STACKED])
+                              interpret=interpret, stack=stack)
+        pn, sn = ly.operand_groups(None, stack)
+        per = [v[n] for n in pn] * nl
+        q2, r2 = call(*[v[n] for n in SMEM_NAMES], *[v[n] for n in ly.SHARED], *per, *[v[n] for n in sn])
         return q2[None], r2[None]
     return body
