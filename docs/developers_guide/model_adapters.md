@@ -1,0 +1,109 @@
+# Model adapters
+
+A model adapter lets one model directory own the per-step model inputs, the
+dummy/profile forward and the KV cache of `TPUModelRunner`, without copying
+the runner. The interface is in `src/vllm_torchtpu/runner/model_adapters.py`.
+It is off by default: with no registration, `select_model_adapter` returns
+`None` and every runner, KV cache and worker path is unchanged.
+
+No adapter is in this tree yet. The CPU tests in
+`tests/runner/test_model_adapters.py` use stubs to run the runner branches.
+
+## Registration
+
+A model directory calls
+`register_model_adapter(architectures, factory, setup=None)` from its
+registration hook. `architectures` is a collection of architecture names (a
+bare string, an empty collection, an empty name or a non-callable `factory` or
+`setup` raises). If a different factory is registered for the same
+architecture, it replaces the earlier one with a warning.
+
+- `setup(vllm_config)`, if given, runs first thing in
+  `TPUModelRunner.__init__` for that architecture, for what the model needs
+  registered before the runner builds (its proposer, compile key or shared
+  feature plan).
+- `TPUModelRunner.load_model` calls `factory(runner)` for
+  `model_config.architecture`, before weight loading. The factory returns one
+  of:
+  - a `ModelAdapter` subclass instance: the adapter owns the step inputs and
+    the KV cache (the contract below) and its hooks apply;
+  - a bare `ModelHooks` instance: `runner.model_adapter` stays `None`, the
+    runner keeps its own inputs and cache, and only the hook points below
+    apply;
+  - `None`: the ordinary path for this configuration.
+
+  A result of another type raises `TypeError`.
+
+`runner.model_hooks` is always set: `ModelHooks()` (every hook a no-op) with
+no registration or a `None` result, so the call sites do not branch.
+
+## Contract
+
+| Hook | When the runner calls it | What the adapter does |
+| --- | --- | --- |
+| `bind_model(model)` | Once, after the target model loads. | Binds the model (for example, builds its cache object). |
+| `get_kv_cache_spec()` | From `KVCacheManager.get_kv_cache_spec`. | Returns the KV cache spec of each layer that needs a cache. |
+| `initialize_kv_cache(config)` | From `KVCacheManager.initialize_kv_cache`, in place of the ordinary allocation. | Allocates the cache and sets `runner.kv_cache_config` (to `config`), `runner.attn_groups`, `runner.kv_caches`, the input batch block tables and any mamba slot state. The manager sets `runner.empty_slot_mappings` before the call and checks the first three right after it. Returns the live named buffers; it may return `None` only when no KV connector is configured. The manager registers the returned buffers with the KV connector, then precompiles the placeholder-token substitution (`_precompile_substitute_placeholder_token`) unless `enforce_eager` is set. |
+| `begin_step()` | Once per `execute_model` step, after request reordering. | Returns the token store that every snapshot of the step carries. |
+| `prepare_inputs(snapshot)` | Once per forward chunk, with a `ModelInputSnapshot`. | Returns the model kwargs of the chunk; the runner passes them to the model through `_forward_model_with_kwargs`, not `forward_model`, so a runner that overrides `forward_model` is rejected at load. |
+| `dummy_run(num_tokens, num_reqs, profile_prefix, dp_lockstep=...)` | From `_dummy_run` (profiling, warmup, DP lockstep chunks). | Runs the dummy forward on its own cache layout. Returns the wall time in ms when profiling. |
+| `bind_draft(drafter)` | Optional. After the async drafter loads. | Binds the draft model layers. The default does nothing. |
+| `precompile_fused_inputs(paddings, rows_options)` | Optional. In `capture_model`, after the backbone. | Precompiles the adapter input programs. The default does nothing. |
+| `build_attention_metadata(ctx, num_reqs_padded)` | Optional. Start of `_build_attention_metadata`, from `_prepare_inputs` (each step chunk) and the EAGLE drafter's `_build_draft_attn_metadata` (draft walks). Not from `_dummy_run` (which calls `dummy_run` first) nor DFlash (`build_attention_metadata_for_layers`). | Returns every layer's metadata, or `None` (the default) for the runner's own group walk. Owned metadata skips `stage_block_table_uploads` and `AttentionMetadataBuilder.build`, so when `ctx.unified_mamba_state_indices` is a list (unified pool with spec decode) the adapter appends each mamba group's per-request state block ids, which the runner reads after the forward. TODO(DRZDONG): removed once each piece of the Qwen3.8 adapter's metadata logic (#3567) is ported into the shared walk as a default-off `SharedFeatures` field (one PR per piece, each with an A/B) and no adapter overrides this hook. |
+| `kv_cache_memory_budget()` | Optional. In `TPUWorker.determine_available_memory`. | Returns the KV cache bytes if the adapter sizes its cache itself, else `None` (the default). A number replaces the measured budget. |
+
+## Hook points (`ModelHooks`)
+
+`ModelHooks` (`src/vllm_torchtpu/runner/model_adapters.py`) holds the
+runner's generic hook points; `ModelAdapter` subclasses it. Each hook is named
+for where it runs, never for a model, and its default leaves the runner's own
+path unchanged. A model overrides only the hooks it needs, in its
+`models/<model>/experimental/` directory.
+
+| Hook | Call site | Default | Limits |
+| --- | --- | --- | --- |
+| `on_load(runner)` | Last step of `load_model` (target, draft and samplers loaded). | No-op. | Runs on every rank. |
+| `before_capture(runner)` | Start of `capture_model`, once the token buckets are final, before the stock precompile. | No-op. | Also runs with `enforce_eager`. |
+| `after_warmup(runner)` | End of `capture_model`; every later step serves real requests. | No-op. | Also runs with `enforce_eager`. |
+| `try_forward(runner, inputs)` | Start of `forward_model`, with its arguments as `ForwardInputs`. | `None`: the stock model forward. | A result `(hidden_states, aux_hidden_states)` replaces the forward, so it must have the stock shapes and layout. |
+| `on_kv_cache_config(runner, kv_cache_config)` | `initialize_kv_cache`, after the prefill checkpoint units are set, before the cache is allocated. | No-op. | Must not allocate the cache; a `ModelAdapter` does that in `initialize_kv_cache`. |
+| `sample_verify_chunk(runner, chunk)` | Top of `_sample_spec_verify_chunk`, with its arguments as `VerifyChunk`. | `None`: the stock rejection sampler. | A result is the chunk's `[num_reqs, 1 + K]` selected tokens. When `chunk.mamba_indices` is set (the verify loop of `sample_tokens`), a result may instead be `(tokens, read_offsets)`, when the model's verify program also wrote the chunk's post-verify mamba read offsets: `sample_tokens` then uses these offsets and skips its own read-offset update (`_update_mamba_slot_read_offsets`). |
+| `verify_logits(runner, scheduler_output, hidden_states, logits_indices, md=None, cur_start_idx=0, cur_end_idx=0)` | `execute_model`, for each spec-verify chunk, with the chunk's spec-decode metadata `md` and its input-batch rows `[cur_start_idx, cur_end_idx)`. | `None`: the stock logits. | Not called for top-tokens or distributed-sampling chunks, nor in a step where a request asks for logprobs (`gather_logprobs` reads the stock logits). A result that is not stock logits needs a `sample_verify_chunk` that reads it. Under data-parallel lockstep, an idle engine's `_dummy_run` issues `compute_selected_logits` for the step, so a result must come from the same TP collective as `compute_selected_logits`, or the busy and idle engines wait on different collectives. |
+| `precompile(runner)` | `capture_model`, after the stock spec-decode precompiles (after the stock passes without an async drafter), inside `_precompile_timed` (no_grad). | No-op. | Not called with `enforce_eager`. Runs after the KV cache is sized: programs warmed here keep HBM that the KV budget does not subtract, so measure HBM after `capture_model` when a model adds programs here. |
+| `warmup_failure_is_fatal(runner, exc, *, will_retry=False)` | The spec-decode real warmup (`_warmup_spec_decode`), when a synthetic step raises: one request (`_warmup_one_spec_request`) or a batched decode/mixed step (`_warmup_spec_batch`). | `False`: the failure is logged and that warmup is skipped. | `True` re-raises after the synthetic requests are torn down. `will_retry` is `True` on a one-request warmup's first attempt, which is retried once. Never called when the spec warmup does not run (`SPEC_WARMUP=0`, `enforce_eager`, no async drafter, a non-empty batch) or for a request size the KV cache has too few blocks for. |
+| `skip_verify_precompile(runner)` | `capture_model` with an async drafter, before the stock rejection-sampler verify warm-up. | `False`: the stock verify warm-up runs. | A predicate only: `True` skips the stock verify warm-up, and the model warms the verify programs its steps run in `precompile`. The top-tokens verify warm-up runs whenever `_greedy_head_owner` is set, whatever the hook returns. |
+
+## Supported configurations and limits
+
+`TPUModelRunner._check_model_adapter_support` runs in `load_model` and raises
+`NotImplementedError` before weight loading for a configuration that is not
+supported. An adapter supports:
+
+- one pipeline stage (no pipeline parallelism),
+- no LoRA,
+- text-only inputs (no multimodal inputs),
+- no speculative decoding, or speculative decoding through the async
+  hidden-state drafter only (`_is_async_drafter`: the `use_eagle()` methods
+  or DFlash), without adaptive verification.
+
+`_dummy_run` also raises `NotImplementedError` for a decode-shaped profile
+(`profile_decode_query_lens`) or a pipeline hand-off (`through_handoff`).
+
+## Testing plan
+
+- CPU: `tests/runner/test_model_adapters.py` covers registration, selection in
+  `load_model`, the configuration check, the KV cache delegation and its state
+  check, the dummy run delegation and the precompile call.
+  `tests/runner/test_model_hooks.py` covers the registration checks, `setup`,
+  a bare `ModelHooks` result and each hook point at its call site (for
+  `warmup_failure_is_fatal`, a registered override at
+  `_warmup_one_spec_request`). `tests/runner/test_tpu_runner.py` covers
+  `warmup_failure_is_fatal` at its other call sites: the batched step
+  (`_warmup_spec_batch`) and the retry in `_warmup_spec_decode`.
+  `tests/runner/test_kv_save_nan_check.py` runs `execute_model` through the
+  adapter path over two chunks, and `tests/worker/test_tpu_worker.py` covers
+  the adapter KV budget.
+- TPU CI: the first in-tree adapter lands in its model directory
+  (`src/vllm_torchtpu/models/<model>/experimental/`) together with an
+  end-to-end TPU CI test of that model, which runs every hook above on a TPU
+  device. Until then, only the CPU stubs run these branches.

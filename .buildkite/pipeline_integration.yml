@@ -332,6 +332,26 @@ steps:
         commands:
           - .buildkite/kubernetes/run_multihost.sh --manifest qwen3.5-gpc-two-replica.yaml
 
+      # Nightly only: verify vllm serve works from the minimal prod image
+      # (which omits gcc/g++/cmake/git and dev/test packages) so runtime
+      # regressions in prod do not slip past PR CI, which runs dev.
+      - label: "Integration: Nightly prod-serve-smoke"
+        key: "integration_nightly_prod_serve_smoke"
+        if: 'build.env("NIGHTLY") == "1"'
+        <<: *integration_step
+        depends_on:
+          - "build_docker_prod"
+        env:
+          SHAPE: *shape_single
+          DOCKER_IMAGE_SUFFIX: "-prod"
+          # prod omits buildkite-agent; clear the pipeline-level ARTIFACTS_DIR
+          # so run.sh skips creating or uploading an artifacts directory.
+          ARTIFACTS_DIR: ""
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run.sh bash ./scripts/vllm/integration/run_prod_serve_smoke.sh
+
       # Nightly only: a DSv4 boot is ~27 min of weight streaming
       # and compile before the probes start.
       - label: "Integration: Nightly dsv4-pd-disagg-correctness"

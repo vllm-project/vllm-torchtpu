@@ -23,7 +23,8 @@ import jax
 import torch
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
+from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.compilation import backends as vllm_compilation_backends
 from vllm.config import (
     VllmConfig,
@@ -332,7 +333,7 @@ def _pallas_rpa_kernel_impl(
                 pool_shape[1],
                 key.shape[1],
                 query.shape[2],
-                pallas.pallas.JAX_TO_TORCH_DTYPE_MAP[kv_cache.dtype],
+                pallas_impl.JAX_TO_TORCH_DTYPE_MAP[kv_cache.dtype],
             )
         native_page_elements = math.prod(native_shape[1:])
         # A padded pool page can span several of this layer's native pages.
@@ -634,6 +635,10 @@ def _pallas_rpa_kernel_batched(
 
 @register_backend(AttentionBackendEnum.FLASH_ATTN)
 class PallasAttentionBackend(AttentionBackend):
+    # Backends whose kernels do not stage full block tables into TPU RPA SMEM
+    # (for example, custom compressed/paged-window kernels) may set this to
+    # False so TPUModelRunner._refresh_smem_request_caps skips their KV groups.
+    uses_rpa_smem_page_table: bool = True
     supported_kv_cache_dtypes = [
         "auto",
         "bfloat16",
@@ -913,7 +918,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             page_size=block_size,
             actual_num_kv_heads=num_kv_heads,
             actual_head_dim=head_size,
-            kv_dtype=pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[torch_dtype],
+            kv_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP[torch_dtype],
             kv_layout=kv_layout,
             chip_version=get_chip_version(),
         )
@@ -1042,6 +1047,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # when decode_context_parallel_size > 1.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        # Set before initialize_kernel() to keep this layer's KV whole on every
+        # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
+        # attends like a non-DCP layer, over pages of block_size * dcp tokens
+        # that line up with the DCP-sharded layers' logical blocks.
+        self.kv_replicated_over_dcp = False
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
@@ -1575,6 +1585,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         dcp_configured = (
             parallel_config is not None
             and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+            and not self.kv_replicated_over_dcp
         )
         if dcp_configured:
             # The DCP kernels take no causal flag, so a non-causal layer (e.g. a
@@ -1911,6 +1922,10 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
 class PallasMLAttentionBackend(AttentionBackend):
     """TPU attention backend utilizing customized Pallas kernels for DeepSeek MLA."""
 
+    # Backends whose kernels do not stage full block tables into TPU RPA SMEM
+    # may set this to False so TPUModelRunner._refresh_smem_request_caps skips
+    # their KV groups.
+    uses_rpa_smem_page_table: bool = True
     supported_kv_cache_dtypes = [
         "auto",
         "bfloat16",

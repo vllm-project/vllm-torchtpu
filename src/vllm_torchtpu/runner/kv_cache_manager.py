@@ -75,6 +75,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
+    LayerKVCache,
     build_kernel_block_size_by_group_id,
     can_share_attention_cache,
     format_kv_cache_layout_summary,
@@ -100,9 +101,12 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
+from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     class _TpuKVCacheBackend(Protocol):
@@ -130,6 +134,56 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def dcp_replicated_page_tokens(
+    attn_module: object, block_size: int, vllm_config: VllmConfig
+) -> int:
+    """Tokens per physical page of an attention layer.
+
+    Under DCP every attention spec in a group is DCP-sharded, so the manager
+    block is ``block_size * dcp`` tokens. A layer that keeps its KV whole on
+    every rank (`PallasAttentionBackendImpl.kv_replicated_over_dcp`, e.g. a
+    drafter next to a DCP-sharded target) stores that whole logical block in
+    one page: its spec keeps ``block_size`` (so it groups with the sharded
+    layers) and budgets ``dcp`` times the page bytes, and it is allocated
+    with ``block_size * dcp``-token pages that the logical block table
+    addresses directly.
+
+    Why the spec keeps the default ``dcp_sharded=True`` instead of
+    ``dcp_sharded=False`` (which vLLM's Model Runner V2 sets on a draft that
+    runs at DCP 1): a spec whose ``dcp_sharded`` differs from the target's is
+    not uniform with it (``UniformTypeKVCacheSpecs.is_uniform_type``), so vLLM
+    would give the draft its own KV cache group and block table. The TPU
+    drafter reads its KV through the target's block table (one group, which
+    also keeps the drafter usable with ``--disable-hybrid-kv-cache-manager``).
+    The spec therefore counts ``block_size`` tokens per page like the target's
+    sharded specs, and only the page bytes (``page_size_padded``) and the
+    allocated tensor hold the ``block_size * dcp`` tokens of the whole block.
+    """
+    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    if dcp > 1 and isinstance(attn_module, Attention):
+        impl = cast("Attention", attn_module).impl
+        if isinstance(impl, PallasAttentionBackendImpl) and impl.kv_replicated_over_dcp:
+            return block_size * dcp
+    return block_size
+
+
+def _reject_dcp_draft_layout(
+    layer_name: str, *, hma_enabled: bool, has_mamba: bool, unified_kv_layout: bool
+) -> None:
+    """A drafter layer kept whole on every rank under DCP gets an exact spec
+    in the target's single KV cache group and its own page size. The hybrid
+    KV cache manager (several groups), Mamba layers and the unified KV layout
+    (which allocates ``block_size``-token pages for every layer) do not keep
+    that layout: reject them at startup."""
+    if hma_enabled or has_mamba or unified_kv_layout:
+        raise NotImplementedError(
+            f"Draft layer {layer_name} under decode context parallelism needs "
+            "--disable-hybrid-kv-cache-manager, no Mamba layers and no unified "
+            f"KV layout (hybrid manager on: {hma_enabled}, Mamba layers: "
+            f"{has_mamba}, unified KV layout: {unified_kv_layout})."
+        )
 
 
 def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
@@ -291,6 +345,9 @@ class KVCacheManager:
 
     def __init__(self, runner: TPUModelRunner) -> None:
         self.runner = runner
+        # The runner's optional model adapter (set in load_model); when set it
+        # owns the KV cache spec and allocation.
+        self.model_adapter: ModelAdapter | None = None
         self.ds_v4 = DsV4KVCacheAllocator(runner)
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
@@ -303,6 +360,8 @@ class KVCacheManager:
             KVCacheSpec: A dictionary mapping layer names to their KV cache
             format. Layers that do not need KV cache are not included.
         """
+        if self.model_adapter is not None:
+            return self.model_adapter.get_kv_cache_spec()
         layers = get_layers_from_vllm_config(
             self.runner.vllm_config,
             (AttentionLayerBase, MambaBase),  # type: ignore[type-abstract]
@@ -384,6 +443,9 @@ class KVCacheManager:
         # shape (`TpuOwnedKVCache.kv_cache_shape`); their specs are exact as
         # given and are budgeted from these shapes.
         owned_block_shapes: dict[str, tuple[int, ...]] = {}
+        # Attention layers kept whole on every DCP rank, with exact specs
+        # (`dcp_replicated_page_tokens`).
+        dcp_replicated_layers: set[str] = set()
         for layer_name, attn_module in layers.items():
             # Linear Attention path
             if isinstance(attn_module, MambaBase):
@@ -468,6 +530,44 @@ class KVCacheManager:
                         attn_module.head_size,
                         self.runner.kv_cache_dtype,
                     )
+                    page_tokens = dcp_replicated_page_tokens(
+                        attn_module, block_size, self.runner.vllm_config
+                    )
+                    if page_tokens != block_size:
+                        _reject_dcp_draft_layout(
+                            layer_name,
+                            hma_enabled=hma_enabled,
+                            has_mamba=has_mamba,
+                            unified_kv_layout=self.runner._unified_kv_layout,
+                        )
+                        if self.runner._hybrid_uniform_page_size_bytes is not None:
+                            raise NotImplementedError(
+                                f"Layer {layer_name} keeps its KV whole under DCP; "
+                                "that needs no hybrid uniform page layout (the "
+                                "attention layers' page sizes differ)."
+                            )
+                        # Exact page bytes of a block_size * dcp-token page; a
+                        # full-attention spec (the sliding window, if any, is
+                        # applied by the kernel), as vLLM's sliding-window
+                        # manager rejects DCP. Normalization would size the
+                        # page for block_size tokens, so it skips the layer.
+                        kv_cache_spec[layer_name] = FullAttentionSpec(
+                            block_size=block_size,
+                            num_kv_heads=attn_module.num_kv_heads,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            page_size_padded=cast(
+                                "type[_TpuKVCacheBackend]", backend_cls
+                            ).get_kv_cache_page_size_bytes(
+                                page_tokens,
+                                attn_module.num_kv_heads,
+                                attn_module.head_size,
+                                self.runner.kv_cache_dtype,
+                            ),
+                            sliding_window=attn_module.sliding_window,
+                        )
+                        dcp_replicated_layers.add(layer_name)
+                        continue
                     page_size_padded: int | None
                     if subpage_packing:
                         # vLLM unifies the pages by rescaling `block_size`.
@@ -641,7 +741,10 @@ class KVCacheManager:
             kv_cache_spec,
             self.runner.kv_cache_dtype,
             enable_unified_kv_layout=self.runner._unified_kv_layout,
-            exempt_layers=ds_v4_layers | sparse_mla_layers | set(owned_block_shapes),
+            exempt_layers=ds_v4_layers
+            | sparse_mla_layers
+            | set(owned_block_shapes)
+            | dcp_replicated_layers,
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
         )
@@ -1623,13 +1726,7 @@ class KVCacheManager:
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            kv_connector.register_kv_caches(kv_caches)
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        self._register_kv_connector(kv_caches)
 
         # For hybrid models with spec decoding on the unified pool, keep a
         # per-block device buffer of mamba read offsets (num_accepted - 1
@@ -1720,6 +1817,58 @@ class KVCacheManager:
                     "the block-major unified pool"
                 )
 
+    def _check_adapter_runner_state(self) -> None:
+        """Fail at init if a model adapter skipped runner state the step reads.
+
+        The adapter may store its own (e.g. deep-copied) config, so this only
+        checks that one is set, not that it is the scheduler's object.
+        """
+        runner = self.runner
+        missing = [
+            name
+            for name, ok in (
+                ("kv_cache_config", runner.kv_cache_config is not None),
+                ("attn_groups", bool(runner.attn_groups)),
+                ("kv_caches", bool(runner.kv_caches)),
+            )
+            if not ok
+        ]
+        if missing:
+            raise RuntimeError(
+                f"model adapter initialize_kv_cache did not set runner.{missing}"
+            )
+
+    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache] | None) -> None:
+        """Register the live caches with the KV connector, if there is one.
+
+        TPUConnector reads runner.kv_caches lazily and doesn't need
+        set_host_xfer_buffer_ops; only connectors that expose it get it.
+        """
+        if not has_kv_transfer_group():
+            return
+        if kv_caches is None:
+            raise NotImplementedError(
+                "The model cache must expose its live named buffers for KV transfer"
+            )
+        kv_connector = get_kv_transfer_group()
+        kv_connector.register_kv_caches(kv_caches)
+        # TPURaidenConnector takes the named caches from register_kv_caches
+        # and admits its Raiden pools in register_runner; it has no
+        # set_host_xfer_buffer_ops, so only call that on connectors that
+        # expose it.
+        if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
+            kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+        if hasattr(kv_connector, "register_runner"):
+            kv_connector.register_runner(self.runner)
+
+    def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
+        """Dummy slot mapping, not used anywhere in the TPU code flow. But
+        needed for upstream `_build_attention_metadata` call."""
+        self.runner.empty_slot_mappings = {
+            gid: torch.empty(0, device=self.runner.device)
+            for gid in range(len(kv_cache_config.kv_cache_groups))
+        }
+
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -1727,6 +1876,16 @@ class KVCacheManager:
             kv_cache_config: Configuration for the KV cache, including the KV
             cache size of each layer
         """
+        if self.model_adapter is not None:
+            # The manager keeps the bookkeeping that needs only the config and
+            # the runner paddings; the adapter owns the cache itself.
+            self._set_empty_slot_mappings(kv_cache_config)
+            caches = self.model_adapter.initialize_kv_cache(kv_cache_config)
+            self._check_adapter_runner_state()
+            self._register_kv_connector(caches)
+            if not self.runner.enforce_eager:
+                self.runner._precompile_substitute_placeholder_token()
+            return
         assert kv_cache_config.num_blocks is not None, (
             "KVCacheConfig.num_blocks must be resolved by the scheduler"
         )
@@ -1736,12 +1895,7 @@ class KVCacheManager:
         self.runner.kv_cache_config = kv_cache_config
         self._maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
 
-        # Dummy slot mapping, not used anywhere in the TPU code flow. But needed
-        #  for upstream `_build_attention_metadata` call.
-        self.runner.empty_slot_mappings = {
-            gid: torch.empty(0, device=self.runner.device)
-            for gid in range(len(self.runner.kv_cache_config.kv_cache_groups))
-        }
+        self._set_empty_slot_mappings(kv_cache_config)
         if self.runner._unified_kv_layout:
             # The unified pool stores GDN/KDA state in the scheduler's blocks.
             check_runner_slot_groups(kv_cache_config, runner_owns_slots=False)
@@ -2048,6 +2202,9 @@ class KVCacheManager:
                     region_specs.setdefault(region, []).append(
                         (name, _per_layer_spec(name))
                     )
+            forward_context = (
+                self.runner.vllm_config.compilation_config.static_forward_context
+            )
             for region, layer_specs in region_specs.items():
                 attention_specs = [
                     (name, spec)
@@ -2055,8 +2212,18 @@ class KVCacheManager:
                     if isinstance(spec, AttentionSpec)
                     and not isinstance(spec, MLAAttentionSpec)
                 ]
+                replicated = any(
+                    dcp_replicated_page_tokens(
+                        forward_context.get(name),
+                        spec.block_size,
+                        self.runner.vllm_config,
+                    )
+                    != spec.block_size
+                    for name, spec in attention_specs
+                )
                 if (
-                    len(attention_specs) <= 1
+                    replicated
+                    or len(attention_specs) <= 1
                     or len(attention_specs) != len(layer_specs)
                     or attention_specs[0][1].page_size_bytes != region[1]
                 ):
@@ -2210,7 +2377,13 @@ class KVCacheManager:
                         )
                         kv_cache_shape = backend_cls.get_kv_cache_shape(
                             num_blocks * subpage_split,
-                            kbs,
+                            dcp_replicated_page_tokens(
+                                self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
+                                    layer_name
+                                ),
+                                kbs,
+                                self.runner.vllm_config,
+                            ),
                             kv_cache_spec.num_kv_heads,
                             kv_cache_spec.head_size,
                             kv_cache_spec.dtype,
@@ -2289,20 +2462,9 @@ class KVCacheManager:
                 continue
                 # xs.mark_sharding(cache, self.mesh, (None, "x", None, None))
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            # Register KV caches with connector. TPURaidenOffloadingConnector
-            # deduplicates strided views by underlying storage, registering only the
-            # single canonical bundle.
-            kv_connector.register_kv_caches(kv_caches)
-            # TPURaidenConnector takes the named caches from
-            # register_kv_caches and admits its Raiden pools in
-            # register_runner; it has no set_host_xfer_buffer_ops, so only
-            # call that on connectors that expose it.
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        # TPURaidenOffloadingConnector deduplicates strided views by underlying
+        # storage, registering only the single canonical bundle.
+        self._register_kv_connector(cast("dict[str, LayerKVCache]", kv_caches))
 
         # Initialize the compact-mamba slot allocator now that the true mamba
         # block count is known. When compact sizing was skipped, mamba shares

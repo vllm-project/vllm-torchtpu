@@ -181,8 +181,8 @@
 /tests/models/olmo35/ @sierraisland @wenxindongwork
 
 # Models: Qwen3.5 MoE
-/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
-/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk
+/src/vllm_torchtpu/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
+/tests/models/qwen3_5/ @mshrihari3 @benliangw @caojx-google @kyuyeunk @xuefgu @lxhfirenking @Caslyn @Lumosis @patemotter @hmhsu
 
 # Models: Qwen4 Experimental
 /src/vllm_torchtpu/models/qwen4_exp/ @kyuyeunk @BirdsOfAFthr
@@ -199,6 +199,10 @@
 # Models: Qwen4 Experimental (Alibaba)
 /src/vllm_torchtpu/models/qwen4_exp/alibaba/ @HandsomeHow @zwzmzd @acczz @zhubin086 @enkidu-214
 /tests/models/qwen4_exp/alibaba/ @HandsomeHow @zwzmzd @acczz @zhubin086 @enkidu-214
+
+# Models: Reflection Beam
+/src/vllm_torchtpu/models/beam/ @foxxyanya @HazyRaven
+/tests/models/beam/ @foxxyanya @HazyRaven
 
 # Megakernel (root package and shared test setup)
 /src/vllm_torchtpu/megakernel/ @caojx-google @annyan09023 @weinan1997 @hhb @brianseung-google @mshrihari3

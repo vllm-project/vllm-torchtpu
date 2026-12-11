@@ -75,6 +75,7 @@ nav:
     - 'Speculative Decoding': user_guide/speculative_decoding.md
     - 'Thinking Token Budget': user_guide/thinking_budget.md
     - 'Compilation & Warmup Cache': user_guide/compilation_cache.md
+    - 'RL Weight Sync': user_guide/rl_weight_sync.md
     - 'Code Examples':
       - 'Offline Inference': api_and_code_examples/offline_inference.md
       - 'Multi Modal Inference': api_and_code_examples/multi_modal_inference.md
@@ -89,6 +90,7 @@ nav:
     - 'Optimization Best Practices': developers_guide/optimization_best_practices.md
     - 'TPU Patch Mechanism': developers_guide/tpu_patch_mechanism.md
     - 'Model Directories': developers_guide/model_directories.md
+    - 'Model Adapters': developers_guide/model_adapters.md
     - 'Type Checking': developers_guide/type_checking.md
     - 'Testing & CI': developers_guide/testing_and_ci.md
     - 'Benchmarking': developers_guide/benchmarking.md

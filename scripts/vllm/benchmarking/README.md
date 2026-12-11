@@ -56,8 +56,8 @@ live server: once for performance, and once for each accuracy task.
 
 Compares the benchmark JSON to `baselines/perf/<chip>/<config>.baseline.json`,
 with a 5% tolerance. Baselines are per TPU chip. `run_eval_flow.sh` reads the
-chip from `TPU_ACCELERATOR_TYPE`, or from the GCE metadata when unset
-(`tpu7x-8` is chip `v7x`; `v6e-8` is `v6e`):
+chip from `TPU_ACCELERATOR_TYPE`, or when unset from local VFIO sysfs and then
+the GCE metadata (`tpu7x-8` is chip `v7x`; `v6e-8` is `v6e`):
 
 - A chip with no baseline for the config reports its numbers without the gate
   and prints a `::warning::` saying so. Check in a calibrated baseline to gate
@@ -83,6 +83,76 @@ python3 scripts/vllm/benchmarking/check_regression.py \
   --mode perf \
   --results-dir <DIR> \
   --baseline scripts/vllm/benchmarking/baselines/perf/<chip>/<config>.baseline.json
+```
+
+#### Roofline speed gate (`--roofline-targets`)
+
+`baselines/perf/<chip>/roofline_targets.json` (for example
+`baselines/perf/v7x/roofline_targets.json`) holds modeled output throughput per
+physical chip, generated from `vllm_torchtpu.roofline` by
+`scripts/vllm/benchmarking/generate_roofline_targets.py` (run with `--check` to
+verify the checked-in file is up to date). Its `targets` map has one entry per
+modeled config: the `num_chips` it was modeled on, and for each cell an
+`output_token_throughput_per_chip` and a `status` (`ok`, `unverified` or `oom`;
+`ok` when absent). Its `not_modeled` map names the configs that the model does
+not cover, each with a `reason` and an optional `detail`. A config cannot
+appear in both maps. The other fields describe the model run and are not read.
+
+Pass `--roofline-targets <file>` and `--config-name <config>` in perf check mode
+to print each measured cell as a percentage of its target. `--baseline` is then
+optional, so one run can check the baseline, check roofline targets, or do both.
+The report stays advisory (`exit 0`) until `--min-roofline-ratio` is passed.
+`run_eval_flow.sh` runs this check as a separate advisory `check_regression.py`
+call with `--roofline-targets baselines/perf/<chip>/roofline_targets.json` and
+`--config-name <config>` whenever that chip's targets file exists, writing its
+report to `$RESULTS_DIR/roofline_check.md`, and skips it under
+`--skip-perf-check` or in runs without `bench_serve`.
+
+- The measured value is the cell's `output_throughput` divided by the physical
+  chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit
+  chip count differs from the modeled `num_chips`, a `NOTE:` line is printed to
+  stderr.
+- Add `--min-roofline-ratio <float>` (for example `0.04`) to turn the roofline
+  report into a blocking gate on `status == "ok"` cells. Cells with
+  `status == "unverified"` stay advisory unless `--enforce-unverified-rooflines`
+  is also passed. A gated cell fails the gate when it has no result file, like
+  a baseline cell with no result, when its `output_throughput` is missing,
+  negative, or non-finite, or when `num_prompts` is missing or non-positive or
+  `completed` is missing, invalid, or below 95% (`COMPLETION_FLOOR_RATIO`) of
+  `num_prompts` (`FAIL (incomplete)`, or `FAIL (throughput, incomplete)` when
+  both throughput and completion fail, with `, unverified` appended when
+  `--enforce-unverified-rooflines` gates an unverified cell). If no non-`oom`
+  measured cell matches a target cell in blocking mode, the run exits `2`
+  before printing any table.
+- Checked-in v7x baselines currently reach `5.52%` to `17.67%` of the
+  hard-floor roofline targets on `qwen3.5-397b-fp8-tp1-dp8-ep` (`4.78%` to
+  `17.67%` across all four modeled v7x baselines). Pick a
+  `--min-roofline-ratio` that your config's healthy baseline clears (for
+  example `0.04` below).
+- A measured cell is listed as `SKIP` when the config has no target for it,
+  when its target has `status` `oom`, or (when the cell is not gated) when its
+  result has a missing, negative, or non-finite `output_throughput`. A
+  target cell that was not measured is listed only when it is gated.
+- A config under `not_modeled`, or not listed in either map, prints a
+  not-modeled note instead of a table and keeps the baseline exit code. Such a
+  run needs no result files unless `--baseline` is also given.
+
+The run exits `2` when the targets file is malformed, when a chip or ratio flag
+is invalid, when no chip count is known, or when a modeled config's results
+directory has no `isl*_osl*_c*.json` files. `--roofline-targets` needs
+`--config-name`, `--min-roofline-ratio` needs `--roofline-targets`,
+`--enforce-unverified-rooflines` needs `--min-roofline-ratio`, and
+`--config-name` and `--chips` need `--roofline-targets`. All five roofline and
+chip flags are usage errors outside perf check mode.
+
+```bash
+python3 scripts/vllm/benchmarking/check_regression.py \
+  --mode perf \
+  --results-dir <DIR> \
+  --roofline-targets scripts/vllm/benchmarking/baselines/perf/v7x/roofline_targets.json \
+  --config-name qwen3.5-397b-fp8-tp1-dp8-ep \
+  --chips 4 \
+  --min-roofline-ratio 0.04
 ```
 
 ### Accuracy (`--mode eval`)
@@ -398,7 +468,7 @@ nothing and exits `0`.
 | `PORT` | `8000` | Server port |
 | `BENCHMARK_MODE` | `serving` | Runner mode: `serving` or `spec_bench` (also `--mode`) |
 | `BENCHMARK_WARMUP_RUNS` | `0` | Full benchmark passes to discard before writing each gated result |
-| `TPU_ACCELERATOR_TYPE` | GCE metadata | The TPU's accelerator type (`tpu7x`, `v6e-8`). `run_eval_flow.sh` reads the chip from it to pick the perf baselines. It reads the machine that runs the script, so a `--host` run must set it to the server's type |
+| `TPU_ACCELERATOR_TYPE` | Local VFIO sysfs, then GCE metadata | The TPU's accelerator type (`tpu7x`, `v6e-8`). `run_eval_flow.sh` reads the chip from it to pick the perf baselines. It reads the machine that runs the script, so a `--host` run must set it to the server's type |
 | `EVAL_SOFT_FAIL` | `0` | `1` downgrades an eval regression to a `::warning` instead of failing the step. Perf regressions still fail. For a config whose eval baseline is new and whose run-to-run spread is not yet known — prefer it to `soft_fail` on the Buildkite step, which would mask the perf gate too. Forwarded into the pod by `.buildkite/kubernetes/common.sh` |
 | `RANGE_RATIO_STYLE` (config var) | `symmetric` | How `RANDOM_RANGE_RATIO` is interpreted: `symmetric` = vllm bench serve native `[(1-r)L, (1+r)L]`; `min` = benchmark_serving.py-style `[rL, L]`, translated for vllm bench serve |
 | `SPEC_METHOD` (config var) | (empty) | Speculative decoding method (`ngram`, `eagle3`, `mtp`, `dflash`, `dspark`); required when any `K > 0` |
