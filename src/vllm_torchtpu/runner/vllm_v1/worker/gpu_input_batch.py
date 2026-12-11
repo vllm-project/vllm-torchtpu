@@ -13,8 +13,9 @@
 # limitations under the License.
 
 # Copied from vLLM v0.33.0 vllm/v1/worker/gpu_input_batch.py, unchanged apart
-# from imports and the dropped thinking-budget state holder: TPU enforces
-# thinking_token_budget with runner/thinking_budget_tracker.py. See
+# from imports, the dropped thinking-budget state holder (TPU enforces
+# thinking_token_budget with runner/thinking_budget_tracker.py) and keeping
+# temperature, top_p and top_k on the host (see _make_sampling_metadata). See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 # Datastructures defining a GPU input batch
@@ -197,10 +198,8 @@ class InputBatch:
             slot_mapping_modes=slot_mapping_modes,
         )
 
-        # Sampling-related.
-        self.temperature = torch.empty(
-            (max_num_reqs,), dtype=torch.float32, device=device
-        )
+        # Sampling-related. Temperature, top_p and top_k have no device copy on
+        # TPU; see _make_sampling_metadata.
         self.temperature_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.float32, device="cpu", pin_memory=PIN_MEMORY
         )
@@ -208,14 +207,12 @@ class InputBatch:
         self.greedy_reqs: set[str] = set()
         self.random_reqs: set[str] = set()
 
-        self.top_p = torch.empty((max_num_reqs,), dtype=torch.float32, device=device)
         self.top_p_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.float32, device="cpu", pin_memory=PIN_MEMORY
         )
         self.top_p_cpu = self.top_p_cpu_tensor.numpy()
         self.top_p_reqs: set[str] = set()
 
-        self.top_k = torch.empty((max_num_reqs,), dtype=torch.int32, device=device)
         self.top_k_cpu_tensor = torch.empty(
             (max_num_reqs,), dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
         )
@@ -853,16 +850,15 @@ class InputBatch:
 
     def _make_sampling_metadata(self) -> SamplingMetadata:
         num_reqs = self.num_reqs
-        if not self.all_greedy:
-            temperature = copy_slice(
-                self.temperature_cpu_tensor, self.temperature, num_reqs
-            )
-        else:
-            temperature = None
-        if not self.no_top_p:
-            copy_slice(self.top_p_cpu_tensor, self.top_p, num_reqs)
-        if not self.no_top_k:
-            copy_slice(self.top_k_cpu_tensor, self.top_k, num_reqs)
+        # vllm-torchtpu: temperature, top_p and top_k stay on the host. The TPU
+        # runner samples with padded device copies it builds from these CPU
+        # tensors (TPUModelRunner._build_padded_sampling_params) and never
+        # reads device copies made here. Upstream copies them to the device at
+        # the unpadded num_reqs, which on TPU needs a new program for every
+        # batch size.
+        temperature = (
+            None if self.all_greedy else self.temperature_cpu_tensor[:num_reqs]
+        )
 
         if not self.no_penalties:
             # Since syncing these tensors is expensive only copy them
@@ -933,8 +929,8 @@ class InputBatch:
             temperature=temperature,
             all_greedy=self.all_greedy,
             all_random=self.all_random,
-            top_p=None if self.no_top_p else self.top_p[:num_reqs],
-            top_k=None if self.no_top_k else self.top_k[:num_reqs],
+            top_p=None if self.no_top_p else self.top_p_cpu_tensor[:num_reqs],
+            top_k=None if self.no_top_k else self.top_k_cpu_tensor[:num_reqs],
             generators=self.generators,
             max_num_logprobs=self.max_num_logprobs,
             logprob_token_ids=logprob_token_ids_by_index,

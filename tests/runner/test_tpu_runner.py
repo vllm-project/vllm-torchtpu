@@ -4190,6 +4190,7 @@ def _precompile_runner(
             candidate_blocks, _VOCAB_SIZE
         ),
         _precompile_timed=lambda _name: contextlib.nullcontext(),
+        _get_warmup_sampling_generator=lambda: torch.Generator(),
         sample_from_logits_func=_recording_sampler(record),
         speculative_config=speculative_config,
     )
@@ -4533,6 +4534,58 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     assert seen_u_dtypes == [torch.float32, torch.float32]
 
 
+def test_sampler_precompile_draws_noise_as_serving_does(monkeypatch):
+    """Serving draws the sampler noise with the runner's generator, and on TPU
+    a draw with a generator is a different program from one without, so the
+    precompile draws it the same way, from its own generator: the first
+    sampled step of a bucket finds its program, and the serving generator is
+    left where it starts."""
+    draws = []
+    real_rand_like = torch.rand_like
+
+    def rand_like(input, **kwargs):
+        draws.append((input.shape, input.dtype, kwargs))
+        return real_rand_like(input, **kwargs)
+
+    monkeypatch.setattr(torch, "rand_like", rand_like)
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    serving = torch.Generator().manual_seed(7)
+    serving_state = serving.get_state()
+    warmup = torch.Generator().manual_seed(7)
+
+    runner = _precompile_runner(lambda u, variant: None)
+    runner._get_sampling_generator = lambda: serving
+    runner._get_warmup_sampling_generator = lambda: warmup
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    (warm_draw,) = draws
+    assert warm_draw[2].get("generator") is warmup
+    assert torch.equal(serving.get_state(), serving_state)
+
+    draws.clear()
+    padded_params = (
+        torch.ones((2, 1), dtype=torch.bfloat16),
+        torch.zeros((2, 1), dtype=torch.int32),
+        torch.ones((2, 1), dtype=torch.float32),
+    )
+    runner._build_padded_sampling_params = lambda start, end, logits: padded_params
+    runner._sampler_topk_candidates = lambda start, end, grammar: 0
+    runner._sampler_applies_topk_topp = lambda: True
+    TPUModelRunner._sample_chunk_logits(
+        runner,
+        runner._dummy_logits(2),
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=False,
+        grammar_output=None,
+        sampling_generator=serving,
+    )
+    (serving_draw,) = draws
+    assert serving_draw[2].get("generator") is serving
+    assert warm_draw[:2] == serving_draw[:2]
+    assert warm_draw[2].keys() == serving_draw[2].keys()
+    assert warm_draw[2]["dtype"] == serving_draw[2]["dtype"]
+
+
 def test_decode_metadata_cache_hit_updates_request_distribution_cpu():
     from runner_input_test_utils import (
         _make_runner,
@@ -4830,9 +4883,10 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
 def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     monkeypatch,
 ):
-    """load_model allocates and seeds _sampling_generator before weight loading
-    so Step 0's sample_tokens never calls THPGenerator_pynew while async H2D
-    transfers from _prepare_inputs are in flight.
+    """load_model allocates and seeds _sampling_generator, and the sampler
+    precompile's _warmup_sampling_generator, before weight loading so neither
+    Step 0's sample_tokens nor the precompile calls THPGenerator_pynew while
+    async H2D transfers are in flight.
     """
     from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
 
@@ -4855,6 +4909,10 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         events.append("init_sampling_generator")
         return TPUModelRunner._get_sampling_generator(self)
 
+    def spy_get_warmup_sampling_generator(self):
+        events.append("init_warmup_sampling_generator")
+        return TPUModelRunner._get_warmup_sampling_generator(self)
+
     def fake_get_tpu_quantization_config(_vllm_config):
         events.append("get_tpu_quantization_config")
         raise _StopAfterModelLoad
@@ -4873,16 +4931,29 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         kv_cache_manager=SimpleNamespace(),
         is_pooling_model=False,
         _sampling_generator=None,
+        _warmup_sampling_generator=None,
     )
     runner._get_sampling_generator = spy_get_sampling_generator.__get__(runner)
+    runner._get_warmup_sampling_generator = spy_get_warmup_sampling_generator.__get__(
+        runner
+    )
 
     with pytest.raises(_StopAfterModelLoad):
         TPUModelRunner.load_model(runner)
 
-    assert events == ["init_sampling_generator", "get_tpu_quantization_config"]
+    assert events == [
+        "init_sampling_generator",
+        "init_warmup_sampling_generator",
+        "get_tpu_quantization_config",
+    ]
     assert isinstance(runner._sampling_generator, torch.Generator)
     assert runner._sampling_generator.initial_seed() == 42
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
+    warmup = runner._warmup_sampling_generator
+    assert isinstance(warmup, torch.Generator)
+    assert warmup is not runner._sampling_generator
+    assert warmup.initial_seed() == 42
+    assert TPUModelRunner._get_warmup_sampling_generator(runner) is warmup
 
 
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
