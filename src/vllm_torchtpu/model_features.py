@@ -63,6 +63,16 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # API server: segment-cached prompt tokenization (segment_tokenize.py).
+    # Off by default: it replaces vLLM's renderer tokenization, and the token-
+    # identity tests cover synthetic tokenizers and the GLM-5.2 chat template
+    # only (tests/entrypoints/test_segment_tokenize.py).
+    # TODO(https://github.com/vllm-project/vllm/issues/71724): remove once the
+    # pinned vLLM caches prompt segments itself.
+    # Graph-neutral: only the API server's renderer reads it, and it returns
+    # the same token ids, so no traced program changes.
+    segment_tokenize: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

@@ -207,6 +207,17 @@ def test_compile_key_features_leave_out_graph_neutral_fields(monkeypatch):
     assert model_features.compile_key_features() == {"graph": True}
 
 
+def test_segment_tokenize_stays_out_of_the_compile_cache_key(monkeypatch):
+    # The real field is declared GRAPH_NEUTRAL, so turning it on keeps the
+    # TPU compile cache key.
+    from model_features_test_utils import turn_on
+
+    monkeypatch.setattr(model_features, "SharedFeatures", _REAL_FEATURES)
+    turn_on(monkeypatch, segment_tokenize=True)
+    assert model_features.non_default() == {"segment_tokenize": True}
+    assert model_features.compile_key_features() == {}
+
+
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
     from model_features_test_utils import TEST_ARCHITECTURE, turn_on
 
