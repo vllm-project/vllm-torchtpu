@@ -24,6 +24,7 @@ from jax import export
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+    bref_override,
     get_kv_cache_shape,
     metadata,
     streamindex_topk,
@@ -384,7 +385,13 @@ class SharedScheduleTest(absltest.TestCase):
 
     def test_empty_pass_is_all_zeros(self):
         meta = jax.jit(self._meta)(*self._args(2, 2))
-        for name in ("num_steps", "batch_tile_idx", "bq_idx", "bkv_idx"):
+        for name in (
+            "num_steps",
+            "batch_tile_idx",
+            "bq_idx",
+            "bkv_idx",
+            "local_kv_lens",
+        ):
             arr = np.asarray(getattr(meta, name))
             self.assertTrue((arr == 0).all(), f"{name} not zeroed for an empty pass")
         live = jax.jit(self._meta)(*self._args(0, 4))
@@ -503,7 +510,13 @@ class ChunkedMetadataTest(parameterized.TestCase):
         """A bare int and a 1-tuple of it are the same single-chunk schedule."""
         scalar = self._chunk_meta(start)
         tupled = self._chunk_meta((start,))
-        for name in ("num_steps", "batch_tile_idx", "bq_idx", "bkv_idx"):
+        for name in (
+            "num_steps",
+            "batch_tile_idx",
+            "bq_idx",
+            "bkv_idx",
+            "local_kv_lens",
+        ):
             np.testing.assert_array_equal(
                 np.array(getattr(scalar, name)),
                 np.array(getattr(tupled, name)),
@@ -662,6 +675,168 @@ class StreamIndexLoweringTest(parameterized.TestCase):
         self, kv_layout, page_size, bkv_p, bq_sz, uniform_q_len, cp_size
     ):
         """Deviceless TPU7x lowering verifies 5D page-major SAL VMEM layout."""
+        self._assert_lowers_on_tpu7x(
+            kv_layout=kv_layout,
+            page_size=page_size,
+            num_heads=32,
+            bkv_p=bkv_p,
+            bq_sz=bq_sz,
+            uniform_q_len=uniform_q_len,
+            cp_size=cp_size,
+        )
+
+    def test_local_kv_lens_batched_dcp_clamped_and_zero(self):
+        """Tracks rank-local lengths, masks inactive/pad slots, and clamps."""
+        seq_lens = jnp.array([0, 35, 300, 10000, 256], dtype=jnp.int32)
+        meta = metadata.compute_batched_seq_metadata(
+            seq_lens=seq_lens,
+            cu_q_lens=jnp.arange(6, dtype=jnp.int32),
+            start_seq_idx=0,
+            end_seq_idx=4,
+            bq_sz=1,
+            bkv_sz=256,
+            pages_per_seq=4,
+            page_size=128,
+            max_num_tokens=5,
+            compression_ratio=2,
+            static_q_len=1,
+            seq_batch_size=4,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(meta.local_kv_lens), [0, 17, 150, 512, 0, 0, 0, 0]
+        )
+
+        # DCP (cp_size=4, interleave_c=4): 3 compressed keys gives rank 1 zero.
+        meta_r1 = metadata.compute_batched_seq_metadata(
+            seq_lens=jnp.array([0, 6, 34, 100], dtype=jnp.int32),
+            cu_q_lens=jnp.arange(5, dtype=jnp.int32),
+            start_seq_idx=0,
+            end_seq_idx=4,
+            bq_sz=1,
+            bkv_sz=256,
+            pages_per_seq=4,
+            page_size=128,
+            max_num_tokens=4,
+            compression_ratio=2,
+            static_q_len=1,
+            seq_batch_size=4,
+            cp_rank=1,
+            cp_size=4,
+            interleave_c=4,
+        )
+        np.testing.assert_array_equal(np.asarray(meta_r1.local_kv_lens), [0, 0, 4, 12])
+
+    def test_num_valid_pages_and_elision_gate(self):
+        """Verifies exact elided page counts, tile fraction gate, and byte gate."""
+        meta = metadata.MetadataRef.create(
+            num_steps=jnp.array([3], dtype=jnp.int32),
+            batch_tile_idx=jnp.array([0, 0, 0], dtype=jnp.int32),
+            bq_idx=jnp.array([0, 0, 0], dtype=jnp.int32),
+            bkv_idx=jnp.array([0, 1, 2], dtype=jnp.int32),
+            # page_size=128, bkv_p=2 -> valid pages per seq: [0, 1, 2, 5].
+            local_kv_lens=jnp.array([0, 128, 129, 600], dtype=jnp.int32),
+        )
+        expected = [([0, 1, 2, 2], False), ([0, 0, 0, 2], True), ([0, 0, 0, 1], True)]
+        for step, (want, want_elide) in enumerate(expected):
+            got = [
+                int(
+                    bref_override._num_valid_pages(
+                        meta, step, b, bkv_p=2, page_size=128
+                    )
+                )
+                for b in range(4)
+            ]
+            self.assertEqual(got, want, f"step {step}")
+            total = bref_override._total_valid_pages(
+                meta, step, bkv_p=2, page_size=128, seq_batch_size=4
+            )
+            self.assertEqual(int(total), sum(want))
+            self.assertEqual(
+                bool(
+                    bref_override._should_elide_tile(total, bkv_p=2, seq_batch_size=4)
+                ),
+                want_elide,
+                f"step {step}",
+            )
+
+        # Runtime tile fraction gate: elide iff total_pages <= 3/8 * max_pages.
+        for total_pages, bkv_p, seq_batch, want in (
+            (0, 32, 4, True),  # empty block
+            (36, 32, 4, True),  # 28.1% active (9/32)
+            (48, 32, 4, True),  # exact 37.5% (3/8) boundary
+            (49, 32, 4, False),  # just above 37.5% -> static full-block fast path
+            (80, 32, 4, False),  # 62.5% active (32,24,16,8) -> static fast path
+            (127, 32, 4, False),  # near-full (127/128) -> static fast path
+            (128, 32, 4, False),  # full (128/128) -> static fast path
+            (24, 64, 1, True),  # exact 37.5% verify boundary
+            (25, 64, 1, False),  # just above 37.5% -> static fast path
+            (56, 64, 1, False),  # 87.5% verify -> static fast path
+            (63, 64, 1, False),  # near-full verify (63/64) -> static fast path
+            (3, 8, 1, True),  # exact 37.5% bkv_p=8 boundary (3/8)
+            (4, 8, 1, False),  # 50% bkv_p=8 -> static fast path
+        ):
+            self.assertEqual(
+                bool(
+                    bref_override._should_elide_tile(
+                        jnp.int32(total_pages),
+                        bkv_p=bkv_p,
+                        seq_batch_size=seq_batch,
+                    )
+                ),
+                want,
+                f"total_pages={total_pages}, bkv_p={bkv_p}, seq_batch={seq_batch}",
+            )
+
+        # Byte-size elision gate (derived from per-sequence VMEM block bytes).
+        # < 1 MiB/seq stays static; >= 1 MiB/seq enables elision.
+        for shape in (
+            (4, 2, 33, 4, 256),  # SAL bkv_p=2, p=256 (66 KiB/seq)
+            (4, 4, 33, 4, 256),  # SAL bkv_p=4, p=256 (132 KiB/seq)
+            (4, 2, 33, 4, 1024),  # SAL bkv_p=2, p=1024 (264 KiB/seq)
+            (4, 8, 33, 4, 256),  # SAL bkv_p=8, p=256 (264 KiB/seq)
+            (4, 16, 33, 4, 256),  # SAL bkv_p=16, p=256 (528 KiB/seq)
+            (4, 4 * 64, 4, 256),  # HAS bkv_p=4, p=256 (256 KiB/seq)
+            (4, 8 * 64, 4, 256),  # HAS bkv_p=8, p=256 (512 KiB/seq)
+        ):
+            self.assertFalse(
+                bref_override._should_elide_tail(jax.ShapeDtypeStruct(shape, jnp.uint8))
+            )
+        for shape in (
+            (4, 16 * 64, 4, 256),  # HAS bkv_p=16, p=256 (1 MiB/seq)
+            (1, 8, 33, 4, 1024),  # SAL bkv_p=8, p=1024 (1056 KiB/seq)
+            (4, 32, 33, 4, 256),  # SAL bkv_p=32, p=256 (1056 KiB/seq)
+            (1, 64, 33, 4, 128),  # SAL bkv_p=64, p=128 (1056 KiB/seq)
+            (1, 64, 33, 4, 256),  # SAL bkv_p=64, p=256 (2112 KiB/seq)
+        ):
+            self.assertTrue(
+                bref_override._should_elide_tail(jax.ShapeDtypeStruct(shape, jnp.uint8))
+            )
+
+    @parameterized.named_parameters(
+        (
+            "dsv4_decode_sal_p256",
+            "seq_along_lane",
+            256,
+            (32, 32, 32),
+            (1, 128, 128),
+            None,
+            1,
+        ),
+        (
+            "dsv4_decode_has",
+            "head_along_sublane",
+            128,
+            (32, 32, 32),
+            (1, 128, 128),
+            None,
+            1,
+        ),
+        ("bkvp1_has", "head_along_sublane", 128, (1, 1, 1), (1, 8, 8), None, 1),
+    )
+    def test_tail_dma_elision_lowers_on_tpu7x(
+        self, kv_layout, page_size, bkv_p, bq_sz, uniform_q_len, cp_size
+    ):
+        """Deviceless TPU7x lowering covers gated SAL and HAS tail-DMA elision."""
         self._assert_lowers_on_tpu7x(
             kv_layout=kv_layout,
             page_size=page_size,

@@ -14,10 +14,12 @@
 """Custom BufferedRef overrides for StreamIndex Top-K kernel."""
 
 import dataclasses
+import math
 from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -25,6 +27,170 @@ from jax.experimental.pallas import tpu as pltpu
 def _step_offset(meta_ref: Any, chunk_idx: int):
     """Flat schedule row where chunk `chunk_idx`'s pipeline steps begin."""
     return sum(meta_ref.num_steps[m] for m in range(chunk_idx))
+
+
+def _num_valid_pages(
+    meta_ref: Any,
+    p_id: int | jax.Array,
+    batch_idx: int,
+    *,
+    bkv_p: int,
+    page_size: int,
+):
+    """Valid pages in step `p_id`'s KV block for sequence `batch_idx`."""
+    seq_idx = meta_ref.batch_tile_idx[p_id] + batch_idx
+    valid_pages = pl.cdiv(meta_ref.local_kv_lens[seq_idx], page_size)
+    kv_p_start = meta_ref.bkv_idx[p_id] * bkv_p
+    return jnp.clip(valid_pages - kv_p_start, 0, bkv_p)
+
+
+def _total_valid_pages(
+    meta_ref: Any,
+    p_id: int | jax.Array,
+    *,
+    bkv_p: int,
+    page_size: int,
+    seq_batch_size: int,
+):
+    """Total valid pages across all peer sequences in step `p_id`'s block."""
+    total = _num_valid_pages(meta_ref, p_id, 0, bkv_p=bkv_p, page_size=page_size)
+    for batch_idx in range(1, seq_batch_size):
+        total = total + _num_valid_pages(
+            meta_ref, p_id, batch_idx, bkv_p=bkv_p, page_size=page_size
+        )
+    return total
+
+
+# Minimum per-sequence VMEM KV block size for tail-DMA elision. On TPU v6e,
+# double-buffered blocks up to 528 KiB/seq SAL (bkv_p=16, page_size=256) and
+# 512 KiB/seq HAS (bkv_p=8, page_size=256) remain compute-hidden, so dynamic
+# elision runs at 0.81x-0.99x; at >= 1 MiB/seq (e.g. bkv_p=32/64 or bkv_p=8 at
+# page_size=1024 SAL, bkv_p=16+ HAS), eliding <= 37.5%-active tiles speeds up
+# SAL steps by 1.06x-2.17x (1.01x-1.02x on GLM bq=4) and 1 MiB/seq HAS
+# single-seq short tails by 1.19x, while 1 MiB/seq HAS full and 4-seq ragged
+# rows run at 0.97x-0.99x.
+_MIN_ELISION_BYTES_PER_SEQ = 1024 * 1024
+
+# Elide tail DMAs only when active pages are at most 3/8 (37.5%) of the block
+# (`total_pages * 8 <= max_pages * 3`, skipping >= 62.5% of pages). On TPU v6e
+# 4-seq decode (bkv_p=32, page_size=256), static full-block is 48.91 us vs
+# 44.72 us elided at 28.1% active (9/32) and 51.64 us at 62.5% active
+# (80/128), putting linear break-even at ~49% active; the 37.5% cutoff leaves
+# ~11.5 pp margin so near-full tiles (127/128, 63/64, 80/128) stay on the
+# static clamped full-block fast path, which is memory-safe and bit-identical.
+_ELISION_ACTIVE_NUM = 3
+_ELISION_ACTIVE_DEN = 8
+
+
+def _should_elide_tail(vmem_dst: Any) -> bool:
+    """Whether a KV block moves enough bytes per sequence to elide tail DMAs."""
+    per_seq_bytes = math.prod(vmem_dst.shape[1:]) * jnp.dtype(vmem_dst.dtype).itemsize
+    return per_seq_bytes >= _MIN_ELISION_BYTES_PER_SEQ
+
+
+def _should_elide_tile(
+    total_pages: int | jax.Array,
+    *,
+    bkv_p: int,
+    seq_batch_size: int,
+):
+    """True iff enough pages are out-of-bounds to justify dynamic DMA elision."""
+    max_pages = seq_batch_size * bkv_p
+    return total_pages * _ELISION_ACTIVE_DEN <= max_pages * _ELISION_ACTIVE_NUM
+
+
+def _issue_valid_pages(
+    vmem_dst: Any,
+    meta_ref: Any,
+    p_id: int | jax.Array,
+    *,
+    bkv_p: int,
+    page_size: int,
+    pages_per_seq: int,
+    seq_batch_size: int,
+    start_page: Any,
+):
+    """Starts async copies for valid KV pages across a sequence tile.
+
+    Unfetched out-of-bounds tail pages leave stale VMEM in their slots; this is
+    safe because scores at positions >= `local_kv_len` are never read by
+    SparseCore top-k (`_effective_row_lengths`).
+    """
+    batch_tile_idx = meta_ref.batch_tile_idx[p_id]
+    kv_p_start = meta_ref.bkv_idx[p_id] * bkv_p
+
+    def _start_all_pages():
+        for batch_idx in range(seq_batch_size):
+            offset = (batch_tile_idx + batch_idx) * pages_per_seq + kv_p_start
+            for i in range(bkv_p):
+                start_page(batch_idx, offset, i)
+
+    if not _should_elide_tail(vmem_dst):
+        _start_all_pages()
+        return
+
+    per_seq_pages = [
+        _num_valid_pages(meta_ref, p_id, batch_idx, bkv_p=bkv_p, page_size=page_size)
+        for batch_idx in range(seq_batch_size)
+    ]
+    total_pages = per_seq_pages[0]
+    for num_pages in per_seq_pages[1:]:
+        total_pages = total_pages + num_pages
+    elide = _should_elide_tile(total_pages, bkv_p=bkv_p, seq_batch_size=seq_batch_size)
+
+    @pl.when(~elide)
+    def _():
+        _start_all_pages()
+
+    @pl.when(elide)
+    def _():
+        for batch_idx, num_pages in enumerate(per_seq_pages):
+            offset = (batch_tile_idx + batch_idx) * pages_per_seq + kv_p_start
+
+            def _copy_page(i, _, *, batch_idx=batch_idx, offset=offset):
+                start_page(batch_idx, offset, i)
+
+            lax.fori_loop(0, num_pages, _copy_page, None)
+
+
+def _wait_valid_pages(
+    vmem_dst: Any,
+    sem: Any,
+    meta_ref: Any,
+    p_id: int | jax.Array,
+    *,
+    bkv_p: int,
+    page_size: int,
+    seq_batch_size: int,
+    units_per_page: int = 1,
+):
+    """Waits on `sem` for the exact page count started by `_issue_valid_pages`."""
+    if not _should_elide_tail(vmem_dst):
+        pltpu.make_async_copy(vmem_dst, vmem_dst, sem).wait()
+        return
+
+    total_pages = _total_valid_pages(
+        meta_ref,
+        p_id,
+        bkv_p=bkv_p,
+        page_size=page_size,
+        seq_batch_size=seq_batch_size,
+    )
+    elide = _should_elide_tile(total_pages, bkv_p=bkv_p, seq_batch_size=seq_batch_size)
+
+    @pl.when(~elide)
+    def _():
+        pltpu.make_async_copy(vmem_dst, vmem_dst, sem).wait()
+
+    @pl.when(elide)
+    def _():
+        @pl.when(total_pages > 0)
+        def _():
+            flat = vmem_dst.reshape(
+                seq_batch_size * bkv_p * units_per_page, *vmem_dst.shape[2:]
+            )
+            pages = flat.at[pl.ds(0, total_pages * units_per_page)]
+            pltpu.make_async_copy(pages, pages, sem).wait()
 
 
 def _token_window(
@@ -142,8 +308,6 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
     ):
         cache_kv_hbm, page_indices_ref, meta_ref = src_ref
         p_id = grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
-        batch_tile_idx = meta_ref.batch_tile_idx[p_id]
-        bkv_idx = meta_ref.bkv_idx[p_id]
 
         assert self.sem_recvs is not None
         assert self.window_ref is not None
@@ -161,32 +325,38 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         )
         max_hbm_pages = reshaped_cache_hbm_ref.shape[0]
         num_page_indices = page_indices_ref.shape[0]
-        effective_seq_idx = batch_tile_idx
+        page_size = self.page_size_per_kv_packing * self.kv_packing
 
-        for batch_idx in range(self.seq_batch_size):
-            kv_p_start = bkv_idx * self.bkv_p
-            page_indices_offset = (
-                effective_seq_idx + batch_idx
-            ) * self.pages_per_seq + kv_p_start
-            for i in range(self.bkv_p):
-                page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
-                safe_page_offset = jnp.minimum(
-                    page_indices_ref[page_idx] * self.page_size_per_kv_packing,
-                    jnp.maximum(0, max_hbm_pages - self.page_size_per_kv_packing),
-                )
-                pltpu.make_async_copy(
-                    reshaped_cache_hbm_ref.at[
-                        pl.ds(safe_page_offset, self.page_size_per_kv_packing)
-                    ],
-                    vmem_dst.at[  # pytype: disable=attribute-error
-                        batch_idx,
-                        pl.ds(
-                            i * self.page_size_per_kv_packing,
-                            self.page_size_per_kv_packing,
-                        ),
-                    ],
-                    sem,
-                ).start()
+        def _start_page(batch_idx, offset, i):
+            page_idx = jnp.minimum(offset + i, num_page_indices - 1)
+            safe_page_offset = jnp.minimum(
+                page_indices_ref[page_idx] * self.page_size_per_kv_packing,
+                jnp.maximum(0, max_hbm_pages - self.page_size_per_kv_packing),
+            )
+            pltpu.make_async_copy(
+                reshaped_cache_hbm_ref.at[
+                    pl.ds(safe_page_offset, self.page_size_per_kv_packing)
+                ],
+                vmem_dst.at[  # pytype: disable=attribute-error
+                    batch_idx,
+                    pl.ds(
+                        i * self.page_size_per_kv_packing,
+                        self.page_size_per_kv_packing,
+                    ),
+                ],
+                sem,
+            ).start()
+
+        _issue_valid_pages(
+            vmem_dst,
+            meta_ref,
+            p_id,
+            bkv_p=self.bkv_p,
+            page_size=page_size,
+            pages_per_seq=self.pages_per_seq,
+            seq_batch_size=self.seq_batch_size,
+            start_page=_start_page,
+        )
 
     def wait_in(
         self,
@@ -201,11 +371,19 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_dst: Any = self.window_ref.at[slot]  # pytype: disable=attribute-error
-        pltpu.make_async_copy(
-            vmem_dst,
+        meta_ref = src_ref[2]
+        p_id = grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
+        page_size = self.page_size_per_kv_packing * self.kv_packing
+        _wait_valid_pages(
             vmem_dst,
             sem,
-        ).wait()
+            meta_ref,
+            p_id,
+            bkv_p=self.bkv_p,
+            page_size=page_size,
+            seq_batch_size=self.seq_batch_size,
+            units_per_page=self.page_size_per_kv_packing,
+        )
 
 
 @jax.tree_util.register_dataclass
@@ -299,8 +477,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
     ):
         cache_kv_hbm, page_indices_ref, meta_ref = src_ref
         p_id = grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
-        batch_tile_idx = meta_ref.batch_tile_idx[p_id]
-        bkv_idx = meta_ref.bkv_idx[p_id]
 
         assert self.sem_recvs is not None
         assert self.window_ref is not None
@@ -311,23 +487,28 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
 
         max_hbm_pages = cache_kv_hbm.shape[0]
         num_page_indices = page_indices_ref.shape[0]
-        effective_seq_idx = batch_tile_idx
 
-        for batch_idx in range(self.seq_batch_size):
-            kv_p_start = bkv_idx * self.bkv_p
-            page_indices_offset = (
-                effective_seq_idx + batch_idx
-            ) * self.pages_per_seq + kv_p_start
-            for i in range(self.bkv_p):
-                page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
-                safe_page = jnp.minimum(page_indices_ref[page_idx], max_hbm_pages - 1)
-                # One page is contiguous in HBM and keeps that layout in its own
-                # slab of the block, so it moves as one contiguous copy.
-                pltpu.make_async_copy(
-                    cache_kv_hbm.at[safe_page],
-                    vmem_dst.at[batch_idx, i],  # pytype: disable=attribute-error
-                    sem,
-                ).start()
+        def _start_page(batch_idx, offset, i):
+            page_idx = jnp.minimum(offset + i, num_page_indices - 1)
+            safe_page = jnp.minimum(page_indices_ref[page_idx], max_hbm_pages - 1)
+            # One page is contiguous in HBM and keeps that layout in its own
+            # slab of the block, so it moves as one contiguous copy.
+            pltpu.make_async_copy(
+                cache_kv_hbm.at[safe_page],
+                vmem_dst.at[batch_idx, i],  # pytype: disable=attribute-error
+                sem,
+            ).start()
+
+        _issue_valid_pages(
+            vmem_dst,
+            meta_ref,
+            p_id,
+            bkv_p=self.bkv_p,
+            page_size=self.page_size,
+            pages_per_seq=self.pages_per_seq,
+            seq_batch_size=self.seq_batch_size,
+            start_page=_start_page,
+        )
 
     def wait_in(
         self,
@@ -342,11 +523,17 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_dst: Any = self.window_ref.at[slot]  # pytype: disable=attribute-error
-        pltpu.make_async_copy(
-            vmem_dst,
+        meta_ref = src_ref[2]
+        p_id = grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
+        _wait_valid_pages(
             vmem_dst,
             sem,
-        ).wait()
+            meta_ref,
+            p_id,
+            bkv_p=self.bkv_p,
+            page_size=self.page_size,
+            seq_batch_size=self.seq_batch_size,
+        )
 
 
 @jax.tree_util.register_dataclass
