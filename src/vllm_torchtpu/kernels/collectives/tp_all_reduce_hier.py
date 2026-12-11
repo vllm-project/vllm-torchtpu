@@ -170,7 +170,7 @@ def parts(m: int, h: int, full: bool) -> flat.Parts:
         def part(ref, p):  # column part p of an [m, w] buffer
             return ref.at[:, pl.ds(p * wp, wp)]
 
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = flat.barrier_semaphore()  # flat.BARRIER_OVERRIDE in a parent
         if full:
             # Barrier with the 4 cores this one writes to (the relation is
             # symmetric). The sibling signals _CHIPS and each peer 1, so a

@@ -57,6 +57,21 @@ MAX_VIEW_BYTES = 4 << 20
 _EST_FIXED_US = 8.0
 _EST_US_PER_MIB = 12.5
 _PEAK_FLOPS_PER_US = 1.155e9
+# A parent kernel (kernels/experimental/mkb) running the `parts` body (or
+# tp_all_reduce_hier's) next to other stages sets BARRIER_OVERRIDE[0] to a
+# REGULAR semaphore of its own scratch (same address on every rank), owned by
+# this stage, while it traces the body: barrier counts are fungible, so
+# stages sharing the call's barrier semaphore could consume each other's
+# signals, and the parent then needs no collective id for it. None = the
+# call's barrier semaphore (the standalone served call).
+BARRIER_OVERRIDE = [None]
+
+
+def barrier_semaphore():
+    """The barrier the `parts` bodies signal and wait on (BARRIER_OVERRIDE)."""
+    if BARRIER_OVERRIDE[0] is not None:
+        return BARRIER_OVERRIDE[0]
+    return pltpu.get_barrier_semaphore()
 
 
 def view_shape(rows: int, hidden: int, n: int) -> tuple[int, int, int]:
@@ -106,7 +121,7 @@ def parts(n: int, m: int, h: int) -> Parts:
 
     def kernel(rank_ref, x_ref, out_ref, recv, red, rs_send, rs_recv, ag_send, ag_recv):
         me = rank_ref[0]
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = barrier_semaphore()
         for d in range(n):
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
         pl.semaphore_wait(barrier, n)
