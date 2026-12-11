@@ -3342,7 +3342,7 @@ class TPURaidenConnectorWorker:
         # A sharded pipeline source with a whole number of destination shards
         # per rank fans its heads out, copying Q/K rows to every destination
         # replica (seq_on_lane.lower_gdn_state_fanout_spans_sol).
-        # TODO(yinlin): admit the fan-out for other producers once startup
+        # TODO: admit the fan-out for other producers once startup
         # rejects the shapes the [Q|K|V] conv lowering cannot represent; they
         # keep the refusal below until then.
         if (

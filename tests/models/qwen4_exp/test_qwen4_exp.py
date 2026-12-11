@@ -170,6 +170,7 @@ def _vllm_config_for_checks(
             decode_context_parallel_size=decode_context_parallel_size,
         ),
         speculative_config=speculative_config,
+        additional_config={},
     )
 
 
@@ -291,6 +292,7 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=parallel_config,
         speculative_config=None,
+        additional_config={},
     )
     # Without the hook, upstream rejects --enable-hc-sp on non-CUDA platforms.
     with pytest.raises(ValueError, match="CUDA or ROCm"):
@@ -448,7 +450,10 @@ def fake_sublayers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _model_vllm_config(
-    text_config: Qwen4ExpTextConfig, *, enable_hc_sp: bool = False
+    text_config: Qwen4ExpTextConfig,
+    *,
+    enable_hc_sp: bool = False,
+    additional_config: dict[str, object] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text_config),
@@ -458,6 +463,7 @@ def _model_vllm_config(
         compilation_config=SimpleNamespace(
             mode=CompilationMode.NONE, static_forward_context={}
         ),
+        additional_config={} if additional_config is None else additional_config,
     )
 
 
@@ -520,6 +526,32 @@ def test_model_matches_hyper_connection_reference() -> None:
 
     assert output.shape == (input_ids.numel(), HIDDEN)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.usefixtures("fake_sublayers")
+@pytest.mark.parametrize(
+    ("additional_config", "expect_batched_rpa"),
+    [
+        ({"tpu_attn_batched_rpa": True}, True),
+        ({}, False),
+    ],
+)
+def test_model_forwards_additional_config_attn_flags(
+    additional_config: dict[str, object],
+    expect_batched_rpa: bool,
+) -> None:
+    model = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(
+            _text_config(), additional_config=additional_config
+        ),
+        prefix="model",
+    )
+    attn_layers = [
+        layer for layer in model.layers if layer.layer_type == "indexed_attention"
+    ]
+    assert attn_layers
+    for layer in attn_layers:
+        assert layer.self_attn.kwargs["attn_batched_rpa"] is expect_batched_rpa
 
 
 @pytest.mark.usefixtures("fake_sublayers")
