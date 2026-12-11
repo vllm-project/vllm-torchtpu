@@ -1396,22 +1396,29 @@ def _effective_row_lengths(
 
     Under context parallelism the score matrix is rank-local, so the row length
     is the number of globally-visible positions that *this* rank owns.
+
+    Each token's sequence is picked by a `[max_num_seqs, num_tokens]` membership
+    mask (tokens on lanes) rather than gathering per-sequence values by a
+    per-token sequence id: XLA lowers those `[num_tokens]` gathers to select
+    chains over `[num_tokens, 1]` arrays, ~30 us at 4096 tokens on TPU7x. Both
+    pick the same sequence because `cu_q_lens` counts up from 0.
     """
     max_num_seqs = seq_lens.shape[0]
     num_seqs = distribution[2]
-    token_ids = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_mask = token_ids[:, None] >= cu_q_lens[None, 1 : max_num_seqs + 1]
-    seq_mask = jnp.where(jnp.arange(max_num_seqs)[None, :] < num_seqs, seq_mask, False)
-    seq_ids = jnp.sum(seq_mask, axis=1)
-
-    q_start = cu_q_lens[seq_ids]
-    q_len = cu_q_lens[seq_ids + 1] - q_start
-    seq_len = seq_lens[seq_ids]
-    token_pos = seq_len - q_len + (token_ids - q_start)
-    kv_len = seq_len // compression_ratio
+    token_ids = jnp.arange(num_tokens, dtype=jnp.int32)[None, :]
+    seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)[:, None]
+    member = (
+        (token_ids >= cu_q_lens[:-1, None])
+        & (token_ids < cu_q_lens[1:, None])
+        & (seq_ids < num_seqs)
+    )
+    # token_pos = seq_len - q_len + (token - q_start) = token + seq_len - q_end.
+    token_pos = token_ids + (seq_lens - cu_q_lens[1:])[:, None]
+    kv_len = (seq_lens // compression_ratio)[:, None]
     visible = jnp.minimum(kv_len, token_pos // compression_ratio + 1)
+    visible = jnp.sum(jnp.where(member, visible, 0), axis=0)
     visible = cp_local_length(visible, cp_rank, cp_size, interleave_c)
-    valid = token_ids < cu_q_lens[num_seqs]
+    valid = token_ids[0] < cu_q_lens[num_seqs]
     return jnp.where(valid, jnp.minimum(visible, num_positions), 0)
 
 

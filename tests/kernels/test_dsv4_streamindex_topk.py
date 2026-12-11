@@ -30,6 +30,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     streamindex_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+    _effective_row_lengths,
     convert_cache_to_seq_along_lane,
 )
 
@@ -1860,6 +1861,69 @@ def test_overlap_fn_is_scheduled_under_the_last_sparsecore_call():
     ]
     assert qb_ops, f"no {q_shape} fusion in the SparseCore computation"
     assert starts[-1] < qb_ops[0] and qb_ops[-1] < dones[-1], (sc, qb_ops)
+
+
+def _row_lengths_by_definition(
+    seq_lens, cu_q_lens, num_seqs, num_tokens, num_positions, cr, cp_rank, cp_size, ic
+):
+    """Per token: its sequence's visible compressed positions this rank owns."""
+    out = np.zeros(num_tokens, np.int64)
+    for s in range(num_seqs):
+        for t in range(cu_q_lens[s], cu_q_lens[s + 1]):
+            pos = seq_lens[s] - (cu_q_lens[s + 1] - cu_q_lens[s]) + t - cu_q_lens[s]
+            visible = min(seq_lens[s] // cr, pos // cr + 1)
+            if cp_size > 1:
+                full, rem = divmod(visible, cp_size * ic)
+                visible = full * ic + min(max(rem - cp_rank * ic, 0), ic)
+            out[t] = min(visible, num_positions)
+    return out
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_effective_row_lengths_match_their_definition(seed):
+    """Row lengths of real, padding and empty-sequence tokens, with the unused
+    sequence slots holding junk, for plain and context-parallel ranks."""
+    rng = np.random.default_rng(seed)
+    max_num_seqs, num_tokens = 16, 512
+    num_seqs = int(rng.integers(1, max_num_seqs + 1))
+    q_lens = rng.integers(0, 2 * num_tokens // num_seqs, num_seqs)
+    q_lens[rng.integers(num_seqs)] = 0
+    q_lens = np.minimum(np.cumsum(q_lens), num_tokens - 3)
+    cu_q_lens = np.zeros(max_num_seqs + 1, np.int32)
+    cu_q_lens[1 : num_seqs + 1] = q_lens
+    cu_q_lens[num_seqs + 1 :] = rng.integers(0, 4 * num_tokens, max_num_seqs - num_seqs)
+    seq_lens = rng.integers(0, 300_000, max_num_seqs).astype(np.int32)
+    seq_lens[:num_seqs] += np.diff(cu_q_lens[: num_seqs + 1])
+    for cr, num_positions, cp_size, cp_rank, ic in (
+        (1, 1 << 20, 1, 0, 1),
+        (4, 2048, 1, 0, 1),
+        (4, 1 << 20, 8, int(rng.integers(8)), 4),
+    ):
+        got = _effective_row_lengths(
+            jnp.asarray(seq_lens),
+            jnp.asarray(cu_q_lens),
+            jnp.asarray([0, 0, num_seqs], jnp.int32),
+            num_tokens,
+            num_positions,
+            cr,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            interleave_c=ic,
+        )
+        want = _row_lengths_by_definition(
+            seq_lens,
+            cu_q_lens,
+            num_seqs,
+            num_tokens,
+            num_positions,
+            cr,
+            cp_rank,
+            cp_size,
+            ic,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got), want, err_msg=f"{cr=} {cp_size=}"
+        )
 
 
 def main(argv):
