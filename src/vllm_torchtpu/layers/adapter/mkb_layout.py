@@ -100,21 +100,30 @@ def _put_jax(stack_: jax.Array, piece: jax.Array, idx: jax.Array) -> jax.Array:
     return jax.lax.dynamic_update_index_in_dim(stack_, piece, idx[0], 0)
 
 
-def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
-    """``stack_[r] = piece`` in place on TPU: a donated dynamic_update_slice,
-    written back with ``copy_`` inside one compiled program (aliased in place
-    by XLA, as in mamba_state_copy_op). The row is a runtime operand, so one
-    program per (stack, piece) geometry."""
-    global _PUT_OP, _PUT_COMPILED
+def put_op():
+    """The restack put jax_op (built once; also the load-time gate test's entry: the construction resolves the
+    annotations in this module's globals, as on TPU)."""
+    global _PUT_OP
     if _PUT_OP is None:
         from torch_tpu._internal import pallas
 
         _PUT_OP = pallas.jax_op("pallas::mkb_restack_put", _put_jax, donate_argnums=(0,))
         _PUT_OP.register_fake(lambda s, p, i: torch.empty_like(s))
+    return _PUT_OP
+
+
+def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
+    """``stack_[r] = piece`` in place on TPU: a donated dynamic_update_slice,
+    written back with ``copy_`` inside one compiled program (aliased in place
+    by XLA, as in mamba_state_copy_op). The row is a runtime operand, so one
+    program per (stack, piece) geometry."""
+    global _PUT_COMPILED
+    if _PUT_COMPILED is None:
+        op = put_op()
 
         @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
         def _compiled(s: torch.Tensor, p: torch.Tensor, i: torch.Tensor) -> None:
-            s.copy_(_PUT_OP(s, p, i))
+            s.copy_(op(s, p, i))
 
         _PUT_COMPILED = _compiled
     idx = torch.tensor([r], dtype=torch.int32, device=stack_.device)

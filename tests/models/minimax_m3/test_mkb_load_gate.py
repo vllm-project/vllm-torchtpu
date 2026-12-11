@@ -1,0 +1,87 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Load-time gate for TPU_MINIMAX_M3_MK_BACKBONE: every jax_op the flag builds at load / KV init is constructed
+here through the modules' own builders, so torch_tpu resolves each JAX function's signature (postponed
+annotations included) in the defining module's globals, as on TPU: the restack put op (mkb_layout.put_op), the
+step prologue op, a Kernel A / EP / attn layer-group op and the anchor op (mkb_backbone._jax_op with the bodies
+it builds). Needs torch_tpu (skipped without it)."""
+
+import dataclasses
+import inspect
+
+import pytest
+
+pallas = pytest.importorskip("torch_tpu._internal.pallas")
+jax = pytest.importorskip("jax")
+
+import jax.numpy as jnp  # noqa: E402
+import torch  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from vllm_torchtpu.kernels.experimental.mkb import layer as ly  # noqa: E402
+from vllm_torchtpu.layers.adapter import mkb_layout  # noqa: E402
+from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb  # noqa: E402
+
+
+def _mesh():
+    return jax.make_mesh((len(jax.devices()),), ("x",))
+
+
+def test_restack_put_op_constructs_with_module_globals():
+    mkb_layout._PUT_OP = None
+    op = mkb_layout.put_op()
+    assert op is not None
+    sig = inspect.signature(inspect.unwrap(mkb_layout._put_jax), eval_str=True)
+    assert all(p.annotation is jax.Array for p in sig.parameters.values())
+
+
+def test_prologue_op_constructs():
+    fn = mb._prologue_fn(2, 16, 8)
+    mesh = _mesh()
+    op = mb._jax_op("pallas::gate_mkb_prologue", mesh, fn, mb.META_IN, tuple(P("x") for _ in mb.META_IN),
+                    tuple(P("x") for _ in mb.PLAN_OUT), lambda *a: tuple(torch.empty(1) for _ in mb.PLAN_OUT))
+    assert op is not None
+
+
+def _cfg(kind, nl=1, qkvn=True):
+    moe_kind = {"ka": None, "ep": "ep", "attn": ly.ATTN}[kind]
+    if moe_kind == "ep":
+        per, stk = tuple(ly.EP_PER_LAYER), tuple(ly.EP_STACKED)
+    else:
+        per, stk = ly.operand_groups(moe_kind, ())
+    c = mb.SiteCfg(kind=kind, moe_kind=moe_kind, row0=0, axis="x", n=8, hq=8, d=128, dcp=2, sm_scale=128 ** -0.5,
+                   topk=16, from_scores=(("depth", 6), ("init_blocks", 0), ("local_blocks", 1)), stack=(),
+                   per_names=per, stk_names=stk, offsets=(), qkvn_eps=1e-6, opts=frozenset({"wdma", "norank"}),
+                   topk_e=4, routed_scale=2.0, eps=1e-6, plus_one=False, plus_one2=False, moe_offset=23)
+    fields = {f.name for f in dataclasses.fields(mb.SiteCfg)}
+    if "row0s" in fields:
+        c = dataclasses.replace(c, row0s=tuple(2 * i for i in range(nl)), qkvn=qkvn)
+    return c
+
+
+@pytest.mark.parametrize("kind", ["ka", "ep", "attn"])
+def test_layer_op_constructs(kind):
+    c = _cfg(kind)
+    names = mb.layer_arg_names(c)
+    op = mb._jax_op(f"pallas::gate_mkb_{kind}", _mesh(), mb.layer_body(c), names,
+                    tuple(P() if nm == "l0" else P("x") for nm in names), (P("x"), P("x")),
+                    lambda *a: (torch.empty(1), torch.empty(1)))
+    assert op is not None
+
+
+def test_anchor_op_constructs():
+    names = tuple(f"a{i}" for i in range(5))
+    op = mb._jax_op("pallas::gate_mkb_anchor", _mesh(), lambda *a: jnp.zeros((1,), jnp.int32), names,
+                    tuple(P("x") for _ in names), P(), lambda *a: torch.zeros((1,), dtype=torch.int32))
+    assert op is not None
