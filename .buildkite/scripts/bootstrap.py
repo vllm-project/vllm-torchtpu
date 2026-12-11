@@ -1507,15 +1507,16 @@ def _diff_aware_selection(
     split = mode == "split"
     if split:
         mode = select_pr_tests.split_half(ctx.pull_request)
-        print(
-            f"Diff-aware 50/50 split: PR {ctx.pull_request or '(none)'} is in "
-            f"the {mode} half"
-        )
     if ctx.ci_run_tpu:
         changed_files = _pr_changed_files(ctx, env=env)
     if not changed_files:
         return None
     print("--- :mag: Diff-aware test selection")
+    if split:
+        print(
+            f"Diff-aware 50/50 split: PR {ctx.pull_request or '(none)'} is in "
+            f"the {mode} half"
+        )
     try:
         config = select_pr_tests.load_config(repo_root)
         selection = select_pr_tests.select(
