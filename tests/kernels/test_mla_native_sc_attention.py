@@ -13,6 +13,9 @@
 # limitations under the License.
 """Standalone sparse-attention tests for both physical cache layouts."""
 
+import functools
+import re
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -857,10 +860,26 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
 
         for fused in (False, True) if bucket >= 8 else (True,):
+            arm = f"fused={fused}"
+            # The two arms give bit-identical results, so check which window
+            # prep the traced program runs: the fused Pallas call with
+            # fused=True, the unfused one otherwise. Without this, a bound
+            # that dropped a bucket size from the fused prep would pass.
+            jaxpr = str(
+                jax.make_jaxpr(
+                    functools.partial(
+                        run, topk_raw, lse_mask_empty=True, fused_window_prep=fused
+                    )
+                )()
+            )
+            has_fused = "capped_window_indices_fused" in jaxpr
+            has_unfused = (
+                re.search(r"capped_window_indices(?!_fused)", jaxpr) is not None
+            )
+            self.assertEqual((has_fused, has_unfused), (fused, not fused), arm)
             out, lse = jax.block_until_ready(
                 run(topk_raw, lse_mask_empty=True, fused_window_prep=fused)
             )
-            arm = f"fused={fused}"
             np.testing.assert_array_equal(
                 bits(out)[:real_tokens][own], bits(ref)[:real_tokens][own], err_msg=arm
             )
