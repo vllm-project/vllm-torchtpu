@@ -156,6 +156,7 @@ class Plan:
     by_layer: dict = dataclasses.field(default_factory=dict)  # attn mode: attention layer_id -> site
     groups: list = dataclasses.field(default_factory=list)  # full mode: (sites, qkvn) per MKB call
     norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
+    last: int = -1  # debug bisect (TPU_MINIMAX_M3_MK_BACKBONE_LAST): MKB stops after this layer, the rest served
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -320,9 +321,16 @@ def arm(model: Any) -> int:
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a norm group spans two norm_hoist stacks")
         sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs))
+    last = int(os.environ.get("TPU_MINIMAX_M3_MK_BACKBONE_LAST", "-1"))  # debug bisect only
+    if 0 <= last < sites[-1].idx:
+        sites = [s for s in sites if s.idx <= last]
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_LAST=%d: MKB layers %d..%d, the rest served", last,
+                       sites[0].idx, sites[-1].idx)
+    else:
+        last = -1
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
-                norm_keys=norm_keys)
+                norm_keys=norm_keys, last=last)
     plan.prologue_op = _build_prologue_op(plan)
     plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
     for g in plan.groups:
@@ -1022,6 +1030,9 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
         front = not qkvn
         if sites[-1].idx + 1 in plan.aux:
             aux_hidden_states.append(res if qkvn else hidden + res)
+    if plan.last >= 0:  # debug bisect: hand (hidden, residual) back to the served layers after plan.last
+        assert front, "TPU_MINIMAX_M3_MK_BACKBONE_LAST: the last MKB call must be qkvn=False"
+        return hidden, res
     if front:
         return inner.norm(hidden, res)[0]
     # The last call's qkv is a stand-in; the stream is the residual (the served final norm adds nothing).
