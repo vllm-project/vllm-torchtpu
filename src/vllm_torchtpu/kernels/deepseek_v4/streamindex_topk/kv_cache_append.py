@@ -36,7 +36,8 @@ So the kernel works in *granules*, the smallest DMA-addressable unit: a quad
     writable tokens in place (dropping skipped ones) and records *runs*:
     consecutive compacted tokens that land in consecutive rows of one granule.
     Compaction is what keeps a DCP rank's interleaved chunks in one run per
-    granule instead of several runs racing on it.
+    granule instead of several runs racing on it. Until the first skipped
+    token, it steps over a whole run per iteration rather than a token.
  2. `_write_runs` writes each run with one read-modify-write of its granule:
     read the granule into VMEM (skipped when the run fills it), blend the run's
     tokens in with one roll + select, and write the granule back. It does this
@@ -44,8 +45,9 @@ So the kernel works in *granules*, the smallest DMA-addressable unit: a quad
     granules, waits for them, blends, writes, and waits for all writes.
 
 Both steps run in the kernel. Building the run table in XLA instead
-(`searchsorted` + gathers) measured ~120 µs at 1024 tokens on TPU7x; the
-scalar walk costs ~13 µs there and ~1 µs for a 16-token decode step. Writing
+(`searchsorted` + gathers) measured ~120 µs at 1024 tokens on TPU7x. A
+token-by-token scalar walk cost ~57 µs at 4096 tokens there; stepping over
+runs, ~4 µs. Writing
 page-long runs instead (partial-granule read-modify-write at each end + one
 DMA for the whole granules between) was ~5-10 µs faster only for 1024-token
 `HAS` prefill, ~2x slower for decode batches of 128+, and ~150 lines longer.
@@ -365,6 +367,9 @@ def _find_runs(
     ends where the next row is not consecutive or starts a new granule, so every
     run lies in one granule.
 
+    While no token has moved, the walk steps over a whole run at once
+    (`_consecutive_rows`) instead of one token at a time.
+
     Args:
       ops: Granule ops holding the staged source.
       dst_ref: `[T]` SMEM flat destination rows.
@@ -376,9 +381,10 @@ def _find_runs(
     Returns:
       The number of runs.
     """
+    num_tokens = dst_ref.shape[0]
 
-    def _step(tok, carry):
-        num_runs, num_valid, next_row = carry
+    def _step(carry):
+        tok, num_runs, num_valid, next_row = carry
         row = dst_ref[tok]
         valid = (row >= 0) & (row < num_rows)
         starts = valid & ((row != next_row) | (row % ops.granule == 0))
@@ -390,18 +396,51 @@ def _find_runs(
         def _():
             ops.move_token(tok, num_valid)
 
+        n = lax.cond(
+            valid & (num_valid == tok),
+            lambda: _consecutive_rows(dst_ref, tok, row, ops.granule),
+            lambda: jnp.int32(1),
+        )
         return (
+            tok + n,
             num_runs + starts.astype(jnp.int32),
-            num_valid + valid.astype(jnp.int32),
-            jnp.where(valid, row + 1, next_row),
+            num_valid + jnp.where(valid, n, 0),
+            jnp.where(valid, row + n, next_row),
         )
 
     zero = jnp.int32(0)
-    num_runs, num_valid, _ = lax.fori_loop(
-        0, dst_ref.shape[0], _step, (zero, zero, jnp.int32(-1)), unroll=8
+    _, num_runs, num_valid, _ = lax.while_loop(
+        lambda carry: carry[0] < num_tokens,
+        _step,
+        (zero, zero, zero, jnp.int32(-1)),
     )
     run_src_ref[num_runs] = num_valid
     return num_runs
+
+
+def _consecutive_rows(dst_ref: Any, tok: jax.Array, row: jax.Array, granule: int):
+    """How many tokens from `tok` (writable, at cache row `row`) carry rows
+    `row, row + 1, ...` without leaving `row`'s granule.
+
+    Under the writer's contract (one run per granule, its tokens adjacent once
+    skipped ones are dropped), `dst[tok + k] == row + k` holds for every `k`
+    below that count and for none above it within the granule, so one probe
+    at the granule's end settles a full run and a binary search a partial one
+    (`log2(granule)` probes instead of a step per token).
+    """
+    span = jnp.minimum(granule - row % granule, dst_ref.shape[0] - tok)
+
+    def _search():
+        # dst[tok + lo - 1] is in the run and dst[tok + hi] is not.
+        lo, hi = jnp.int32(1), span - 1
+        for _ in range((granule - 1).bit_length()):
+            mid = (lo + hi) // 2
+            hit = dst_ref[tok + mid] == row + mid
+            lo = jnp.where(hit, mid + 1, lo)
+            hi = jnp.where(hit, hi, mid)
+        return lo
+
+    return lax.cond(dst_ref[tok + span - 1] == row + span - 1, lambda: span, _search)
 
 
 def _find_runs_nomove(
