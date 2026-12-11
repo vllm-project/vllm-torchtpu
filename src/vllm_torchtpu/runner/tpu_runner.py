@@ -4371,7 +4371,7 @@ class TPUModelRunner(GPUModelRunner):
             pinner.maybe_pin()
         if getattr(self, "_host_levers_pending", False):
             self._host_levers_first_step()
-        if self._pp_mtp_kv_only:
+        if getattr(self, "_pp_mtp_kv_only", False):
             _refuse_pp_spec_tokens(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
@@ -5870,7 +5870,7 @@ class TPUModelRunner(GPUModelRunner):
         is_async = bool(self.scheduler_config.async_scheduling)
         # MTP for prefill KV under a pipeline discards the drafts: keep them on
         # the device rather than wait on a host copy nothing reads.
-        return_device = is_async or self._pp_mtp_kv_only
+        return_device = is_async or getattr(self, "_pp_mtp_kv_only", False)
         eagle3_drafts = None
         if self._is_async_drafter and combined_selected_tokens:
             if is_spec_step:
@@ -5920,7 +5920,9 @@ class TPUModelRunner(GPUModelRunner):
             if isinstance(eagle3_drafts, torch.Tensor):
                 synchronize_tensors([eagle3_drafts], wait=False)
             copy_state.fence_pending_device_work()
-        elif self._pp_mtp_kv_only and isinstance(eagle3_drafts, torch.Tensor):
+        elif getattr(self, "_pp_mtp_kv_only", False) and isinstance(
+            eagle3_drafts, torch.Tensor
+        ):
             # Enqueue the drafter's graph through its output, so its KV
             # writes run before the connector saves below.
             synchronize_tensors([eagle3_drafts], wait=False)
