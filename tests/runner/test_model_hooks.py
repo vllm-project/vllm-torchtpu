@@ -617,3 +617,271 @@ def test_load_model_ends_with_on_load(monkeypatch):
         "load_model",
         "on_load",
     ]
+
+
+# --- spec_verify_inputs: a model's non-greedy verify through
+# sample_verify_chunk. A real runner verify: two requests with drafts of 3
+# and 1 over a vocabulary of 8. Request 0 has 2 outputs, min_tokens 4 and stop
+# token 1, so its draft positions 0-1 are below min_tokens; every row prefers
+# token 1.
+_SV_K = 3
+_SV_VOCAB = 8
+_SV_MIN_TOKS = {0: (4, 2, (1,), False)}
+_SV_STOP = 1
+
+
+def _sv_md(padded_num_reqs=2):
+    import numpy as np
+
+    draft_lengths = [3, 1] + [0] * (padded_num_reqs - 2)
+    return NS(
+        draft_token_ids=torch.tensor([1, 1, 1, 2], dtype=torch.int32),
+        draft_lengths=torch.tensor(draft_lengths, dtype=torch.int32),
+        draft_lengths_cpu=np.array(draft_lengths),
+        target_logits_indices=torch.tensor([0, 1, 2, 4], dtype=torch.int32),
+        bonus_logits_indices=torch.tensor(
+            [3, 5] + [0] * (padded_num_reqs - 2), dtype=torch.int32
+        ),
+        segment_ids=torch.tensor([0, 0, 0, 1], dtype=torch.int64),
+        group_indices=torch.tensor([0, 1, 2, 0], dtype=torch.int32),
+    )
+
+
+def _sv_logits(seed=0):
+    # Flat enough that the draws decide most tokens; the stop token leads.
+    logits = torch.randn((6, _SV_VOCAB), generator=torch.Generator().manual_seed(seed))
+    logits[:, _SV_STOP] += 1.0
+    return logits
+
+
+def _sv_runner(hooks=None, *, no_top_k=True):
+    """The runner's own verify programs on CPU, at temperature 1 (request 1
+    at 0.5 with top-k 5 unless `no_top_k`), with `hooks` as its model
+    hooks."""
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        RejectionSampler,
+    )
+
+    runner = object.__new__(TPUModelRunner)
+    runner.model_hooks = hooks if hooks is not None else ModelHooks()
+    runner.input_batch = NS(
+        temperature_cpu_tensor=torch.tensor([1.0, 1.0 if no_top_k else 0.5]),
+        top_k_cpu_tensor=torch.tensor([_SV_VOCAB, _SV_VOCAB if no_top_k else 5]),
+        top_p_cpu_tensor=torch.tensor([1.0, 1.0]),
+        no_top_k=no_top_k,
+        no_top_p=True,
+    )
+    runner.vocab_size = _SV_VOCAB
+    spec_config = NS(
+        num_speculative_tokens=_SV_K,
+        rejection_sample_method="strict",
+        synthetic_acceptance_rates=None,
+    )
+    runner.speculative_config = spec_config
+    runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
+    runner.sample_from_logits_func = runner.sample_from_logits
+    runner._sampler_topk_candidates = lambda *_args: 0
+    runner.device = torch.device("cpu")
+    runner._hidden_states_dtype = torch.bfloat16
+    return runner
+
+
+def _sv_verify(runner, logits, *, grammar_output=None, all_greedy=False, seed=0):
+    with torch.compiler.set_stance("force_eager"):
+        return TPUModelRunner._sample_spec_verify_chunk(
+            runner,
+            logits,
+            _sv_md(),
+            grammar_output,
+            NS(scheduled_spec_decode_tokens={}),
+            0,
+            2,
+            all_greedy,
+            torch.Generator().manual_seed(seed),
+            False,
+            _SV_MIN_TOKS,
+        )
+
+
+class _ReferenceVerify(ModelHooks):
+    """A model's `sample_verify_chunk` over `verify_inputs`, sampling with the
+    runner's own programs (the bonus sample and the rejection sampler of its
+    non-greedy branch). A fused verify computes the same math."""
+
+    def __init__(self):
+        self.inputs = []
+
+    def sample_verify_chunk(self, runner, chunk):
+        from vllm_torchtpu.runner.spec_verify_inputs import verify_inputs
+
+        inputs = verify_inputs(runner, chunk)
+        if inputs is None:
+            return None
+        self.inputs.append(inputs)
+        bonus_logits, target_logits = runner.spec_gather_bonus_and_target_logits(
+            inputs.logits, inputs.bonus_logits_indices, inputs.target_logits_indices
+        )
+        bonus = runner.sample_from_logits_func(
+            bonus_logits,
+            inputs.temperatures,
+            inputs.bonus_u,
+            inputs.top_k,
+            inputs.top_p,
+            all_greedy=False,
+            topk_candidates=inputs.topk_candidates,
+            apply_topk_topp=inputs.apply_topk_topp,
+        )
+        seg = inputs.segment_ids
+        return runner.rejection_sampler(
+            draft_token_ids=inputs.draft_token_ids,
+            num_draft_tokens=inputs.num_draft_tokens,
+            target_logits=target_logits,
+            bonus_token_ids=bonus.view(-1),
+            segment_ids=seg,
+            group_indices=inputs.group_indices,
+            max_draft_tokens=inputs.max_draft_tokens,
+            temperatures=inputs.temperatures[seg],
+            top_k=inputs.top_k[seg],
+            top_p=inputs.top_p[seg],
+            accept_u=inputs.accept_u,
+            recover_u=inputs.recover_u,
+            do_sampling=True,
+            topk_candidates=inputs.topk_candidates,
+            apply_topk_topp=inputs.apply_topk_topp,
+        )
+
+
+@pytest.mark.parametrize("no_top_k", [True, False])
+@pytest.mark.parametrize("seed", range(6))
+def test_verify_inputs_reproduce_the_stock_non_greedy_verify(seed, no_top_k):
+    """A hook that samples from `verify_inputs` with the runner's programs
+    returns the stock verify's tokens for the same seed, with request 0 below
+    min_tokens. A change to the draws, their order, the parameters or the
+    min_tokens mask on either side fails this."""
+    logits = _sv_logits(seed)
+    want = _sv_verify(_sv_runner(no_top_k=no_top_k), logits, seed=seed)
+    hooks = _ReferenceVerify()
+    got = _sv_verify(_sv_runner(hooks, no_top_k=no_top_k), logits, seed=seed)
+    assert len(hooks.inputs) == 1
+    assert torch.equal(got, want)
+    # The stop token is never selected below min_tokens (positions 0-1).
+    assert _SV_STOP not in want[0, :2].tolist()
+
+
+def test_verify_inputs_hold_the_runner_draws_and_params():
+    """Bonus, accept and recover draws in the stock order; per-request params
+    padded to the chunk's request bucket; min_tokens stops masked on the full
+    logits (only request 0's draft rows 0-1)."""
+    from vllm_torchtpu.runner.spec_verify_inputs import verify_inputs
+
+    runner = _sv_runner(no_top_k=False)
+    logits = _sv_logits()
+    md = _sv_md(padded_num_reqs=4)
+    chunk = model_adapters.VerifyChunk(
+        logits=logits,
+        md=md,
+        grammar_output=None,
+        scheduler_output=NS(),
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=False,
+        sampling_generator=torch.Generator().manual_seed(3),
+        min_toks=_SV_MIN_TOKS,
+    )
+    with torch.compiler.set_stance("force_eager"):
+        inputs = verify_inputs(runner, chunk)
+    g = torch.Generator().manual_seed(3)
+    assert torch.equal(inputs.bonus_u, torch.rand((4, _SV_VOCAB), generator=g))
+    assert torch.equal(inputs.accept_u, torch.rand((4,), generator=g))
+    assert torch.equal(inputs.recover_u, torch.rand((4, _SV_VOCAB), generator=g))
+    assert inputs.temperatures.view(-1).tolist() == [1.0, 0.5, 1.0, 1.0]
+    assert inputs.top_k.view(-1).tolist() == [0, 5, 0, 0]
+    assert inputs.top_p.view(-1).tolist() == [1.0] * 4
+    assert inputs.any_top_k is True
+    assert inputs.max_draft_tokens == _SV_K and inputs.synthetic_mode is False
+    assert inputs.topk_candidates == 0 and inputs.apply_topk_topp is True
+    assert inputs.draft_token_ids is md.draft_token_ids
+    assert inputs.num_draft_tokens is md.draft_lengths
+    assert (inputs.logits[:2, _SV_STOP] < -1e30).all()
+    assert torch.equal(inputs.logits[2:], logits[2:])
+    assert torch.equal(inputs.logits[:2, :_SV_STOP], logits[:2, :_SV_STOP])
+
+
+@pytest.mark.parametrize("case", ["greedy", "grammar", "top_tokens", "processors"])
+def test_verify_inputs_leave_other_chunks_to_the_runner(case):
+    """Greedy, grammar, top-tokens and chunk-processor chunks get None and
+    take no draw, so the hook declines and the stock verify runs unchanged."""
+    from vllm_torchtpu.runner.spec_verify_inputs import verify_inputs
+
+    generator = torch.Generator().manual_seed(0)
+    chunk = model_adapters.VerifyChunk(
+        logits=_sv_logits(),
+        md=_sv_md(),
+        grammar_output=object() if case == "grammar" else None,
+        scheduler_output=NS(),
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=case == "greedy",
+        sampling_generator=generator,
+        top_tokens=case == "top_tokens",
+        processors=(object(),) if case == "processors" else (),
+    )
+    state = generator.get_state()
+    assert verify_inputs(_sv_runner(), chunk) is None
+    assert torch.equal(generator.get_state(), state)
+    if case in ("greedy", "grammar"):
+        manager = NS(
+            mask_spec_logits=lambda target, bonus, *_args: (target, bonus),
+            mask_invalid_draft_tokens=lambda drafts, *_args, **_kwargs: drafts,
+        )
+        grammar = chunk.grammar_output
+        hooks = _ReferenceVerify()
+        runner = _sv_runner(hooks)
+        runner.structured_decoding_manager = manager
+        control = _sv_runner()
+        control.structured_decoding_manager = manager
+        kwargs = dict(grammar_output=grammar, all_greedy=case == "greedy")
+        got = _sv_verify(runner, _sv_logits(), **kwargs)
+        assert not hooks.inputs
+        assert torch.equal(got, _sv_verify(control, _sv_logits(), **kwargs))
+
+
+def test_warm_verify_inputs_match_the_live_inputs():
+    """The warm-up inputs have the live inputs' shapes and dtypes at the same
+    bucket, so a program the model warms with them is the one serving runs."""
+    import dataclasses
+
+    from vllm_torchtpu.runner.spec_verify_inputs import (
+        verify_inputs,
+        warm_verify_inputs,
+    )
+
+    runner = _sv_runner()
+    md = _sv_md(padded_num_reqs=4)
+    # A verify bucket: logits rows and draft slots are both padded to the
+    # padded logits length (4 here).
+    live = verify_inputs(
+        runner,
+        model_adapters.VerifyChunk(
+            logits=_sv_logits()[:4].to(torch.bfloat16),
+            md=md,
+            grammar_output=None,
+            scheduler_output=NS(),
+            cur_start_idx=0,
+            cur_end_idx=2,
+            all_greedy=False,
+            sampling_generator=torch.Generator().manual_seed(0),
+        ),
+    )
+    warm = warm_verify_inputs(runner, 4, 4)
+    for field in dataclasses.fields(live):
+        a, b = getattr(live, field.name), getattr(warm, field.name)
+        if isinstance(a, torch.Tensor):
+            assert (b.shape, b.dtype) == (a.shape, a.dtype), field.name
+    assert warm.temperatures.view(-1).tolist() == [1.0] * 4
+    assert warm.top_p.view(-1).tolist() == [1.0] * 4
+    assert (warm.topk_candidates, warm.apply_topk_topp, warm.any_top_k) == (
+        0,
+        True,
+        True,
+    )
