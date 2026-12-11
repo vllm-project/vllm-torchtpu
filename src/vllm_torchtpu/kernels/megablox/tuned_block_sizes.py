@@ -282,6 +282,79 @@ TUNED_BLOCK_SIZES = {
     ),
 }
 
+# Tuned tiles for the grouped matmul's quantized-lhs FP8 MoE path
+# (gmm_v2.calculate_tiling with tuned_fp8_moe, from 16 local groups), tuned on
+# TPU7x (v7x-8) for Qwen3.5-397B-A17B's two MoE projections at its Align-8
+# token buckets (rows = tokens x 10 experts per token), over 80-slot (64
+# primary + 16 copy) and 64-slot local expert layouts.
+# Key:
+#   - m: int, the rows gmm_v2 passes after padding the bf16 rows to their
+#     16-row sublane tile (the 4-token bucket, 40 rows padded to 48, has no
+#     entry and takes the heuristic)
+#   - k: int, input feature dimension
+#   - n: int, output feature dimension of the weight (gate and up together
+#     for a fused projection)
+#   - fuse_act: str | None, the activation fused into the matmul, None for
+#     none
+# Value:
+#   - tile_m: int, m-dimension tile size
+#   - bucket_base: int, the row bucket the tile is split into
+TUNED_FP8_MOE_TILES: dict[tuple[int, int, int, str | None], tuple[int, int]] = {
+    (80, 4096, 2048, "silu"): (64, 16),
+    (160, 4096, 2048, "silu"): (64, 32),
+    (240, 4096, 2048, "silu"): (64, 32),
+    (320, 4096, 2048, "silu"): (64, 32),
+    (400, 4096, 2048, "silu"): (64, 16),
+    (480, 4096, 2048, "silu"): (256, 64),
+    (560, 4096, 2048, "silu"): (256, 128),
+    (640, 4096, 2048, "silu"): (128, 64),
+    (720, 4096, 2048, "silu"): (64, 16),
+    (800, 4096, 2048, "silu"): (128, 64),
+    (880, 4096, 2048, "silu"): (128, 32),
+    (960, 4096, 2048, "silu"): (128, 64),
+    (1120, 4096, 2048, "silu"): (128, 128),
+    (1280, 4096, 2048, "silu"): (128, 64),
+    (2560, 4096, 2048, "silu"): (256, 64),
+    (5120, 4096, 2048, "silu"): (256, 64),
+    (10240, 4096, 2048, "silu"): (256, 64),
+    (20480, 4096, 2048, "silu"): (256, 128),
+    (80, 1024, 4096, None): (16, 16),
+    (160, 1024, 4096, None): (64, 32),
+    (240, 1024, 4096, None): (128, 32),
+    (320, 1024, 4096, None): (32, 32),
+    (400, 1024, 4096, None): (256, 64),
+    (480, 1024, 4096, None): (256, 64),
+    (560, 1024, 4096, None): (256, 64),
+    (640, 1024, 4096, None): (64, 16),
+    (720, 1024, 4096, None): (32, 32),
+    (800, 1024, 4096, None): (512, 128),
+    (880, 1024, 4096, None): (512, 64),
+    (960, 1024, 4096, None): (128, 64),
+    (1120, 1024, 4096, None): (128, 32),
+    (1280, 1024, 4096, None): (128, 64),
+    (2560, 1024, 4096, None): (256, 64),
+    (5120, 1024, 4096, None): (256, 64),
+    (10240, 1024, 4096, None): (512, 64),
+    (20480, 1024, 4096, None): (512, 128),
+}
+
+
+def get_tuned_fp8_moe_tiles(
+    m: int, k: int, n: int, fuse_act: str | None
+) -> tuple[int, int] | None:
+    """The tuned (tile_m, bucket_base) of a quantized-lhs FP8 MoE grouped
+    matmul (TUNED_FP8_MOE_TILES), or None for a shape without an entry, which
+    is logged once per key; calculate_tiling then takes the tuned regime's
+    heuristic tiles."""
+    key = (m, k, n, fuse_act)
+    entry = TUNED_FP8_MOE_TILES.get(key)
+    if entry is None:
+        logger.warning_once(
+            "[GMM kernel] no tuned FP8 MoE tiles for (m, k, n, fuse_act) = "
+            f"{key}; using the heuristic tiles"
+        )
+    return entry
+
 
 # TODO (jacobplatin): make this more generic
 def round_up_to_multiple_of_128_within_limit(x: int, limit: int) -> int:

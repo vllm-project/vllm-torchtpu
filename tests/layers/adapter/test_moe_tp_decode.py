@@ -23,6 +23,7 @@ scale, add and all-reduce decisions.
 import math
 from types import SimpleNamespace
 
+import jax.numpy as jnp
 import pytest
 import torch
 import vllm.distributed.parallel_state as parallel_state
@@ -39,6 +40,7 @@ from vllm_torchtpu.layers.adapter import moe_routing, moe_tp_decode, token_paddi
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+from vllm_torchtpu.layers.core import fused_moe_gmm
 
 # One rank's slice: the smallest hidden size the kernel admits at 16 ranks.
 H, E, INTER, FS, TOPK = 2048, 16, 128, 128, 8
@@ -440,3 +442,86 @@ def test_failed_selftest_raises_and_arms_nothing(harness):
         moe_tp_decode.arm(model)
     runner = model.layers[0]
     assert not _armed(runner) and runner.shared_experts is not None
+
+
+@pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
+def test_arming_reads_the_gmm_schedule_into_the_op_statics(
+    harness, monkeypatch, stream, tuned
+):
+    """The op's usual TP path runs the grouped matmul schedule the GMM custom
+    op takes, so arming reads the schedule set at load into the op's statics,
+    which key the op and enter the ranks' arming signature: the same model
+    armed twice under the default schedule gives one signature, and armed
+    under another schedule a different one, so ranks that disagree on the
+    schedule refuse to arm (test_ranks_must_agree)."""
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
+    statics, sigs = [], []
+    monkeypatch.setattr(
+        moe_tp_decode, "_get_op", lambda mesh, st: statics.append(st) or harness.op
+    )
+
+    def gather(obj):
+        if "sig" in obj:
+            sigs.append(obj["sig"])
+        return [obj]
+
+    monkeypatch.setattr(moe_tp_decode, "_gather", gather)
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert [st.gmm_schedule for st in statics] == [
+        (False, False),
+        (False, False),
+        (stream, tuned),
+    ]
+    assert len(sigs) == 3 and sigs[0] == sigs[1] != sigs[2]
+
+
+@pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
+def test_the_usual_tp_path_runs_the_gmm_schedule_of_its_statics(
+    monkeypatch, stream, tuned
+):
+    """At the token counts the kernel does not take, the op's partial runs
+    fused_moe_func with its statics' grouped matmul schedule, each part in its
+    own keyword."""
+    seen = []
+
+    def gmm(x, *args, gmm_rhs_stream, gmm_tuned_fp8_moe, **kwargs):
+        seen.append((gmm_rhs_stream, gmm_tuned_fp8_moe))
+        return x
+
+    monkeypatch.setattr(moe_tp_decode, "fused_moe_func", gmm)
+    monkeypatch.setattr(moe_tp_decode, "xla_quantized_matmul", lambda a, w, s: a @ w)
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "router_select",
+        lambda scores, k: (None, jnp.argsort(-scores, axis=-1)[:, :k]),
+    )
+    statics = moe_tp_decode._OpStatics(
+        topk=2,
+        routed_scale=1.0,
+        activation="silu",
+        use_sparse_core=False,
+        onehot_threshold=0,
+        gmm_schedule=fused_moe_gmm.GmmFp8MoeSchedule(stream, tuned),
+    )
+    w = jnp.zeros((1, 1), jnp.float32)
+    moe_tp_decode._tp_chain(
+        jnp.ones((4, 8), jnp.bfloat16),
+        jnp.ones((4, 4), jnp.float32),
+        jnp.zeros(4, jnp.float32),
+        jnp.zeros(4, bool),
+        w,
+        w,
+        w,
+        w,
+        jnp.ones((8, 4), jnp.bfloat16),
+        None,
+        jnp.ones((2, 8), jnp.bfloat16),
+        None,
+        statics,
+    )
+    assert seen == [(stream, tuned)]

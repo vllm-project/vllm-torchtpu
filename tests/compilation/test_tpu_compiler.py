@@ -204,6 +204,27 @@ class TestTpuCompilerCache:
             assert len({off, armed, other}) == 3
             assert key(448) == armed
 
+    def test_tpu_hash_covers_the_grouped_matmul_schedule(self, monkeypatch):
+        """A model rule sets the MoE ops' grouped matmul schedule (the rhs
+        stream, the tuned tiles and rhs-scale hoist) at load without
+        changing the config, and each part changes the traced program, so
+        every setting has its own key."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.layers.core import fused_moe_gmm
+
+        def key(rhs_stream, tuned_fp8_moe):
+            schedule = fused_moe_gmm.GmmFp8MoeSchedule(rhs_stream, tuned_fp8_moe)
+            monkeypatch.setattr(fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", schedule)
+            return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            keys = {(s, t): key(s, t) for s in (False, True) for t in (False, True)}
+            assert len(set(keys.values())) == 4
+            assert key(True, False) == keys[(True, False)]
+
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 

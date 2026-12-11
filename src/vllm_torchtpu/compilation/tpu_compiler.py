@@ -459,6 +459,11 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         # load, outside the config, and the fused MoE op is built with it, so
         # a program traced under one cap must not be found under another's key.
         "moe_lowtok_max_tokens": fused_moe_gmm.armed_lowtok_max_tokens(),
+        # The grouped matmul schedule of the MoE ops (gmm_v2's rhs_stream and
+        # tuned_fp8_moe): a model rule sets it at load, outside the config,
+        # and the ops are built with it, so a program traced under one schedule
+        # must not be found under another's key.
+        "moe_gmm_fp8_schedule": fused_moe_gmm.gmm_fp8_moe_schedule()._asdict(),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
             "max_num_batched_tokens": scheduler_config.max_num_batched_tokens,

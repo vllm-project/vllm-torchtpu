@@ -25,7 +25,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax import export
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
+from vllm_torchtpu.kernels.megablox import gmm_v2 as gmm_v2_module
+from vllm_torchtpu.kernels.megablox import tuned_block_sizes
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     TileSizes,
     apply_act_fn,
@@ -462,3 +466,398 @@ def test_gmm_v2_int4_packed_matches_reference():
 
     assert actual.shape == (batch_size, out_size)
     _assert_allclose(actual, expected, atol=3e-1, rtol=3e-1)
+
+
+# The Qwen3.5 FP8 MoE paths behind gmm_v2's static rhs_stream (whole-expert
+# rhs slabs through emit_pipeline's look-ahead buffers, the first slab's copy
+# started by hand) and tuned_fp8_moe (tuned tiles and the rhs-scale hoist).
+# Both are off by default; the MoE ops pass them when a model rule sets the
+# schedule (fused_moe_gmm.set_gmm_fp8_moe_schedule).
+_FP8_MOE_K, _FP8_MOE_N = 1024, 4096  # GMM2: the down projection, one k tile
+# (lhs groups, weight slots, group offset, group sizes). "spread": local groups
+# 4..11 of 16, four of them non-empty with empty groups between and after,
+# and rows of non-local groups on both sides. "single": one non-empty local
+# group, so the stream has one slab. "slots": the weights hold two more slots
+# than group_sizes lists (a copy-slot layer); the kernel must not read them.
+# "tail" and "tail_empty": at offset 4 the 8 weight slots outnumber the 4 lhs
+# groups left, and the trailing local groups (all of them in "tail_empty") are
+# empty, so the stream's search for its first group must stop at the lhs
+# groups.
+_FP8_MOE_LAYOUTS = {
+    "spread": (16, 8, 4, [5, 7, 0, 9, 12, 0, 20, 0, 0, 16, 8, 0, 30, 0, 21, 0]),
+    "single": (16, 8, 4, [10, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 54, 0, 0, 0]),
+    "slots": (8, 10, 0, [12, 0, 20, 0, 16, 8, 0, 72]),
+    "tail": (8, 8, 4, [5, 7, 9, 12, 0, 6, 0, 0]),
+    "tail_empty": (8, 8, 4, [5, 7, 9, 12, 0, 0, 0, 0]),
+}
+_WHOLE_EXPERT_TILES = TileSizes(
+    tile_m=128, tile_k=_FP8_MOE_K, tile_n=_FP8_MOE_N, bucket_base=128
+)
+# An 80-row GMM2 over 64 local experts: an entry of the tuned tile table.
+_TUNED_TABLE_SIZES = [3, 0, 2, 0] * 16
+_FP8_MOE_TOLERANCE = 0.05
+
+
+def _channel_magnitudes(key, slots, n):
+    """A factor of 2**U(-2, 2) per (weight slot, output channel). Uniform(-1, 1)
+    bf16 weights reach the same amax in every column, so their per-channel
+    scales would all be equal, and a scale applied to the wrong channel or
+    expert would change nothing; with these factors it changes the output by
+    far more than the tests' tolerances."""
+    return jnp.exp2(jax.random.uniform(key, (slots, 1, n), jnp.float32, -2, 2))
+
+
+def _fp8_moe_inputs(slots, group_sizes, as_arrays=True):
+    """bf16 rows and a GMM2-shaped FP8 weight with one scale per output channel
+    (a single quant block over k), as FP8 MoE checkpoints load."""
+    rows = int(sum(group_sizes))
+    if not as_arrays:
+        return (
+            jax.ShapeDtypeStruct((rows, _FP8_MOE_K), jnp.bfloat16),
+            jax.ShapeDtypeStruct((slots, _FP8_MOE_K, _FP8_MOE_N), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((slots, 1, 1, _FP8_MOE_N), jnp.float32),
+        )
+    lhs_key, rhs_key = jax.random.split(jax.random.key(0))
+    lhs = jax.random.uniform(lhs_key, (rows, _FP8_MOE_K), jnp.bfloat16, -1, 1)
+    rhs = jax.random.uniform(
+        rhs_key, (slots, _FP8_MOE_K, _FP8_MOE_N), jnp.float32, -1, 1
+    )
+    magnitudes = _channel_magnitudes(jax.random.fold_in(rhs_key, 1), slots, _FP8_MOE_N)
+    rhs = (rhs * magnitudes).astype(jnp.bfloat16)
+    rhs_q, rhs_scale = quantize_tensor(
+        rhs, jnp.float8_e4m3fn, axis=1, block_size=_FP8_MOE_K
+    )
+    return lhs, rhs_q, jnp.expand_dims(rhs_scale, axis=2)
+
+
+def _fp8_moe_configs(slots, group_sizes, tile_info, rhs_stream=False, tuned=False):
+    """The configs gmm_v2 builds for these inputs on the current device."""
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, group_sizes, as_arrays=False)
+    vmem = int(gmm_v2_module.pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+    return gmm_v2_module.make_gmm_configs(
+        lhs,
+        rhs,
+        rhs_scale,
+        None,
+        jax.ShapeDtypeStruct((len(group_sizes),), jnp.int32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        tile_info=tile_info,
+        vmem_limit_bytes=vmem,
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned,
+    )
+
+
+def _relative_l2(actual, expected) -> float:
+    actual = np.asarray(actual, dtype=np.float32)
+    expected = np.asarray(expected, dtype=np.float32)
+    return float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))
+
+
+@pytest.mark.parametrize("layout", sorted(_FP8_MOE_LAYOUTS))
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_order", "tuned"])
+@pytest.mark.parametrize("rhs_stream", [False, True], ids=["pipeline", "stream"])
+def test_fp8_moe_cases_take_the_paths_they_test(monkeypatch, rhs_stream, tuned, layout):
+    """On TPU7x (chip description only), the device cases below stream the rhs
+    slabs exactly when rhs_stream is asked for and hoist the rhs scale exactly
+    when tuned_fp8_moe is, and the tuned case takes the tuned table's tiles."""
+    info = gmm_v2_module.pltpu.get_tpu_info_for_chip(
+        gmm_v2_module.pltpu.ChipVersion.TPU_7X, 1
+    )
+    monkeypatch.setattr(gmm_v2_module.pltpu, "get_tpu_info", lambda: info)
+    _, slots, _, sizes = _FP8_MOE_LAYOUTS[layout]
+    cfgs = _fp8_moe_configs(slots, sizes, _WHOLE_EXPERT_TILES, rhs_stream, tuned)
+    assert cfgs.lhs_cfgs.should_quantize
+    assert cfgs.dims.size_group == min(slots, len(sizes))
+    assert bool(gmm_v2_module.use_rhs_stream(cfgs)) is rhs_stream
+    assert gmm_v2_module.hoist_rhs_scale(cfgs) is tuned
+    table = _fp8_moe_configs(
+        64, _TUNED_TABLE_SIZES, gmm_v2_module.calculate_tiling, rhs_stream, tuned
+    )
+    tiles = (table.tiles.tile_m, table.tiles.bucket_base)
+    table_tiles = tuned_block_sizes.get_tuned_fp8_moe_tiles(80, 1024, 4096, None)
+    assert (tiles == table_tiles) is tuned
+    assert bool(gmm_v2_module.use_rhs_stream(table)) is rhs_stream
+
+
+_TPU7X = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+
+
+def _traced_fp8_moe_program(layout, **schedule):
+    """gmm_v2's traced program for an FP8 MoE layout on TPU7x, as text."""
+    _, slots, _, sizes = _FP8_MOE_LAYOUTS[layout]
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, sizes, as_arrays=False)
+    with use_abstract_mesh(_TPU7X):
+        traced = gmm_v2.trace(
+            lhs,
+            rhs,
+            jax.ShapeDtypeStruct((len(sizes),), jnp.int32),
+            rhs_scale=rhs_scale,
+            group_offset=jax.ShapeDtypeStruct((1,), jnp.int32),
+            tile_info=_WHOLE_EXPERT_TILES,
+            **schedule,
+        )
+    return str(traced.jaxpr)
+
+
+def test_the_schedule_is_part_of_gmm_v2s_jit_key():
+    """rhs_stream and tuned_fp8_moe are static arguments of the jitted gmm_v2:
+    each setting traces its own program, one call's setting never reaches
+    another call, and leaving them out is the default schedule."""
+    programs = {
+        (stream, tuned): _traced_fp8_moe_program(
+            "spread", rhs_stream=stream, tuned_fp8_moe=tuned
+        )
+        for stream in (False, True)
+        for tuned in (False, True)
+    }
+    assert len(set(programs.values())) == 4
+    assert _traced_fp8_moe_program("spread") == programs[(False, False)]
+    assert (
+        _traced_fp8_moe_program("spread", rhs_stream=True, tuned_fp8_moe=True)
+        == programs[(True, True)]
+    )
+
+
+@pytest.mark.parametrize("layout", ["spread", "slots"])
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_order", "tuned"])
+@pytest.mark.parametrize("rhs_stream", [False, True], ids=["pipeline", "stream"])
+def test_the_fp8_moe_paths_lower_for_tpu7x(rhs_stream, tuned, layout):
+    """Each schedule lowers to a TPU7x kernel on the host, the streamed
+    path's look-ahead buffers with their prefilled first slot included; the
+    device tests below check what the kernels compute."""
+    _, slots, _, sizes = _FP8_MOE_LAYOUTS[layout]
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, sizes, as_arrays=False)
+
+    def run(lhs, rhs, group_sizes, rhs_scale, group_offset):
+        return gmm_v2(
+            lhs,
+            rhs,
+            group_sizes,
+            rhs_scale=rhs_scale,
+            group_offset=group_offset,
+            tile_info=_WHOLE_EXPERT_TILES,
+            rhs_stream=rhs_stream,
+            tuned_fp8_moe=tuned,
+        )
+
+    with use_abstract_mesh(_TPU7X):
+        exported = export.export(jax.jit(run), platforms=("tpu",))(
+            lhs,
+            rhs,
+            jax.ShapeDtypeStruct((len(sizes),), jnp.int32),
+            rhs_scale,
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        )
+    assert "tpu_custom_call" in exported.mlir_module()
+
+
+def _run_fp8_moe(rhs_stream, tuned, lhs, rhs, rhs_scale, sizes, offset, tile_info):
+    return gmm_v2(
+        lhs,
+        rhs,
+        jnp.asarray(sizes, dtype=jnp.int32),
+        rhs_scale=rhs_scale,
+        group_offset=jnp.array(offset, dtype=jnp.int32),
+        tile_info=tile_info,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned,
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("layout", sorted(_FP8_MOE_LAYOUTS))
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_order", "tuned"])
+@pytest.mark.parametrize("rhs_stream", [False, True], ids=["pipeline", "stream"])
+def test_gmm_fp8_moe_whole_expert_paths_match_reference(rhs_stream, tuned, layout):
+    _require_tpu()
+    _, slots, offset, sizes = _FP8_MOE_LAYOUTS[layout]
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, sizes)
+    expected = reference_gmm(
+        lhs,
+        rhs,
+        jnp.asarray(sizes, dtype=jnp.int32),
+        rhs_scale=rhs_scale,
+        group_offset=jnp.array(offset, dtype=jnp.int32),
+    )
+    actual = _run_fp8_moe(
+        rhs_stream,
+        tuned,
+        lhs,
+        rhs,
+        rhs_scale,
+        sizes,
+        offset,
+        _WHOLE_EXPERT_TILES,
+    )
+    assert actual.shape == expected.shape
+    if not np.any(np.asarray(expected)):
+        # No local rows: nothing is computed and the output stays zero.
+        assert not np.any(np.asarray(actual))
+        return
+    # The kernel quantizes the lhs to fp8 per 512-wide block, which alone puts
+    # it about 2.6% (relative L2) from this unquantized reference; a slab from
+    # the wrong expert or group is off by more than 100%.
+    assert _relative_l2(actual, expected) < _FP8_MOE_TOLERANCE
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_tiles", "tuned_tiles"])
+@pytest.mark.parametrize("rhs_stream", [False, True], ids=["pipeline", "stream"])
+def test_gmm_fp8_moe_tuned_table_shape_matches_reference(rhs_stream, tuned):
+    _require_tpu()
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(64, _TUNED_TABLE_SIZES)
+    expected = reference_gmm(
+        lhs,
+        rhs,
+        jnp.asarray(_TUNED_TABLE_SIZES, dtype=jnp.int32),
+        rhs_scale=rhs_scale,
+    )
+    actual = _run_fp8_moe(
+        rhs_stream,
+        tuned,
+        lhs,
+        rhs,
+        rhs_scale,
+        _TUNED_TABLE_SIZES,
+        0,
+        gmm_v2_module.calculate_tiling,
+    )
+    assert actual.shape == expected.shape
+    assert _relative_l2(actual, expected) < _FP8_MOE_TOLERANCE
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("layout", sorted(_FP8_MOE_LAYOUTS) + ["tuned_table"])
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_order", "tuned"])
+def test_gmm_fp8_moe_stream_matches_pipeline_bit_for_bit(tuned, layout):
+    """rhs_stream changes only how the rhs slabs reach VMEM, not what is
+    computed, so the streamed output equals emit_pipeline's bit for bit, with
+    the default and the tuned schedule, for each layout and for the tuned
+    table's 80-row shape over 64 experts (test_fp8_moe_cases_take_the_paths_
+    they_test checks that each streamed case does stream)."""
+    _require_tpu()
+    if layout == "tuned_table":
+        slots, offset, sizes = 64, 0, _TUNED_TABLE_SIZES
+        tile_info = gmm_v2_module.calculate_tiling
+    else:
+        _, slots, offset, sizes = _FP8_MOE_LAYOUTS[layout]
+        tile_info = _WHOLE_EXPERT_TILES
+    lhs, rhs, rhs_scale = _fp8_moe_inputs(slots, sizes)
+    pipeline, stream = (
+        np.asarray(
+            _run_fp8_moe(
+                rhs_stream, tuned, lhs, rhs, rhs_scale, sizes, offset, tile_info
+            )
+        )
+        for rhs_stream in (False, True)
+    )
+    assert pipeline.shape == stream.shape == (lhs.shape[0], _FP8_MOE_N)
+    assert np.array_equal(pipeline, stream)
+
+
+# GMM1, the fused gate/up projection the GMM1 table covers: k=4096, n=2048 (gate
+# then up, 1024 columns each), fuse_act="silu", 80 rows over 64 local experts.
+_FP8_MOE_GMM1_K, _FP8_MOE_GMM1_N = 4096, 2048
+
+
+def _fp8_moe_gmm1_inputs(as_arrays=True, k=_FP8_MOE_GMM1_K):
+    """bf16 rows and an FP8 gate/up weight with one scale per output channel.
+    ``k`` is the contracting width; the device case uses the GMM1 table's."""
+    rows, slots = int(sum(_TUNED_TABLE_SIZES)), len(_TUNED_TABLE_SIZES)
+    n = _FP8_MOE_GMM1_N
+    if not as_arrays:
+        return (
+            jax.ShapeDtypeStruct((rows, k), jnp.bfloat16),
+            jax.ShapeDtypeStruct((slots, k, n), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((slots, 1, 1, n), jnp.float32),
+        )
+    lhs_key, rhs_key = jax.random.split(jax.random.key(1))
+    lhs = jax.random.uniform(lhs_key, (rows, k), jnp.bfloat16, -1, 1)
+    rhs = jax.random.uniform(rhs_key, (slots, k, n), jnp.float32, -1, 1)
+    rhs = rhs * _channel_magnitudes(jax.random.fold_in(rhs_key, 1), slots, n)
+    rhs_q, rhs_scale = quantize_tensor(
+        rhs.astype(jnp.bfloat16), jnp.float8_e4m3fn, axis=1, block_size=k
+    )
+    return lhs, rhs_q, jnp.expand_dims(rhs_scale, axis=2)
+
+
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_tiles", "tuned_tiles"])
+def test_the_fused_gate_up_case_takes_the_gmm1_table_and_hoist(monkeypatch, tuned):
+    """On TPU7x (chip description only), the GMM1 device case below takes the
+    GMM1 table's tiles and hoists the rhs scale exactly when tuned_fp8_moe is
+    asked for, and never streams (only non-fused projections stream)."""
+    info = gmm_v2_module.pltpu.get_tpu_info_for_chip(
+        gmm_v2_module.pltpu.ChipVersion.TPU_7X, 1
+    )
+    monkeypatch.setattr(gmm_v2_module.pltpu, "get_tpu_info", lambda: info)
+    lhs, rhs, rhs_scale = _fp8_moe_gmm1_inputs(as_arrays=False)
+    cfgs = gmm_v2_module.make_gmm_configs(
+        lhs,
+        rhs,
+        rhs_scale,
+        None,
+        jax.ShapeDtypeStruct((len(_TUNED_TABLE_SIZES),), jnp.int32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        tile_info=gmm_v2_module.calculate_tiling,
+        vmem_limit_bytes=int(info.vmem_capacity_bytes * 0.9),
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        fuse_act="silu",
+        rhs_stream=True,
+        tuned_fp8_moe=tuned,
+    )
+    tiles = (cfgs.tiles.tile_m, cfgs.tiles.bucket_base)
+    table_tiles = tuned_block_sizes.get_tuned_fp8_moe_tiles(80, 4096, 2048, "silu")
+    assert (tiles == table_tiles) is tuned
+    assert gmm_v2_module.hoist_rhs_scale(cfgs) is tuned
+    assert not gmm_v2_module.use_rhs_stream(cfgs)
+
+
+@pytest.mark.parametrize("which", ["gmm2", "gmm1"])
+def test_the_fp8_moe_inputs_give_each_channel_and_expert_its_own_scale(which):
+    """The device cases can only catch a scale applied to the wrong output
+    channel (the fused gate/up halves) or expert (a streamed slab's scale) if
+    those scales differ."""
+    if which == "gmm1":
+        # A short contracting width: each scale is one (slot, channel)'s amax
+        # over k, so k does not change how the scales vary, and the full
+        # 64 x 4096 x 2048 float32 weight would take 2 GiB on the CPU lane.
+        _, _, scale = _fp8_moe_gmm1_inputs(k=128)
+    else:
+        _, _, scale = _fp8_moe_inputs(8, _FP8_MOE_LAYOUTS["spread"][3])
+    s = np.asarray(scale, dtype=np.float64)[:, 0, 0, :]
+    half = s.shape[1] // 2
+    # Halves of one expert, and two experts: typical ratios of 2 to 4.
+    assert np.median(np.abs(np.log2(s[:, :half] / s[:, half:]))) > 0.5
+    assert np.median(np.abs(np.log2(s[0] / s[1]))) > 0.5
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tuned", [False, True], ids=["main_tiles", "tuned_tiles"])
+def test_gmm_fp8_moe_fused_gate_up_matches_reference(tuned):
+    """GMM1 with the fused SiLU-and-multiply, on the default tiles and order and
+    on the tuned GMM1 tiles with the hoisted rhs scale, against the unquantized
+    reference followed by the same activation."""
+    _require_tpu()
+    lhs, rhs, rhs_scale = _fp8_moe_gmm1_inputs()
+    sizes = jnp.asarray(_TUNED_TABLE_SIZES, dtype=jnp.int32)
+    raw = reference_gmm(lhs, rhs, sizes, rhs_scale=rhs_scale)
+    raw_gate, raw_up = jnp.split(raw, 2, axis=-1)
+    expected = apply_act_fn(
+        interleave_lane(raw_gate, raw_up).astype(jnp.float32), "silu"
+    ).astype(lhs.dtype)
+    actual = gmm_v2(
+        lhs, rhs, sizes, rhs_scale=rhs_scale, fuse_act="silu", tuned_fp8_moe=tuned
+    )
+    assert actual.shape == expected.shape == (lhs.shape[0], _FP8_MOE_GMM1_N // 2)
+    # The lhs is quantized to fp8 per 512-wide block in the kernel and not in
+    # the reference, and the product of the two projections compounds that
+    # error; a wrong expert's weights or scales are off by more than 100%.
+    assert _relative_l2(actual, expected) < 2 * _FP8_MOE_TOLERANCE
