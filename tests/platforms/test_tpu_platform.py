@@ -1282,19 +1282,12 @@ class TestTpuPlatform:
             PallasBatchedRPAAttentionBackend,
         )
 
-        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
-        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
         monkeypatch.setattr(
             PallasBatchedRPAAttentionBackend,
             "supports_subpage_packing",
             classmethod(lambda cls: True),
         )
-        config = self._spec_layout_config(
-            no_spec=True,
-            cache_dtype="fp8",
-            head_sizes=(128, 512),
-            layer_kv_heads=(1, 1),
-        )
+        config = self._spec_layout_config(no_spec=True)
         assert (
             _subpage_packing_blocker(
                 config, PallasBatchedRPAAttentionBackend, layout=VllmKVCacheLayout.LBHNC
