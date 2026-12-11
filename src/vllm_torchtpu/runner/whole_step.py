@@ -36,7 +36,8 @@ from vllm_torchtpu import envs
 
 
 def mode() -> str:
-    """Off ("0"), one program ("post") or two launches ("post_split")."""
+    """Off ("0"), one program ("post"), two launches ("post_split") or one
+    program that also holds the step's input fix-ups ("all")."""
     return envs.TPU_MINIMAX_M3_WHOLE_STEP
 
 
@@ -198,14 +199,47 @@ def draft_seq_lens_buffer(values: StepGlobals) -> torch.Tensor:
     return next(iter(attn_metadata.values())).seq_lens
 
 
+class DeferredP1(NamedTuple):
+    """TPU_MINIMAX_M3_WHOLE_STEP=all: the inputs of the step's rejected-count
+    subtraction (`subtract_num_rejected_tokens`), left to the step's program.
+    ``seq_lens`` and ``positions`` are the optimistic uploads the step's
+    attention metadata already holds; the program writes the subtracted
+    values into them in place. ``num_rejected`` is the previous step's
+    parked device count."""
+
+    seq_lens: torch.Tensor
+    positions: torch.Tensor
+    num_rejected: torch.Tensor
+    seq_idx: torch.Tensor
+    pos_idx: torch.Tensor
+
+
+class DeferredSteps(NamedTuple):
+    """TPU_MINIMAX_M3_WHOLE_STEP=all: the step's input fix-ups left to its
+    program: the subtraction (``p1``), then the async token substitution
+    into ``input_ids`` in place (`_substitute_placeholder_token` on the
+    padded index pair, from the previous step's parked source ``src``) and
+    the draft-id extraction (`extract_draft_token_ids`)."""
+
+    p1: DeferredP1
+    input_ids: torch.Tensor
+    cur_idx: torch.Tensor
+    pre_idx: torch.Tensor
+    src: torch.Tensor
+    final_logits_indices: torch.Tensor
+    target_logits_indices: torch.Tensor
+
+
 class WholeStepPrep(NamedTuple):
     """What execute_model decided before the forward of a whole-step decode
-    step: the chunk's verify metadata, request count and draft inputs."""
+    step: the chunk's verify metadata, request count and draft inputs, and
+    under "all" the input fix-ups the program runs (None: "post")."""
 
     md: Any  # SpecDecodeMetadata
     num_reqs: int
     chunk: Any  # DraftChunkInputs
     logits_indices: torch.Tensor
+    deferred: DeferredSteps | None = None
 
 
 class WholeStepLaunch(NamedTuple):

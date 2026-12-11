@@ -211,6 +211,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     SpecLogprobsChunk,
     TokenCopyHandoff,
     _spec_substitution_glue_impl,
+    extract_draft_token_ids,
+    subtract_num_rejected_tokens,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -904,6 +906,9 @@ class TPUModelRunner(GPUModelRunner):
     # TPU_MINIMAX_M3_WHOLE_STEP: armed by `_precompile_whole_step`.
     _whole_step_ready: bool = False
     _whole_step_bodies: tuple | None = None
+    # TPU_MINIMAX_M3_WHOLE_STEP=all: the chunk's deferred subtraction, set by
+    # `_prepare_inputs` and taken by execute_model right after it.
+    _whole_step_p1: "whole_step_lib.DeferredP1 | None" = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -2954,6 +2959,82 @@ class TPUModelRunner(GPUModelRunner):
             self._pre_async_results.next_tokens_tpu,
         )
 
+    def _substitute_async_tokens(
+        self,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+        cur_input_indices: np.ndarray,
+        pre_next_tokens_indices: np.ndarray,
+    ) -> torch.Tensor:
+        """Async scheduling: the chunk's input ids with the previous step's
+        tokens substituted for the placeholders, and the verify drafts
+        re-sourced from them into ``spec_decode_metadata``."""
+        fused_src = None
+        if (
+            envs.TPU_SPEC_SUBST_EXTRACT_FUSION
+            and self.scheduler_config.async_scheduling
+            and spec_decode_metadata is not None
+            and len(cur_input_indices) > 0
+        ):
+            fused_src = self._identity_substitution_source(
+                self.input_ids, cur_input_indices, pre_next_tokens_indices
+            )
+        if fused_src is not None:
+            from vllm_torchtpu.runner.tpu_runner_async_output import (
+                substitute_and_extract_drafts,
+            )
+
+            assert spec_decode_metadata is not None
+            self._log_spec_glue_once("TPU_SPEC_SUBST_EXTRACT_FUSION")
+            input_ids, spec_decode_metadata.draft_token_ids = (
+                substitute_and_extract_drafts(
+                    fused_src,
+                    self.input_ids,
+                    spec_decode_metadata.final_logits_indices,
+                    spec_decode_metadata.target_logits_indices,
+                )
+            )
+        else:
+            input_ids = self._apply_async_token_substitution(
+                self.input_ids, cur_input_indices, pre_next_tokens_indices
+            )
+        # Async spec: the drafts the target verifies live in the substituted
+        # input_ids (host input_ids_cpu holds placeholders), so re-source the
+        # rejection sampler's draft_token_ids from the device.
+        if (
+            fused_src is None
+            and self.scheduler_config.async_scheduling
+            and spec_decode_metadata is not None
+            and len(cur_input_indices) > 0
+        ):
+            from vllm_torchtpu.runner.tpu_runner_async_output import (
+                extract_draft_token_ids,
+            )
+
+            draft_token_ids = None
+            if envs.TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE:
+                draft_token_ids = self._drafts_from_async_source(
+                    input_ids,
+                    spec_decode_metadata,
+                    cur_input_indices,
+                    pre_next_tokens_indices,
+                )
+            if draft_token_ids is None:
+                draft_token_ids = extract_draft_token_ids(
+                    input_ids,
+                    spec_decode_metadata.final_logits_indices,
+                    spec_decode_metadata.target_logits_indices,
+                )
+            spec_decode_metadata.draft_token_ids = draft_token_ids
+        elif (
+            spec_decode_metadata is not None
+            and spec_decode_metadata.draft_token_ids is None
+        ):
+            # Nothing substituted this chunk, so the host drafts are real.
+            spec_decode_metadata.draft_token_ids = (
+                spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
+            )
+        return input_ids
+
     def _flush_disjoint_async_results(self) -> None:
         if self._pre_async_results is None:
             return
@@ -3772,17 +3853,27 @@ class TPUModelRunner(GPUModelRunner):
                     seq_idx_np[i] = pos
                     pos_idx_np[acc : acc + n_sched] = pos
                 acc += n_sched
-            seq_lens, self.position_ids = subtract(
-                seq_lens,
-                self.position_ids,
-                self._pre_async_results.spec_decode_num_rejected_tokens,
-                self._upload_unless_unchanged(
-                    "rejected_seq_idx", torch.from_numpy(seq_idx_np)
-                ),
-                self._upload_unless_unchanged(
-                    "rejected_pos_idx", torch.from_numpy(pos_idx_np)
-                ),
+            num_rejected = self._pre_async_results.spec_decode_num_rejected_tokens
+            seq_idx = self._upload_unless_unchanged(
+                "rejected_seq_idx", torch.from_numpy(seq_idx_np)
             )
+            pos_idx = self._upload_unless_unchanged(
+                "rejected_pos_idx", torch.from_numpy(pos_idx_np)
+            )
+            if (
+                layout_plan.kind is SequenceLayoutKind.ALL
+                and self._whole_step_defers_inputs()
+            ):
+                # TPU_MINIMAX_M3_WHOLE_STEP=all: the step's program subtracts
+                # in place, into the tensors the metadata below holds;
+                # execute_model runs it if the step cannot take it.
+                self._whole_step_p1 = whole_step_lib.DeferredP1(
+                    seq_lens, self.position_ids, num_rejected, seq_idx, pos_idx
+                )
+            else:
+                seq_lens, self.position_ids = subtract(
+                    seq_lens, self.position_ids, num_rejected, seq_idx, pos_idx
+                )
 
         # For decode-only case, cache constant device tensors to skip H2D.
         # query_start_loc, logits_indices, and request_distribution don't
@@ -4572,6 +4663,7 @@ class TPUModelRunner(GPUModelRunner):
             ) = self._prepare_inputs(
                 scheduler_output, start_index, num_decode_reqs, num_windowed_reqs
             )
+            ws_p1, self._whole_step_p1 = self._whole_step_p1, None
 
             # Seed newly-advanced mamba state blocks before the forward reads
             # them (chunk boundaries, decode crossings, prefix-cache resumes).
@@ -4581,70 +4673,21 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            fused_src = None
-            if (
-                envs.TPU_SPEC_SUBST_EXTRACT_FUSION
-                and self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
-            ):
-                fused_src = self._identity_substitution_source(
-                    self.input_ids, cur_input_indices, pre_next_tokens_indices
+            ws_deferred = None
+            if ws_p1 is not None:
+                ws_deferred = self._whole_step_defer(
+                    ws_p1,
+                    spec_decode_metadata,
+                    cur_input_indices,
+                    pre_next_tokens_indices,
                 )
-            if fused_src is not None:
-                from vllm_torchtpu.runner.tpu_runner_async_output import (
-                    substitute_and_extract_drafts,
-                )
-
-                assert spec_decode_metadata is not None
-                self._log_spec_glue_once("TPU_SPEC_SUBST_EXTRACT_FUSION")
-                input_ids, spec_decode_metadata.draft_token_ids = (
-                    substitute_and_extract_drafts(
-                        fused_src,
-                        self.input_ids,
-                        spec_decode_metadata.final_logits_indices,
-                        spec_decode_metadata.target_logits_indices,
-                    )
-                )
+            if ws_deferred is not None:
+                # TPU_MINIMAX_M3_WHOLE_STEP=all: the step's program substitutes
+                # the tokens into this buffer and extracts the drafts.
+                input_ids = self.input_ids
             else:
-                input_ids = self._apply_async_token_substitution(
-                    self.input_ids, cur_input_indices, pre_next_tokens_indices
-                )
-            # Async spec: the drafts the target verifies live in the substituted
-            # input_ids (host input_ids_cpu holds placeholders), so re-source the
-            # rejection sampler's draft_token_ids from the device.
-            if (
-                fused_src is None
-                and self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
-            ):
-                from vllm_torchtpu.runner.tpu_runner_async_output import (
-                    extract_draft_token_ids,
-                )
-
-                draft_token_ids = None
-                if envs.TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE:
-                    draft_token_ids = self._drafts_from_async_source(
-                        input_ids,
-                        spec_decode_metadata,
-                        cur_input_indices,
-                        pre_next_tokens_indices,
-                    )
-                if draft_token_ids is None:
-                    draft_token_ids = extract_draft_token_ids(
-                        input_ids,
-                        spec_decode_metadata.final_logits_indices,
-                        spec_decode_metadata.target_logits_indices,
-                    )
-                spec_decode_metadata.draft_token_ids = draft_token_ids
-            elif (
-                spec_decode_metadata is not None
-                and spec_decode_metadata.draft_token_ids is None
-            ):
-                # Nothing substituted this chunk, so the host drafts are real.
-                spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
+                input_ids = self._substitute_async_tokens(
+                    spec_decode_metadata, cur_input_indices, pre_next_tokens_indices
                 )
             draft_input_ids_src = input_ids
 
@@ -4733,7 +4776,17 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     if is_draft_model
                     else None,
+                    ws_deferred,
                 )
+            if ws_deferred is not None and whole_step_prep is None:
+                # The step runs on today's path: its input fix-ups first.
+                input_ids = draft_input_ids_src = self._whole_step_undefer(
+                    ws_deferred,
+                    spec_decode_metadata,
+                    cur_input_indices,
+                    pre_next_tokens_indices,
+                )
+                ws_deferred = None
 
             trace_kwargs: dict[str, Any] = {}
             if TraceAnnotation.is_enabled():
@@ -4797,6 +4850,16 @@ class TPUModelRunner(GPUModelRunner):
                     if whole_step is None:
                         # A warm key missed its program: today's path.
                         whole_step_prep = None
+                        if ws_deferred is not None:
+                            # Nothing ran: the input fix-ups first.
+                            input_ids = draft_input_ids_src = (
+                                self._whole_step_undefer(
+                                    ws_deferred,
+                                    spec_decode_metadata,
+                                    cur_input_indices,
+                                    pre_next_tokens_indices,
+                                )
+                            )
                 if whole_step_prep is None:
                     hidden_states, aux_hidden_states = self.forward_model(
                         input_ids=input_ids,
@@ -6651,6 +6714,7 @@ class TPUModelRunner(GPUModelRunner):
         inputs_embeds: torch.Tensor | None,
         intermediate_tensors: Any,
         chunk: DraftChunkInputs | None,
+        deferred: "whole_step_lib.DeferredSteps | None" = None,
     ) -> "whole_step_lib.WholeStepPrep | None":
         """Before the forward: whether this step runs its backbone and its
         fused post-backbone program as one program (TPU_MINIMAX_M3_WHOLE_STEP).
@@ -6661,7 +6725,9 @@ class TPUModelRunner(GPUModelRunner):
         TPU_SPEC_FUSED_POST_BACKBONE tally (the post-forward branch is then
         not reached); a step it refuses is tallied there as today. Host
         state only. ``chunk`` is the step's draft inputs (None without an
-        async drafter)."""
+        async drafter). ``deferred`` (TPU_MINIMAX_M3_WHOLE_STEP=all): the
+        input fix-ups the program would run; the step's drafts do not exist
+        yet, so the gate sees a tensor of their shape."""
         if not self._whole_step_ready:
             return None
         if md is not None:
@@ -6693,16 +6759,144 @@ class TPUModelRunner(GPUModelRunner):
             md, num_tokens_padded, logits_indices.shape[0]
         ):
             return None
+        gate_md = md
+        if deferred is not None:
+            # `extract_draft_token_ids` gives one draft per target index.
+            gate_md = copy.copy(md)
+            gate_md.draft_token_ids = md.target_logits_indices
         if not self._fused_post_eligible(
             scheduler_output,
-            md,
+            gate_md,
             num_chunks,
             num_reqs,
             self._attn_metadata_builder_ctx,
         ):
             return None
+        if whole_step_lib.mode() == "all" and deferred is None:
+            # "all" warms only its own program: a step whose input fix-ups
+            # already ran takes today's (warm) path, not a "post" program.
+            self._whole_step_refuse("input fix-ups not deferred")
+            return None
         self._fused_post_tally(True)
-        return whole_step_lib.WholeStepPrep(md, num_reqs, chunk, logits_indices)
+        return whole_step_lib.WholeStepPrep(
+            md, num_reqs, chunk, logits_indices, deferred
+        )
+
+    def _whole_step_defers_inputs(self) -> bool:
+        """TPU_MINIMAX_M3_WHOLE_STEP=all: whether `_prepare_inputs` leaves the
+        rejected-count subtraction to the step's program. Only where nothing
+        before the launch reads the subtracted seq_lens / positions values on
+        the device: no mamba state (its row plans and walk products read
+        seq_lens), one-row positions (no mrope), text tokens (no multimodal
+        embedding of the token ids before the launch), one pipeline stage."""
+        return (
+            whole_step_lib.mode() == "all"
+            and self._whole_step_ready
+            and not self.uses_mrope
+            and not self.supports_mm_inputs
+            and not getattr(self, "_has_mamba_state", False)
+            and self.mamba_slot_read_offsets is None
+            and self._pp_is_first
+            and self._pp_is_last
+            and self._pp_wave is None
+        )
+
+    def _whole_step_refuse(self, reason: str) -> None:
+        """Logs once per reason that a step does not take the "all" program
+        (TPU_MINIMAX_M3_WHOLE_STEP=all); it runs on today's path."""
+        seen = self.__dict__.setdefault("_whole_step_all_refusals", set())
+        if reason not in seen:
+            seen.add(reason)
+            logger.info(
+                "TPU_MINIMAX_M3_WHOLE_STEP=all: a step takes today's path (%s)",
+                reason,
+            )
+
+    def _whole_step_defer(
+        self,
+        p1: "whole_step_lib.DeferredP1",
+        md: "SpecDecodeMetadata | None",
+        cur_input_indices: np.ndarray,
+        pre_next_tokens_indices: np.ndarray,
+    ) -> "whole_step_lib.DeferredSteps | None":
+        """TPU_MINIMAX_M3_WHOLE_STEP=all: the chunk's deferred subtraction
+        plus its token substitution and draft extraction, for the step's
+        program; the substitution's padded index pair is built and uploaded
+        as `_apply_async_token_substitution` builds it (one program covers
+        the identity and the partial substitution). None when the chunk's
+        substitution cannot join (no drafts, nothing substituted, no 1-D
+        parked source, repeated rows, parked tensors not at the glue's
+        padded lengths): the subtraction then runs here."""
+        pre = self._pre_async_results
+        src = pre.next_tokens_tpu if pre is not None else None
+        n = self.input_ids.shape[0]
+        cur = np.asarray(cur_input_indices, dtype=np.int32)
+        reason = None
+        if md is None:
+            reason = "no verify metadata"
+        elif cur.shape[0] == 0:
+            reason = "nothing substituted"
+        elif src is None or src.dim() != 1:
+            reason = "no 1-D parked source"
+        elif cur.shape[0] > n or np.unique(cur).shape[0] != cur.shape[0]:
+            reason = "repeated substitution rows"
+        elif src.shape[0] != self.max_num_reqs * (
+            1 + self.speculative_config.num_speculative_tokens
+        ) or p1.num_rejected.shape != (self._spec_glue_rejected_len(),):
+            # The glue's padded lengths (TPU_SPEC_GLUE_FUSION): the program's
+            # input shapes then depend on the key only (no guard-skip hazard).
+            reason = "parked source / count not at the glue's padded lengths"
+        if reason is not None:
+            self._whole_step_refuse(reason)
+            self._whole_step_run_p1(p1)
+            return None
+        missing = np.ones(n, dtype=bool)
+        missing[cur] = False
+        cur_padded = np.concatenate((cur, np.flatnonzero(missing).astype(np.int32)))
+        pre_padded = np.pad(
+            np.asarray(pre_next_tokens_indices, dtype=np.int32),
+            (0, n - cur.shape[0]),
+            mode="constant",
+            constant_values=-1,
+        )
+        return whole_step_lib.DeferredSteps(
+            p1,
+            self.input_ids,
+            self._upload_unless_unchanged("ws_subst_cur", torch.from_numpy(cur_padded)),
+            self._upload_unless_unchanged("ws_subst_pre", torch.from_numpy(pre_padded)),
+            src,
+            md.final_logits_indices,
+            md.target_logits_indices,
+        )
+
+    def _whole_step_run_p1(self, p1: "whole_step_lib.DeferredP1") -> None:
+        """The deferred subtraction on today's program, written into the
+        tensors the step's metadata holds."""
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            subtract_num_rejected_tokens_compiled,
+        )
+
+        subtract = subtract_num_rejected_tokens
+        if envs.TPU_SPEC_GLUE_FUSION:
+            subtract = subtract_num_rejected_tokens_compiled
+        seq_lens, positions = subtract(*p1)
+        p1.seq_lens.copy_(seq_lens)
+        p1.positions.copy_(positions)
+
+    def _whole_step_undefer(
+        self,
+        deferred: "whole_step_lib.DeferredSteps",
+        md: "SpecDecodeMetadata | None",
+        cur_input_indices: np.ndarray,
+        pre_next_tokens_indices: np.ndarray,
+    ) -> torch.Tensor:
+        """A deferred step that runs on today's path after all (refused by
+        the gate, or its warm key missed): the subtraction, then today's
+        substitution and extraction. Returns the input ids."""
+        self._whole_step_run_p1(deferred.p1)
+        return self._substitute_async_tokens(
+            md, cur_input_indices, pre_next_tokens_indices
+        )
 
     def _whole_step_body_fns(self) -> tuple:
         """The uncompiled bodies the whole-step regions trace inline: the
@@ -6765,6 +6959,53 @@ class TPUModelRunner(GPUModelRunner):
         )
         whole_step_lib.swap_step_globals(target_globals)
         return result
+
+    @torch.compile(
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+        options={"guard_filter_fn": whole_step_lib.guard_filter},
+    )
+    def _whole_step_all(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        deferred: "whole_step_lib.DeferredSteps",
+        draft_globals: "whole_step_lib.StepGlobals",
+        verify_args: tuple,
+        draft_md_tuple: tuple,
+        draft_consts: tuple,
+    ) -> tuple[torch.Tensor, ...]:
+        """TPU_MINIMAX_M3_WHOLE_STEP=all: the step's input fix-ups, then the
+        "post" body (`_whole_step_post`), as one program. The rejected-count
+        subtraction writes seq_lens and ``positions`` in place (the tensors
+        the step's attention metadata holds), the token substitution writes
+        ``input_ids`` in place, and the drafts extracted from them fill
+        ``verify_args``' draft slot. Returns the "post" outputs and the
+        drafts."""
+        p1 = deferred.p1
+        seq_lens, new_positions = subtract_num_rejected_tokens(
+            p1.seq_lens, positions, p1.num_rejected, p1.seq_idx, p1.pos_idx
+        )
+        p1.seq_lens.copy_(seq_lens)
+        positions.copy_(new_positions)
+        _uncompiled(_substitute_placeholder_token)(
+            input_ids, deferred.cur_idx, deferred.pre_idx, deferred.src
+        )
+        draft_token_ids = extract_draft_token_ids(
+            input_ids, deferred.final_logits_indices, deferred.target_logits_indices
+        )
+        verify_args = (*verify_args[:3], draft_token_ids, *verify_args[4:])
+        result = _uncompiled(TPUModelRunner._whole_step_post)(
+            self,
+            input_ids,
+            positions,
+            draft_globals,
+            verify_args,
+            draft_md_tuple,
+            draft_consts,
+        )
+        return (*result, draft_token_ids)
 
     def _whole_step_verify_body(
         self,
@@ -6963,12 +7204,13 @@ class TPUModelRunner(GPUModelRunner):
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         assert self._fused_post_logits_dtype is not None
-        md, num_reqs, chunk, logits_indices = prep
-        assert md.draft_token_ids is not None
+        md, num_reqs, chunk, logits_indices, deferred = prep
+        assert (md.draft_token_ids is None) == (deferred is not None)
         drafter = self._async_drafter
         assert isinstance(drafter, DFlashProposer)
         k = self.speculative_config.num_speculative_tokens
         mode = whole_step_lib.mode()
+        assert (mode == "all") == (deferred is not None)
         self._log_spec_glue_once(f"TPU_MINIMAX_M3_WHOLE_STEP={mode}")
         req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
             0,
@@ -6980,6 +7222,9 @@ class TPUModelRunner(GPUModelRunner):
         topk_candidates = self._sampler_topk_candidates(0, num_reqs, None)
         counter = self._get_synthetic_rng_counter()
         positions = self.position_ids
+        if deferred is not None:
+            assert positions is deferred.p1.positions
+            assert input_ids is deferred.input_ids
         kv_positions, draft_md_tuple = drafter.fused_context_kv_host_args(
             chunk, input_ids.shape[0]
         )
@@ -7024,7 +7269,7 @@ class TPUModelRunner(GPUModelRunner):
         seen = self.__dict__.setdefault("_whole_step_keys", set())
         first = key not in seen
         started = time.perf_counter()
-        if mode == "post":
+        if mode in ("post", "all"):
             # One program: the token padding mask keeps the target's rows.
             padded_len, seq_lens_buffer, draft_attn_metadata = (
                 drafter.fused_draft_host_prep(chunk, block_size, mark_padding=False)
@@ -7045,24 +7290,26 @@ class TPUModelRunner(GPUModelRunner):
                 INVALID_TOKEN_ID,
                 *glue_consts,
             )
+            region_args = (draft_globals, verify_args, draft_md_tuple, draft_consts)
+            if deferred is not None:
+                name, fn, region_args = (
+                    "whole_step_all",
+                    self._whole_step_all,
+                    (deferred, *region_args),
+                )
+            else:
+                name, fn = "whole_step_post", self._whole_step_post
             with (
                 whole_step_lib.region_active(),
                 self._stage_timing.stage("whole_step"),
             ):
                 result = self._whole_step_call(
-                    "whole_step_post",
-                    self._whole_step_post,
-                    key,
-                    first,
-                    input_ids,
-                    positions,
-                    draft_globals,
-                    verify_args,
-                    draft_md_tuple,
-                    draft_consts,
+                    name, fn, key, first, input_ids, positions, *region_args
                 )
             if result is None:
                 return None
+            if deferred is not None:
+                *result, md.draft_token_ids = result
             out, counter, drafts, src, num_rejected = result
             self._synthetic_rng_counter = counter
             copy_state = self._whole_step_token_d2h(out, num_reqs)
@@ -10278,7 +10525,9 @@ class TPUModelRunner(GPUModelRunner):
         follows (`_warmup_spec_decode`) runs served-shaped decode steps
         through execute_model and so traces them at the served step's
         forward context; `_whole_step_launch` logs each key's first launch
-        time."""
+        time. Under "all" a warm-up batch's later decode steps (a parked
+        rejected count and source) trace the "all" program, as in serving;
+        its first one takes today's path."""
         if not whole_step_lib.enabled():
             return
         mode = whole_step_lib.mode()

@@ -2246,9 +2246,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sample_tokens keeps the host tail. "post_split": two launches, the
     # backbone + verify head + keyed verify first (the verified tokens' D2H
     # starts right after it), then the draft context-KV write, the folded
-    # draft step and the glue. "0": off. Same ops, same tokens.
+    # draft step and the glue. "all" (WS10 W3): "post" plus the step's input
+    # fix-up programs (the rejected-count subtraction from seq_lens and
+    # positions, the async token substitution and the draft-id extraction)
+    # inside the same program; a step they cannot join runs as "post".
+    # "0": off. Same ops, same tokens.
     "TPU_MINIMAX_M3_WHOLE_STEP": env_with_choices(
-        "TPU_MINIMAX_M3_WHOLE_STEP", "0", ["0", "post", "post_split"]
+        "TPU_MINIMAX_M3_WHOLE_STEP", "0", ["0", "post", "post_split", "all"]
     ),
     # Largest padded token count of a step TPU_MINIMAX_M3_WHOLE_STEP takes
     # (0: no limit). One program removes the host gaps between the step's
