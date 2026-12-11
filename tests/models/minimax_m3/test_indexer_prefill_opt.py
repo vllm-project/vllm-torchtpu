@@ -35,7 +35,9 @@ def test_parse(monkeypatch):
     assert msa_indexer.prefill_opt() == msa_indexer.PrefillOpt()
     monkeypatch.setenv(ENV, "unpair+chunk16")
     assert msa_indexer.prefill_opt() == msa_indexer.PrefillOpt(unpair=True, chunk=16)
-    for bad in ("chunk3", "pair", "chunk128"):
+    monkeypatch.setenv(ENV, "chunk16+tiles4")
+    assert msa_indexer.prefill_opt() == msa_indexer.PrefillOpt(chunk=16, tiles=4)
+    for bad in ("chunk3", "pair", "chunk128", "tiles3"):
         monkeypatch.setenv(ENV, bad)
         with pytest.raises(ValueError):
             msa_indexer.prefill_opt()
@@ -104,6 +106,31 @@ def test_fp8_queries_k20_bitwise(dcp, g, monkeypatch):
     monkeypatch.delenv(K20, raising=False)
     ref_caches, ref = t._full(layer, meta, dcp)
     monkeypatch.setenv(K20, "ds+fb")
+    caches, cands = t._full(layer, meta, dcp)
+    assert np.isfinite(np.asarray(ref)).any()
+    np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))
+    for r in range(dcp):
+        for a, b in zip(caches[r], ref_caches[r]):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
+@pytest.mark.parametrize("tiles", ["tiles2", "tiles4"])
+def test_fp8_queries_tiles_bitwise(dcp, g, tiles, monkeypatch):
+    """Split fp8 queries: several large tiles of a request per grid step
+    (`_kernel_v3_tiles`; 5 tiles of 128 rows, so a step's last tiles lie
+    past the request) give the same candidates and caches as one tile per
+    step."""
+    monkeypatch.setattr(t, "Q_LENS", [600, 1, 3])
+    monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
+    rng, num_tokens, meta = t._setup(60 + g, dcp)
+    layer = t._layer(rng, num_tokens, dcp, g, "fp4")
+    monkeypatch.setenv(BQ, "128")
+    monkeypatch.setenv(msa_indexer.INDEXER_V2_ENV, "1")
+    monkeypatch.setenv(K20, "ds+fb")
+    monkeypatch.setenv(ENV, "unpair+chunk16+tiles1")
+    ref_caches, ref = t._full(layer, meta, dcp)
+    monkeypatch.setenv(ENV, f"unpair+chunk16+{tiles}")
     caches, cands = t._full(layer, meta, dcp)
     assert np.isfinite(np.asarray(ref)).any()
     np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))

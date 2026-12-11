@@ -328,6 +328,9 @@ class PrefillOpt(NamedTuple):
     unpair: bool = False
     # Pages per dot (0: `_v3_chunk`'s default).
     chunk: int = 0
+    # Query tiles of one request scored per grid step on the fp8 tiles of
+    # folded 4-bit pages (0: `_FP8_TILES_PER_STEP`).
+    tiles: int = 0
 
 
 _PREFILL_OPT_LOGGED = False
@@ -335,8 +338,8 @@ _PREFILL_OPT_LOGGED = False
 
 def prefill_opt() -> PrefillOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_PREFILL_OPT` (read through envs, at
-    trace time): ``unpair``, ``chunk<N>`` (N in 2, 4, ..., 64), separated by
-    commas or ``+``."""
+    trace time): ``unpair``, ``chunk<N>`` (N in 2, 4, ..., 64), ``tiles<N>``
+    (N in 1, 2, 4), separated by commas or ``+``."""
     global _PREFILL_OPT_LOGGED
     from vllm_torchtpu import envs
 
@@ -347,6 +350,8 @@ def prefill_opt() -> PrefillOpt:
             opt = opt._replace(unpair=True)
         elif item.startswith("chunk") and item[5:] in ("2", "4", "8", "16", "32", "64"):
             opt = opt._replace(chunk=int(item[5:]))
+        elif item.startswith("tiles") and item[5:] in ("1", "2", "4"):
+            opt = opt._replace(tiles=int(item[5:]))
         else:
             raise ValueError(
                 f"TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: unknown item {item!r} in {spec!r}"
@@ -355,10 +360,11 @@ def prefill_opt() -> PrefillOpt:
         _PREFILL_OPT_LOGGED = True
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT=%s on: MSA indexer prefill tiles run "
-            "unpair=%s chunk=%d.",
+            "unpair=%s chunk=%d tiles=%d.",
             spec,
             opt.unpair,
             opt.chunk,
+            opt.tiles,
         )
     return opt
 
@@ -1309,6 +1315,109 @@ def _kernel_v3(
         pl.when(step == num_steps - 1)(flush_pending)
 
 
+# Query tiles per grid step of the fp8 tiles of folded 4-bit pages (prefill):
+# each step's straight-line body pays its MXU fill and the query split once
+# for this many tiles' rows. VMEM grows with it (the query block, the staged
+# scores and, with a fixed `chunk<N>`, each dot's product).
+_FP8_TILES_PER_STEP = 2
+
+
+def _kernel_v3_tiles(
+    # Scalar prefetch
+    work_ref,  # [groups] lead tile << _TILE_SHIFT | page group within the request
+    tile_seq_ref,  # [tiles] query row << _ROW_SHIFT | request of each tile
+    block_tables_ref,  # [max_num_seqs * pages_per_seq]
+    seq_pages_ref,  # as `_kernel_v3`'s; per tile: the pages of the lead tile's group
+    tile_count_ref,  # [tiles] tiles of the request from each lead tile on (<= tiles)
+    # In
+    q_ref,  # [tiles * Bq, D] the lead tile's and its followers' query rows
+    cache_ref,  # [pages, S / p, p, D] index cache, left in HBM
+    # Out
+    o_hbm,  # [P, max_tiles * Bq] in HBM
+    # Scratch
+    buf,
+    sems,
+    obuf,  # [2, G, tiles * Bq] the step's scores, double-buffered
+    osems,  # DMA semaphores [2] of the score copies
+    *,
+    tiles,
+    **options,
+):
+    """`_kernel_v3` scoring up to `tiles` consecutive query tiles of one
+    request in each grid step, as one tile of `tiles` times the rows. Each of
+    the request's tiles is copied to its own columns of the output, so the
+    scores are laid out as `tiles` single-tile steps lay them out; rows past
+    the request's last tile are scored and not written."""
+    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    pages_per_step = buf.shape[1]
+    tile_q = q_ref.shape[0] // tiles
+    parity = step % 2
+
+    def copies(s, par):
+        entry = work_ref[s]
+        lead = entry >> _TILE_SHIFT
+        row0 = pl.multiple_of((entry & _GROUP_MASK) * pages_per_step, pages_per_step)
+        return tile_count_ref[lead], [
+            pltpu.make_async_copy(
+                obuf.at[par, :, pl.ds(i * tile_q, tile_q)],
+                o_hbm.at[
+                    pl.ds(row0, pages_per_step),
+                    pl.ds(pl.multiple_of((lead + i) * tile_q, tile_q), tile_q),
+                ],
+                osems.at[par],
+            )
+            for i in range(tiles)
+        ]
+
+    def wait(s, par):
+        count, cps = copies(s, par)
+        for i, c in enumerate(cps):
+            pl.when(i < count)(c.wait)
+
+    # This buffer's copies, started two steps ago, before it is overwritten.
+    pl.when(step >= 2)(functools.partial(wait, step - 2, parity))
+    _kernel_v3(
+        work_ref,
+        tile_seq_ref,
+        block_tables_ref,
+        seq_pages_ref,
+        q_ref,
+        cache_ref,
+        obuf.at[parity],
+        buf,
+        sems,
+        **options,
+    )
+    count, cps = copies(step, parity)
+    for i, c in enumerate(cps):
+        pl.when(i < count)(c.start)
+
+    @pl.when(step == num_steps - 1)
+    def _():
+        wait(step, parity)
+        pl.when(step >= 1)(functools.partial(wait, step - 1, 1 - parity))
+
+
+def fp8_tiles_per_step(
+    index_cache: jax.Array, block_q: int, fp8_q: bool, num_rows: int
+) -> int:
+    """Query tiles per grid step of `_class_scores`' large (prefill) class:
+    `_kernel_v3_tiles` scores fp8 queries against folded 4-bit pages, else 1.
+    At most the tiles `num_rows` query rows fill, so a step of few rows does
+    not score a group's worth."""
+    if not (
+        fp8_q
+        and index_cache.dtype == jnp.uint8
+        and msa_fp4.scales_in_page(index_cache.shape[1], index_cache.dtype)
+        and not _scores_transposed(block_q, index_cache.shape[1], index_cache.dtype)
+    ):
+        return 1
+    tiles = prefill_opt().tiles or _FP8_TILES_PER_STEP
+    while tiles > 1 and tiles * block_q > num_rows:
+        tiles //= 2
+    return tiles
+
+
 # HBM -> SMEM copies of the block table move whole 512-byte rows.
 _TABLE_RUN_WORDS = 128
 
@@ -1485,6 +1594,7 @@ def _class_scores(
     q_pad=None,
     fp8_q=False,
     visible_lens=None,
+    tiles_per_step=1,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -1496,7 +1606,11 @@ def _class_scores(
     `seq_lens`' units, that row ``row`` (counted from request ``seq``'s first
     query row) sees. Each tile then scores only the pages its last row sees;
     the pages past them hold no scores, as pages past a row's own page hold
-    scores it must not see either way."""
+    scores it must not see either way.
+
+    `tiles_per_step` (`fp8_tiles_per_step`): consecutive tiles of a request
+    are scored together by `_kernel_v3_tiles`, each group of them over the
+    pages its last tile scores."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -1523,7 +1637,7 @@ def _class_scores(
         raise NotImplementedError(
             f"at most {_SEQ_MASK + 1} requests, got {max_num_seqs}"
         )
-    q_pad = block_q if q_pad is None else q_pad
+    q_pad = max(block_q if q_pad is None else q_pad, tiles_per_step * block_q)
     q_rows = jnp.pad(index_q[:, 0].astype(jnp.float32), ((0, q_pad), (0, 0)))
     tile_info = (
         jnp.clip(tile_row0, 0, num_tokens // _ROW_ALIGN * _ROW_ALIGN) << _ROW_SHIFT
@@ -1540,8 +1654,19 @@ def _class_scores(
         tile_pages = jnp.minimum(
             tile_pages, -(-visible_lens(tile_seq, last_row) // page_size)
         )
+    in_use = jnp.arange(max_tiles) < num_tiles
+    tile_count = None
+    if tiles_per_step > 1:
+        # Work only for each group's lead tile, over its last tile's pages.
+        tile = jnp.arange(max_tiles, dtype=jnp.int32)
+        tile_end = jnp.concatenate([first_tile[1:], num_tiles[None]])
+        lead = (tile - lookup(first_tile, tile_seq)) % tiles_per_step == 0
+        last = jnp.minimum(tile + tiles_per_step - 1, lookup(tile_end, tile_seq) - 1)
+        tile_count = jnp.where(lead, last - tile + 1, 0)
+        tile_pages = lookup(tile_pages, last)
+        in_use = in_use & lead
     groups_per_tile = jnp.where(
-        jnp.arange(max_tiles) < num_tiles,
+        in_use,
         jnp.maximum(-(-tile_pages // pages_per_step), 1),
         0,
     )
@@ -1663,7 +1788,9 @@ def _class_scores(
         # K20 levers on the unpaired and the fp8 prefill tiles (default
         # DecodeOpt there).
         k20 = k20_opt() if popt.unpair or v3_fp8_q else ()
-        if "fb" in k20:
+        if "fb" in k20 and tiles_per_step == 1:
+            # (Multi-tile bodies are several times longer: twice as many
+            # of them would leave the instruction overlays resident.)
             dopt = dopt._replace(full=True)
         if v3_fp8_q:
             # The fp8 prefill tiles' per-token scale and page max over each
@@ -1720,10 +1847,31 @@ def _class_scores(
             ),
             pltpu.SemaphoreType.DMA((dopt.slots,)),
         ]
+        q_spec = grid_spec.in_specs[0]
+        if tiles_per_step > 1:
+            if token_major or not v3_fp8_q or not folded:
+                raise NotImplementedError(
+                    "several tiles per step need the fp8 prefill tiles of folded pages"
+                )
+            kernel_fn = functools.partial(
+                _kernel_v3_tiles, tiles=tiles_per_step, **v3_options
+            )
+            num_prefetch, in_specs = 5, [pl.BlockSpec(memory_space=pl.ANY)]
+            out_specs = pl.BlockSpec(memory_space=pl.ANY)
+            ring_scratch += [
+                pltpu.VMEM((2, pages_per_step, tiles_per_step * block_q), jnp.float32),
+                pltpu.SemaphoreType.DMA((2,)),
+            ]
+            pages = tile_pages if pages_per_tile else seq_pages
+            operands = (work, tile_info, table, pages, tile_count, q_rows, index_cache)
+            q_spec = pl.BlockSpec(
+                (pl.Element(tiles_per_step * block_q), pl.Element(head_dim)),
+                q_spec.index_map,
+            )
         # Decode tiles copy their table runs; prefill tiles (many work items
         # per run: groups of 32-64 pages, several tiles per request) and
         # tables the runs do not fit scalar-prefetch the whole table.
-        if token_major and table_runs_fit(table, pages_per_seq, pages_per_step):
+        elif token_major and table_runs_fit(table, pages_per_seq, pages_per_step):
             kernel_fn = functools.partial(_kernel_v3_table_runs, **v3_options)
             num_prefetch, in_specs = 3, [pl.BlockSpec(memory_space=pl.ANY)] * 2
             ring_scratch += [
@@ -1741,7 +1889,7 @@ def _class_scores(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_prefetch,
                 grid=grid_spec.grid,
-                in_specs=[grid_spec.in_specs[0], *in_specs],
+                in_specs=[q_spec, *in_specs],
                 out_specs=out_specs,
                 scratch_shapes=[*ring_scratch, *defer_scratch],
             ),
@@ -1919,6 +2067,11 @@ def class_plan(
         check_page_dtype(index_cache.shape[2], index_cache.dtype)
         scale_row = None
     large_block_q = kv4_large_block_q(index_cache, num_tokens, large_block_q)
+    large_tiles_per_step = (
+        fp8_tiles_per_step(index_cache, large_block_q, fp8_q, num_tokens)
+        if large_kernel == "v3"
+        else 1
+    )
     max_num_seqs = seq_lens.shape[0]
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
@@ -1936,7 +2089,9 @@ def class_plan(
         scale_row=scale_row,
         # One padded f32 copy of the queries for both classes (~32 us per
         # layer each at DCP 8, c64 twin j-0a66fa2e).
-        q_pad=max(block_q, large_block_q) if shared_q_pad else None,
+        q_pad=max(block_q, large_tiles_per_step * large_block_q)
+        if shared_q_pad
+        else None,
     )
     # Large requests have more than block_q tokens each.
     max_large = min(max_num_seqs, num_tokens // (block_q + 1))
@@ -2012,6 +2167,7 @@ def class_plan(
         # the key stream into the MXU, not its rate, and gain nothing.
         fp8_q=fp8_q,
         visible_lens=visible_lens,
+        tiles_per_step=large_tiles_per_step,
     )
     return _ClassPlan(
         small=small,
