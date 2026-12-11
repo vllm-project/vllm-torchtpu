@@ -68,7 +68,8 @@ def _layer_jit(cfg, row0, interpret):
         isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
         geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
                             q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
-                            max_runs=max_runs)
+                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_,
+                            oproj_at=getattr(cfg, "oproj_at", "entry"))
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
         call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
                               interpret=interpret, me=me)
