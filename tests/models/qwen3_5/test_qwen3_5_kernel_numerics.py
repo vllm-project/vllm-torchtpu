@@ -21,8 +21,8 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_torchtpu import patch_registry
-from vllm_torchtpu.kernels.megablox import gmm_v2
 from vllm_torchtpu.kernels.quantized_matmul import util
+from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.models.qwen3_5 import hooks
 
 pytestmark = pytest.mark.cpu_test
@@ -34,8 +34,9 @@ TARGET = "vllm_torchtpu.models.qwen3_5.hooks:apply_kernel_numerics"
 @pytest.fixture(autouse=True)
 def _mains_default(monkeypatch):
     monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
-    monkeypatch.setattr(gmm_v2, "RHS_STREAM", False)
-    monkeypatch.setattr(gmm_v2, "TUNED_FP8_MOE", False)
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
 
 
 def _model(arch):
@@ -52,8 +53,7 @@ def _tpu7x(monkeypatch):
 def test_qwen3_5_takes_the_reciprocal_scale_and_streamed_slabs():
     assert hooks.apply_kernel_numerics(_model(QWEN35)) is True
     assert util.RECIPROCAL_SCALE is True
-    assert gmm_v2.RHS_STREAM is True
-    assert gmm_v2.TUNED_FP8_MOE is True
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (True, True)
 
 
 @pytest.mark.parametrize("arch", ["DeepseekV3ForCausalLM", "Qwen3MoeForCausalLM"])
@@ -62,16 +62,14 @@ def test_other_models_keep_mains_arithmetic_and_code(arch):
     target, not by model."""
     assert hooks.apply_kernel_numerics(_model(arch)) is False
     assert util.RECIPROCAL_SCALE is False
-    assert gmm_v2.RHS_STREAM is False
-    assert gmm_v2.TUNED_FP8_MOE is False
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
 
 
 def test_qwen3_5_on_another_device_keeps_mains_arithmetic_and_code(monkeypatch):
     monkeypatch.setattr(hooks, "_chip_family", lambda: "v6e")
     assert hooks.apply_kernel_numerics(_model(QWEN35)) is False
     assert util.RECIPROCAL_SCALE is False
-    assert gmm_v2.RHS_STREAM is False
-    assert gmm_v2.TUNED_FP8_MOE is False
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
 
 
 def test_a_config_without_architectures_keeps_mains_arithmetic_and_code():
@@ -81,15 +79,13 @@ def test_a_config_without_architectures_keeps_mains_arithmetic_and_code():
     )
     assert hooks.apply_kernel_numerics(stand_in) is False
     assert util.RECIPROCAL_SCALE is False
-    assert gmm_v2.RHS_STREAM is False
-    assert gmm_v2.TUNED_FP8_MOE is False
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
 
 
 def test_waits_for_a_model_config():
     assert hooks.apply_kernel_numerics(None) is False
     assert util.RECIPROCAL_SCALE is False
-    assert gmm_v2.RHS_STREAM is False
-    assert gmm_v2.TUNED_FP8_MOE is False
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
 
 
 def test_a_later_qwen3_5_load_in_the_process_still_takes_them(monkeypatch):
@@ -107,5 +103,4 @@ def test_a_later_qwen3_5_load_in_the_process_still_takes_them(monkeypatch):
     patch_registry.apply("model_load", model_config=_model(QWEN35))
     assert TARGET in patch_registry._applied
     assert util.RECIPROCAL_SCALE is True
-    assert gmm_v2.RHS_STREAM is True
-    assert gmm_v2.TUNED_FP8_MOE is True
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (True, True)

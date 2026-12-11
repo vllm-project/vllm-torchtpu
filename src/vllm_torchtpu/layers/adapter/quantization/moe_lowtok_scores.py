@@ -58,8 +58,10 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
 )
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
     _get_topk_weights_dtype,
     fused_moe_func,
+    gmm_fp8_moe_schedule,
     resolve_onehot_permute_threshold,
     set_lowtok_max_tokens,
 )
@@ -295,13 +297,16 @@ def _moe_scores_fn(
     owned: int = 64,
     has_copies: bool = False,
     num_primary_experts: int | None = None,
+    gmm_rhs_stream: bool = False,
+    gmm_tuned_fp8_moe: bool = False,
 ) -> jax.Array:
     """The scores op's body. Above the row cap the grouped fallback bounds the
     layer's local slots at ``owned`` for the copy-aware op, else at
-    ``num_primary_experts`` (``expert_placement.primary_experts``). The
-    kernel's routing weights take fused_moe_gmm's top-k weight dtype (float32
-    under TPU_MOE_TOPK_WEIGHTS_FLOAT32, else x's dtype), the rule
-    fused_moe_func applies to its top-k weights."""
+    ``num_primary_experts`` (``expert_placement.primary_experts``), and runs
+    the grouped matmul schedule ``gmm_rhs_stream`` and ``gmm_tuned_fp8_moe``
+    (fused_moe_func's). The kernel's routing weights take fused_moe_gmm's
+    top-k weight dtype (float32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32, else x's
+    dtype), the rule fused_moe_func applies to its top-k weights."""
     if x.shape[0] <= _ARMED_MAX_TOKENS:
         topk_weights_dtype = _get_topk_weights_dtype(x.dtype)
         if has_copies:
@@ -362,11 +367,24 @@ def _moe_scores_fn(
         rhs_quant_dtype=None,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
         num_primary_experts=owned if has_copies else num_primary_experts,
+        gmm_rhs_stream=gmm_rhs_stream,
+        gmm_tuned_fp8_moe=gmm_tuned_fp8_moe,
     )
 
 
+def gmm_op_name_suffix(gmm: GmmFp8MoeSchedule) -> str:
+    """The op name's part for a grouped matmul schedule other than the
+    default: ops built under different schedules are different ops."""
+    if gmm == GmmFp8MoeSchedule():
+        return ""
+    return f"_gmm{int(gmm.rhs_stream)}{int(gmm.tuned_fp8_moe)}"
+
+
 def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.CustomOpDef:
-    key = (topk, num_primary_experts)
+    # The grouped matmul schedule set at load is baked into the op's grouped
+    # fallback, so it is part of the key, as in the fused MoE op's cache.
+    gmm = gmm_fp8_moe_schedule()
+    key = (topk, num_primary_experts, gmm)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -392,12 +410,14 @@ def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.Custo
             experts_start,
             topk=topk,
             num_primary_experts=num_primary_experts,
+            gmm_rhs_stream=gmm.rhs_stream,
+            gmm_tuned_fp8_moe=gmm.tuned_fp8_moe,
         )
 
     name = f"pallas::moe_lowtok_scores_k{topk}"
     if num_primary_experts is not None:
         name += f"_p{num_primary_experts}"
-    op = jax_op(name, moe)
+    op = jax_op(name + gmm_op_name_suffix(gmm), moe)
 
     def _fake(x, *_args):
         return torch.empty_like(x)
@@ -408,7 +428,8 @@ def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.Custo
 
 
 def _build_copies_op(topk: int, ranks: int, owned: int) -> torch.library.CustomOpDef:
-    key = (topk, ranks, owned)
+    gmm = gmm_fp8_moe_schedule()
+    key = (topk, ranks, owned, gmm)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -442,9 +463,12 @@ def _build_copies_op(topk: int, ranks: int, owned: int) -> torch.library.CustomO
             ranks=ranks,
             owned=owned,
             has_copies=True,
+            gmm_rhs_stream=gmm.rhs_stream,
+            gmm_tuned_fp8_moe=gmm.tuned_fp8_moe,
         )
 
-    op = jax_op(f"pallas::moe_lowtok_scores_copies_k{topk}_r{ranks}_o{owned}", moe)
+    name = f"pallas::moe_lowtok_scores_copies_k{topk}_r{ranks}_o{owned}"
+    op = jax_op(name + gmm_op_name_suffix(gmm), moe)
 
     def _fake(x, *_args):
         return torch.empty_like(x)

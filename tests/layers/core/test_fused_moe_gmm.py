@@ -1508,3 +1508,87 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
     )
+
+
+@pytest.fixture
+def default_gmm_schedule(monkeypatch):
+    """The grouped matmul schedule off, restored after the test."""
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
+
+
+def test_the_gmm_schedule_is_off_until_a_rule_sets_it(default_gmm_schedule):
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=True, tuned_fp8_moe=False)
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (True, False)
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=False, tuned_fp8_moe=True)
+    assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, True)
+
+
+@pytest.mark.parametrize(
+    "schedule", [{}, {"rhs_stream": True}, {"tuned_fp8_moe": True}]
+)
+def test_moe_gmm_passes_the_gmm_schedule_to_both_projections(monkeypatch, schedule):
+    """Each grouped matmul of the MoE layer gets the schedule moe_gmm was
+    given, and none without one."""
+    kwargs = _small_moe_gmm_kwargs()
+    monkeypatch.setattr(fused_moe_gmm, "get_packing_factor", lambda *args, **kwargs: 1)
+    calls = []
+
+    def recording_gmm_v2(lhs, rhs, **gmm_kwargs):
+        calls.append(gmm_kwargs)
+        return jnp.ones((lhs.shape[0], rhs.shape[2]), dtype=lhs.dtype)
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_v2", recording_gmm_v2)
+    # The one-hot combine runs on the host; the SparseCore one needs a chip.
+    rows = kwargs["argsort_revert_indices"].size
+    fused_moe_gmm.moe_gmm(
+        **{**kwargs, "onehot_moe_permute_threshold": rows}, **schedule
+    )
+    assert len(calls) == 2
+    for call in calls:
+        assert call["rhs_stream"] is schedule.get("rhs_stream", False)
+        assert call["tuned_fp8_moe"] is schedule.get("tuned_fp8_moe", False)
+
+
+@pytest.mark.parametrize("stream,tuned", [(False, False), (True, False), (False, True)])
+def test_fused_moe_func_passes_its_static_gmm_schedule_to_moe_gmm(
+    monkeypatch, stream, tuned
+):
+    calls = []
+
+    def recording_moe_gmm(x, *args, **gmm_kwargs):
+        calls.append(gmm_kwargs)
+        return x
+
+    monkeypatch.setattr(fused_moe_gmm, "moe_gmm", recording_moe_gmm)
+    tokens, hidden, experts, topk = 4, 8, 2, 2
+    args = (
+        jax.ShapeDtypeStruct((tokens, hidden), jnp.bfloat16),
+        jax.ShapeDtypeStruct((experts, hidden, 2 * hidden), jnp.bfloat16),
+        jax.ShapeDtypeStruct((experts, hidden, hidden), jnp.bfloat16),
+        None,
+        None,
+        None,
+        None,
+        jax.ShapeDtypeStruct((tokens, topk), jnp.bfloat16),
+        jax.ShapeDtypeStruct((tokens, topk), jnp.int32),
+    )
+    fused_moe_func.clear_cache()
+    try:
+        jax.eval_shape(
+            lambda *a: fused_moe_func(
+                *a,
+                topk=topk,
+                use_sparse_core=False,
+                gmm_rhs_stream=stream,
+                gmm_tuned_fp8_moe=tuned,
+            ),
+            *args,
+        )
+    finally:
+        fused_moe_func.clear_cache()
+    assert len(calls) == 1
+    assert calls[0]["rhs_stream"] is stream
+    assert calls[0]["tuned_fp8_moe"] is tuned
