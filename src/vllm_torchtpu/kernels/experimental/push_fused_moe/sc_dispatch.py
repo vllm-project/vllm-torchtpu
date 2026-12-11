@@ -49,10 +49,11 @@ def rank_operand(rank):
     return jnp.broadcast_to(r, (RANK_WORDS,))
 
 
-def _sc_barrier(me, ep):
-    """All-to-all barrier on the collective's barrier semaphore, signalling
-    peers in rank-staggered order (me, me + 1, ...): every peer must have
-    entered (allocated its output slab) before any remote row lands.
+def _sc_barrier(ep):
+    """All-to-all barrier on the collective's barrier semaphore: every peer
+    must have entered (allocated its output slab) before any remote row
+    lands. Peers are signalled in mesh order, so the barrier needs no rank:
+    the rank's copy into SMEM is waited after it, not before.
 
     Per core: Mosaic gives each SparseCore core its own barrier semaphore,
     and a remote signal without a core axis lands on the same core index of
@@ -63,9 +64,8 @@ def _sc_barrier(me, ep):
     bsem = pltpu.get_barrier_semaphore()
 
     def _sig_b(i, c):
-        p = lax.rem(i + me, ep)
         pl.semaphore_signal(
-            bsem, 1, device_id=(p,), device_id_type=pl.DeviceIdType.MESH
+            bsem, 1, device_id=(i,), device_id_type=pl.DeviceIdType.MESH
         )
         return c
 
@@ -91,16 +91,17 @@ def sc_dispatch_chunk_2core(
         seg_sm, cnt_sm, cp_sem, send_sem, recv_sem, bar, rank_sm,
     ):  # fmt: skip
         del bar  # the persistent barrier semaphore is used instead
-        pltpu.sync_copy(rank_hbm, rank_sm)
-        me = rank_sm[0]
         core_id = lax.axis_index("core")
-        c1 = pltpu.make_async_copy(seg_hbm, seg_sm, cp_sem)
-        c2 = pltpu.make_async_copy(cnt_hbm, cnt_sm, cp_sem)
-        c1.start()
-        c2.start()
-        _sc_barrier(me, ep)
-        c1.wait()
-        c2.wait()
+        copies = [
+            pltpu.make_async_copy(src, dst, cp_sem)
+            for src, dst in ((rank_hbm, rank_sm), (seg_hbm, seg_sm), (cnt_hbm, cnt_sm))
+        ]
+        for c in copies:
+            c.start()
+        _sc_barrier(ep)
+        for c in copies:
+            c.wait()
+        me = rank_sm[0]
 
         v_first = v0 + jnp.bitwise_and(core_id - (v0 & 1), 1)
         n_v = jnp.maximum((v1 - v_first + 1) >> 1, 0)
