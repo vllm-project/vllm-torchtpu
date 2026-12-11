@@ -255,6 +255,10 @@ def get_num_chips() -> int:
 # when set, is used as given. This applies on v6e only, the generation the abort
 # is known on; other generations keep chip r.
 
+# TODO: delete this rule (the PCI ordering here and
+# TpuWorkerBinding.chip in worker/tpu_rank_binding.py) once libtpu starts a
+# partial-host slice whatever the VFIO group numbering is.
+
 # The chip generations whose partial-host engines take the PCI address order.
 _PCI_ORDERED_CHIP_VERSIONS = frozenset({pltpu.ChipVersion.TPU_V6E})
 _PCI_BDF_RE = re.compile(
