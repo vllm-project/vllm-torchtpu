@@ -72,11 +72,13 @@ def shared_features(vllm_config: Any) -> dict[str, Any]:
     model_config = vllm_config.model_config
     if _ARCHITECTURES.isdisjoint(model_config.architectures):
         return {}
-    text_config = getattr(model_config, "hf_text_config", None)
+    # Read before the lookup, so a config without a text or parallel config
+    # raises instead of keeping kernels/gdn/v3. Only the text config's fields
+    # may be missing: a checkpoint can leave them out.
+    text_config = model_config.hf_text_config
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
     key = tuple(getattr(text_config, name, None) for name in _GATE_FIELDS)
     tp_sizes = GDN_KERNEL_COPY_CONFIGS.get(key)
-    parallel_config = getattr(vllm_config, "parallel_config", None)
-    tp_size = getattr(parallel_config, "tensor_parallel_size", None)
     if tp_sizes is None or tp_size not in tp_sizes:
         return {}
     return {"gdn_kernel_module": GDN_KERNEL_COPY}

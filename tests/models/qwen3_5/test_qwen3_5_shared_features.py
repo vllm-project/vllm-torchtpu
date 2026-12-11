@@ -105,7 +105,6 @@ def test_the_validated_configurations_run_the_copy(architecture, text_config, tp
         *[(QWEN3_8_2_4T, tp) for tp in (1, 2, 4, 8, 16)],
         *[(QWEN3_5_122B, tp) for tp in (1, 2, 4, 8, 16)],
         (SimpleNamespace(), 8),
-        (None, 8),
     ],
     ids=[
         "397b-tp4",
@@ -116,7 +115,6 @@ def test_the_validated_configurations_run_the_copy(architecture, text_config, tp
         *[f"qwen3.8-2.4t-tp{tp}" for tp in (1, 2, 4, 8, 16)],
         *[f"122b-tp{tp}" for tp in (1, 2, 4, 8, 16)],
         "no-gdn-fields",
-        "no-text-config",
     ],
 )
 def test_other_geometries_and_tp_sizes_keep_the_shared_kernel(
@@ -156,10 +154,19 @@ def test_other_architectures_keep_the_shared_kernel(architecture):
         assert qwen3_5.shared_features(_config(architecture, text_config, tp)) == {}
 
 
-def test_a_config_without_a_parallel_config_keeps_the_shared_kernel():
-    config = _config(MOE_ARCHITECTURES[0], QWEN3_5_397B, 8)
-    del config.parallel_config
-    assert qwen3_5.shared_features(config) == {}
+@pytest.mark.parametrize(
+    "text_config", [QWEN3_5_397B, QWEN3_5_122B], ids=["397b", "122b"]
+)
+@pytest.mark.parametrize("missing", ["parallel_config", "hf_text_config"])
+def test_a_config_without_a_parallel_or_text_config_raises(missing, text_config):
+    """Every VllmConfig has a parallel config and every ModelConfig a text
+    config. Without one, the gate raises, whether or not the geometry has an
+    entry, instead of keeping kernels/gdn/v3 unnoticed."""
+    config = _config(MOE_ARCHITECTURES[0], text_config, 8)
+    holder = config if missing == "parallel_config" else config.model_config
+    delattr(holder, missing)
+    with pytest.raises(AttributeError, match=missing):
+        qwen3_5.shared_features(config)
 
 
 def test_the_folder_is_a_listed_model_directory():
