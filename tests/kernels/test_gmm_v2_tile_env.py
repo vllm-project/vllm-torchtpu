@@ -146,3 +146,77 @@ def test_vmem_estimate_counts_rhs_buffers():
         32, 3072, H, lhs_cfgs=lhs, rhs_cfgs=rhs, fuse_act="swigluoai", rhs_buffer_count=2
     )
     assert e3 - e2 == 2 * G.rhs_weight_block_bytes(H, 3072, rhs)
+
+
+# Multi-range specs ("+"), and the optional tile_n / rhs-buffer fields.
+
+def test_parse_single_spec_unchanged():
+    (s,) = G._parse_prefill_tiles("256:128/256@12288")
+    assert s == G._PrefillTiles(256, (128, 256), 12288, None, None)
+    (s,) = G._parse_prefill_tiles("256:128,192,256")
+    assert s == G._PrefillTiles(256, (128, 192, 256), None, None, None)
+
+
+def test_parse_multi_spec_and_fields():
+    specs = G._parse_prefill_tiles("256:128/256@12288+384:256/320/384:1536:2@65536")
+    assert specs == (
+        G._PrefillTiles(256, (128, 256), 12288, None, None),
+        G._PrefillTiles(384, (256, 320, 384), 65536, 1536, 2),
+    )
+    assert G._prefill_spec_for(specs, 4096) is specs[0]
+    assert G._prefill_spec_for(specs, 12288) is specs[0]
+    assert G._prefill_spec_for(specs, 32768) is specs[1]
+    assert G._prefill_spec_for(specs, 65536) is specs[1]
+    assert G._prefill_spec_for(specs, 65537) is None
+    # an unbounded spec catches everything after it
+    specs = G._parse_prefill_tiles("256:128/256@12288+320:192/256/320")
+    assert G._prefill_spec_for(specs, 1 << 20) is specs[1]
+
+
+@pytest.mark.parametrize(
+    "raw", ["256:128", "256:128/256:100", "256:128/256:1536:1", "256:128/256:1:2:3",
+            "256:128/256+320:256"]
+)
+def test_parse_bad_specs(raw):
+    with pytest.raises(ValueError):
+        G._parse_prefill_tiles(raw)
+
+
+def test_old_string_still_skips_16k_chunk(monkeypatch):
+    # the c16 served string: m=65536 (16K tokens x top-4) keeps the default
+    monkeypatch.setenv(G._PREFILL_TILES_ENV, "256:128/256@12288")
+    assert _tiles(65536, True) == G._calculate_tiling(*_args(65536, True))
+    assert _tiles(65536, False) == G._calculate_tiling(*_args(65536, False))
+
+
+@pytest.mark.parametrize("gate_up", [True, False])
+def test_second_range_reaches_16k_chunk(monkeypatch, gate_up):
+    monkeypatch.setenv(G._PREFILL_TILES_ENV, "256:128/256@12288+320:192/256/320@65536")
+    small = _tiles(8192, gate_up)
+    assert (small.tile_m, small.bucket_sizes) == (256, (128, 256))
+    big = _tiles(65536, gate_up)
+    d = G._calculate_tiling(*_args(65536, gate_up))
+    assert (big.tile_m, big.bucket_base, big.bucket_sizes) == (320, 192, (192, 256, 320))
+    assert (big.tile_k, big.tile_n, big.rhs_buffer_count) == (
+        d.tile_k, d.tile_n, d.rhs_buffer_count)
+    # past the last bound: default
+    assert _tiles(131072, gate_up) == G._calculate_tiling(*_args(131072, gate_up))
+
+
+def test_tile_n_and_buffers_fields(monkeypatch):
+    monkeypatch.setenv(G._PREFILL_TILES_ENV, "320:192/256/320:768:3@65536")
+    t = _tiles(65536, True)
+    assert (t.tile_m, t.tile_n, t.rhs_buffer_count) == (320, 768, 3)
+    # tile_n must divide the per-rhs n (3072 gate_up / 6144 down): 768 divides both
+    assert _tiles(65536, False).tile_n == 768
+
+
+def test_tile_n_not_dividing_falls_back(monkeypatch):
+    monkeypatch.setenv(G._PREFILL_TILES_ENV, "320:192/256/320:1280@65536")
+    assert _tiles(65536, True) == G._calculate_tiling(*_args(65536, True))
+
+
+def test_over_vmem_spec_falls_back(monkeypatch):
+    # tile_n 3072 with 3 gate_up buffers is ~71 MiB > the 57.6 MiB limit
+    monkeypatch.setenv(G._PREFILL_TILES_ENV, "320:192/256/320:3072:3@65536")
+    assert _tiles(65536, True) == G._calculate_tiling(*_args(65536, True))
