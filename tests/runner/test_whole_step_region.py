@@ -267,10 +267,14 @@ class _CtxDrafter(F._Drafter):
         with override_forward_context(ctx):
             yield
 
+    def _build_draft_attn_metadata(self, chunk, padded_len, seq_lens):
+        # As the real draft metadata: per draft layer, on the one buffer.
+        return {"draft_layer": SimpleNamespace(seq_lens=seq_lens)}
+
     def _dflash_folded_forward_and_sample(self, next_tokens, *args):
         md = get_forward_context().attn_metadata
         drafts, aux = super()._dflash_folded_forward_and_sample(next_tokens, *args)
-        bump = md["seq_lens"].sum().to(torch.int64) % 3
+        bump = md["draft_layer"].seq_lens.sum().to(torch.int64) % 3
         if self.read_padding:
             bump = bump + token_padding._padding_state.get_local_padding_mask(2).sum()
         return drafts + bump, aux
@@ -680,3 +684,176 @@ def test_split_regions_are_one_graph_each(env):
     assert torch.equal(launched.num_rejected, rej)
     assert all(c.frame_count == 1 for c in counters.values()), counters
     torch._dynamo.reset()
+
+
+# --- (6) aliasing: one compile per key, however the metadata shares tensors ---
+#
+# A served step's draft metadata holds the chunk context's query start locs,
+# seq_lens and request distribution (`AttentionMetadataBuilder.build`), and
+# the drafter's forward-context metadata holds the seq_lens buffer. A region
+# that also took any of those as a separate argument would get one tensor by
+# two routes: Dynamo then guards on the aliasing (no-aliasing on distinct
+# tensors, `is` on shared ones), and a step whose metadata shares tensors
+# differently from the one that traced the key recompiles mid-serving (the
+# S6a program's 3 x ~18 s recompiles). Each step below is a fresh harness;
+# the warm-up step's metadata holds its own tensors (as the dummies of
+# `DFlashProposer._dummy_kv_update_inputs`), the served steps' the context's.
+# The target step's forward context holds the same per-layer metadata object
+# as the drafter's chunk (one dict in execute_model), read by the backbone.
+
+
+def _md_reading_backbone(base):
+    def backbone(self, input_ids, positions):
+        hidden, aux = base(self, input_ids, positions)
+        m = get_forward_context().attn_metadata["target_layer"]
+        reads = m.query_start_loc.sum() + m.seq_lens.sum()
+        reads = reads + m.request_distribution.sum()
+        return hidden + reads.to(hidden.dtype) * 0, aux
+
+    return backbone
+
+
+def _aliasing_step(env, mode, seed, shared, regions, apply_top_k=False, extra=None):
+    """One whole-step launch through the compiled ``regions`` (name ->
+    compiled fn). ``extra(chunk)`` -> (region name, extra argument) feeds
+    one region an extra tensor (the fault control)."""
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", mode)
+    hidden, logits_indices, md, chunk = F._step_inputs(seed)
+    ctx = chunk.attn_ctx
+    if not shared:
+        chunk.attn_metadata = SimpleNamespace(
+            query_start_loc=ctx.query_start_loc.clone(),
+            seq_lens=ctx.seq_lens.clone(),
+            request_distribution=ctx.request_distribution.clone(),
+        )
+    calls = []
+    r = _ws_runner(calls, seed, aux=chunk.aux_hidden_states)
+    base, fused = r._whole_step_bodies
+    r._whole_step_bodies = (_md_reading_backbone(base), fused)
+    r._sampler_applies_top_k = lambda: apply_top_k
+    fault_name, fault_arg = extra(chunk) if extra is not None else (None, None)
+    for name, fn in regions.items():
+        more = (fault_arg,) if name == fault_name else ()
+        setattr(r, name, lambda *a, _fn=fn, _more=more: _fn(r, *a, *_more))
+    target = _TargetStep(scale=1.5 + seed)
+    target.ctx.attn_metadata["target_layer"] = chunk.attn_metadata
+    prep = W.WholeStepPrep(md, NUM_REQS, chunk, logits_indices)
+    with (
+        target(),
+        patch.object(T, "synchronize_tensors", lambda *a, **k: None),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=F._host_copy(calls)
+        ),
+    ):
+        return r._whole_step_launch(_input_ids(seed), prep)
+
+
+_REGIONS = {
+    "post": ("_whole_step_post",),
+    "post_split": ("_whole_step_verify", "_whole_step_draft"),
+}
+
+
+def _compiled_regions(mode, bodies=None):
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    counters, regions = {}, {}
+    for name in _REGIONS[mode]:
+        counters[name] = CompileCounterWithBackend("aot_eager")
+        body = (bodies or {}).get(name) or T._uncompiled(getattr(TPUModelRunner, name))
+        regions[name] = torch.compile(body, backend=counters[name], fullgraph=True)
+    return counters, regions
+
+
+def _warm_then_served(env, mode, regions, extra=None):
+    """Two keys (apply_top_k off / on), each warmed then served twice."""
+    for apply_top_k in (False, True):
+        for seed, shared in ((0, False), (0, True), (1, True)):
+            _aliasing_step(env, mode, seed, shared, regions, apply_top_k, extra)
+
+
+@pytest.mark.parametrize("mode", ["post", "post_split"])
+def test_one_compile_per_key_warm_and_served(env, mode):
+    torch._dynamo.reset()
+    counters, regions = _compiled_regions(mode)
+    _warm_then_served(env, mode, regions)
+    frames = {name: c.frame_count for name, c in counters.items()}
+    # Two keys for the programs holding the verify (apply_top_k is a
+    # constant of the keyed verify), one for the draft launch, which has no
+    # sampler constant.
+    expected = {
+        "_whole_step_post": 2,
+        "_whole_step_verify": 2,
+        "_whole_step_draft": 1,
+    }
+    assert frames == {name: expected[name] for name in frames}, frames
+    torch._dynamo.reset()
+
+
+def _with_extra(name):
+    """``name``'s body with one more tensor argument that it reads (the
+    pre-fix call shape: a context tensor next to the metadata holding it)."""
+    body = T._uncompiled(getattr(TPUModelRunner, name))
+
+    def faulty(self, *args):
+        *args, extra = args
+        out = body(self, *args)
+        return (out[0] + (extra.sum() * 0).to(out[0].dtype), *out[1:])
+
+    return faulty
+
+
+@pytest.mark.parametrize(
+    "mode,name,field",
+    [
+        ("post", "_whole_step_post", "request_distribution"),
+        ("post", "_whole_step_post", "query_start_loc"),
+        ("post_split", "_whole_step_draft", "seq_lens"),
+    ],
+)
+def test_one_compile_per_key_fault_control_double_route(env, mode, name, field):
+    """Fault control of the test above: a region that also takes a context
+    tensor its metadata holds compiles once more per key (the warm-up's
+    metadata did not alias it, the served step's does)."""
+    torch._dynamo.reset()
+    counters, regions = _compiled_regions(mode, {name: _with_extra(name)})
+    _warm_then_served(
+        env, mode, regions, extra=lambda chunk: (name, getattr(chunk.attn_ctx, field))
+    )
+    keys = 2 if name != "_whole_step_draft" else 1
+    assert counters[name].frame_count == 2 * keys, counters[name].frame_count
+    torch._dynamo.reset()
+
+
+def test_post_reads_the_seq_lens_buffer_off_the_draft_metadata_only(env):
+    """The "post" launch passes no tensor the drafter's forward context or
+    the draft metadata already holds; the seq_lens buffer it asserts on is
+    the one in the drafter's metadata."""
+    captured = []
+    hidden, logits_indices, md, chunk = F._step_inputs(0)
+    calls = []
+    r = _ws_runner(calls, 0, aux=chunk.aux_hidden_states)
+
+    def region(*args):
+        captured.append(args)
+        return T._uncompiled(TPUModelRunner._whole_step_post)(r, *args)
+
+    r._whole_step_post = region
+    prep = W.WholeStepPrep(md, NUM_REQS, chunk, logits_indices)
+    with (
+        _TargetStep()(),
+        patch.object(T, "synchronize_tensors", lambda *a, **k: None),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=F._host_copy(calls)
+        ),
+    ):
+        r._whole_step_launch(_input_ids(0), prep)
+    ((input_ids, positions, draft_globals, verify_args, md_tuple, consts),) = captured
+    assert all(not isinstance(c, torch.Tensor) for c in consts)
+    held = {id(t) for m in md_tuple for t in vars(m).values()}
+    buf = W.draft_seq_lens_buffer(draft_globals)
+    assert buf is r.drafter._fold_seq_lens[RP]
+    args = [input_ids, positions, *verify_args]
+    passed = [id(a) for a in args if isinstance(a, torch.Tensor)]
+    assert len(passed) == len(set(passed))
+    assert not (set(passed) & (held | {id(buf)}))

@@ -143,6 +143,15 @@ def swap_step_globals(values: StepGlobals) -> StepGlobals:
     return saved
 
 
+def draft_seq_lens_buffer(values: StepGlobals) -> torch.Tensor:
+    """The folded draft step's seq_lens buffer, read off the drafter's
+    forward-context metadata in ``values`` (`fused_draft_host_prep` builds
+    every draft layer's metadata on the one buffer). Traceable: the "post"
+    region takes the buffer from here only, not also as an argument."""
+    attn_metadata = values.forward_context.attn_metadata
+    return next(iter(attn_metadata.values())).seq_lens
+
+
 class WholeStepPrep(NamedTuple):
     """What execute_model decided before the forward of a whole-step decode
     step: the chunk's verify metadata, request count and draft inputs."""
