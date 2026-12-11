@@ -7,7 +7,7 @@ case (same names), so a pair compare is meaningful; the layer index is an operan
   kv [5, ...] (row 4 = kv_00) and scale [2, ...] (row 4 // 4 = 1 = scale_00, row0 = 2 * (4 % 4) = 0) stacks;
   kvl_attn_parts_stk: the same through parts=True + attn_stage.fused_standalone; kvl_attn_neg: layer 3 (must differ).
 - kvl_idx vs kvl_idx_stk: msa_indexer.block_scores (served c16 decode, table runs) on idx_00 vs an idx [3, ...]
-  stack at layer 1; kvl_idx_neg: layer 0 (must differ). kvl_iloop / kvl_iloop_stk: the gridless mkb.indexer_loop
+  stack at layer 1; kvl_idx_neg: layer 0 (must differ). Scores are compared on each token's live pages only. kvl_iloop / kvl_iloop_stk: the gridless mkb.indexer_loop
   (class_plan small(loop=True)), per-layer vs stacked.
 """
 
@@ -89,9 +89,16 @@ def _idx(t, cfg, name, layer=None, loop=False):
         if loop:
             plan = msa_indexer.class_plan(*args, interpret=cfg.interpret, fp8_q=False, **opts, **kw)
             cs = plan.small(loop=True)
-            return {"s": cs.scores[cs.col]}
-        return {"s": msa_indexer.block_scores.__wrapped__(*args, interpret=cfg.interpret, fp8_q=False, **opts,
-                                                          **kw)}
+            s = cs.scores[cs.col]
+        else:
+            s = msa_indexer.block_scores.__wrapped__(*args, interpret=cfg.interpret, fp8_q=False, **opts, **kw)
+            s = s[:, 0]
+        # Only each token's own request's pages are written (the rest is stale memory): compare those.
+        tok = jnp.arange(s.shape[0], dtype=I32)
+        seq = jnp.clip(jnp.searchsorted(o["cu_q_lens"][1:], tok, side="right"), 0, o["seq_lens"].shape[0] - 1)
+        npages = -(-o["seq_lens"][seq] // PAGE)
+        live = (jnp.arange(s.shape[1], dtype=I32)[None, :] < npages[:, None]) & (tok < o["cu_q_lens"][-1])[:, None]
+        return {"s": jnp.where(live, s, 0.0)}
 
     return Case(name, t, cfg, ops, fn, ("s",), {}, compare=("s",), family="idx", meta=dict(pages=pages))
 
