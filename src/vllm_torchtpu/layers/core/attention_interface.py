@@ -483,9 +483,9 @@ def sharded_ragged_paged_attention(
     else:
         func = rpa_func
 
-    if attention_sink is not None and not use_hd64:
+    if attention_sink is not None and not (use_hd64 or func is ragged_paged_attention):
         raise NotImplementedError(
-            "Attention sink support is only available when head_dim==64"
+            "Attention sinks are supported by the RPA v3 kernels only"
         )
 
     if use_hd64 or rpa_func is ragged_paged_attention:
@@ -521,6 +521,7 @@ def sharded_ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                sliding_window=attention_chunk_size,
             )
             bkv = min(bs["bkv_sz"], cap_tokens)
             bkv_csz = min(bs["bkv_csz"], bkv)

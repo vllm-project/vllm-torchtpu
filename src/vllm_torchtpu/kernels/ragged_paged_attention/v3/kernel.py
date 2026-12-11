@@ -81,6 +81,7 @@ def ref_ragged_paged_attention(
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
     distribution: jax.Array,  # i32[3]
+    attention_sink: jax.Array | None = None,  # f32[actual_num_q_heads]
     *,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
@@ -202,7 +203,16 @@ def ref_ragged_paged_attention(
             if sliding_window is not None:
                 mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
             attn = jnp.where(mask, attn, mask_value)
-        attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
+        if attention_sink is not None:
+            # One extra logit per q head whose value row is zero.
+            sink = jnp.broadcast_to(
+                attention_sink.astype(attn.dtype)[:, None, None],
+                (actual_num_q_heads, attn.shape[1], 1),
+            )
+            attn = jax.nn.softmax(jnp.concat([sink, attn], axis=-1), axis=-1)
+            attn = attn[..., 1:].astype(v.dtype)
+        else:
+            attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
 
         out = jnp.einsum("hqk,khd->qhd", attn, v).astype(out_dtype)
         if v_scale is not None:
@@ -326,6 +336,9 @@ def _ragged_paged_attention_kernel_loop(
     kv_hbm_ref,  # [max_num_tokens, num_kv_heads_x2 // kv_packing, kv_packing, head_dim]
     # [total_num_pages, page_size, num_kv_heads_x2 // kv_packing, kv_packing, head_dim]
     kv_cache_hbm_ref,
+    # None, or the running max each bq starts from (see prepare_attention_sink):
+    # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128]
+    attention_sink_ref,
     # Output
     # [actual_num_kv_heads, max_num_tokens, num_q_heads_per_kv_head // q_packing,
     #     q_packing, head_dim]
@@ -416,18 +429,28 @@ def _ragged_paged_attention_kernel_loop(
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
 
+    def window_start_bkv_idx(first_q_pos, gap, writes_cache=True):
+        """First KV block a bq whose queries start at `first_q_pos` visits:
+        the first its queries attend to or, for the bq that writes this step's
+        new tokens to the cache (the last), the block of the first new token
+        (position `gap`) if that is earlier, so that every new token lands in
+        the cache. A sequence's first bq never starts past `gap`.
+        """
+        assert sliding_window is not None
+        start = first_q_pos - sliding_window
+        start = jnp.where(writes_cache, jnp.minimum(start, gap), start)
+        return jnp.maximum(start, 0) // bkv_sz
+
     if sliding_window is not None:
         # TODO(jevinjiang): can skip by page_size instead of bkv_sz.
-        cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
+        cur_seq_start_bkv_idx = window_start_bkv_idx(kv_q_gap, kv_q_gap)
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
         next_q_start = cu_q_lens_ref[next_seq_idx]
         next_q_end = cu_q_lens_ref[next_seq_idx + 1]
         next_q_len = next_q_end - next_q_start
         next_kv_len = kv_lens_ref[next_seq_idx]
         next_kv_q_gap = next_kv_len - next_q_len
-        next_seq_start_bkv_idx = (
-            jnp.maximum(next_kv_q_gap - sliding_window, 0) // bkv_sz
-        )
+        next_seq_start_bkv_idx = window_start_bkv_idx(next_kv_q_gap, next_kv_q_gap)
 
     def debug_print(msg, *args):
         if debug_mode:
@@ -922,11 +945,10 @@ def _ragged_paged_attention_kernel_loop(
 
             next_bq_start_bkv_idx = 0
             if sliding_window is not None:
-                next_bq_start_bkv_idx = (
-                    jnp.maximum(
-                        kv_q_gap + (bq_idx + 1) * actual_bq_sz - sliding_window, 0
-                    )
-                    // bkv_sz
+                next_bq_start_bkv_idx = window_start_bkv_idx(
+                    kv_q_gap + (bq_idx + 1) * actual_bq_sz,
+                    kv_q_gap,
+                    writes_cache=bq_idx + 1 == num_bq - 1,
                 )
             next_bkv_idx = lax.select(is_last_bkv, next_bq_start_bkv_idx, next_bkv_idx)
             next_bkv_idx = lax.select(is_last_bq, next_seq_start_bkv_idx, next_bkv_idx)
@@ -934,9 +956,15 @@ def _ragged_paged_attention_kernel_loop(
 
         @pl.loop(0, num_bq, unroll=False)
         def compute_with_bq(bq_idx):
-            # Re-initialize l, m, acc to 0 before bkv loop.
-            l_ref[...] = jnp.full_like(l_ref, 0.0)
-            m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+            # Re-initialize l, m, acc before bkv loop. A sink is one extra
+            # logit per q head with a zero value row: it starts the running
+            # max at the sink and the running sum at exp(sink - sink) = 1.
+            if attention_sink_ref is None:
+                l_ref[...] = jnp.full_like(l_ref, 0.0)
+                m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+            else:
+                l_ref[...] = jnp.full_like(l_ref, 1.0)
+                m_ref[...] = attention_sink_ref[...]
             acc_ref[...] = jnp.full_like(acc_ref, 0.0)
 
             bq_sem_idx = sem_ids_ref[0]
@@ -948,8 +976,8 @@ def _ragged_paged_attention_kernel_loop(
             start_bkv_idx = 0
             if sliding_window is not None:
                 # Recalculate the start_bkv_idx based on the processed_q_len.
-                start_bkv_idx = (
-                    jnp.maximum(processed_q_len - sliding_window, 0) // bkv_sz
+                start_bkv_idx = window_start_bkv_idx(
+                    processed_q_len, kv_q_gap, writes_cache=bq_idx == num_bq - 1
                 )
             if use_causal_mask:
                 effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
@@ -1007,6 +1035,13 @@ def _ragged_paged_attention_kernel_loop(
                     effective_kv_len - bkv_idx * bkv_sz, bkv_sz
                 )
                 effective_bkv_sz = jnp.maximum(effective_bkv_sz, 0)
+                if sliding_window is not None:
+                    # A block visited only to write new tokens to the cache,
+                    # wholly before every query's window: no attention.
+                    before_window = (
+                        bkv_idx + 1
+                    ) * bkv_sz <= processed_q_len - sliding_window + 1
+                    effective_bkv_sz = jnp.where(before_window, 0, effective_bkv_sz)
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
 
@@ -1217,6 +1252,31 @@ def prepare_inputs(
     # TODO(kyuyeunk, chengjiyao): Add kv quantization here.
     kv = merge_kv(k, v)
     return q, kv
+
+
+def prepare_attention_sink(
+    attention_sink: jax.Array,  # f32[actual_num_q_heads]
+    actual_num_kv_heads: int,
+    num_q_heads_per_kv_head: int,
+    bq_sz: int,
+    dtype: Any,
+) -> jax.Array:
+    """Tile per-head sinks into the kernel's per-row running-max layout.
+
+    Rows of `m_ref` are (token, q head) pairs, token-major, with the q heads
+    padded to `num_q_heads_per_kv_head`; padded heads are dropped by
+    `prepare_outputs`, so their sink value is irrelevant.
+    """
+    sink = attention_sink.reshape(actual_num_kv_heads, -1)
+    sink = jnp.pad(sink, ((0, 0), (0, num_q_heads_per_kv_head - sink.shape[1])))
+    return (
+        jnp.broadcast_to(
+            sink[:, None, :, None],
+            (actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head, 128),
+        )
+        .reshape(actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128)
+        .astype(dtype)
+    )
 
 
 def prepare_outputs(
@@ -1550,8 +1610,13 @@ def get_default_block_sizes(
     pages_per_seq,
     *,
     case: RpaCase = RpaCase.MIXED,
+    sliding_window: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
+
+    With a sliding window, the KV block is capped at the window (rounded up to
+    a page): queries skip whole blocks before their window, so a block much
+    longer than the window reads KV no query attends to.
 
     Note the default block sizes are not necessarily optimal.
     """
@@ -1594,6 +1659,12 @@ def get_default_block_sizes(
                 bkv_csz = min(512, align_to(max_kv // 2, page_size))
         case _:
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
+
+    if sliding_window is not None:
+        bkv_sz = min(bkv_sz, align_to(sliding_window, page_size))
+        if bkv_sz % align_to(bkv_csz, page_size):
+            # The compute chunks must tile the fetched block.
+            bkv_csz = bkv_sz
 
     # The query compute block should never exceed the query fetch block.
     bq_csz = min(bq_csz, bq_sz)
@@ -1640,6 +1711,7 @@ def ragged_paged_attention(
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
     distribution: jax.Array,  # i32[3]
+    attention_sink: jax.Array | None = None,  # f32[actual_num_q_heads]
     *,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
@@ -1683,6 +1755,9 @@ def ragged_paged_attention(
       distribution: (i, j, k) represents that sequences[0:i] are decode-only,
         sequences[i:j] are chunked-prefill-only, and sequences[j:k] are mixed. The
         k is also the total number of sequences.
+      attention_sink: optional per-q-head logit added to every softmax row
+        with a zero value row (gpt-oss / MiMo-V2 attention sinks). The kernel
+        holds it in out_dtype, the dtype of its running max.
       use_causal_mask: if true, use causal mask.
       skip_kv_mask: only set to true if use_causal_mask=False and each dynamic
         kv_len % bkv_csz == 0. Set to true can improve performance.
@@ -1753,6 +1828,10 @@ def ragged_paged_attention(
     actual_num_q_heads = q.shape[1]
     actual_head_dim = q.shape[2]
     actual_num_kv_heads = k.shape[1]
+    if attention_sink is not None and attention_sink.shape != (actual_num_q_heads,):
+        raise ValueError(
+            f"Expected {attention_sink.shape=} to be ({actual_num_q_heads},)."
+        )
 
     actual_num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
     q, kv = prepare_inputs(q, k, v, fuse_non_tiling_axis_swap=False)
@@ -1790,10 +1869,22 @@ def ragged_paged_attention(
         static_q_len=None,
         case: RpaCase = RpaCase.MIXED,
     ):
+        sink_init = (
+            None
+            if attention_sink is None
+            else prepare_attention_sink(
+                attention_sink,
+                actual_num_kv_heads,
+                num_q_heads_per_kv_head,
+                bq_sz,
+                out_dtype,
+            )
+        )
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
+            None if sink_init is None else pl.BlockSpec(memory_space=pltpu.VMEM),
         ]
 
         out_specs = [
@@ -1912,19 +2003,20 @@ def ragged_paged_attention(
         if tpu_version >= 7:
             # jit to color the memory since the q, kv are just preprocessed.
             @jax.jit
-            def run(scalar_prefetches, q, kv, kv_cache):
+            def run(scalar_prefetches, q, kv, kv_cache, sink_init):
                 return kernel(
                     *scalar_prefetches,
                     pltpu.with_memory_space_constraint(q, pltpu.HBM),
                     pltpu.with_memory_space_constraint(kv, pltpu.HBM),
                     pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
+                    sink_init,
                 )
         else:
             # TODO: v6 has issues with pinning aliased memory.
-            def run(scalar_prefetches, q, kv, kv_cache):
-                return kernel(*scalar_prefetches, q, kv, kv_cache)
+            def run(scalar_prefetches, q, kv, kv_cache, sink_init):
+                return kernel(*scalar_prefetches, q, kv, kv_cache, sink_init)
 
-        return run(scalar_prefetches, q, kv, kv_cache)
+        return run(scalar_prefetches, q, kv, kv_cache, sink_init)
 
     def _prepare_block_sizes(block_sizes, case):
         if block_sizes is None:
@@ -1939,6 +2031,7 @@ def ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                sliding_window=sliding_window,
             )
         return {
             "bq_sz": block_sizes[0],
