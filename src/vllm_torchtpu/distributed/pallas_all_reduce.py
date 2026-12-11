@@ -292,6 +292,12 @@ def _qar_devices(mesh) -> list[_ChipCore]:
     return out
 
 
+def device_layout(mesh) -> list[_ChipCore]:
+    """The mesh's devices with chip coordinates and core index, in mesh order
+    (`_qar_devices`), for other kernels' layout tables."""
+    return _qar_devices(mesh)
+
+
 def _hier_table(mesh, n: int, hidden: int) -> np.ndarray | None:
     """The two-level kernel's layout table when TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS
     is set and the mesh is 4 chips x 2 cores, else None (flat kernel)."""

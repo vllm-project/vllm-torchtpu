@@ -78,6 +78,14 @@ def layout_table(devices) -> np.ndarray:
     return np.concatenate([tab, owner]).astype(np.int32)
 
 
+def layout_ok(devices) -> bool:
+    """Whether devices (mesh order, with `.coords` and `.core_on_chip`) are
+    the 4 chips x 2 cores `layout_table` takes."""
+    cores = {(tuple(d.coords[:2]), int(d.core_on_chip)) for d in devices}
+    return (len(devices) == DCP and len(cores) == DCP
+            and len({c for c, _ in cores}) == DCP // 2 and {k for _, k in cores} == {0, 1})
+
+
 def supported(num_heads: int, num_tokens: int, head_dim: int, dcp: int, wire: str) -> bool:
     """Whether `merge` takes partials ``[num_heads, num_tokens, head_dim]``
     of a DCP group of `dcp` ranks over `wire`."""

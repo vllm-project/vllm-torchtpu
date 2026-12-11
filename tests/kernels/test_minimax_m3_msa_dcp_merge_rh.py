@@ -113,3 +113,33 @@ def test_merge_matches_reference(num_tokens, wire, order):
     tol = 2e-2 if wire == "i8" else 8e-3
     assert np.median(err[live]) < tol / 3, np.median(err[live])
     assert err[live].max() < tol, err[live].max()
+
+
+@pytest.mark.parametrize(
+    "tokens,rh_max,i8_min,wire",
+    [(16, 512, 64, "bf16"), (48, 512, 64, "bf16"), (64, 512, 64, "i8"), (480, 512, 64, "i8"),
+     (192, 512, 0, "bf16"), (512, 384, 64, None), (192, 0, 64, None), (1024, 512, 64, None)],
+)
+def test_merge_rh_wire(monkeypatch, tokens, rh_max, i8_min, wire):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS", rh_max, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS", i8_min,
+                        raising=False)
+    out = jax.ShapeDtypeStruct((H, tokens, D), jnp.bfloat16)
+    assert msa_dcp_heads.merge_rh_wire(out) == wire
+
+
+def test_merge_rh_table_layouts(monkeypatch):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS", 512, raising=False)
+    devs = _devices(ORDERS[1])
+    assert (msa_dcp_heads.merge_rh_table(devs, N) == rhm.layout_table(devs)).all()
+    assert msa_dcp_heads.merge_rh_table(devs[:4], 4) is None
+    one_core = [_Dev(i, (i % 4, i // 4, 0), 0) for i in range(N)]  # 8 single-core chips
+    assert msa_dcp_heads.merge_rh_table(one_core, N) is None
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS", 0, raising=False)
+    assert msa_dcp_heads.merge_rh_table(devs, N) is None

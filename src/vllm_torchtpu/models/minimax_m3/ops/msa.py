@@ -2468,6 +2468,17 @@ def _get_msa_dcp_attend_merge_op(
     return op
 
 
+@functools.cache
+def _merge_rh_table(mesh, dcp: int):
+    """`msa_dcp_heads.merge_rh_table` of the DCP mesh (one DCP group: the
+    whole mesh), else None."""
+    if mesh.size != dcp:
+        return None
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    return msa_dcp_heads.merge_rh_table(pallas_all_reduce.device_layout(mesh), dcp)
+
+
 def _get_msa_dcp_heads_op(
     sm_scale: float,
     topk: int,
@@ -2512,6 +2523,7 @@ def _get_msa_dcp_heads_op(
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
             q_gathered=q_gathered,
             queries_prerotated=queries_prerotated,
+            rh_table=_merge_rh_table(mesh, dcp),
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2688,6 +2700,7 @@ def _get_msa_dcp_heads_indexed_op(
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
             queries_prerotated=queries_prerotated,
             scheduling_group_id=scheduling_group,
+            rh_table=_merge_rh_table(mesh, dcp),
             **({"q_sent": True} if q_sent else {}),
         ),
         mesh=mesh,

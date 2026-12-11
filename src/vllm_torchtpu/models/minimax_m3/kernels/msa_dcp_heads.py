@@ -39,6 +39,7 @@ import re
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
@@ -50,6 +51,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention_lse,
     msa_dcp,
     msa_dcp_fused4,
+    msa_dcp_merge_rh,
     msa_exchange_sc,
     msa_fp4,
     msa_prefill_pairs,
@@ -228,13 +230,22 @@ def merge_partials(
     a2a: bool = False,
     interpret: bool = False,
     fold: bool = False,
+    rank: jax.Array | None = None,
+    rh_table: np.ndarray | None = None,
 ) -> jax.Array:
     """`ops.msa.merge_head_partials` inside the SPMD program: head-major
     partials ``out [H, T, D]``, ``lse [H, T]`` -> this rank's heads,
     unrotated, ``[T, H / dcp, D]``. `a2a`: merge by `_merge_partials_a2a`
     whatever the row count. `fold` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS):
     no merge collective: every head's weighted partial of this rank,
-    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj)."""
+    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj).
+    `rh_table` (`merge_rh_table`, with this ``rank``): steps that
+    `merge_rh_wire` takes merge by `msa_dcp_merge_rh`."""
+    wire = None if (fold or a2a or rh_table is None) else merge_rh_wire(out)
+    if wire is not None:
+        return msa_dcp_merge_rh.merge(
+            out, lse, rank, rh_table, axis, wire=wire, interpret=interpret
+        )
     if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
     if not fold and lse_free_merge_applies(out):
@@ -455,6 +466,39 @@ def _merge_partials_lse_free(
     return msa_fp4.unrotate_output(o.astype(out.dtype)).transpose(1, 0, 2)
 
 
+def merge_rh_table(devices, dcp: int) -> np.ndarray | None:
+    """`msa_dcp_merge_rh.layout_table` of the DCP mesh's devices (mesh order)
+    when TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS is set and the group is
+    the 8 cores of a 2x2x1, else None (read when the op is built)."""
+    from vllm_torchtpu import envs
+
+    if envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS <= 0:
+        return None
+    if dcp != msa_dcp_merge_rh.DCP or not msa_dcp_merge_rh.layout_ok(devices):
+        return None
+    return msa_dcp_merge_rh.layout_table(devices)
+
+
+def merge_rh_wire(out: jax.Array) -> str | None:
+    """The `msa_dcp_merge_rh` wire of head-major partials `out` [H, T, D]
+    (TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS / _I8_MIN_TOKENS), or None
+    when that merge does not take the step."""
+    from vllm_torchtpu import envs
+
+    num_heads, num_tokens, head_dim = out.shape
+    if not 0 < num_tokens <= envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS:
+        return None
+    i8_min = envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS
+    dcp = msa_dcp_merge_rh.DCP
+    if 0 < i8_min <= num_tokens and msa_dcp_merge_rh.supported(
+        num_heads, num_tokens, head_dim, dcp, "i8"
+    ):
+        return "i8"
+    if msa_dcp_merge_rh.supported(num_heads, num_tokens, head_dim, dcp, "bf16"):
+        return "bf16"
+    return None
+
+
 _merge_a2a_logged = False
 
 
@@ -537,6 +581,7 @@ def _dcp_attend(
     merge_a2a=False,
     fold=False,
     q_rotated=False,
+    rh_table=None,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
@@ -569,6 +614,8 @@ def _dcp_attend(
         a2a=merge_a2a,
         interpret=interpret,
         fold=fold,
+        rank=rank,
+        rh_table=rh_table,
     )
 
 
@@ -2018,6 +2065,7 @@ def attend_and_merge(
     indexer=None,
     queries_prerotated: bool = False,
     q_sent: bool = False,
+    rh_table: np.ndarray | None = None,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -2037,7 +2085,10 @@ def attend_and_merge(
     `msa_fp4.queries_prerotated` (`q_gathered` heads included).
 
     `q_sent`: on a head-parallel row split step, ``q`` holds the rotated
-    queries in the row split's send layout (`msa_fp4.rotate_queries_send`)."""
+    queries in the row split's send layout (`msa_fp4.rotate_queries_send`).
+
+    `rh_table` (`merge_rh_table`): DCP-attention steps merge by
+    `msa_dcp_merge_rh` where `merge_rh_wire` takes them."""
     num_tokens = q.shape[0]
     q_rotated = msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
@@ -2102,6 +2153,7 @@ def attend_and_merge(
             q_gathered=q_gathered,
             fold=fold,
             q_rotated=q_rotated,
+            rh_table=rh_table,
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.
