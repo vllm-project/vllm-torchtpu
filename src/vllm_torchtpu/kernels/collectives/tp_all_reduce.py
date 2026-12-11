@@ -32,6 +32,7 @@ its `standalone` on the same views takes 9.0 us at 8 rows and 12.7 at 24, so
 this unfused call keeps its own, leaner body.
 """
 
+import dataclasses
 import functools
 import math
 
@@ -88,8 +89,19 @@ def cost_estimate(view_bytes: int) -> pl.CostEstimate:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class Parts:
+    """The all-reduce body for a parent kernel (MKB stage.run): kern(rank_ref, x_ref, out_ref, *scratch), x / out
+    VMEM [m, h] bf16; the parent sets collective_id and holds the scratch."""
+    kern: object
+    scratch: tuple
+    collective_id: int
+    vmem_bytes: int
+
+
 @functools.cache
-def _call(n: int, m: int, h: int, estimate: bool = False):
+def parts(n: int, m: int, h: int) -> Parts:
+    """`_call`'s body and scratch (same kernel, same bits)."""
     w = h // n
 
     def kernel(rank_ref, x_ref, out_ref, recv, red, rs_send, rs_recv, ag_send, ag_recv):
@@ -136,20 +148,28 @@ def _call(n: int, m: int, h: int, estimate: bool = False):
         for copy in sends:
             copy.wait_send()
 
+    view = m * h * jnp.dtype(BF16).itemsize
+    scratch = (
+        pltpu.VMEM((n, m, w), BF16),
+        pltpu.VMEM((m, w), BF16),
+        *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
+    )
+    return Parts(kernel, scratch, COLLECTIVE_ID, 4 * view + (1 << 20))
+
+
+@functools.cache
+def _call(n: int, m: int, h: int, estimate: bool = False):
+    p = parts(n, m, h)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     view = m * h * jnp.dtype(BF16).itemsize
     return pl.pallas_call(
-        kernel,
+        p.kern,
         out_shape=jax.ShapeDtypeStruct((m, h), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[vmem],
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((n, m, w), BF16),
-                pltpu.VMEM((m, w), BF16),
-                *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
-            ],
+            scratch_shapes=list(p.scratch),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
