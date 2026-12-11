@@ -25,6 +25,7 @@ Covers:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import os
 import re
 import subprocess
@@ -36,11 +37,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import lax
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.experimental import fused_moe_prefill_nvfp4 as mod
+from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
+    fused_moe_prefill_kernel as prefill_v1,
+)
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
     fused_moe_prefill_kernel_v2 as prefill_v2,
 )
@@ -395,6 +400,15 @@ def _make_inputs(
     return x, tw, ids
 
 
+class _InterpretedPallas:
+    """``jax.experimental.pallas`` with ``pallas_call`` interpreted."""
+
+    pallas_call = staticmethod(functools.partial(pl.pallas_call, interpret=True))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(pl, name)
+
+
 def _install_cpu_expert_emulator(monkeypatch: pytest.MonkeyPatch) -> None:
     """Emulate ``build_expert_kernel_nvfp4`` + ``combine`` Pallas calls on CPU.
 
@@ -602,6 +616,9 @@ def _install_cpu_expert_emulator(monkeypatch: pytest.MonkeyPatch) -> None:
         nvfp4_kernel, "build_expert_kernel_nvfp4", cpu_build_expert_kernel_nvfp4
     )
     monkeypatch.setattr(prefill_v2, "combine_step_tokens", lambda _t: 0)
+    # The routing plan's visit tables (a Pallas call of the v1 module) run
+    # interpreted.
+    monkeypatch.setattr(prefill_v1, "pl", _InterpretedPallas())
 
 
 def _cdiv_py(a: int, b: int) -> int:

@@ -61,10 +61,11 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kern
     _LANES,
     _LOOKAHEAD,
     _TILE_RUNGS,
-    _VISIT_SLACK,
     _WEIGHT_DMA_PRIORITY,
     _byte_transpose4,
     _cdiv,
+    _expert_counts,
+    _visit_tables,
 )
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
     _quantize_rows,
@@ -143,26 +144,10 @@ def _routing_plan_ids(topk_ids, route_valid, experts: int):
         slab_row = (lax.sort(key, is_stable=False) & 0xFFFF).astype(jnp.int32)
     else:
         _, slab_row = lax.sort((order, iota), num_keys=1, is_stable=False)
-    counts = jnp.sum(
-        route_expert[None, :] == jnp.arange(experts, dtype=jnp.int32)[:, None],
-        axis=1,
-        dtype=jnp.int32,
-    )
-    first = jnp.cumsum(counts) - counts
-    active = counts > 0
-    (visit_expert,) = jnp.nonzero(
-        active, size=experts + _VISIT_SLACK, fill_value=experts
-    )
-    visit_expert = visit_expert.astype(jnp.int32)
-    counts = jnp.concatenate([counts, jnp.zeros((1,), jnp.int32)])
-    first = jnp.concatenate([first, jnp.zeros((1,), jnp.int32)])
     return (
         order // topk,
         slab_row.reshape(tokens, topk),
-        visit_expert,
-        first[visit_expert],
-        counts[visit_expert],
-        jnp.sum(active, dtype=jnp.int32),
+        *_visit_tables(_expert_counts(route_expert, experts)),
     )
 
 

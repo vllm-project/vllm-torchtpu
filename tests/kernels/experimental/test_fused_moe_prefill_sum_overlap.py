@@ -40,6 +40,16 @@ K_TILES = 6144 // 256
 GARBAGE = -1
 
 
+@pytest.fixture(autouse=True)
+def _pallas_interpreted_off_tpu():
+    """The routing plan's visit-tables kernel runs interpreted off TPU."""
+    if jax.default_backend() == "tpu":
+        yield
+        return
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        yield
+
+
 def _plan(tokens, experts, topk, routing, seed):
     """The routed visits' row counts and the token of every slab row, from the
     kernel's own routing plan."""

@@ -1240,6 +1240,62 @@ def plan_blocks(tokens, h, i, i_s, weight_dtype, i_block=None):
     raise AssertionError("unreachable")
 
 
+def _expert_counts(route_expert, experts):
+    """Routes per expert [E] (the sentinel expert E is not counted)."""
+    return jnp.sum(
+        route_expert[None, :] == jnp.arange(experts, dtype=jnp.int32)[:, None],
+        axis=1,
+        dtype=jnp.int32,
+    )
+
+
+def _visit_tables_kernel(counts_ref, expert_ref, start_ref, rows_ref, n_ref):
+    experts = counts_ref.shape[0]
+
+    def fill(j):
+        expert_ref[j] = jnp.int32(experts)
+        start_ref[j] = jnp.int32(0)
+        rows_ref[j] = jnp.int32(0)
+
+    @pl.loop(0, expert_ref.shape[0])
+    def _(j):
+        fill(j)
+
+    def visit(e, carry):
+        n, first = carry
+        rows = counts_ref[e]
+        # Every expert writes the next free entry; only an active one keeps it.
+        expert_ref[n] = e
+        start_ref[n] = first
+        rows_ref[n] = rows
+        return n + (rows > 0).astype(jnp.int32), first + rows
+
+    n, _ = lax.fori_loop(0, experts, visit, (jnp.int32(0), jnp.int32(0)))
+    fill(n)
+    n_ref[0] = n
+
+
+def _visit_tables(counts):
+    """The visit tables of per-expert route counts [E]: each active expert in
+    order, its first slab row and its rows (E + _VISIT_SLACK entries each;
+    unused entries hold expert E, row 0, 0 rows), and the visit count.
+
+    One scalar pass in SMEM, in place of a cumsum, a nonzero and two table
+    gathers as separate XLA ops.
+    """
+    experts = counts.shape[0]
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    table = jax.ShapeDtypeStruct((experts + _VISIT_SLACK,), jnp.int32)
+    visit_expert, visit_start, visit_rows, n = pl.pallas_call(
+        _visit_tables_kernel,
+        in_specs=[smem],
+        out_specs=[smem] * 4,
+        out_shape=[table, table, table, jax.ShapeDtypeStruct((1,), jnp.int32)],
+        name="moe_visit_tables",
+    )(counts)
+    return visit_expert, visit_start, visit_rows, n[0]
+
+
 def _routing_plan(topk_ids, route_valid, experts, row_scale):
     """Expert-major slab order for the routed rows, with no scatter or gather
     over the routes.
@@ -1288,27 +1344,11 @@ def _routing_plan(topk_ids, route_valid, experts, row_scale):
         slab_row = (lax.sort(key, is_stable=False) & 0xFFFF).astype(jnp.int32)
     else:
         _, slab_row = lax.sort((order, iota), num_keys=1, is_stable=False)
-    counts = jnp.sum(
-        route_expert[None, :] == jnp.arange(experts, dtype=jnp.int32)[:, None],
-        axis=1,
-        dtype=jnp.int32,
-    )
-    first = jnp.cumsum(counts) - counts
-    active = counts > 0
-    (visit_expert,) = jnp.nonzero(
-        active, size=experts + _VISIT_SLACK, fill_value=experts
-    )
-    visit_expert = visit_expert.astype(jnp.int32)
-    counts = jnp.concatenate([counts, jnp.zeros((1,), jnp.int32)])
-    first = jnp.concatenate([first, jnp.zeros((1,), jnp.int32)])
     return (
         order // topk,
         slab_row.reshape(tokens, topk),
         jnp.stack(sorted_scales),
-        visit_expert,
-        first[visit_expert],
-        counts[visit_expert],
-        jnp.sum(active, dtype=jnp.int32),
+        *_visit_tables(_expert_counts(route_expert, experts)),
     )
 
 
