@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_DECODE_RING: bool = False
     TPU_STREAMIDX_SHARED_META: bool = True
     TPU_SC_TOPK_DCP_MERGE_FLAT: bool = True
+    TPU_DCP_INDEXER_BITMASK_TC: bool = False
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
@@ -2345,6 +2346,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # copy of 32 * dcp * k words, plus relayouts of the local slots and the
     # output slice). T > 32 keeps the padded path. Bitwise identical output.
     "TPU_SC_TOPK_DCP_MERGE_FLAT": env_bool("TPU_SC_TOPK_DCP_MERGE_FLAT", default=True),
+    # With TPU_DCP_INDEXER_BITMASK_A2A: compute the global top-k winner
+    # bitmasks on the TensorCore (`dcp_tc_bitmask`) instead of a SparseCore
+    # call, on buckets where no TensorCore work is scheduled beside that call.
+    # Same winners, bit for bit.
+    "TPU_DCP_INDEXER_BITMASK_TC": env_bool("TPU_DCP_INDEXER_BITMASK_TC", default=False),
     # `sparsecore_topk` at P > 1: the refinement levels as one runtime loop
     # (the SparseCore call's startup grows with its program size), each
     # level's peer reduce + scan + bucket search as one

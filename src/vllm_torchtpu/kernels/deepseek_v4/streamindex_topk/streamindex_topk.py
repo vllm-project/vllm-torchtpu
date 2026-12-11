@@ -40,6 +40,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     bref_override,
     config,
     dcp_sc_compact,
+    dcp_tc_bitmask,
     metadata,
 )
 from vllm_torchtpu.kernels.experimental.small_collectives import (
@@ -2798,15 +2799,31 @@ def streamindex_topk_dcp(
                 if merge_pinned and not merged_early:
                     _, ov = lax.optimization_barrier((scores_1d[:128], ov))
                 # Stage 2. Exact global top-k emitting 2048-bit lane-packed
-                # winner bitmasks per rank directly to HBM.
-                masks_1d = sparsecore_topk_dcp_bitmask(
-                    scores_1d,
-                    k,
-                    num_rows=tokens_per_core,
-                    dcp_size=dcp_size,
-                    slot_words=slot_words,
-                    scheduling_group_id=global_scheduling_group_id,
-                )
+                # winner bitmasks per rank directly to HBM. On the TensorCore
+                # only when no work is to be overlapped with this stage.
+                if (
+                    _envs.TPU_DCP_INDEXER_BITMASK_TC
+                    and not (merge_pinned and not merged_early)
+                    and dcp_tc_bitmask.tc_bitmask_fits(
+                        tokens_per_core, dcp_size, k, slot_words
+                    )
+                ):
+                    masks_1d = dcp_tc_bitmask.tc_topk_dcp_bitmask(
+                        scores_1d,
+                        k,
+                        num_rows=tokens_per_core,
+                        dcp_size=dcp_size,
+                        slot_words=slot_words,
+                    )
+                else:
+                    masks_1d = sparsecore_topk_dcp_bitmask(
+                        scores_1d,
+                        k,
+                        num_rows=tokens_per_core,
+                        dcp_size=dcp_size,
+                        slot_words=slot_words,
+                        scheduling_group_id=global_scheduling_group_id,
+                    )
                 # For smaller decode buckets (T < 64, e.g. c16/c32), overlap
                 # absorb_q with Stage 2 SC top-k instead of hanging after Stage 3.
                 if merge_pinned and not merged_early:
