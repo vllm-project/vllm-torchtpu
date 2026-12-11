@@ -90,8 +90,9 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #   bench on one core: -0.3..-10% a call at T16..128.)
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 #   pv1: the attention body's p @ v runs one dot a page, chained in the MXU
-#     result buffer (K16 "pv1": 16 fewer pops and adds a page). Not bitwise
-#     against the unfused call: f32 rounding apart.
+#     result buffer (K16 "pv1": 16 fewer pops and adds a page). Now the
+#     default of every 4-bit max-free decode body, fused or not
+#     (`msa_attention_lse.DECODE_PRECISION`); the item is kept as a no-op.
 #   g32: groups of `_G32_PAGES` pages, at widths `_G32_WIDTHS` below: a tile
 #     whose union holds 25-32 pages runs one group, not a full 24-page group
 #     and a second one. Widths 16 / 24 below 32 pages: a 17-24-page union
@@ -489,7 +490,12 @@ def _body(
             step_widths=step_widths,
             carry_full_width=True,
             pages_per_step=pages_per_step,
-            precision=msa_attention_lse.max_free_levers() | levers,
+            # The unfused decode call's body (`msa_attention_lse._chunked_call`).
+            precision=(
+                msa_attention_lse.max_free_levers()
+                | levers
+                | msa_attention_lse.DECODE_PRECISION
+            ),
             table_rows=table_rows,
             pair=pair,
             tile_done=None if pair else send_tile,
@@ -748,8 +754,8 @@ def fused_attend_and_merge(
     [T, 2 * topk]`` (or ``[parts, T, 2 * topk]``: packed lists over disjoint
     blocks, merged in the call as `msa_dcp.split_merge` merges them) -> its
     heads' merged (unrotated) output ``[T, Hl * D]``,
-    bitwise equal to the unfused program's (`fused_opt` "pv1" / "g32": f32
-    rounding apart)."""
+    bitwise equal to the unfused program's (`fused_opt` "g32": f32 rounding
+    apart)."""
     if dcp != 2:
         raise ValueError(f"the fused DCP attention pairs two ranks, got dcp={dcp}")
     if selection not in msa_dcp.SELECTIONS:

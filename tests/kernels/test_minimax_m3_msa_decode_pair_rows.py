@@ -220,3 +220,43 @@ def test_pair_tail_unsorted_same_bits(served):
     ref = _run(args, 32, served, "")
     got = _run(args, 32, served, "pair+rows")
     _same(ref, got)
+
+
+# 4-bit max-free decode calls run p @ v as a chain of per-page dots
+# (`msa_attention_lse.DECODE_PRECISION`): every decode call takes the lever,
+# paired and unpaired calls keep each other's bits, and the output stays
+# within bf16 rounding of the call without it.
+def _spy_precision(monkeypatch):
+    seen = []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        seen.append(k.get("precision", frozenset()))
+        return orig(*a, **k)
+
+    monkeypatch.setattr(msa_attention_lse, "_attention_call", spy)
+    return seen
+
+
+@pytest.mark.parametrize("opt", ["", "pair+rows"])
+def test_decode_calls_take_the_chain(served, opt):
+    seen = _spy_precision(served)
+    _run(_inputs(np.random.default_rng(1), 2, 4, 8, 512, 12), 16, served, opt)
+    assert seen and all(msa_attention_lse.DECODE_PRECISION <= p for p in seen), seen
+
+
+@pytest.mark.parametrize(
+    "reqs,pool,pps", [(8, 12, 16), (16, 12, 16), (24, 14, 24), (4, 40, 32)]
+)
+def test_chain_paired_same_bits_close_to_unchained(served, reqs, pool, pps):
+    args = _inputs(np.random.default_rng(reqs * 3 + pool), 2, 16, reqs, 640, pool)
+    paired = _run(args, pps, served, "pair+rows")
+    _same(_run(args, pps, served, ""), paired)
+    served.setattr(msa_attention_lse, "DECODE_PRECISION", frozenset())
+    unchained = _run(args, pps, served, "pair+rows")
+    out, ref = (np.asarray(x[0], np.float32) for x in (paired, unchained))
+    assert np.max(np.abs(out - ref)) <= 1e-2 * np.max(np.abs(ref))
+    np.testing.assert_allclose(
+        np.asarray(paired[1]), np.asarray(unchained[1]), rtol=1e-5, atol=1e-5
+    )
+    jax.clear_caches()

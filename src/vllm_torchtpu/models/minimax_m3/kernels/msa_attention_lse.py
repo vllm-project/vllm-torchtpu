@@ -3859,6 +3859,12 @@ _LEAN_MIN_TOKENS = 128
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
 _DECODE_SORT_SETS = True
+# 4-bit max-free decode calls run p @ v one dot a page, added in a chain the
+# MXU accumulates in its result buffer (`k16_levers` "pv1"), instead of
+# popping and adding each page's partial product: kernel bench, the paired
+# one-call call at DCP 8 (4 KV heads), -5% at 48 tokens, -9..-11% at 96..192,
+# -7..-9% at 288..448, flat at 16.
+DECODE_PRECISION = frozenset({"k16:pv1"})
 
 
 def _chunked_call(
@@ -3977,7 +3983,12 @@ def _chunked_call(
         # (measured faster at 128..512 rows; at 16 / 32 rows the copy is cheap
         # and the VMEM q faster).
         q_in_hbm = num_tokens >= _Q_IN_HBM_MIN_TOKENS
-        call = functools.partial(call, carry_full_width=True, q_in_hbm=q_in_hbm)
+        call = functools.partial(
+            call,
+            carry_full_width=True,
+            q_in_hbm=q_in_hbm,
+            precision=call.keywords.get("precision", frozenset()) | DECODE_PRECISION,
+        )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS
         _proof(
