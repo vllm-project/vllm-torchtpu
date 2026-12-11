@@ -42,11 +42,14 @@ class EpMoe:
     geom: epr.EpGeom
     sparts: dict = dataclasses.field(hash=False, compare=False)
     rank_axis: str = "x"
+    # MoE-stack row of EP-layer row 0 (the [57, ...] expert stacks vs the [n_ep, ...] EP copies); from the layout
+    # (WS6 mkb_layout.stats()["ep_moe_offset"]: depends on TPU_MOE_TP_DENSE_FP4_LAYERS), never hard-coded.
+    moe_offset: int = 0
 
 
 def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
-             sw_dtype=jnp.float8_e4m3fn, interpret=False):
+             sw_dtype=jnp.float8_e4m3fn, moe_offset=0, interpret=False):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn)."""
     mp = mk.padded_rows(t)
     assert mp == t, "EP MoE stage: T a multiple of the row alignment"
@@ -59,7 +62,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
                       "f32", False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
                       jnp.dtype(sw_dtype), bool(interpret), None, None, 1, True, 0, False, None, 1, rank_axis,
                       frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder)
-    return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis)
+    return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset))
 
 
 def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm):
