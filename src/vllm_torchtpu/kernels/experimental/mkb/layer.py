@@ -18,6 +18,7 @@ Operand groups (all HBM / ANY unless noted; SMEM = scalar prefetch):
   ka:    norm_w, bias, sh_s1, sh_s2 (VMEM-staged), gate_w, sh_w1, sh_w2, tw, ts (HBM), nw2, wq (HBM), sq
 """
 
+import contextlib
 import dataclasses
 import functools
 
@@ -76,98 +77,133 @@ class LayerGeom:
     max_runs: int = 16
 
 
+@contextlib.contextmanager
+def barrier(module, sem):
+    """Trace a stage of `module` (mega_moe.kernel / msa_dcp_fused) with its barrier round on `sem`, a REGULAR
+    semaphore of the parent's scratch (the same address on every rank) owned by that stage alone. The call's one
+    barrier semaphore would be shared by every stage, and barrier counts are fungible: a peer already in a later
+    stage could satisfy this stage's wait while this rank's scratch for the peer's sends is not yet live."""
+    module.BARRIER_OVERRIDE[0] = sem
+    try:
+        yield
+    finally:
+        module.BARRIER_OVERRIDE[0] = None
+
+
 def _sylvester(n, dtype):
     return msa_dcp_fused._sylvester(n, dtype)
 
 
+PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "bias", "s1", "s2", "w1", "w2",
+             "nw2", "wq", "sq")
+SHARED = ("qkv", "res", "cos_sin", "partner", "factors", "table", "words", "pos", "mask")
+# Read only by Kernel A / MKB: stacked over the KA layers, indexed by the call's layer scalar (SMEM) + the static
+# offset of each unrolled layer, so one compiled kernel serves every layer.
+STACKED = ("gate_w", "tw", "ts")
+
+
 def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None):
-    """Build the parent pallas_call for one KA layer. *_parts are the stage declarations built at trace time from
-    the served factories (write_fp4_runs(parts=True), fused_attend_and_merge(parts=True), mega_moe._build(parts=True,
-    nq=geom.nq)); idx_scratch = indexer_loop.scratch_shapes(...)[0]."""
+    """One KA layer (S1): layers_call with nl = 1."""
+    return layers_call(geom, 1, write_parts=[write_parts], fused_parts=[fused_parts], ka_parts=ka_parts,
+                       idx_scratch=idx_scratch, interpret=interpret, me=me)
+
+
+def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None):
+    """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
+    groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
+    read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
+    stages' bodies are the same otherwise. Operands: SMEM plan + the first layer's index l0 i32[1] into the stacks,
+    then SHARED, nl x PER_LAYER, STACKED; outputs
+    (qkv for the layer after the last, residual). The carry (qkv, residual) stays in VMEM between layers."""
     g = geom
     t, h, d, hl = g.t, g.h, g.d, g.nq_heads
     n_sp_write, n_sp_idx = 5, 4
-    n_fused_sp = fused_parts.num_sp
+    n_fused_sp = fused_parts[0].num_sp
 
     def parent(*refs):
         it = iter(refs)
         take = lambda n: [next(it) for _ in range(n)]  # noqa: E731
-        if me is not None:
-            fused_parts.kern.keywords["axis"].me_ref = next(it)
+        me_ref = next(it) if me is not None else None
         wr_sp = take(n_sp_write)
         work_s, tinfo_s, spages_s, nwork_s = take(n_sp_idx)
         (col_s,) = take(1)
         fsp = take(n_fused_sp)
-        (qkv_in, res_in, cos_sin, qk_tab, partner, factors, kv_c, idx_c, sc_c, table, words, pos,
-         o_w, o_s) = take(14)
-        ka_ops = take(9)       # norm_w, bias, sh_s1, sh_s2, gate_w, sh_w1, sh_w2, tw, ts (+ mask built below)
-        nw2, wq, sq = take(3)
-        mask_hbm = next(it)
+        (l0_s,) = take(1)
+        (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm) = take(len(SHARED))
+        per = [dict(zip(PER_LAYER, take(len(PER_LAYER)))) for _ in range(nl)]
+        gw_s, tw_s, ts_s = take(3)
         qkv_out, res_out = take(2)
-        # carried VMEM (parent scratch)
-        (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, sem) = take(12)
+        (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,
+         bar) = take(15)
 
         def cp(src, dst, i=0):
             c = pltpu.make_async_copy(src, dst, sem.at[i]); c.start(); c.wait()
 
-        # 0. activations in
         cp(res_in, res_v)
-
-        # 1. qk_norm_rope (served body, all-VMEM operands)
-        rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary,
-                                 eps=g.eps, q_head_major=True)
-        stage.run(rope, [stage.ToVmem(qkv_in), stage.ToVmem(cos_sin), stage.ToVmem(qk_tab), stage.ToVmem(partner),
-                         stage.ToVmem(factors)], [q_v, k_v, v_v, iq_v, ik_v], ())
-
-        # 2. fp4 write of k / v / index_k, write-through into the caches (in == out refs)
-        stage.run(write_parts["kern"], [k_v, v_v, ik_v, kv_c, idx_c, sc_c], [kv_c, idx_c, sc_c],
-                  write_parts["scratch"], lead=tuple(wr_sp))
-
-        # 3. index_q rotate -> f32 query rows (+ q_pad zero rows); q rotate
+        cp(qkv_in, qkv_c)
         hmat = _sylvester(d, BF16)
-        qrows_v[...] = jnp.zeros(qrows_v.shape, F32)
-        qrows_v[pl.ds(0, t), :] = rotate_rows(iq_v[...], hmat).astype(F32)
-        for i in range(hl):
-            qrot_v[i] = rotate_rows(q_v[i], hmat)
+        for li in range(nl):
+            w = per[li]
+            wp, fp = write_parts[li], fused_parts[li]
+            if me_ref is not None:
+                fp.kern.keywords["axis"].me_ref = me_ref
+            # 1. qk_norm_rope
+            rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary,
+                                     eps=g.eps, q_head_major=True)
+            stage.run(rope, [qkv_c, stage.ToVmem(cos_sin), stage.ToVmem(w["qk_tab"]), stage.ToVmem(partner),
+                             stage.ToVmem(factors)], [q_v, k_v, v_v, iq_v, ik_v], ())
+            # 2. fp4 write, write-through
+            stage.run(wp["kern"], [k_v, v_v, ik_v, w["kv"], w["idx"], w["sc"]], [w["kv"], w["idx"], w["sc"]],
+                      wp["scratch"], lead=tuple(wr_sp))
+            # 3. rotations
+            qrows_v[...] = jnp.zeros(qrows_v.shape, F32)
+            qrows_v[pl.ds(0, t), :] = rotate_rows(iq_v[...], hmat).astype(F32)
+            for i in range(hl):
+                qrot_v[i] = rotate_rows(q_v[i], hmat)
 
-        # 4. indexer (gridless loop) + gather of each token's score row, under one scoped region (8 MB out block)
-        def idx_region(out_v, *scr):
-            indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_c, table, out_v,
-                                                *scr)
+            # 4. indexer + score-row gather
+            def idx_region(out_v, *scr, idx_c=w["idx"]):
+                indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_c, table,
+                                                    out_v, *scr)
 
-            def row(i, c):
-                scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
-                return c
-            lax.fori_loop(0, t, row, 0)
-        pl.run_scoped(idx_region, pltpu.VMEM((g.max_tiles * 8, g.pages_per_seq), F32), *idx_scratch)
+                def row(i, c):
+                    scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
+                    return c
+                lax.fori_loop(0, t, row, 0)
+            pl.run_scoped(idx_region, pltpu.VMEM((g.max_tiles * 8, g.pages_per_seq), F32), *idx_scratch)
+            # 5. fused DCP attention
+            with barrier(msa_dcp_fused, bar.at[0]):
+                stage.run(fp.kern, [qrot_v, scores_v, stage.ToVmem(words), stage.ToVmem(pos), table, w["kv"],
+                                    w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
 
-        # 5. fused DCP attention (served body): operands sp | q, scores, words, pos, table, kv, scale
-        stage.run(fused_parts.kern, [qrot_v, scores_v, stage.ToVmem(words), stage.ToVmem(pos), table, kv_c, sc_c],
-                  [attn_v], fused_parts.scratch, lead=tuple(fsp))
+            # 6. o_proj
+            def oproj_region(w_v, s_v, sem2, o_w=w["o_w"], o_s=w["o_s"]):
+                c1 = pltpu.make_async_copy(o_w, w_v, sem2.at[0]); c2 = pltpu.make_async_copy(o_s, s_v, sem2.at[1])
+                c1.start(); c2.start(); c1.wait(); c2.wait()
+                xa_v[...] = oproj_split(attn_v[...], w_v[...], s_v[...])
+            pl.run_scoped(oproj_region, pltpu.VMEM(w["o_w"].shape, w["o_w"].dtype), pltpu.VMEM(w["o_s"].shape, F32),
+                          pltpu.SemaphoreType.DMA((2,)))
+            # 7. Kernel A + qkvn -> carry
+            ops = [xa_v, res_v, stage.ToVmem(w["norm_w"]), stage.ToVmem(w["bias"]), stage.ToVmem(mask_hbm),
+                   stage.ToVmem(w["s1"]), stage.ToVmem(w["s2"]), gw_s.at[l0_s[0] + li], w["w1"], w["w2"],
+                   tw_s.at[l0_s[0] + li], ts_s.at[l0_s[0] + li], stage.ToVmem(w["nw2"]), w["wq"], stage.ToVmem(w["sq"])]
+            with barrier(mk, bar.at[1]):
+                stage.run(ka_parts.kern, ops, [qkv_c, res_n], ka_parts.scratch, lead=(None, None))
+            res_v[...] = res_n[...]
+        cp(qkv_c, qkv_out)
+        cp(res_v, res_out)
 
-        # 6. o_proj (split e4m3) -> this rank's partial [T, H]
-        def oproj_region(w_v, s_v, sem2):
-            c1 = pltpu.make_async_copy(o_w, w_v, sem2.at[0]); c2 = pltpu.make_async_copy(o_s, s_v, sem2.at[1])
-            c1.start(); c2.start(); c1.wait(); c2.wait()
-            xa_v[...] = oproj_split(attn_v[...], w_v[...], s_v[...])
-        pl.run_scoped(oproj_region, pltpu.VMEM(o_w.shape, o_w.dtype), pltpu.VMEM(o_s.shape, F32),
-                      pltpu.SemaphoreType.DMA((2,)))
-
-        # 7. Kernel A with qkvn (served body): operands xa, res, nw, bias, mask, s1, s2 | gw, w1, w2, tw, ts | nw2, wq, sq
-        nw, bias, s1, s2, gw, w1, w2, tw, ts = ka_ops
-        ops = [xa_v, res_v, stage.ToVmem(nw), stage.ToVmem(bias), stage.ToVmem(mask_hbm), stage.ToVmem(s1),
-               stage.ToVmem(s2), gw, w1, w2, tw, ts, stage.ToVmem(nw2), wq, stage.ToVmem(sq)]
-        stage.run(ka_parts.kern, ops, [stage.ToVmem(qkv_out), stage.ToVmem(res_out)], ka_parts.scratch,
-                  lead=(None, None))
-
-    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp
+    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
-    n_any = 14 + 9 + 3 + 1
+    n_any = len(SHARED) + nl * len(PER_LAYER) + len(STACKED)
     scratch = [pltpu.VMEM((hl, t, d), BF16)] + [pltpu.VMEM((t, d), BF16)] * 4 + [
         pltpu.VMEM((hl, t, d), BF16), pltpu.VMEM((t + g.q_pad, d), F32), pltpu.VMEM((t, g.pages_per_seq), F32),
         pltpu.VMEM((t, hl * d), BF16), pltpu.VMEM((t, h), BF16), pltpu.VMEM((t, h), BF16),
-        pltpu.SemaphoreType.DMA((1,))]
-    vmem = (max(ka_parts.vmem_used, fused_parts.vmem_limit) + (24 << 20))
+        pltpu.VMEM((t, g.nq), BF16), pltpu.VMEM((t, h), BF16),
+        pltpu.SemaphoreType.DMA((1,)),
+        # one barrier semaphore per stage with a barrier round (fused attention, Kernel A): see barrier()
+        pltpu.SemaphoreType.REGULAR((2,))]
+    vmem = (max(ka_parts.vmem_used, fused_parts[0].vmem_limit) + (24 << 20))
     extra = {"interpret": True} if interpret else {}
     return pl.pallas_call(
         parent, **extra,
@@ -175,8 +211,8 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
             num_scalar_prefetch=n_smem, grid=(1,), in_specs=[anyspec] * n_any,
             out_specs=(anyspec, anyspec), scratch_shapes=scratch),
         out_shape=(jax.ShapeDtypeStruct((t, g.nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
-        compiler_params=pltpu.CompilerParams(collective_id=ka_parts.collective_id,
-                                             vmem_limit_bytes=min(vmem, 60 << 20),
+        # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
                                              disable_bounds_checks=True),
-        name=f"mkb_layer_ka-t{t}",
+        name=f"mkb_layers_ka-l{nl}-t{t}",
     )

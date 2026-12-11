@@ -57,6 +57,17 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+# A parent kernel (kernels/experimental/mkb) that runs this body next to other stages with their own barrier rounds
+# sets BARRIER_OVERRIDE[0] to a dedicated REGULAR semaphore (same scratch address on every rank) while it traces this
+# stage: barrier counts are fungible, so stages sharing the call's one barrier semaphore could consume each other's
+# signals. None = the call's barrier semaphore (the standalone served call).
+BARRIER_OVERRIDE = [None]
+
+
+def _barrier_semaphore():
+    return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
+
+
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -639,7 +650,7 @@ def _body(
     # query heads and the candidates.
     _SC.enter("x_bar")
     if not interpret and "nobar" not in probes:  # the CPU interpreter runs the ranks in lockstep
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = _barrier_semaphore()
         pl.semaphore_signal(
             barrier,
             inc=1,

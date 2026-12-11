@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MKB layer: no stage may use the call's barrier semaphore (shared counts let a peer already in a later stage satisfy
+an earlier stage's wait while this rank's receive scratch is not live). Each barrier round must run on its own REGULAR
+semaphore. Structural check on the traced kernel jaxpr (the CPU interpreters run ranks in lockstep and skip or
+serialize barriers, so a skewed-peer run cannot show the race).
+Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
+
+import re
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+from jax.sharding import Mesh  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from tests.kernels.experimental import mkb_layer_builder as b  # noqa: E402
+from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_dcp_fused  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _served(monkeypatch):
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, "rows+mt+pk+rp+et+cs")
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", "6")
+    msa_attention_lse.configure_max_free(0.0, enabled=True, mxu_mask=True)
+    mk._build.cache_clear()
+    yield
+    mk._build.cache_clear()
+
+
+def _jaxpr_text(T=16):
+    shp, max_tiles, mr = b.shapes(T, NB=64)
+    names = list(shp)
+    mesh = Mesh(np.array(jax.devices()[:b.N]), ("x",))
+    f = jax.shard_map(b.body_fn(T, names, max_tiles, mr), mesh=mesh, in_specs=(P("x"),) * len(names),
+                      out_specs=(P("x"), P("x")), check_vma=False)
+    args = [jax.ShapeDtypeStruct((b.N,) + s, d) for s, d in shp.values()]
+    return str(jax.make_jaxpr(f)(*args))
+
+
+def test_no_call_barrier_and_overrides_reset():
+    txt = _jaxpr_text()
+    assert "mkb_layers_ka" in txt
+    assert "get_barrier_semaphore" not in txt, "a stage still uses the call's barrier semaphore"
+    assert len(re.findall(r"semaphore_signal", txt)) > 0
+    assert mk.BARRIER_OVERRIDE[0] is None and msa_dcp_fused.BARRIER_OVERRIDE[0] is None
+
+
+def test_without_override_the_call_barrier_shows_up(monkeypatch):
+    # negative control: with the override disabled, the check above must fail
+    from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+    import contextlib
+    monkeypatch.setattr(ly, "barrier", lambda module, sem: contextlib.nullcontext())
+    assert "get_barrier_semaphore" in _jaxpr_text()
