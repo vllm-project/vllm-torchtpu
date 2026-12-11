@@ -181,6 +181,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_K20: str = ""
     TPU_MINIMAX_M3_INDEXER_BSL: str = ""
     TPU_MINIMAX_M3_INDEXER_FUSED_PICKS: bool = False
+    TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP: bool = False
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
@@ -1689,6 +1690,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # candidates bit for bit. False (default): the separate slot kernel.
     "TPU_MINIMAX_M3_INDEXER_FUSED_PICKS": env_bool(
         "TPU_MINIMAX_M3_INDEXER_FUSED_PICKS", False
+    ),
+    # MSA indexer prefill tiles (kernel v3, page-major scores) score only the
+    # pages up to their last token's own block instead of all of the
+    # request's pages: the pages past it are masked by every candidate
+    # picker, so the picks are bitwise the same. Needs the caller to pass the
+    # request lengths and DCP rank (`msa_indexer.CausalPages`). Default off.
+    "TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP": env_bool(
+        "TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP"
     ),
     # TPU_MOE_SKIP_PADDED_TOKENS drops padded rows from the grouped matmul only
     # in batches of at least this many routes (T * top_k); smaller batches run
