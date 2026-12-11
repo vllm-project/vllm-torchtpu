@@ -333,7 +333,10 @@ def _groups(sites: list, aux: set, nl_max: int) -> list:
     for k, seg in enumerate(segs):
         cur = []
         for j, s in enumerate(seg):
-            if k < len(segs) - 1 and j == len(seg) - 1:
+            # a segment's last layer runs alone with qkvn=False: before the next segment (its served front) and
+            # the model's last layer (the served final norm; no stand-in next layer, whose norm row would break
+            # the group's consecutive stack rows)
+            if j == len(seg) - 1:
                 if cur:
                     out.append((tuple(cur), True))
                     cur = []

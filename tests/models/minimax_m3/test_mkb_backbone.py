@@ -231,7 +231,7 @@ def test_groups_c16_layout():
     g = mb._groups(sites, set(), 4)
     spans = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in g]
     assert spans == ([(3, 3, True)] + [(i, i + 3, True) for i in range(4, 24, 4)] + [(24, 24, True), (25, 25, False),
-                     (26, 27, True)] + [(i, i + 3, True) for i in range(28, 60, 4)])
+                     (26, 27, True)] + [(i, i + 3, True) for i in range(28, 56, 4)] + [(56, 58, True), (59, 59, False)])
     # an aux hidden state read after layer 30 ends a group there
     g2 = mb._groups(sites, {31}, 4)
     assert (28, 30, True) in [(x[0][0].idx, x[0][-1].idx, x[1]) for x in g2]
