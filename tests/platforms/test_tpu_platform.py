@@ -950,9 +950,10 @@ class TestTpuPlatform:
             # the sliding pages at 2048 bytes per token, so SEQ_ALONG_LANE
             # pages would not grow the KV cache. No switch, no log.
             ((4, 1), None, "LBNHC", None),
-            # Gemma-4-26B at TP8: sub-page packing pools the 1024 and 2048
-            # byte pages, so CUSTOM keeps them and says why.
-            ((1, 1), None, "LBNHC", "sub-page packing"),
+            # Gemma-4-26B at TP8: packing would pool the 1024 and 2048 byte
+            # pages, but unpadded pages pad both layers to 1024, which is no
+            # larger for either, so CUSTOM switches.
+            ((1, 1), None, "LBHNC", "would be padded"),
             # The same model with the hybrid KV cache manager off: the runner
             # does not pack, so unpadded pages halve the largest page.
             ((1, 1), True, "LBHNC", "would be padded"),
@@ -1254,7 +1255,7 @@ class TestTpuPlatform:
         config = self._spec_layout_config(
             no_spec=True,
             cache_dtype="fp8",
-            head_sizes=(256, 512),
+            head_sizes=(128, 512),
             layer_kv_heads=(1, 1),
             kv_offloading_size=4.0,
         )
@@ -1265,17 +1266,21 @@ class TestTpuPlatform:
             )
             == "--kv-offloading-size"
         )
-        assert tpu_platform._subpage_packing_would_serve(config) is False
+        assert tpu_platform._subpage_packing_beats_seq_along_lane(config) is False
 
     @pytest.mark.parametrize("subpage_packing", [True, False])
     @pytest.mark.parametrize("gate", ["open", "hma_disabled", "unified_pool"])
     @pytest.mark.parametrize(
-        "head_sizes,layer_kv_heads,padded_heads,packs,shrinks",
+        "head_sizes,layer_kv_heads,padded_heads,packing_wins,shrinks",
         [
-            # Sliding-window and global layers both pad (Gemma 4 at TP8).
-            # FP8 pages of 1024 and 2048 bytes per token: packing pools them.
-            # SEQ_ALONG_LANE pages would be 512 and 1024.
-            ((256, 512), (1, 1), 1, True, True),
+            # FP8 pages of 512 and 2048 bytes per token: packing pools them.
+            # SEQ_ALONG_LANE pages of 256 and 1024 pad both layers to 1024,
+            # more than the packed 512.
+            ((128, 512), (1, 1), 1, True, True),
+            # Gemma-4-26B at TP8. FP8 pages of 1024 and 2048 bytes per token:
+            # packing would pool them, but SEQ_ALONG_LANE pages of 512 and
+            # 1024 pad both layers to 1024, no larger than either packed page.
+            ((256, 512), (1, 1), 1, False, True),
             # Only the global layer pads: the whole-model count, max(4, 1),
             # is even (Gemma-4-26B at TP2). Both pages come out at 2048
             # bytes per token, so packing has nothing to pool, and
@@ -1294,14 +1299,12 @@ class TestTpuPlatform:
         head_sizes,
         layer_kv_heads,
         padded_heads,
-        packs,
+        packing_wins,
         shrinks,
     ):
-        """Two attention page sizes: sub-page packing pools them on
-        HEAD_ALONG_SUBLANE pages where the runner would run it, and
-        SEQ_ALONG_LANE pages would turn it off. So "unpadded" applies only
-        where packing would not run anyway, and SEQ_ALONG_LANE pages would
-        shrink the largest page that every layer is padded up to."""
+        """SEQ_ALONG_LANE pages turn sub-page packing off, so "unpadded"
+        applies only where packing would not run or would leave no layer's
+        page below the largest SEQ_ALONG_LANE page."""
         from vllm_torchtpu.layers.adapter.attention import (
             PallasBatchedRPAAttentionBackend,
         )
@@ -1327,15 +1330,15 @@ class TestTpuPlatform:
         assert tpu_platform._padded_kv_heads_costing_capacity(config) == (
             padded_heads if shrinks else None
         )
-        served = subpage_packing and packs and gate == "open"
-        assert tpu_platform._subpage_packing_would_serve(config) is served
-        expected = "unpadded" if shrinks and not served else None
+        kept = subpage_packing and packing_wins and gate == "open"
+        assert tpu_platform._subpage_packing_beats_seq_along_lane(config) is kept
+        expected = "unpadded" if shrinks and not kept else None
         assert tpu_platform._seq_along_lane_reason(config) == expected
         # What the padded-pages log says when CUSTOM keeps those pages.
         remedy = tpu_platform._padded_pages_remedy(
             config, PallasBatchedRPAAttentionBackend
         )
-        assert ("sub-page packing" in remedy) is served
+        assert ("sub-page packing" in remedy) is kept
 
     @pytest.mark.parametrize(
         "model,tp,padded_heads,page_sizes,seq_page_sizes,costly",
