@@ -11,6 +11,9 @@ Cases (WS4 harness factories, `--arms vllm_torchtpu.kernels.experimental.mkb.c32
   served_c32  the served composition above, per rank: (qkv, residual) -> (xa = o_proj partial, residual, caches);
               o_proj is the served form of the bucket (served_c32_oproj: split / bf16 split / VMEM split dot at
               T <= TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS, x @ bf16(w) * w_scale above it).
+  served_c32_nosplit  the served path past the split window (T > 224: T256 / T288): no index-q exchange,
+              msa_write_and_candidates_dcp, then the fused call at T <= 256 or msa_dcp.attend_and_merge above it,
+              then the served o_proj (the timing reference for raising the MKB split window).
   mkb_c32_ns  MKB Tier A layers_call(moe=ATTN) with the in-kernel NON-split indexer and the fused stage taking the
               block scores ("pk", from_scores) under the c32 fused opts (ip off: no parts): the same selection as the
               split + ip path if the split is lossless (both claim bitwise to the unsplit op), so a bitwise pair
@@ -224,6 +227,92 @@ def served_c32(t, cfg):
         xa = served_c32_oproj(att, o["wo_00"], o["so_00"], cfg)
         return {"xa": xa, "residual": o["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
     return _case("served_c32", t, cfg, fn, pages)
+
+
+# ---- the served c32 NON-split composition (T > INDEX_SPLIT_MAX_TOKENS, e.g. T256 / T288) ---------------------------
+# ops/msa.py `_get_msa_dcp_fp4_op.op` past the split window, one KV head per DCP pair (kv_heads = 1): no index-q
+# exchange; score_op = msa_write_and_candidates_dcp (this rank's own index head over all its pages, decode_rows =
+# 1 + K = 8) + rotate_queries ("cs" is off: the c32 opt has "pair"; QK_NORM_ROPE_ROTATE_Q=2048 starts above these T;
+# no packed collectives / early q gather / head-parallel ops in the c32 env), then
+#   msa_dcp_fused.eligible(T, FUSED_DECODE_MAX_TOKENS=256)  -> fused_op (fused_attend_and_merge over the merged
+#                                                              [T, 2K] candidates; "ip" only reads [lanes, T, 2K])
+#   else (T > 256, the fused kernel's MAX_TOKENS)            -> attend_merge_op (msa_dcp.attend_and_merge, XLA
+#                                                              permutes + msa_attend_dcp + merge_partials)
+# -> o_proj (served_c32_oproj: x @ bf16(w) * w_scale above FP8_SPLIT_MAX_ROWS=96).
+
+def nosplit_route(t):
+    """The served non-split attention call at T rows under the current env: "fused" | "attend_merge"."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
+    fused = msa_dcp_fused.eligible(t, envs.TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS, dcp=DCP, kv_heads=1)
+    return "fused" if fused else "attend_merge"
+
+
+@contextlib.contextmanager
+def pair_permutes(n):
+    """msa_dcp's DCP-2 permutes ([(0, 1), (1, 0)] over `axis`) as pair swaps r <-> r ^ 1 over the n-rank mesh axis
+    "x" (the served op runs them over the DCP mesh axis of each pair: the same copies)."""
+    orig = jax.lax.ppermute
+
+    def ppermute(x, axis_name, perm):
+        if axis_name == "x" and sorted(perm) == [(0, 1), (1, 0)]:
+            perm = [(r, r ^ 1) for r in range(n)]
+        return orig(x, axis_name, perm)
+
+    jax.lax.ppermute = ppermute
+    try:
+        yield
+    finally:
+        jax.lax.ppermute = orig
+
+
+def served_nosplit_front(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, cfg):
+    """served score_op of a non-split step: (rotated q [8, T, D], this rank's merged candidates [T, 2K], kv, idx,
+    scale pages)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4, qk_norm_rope
+    sl, bt, cu, dist = meta
+    q, k, v, iq, ik = qk_norm_rope.qk_norm_rope(qkv, cos_sin, qkt, num_heads=HQ, num_kv_heads=1, head_dim=D,
+                                                eps=1e-6, q_head_major=True, interpret=cfg.interpret)
+    kv, idx, sc_v, cand = msa_dcp.msa_write_and_candidates_dcp(
+        k[:, None], v[:, None], iq[:, None], ik, kv, idx, sl, bt, cu, dist, topk=TOPK,
+        init_blocks=C.FROM["init_blocks"], local_blocks=C.FROM["local_blocks"], rank=C._dcp_rank(), dcp=DCP,
+        scale_cache=msa_fp4.with_row0(sc, row0), interpret=cfg.interpret, decode_rows=C.ROWS)
+    return msa_fp4.rotate_queries(q), cand, kv, idx, msa_fp4.pages_of(sc_v)
+
+
+def served_nosplit_attend(dr, qr, kv, cand, sc, row0, meta, had, cfg, axis=None):
+    """The served non-split attention call (nosplit_route) -> o [T, Hl D]. axis: the DCP axis (default: the
+    fused call's cases._attn_axis(cfg); attend_and_merge's pair permutes over "x" via pair_permutes)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_fused, msa_fp4
+    sl, bt, cu = meta[:3]
+    t = qr.shape[1]
+    kw = dict(dcp=DCP, sm_scale=D ** -0.5, topk=TOPK, interpret=cfg.interpret)
+    if nosplit_route(t) == "fused":
+        o = msa_dcp_fused.fused_attend_and_merge(dr, qr, kv, cand, sl, bt, cu, msa_fp4.with_row0(sc, row0), had,
+                                                 axis=axis or C._attn_axis(cfg), **kw)
+    else:
+        scope = pair_permutes(cfg.n) if axis is None and cfg.n > DCP else contextlib.nullcontext()
+        with scope:
+            o = msa_dcp.attend_and_merge(dr, qr, kv, cand, sl, bt, cu, msa_fp4.with_row0(sc, row0), had,
+                                         axis=axis or "x", **kw)
+    return o.reshape(t, -1)
+
+
+def served_c32_nosplit(t, cfg):
+    """The served c32 composition at T past the split window (T256: fused; T288: attend_and_merge): same operands /
+    outputs / carry as served_c32 and mkb_c32_split."""
+    _, pages = _operands(t, cfg)
+    sn = C._scale_name(cfg, 0)
+
+    def fn(o):
+        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        row0 = _row0(cfg)
+        qr, cand, kv, idx, sc = served_nosplit_front(o["qkv"], o["cos_sin"], o["qkt_00"], o["kv_00"], o["idx_00"],
+                                                     o[sn], row0, meta, cfg)
+        att = served_nosplit_attend(C._dcp_rank(), qr, kv, cand, sc, row0, meta, o["hadamard"], cfg)
+        xa = served_c32_oproj(att, o["wo_00"], o["so_00"], cfg)
+        return {"xa": xa, "residual": o["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
+    return _case("served_c32_nosplit", t, cfg, fn, pages)
 
 
 # ---- MKB Tier A, non-split indexer + fused pk ------------------------------------------------------------------
