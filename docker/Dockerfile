@@ -206,7 +206,12 @@ RUN apt-get update && \
 
 # tcmalloc for every derived image. Set after the install above, so that
 # intermediate steps do not fail preloading a library that is not there yet.
-ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4
+# Symlink to an arch-agnostic, root-owned absolute path so both x86_64 and
+# aarch64 work without bare-soname LD_PRELOAD search-path hijacking.
+RUN LIB="/usr/lib/$(uname -m)-linux-gnu/libtcmalloc.so.4" && \
+    test -f "$LIB" && \
+    ln -sf "$LIB" /usr/local/lib/libtcmalloc.so.4
+ENV LD_PRELOAD=/usr/local/lib/libtcmalloc.so.4
 
 # The interpreter lives in /usr/local, so Debian's usual /usr/bin/python3 does
 # not exist. Nothing in this repo needs it, but third-party tooling run inside
@@ -243,7 +248,10 @@ COPY --from=rvllm /out/ /usr/local/bin/
 # prod is published.
 RUN test -e "$LD_PRELOAD" && \
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c \
-    "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, tpu_sync, transformers, vllm"
+    "import av, cv2, jax, numba, PIL, ray, scipy, soundfile, torch, torchaudio, torchvision, transformers, vllm" && \
+    if [ "$(uname -m)" = "x86_64" ]; then \
+      PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c "import tpu_sync"; \
+    fi
 
 
 # Variant 2: The CI Environment (CI/CD Variant)

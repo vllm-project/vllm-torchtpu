@@ -370,7 +370,7 @@ def fused_conv1d_gdn(
     compute_precision: jnp.dtype = jnp.float32.dtype,
     kernel_act_dtype: jnp.dtype = jnp.float32.dtype,
     kernel_conv_weight_dtype: jnp.dtype = jnp.float32.dtype,
-    # TODO(kyuyeunk): Calculate tile size based on input dimensions.
+    # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
@@ -458,7 +458,7 @@ def fused_conv1d_gdn(
             structure as `states`.
         out: Fused output tensor.
     """
-    # TODO(kyuyeunk): Support bf16
+    # TODO: Support bf16
     if jnp.dtype(kernel_act_dtype) != jnp.float32:
         raise ValueError(
             f"kernel_act_dtype must be float32; got {jnp.dtype(kernel_act_dtype).name}."
@@ -560,6 +560,7 @@ def fused_conv1d_gdn(
     tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
     num_sublanes = tpu_info.num_sublanes
+    mxu_column_size = int(tpu_info.mxu_column_size)
     # The unified pool addresses its state regions in lane-row granules
     # (`_GranuleStateRef._granule_width`), which a wider value head would
     # straddle.
@@ -658,7 +659,7 @@ def fused_conv1d_gdn(
     b = b.reshape(padded_batch_size, 1, -1)
     a = a.reshape(padded_batch_size, 1, -1)
 
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+    # TODO: Ensure no reshape is needed and convert to assertion.
     conv_state_shape = None
     recurrent_state_shape = None
     if not is_shared:
@@ -670,7 +671,7 @@ def fused_conv1d_gdn(
         states = (states[0].reshape(-1, kernel_size - 1, 1, dim), rec_state)
 
     # Step 3: Weights pre-processing.
-    # TODO(kyuyeunk): To eliminate runtime cost, move this logic into model
+    # TODO: To eliminate runtime cost, move this logic into model
     # loading stage.
     conv_weight = conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype)
     if conv_bias is not None:
@@ -722,6 +723,8 @@ def fused_conv1d_gdn(
                 conv_state=conv_dtype,
             ),
             is_shared=is_shared,
+            num_lanes=num_lanes,
+            mxu_column_size=mxu_column_size,
         )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
@@ -817,7 +820,7 @@ def fused_conv1d_gdn(
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+    # TODO: Ensure no reshape is needed and convert to assertion.
     if conv_state_shape is not None:
         out_states = (out_states[0].reshape(conv_state_shape), out_states[1])
     if recurrent_state_shape is not None:

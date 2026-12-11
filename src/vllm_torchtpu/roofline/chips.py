@@ -50,6 +50,7 @@ from .constants import (
     MXU_M_TILE_BRACKET,
     PCIE_BRACKET_BW,
     PERCENT_SCALE,
+    SOLVER_ASSUMPTIONS,
     SUBCHANNEL_BLOCK_K_FLOOR,
     TOPOLOGY_AXES,
     TPU7X_FP8_FLOPS_PER_CORE_BRACKET,
@@ -57,6 +58,7 @@ from .constants import (
     UNIT_GIGA,
     UNIT_KILO,
     UNIT_MEGA,
+    UNIT_MICRO,
     UNIT_MILLI,
     UNIT_TERA,
     VALID_CHIP_PROVENANCE,
@@ -88,6 +90,9 @@ class _JaxChipCapabilities:
     physical_alignment_elems: int
     dma_granule_bytes: int
     has_sparse_core: bool
+    supports_fp8_matmul: bool
+    supports_int8_matmul: bool
+    supports_int4_matmul: bool
     provenance: str
 
 
@@ -110,6 +115,12 @@ def _read_jax_capabilities(
     dma_granule = (
         int(sparse_core.dma_granule_size_bytes) if sparse_core is not None else 0
     )
+    supports_fp8_matmul = any(
+        info.is_matmul_supported(dt, dt)
+        for dt in (jnp.float8_e4m3fn, jnp.float8_e5m2, jnp.float8_e4m3b11fnuz)
+    )
+    supports_int8_matmul = bool(info.is_matmul_supported(jnp.int8, jnp.int8))
+    supports_int4_matmul = bool(info.is_matmul_supported(jnp.int4, jnp.int4))
     return _JaxChipCapabilities(
         hbm_bytes=int(info.hbm_capacity_bytes),
         hbm_bw=float(info.mem_bw_bytes_per_second),
@@ -127,6 +138,9 @@ def _read_jax_capabilities(
         physical_alignment_elems=num_lanes,
         dma_granule_bytes=dma_granule,
         has_sparse_core=has_sparse_core,
+        supports_fp8_matmul=supports_fp8_matmul,
+        supports_int8_matmul=supports_int8_matmul,
+        supports_int4_matmul=supports_int4_matmul,
         provenance="jax_tpu_info",
     )
 
@@ -184,6 +198,9 @@ class ChipOverrides:
     dma_granule_bytes: int | None = None
     subchannel_block_k_floor: int | None = None
     has_sparse_core: bool | None = None
+    supports_fp8_matmul: bool | None = None
+    supports_int8_matmul: bool | None = None
+    supports_int4_matmul: bool | None = None
     provenance: str | None = None
 
 
@@ -281,6 +298,9 @@ class ChipSpec:
     has_sparse_core: bool = _DEFAULT_TPU_CAPS.has_sparse_core
     provenance: str = "public_spec"
     vector_flops_overridden: bool = False
+    supports_fp8_matmul: bool | None = None
+    supports_int8_matmul: bool | None = None
+    supports_int4_matmul: bool | None = None
 
     def matmul_peak_kind(
         self,
@@ -643,10 +663,45 @@ def chip_catalog(chip: ChipSpec) -> dict[str, dict[str, object]]:
             description="Whether the chip includes dedicated SparseCore offload units",
         ),
     }
+    for cap_field, dtype_label, cap_value, cap_flops in (
+        ("supports_fp8_matmul", "FP8", chip.supports_fp8_matmul, chip.fp8_flops),
+        ("supports_int8_matmul", "INT8", chip.supports_int8_matmul, chip.int8_flops),
+        ("supports_int4_matmul", "INT4", chip.supports_int4_matmul, chip.int4_flops),
+    ):
+        eff_supported = cap_value if cap_value is not None else (cap_flops > 0.0)
+        entries[cap_field] = ConstantSpec(
+            value=eff_supported,
+            unit="",
+            scope="core",
+            kind="fact",
+            source=f"{src_prefix}: matrix-unit {dtype_label} matmul capability",
+            display="true" if eff_supported else "false",
+            description=(
+                f"Whether hardware matrix units support native {dtype_label} matmul"
+            ),
+        )
     return {
         entry_name: _spec_dict(constant_spec)
         for entry_name, constant_spec in entries.items()
     }
+
+
+def _resolve_jax_matmul_peak(
+    override: tuple[float | None, bool | None],
+    caps_default: tuple[float, bool],
+) -> tuple[float, bool]:
+    """Gate matmul FLOPs by JAX hardware capability and explicit overrides."""
+    override_flops, override_support = override
+    caps_flops, caps_support = caps_default
+    eff_support = (
+        override_support
+        if override_support is not None
+        else (override_flops > 0.0 if override_flops is not None else caps_support)
+    )
+    if not eff_support:
+        return 0.0, False
+    eff_flops = override_flops if override_flops is not None else caps_flops
+    return eff_flops, True
 
 
 def _build_chip_from_jax(
@@ -729,6 +784,18 @@ def _build_chip_from_jax(
             else 0
         )
     )
+    eff_fp8_flops, eff_supports_fp8 = _resolve_jax_matmul_peak(
+        (overrides_cfg.fp8_flops, overrides_cfg.supports_fp8_matmul),
+        (caps.fp8_flops, caps.supports_fp8_matmul),
+    )
+    eff_int8_flops, eff_supports_int8 = _resolve_jax_matmul_peak(
+        (overrides_cfg.int8_flops, overrides_cfg.supports_int8_matmul),
+        (caps.int8_flops, caps.supports_int8_matmul),
+    )
+    eff_int4_flops, eff_supports_int4 = _resolve_jax_matmul_peak(
+        (overrides_cfg.int4_flops, overrides_cfg.supports_int4_matmul),
+        (caps.int4_flops, caps.supports_int4_matmul),
+    )
     return ChipSpec(
         name=name,
         hbm_bytes=(
@@ -740,11 +807,7 @@ def _build_chip_from_jax(
             overrides_cfg.hbm_bw if overrides_cfg.hbm_bw is not None else caps.hbm_bw
         ),
         bf16_flops=eff_bf16,
-        fp8_flops=(
-            overrides_cfg.fp8_flops
-            if overrides_cfg.fp8_flops is not None
-            else caps.fp8_flops
-        ),
+        fp8_flops=eff_fp8_flops,
         vmem_bytes=(
             overrides_cfg.vmem_bytes
             if overrides_cfg.vmem_bytes is not None
@@ -775,19 +838,11 @@ def _build_chip_from_jax(
             if overrides_cfg.mxu_lhs_rows_fp8 is not None
             else caps.mxu_lhs_rows_fp8
         ),
-        int8_flops=(
-            overrides_cfg.int8_flops
-            if overrides_cfg.int8_flops is not None
-            else caps.int8_flops
-        ),
+        int8_flops=eff_int8_flops,
         fp4_flops=(
             overrides_cfg.fp4_flops if overrides_cfg.fp4_flops is not None else 0.0
         ),
-        int4_flops=(
-            overrides_cfg.int4_flops
-            if overrides_cfg.int4_flops is not None
-            else caps.int4_flops
-        ),
+        int4_flops=eff_int4_flops,
         ici_links_per_chip=eff_links,
         min_torus_dim=(
             overrides_cfg.min_torus_dim
@@ -817,6 +872,9 @@ def _build_chip_from_jax(
             overrides_cfg.vector_flops is not None
             or overrides_cfg.vector_to_bf16_ratio is not None
         ),
+        supports_fp8_matmul=eff_supports_fp8,
+        supports_int8_matmul=eff_supports_int8,
+        supports_int4_matmul=eff_supports_int4,
     )
 
 
@@ -828,6 +886,22 @@ def from_jax(
     """Construct ChipSpec directly from JAX TPU capability metadata."""
     overrides_cfg = overrides or ChipOverrides()
     return _build_chip_from_jax(name, version, overrides_cfg)
+
+
+def count_hosts(
+    num_chips: int,
+    chip: ChipSpec | None = None,
+    *,
+    chips_per_host: int | None = None,
+) -> int:
+    """Return physical host count for ``num_chips`` using ceiling division."""
+    per_host = (
+        chips_per_host
+        if chips_per_host is not None
+        else (chip.chips_per_host if chip is not None else DEFAULT_CHIPS_PER_HOST)
+    )
+    per_host = max(1, per_host)
+    return max(1, (num_chips + per_host - 1) // per_host)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1076,6 +1150,9 @@ _ALLOWED_CHIP_SPEC_KEYS: frozenset[str] = frozenset(
         "dma_granule_bytes",
         "subchannel_block_k_floor",
         "has_sparse_core",
+        "supports_fp8_matmul",
+        "supports_int8_matmul",
+        "supports_int4_matmul",
         "topologies",
     }
 )
@@ -1228,6 +1305,28 @@ def _resolve_spec_vector_flops(
     return bf16_flops * DEFAULT_VECTOR_TO_BF16_RATIO
 
 
+def _parse_spec_matmul_peak(
+    raw: Mapping[str, object],
+    keys: tuple[str, str],
+    base_default: tuple[float, bool | None],
+) -> tuple[float, bool]:
+    """Parse one dtype matmul peak and gate FLOPs by capability boolean."""
+    flops_key, support_key = keys
+    base_flops, base_support = base_default
+    parsed_flops = _parse_spec_float(
+        raw, flops_key, default=base_flops, allow_zero=True
+    )
+    if support_key in raw:
+        supported = _parse_spec_bool(raw, support_key, default=parsed_flops > 0.0)
+    elif flops_key in raw:
+        supported = parsed_flops > 0.0
+    elif base_support is not None:
+        supported = base_support
+    else:
+        supported = parsed_flops > 0.0
+    return (parsed_flops if supported else 0.0), supported
+
+
 def _build_spec_chip(
     raw: Mapping[str, object],
     base_chip: ChipSpec | None,
@@ -1253,17 +1352,21 @@ def _build_spec_chip(
     chips_per_host = _parse_spec_int(
         raw, "chips_per_host", default=base_chip.chips_per_host if base_chip else None
     )
-    fp8_flops = _parse_spec_float(
+    fp8_flops, supports_fp8_matmul = _parse_spec_matmul_peak(
         raw,
-        "fp8_flops",
-        default=base_chip.fp8_flops if base_chip else 0.0,
-        allow_zero=True,
+        ("fp8_flops", "supports_fp8_matmul"),
+        (
+            base_chip.fp8_flops if base_chip else 0.0,
+            base_chip.supports_fp8_matmul if base_chip else None,
+        ),
     )
-    int8_flops = _parse_spec_float(
+    int8_flops, supports_int8_matmul = _parse_spec_matmul_peak(
         raw,
-        "int8_flops",
-        default=base_chip.int8_flops if base_chip else 0.0,
-        allow_zero=True,
+        ("int8_flops", "supports_int8_matmul"),
+        (
+            base_chip.int8_flops if base_chip else 0.0,
+            base_chip.supports_int8_matmul if base_chip else None,
+        ),
     )
     fp4_flops = _parse_spec_float(
         raw,
@@ -1271,11 +1374,13 @@ def _build_spec_chip(
         default=base_chip.fp4_flops if base_chip else 0.0,
         allow_zero=True,
     )
-    int4_flops = _parse_spec_float(
+    int4_flops, supports_int4_matmul = _parse_spec_matmul_peak(
         raw,
-        "int4_flops",
-        default=base_chip.int4_flops if base_chip else 0.0,
-        allow_zero=True,
+        ("int4_flops", "supports_int4_matmul"),
+        (
+            base_chip.int4_flops if base_chip else 0.0,
+            base_chip.supports_int4_matmul if base_chip else None,
+        ),
     )
     ici_links_per_chip = _parse_spec_int(
         raw,
@@ -1466,6 +1571,9 @@ def _build_spec_chip(
             or "vector_to_bf16_ratio" in raw
             or (base_chip.vector_flops_overridden if base_chip is not None else False)
         ),
+        supports_fp8_matmul=supports_fp8_matmul,
+        supports_int8_matmul=supports_int8_matmul,
+        supports_int4_matmul=supports_int4_matmul,
     )
 
 
@@ -1480,3 +1588,26 @@ def load_chip_spec(
         raw, chip.cores_per_chip, base_name, chip.min_torus_dim
     )
     return chip, topologies
+
+
+def get_solver_assumptions(
+    chip: ChipSpec | None = None,
+) -> list[dict[str, object]]:
+    """Return a fresh list of structured physics solver assumption entries."""
+    active_chip = chip if chip is not None else CHIPS["tpu7x"]
+    rows = [dict(entry) for entry in SOLVER_ASSUMPTIONS]
+    rows.append(
+        {
+            "name": "ici_hop_latency_us",
+            "flag": "--chip-spec",
+            "kind": "assumed",
+            "value": active_chip.ici_hop_latency_s / UNIT_MICRO,
+            "unit": "us",
+            "description": (
+                "Per-hop ICI routing latency from the active chip spec "
+                "(applied to collective hop estimates)."
+            ),
+            "source": "chips",
+        }
+    )
+    return rows
