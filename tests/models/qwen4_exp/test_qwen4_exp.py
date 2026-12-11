@@ -19,6 +19,7 @@ import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -61,6 +62,9 @@ from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     ngram_ids,
     token_requests,
 )
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 HIDDEN = 16
 HC = 4
@@ -1411,3 +1415,23 @@ def test_model_sequence_parallel_matches_replicated(
     for rank_out in sp_outputs:
         assert rank_out.shape == ref_out.shape
         torch.testing.assert_close(rank_out, ref_out, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_mamba_state_shape_has_a_conv_row_per_speculative_token(num_spec: int) -> None:
+    """Pool sizing must match QwenGatedDeltaNetAttention.get_state_shape."""
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=_text_config(linear_conv_kernel_dim=4)
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        speculative_config=SimpleNamespace(num_speculative_tokens=num_spec)
+        if num_spec
+        else None,
+    )
+    assert Qwen4ExpForCausalLM.get_mamba_state_shape_from_config(
+        cast("VllmConfig", vllm_config)
+    ) == (
+        (3 + num_spec, 40),
+        (3, 8, 8),
+    )

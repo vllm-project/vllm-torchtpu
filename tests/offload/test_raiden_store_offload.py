@@ -5004,28 +5004,67 @@ class TestDenseDpIndex(unittest.TestCase):
         self.assertEqual(manager_kwargs["dp_rank"], 2)
         self.assertEqual(manager_kwargs["raiden_job_name"], "vllm-offload-engine-dp2")
 
-        store_kwargs: list[dict] = []
-
-        class RecordingKVCacheStore:
-            def __init__(self, **kwargs):
-                store_kwargs.append(kwargs)
-                self.raiden_id = object()
-                self.raiden_controller_address = "127.0.0.1:0"
-                self.store_server_address = ""
-
-        impl = SimpleNamespace(
-            KVCacheStore=RecordingKVCacheStore,
-            RaidenId=lambda *args: args,
-            BlockStatus=FakeBlockStatus,
-            RaidenBlockId=FakeRaidenBlockId,
-        )
-        with _fake_tpu_sync(impl):
-            # Replay the spec's exact manager kwargs into the real manager.
-            rs.RaidenOffloadingManager(**manager_kwargs)
-        (kwargs,) = store_kwargs
+        kwargs = _replay_store_kwargs(manager_kwargs)
         job_name, _, _, data_replica_idx = kwargs["raiden_id"]
         self.assertEqual(data_replica_idx, 2)
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
+
+
+class TestIpv6StoreServerIp(unittest.TestCase):
+    """`store_server_ip` reaches both call sites in the form each needs: the
+    workers' controller dial address and the store's controller bind ip.
+    IPv6 literals get brackets; IPv4, hostnames and already bracketed IPv6
+    stay as they are; an empty value falls back to loopback."""
+
+    def setUp(self):
+        _isolate_storage_env(self)
+
+    def test_every_address_form_at_the_dial_and_bind_call_sites(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        port = rs._DEFAULT_CONTROLLER_PORT
+        # store_server_ip -> (worker dial address, KVCacheStore bind ip)
+        cases = {
+            "fd00::5": (f"[fd00::5]:{port}", "[fd00::5]"),
+            "::1": (f"[::1]:{port}", "[::1]"),
+            "[::1]": (f"[::1]:{port}", "[::1]"),
+            "10.0.0.1": (f"10.0.0.1:{port}", "10.0.0.1"),
+            "head-0.svc": (f"head-0.svc:{port}", "head-0.svc"),
+            "": (f"127.0.0.1:{port}", "127.0.0.1"),
+        }
+        for store_server_ip, (dial, bind) in cases.items():
+            with self.subTest(store_server_ip=store_server_ip):
+                spec = _build_spec({"store_server_ip": store_server_ip})
+                manager_kwargs, worker_kwargs = _get_manager_and_worker(spec)
+                self.assertEqual(worker_kwargs["controller_address"], dial)
+                kwargs = _replay_store_kwargs(manager_kwargs)
+                self.assertEqual(kwargs["store_server_ip"], bind)
+
+
+def _replay_store_kwargs(manager_kwargs):
+    """Replay the spec's exact manager kwargs into the real manager over a
+    recording KVCacheStore, and return the kwargs the store was built with."""
+    from vllm_torchtpu.offload import raiden_store as rs
+
+    store_kwargs: list[dict] = []
+
+    class RecordingKVCacheStore:
+        def __init__(self, **kwargs):
+            store_kwargs.append(kwargs)
+            self.raiden_id = object()
+            self.raiden_controller_address = "127.0.0.1:0"
+            self.store_server_address = ""
+
+    impl = SimpleNamespace(
+        KVCacheStore=RecordingKVCacheStore,
+        RaidenId=lambda *args: args,
+        BlockStatus=FakeBlockStatus,
+        RaidenBlockId=FakeRaidenBlockId,
+    )
+    with _fake_tpu_sync(impl):
+        rs.RaidenOffloadingManager(**manager_kwargs)
+    (kwargs,) = store_kwargs
+    return kwargs
 
 
 def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):

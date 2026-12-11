@@ -17,7 +17,7 @@ import math
 
 import jax
 import torch
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 
