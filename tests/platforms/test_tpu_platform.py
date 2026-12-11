@@ -40,6 +40,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.platforms.tpu_platform import (
     TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP,
@@ -1712,7 +1713,7 @@ def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
 def test_set_additional_forward_context_caches_dp_num_tokens_tpu_tensor(monkeypatch):
     """Repeated calls with the same num_tokens_across_dp tuple reuse the cached
     device tensor instead of calling .to('tpu') on every forward context."""
-    monkeypatch.setattr(TpuPlatform, "_dp_tokens_tpu_cache", {})
+    monkeypatch.setattr(TpuPlatform, "_dp_tokens_tpu_cache", BoundedCache(512))
     to_calls = []
 
     class FakeCpuTensor:

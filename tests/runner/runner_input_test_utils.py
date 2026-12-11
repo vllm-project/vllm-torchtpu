@@ -22,12 +22,21 @@ from vllm.config.reasoning import ReasoningConfig
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.attention_metadata import (
+    STAGED_PRODUCTS_CACHE_SIZE,
+    AttentionMetadata,
+)
 from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
 from vllm_torchtpu.runner import min_tokens
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import (
+    PREPARE_INPUTS_CACHE_SIZE,
+    SUBTRACT_INDEX_CACHE_SIZE,
+    UNIFORM_SCHED_CACHE_SIZE,
+    TPUModelRunner,
+)
 from vllm_torchtpu.structured_decoding.structured_decoding_manager import (
     StructuredDecodingManager,
 )
@@ -142,13 +151,13 @@ def _make_runner(
     runner._h2d_reuse = {}
     runner._fast_token_substitution = False
     runner._static_verify_q_len = None
-    runner._uniform_sched_arr_cache = {}
-    runner._prepare_inputs_idx_cache = {}
-    runner._async_subtract_idx_cache = {}
-    runner._comb_views_cache = {}
+    runner._uniform_sched_arr_cache = BoundedCache(UNIFORM_SCHED_CACHE_SIZE)
+    runner._prepare_inputs_idx_cache = BoundedCache(PREPARE_INPUTS_CACHE_SIZE)
+    runner._async_subtract_idx_cache = BoundedCache(SUBTRACT_INDEX_CACHE_SIZE)
+    runner._comb_views_cache = BoundedCache(PREPARE_INPUTS_CACHE_SIZE)
     runner._cached_comb_key = None
     runner._cached_comb_views = None
-    runner._stage_products_cache = {}
+    runner._stage_products_cache = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
     runner._staged_block_table_views = {}
     runner._upload_unless_unchanged = types.MethodType(
         TPUModelRunner._upload_unless_unchanged, runner

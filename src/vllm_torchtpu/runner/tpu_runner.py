@@ -96,6 +96,7 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
 
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
@@ -155,6 +156,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     topk_candidate_blocks,
 )
 from vllm_torchtpu.layers.core.attention_metadata import (
+    STAGED_PRODUCTS_CACHE_SIZE,
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
@@ -645,7 +647,7 @@ def _padded_substitution_indices(
 
 
 def _rejected_count_indices(
-    cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, np.ndarray]],
+    cache: BoundedCache[tuple, tuple[torch.Tensor, torch.Tensor, np.ndarray]],
     device: torch.device,
     sub_pairs: tuple[tuple[int | None, int], ...],
     target_num_reqs: int,
@@ -683,9 +685,7 @@ def _rejected_count_indices(
         torch.from_numpy(pos_idx_np).to(device),
         qx_sub_mask,
     )
-    while len(cache) >= 256:
-        cache.pop(next(iter(cache)))
-    cache[key] = out
+    cache.put(key, out)
     return out
 
 
@@ -795,6 +795,13 @@ def _make_kv_connector_output(
 # Smallest output size
 MIN_NUM_SEQS = 8
 SAMPLING_EPS = 1e-5
+
+# Entries of the host-path caches (`BoundedCache`: the oldest goes first).
+SUBST_INDEX_CACHE_SIZE = 256
+SUBTRACT_INDEX_CACHE_SIZE = 256
+UNIFORM_SCHED_CACHE_SIZE = 256
+PREPARE_INPUTS_CACHE_SIZE = 32
+DP_TOKENS_CACHE_SIZE = 512
 
 
 def _compute_num_reqs_in_chunk(
@@ -1442,27 +1449,37 @@ class TPUModelRunner(GPUModelRunner):
         # reader).
         # `_prepare_async_token_substitution_indices`: identity-layout
         # (cur, pre) index arrays per (stride, sub_pairs).
-        self._async_subst_prep_cache: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+        self._async_subst_prep_cache: BoundedCache[
+            tuple, tuple[np.ndarray, np.ndarray]
+        ] = BoundedCache(SUBST_INDEX_CACHE_SIZE)
         # `_apply_async_token_substitution`: uploaded [2, N] index tensors per
-        # (num_tokens, cur, pre) (at most 256), and the last one used.
-        self._async_subst_dev_cache: dict[tuple, torch.Tensor] = {}
+        # (num_tokens, cur, pre), and the last one used.
+        self._async_subst_dev_cache: BoundedCache[tuple, torch.Tensor] = BoundedCache(
+            SUBST_INDEX_CACHE_SIZE
+        )
         self._cached_subst_key: tuple | None = None
         self._cached_substitution_indices: torch.Tensor | None = None
         # `_prepare_inputs`: uniform-schedule count arrays, token index
         # arrays, rejected-count subtraction indices, and the request
-        # distribution views (at most 32) with the last one used.
-        self._uniform_sched_arr_cache: dict[tuple[int, int], np.ndarray] = {}
-        self._prepare_inputs_idx_cache: dict[tuple, Any] = {}
-        self._async_subtract_idx_cache: dict[
+        # distribution views with the last one used.
+        self._uniform_sched_arr_cache: BoundedCache[tuple[int, int], np.ndarray] = (
+            BoundedCache(UNIFORM_SCHED_CACHE_SIZE)
+        )
+        self._prepare_inputs_idx_cache: BoundedCache[tuple, Any] = BoundedCache(
+            PREPARE_INPUTS_CACHE_SIZE
+        )
+        self._async_subtract_idx_cache: BoundedCache[
             tuple, tuple[torch.Tensor, torch.Tensor, np.ndarray]
-        ] = {}
-        self._comb_views_cache: dict[
+        ] = BoundedCache(SUBTRACT_INDEX_CACHE_SIZE)
+        self._comb_views_cache: BoundedCache[
             tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]
-        ] = {}
+        ] = BoundedCache(PREPARE_INPUTS_CACHE_SIZE)
         self._cached_comb_key: tuple[int, int, int] | None = None
         self._cached_comb_views: tuple[torch.Tensor, torch.Tensor] | None = None
         # `_dp_num_tokens_across_dp`: host count tensors per (dp_size, tokens).
-        self._dp_tokens_cpu_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self._dp_tokens_cpu_cache: BoundedCache[tuple[int, int], torch.Tensor] = (
+            BoundedCache(DP_TOKENS_CACHE_SIZE)
+        )
         # Output assembly: the req_id_to_index snapshot handed to the
         # scheduler, reused while the batch's request order is unchanged.
         self._cached_output_req_ids_key: tuple | None = None
@@ -1472,7 +1489,9 @@ class TPUModelRunner(GPUModelRunner):
         # per upload slot (a full walk, each targeted walk), the last table
         # views of a walk without Mamba groups as `(key, upload, views)`: the
         # upload's id is part of the key, so it must stay alive.
-        self._stage_products_cache: dict[tuple, tuple[torch.Tensor, tuple]] = {}
+        self._stage_products_cache: BoundedCache[
+            tuple, tuple[torch.Tensor, tuple]
+        ] = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
         self._staged_block_table_views: dict[
             str, tuple[tuple, torch.Tensor, dict[int, torch.Tensor]]
         ] = {}
@@ -3300,9 +3319,7 @@ class TPUModelRunner(GPUModelRunner):
             empty = np.empty(0, dtype=np.int32)
             res = (empty, empty)
         if cache is not None and cache_key is not None:
-            while len(cache) >= 256:
-                cache.pop(next(iter(cache)))
-            cache[cache_key] = res
+            cache.put(cache_key, res)
         return res
 
     def _apply_async_token_substitution(
@@ -3359,8 +3376,8 @@ class TPUModelRunner(GPUModelRunner):
                 and self._cached_substitution_indices is not None
             ):
                 substitution_indices = self._cached_substitution_indices
-            elif subst_key in subst_cache:
-                substitution_indices = subst_cache[subst_key]
+            elif (hit := subst_cache.get(subst_key)) is not None:
+                substitution_indices = hit
                 self._cached_subst_key = subst_key
                 self._cached_substitution_indices = substitution_indices
             else:
@@ -3377,9 +3394,7 @@ class TPUModelRunner(GPUModelRunner):
                 ).to(self.device)
                 self._cached_subst_key = subst_key
                 self._cached_substitution_indices = substitution_indices
-                while len(subst_cache) >= 256:
-                    subst_cache.pop(next(iter(subst_cache)))
-                subst_cache[subst_key] = substitution_indices
+                subst_cache.put(subst_key, substitution_indices)
         else:
             # Both index rows in one host-to-device copy.
             substitution_indices = stage_h2d_upload(
@@ -4153,7 +4168,7 @@ class TPUModelRunner(GPUModelRunner):
                 num_scheduled_tokens_per_req = np.full(
                     num_reqs, max_num_scheduled_tokens_all_reqs, dtype=np.int32
                 )
-                uni_arr_cache[uni_arr_key] = num_scheduled_tokens_per_req
+                uni_arr_cache.put(uni_arr_key, num_scheduled_tokens_per_req)
         else:
             num_scheduled_tokens_per_req = np.array(
                 num_scheduled_tokens_per_req_list, dtype=np.int32
@@ -4235,13 +4250,9 @@ class TPUModelRunner(GPUModelRunner):
                     np.int64, copy=False
                 )
                 token_indices = np.empty(total_num_scheduled_tokens, dtype=np.int64)
-                if len(idx_cache) >= 32:
-                    idx_cache.pop(next(iter(idx_cache)))
-                idx_cache[idx_cache_key] = (
-                    req_indices,
-                    arange,
-                    req_row_offsets,
-                    token_indices,
+                idx_cache.put(
+                    idx_cache_key,
+                    (req_indices, arange, req_row_offsets, token_indices),
                 )
 
             # Get positions.
@@ -4643,9 +4654,7 @@ class TPUModelRunner(GPUModelRunner):
                     if cached_views is None:
                         comb_dev = combined.to(self.device, non_blocking=True)
                         cached_views = (comb_dev[0:3], comb_dev[3:6])
-                        if len(comb_cache) >= 32:
-                            comb_cache.pop(next(iter(comb_cache)))
-                        comb_cache[chunk_comb_key] = cached_views
+                        comb_cache.put(chunk_comb_key, cached_views)
                     self._cached_comb_views = cached_views
                     self._cached_comb_key = chunk_comb_key
                 request_distribution, mamba_request_distribution = cached_views
@@ -5119,8 +5128,7 @@ class TPUModelRunner(GPUModelRunner):
                 dtype=torch.int32,
                 device="cpu",
             )
-            if len(cache) < 512:
-                cache[key] = t
+            cache.put(key, t)
         return t
 
     @torch.no_grad()

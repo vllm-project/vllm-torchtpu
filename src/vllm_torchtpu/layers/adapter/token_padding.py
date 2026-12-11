@@ -17,6 +17,12 @@ from dataclasses import dataclass, field
 
 import torch
 
+from vllm_torchtpu.bounded_cache import BoundedCache
+
+# Entries of the padding state's device caches; the oldest is evicted first.
+MASK_CACHE_SIZE = 128
+VALID_CACHE_SIZE = 256
+
 _padding_state: "TokenPaddingState | None" = None
 
 
@@ -31,11 +37,13 @@ class TokenPaddingState:
     _last_counts: tuple[int, int] | None = field(default=None, init=False)
     _mask_has_true: bool = field(default=True, init=False)
     _zero_mask_dev: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _mask_cache: dict[tuple[int, int], torch.Tensor] = field(
-        default_factory=dict, init=False, repr=False
+    _mask_cache: BoundedCache[tuple[int, int], torch.Tensor] = field(
+        default_factory=lambda: BoundedCache(MASK_CACHE_SIZE), init=False, repr=False
     )
-    _valid_cache: dict[int, torch.Tensor] = field(
-        default_factory=dict, init=False, repr=False
+    _valid_cache: BoundedCache[int, torch.Tensor] = field(
+        default_factory=lambda: BoundedCache(VALID_CACHE_SIZE),
+        init=False,
+        repr=False,
     )
 
     @classmethod
@@ -56,9 +64,8 @@ class TokenPaddingState:
         ``(local_valid_tokens, local_padded_tokens)`` and skips rewriting
         ``local_padding_mask`` when transitioning between unpadded sizes, so
         repeated mixed-step transitions avoid host-to-device copies. A count
-        pair still uploads synchronously the first time it appears, and on
-        every appearance if it first appears after the mask cache's 128 entries
-        (256 for the valid counts) are full.
+        pair uploads synchronously when it is not cached; a full cache evicts
+        its oldest entry to admit it.
         """
         valid = int(local_valid_tokens)
         padded = int(local_padded_tokens)
@@ -74,8 +81,7 @@ class TokenPaddingState:
                 host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
                 host[valid:padded] = True
                 mask_dev = host.to(device=dev)
-                if len(self._mask_cache) < 128:
-                    self._mask_cache[counts] = mask_dev
+                self._mask_cache.put(counts, mask_dev)
             self.local_padding_mask.copy_(mask_dev)
             self._mask_has_true = True
         elif self._mask_has_true:
@@ -87,8 +93,7 @@ class TokenPaddingState:
             valid_dev = self._valid_cache.get(valid)
             if valid_dev is None:
                 valid_dev = torch.tensor([valid], dtype=torch.int32, device=dev)
-                if len(self._valid_cache) < 256:
-                    self._valid_cache[valid] = valid_dev
+                self._valid_cache.put(valid, valid_dev)
             self.local_valid_tokens.copy_(valid_dev)
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:

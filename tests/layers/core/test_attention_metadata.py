@@ -22,8 +22,10 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.layers.core import attention_metadata
 from vllm_torchtpu.layers.core.attention_metadata import (
+    STAGED_PRODUCTS_CACHE_SIZE,
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
@@ -56,7 +58,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
         runner._h2d_reuse = {}
-        runner._stage_products_cache = {}
+        runner._stage_products_cache = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
         runner._staged_block_table_views = {}
         runner.attn_groups = []
         runner._unified_kv_layout = False

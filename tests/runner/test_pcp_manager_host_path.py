@@ -27,7 +27,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.bounded_cache import BoundedCache
+from vllm_torchtpu.runner.tpu_runner import (
+    SUBST_INDEX_CACHE_SIZE,
+    UNIFORM_SCHED_CACHE_SIZE,
+    TPUModelRunner,
+)
 
 MAX_MODEL_LEN_REQS = 8
 MOST_MODEL_LEN_REQS = 16
@@ -69,7 +74,7 @@ def _runner(tokens, most_model_len, manager):
         num_reqs_max_model_len=MAX_MODEL_LEN_REQS,
         num_reqs_most_model_len=MOST_MODEL_LEN_REQS,
         reorder_batch_threshold=1,
-        _uniform_sched_arr_cache={},
+        _uniform_sched_arr_cache=BoundedCache(UNIFORM_SCHED_CACHE_SIZE),
         _wait_input_staging_fence=lambda: None,
         get_pcp_planner=lambda: SimpleNamespace(reserve_host_token_capacity=reserve),
     )
@@ -143,7 +148,7 @@ def _substitution_runner(manager):
         speculative_config=None,
         _last_sequence_layout_plan=None,
         pcp_manager=manager,
-        _async_subst_prep_cache={},
+        _async_subst_prep_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
     )
 
 
@@ -155,7 +160,7 @@ def test_async_substitution_goes_through_the_manager_plan():
     assert cur.tolist() == [100, 102]
     assert src.tolist() == [0, 2]
     # A rank-major mapping is never cached as an identity mapping.
-    assert runner._async_subst_prep_cache == {}
+    assert len(runner._async_subst_prep_cache) == 0
 
 
 def test_async_substitution_without_the_manager_is_the_cached_identity():

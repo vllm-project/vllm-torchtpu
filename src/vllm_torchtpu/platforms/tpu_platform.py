@@ -32,6 +32,7 @@ from torch_tpu._internal.utils import hardware
 from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_torchtpu import envs, patch_registry
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed import collectives_options
 from vllm_torchtpu.logger import init_logger
@@ -770,7 +771,10 @@ class TpuPlatform(Platform):
     def get_compile_backend(cls) -> str:
         return "vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor"
 
-    _dp_tokens_tpu_cache: dict[tuple[torch.dtype, tuple[int, ...]], torch.Tensor] = {}
+    # Device copies of num_tokens_across_dp, keyed on (dtype, counts).
+    _dp_tokens_tpu_cache: BoundedCache[
+        tuple[torch.dtype, tuple[int, ...]], torch.Tensor
+    ] = BoundedCache(512)
 
     @classmethod
     def set_additional_forward_context(cls, *args, **kwargs) -> dict:
@@ -788,8 +792,7 @@ class TpuPlatform(Platform):
                 tpu_t = cls._dp_tokens_tpu_cache.get(key)
                 if tpu_t is None:
                     tpu_t = t.to("tpu")
-                    if len(cls._dp_tokens_tpu_cache) < 512:
-                        cls._dp_tokens_tpu_cache[key] = tpu_t
+                    cls._dp_tokens_tpu_cache.put(key, tpu_t)
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:

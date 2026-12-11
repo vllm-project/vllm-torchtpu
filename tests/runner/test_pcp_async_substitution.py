@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order,
 )
@@ -30,6 +31,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 )
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import (
+    SUBST_INDEX_CACHE_SIZE,
     TPUModelRunner,
     _padded_substitution_indices,
 )
@@ -51,7 +53,7 @@ def _runner_with_async_state(
         speculative_config=None,
         _last_sequence_layout_plan=sequence_layout_plan,
         pcp_manager=None,
-        _async_subst_prep_cache={},
+        _async_subst_prep_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
     )
 
 
@@ -388,7 +390,7 @@ def _substitution_runner(fast):
         ),
         _registered_h2d_sources=set(),
         _unfenced_h2d_sources=[],
-        _async_subst_dev_cache={},
+        _async_subst_dev_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
         _cached_subst_key=None,
         _cached_substitution_indices=None,
     )

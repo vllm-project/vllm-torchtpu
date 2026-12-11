@@ -53,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.distributed.kv_transfer.connector_names import MULTI_CONNECTORS
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
@@ -78,7 +79,11 @@ from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import (
+    DP_TOKENS_CACHE_SIZE,
+    SUBST_INDEX_CACHE_SIZE,
+    TPUModelRunner,
+)
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
@@ -909,7 +914,7 @@ def _sub_indices(req_id_to_index_copy, req_ids, num_scheduled, spec_k=None):
         _last_sequence_layout_plan=None,
         pcp_manager=None,
         input_batch=SimpleNamespace(req_ids=req_ids),
-        _async_subst_prep_cache={},
+        _async_subst_prep_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
     )
     cur, src = TPUModelRunner._prepare_async_token_substitution_indices(
         fake,
@@ -4575,7 +4580,7 @@ def test_stage_timing_disabled_skips_thread_and_events():
 
 def test_dp_num_tokens_across_dp_caches_cpu_tensors():
     runner = TPUModelRunner.__new__(TPUModelRunner)
-    runner._dp_tokens_cpu_cache = {}
+    runner._dp_tokens_cpu_cache = BoundedCache(DP_TOKENS_CACHE_SIZE)
     runner._dp_lockstep_enabled = lambda: False
     runner.parallel_config = SimpleNamespace(
         data_parallel_size=1,

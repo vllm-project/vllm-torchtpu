@@ -355,13 +355,8 @@ def _staged_walk_products_compiled(
 # `attention_metadata`.
 _DEFAULT_MAX_H2D_BUFFERS = 64
 
-# Entries of the runner's staged-products cache (`stage_block_table_uploads`)
-# before it is cleared. The key holds the identity of the walk's staged
-# upload, and a changed block table gives a new upload, so only entries for
-# the current upload can hit (one per walk layout and state-block column
-# set); older ones are dead. The cap only stops dead entries, each a few small
-# device index tensors plus the upload they keep alive, from piling up; it is
-# not a tuned value.
+# Entries of the runner's staged-products cache (`stage_block_table_uploads`);
+# the oldest is evicted first. Not a tuned value.
 STAGED_PRODUCTS_CACHE_SIZE = 8
 
 
@@ -974,9 +969,7 @@ def stage_block_table_uploads(
             ctx.mamba_prefill_ckpt_offsets,
         )
         if products_key is not None and staged_dev.device.type == "tpu":
-            if len(cache_dict) >= STAGED_PRODUCTS_CACHE_SIZE:
-                cache_dict.clear()
-            cache_dict[products_key] = (staged_dev, products)
+            cache_dict.put(products_key, (staged_dev, products))
 
     n_tables = len(entries)
     n_mamba = len(mamba_geom)
