@@ -118,7 +118,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
     TPU_MINIMAX_M3_COMBINE_RS: bool = True
     TPU_MINIMAX_M3_SP_GATHER_WORDS: bool = True
-    TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 2
+    TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 4
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES: bool = True
@@ -1159,9 +1159,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Row parts the fused combine reduce-scatter splits each rank chunk into
     # (as TPU_MINIMAX_M3_SP_QRS_PARTS for qar_reduce_scatter alone); a chunk
     # that does not split into that many 256-row tiles takes 2, 3 or 1
-    # (combine_reduce_scatter.row_parts). Same bits for every value.
+    # (combine_reduce_scatter.row_parts): 4 only changes steps whose chunk
+    # splits into four 256-row tiles (8192 tokens at an 8192-token budget),
+    # whose first ring sends then wait for half as many combine items. Same
+    # bits for every value.
     "TPU_MINIMAX_M3_COMBINE_RS_PARTS": env_nonnegative_int(
-        "TPU_MINIMAX_M3_COMBINE_RS_PARTS", 2
+        "TPU_MINIMAX_M3_COMBINE_RS_PARTS", 4
     ),
     # "full" SP steps of at least TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS
     # tokens norm and all-gather each layer's FFN input per row piece of the

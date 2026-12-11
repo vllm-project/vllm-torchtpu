@@ -220,16 +220,25 @@ def test_work_order_covers_every_item_once():
 
 def test_supported():
     for t in (4096, 6144, 8192):
-        assert crs.supported(t, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn)
+        for parts in (2, 4):
+            assert crs.supported(
+                t, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn, parts=parts
+            )
     assert not crs.supported(
         3072, 6144, TOPK, LOCAL, jnp.bfloat16, KS, jnp.float8_e4m3fn
     )
 
 
-@pytest.mark.parametrize("t", [4096, 6144, 8192])
-def test_compiles_for_tpu7x(t):
+def test_row_parts_fall_back_to_whole_tiles():
+    """The default 4 parts: 4096 / 6144 / 8192-token steps run 2 / 3 / 4."""
+    assert [crs.row_parts(t // 8, 4) for t in (4096, 6144, 8192)] == [2, 3, 4]
+
+
+@pytest.mark.parametrize("t,parts", [(4096, 4), (6144, 4), (8192, 4), (8192, 2)])
+def test_compiles_for_tpu7x(t, parts):
     """Mosaic lowers the fused call for 8 TensorCores (deviceless tpu7x
-    2x2x1, the serving shard_map, hidden 6144, e4m3 shared weight)."""
+    2x2x1, the serving shard_map, hidden 6144, e4m3 shared weight) at the
+    row parts each served bucket runs (2, 3 and 4 at the default)."""
     from jax.experimental import topologies
     from jax.sharding import NamedSharding
 
@@ -244,7 +253,7 @@ def test_compiles_for_tpu7x(t):
 
     def body(y, pos, w, v, gs, act, ws, sc, r):
         return crs.combine_reduce_scatter(
-            y, pos, w, v, gs, act, ws, sc, r[0], tab, topk=TOPK, parts=2
+            y, pos, w, v, gs, act, ws, sc, r[0], tab, topk=TOPK, parts=parts
         )
 
     f = jax.jit(
