@@ -133,7 +133,7 @@ def _kernel(
     place_ref,  # SMEM [widths]: each width's next place in order_ref
     q_ref,  # [W, H, D]: the window's queries
     o_buf,  # [2, H, C, D]: output chunks on their way to HBM
-    io_sem,  # DMA [4]: the queries' copy, the output chunks' copies, the scales'
+    io_sem,  # DMA [3]: the queries' copy, the output chunks' copies
     lse_buf=None,  # [2, H, C] f32 when lse_hbm_ref is not None
     *,
     num_heads: int,
@@ -200,7 +200,9 @@ def _kernel(
         if v_row == k_row + 1:
             rows = [(pl.ds(k_row, 2), pl.ds(0, 2))]
         else:
-            rows = [(pl.ds(row, 1), pl.ds(r, 1)) for r, row in enumerate((k_row, v_row))]
+            rows = [
+                (pl.ds(row, 1), pl.ds(r, 1)) for r, row in enumerate((k_row, v_row))
+            ]
         for src_rows, dst_rows in rows:
             out.append(
                 pltpu.make_async_copy(
@@ -229,7 +231,7 @@ def _kernel(
 
     sums_ref[...] = jnp.zeros_like(sums_ref)
 
-    def attend(width, i, n, slot, page_id):
+    def attend(width, i, n, slot):
         """Pairs ``i .. i + n - 1`` of one page (``n <= width``): their
         accumulator tokens and ``[acc | l]`` terms. The rest of the width (the
         next page's pairs, or padding) sees no slot, and its zero terms go to
@@ -259,10 +261,7 @@ def _kernel(
         onehot = jnp.where(col == row // num_heads, 1.0, 0.0).astype(jnp.bfloat16)
         q = jnp.concatenate([jnp.concatenate(rows, axis=0), onehot], axis=1)
         page = msa_attention_lse._fp4_rows(kv_buf.at[slot])
-        sk, sv = (
-            _finite_scales(scale_tab[slot, pl.ds(r, 1)])
-            for r in (0, 1)
-        )
+        sk, sv = (_finite_scales(scale_tab[slot, pl.ds(r, 1)]) for r in (0, 1))
         k_col = (sk * (sm_scale * msa_attention_lse._LOG2_E)).reshape(page_size, 1)
         keys = (page[:, :head_dim] * k_col).astype(jnp.bfloat16)
         values = (page[:, head_dim:] * sv.reshape(page_size, 1)).astype(jnp.bfloat16)
@@ -290,8 +289,7 @@ def _kernel(
             real = k + b < num_blocks
             at = jnp.where(real, order_ref[k + b], 0)
             n = jnp.where(real, blocks_ref[at] >> _KEY_BITS, 0)
-            page = page_table_ref[blocks_ref[at] & _KEY_MASK]
-            blocks.append((at, n, base + b, page))
+            blocks.append((at, n, base + b))
         terms = [attend(width, *b) for b in blocks]
         # Head h's l is lane h of its row's l columns: a token's heads fold
         # into one 8-row tile, head h in row h % 8.
@@ -718,9 +716,7 @@ def supports(
     sublane tiles of query rows per token, a page's slots and a block's
     tokens within the D mask columns, a token's heads' l in one row, the pair
     and block words' fields, and a window of tokens in VMEM."""
-    window = _max_window(
-        num_heads, head_dim, page_size, num_keys, window, return_lse
-    )
+    window = _max_window(num_heads, head_dim, page_size, num_keys, window, return_lse)
     min_window = 128 if return_lse else 8
     return (
         window >= min_window
@@ -778,15 +774,11 @@ def msa_sparse_attention_pairs(
     page_size = msa_attention.page_tokens(kv_cache)
     num_keys = page_table.shape[0]
     align = 128 if return_lse else 8
-    window = _max_window(
-        num_heads, head_dim, page_size, num_keys, window, return_lse
-    )
+    window = _max_window(num_heads, head_dim, page_size, num_keys, window, return_lse)
     # As few windows as fit, of balanced sizes: the last one is not left short.
-    windows = -(-num_tokens // max(window, align))
+    windows = max(-(-num_tokens // max(window, align)), 1)
     window = min(window, -(-num_tokens // (windows * align)) * align)
-    if not supports(
-        num_heads, head_dim, page_size, num_keys, window, return_lse
-    ):
+    if not supports(num_heads, head_dim, page_size, num_keys, window, return_lse):
         raise ValueError(
             f"{num_heads} heads, D {head_dim}, {page_size}-slot pages, "
             f"{num_keys} page keys, window {window}"
@@ -837,7 +829,7 @@ def msa_sparse_attention_pairs(
         pltpu.SMEM((len(_WIDTHS),), jnp.int32),
         pltpu.VMEM((window, num_heads, head_dim), q.dtype),
         pltpu.VMEM((2, num_heads, tokens, head_dim), q.dtype),
-        pltpu.SemaphoreType.DMA((4,)),
+        pltpu.SemaphoreType.DMA((3,)),
     ]
     out_shape = [
         jax.ShapeDtypeStruct((heads, q.shape[0], head_dim), q.dtype) for heads in groups
