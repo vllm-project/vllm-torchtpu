@@ -49,8 +49,8 @@ out = fused_moe_decode(
   `hidden`). The routed experts stay FP8; the shared expert, which every token
   runs, is computed unquantized (bf16 x bf16, FP32 accumulation) for numerical
   stability. It rounds to bf16 at the same points as the stock path above the
-  token cap (gate_up, SiLU(gate) * up, the down output, then the gate). The
-  kernel name ends in `-sbf16`.
+  token cap (gate_up, SiLU(gate) * up, the down output), then is gated in
+  FP32. The kernel name ends in `-sbf16`.
 - `vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype,
   shared_dtype=None)` returns the VMEM one call declares. The adapter uses it
   to refuse a token cap that cannot compile. `plan_weight_ring` returns the
