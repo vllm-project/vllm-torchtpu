@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from typing import Literal, NamedTuple, overload
+from typing import Literal, NamedTuple, cast, overload
 
 import numpy as np
 import torch
@@ -338,7 +338,7 @@ class DSparkProposer(DFlashProposer):
         logits_rows = rows * self.block_size
         return model_config.get_vocab_size() * (
             torch.float32.itemsize * float32_rows
-            + model_config.dtype.itemsize * logits_rows
+            + cast(torch.dtype, model_config.dtype).itemsize * logits_rows
         )
 
     def _max_draft_rows(self) -> int:
