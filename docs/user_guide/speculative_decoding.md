@@ -158,6 +158,14 @@ For the command above (`Qwen/Qwen3-4B` with `deepseek-ai/dspark_qwen3_4b_block7`
 
 Every term grows with `--max-num-seqs`. If the reserve does not fit, lower `--max-num-seqs` or draft greedily.
 
+### DFlash and DSpark with decode context parallelism
+
+With `--decode-context-parallel-size` (DCP) above 1, each draft attention layer keeps its KV whole on every rank: the draft attends over the full context with its own (non-causal) mask, as without DCP, and reads its KV through the target's block table.
+
+- Requires `--disable-hybrid-kv-cache-manager`. The draft layer must share the target's single KV cache group, so the server rejects at startup: the hybrid KV cache manager (on by default), models with Mamba or linear-attention layers (for example GDN hybrids such as `Qwen3.5`, which cannot turn the hybrid manager off), and the unified KV block pool.
+- The draft layer's KV page must match the target's at `--block-size` (same KV heads per rank and head size). Otherwise the attention layers' page sizes differ and the server rejects at startup, for example a `draft_tensor_parallel_size` 1 draft that holds more KV heads on each rank than the target.
+- The draft KV takes more HBM: a draft page holds a whole DCP block (`--block-size` × DCP tokens) on every rank, so the draft KV bytes per rank grow by the DCP factor, and fewer KV blocks fit in the same memory.
+
 ---
 
 ## 4. Draft-Model-Free Speculative Decoding (`ngram` & `suffix`)
