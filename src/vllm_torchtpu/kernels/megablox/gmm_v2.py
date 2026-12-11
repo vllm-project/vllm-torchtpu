@@ -25,6 +25,18 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+# Pipeline depth of the lhs, rhs weight and rhs scale HBM->VMEM copies. Grid
+# steps with few valid rows have short matmul bodies that cannot hide a
+# double-buffered DMA, so prefetch further ahead.
+INPUT_BUFFER_COUNT = 4
+
+# Row buckets a grid step's matmul is specialized to: tile_m halved down to
+# MIN_BUCKET_M rows, at most MAX_NUM_M_BUCKETS buckets. Small buckets avoid
+# padding experts with few rows up to a full tile. Each bucket adds a matmul
+# body to instruction memory, so keep the count small.
+MAX_NUM_M_BUCKETS = 5
+MIN_BUCKET_M = 32
+
 # Util.
 
 
@@ -154,6 +166,23 @@ def _get_lhs_sublane_size(dtype: jnp.dtype, size_m: int) -> int:
     size_lhs_sublane = pltpu.get_tpu_info().get_sublane_tiling(dtype)
     size_lhs_sublane = min(size_lhs_sublane, size_m)
     return size_lhs_sublane
+
+
+def get_m_buckets(tile_m: int, size_lhs_sublane: int, num_k_tiles: int) -> list[int]:
+    """Ascending row counts a grid step's matmul can be specialized to.
+
+    The last bucket is always tile_m. Smaller buckets halve it while they stay
+    a multiple of size_lhs_sublane and at least MIN_BUCKET_M rows. Partial-M
+    buckets finalize the output after the first K step, so a split K keeps
+    only tile_m.
+    """
+    buckets = [tile_m]
+    while num_k_tiles == 1 and len(buckets) < MAX_NUM_M_BUCKETS:
+        bucket_m, rem = divmod(buckets[-1], 2)
+        if rem or bucket_m < MIN_BUCKET_M or bucket_m % size_lhs_sublane:
+            break
+        buckets.append(bucket_m)
+    return buckets[::-1]
 
 
 def compact_scale_tile_fits(tile_k: int, quant_block_size: int, size_k: int) -> bool:
@@ -417,12 +446,13 @@ def generate_block_specs(
     lhs_block_spec = pl.BlockSpec(
         (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_k),
         index_map.lhs_index_map,
+        pipeline_mode=pl.Buffered(buffer_count=INPUT_BUFFER_COUNT),
     )
 
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=INPUT_BUFFER_COUNT),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -437,6 +467,7 @@ def generate_block_specs(
         rhs_scale_block_spec = pl.BlockSpec(
             scale_shape,
             index_map.rhs_scale_index_map,
+            pipeline_mode=pl.Buffered(buffer_count=INPUT_BUFFER_COUNT),
         )
     if cfgs.rhs_cfgs.has_global_scale:
         rhs_global_scale_spec = pl.BlockSpec(
@@ -682,9 +713,7 @@ def inner_kernel(
         else:
             acc_ref[:acc_m] = acc
 
-    def run_matmul_step(bucket_idx: int):
-        bucket_m = cfgs.tiles.bucket_base * (bucket_idx + 1)
-
+    def run_matmul_step(bucket_m: int):
         @jax.named_scope(f"bm{bucket_m}_first_last")
         def matmul_first_last():
             _matmul(is_first_k_step=True, is_last_k_step=True, bucket_m=bucket_m)
@@ -713,14 +742,20 @@ def inner_kernel(
                 lambda: lax.cond(is_last_k_step, matmul_last, matmul_mid),
             )
         else:
-            # Partial buckets always have a single K step: calculate_tiling keeps
-            # one bucket when K is split, and gmm_v2 rejects such explicit tiles.
+            # Partial buckets always have a single K step: get_m_buckets keeps
+            # only tile_m when K is split.
             matmul_first_last()
 
-    branches = []
-    for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
-        branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    # Run the smallest bucket that holds all valid rows of this step.
+    buckets = get_m_buckets(
+        cfgs.tiles.tile_m,
+        cfgs.dims.size_lhs_sublane,
+        pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k),
+    )
+    branches = [functools.partial(run_matmul_step, bucket_m=b) for b in buckets]
+    bucket_idx = sum(
+        ((m_end_local > b).astype(jnp.int32) for b in buckets[:-1]), jnp.int32(0)
+    )
     lax.switch(bucket_idx, branches)
 
 
@@ -1045,9 +1080,9 @@ def calculate_tiling(
     tile_n = align_to(size_n_per_rhs, num_lanes)
 
     def _gmm_vmem_estimate(tm: int, tn: int, tk: int) -> int:
-        # 1. LHS tile (double-buffered HBM load)
+        # 1. LHS tile (INPUT_BUFFER_COUNT-buffered HBM load)
         lhs_tile_bytes = lhs_bits // 8
-        lhs_vmem = 2 * tm * tk * lhs_tile_bytes
+        lhs_vmem = INPUT_BUFFER_COUNT * tm * tk * lhs_tile_bytes
         # If LHS is quantized on-the-fly, we need an extra single-buffered cast
         # buffer in VMEM.
         if lhs_cfgs.should_quantize:
@@ -1056,7 +1091,8 @@ def calculate_tiling(
             )
             lhs_vmem += tm * tk * (lhs_quant_bits // 8)
 
-        # 2. RHS tile (triple-buffered, includes scale and bias if present)
+        # 2. RHS tile (weight and scale are INPUT_BUFFER_COUNT-buffered, bias and
+        # global scale double-buffered)
         # If fuse_act is enabled, we have both gate and up weights,
         # so RHS memory is doubled.
         rhs_weight_vmem = tk * tn * rhs_bits // 8
@@ -1070,7 +1106,8 @@ def calculate_tiling(
         num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
         rhs_per_channel_vmem = num_per_channel * tn * 4
         rhs_vmem = fuse_act_factor * (
-            3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
+            INPUT_BUFFER_COUNT * (rhs_weight_vmem + rhs_scale_vmem)
+            + 2 * rhs_per_channel_vmem
         )
 
         # 3. Accumulator
@@ -1135,13 +1172,14 @@ def calculate_tiling(
             f" {final_estimate=} (limit: {vmem_limit_bytes})."
         )
 
-    # TODO(alynie, kyuyeunk): max number of bucket was choosen empiirically.
-    # Revisit the value to be based on number of instruction memory size.
-    # Partial-M buckets are only correct with a single K step (see
-    # run_matmul_step), so a split K keeps one bucket.
-    max_num_buckets = 4 if pl.cdiv(dims.size_k, tile_k) == 1 else 1
+    # TODO(alynie, kyuyeunk): max tile_m growth was chosen empirically.
+    # Grow tile_m up to 4x its base to cut grid steps; get_m_buckets then
+    # specializes each step's matmul to its valid rows. Partial-M buckets are
+    # only correct with a single K step (see run_matmul_step), so a split K
+    # keeps tile_m at its base.
+    max_tile_m_factor = 4 if pl.cdiv(dims.size_k, tile_k) == 1 else 1
     bucket_base = tile_m
-    for _ in range(1, max_num_buckets):
+    for _ in range(1, max_tile_m_factor):
         new_tile_m = tile_m + bucket_base
         if new_tile_m > dims.size_m:
             break
