@@ -76,22 +76,13 @@ def load_prompts(args, tokenizer) -> list[list[int]]:
 
 
 def chat_token_ids(tokenizer, text: str) -> list[int]:
-    """Token ids of `text` as one user turn plus the assistant header.
-
-    transformers 5 returns a BatchEncoding from
-    apply_chat_template(tokenize=True) where 4.x returned a list, so accept
-    both.
-    """
+    """Token ids of `text` as one user turn plus the assistant header."""
     out = tokenizer.apply_chat_template(
         [{"role": "user", "content": text}],
         add_generation_prompt=True,
         tokenize=True,
     )
-    if hasattr(out, "keys"):
-        out = out["input_ids"]
-    if out and isinstance(out[0], list):  # batched form [[...]]
-        out = out[0]
-    ids = [int(t) for t in out]
+    ids = [int(t) for t in out["input_ids"]]
     if not ids:
         raise ValueError(f"chat template produced no tokens for {text[:40]!r}")
     return ids
@@ -99,8 +90,7 @@ def chat_token_ids(tokenizer, text: str) -> list[int]:
 
 # ----------------------------------------------------------------- sample --
 def _token_logprob(entry, token_id: int) -> float:
-    lp = entry[token_id]
-    return float(lp.logprob if hasattr(lp, "logprob") else lp)
+    return float(entry[token_id].logprob)
 
 
 def engine_kwargs(args) -> dict:
@@ -111,7 +101,7 @@ def engine_kwargs(args) -> dict:
         "hf_overrides": args.hf_overrides,
         "additional_config": args.additional_config,
     }
-    return {k: v for k, v in optional.items() if v}
+    return {k: v for k, v in optional.items() if v is not None}
 
 
 def cmd_sample(args) -> None:
@@ -129,6 +119,18 @@ def cmd_sample(args) -> None:
     )
     tokenizer = llm.get_tokenizer()
     prompts = load_prompts(args, tokenizer)
+    # The prefill re-score below needs prompt + completion + 1 token.
+    too_long = [
+        i
+        for i, p in enumerate(prompts)
+        if len(p) + args.max_tokens >= args.max_model_len
+    ]
+    if too_long:
+        raise SystemExit(
+            f"{len(too_long)} prompts (first: #{too_long[0]}) do not leave room for "
+            f"{args.max_tokens} tokens and the prefill re-score within "
+            f"--max-model-len {args.max_model_len}"
+        )
 
     sp = SamplingParams(
         n=args.n,
@@ -190,6 +192,9 @@ def cmd_sample(args) -> None:
         "num_prompts": len(prompts),
         "num_sequences": len(rows),
         "max_tokens": args.max_tokens,
+        "max_model_len": args.max_model_len,
+        "max_num_batched_tokens": args.max_num_batched_tokens,
+        "prompts_file": args.prompts_file,
         "seed": args.seed,
         "hf_overrides": args.hf_overrides,
         "additional_config": args.additional_config,
@@ -203,15 +208,11 @@ def cmd_sample(args) -> None:
 # ------------------------------------------------------------------ score --
 def cmd_score(args) -> None:
     import torch
-    import transformers
     from transformers import AutoModelForCausalLM
 
     out = Path(args.out)
-    dtype = getattr(torch, args.reference_dtype)
-    # transformers 5 renamed `torch_dtype` to `dtype`.
-    major = int(transformers.__version__.split(".")[0])
-    dtype_kw = "dtype" if major >= 5 else "torch_dtype"
-    model = AutoModelForCausalLM.from_pretrained(args.model, **{dtype_kw: dtype})
+    dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[args.reference_dtype]
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype)
     model.eval().to(args.reference_device)
     key = f"reference_{args.reference_dtype}"
 
@@ -221,7 +222,7 @@ def cmd_score(args) -> None:
         for i, r in enumerate(rows):
             seq = r["prompt_token_ids"] + r["completion_token_ids"]
             ids = torch.tensor([seq], device=args.reference_device)
-            logits = model(ids).logits[0].float()
+            logits = model(ids, use_cache=False).logits[0].float()
             n_prompt = len(r["prompt_token_ids"])
             # logits[p - 1] predicts token p.
             logp = torch.log_softmax(logits[n_prompt - 1 : len(seq) - 1], dim=-1)
@@ -253,6 +254,22 @@ def _mean(xs: list[float]) -> float:
 
 def _frac_outside(xs: list[float], lo: float, hi: float) -> float:
     return sum(not (lo <= x <= hi) for x in xs) / len(xs) if xs else 0.0
+
+
+def _exp(x: float) -> float:
+    """exp(x), saturating to inf where math.exp would overflow."""
+    return math.inf if x > 709.0 else math.exp(x)
+
+
+def _ratio_quantile(log_ratios: list[float], q: float) -> float:
+    """Quantile of exp(log_ratios), taken in log space so that a sequence
+    with a huge log ratio cannot overflow."""
+    return _exp(_quantile(log_ratios, q))
+
+
+def _frac_ratio_outside(log_ratios: list[float], lo: float, hi: float) -> float:
+    """Fraction of exp(log_ratios) outside [lo, hi], compared in log space."""
+    return _frac_outside(log_ratios, math.log(lo), math.log(hi))
 
 
 def _std(xs: list[float]) -> float:
@@ -303,7 +320,7 @@ def pair_metrics(
             d = la - lb
             diffs.append(d)
             abs_d.append(abs(d))
-            k3.append(math.exp(d) - 1.0 - d)
+            k3.append(_exp(d) - 1.0 - d)
             pa, pb = math.exp(la), math.exp(lb)
             probs_a.append(pa)
             probs_b.append(pb)
@@ -321,8 +338,6 @@ def pair_metrics(
             seq_mean_log_ratio.append(total / count)
 
     n = len(abs_d)
-    ratios = [math.exp(x) for x in seq_log_ratio]
-    norm_ratios = [math.exp(x) for x in seq_mean_log_ratio]
     return {
         "pair": f"{a} vs {b}",
         "tokens": n,
@@ -347,19 +362,21 @@ def pair_metrics(
             "pearson_corr": _pearson(probs_a, probs_b),
         },
         "sequence": {
-            "p1_ratio": _quantile(ratios, 0.01),
-            "p50_ratio": _quantile(ratios, 0.5),
-            "p99_ratio": _quantile(ratios, 0.99),
+            "p1_ratio": _ratio_quantile(seq_log_ratio, 0.01),
+            "p50_ratio": _ratio_quantile(seq_log_ratio, 0.5),
+            "p99_ratio": _ratio_quantile(seq_log_ratio, 0.99),
             **{
-                f"frac_ratio_outside_{lo:g}_{hi:g}": _frac_outside(ratios, lo, hi)
+                f"frac_ratio_outside_{lo:g}_{hi:g}": _frac_ratio_outside(
+                    seq_log_ratio, lo, hi
+                )
                 for lo, hi in SEQ_RATIO_BANDS
             },
-            "p1_len_norm_ratio": _quantile(norm_ratios, 0.01),
-            "p50_len_norm_ratio": _quantile(norm_ratios, 0.5),
-            "p99_len_norm_ratio": _quantile(norm_ratios, 0.99),
+            "p1_len_norm_ratio": _ratio_quantile(seq_mean_log_ratio, 0.01),
+            "p50_len_norm_ratio": _ratio_quantile(seq_mean_log_ratio, 0.5),
+            "p99_len_norm_ratio": _ratio_quantile(seq_mean_log_ratio, 0.99),
             **{
-                f"frac_len_norm_ratio_outside_{lo:g}_{hi:g}": _frac_outside(
-                    norm_ratios, lo, hi
+                f"frac_len_norm_ratio_outside_{lo:g}_{hi:g}": _frac_ratio_outside(
+                    seq_mean_log_ratio, lo, hi
                 )
                 for lo, hi in LEN_NORM_RATIO_BANDS
             },

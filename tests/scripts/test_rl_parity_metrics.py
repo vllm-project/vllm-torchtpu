@@ -21,6 +21,9 @@ import importlib.util
 import json
 import math
 import pathlib
+import statistics
+import sys
+import types
 
 import pytest
 
@@ -189,21 +192,15 @@ class _Tok:
         return self.out
 
 
-@pytest.mark.parametrize(
-    "out",
-    [
-        [1, 2, 3],  # transformers 4: list
-        {"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1]},  # 5: mapping
-        {"input_ids": [[1, 2, 3]]},  # batched form
-    ],
-)
-def test_chat_token_ids_accepts_transformers_4_and_5(out):
+def test_chat_token_ids_reads_input_ids():
+    # transformers 5 returns a BatchEncoding (a mapping) for one conversation.
+    out = {"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1]}
     assert rl.chat_token_ids(_Tok(out), "q") == [1, 2, 3]
 
 
 def test_chat_token_ids_rejects_empty():
     with pytest.raises(ValueError):
-        rl.chat_token_ids(_Tok([]), "q")
+        rl.chat_token_ids(_Tok({"input_ids": []}), "q")
 
 
 @pytest.mark.parametrize("temperature", ["0.7", "1.5"])
@@ -226,14 +223,14 @@ def test_engine_kwargs_pass_only_options_that_are_set():
             "--hf-overrides",
             '{"head_dtype": "float32"}',
             "--additional-config",
-            '{"tpu_vocab_parallel_sampling": "flash_nucleus"}',
+            '{"tpu_vocab_parallel_sampling": "all"}',
             "--max-num-batched-tokens",
             "512",
         ]
     )
     assert rl.engine_kwargs(args) == {
         "hf_overrides": {"head_dtype": "float32"},
-        "additional_config": {"tpu_vocab_parallel_sampling": "flash_nucleus"},
+        "additional_config": {"tpu_vocab_parallel_sampling": "all"},
         "max_num_batched_tokens": 512,
     }
 
@@ -253,3 +250,200 @@ def test_report_header_shows_engine_overrides():
     md = rl.render_markdown(meta, [])
     assert '`hf_overrides`: `{"head_dtype": "float32"}`' in md
     assert "additional_config" not in md
+
+
+def test_multiple_sequences_with_mixed_sign_diffs():
+    # Sequence 0: d = (+0.2, -0.05, 0), sum +0.15. Sequence 1: d = (0, -2).
+    rows = [
+        {"ref": [-1.0, -0.35, -2.0], "sampler": [-1.2, -0.3, -2.0]},
+        {"ref": [-0.1, -3.0], "sampler": [-0.1, -1.0]},
+    ]
+    m = rl.pair_metrics(rows, "ref", "sampler")
+    t, seq = m["token"], m["sequence"]
+    assert m["sequences"] == 2
+    assert t["mean_abs_diff"] == pytest.approx(2.25 / 5)
+    assert t["mean_diff"] == pytest.approx(-1.85 / 5)
+    assert t["max_abs_diff"] == pytest.approx(2.0)
+    assert t["frac_abs_diff_gt_0.01"] == pytest.approx(3 / 5)
+    assert t["frac_abs_diff_gt_0.1"] == pytest.approx(2 / 5)
+    assert t["frac_abs_diff_gt_1"] == pytest.approx(1 / 5)
+    pairs = [(x, y) for r in rows for x, y in zip(r["ref"], r["sampler"])]
+    abs_dp = [abs(math.exp(x) - math.exp(y)) for x, y in pairs]
+    assert m["prob"]["mean_abs_diff"] == pytest.approx(statistics.mean(abs_dp))
+    # Each sequence sums its own tokens: log ratios are +0.15 and -2.
+    assert seq["p1_ratio"] == pytest.approx(math.exp(-2 + 0.01 * 2.15))
+    assert seq["p50_ratio"] == pytest.approx(math.exp((0.15 - 2) / 2))
+    assert seq["frac_ratio_outside_0.8_1.25"] == pytest.approx(0.5)
+    assert seq["frac_ratio_outside_0.5_2"] == pytest.approx(0.5)
+    assert seq["p50_len_norm_ratio"] == pytest.approx(math.exp((0.05 - 1) / 2))
+
+
+def test_pearson_is_taken_on_probabilities():
+    p_ref, p_smp = [0.9, 0.5, 0.1], [0.8, 0.6, 0.05]
+    rows = [
+        {"ref": [math.log(p) for p in p_ref], "sampler": [math.log(p) for p in p_smp]}
+    ]
+    got = rl.pair_metrics(rows, "ref", "sampler")["prob"]["pearson_corr"]
+    want = statistics.correlation(p_ref, p_smp)
+    in_log_space = statistics.correlation(rows[0]["ref"], rows[0]["sampler"])
+    assert got == pytest.approx(want)
+    assert abs(want - in_log_space) > 1e-3
+
+
+def test_late_position_buckets():
+    rows = [{"sampler": [0.0] * 1100, "ref": [0.0] * 256 + [0.2] * 768 + [0.3] * 76}]
+    by_pos = rl.pair_metrics(rows, "ref", "sampler")["mean_abs_diff_by_position"]
+    assert by_pos["256-1024"] == pytest.approx(0.2)
+    assert by_pos["1024-inf"] == pytest.approx(0.3)
+
+
+def test_huge_sequence_log_ratio_does_not_overflow():
+    # d = +1 on 1000 tokens: log ratio 1000, past math.exp's limit (~709.8).
+    rows = [
+        {"ref": [-0.5] * 1000, "sampler": [-1.5] * 1000},
+        {"ref": [-1.0] * 10, "sampler": [-1.0] * 10},
+    ]
+    seq = rl.pair_metrics(rows, "ref", "sampler")["sequence"]
+    assert seq["p99_ratio"] == math.inf
+    # Quantiles interpolate in log space: p1 sits at 0.01 * 1000.
+    assert seq["p1_ratio"] == pytest.approx(math.exp(10))
+    assert seq["frac_ratio_outside_0.5_2"] == pytest.approx(0.5)
+    assert seq["p50_len_norm_ratio"] == pytest.approx(math.exp(0.5))
+
+
+@pytest.mark.parametrize("temperature", ["0", "1"])
+def test_main_runs_sample_at_supported_temperatures(monkeypatch, temperature):
+    argv = ["prog", "sample", "--model", "m", "--out", "o"]
+    monkeypatch.setattr("sys.argv", argv + ["--temperature", temperature])
+    ran = []
+    monkeypatch.setattr(rl, "cmd_sample", lambda args: ran.append(args.temperature))
+    rl.main()
+    assert ran == [float(temperature)]
+
+
+# --- token alignment in `score` and `sample`, with fake engines ---------------
+
+
+def test_score_aligns_reference_logprobs_with_tokens(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    vocab = 7
+    table = torch.randn(16, vocab, generator=torch.Generator().manual_seed(0))
+
+    class FakeLM:
+        def eval(self):
+            return self
+
+        def to(self, device):
+            return self
+
+        def __call__(self, ids, use_cache):
+            assert use_cache is False
+            return types.SimpleNamespace(logits=table[: ids.shape[1]][None])
+
+    class FakeAuto:
+        @staticmethod
+        def from_pretrained(model, dtype):
+            assert dtype == torch.float32
+            return FakeLM()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(AutoModelForCausalLM=FakeAuto),
+    )
+    prompt, completion = [1, 2, 3], [4, 0, 6, 5]
+    row = {"prompt_token_ids": prompt, "completion_token_ids": completion}
+    (tmp_path / rl.ROLLOUTS).write_text(json.dumps(row) + "\n")
+    args = rl.build_parser().parse_args(
+        ["score", "--model", "m", "--out", str(tmp_path)]
+        + ["--reference-dtype", "float32"]
+    )
+    rl.cmd_score(args)
+
+    got = json.loads((tmp_path / rl.ROLLOUTS).read_text())
+    # Token at position p is scored by the logits at p - 1.
+    want, want_ent = [], []
+    for j, tok in enumerate(completion):
+        logp = torch.log_softmax(table[len(prompt) + j - 1], dim=-1)
+        want.append(float(logp[tok]))
+        want_ent.append(float(-(logp.exp() * logp).sum()))
+    assert got["reference_float32"] == pytest.approx(want, abs=1e-6)
+    assert got["reference_float32_entropy"] == pytest.approx(want_ent, abs=1e-6)
+
+
+class _Lp:
+    def __init__(self, logprob):
+        self.logprob = logprob
+
+
+def _fake_vllm(prompt_ids, completion):
+    """A vllm module whose sampler logprob for token t at completion index j
+    is -(j + 1) / 10 and whose prefill logprob at sequence position i is
+    -i / 100, so any shift between tokens and logprobs changes the values."""
+    seq = prompt_ids + completion
+    calls = []
+
+    class FakeLLM:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+        def get_tokenizer(self):
+            return _Tok({"input_ids": prompt_ids})
+
+        def generate(self, prompts, sp):
+            if sp.kwargs.get("prompt_logprobs") == 0:
+                assert prompts == [{"prompt_token_ids": seq}]
+                prompt_logprobs = [None] + [
+                    {seq[i]: _Lp(-i / 100)} for i in range(1, len(seq))
+                ]
+                return [types.SimpleNamespace(prompt_logprobs=prompt_logprobs)]
+            out = types.SimpleNamespace(
+                token_ids=completion,
+                logprobs=[{t: _Lp(-(j + 1) / 10)} for j, t in enumerate(completion)],
+                finish_reason="length",
+            )
+            return [types.SimpleNamespace(outputs=[out])]
+
+    class FakeParams:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    return types.SimpleNamespace(LLM=FakeLLM, SamplingParams=FakeParams), calls
+
+
+def _sample_args(tmp_path, *extra):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text(json.dumps({"prompt": "q"}) + "\n")
+    return rl.build_parser().parse_args(
+        ["sample", "--model", "m", "--out", str(tmp_path / "out")]
+        + ["--prompts-file", str(prompts), "--num-prompts", "1"]
+        + ["--max-tokens", "4", "--max-model-len", "16", *extra]
+    )
+
+
+def test_sample_aligns_sampler_and_prefill_logprobs(monkeypatch, tmp_path):
+    prompt, completion = [11, 12, 13], [21, 22, 23, 24]
+    fake, calls = _fake_vllm(prompt, completion)
+    monkeypatch.setitem(sys.modules, "vllm", fake)
+    rl.cmd_sample(_sample_args(tmp_path, "--max-num-batched-tokens", "512"))
+
+    out = tmp_path / "out"
+    row = json.loads((out / rl.ROLLOUTS).read_text())
+    assert row["completion_token_ids"] == completion
+    assert row["sampler"] == pytest.approx([-0.1, -0.2, -0.3, -0.4])
+    # Completion token j sits at sequence position len(prompt) + j.
+    assert row["prefill"] == pytest.approx([-0.03, -0.04, -0.05, -0.06])
+    meta = json.loads((out / rl.META).read_text())
+    assert meta["max_model_len"] == 16
+    assert meta["max_num_batched_tokens"] == 512
+    assert meta["prompts_file"].endswith("prompts.jsonl")
+    assert calls[0]["max_num_batched_tokens"] == 512
+
+
+def test_sample_rejects_prompts_without_room_for_the_rescore(monkeypatch, tmp_path):
+    # 12 prompt tokens + 4 new tokens fill --max-model-len 16, leaving no
+    # room for the prefill re-score's extra token.
+    fake, _ = _fake_vllm(list(range(12)), [1, 2, 3, 4])
+    monkeypatch.setitem(sys.modules, "vllm", fake)
+    with pytest.raises(SystemExit, match="max-model-len 16"):
+        rl.cmd_sample(_sample_args(tmp_path))

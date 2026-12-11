@@ -14,7 +14,7 @@ All sources score the same token ids.
 | source | how | stands for |
 |---|---|---|
 | `sampler` | `LLM.generate` with `logprobs=0`: logprob of each sampled token, from the decode path | what the rollout reports |
-| `prefill` | the same engine again, prompt = prompt + completion, `prompt_logprobs=0`, `max_tokens=1` | the same weights teacher-forced in one prefill: no decode path, different kernels and batch shapes |
+| `prefill` | the same engine again, prompt = prompt + completion, `prompt_logprobs=0`, `max_tokens=1` | the same weights teacher-forced in a prefill: no decode path, different kernels and batch shapes. Sequences longer than `--max-num-batched-tokens` are scored as a chunked prefill |
 | `reference_float32` | Hugging Face `transformers` forward of the same checkpoint in FP32, `log_softmax` in FP32 | close to exact math: the yardstick |
 | `reference_bfloat16` | the same forward with BF16 weights and activations | a stand-in for a BF16 trainer |
 
