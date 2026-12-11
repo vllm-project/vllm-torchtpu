@@ -102,6 +102,11 @@ DECODE_PAIR_STEP_WIDTHS = (4, 8, 12, 16)
 # width for sets of 5-6 pages (bench at DCP 8, ~4.7 pages a tile: -1.3% a
 # 192-token call, -1.0% at 384); smaller calls keep the fewer bodies.
 DECODE_PAIR_STEP_WIDTHS_LARGE = (4, 6, 8, 12, 16)
+# Pages per group of those paired calls from DCP 8 on: a rank's 8-token tile
+# holds 1-9 pages there, so a 24-page group never fills and only adds a 24-page
+# width body (kernel bench, DCP 8 one-call decode region, with p @ v chained:
+# -1.3% at 48 tokens, -3.3% at 128, -2.9% at 192, -2..-2.4% at 288..448).
+DECODE_PAIR_PAGES_PER_STEP = 16
 # TPU_MINIMAX_M3_MSA_DECODE_OPT (`msa_attention_lse.decode_opt`) applies to
 # decode batches of at least this many tokens.
 _DECODE_OPT_MIN_TOKENS = 129
@@ -2368,6 +2373,11 @@ def _attend_selected(
     keys = jnp.where(mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1)
     small = num_tokens <= DCP_SMALL_BATCH_TOKENS
     decode_opt = {}
+    paired = (
+        small
+        and msa_attention_lse.decode_pair()
+        and num_tokens <= msa_attention_lse._DECODE_MAX_TOKENS
+    )
     if small:
         block_q = msa_attention.SMALL_BATCH_BLOCK_Q
         decode_opt = (
@@ -2375,7 +2385,12 @@ def _attend_selected(
             if num_tokens >= _DECODE_OPT_MIN_TOKENS
             else {}
         )
-        pages_per_step = decode_opt.get("pages_per_step", _SMALL_BATCH_PAGES_PER_STEP)
+        pages_per_step = decode_opt.get(
+            "pages_per_step",
+            DECODE_PAIR_PAGES_PER_STEP
+            if paired and dcp >= 8
+            else _SMALL_BATCH_PAGES_PER_STEP,
+        )
     elif scale_cache is not None:
         block_q = msa_attention.PREFILL_BLOCK_Q_4BIT
         pages_per_step = msa_attention.PREFILL_PAGES_PER_STEP_4BIT
@@ -2390,10 +2405,6 @@ def _attend_selected(
         interpret=interpret,
     )
     if small:
-        paired = (
-            msa_attention_lse.decode_pair()
-            and num_tokens <= msa_attention_lse._DECODE_MAX_TOKENS
-        )
         pair_widths = (
             DECODE_PAIR_STEP_WIDTHS_LARGE
             if num_tokens >= msa_attention_lse._LEAN_MIN_TOKENS
