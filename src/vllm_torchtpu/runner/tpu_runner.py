@@ -1422,8 +1422,6 @@ class TPUModelRunner(GPUModelRunner):
         # scheduler, reused while the batch's request order is unchanged.
         self._cached_output_req_ids_key: tuple | None = None
         self._cached_req_id_to_index_snap: dict[str, int] = {}
-        # Sampling-param uploads per batch layout.
-        self._sampling_params_dev_cache: dict[tuple, Any] = {}
         # `attention_metadata.stage_block_table_uploads`: the staged Mamba
         # products per walk key (at most `STAGED_PRODUCTS_CACHE_SIZE`), and,
         # per upload slot (a full walk, each targeted walk), the last table
@@ -10348,99 +10346,38 @@ class TPUModelRunner(GPUModelRunner):
         logits: torch.Tensor,
         padded_num_reqs: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Stage [padded_num_reqs] rows on CPU (one per logits row unless the
-        # caller sizes them), then use one fixed-shape H2D copy per tensor to
-        # keep decode shape-stable. Rows past the active requests get the
-        # batch's own values when every request samples alike, and
-        # temperature 1, no top-k and top-p 1 otherwise.
+        # Stage [padded_num_reqs] rows on CPU with neutral padding (one per
+        # logits row unless the caller sizes them), then use one fixed-shape
+        # H2D copy per tensor to keep decode shape-stable.
         if padded_num_reqs is None:
             padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_slice = self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
+        temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
+        top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
+        top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
+
+        temps_cpu[:num_active_reqs].copy_(
+            self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
+        )
         active_top_k = self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx]
-        top_p_slice = self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
-        temps_np = temps_slice.numpy()
-        top_k_np = active_top_k.numpy()
-        top_p_np = top_p_slice.numpy()
-        is_uniform = False
-        temp0 = 1.0
-        top_k0 = 0
-        top_p0 = 1.0
-        if num_active_reqs > 0:
-            temp0 = float(temps_np[0])
-            raw_k0 = int(top_k_np[0])
-            top_k0 = 0 if raw_k0 >= self.vocab_size else raw_k0
-            top_p0 = float(top_p_np[0])
-            if num_active_reqs == 1 or (
-                bool((temps_np == temps_np[0]).all())
-                and bool((top_p_np == top_p_np[0]).all())
-                and bool(
-                    (top_k_np == raw_k0).all()
-                    or (
-                        np.where(top_k_np >= self.vocab_size, 0, top_k_np) == top_k0
-                    ).all()
-                )
-            ):
-                is_uniform = True
-
-        cache: dict[tuple, Any] | None = None
-        cache_key: tuple = ()
-        if logits.device.type == "tpu":
-            cache = self._sampling_params_dev_cache
-            if is_uniform:
-                cache_key = (
-                    "uniform",
-                    padded_num_reqs,
-                    logits.dtype,
-                    temp0,
-                    top_k0,
-                    top_p0,
-                )
-            else:
-                cache_key = (
-                    cur_start_idx,
-                    cur_end_idx,
-                    padded_num_reqs,
-                    logits.dtype,
-                    temps_np.tobytes(),
-                    top_k_np.tobytes(),
-                    top_p_np.tobytes(),
-                )
-            cached = cache.get(cache_key)
-            if cached is not None:
-                return cached
-
-        if is_uniform:
-            temps_cpu = torch.full((padded_num_reqs,), temp0, dtype=logits.dtype)
-            top_k_cpu = torch.full((padded_num_reqs,), top_k0, dtype=torch.int32)
-            top_p_cpu = torch.full((padded_num_reqs,), top_p0, dtype=torch.float32)
-        else:
-            temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
-            top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
-            top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
-
-            temps_cpu[:num_active_reqs].copy_(temps_slice)
-            top_k_cpu[:num_active_reqs].copy_(
-                torch.where(
-                    active_top_k >= self.vocab_size,
-                    torch.zeros_like(active_top_k),
-                    active_top_k,
-                )
+        top_k_cpu[:num_active_reqs].copy_(
+            torch.where(
+                active_top_k >= self.vocab_size,
+                torch.zeros_like(active_top_k),
+                active_top_k,
             )
-            top_p_cpu[:num_active_reqs].copy_(top_p_slice)
+        )
+        top_p_cpu[:num_active_reqs].copy_(
+            self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
+        )
 
-        # Synchronous: temporaries whose device copies are cached and reused
-        # by every later step with the same sampling params (see stage_h2d_upload).
-        out = (
+        # Synchronous: the rows are temporaries, and a non_blocking copy may
+        # read them after they are freed (see stage_h2d_upload).
+        return (
             temps_cpu.unsqueeze(1).to(logits.device),
             top_k_cpu.unsqueeze(1).to(logits.device),
             top_p_cpu.unsqueeze(1).to(logits.device),
         )
-        if cache is not None:
-            while len(cache) >= 64:
-                cache.pop(next(iter(cache)))
-            cache[cache_key] = out
-        return out
 
     def _topk_candidate_blocks(self) -> int:
         """`topk_candidate_blocks` for TPU_SAMPLER_TOPK_CANDIDATES and this
