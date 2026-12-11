@@ -423,6 +423,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
+    TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: bool = False
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -3014,6 +3015,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # aligned to layer id % NL (one compiled variant per segment).
     "TPU_MINIMAX_M3_MK_BACKBONE_NL": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_NL", "4")
+    ),
+    # MiniMax-M3 MSA KV caches as layer-major stacks: each 4-bit DCP MSA
+    # layer's kv / index caches are [L, ...] stacks (row = decoder layer id)
+    # and its scale cache an [L / share, ...] stack (row = layer // share),
+    # shared by every layer; the MSA ops take the stacks plus the layer's
+    # int32[1] index (one compiled op set for every layer) and write back
+    # into the stacks. Served path only (int4 KV, DCP 2, one KV head per
+    # rank); other MSA paths refuse it at op build. Off: per-layer caches.
+    "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK", default=False
     ),
     # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
     # weights and q/k tables are stacked into one tensor per shape, read by row

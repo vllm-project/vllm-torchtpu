@@ -431,6 +431,26 @@ class MiniMaxM3SparseAttention(nn.Module):
                 msa_index_reuse.ENV,
             )
             plan = None
+        # TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: this layer's caches are the
+        # layer-major stacks shared by every MSA layer (kv / index [L, ...] at
+        # row = decoder layer id, scale [L / share, ...] at row = id // share),
+        # and the MSA ops take the row as an int32[1] operand (a buffer: a
+        # graph input, so one compiled op serves every layer).
+        self.kv_stack_layer: int | None = None
+        stack_layer = None
+        if envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
+            if layer_id is None or self.dcp_size == 1 or not self.fp4:
+                raise NotImplementedError(
+                    "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK needs a decoder layer "
+                    "id, --decode-context-parallel-size > 1 and "
+                    "--kv-cache-dtype int4_per_token_head"
+                )
+            self.kv_stack_layer = int(layer_id)
+            stack_layer = torch.tensor(
+                [layer_id], dtype=torch.int32, device=str(torch.get_default_device())
+            )
+        # (A buffer slot either way, as dcp_lane.)
+        self.register_buffer("kv_stack_layer_t", stack_layer, persistent=False)
         spec = vllm_config.speculative_config
         # The most query rows of a decode request (`index_reuse.is_decode_step`).
         self.decode_rows = 1 + (spec.num_speculative_tokens if spec else 0)
@@ -446,6 +466,11 @@ class MiniMaxM3SparseAttention(nn.Module):
             reuse_kwargs = {"index_reuse": True} if plan is not None else {}
             if self.scale_row0:
                 reuse_kwargs["scale_row0"] = self.scale_row0
+            if self.kv_stack_layer is not None:
+                # TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the caches are the
+                # [L, ...] stacks; one op set per scale_row0 serves every layer.
+                reuse_kwargs["kv_stack"] = True
+                reuse_kwargs["scale_share"] = self._scale_page_share(layer_id)
             self.msa_op = get_msa_dcp_op(
                 *msa_config,
                 self.dcp_size,
@@ -616,6 +641,8 @@ class MiniMaxM3SparseAttention(nn.Module):
                     extra["hadamard"] = self.hadamard
                     if self.dcp_lane is not None:
                         extra["dcp_lane"] = self.dcp_lane
+            if self.kv_stack_layer_t is not None:
+                extra["kv_stack_layer"] = self.kv_stack_layer_t
             if (
                 index_reuse is not None
                 and self.index_reuse_full is not None
