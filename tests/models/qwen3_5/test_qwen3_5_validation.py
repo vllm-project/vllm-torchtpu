@@ -22,9 +22,13 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from vllm.config import KVTransferConfig
 
 from vllm_torchtpu import additional_config_sections, envs
 from vllm_torchtpu.distributed.kv_transfer import connector_options
+from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+    check_raiden_connector_options,
+)
 from vllm_torchtpu.models import qwen3_5
 from vllm_torchtpu.models.qwen3_5 import settings
 
@@ -195,12 +199,6 @@ def test_point_legs_pass_the_raiden_connector_start_up_check(path, monkeypatch):
     """Each leg, with its own environment and serve arguments, passes the
     check the platform runs on the Raiden connector options before the model
     loads; an option the engine would ignore stops the engine there."""
-    from vllm.config import KVTransferConfig
-
-    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
-        check_raiden_connector_options,
-    )
-
     for leg_name, leg in _load(path)["legs"].items():
         raw = _serve_arg(leg, "--kv-transfer-config")
         assert raw is not None, leg_name

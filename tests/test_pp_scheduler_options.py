@@ -1035,6 +1035,9 @@ def test_the_ext_room_reads_the_reservation_and_changes_nothing():
             block_pool=SimpleNamespace(get_num_free_blocks=lambda: 100)
         ),
         _inflight_prefills={"a", "b"},
+        # Blocks retention pins are no room for a load:
+        # _get_num_free_blocks would count them.
+        _retention=SimpleNamespace(num_pinned_blocks=lambda: 7),
     )
     s._request_remaining_blocks = {"a": 30, "b": 12}.get
     before = dict(vars(s))
@@ -1458,7 +1461,10 @@ def test_free_blocks_count_the_blocks_retention_pins():
     assert s._get_num_free_blocks() == 15
 
 
-def test_the_connector_estimate_is_read_through_the_named_interface():
+def test_the_connector_estimate_is_read_without_prefix_aware():
+    """quadratic_cost's pending-work estimate asks for the host-tier
+    estimate too, so the scheduler takes it with prefix_aware off."""
+
     class Estimator:
         def estimate_external_hit_tokens(self, request, num_local_tokens):
             return 0

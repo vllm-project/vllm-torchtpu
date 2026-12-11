@@ -242,6 +242,6 @@ class TPUMultiConnector(MultiConnector):
         for c in self._connectors:
             if isinstance(c, ExternalHitEstimator):
                 res = c.estimate_external_hit_tokens(request, num_local_tokens)
-                if res and res > best:
+                if res > best:
                     best = res
         return best
