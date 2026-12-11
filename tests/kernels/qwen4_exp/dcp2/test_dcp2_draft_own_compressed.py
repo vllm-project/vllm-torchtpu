@@ -922,3 +922,59 @@ def test_union_route_misses_one_row_requests_past_its_coverage(
             what="union 32..63",
             rep=None,
         )
+
+
+@pytest.mark.skipif(not ON_TPU, reason="the served decode settings run on TPU only")
+@pytest.mark.parametrize("settings", ["plain", "served"])
+def test_shared_selection_step_under_the_served_decode_settings(
+    stand_in, monkeypatch, request, settings
+):
+    """Harness check: the shared-selection DCP draft step (the path the served
+    draft took with the flag set) on the 64 one-row loop batch, given the
+    oracle's own selection, against the oracle, with and without the served
+    decode settings (union tile, compact schedule, slot read). A failure with the
+    served settings only places the fault in the harness under those settings,
+    not in the draft's own-selection ops."""
+    if request.node.callspec.params.get("partial_kernels") != "production":
+        pytest.skip("production kernels only")
+    step = make(5, **_sixty_four(2, 1))
+    rows = jnp.arange(64, dtype=jnp.int32)
+    full_after, rep_outs = replicated(step)
+    (_, got, selected), lengths = run_all(step)
+    orc = oracle(step, full_after, rows, lengths[:64], np.arange(64), rep=rep_outs)
+    blocks = np.full((len(selected), K), -1, np.int32)
+    for i, g in enumerate(orc.groups):
+        blocks[i, : len(g)] = sorted(g)
+    shared = qsa_rpa.selected_tokens(
+        jnp.asarray(blocks), jnp.asarray(lengths), TOPK, RATIO
+    )
+    if settings == "served":
+        for k, v in UNION_ENV.items():
+            monkeypatch.setenv(k, v)
+    pair = jnp.concatenate(step.qgate, axis=1)
+    att = [
+        pooled_qsa.pooled_qsa_shared_dcp_step(
+            *_args(
+                pair,
+                step.shared,
+                from_raw(step.ranks[r]),
+                step.meta_dcp,
+                step.layout.dcp_table,
+            ),
+            shared,
+            rank_operand(r),
+            dcp_size=D,
+            compressed_dcp=True,
+            **OPTS,
+        )
+        for r in range(D)
+    ]
+    pools, got_s, sel_s = _finish(step, att, rows)
+    check(
+        orc,
+        got_s,
+        sel_s,
+        lengths[:64],
+        what=f"shared step, {settings} settings",
+        rep=None,
+    )
