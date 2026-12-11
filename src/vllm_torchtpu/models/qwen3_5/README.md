@@ -42,6 +42,36 @@ depend on, or a model setting that changes a graph, enters the key through
 runner-side code that runs before the first compile, such as the runner's
 `__init__`, not from `register()`.
 
+## GDN kernel copy
+
+`kernels/gdn` is a copy of the shared fused Conv1D-GDN v3 kernel
+(`kernels/gdn/v3`), the home for GDN changes validated only on this model's
+configurations. `shared_features()` in `__init__.py` turns it on, through the
+shared feature `gdn_kernel_module`, only for a configuration whose architecture
+is a Qwen3.5 MoE one and whose text config's hidden size and GDN geometry and
+tensor-parallel size match an entry of `GDN_KERNEL_COPY_CONFIGS`:
+Qwen3.5-397B-A17B at TP1, TP2 and TP8, and Qwen3.5-35B-A3B at TP4. Every
+configuration that matches no entry runs `kernels/gdn/v3`, including
+Qwen3.5-122B-A10B (Qwen3.5-397B-A17B's GDN geometry, hidden size 3072) and
+Qwen3.8-2.4T, and so do every other model and the PCP prefills.
+
+- **Copy again.** Main's changes to `kernels/gdn/v3` are not picked up
+  automatically. The copy is copied again from `kernels/gdn/v3` whenever this
+  directory's GDN changes are rebased onto main, and before any PR that changes
+  the copy lands. Each file's header names the main commit it was copied at and
+  lists its changes from that source.
+- **Fold back.** A Qwen3.5 change moves into `kernels/gdn/v3`, through a
+  review by the GDN kernel owners, once it has end-to-end TPU results on one of
+  the production configs below (C1 or C3) and either keeps every value (bit for
+  bit in Pallas interpret mode) or is gated by shape in the shared kernel.
+- **Delete.** When the copy equals `kernels/gdn/v3` again apart from its
+  headers, it is deleted, together with the `gdn_kernel_module` shared feature
+  and `GDN_KERNEL_COPY_CONFIGS`.
+- **Add a configuration.** A checkpoint or tensor-parallel size is added to
+  `GDN_KERNEL_COPY_CONFIGS` in the change that validates it on the copy. A
+  checkpoint is keyed by its hidden size and GDN geometry, because the GDN
+  geometry alone is shared (Qwen3.5-122B-A10B has Qwen3.5-397B-A17B's).
+
 ## Production Configs
 
 | Config | Layout | Current entry |
