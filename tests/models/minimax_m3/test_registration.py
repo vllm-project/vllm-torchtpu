@@ -48,9 +48,6 @@ def _register() -> None:
     minimax_m3.register()
 
 
-@pytest.mark.skipif(
-    not hasattr(model_adapters, "_SETUPS"), reason="needs ModelHooks from #3566"
-)
 def test_minimax_m3_is_registered() -> None:
     _register()
     for arch in (
