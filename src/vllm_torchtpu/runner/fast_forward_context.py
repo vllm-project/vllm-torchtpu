@@ -17,8 +17,8 @@
 every call: DP metadata (a CPU tensor assert, `DPMetadata.make`), the platform's
 `set_additional_forward_context` (a host `.item()` / `.tolist()` plus a dict
 lookup) and the dataclass itself. At decode batch 1-2 the worker runs it three
-times per step (target, draft step 0, draft loop) for ~0.06 ms each, all host
-time on the critical path.
+times per step (target, draft step 0, draft loop), on the host between device
+programs.
 
 `fast_set_forward_context` builds that context once per
 (vllm_config, num_tokens, num_tokens_across_dp) and on later calls installs a

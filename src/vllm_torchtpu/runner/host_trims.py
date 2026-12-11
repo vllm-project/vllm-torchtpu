@@ -13,9 +13,9 @@
 # limitations under the License.
 """Host-side trims for batch-1 decode.
 
-At decode batch 1 the step is host-bound: per-step Python work sits on the
-critical path between device programs. The trims below remove some of it.
-None changes what the device computes.
+At decode batch 1 the worker does per-step Python work between device
+programs. The trims below remove some of it; that shortens a step only where
+the step waits on that work. None changes what the device computes.
 
 **One runtime rule** turns them on: the engine decodes (it is not a pure KV
 producer) and its ``max_num_seqs`` is 1 (:func:`rule`). The worker applies it
