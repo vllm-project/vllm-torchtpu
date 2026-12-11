@@ -42,6 +42,7 @@ def _scheduler(write_back=None, lru_mode2=False):
     s._lru_refresh_on_finish = lru_mode2
     s._wb_blocks = collections.OrderedDict()
     s._wb_owners = {}
+    s._wb_ahead_resident = set()
     s._block_pool = None
     return s
 

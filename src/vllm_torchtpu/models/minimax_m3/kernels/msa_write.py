@@ -24,10 +24,11 @@ the page back over the aliased cache. One call writes every cache of a layer
 flight.
 """
 
+import dataclasses
 import functools
 import math
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -103,7 +104,9 @@ def _kernel(
     num_tokens: int,
     window: int,
     has_lanes: bool,
+    prologue=None,
     stage=None,
+    first_page=None,
 ):
     """In (HBM): each `Rows` target's rows ``[T, W]`` as unsigned ints of its
     slot width (8 bits for 4-bit slots), the lane values ``[T, 128]`` (if
@@ -119,7 +122,11 @@ def _kernel(
 
     With `stage` there are no row inputs and the batch is one window:
     ``stage(staging, lane_window)`` fills slot 0 of both once, before the
-    first merge, and runs copy only their pages."""
+    first merge, and runs copy only their pages.
+
+    `prologue()` runs first when there are runs, and ``first_page(i)``, if
+    given, is the page of run ``i < _DEPTH`` for the copies started before
+    `stage` (`write_fp4_runs`: its run tables are still in flight then)."""
     num_rows = sum(isinstance(s, _RowsSpec) for s in specs)
     staged = stage is not None
     it = iter(refs)
@@ -142,22 +149,24 @@ def _kernel(
         )
         return pl.multiple_of(start, _ROW_ALIGN), page_size + base - start
 
-    def in_copies(r, slot):
-        start, _ = placement(r)
-        page = run_page_ref[r]
-        rows = pl.ds(start, window)
-        copies = [
-            pltpu.make_async_copy(w.at[rows], buf.at[slot], in_sem.at[slot])
-            for w, buf in zip(words_hbm, windows)
-        ]
-        if has_lanes and not staged:
-            copies.append(
-                pltpu.make_async_copy(
-                    lanes_hbm.at[rows],
-                    lane_window.at[slot, pl.ds(page_size, window)],
-                    in_sem.at[slot],
+    def in_copies(r, slot, page=None):
+        page = run_page_ref[r] if page is None else page
+        copies = []
+        if not staged:  # staged runs copy only their page (no first-slot reads)
+            start, _ = placement(r)
+            rows = pl.ds(start, window)
+            copies += [
+                pltpu.make_async_copy(w.at[rows], buf.at[slot], in_sem.at[slot])
+                for w, buf in zip(words_hbm, windows)
+            ]
+            if has_lanes:
+                copies.append(
+                    pltpu.make_async_copy(
+                        lanes_hbm.at[rows],
+                        lane_window.at[slot, pl.ds(page_size, window)],
+                        in_sem.at[slot],
+                    )
                 )
-            )
         copies += [
             pltpu.make_async_copy(cache.at[page], buf.at[slot], in_sem.at[slot])
             for cache, buf in zip(caches, in_bufs)
@@ -235,12 +244,17 @@ def _kernel(
 
     num_runs = num_runs_ref[0]
 
-    def start(r, slot):
-        for c in in_copies(r, slot):
+    def start(r, slot, page=None):
+        for c in in_copies(r, slot, page):
             c.start()
 
+    def first_start(i):
+        start(i, i, None if first_page is None else first_page(i))
+
+    if prologue is not None:
+        pl.when(num_runs > 0)(prologue)
     for i in range(_DEPTH):
-        pl.when(i < num_runs)(functools.partial(start, i, i))
+        pl.when(i < num_runs)(functools.partial(first_start, i))
     if staged:  # behind the first runs' page copies
         pl.when(num_runs > 0)(functools.partial(stage, staging, lane_window))
 
@@ -524,12 +538,105 @@ def _quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (q.astype(jnp.int32) & 0xF).astype(jnp.uint32), scale
 
 
-def _fp4_kernel(*refs, row0: int, **kw):
+@dataclasses.dataclass(frozen=True)
+class _Column:
+    """A column of a flat ``[columns * rows]`` SMEM table ref, read like a ref."""
+
+    table: Any
+    offset: int
+
+    def __getitem__(self, index):
+        return self.table[self.offset + index]
+
+
+def _fp4_stage(k_buf, v_buf, ik_buf, staging, lane_window, *, row0, page_size):
+    """The fp4 write's staging fill (both `_fp4_kernel` bodies): rotate and
+    quantize the keys in VMEM into the K/V / index staging and the lanes."""
+    num_tokens, width = ik_buf.shape
+    h = _hadamard(width)
+    rows = pl.ds(page_size, num_tokens)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, _LANES), 1)
+    lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
+
+    def rotated(x):
+        return jnp.dot(x, h, preferred_element_type=jnp.float32)
+
+    for g in range(k_buf.shape[1] // width):
+        for j, buf in enumerate((k_buf, v_buf)):
+            nib, scale = _quantize(rotated(buf[:, g * width : (g + 1) * width]))
+            staging[0][2 * g + j, rows] = nib
+            bits = pltpu.bitcast(scale, jnp.uint32)
+            lanes = jnp.where(lane == row0 + 2 * g + j, bits, lanes)
+    nib, scale = _quantize(rotated(ik_buf[...]))
+    staging[1][0, rows] = nib
+    lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
+    lane_window[0, rows, :] = lanes
+
+
+def _fp4_kernel(
+    num_runs_ref,
+    pages_vmem,
+    tables_hbm,
+    k_hbm,
+    v_hbm,
+    ik_hbm,
+    *refs,
+    row0: int,
+    max_runs: int,
+    **kw,
+):
     """`_kernel` over `write_fp4`'s three caches, rotating and quantizing
     the step's keys in the kernel (`stage`) instead of in XLA: K/V nibbles of
     head ``g`` into folds ``2g`` / ``2g + 1``, their scales into lanes
     ``row0 + 2g`` / ``row0 + 2g + 1``, index-key nibbles into the index
-    staging and its scale into lane 127 (`write_fp4`'s targets)."""
+    staging and its scale into lane 127 (`write_fp4`'s targets).
+
+    Only the run count is scalar-prefetched. The run tables (``[4 *
+    max_runs]``: page, first slot, end slot, first token) are copied into
+    SMEM beside the keys' copies, and only by a call with runs; the first
+    runs' page copies take their pages from ``pages_vmem`` (``[1, lanes]``,
+    the page column in VMEM) instead, so the tables' copy lands behind them
+    rather than ahead of them."""
+    caches = refs[:6]  # aliased inputs, then outputs
+    k_buf, v_buf, ik_buf, tables, sem = refs[6:11]
+    page_size = kw["page_size"]
+    key_copies = [
+        pltpu.make_async_copy(src, dst, sem.at[0])
+        for src, dst in ((k_hbm, k_buf), (v_hbm, v_buf), (ik_hbm, ik_buf))
+    ]
+    table_copy = pltpu.make_async_copy(tables_hbm, tables, sem.at[1])
+
+    def prologue():
+        table_copy.start()
+        for c in key_copies:
+            c.start()
+
+    def first_page(i):
+        return pages_vmem[...][0, i]
+
+    def stage(staging, lane_window):
+        table_copy.wait()
+        for c in key_copies:
+            c.wait()
+        _fp4_stage(k_buf, v_buf, ik_buf, staging, lane_window, row0=row0, page_size=page_size)
+
+    run_tables = [_Column(tables, i * max_runs) for i in range(4)]
+    _kernel(
+        num_runs_ref,
+        *run_tables,
+        *caches,
+        *refs[11:],
+        prologue=prologue,
+        stage=stage,
+        first_page=first_page,
+        **kw,
+    )
+
+
+def _fp4_kernel_smem(*refs, row0: int, **kw):
+    """`_fp4_kernel` with its 5 run tables scalar-prefetched (SMEM refs), as the
+    MKB parent kernel holds them (the step prologue's tables): the same stage
+    and the same cache bytes, only no in-kernel run-table copy."""
     run_tables, (k_hbm, v_hbm, ik_hbm), refs = refs[:5], refs[5:8], refs[8:]
     caches = refs[:6]  # aliased inputs, then outputs
     k_buf, v_buf, ik_buf, sem = refs[6:10]
@@ -544,25 +651,7 @@ def _fp4_kernel(*refs, row0: int, **kw):
             c.start()
         for c in copies:
             c.wait()
-        num_tokens, width = ik_buf.shape
-        h = _hadamard(width)
-        rows = pl.ds(page_size, num_tokens)
-        lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, _LANES), 1)
-        lanes = jnp.zeros((num_tokens, _LANES), jnp.uint32)
-
-        def rotated(x):
-            return jnp.dot(x, h, preferred_element_type=jnp.float32)
-
-        for g in range(k_buf.shape[1] // width):
-            for j, buf in enumerate((k_buf, v_buf)):
-                nib, scale = _quantize(rotated(buf[:, g * width : (g + 1) * width]))
-                staging[0][2 * g + j, rows] = nib
-                bits = pltpu.bitcast(scale, jnp.uint32)
-                lanes = jnp.where(lane == row0 + 2 * g + j, bits, lanes)
-        nib, scale = _quantize(rotated(ik_buf[...]))
-        staging[1][0, rows] = nib
-        lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
-        lane_window[0, rows, :] = lanes
+        _fp4_stage(k_buf, v_buf, ik_buf, staging, lane_window, row0=row0, page_size=page_size)
 
     _kernel(*run_tables, *caches, *refs[10:], stage=stage, **kw)
 
@@ -627,7 +716,8 @@ def write_fp4_runs(
     inputs = [k.reshape(num_tokens, -1), v.reshape(num_tokens, -1), index_k]
     pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
     scratch = [pltpu.VMEM(x.shape, x.dtype) for x in inputs]
-    scratch += [pltpu.SemaphoreType.DMA((1,))]
+    scratch += [pltpu.SMEM((4 * max_runs,), jnp.int32)]
+    scratch += [pltpu.SemaphoreType.DMA((2,))]
     scratch += [
         pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
         pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
@@ -643,6 +733,7 @@ def write_fp4_runs(
     kernel = functools.partial(
         _fp4_kernel,
         row0=row0,
+        max_runs=max_runs,
         specs=specs,
         page_size=page_size,
         num_tokens=num_tokens,
@@ -650,19 +741,32 @@ def write_fp4_runs(
         has_lanes=True,
     )
     # XLA's run tables: every layer's write of a step shares one computation
-    # (the same pages), and the kernel starts its page copies on entry.
+    # (the same pages). Scalar-prefetching the tables cost every call an SMEM
+    # copy round trip (~0.5 us measured) before its first page copy, runs or
+    # not; only the count is a scalar operand (`_fp4_kernel`).
     num_runs, *run_tables = token_runs(pages, slots, num_pages, max_runs)
+    tables = jnp.concatenate(run_tables)
+    lanes = -(-max_runs // _LANES) * _LANES
+    run_pages = jnp.pad(run_tables[0], (0, lanes - max_runs))[None, :]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
-    first_cache = 5 + len(inputs)
+    vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+    first_cache = 3 + len(inputs)
     if parts:
         # For a parent kernel (kernels/experimental/mkb): the body takes (5 SMEM run tables, k, v, index_k,
-        # the 3 caches in, the 3 caches out, *scratch); in and out may be the same HBM refs (aliased).
-        return dict(kern=kernel, scalars=(num_runs[None], *run_tables), inputs=tuple(inputs),
-                    scratch=tuple(scratch), vmem_bytes=vmem_bytes)
-    scalars = (num_runs[None], *run_tables)
+        # the 3 caches in, the 3 caches out, *scratch); in and out may be the same HBM refs (aliased). The
+        # parent's run tables are already in SMEM (the step prologue), so the body is `_fp4_kernel_smem`
+        # (the same cache bytes as the served `_fp4_kernel`; only its run-table copy differs).
+        smem_scratch = [pltpu.VMEM(x.shape, x.dtype) for x in inputs] + [pltpu.SemaphoreType.DMA((1,))]
+        smem_scratch += scratch[len(inputs) + 2:]
+        smem_kernel = functools.partial(
+            _fp4_kernel_smem, row0=row0, specs=specs, page_size=page_size, num_tokens=num_tokens,
+            window=num_tokens, has_lanes=True)
+        return dict(kern=smem_kernel, scalars=(num_runs[None], *run_tables), inputs=tuple(inputs),
+                    scratch=tuple(smem_scratch), vmem_bytes=vmem_bytes)
+    scalars = (num_runs[None],)
     if layer is not None:
-        # refs after the scalar prefetch: k, v, index_k, caches in, caches out
-        kernel = stacked_ops.layer_kernel(kernel, 5, range(len(inputs), len(inputs) + 6))
+        # refs after the scalar prefetch: run pages, tables, k, v, index_k, caches in, caches out
+        kernel = stacked_ops.layer_kernel(kernel, 1, range(2 + len(inputs), 2 + len(inputs) + 6))
         scalars += (stacked_ops.layer_index(layer),)
         first_cache += 1
     caches = stack_caches
@@ -671,7 +775,7 @@ def write_fp4_runs(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalars),
             grid=(1,),
-            in_specs=[any_spec] * (len(inputs) + len(caches)),
+            in_specs=[vmem_spec] + [any_spec] * (1 + len(inputs) + len(caches)),
             out_specs=[any_spec] * len(caches),
             scratch_shapes=scratch,
         ),
@@ -683,7 +787,7 @@ def write_fp4_runs(
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
-    )(*scalars, *inputs, *caches)
+    )(*scalars, run_pages, tables, *inputs, *caches)
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):

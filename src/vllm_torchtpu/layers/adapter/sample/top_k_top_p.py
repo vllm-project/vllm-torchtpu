@@ -34,6 +34,7 @@ def _int32_bsearch(
     batch_shape: Sequence[int],
     predicate: Callable[[torch.Tensor], torch.Tensor],
     device: torch.device,
+    low_bits: int = 0,
 ) -> torch.Tensor:
     """Batched binary search over int32 values.
 
@@ -49,6 +50,11 @@ def _int32_bsearch(
         then return True for all numbers > that threshold. The threshold may be
         different for different elements of the batch.
       device: device to allocate the search state on.
+      low_bits: with ``mask = 2**low_bits - 1`` and ``x`` any int32 whose low
+        ``low_bits`` bits are zero: when the predicate is constant on
+        ``(x, x | mask]`` for ``x >= 0`` and on ``[x, x | mask)`` for
+        ``x < 0``, the low bits are decided by one call at ``x | mask``
+        instead of ``low_bits`` calls (same result).
 
     Returns:
       For each element of the batch, the largest int32 for which the predicate
@@ -62,11 +68,22 @@ def _int32_bsearch(
     # bits.
     current_bits = current_bits | torch.where(predicate(current_bits), sign_bit, zero)
 
-    for i in range(31):
+    for i in range(31 - low_bits):
         bit = 1 << (30 - i)
         bit_t = torch.full_like(current_bits, bit)
         midpoint = current_bits | bit
         current_bits = current_bits | torch.where(predicate(midpoint), zero, bit_t)
+    if low_bits:
+        # The predicate is False at `current`. For current >= 0 it is
+        # constant on (current, current | mask]: the bit-by-bit steps set
+        # every low bit or none. For current < 0 it is False on
+        # [current, current | mask) and only the last key can be True: they
+        # set every low bit, or all but bit 0.
+        mask_t = torch.full_like(current_bits, (1 << low_bits) - 1)
+        true_low = torch.where(current_bits < 0, mask_t - 1, zero)
+        current_bits = current_bits | torch.where(
+            predicate(current_bits | mask_t), true_low, mask_t
+        )
     return current_bits
 
 
@@ -120,6 +137,7 @@ def _float32_bsearch(
     batch_shape: Sequence[int],
     predicate: Callable[[torch.Tensor], torch.Tensor],
     device: torch.device,
+    low_bits: int = 0,
 ) -> torch.Tensor:
     """Binary search on finite float32 numbers.
 
@@ -158,8 +176,27 @@ def _float32_bsearch(
 
     # We search over bit patterns, which requires bit shifting and ordering of
     # bit patterns. This is natively supported on int32 but not on float32.
-    result = _int32_bsearch(batch_shape, int32_predicate, device)
+    result = _int32_bsearch(batch_shape, int32_predicate, device, low_bits)
     return _monotonic_int32_to_float32(result)
+
+
+def _bf16_low_bits(values: torch.Tensor) -> int:
+    """TPU_SAMPLER_TOPP_BF16_COARSE: 16 when the searched predicate only
+    compares the float32 threshold with bfloat16 ``values``.
+
+    Such a predicate changes only at bfloat16 values, whose float32 patterns
+    have 16 zero low bits. An aligned run of 2**16 int32 search keys shares
+    the float32 sign and exponent (so finiteness); its bfloat16 value is the
+    run's first key when non-negative and its last key when negative (the
+    search flips negative patterns), and the other keys lie strictly between
+    two adjacent bfloat16 values. That is `_int32_bsearch`'s ``low_bits``
+    condition, so the 16 low bits take one call: 17 predicate calls over the
+    vocabulary instead of 32, the same threshold for every input."""
+    from vllm_torchtpu import envs
+
+    if values.dtype == torch.bfloat16 and envs.TPU_SAMPLER_TOPP_BF16_COARSE:
+        return 16
+    return 0
 
 
 def topk_mask(
@@ -194,7 +231,9 @@ def topk_mask(
         count_gt = torch.sum((logits > neg_threshold).to(torch.int32), dim=-1)
         return count_gt >= k
 
-    cutoff = -_float32_bsearch(logits.shape[:-1], predicate, logits.device)
+    cutoff = -_float32_bsearch(
+        logits.shape[:-1], predicate, logits.device, _bf16_low_bits(logits)
+    )
     cutoff = cutoff.unsqueeze(-1)
     replace_tensor = torch.full_like(logits, replace_val)
     return torch.where(logits >= cutoff, logits, replace_tensor)
@@ -243,7 +282,9 @@ def topp_mask(
     if _topp_kernel_applies(probs):
         threshold = _topp_kernel_threshold(probs, p)
     else:
-        threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
+        threshold = _float32_bsearch(
+            logits.shape[:-1], predicate, logits.device, _bf16_low_bits(probs)
+        )
     threshold = threshold.unsqueeze(-1)
     return torch.where(probs >= threshold, logits, replace_tensor)
 

@@ -138,6 +138,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return mega_moe.forward(
                 self, positions, None, residual, index_reuse, qkv=hidden_states
             )
+        num_tokens = hidden_states.shape[0]
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -150,12 +151,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.input_layernorm.weight,
                 self.input_layernorm.variance_epsilon,
             )
+        elif (
+            not attn_rs
+            and not mega_moe.applies(self, num_tokens)
+            and quant.widen_norm_applies(self.self_attn.qkv_proj, num_tokens)
+        ):
+            # TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: qkv_proj's kernel normalizes.
+            hidden_states, residual = quant.add_norm_deferred(
+                hidden_states, residual, self.input_layernorm
+            )
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
         if attn_rs:
             with self._layer_owned_reductions():
                 return self._attn_rs(positions, hidden_states, residual)
-        if mega_moe.applies(self, hidden_states.shape[0]):
+        if mega_moe.applies(self, num_tokens):
             # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: o_proj all-reduce through the
             # MoE output in one kernel.
             return mega_moe.forward(self, positions, hidden_states, residual, index_reuse)
@@ -478,6 +488,19 @@ def _all_gather_rows(x: torch.Tensor, fp8: bool) -> torch.Tensor:
     return (q.float() * scale).to(x.dtype)
 
 
+def _tie(
+    shard: torch.Tensor, aux: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """TPU_MINIMAX_M3_SP_AUX_GATHER_LAG: ``(shard, aux)`` through one XLA
+    optimization barrier, so ``aux``'s all-gather completes before ``shard``'s
+    next use. Identity on the values."""
+    from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+        optimization_barrier_pair,
+    )
+
+    return optimization_barrier_pair(shard, aux)
+
+
 def _fits_sp_norm(shard: torch.Tensor) -> bool:
     """Whether `sp_norm.add_norm_quant` tiles this shard's rows."""
     rows = shard.shape[0]
@@ -568,6 +591,16 @@ class MiniMaxM3Model(nn.Module):
         )
         # Set by residual_ar.arm: layers fuse their TP all-reduces.
         self.residual_ar_armed = False
+        if (
+            envs.TPU_MINIMAX_M3_SP_AUX_GATHER_LAG
+            or envs.TPU_MINIMAX_M3_SP_OPROJ_WEIGHT_TIE
+        ):
+            # The barrier op of `_tie` / sp_o_proj, built outside the trace.
+            from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+                build_optimization_barrier_pair,
+            )
+
+            build_optimization_barrier_pair()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -590,7 +623,11 @@ class MiniMaxM3Model(nn.Module):
         sp_step = sp_mode != "off" and _sp_step(inputs_embeds.shape[0], self.tp_size)
         if sp_step and sp_mode == "full":
             shard, update = None, None
+            lag = envs.TPU_MINIMAX_M3_SP_AUX_GATHER_LAG
+            due: dict[int, list[int]] = {}
             for idx, layer in enumerate(self.layers):
+                for k in due.pop(idx, ()):
+                    shard, aux_hidden_states[k] = _tie(shard, aux_hidden_states[k])
                 # Layer idx materializes its input residual (entry idx).
                 layer_input, shard, update = layer.forward_sp(
                     positions, inputs_embeds, shard, update
@@ -599,6 +636,8 @@ class MiniMaxM3Model(nn.Module):
                     aux_hidden_states.append(
                         tensor_model_parallel_all_gather(layer_input, 0)
                     )
+                    if lag:
+                        due.setdefault(idx + lag, []).append(len(aux_hidden_states) - 1)
             shard = shard + update
             if len(self.layers) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(tensor_model_parallel_all_gather(shard, 0))

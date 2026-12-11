@@ -22,7 +22,11 @@ latest scheduling changes (`msa_dcp_fused` test flags).
 of a scale page shared with three other layers (whose rows hold other
 values; TPU_MINIMAX_M3_KV4_SHARED_SCALES) and must match the unfused call
 over the layer's own page. ``close``: within bf16 rounding of the unfused
-call, not bit for bit.
+call, not bit for bit. ``vs=<OPT>``: also bit for bit the fused call with
+TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT=OPT (a new item against the same
+options without it, when ``close`` leaves the unfused check loose).
+``mutpes``: `_pair_loop` calls its write hook before the store; the "pes"
+interpret check must change the output.
 
 8 verify rows per request over the given contexts, then the padding rows.
 """
@@ -216,6 +220,12 @@ def main():
     for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
         if m.startswith("opt="):
             os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
+    if "mutpes" in modes:  # a write hook ahead of its tile's store must show
+        msa_attention_lse._MUTATE_PAIR_WRITE = True
+        got = run(msa_dcp_fused.fused_attend_and_merge, cand)
+        assert int((want != got).sum()) > 0, "mutation not detected"
+        print("OK")
+        return
     # a wrong half / column / window / pick / tile's key rows must show
     if {"mutes", "mutpk", "mutrp", "mutrk", "mutkr"} & modes:
         msa_dcp_fused._MUTATE_ES = "mutes" in modes
@@ -255,6 +265,14 @@ def main():
         assert same
     else:
         got = run(msa_dcp_fused.fused_attend_and_merge, cand)
+    for m in modes:
+        if m.startswith("vs="):
+            opt = os.environ.get(msa_dcp_fused.FUSED_OPT_ENV, "")
+            os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[3:]
+            ref = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
+            os.environ[msa_dcp_fused.FUSED_OPT_ENV] = opt
+            assert np.array_equal(ref, got), f"{m}: output differs"
+            assert m[3:] != opt, "vs: the same options"
     if "prechange" in modes:
         # The fused call in its earlier order (the first page copies in the
         # attention body, after the query wait): the same bits, with any OPT

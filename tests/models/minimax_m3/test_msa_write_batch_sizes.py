@@ -150,3 +150,25 @@ def test_write_fp4_runs_matches_reference(heads, q_lens, num_tokens, row0):
         np.testing.assert_array_equal(
             np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
         )
+
+
+def test_write_fp4_runs_without_runs():
+    """A call whose tokens all go to another DCP rank (page -1) leaves the caches
+    as they were (`write_fp4_runs` skips its run-table copy then)."""
+    rng = np.random.default_rng(7)
+    kv = jnp.asarray(rng.integers(0, 256, (PAGES, PAGE // 8, 4, 2 * D)), jnp.uint8)
+    idx = jnp.asarray(rng.integers(0, 256, (PAGES, PAGE // 8 + 1, 4, D)), jnp.uint8)
+    sc = jnp.asarray(
+        rng.uniform(0.0, 1.0, (PAGES, msa_fp4.SCALE_ROWS, PAGE)), jnp.float32
+    )
+    k, v = (jnp.asarray(rng.standard_normal((16, 1, D)), jnp.bfloat16) for _ in "kv")
+    ik = jnp.asarray(rng.standard_normal((16, D)), jnp.bfloat16)
+    pages = jnp.full((16,), -1, jnp.int32)
+    got = msa_write.write_fp4_runs(
+        kv, idx, sc, 0, k, v, ik, pages, jnp.arange(16) % PAGE, max_runs=16,
+        interpret=True,
+    )  # fmt: skip
+    for a, b in zip(got, (kv, idx, sc)):
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
+        )

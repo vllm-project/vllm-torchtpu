@@ -23,7 +23,8 @@ weights feed the MXU as fp8 (exact) against bf16 activations, and each 128-row
 block scale is applied to the block's partial product, as gmm_v2's decode
 tiles do. Rounding follows the GMM path: the activation is rounded to bf16
 before the down projection, each expert's output to bf16 before its routing
-weight is applied.
+weight is applied. Block scales stored as bf16 pairs (scale_pairs) are widened
+to their f32 values in VMEM; a gate scale's pair is the up scale of its column.
 
 With ``sparse_rows`` (TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS) a second kernel,
 `_rows_kernel`, evaluates each nonempty expert on its own routes' rows only:
@@ -41,6 +42,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
 
 _QUANT_BLOCK = 128
@@ -96,14 +98,17 @@ def can_use_dense_expert_fp4(
             return False
     elif _chunk(i) == 0:
         return False
-    if s1.shape != (e, h // _QUANT_BLOCK, 1, 2 * i) or s2.shape != (
+    if s1.shape[:3] != (e, h // _QUANT_BLOCK, 1) or s2.shape[:3] != (
         e,
         i // _QUANT_BLOCK,
         1,
-        h,
     ):
         return False
-    if s1.dtype != jnp.float32 or s2.dtype != jnp.float32:
+    if (scale_pairs.columns(s1), scale_pairs.columns(s2)) != (2 * i, h):
+        return False
+    if s1.dtype != s2.dtype or s1.dtype not in (jnp.float32, scale_pairs.PACKED_DTYPE):
+        return False
+    if scale_pairs.is_packed(s1) and (2 * i) % scale_pairs.COLUMN_ALIGN:
         return False
     try:
         info = pltpu.get_tpu_info()
@@ -131,14 +136,26 @@ def _vmem_bytes(m: int, h: int, i: int) -> int:
     return _NUM_BUFFERS * (weights + scales) + mp * h * (2 + 4 + 4 + 2)
 
 
+def _block_scales(ref, b: int, high: bool | None = None) -> jax.Array:
+    """[1, cols] f32 scales of quant block b from a [blocks, 1, cols] scale ref.
+    A bf16-pair ref holds two columns per word: `high` False or True takes one
+    of them (a gate unit's gate or up scales), None widens both (lanes in order)."""
+    if not scale_pairs.is_packed(ref):
+        return ref[b]
+    words = ref[b]
+    if high is None:
+        return scale_pairs.unpack(words)
+    return scale_pairs.unpack_half(words, high)
+
+
 def _kernel(
     active_ref,  # SMEM [E] (scalar prefetch)
     x_ref,  # VMEM [m, h] bf16
     coeff_ref,  # VMEM [m, E_pad] f32
     w1_hbm,  # [E, h, 2i] fp4
     w2_hbm,  # [E, i, h] fp4
-    s1_hbm,  # [E, h / 128, 1, 2i] f32
-    s2_hbm,  # [E, i / 128, 1, h] f32
+    s1_hbm,  # [E, h / 128, 1, 2i] f32, or [E, h / 128, 1, i] bf16 pairs (gate | up)
+    s2_hbm,  # [E, i / 128, 1, h] f32, or [E, i / 128, 1, h / 2] bf16 pairs
     out_ref,  # VMEM [m, h] bf16
     wg_ref,
     wu_ref,
@@ -171,6 +188,8 @@ def _kernel(
 
     count = lax.fori_loop(0, experts, compact, jnp.int32(0))
     units = count * num_chunks
+    packed = scale_pairs.is_packed(s1_hbm)
+    up_ref, up_high = (sg_ref, True) if packed else (su_ref, None)
 
     def transfers(unit):
         e = active_ids_ref[unit // num_chunks]
@@ -191,8 +210,16 @@ def _kernel(
             pltpu.make_async_copy(
                 s1_hbm.at[e, :, :, pl.ds(col, chunk)], sg_ref.at[slot], sem.at[3]
             ),
-            pltpu.make_async_copy(
-                s1_hbm.at[e, :, :, pl.ds(i + col, chunk)], su_ref.at[slot], sem.at[4]
+            *(
+                []
+                if packed  # the gate scales' words carry the up scales
+                else [
+                    pltpu.make_async_copy(
+                        s1_hbm.at[e, :, :, pl.ds(i + col, chunk)],
+                        su_ref.at[slot],
+                        sem.at[4],
+                    )
+                ]
             ),
             pltpu.make_async_copy(
                 s2_hbm.at[e, pl.ds(blk, chunk // _QUANT_BLOCK), :],
@@ -210,35 +237,26 @@ def _kernel(
         for k in range(0, h, _QUANT_BLOCK):
             b = k // _QUANT_BLOCK
             xk = x[:, k : k + _QUANT_BLOCK]
-            gate += (
-                jnp.matmul(
-                    xk,
-                    wg_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
-                    preferred_element_type=jnp.float32,
-                )
-                * sg_ref[slot, b]
-            )
-            up += (
-                jnp.matmul(
-                    xk,
-                    wu_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
-                    preferred_element_type=jnp.float32,
-                )
-                * su_ref[slot, b]
-            )
+            gate += jnp.matmul(
+                xk,
+                wg_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
+                preferred_element_type=jnp.float32,
+            ) * _block_scales(sg_ref.at[slot], b, False if packed else None)
+            up += jnp.matmul(
+                xk,
+                wu_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
+                preferred_element_type=jnp.float32,
+            ) * _block_scales(up_ref.at[slot], b, up_high)
         # apply_act_fn takes [gate | up] lane-interleaved (its dispatch is reused).
         act = apply_act_fn(interleave_lane(gate, up), activation).astype(x.dtype)
         down = jnp.zeros((x.shape[0], h), jnp.float32)
         for k in range(0, chunk, _QUANT_BLOCK):
             b = k // _QUANT_BLOCK
-            down += (
-                jnp.matmul(
-                    act[:, k : k + _QUANT_BLOCK],
-                    wd_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
-                    preferred_element_type=jnp.float32,
-                )
-                * sd_ref[slot, b]
-            )
+            down += jnp.matmul(
+                act[:, k : k + _QUANT_BLOCK],
+                wd_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
+                preferred_element_type=jnp.float32,
+            ) * _block_scales(sd_ref.at[slot], b)
 
         @pl.when(c == 0)
         def first():
@@ -368,8 +386,8 @@ def _rows_kernel(
     tw_ref,  # VMEM [m, topk] f32 routing weights
     w1_hbm,  # [E, h, 2i] fp4
     w2_hbm,  # [E, i, h] fp4
-    s1_hbm,  # [E, h / 128, 1, 2i] f32
-    s2_hbm,  # [E, i / 128, 1, h] f32
+    s1_hbm,  # [E, h / 128, 1, 2i] f32, or [E, h / 128, 1, i] bf16 pairs (gate | up)
+    s2_hbm,  # [E, i / 128, 1, h] f32, or [E, i / 128, 1, h / 2] bf16 pairs
     out_ref,  # VMEM [m, h] bf16
     wg_ref,
     wu_ref,
@@ -429,6 +447,8 @@ def _rows_kernel(
 
     count = lax.fori_loop(0, experts, compact, jnp.int32(0))
     units = count * num_chunks
+    packed = scale_pairs.is_packed(s1_hbm)
+    up_ref, up_high = (sg_ref, True) if packed else (su_ref, None)
 
     def transfers(unit):
         e = active_ids_ref[unit // num_chunks]
@@ -456,8 +476,16 @@ def _rows_kernel(
             pltpu.make_async_copy(
                 s1_hbm.at[e, :, :, pl.ds(col, chunk)], sg_ref.at[slot], sem.at[3]
             ),
-            pltpu.make_async_copy(
-                s1_hbm.at[e, :, :, pl.ds(i + col, chunk)], su_ref.at[slot], sem.at[4]
+            *(
+                []
+                if packed  # the gate scales' words carry the up scales
+                else [
+                    pltpu.make_async_copy(
+                        s1_hbm.at[e, :, :, pl.ds(i + col, chunk)],
+                        su_ref.at[slot],
+                        sem.at[4],
+                    )
+                ]
             ),
             pltpu.make_async_copy(
                 s2_hbm.at[e, pl.ds(blk, chunk // _QUANT_BLOCK), :],
@@ -507,46 +535,34 @@ def _rows_kernel(
             b = k // _QUANT_BLOCK
             xk = x[:, k : k + _QUANT_BLOCK]
             if whole:
-                gu = (
-                    jnp.matmul(
-                        xk,
-                        wg_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
-                        preferred_element_type=f32,
-                    )
-                    * sg_ref[slot, b]
-                )
-                gate += gu[:, :chunk]
-                up += gu[:, chunk:]
-                continue
-            gate += (
-                jnp.matmul(
+                gu = jnp.matmul(
                     xk,
                     wg_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
                     preferred_element_type=f32,
-                )
-                * sg_ref[slot, b]
-            )
-            up += (
-                jnp.matmul(
-                    xk,
-                    wu_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
-                    preferred_element_type=f32,
-                )
-                * su_ref[slot, b]
-            )
+                ) * _block_scales(sg_ref.at[slot], b)
+                gate += gu[:, :chunk]
+                up += gu[:, chunk:]
+                continue
+            gate += jnp.matmul(
+                xk,
+                wg_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
+                preferred_element_type=f32,
+            ) * _block_scales(sg_ref.at[slot], b, False if packed else None)
+            up += jnp.matmul(
+                xk,
+                wu_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
+                preferred_element_type=f32,
+            ) * _block_scales(up_ref.at[slot], b, up_high)
         # apply_act_fn takes [gate | up] lane-interleaved (its dispatch is reused).
         act = apply_act_fn(interleave_lane(gate, up), activation).astype(x.dtype)
         down = jnp.zeros((x.shape[0], h), f32)
         for k in range(0, chunk, _QUANT_BLOCK):
             b = k // _QUANT_BLOCK
-            down += (
-                jnp.matmul(
-                    act[:, k : k + _QUANT_BLOCK],
-                    wd_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
-                    preferred_element_type=f32,
-                )
-                * sd_ref[slot, b]
-            )
+            down += jnp.matmul(
+                act[:, k : k + _QUANT_BLOCK],
+                wd_ref[slot, k : k + _QUANT_BLOCK, :].astype(fp8),
+                preferred_element_type=f32,
+            ) * _block_scales(sd_ref.at[slot], b)
         return down
 
     tile = _ROW_ALIGN
@@ -660,6 +676,9 @@ def _dense_expert_moe_fp4_rows(
         max(-(-mp // lanes), 1) * lanes,
     )
     gate_cols = 2 * chunk if whole else chunk
+    packed = scale_pairs.is_packed(s1)
+    # bf16 pairs: a gate column's word holds its up column, half a row apart.
+    gate_scale_cols = gate_cols // 2 if packed and whole else gate_cols
     out = pl.pallas_call(
         functools.partial(
             _rows_kernel,
@@ -679,12 +698,14 @@ def _dense_expert_moe_fp4_rows(
                 pltpu.VMEM((slots, h, gate_cols), w1.dtype),
                 pltpu.VMEM((1, 128, 128) if whole else (slots, h, chunk), w1.dtype),
                 pltpu.VMEM((slots, chunk, h), w2.dtype),
-                pltpu.VMEM((slots, h // _QUANT_BLOCK, 1, gate_cols), jnp.float32),
+                pltpu.VMEM((slots, h // _QUANT_BLOCK, 1, gate_scale_cols), s1.dtype),
                 pltpu.VMEM(
-                    (1, 1, 1, 128) if whole else (slots, h // _QUANT_BLOCK, 1, chunk),
-                    jnp.float32,
+                    (1, 1, 1, 128)
+                    if whole or packed
+                    else (slots, h // _QUANT_BLOCK, 1, chunk),
+                    s1.dtype,
                 ),
-                pltpu.VMEM((slots, chunk // _QUANT_BLOCK, 1, h), jnp.float32),
+                pltpu.VMEM((slots, chunk // _QUANT_BLOCK, 1, s2.shape[-1]), s2.dtype),
                 pltpu.VMEM((mp, h), jnp.float32),
                 pltpu.VMEM((mp, experts + (-experts) % lanes), jnp.float32),
                 pltpu.VMEM((mp, h), jnp.float32),
@@ -757,6 +778,13 @@ def dense_expert_moe_fp4(
     active = jnp.any(coeff != 0, axis=0).astype(jnp.int32)
     lanes = pltpu.get_tpu_info().num_lanes
     coeff = jnp.pad(coeff, ((0, pad), (0, (-experts) % lanes)))
+    # bf16 pairs: the gate scales' words carry the up scales (no up buffer).
+    up_scale_shape = (
+        (1, 1, 1, 128)
+        if scale_pairs.is_packed(s1)
+        else (_NUM_BUFFERS, h // _QUANT_BLOCK, 1, chunk)
+    )
+    down_scale_shape = (_NUM_BUFFERS, chunk // _QUANT_BLOCK, 1, s2.shape[-1])
     x = jnp.pad(x, ((0, pad), (0, 0)))
     mp = m + pad
     out = pl.pallas_call(
@@ -781,9 +809,9 @@ def dense_expert_moe_fp4(
                 pltpu.VMEM((_NUM_BUFFERS, h, chunk), w1.dtype),
                 pltpu.VMEM((_NUM_BUFFERS, h, chunk), w1.dtype),
                 pltpu.VMEM((_NUM_BUFFERS, chunk, h), w2.dtype),
-                pltpu.VMEM((_NUM_BUFFERS, h // _QUANT_BLOCK, 1, chunk), jnp.float32),
-                pltpu.VMEM((_NUM_BUFFERS, h // _QUANT_BLOCK, 1, chunk), jnp.float32),
-                pltpu.VMEM((_NUM_BUFFERS, chunk // _QUANT_BLOCK, 1, h), jnp.float32),
+                pltpu.VMEM((_NUM_BUFFERS, h // _QUANT_BLOCK, 1, chunk), s1.dtype),
+                pltpu.VMEM(up_scale_shape, s1.dtype),
+                pltpu.VMEM(down_scale_shape, s2.dtype),
                 pltpu.VMEM((mp, h), jnp.float32),
                 pltpu.VMEM((mp, h), jnp.float32),
                 pltpu.SMEM((experts,), jnp.int32),

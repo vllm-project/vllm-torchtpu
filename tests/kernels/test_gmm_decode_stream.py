@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.megablox import gmm_decode_stream as S
+from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gate_up_act
 
 
@@ -28,8 +29,9 @@ def test_parse_spec():
     assert S.parse_spec("on") == (768, 4, 512)
     assert S.parse_spec("1536:3") == (1536, 3, 512)
     assert S.parse_spec("768:4@256") == (768, 4, 256)
+    assert S.parse_spec("1536:3@8192") == (1536, 3, 8192)
     with pytest.raises(ValueError):
-        S.parse_spec("768:4@4096")
+        S.parse_spec("768:4@32768")
     with pytest.raises(ValueError):
         S.parse_spec("700:4")
     with pytest.raises(ValueError):
@@ -85,6 +87,7 @@ def _reference(lhs, w1, s1, w2, s2, gs, act):
         ([1, 1, 1, 1, 1, 1], 256, 3, 64, 32),  # many entries in one slab
         ([5, 140, 0, 2, 60, 40], 256, 3, 640, 160),  # > 512 rows: split, bf16 tiles
         ([30, 0, 100, 0, 0, 3], 128, 2, 512, 128),  # <= 512 rows, group split at 128
+        ([200, 0, 130, 7, 0, 300], 256, 3, 2560, 640),  # past FP8_DECODE_MAX_M
     ],
 )
 def test_stream_matches_dequantized_reference(group_sizes, chunk, slots, m, max_group):
@@ -295,3 +298,35 @@ def test_stream_stacked_rejects_non_f32_scales():
             jnp.zeros((32, k), jnp.bfloat16), w, w, jnp.zeros((g,), jnp.int32), s, s,
             jnp.zeros((1,), jnp.int32), fuse_act="swigluoai", out_dtype=jnp.bfloat16,
             chunk_rows=256, slots=3, interpret=True, layer=0)
+
+
+@pytest.mark.parametrize("group_sizes,chunk,m,max_group", [
+    ([3, 0, 5, 9, 0, 1], 256, 64, 32),  # fp8 feed
+    ([5, 140, 0, 2, 60, 40], 256, 640, 160),  # bf16-dequantized tiles too
+])
+def test_stream_bf16_scale_pairs_match_f32(group_sizes, chunk, m, max_group):
+    """Scales stored as bf16 pairs give the f32 kernel's output bit for bit
+    when the f32 scales are bf16 values."""
+    k, f, g = 512, 512, 6
+    keys = jax.random.split(jax.random.key(2), 5)
+    w1 = (jax.random.normal(keys[0], (g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (g, f, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (g, f // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s1 = s1.astype(jnp.bfloat16).astype(jnp.float32)
+    s2 = s2.astype(jnp.bfloat16).astype(jnp.float32)
+    lhs = jax.random.uniform(keys[4], (m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray(group_sizes, jnp.int32)
+    p1, p2 = scale_pairs.pack(s1), scale_pairs.pack(s2)
+    assert S.eligible(lhs, w1, w2, p1, s2, "swigluoai", chunk, 2048) == "scale format"
+
+    def run(a, b):
+        out = S.gmm_decode_stream_mlp(
+            lhs, w1, w2, gs, a, b, jnp.zeros((1,), jnp.int32),
+            fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=chunk,
+            slots=3, max_group_size=max_group, interpret=True,
+        )
+        return np.asarray(out.astype(jnp.float32))
+
+    valid = sum(group_sizes)
+    np.testing.assert_array_equal(run(p1, p2)[:valid], run(s1, s2)[:valid])

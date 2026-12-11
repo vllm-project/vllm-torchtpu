@@ -273,6 +273,13 @@ class WriteBackPolicy:
     # stored before HBM evicted them. Resident chunks are only refreshed when
     # offered (prepare_store dedup), which is the victim-cache behaviour.
     hold_all_chunks: bool = False
+    # Per-block only: also store, without refreshing anything, the held chunks
+    # not yet on the host among the next `(store_ahead_factor - 1) *
+    # window_blocks` free blocks behind the window, so a step that allocates
+    # past the window does not reallocate them unstored. Resident chunks there
+    # stay held for the window, which keeps the host LRU's refresh order.
+    # 1 turns it off.
+    store_ahead_factor: int = 2
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping) -> WriteBackPolicy | None:
@@ -292,7 +299,11 @@ class WriteBackPolicy:
         if unknown:
             raise ValueError(f"unknown store_policy options: {sorted(unknown)}")
         written = cls(**options)
-        if written.window_blocks <= 0 or written.max_requests_per_step <= 0:
+        if (
+            written.window_blocks <= 0
+            or written.max_requests_per_step <= 0
+            or written.store_ahead_factor <= 0
+        ):
             raise ValueError(f"store_policy options must be positive: {policy!r}")
         if written.granularity not in ("request", "block"):
             raise ValueError(
@@ -361,6 +372,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _loss_trace = False
     _staged_rescue = False
     _fresh_block_ids: set[int] | None = None
+    # Per-block write-back: rescan the window (`_watch_free_queue`).
+    _wb_window_stale = True
+    # Per-block write-back: blocks host loads took this step (`_wb_defer_load`).
+    _wb_step_load_blocks = 0
     # Unstaged unless the connector config asks for staging
     # (class default also covers instances built without __init__).
     _staged: StagedTransferScheduler | None = None
@@ -388,6 +403,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._block_pool = None
         self._wb_blocks: OrderedDict[str, set[int]] = OrderedDict()
         self._wb_owners: dict[int, set[str]] = {}
+        # Held blocks behind the window whose chunks were found on the host.
+        self._wb_ahead_resident: set[int] = set()
         self.wb_counters: Counter[str] = Counter()
         lru_refresh = tpu_envs.TPU_RAIDEN_LRU_REFRESH
         self._lru_refresh_on_finish = lru_refresh >= 2
@@ -490,6 +507,58 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             block_pool.get_new_blocks = get_new_blocks
             block_pool._tpu_raiden_fresh_watch = True
             self._fresh_block_ids = fresh
+        if (
+            self._write_back is not None
+            and self._write_back.per_block
+            and not getattr(block_pool, "_tpu_raiden_queue_watch", False)
+        ):
+            self._watch_free_queue(block_pool)
+            block_pool._tpu_raiden_queue_watch = True
+
+    def _watch_free_queue(self, block_pool) -> None:
+        """Mark the write-back window stale when it may hold a held block
+        the last scan did not take: a block left the free queue (an
+        allocation or a prefix hit moves the blocks behind it closer to the
+        head), or a held block re-entered it (a free, which may place it
+        anywhere). New holders mark it in `_wb_register`."""
+        pool_get_new_blocks = block_pool.get_new_blocks
+        pool_touch = block_pool.touch
+        pool_free_blocks = block_pool.free_blocks
+
+        def get_new_blocks(num_blocks: int) -> list:
+            self._wb_window_stale = True
+            return pool_get_new_blocks(num_blocks)
+
+        def touch(blocks) -> None:
+            if not self._wb_window_stale and any(
+                b.ref_cnt == 0 and not b.is_null for b in blocks
+            ):
+                self._wb_window_stale = True
+            pool_touch(blocks)
+
+        def frees_held(blocks: list) -> None:
+            if not self._wb_window_stale and any(
+                b.block_id in self._wb_owners for b in blocks
+            ):
+                self._wb_window_stale = True
+
+        def free_blocks(ordered_blocks) -> None:
+            ordered_blocks = list(ordered_blocks)
+            frees_held(ordered_blocks)
+            pool_free_blocks(ordered_blocks)
+
+        block_pool.get_new_blocks = get_new_blocks
+        block_pool.touch = touch
+        block_pool.free_blocks = free_blocks
+        pool_unpin_blocks = getattr(block_pool, "unpin_blocks", None)
+        if pool_unpin_blocks is not None:
+
+            def unpin_blocks(blocks, on_reuse) -> None:
+                blocks = list(blocks)
+                frees_held(blocks)
+                pool_unpin_blocks(blocks, on_reuse)
+
+            block_pool.unpin_blocks = unpin_blocks
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """TPU_RAIDEN_FLUSH_REAL_REUSE: the blocks whose pending stores must be
@@ -527,6 +596,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def _wb_unregister(self, req_id: str) -> None:
         for bid in self._wb_blocks.pop(req_id, ()):
+            self._wb_ahead_resident.discard(bid)
             owners = self._wb_owners.get(bid)
             if owners is not None:
                 owners.discard(req_id)
@@ -580,6 +650,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             blocks.update(b for b in group_state.block_ids[start:end] if b != 0)
         if not blocks:
             return False
+        self._wb_window_stale = True
         self._wb_blocks[req_id] = blocks
         for bid in blocks:
             self._wb_owners.setdefault(bid, set()).add(req_id)
@@ -637,10 +708,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if self._write_back is not None and self._write_back.per_block:
             logger.info(
                 "KV write-back per block: %d chunks stored, %d held blocks left "
-                "the free queue (hit or reuse), %d holders released",
+                "the free queue (hit or reuse), %d holders released, window "
+                "scanned in %d steps, %d host loads deferred, %d blocks stored "
+                "ahead of the window",
                 c["stored_chunks"],
                 c["blocks_left_queue"],
                 c["released_requests"],
+                c["window_scans"],
+                c["deferred_loads"],
+                c["stored_ahead_blocks"],
             )
         if self._offload_stats:
             mgr_stats = getattr(self._raiden_manager, "_stats", None) or {}
@@ -764,6 +840,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def _wb_forget_blocks(self, bids) -> set[str]:
         """Stop tracking `bids` for their holders; the holders left empty."""
         emptied: set[str] = set()
+        self._wb_ahead_resident.difference_update(bids)
         for bid in bids:
             for req_id in self._wb_owners.pop(bid, ()):
                 blocks = self._wb_blocks.get(req_id)
@@ -774,21 +851,61 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     emptied.add(req_id)
         return emptied
 
-    def _wb_window_blocks(self) -> dict[str, set[int]]:
-        """Held blocks among the next ``window_blocks`` the free queue hands
-        out, by holder."""
+    def _wb_window_blocks(self) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
+        """Held blocks by holder: among the next ``window_blocks`` the free
+        queue hands out, and among the ``store_ahead_factor - 1`` windows
+        behind them those not already found resident (`_wb_ahead_resident`)."""
         policy = self._write_back
         assert policy is not None and self._block_pool is not None
-        queue = self._block_pool.free_block_queue
         picked: dict[str, set[int]] = {}
+        ahead: dict[str, set[int]] = {}
+        # Exact only because the caller forgets every block a scan picks and
+        # keeps the ahead blocks it does not store in `_wb_ahead_resident`.
+        if not self._wb_window_stale:
+            return picked, ahead
+        self._wb_window_stale = False
+        self.wb_counters["window_scans"] += 1
+        queue = self._block_pool.free_block_queue
         block = queue.fake_free_list_head.next_free_block
-        for _ in range(policy.window_blocks):
+        skip = self._wb_ahead_resident
+        for i in range(policy.window_blocks * policy.store_ahead_factor):
             if block is None or block is queue.fake_free_list_tail:
                 break
-            for req_id in self._wb_owners.get(block.block_id, ()):
-                picked.setdefault(req_id, set()).add(block.block_id)
+            bid = block.block_id
+            out = picked if i < policy.window_blocks else ahead
+            if out is picked or bid not in skip:
+                for req_id in self._wb_owners.get(bid, ()):
+                    out.setdefault(req_id, set()).add(bid)
             block = block.next_free_block
-        return picked
+        return picked, ahead
+
+    def _wb_store_ahead(self, ahead: dict[str, set[int]]) -> dict[str, set[int]]:
+        """The ahead blocks whose chunks are not on the host yet, by holder;
+        the others are remembered so later scans do not probe them again (a
+        snapshot: a chunk the host evicts later is offered by the window)."""
+        bpc = self.config.blocks_per_chunk
+        out: dict[str, set[int]] = {}
+        for req_id, bids in ahead.items():
+            req_status = self._req_status.get(req_id)
+            if req_status is None:
+                continue
+            for group_state in req_status.group_states:
+                block_ids = group_state.block_ids
+                chunk_of = {
+                    group_state.offload_keys[i // bpc]: i // bpc
+                    for i, b in enumerate(block_ids)
+                    if b in bids and i // bpc < len(group_state.offload_keys)
+                }
+                to_store = self._raiden_manager.keys_to_store(list(chunk_of))
+                for key, ci in chunk_of.items():
+                    chunk = {
+                        b for b in block_ids[ci * bpc : (ci + 1) * bpc] if b != 0
+                    } & bids
+                    if key in to_store:
+                        out.setdefault(req_id, set()).update(chunk)
+                    else:
+                        self._wb_ahead_resident.update(chunk)
+        return out
 
     def _write_back_output_blocks(
         self, scheduler_output: SchedulerOutput
@@ -809,7 +926,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         reused = allocated & self._wb_owners.keys()
         c["blocks_left_queue"] += len(reused)
         bpc = self.config.blocks_per_chunk
-        picked = self._wb_window_blocks() if self._block_pool is not None else {}
+        picked, ahead = (
+            self._wb_window_blocks() if self._block_pool is not None else ({}, {})
+        )
+        near = set(picked)
+        for req_id, bids in self._wb_store_ahead(ahead).items():
+            picked.setdefault(req_id, set()).update(bids)
+            c["stored_ahead_blocks"] += len(bids)
         urgent: set[str] = set()
         fresh = self._fresh_block_ids
         policy = self._write_back
@@ -845,7 +968,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if keys:
                 allowed[req_id] = keys
                 c["stored_chunks"] += len(keys)
-                self._touch_on_flush(req_id)
+                # Ahead-only stores refresh nothing: their tails can end up newer
+                # on the host than the chain's head (the window still refreshes).
+                if req_id in near or req_id in urgent:
+                    self._touch_on_flush(req_id)
             release |= self._wb_forget_blocks(chunk_bids | bids)
         self._wb_allowed = allowed
         self._wb_urgent = urgent & allowed.keys()
@@ -913,6 +1039,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if self._staged_rescue and self._fresh_block_ids is not None
             else None
         )
+        self._wb_step_load_blocks = 0
         if self._write_back is not None and self._write_back.per_block:
             scheduler_output = self._write_back_output_blocks(scheduler_output)
             meta = self._wb_build_partial(scheduler_output)
@@ -1111,11 +1238,39 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         result = super().get_num_new_matched_tokens(
             request, num_computed_tokens, *args, **kwargs
         )
+        if result[0] and self._wb_defer_load(result[0]):
+            return None, False
         if self._offload_stats and result[0] is not None:
             self._count_stale_head(request, num_computed_tokens, result[0])
         if self._loss_trace and result[0] is not None:
             self._trace_miss(request, num_computed_tokens, result[0])
         return result
+
+    def _wb_defer_load(self, num_tokens: int) -> bool:
+        """Per-block write-back: hold a host load back to a later step when
+        the loads this step already took ``window_blocks`` fresh blocks. A
+        step's allocations come from the head of the free queue, and only
+        the first ``window_blocks`` of it were offered for storing after the
+        previous step, so a burst of loads (many conversations resuming at
+        once) would otherwise reallocate held blocks never stored. The first
+        load of a step always goes ahead. Counts the loaded blocks of the
+        first attention group only: an approximation of what the step
+        allocates."""
+        policy = self._write_back
+        if policy is None or not policy.per_block or self._block_pool is None:
+            return False
+        tokens_per_block = next(
+            g.tokens_per_block
+            for g in self.config.kv_group_configs
+            if not g.is_eagle_group
+        )
+        blocks = -(-num_tokens // tokens_per_block)
+        taken = self._wb_step_load_blocks
+        if taken and taken + blocks > policy.window_blocks:
+            self.wb_counters["deferred_loads"] += 1
+            return True
+        self._wb_step_load_blocks = taken + blocks
+        return False
 
     _LOSS_TRACE_MIN_TOKENS = 8192
 

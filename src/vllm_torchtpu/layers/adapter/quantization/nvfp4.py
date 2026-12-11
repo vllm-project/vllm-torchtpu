@@ -74,6 +74,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
+from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.layers.adapter import (
     mkb_layout,
     moe_permute,
@@ -87,6 +88,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
     fused_moe_gmm_shared,
+    fused_moe_shared_e4m3_ready,
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
     prebuild_fused_moe_shared_kernel,
@@ -184,20 +186,37 @@ def _requant_moe_w4a8(
     )
 
 
-def _prepare_moe_weights(layer, w13_scale_f, w2_scale_f, requant_block):
+def _prepare_moe_weights(
+    layer, w13_scale_f, w2_scale_f, requant_block, scale_dtype="float32"
+):
     """Prepare a candidate weight set without replacing checkpoint tensors."""
     w13, w2 = layer.w13_weight.data, layer.w2_weight.data
     if requant_block:
         requant_block = int(requant_block)
         hidden, inter = w13.shape[-1] * 2, w2.shape[-1] * 2
+        if scale_dtype != "float32" and (
+            hidden % scale_pairs.COLUMN_ALIGN
+            or 2 * inter % scale_pairs.COLUMN_ALIGN
+            or hidden % requant_block
+            or inter % requant_block
+        ):
+            # bf16 scales pair columns half a row apart (scale_pairs), and only
+            # the JAX requant writes them.
+            raise NotImplementedError(
+                f"MOE_REQUANTIZE_SCALE_DTYPE={scale_dtype} needs hidden ({hidden}) "
+                f"and 2 x intermediate ({2 * inter}) to be multiples of "
+                f"{scale_pairs.COLUMN_ALIGN} and of MOE_REQUANTIZE_BLOCK_SIZE="
+                f"{requant_block}."
+            )
         if hidden % requant_block == 0 and inter % requant_block == 0:
             w13, s13 = requant_load_kmajor_fp4(
-                fresh_buffer(w13), w13_scale_f, requant_block
+                fresh_buffer(w13), w13_scale_f, requant_block, scale_dtype
             )
             w2, s2 = requant_load_kmajor_fp4(
-                fresh_buffer(w2), w2_scale_f, requant_block
+                fresh_buffer(w2), w2_scale_f, requant_block, scale_dtype
             )
-            return (w13, w2, s13, s2), f"FP4 (jax requant block-{requant_block})"
+            mode = f"FP4 (jax requant block-{requant_block}, {scale_dtype} scales)"
+            return (w13, w2, s13, s2), mode
         # Pad each gate/up half and w2's contracting dimension together.
         w13, s13, w2, s2 = _requant_moe_w4a8(
             w13, w13_scale_f, w2, w2_scale_f, requant_block
@@ -457,8 +476,22 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             raise NotImplementedError(
                 "VLLM_TPU_MOE_REDUNDANT_EXPERTS with an admitted fused EP MoE layer"
             )
+        scale_dtype = envs.MOE_REQUANTIZE_SCALE_DTYPE
+        if scale_dtype != "float32" and (
+            not requant_block
+            or op is not None
+            or envs.TPU_MOE_TP_DENSE_FP4_MAX_TOKENS
+            or envs.TPU_MOE_DUAL_LAYOUT_MAX_TOKENS
+        ):
+            # Those paths read the scales as f32 [..., blocks, 1, N].
+            raise NotImplementedError(
+                f"MOE_REQUANTIZE_SCALE_DTYPE={scale_dtype} serves the requantized "
+                "GMM path only: set MOE_REQUANTIZE_BLOCK_SIZE, and leave NVFP4 "
+                "fused EP W4A8, TPU_MOE_TP_DENSE_FP4_MAX_TOKENS and "
+                "TPU_MOE_DUAL_LAYOUT_MAX_TOKENS off."
+            )
         weights, mode = _prepare_moe_weights(
-            layer, w13_scale_f, w2_scale_f, requant_block
+            layer, w13_scale_f, w2_scale_f, requant_block, scale_dtype
         )
         if op is not None:
             validate_prepared = (
@@ -539,6 +572,16 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                     tp_dense=moe_tp_dense.active(layer),
                     native_experts=moe_redundant.native_experts(layer),
                 )
+                if envs.TPU_MOE_SP_E4M3_LHS:
+                    # The e4m3-rows variant SP steps call (apply_monolithic_shared).
+                    prebuild_fused_moe_shared_kernel(
+                        topk=layer.moe_config.experts_per_token,
+                        activation=activation_str,
+                        use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                        tp_dense=moe_tp_dense.active(layer),
+                        native_experts=moe_redundant.native_experts(layer),
+                        e4m3_rows=True,
+                    )
 
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = op
@@ -721,17 +764,38 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         shared_act: torch.Tensor,
         shared_w: torch.Tensor,
         shared_scale: torch.Tensor,
+        rows: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
-        (TPU_MINIMAX_M3_SHARED_IN_COMBINE)."""
+        (TPU_MINIMAX_M3_SHARED_IN_COMBINE).
+
+        ``rows``: ``x``'s e4m3 rows and per-row f32 scales (an SP step's e4m3
+        all-gather, TPU_MOE_SP_E4M3_LHS); the routed experts then take them
+        instead of ``x`` (routing still reads ``x``)."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
         topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        tp_dense = moe_tp_dense.active(layer)
+        native = moe_redundant.native_experts(layer)
+        if rows is not None and not fused_moe_shared_e4m3_ready(
+            topk=layer.moe_config.experts_per_token,
+            activation=activation_str,
+            use_ep=layer._experts_start is not None,
+            tp_dense=tp_dense,
+            native_experts=native,
+        ):
+            logger.warning_once(
+                "TPU_MOE_SP_E4M3_LHS: the e4m3-rows MoE op was not prebuilt; "
+                "the routed experts take the bf16 rows"
+            )
+            rows = None
+        row_kw = {} if rows is None else {"hidden_row_scale": rows[1]}
         mkb_row = mkb_layout.ep_row(layer)
         if mkb_row is not None:
             # TPU_MINIMAX_M3_MK_BACKBONE: same operand order as apply_monolithic.
+            # Decode-only path: the routed experts take the bf16 rows.
             w13, w2, s13, s2 = mkb_layout.ep_operands(layer)
             experts_start = layer._experts_start
             mkb_layer = mkb_layout.layer_operand(layer)
@@ -749,14 +813,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 shared_scale=shared_scale,
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
-                tp_dense=(
-                    moe_tp_dense.operands(layer) if moe_tp_dense.active(layer) else None
-                ),
-                native_experts=moe_redundant.native_experts(layer),
+                tp_dense=(moe_tp_dense.operands(layer) if tp_dense else None),
+                native_experts=native,
                 layer=mkb_layer,
             )
         return fused_moe_gmm_shared(
-            hidden_states=x,
+            hidden_states=x if rows is None else rows[0],
             w1=layer.w13_weight,
             w2=layer.w2_weight,
             w1_scale=layer.w13_weight_scale,
@@ -770,10 +832,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             # Same subgraph inputs as apply_monolithic's TP-dense op.
-            tp_dense=(
-                moe_tp_dense.operands(layer) if moe_tp_dense.active(layer) else None
-            ),
-            native_experts=moe_redundant.native_experts(layer),
+            tp_dense=(moe_tp_dense.operands(layer) if tp_dense else None),
+            native_experts=native,
+            **row_kw,
         )
 
 

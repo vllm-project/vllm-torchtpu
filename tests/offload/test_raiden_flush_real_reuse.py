@@ -208,6 +208,7 @@ def _wb_scheduler(drop_covered=True):
     s._block_pool = None  # flush every held request only when asked
     s._wb_blocks = collections.OrderedDict()
     s._wb_owners = {}
+    s._wb_ahead_resident = set()
     dropped = []
     s._wb_drop = lambda rid: (dropped.append(rid), s._wb_unregister(rid))
     s._wb_near_eviction = lambda: []

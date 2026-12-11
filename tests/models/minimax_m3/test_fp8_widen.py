@@ -1,0 +1,183 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: e4m3 linears as a Pallas matmul that
+widens the VMEM-resident weight to bf16 once per call
+(models/minimax_m3/kernels/e4m3_dot.py `widen_matmul`, `widen_norm_matmul`)."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
+
+
+def _interpret(kernel, outs, scratch, *args):
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        kernel,
+        in_specs=[vmem] * len(args),
+        out_specs=vmem,
+        out_shape=outs,
+        scratch_shapes=scratch,
+        interpret=True,
+    )(*args)
+
+
+def _case(rows, k, n, seed):
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal((rows, k)).astype(np.float32) * 3
+    x[:, rng.choice(k, max(1, k // 64), replace=False)] *= 40.0
+    x = jnp.asarray(x, jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((k, n)) * 0.5, jnp.float8_e4m3fn)
+    s = jnp.asarray(2.0 ** rng.integers(-8, -3, n), jnp.bfloat16)
+    g = jnp.asarray(1 + rng.standard_normal(k) * 0.1, jnp.float32)
+    return x, w, s, g
+
+
+def _xla(x, w, s):
+    """`MiniMaxM3Mxfp8LinearMethod.apply`'s bf16 path."""
+    return jnp.dot(x, w.astype(jnp.bfloat16)) * s
+
+
+@pytest.mark.parametrize(
+    "rows,k,n", [(128, 256, 768), (96, 512, 256), (160, 384, 1024)]
+)
+def test_widen_matmul_matches_xla_dot(rows, k, n):
+    x, w, s, _ = _case(rows, k, n, rows)
+    out = jax.ShapeDtypeStruct((rows, n), x.dtype)
+    got = _interpret(e4m3_dot._widen_kernel, out, [], x, w, s)
+    want = _xla(x, w, s)
+    np.testing.assert_array_equal(
+        np.asarray(got.astype(jnp.float32)), np.asarray(want.astype(jnp.float32))
+    )
+
+
+@pytest.mark.parametrize("rows,k,n", [(128, 256, 768), (160, 384, 1024)])
+def test_widen_norm_matmul_matches_norm_then_dot(rows, k, n):
+    """The in-kernel normalization rounds the rows as GemmaRMSNorm's
+    multiplies do (layers/adapter/ir_ops.py), then contracts them."""
+    r, w, s, g = _case(rows, k, n, rows)
+    inv = jax.lax.rsqrt(jnp.mean(jnp.square(r.astype(jnp.float32)), axis=-1) + 1e-6)
+    x = (r.astype(jnp.float32) * inv[:, None] * g).astype(jnp.bfloat16)
+    out = jax.ShapeDtypeStruct((rows, n), r.dtype)
+    scratch = [pltpu.VMEM((rows, k), r.dtype)]
+    got = _interpret(e4m3_dot._widen_norm_kernel, out, scratch, r, inv, g, w, s)
+    want = _xla(x, w, s)
+    np.testing.assert_array_equal(
+        np.asarray(got.astype(jnp.float32)), np.asarray(want.astype(jnp.float32))
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,k,n,fits",
+    [
+        (128, 6144, 1536, True),  # TP8 qkv_proj
+        (384, 6144, 1536, True),
+        (512, 6144, 1536, False),
+        (100, 6144, 1536, False),  # not a whole number of normalization steps
+    ],
+)
+def test_widen_norm_matmul_vmem_fit(rows, k, n, fits):
+    assert e4m3_dot.widen_norm_matmul_applies(rows, k, n) == fits
+
+
+class _Linear(torch.nn.Module):
+    def __init__(self, prefix):
+        super().__init__()
+        self.prefix = prefix
+
+
+@pytest.mark.parametrize(
+    "linears,prefix,want",
+    [
+        ("", "model.layers.3.self_attn.qkv_proj", None),
+        ("qkv_proj@97-512", "model.layers.3.self_attn.qkv_proj", ("97-512", 97, 512)),
+        ("qkv_proj@97", "model.layers.3.self_attn.qkv_proj", ("97-4095", 97, 4095)),
+        ("qkv_proj@97-512", "model.layers.3.self_attn.o_proj", None),
+    ],
+)
+def test_widen_plan(monkeypatch, linears, prefix, want):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS", linears)
+    assert quant._widen_plan(_Linear(prefix)) == want
+
+
+@pytest.mark.parametrize(
+    "plan,rows,want",
+    [("97-512", 128, "kernel"), ("97-512", 600, "xla"), ("97-128;256-512", 192, "xla")],
+)
+def test_widen_planned_dispatch(monkeypatch, plan, rows, want):
+    """The plan picks the kernel per bucket from the static row count; the
+    rest take the XLA dot."""
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    took = []
+    monkeypatch.setattr(
+        e4m3_dot,
+        "widen_matmul",
+        lambda x, w, s: took.append("kernel") or jnp.zeros((rows, w.shape[1]), x.dtype),
+    )
+    # 512 columns: whole 256-column blocks (widen_matmul_applies).
+    x, w, s, _ = _case(rows, 256, 512, 0)
+    quant._widen_planned_matmul(x, w, s, plan)
+    assert took == ([want] if want == "kernel" else [])
+
+
+def test_widen_norm_applies_outside_split_buckets(monkeypatch):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 96)
+    layer = _Linear("model.layers.3.self_attn.qkv_proj")
+    layer.__dict__[quant._WIDEN_ATTR] = ("16-512", 16, 512)
+    assert not quant.widen_norm_applies(layer, 96)
+    assert quant.widen_norm_applies(layer, 128)
+    assert not quant.widen_norm_applies(layer, 1024)
+    assert not quant.widen_norm_applies(_Linear("x.qkv_proj"), 128)
+
+
+def _tpu7x_topology():
+    from jax.experimental import topologies
+
+    try:
+        return topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+
+
+@pytest.mark.parametrize("rows", [128, 384])
+def test_widen_kernels_compile_for_tpu7x(rows):
+    """Mosaic lowers both kernels deviceless for tpu7x at the TP8 qkv_proj
+    shape."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    topo = _tpu7x_topology()
+    mesh = jax.sharding.Mesh(np.array(topo.devices[:1]), ("x",))
+    sh = NamedSharding(mesh, P())
+    k, n = 6144, 1536
+    x = jax.ShapeDtypeStruct((rows, k), jnp.bfloat16, sharding=sh)
+    inv = jax.ShapeDtypeStruct((rows,), jnp.float32, sharding=sh)
+    g = jax.ShapeDtypeStruct((k,), jnp.float32, sharding=sh)
+    w = jax.ShapeDtypeStruct((k, n), jnp.float8_e4m3fn, sharding=sh)
+    s = jax.ShapeDtypeStruct((n,), jnp.bfloat16, sharding=sh)
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        e4m3_dot.widen_matmul.lower(x, w, s).compile()
+        e4m3_dot.widen_norm_matmul.lower(x, inv, g, w, s).compile()

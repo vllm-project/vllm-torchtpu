@@ -163,6 +163,9 @@ _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 _FP4_PREFETCH = 2
 # Page copies a group's start loop issues per iteration (`_kernel`).
 _START_UNROLL = 4
+# Tests: `_pair_loop` calls `on_write` for a pair before its store (a fault
+# the fused DCP call's interpret-mode check must catch).
+_MUTATE_PAIR_WRITE = False
 _LOG2_E = math.log2(math.e)
 _LN_2 = math.log(2.0)
 
@@ -759,7 +762,8 @@ def _kernel(
 
     `on_write` ``(tile, part, parts)``: called after a tile's output and lse
     rows of query-head part `part` of `parts` are stored (the fused DCP
-    call starts the partner's copy of them there).
+    call starts the partner's copy of them there); with `pair`, a pair's two
+    tiles' after their one store (`_pair_loop`).
 
     `rows_prefetched` (with `table_rows`): an SMEM ref of one table word per
     ring slot, where the caller already started a window copy into that
@@ -1013,9 +1017,12 @@ def _kernel(
             signalling semaphore ``sem_at``. Streaming without a page cache,
             every copy of a ring slot signals its one semaphore, so a wait sized
             to ``n`` pages waits for any ``n`` of them."""
-            src = kv_hbm_ref.at[
-                pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)
-            ]
+            if kv_hbm_ref.shape[-1] == row_width:  # one KV head: whole rows
+                src = kv_hbm_ref.at[pl.ds(page, n)]
+            else:
+                src = kv_hbm_ref.at[
+                    pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)
+                ]
             copies = [pltpu.make_async_copy(src, buf_ref.at[at], sem_ref.at[sem_at])]
             if fp4:
                 copies.append(
@@ -1217,7 +1224,7 @@ def _kernel(
         def write(out, lse, part=0, parts=1):
             """Rows of query-head part `part` of `parts` (all heads by default)."""
             _write(out, lse, part, parts)
-            if on_write is not None:
+            if on_write is not None and sink is None:  # `_pair_loop` calls it after its store
                 on_write(msa_attention._meta_tile(meta, groups_per_tile), part, parts)
 
         def _write(out, lse, part=0, parts=1):
@@ -2028,6 +2035,7 @@ def _kernel(
             if table_rows is None
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
+        **({"on_write": on_write} if on_write is not None else {}),
     )
 
 
@@ -2035,7 +2043,7 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None,
+    group_head, o_ref, rows=None, on_write=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -2055,7 +2063,10 @@ def _pair_loop(
     call's start, group ``g + 2``'s when group ``g``'s page copies start
     (after they read their own rows), so every group's rows are in flight
     for a group's start before they are waited on. The page copies are the
-    same: the same pages into the same slots."""
+    same: the same pages into the same slots.
+
+    `on_write` (`_kernel`'s): a pair's two tiles' after their one store;
+    the groups run one by one call it from their own `write`."""
     ring = sem_ref.shape[0]
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
@@ -2165,6 +2176,14 @@ def _pair_loop(
         block_q = o_ref.shape[1] // tiles_per_step
         rows = pl.ds(pl.multiple_of(2 * i * block_q, 2 * block_q), 2 * block_q)
 
+        def written():
+            tile = b * tiles_per_step + 2 * i
+            on_write(tile, 0, 1)
+            on_write(tile + 1, 0, 1)
+
+        if on_write is not None and _MUTATE_PAIR_WRITE:
+            written()
+
         def store():
             o_ref[:, rows, :] = jnp.concatenate(
                 [outs[0].pop(), outs[1].pop()], axis=1
@@ -2187,6 +2206,8 @@ def _pair_loop(
             gb.empty()
             store()
 
+        if on_write is not None and not _MUTATE_PAIR_WRITE:
+            written()  # one of the branches above stored both tiles
         return carry
 
     if tiles_per_step % 2:  # no pairs in a step
@@ -2622,6 +2643,68 @@ def _bitonic_sort_rows(x):
     return x
 
 
+def _bitonic_sort_cols(x):
+    """Each column of ``x [n, m]`` (``n`` a power of two >= 8) sorted
+    ascending by a bitonic network on the sublanes: compare-exchanges at a
+    distance of 8 rows or more pair whole sublane tiles (a min / max per
+    vreg, no data movement), shorter ones rotate the sublanes of each tile.
+    Few of its stages wait on the XLU, unlike `_bitonic_sort_rows`, whose
+    every stage waits on two lane rotations (deviceless tpu7x compile of a
+    [128, 128] int32 sort with both transposes: 503-cycle critical path vs
+    4589 for `_bitonic_sort_rows`)."""
+    n, m = x.shape
+    k = 2
+    while k <= n:
+        j = k // 2
+        while j >= 1:
+            if j >= 8:
+                y = x.reshape(n // (2 * j), 2, j, m)
+                lo, hi = y[:, 0], y[:, 1]
+                block = jax.lax.broadcasted_iota(jnp.int32, lo.shape, 0)
+                asc = ((block * 2 * j) & k) == 0
+                low, high = jnp.minimum(lo, hi), jnp.maximum(lo, hi)
+                x = jnp.stack(
+                    [jnp.where(asc, low, high), jnp.where(asc, high, low)], axis=1
+                ).reshape(n, m)
+            else:
+                y = x.reshape(n // 8, 8, m)
+                row = jax.lax.broadcasted_iota(jnp.int32, y.shape, 0) * 8
+                row += jax.lax.broadcasted_iota(jnp.int32, y.shape, 1)
+                lower = (row & j) == 0
+                partner = jnp.where(
+                    lower, pltpu.roll(y, 8 - j, axis=1), pltpu.roll(y, j, axis=1)
+                )
+                keep_min = lower == ((row & k) == 0)
+                y = jnp.where(
+                    keep_min, jnp.minimum(y, partner), jnp.maximum(y, partner)
+                )
+                x = y.reshape(n, m)
+            j //= 2
+        k *= 2
+    return x
+
+
+def _sorted_unions_t(x):
+    """`msa_attention._sorted_unions` of each row of ``x [R, n]`` (keys,
+    `_NO_PAGE` for none) with the keys on the sublanes: rows padded with
+    `_NO_PAGE` to a power-of-two width and to 128-row multiples, transposed
+    to columns, `_bitonic_sort_cols`, duplicates to `_NO_PAGE`, sorted
+    again, back (a row's union has at most ``n`` keys)."""
+    rows, n = x.shape
+    no_page = msa_attention._NO_PAGE
+    width = max(8, 1 << (n - 1).bit_length())
+    if width > n:
+        x = jnp.concatenate([x, jnp.full((rows, width - n), no_page, x.dtype)], 1)
+    lanes = _round_up(rows, 128)
+    if lanes > rows:
+        x = jnp.concatenate([x, jnp.full((lanes - rows, width), no_page, x.dtype)], 0)
+    x = _bitonic_sort_cols(jnp.transpose(x))  # [width, lanes]
+    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    dup = (row > 0) & (x == pltpu.roll(x, 1, axis=0))
+    x = _bitonic_sort_cols(jnp.where(dup, no_page, x))
+    return jnp.transpose(x)[:rows, :n]
+
+
 def _dense_union_row(x):
     """`msa_attention._dense_unions` of one tile ``x [1, n]`` (`_NO_PAGE`
     for none) on the VPU: [n, n] compares of the keys on lanes against the
@@ -2680,10 +2763,17 @@ def _dense_union_row_sub(x):
     )
 
 
-# Calls of at most this many tiles build unions by `_dense_union_row`, more
-# by `_bitonic_sort_rows` (bench j-2ab6fa8c / j-10aec1e9: dense -2..-4 us at
-# 1-6 8-token tiles, +3..+5 at 12-16; bitonic ~ XLA at 6-24 tiles).
+# With `union_sub` ("wu"), work lists of at most this many tiles build their
+# unions by `_dense_union_row_sub` (as before the sublane sort); all others by
+# `_sorted_unions_t`.
 _DENSE_UNION_MAX_TILES = 6
+
+
+# Unfused decode calls of at most this many tiles build their work list by
+# `_packed_work_kernel`, more by XLA (bench j-2ab6fa8c / j-10aec1e9, when the
+# kernel's unions were [n, n] compares up to 6 tiles and lane bitonic sorts
+# past them: -2..-4 us at 1-6 8-token tiles, +3..+5 at 12-16).
+_WORK_KERNEL_DECODE_MAX_TILES = 6
 
 
 def _work_list_kernel(
@@ -2693,12 +2783,12 @@ def _work_list_kernel(
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
 
-    The unions are `msa_attention._sorted_unions` with both sorts as
-    `_bitonic_sort_rows` over every tile at once: the same ascending
-    distinct pages. The group words follow `msa_attention._work_list` from
-    the tiles' page counts by [tiles, groups] compares. One kernel replaces
-    the work list's ~12 small XLA fusions (~4 us per layer in the c16 decode
-    bench, each a fixed launch cost on a few vregs) and its two sorts."""
+    The unions are `msa_attention._sorted_unions` by `_sorted_unions_t`
+    over every tile at once: the same ascending distinct pages. The group
+    words follow `msa_attention._work_list` from the tiles' page counts by
+    [tiles, groups] compares. One kernel replaces the work list's ~12 small
+    XLA fusions (~4 us per layer in the c16 decode bench, each a fixed
+    launch cost on a few vregs) and its two sorts."""
     num_tiles, n = rows_ref.shape
     no_page = msa_attention._NO_PAGE
     groups_per_tile = msa_attention._groups_per_tile(
@@ -2708,25 +2798,20 @@ def _work_list_kernel(
     i32 = jnp.int32
     tiles_p = _round_up(num_tiles, 8)
     o_ref[...] = jnp.full(o_ref.shape, -1, i32)
-    if num_tiles <= _DENSE_UNION_MAX_TILES:
+    if union_sub and num_tiles <= _DENSE_UNION_MAX_TILES:
         row_sub = jax.lax.broadcasted_iota(i32, (tiles_p, n), 0)
         union = jnp.full((tiles_p, n), no_page, i32)
         for t in range(num_tiles):
             x = rows_ref[t : t + 1, :]
-            dense = _dense_union_row_sub if union_sub else _dense_union_row
+            dense = _dense_union_row_sub
             union = jnp.where(
                 row_sub == t, dense(jnp.where(x < 0, no_page, x)), union
             )
     else:
         x = rows_ref[...]
         if tiles_p > num_tiles:
-            x = jnp.concatenate(
-                [x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0
-            )
-        x = _bitonic_sort_rows(jnp.where(x < 0, no_page, x))
-        lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
-        dup = (lane > 0) & (x == pltpu.roll(x, 1, axis=1))
-        union = _bitonic_sort_rows(jnp.where(dup, no_page, x))
+            x = jnp.concatenate([x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0)
+        union = _sorted_unions_t(jnp.where(x < 0, no_page, x))
     pages_col = jnp.sum((union != no_page).astype(i32), axis=1, keepdims=True)
     union = jnp.where(union == no_page, -1, union)
     for t in range(num_tiles):
@@ -3577,7 +3662,7 @@ def _chunked_call(
         )
     elif (
         decode
-        and num_tiles <= _DENSE_UNION_MAX_TILES
+        and num_tiles <= _WORK_KERNEL_DECODE_MAX_TILES
         and _env_flag(WORK_LIST_KERNEL_ENV)
     ):
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")

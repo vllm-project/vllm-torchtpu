@@ -23,6 +23,7 @@ MLP linears stay e4m3 too). The experts reuse the TPU NVFP4 MoE path
 after renaming the compressed-tensors tensors to ModelOpt's.
 """
 
+import dataclasses
 import math
 from typing import Any
 
@@ -62,7 +63,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import norm_hoist, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -120,6 +121,237 @@ _split_e4m3_vmem.register_fake(
         (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
     )
 )
+
+
+def _linear_ranges(spec: str) -> list[tuple[str, int, int]]:
+    """(module-name suffix, min rows, max rows) per entry of a
+    ``name[@lo-hi],...`` list (an open end of ``lo-hi`` is unbounded; ";"
+    also separates entries, for comma-separated env lists)."""
+    out = []
+    for entry in spec.replace(";", ",").split(","):
+        name, _, rows = entry.strip().partition("@")
+        if not name:
+            continue
+        lo, _, hi = rows.partition("-")
+        out.append((name, int(lo) if lo else 0, int(hi) if hi else 1 << 30))
+    return out
+
+
+def _kernel_plan(layer: torch.nn.Module) -> str:
+    """The row ranges in which TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS gives this
+    linear the VMEM-weight split dot, as ``lo-hi;...`` ("" for none). Rows
+    are matched inside the op, where each token bucket's row count is static:
+    comparing the traced row count against several ranges here would
+    specialize the dynamic token dimension."""
+    prefix = getattr(layer, "prefix", "")
+    plan = [
+        f"{lo}-{hi}"
+        for name, lo, hi in _linear_ranges(envs.TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS)
+        if prefix.endswith(name)
+    ]
+    if plan and envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM and prefix.endswith("qkv_proj"):
+        # A planned qkv_proj keeps the QKV flag's VMEM dot in its other buckets.
+        plan.append(f"0-{1 << 30}")
+    return ";".join(plan)
+
+
+def _planned_split_matmul(
+    x: jax.Array, w: jax.Array, w_scale: jax.Array, plan: str, bf16: bool
+) -> jax.Array:
+    """`split_e4m3_matmul` through the VMEM-weight split dot when a row range
+    of `plan` (`_kernel_plan`) holds this bucket and the call fits its VMEM
+    limit, else the XLA split (`bf16`: TPU_MINIMAX_M3_FP8_SPLIT_BF16). Same
+    e4m3 terms either way."""
+    k, n = w.shape
+    rows = math.prod(x.shape[:-1])
+    for span in plan.split(";"):
+        lo, _, hi = span.partition("-")
+        if (
+            int(lo) <= rows <= int(hi)
+            and e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
+        ):
+            return split_e4m3_dot_matmul(x, w, w_scale, e4m3_dot.split_dot)
+    return split_e4m3_matmul(x, w, w_scale, bf16=bf16)
+
+
+# One op per distinct plan, built when the weights load: torch_tpu cannot
+# create a jax_op inside a traced forward.
+_PLANNED_OPS: dict[str, Any] = {}
+# Module attribute (set outside parameters) holding a linear's kernel plan.
+_PLAN_ATTR = "_minimax_m3_split_plan"
+
+
+def _planned_op(plan: str):
+    if plan not in _PLANNED_OPS:
+        bf16 = envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16
+
+        def matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+            return _planned_split_matmul(x, w, w_scale, plan, bf16)
+
+        op = pallas.jax_op(
+            f"pallas::minimax_m3_split_e4m3_planned_{len(_PLANNED_OPS)}", matmul
+        )
+        op.register_fake(
+            lambda x, w, s: torch.empty(
+                (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
+            )
+        )
+        _PLANNED_OPS[plan] = op
+    return _PLANNED_OPS[plan]
+
+
+# Module attribute (set outside parameters) holding a linear's widening plan:
+# (row ranges as ``lo-hi;...``, smallest lo, largest hi).
+_WIDEN_ATTR = "_minimax_m3_widen_plan"
+# One op per distinct widening plan (and its deferred-norm form), built when
+# the weights load.
+_WIDEN_OPS: dict[str, Any] = {}
+_WIDEN_NORM_OPS: dict[str, Any] = {}
+
+
+def _widen_plan(layer: torch.nn.Module) -> tuple[str, int, int] | None:
+    """The row ranges in which TPU_MINIMAX_M3_FP8_WIDEN_LINEARS gives this
+    linear the VMEM-widening matmul, with their hull, capped below the
+    buckets that materialize a bf16 weight copy (`_UPCAST_MIN_ROWS`). Rows
+    are matched inside the op (`_widen_planned_matmul`), as in
+    `_kernel_plan`; `apply` compares the traced row count with the hull."""
+    prefix = getattr(layer, "prefix", "")
+    spans = [
+        (lo, min(hi, _UPCAST_MIN_ROWS - 1))
+        for name, lo, hi in _linear_ranges(envs.TPU_MINIMAX_M3_FP8_WIDEN_LINEARS)
+        if prefix.endswith(name)
+    ]
+    if not spans:
+        return None
+    plan = ";".join(f"{lo}-{hi}" for lo, hi in spans)
+    return plan, min(lo for lo, _ in spans), max(hi for _, hi in spans)
+
+
+def _widen_planned_matmul(
+    x: jax.Array, w: jax.Array, w_scale: jax.Array, plan: str
+) -> jax.Array:
+    """``apply``'s bf16 path, ``x @ bf16(w) * w_scale``, through
+    `e4m3_dot.widen_matmul` when a row range of `plan` holds this bucket and
+    the call fits its VMEM limit. Same bits either way."""
+    k, n = w.shape
+    rows = math.prod(x.shape[:-1])
+    w_scale = w_scale.astype(x.dtype)
+    for span in plan.split(";"):
+        lo, _, hi = span.partition("-")
+        if int(lo) <= rows <= int(hi) and e4m3_dot.widen_matmul_applies(rows, k, n):
+            out = e4m3_dot.widen_matmul(x.reshape(rows, k), w, w_scale)
+            return out.reshape(*x.shape[:-1], n)
+    return jnp.dot(x, w.astype(x.dtype)) * w_scale
+
+
+def _widen_op(plan: str):
+    if plan not in _WIDEN_OPS:
+
+        def matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+            return _widen_planned_matmul(x, w, w_scale, plan)
+
+        op = pallas.jax_op(f"pallas::minimax_m3_widen_e4m3_{len(_WIDEN_OPS)}", matmul)
+        op.register_fake(
+            lambda x, w, s: torch.empty(
+                (*x.shape[:-1], w.shape[-1]), dtype=x.dtype, device=x.device
+            )
+        )
+        _WIDEN_OPS[plan] = op
+    return _WIDEN_OPS[plan]
+
+
+@dataclasses.dataclass
+class NormedRows:
+    """Rows a GemmaRMSNorm normalizes, left to the consuming linear's kernel
+    (`add_norm_deferred`): the residual-stream ``rows`` [T, K], each row's
+    ``inv_rms`` [T] (f32) and the norm's f32 ``weight`` (``1 + w``) [K]."""
+
+    rows: torch.Tensor
+    inv_rms: torch.Tensor
+    weight: torch.Tensor
+
+
+def add_norm_deferred(
+    x: torch.Tensor, residual: torch.Tensor, norm: torch.nn.Module
+) -> tuple[NormedRows, torch.Tensor]:
+    """``norm(x, residual)`` (the `tpu` IR provider's fused_add_rms_norm,
+    layers/adapter/ir_ops.py) up to its final multiplies, which the
+    consuming linear applies in its kernel (`widen_norm_applies`): the new
+    residual is the rounded sum, its FP32 mean square gives the rows'
+    inverse RMS."""
+    residual = (x.to(torch.float32) + residual.to(torch.float32)).to(x.dtype)
+    r = residual.to(torch.float32)
+    inv_rms = torch.rsqrt(r.pow(2).mean(dim=-1) + norm.variance_epsilon)
+    return NormedRows(residual, inv_rms, norm_hoist.gemma_weight(norm)), residual
+
+
+def widen_norm_applies(layer: torch.nn.Module, rows: int) -> bool:
+    """Whether ``layer`` (a qkv_proj) takes `NormedRows` at this bucket: an
+    e4m3 linear whose TPU_MINIMAX_M3_FP8_WIDEN_LINEARS plan holds the bucket,
+    outside the buckets `apply` gives another path (split, W8A8, fp8 cast)."""
+    widen = layer.__dict__.get(_WIDEN_ATTR)
+    return (
+        widen is not None
+        and not (
+            max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
+            <= rows
+            <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
+        )
+        and not (
+            max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
+            <= rows
+            <= envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS
+        )
+        and widen[1] <= rows <= widen[2]
+        and not _fp8_cast_applies(layer, rows)
+    )
+
+
+def _widen_norm_planned_matmul(
+    r: jax.Array,
+    inv_rms: jax.Array,
+    weight: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+    plan: str,
+) -> jax.Array:
+    """`_widen_planned_matmul` of `NormedRows`, normalized in
+    `e4m3_dot.widen_norm_matmul` where it fits, else first in XLA."""
+    k, n = w.shape
+    rows = r.shape[0]
+    w_scale = w_scale.astype(r.dtype)
+    for span in plan.split(";"):
+        lo, _, hi = span.partition("-")
+        fits = e4m3_dot.widen_norm_matmul_applies(rows, k, n)
+        if int(lo) <= rows <= int(hi) and fits:
+            return e4m3_dot.widen_norm_matmul(r, inv_rms, weight, w, w_scale)
+    x = (r.astype(jnp.float32) * inv_rms[:, None] * weight).astype(r.dtype)
+    return _widen_planned_matmul(x, w, w_scale, plan)
+
+
+def _widen_norm_op(plan: str):
+    if plan not in _WIDEN_NORM_OPS:
+
+        def matmul(
+            r: jax.Array,
+            inv_rms: jax.Array,
+            weight: jax.Array,
+            w: jax.Array,
+            w_scale: jax.Array,
+        ) -> jax.Array:
+            return _widen_norm_planned_matmul(r, inv_rms, weight, w, w_scale, plan)
+
+        op = pallas.jax_op(
+            f"pallas::minimax_m3_widen_norm_e4m3_{len(_WIDEN_NORM_OPS)}", matmul
+        )
+        op.register_fake(
+            lambda r, inv, g, w, s: torch.empty(
+                (r.shape[0], w.shape[-1]), dtype=r.dtype, device=r.device
+            )
+        )
+        _WIDEN_NORM_OPS[plan] = op
+    return _WIDEN_NORM_OPS[plan]
+
 
 
 def _vmem_dot_applies(layer: torch.nn.Module, w8: torch.Tensor, rows: int) -> bool:
@@ -355,6 +587,17 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         if getattr(layer, sp_o_proj.PREPARE_ATTR, False):
             # Only o_proj modules marked by TPU_MINIMAX_M3_SP_A2A_OPROJ.
             sp_o_proj.prepare(layer)
+        plan = _kernel_plan(layer)
+        if plan:
+            _planned_op(plan)
+            layer.__dict__[_PLAN_ATTR] = plan
+            logger.info_once("MiniMax M3 split-e4m3 kernel plan %s", plan)
+        widen = _widen_plan(layer)
+        if widen:
+            _widen_op(widen[0])
+            _widen_norm_op(widen[0])
+            layer.__dict__[_WIDEN_ATTR] = widen
+            logger.info_once("MiniMax M3 e4m3 widening matmul plan %s", widen[0])
         logger.info_once(
             "MXFP8 linears run on e4m3 weights with per-channel power-of-two scales."
         )
@@ -424,6 +667,9 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
             and x.dtype == torch.bfloat16
         ):
+            plan = layer.__dict__.get(_PLAN_ATTR) if w8.dim() == 2 else None
+            if plan:
+                return _PLANNED_OPS[plan](x, w8, layer.weight_scale)
             if _vmem_dot_applies(layer, w8, rows):
                 return _split_e4m3_vmem(x, w8, layer.weight_scale)
             if envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16:
@@ -438,12 +684,23 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
                 # producer (the op boundary kept it a separate pass).
                 x = x.clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
             return _fp8_cast_linear(x, w8, layer.weight_scale)
+        widen = layer.__dict__.get(_WIDEN_ATTR) if w8.dim() == 2 else None
+        if widen and widen[1] <= rows <= widen[2] and x.dtype == torch.bfloat16:
+            return _WIDEN_OPS[widen[0]](x, w8, layer.weight_scale)
         if rows >= _UPCAST_MIN_ROWS and x.dtype == torch.bfloat16:
             weight = _materialized_bf16(w8)
         else:
             weight = w8.to(x.dtype)
         # The scale is a power of two, so this rounds once, like x @ bf16(W).
         return torch.matmul(x, weight) * layer.weight_scale
+
+    def apply_normed_rows(self, layer: torch.nn.Module, x: NormedRows) -> torch.Tensor:
+        """``apply`` of the rows `x` normalizes to, in the widening kernel
+        (only where `widen_norm_applies`)."""
+        plan = layer.__dict__[_WIDEN_ATTR][0]
+        w8 = sp_o_proj.local_weight(layer)
+        op = _WIDEN_NORM_OPS[plan]
+        return op(x.rows, x.inv_rms, x.weight, w8, layer.weight_scale)
 
     def apply_e4m3_rows(
         self, layer: torch.nn.Module, q: torch.Tensor, row_scale: torch.Tensor

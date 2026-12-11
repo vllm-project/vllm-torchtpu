@@ -1141,13 +1141,14 @@ def _get_msa_dcp_fp4_op(
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
         dcp_rank: jax.Array,
-        q: jax.Array,
+        q: jax.Array | None,
         return_scores: bool = False,
     ):
         # This rank's queries are rotated here, a 1 / DCP share of the
         # group's heads: inside a JAX op the rotation leaves the rope
         # fusions that produce q alone (a torch matmul on q re-laid them
-        # out, +0.3 ms per layer at 8K tokens, j-c5c4bdfc).
+        # out, +0.3 ms per layer at 8K tokens, j-c5c4bdfc). `q` None: the
+        # qk norm + rope kernel rotated them (`takes_rotated_q`).
         kv_cache, index_cache, scale_cache, packed = (
             msa_dcp.msa_write_and_candidates_dcp(
                 k,
@@ -1170,12 +1171,35 @@ def _get_msa_dcp_fp4_op(
                 decode_rows=decode_rows,
             )
         )
+        if q is None:
+            return kv_cache, index_cache, msa_fp4.pages_of(scale_cache), packed
         return (
             kv_cache,
             index_cache,
             msa_fp4.pages_of(scale_cache),
             packed,
             msa_fp4.rotate_queries(q),
+        )
+
+    def _score_rot_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        # `_score_jax` of a step whose q came out of the qk norm + rope
+        # kernel rotated: no q in or out.
+        return _score_body(
+            k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, dcp_rank, None,
         )
 
     def _score_jax(
@@ -1580,6 +1604,55 @@ def _get_msa_dcp_fp4_op(
             min(fused_max, msa_dcp_fused.MAX_TOKENS),
         )
 
+    # TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q: steps of at least `qrot_min`
+    # tokens get q rotated by the qk norm + rope kernel (the caller asks
+    # `op.takes_rotated_q`) and score with `score_rot_op`, which skips
+    # `msa_fp4.rotate_queries`. Every other consumer of this op's q (the
+    # reuse write op, the split scoring op, the early query gather of
+    # `attend_rot_op`) takes it unrotated, so the flag is off with index
+    # reuse or the early gather, and starts past the decode-sized windows of
+    # the split scoring and of the fused call ("cs"). Steps that get here
+    # all take the scoring op; its rotated q is the only q the attention ops
+    # after it read, so the outputs are the same bits.
+    qrot_min = 0
+    score_rot_op = None
+    qrot_req = envs.TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q
+    if qrot_req > 0:
+        why = (
+            "needs one KV head per DCP group" if kv_heads != 1
+            else "off with MSA index reuse" if reuse
+            else f"off with {msa_dcp_heads.EARLY_Q_GATHER_ENV}"
+            if attend_rot_op is not None
+            else ""
+        )  # fmt: skip
+        if why:
+            logger.info_once("TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q %s.", why)
+        else:
+            qrot_min = max(qrot_req, split_max + 1, msa_dcp_fused.MAX_TOKENS + 1)
+            score_rot_op = pallas.jax_op(
+                f"pallas::minimax_m3_msa_dcp_fp4_score_rot_{suffix}",
+                _score_rot_jax,
+                donate_argnums=(
+                    _SHARD_KV_CACHE_ARG,
+                    _SHARD_INDEX_CACHE_ARG,
+                    _DCP_SCALE_CACHE_ARG,
+                ),
+            )
+            score_rot_op.register_fake(
+                lambda *args: _score_fake(*args, args[-1])[:4]
+            )
+            logger.info_once(
+                "MiniMax M3 DCP: steps of >= %d tokens rotate q in the qk norm "
+                "+ rope kernel (TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q=%d)",
+                qrot_min,
+                qrot_req,
+            )
+
+    def takes_rotated_q(num_tokens: int) -> bool:
+        """Whether a step of `num_tokens` rows hands this op q rotated
+        (`msa_fp4.rotate_queries`) by the qk norm + rope kernel."""
+        return bool(qrot_min) and num_tokens >= qrot_min
+
     def _fused_reuse(unfused, fused, num_tokens):
         """The fused reuse op for a step of `num_tokens` rows when eligible."""
         if fused is not None and msa_dcp_fused.eligible(
@@ -1607,6 +1680,8 @@ def _get_msa_dcp_fp4_op(
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
+        q_rotated = takes_rotated_q(k.shape[0])
+        scored_rotated = False
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
             # SPLIT_MIN..SPLIT_MAX rows take it. The warmup's shape-variant
@@ -1897,19 +1972,46 @@ def _get_msa_dcp_fp4_op(
                 )
                 if cs_step:
                     score = score_cs_op
-            new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
-                *score_in,
-                index_k,
-                kv_cache,
-                index_cache,
-                scale_cache,
-                metadata.seq_lens,
-                metadata.block_tables,
-                metadata.query_start_loc,
-                metadata.request_distribution,
-                dcp_rank,
-                q.contiguous(),
-            )
+            if q_rotated:
+                if score is not score_op:
+                    raise RuntimeError(
+                        f"a {k.shape[0]}-token step with q rotated by the qk "
+                        "norm + rope kernel must take the plain scoring op"
+                    )
+                # First use of q where the scoring op's call has it, so the
+                # compiled region keeps its input order (shape variants).
+                q = q.contiguous()
+                new_kv_cache, new_index_cache, new_scale_cache, candidates = (
+                    score_rot_op(
+                        *score_in,
+                        index_k,
+                        kv_cache,
+                        index_cache,
+                        scale_cache,
+                        metadata.seq_lens,
+                        metadata.block_tables,
+                        metadata.query_start_loc,
+                        metadata.request_distribution,
+                        dcp_rank,
+                    )
+                )
+                scored_rotated = True
+            else:
+                new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
+                    *score_in,
+                    index_k,
+                    kv_cache,
+                    index_cache,
+                    scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    metadata.request_distribution,
+                    dcp_rank,
+                    q.contiguous(),
+                )
+        if q_rotated and not scored_rotated:
+            raise RuntimeError("q rotated by the qk norm + rope kernel left the scoring op")
         if index_reuse is not None and not shared and kv_heads > 1:
             index_reuse["candidates"] = candidates
         kv_cache.copy_(new_kv_cache)
@@ -2019,6 +2121,7 @@ def _get_msa_dcp_fp4_op(
         return merge_head_partials(out, lse, group, hadamard)
 
     op.index_reuse = reuse
+    op.takes_rotated_q = takes_rotated_q
     return op
 
 

@@ -25,6 +25,12 @@ and rope for the consumers of q: as XLA fusions they emitted q tokens-minor
 and every consumer paid a relayout copy (the DCP query all-gather, ~49 us
 per layer at 8K tokens on the c4 twin, j-db4e365d). With ``q_head_major``
 q comes out ``[nq, T, D]``, the layout the DCP attention reads.
+
+With ``rotate_q`` q comes out rotated, ``(q @ H) / D`` for the Sylvester
+Hadamard matrix ``H`` (`msa_fp4.rotate_queries` of the unrotated q, bit for
+bit: the same bf16 operands and one bf16 MXU pass accumulated in f32, the
+same exact power-of-two scale and one rounding to bf16), so a 4-bit cache's
+attention skips its separate rotation pass over q.
 """
 
 import functools
@@ -34,6 +40,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
 DEFAULT_BLOCK_TOKENS = 256
 
@@ -60,19 +68,19 @@ def _kernel(
     weight_ref,
     partner_ref,
     factors_ref,
-    q_ref,
-    k_ref,
-    v_ref,
-    iq_ref,
-    ik_ref,
-    *,
+    *refs,
     num_heads,
     num_kv_heads,
     head_dim,
     rotary_dim,
     eps,
     q_head_major,
+    rotate_q,
 ):
+    if rotate_q:
+        hadamard_ref, q_ref, k_ref, v_ref, iq_ref, ik_ref = refs
+    else:
+        q_ref, k_ref, v_ref, iq_ref, ik_ref = refs
     dtype = qkv_ref.dtype
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
     cos_sin = cos_sin_ref[...].astype(jnp.bfloat16)
@@ -89,12 +97,21 @@ def _kernel(
         n = n.astype(jnp.float32)
         return jnp.where(lane < rotary_dim, n * cos + partner * sin, n).astype(dtype)
 
+    def query(h):
+        q = norm_rope(h, h)
+        if rotate_q:
+            # `msa_fp4.rotate_queries`: `_hadamard_dot` (bf16 x +-1 bf16, f32
+            # accumulation), times the power-of-two 1 / D, one cast.
+            y = dot(q, hadamard_ref[...])
+            q = (y * (1.0 / head_dim)).astype(dtype)
+        return q
+
     nq, nkv, d = num_heads, num_kv_heads, head_dim
     for h in range(nq):
         if q_head_major:
-            q_ref[h] = norm_rope(h, h)
+            q_ref[h] = query(h)
         else:
-            q_ref[:, h * d : (h + 1) * d] = norm_rope(h, h)
+            q_ref[:, h * d : (h + 1) * d] = query(h)
     for h in range(nkv):
         k_ref[:, h * d : (h + 1) * d] = norm_rope(nq + h, nq + h)
         v_ref[:, h * d : (h + 1) * d] = qkv_ref[
@@ -112,6 +129,7 @@ def _kernel(
         "head_dim",
         "eps",
         "q_head_major",
+        "rotate_q",
         "block_tokens",
         "interpret",
     ),
@@ -126,6 +144,7 @@ def qk_norm_rope(
     head_dim: int,
     eps: float,
     q_head_major: bool = False,
+    rotate_q: bool = False,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -135,7 +154,8 @@ def qk_norm_rope(
     cache rows of its position, in the activation dtype); ``weight [nq + 2 *
     nkv + 1, D]`` f32 the ``1 + w`` rows of the q, k, index_q and index_k
     heads. q is ``[nq, T, D]`` with `q_head_major`, else ``[T, nq * D]``;
-    k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``.
+    k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``. With `rotate_q`
+    q holds `msa_fp4.rotate_queries` of those values (same layout).
     """
     num_tokens = qkv.shape[0]
     nq, nkv, d = num_heads, num_kv_heads, head_dim
@@ -160,6 +180,22 @@ def qk_norm_rope(
         q_spec = pl.BlockSpec((block_t, nq * d), rows)
         q_shape = jax.ShapeDtypeStruct((num_tokens, nq * d), qkv.dtype)
     kv_spec = pl.BlockSpec((block_t, nkv * d), rows)
+    in_specs = [
+        pl.BlockSpec((block_t, qkv.shape[1]), rows),
+        pl.BlockSpec((block_t, rotary_dim), rows),
+        pl.BlockSpec(weight.shape, lambda i: (0, 0)),
+        pl.BlockSpec((d, d), lambda i: (0, 0)),
+        pl.BlockSpec((2, rotary_dim, d), lambda i: (0, 0, 0)),
+    ]
+    operands = [
+        qkv,
+        cos_sin,
+        weight.astype(jnp.float32),
+        *(jnp.asarray(m, jnp.bfloat16) for m in _rope_matrices(d, rotary_dim)),
+    ]
+    if rotate_q:
+        in_specs.append(pl.BlockSpec((d, d), lambda i: (0, 0)))
+        operands.append(jnp.asarray(msa_fp4.hadamard(d), jnp.bfloat16))
     return pl.pallas_call(
         functools.partial(
             _kernel,
@@ -169,15 +205,10 @@ def qk_norm_rope(
             rotary_dim=rotary_dim,
             eps=eps,
             q_head_major=q_head_major,
+            rotate_q=rotate_q,
         ),
         grid=(pl.cdiv(num_tokens, block_t),),
-        in_specs=[
-            pl.BlockSpec((block_t, qkv.shape[1]), rows),
-            pl.BlockSpec((block_t, rotary_dim), rows),
-            pl.BlockSpec(weight.shape, lambda i: (0, 0)),
-            pl.BlockSpec((d, d), lambda i: (0, 0)),
-            pl.BlockSpec((2, rotary_dim, d), lambda i: (0, 0, 0)),
-        ],
+        in_specs=in_specs,
         out_specs=[
             q_spec,
             kv_spec,
@@ -195,9 +226,4 @@ def qk_norm_rope(
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
         name="minimax_m3_qk_norm_rope",
-    )(
-        qkv,
-        cos_sin,
-        weight.astype(jnp.float32),
-        *(jnp.asarray(m, jnp.bfloat16) for m in _rope_matrices(d, rotary_dim)),
-    )
+    )(*operands)

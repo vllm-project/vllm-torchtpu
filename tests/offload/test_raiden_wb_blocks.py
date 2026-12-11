@@ -42,7 +42,9 @@ def _scheduler(window_blocks=2, num_blocks=16):
     s = _bare_scheduler([_group(0)])
     s.config.blocks_per_chunk = 1
     s.config.offload_prompt_only = True
-    s._write_back = WriteBackPolicy(window_blocks=window_blocks, granularity="block")
+    s._write_back = WriteBackPolicy(
+        window_blocks=window_blocks, granularity="block", store_ahead_factor=1
+    )
     s._contiguous_alloc_scan_factor = 1  # leave the pool's order alone
     s._flush_real_reuse = False
     s._wb_drop_covered = False
@@ -50,6 +52,7 @@ def _scheduler(window_blocks=2, num_blocks=16):
     s._fence_pending = {}
     s._wb_blocks = collections.OrderedDict()
     s._wb_owners = {}
+    s._wb_ahead_resident = set()
     s._maybe_log_write_back = lambda: None
     s.manager = MagicMock()
     pool = BlockPool(num_gpu_blocks=num_blocks, enable_caching=True, hash_block_size=16)
@@ -175,7 +178,10 @@ def test_late_store_policy_needs_block_granularity():
 def _late_scheduler(window_blocks=1):
     s, pool = _scheduler(window_blocks=window_blocks)
     s._write_back = WriteBackPolicy(
-        window_blocks=window_blocks, granularity="block", late_store=True
+        window_blocks=window_blocks,
+        granularity="block",
+        late_store=True,
+        store_ahead_factor=1,
     )
     # attach again: late_store installs the fresh-block watch
     s.attach_block_pool(pool)
@@ -447,6 +453,7 @@ def _host_load_holder(s, hold_all):
         window_blocks=s._write_back.window_blocks,
         granularity="block",
         hold_all_chunks=hold_all,
+        store_ahead_factor=1,
     )
     keys, gs = _held_unregistered(s, "r", [11, 12, 13, 14], next_stored=3)
     assert s._wb_register("r")
@@ -506,3 +513,184 @@ def test_hold_all_partial_store_offers_chunks_below_next_stored():
         s._wb_build_partial(out)
     assert seen == [[keys[0]]]
     assert gs.next_stored_chunk_idx == 3  # restored
+
+
+def test_window_rescanned_only_after_a_block_leaves_the_queue():
+    s, pool = _scheduler(window_blocks=2)
+    keys, _ = _held(s, "r", [1, 2, 3, 4])
+    _step(s)
+    assert s.wb_counters["window_scans"] == 1
+    # Nothing left the queue: the window still holds only stored blocks.
+    _step(s)
+    assert s.wb_counters["window_scans"] == 1
+    assert s._wb_allowed == {}
+    # An allocation moves blocks 3 and 4 to the head.
+    assert [b.block_id for b in pool.get_new_blocks(2)] == [1, 2]
+    _step(s)
+    assert s.wb_counters["window_scans"] == 2
+    assert s._wb_allowed == {"r": {keys[2], keys[3]}}
+
+
+def test_prefix_hit_on_a_free_block_marks_the_window_stale():
+    s, pool = _scheduler(window_blocks=2)
+    _held(s, "r", [5, 6])
+    _step(s)
+    pool.touch([pool.blocks[5]])  # a prefix hit takes block 5 off the queue
+    _step(s)
+    assert s.wb_counters["window_scans"] == 2
+
+
+def test_new_holder_marks_the_window_stale():
+    s, pool = _scheduler(window_blocks=2)
+    _step(s)
+    keys, _ = _held(s, "r", [1, 9])
+    _step(s)
+    assert s.wb_counters["window_scans"] == 2
+    assert s._wb_allowed == {"r": {keys[0]}}
+
+
+def test_held_block_freed_without_a_new_holder_marks_the_window_stale():
+    s, pool = _scheduler(window_blocks=4, num_blocks=8)
+    blocks = pool.get_new_blocks(7)  # the free queue is empty
+    shared = blocks[0]
+    shared.set_block_hash(b"h", 16)
+    pool.touch([shared])  # a second request holds it too
+    _held(s, "a", [shared.block_id])  # the first one finished and holds it
+    pool.free_blocks([shared])
+    _step(s)
+    assert s._wb_allowed == {}  # still referenced: not in the queue
+    # The second request lets go (a preemption: no new holder): the block
+    # joins the short queue, inside the window.
+    pool.free_blocks([shared])
+    _step(s)
+    assert s._wb_allowed == {"a": {"a-k0"}}
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_window_matches_a_full_walk_on_every_step(segmented):
+    """Random allocations, prefix hits (of free and of running blocks), frees
+    with and without a new holder: each step's window equals a full walk of
+    the first ``window_blocks`` free blocks, on vLLM's free queue and on the
+    reuse-aware segmented one."""
+    import random
+
+    from vllm_torchtpu.core.reuse_aware_eviction import SegmentedFreeBlockQueue
+
+    def full_walk(s, pool):
+        picked = {}
+        queue = pool.free_block_queue
+        block = queue.fake_free_list_head.next_free_block
+        for _ in range(s._write_back.window_blocks):
+            if block is queue.fake_free_list_tail:
+                break
+            for req_id in s._wb_owners.get(block.block_id, ()):
+                picked.setdefault(req_id, set()).add(block.block_id)
+            block = block.next_free_block
+        return picked
+
+    rng = random.Random(0)
+    s, pool = _scheduler(window_blocks=6, num_blocks=48)
+    if segmented:
+        queue = SegmentedFreeBlockQueue.adopt(
+            pool.free_block_queue, len(pool.blocks), 2, 0.3
+        )
+        pool.free_block_queue = queue
+        watched_touch = pool.touch
+
+        def touch(blocks):
+            for b in blocks:
+                queue.hits[b.block_id] += 1
+            watched_touch(blocks)
+
+        pool.touch = touch
+    running: list[list] = []
+    for step in range(600):
+        op = rng.random()
+        free = pool.get_num_free_blocks()
+        if op < 0.35 and free > 4:
+            blocks = pool.get_new_blocks(rng.randint(1, min(8, free - 1)))
+            for b in blocks:
+                if rng.random() < 0.8:
+                    b.set_block_hash(f"h{step}-{b.block_id}".encode(), 16)
+            running.append(blocks)
+        elif op < 0.5:
+            hashed = [b for b in pool.blocks[1:] if b.block_hash]
+            if hashed:
+                hit = rng.sample(hashed, min(len(hashed), rng.randint(1, 3)))
+                pool.touch(hit)
+                running.append(hit)
+        elif running:
+            blocks = running.pop(rng.randrange(len(running)))
+            pool.free_blocks(blocks)
+            keyed = [b.block_id for b in blocks if b.block_hash]
+            if keyed and rng.random() < 0.7:  # else a preemption: no holder
+                _held(s, f"r{step}", keyed)
+        expected = full_walk(s, pool)
+        assert s._wb_window_blocks()[0] == expected, step
+        s._wb_forget_blocks(set().union(*expected.values()) if expected else set())
+    assert 0 < s.wb_counters["window_scans"] < 600
+
+
+def test_loads_past_the_window_in_one_step_are_deferred():
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    s, pool = _scheduler(window_blocks=4)
+    s._offload_stats = False
+    s._loss_trace = False
+    hits = iter([(5 * 128, True), (128, True), (3 * 128, True), (0, False)])
+    with patch.object(
+        OffloadingConnectorScheduler,
+        "get_num_new_matched_tokens",
+        lambda self, request, n, *a, **k: next(hits),
+    ):
+
+        def load():
+            return s.get_num_new_matched_tokens(SimpleNamespace(), 0)
+
+        assert load() == (640, True)  # the step's first load goes ahead
+        assert load() == (None, False)  # past the window: next step
+        s._wb_step_load_blocks = 0  # build_connector_meta: a new step
+        assert load() == (384, True)
+        assert load() == (0, False)  # no load: never deferred
+    assert s.wb_counters["deferred_loads"] == 1
+
+
+def test_store_ahead_stores_only_chunks_not_on_the_host():
+    s, pool = _scheduler(window_blocks=2)
+    s._write_back = WriteBackPolicy(
+        window_blocks=2, granularity="block", store_ahead_factor=2
+    )
+    keys, _ = _held(s, "r", [1, 2, 3, 4, 5])
+    # Block 3's chunk is on the host already, block 4's is not.
+    s._raiden_manager.keys_to_store = MagicMock(
+        side_effect=lambda ks: {k for k in ks if k != keys[2]}
+    )
+    s._touch_on_flush = MagicMock()
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[0], keys[1], keys[3]}}
+    assert s._wb_blocks["r"] == {3, 5}  # resident 3 waits for the window
+    assert s._wb_ahead_resident == {3}
+    s._touch_on_flush.assert_called_once_with("r")  # a window pick
+    # Nothing changed: no rescan, no new probe of block 3.
+    _step(s)
+    assert s._raiden_manager.keys_to_store.call_count == 1
+    # Two blocks allocated: 3 and 5 are in the window now and stored there.
+    pool.get_new_blocks(2)
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[2], keys[4]}}
+    assert s._wb_ahead_resident == set()
+
+
+def test_store_ahead_only_holder_is_not_touched():
+    s, pool = _scheduler(window_blocks=2)
+    s._write_back = WriteBackPolicy(
+        window_blocks=2, granularity="block", store_ahead_factor=2
+    )
+    keys, _ = _held(s, "r", [3, 4])
+    s._raiden_manager.keys_to_store = MagicMock(side_effect=set)
+    s._touch_on_flush = MagicMock()
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[0], keys[1]}}
+    s._touch_on_flush.assert_not_called()

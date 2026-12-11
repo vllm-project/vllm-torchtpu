@@ -113,6 +113,59 @@ def test_qkv_vmem_keeps_placeholders(monkeypatch, prefix):
     assert calls, "the flag-on trace did not take the VMEM kernel"
 
 
+_ATTN, _SHARED = "model.layers.3.self_attn.", "model.layers.3.mlp.shared_experts."
+
+
+@pytest.mark.parametrize(
+    "qkv_flag,linears,prefix,want",
+    [
+        (False, "", _ATTN + "qkv_proj", ""),
+        (False, "qkv_proj@48-96", _ATTN + "qkv_proj", "48-96"),
+        (False, "o_proj,down_proj", _ATTN + "o_proj", "0-1073741824"),
+        (False, "o_proj, down_proj@32-48", _SHARED + "down_proj", "32-48"),
+        (False, "o_proj;down_proj@32-48", _SHARED + "down_proj", "32-48"),
+        (True, "qkv_proj@48-96", _ATTN + "qkv_proj", "48-96;0-1073741824"),
+        (True, "o_proj@48-48", _ATTN + "qkv_proj", ""),  # the QKV flag's own path
+        (False, "o_proj", _ATTN + "qkv_proj", ""),
+    ],
+)
+def test_kernel_plan(monkeypatch, qkv_flag, linears, prefix, want):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", qkv_flag)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", linears)
+    assert quant._kernel_plan(_Linear(256, 384, prefix)) == want
+
+
+@pytest.mark.parametrize(
+    "plan,rows,k,n,want",
+    [
+        ("48-96", 48, 6144, 1536, "vmem"),
+        ("48-96", 32, 6144, 1536, "xla"),
+        ("16-16;48-64", 64, 1024, 6144, "vmem"),
+        ("0-1073741824", 96, 6144, 6144, "xla"),  # past the VMEM limit
+    ],
+)
+def test_planned_split_dispatch(monkeypatch, plan, rows, k, n, want):
+    """The plan picks the kernel per bucket from the static row count."""
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    took = []
+    monkeypatch.setattr(
+        quant, "split_e4m3_dot_matmul",
+        lambda x, w, s, dot: took.append("vmem") or jnp.zeros((rows, n), x.dtype),
+    )
+    monkeypatch.setattr(
+        quant, "split_e4m3_matmul",
+        lambda x, w, s, bf16: took.append("xla") or jnp.zeros((rows, n), x.dtype),
+    )
+    x = jnp.zeros((rows, k), jnp.bfloat16)
+    w = jnp.zeros((k, n), jnp.float8_e4m3fn)
+    out = quant._planned_split_matmul(x, w, jnp.ones((n,), jnp.bfloat16), plan, False)
+    assert took == [want] and out.shape == (rows, n)
+
+
 def _tpu7x_topology():
     from jax.experimental import topologies
 

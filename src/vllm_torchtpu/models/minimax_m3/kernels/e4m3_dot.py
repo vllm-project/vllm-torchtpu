@@ -11,15 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The split-e4m3 terms of a few activation rows contracted against a whole
-e4m3 weight held in VMEM, for the decode qkv projection (`fp8_split`).
+"""Decode linears over a whole e4m3 weight held in VMEM: the split-e4m3 terms
+of a few activation rows (`split_dot`, for `fp8_split`), and bf16 rows
+against the weight widened to bf16 in VMEM (`widen_matmul`).
 
 XLA compiles the decode qkv dot as one fusion that copies the whole weight
 from HBM into VMEM and only then runs the MXU over it. Asking for the weight
 in VMEM instead lets XLA stage it with an async copy that its scheduler
-starts under earlier ops, so the call itself only runs the matmul. The
+starts under earlier ops, so the call itself only runs the matmul. The split
 kernel also forms the ``[hi; lo]`` terms from the rows, which XLA otherwise
-writes out in two small fusions of their own.
+writes out in two small fusions of their own; the widening kernel converts
+the weight once per call where the XLA dot fusion converts it inside the dot.
 """
 
 import jax
@@ -71,3 +73,155 @@ def split_dot(x: jax.Array, s: jax.Array, w: jax.Array) -> jax.Array:
         ),
         name="minimax_m3_split_e4m3_dot",
     )(x, s.reshape(rows), w)
+
+
+# `widen_matmul` widens and contracts the weight this many columns at a time.
+_WIDEN_COLS = 256
+# `widen_matmul`'s head room over the buffers it counts.
+_WIDEN_MARGIN = 2 << 20
+# `widen_norm_matmul` normalizes this many rows at a time (bounding its f32
+# temporaries).
+_NORM_ROWS = 32
+# `widen_matmul`'s duration as XLA should see it, stated as flops at the bf16
+# MXU rate (XLA times a custom call by its flops alone; a call that looks free
+# gets no weight prefetch overlapped with it: kernels/collectives/
+# tp_all_reduce.py). Fitted on isolated tpu7x calls at 128-512 rows of the
+# TP8 qkv/o/shared-expert shapes: ~1 us + 1.3x the matmul at that rate.
+_WIDEN_EST_FIXED_FLOPS = int(1.155e9)
+_WIDEN_EST_MXU_FACTOR = 1.3
+
+
+def _widen_est_flops(rows: int, k: int, n: int) -> int:
+    return _WIDEN_EST_FIXED_FLOPS + int(_WIDEN_EST_MXU_FACTOR * 2 * rows * k * n)
+
+
+def widen_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
+    """VMEM limit of `widen_matmul`: the bf16 rows, the weight, the column
+    scales, the bf16 result, and two column blocks' widened weight and f32
+    result."""
+    cols = min(_WIDEN_COLS, n)
+    return (
+        rows * k * 2
+        + k * n
+        + n * 2 * 16
+        + rows * n * 2
+        + 2 * (k * cols * 2 + rows * cols * 4)
+        + _WIDEN_MARGIN
+    )
+
+
+def widen_matmul_applies(rows: int, k: int, n: int) -> bool:
+    """Whether `widen_matmul` takes ``rows`` rows of ``k`` and an e4m3
+    ``[k, n]`` weight within `MAX_VMEM_LIMIT`."""
+    return (
+        n % min(_WIDEN_COLS, n) == 0
+        and widen_matmul_vmem_bytes(rows, k, n) <= MAX_VMEM_LIMIT
+    )
+
+
+def _widen_kernel(x_ref, w_ref, s_ref, o_ref):
+    n = o_ref.shape[1]
+    cols = min(_WIDEN_COLS, n)
+    # Unrolled, so a block's widening (VPU) can issue under the previous
+    # block's matmul (MXU). The dot rounds to x's dtype before the column
+    # scale, as XLA's dot followed by the scale multiply does.
+    for c0 in range(0, n, cols):
+        block = pl.ds(c0, cols)
+        w = w_ref[:, block].astype(x_ref.dtype)
+        y = jnp.dot(x_ref[...], w, preferred_element_type=jnp.float32)
+        o_ref[:, block] = y.astype(o_ref.dtype) * s_ref[block].reshape(1, cols)
+
+
+@jax.jit
+def widen_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+    """``(x @ w.astype(x.dtype)) * w_scale`` for bf16 rows ``x [T, K]``, an
+    e4m3 ``w [K, N]`` and its column scales ``w_scale [N]`` (x's dtype), with
+    every operand in VMEM: the weight is widened in VMEM once per call, one
+    column block at a time."""
+    rows, k = x.shape
+    n = w.shape[1]
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _widen_kernel,
+        in_specs=[vmem, vmem, vmem],
+        out_specs=vmem,
+        out_shape=jax.ShapeDtypeStruct((rows, n), x.dtype),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=widen_matmul_vmem_bytes(rows, k, n)
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=_widen_est_flops(rows, k, n),
+            transcendentals=0,
+            bytes_accessed=k * n + (rows * k + rows * n) * 2,
+        ),
+        name="minimax_m3_widen_e4m3_matmul",
+    )(x, w, w_scale)
+
+
+def widen_norm_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
+    """VMEM limit of `widen_norm_matmul`: `widen_matmul`'s, plus the
+    residual rows, their (lane-padded) inverse RMS, the norm weight and one
+    normalization step's f32 temporaries."""
+    return (
+        widen_matmul_vmem_bytes(rows, k, n)
+        + rows * k * 2
+        + rows * 128 * 4
+        + 8 * k * 4
+        + _NORM_ROWS * k * 4 * 2
+    )
+
+
+def widen_norm_matmul_applies(rows: int, k: int, n: int) -> bool:
+    """Whether `widen_norm_matmul` takes ``rows`` residual rows of ``k`` and an
+    e4m3 ``[k, n]`` weight within `MAX_VMEM_LIMIT`."""
+    return (
+        rows % _NORM_ROWS == 0
+        and n % min(_WIDEN_COLS, n) == 0
+        and widen_norm_matmul_vmem_bytes(rows, k, n) <= MAX_VMEM_LIMIT
+    )
+
+
+def _widen_norm_kernel(r_ref, inv_ref, g_ref, w_ref, s_ref, o_ref, x_ref):
+    rows, k = r_ref.shape
+    inv = inv_ref[...].reshape(rows, 1)
+    g = g_ref[...].reshape(1, k)
+    # GemmaRMSNorm's multiplies (layers/adapter/ir_ops.py `_normalize_fp32`):
+    # the rows times their inverse RMS, times the FP32 weight, rounded.
+    for r in range(0, rows, _NORM_ROWS):
+        rs = pl.ds(r, _NORM_ROWS)
+        x = r_ref[rs, :].astype(jnp.float32) * inv[r : r + _NORM_ROWS]
+        x_ref[rs, :] = (x * g).astype(x_ref.dtype)
+    _widen_kernel(x_ref, w_ref, s_ref, o_ref)
+
+
+@jax.jit
+def widen_norm_matmul(
+    r: jax.Array,
+    inv_rms: jax.Array,
+    weight: jax.Array,
+    w: jax.Array,
+    w_scale: jax.Array,
+) -> jax.Array:
+    """`widen_matmul` of the RMS-normalized rows ``bf16(r * inv_rms *
+    weight)``, normalized in the kernel: residual rows ``r [T, K]`` (bf16),
+    their inverse RMS ``inv_rms [T]`` and the norm's weight ``weight [K]``
+    (both f32), so the normalized rows never leave VMEM."""
+    rows, k = r.shape
+    n = w.shape[1]
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        _widen_norm_kernel,
+        in_specs=[vmem] * 5,
+        out_specs=vmem,
+        out_shape=jax.ShapeDtypeStruct((rows, n), r.dtype),
+        scratch_shapes=[pltpu.VMEM((rows, k), r.dtype)],
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=widen_norm_matmul_vmem_bytes(rows, k, n)
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=_widen_est_flops(rows, k, n),
+            transcendentals=0,
+            bytes_accessed=k * n + (rows * k + rows * n) * 2,
+        ),
+        name="minimax_m3_widen_norm_e4m3_matmul",
+    )(r, inv_rms, weight, w, w_scale)

@@ -313,7 +313,7 @@ def _group_call(n: int, stride: int, m: int, w: int, dtype, gather: bool):
 def group_exchange(
     x: jax.Array, rank: jax.Array, n: int, stride: int, gather: bool
 ) -> jax.Array:
-    """Exchange of small 32-bit blocks within the groups of ranks {b, b +
+    """Exchange of small 32- or 16-bit blocks within the groups of ranks {b, b +
     stride, ...} (the g = n / stride ranks sharing ``rank % stride``):
     `gather` sends x [rows, ...] to every member (out [g * rows, ...], the
     concatenation in group order); else block j of x [g, rows, ...] goes to

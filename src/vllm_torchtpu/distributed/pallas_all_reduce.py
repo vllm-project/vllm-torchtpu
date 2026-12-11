@@ -54,6 +54,7 @@ from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_
 from vllm_torchtpu.kernels.collectives import pair_reduce_scatter
 from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
+from vllm_torchtpu.kernels.collectives import rows_all_to_all
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh_ar
@@ -93,6 +94,8 @@ class _Armed:
     # without the int8 payload modes (qar, qdq, RH i8 / i8rs -> bf16), so the
     # draft keeps the precision it ships in. `op` itself when `op` has none.
     draft_op: Any = None
+    # HBM row-block all-to-all op (TPU_MINIMAX_M3_SP_A2A_PALLAS), or None.
+    a2a_op: Any = None
 
 
 _ARMED: _Armed | None = None
@@ -103,6 +106,7 @@ _DRAFT_SCOPE = False
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
 _RH_EXT_TRACED: set[int] = set()
+_RH_PAD_TRACED: set[int] = set()
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -120,7 +124,7 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0):
+          rh_max_rows: int = 0, rh_pad_q: bool = False):
     def body(x, rank):
         rows, hidden = x.shape
         rh_min = rh_min_rows if rh_tab is not None else 0
@@ -137,7 +141,15 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
             x = _qdq(x)
-        if rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
+        padded = rh_pad_rows(rows, hidden, n, rh_min, rh_max_rows, rh_mode) if rh_pad_q else 0
+        if padded:
+            if rows not in _RH_PAD_TRACED:
+                _RH_PAD_TRACED.add(rows)
+                logger.warning("tp_all_reduce: tp_all_reduce_rh %s on [%d, %d] padded to %d rows"
+                               " (TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)", rh_mode, rows, hidden, padded)
+            xp = jnp.pad(x, ((0, padded - rows), (0, 0)))
+            out = rh_ar.all_reduce(xp, rank, rh_tab, rh_mode, rh_parts)[:rows]
+        elif rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
             if (rows not in _RH_EXT_TRACED
                     and (rows * hidden * 2 > kernel.MAX_VIEW_BYTES
                          or (qar_tab is not None and 0 < qar_min_rows <= rows))
@@ -186,6 +198,22 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
 RH_EXT_VMEM_BYTES = 48 << 20
 # Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
 RH_EXT_BF16_MAX_ROWS = 384
+
+
+def rh_pad_rows(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
+                rh_mode: str) -> int:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q: the row count (next multiple of
+    rh_ar.QSCALE_ROWS * 8) a bucket the int8 RH mode cannot tile is padded to
+    so it takes that mode, or 0 (already tiled, not an int8 mode, below
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, or the padded rows do not fit the
+    RH kernel)."""
+    if rh_mode not in rh_ar.Q_MODES or rows < max(rh_min_rows, 1) or rh_ar.q_supported(rows):
+        return 0
+    if not rh_applies(rows, hidden, n, rh_min_rows, rh_max_rows, rh_mode):
+        return 0
+    q = rh_ar.QSCALE_ROWS * 8
+    t = -(-rows // q) * q
+    return t if rh_applies(t, hidden, n, rh_min_rows, rh_max_rows, rh_mode) else 0
 
 
 def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
@@ -321,7 +349,8 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0))
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0),
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
@@ -568,6 +597,59 @@ def _make_gather_op(mesh):
     return op
 
 
+def _make_a2a_op(mesh):
+    """(q [n, R, K], s [n, R2, 128], rank) -> the same shapes, block j of each
+    to mesh rank j (`rows_all_to_all`); bytes unchanged."""
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    specs = (P(axis), P(axis), P(axis))
+    sharded = jax.shard_map(
+        lambda q, s, rank: rows_all_to_all.all_to_all((q, s), rank, n),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(P(axis), P(axis)),
+        check_vma=False,
+    )
+
+    def fn(q: jax.Array, s: jax.Array, rank: jax.Array) -> tuple[jax.Array, jax.Array]:
+        args = (q, s, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::tp_rows_all_to_all",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(P(axis), P(axis)),
+    )
+    op.register_fake(lambda q, s, rank: (q.new_empty(q.shape), s.new_empty(s.shape)))
+    return op
+
+
+def _a2a_selftest(op, rank: torch.Tensor, mesh_index: int, n: int, device) -> bool:
+    """Whether block j of every rank reaches rank j unchanged (f32 blocks of
+    100 * sender + j; an e4m3 block alongside, also routed)."""
+    s = np.array([[100 * mesh_index + j] * 128 for j in range(n)], np.float32)
+    s = s.reshape(n, 1, 128)
+    q = torch.full((n, 32, 128), float(mesh_index), dtype=torch.float32)
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        q_out, s_out = op(
+            q.to(torch.float8_e4m3fn).to(device), torch.from_numpy(s).to(device), rank
+        )
+        q_out, s_out = q_out.float().cpu().numpy(), s_out.cpu().numpy()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    want_s = np.array([[100 * src + mesh_index] * 128 for src in range(n)], np.float32)
+    want_q = np.broadcast_to(np.arange(n, dtype=np.float32)[:, None, None], (n, 32, 128))
+    return bool(np.array_equal(s_out.reshape(n, 128), want_s)) and bool(
+        np.array_equal(q_out, want_q)
+    )
+
+
 def _make_group_op(mesh, stride: int, gather: bool):
     axis = mesh.axis_names[0]
     n = int(mesh.size)
@@ -610,19 +692,26 @@ def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: in
     g, rows = n // stride, 64
     a, b = divmod(mesh_index, stride)
     vals = np.arange(n * g * rows, dtype=np.float32).reshape(n, g, rows, 1)
+    vals16 = _bf16_selftest_values((n, g, rows, 2))
     members = [b + j * stride for j in range(g)]
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         gathered = ops[0](torch.from_numpy(vals[mesh_index, 0]).to(device), rank)
         exchanged = ops[1](torch.from_numpy(vals[mesh_index]).to(device), rank)
         gathered, exchanged = gathered.cpu().numpy(), exchanged.cpu().numpy()
+        gathered16 = ops[0](vals16[mesh_index, 0].to(device), rank).float().cpu()
+        exchanged16 = ops[1](vals16[mesh_index].to(device), rank).float().cpu()
     finally:
         faulthandler.cancel_dump_traceback_later()
     want_gather = np.concatenate([vals[m, 0] for m in members])
     want_exchange = np.stack([vals[m, a] for m in members]).reshape(exchanged.shape)
+    want_gather16 = torch.cat([vals16[m, 0] for m in members]).float()
+    want_exchange16 = torch.stack([vals16[m, a] for m in members]).float()
     return bool(
         np.array_equal(gathered, want_gather)
         and np.array_equal(exchanged, want_exchange)
+        and torch.equal(gathered16, want_gather16)
+        and torch.equal(exchanged16, want_exchange16.reshape(exchanged16.shape))
     )
 
 
@@ -957,6 +1046,17 @@ def arm(hidden: int, device: torch.device) -> bool:
                 group_stride = stride
                 logger.info("tp_group_exchange: armed over groups of stride %d;"
                             " self-test passed", stride)
+    a2a_op = None
+    if envs.TPU_MINIMAX_M3_SP_A2A_PALLAS:
+        if not rank_ordered:
+            logger.warning("tp_rows_all_to_all: not armed: mesh index != TP rank"
+                           " on some rank")
+        else:
+            a2a_op = _make_a2a_op(mesh)
+            if not all(_gather(_a2a_selftest(a2a_op, rank, mesh_index, n, device))):
+                raise RuntimeError("tp_rows_all_to_all: self-test failed")
+            logger.info("tp_rows_all_to_all: armed (TPU_MINIMAX_M3_SP_A2A_PALLAS);"
+                        " self-test passed")
     draft_op = _make_draft_op(op, op_args, rank, mesh_index, n, hidden, device)
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
@@ -971,6 +1071,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         max_bytes=max_bytes,
         op_args=op_args,
         draft_op=draft_op,
+        a2a_op=a2a_op,
     )
     logger.info(
         "tp_all_reduce: armed over %d ranks (mesh index %d), Pallas up to %d B views"
@@ -1083,6 +1184,15 @@ def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
     return armed.rs_op(x, armed.rank)
 
 
+def rows_all_to_all_op(ranks):
+    """(op, rank) of the armed HBM row all-to-all for the group of `ranks`
+    (TPU_MINIMAX_M3_SP_A2A_PALLAS), or None."""
+    armed = _ARMED
+    if armed is None or armed.a2a_op is None or tuple(ranks) != armed.ranks:
+        return None
+    return armed.a2a_op, armed.rank
+
+
 def armed_rank(ranks) -> torch.Tensor | None:
     """This rank's index in the group of `ranks` as an int32 [1, 1] tensor:
     the armed op's mesh index, when the op is armed for that group and every
@@ -1178,29 +1288,25 @@ def tp_group_exchange(
     sharing ``rank % stride`` (the members of the DCP groups at one DCP rank,
     when stride is the DCP size): `gather` gives every member's x as [g,
     *x.shape] in group order; else x [g, ...] sends block j to member j and
-    returns block j from member j. A small 32- or 16-bit x (16-bit pairs of
-    the last dim as words). None when no group op is armed for this stride or
-    x does not fit it (the caller takes its all-gather)."""
+    returns block j from member j. A small 32- or 16-bit x, copied as it is.
+    None when no group op is armed for this stride or x does not fit it (the
+    caller takes its all-gather)."""
     armed = _ARMED
     if armed is None or armed.group_ops is None or armed.group_stride != stride:
         return None
-    if x.element_size() == 2 and x.shape[-1] % 2 == 0:
-        words = x.contiguous().view(torch.int32)
-    else:
-        words = x
     g = len(armed.ranks) // stride
     if not gather and x.shape[0] != g:
         raise ValueError(f"tp_group_exchange: {x.shape[0]} blocks for a group of {g}")
-    numel = words.numel() if gather else words.numel() // g
+    numel = x.numel() if gather else x.numel() // g
     if (
-        kernel.gather_view(numel, words.element_size()) is None
-        or numel * words.element_size() > _SMALL_GATHER_MAX_BYTES
+        kernel.gather_view(numel, x.element_size()) is None
+        or numel * x.element_size() > _SMALL_GATHER_MAX_BYTES
     ):
         return None
-    out = armed.group_ops[0 if gather else 1](words.contiguous(), armed.rank)
+    out = armed.group_ops[0 if gather else 1](x.contiguous(), armed.rank)
     if gather:
-        return out.view(x.dtype).view(g, *x.shape)
-    return out.view(x.dtype).view(x.shape)
+        return out.view(g, *x.shape)
+    return out.view(x.shape)
 
 
 def reduce_body(armed: _Armed):

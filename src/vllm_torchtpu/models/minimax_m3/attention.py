@@ -42,7 +42,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
-from vllm_torchtpu.models.minimax_m3 import sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import quant, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
@@ -495,6 +495,20 @@ class MiniMaxM3SparseAttention(nn.Module):
             eps,
             self.q_head_major,
         )
+        # TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q: the steps the attention op
+        # takes rotated q on (`ops.msa._get_msa_dcp_fp4_op`) get it from a
+        # variant of the kernel that rotates it.
+        self.takes_rotated_q = getattr(self.msa_op, "takes_rotated_q", None)
+        self.norm_rope_rot_op = None
+        if self.q_head_major and self.takes_rotated_q is not None:
+            self.norm_rope_rot_op = get_qk_norm_rope_op(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                eps,
+                self.q_head_major,
+                rotate_q=True,
+            )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -536,6 +550,9 @@ class MiniMaxM3SparseAttention(nn.Module):
     def _qkv(
         self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     ) -> torch.Tensor:
+        if isinstance(hidden_states, quant.NormedRows):
+            method = self.qkv_proj.quant_method
+            return method.apply_normed_rows(self.qkv_proj, hidden_states)
         if isinstance(hidden_states, tuple):
             e4m3_apply = getattr(self.qkv_proj.quant_method, "apply_e4m3_rows", None)
             if e4m3_apply is None:
@@ -571,6 +588,10 @@ class MiniMaxM3SparseAttention(nn.Module):
             qkv = _step_rows([self._qkv(p) for p in hidden_states])
         elif qkv is None:
             qkv = self._qkv(hidden_states)
+        norm_rope_op = self.norm_rope_op
+        rot_op = getattr(self, "norm_rope_rot_op", None)
+        if rot_op is not None and self.takes_rotated_q(qkv.shape[0]):
+            norm_rope_op = rot_op
         q, k, v, index_q, index_k = norm_rope_heads(
             qkv,
             positions,
@@ -579,7 +600,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.head_dim,
             (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
             self.rotary_emb,
-            self.norm_rope_op,
+            norm_rope_op,
             getattr(self, norm_hoist.QK_TABLE, None),
         )
         num_tokens = qkv.shape[0]

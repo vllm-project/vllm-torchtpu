@@ -17,6 +17,7 @@ TPU_SPEC_VERIFY_ROW_SPLIT (emulated TP ranks), against the naive XLA full
 verify on fixed uniforms.
 """
 
+import contextlib
 from unittest import mock
 
 import numpy as np
@@ -47,7 +48,9 @@ def _interpret_recover_full(logits, drafts, temps, top_p, u, top_p_marks=None):
                 jnp.asarray(logits[lo:hi].float().numpy().reshape(shape)).astype(
                     jnp.bfloat16
                 ),
-                jnp.asarray(u[lo:hi].numpy().reshape(shape)),
+                jnp.asarray(u[lo:hi].numpy().astype(np.int32))
+                if u.dim() == 1  # TPU_SAMPLER_KEYED_RNG: one stream key per row
+                else jnp.asarray(u[lo:hi].numpy().reshape(shape)),
                 jnp.asarray(
                     np.stack([temps[lo:hi].numpy(), top_p[lo:hi].numpy()]).astype(
                         np.float32
@@ -330,3 +333,86 @@ def test_runner_proof_line_once_per_row_count(monkeypatch, caplog):
     assert len(lines) == 2
     assert "rows=64" in lines[0] and "row_split=True" in lines[0] and "8 rows/rank" in lines[0]
     assert "rows=16" in lines[1] and "row_split=False" in lines[1]
+
+
+def _keyed_batch(rows: int, seed: int):
+    b = _batch(rows, seed)
+    nreq = b["num_draft_tokens"].shape[0]
+    g = torch.Generator().manual_seed(seed + 100)
+    return dict(
+        draft_token_ids=b["draft_token_ids"],
+        target_logits=b["target_logits"],
+        bonus_logits=(torch.randn(nreq, VOCAB, generator=g) * 3).bfloat16().float(),
+        num_draft_tokens=b["num_draft_tokens"],
+        segment_ids=b["segment_ids"],
+        group_indices=b["group_indices"],
+        max_draft_tokens=b["max_draft_tokens"],
+        req_temperatures=torch.tensor([1.0, 0.0, 0.7, 1.3])[torch.arange(nreq) % 4].view(-1, 1),
+        req_top_k=torch.zeros(nreq, 1, dtype=torch.int32),
+        req_top_p=torch.tensor([0.95, 1.0, 0.8, 0.5])[torch.arange(nreq) % 4].view(-1, 1),
+        rng_counter=torch.tensor(seed * 7 + 3, dtype=torch.int32),
+        synthetic_conditional_rates=None,
+        synthetic_mode=False,
+        topk_candidates=0,
+        apply_topk_topp=True,
+        apply_top_k=False,
+    )
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("rows,seed", [(16, 21), (64, 22)])
+def test_keyed_real_verify_takes_kernel(monkeypatch, rows, seed, split):
+    """TPU_SAMPLER_KEYED_RNG (+ KEYED_ROW_SPLIT): the keyed real verify runs
+    every verify row on the kernel (keyed uniforms made in-kernel) and its
+    output equals the keyed XLA path's, unsplit and per block."""
+    batch = _keyed_batch(rows, seed)
+    tp = 8
+    calls = []
+
+    def spy(logits, drafts, temps, top_p, u, top_p_marks=None):
+        assert u.dim() == 1 and u.dtype == torch.int32  # keys, no [rows, V] draw
+        calls.append(logits.shape[0])
+        return _interpret_recover_full(logits, drafts, temps, top_p, u, top_p_marks)
+
+    def run(kernel_on):
+        monkeypatch.setenv("TPU_SPEC_FULL_VERIFY_KERNEL", "1" if kernel_on else "0")
+        extra = {}
+        patches = []
+        if kernel_on:
+            patches += [
+                mock.patch.object(rs, "_full_verify_kernel_applies", lambda *a, **k: True),
+                mock.patch.object(top_p_sample, "recover_full", spy),
+            ]
+        if split:
+            block = rs._verify_rows_block
+            seen = {}
+
+            def rec(*a, **k):
+                seen["args"] = a
+                return block(*a, **k)
+
+            def gather(x, dim=0):
+                a = list(seen["args"])
+                out = []
+                for r in range(tp):
+                    a[6] = torch.tensor([r], dtype=torch.int32)
+                    out.append(block(*a))
+                return torch.cat(out)
+
+            patches += [
+                mock.patch.object(rs, "_verify_rows_block", rec),
+                mock.patch(
+                    "vllm_torchtpu.distributed.pallas_all_reduce.tp_all_gather", gather
+                ),
+            ]
+            extra = dict(row_split_rank=torch.tensor([3], dtype=torch.int32), row_split_tp=tp)
+        with contextlib.ExitStack() as st:
+            for p_ in patches:
+                st.enter_context(p_)
+            return rs._random_rejection_sample_keyed_impl(**batch, **extra)
+
+    want = run(False)
+    got = run(True)
+    assert calls and sum(calls) >= rows // (tp if split else 1)
+    for w, g_ in zip(want, got):
+        assert torch.equal(g_, w), (g_, w)
