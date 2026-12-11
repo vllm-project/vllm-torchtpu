@@ -69,6 +69,9 @@ class DraftMarkovArgmax:
     defaults below, which are the proposer's own path. Draft models without
     the mixin, or whose ``enable_markov_argmax()`` returns False, keep that
     path. Off by default.
+
+    Independently of the Markov argmax, any draft with the mixin may supply
+    the block's input embeddings (``block_input_embeds()``, default None).
     """
 
     # Provided by the draft model this mixes into.
@@ -88,6 +91,15 @@ class DraftMarkovArgmax:
     ) -> torch.Tensor:
         """One slot's draft-vocab ids: argmax of logits plus Markov bias."""
         return (logits + self.markov_bias(markov_embed)).argmax(dim=-1)
+
+    def block_input_embeds(
+        self, input_ids: torch.Tensor, block_size: int, mask_token_id: int
+    ) -> torch.Tensor | None:
+        """The backbone's input embeddings of the draft block layout
+        (``[anchor, MASK x (block_size - 1)]`` per request), equal to
+        ``embed_input_ids(input_ids)``; None lets the backbone embed. Asked
+        whether or not enable_markov_argmax() returned True."""
+        return None
 
 
 class DSparkProposer(DFlashProposer):
@@ -237,10 +249,22 @@ class DSparkProposer(DFlashProposer):
         """
         assert self.draft_model is not None
         draft_argmax = self._draft_markov_argmax
-        hidden = self.draft_model.model(
-            input_ids=input_ids,
-            positions=positions,
+        input_embeds = (
+            self.draft_model.block_input_embeds(
+                input_ids, block_size, self.mask_token_id
+            )
+            if isinstance(self.draft_model, DraftMarkovArgmax)
+            else None
         )
+        if input_embeds is None:
+            hidden = self.draft_model.model(
+                input_ids=input_ids,
+                positions=positions,
+            )
+        else:
+            # Positional: the backbones name this argument differently
+            # (input_embeds vs inputs_embeds).
+            hidden = self.draft_model.model(input_ids, positions, input_embeds)
 
         padded_num_reqs = hidden.shape[0] // block_size
         valid_hidden = hidden[: padded_num_reqs * block_size]
