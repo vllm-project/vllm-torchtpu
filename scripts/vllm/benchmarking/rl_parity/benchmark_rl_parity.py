@@ -103,6 +103,17 @@ def _token_logprob(entry, token_id: int) -> float:
     return float(lp.logprob if hasattr(lp, "logprob") else lp)
 
 
+def engine_kwargs(args) -> dict:
+    """Optional LLM(...) arguments, passed only when set on the command line."""
+    optional = {
+        "quantization": args.quantization,
+        "max_num_batched_tokens": args.max_num_batched_tokens,
+        "hf_overrides": args.hf_overrides,
+        "additional_config": args.additional_config,
+    }
+    return {k: v for k, v in optional.items() if v}
+
+
 def cmd_sample(args) -> None:
     from vllm import LLM, SamplingParams
 
@@ -114,12 +125,7 @@ def cmd_sample(args) -> None:
         tensor_parallel_size=args.tp,
         max_model_len=args.max_model_len,
         max_logprobs=1,
-        **({"quantization": args.quantization} if args.quantization else {}),
-        **(
-            {"max_num_batched_tokens": args.max_num_batched_tokens}
-            if args.max_num_batched_tokens
-            else {}
-        ),
+        **engine_kwargs(args),
     )
     tokenizer = llm.get_tokenizer()
     prompts = load_prompts(args, tokenizer)
@@ -185,6 +191,8 @@ def cmd_sample(args) -> None:
         "num_sequences": len(rows),
         "max_tokens": args.max_tokens,
         "seed": args.seed,
+        "hf_overrides": args.hf_overrides,
+        "additional_config": args.additional_config,
         "sample_seconds": round(t_sample, 2),
         "prefill_seconds": round(t_prefill, 2),
     }
@@ -409,6 +417,9 @@ def render_markdown(meta: dict, results: list[dict]) -> str:
         "d = lp_a - lp_b per token, in nats.",
         "",
     ]
+    for key in ("hf_overrides", "additional_config"):
+        if meta.get(key):
+            lines += [f"`{key}`: `{json.dumps(meta[key])}`", ""]
     ratio = floor_ratio(results)
     if ratio is not None:
         lines += [
@@ -529,6 +540,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--quantization")
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument(
+        "--hf-overrides",
+        type=json.loads,
+        help='JSON, e.g. \'{"head_dtype": "float32"}\' for an FP32 lm_head',
+    )
+    s.add_argument(
+        "--additional-config",
+        type=json.loads,
+        help="JSON passed to LLM(additional_config=...) for platform options",
+    )
 
     c = sub.add_parser("score", help="Hugging Face reference logprobs")
     c.add_argument("--model", required=True)

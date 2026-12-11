@@ -214,3 +214,42 @@ def test_sample_rejects_unsupported_temperature(monkeypatch, temperature):
     with pytest.raises(SystemExit) as exc:
         rl.main()
     assert exc.value.code == 2
+
+
+def test_engine_kwargs_pass_only_options_that_are_set():
+    parse = rl.build_parser().parse_args
+    base = ["sample", "--model", "m", "--out", "o"]
+    assert rl.engine_kwargs(parse(base)) == {}
+    args = parse(
+        base
+        + [
+            "--hf-overrides",
+            '{"head_dtype": "float32"}',
+            "--additional-config",
+            '{"tpu_vocab_parallel_sampling": "flash_nucleus"}',
+            "--max-num-batched-tokens",
+            "512",
+        ]
+    )
+    assert rl.engine_kwargs(args) == {
+        "hf_overrides": {"head_dtype": "float32"},
+        "additional_config": {"tpu_vocab_parallel_sampling": "flash_nucleus"},
+        "max_num_batched_tokens": 512,
+    }
+
+
+def test_report_header_shows_engine_overrides():
+    meta = {
+        "model": "m",
+        "tp": 1,
+        "quantization": None,
+        "temperature": 1.0,
+        "num_sequences": 1,
+        "num_prompts": 1,
+        "max_tokens": 8,
+        "seed": 0,
+        "hf_overrides": {"head_dtype": "float32"},
+    }
+    md = rl.render_markdown(meta, [])
+    assert '`hf_overrides`: `{"head_dtype": "float32"}`' in md
+    assert "additional_config" not in md
