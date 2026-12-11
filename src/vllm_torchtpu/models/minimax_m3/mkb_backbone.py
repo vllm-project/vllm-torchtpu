@@ -575,7 +575,12 @@ def _prologue_fn(dcp: int, topk: int, decode_rows: int):
 
     def fn(seq_lens, block_tables, query_start_loc, request_distribution, positions, dcp_rank, cos_sin_cache,
            is_padding, kv0, idx0):
-        t = positions.shape[0]
+        # a compile range's buckets need not be whole 8-row tiles (T4 at c16): pad to the next tile, the extra rows
+        # past query_start_loc[-1] are invalid (and Kernel A padding rows)
+        t = -(-positions.shape[0] // 8) * 8
+        positions = jnp.pad(positions, (0, t - positions.shape[0]))
+        if is_padding.shape[0] < t:
+            is_padding = jnp.pad(is_padding, (0, t - is_padding.shape[0]), constant_values=True)
         meta = prologue.StepMeta(seq_lens=seq_lens, block_tables=block_tables, query_start_loc=query_start_loc,
                                  request_distribution=request_distribution, positions=positions.astype(I32),
                                  dcp_rank=dcp_rank, cos_sin_cache=cos_sin_cache, is_padding=is_padding)
@@ -751,6 +756,20 @@ def layer_arg_names(c: SiteCfg) -> tuple:
             + tuple(f"s_{x}" for x in c.stk_names))
 
 
+_LOGGED: set = set()
+
+
+def _log_avals(c: SiteCfg, args) -> None:
+    """Trace time only: one line per op variant and step size with every operand's per-rank aval, for diffing a
+    boot's real geometry against the pre-gate AOT list (ws6/aotgate)."""
+    key = (c.kind, c.row0s if hasattr(c, "row0s") else c.row0, tuple(tuple(a.shape) for a in args))
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.warning("[mkb-avals] %s row0 %s: %s", c.kind, getattr(c, "row0s", None) or c.row0,
+                   " ".join(f"{list(a.shape)}{a.dtype}" for a in args))
+
+
 def layer_body(c: SiteCfg):
     """The per-rank JAX body of one layer op: layer_arg_names(c) operands -> (next qkv, residual) (Tier A:
     (o_proj partial, residual))."""
@@ -772,6 +791,7 @@ def layer_body(c: SiteCfg):
     offsets = dict(c.offsets)
 
     def body(*args):
+        _log_avals(c, args)
         it = iter(args)
         smem = {nm: next(it) for nm in SMEM_NAMES}
         l0 = next(it)
@@ -781,7 +801,11 @@ def layer_body(c: SiteCfg):
         row0s = c.row0s or (c.row0,)
         pers = [{nm: next(it) for nm in c.per_names} for _ in range(nl)]
         stk = {nm: next(it) for nm in c.stk_names}
-        t, nq = qkv.shape
+        t_real, nq = qkv.shape
+        t = -(-t_real // 8) * 8  # the prologue's whole 8-row tiles (padded rows invalid); outputs sliced back
+        if t != t_real:
+            qkv = jnp.pad(qkv, ((0, t - t_real), (0, 0)))
+            res = jnp.pad(res, ((0, t - t_real), (0, 0)))
         # the prologue op pads its outputs to T = MAX_TOKENS sizes: back to this step's
         kv0, idx0 = pers[0]["kv"], pers[0]["idx"]
         real = dict(zip(PLAN_OUT, jax.eval_shape(_prologue_fn(c.dcp, c.topk, c.decode_rows), *(
@@ -858,7 +882,7 @@ def layer_body(c: SiteCfg):
                       words=words, pos=pos, mask=mask, s_table=_s_table(c.interpret))
         q2, r2 = call(*[smem[nm] for nm in SMEM_NAMES], l0, *[shared[nm] for nm in ly.SHARED],
                       *[pl_[nm] for pl_ in pers for nm in c.per_names], *[stk[nm] for nm in c.stk_names])
-        return q2, r2
+        return q2[:t_real], r2[:t_real]
 
     return body
 
