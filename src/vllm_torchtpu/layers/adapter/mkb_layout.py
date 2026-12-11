@@ -320,17 +320,27 @@ def restack_linears(group: str, linears: Sequence[Any]) -> None:
 XLA_GROUPS = ("oproj", "shared")
 
 
+def shared_stacked() -> bool:
+    return "sh_gu_w" in _STACKS
+
+
+def shared_operands(gu: Any, dn: Any) -> tuple:
+    """Kernel A's shared-expert operands (gate_up weight, scale, down weight, scale): the whole [L, ...] stacks
+    under XLA_STACKS=shared (read at the layer row in-kernel), else the layer's tensors."""
+    if gu.__dict__.get(ROWS_ATTR, {}).get("sh_gu_w") is None:
+        return gu.weight, gu.weight_scale, dn.weight, dn.weight_scale
+    return _STACKS["sh_gu_w"], _STACKS["sh_gu_s"], _STACKS["sh_dn_w"], _STACKS["sh_dn_s"]
+
+
 def _xla_linear_groups(decoder_layers: Sequence[Any], names: Sequence[str]) -> dict[str, list[Any]]:
     out: dict[str, list[Any]] = {}
     for name in names:
         if name == "oproj":
             out["oproj"] = [ly.self_attn.o_proj for ly in decoder_layers]
         elif name == "shared":
-            # Kernel A reads the shared expert inside its op: a slice there would be a graph node ahead of the op,
-            # moving the stack's first use ahead of norm_w (the compile-range input-list invariant). Needs Kernel A
-            # to take the whole stacks + row (layer= on sh_w1 / sh_w2 / scales) first.
-            raise NotImplementedError("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared needs stacked shared operands "
-                                      "in Kernel A first")
+            # Rows = MoE-layer index, the EP / Kernel A TP-dense row (arm checks): Kernel A takes the whole stacks
+            # and that row (mega_moe shared_stacked), so no slice lands ahead of its op (the compile-range
+            # input-list invariant); XLA readers see the static slice.
             moe = [ly for ly in decoder_layers if getattr(ly, "is_moe_layer", False)]
             out["sh_gu"] = [ly.block_sparse_moe.shared_experts.gate_up_proj for ly in moe]
             out["sh_dn"] = [ly.block_sparse_moe.shared_experts.down_proj for ly in moe]
@@ -447,8 +457,20 @@ def arm(model: Any) -> None:
         copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))
     xla = [n.strip() for n in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.split(",") if n.strip()]
     if xla:
-        for g, mods in _xla_linear_groups(_decoder_layers(model), xla).items():
+        groups = _xla_linear_groups(_decoder_layers(model), xla)
+        for g in ("sh_gu", "sh_dn"):
+            # Kernel A reads the stacked scales in place: an astype would copy the stack.
+            if g in groups and any(m.weight_scale.dtype != torch.float32 for m in groups[g]):
+                raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: {g} scales are not f32")
+        for g, mods in groups.items():
             restack_linears(g, mods)
+        if "sh_gu" in groups:
+            for ly, routed in zip(moe_layers, routed_layers):
+                sh = ly.block_sparse_moe.shared_experts
+                rows = {row(sh.gate_up_proj, "sh_gu_w"), row(sh.down_proj, "sh_dn_w")}
+                if rows != {ep_row(routed)}:
+                    raise RuntimeError(f"mkb_layout: shared rows {rows} != EP row {ep_row(routed)} "
+                                       "(Kernel A reads both at one layer row)")
     _prebuild_ep_ops(routed_layers)
     moved = sum(g["bytes"] for g in _STATS["groups"].values() if not g["copy"])
     copied = sum(g["bytes"] for g in _STATS["groups"].values() if g["copy"])

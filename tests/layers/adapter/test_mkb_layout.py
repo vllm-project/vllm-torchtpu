@@ -205,3 +205,16 @@ def test_restack_linears_views_keep_readers_and_cut_graph_inputs():
     assert torch.equal(got, chain(x))
     assert nph["n"] == 3, f"x + two stacks expected, got {nph['n']} graph inputs"
     torch._dynamo.reset()
+
+
+def test_shared_operands_are_the_whole_stacks():
+    gus, dns = [_Lin(i) for i in range(3)], [_Lin(10 + i) for i in range(3)]
+    assert mkb_layout.shared_operands(gus[0], dns[0])[0] is gus[0].weight
+    assert not mkb_layout.shared_stacked()
+    mkb_layout.restack_linears("sh_gu", gus)
+    mkb_layout.restack_linears("sh_dn", dns)
+    assert mkb_layout.shared_stacked()
+    ops = mkb_layout.shared_operands(gus[1], dns[1])
+    want = tuple(mkb_layout.stack(g) for g in ("sh_gu_w", "sh_gu_s", "sh_dn_w", "sh_dn_s"))
+    assert all(a is b for a, b in zip(ops, want))
+    assert torch.equal(ops[0][1], gus[1].weight) and torch.equal(ops[3][1], dns[1].weight_scale)
