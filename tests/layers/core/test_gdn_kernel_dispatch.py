@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The GDN kernel dispatch: the Qwen3.5 MoE architectures run the Qwen3.5 copy of
-the fused Conv1D-GDN v3 kernel (models/qwen3_5/kernels/gdn), every other
-architecture runs the shared kernel in kernels/gdn/v3, and nothing in the GDN
-layer calls either kernel except through `gdn_kernel_wrapper`, apart from the
-PCP prefill (`run_jax_gdn_attention_pcp_tp_prefill`), which calls the shared
-kernel directly for every architecture."""
+"""The GDN kernel dispatch: the dense and pooled GDN ops run the kernel module
+named by the process's shared feature `gdn_kernel_module` (the shared kernel in
+kernels/gdn/v3 by default, a model directory's copy when it turns one on), and
+nothing in the GDN layer calls a kernel except through `gdn_kernel_wrapper`,
+apart from the PCP prefill (`run_jax_gdn_attention_pcp_tp_prefill`), which
+calls the shared kernel directly. Which configurations turn the Qwen3.5 copy on
+is tested in tests/models/qwen3_5/test_qwen3_5_shared_features.py."""
 
 import ast
 import inspect
@@ -29,48 +30,44 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import Mesh
+from model_features_test_utils import turn_on
 
-from vllm_torchtpu.gdn_pool_layout import (
-    POOLED_GDN_ARCHITECTURES,
-    QWEN_GDN_ARCHITECTURES,
-)
+from vllm_torchtpu import model_features
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as main_gdn_wrapper
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     VllmGatedDeltaNetAttention,
 )
 from vllm_torchtpu.layers.core import gdn_attention
+from vllm_torchtpu.models.qwen3_5 import GDN_KERNEL_COPY
 from vllm_torchtpu.models.qwen3_5.kernels.gdn import wrapper as qwen3_5_gdn_wrapper
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 
-OTHER_ARCHITECTURES = [
-    *sorted(POOLED_GDN_ARCHITECTURES - gdn_attention.QWEN3_5_GDN_COPY_ARCHITECTURES),
-    "LlamaForCausalLM",
-    None,
-]
-QWEN = "Qwen3_5MoeForConditionalGeneration"
-KIMI = "KimiK3ForConditionalGeneration"
+SHARED = main_gdn_wrapper.__name__
 
 N_KQ, N_V, D_K, D_V, KERNEL_SIZE = 2, 4, 8, 8, 4
 DIM = 2 * N_KQ * D_K + N_V * D_V
 NUM_TOKENS, NUM_SEQS = 6, 2
 
 
+def test_the_default_feature_names_the_shared_kernel():
+    assert model_features.SharedFeatures().gdn_kernel_module == SHARED
+    assert SHARED == "vllm_torchtpu.kernels.gdn.v3.wrapper"
+
+
 @pytest.mark.parametrize(
-    "architecture", sorted(gdn_attention.QWEN3_5_GDN_COPY_ARCHITECTURES)
+    ("kernel_module", "expected"),
+    [(None, main_gdn_wrapper), (SHARED, main_gdn_wrapper), (GDN_KERNEL_COPY, None)],
+    ids=["none", "shared", "qwen3_5-copy"],
 )
-def test_qwen3_5_moe_architectures_run_the_copy(architecture):
-    assert gdn_attention.gdn_kernel_wrapper(architecture) is qwen3_5_gdn_wrapper
+def test_the_named_module_runs(kernel_module, expected):
+    expected = expected or qwen3_5_gdn_wrapper
+    assert gdn_attention.gdn_kernel_wrapper(kernel_module) is expected
 
 
-@pytest.mark.parametrize("architecture", OTHER_ARCHITECTURES)
-def test_every_other_architecture_runs_the_shared_kernel(architecture):
-    assert gdn_attention.gdn_kernel_wrapper(architecture) is main_gdn_wrapper
-
-
-# The PCP prefill keeps the shared kernel for every architecture: none of the
+# The PCP prefill keeps the shared kernel whatever the feature says: none of the
 # Qwen3.5-397B serving configurations the copy was validated with ran prefill
 # context parallelism.
 _SHARED_KERNEL_CALLERS = ("gdn_kernel_wrapper", "run_jax_gdn_attention_pcp_tp_prefill")
@@ -78,7 +75,7 @@ _SHARED_KERNEL_CALLERS = ("gdn_kernel_wrapper", "run_jax_gdn_attention_pcp_tp_pr
 
 def test_the_layer_calls_a_kernel_only_through_the_dispatch():
     """`gdn_v3_wrapper` is named only inside `gdn_kernel_wrapper` and the PCP
-    prefill, so no other call site can bypass the architecture choice."""
+    prefill, so no other call site can bypass the feature's choice."""
     tree = ast.parse(inspect.getsource(gdn_attention))
     allowed = set()
     for node in ast.walk(tree):
@@ -91,6 +88,26 @@ def test_the_layer_calls_a_kernel_only_through_the_dispatch():
         if isinstance(n, ast.Name) and n.id == "gdn_v3_wrapper" and id(n) not in allowed
     ]
     assert uses == []
+
+
+def test_the_pooled_pcp_prefill_runs_the_shared_kernel():
+    """`run_jax_gdn_attention_pooled_pcp_prefill` takes no kernel module and calls
+    `run_jax_gdn_attention_pooled_local` without one, so it runs kernels/gdn/v3
+    whatever the process's shared feature names."""
+    fn = gdn_attention.run_jax_gdn_attention_pooled_pcp_prefill
+    assert "kernel_module" not in inspect.signature(fn).parameters
+    tree = ast.parse(inspect.getsource(fn))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_jax_gdn_attention_pooled_local"
+    ]
+    assert len(calls) == 1
+    assert [kw.arg for kw in calls[0].keywords if kw.arg == "kernel_module"] == []
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert names.isdisjoint({"model_features", "gdn_kernel_wrapper"})
 
 
 class _Spy:
@@ -126,7 +143,7 @@ def _operands():
     )
 
 
-def _run_pooled_local(architecture):
+def _run_pooled_local(kernel_module):
     o = _operands()
     pool = jnp.zeros((4, 16, 2, 128), jnp.float32)
     return gdn_attention.run_jax_gdn_attention_pooled_local(
@@ -148,11 +165,11 @@ def _run_pooled_local(architecture):
         d_v=D_V,
         kernel_size=KERNEL_SIZE,
         pool_block_tokens=16,
-        architecture=architecture,
+        kernel_module=kernel_module,
     )
 
 
-def _run_dense(architecture):
+def _run_dense(kernel_module):
     o = _operands()
     mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
     return gdn_attention.run_jax_gdn_attention(
@@ -175,11 +192,11 @@ def _run_dense(architecture):
         d_v=D_V,
         kernel_size=KERNEL_SIZE,
         mesh=mesh,
-        architecture=architecture,
+        kernel_module=kernel_module,
     )
 
 
-def _run_pooled_sharded(architecture):
+def _run_pooled_sharded(kernel_module):
     o = _operands()
     mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
     return gdn_attention.run_jax_gdn_attention_pooled(
@@ -202,7 +219,7 @@ def _run_pooled_sharded(architecture):
         kernel_size=KERNEL_SIZE,
         pool_block_tokens=16,
         mesh=mesh,
-        architecture=architecture,
+        kernel_module=kernel_module,
     )
 
 
@@ -212,18 +229,17 @@ def _run_pooled_sharded(architecture):
     ids=lambda f: f.__name__,
 )
 @pytest.mark.parametrize(
-    ("architecture", "expect_copy"),
-    [(QWEN, True), ("Qwen3NextForCausalLM", False), (KIMI, False), (None, False)],
+    ("kernel_module", "expect_copy"),
+    [(GDN_KERNEL_COPY, True), (SHARED, False), (None, False)],
+    ids=["qwen3_5-copy", "shared", "none"],
 )
-def test_each_call_path_runs_the_architectures_kernel(
-    spies, run, architecture, expect_copy
-):
-    _, out = run(architecture)
+def test_each_call_path_runs_the_named_kernel(spies, run, kernel_module, expect_copy):
+    _, out = run(kernel_module)
     assert np.asarray(out).shape == (NUM_TOKENS, N_V * D_V)
     assert (spies.copy.calls, spies.main.calls) == ((1, 0) if expect_copy else (0, 1))
 
 
-def _attn(architecture):
+def _attn():
     attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
     attn.prefix = "model.layers.0.linear_attn"
     attn.num_k_heads = N_KQ
@@ -235,14 +251,14 @@ def _attn(architecture):
     attn.conv_kernel_size = KERNEL_SIZE
     attn.num_spec = 0
     attn.conv1d = SimpleNamespace(bias=None)
-    attn.model_config = SimpleNamespace(dtype=None, architecture=architecture)
+    attn.model_config = SimpleNamespace(dtype=None)
     attn.cache_config = SimpleNamespace(
         mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32"
     )
     return attn
 
 
-def _vllm_config(architecture):
+def _vllm_config():
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1,
@@ -251,15 +267,18 @@ def _vllm_config(architecture):
             data_parallel_size=1,
         ),
         cache_config=SimpleNamespace(block_size=16, mamba_cache_mode=None),
-        model_config=SimpleNamespace(architecture=architecture),
     )
 
 
-@pytest.mark.parametrize("architecture", [QWEN, KIMI])
-def test_the_layer_hands_its_architecture_to_both_ops(architecture):
-    """The dense op and the pooled op of a GDN layer pass the layer's model
-    architecture down to the dispatch."""
-    attn = _attn(architecture)
+@pytest.mark.parametrize("copy_on", [False, True], ids=["default", "qwen3_5-copy"])
+def test_the_layer_hands_the_process_kernel_module_to_both_ops(monkeypatch, copy_on):
+    """The dense op and the pooled op of a GDN layer pass the kernel module
+    this process's model directories turned on down to the dispatch."""
+    expected = SHARED
+    if copy_on:
+        turn_on(monkeypatch, gdn_kernel_module=GDN_KERNEL_COPY)
+        expected = GDN_KERNEL_COPY
+    attn = _attn()
     built = {}
 
     def fake_jax_op(name, wrapped_fn, **_kwargs):
@@ -267,7 +286,7 @@ def test_the_layer_hands_its_architecture_to_both_ops(architecture):
         return MagicMock()
 
     with (
-        set_vllm_model_wrapper_context(mesh=None, vllm_config=_vllm_config(None)),
+        set_vllm_model_wrapper_context(mesh=None, vllm_config=_vllm_config()),
         patch.object(gdn_attention_op.pallas, "jax_op", side_effect=fake_jax_op),
         patch.object(gdn_attention_op, "gdn_attention_pooled_core_tpu") as core,
     ):
@@ -285,18 +304,5 @@ def test_the_layer_hands_its_architecture_to_both_ops(architecture):
         for name, fn in built.items()
         if not name.startswith("pallas::gdn_attention_pooled_")
     ]
-    assert dense_fn.keywords["architecture"] == architecture
-    assert core.call_args.kwargs["architecture"] == architecture
-
-
-def test_the_copy_serves_only_the_qwen3_5_moe_architectures():
-    """Qwen3-Next, dense Qwen3.5 and Qwen4Exp share the GDN pool layout but keep
-    the shared kernel until they are validated on the copy."""
-    assert {
-        "Qwen3_5MoeForCausalLM",
-        "Qwen3_5MoeForConditionalGeneration",
-    } == gdn_attention.QWEN3_5_GDN_COPY_ARCHITECTURES
-    others = QWEN_GDN_ARCHITECTURES - gdn_attention.QWEN3_5_GDN_COPY_ARCHITECTURES
-    assert others
-    for architecture in others:
-        assert gdn_attention.gdn_kernel_wrapper(architecture) is main_gdn_wrapper
+    assert dense_fn.keywords["kernel_module"] == expected
+    assert core.call_args.kwargs["kernel_module"] == expected

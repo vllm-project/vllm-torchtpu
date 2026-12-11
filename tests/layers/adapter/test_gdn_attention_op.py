@@ -23,6 +23,7 @@ import pytest
 import torch
 import vllm.envs as vllm_envs
 from jax.sharding import PartitionSpec
+from model_features_test_utils import turn_on
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -34,6 +35,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     gdn_attention_core_tpu_pcp_prefill,
 )
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
+from vllm_torchtpu.models.qwen3_5 import GDN_KERNEL_COPY
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -560,17 +562,20 @@ class TestVllmGatedDeltaNetAttention:
             gdn_impl(*operands[:11])
 
     def test_pooled_op_is_shared_by_layers_with_one_kernel_config(
-        self, cpu_vllm_config_context
+        self, cpu_vllm_config_context, monkeypatch
     ):
         """Every op exports its kernel on its own, so layers must share one.
 
         One op per layer re-exported the identical kernel for each GDN layer
         at every compile bucket, which dominated cold-start FX interpretation.
+        A layer built while the process serves another GDN kernel module
+        (`model_features.SharedFeatures.gdn_kernel_module`) gets its own op.
         """
         attn0 = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
         attn1 = _qwen35_397b_gdn_attn("language_model.model.layers.1.linear_attn")
         spec_attn = _qwen35_397b_gdn_attn("language_model.model.layers.2.linear_attn")
         spec_attn.num_spec = 3
+        copy_attn = _qwen35_397b_gdn_attn("language_model.model.layers.4.linear_attn")
 
         with (
             set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
@@ -582,10 +587,12 @@ class TestVllmGatedDeltaNetAttention:
         ):
             for attn in (attn0, attn1, spec_attn):
                 attn._build_pooled_gdn_op()
+            turn_on(monkeypatch, gdn_kernel_module=GDN_KERNEL_COPY)
+            copy_attn._build_pooled_gdn_op()
 
         names = [c.args[0] for c in mock_jax_op.call_args_list]
-        assert len(names) == 2
-        assert len(set(names)) == 2
+        assert len(names) == 3
+        assert len(set(names)) == 3
         assert all(re.fullmatch(r"pallas::gdn_attention_pooled_\d+", n) for n in names)
 
     def test_build_gdn_op_keeps_regular_jax_op_per_layer(self):
