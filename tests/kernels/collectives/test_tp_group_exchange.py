@@ -144,3 +144,52 @@ def test_index_split_exchange_matches_gather(interpret, dcp):
         want = msa_dcp.split_merge(old, lane, kv_heads, topk)
         got = msa_dcp.split_merge(mine[r], 0, kv_heads, topk)
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def _parent(stride, gather, m, w, dtype):
+    """A parent kernel holding the exchange as a stage (MKB): own REGULAR barrier semaphore through
+    BARRIER_OVERRIDE, local work between start and finish."""
+    g = N // stride
+    parts = kernel.group_parts(N, stride, gather)
+
+    def body(rank_ref, x_ref, out_ref, y_ref, send, recv, bar):
+        kernel.BARRIER_OVERRIDE[0] = bar
+        try:
+            sends = parts.start(rank_ref, x_ref, out_ref, send, recv)
+        finally:
+            kernel.BARRIER_OVERRIDE[0] = None
+        y_ref[...] = x_ref[...] * 2 if gather else x_ref[0] * 2  # local work under the copies
+        parts.finish(rank_ref, out_ref, recv, sends)
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    xshape = (m, w) if gather else (g, m, w)
+    call = pl.pallas_call(
+        body,
+        out_shape=(jax.ShapeDtypeStruct((g, m, w), dtype), jax.ShapeDtypeStruct((m, w), dtype)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1, in_specs=[vmem], out_specs=(vmem, vmem),
+            scratch_shapes=[*parts.scratch, pltpu.SemaphoreType.REGULAR]),
+        compiler_params=pltpu.CompilerParams(collective_id=parts.collective_id),
+        interpret=pltpu.InterpretParams(),
+    )
+    return call, xshape
+
+
+@pytest.mark.parametrize("gather", [True, False])
+@pytest.mark.parametrize("stride", [2, 4])
+def test_group_parts_stage(interpret, stride, gather):
+    """group_parts start / local work / finish in a parent kernel = the served group_exchange, bit for bit."""
+    g, m, w = N // stride, 32, 128
+    call, xshape = _parent(stride, gather, m, w, jnp.bfloat16)
+    vals = np.random.default_rng(7 + stride).standard_normal((N, *xshape), np.float32)
+    xs = jnp.asarray(vals).astype(jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    ranks = np.arange(N, dtype=np.int32).reshape(N, 1)
+    f = jax.shard_map(lambda x, r: call(r.reshape(1), x[0]), mesh=mesh, in_specs=(P("x"), P("x")),
+                      out_specs=(P("x"), P("x")), check_vma=False)
+    out, y = jax.jit(f)(xs, ranks)
+    want = _run(xs.reshape(N * xshape[0], *xshape[1:]), stride, gather)
+    bits = lambda a: np.asarray(jax.lax.bitcast_convert_type(jnp.asarray(a), jnp.uint16))  # noqa: E731
+    np.testing.assert_array_equal(bits(out).reshape(-1), bits(want).reshape(-1))
+    local = xs * 2 if gather else xs[:, 0] * 2
+    np.testing.assert_array_equal(bits(y).reshape(-1), bits(local).reshape(-1))

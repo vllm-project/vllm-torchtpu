@@ -252,21 +252,41 @@ def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
     return out.reshape(n * x.shape[0], *x.shape[1:])
 
 
+# A parent kernel (MKB) traces the group exchange as one of several stages with remote copies: it sets
+# BARRIER_OVERRIDE[0] to a REGULAR semaphore of its scratch owned by this stage alone (mkb/layer.py `barrier`).
+BARRIER_OVERRIDE = [None]
+
+
+def _group_barrier():
+    return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupParts:
+    """`group_exchange`'s body split for a parent kernel that overlaps local work with the copies:
+    sends = start(rank_ref, x_ref, out_ref, send_sem, recv_sem) runs the group barrier, starts the g - 1 remote
+    copies and writes this rank's own block; finish(rank_ref, out_ref, recv_sem, sends) waits for the g - 1
+    incoming blocks and the sends. kern = start then finish (the served kernel). x / out VMEM, out [g, m, w];
+    scratch = the two DMA semaphore arrays."""
+    start: object
+    finish: object
+    kern: object
+    scratch: tuple
+    collective_id: int
+
+
 @functools.cache
-def _group_call(n: int, stride: int, m: int, w: int, dtype, gather: bool):
-    """`group_exchange`'s kernel: rank r = a * stride + b talks to the g = n /
-    stride ranks b, b + stride, ... (its group); out block j is what group
-    member j sent it."""
+def group_parts(n: int, stride: int, gather: bool) -> GroupParts:
     g = n // stride
 
-    def kernel(rank_ref, x_ref, out_ref, send_sem, recv_sem):
+    def start(rank_ref, x_ref, out_ref, send_sem, recv_sem):
         me = rank_ref[0]
         a, b = me // stride, lax.rem(me, stride)
 
         def peer(j):
             return (b + j * stride,)
 
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = _group_barrier()
         for j in range(g):
             pl.semaphore_signal(barrier, inc=1, device_id=peer(j), device_id_type=_MESH)
         pl.semaphore_wait(barrier, g)
@@ -288,12 +308,31 @@ def _group_call(n: int, stride: int, m: int, w: int, dtype, gather: bool):
             copy.start()
             sends.append(copy)
         out_ref[a] = x_ref[...] if gather else x_ref[a]
+        return sends
+
+    def finish(rank_ref, out_ref, recv_sem, sends):
+        a = rank_ref[0] // stride
         for step in range(1, g):
             t = lax.rem(a + g - step, g)
             recv = pltpu.make_async_copy(out_ref.at[t], out_ref.at[t], recv_sem.at[t])
             recv.wait_recv()
         for copy in sends:
             copy.wait_send()
+
+    def kern(rank_ref, x_ref, out_ref, send_sem, recv_sem):
+        finish(rank_ref, out_ref, recv_sem, start(rank_ref, x_ref, out_ref, send_sem, recv_sem))
+
+    scratch = tuple(pltpu.SemaphoreType.DMA((g,)) for _ in range(2))
+    return GroupParts(start, finish, kern, scratch, GROUP_COLLECTIVE_ID)
+
+
+@functools.cache
+def _group_call(n: int, stride: int, m: int, w: int, dtype, gather: bool):
+    """`group_exchange`'s kernel: rank r = a * stride + b talks to the g = n /
+    stride ranks b, b + stride, ... (its group); out block j is what group
+    member j sent it."""
+    g = n // stride
+    kernel = group_parts(n, stride, gather).kern
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(

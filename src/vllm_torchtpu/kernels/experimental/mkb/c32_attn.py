@@ -114,16 +114,6 @@ def _case(name, t, cfg, fn, pages):
 
 # ---- the served c32 composition (per rank) -----------------------------------------------------------------------
 
-def _words(x):
-    """bf16 [..., 2m] -> i32 [..., m] (tp_group_exchange's view of a 16-bit x)."""
-    return lax.bitcast_convert_type(x.reshape(*x.shape[:-1], x.shape[-1] // 2, 2), I32)
-
-
-def _unwords(x):
-    y = lax.bitcast_convert_type(x, BF16)
-    return y.reshape(*x.shape[:-1], x.shape[-1] * 2)
-
-
 def group_gather(x, cfg):
     """served tp_group_exchange(x, stride=DCP, gather=True) -> [g, *x.shape] (group order)."""
     from vllm_torchtpu.kernels.collectives import tp_all_reduce as tar
@@ -131,9 +121,8 @@ def group_gather(x, cfg):
     if g == 1:
         return x[None]
     me = lax.axis_index("x").astype(I32).reshape(1)
-    w = _words(x) if x.dtype.itemsize == 2 else x
-    out = tar.group_exchange(w, me, cfg.n, DCP, True).reshape(g, *w.shape)
-    return _unwords(out) if x.dtype.itemsize == 2 else out
+    # The served op sends a 16-bit x as it is (ops/msa.py: index_q bf16 [T, 1, 128]).
+    return tar.group_exchange(x, me, cfg.n, DCP, True).reshape(g, *x.shape)
 
 
 def group_all_to_all(x, cfg):
