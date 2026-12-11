@@ -153,13 +153,24 @@ def test_node_cpus_that_cannot_be_read_leave_placement_unchanged(cpulist):
 
 
 def test_chip_without_numa_node_is_left_alone():
+    """The bind stops at the missing node: it reads no node's CPUs, warns
+    about nothing, and leaves the CPU set and the memory policy alone."""
+    cdll, opened, _ = _libnuma()
     with (
         patch.object(numa_bind, "tpu_pci_devices", return_value=["0000:c0"]),
         patch.object(numa_bind, "pci_numa_node", return_value=None),
+        patch.object(numa_bind, "node_cpus") as node_cpus,
         patch("os.sched_setaffinity") as setaffinity,
+        patch("ctypes.CDLL", side_effect=cdll),
+        patch.object(numa_bind, "logger") as log,
     ):
         numa_bind.bind_to_chip_numa_node(0, 1)
+    node_cpus.assert_not_called()
     setaffinity.assert_not_called()
+    assert opened == []
+    log.warning.assert_not_called()
+    log.info.assert_called_once()
+    assert "has no NUMA node" in log.info.call_args.args[0]
 
 
 @pytest.mark.parametrize(
@@ -394,7 +405,7 @@ def test_platform_hook_refuses_both_numa_binds():
         patch("vllm_torchtpu.patch_registry.apply") as apply,
         patch.object(TpuPlatform, "_prepare_singlehost_tpu_env"),
         patch.object(TpuPlatform, "uses_host_device_handling", return_value=True),
-        pytest.raises(ValueError, match="--numa-bind"),
+        pytest.raises(ValueError, match="turn one of them off"),
     ):
         VllmConfig(
             parallel_config=ParallelConfig(numa_bind=True),

@@ -34,8 +34,8 @@ Choose your preferred installation method below:
 
 ## Prerequisites
 
-- **Python 3.12** (`>=3.12,<3.13`). Pre-built `tpu-sync-torch` and `torch_tpu` wheels target CPython 3.12.
-- **`libibverbs.so.1`**. The `tpu-sync-torch` extension links it and fails to import without it. The project's Docker image installs it; on a host or in a container that lacks it, install your distribution's `libibverbs1` package (for example `apt-get install libibverbs1`).
+- **Python 3.12** (`>=3.12,<3.13`). Pre-built `tpu-sync-torch` (`x86_64` only) and `torch_tpu` wheels target CPython 3.12.
+- **`libibverbs.so.1`** (`x86_64`). The `tpu-sync-torch` extension (installed on `x86_64` only; required for Raiden disaggregated serving and host KV offload) links it and fails to import without it. The project's Docker image installs it; on a host or in a container that lacks it, install your distribution's `libibverbs1` package (for example `apt-get install libibverbs1`).
 - We recommend using `uv` for installing dependencies as it is significantly faster than standard `pip`.
 
 ---
@@ -58,7 +58,7 @@ Choose your preferred installation method below:
 |  |  * Entry point: `torchtpu = "vllm_torchtpu.platforms:..."`           |  |
 |  |  * Requires TPU runtime dependencies:                                |  |
 |  |    torch (CPU), torchvision (CPU), torch-tpu, libtpu,                |  |
-|  |    tpu-sync-torch                                                    |  |
+|  |    tpu-sync-torch (x86_64 only; needed for P/D & host KV offload)    |  |
 |  +----------------------------------------------------------------------+  |
 +----------------------------------------------------------------------------+
   ^
