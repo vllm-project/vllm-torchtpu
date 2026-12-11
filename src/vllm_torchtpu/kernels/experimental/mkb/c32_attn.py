@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: Apache-2.0
+"""c32 Tier A (attention-only MKB, DESIGN.md "Tier A contract") on the c32 dash env (sa1/c32.env, j-0049019a).
+
+The c32 served decode attention is NOT the c16 composition the MKB stages were built against:
+  rope -> index-q group exchange (gather over the 4 ranks of this DCP rank) -> msa_write_dcp + msa_dcp.split_candidates
+  (this rank's lane = 1/4 of its pages, all 4 index heads) -> parts group exchange (all-to-all) -> fused DCP attention
+  with OPT pair+rows+mt+rls+one+pv1+g32+ip(+pes) taking the lanes' candidate lists unmerged ("ip") -> o_proj.
+(ops/msa.py split branch; INDEX_SPLIT_MIN_TOKENS=1, MAX=224: every decode bucket T32..T128.)
+
+Cases (WS4 harness factories, `--arms vllm_torchtpu.kernels.experimental.mkb.c32_attn:<name>`):
+  served_c32  the served composition above, per rank: (qkv, residual) -> (xa = o_proj partial, residual, caches).
+  mkb_c32_ns  MKB Tier A layers_call(moe=ATTN) with the in-kernel NON-split indexer and the fused stage taking the
+              block scores ("pk", from_scores) under the c32 fused opts (ip off: no parts): the same selection as the
+              split + ip path if the split is lossless (both claim bitwise to the unsplit op), so a bitwise pair
+              with served_c32 is the check.
+Outputs compared: xa, residual, kv_00, idx_00, scale_SS.
+
+The env: C32_ENV is applied at import (overriding cases.SERVED_ENV's c16 defaults); the MKB fused parts are built
+and traced under MKB_FUSED_OPT (pk instead of ip, no pes: the MKB base's msa_dcp_fused has no pes).
+"""
+
+import contextlib
+import functools
+import os
+
+C32_ENV = {
+    "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS": "256",
+    "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT": "pair+rows+mt+rls+one+pv1+g32+ip",
+    "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": "6",
+    "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC": "1",
+    "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": "1",
+    "TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT": "1",
+    "TPU_MINIMAX_M3_INDEXER_BSL": "st4",
+    "TPU_MINIMAX_M3_INDEXER_COL_LOOKUP": "1",
+    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages256+even",
+    "TPU_MINIMAX_M3_INDEXER_K20": "ds+fb",
+    "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP": "64",
+    "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose+lookup+heads",
+    "TPU_MINIMAX_M3_KV4_SHARED_SCALES": "1",
+    "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL": "1",
+    "TPU_MINIMAX_M3_MSA_FP4_WRITE_ROT_MIN_TOKENS": "2048",
+    "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS": "224",
+    "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS": "1",
+    "TPU_MINIMAX_M3_MSA_MAX_FREE": "1",
+    "TPU_MINIMAX_M3_MSA_MXU_MASK": "1",
+    "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT": "packed",
+    "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS": "512",
+    "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS": "96",
+    "TPU_MINIMAX_M3_DECODE_GLUE_K25": "merge+fold",
+    "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": "1",
+    "TPU_TIGHT_VMEM": "1",
+}
+for _k, _v in C32_ENV.items():
+    os.environ[_k] = _v
+MKB_FUSED_OPT = "pair+rows+mt+rls+one+pv1+g32+pk"
+
+import jax  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+from jax import lax  # noqa: E402
+
+from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C  # noqa: E402
+
+F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
+DCP, TOPK, D, HQ, PAGE = C.DCP, C.TOPK, C.D, C.HQ, C.PAGE
+
+
+@contextlib.contextmanager
+def fused_opt(spec):
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
+    key = msa_dcp_fused.FUSED_OPT_ENV
+    old = os.environ.get(key)
+    os.environ[key] = spec
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+
+
+def _row0(cfg, l=0):
+    return 2 * ((cfg.first_layer + l) % 4)
+
+
+# ---- operands ----------------------------------------------------------------------------------------------------
+
+def _operands(t, cfg):
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+    meta_ops, pages = C._meta_operands(t, cfg)
+    ops = [C.Operand("qkv", (t, (HQ + 4) * D), BF16, True, C.normal(1.0)),
+           C.Operand("residual", (t, cfg.h), BF16, True, C.normal(1.0))] + meta_ops
+    ops += [C.Operand("qkt_00", (HQ + 3, D), F32, False, C.normal(0.1, 1.0)),
+            C.Operand("wo_00", (HQ * D, cfg.h), C.E4M3, True, C.normal(64.0), weight=True),
+            C.Operand("so_00", (cfg.h,), BF16, True, C.const(2.0 ** -12))]
+    ops += C._cache_operands(cfg, pages, 0)
+    ops.append(C.Operand(C._scale_name(cfg, 0), (pages, msa_fp4.SCALE_ROWS, PAGE), F32, True,
+                         C.uniform(0.02, 0.1), donate=True))
+    return ops, pages
+
+
+def _case(name, t, cfg, fn, pages):
+    ops = _operands(t, cfg)[0]
+    sn = C._scale_name(cfg, 0)
+    outs = ("xa", "residual", "kv_00", "idx_00", sn)
+    return C.Case(name, t, cfg, ops, fn, outs, {"kv_00": "kv_00", "idx_00": "idx_00", sn: sn}, compare=outs,
+                  family="c32attn", meta=dict(pages=pages, layers=1))
+
+
+# ---- the served c32 composition (per rank) -----------------------------------------------------------------------
+
+def _words(x):
+    """bf16 [..., 2m] -> i32 [..., m] (tp_group_exchange's view of a 16-bit x)."""
+    return lax.bitcast_convert_type(x.reshape(*x.shape[:-1], x.shape[-1] // 2, 2), I32)
+
+
+def _unwords(x):
+    y = lax.bitcast_convert_type(x, BF16)
+    return y.reshape(*x.shape[:-1], x.shape[-1] * 2)
+
+
+def group_gather(x, cfg):
+    """served tp_group_exchange(x, stride=DCP, gather=True) -> [g, *x.shape] (group order)."""
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce as tar
+    g = cfg.n // DCP
+    if g == 1:
+        return x[None]
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    w = _words(x) if x.dtype.itemsize == 2 else x
+    out = tar.group_exchange(w, me, cfg.n, DCP, True).reshape(g, *w.shape)
+    return _unwords(out) if x.dtype.itemsize == 2 else out
+
+
+def group_all_to_all(x, cfg):
+    """served tp_group_exchange(x [g, ...], stride=DCP, gather=False)."""
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce as tar
+    g = cfg.n // DCP
+    if g == 1:
+        return x
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    return tar.group_exchange(x, me, cfg.n, DCP, False)
+
+
+def served_attention_c32(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, had, cfg):
+    """One layer's c32 served attention, qkv [T, 1536] -> o [T, 1024] and the updated caches (ops/msa.py split
+    branch with kv_heads = 1, parts_to_fused)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_fused, msa_fp4, qk_norm_rope
+    sl, bt, cu, dist = meta
+    q, k, v, iq, ik = qk_norm_rope.qk_norm_rope(qkv, cos_sin, qkt, num_heads=HQ, num_kv_heads=1, head_dim=D,
+                                                eps=1e-6, q_head_major=True, interpret=cfg.interpret)
+    t = qkv.shape[0]
+    dr = C._dcp_rank()
+    lane = (lax.axis_index("x") // DCP).astype(I32).reshape(1)
+    heads = group_gather(iq[:, None], cfg)               # [g, T, 1, D]
+    index_q = jnp.transpose(heads[:, :, 0], (1, 0, 2))   # [T, g, D]
+    kv, idx, sc_v = msa_dcp.msa_write_dcp(k[:, None], v[:, None], ik, kv, idx, sl, bt, cu, rank=dr, dcp=DCP,
+                                          scale_cache=msa_fp4.with_row0(sc, row0), interpret=cfg.interpret)
+    parts = msa_dcp.split_candidates(index_q, idx, sl, bt, cu, dist, topk=TOPK,
+                                     init_blocks=C.FROM["init_blocks"], local_blocks=C.FROM["local_blocks"],
+                                     rank=dr, part=lane, parts=index_q.shape[1], dcp=DCP, cache_heads=1,
+                                     scale_cache=sc_v, interpret=cfg.interpret)  # [g, T, 2K]
+    g = parts.shape[0]
+    mine = group_all_to_all(parts.reshape(g, 1, t, -1), cfg)
+    cand = mine[:, 0]                                    # [lanes, T, 2K]
+    sc = msa_fp4.pages_of(sc_v)
+    qr = msa_fp4.rotate_queries(q)
+    assert msa_dcp_fused.takes_parts(t), msa_dcp_fused.effective_opt(t)
+    o = msa_dcp_fused.fused_attend_and_merge(
+        dr, qr, kv, cand, sl, bt, cu, msa_fp4.with_row0(sc, row0), had, axis=C._attn_axis(cfg), dcp=DCP,
+        sm_scale=D ** -0.5, topk=TOPK, interpret=cfg.interpret)
+    return o.reshape(t, -1), kv, idx, sc
+
+
+def served_c32(t, cfg):
+    _, pages = _operands(t, cfg)
+    sn = C._scale_name(cfg, 0)
+
+    def fn(o):
+        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        att, kv, idx, sc = served_attention_c32(o["qkv"], o["cos_sin"], o["qkt_00"], o["kv_00"], o["idx_00"],
+                                                o[sn], _row0(cfg), meta, o["hadamard"], cfg)
+        xa = C.o_proj(att, o["wo_00"], o["so_00"])
+        return {"xa": xa, "residual": o["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
+    return _case("served_c32", t, cfg, fn, pages)
+
+
+# ---- MKB Tier A, non-split indexer + fused pk ------------------------------------------------------------------
+
+def mkb_attn_ns(ops, cfg, *, debug=False):
+    """Per rank: layers_call(moe=ATTN) on the _operands dict (non-split in-kernel indexer, fused from scores)."""
+    from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, layer as ly, layer_adapter as la
+    from vllm_torchtpu.kernels.experimental.mkb import prologue
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused, msa_fp4, msa_write
+    from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
+    row0 = _row0(cfg)
+    sn = C._scale_name(cfg, 0)
+    qkv, res = ops["qkv"], ops["residual"]
+    t, nq = qkv.shape
+    kv, idx, sc = ops["kv_00"], ops["idx_00"], ops[sn]
+    interpret = cfg.interpret
+    dr = C._dcp_rank()
+    sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
+    meta = prologue.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                             positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=ops["cos_sin"])
+    with fused_opt(MKB_FUSED_OPT):
+        plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=DCP,
+                                                                      topk=TOPK, decode_rows=C.ROWS))
+        wpl = la.write_plan(plan, kv.shape[0], sl.shape[0])
+        if plan.attn_table.shape != plan.table.shape:
+            raise NotImplementedError("mkb_attn_ns: one table for the indexer and the fused call")
+        pps = bt.shape[0] // sl.shape[0]
+        k0 = jnp.zeros((ly.write_rows(t), 1, D), BF16)
+        wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], wpl["pages"], wpl["slots"],
+                                      max_runs=wpl["max_runs"], parts=True)
+        fp = msa_dcp_fused.fused_attend_and_merge(
+            dr, jnp.zeros((HQ, t, D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+            msa_fp4.with_row0(sc, row0), ops["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=DCP,
+            sm_scale=D ** -0.5, topk=TOPK, from_scores=C.FROM, parts=True, interpret=interpret)
+        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype)[0]
+        geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=HQ, d=D, rotary=ops["cos_sin"].shape[1], nq=nq,
+                            q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=wpl["max_runs"],
+                            e=cfg.e, is2=2 * cfg.is_)
+        me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
+        call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
+                              interpret=interpret, me=me, debug=debug, moe=ly.ATTN)
+        partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(D, ops["cos_sin"].shape[1]))
+        smem = [*wpl["tables"], plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col, plan.sp,
+                jnp.zeros((1,), I32)]
+        shared = dict(qkv=qkv, res=res, cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table,
+                      words=plan.words, pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1),
+                      s_table=ops["s_table"] if "s_table" in ops else la._s_table(interpret))
+        per = dict(qk_tab=ops["qkt_00"].astype(F32), kv=kv, idx=idx, sc=sc, o_w=ops["wo_00"],
+                   o_s=ops["o_s_00"] if "o_s_00" in ops else ops["so_00"].reshape(1, -1).astype(F32))
+        xa, r2, *dbg = call(*smem, *[shared[n] for n in ly.SHARED], *[per[n] for n in ly.ATTN_PER_LAYER])
+    xa, r2, kv, idx, sc = lax.optimization_barrier((xa, r2, kv, idx, sc))
+    out = {"xa": xa, "residual": r2, "kv_00": kv, "idx_00": idx, sn: sc}
+    out.update(zip(ly.DEBUG_OUTPUTS, dbg))
+    return out
+
+
+def mkb_c32_ns(t, cfg):
+    _, pages = _operands(t, cfg)
+    return _case("mkb_c32_ns", t, cfg, functools.partial(mkb_attn_ns, cfg=cfg), pages)
