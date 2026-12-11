@@ -18,7 +18,9 @@ Bit for bit the pair it replaces: ``m`` is the combine's f32 sum in slot order
 rounded to bf16; the down projection is one whole-K fp8 dot to f32 scaled by
 the row and then the column scale; and the two meet as XLA's fusion of
 ``bf16(down) + bf16(m) * routed_scale`` computes it, in f32 with one rounding
-(measured equal on a v7x: tests/kernels/test_moe_combine_shared_down.py).
+(measured equal on a v7x: tests/kernels/test_moe_combine_shared_down.py). The
+served program has that fusion: torch_tpu inlines down_proj's op, and XLA fuses
+its dot, the convert and the runner's multiply and add into one kernel.
 """
 
 import functools
@@ -48,6 +50,36 @@ LEAD = 2
 _PIECE = 256
 
 
+def _vmem_buffers(topk, hidden, inter, tile_rows, step_tokens):
+    """(shape, dtype) of each VMEM scratch buffer, in the kernel's order."""
+    per_tile = tile_rows // step_tokens
+    n_chunk = hidden // per_tile
+    fp8, bf16, f32 = jnp.float8_e4m3fn, jnp.bfloat16, jnp.float32
+    return (
+        ((PARITIES, topk * step_tokens, hidden // _LANES, _LANES), bf16),  # rows
+        ((step_tokens, hidden // _LANES, _LANES), bf16),  # a step's sums
+        ((2, per_tile, tile_rows, n_chunk), bf16),  # two tiles' sums, by chunk
+        ((2, tile_rows, inter), fp8),  # two tiles' shared intermediate
+        ((2, tile_rows, 1), f32),  # and its row scales
+        ((per_tile, inter, n_chunk), fp8),  # the down weight, by chunk
+        ((per_tile, 1, n_chunk), f32),  # its column scales
+        ((2, tile_rows, n_chunk), bf16),  # two output chunks
+    )
+
+
+def _vmem_bytes(buffers):
+    """VMEM the buffers take in (8 * 4 / itemsize, 128) tiles."""
+    total = 0
+    for shape, dtype in buffers:
+        size = jnp.dtype(dtype).itemsize
+        *lead, rows, cols = shape
+        sub = 8 * 4 // size
+        total += (
+            math.prod(lead) * -(-rows // sub) * sub * -(-cols // _LANES) * _LANES * size
+        )
+    return total
+
+
 def unsupported_reason(
     tokens, topk, hidden, inter, *, tile_rows=TILE_ROWS, step_tokens=STEP_TOKENS
 ):
@@ -65,6 +97,9 @@ def unsupported_reason(
         return f"intermediate {inter} / hidden {hidden} not lane multiples"
     if topk < 1:
         return "topk < 1"
+    need = _vmem_bytes(_vmem_buffers(topk, hidden, inter, tile_rows, step_tokens))
+    if need > v2_host.vmem_limit():
+        return f"needs {need} B of VMEM, over the {v2_host.vmem_limit()} B budget"
     return None
 
 
@@ -97,7 +132,6 @@ def build(
     # One output column chunk of the previous tile per gather step.
     n_chunk = hidden // per_tile
     piece = math.gcd(n_chunk, _PIECE)
-    lane_blocks = hidden // _LANES
 
     def kernel(
         pos_sm,
@@ -259,7 +293,6 @@ def build(
             out_wait(p)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
-    fp8 = jnp.float8_e4m3fn
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -267,14 +300,12 @@ def build(
             in_specs=[hbm] * 5,
             out_specs=hbm,
             scratch_shapes=(
-                pltpu.VMEM((PARITIES, topk * tb, lane_blocks, _LANES), bf16),
-                pltpu.VMEM((tb, lane_blocks, _LANES), bf16),
-                pltpu.VMEM((2, per_tile, tile_rows, n_chunk), bf16),
-                pltpu.VMEM((2, tile_rows, inter), fp8),
-                pltpu.VMEM((2, tile_rows, 1), f32),
-                pltpu.VMEM((per_tile, inter, n_chunk), fp8),
-                pltpu.VMEM((per_tile, 1, n_chunk), f32),
-                pltpu.VMEM((2, tile_rows, n_chunk), bf16),
+                *(
+                    pltpu.VMEM(shape, dtype)
+                    for shape, dtype in _vmem_buffers(
+                        topk, hidden, inter, tile_rows, step_tokens
+                    )
+                ),
                 pltpu.SemaphoreType.DMA((PARITIES,)),
                 pltpu.SemaphoreType.DMA((2, 2)),
                 pltpu.SemaphoreType.DMA((2,)),
