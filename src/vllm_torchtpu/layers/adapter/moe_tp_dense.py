@@ -347,6 +347,12 @@ def _op_body(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_scale: j
              w2_scale: jax.Array, topk_weights: jax.Array, topk_ids: jax.Array,
              experts_start: jax.Array, logical_ids: jax.Array, tw: jax.Array,
              ts: jax.Array, topk: int, activation: str, fs: int) -> jax.Array:
+    return _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+                    experts_start, logical_ids, tw, ts, topk, activation, fs)
+
+
+def _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+             experts_start, logical_ids, tw, ts, topk, activation, fs, layer=None):
     from vllm_torchtpu.layers.core.fused_moe_gmm import (
         fused_moe_func,
         resolve_onehot_permute_threshold,
@@ -360,33 +366,55 @@ def _op_body(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_scale: j
         experts_start, topk=topk, activation=activation, use_ep=True,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
-        rhs_quant_dtype=None, skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS)
+        rhs_quant_dtype=None, skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS, layer=layer)
+
+
+def _op_body_stacked(hidden_states: jax.Array, w1: jax.Array, w2: jax.Array, w1_scale: jax.Array,
+                     w2_scale: jax.Array, topk_weights: jax.Array, topk_ids: jax.Array,
+                     experts_start: jax.Array, logical_ids: jax.Array, tw: jax.Array,
+                     ts: jax.Array, layer: jax.Array, topk: int, activation: str, fs: int) -> jax.Array:
+    """`_op_body` with the EP experts as [L, ...] stacks plus the layer row
+    (TPU_MINIMAX_M3_MK_BACKBONE)."""
+    return _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+                    experts_start, logical_ids, tw, ts, topk, activation, fs, layer=layer)
 
 
 _OPS: dict = {}
 
 
-def get_op(*, topk: int, fs: int, activation: str = "silu"):
-    key = (topk, activation, fs)
+def get_op(*, topk: int, fs: int, activation: str = "silu", stacked: bool = False):
+    key = (topk, activation, fs) + (("stacked",) if stacked else ())
     op = _OPS.get(key)
     if op is not None:
         return op
     from torch_tpu._internal import pallas
 
     # Statics go in as trailing call arguments (as moe_redundant's assign op).
-    op = pallas.jax_op(f"pallas::fused_moe_tp_dense_{len(_OPS)}", _op_body)
-    op.register_fake(
-        lambda hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
-        experts_start, logical_ids, tw, ts, topk, activation, fs: torch.empty_like(hidden_states)
-    )
+    if stacked:
+        op = pallas.jax_op(f"pallas::fused_moe_tp_dense_{len(_OPS)}", _op_body_stacked)
+        op.register_fake(
+            lambda hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+            experts_start, logical_ids, tw, ts, layer, topk, activation, fs: torch.empty_like(hidden_states)
+        )
+    else:
+        op = pallas.jax_op(f"pallas::fused_moe_tp_dense_{len(_OPS)}", _op_body)
+        op.register_fake(
+            lambda hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+            experts_start, logical_ids, tw, ts, topk, activation, fs: torch.empty_like(hidden_states)
+        )
     _OPS[key] = op
     return op
 
 
-def fused_moe(layer: Any, kwargs: dict, logical_ids: torch.Tensor) -> torch.Tensor:
-    """Torch side: the EP fused-MoE call of nvfp4 apply, plus the TP copy."""
-    op = get_op(topk=kwargs["topk"], fs=layer._tpd_fs, activation=kwargs["activation"])
-    return op(kwargs["hidden_states"], kwargs["w1"], kwargs["w2"], kwargs["w1_scale"],
-              kwargs["w2_scale"], kwargs["topk_weights"], kwargs["topk_ids"],
-              kwargs["experts_start"], logical_ids.to(torch.int32), layer._tpd_w,
-              layer._tpd_s, kwargs["topk"], kwargs["activation"], layer._tpd_fs)
+def fused_moe(layer: Any, kwargs: dict, logical_ids: torch.Tensor,
+              mkb_layer: torch.Tensor | None = None) -> torch.Tensor:
+    """Torch side: the EP fused-MoE call of nvfp4 apply, plus the TP copy.
+    ``mkb_layer``: the EP kwargs hold [L, ...] stacks, read at this row."""
+    op = get_op(topk=kwargs["topk"], fs=layer._tpd_fs, activation=kwargs["activation"],
+                stacked=mkb_layer is not None)
+    head = (kwargs["hidden_states"], kwargs["w1"], kwargs["w2"], kwargs["w1_scale"],
+            kwargs["w2_scale"], kwargs["topk_weights"], kwargs["topk_ids"],
+            kwargs["experts_start"], logical_ids.to(torch.int32), layer._tpd_w, layer._tpd_s)
+    if mkb_layer is not None:
+        head = head + (mkb_layer,)
+    return op(*head, kwargs["topk"], kwargs["activation"], layer._tpd_fs)
