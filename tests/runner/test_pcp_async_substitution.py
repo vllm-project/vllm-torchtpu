@@ -418,6 +418,32 @@ def test_async_substitution_uploads_one_index_tensor(fast):
     assert len(runner._unfenced_h2d_sources) == (0 if fast else 2)
 
 
+def test_without_the_flag_a_tpu_engine_stages_each_index_upload(monkeypatch):
+    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION alone turns the index cache on, as on
+    main: without it a TPU engine stages a fresh upload every step and caches
+    nothing. (The device below is only a stand-in for a TPU device; the cached
+    path's synchronous `.to(device)` would reject it.)"""
+    num_tokens, (cur_indices, src_indices) = _substitution_case("mixed_prefill_decode")
+    runner = _substitution_runner(fast=False)
+    runner.device = SimpleNamespace(type="tpu")
+    staged = []
+
+    def stage(runner_, host):
+        staged.append(host)
+        return host
+
+    monkeypatch.setattr(tpu_runner, "stage_h2d_upload", stage)
+    input_ids = torch.zeros(num_tokens, dtype=torch.int32)
+    with patch.object(tpu_runner, "_substitute_placeholder_token") as kernel:
+        for _ in range(2):
+            TPUModelRunner._apply_async_token_substitution(
+                runner, input_ids, cur_indices, src_indices
+            )
+    assert kernel.call_count == 2 and len(staged) == 2
+    assert len(runner._async_subst_dev_cache) == 0
+    assert runner._cached_substitution_indices is None
+
+
 def test_async_substitution_cache_hits_each_layout_and_evicts_in_insertion_order():
     """The device copy of each index layout is uploaded once and served again
     from the cache, also after another layout ran in between; at 256 layouts

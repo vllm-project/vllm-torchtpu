@@ -3337,9 +3337,7 @@ class TPUModelRunner(GPUModelRunner):
         ):
             return input_ids
 
-        use_fast_slice = self._fast_token_substitution
-        use_subst_cache = use_fast_slice or self.device.type == "tpu"
-        if use_fast_slice:
+        if self._fast_token_substitution:
             # Fast path 1: Direct device token slicing for 1:1 steady-state decode
             # Bypasses the _substitute_placeholder_token kernel entirely when unpadded
             n_subst = len(token_in_tpu_cur_input_indices)
@@ -3360,7 +3358,7 @@ class TPUModelRunner(GPUModelRunner):
                 if len(next_tpu) >= len(input_ids):
                     return next_tpu[: len(input_ids)]
 
-        if use_subst_cache:
+        if self._fast_token_substitution:
             # Fast path 2: Cache persistent device indices to eliminate per-step
             # H2D uploads across steady-state decode and spec-decode steps.
             subst_key = (
@@ -4643,7 +4641,7 @@ class TPUModelRunner(GPUModelRunner):
             combined[3] = chunk_num_windowed
             combined[4] = chunk_num_windowed
             combined[5] = num_reqs
-            if self.device.type == "tpu" or self._fast_token_substitution:
+            if self._fast_token_substitution:
                 chunk_comb_key = (chunk_num_decode, chunk_num_windowed, num_reqs)
                 comb_cache = self._comb_views_cache
                 cached_views = self._cached_comb_views
