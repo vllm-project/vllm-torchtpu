@@ -400,13 +400,14 @@ def c32_write_call(plan, k, v, ik, iq, kv, idx, sc, *, row0, interpret=False, al
 def c32_fused_call(plan, meta, qr, cand, kv, sc, me, *, row0, geom, interpret=False):
     """The c32 fused DCP attention alone (c32_split_layer's stage 12: msa_dcp_fused.fused_attend_and_merge(parts)
     body, OPT ...+ip, the lanes' lists merged in the body) as a parent call: rotated q bf16 [Hl, T, D], the
-    exchanged parts cand f32 [lanes, T, 2 topk] -> attention out bf16 [T, Hl D]. Reads kv / sc (HBM-pinned)."""
+    exchanged parts cand f32 [lanes, T, 2 topk] (or the non-split merged candidates [T, 2 topk], mkb.c32_ns: "ip"
+    is inert on 2-D candidates) -> attention out bf16 [T, Hl D]. Reads kv / sc (HBM-pinned)."""
     g = geom
-    t, d, hl, lanes, topk = g.t, g.d, g.nq_heads, g.lanes, g.topk
+    t, d, hl, topk = g.t, g.d, g.nq_heads, g.topk
     sl, bt, cu = meta[:3]
     axis = attn_stage.dcp_partner("x")
     fp = msa_dcp_fused.fused_attend_and_merge(
-        plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
+        plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros(cand.shape, F32), sl, bt, cu,
         msa_fp4.with_row0(sc, row0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
         interpret=interpret, parts=True)
     assert fp.num_sp == 3 and len(fp.operands) == 12, (fp.num_sp, len(fp.operands))

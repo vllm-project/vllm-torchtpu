@@ -195,3 +195,18 @@ def test_env_gate_c32split():
     assert any("split window" in b for b in bad), bad
     bad = env_gate.check(_C32, _C32_MK + ("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV=X=1",))
     assert any("TRACE_ENV" in b for b in bad), bad
+
+
+def test_c32ns_prologue_op_constructs():
+    """ATTN_KIND=c32ns: the non-split step prologue op through its builder (NS_META_IN / NS_PLAN_OUT)."""
+    assert len(mb.NS_META_IN) <= 64 and len(mb.NS_PLAN_OUT) <= 64
+    op = mb.build_ns_prologue_op(_mesh(), "x", dcp=2, topk=16, decode_rows=8, q_heads=8)
+    assert op is not None
+
+
+def test_c32ns_layer_op_constructs():
+    """ATTN_KIND=c32ns: one layer op through its builder, <= 64 schema operands."""
+    assert len(mb.NS_LAYER_ARGS) <= 64
+    c = mb.C32Cfg(axis="x", n=8, dcp=2, hq=8, d=128, topk=16, decode_rows=8, eps=1e-6, row0=2)
+    op = mb.build_ns_layer_op(_mesh(), c, "pallas::gate_mkb_c32ns")
+    assert op is not None

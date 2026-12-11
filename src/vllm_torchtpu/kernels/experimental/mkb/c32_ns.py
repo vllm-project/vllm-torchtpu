@@ -326,3 +326,66 @@ def c32_ns_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_tabl
     caches = rest[:3] if alias else [kv, idx, sc]
     dbg = rest[3:] if alias else rest
     return (xa, *caches, *dbg)
+
+
+# ---- the indexer's large class: in-op fallback to the served non-split composition (mkb_backbone c32ns) ----------
+
+def c32_ns_fallback_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, *, row0, geom, decode_rows=8,
+                          interpret=False, alias_caches=None, debug=False):
+    """The served c32 non-split composition (mkb.c32_attn.served_c32_nosplit: msa_write_and_candidates_dcp ->
+    rotate_queries -> fused call over the merged [T, 2K] candidates -> served o_proj) with the write as
+    c32_layer.c32_write_call (write-through, HBM-pinned caches) and the candidates as msa_dcp.candidates_dcp (the
+    served call's second half, its own lax.cond on the large class). The fused call is c32_layer.c32_fused_call
+    (the served fused body in a parent call: the served route at every T of the c32ns window, checked at arm time).
+    meta: (seq_lens, block_tables, cu_q_lens, distribution). Returns (xa bf16 [T, H], kv, idx, sc[, attn])."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer
+
+    g = geom
+    t, d, hl = g.t, g.d, g.nq_heads
+    sl, bt, cu, dist = meta
+    q, k, v, iq, ik = qnr.qk_norm_rope(qkv, cos_sin, qk_tab, num_heads=hl, num_kv_heads=1, head_dim=d, eps=g.eps,
+                                       q_head_major=True, interpret=interpret)
+    alias = interpret if alias_caches is None else alias_caches
+    iq, kv, idx, sc = c32_layer.c32_write_call(plan, k, v, ik, iq, kv, idx, sc, row0=row0, interpret=interpret,
+                                               alias_caches=alias)
+    # every later cache reader after the write (write-through: XLA does not see it), reading the caches in HBM
+    iq, kv, idx, sc = lax.optimization_barrier((iq, kv, idx, sc))
+    kv, idx, sc = hbm_caches((kv, idx, sc), alias)
+    cand = msa_dcp.candidates_dcp(
+        iq[:, None], idx, sl, bt, cu, dist, block_size=msa.page_size(kv), topk=g.topk, init_blocks=0,
+        local_blocks=1, rank=plan.rank.reshape(-1)[0], dcp=g.dcp, scale_cache=msa_fp4.with_row0(sc, row0),
+        interpret=interpret, decode_rows=decode_rows)  # [T, 2K]
+    qr = msa_fp4.rotate_queries(q)
+    att = c32_layer.c32_fused_call(plan, meta, qr, cand, kv, sc, me, row0=row0, geom=g, interpret=interpret)
+    xa = oproj_stage.served_oproj_at(att, o_w, o_s.reshape(-1), interpret=interpret)
+    return (xa, kv, idx, sc, att) if debug else (xa, kv, idx, sc)
+
+
+def c32_ns_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
+                       decode_rows=8, interpret=False, alias_caches=None, debug=False):
+    """lax.cond(plan.small_ok, c32_ns_layer, c32_ns_fallback_layer) (c32_layer.c32_split_or_fallback's pattern):
+    small_ok (not any(is_large) of the served non-split class plan) derives from cu_q_lens / distribution only, the
+    same on every rank, so the branches' collectives pair up. meta: (seq_lens, block_tables, cu_q_lens,
+    distribution). Returns (xa, kv, idx, sc) (debug, interpreter only: + the attention output bf16 [T, Hl D])."""
+    alias = interpret if alias_caches is None else alias_caches
+    assert alias or not debug
+    o_s2 = o_s.reshape(1, -1).astype(F32)
+
+    def mkb(ops):
+        q_, kv_, idx_, sc_ = ops
+        xa, *rest = c32_ns_layer(plan, meta[:3], q_, cos_sin, qk_tab, kv_, idx_, sc_, o_w, o_s2, s_table, me,
+                                 row0=row0, geom=geom, interpret=interpret, alias_caches=alias, debug=debug)
+        if debug:
+            return (xa, *rest[:3], rest[3 + DEBUG_OUTPUTS.index("attn")])
+        return (xa, *rest) if alias else xa
+
+    def fallback(ops):
+        q_, kv_, idx_, sc_ = ops
+        xa, *rest = c32_ns_fallback_layer(plan, meta, q_, cos_sin, qk_tab, kv_, idx_, sc_, o_w, o_s, me, row0=row0,
+                                          geom=geom, decode_rows=decode_rows, interpret=interpret,
+                                          alias_caches=alias, debug=debug)
+        return (xa, *rest) if alias else xa
+
+    small_ok = jnp.asarray(plan.small_ok).reshape(-1)[0]
+    res = lax.cond(small_ok, mkb, fallback, (qkv, kv, idx, sc))
+    return tuple(res) if alias else (res, kv, idx, sc)

@@ -25,7 +25,10 @@ TPU_MINIMAX_M3_MK_BACKBONE_MODE: "full" (attention + MoE, above) or "attn" (Tier
 the served MoE path consumes the o_proj partial).
 TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND (mode attn): "c16" (mkb.layer.layers_call(moe=ATTN), its kernel options from
 TRACE_ENV) or "c32split" (the bitwise c32 split layer mkb.c32_layer.c32_split_layer after the c32 step prologue
-mkb.c32_prologue, both under the served c32 environment; own prologue / layer op lists C32_*).
+mkb.c32_prologue, both under the served c32 environment; own prologue / layer op lists C32_*) or "c32ns" (the
+bitwise c32 NON-split layer mkb.c32_ns.c32_ns_layer after mkb.c32_ns.ns_prologue, served c32 env with the index
+split off; op lists NS_*).
+TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: decode step sizes of MIN..MAX_TOKENS that stay served (static shape guard).
 
 Compile-range invariant: every trace of the compiled model (the T <= MAX_TOKENS MKB buckets and the served larger
 buckets) must take the same graph inputs in the same order. With the flag on, an ANCHOR op at the start of every
@@ -58,8 +61,21 @@ F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
 MAX_TOKENS = int(envs.TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS)
 # Smaller decode steps stay served (c32: the MKB attention wins at T48 / T64 only).
 MIN_TOKENS = int(envs.TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS)
+
+
+def skip_tokens(spec: str | None = None) -> frozenset:
+    """TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS ("48" / "48,96"): decode step sizes that stay served."""
+    spec = envs.TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS if spec is None else spec
+    try:
+        return frozenset(int(x) for x in spec.replace(";", ",").split(",") if x.strip())
+    except ValueError as e:
+        raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS={spec!r}: comma-separated token counts") from e
+
+
+SKIP_TOKENS = skip_tokens()
 MODES = ("full", "attn", "layout")
-ATTN_KINDS = ("c16", "c32split")
+ATTN_KINDS = ("c16", "c32split", "c32ns")
+C32_KINDS = ("c32split", "c32ns")
 PLAN_ATTR = "_mkb_plan"
 SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
               "col", "sp")
@@ -235,6 +251,7 @@ class Plan:
     groups: list = dataclasses.field(default_factory=list)  # full mode: (sites, qkvn) per MKB call
     norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
     attn_kind: str = "c16"  # mode attn: ATTN_KINDS
+    tp_rank: Any = None  # c32ns: the armed Pallas all-reduce's rank tensor (i32 [1, 1], rank-ordered mesh)
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -243,7 +260,7 @@ def plan_of(model: Any) -> Plan | None:
 
 def applies(model: Any, num_tokens: int) -> bool:
     """Whether this step runs the MKB backbone (a shape guard in the trace): a decode step of whole 8-row tiles
-    of MIN_TOKENS..MAX_TOKENS rows, with the caches bound."""
+    of MIN_TOKENS..MAX_TOKENS rows, not in SKIP_TOKENS, with the caches bound."""
     from vllm.forward_context import get_forward_context
 
     from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
@@ -251,6 +268,9 @@ def applies(model: Any, num_tokens: int) -> bool:
     plan = plan_of(model)
     # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
     if plan is None or plan.mode == "layout" or not max(MIN_TOKENS, 1) <= num_tokens <= MAX_TOKENS:
+        return False
+    # bound comparisons only, as the window's (the same static shape guard; no data-dependent test)
+    if any(s <= num_tokens <= s for s in SKIP_TOKENS):
         return False
     attn = plan.sites[0].layer.self_attn
     md = get_forward_context().attn_metadata
@@ -338,16 +358,30 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
                 "0", "false", "no", "off"):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=0 (RESTACK=1, the default, "
                        "OOMs in profile_run until the native fp4 restack lands)")
-    elif env.get("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16") == "c32split":
+    elif (kind := env.get("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16")) in C32_KINDS:
         lo = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS", "0") or 0)
         hi = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32") or 32)
         s_lo = max(1, int(env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", "0") or 0))
         s_hi = int(env.get("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "0") or 0)
-        if not s_lo <= max(lo, 1) or hi > s_hi:
+        if kind == "c32split" and (not s_lo <= max(lo, 1) or hi > s_hi):
             out.append(f"ATTN_KIND=c32split needs the served split window (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS "
                        f"= {s_lo}..{s_hi}) to cover MIN..MAX_TOKENS = {lo}..{hi}")
+        if kind == "c32ns":
+            if s_hi and max(s_lo, lo, 1) <= min(s_hi, hi):
+                out.append(f"ATTN_KIND=c32ns needs the served index split (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS "
+                           f"= {s_lo}..{s_hi}) off or outside MIN..MAX_TOKENS = {lo}..{hi} (set "
+                           f"TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS=0)")
+            fmax = num("TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS")
+            if fmax < hi or hi > 256 or (hi > 128 and env.get("TPU_MINIMAX_M3_MSA_DECODE_OPT", "")):
+                out.append(f"ATTN_KIND=c32ns needs the served fused DCP call at every T <= MAX_TOKENS={hi} "
+                           f"(TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS={fmax} >= MAX_TOKENS <= 256, no "
+                           "TPU_MINIMAX_M3_MSA_DECODE_OPT above 128 rows)")
         if env.get("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV", ""):
-            out.append("ATTN_KIND=c32split runs the served kernels: unset TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV")
+            out.append(f"ATTN_KIND={kind} runs the served kernels: unset TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV")
+        try:
+            skip_tokens(env.get("TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""))
+        except ValueError as e:
+            out.append(str(e))
     return out
 
 
@@ -462,7 +496,7 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
     (input norms, qkv projections, Kernel A / the served MoE, the residual stream) stays served."""
     from vllm_torchtpu.layers.adapter import mkb_layout
 
-    if attn_kind() == "c32split":
+    if attn_kind() in C32_KINDS:
         return _arm_attn_c32(inner, layers, armed, n, t0)
     reasons = {}
     sites, norm_keys = [], {}
@@ -1189,6 +1223,8 @@ def begin_step(inner: Any, positions: torch.Tensor, like: torch.Tensor) -> dict:
     from vllm_torchtpu.models.minimax_m3 import mega_moe
 
     plan = plan_of(inner)
+    if plan.attn_kind == "c32ns":
+        return _ns_begin_step(plan, positions, like)
     if plan.attn_kind == "c32split":
         return _c32_begin_step(plan, positions, like)
     attn0 = plan.sites[0].layer.self_attn
@@ -1214,7 +1250,7 @@ def attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
     from vllm.forward_context import get_forward_context
 
     plan, p = step["plan"], step["p"]
-    if plan.attn_kind == "c32split":
+    if plan.attn_kind in C32_KINDS:
         return _c32_attn_forward(attn, step, qkv)
     s = plan.by_layer[attn.layer_id]
     md = get_forward_context().attn_metadata[attn.kv_cache.prefix]
@@ -1310,22 +1346,23 @@ def _c32_prologue_fn(lanes: int, dcp: int, topk: int, decode_rows: int, q_heads:
     return fn
 
 
-def _c32_at_tmax(shapes):
+def _c32_at_tmax(shapes, meta_in=C32_META_IN):
     shapes = list(shapes)
-    i = C32_META_IN.index("positions")
+    i = meta_in.index("positions")
     shapes[i] = jax.ShapeDtypeStruct((MAX_TOKENS,), shapes[i].dtype)
     return shapes
 
 
-def c32_prologue_padded(raw):
+def c32_prologue_padded(raw, meta_in=C32_META_IN, plan_out=C32_PLAN_OUT):
     """prologue_padded for the c32 outputs: every output padded on EVERY dim (cand_pos [1, lanes] grows on dim 1)
     to its shape at T = MAX_TOKENS; static shapes for the op's fake. A size above the T = MAX_TOKENS one raises at
-    trace time (the padded maxes must be static from MAX_TOKENS)."""
+    trace time (the padded maxes must be static from MAX_TOKENS). meta_in / plan_out: the kind's op lists (c32ns:
+    NS_META_IN / NS_PLAN_OUT)."""
     def fn(*args):
         res = raw(*args)
-        mx = jax.eval_shape(raw, *_c32_at_tmax(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args))
+        mx = jax.eval_shape(raw, *_c32_at_tmax((jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args), meta_in))
         out = []
-        for nm, r, m in zip(C32_PLAN_OUT, res, mx):
+        for nm, r, m in zip(plan_out, res, mx):
             if r.ndim != m.ndim or any(a > b for a, b in zip(r.shape, m.shape)):
                 raise ValueError(f"mkb c32 prologue: {nm} {r.shape} exceeds its T={MAX_TOKENS} shape {m.shape}")
             out.append(jnp.pad(r, tuple((0, b - a) for a, b in zip(r.shape, m.shape))))
@@ -1418,8 +1455,8 @@ def build_c32_layer_op(mesh, c: C32Cfg, name: str):
                    P(c.axis), fake, over={})
 
 
-def _c32_step_refusals(n: int) -> list[str]:
-    """Why the c32split MKB cannot serve MIN_TOKENS..MAX_TOKENS (empty: it can)."""
+def _c32_step_refusals(n: int, kind: str = "c32split") -> list[str]:
+    """Why the c32split / c32ns MKB cannot serve MIN_TOKENS..MAX_TOKENS (empty: it can)."""
     from vllm_torchtpu.layers.adapter import mkb_layout
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
 
@@ -1428,26 +1465,40 @@ def _c32_step_refusals(n: int) -> list[str]:
         out.append(f"empty window MIN_TOKENS={lo}..MAX_TOKENS={hi}")
     smin = max(1, int(envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS))
     smax = int(envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS)
-    if not smax or smin > max(lo, 1) or hi > smax:
-        out.append(f"the served index split (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS {smin}..{smax}) does not "
-                   f"cover {lo}..{hi}")
-    no_ip = [t for t in range(16, hi + 1, 16) if t >= lo and not msa_dcp_fused.takes_parts(t)]
-    if no_ip:
-        out.append(f"the served fused call does not take the lanes' parts (OPT ip) at T {no_ip}")
+    buckets = [t for t in range(16, hi + 1, 16) if t >= lo]
+    if kind == "c32split":
+        if not smax or smin > max(lo, 1) or hi > smax:
+            out.append(f"the served index split (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS {smin}..{smax}) does "
+                       f"not cover {lo}..{hi}")
+        no_ip = [t for t in buckets if not msa_dcp_fused.takes_parts(t)]
+        if no_ip:
+            out.append(f"the served fused call does not take the lanes' parts (OPT ip) at T {no_ip}")
+    else:
+        # c32ns mirrors the served NON-split path: no T of the window may take the served split branch
+        if smax and max(smin, lo, 1) <= min(smax, hi):
+            out.append(f"the served index split (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS {smin}..{smax}) "
+                       f"covers part of {lo}..{hi} (c32ns: set TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS=0)")
+        # the layer's attention is the fused body (c32_ns_layer, its fallback c32_fused_call): the served route
+        no_fused = [t for t in buckets if not msa_dcp_fused.eligible(
+            t, envs.TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS, dcp=2, kv_heads=1)]
+        if no_fused:
+            out.append(f"the served non-split attention is not the fused DCP call (attend_and_merge) at T {no_fused} "
+                       "(TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS)")
     if envs.TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV.strip():
-        out.append("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV is set (c16 kind only; c32split traces the served env)")
+        out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV is set (c16 kind only; {kind} traces the served env)")
     if mkb_layout.has("oproj_w") or mkb_layout.has("oproj_s"):
-        out.append("o_proj in the XLA stacks (c32split reads each layer's own o_proj weight)")
+        out.append(f"o_proj in the XLA stacks ({kind} reads each layer's own o_proj weight)")
     return out
 
 
-def _c32_site_refusal(attn: Any, n: int) -> str | None:
+def _c32_site_refusal(attn: Any, n: int, kind: str = "c32split") -> str | None:
     from vllm_torchtpu.kernels.experimental.mkb import c32_prologue
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
 
     why = _attn_refusal(attn)
     if why is not None:
         return why
-    if getattr(attn, "dcp_lane", None) is None:
+    if kind == "c32split" and getattr(attn, "dcp_lane", None) is None:
         return "no dcp_lane (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS off)"
     if getattr(getattr(attn, "msa_op", None), "index_reuse", False):
         return "MSA index reuse on"
@@ -1467,46 +1518,67 @@ def _c32_site_refusal(attn: Any, n: int) -> str | None:
             oproj_stage.served_oproj_form(t, hl, int(w.shape[1]), getattr(attn.o_proj, "prefix", "o_proj") or "o_proj")
         except NotImplementedError as e:
             return str(e)
+    if kind == "c32ns":
+        if int(attn.decode_rows) > msa_indexer.DEFAULT_BLOCK_Q:
+            return f"decode rows {attn.decode_rows} > {msa_indexer.DEFAULT_BLOCK_Q} (ns_prologue: decode steps only)"
+        return None
     if (n // int(attn.dcp_size)) * int(attn.decode_rows) > c32_prologue.SMALL_ROWS:
         return f"decode rows {attn.decode_rows} x {n // int(attn.dcp_size)} lanes > {c32_prologue.SMALL_ROWS}"
     return None
 
 
 def _arm_attn_c32(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
-    """ATTN_KIND=c32split: every attention layer's c32 split attention + o_proj as one c32_split_layer call."""
-    step = _c32_step_refusals(n)
+    """ATTN_KIND=c32split / c32ns: every attention layer's c32 split (c32_split_layer) or non-split (c32_ns_layer)
+    attention + o_proj as one layer op call (in-op large-class fallback), after one step prologue op."""
+    kind = attn_kind()
+    name = f"TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND={kind}"
+    step = _c32_step_refusals(n, kind)
     if step:
-        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND=c32split: {'; '.join(step)}")
+        raise RuntimeError(f"{name}: {'; '.join(step)}")
     reasons, sites, norm_keys = {}, [], {}
     for i, ly_ in enumerate(layers):
-        why = _c32_site_refusal(ly_.self_attn, n)
+        why = _c32_site_refusal(ly_.self_attn, n, kind)
         if why is not None:
             reasons[why] = reasons.get(why, 0) + 1
             continue
         # NORM_STACK: the q/k table is read as its stack row; the anchor takes the stack (plan.norm_keys)
         nkeys = _norm_rows(ly_, ly_, i, "attn")[1]
         if any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
-            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND=c32split: q/k tables span two norm_hoist stacks")
+            raise RuntimeError(f"{name}: q/k tables span two norm_hoist stacks")
         sites.append(LayerSite(i, ly_, "attn", int(ly_.self_attn.scale_row0), i, ly_, ()))
     if not sites or reasons:
-        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND=c32split: layers not armable: {reasons}")
+        raise RuntimeError(f"{name}: layers not armable: {reasons}")
     axis = armed.mesh.axis_names[0]
     plan = Plan(first=sites[0].idx, sites=sites, mesh=armed.mesh, axis=axis, n=n, mode="attn", stack=(),
                 aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()), norm_keys=norm_keys,
-                attn_kind="c32split")
+                attn_kind=kind)
     a0 = sites[0].layer.self_attn
     st = _c32_statics(a0, n)
-    plan.prologue_op = build_c32_prologue_op(plan.mesh, axis, **st)
+    if kind == "c32ns":
+        from vllm.distributed import get_tp_group
+
+        from vllm_torchtpu.distributed import pallas_all_reduce
+
+        plan.tp_rank = pallas_all_reduce.armed_rank(get_tp_group().ranks)
+        if plan.tp_rank is None:
+            raise RuntimeError(f"{name}: the Pallas TP all-reduce is not armed on a rank-ordered mesh (the layer op "
+                               "reads this rank from pallas_all_reduce.armed_rank)")
+        plan.prologue_op = build_ns_prologue_op(plan.mesh, axis, **{k: v for k, v in st.items() if k != "lanes"})
+    else:
+        plan.prologue_op = build_c32_prologue_op(plan.mesh, axis, **st)
+    build = build_ns_layer_op if kind == "c32ns" else build_c32_layer_op
+    tag = "c32ns" if kind == "c32ns" else "c32"
     for s in sites:
         c = _c32_cfg(plan, s)
-        key = ("c32split", c)
+        key = (kind, c)
         if key not in plan.ops:
-            plan.ops[key] = build_c32_layer_op(plan.mesh, c, f"pallas::minimax_m3_mkb_c32_{len(plan.ops)}")
+            plan.ops[key] = build(plan.mesh, c, f"pallas::minimax_m3_mkb_{tag}_{len(plan.ops)}")
     plan.by_layer = {s.layer.self_attn.layer_id: s for s in sites}
     inner.__dict__[PLAN_ATTR] = plan
-    logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode attn kind c32split: attention of layers %d..%d as c32 "
-                   "split MKB calls (%d layer ops), decode T %d..%d; armed in %.1f s", sites[0].idx, sites[-1].idx,
-                   len(plan.ops), MIN_TOKENS, MAX_TOKENS, time.perf_counter() - t0)
+    logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode attn kind %s: attention of layers %d..%d as c32 MKB "
+                   "calls (%d layer ops), decode T %d..%d skip %s; armed in %.1f s", kind, sites[0].idx,
+                   sites[-1].idx, len(plan.ops), MIN_TOKENS, MAX_TOKENS, sorted(SKIP_TOKENS) or "-",
+                   time.perf_counter() - t0)
     return len(sites)
 
 
@@ -1538,10 +1610,155 @@ def _c32_attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
     plan, p = step["plan"], step["p"]
     s = plan.by_layer[attn.layer_id]
     md = get_forward_context().attn_metadata[attn.kv_cache.prefix]
-    op = plan.ops[("c32split", _c32_cfg(plan, s))]
-    xa = op(*[p[nm] for nm in C32_PLAN_OUT], qkv, md.seq_lens, md.block_tables, md.query_start_loc,
-            md.request_distribution, norm_hoist._stacked(attn, norm_hoist.QK_TABLE), attn.kv_cache.kv_cache, attn.index_cache.kv_cache,
+    op = plan.ops[(plan.attn_kind, _c32_cfg(plan, s))]
+    ns = plan.attn_kind == "c32ns"
+    out_names = NS_PLAN_OUT if ns else C32_PLAN_OUT
+    xa = op(*[p[nm] for nm in out_names], qkv, md.seq_lens, md.block_tables, md.query_start_loc,
+            md.request_distribution, *((plan.tp_rank,) if ns else ()), norm_hoist._stacked(attn, norm_hoist.QK_TABLE), attn.kv_cache.kv_cache, attn.index_cache.kv_cache,
             attn.scale_cache.kv_cache, attn.o_proj.weight, attn.o_proj.weight_scale)
     if attn.o_proj.reduce_results:
         xa = tensor_model_parallel_all_reduce(xa)
     return xa
+
+
+# ------------------------------------------------------------------------- ATTN_KIND=c32ns (mode attn, Tier A)
+# The served c32 NON-split decode attention (ops/msa.py with TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS=0:
+# msa_write_and_candidates_dcp -> rotate_queries -> fused DCP attention over the merged [T, 2K] candidates) and its
+# o_proj as one bitwise MKB call per layer (mkb.c32_ns.c32_ns_layer), after one step prologue op (mkb.c32_ns.
+# ns_prologue, padded to the T = MAX_TOKENS shapes). Both trace under the process (served c32) environment.
+#
+# The indexer's large class (non-split: one index head, a request of more than msa_indexer.DEFAULT_BLOCK_Q = 128
+# rows; possible at T > 128 on a mixed step): ns_prologue returns small_ok = not any(is_large) of the served class
+# plan (the same on every rank) as the prologue op's last output, and the layer op decides in-op:
+# c32_ns.c32_ns_or_fallback = lax.cond(small_ok, c32_ns_layer, the served non-split composition with a
+# write-through write).
+
+NS_META_IN = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "positions", "dcp_rank",
+              "cos_sin_cache", "hadamard", "kv0", "idx0", "sc0")
+# cos_sin, then the NsPlan data leaves in tree order (small_ok last, as i32[1])
+NS_PLAN_OUT = ("cos_sin", "rank", "num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info",
+               "seq_pages", "nwork", "itable", "col", "cand_pos", "fsp_rank", "fsp_z2", "fsp_z1", "local_page",
+               "local_limit", "base", "atable", "had", "small_ok")
+# tp_rank: this rank on the rank-ordered TP mesh (pallas_all_reduce.armed_rank) as an operand: a lax.axis_index in
+# the op body outside a kernel lowers to an HLO partition-id, which the served GSPMD graph cannot partition
+NS_LAYER_ARGS = NS_PLAN_OUT + ("qkv", "sl", "bt", "cu", "dist", "tp_rank") + C32_PER
+
+
+def _ns_plan_fn(dcp: int, topk: int, decode_rows: int, q_heads: int):
+    """(step meta, NS_META_IN order) -> (cos_sin, NsPlan) of a decode step of T = positions rows."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_ns
+
+    def fn(seq_lens, block_tables, query_start_loc, request_distribution, positions, dcp_rank, cos_sin_cache,
+           hadamard, kv0, idx0, sc0):
+        t = positions.shape[0]
+        plan = c32_ns.ns_prologue(
+            seq_lens, block_tables, query_start_loc, request_distribution, hadamard, num_tokens=t, dcp_rank=dcp_rank,
+            kv_cache=kv0, index_cache=idx0, scale_cache=sc0, dcp=dcp, topk=topk, decode_rows=decode_rows,
+            q_heads=q_heads)
+        cos_sin = jnp.take(cos_sin_cache, positions.reshape(-1).astype(I32), axis=0, mode="clip")
+        return cos_sin, plan
+
+    return fn
+
+
+def _ns_prologue_fn(dcp: int, topk: int, decode_rows: int, q_heads: int):
+    """The raw c32ns prologue op body: NS_META_IN -> NS_PLAN_OUT (this step's sizes)."""
+    plan_fn = _ns_plan_fn(dcp, topk, decode_rows, q_heads)
+
+    def fn(*args):
+        cos_sin, plan = plan_fn(*args)
+        leaves = jax.tree_util.tree_leaves(plan)
+        assert leaves[-1] is plan.small_ok and len(leaves) + 1 == len(NS_PLAN_OUT), len(leaves)
+        return (cos_sin, *leaves[:-1], plan.small_ok.astype(I32).reshape(1))
+
+    return fn
+
+
+def ns_prologue_padded(raw):
+    return c32_prologue_padded(raw, NS_META_IN, NS_PLAN_OUT)
+
+
+def build_ns_prologue_op(mesh, axis: str, *, dcp: int, topk: int, decode_rows: int, q_heads: int):
+    raw = _ns_prologue_fn(dcp, topk, decode_rows, q_heads)
+    ipos = NS_META_IN.index("positions")
+
+    def fake(*args):
+        # positions may be T-sized (symbolic): never read its size
+        shapes = [jax.ShapeDtypeStruct((MAX_TOKENS,) if i == ipos else tuple(int(d) for d in a.shape), _jdt(a.dtype))
+                  for i, a in enumerate(args)]
+        res = jax.eval_shape(raw, *shapes)
+        return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
+
+    return _jax_op("pallas::minimax_m3_mkb_c32ns_prologue", mesh, ns_prologue_padded(raw), NS_META_IN,
+                   tuple(P(axis) for _ in NS_META_IN), tuple(P(axis) for _ in NS_PLAN_OUT), fake, over={})
+
+
+def ns_layer_body(c: C32Cfg):
+    """The per-rank body of one c32ns layer op: NS_LAYER_ARGS -> o_proj partial xa bf16 [T, H]."""
+    core = ns_layer_core(c)
+
+    def body(*args):
+        return core(*args)[0]
+
+    return body
+
+
+def ns_layer_core(c: C32Cfg):
+    """ns_layer_body with the caches: NS_LAYER_ARGS -> (xa, kv, idx, sc[, attn if c.debug]). The caches are written
+    through (the inputs, returned as they are) unless c.interpret (the CPU interpreter aliases them)."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, c32_ns
+    from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
+
+    plan_fn = _ns_plan_fn(c.dcp, c.topk, c.decode_rows, c.hq)
+
+    def body(*args):
+        it = iter(args)
+        p = {nm: next(it) for nm in NS_PLAN_OUT}
+        qkv, sl, bt, cu, dist, tp_rank = (next(it) for _ in range(6))
+        per = {nm: next(it) for nm in C32_PER}
+        t = qkv.shape[0]
+        kv, idx, sc = per["kv"], per["idx"], per["sc"]
+        # the prologue op pads its outputs to T = MAX_TOKENS shapes: back to this step's (and the plan's statics)
+        sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)  # noqa: E731
+        cs_real, plan_real = jax.eval_shape(plan_fn, sds(sl), sds(bt), sds(cu), jax.ShapeDtypeStruct((3,), I32),
+                                            jax.ShapeDtypeStruct((t,), I32), jax.ShapeDtypeStruct((1,), I32),
+                                            jax.ShapeDtypeStruct((1, p["cos_sin"].shape[1]), p["cos_sin"].dtype),
+                                            sds(p["had"]), sds(kv), sds(idx), sds(sc))
+        cut = lambda x, r: x[tuple(slice(0, d) for d in r.shape)]  # noqa: E731
+        leaves, tree = jax.tree_util.tree_flatten(plan_real)
+        vals = [cut(p[nm], r) for nm, r in zip(NS_PLAN_OUT[1:-1], leaves[:-1])]
+        small_ok = p["small_ok"].reshape(-1)[0] != 0
+        plan = jax.tree_util.tree_unflatten(tree, vals + [small_ok])
+        cos_sin = cut(p["cos_sin"], cs_real)
+        o_w = per["o_w"]
+        geom = c32_layer.C32Geom(t=t, h=int(o_w.shape[1]), nq_heads=c.hq, d=c.d, rotary=int(cos_sin.shape[1]),
+                                 nq=int(qkv.shape[1]), eps=c.eps, n=c.n, dcp=c.dcp, topk=c.topk)
+        me = tp_rank.reshape(-1)[:1].astype(I32)  # not lax.axis_index (see NS_LAYER_ARGS)
+        # small_ok: the MKB layer; else (a request in the indexer's large class) the served composition
+        return c32_ns.c32_ns_or_fallback(
+            plan, (sl, bt, cu, dist), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w, per["o_s"],
+            _s_table(c.interpret), me, row0=c.row0, geom=geom, decode_rows=c.decode_rows, interpret=c.interpret,
+            alias_caches=c.interpret, debug=c.debug)
+
+    return body
+
+
+def build_ns_layer_op(mesh, c: C32Cfg, name: str):
+    iq, iw = NS_LAYER_ARGS.index("qkv"), NS_LAYER_ARGS.index("o_w")
+
+    def fake(*a):
+        return a[iq].new_empty((a[iq].shape[0], a[iw].shape[1]), dtype=torch.bfloat16)
+
+    return _jax_op(name, mesh, ns_layer_body(c), NS_LAYER_ARGS, tuple(P(c.axis) for _ in NS_LAYER_ARGS),
+                   P(c.axis), fake, over={})
+
+
+def _ns_begin_step(plan: Plan, positions: torch.Tensor, like: torch.Tensor) -> dict:
+    from vllm.forward_context import get_forward_context
+
+    attn0 = plan.sites[0].layer.self_attn
+    md = get_forward_context().attn_metadata[attn0.kv_cache.prefix]
+    po = plan.prologue_op(md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions,
+                          attn0.dcp_rank, attn0.rotary_emb._match_cos_sin_cache_dtype(like), attn0.hadamard,
+                          attn0.kv_cache.kv_cache, attn0.index_cache.kv_cache, attn0.scale_cache.kv_cache)
+    return {"plan": plan, "p": dict(zip(NS_PLAN_OUT, po))}

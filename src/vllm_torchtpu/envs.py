@@ -445,6 +445,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND: str = "c16"
+    TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_NORM_STACK: bool = False
@@ -3242,9 +3243,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: which MKB attention layer.
     # "c16": the c16 composition (mkb.layer, TRACE_ENV options); "c32split":
-    # the bitwise c32 split layer (mkb.c32_layer) under the served c32 env.
+    # the bitwise c32 split layer (mkb.c32_layer) under the served c32 env;
+    # "c32ns": the bitwise c32 non-split layer (mkb.c32_ns), index split off.
     "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16"
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: comma list of decode step sizes (rows)
+    # inside MIN_TOKENS..MAX_TOKENS that stay on the served path (a static
+    # shape guard, e.g. "48" where the MKB loses).
+    "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE: restack the all-Pallas weight groups at
     # load (mkb_layout). 0: keep the served per-layer layout; each MKB call

@@ -182,3 +182,79 @@ def test_allocated_residual_is_caught(step_env):
 
     with pytest.raises(AssertionError, match="placeholder lists differ"):
         _check(step_env, pre_fix)
+
+
+# ---- ATTN_KIND=c32ns: _ns_begin_step (the padded non-split prologue op, NS_META_IN order) ---------------------------
+
+_N_OUT_NS = len(mkb_backbone.NS_PLAN_OUT)
+_lib.define("prologue_ns(Tensor[] meta) -> Tensor[]")
+
+
+@torch.library.impl(_lib, "prologue_ns", "CompositeExplicitAutograd")
+def _prologue_ns(meta):
+    return [torch.zeros(4, dtype=torch.int32) for _ in range(_N_OUT_NS)]
+
+
+@torch.library.register_fake("mkb_attn_placeholder_test::prologue_ns")
+def _prologue_ns_fake(meta):
+    # the real op's fake: static T = MAX_TOKENS sizes, never positions' (symbolic) size
+    return [torch.empty(4, dtype=torch.int32) for _ in range(_N_OUT_NS)]
+
+
+def _prologue_ns_op(*meta):
+    return torch.ops.mkb_attn_placeholder_test.prologue_ns(list(meta))
+
+
+def _fake_inner_ns(prologue_op=_prologue_ns_op):
+    inner, attn = _fake_inner()
+    attn.register_buffer("hadamard", torch.ones(8, 8), persistent=False)
+    attn.scale_cache = torch.nn.Module()
+    attn.scale_cache.kv_cache = torch.zeros(4, 8, 4)
+    plan = mkb_backbone.plan_of(inner)
+    plan.attn_kind = "c32ns"
+    plan.prologue_op = prologue_op
+    return inner, attn
+
+
+def _check_ns(md, begin_step, prologue_op=_prologue_ns_op):
+    inner, attn = _fake_inner_ns(prologue_op)
+    names = mkb_backbone.NS_PLAN_OUT
+
+    def mkb(positions, like, qkv):
+        step = begin_step(inner, positions, like)
+        p = step["p"]
+        qkv = SPLIT(qkv)
+        out = ATTN(qkv, attn.kv_cache.kv_cache, [p[nm] for nm in names])
+        return out + like
+
+    def served(positions, like, qkv):
+        po = _prologue_ns_op(md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions,
+                             attn.dcp_rank, attn.rotary_emb._match_cos_sin_cache_dtype(like), attn.hadamard,
+                             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache)
+        p = dict(zip(names, po))
+        qkv = SPLIT(qkv)
+        return ATTN(qkv, attn.kv_cache.kv_cache, [p[nm] for nm in names]) + like
+
+    def make_args(t):
+        return (torch.zeros(t, dtype=torch.int64), torch.ones(t, H), torch.ones(t, 3 * H))
+
+    assert_same_placeholders({"served": served, "mkb": mkb}, make_args, num_tokens=NUM_TOKENS + (96, 224),
+                            splitting_ops=SPLITTING_OPS)
+
+
+def test_c32ns_step_subgraph_inputs_match_the_served_path(step_env):
+    _check_ns(step_env, mkb_backbone.begin_step)
+
+
+def test_c32ns_t_sized_operand_is_caught(step_env):
+    """Negative control: a begin_step that hands the prologue a T-sized allocation lifts the symbolic T."""
+
+    def pre_fix(inner, positions, like):
+        plan = mkb_backbone.plan_of(inner)
+        step = mkb_backbone.begin_step(inner, positions, like)
+        step["p"] = dict(step["p"], small_ok=torch.zeros((positions.shape[0],), dtype=torch.int32))
+        assert plan.attn_kind == "c32ns"
+        return step
+
+    with pytest.raises(AssertionError, match="placeholder lists differ"):
+        _check_ns(step_env, pre_fix)
