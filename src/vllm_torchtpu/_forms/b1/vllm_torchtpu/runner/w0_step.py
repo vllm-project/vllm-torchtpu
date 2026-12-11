@@ -4574,8 +4574,11 @@ class W0:
             self._refuse(refusal, self.watch.disarmed)
 
     def _step(self, input_ids, positions, kw, plant, sink, host_pack=None, **ring):
+        from vllm_torchtpu.runner import aot_timing
+
+        start = time.perf_counter_ns() if aot_timing.CALLS_ON else 0
         with self._contexts(self._runner, self.tag):
-            return self.step_model(
+            out = self.step_model(
                 input_ids=input_ids,
                 positions=positions,
                 plant=plant,
@@ -4584,6 +4587,9 @@ class W0:
                 **ring,
                 **kw,
             )
+        if start:
+            aot_timing.call_done(f"w0_step_model_{self.label}", start)
+        return out
 
     def _watch_push(self, d: Pending, outs) -> None:
         """The step's meta words and rowfinite count, kept for ``_drain``."""
