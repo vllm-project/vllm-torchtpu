@@ -181,6 +181,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION: bool = False
+    VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S: float = 60.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
     TPU_RAIDEN_POOL_STAGING_BUDGET_MB: int = 0
@@ -1503,6 +1504,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it (distributed/kv_transfer/stage3_send_park.py). Host-only; default off.
     "VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION": env_bool(
         "VLLM_TPU_STAGE3_PARK_SEND_REGISTRATION", default=False
+    ),
+    # Stage-3 consumer workers under QWEN4_EXP_PD_LOCAL_ADMISSION
+    # (distributed/kv_transfer/tpu_connector.py): how long a rank keeps a native
+    # receive terminal whose source request ID it has not bound yet (its own
+    # submit pass for that load has not run), replaying it once the binding
+    # exists; past that the terminal is dropped. 0 drops such a terminal at
+    # once. Host-only.
+    "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S": env_nonnegative_float(
+        "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S", 60.0
     ),
     # TEST-ONLY fault injection, in seconds; 0 disables it.
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S": env_float(

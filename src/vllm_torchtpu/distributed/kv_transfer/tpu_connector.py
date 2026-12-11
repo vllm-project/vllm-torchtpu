@@ -5140,6 +5140,120 @@ class TPURaidenConnectorWorker:
         # that happens to collide with an active destination request.
         return self._stage3_destination_req_ids.get(source_req_id)
 
+    # Most native terminals held at once; past it the oldest one is dropped.
+    _STAGE3_EARLY_TERMINALS_MAX = 4096
+
+    def _stage3_early_terminal_hold_s(self) -> float:
+        """Returns how long this rank holds an unmapped native terminal (0: none).
+
+        Holding applies under QWEN4_EXP_PD_LOCAL_ADMISSION only, the one mode
+        in which a rank can bind a load's source ID after tp_rank 0 has started
+        its transfer."""
+        if not self._stage3_local_admission():
+            return 0.0
+        hold = self.__dict__.get("_stage3_early_hold_s")
+        if hold is None:
+            hold = float(tpu_envs.VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S)
+            self._stage3_early_hold_s = hold
+        return hold
+
+    def _stage3_early_counts(self) -> dict[str, int]:
+        return self.__dict__.setdefault(
+            "_stage3_early_terminal_counts", dict(held=0, replayed=0, expired=0)
+        )
+
+    def _stage3_hold_early_terminals(
+        self, source_req_ids: set[str], failed_ids: set[str]
+    ) -> None:
+        """Keeps native receive terminals whose source ID this rank has not bound.
+
+        ``_stage3_replay_early_terminals`` hands them back. A rank binds a
+        load's source ID in its own submit pass. Under
+        QWEN4_EXP_PD_LOCAL_ADMISSION no collective orders that pass before
+        tp_rank 0's coordination RPC, so a rank running a step behind can poll
+        a short load's terminal first. The native manager reports a terminal
+        once: dropping it leaves the load unreported by this rank, and vLLM
+        keeps the request in WAITING_FOR_REMOTE_KVS for good."""
+        hold_s = self._stage3_early_terminal_hold_s()
+        if hold_s <= 0:
+            logger.warning(
+                "Ignoring unmapped Stage-3 native terminal request IDs: %s",
+                sorted(source_req_ids),
+            )
+            return
+        held = self.__dict__.setdefault("_stage3_early_terminals", OrderedDict())
+        now = time.monotonic()
+        c = self._stage3_early_counts()
+        for source_req_id in sorted(source_req_ids):
+            if source_req_id not in held:
+                held[source_req_id] = (source_req_id in failed_ids, now)
+                c["held"] += 1
+        while len(held) > self._STAGE3_EARLY_TERMINALS_MAX:
+            dropped, _ = held.popitem(last=False)
+            c["expired"] += 1
+            logger.warning(
+                "Dropping unmapped Stage-3 native terminal %s: more than %d held",
+                dropped,
+                self._STAGE3_EARLY_TERMINALS_MAX,
+            )
+        logger.warning(
+            "Holding unmapped Stage-3 native terminal request IDs for up to %.0f s "
+            "until rank%d binds them (held=%d replayed=%d expired=%d): %s",
+            hold_s,
+            self.tp_rank,
+            c["held"],
+            c["replayed"],
+            c["expired"],
+            sorted(source_req_ids),
+        )
+
+    def _stage3_replay_early_terminals(
+        self, native_done: list[str], native_failed: list[str]
+    ) -> None:
+        """Hands held terminals back to this poll once their source ID is bound.
+
+        They join the poll's native terminal lists; a terminal held longer
+        than VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S is dropped instead."""
+        held = self.__dict__.get("_stage3_early_terminals")
+        if not held:
+            return
+        now = time.monotonic()
+        hold_s = self._stage3_early_terminal_hold_s()
+        c = self._stage3_early_counts()
+        for source_req_id, (failed, since) in list(held.items()):
+            if now - since > hold_s:
+                del held[source_req_id]
+                c["expired"] += 1
+                logger.warning(
+                    "Dropping unmapped Stage-3 native terminal %s on rank%d after "
+                    "%.0f s held (held=%d replayed=%d expired=%d)",
+                    source_req_id,
+                    self.tp_rank,
+                    now - since,
+                    c["held"],
+                    c["replayed"],
+                    c["expired"],
+                )
+                continue
+            destination_req_id = self._stage3_destination_req_ids.get(source_req_id)
+            if destination_req_id is None:
+                continue
+            del held[source_req_id]
+            (native_failed if failed else native_done).append(source_req_id)
+            c["replayed"] += 1
+            logger.warning(
+                "Replaying Stage-3 native terminal %s (%s) for %s on rank%d, "
+                "held %.3f s until bound (held=%d replayed=%d expired=%d)",
+                source_req_id,
+                "failed" if failed else "done",
+                destination_req_id,
+                self.tp_rank,
+                now - since,
+                c["held"],
+                c["replayed"],
+                c["expired"],
+            )
+
     def _stage3_release_producer_registration(
         self,
         destination_req_id: str,
@@ -6641,6 +6755,11 @@ class TPURaidenConnectorWorker:
             # IDs exist.)
             native_done_recving = list(done_recving)
             native_failed_recving = list(failed_recving)
+            # Terminals held by an earlier poll whose source ID this rank
+            # has bound since join this poll's.
+            self._stage3_replay_early_terminals(
+                native_done_recving, native_failed_recving
+            )
             done_recving = [
                 destination_req_id
                 for req_id in native_done_recving
@@ -6657,9 +6776,8 @@ class TPURaidenConnectorWorker:
                 set(native_done_recving) | set(native_failed_recving)
             ) - self._stage3_destination_req_ids.keys()
             if unmapped_terminal_ids:
-                logger.warning(
-                    "Ignoring unmapped Stage-3 native terminal request IDs: %s",
-                    sorted(unmapped_terminal_ids),
+                self._stage3_hold_early_terminals(
+                    unmapped_terminal_ids, set(native_failed_recving)
                 )
             # An armed receiver can complete while its coordination RPC is
             # still in flight on a submit worker. Park such terminals and

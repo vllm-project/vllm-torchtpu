@@ -22,6 +22,7 @@ TPU.
 
 import contextlib
 import dataclasses
+import os
 import sys
 import threading
 import time
@@ -8247,3 +8248,210 @@ def test_release_only_supersedes_parked_destination_wait():
     worker._submit_stage3_loads(meta, worker._raiden_transfer_engine)
     assert "dst-1" not in worker._stage3_destination_waits
     assert released == [("dst-1", 55)]
+
+
+class TestStage3EarlyTerminalHold:
+    """A follower under QWEN4_EXP_PD_LOCAL_ADMISSION polls a load's native
+    terminal before its own submit pass binds the source request ID (j-d8868ebf,
+    TP ranks 6 and 7: "Ignoring unmapped Stage-3 native terminal request IDs",
+    after which both requests waited in WAITING_FOR_REMOTE_KVS until the decode
+    was killed)."""
+
+    @staticmethod
+    def _follower(local=True):
+        worker = _make_raiden_worker(
+            is_producer=False, tp_rank=1, tp_size=2, block_size=1024
+        )
+        worker._raiden_work_unit = MagicMock()
+        engine = _FakeRaidenEngine()
+        engine.poll_results = []
+        worker._raiden_transfer_engine = engine
+        admission = MagicMock()
+        admission.__contains__.return_value = True
+        admission.reserve.return_value = True
+        patch.object(worker, "_stage3_local_admission", return_value=local).start()
+        patch.object(worker, "_stage3_sharded_consumer", return_value=True).start()
+        patch.object(
+            worker, "_stage3_batched_admission", return_value=admission
+        ).start()
+        return worker, engine
+
+    @staticmethod
+    def _warned(log, text):
+        return any(text in str(c.args[0]) for c in log.warning.call_args_list)
+
+    @staticmethod
+    def _leader_broadcast(states):
+        """tp_rank 0's outcome broadcast as the follower receives it."""
+        return SimpleNamespace(
+            world_size=2,
+            cpu_group=object(),
+            broadcast_object=lambda obj, src: dict(states),
+        )
+
+    def _run(self, *, local=True, hold_s=None, clock=None, bind_after_s=0.0):
+        """Poll (terminal arrives, source ID unbound) -> submit pass (bind) ->
+        poll with the leader's 'accepted' broadcast. Returns the follower's
+        get_finished results of the second poll and the one after it."""
+        worker, engine = self._follower(local=local)
+        group = self._leader_broadcast({"dst-early": "accepted"})
+        meta = TestTPURaidenConnectorWorker._make_stage3_load_meta(
+            "dst-early", "src-early", 1001, [7, 8]
+        )
+        now = [1000.0]
+        envs = {}
+        if hold_s is not None:
+            envs["VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S"] = str(hold_s)
+        try:
+            with (
+                patch.dict(os.environ, envs),
+                patch(
+                    f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True
+                ),
+                patch(f"{_MOD}.get_tp_group", return_value=group),
+                patch.object(worker, "_stage3_tp_group", return_value=group),
+                patch.object(
+                    worker,
+                    "_require_stage3_controller",
+                    return_value=(MagicMock(), "10.0.0.2:28000"),
+                ),
+                patch(f"{_MOD}.time.monotonic", side_effect=lambda: now[0]),
+                patch(f"{_MOD}.logger") as log,
+            ):
+                engine.poll_results = [([], ["src-early"], [])]
+                first = worker.get_finished()
+                now[0] += bind_after_s
+                worker._submit_stage3_loads(meta, engine)
+                assert worker._stage3_inflight_submits == {"dst-early"}
+                second = worker.get_finished()
+                third = worker.get_finished()
+        finally:
+            patch.stopall()
+        assert first == (set(), set())
+        return worker, second, third, log
+
+    def test_terminal_before_bind_is_replayed_once_bound(self):
+        worker, second, third, log = self._run()
+        assert second == (set(), {"dst-early"})
+        assert third == (set(), set())
+        assert worker._stage3_early_terminal_counts == dict(
+            held=1, replayed=1, expired=0
+        )
+        assert worker.__dict__["_stage3_early_terminals"] == {}
+        assert worker.get_block_ids_with_load_errors() == set()
+        assert not self._warned(log, "Ignoring unmapped")
+        assert self._warned(log, "Holding unmapped Stage-3 native terminal")
+        assert self._warned(log, "Replaying Stage-3 native terminal")
+
+    def test_without_the_hold_the_terminal_is_lost(self):
+        # The served behaviour (hold 0): the load is never reported by this
+        # rank, so the aggregator never counts every rank.
+        worker, second, third, log = self._run(hold_s=0)
+        assert second == (set(), set())
+        assert third == (set(), set())
+        assert "dst-early" in worker._stage3_controller_accepted
+        assert self._warned(
+            log, "Ignoring unmapped Stage-3 native terminal request IDs"
+        )
+
+    def test_a_failed_terminal_is_replayed_as_failed(self):
+        worker, engine = self._follower()
+        group = self._leader_broadcast({"dst-early": "accepted"})
+        meta = TestTPURaidenConnectorWorker._make_stage3_load_meta(
+            "dst-early", "src-early", 1001, [7, 8]
+        )
+        try:
+            with (
+                patch(
+                    f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True
+                ),
+                patch(f"{_MOD}.get_tp_group", return_value=group),
+                patch.object(worker, "_stage3_tp_group", return_value=group),
+                patch.object(
+                    worker,
+                    "_require_stage3_controller",
+                    return_value=(MagicMock(), "10.0.0.2:28000"),
+                ),
+            ):
+                engine.poll_results = [([], [], ["src-early"])]
+                assert worker.get_finished() == (set(), set())
+                worker._submit_stage3_loads(meta, engine)
+                assert worker.get_finished() == (set(), {"dst-early"})
+        finally:
+            patch.stopall()
+        assert worker._failed_recving == {"dst-early"}
+        assert worker.get_block_ids_with_load_errors() == {7, 8}
+
+    def test_a_terminal_held_past_the_limit_is_dropped(self):
+        worker, second, third, log = self._run(hold_s=5, bind_after_s=6.0)
+        assert second == (set(), set())
+        assert third == (set(), set())
+        assert worker._stage3_early_terminal_counts == dict(
+            held=1, replayed=0, expired=1
+        )
+        assert self._warned(
+            log, "Dropping unmapped Stage-3 native terminal %s on rank%d"
+        )
+
+    def test_without_local_admission_unmapped_terminals_are_dropped_as_before(self):
+        worker, engine = self._follower(local=False)
+        try:
+            with (
+                patch(
+                    f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True
+                ),
+                patch(f"{_MOD}.logger") as log,
+            ):
+                engine.poll_results = [([], ["src-stale"], [])]
+                assert worker.get_finished() == (set(), set())
+        finally:
+            patch.stopall()
+        assert "_stage3_early_terminals" not in worker.__dict__
+        assert self._warned(
+            log, "Ignoring unmapped Stage-3 native terminal request IDs"
+        )
+
+    def test_an_unbound_terminal_stays_held_and_unreported(self):
+        worker, engine = self._follower()
+        try:
+            with patch(
+                f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True
+            ):
+                engine.poll_results = [([], ["src-other"], [])]
+                assert worker.get_finished() == (set(), set())
+                assert worker.get_finished() == (set(), set())
+        finally:
+            patch.stopall()
+        assert list(worker.__dict__["_stage3_early_terminals"]) == ["src-other"]
+
+    def test_the_hold_is_capped(self):
+        worker, engine = self._follower()
+        try:
+            with (
+                patch(
+                    f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True
+                ),
+                patch.object(type(worker), "_STAGE3_EARLY_TERMINALS_MAX", 2),
+            ):
+                engine.poll_results = [([], ["s1", "s2", "s3"], [])]
+                assert worker.get_finished() == (set(), set())
+        finally:
+            patch.stopall()
+        assert list(worker.__dict__["_stage3_early_terminals"]) == ["s2", "s3"]
+        assert worker._stage3_early_terminal_counts["expired"] == 1
+
+    def test_hold_knob_parses_and_stays_out_of_the_compile_key(self, monkeypatch):
+        from vllm_torchtpu import envs
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        monkeypatch.delenv("VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S", raising=False)
+        assert envs.VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S == 60.0
+        monkeypatch.setenv("VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S", "2.5")
+        assert envs.VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S == 2.5
+        monkeypatch.setenv("VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S", "-1")
+        with pytest.raises(ValueError):
+            _ = envs.VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S
+        assert (
+            "VLLM_TPU_STAGE3_EARLY_TERMINAL_HOLD_S"
+            in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+        )
