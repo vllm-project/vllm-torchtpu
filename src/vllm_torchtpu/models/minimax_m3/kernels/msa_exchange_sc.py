@@ -39,6 +39,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu.kernels import stacked as stacked_lib
+
 
 @functools.cache
 def _scalar_mesh(num_cores: int) -> plsc.ScalarSubcoreMesh:
@@ -63,6 +65,8 @@ def exchange_head_pages_sc(
     block_tables: jax.Array | None = None,
     request_base: jax.Array | None = None,
     request_blocks: jax.Array | None = None,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_dcp_heads.exchange_head_pages` (``direct=False``, scale rows
     riding) on the SparseCore: ``(out [replicas, dcp, part, S / 8, 4,
@@ -80,14 +84,22 @@ def exchange_head_pages_sc(
     request_blocks[q]`` (0 blocks: not in the round), buffer slot ``j *
     part + i`` = logical block ``i * replicas + j`` (`round_pages`). Its
     operands are then ready at the start of the step, ahead of any gather
-    of the block table."""
-    _, rows, packing, width = kv_cache.shape
+    of the block table.
+
+    `layer` (int or traced int32): `kv_cache` is the ``[L, ...]`` layer stack
+    and `scale_cache` the ``[L / scale_share, ...]`` scale stack, read in
+    place at rows `layer` / ``layer // scale_share`` (both rows ride at the
+    end of the SMEM metadata), so no per-layer slice copies the stack."""
+    stacked = layer is not None
+    kv_view = stacked_lib.layer_view(kv_cache) if stacked else kv_cache
+    sc_view = stacked_lib.layer_view(scale_cache) if stacked else scale_cache
+    _, rows, packing, width = kv_view.shape
     heads = dcp // replicas
     if kv_cache.dtype != jnp.uint8 or width != heads * head_width:
         raise ValueError(f"4-bit caches of {heads} KV heads only, got {kv_cache.shape}")
     if replicas < 2:
         raise ValueError("the SparseCore exchange forwards: two or more replicas")
-    if scale_cache.dtype != jnp.float32 or scale_cache.shape[1] < scale_row0 + 2 * heads:
+    if scale_cache.dtype != jnp.float32 or sc_view.shape[1] < scale_row0 + 2 * heads:
         raise ValueError(f"scale pages {scale_cache.shape} miss K/V rows")
     num_pages = pages.shape[0]
     part = num_pages // replicas
@@ -106,6 +118,11 @@ def exchange_head_pages_sc(
     else:
         # (live, pages...) in one SMEM copy.
         meta = jnp.concatenate([live.reshape(1).astype(jnp.int32), pages.astype(jnp.int32)])
+    if stacked:
+        # (..., layer, layer // scale_share): the stacks' rows.
+        layer = jnp.asarray(layer, jnp.int32).reshape(1)
+        meta = jnp.concatenate([meta, layer, layer // scale_share])
+    num_meta = meta.shape[0]
 
     def kernel(meta_hbm, *refs):
         if in_kernel:
@@ -115,6 +132,9 @@ def exchange_head_pages_sc(
             kv_hbm, sc_hbm, out_ref, sco_ref, meta_s, ready, send, recv, fwd, ssend, srecv, sfwd = refs
         w = lax.axis_index("core")
         pltpu.sync_copy(meta_hbm, meta_s)
+        if stacked:
+            kv_hbm = kv_hbm.at[meta_s[num_meta - 2]]
+            sc_hbm = sc_hbm.at[meta_s[num_meta - 1]]
         if in_kernel:
 
             def fill(q, carry):
@@ -204,13 +224,13 @@ def exchange_head_pages_sc(
 
     dma = pltpu.SemaphoreType.DMA(())
     # Every slot moved twice (first stage and forward), read and written.
-    slot_bytes = rows * packing * head_width + 2 * scale_cache.shape[-1] * 4
+    slot_bytes = rows * packing * head_width + 2 * sc_view.shape[-1] * 4
     moved = 2 * 2 * replicas * dcp * part * slot_bytes
     return pl.kernel(
         kernel,
         out_type=(
             jax.ShapeDtypeStruct((replicas, dcp, part, rows, packing, head_width), jnp.uint8),
-            jax.ShapeDtypeStruct((replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32),
+            jax.ShapeDtypeStruct((replicas, dcp, part, *sc_view.shape[1:]), jnp.float32),
         ),
         mesh=_scalar_mesh(num_cores),
         scratch_types=(pltpu.SMEM(meta.shape, jnp.int32),)
