@@ -38,6 +38,8 @@ BF16, F32 = jnp.bfloat16, jnp.float32
 FP8, FP4 = jnp.float8_e4m3fn, jnp.float4_e2m1fn
 SCALE = 2.5
 ZERO_ROWS = 128
+# fused_moe/v2's budget on a v7x TensorCore (98% of 64 MiB).
+V7X_VMEM_BUDGET = int((64 << 20) * 0.98)
 
 
 def _on_tpu() -> bool:
@@ -128,9 +130,11 @@ def _incumbent(slab, coef, pos, mid, w2, w2_scale):
         (2304, 6144, 2048, "multiple (>= 2)"),
         (4096, 6144 - 128, 2048, "lane-aligned chunks"),
         (4096, 6144, 2000, "not lane multiples"),
+        (4096, 7168, 2048, "of VMEM"),  # a 7168-wide model's buffers do not fit
     ],
 )
-def test_unsupported_reason(tokens, hidden, inter, reason):
+def test_unsupported_reason(monkeypatch, tokens, hidden, inter, reason):
+    monkeypatch.setattr(v2_host, "vmem_limit", lambda info=None: V7X_VMEM_BUDGET)
     got = csd.unsupported_reason(tokens, 8, hidden, inter)
     if reason is None:
         assert got is None
@@ -138,7 +142,8 @@ def test_unsupported_reason(tokens, hidden, inter, reason):
         assert got is not None and reason in got, got
 
 
-def test_build_refuses_a_scale_bf16_cannot_hold():
+def test_build_refuses_a_scale_bf16_cannot_hold(monkeypatch):
+    monkeypatch.setattr(v2_host, "vmem_limit", lambda info=None: V7X_VMEM_BUDGET)
     with pytest.raises(ValueError, match="not exact in bf16"):
         csd.build(tokens=1024, topk=4, hidden=1024, inter=256, routed_scale=2.51)
 
@@ -148,7 +153,7 @@ def interpret(monkeypatch):
     """Pallas interpret mode with v7x's VMEM budget, on any host."""
     if _on_tpu():
         pytest.skip("interpret-mode replay is the CPU check")
-    monkeypatch.setattr(v2_host, "vmem_limit", lambda info=None: 63 << 20)
+    monkeypatch.setattr(v2_host, "vmem_limit", lambda info=None: V7X_VMEM_BUDGET)
     monkeypatch.setattr(
         pl,
         "pallas_call",

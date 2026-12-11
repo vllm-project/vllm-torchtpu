@@ -1046,6 +1046,14 @@ def test_shared_body_adds_the_runners_sum_elsewhere(monkeypatch, tokens, tail):
     )
 
 
+@pytest.fixture
+def v7x_vmem(monkeypatch):
+    """combine_shared_down's admission reads the VMEM budget: v7x's, on any host."""
+    from vllm_torchtpu.kernels.fused_moe.v2 import host as v2_host
+
+    monkeypatch.setattr(v2_host, "vmem_limit", lambda info=None: int((64 << 20) * 0.98))
+
+
 def _shared_runner(qm, layer, scale=SCALE, **down_over):
     """A runner as vLLM's MoERunner holds GLM-5.2's ungated shared expert, the
     down projection a per-channel fp8 XLA linear ([in, out] weight)."""
@@ -1092,7 +1100,7 @@ def _shared_runner(qm, layer, scale=SCALE, **down_over):
 
 @needs_fp4
 def test_shared_down_arms_a_one_core_layer_and_forwards_its_intermediate(
-    kernel, captured_jax_op
+    kernel, captured_jax_op, v7x_vmem
 ):
     """Arming takes the shared expert and the routed scale from the runner
     (the op returns the layer's output); the forward runs the shared expert's
@@ -1134,7 +1142,7 @@ def test_shared_down_arms_a_one_core_layer_and_forwards_its_intermediate(
         ({"tp_size": 2}, "sharded"),
     ],
 )
-def test_shared_down_refusals(kernel, captured_jax_op, over, reason):
+def test_shared_down_refusals(kernel, captured_jax_op, v7x_vmem, over, reason):
     qm = SimpleNamespace(_use_adaptive_fused_moe=False)
     layer = _layer()
     assert mod.arm_moe_prefill_one_core(qm, layer, activation="silu")
