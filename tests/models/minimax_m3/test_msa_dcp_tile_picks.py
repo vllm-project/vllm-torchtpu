@@ -34,8 +34,10 @@ _DECODE_ROWS = 8
         ([40, 8, 8, 8], [5000, 9000, 700, 3000], 0),  # a large request
     ],
 )
-def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad):
+@pytest.mark.parametrize("decode_opt", ["", "oneclass"])
+def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad, decode_opt):
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", "6")
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", decode_opt)
     tiled = []
     tile_candidates = msa_dcp._tile_candidates
     monkeypatch.setattr(

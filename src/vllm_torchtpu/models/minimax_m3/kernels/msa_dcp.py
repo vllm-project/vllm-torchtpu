@@ -1974,8 +1974,9 @@ def _tile_candidates(
     place, and only the ``[T * G, 2 * topk]`` picks go back to token order,
     instead of every score row (``[G * T, P]`` f32) before picking. Requests
     of the large class (a short prefill chunk) score and pick as in
-    `_class_candidates`, under a conditional a decode step skips. Same bits
-    as the gathered path. None where it does not apply (the small tiles are
+    `_class_candidates`, under a conditional a decode step skips, unless
+    `DecodeOpt.one_class` puts them in the small tiles. Same bits as the
+    gathered path. None where it does not apply (the small tiles are
     not token-major, or the slot kernel does not take them)."""
     num_tokens, num_heads, _ = index_q.shape
     depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
@@ -2000,6 +2001,7 @@ def _tile_candidates(
         small_spare_tiles=1,
         small_rows_multiple=_SLOT_ROWS,
         shared_q_pad=False,
+        one_class=msa_indexer.decode_opt().one_class,
     )
     if not plan.token_major:
         return None
@@ -2053,12 +2055,16 @@ def _tile_candidates(
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
     seq_of_token = jnp.minimum(seq_id, seq_lens.shape[0] - 1)
     real = tok < cu_q_lens[-1]
-    large_tok = real & lookup(plan.is_large, seq_of_token)
+    if plan.max_large == 0:
+        small_tok = real
+    else:
+        large_tok = real & lookup(plan.is_large, seq_of_token)
+        small_tok = real & ~large_tok
     # Each token's head h sits at folded row `rows[h, t]`.
     at = (lookup(small.first_tile, seq_of_token) * bq)[None] + (
         rows - lookup(small.tile_start, seq_of_token)[None]
     )
-    at = jnp.where((real & ~large_tok)[None], at, pad_row)  # [G, T]
+    at = jnp.where(small_tok[None], at, pad_row)  # [G, T]
     packed = _row_gather(picks, at.T.reshape(-1)).reshape(num_tokens, -1)
     if plan.max_large == 0:
         return packed

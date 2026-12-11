@@ -1664,6 +1664,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "slots" are bit-identical; "quad" rounds the queries to fp8 (scores keep
     # their order up to that rounding). Further bit-identical items are listed
     # with `msa_indexer.DecodeOpt` (e.g. "ds", "spread", "pages<N>", "even").
+    # "oneclass" = decode-sized steps score every request in the decode tiles
+    # (no large-class conditional per indexer layer); decode requests keep
+    # their bits, a prefill chunk's scores use the decode tiles' queries.
     # Empty = off.
     "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", ""

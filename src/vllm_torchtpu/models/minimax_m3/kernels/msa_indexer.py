@@ -315,6 +315,11 @@ class DecodeOpt(NamedTuple):
     # Pages per grid step of the decode tiles (0: the caller's), where it
     # divides the block-table row (the score width stays the same).
     pages: int = 0
+    # Decode-sized steps score every request in the decode tiles: no large
+    # class, so no conditional around it in every indexer layer. A request
+    # of more than `block_q` rows (a prefill chunk) takes several tiles,
+    # scored with the decode tiles' queries rather than the large tiles'.
+    one_class: bool = False
 
 
 _DECODE_OPT_LOGGED = False
@@ -439,6 +444,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(every_count=True)
         elif item == "even":
             opt = opt._replace(even_counts=True)
+        elif item == "oneclass":
+            opt = opt._replace(one_class=True)
         elif item == "defer":
             opt = opt._replace(defer=True)
         elif item == "lanes":
@@ -464,7 +471,7 @@ def decode_opt() -> DecodeOpt:
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
-            "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s.",
+            "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -480,6 +487,7 @@ def decode_opt() -> DecodeOpt:
             opt.spread,
             opt.pages,
             opt.even_counts,
+            opt.one_class,
         )
     return opt
 
@@ -1780,13 +1788,15 @@ def class_plan(
     small_spare_tiles: int = 0,
     small_rows_multiple: int = 1,
     shared_q_pad: bool = True,
+    one_class: bool = False,
 ) -> _ClassPlan:
     """`block_scores`' tile classes, unscored (arguments as `block_scores`).
     The small class's score rows hold at least `small_spare_tiles` tiles past
     the most it can use, rounded up to a multiple of `small_rows_multiple`
     rows (rows nothing writes). `shared_q_pad=False`: each class pads its own
     copy of the queries by its own tile rows, for a caller that scores the
-    large class only conditionally."""
+    large class only conditionally. `one_class` (`DecodeOpt.one_class`, a
+    decode-sized step): every request in the small class, ``max_large`` 0."""
     num_tokens, num_heads, _ = index_q.shape
     if num_heads != 1:
         raise NotImplementedError(
@@ -1811,7 +1821,7 @@ def class_plan(
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     active = seq_ids < num_seqs
-    is_large = active & (q_lens > block_q)
+    is_large = jnp.zeros_like(active) if one_class else active & (q_lens > block_q)
     score = functools.partial(
         _class_scores,
         index_q,
@@ -1827,7 +1837,7 @@ def class_plan(
         q_pad=max(block_q, large_block_q) if shared_q_pad else None,
     )
     # Large requests have more than block_q tokens each.
-    max_large = min(max_num_seqs, num_tokens // (block_q + 1))
+    max_large = 0 if one_class else min(max_num_seqs, num_tokens // (block_q + 1))
     # Kernel v3 reads 4-bit pages with folded scales only.
     unfolded_fp4 = scale_row is not None
     small_kernel = "v2" if kernel == "v3" and unfolded_fp4 else kernel
@@ -1866,7 +1876,8 @@ def class_plan(
         elif wide:
             _log_pages_fallback(wide, pages_per_seq, small_pages_per_step)
     # Aligned tile starts add up to _ROW_ALIGN - 1 rows per request.
-    tiles_per_request = -(-(block_q + _ROW_ALIGN - 1) // tile)
+    max_rows = num_tokens if one_class else block_q
+    tiles_per_request = -(-(max_rows + _ROW_ALIGN - 1) // tile)
     small_tiles = (
         min(
             tiles_per_request * max_num_seqs,
@@ -1959,7 +1970,8 @@ def block_scores(
     Requests of at most `block_q` query tokens (decode, short chunks) are
     scored in `block_q`-row tiles; longer prefill chunks in `large_block_q`-row
     tiles, so a request's index keys are read once per large tile rather than
-    once per `block_q` rows.
+    once per `block_q` rows. A decode-sized step with `DecodeOpt.one_class`
+    scores every request in `block_q`-row tiles.
 
     Args:
       index_q: ``[T, 1, D]`` index queries (one index head per rank).
@@ -1984,6 +1996,9 @@ def block_scores(
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
+    num_tokens = index_q.shape[0]
+    max_num_seqs = seq_lens.shape[0]
+    prefill = is_prefill_step(num_tokens, max_num_seqs)
     plan = class_plan(
         index_q,
         index_cache,
@@ -2002,15 +2017,13 @@ def block_scores(
         transposed_tile_q=transposed_tile_q,
         interpret=interpret,
         fp8_q=fp8_queries_enabled() if fp8_q is None else fp8_q,
+        one_class=not prefill and decode_opt().one_class,
     )
-    num_tokens = index_q.shape[0]
-    max_num_seqs = seq_lens.shape[0]
     max_large, is_large, token_major = plan.max_large, plan.is_large, plan.token_major
     small, small_col, *_ = plan.small()
     # The classes may pad pages to different group multiples; pad to the wider.
     pages = max(small.shape[1 if token_major else 0], plan.large_pages)
 
-    prefill = is_prefill_step(num_tokens, max_num_seqs)
     small_col_rows = None
     if (
         col_lookup
