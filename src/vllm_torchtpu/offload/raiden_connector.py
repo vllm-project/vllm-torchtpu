@@ -279,8 +279,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # build_connector_meta: vLLM takes load failures only from a step's
         # output (failed_recving).
         self._pending_failed_jobs: list[Any] = []
-        # request id -> (number of block hashes, chunk-aligned local hit, time,
-        # host-tier tokens) of the last estimate_external_hit_tokens answer.
+        # request id -> (number of block hashes, local hit, time, host-tier
+        # tokens past the chunk-aligned local hit) of the last
+        # estimate_external_hit_tokens answer.
         self._external_hit_estimates: dict[str, tuple[int, int, float, int]] = {}
         self._max_async_loads = options.max_async_loads
         self._host_tier_recency = options.host_tier_recency
@@ -814,9 +815,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         answers 0 for a request that skips the prefix cache or has
         less than a hash block past its local hit. An answer is reused for
         ``_EXTERNAL_HIT_ESTIMATE_TTL_S`` while the request's block hashes and
-        chunk-aligned local hit are unchanged, so a request whose load started
-        within that time keeps its last answer. Otherwise a request the
-        connector does not track, or one with a transfer in flight, answers 0.
+        local hit are unchanged (the local hit, not its chunk, because it is
+        the probe's floor), so a request whose load started within that time
+        keeps its last answer. Otherwise a request the connector does not
+        track, or one with a transfer in flight, answers 0.
         """
         if request.skip_reading_prefix_cache:
             return 0
@@ -825,7 +827,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         tokens_per_chunk = self.config.kv_group_configs[0].tokens_per_chunk
         if tokens_per_chunk <= 0:
             return 0
-        aligned_local = round_down(max(0, int(num_local_tokens)), tokens_per_chunk)
+        local = max(0, int(num_local_tokens))
+        aligned_local = round_down(local, tokens_per_chunk)
         if request.num_tokens - aligned_local < self.config.tokens_per_hash:
             return 0
         estimates = self._external_hit_estimates
@@ -836,7 +839,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if (
             cached is not None
             and cached[0] == num_hashes
-            and cached[1] == aligned_local
+            and cached[1] == local
             and now - cached[2] < _EXTERNAL_HIT_ESTIMATE_TTL_S
         ):
             return max(0, aligned_local + cached[3] - num_local_tokens)
@@ -852,7 +855,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # The pipeline chunk scheduler sets the attribute; vLLM has none.
         req: Any = req_status.req
         recorded = getattr(req, "_tpu_local_hit_tokens", _UNRECORDED)
-        req._tpu_local_hit_tokens = max(0, int(num_local_tokens))
+        req._tpu_local_hit_tokens = local
         try:
             # Callers outside schedule()'s step region hold the manager for
             # the probe; inside it the region already holds it.
@@ -871,7 +874,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # Drop the answers of requests the connector no longer tracks.
             for stale in [r for r in estimates if r not in self._req_status]:
                 del estimates[stale]
-        estimates[req_id] = (num_hashes, aligned_local, now, ext_tokens)
+        estimates[req_id] = (num_hashes, local, now, ext_tokens)
         return max(0, aligned_local + ext_tokens - num_local_tokens)
 
     def resolve_divergent_local_hit_tokens(

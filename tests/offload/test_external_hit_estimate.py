@@ -276,3 +276,39 @@ class TestExternalHitEstimate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExternalHitEstimateWithPartialTails(unittest.TestCase):
+    """The estimate on the real scheduler with partial tails: hashes of 4
+    tokens and chunks of 16, so a local hit can end inside a chunk, as in
+    TestMatchedTokensOnTheRealScheduler, whose harness this reuses."""
+
+    _Real = tro.TestMatchedTokensOnTheRealScheduler
+    BLOCK = _Real.BLOCK
+    HASH = _Real.HASH
+    PROMPT = _Real.PROMPT
+    ATTN = _Real.ATTN
+    MAMBA = _Real.MAMBA
+
+    setUp = _Real.setUp
+    _scheduler = _Real._scheduler
+    _request = _Real._request
+    _seed_keys = _Real._seed_keys
+    _resolver = _Real._resolver
+
+    def test_an_answer_is_reused_only_for_its_own_local_hit(self):
+        """The host tier holds a partial tail at 24 tokens. Under
+        host_tier_recency the probe's floor is the local hit it is asked
+        from, so from a local hit of 28 it skips that tail (HBM holds those
+        tokens) and answers 0. Asked from 20 within the TTL, in the same
+        chunk, the answer is the 4 tokens of the tail past 20, not the reused
+        0. Without the option the probe has no floor, and the answer is 4
+        too."""
+        for recency in (False, True):
+            with self.subTest(host_tier_recency=recency):
+                sched, request = self._resolver(host_tier_recency=recency)
+                self._seed_keys(request, (self.ATTN, self.MAMBA), 24)
+                estimate = sched.estimate_external_hit_tokens
+                with patch(f"{CONN}.time.monotonic", return_value=100.0):
+                    self.assertEqual(estimate(request, 28), 0)
+                    self.assertEqual(estimate(request, 20), 4)
