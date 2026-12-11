@@ -227,34 +227,6 @@ class RhsStreamRef:
 
 RHS_STREAM_SLOTS = 3
 
-# Stream whole-expert rhs slabs by hand (use_rhs_stream). Off by default, so
-# every model keeps emit_pipeline's rhs path; a model rule turns it on before
-# its kernels are traced (set_rhs_stream). It can be on for every model once
-# the two paths are shown bit-exact on TPU.
-RHS_STREAM: bool = False
-
-
-def set_rhs_stream(enabled: bool) -> None:
-    """Stream whole-expert rhs slabs by hand (True) or by emit_pipeline."""
-    global RHS_STREAM
-    RHS_STREAM = bool(enabled)
-
-
-# The quantized-lhs tiling and rhs-scale placement tuned for Qwen3.5's FP8 MoE
-# (calculate_tiling, hoist_rhs_scale). Off by default, so every model keeps
-# the default tiles and the default order of scaling and accumulating; a model
-# rule turns it on before its kernels are traced (set_tuned_fp8_moe). The
-# hoist changes the bf16 accumulator's rounding, so it is not a free choice for
-# other models.
-TUNED_FP8_MOE: bool = False
-
-
-def set_tuned_fp8_moe(enabled: bool) -> None:
-    """Take the tuned FP8 MoE tiling and rhs-scale hoist (True) or the
-    default tiling and scale order (False)."""
-    global TUNED_FP8_MOE
-    TUNED_FP8_MOE = bool(enabled)
-
 
 def hoist_rhs_scale(cfgs: "GmmConfigs") -> bool:
     """Whether the quantized path applies the rhs scale once per k tile.
@@ -262,10 +234,10 @@ def hoist_rhs_scale(cfgs: "GmmConfigs") -> bool:
     With one rhs quant block per k tile the scale is the same for every lhs
     quant block in the tile, so it can multiply the tile's sum instead of each
     block's product. In a bf16 accumulator the two orders round differently,
-    so this holds only while TUNED_FP8_MOE is set.
+    so this holds only when the caller asks for gmm_v2's tuned_fp8_moe.
     """
     return (
-        TUNED_FP8_MOE
+        cfgs.tuned_fp8_moe
         and cfgs.rhs_cfgs.should_dequantize_after_matmul
         and cfgs.rhs_cfgs.quant_block_size >= cfgs.tiles.tile_k
     )
@@ -277,10 +249,10 @@ def use_rhs_stream(cfgs: "GmmConfigs") -> bool:
     Covers whole-expert tiles (one n tile, one k tile) on non-fused projections
     (GMM2), where every grid step of a group needs the same slab. Streaming them
     by hand lets the first slab's DMA start before fill_metadata instead of
-    after it, and queues the second slab after the first LHS copy. Only while
-    RHS_STREAM is set.
+    after it, and queues the second slab after the first LHS copy. Only when
+    the caller asks for gmm_v2's rhs_stream.
     """
-    return RHS_STREAM and (
+    return cfgs.rhs_stream and (
         cfgs.fuse_act is None
         and cfgs.tiles.tile_n == cfgs.out_size_n
         and cfgs.tiles.tile_k == cfgs.dims.size_k
@@ -401,6 +373,10 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    # gmm_v2's static rhs_stream and tuned_fp8_moe (use_rhs_stream,
+    # hoist_rhs_scale, calculate_tiling): off unless the caller asks.
+    rhs_stream: bool = False
+    tuned_fp8_moe: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -414,7 +390,10 @@ class GmmConfigs:
             return self.dims.size_n // 2
 
 
-TileFn = Callable[[Dimensions, InputConfigs, InputConfigs, int, str | None], TileSizes]
+# (dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act, tuned_fp8_moe).
+TileFn = Callable[
+    [Dimensions, InputConfigs, InputConfigs, int, str | None, bool], TileSizes
+]
 
 
 class IndexMaps:
@@ -1202,8 +1181,13 @@ def calculate_tiling(
     rhs_cfgs: InputConfigs,
     vmem_limit_bytes: int,
     fuse_act: str | None = None,
+    tuned_fp8_moe: bool = False,
 ) -> TileSizes:
-    """Calculate optimal tile sizes for GMM kernel."""
+    """Calculate optimal tile sizes for GMM kernel.
+
+    With tuned_fp8_moe and a quantized lhs, takes the tuned FP8 MoE tiles
+    instead of the default ones.
+    """
 
     lhs_dtype = lhs_cfgs.dtype
     rhs_dtype = rhs_cfgs.quant_dtype or rhs_cfgs.dtype
@@ -1219,7 +1203,7 @@ def calculate_tiling(
     rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
     tile_m = bf16_bf16_tile_m // rhs_mod
     max_num_buckets = 4
-    tuned = TUNED_FP8_MOE and lhs_cfgs.should_quantize
+    tuned = tuned_fp8_moe and lhs_cfgs.should_quantize
     if lhs_cfgs.should_quantize and not tuned:
         tile_m *= 2
     elif tuned:
@@ -1486,6 +1470,8 @@ def make_gmm_configs(
     zero_initialize: bool,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    rhs_stream: bool = False,
+    tuned_fp8_moe: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1562,7 +1548,9 @@ def make_gmm_configs(
     if isinstance(tile_info, TileSizes):
         tiles = tile_info
     else:
-        tiles = tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        tiles = tile_info(
+            dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act, tuned_fp8_moe
+        )
 
     return GmmConfigs(
         dims=dims,
@@ -1573,6 +1561,8 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned_fp8_moe,
     )
 
 
@@ -1598,6 +1588,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "rhs_stream",
+        "tuned_fp8_moe",
     ]
 )
 def gmm_v2(
@@ -1617,6 +1609,8 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    rhs_stream: bool = False,
+    tuned_fp8_moe: bool = False,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1642,6 +1636,13 @@ def gmm_v2(
         fuse_act: Activation function to fuse with GMM, None if no fusion.
         rhs_quant_dtype: Quantized dtype encoded by a pre-packed RHS carrier.
             Packed along k-axis
+        rhs_stream: Stream the rhs slabs of whole-expert tiles with the first
+            slab's copy started before the metadata is filled
+            (use_rhs_stream). Off by default; the fused MoE op passes it.
+        tuned_fp8_moe: Take the tuned FP8 MoE tiles (calculate_tiling) and
+            apply the rhs scale once per k tile (hoist_rhs_scale), which
+            rounds the bf16 accumulator differently. Off by default; the fused
+            MoE op passes it.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -1682,6 +1683,8 @@ def gmm_v2(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
+        rhs_stream=rhs_stream,
+        tuned_fp8_moe=tuned_fp8_moe,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles

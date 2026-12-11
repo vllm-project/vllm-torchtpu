@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The grouped matmul's hand-streamed whole-expert rhs slabs are off unless
-a model rule sets gmm_v2.RHS_STREAM, and then cover only whole-expert tiles
+the caller passes gmm_v2's rhs_stream, and then cover only whole-expert tiles
 of non-fused projections without bias or packed weights."""
 
+import inspect
 from types import SimpleNamespace
 
 import jax.numpy as jnp
@@ -25,9 +26,17 @@ from vllm_torchtpu.kernels.megablox import gmm_v2
 pytestmark = pytest.mark.cpu_test
 
 
-def _cfgs(fuse_act=None, tile_n=1024, tile_k=4096, has_bias=False, unpack=False):
+def _cfgs(
+    fuse_act=None,
+    tile_n=1024,
+    tile_k=4096,
+    has_bias=False,
+    unpack=False,
+    rhs_stream=True,
+):
     """The fields use_rhs_stream reads: a GMM2 of 4096 x 1024 per expert."""
     return SimpleNamespace(
+        rhs_stream=rhs_stream,
         fuse_act=fuse_act,
         out_size_n=1024,
         tiles=SimpleNamespace(tile_n=tile_n, tile_k=tile_k),
@@ -37,12 +46,12 @@ def _cfgs(fuse_act=None, tile_n=1024, tile_k=4096, has_bias=False, unpack=False)
 
 
 def test_the_default_is_emit_pipelines_rhs_path():
-    assert gmm_v2.RHS_STREAM is False
+    assert inspect.signature(gmm_v2.gmm_v2).parameters["rhs_stream"].default is False
+    assert gmm_v2.GmmConfigs.__dataclass_fields__["rhs_stream"].default is False
 
 
-def test_off_whole_expert_tiles_keep_emit_pipeline(monkeypatch):
-    monkeypatch.setattr(gmm_v2, "RHS_STREAM", False)
-    assert gmm_v2.use_rhs_stream(_cfgs()) is False
+def test_off_whole_expert_tiles_keep_emit_pipeline():
+    assert gmm_v2.use_rhs_stream(_cfgs(rhs_stream=False)) is False
 
 
 @pytest.mark.parametrize(
@@ -57,17 +66,8 @@ def test_off_whole_expert_tiles_keep_emit_pipeline(monkeypatch):
     ],
     ids=["whole_expert", "fused", "split_n", "split_k", "bias", "packed"],
 )
-def test_on_only_whole_expert_tiles_stream(monkeypatch, cfgs, streamed):
-    monkeypatch.setattr(gmm_v2, "RHS_STREAM", True)
+def test_on_only_whole_expert_tiles_stream(cfgs, streamed):
     assert bool(gmm_v2.use_rhs_stream(cfgs)) is streamed
-
-
-def test_set_rhs_stream_switches_it(monkeypatch):
-    monkeypatch.setattr(gmm_v2, "RHS_STREAM", False)
-    gmm_v2.set_rhs_stream(True)
-    assert gmm_v2.RHS_STREAM is True
-    gmm_v2.set_rhs_stream(False)
-    assert gmm_v2.RHS_STREAM is False
 
 
 # group_sizes past the 8 the kernel is given hold garbage, as the scalar
