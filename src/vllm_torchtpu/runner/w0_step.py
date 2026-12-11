@@ -1796,7 +1796,7 @@ class W0:
         self.owners = w0_tables.owner_tables(attns)
         text = runner.model_config.hf_text_config
         self.kv_scales, self.rope_rows = w0_tables.qsa_constants(
-            attns, int(attns[0].head_dim * text.partial_rotary_factor)
+            attns, int(attns[0].head_dim * _partial_rotary_factor(text))
         )
         self.fill_export = program.fill_export
         self.forward_ops = tuple(
