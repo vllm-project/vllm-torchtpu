@@ -297,3 +297,20 @@ def test_segment_last_ka_only():
         mb._segment_last(sites, "ep")
     groups = mb._groups([s for s in sites if s.idx <= 25], set(), 4)
     assert groups[-1] == ((sites[22],), False)  # layer 25 alone, qkvn=False: (hidden, residual) to the served 26
+
+
+def test_step_tally_finds_plan_on_inner_model(monkeypatch):
+    """The runner passes its top-level model; the plan sits on the inner MiniMaxM3Model (plan_holder)."""
+    import torch
+
+    inner = torch.nn.Module()
+    setattr(inner, mb.PLAN_ATTR, object())
+    outer = torch.nn.Module()
+    outer.model = inner
+    assert mb.plan_holder(outer) is inner and mb.plan_holder(inner) is inner
+    monkeypatch.setattr(mb, "plan_of", lambda m: object() if m is inner else None)
+    monkeypatch.setattr(mb, "applies", lambda m, t: m is inner and t <= 32)
+    mb._TALLY.update(mkb={}, served={}, n=0)
+    for t in (8, 16, 64):
+        mb.tally(outer, t)
+    assert mb._TALLY["mkb"] == {8: 1, 16: 1} and mb._TALLY["served"] == {64: 1} and mb._TALLY["n"] == 3
