@@ -692,9 +692,14 @@ def moe_gmm_rows(
     The rows are [num_tokens, topk, N] before the weighted sum, so a model can
     transform each expert's output first. The activation runs in FP32 between
     the two GEMMs, whose outputs round to the activation dtype.
+
+    "silu" is gated (w1 holds the gate and up halves); "relu2_no_mul" is
+    ``relu(x) ** 2`` on a single up projection.
     """
-    if activation != "silu":
-        raise NotImplementedError(f"Expert rows support silu, got {activation}")
+    if activation not in ("silu", "relu2_no_mul"):
+        raise NotImplementedError(
+            f"Expert rows support silu and relu2_no_mul, got {activation}"
+        )
     group_offset = jnp.array([0], dtype=jnp.int32)
     gate_up = gmm_wrapper(
         x,
@@ -707,10 +712,12 @@ def moe_gmm_rows(
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
     )
-    gate, up = jnp.split(gate_up, 2, axis=-1)
-    activated = (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(
-        x.dtype
-    )
+    if activation == "silu":
+        gate, up = jnp.split(gate_up, 2, axis=-1)
+        activated = jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)
+    else:
+        activated = jnp.square(jax.nn.relu(gate_up.astype(jnp.float32)))
+    activated = activated.astype(x.dtype)
     rows = gmm_wrapper(
         activated,
         w2,
