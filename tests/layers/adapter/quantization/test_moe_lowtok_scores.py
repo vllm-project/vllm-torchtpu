@@ -77,7 +77,7 @@ def make_layer(experts=64, hidden=512, inter=256, use_ep=True):
 
 
 def method(owner=None):
-    return SimpleNamespace(_use_adaptive_fused_moe=owner == "adaptive", owner=owner)
+    return SimpleNamespace(owner=owner)
 
 
 @pytest.fixture(autouse=True)

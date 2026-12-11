@@ -426,8 +426,6 @@ def test_the_v3_side_below_the_gate_makes_the_grouped_call_apply_monolithic_make
     layer without a fused path: the same operands, with padded rows zeroed on
     the gathered rows (not as this rank's own), and no collective of its own.
     It takes no input_ids."""
-    import inspect
-
     seen, zeroed = [], []
 
     def grouped(**kwargs):
@@ -443,6 +441,9 @@ def test_the_v3_side_below_the_gate_makes_the_grouped_call_apply_monolithic_make
         return weights.softmax(-1), ids.to(torch.int32)
 
     _setenv(monkeypatch, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded)
+    # Off whatever the shell sets: it would send apply_monolithic down the
+    # path with its own collectives.
+    _setenv(monkeypatch, "TPU_MOE_FP8_ALL_GATHER", "0")
     monkeypatch.setattr(fp8, "fused_moe_gmm", grouped)
     pipelined = Mock(side_effect=AssertionError("a collective of its own"))
     monkeypatch.setattr(fp8, "pipelined_fused_moe_gmm", pipelined)
@@ -468,6 +469,5 @@ def test_the_v3_side_below_the_gate_makes_the_grouped_call_apply_monolithic_make
             assert below_gate[name] == value, name
     assert plain["num_primary_experts"] == 2
     assert zeroed == ([False, False] if skip_padded == "1" else [])
-    dispatch = fp8.VllmFp8MoEMethodTPU.apply_monolithic_external_dispatch
-    params = list(inspect.signature(dispatch).parameters)
-    assert params == ["self", "layer", "x", "router_logits"]
+    with pytest.raises(TypeError, match="input_ids"):
+        method.apply_monolithic_external_dispatch(layer, x, logits, input_ids=None)
