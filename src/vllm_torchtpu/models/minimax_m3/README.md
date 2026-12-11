@@ -12,15 +12,49 @@ Self-contained TPU model directory for
 
 ## Directory Layout
 
-- `model.py`, `attention.py`, `moe.py`, `quant.py`: TPU model wiring,
-  block-sparse attention, MoE layers, and `mxfp8` / `NVFP4` weight loading.
-- `kernels/`: model-owned copies of specialized JAX/Pallas kernels (each file
-  records its upstream reference path and commit hash in its header).
-- `ops/`: Torch-to-JAX custom op bridges scoped to `minimax_m3`.
-- `hooks.py`, `settings.py`: shared-core interface hooks and model-scoped
-  configuration.
-- `validation/`: serving configs, golden checks, and accuracy/performance
-  baselines.
+`__init__.py` is import-free and registers the model at plugin load
+(`models.vllm.register_model_directories`). Hill-climbing work lives under
+`experimental/` (Experimental tier: not in the support matrix, must not
+change any supported configuration):
+
+- `experimental/model.py`, `attention.py`, `moe.py`, `quant.py`, `dspark.py`:
+  TPU model wiring, block-sparse (MSA) attention, MoE layers, `mxfp8` /
+  `NVFP4` weight loading, and the DSpark draft.
+- `experimental/kernels/`: model-owned JAX/Pallas kernels (MSA attention,
+  indexer, selection, DCP candidate merge, 4-bit caches, cache writes).
+- `experimental/ops/`: Torch-to-JAX custom op bridges scoped to `minimax_m3`.
+- `experimental/hooks.py`: the vLLM config hook (block size, KV cache dtype,
+  DCP, speculative decoding checks).
+- `experimental/variants.py`, `profiles.py`, `plan.py`: the model plan. The
+  default profile is the proven-best served recipe, so `vllm serve` needs no
+  extra flags; `--additional-config '{"model_plan": {"profile": "<name>"}}'`
+  picks another profile.
+- `experimental/settings.py`, `envs.py`: the tier's settings (the served
+  reference config's flag names, parsed by `envs`). No environment variable
+  is read: the defaults are the served r5 values, and a profile changes
+  some (`settings.PROFILE_SETTINGS`).
+- `experimental/validation/`: serving configs and the default plan snapshot.
+
+Shared-core hooks it uses: `register_tpu_quant_config`, `TpuOwnedKVCache`,
+`register_kv_head_spanning_dcp_architectures`; through its plan, the model
+attribute `model_all_reduce`.
+
+## Serving (Experimental)
+
+TP8 with expert parallelism and the DSpark draft, as the served AgentX
+configs run it:
+
+- c32 (r5): `--decode-context-parallel-size 2`, `--kv-cache-dtype
+  int4_per_token_head`, KV offload; the default profile `agentx` (its
+  settings are `settings.SERVED`).
+- c4: the same without KV offload and
+  `--additional-config '{"model_plan": {"profile": "agentx-c4"}}'`.
+- 4-bit MSA caches come from `--kv-cache-dtype int4_per_token_head` (the
+  DSpark draft's KV stays fp8). The `agentx-int4` profile only picks the
+  plan's `msa_cache` slot, which no model code reads.
+
+Tests: `tests/models/minimax_m3/experimental/` (microbenchmarks under
+`benchmarks/`).
 
 The compile cache key covers the paths in `_RUNTIME_CACHE_KEY_PATHS` plus
 every `kernels/`, `ops/` and `adapter/` directory under `vllm_torchtpu/models/`, so keep
