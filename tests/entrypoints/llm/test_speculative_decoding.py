@@ -962,6 +962,58 @@ def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
     )
 
 
+# Qwen3.5-4B has 4 KV heads, so each of 4 ranks holds one. FP8 pads one head
+# per rank on HEAD_ALONG_SUBLANE pages, which is where CUSTOM prefers
+# SEQ_ALONG_LANE pages for MTP.
+QWEN35_SEQ_ALONG_LANE_TP_SIZE = 4
+
+
+def _kv_cache_layout(self) -> str | None:
+    """The KV cache layout this worker allocated by."""
+    return self.vllm_config.cache_config.kv_cache_layout
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(1800)
+def test_qwen35_mtp_custom_backend_picks_seq_along_lane(
+    monkeypatch: pytest.MonkeyPatch, sampling_config: SamplingParams
+):
+    """With no layout set, CUSTOM serves Qwen3.5 MTP on SEQ_ALONG_LANE (LBHNC)
+    pages where FP8 pads HEAD_ALONG_SUBLANE ones, and MTP keeps greedy output.
+    The reference pins LBHNC with VLLM_KV_CACHE_LAYOUT=HND, so both engines
+    read the same pages."""
+    if not _is_v7x():
+        pytest.skip("CUSTOM prefers SEQ_ALONG_LANE pages for MTP on TPU7x only")
+    _require_chips_for_dp(1, QWEN35_SEQ_ALONG_LANE_TP_SIZE)
+    prompts = get_mtp_test_prompts()
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "tensor_parallel_size": QWEN35_SEQ_ALONG_LANE_TP_SIZE,
+        "async_scheduling": False,
+        "attention_backend": "CUSTOM",
+        "kv_cache_dtype": "fp8",
+        **QWEN35_KWARGS,
+    }
+    speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=2)
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        mp.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        with _engine(QWEN35_MTP_MODEL, speculative_config, kwargs) as spec_engine:
+            spec_layouts = spec_engine.collective_rpc(_kv_cache_layout)
+            spec_texts = spec_engine.generate(prompts, sampling_config)
+        mp.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+        with _engine(QWEN35_MTP_MODEL, None, kwargs) as ref_engine:
+            ref_layouts = ref_engine.collective_rpc(_kv_cache_layout)
+            ref_texts = ref_engine.generate(prompts, sampling_config)
+
+    assert set(spec_layouts) == {"LBHNC"}, spec_layouts
+    assert set(ref_layouts) == {"LBHNC"}, ref_layouts
+    _assert_no_spec_divergence(prompts, ref_texts, spec_texts)
+
+
 def _test_performance_helper(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,

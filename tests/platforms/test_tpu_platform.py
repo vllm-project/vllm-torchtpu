@@ -677,6 +677,9 @@ class TestTpuPlatform:
         vllm_config.attention_config.backend = AttentionBackendEnum[backend_name]
         vllm_config.model_config.get_head_size = lambda: 128
         vllm_config.model_config.use_mla = False
+        # FP8 pads one KV head per rank on HEAD_ALONG_SUBLANE pages.
+        vllm_config.model_config.get_num_kv_heads = lambda *args: 1
+        vllm_config.cache_config.cache_dtype = "fp8"
         vllm_config.parallel_config.tensor_parallel_size = 8
         vllm_config.speculative_config = SimpleNamespace(
             method=method,
@@ -1143,6 +1146,8 @@ class TestTpuPlatform:
             ({"pcp": 2}, "tpu7x-8", False),
             ({"dcp": 2}, "tpu7x-8", False),
             ({"kv_transfer_config": object()}, "tpu7x-8", False),
+            # vLLM builds kv_transfer_config from this after the platform hook.
+            ({"kv_offloading_size": 4.0}, "tpu7x-8", False),
             ({"head_sizes": (64, 64)}, "tpu7x-8", False),
             ({"draft_head_sizes": (64, 64)}, "tpu7x-8", False),
             # get_head_size() reports 256 here; one hd64 draft layer still counts.
@@ -1166,32 +1171,47 @@ class TestTpuPlatform:
                 "tpu7x-8",
                 True,
             ),
-            # The verify reason is spec-gated: it still applies with FP8 pages
-            # padded, and an unmeasured method (EAGLE3) still does not flip
-            # just because its pages happen to be padded too.
-            ({"cache_dtype": "fp8", "kv_heads_per_rank": 1}, "tpu7x-8", True),
-            (
-                {"method": "eagle3", "cache_dtype": "fp8", "kv_heads_per_rank": 1},
-                "tpu7x-8",
-                False,
-            ),
+            # Only pages HEAD_ALONG_SUBLANE pads on heads qualify. FP8 packs 4
+            # values per lane, so an odd count per rank pads; BF16, which
+            # "auto" resolves to for this model, packs 2.
+            ({"kv_heads_per_rank": 3}, "tpu7x-8", True),
+            ({"kv_heads_per_rank": 2}, "tpu7x-8", False),
+            ({"cache_dtype": "bfloat16"}, "tpu7x-8", False),
+            ({"cache_dtype": "auto"}, "tpu7x-8", False),
+            # One padded layer is enough.
+            ({"layer_kv_heads": (2, 1)}, "tpu7x-8", True),
         ],
     )
     def test_seq_along_lane_reason_for_spec(
         self, monkeypatch, overrides, tpu_type, prefers
     ):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasAttentionBackend,
+            PallasBatchedRPAAttentionBackend,
+        )
+
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
-        config = self._spec_layout_config(**overrides)
+        # FP8 pages with one KV head per rank pad unless a row overrides them.
+        fields = {"cache_dtype": "fp8", "kv_heads_per_rank": 1, **overrides}
+        config = self._spec_layout_config(**fields)
         expected = "verify" if prefers else None
-        assert tpu_platform._seq_along_lane_reason(config) == expected
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
+            expected
+        )
+        # FLASH_ATTN allocates only HEAD_ALONG_SUBLANE pages.
+        assert PallasAttentionBackend.seq_along_lane_reason(config) is None
 
     def test_seq_along_lane_reason_none_without_spec_or_padding(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
         # On TPU7x, so the check reaches the no-speculation branch: BF16 pages
         # do not pad, so neither reason applies.
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
         config = self._spec_layout_config(no_spec=True)
-        assert tpu_platform._seq_along_lane_reason(config) is None
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is None
 
     @pytest.mark.parametrize(
         "overrides,tpu_type,expected",
@@ -1234,11 +1254,17 @@ class TestTpuPlatform:
     def test_seq_along_lane_reason_unpadded_without_spec(
         self, monkeypatch, overrides, tpu_type, expected
     ):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
         fields = {"cache_dtype": "fp8", "kv_heads_per_rank": 1, **overrides}
         config = self._spec_layout_config(no_spec=True, **fields)
-        assert tpu_platform._seq_along_lane_reason(config) == expected
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
+            expected
+        )
 
     def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):
         """--kv-offloading-size has no kv_transfer_config yet when the
@@ -1246,6 +1272,7 @@ class TestTpuPlatform:
         from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
         from vllm_torchtpu.kv_cache_spec_normalizer import _subpage_packing_blocker
+        from vllm_torchtpu.layers.adapter import attention
         from vllm_torchtpu.layers.adapter.attention import (
             PallasBatchedRPAAttentionBackend,
         )
@@ -1271,7 +1298,7 @@ class TestTpuPlatform:
             )
             == "--kv-offloading-size"
         )
-        assert tpu_platform._subpage_packing_beats_seq_along_lane(config) is False
+        assert attention._subpage_packing_beats_seq_along_lane(config) is False
 
     def test_subpage_packing_blocker_names_the_layout(self, monkeypatch):
         """The log names the layout, not the enum's dimension order."""
@@ -1332,6 +1359,7 @@ class TestTpuPlatform:
         """SEQ_ALONG_LANE pages turn sub-page packing off, so "unpadded"
         applies only where packing would not run or would leave no layer's
         page below the largest SEQ_ALONG_LANE page."""
+        from vllm_torchtpu.layers.adapter import attention
         from vllm_torchtpu.layers.adapter.attention import (
             PallasBatchedRPAAttentionBackend,
         )
@@ -1353,14 +1381,16 @@ class TestTpuPlatform:
             layer_kv_heads=layer_kv_heads,
             disable_hma=True if gate == "hma_disabled" else None,
         )
-        assert tpu_platform._padded_kv_heads_per_rank(config) == padded_heads
-        assert tpu_platform._padded_kv_heads_costing_capacity(config) == (
+        assert attention._padded_kv_heads_per_rank(config) == padded_heads
+        assert attention._padded_kv_heads_costing_capacity(config) == (
             padded_heads if shrinks else None
         )
         kept = subpage_packing and packing_wins and gate == "open"
-        assert tpu_platform._subpage_packing_beats_seq_along_lane(config) is kept
+        assert attention._subpage_packing_beats_seq_along_lane(config) is kept
         expected = "unpadded" if shrinks and not kept else None
-        assert tpu_platform._seq_along_lane_reason(config) == expected
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
+            expected
+        )
         # What the padded-pages log says when CUSTOM keeps those pages.
         remedy = tpu_platform._padded_pages_remedy(
             config, PallasBatchedRPAAttentionBackend
@@ -1405,21 +1435,23 @@ class TestTpuPlatform:
         from vllm.config import ModelConfig
         from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
+        from vllm_torchtpu.layers.adapter import attention
+
         config = SimpleNamespace(
             model_config=ModelConfig(model=model, skip_tokenizer_init=True),
             parallel_config=SimpleNamespace(tensor_parallel_size=tp),
             cache_config=SimpleNamespace(cache_dtype="fp8"),
         )
-        assert tpu_platform._padded_kv_heads_per_rank(config) == padded_heads
+        assert attention._padded_kv_heads_per_rank(config) == padded_heads
         assert (
-            tpu_platform._attention_page_sizes(config, VllmKVCacheLayout.LBNHC)
+            attention._attention_page_sizes(config, VllmKVCacheLayout.LBNHC)
             == page_sizes
         )
         assert (
-            tpu_platform._attention_page_sizes(config, VllmKVCacheLayout.LBHNC)
+            attention._attention_page_sizes(config, VllmKVCacheLayout.LBHNC)
             == seq_page_sizes
         )
-        assert tpu_platform._padded_kv_heads_costing_capacity(config) == (
+        assert attention._padded_kv_heads_costing_capacity(config) == (
             padded_heads if costly else None
         )
 

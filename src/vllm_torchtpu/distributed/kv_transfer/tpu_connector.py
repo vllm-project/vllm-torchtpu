@@ -2196,7 +2196,6 @@ class TPURaidenConnectorWorker:
         admission = validate_raiden_pd_config(
             self.vllm_config,
             tp_size_fallback=self.tp_size,
-            seq_on_lane=raiden_seq_on_lane_layout(self.vllm_config),
         )
         if admission in (
             "TPU_RAIDEN_QWEN35_ADMISSION",
@@ -3296,7 +3295,6 @@ class TPURaidenConnectorWorker:
             self.vllm_config,
             is_producer=self.is_producer,
             tp_size_fallback=self.tp_size,
-            seq_on_lane=raiden_seq_on_lane_layout(self.vllm_config),
         )
 
     def _model_config_int(self, name: str, default: int) -> int:

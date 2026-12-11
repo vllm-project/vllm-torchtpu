@@ -47,6 +47,14 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   }'
 ```
 
+### KV cache layout on TPU v7x
+
+With `--attention-backend CUSTOM` on TPU v7x and `VLLM_KV_CACHE_LAYOUT` unset, MTP uses SEQ_ALONG_LANE (`LBHNC`, HND) KV pages where HEAD_ALONG_SUBLANE (`LBNHC`, NHD) pages would pad. That is an FP8 KV cache with an odd number of KV heads per rank; at one head per rank, half of each FP8 `LBNHC` page is padding. It also needs `TP > 1` with the draft at the target's TP, and no PCP, DCP, KV connector or `--kv-offloading-size`. The server logs once when it picks `LBHNC`.
+
+On a hybrid model, the unified KV pool sizes each block so that its attention page bytes also hold one linear-attention state. The smaller `LBHNC` pages therefore raise the scheduler block size. On Qwen3.5-397B-A17B-FP8 at `TP=8` it grows from 640 to 1152 tokens, and prefix-cache hits align to that block.
+
+`VLLM_KV_CACHE_LAYOUT=NHD` keeps `LBNHC` pages.
+
 ---
 
 ## 3. DFlash & DSpark Speculative Decoding

@@ -69,7 +69,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
@@ -78,7 +78,6 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
-    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
     class _TpuAttentionBackend(Protocol):
         """Typing-only view of the TPU classmethods on our attention backends."""
@@ -719,221 +718,18 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
-def _has_head_size_64_layer(model_config: "ModelConfig") -> bool:
-    """Whether any layer has head_dim 64, read per layer since
-    `ModelConfig.get_head_size()` is the max over layers."""
-    arch_config = model_config.model_arch_config
-    return model_config.get_head_size() == 64 or any(
-        arch_config[i].head_size == 64
-        for i in range(arch_config.total_num_hidden_layers)
-    )
-
-
-def _is_tpu7x() -> bool:
-    """Whether this host is a TPU7x. Unlike `get_chip_version`, a host it
-    cannot identify is not."""
-    from jax.experimental.pallas import tpu as pltpu
-
-    from vllm_torchtpu.tpu_info import get_tpu_type, parse_chip_version
-
-    try:
-        chip = parse_chip_version(get_tpu_type() or "")
-    except ValueError:
-        return False
-    return chip == pltpu.ChipVersion.TPU_7X
-
-
-def _attention_layer_geometries(
-    model_config: "ModelConfig", parallel_config: "ParallelConfig"
-) -> set[tuple[int, int]]:
-    """Distinct `(KV heads per rank, head size)` pairs, read per layer since
-    the whole-model values are the max over layers."""
-    arch_config = model_config.model_arch_config
-    layers = (arch_config[i] for i in range(arch_config.total_num_hidden_layers))
-    return {
-        (model_config.get_num_kv_heads(parallel_config, layer), layer.head_size)
-        for layer in layers
-    }
-
-
-def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
-    """The fewest KV heads per rank among layers whose HEAD_ALONG_SUBLANE pages
-    pad on heads at the KV cache dtype, or None. MLA, hd64 and
-    attention-free models return None."""
-    model_config = vllm_config.model_config
-    if (
-        model_config is None
-        or model_config.use_mla
-        or model_config.is_attention_free
-        or _has_head_size_64_layer(model_config)
-    ):
-        return None
-
-    from vllm_torchtpu.layers.adapter.attention import get_dtype_packing
-    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
-
-    packing = get_dtype_packing(_resolve_tpu_cache_dtype(vllm_config))
-    padded = [
-        heads
-        for heads, _ in _attention_layer_geometries(
-            model_config, vllm_config.parallel_config
-        )
-        if (2 * heads) % packing
-    ]
-    return min(padded) if padded else None
-
-
-def _attention_page_sizes(
-    vllm_config: VllmConfig, layout: "VllmKVCacheLayout"
-) -> set[int]:
-    """Bytes per token of each attention layer geometry's CUSTOM page under
-    `layout`, at the resolved KV cache dtype."""
-    from vllm_torchtpu.layers.adapter.attention import (
-        PallasBatchedRPAAttentionBackend,
-    )
-    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
-
-    model_config = vllm_config.model_config
-    assert model_config is not None
-    cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
-    return {
-        PallasBatchedRPAAttentionBackend.get_kv_cache_page_size_bytes(
-            1, heads, head_size, cache_dtype, layout
-        )
-        for heads, head_size in _attention_layer_geometries(
-            model_config, vllm_config.parallel_config
-        )
-    }
-
-
-def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
-    """`_padded_kv_heads_per_rank`, or None unless SEQ_ALONG_LANE pages would
-    shrink the largest attention page, which every layer pads to without
-    sub-page packing."""
-    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
-
-    heads = _padded_kv_heads_per_rank(vllm_config)
-    if heads is None:
-        return None
-    if max(_attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)) >= max(
-        _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
-    ):
-        return None
-    return heads
-
-
-def _subpage_packing_beats_seq_along_lane(vllm_config: VllmConfig) -> bool:
-    """Whether the runner would sub-page pack this model's LBNHC pages and
-    leave some layer's page below the largest LBHNC page, which every layer
-    pads to without packing."""
-    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
-
-    from vllm_torchtpu.kv_cache_spec_normalizer import (
-        _subpage_packing_blocker,
-        subpage_packing_config_allows,
-        subpage_page_sizes_packable,
-    )
-    from vllm_torchtpu.layers.adapter.attention import (
-        PallasBatchedRPAAttentionBackend,
-    )
-
-    model_config = vllm_config.model_config
-    if model_config is None or model_config.is_hybrid:
-        return False
-    if not subpage_packing_config_allows(
-        vllm_config.scheduler_config, unified_kv_layout_enabled(vllm_config)
-    ):
-        return False
-    lbnhc_pages = _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
-    if not subpage_page_sizes_packable(lbnhc_pages):
-        return False
-    if min(lbnhc_pages) >= max(
-        _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)
-    ):
-        return False
-    blocker = _subpage_packing_blocker(
-        vllm_config, PallasBatchedRPAAttentionBackend, layout=VllmKVCacheLayout.LBNHC
-    )
-    return blocker is None
-
-
-# Speculative methods validated on SEQ_ALONG_LANE pages. EAGLE and EAGLE3 are
-# also chain drafters on the target's kernel; add them once measured.
-_SEQ_ALONG_LANE_SPEC_METHODS = frozenset({"mtp"})
-
-
-def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
-    """Why CUSTOM should prefer SEQ_ALONG_LANE (LBHNC) pages when no layout is
-    set: "verify" for a measured speculative method, "unpadded" where they
-    grow the KV cache. None keeps HEAD_ALONG_SUBLANE pages."""
-    model_config = vllm_config.model_config
-    if model_config is None or model_config.use_mla:
-        return None
-    if not _is_tpu7x():
-        return None
-    parallel = vllm_config.parallel_config
-    # PCP streaming under HND needs an FP8 KV cache, DCP's draft kernels are
-    # unmeasured on HND, and both legs of a KV connector must agree on the
-    # layout; leave those to the user. vLLM builds the offloading connector's
-    # kv_transfer_config from kv_offloading_size only after this runs.
-    if parallel.prefill_context_parallel_size > 1:
-        return None
-    if parallel.decode_context_parallel_size > 1:
-        return None
-    if vllm_config.kv_transfer_config is not None:
-        return None
-    if vllm_config.cache_config.kv_offloading_size is not None:
-        return None
-    # SEQ_ALONG_LANE pages need page_size % 128 == 0. The platform sizes a
-    # dense model's blocks and the unified hybrid pool's in multiples of 128.
-    # It takes a user --block-size as given, and a hybrid model off the unified
-    # pool keeps vLLM's default block size, which can be 64.
-    cache_config = vllm_config.cache_config
-    if cache_config.user_specified_block_size:
-        if cache_config.block_size % 128:
-            return None
-    elif model_config.is_hybrid and not unified_kv_layout_enabled(vllm_config):
-        return None
-    # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
-    if _has_head_size_64_layer(model_config):
-        return None
-
-    spec = vllm_config.speculative_config
-    if spec is None:
-        # No speculation: only the unpadded reason can apply, and only where
-        # it grows the KV cache. SEQ_ALONG_LANE pages turn sub-page packing
-        # off, so keep HEAD_ALONG_SUBLANE pages where packing leaves some
-        # layer's page below the largest SEQ_ALONG_LANE page.
-        if _padded_kv_heads_costing_capacity(vllm_config) is None:
-            return None
-        if _subpage_packing_beats_seq_along_lane(vllm_config):
-            return None
-        return "unpadded"
-    tp = parallel.tensor_parallel_size
-    # A tp=1 draft runs the local RPA kernel, which takes no kv_layout. The
-    # runner binds it to a tp=1 draft under a sharded target, and the export
-    # binds it to every tp=1 draft.
-    if tp == 1 or spec.draft_tensor_parallel_size != tp:
-        return None
-    if spec.draft_model_config is not None and _has_head_size_64_layer(
-        spec.draft_model_config
-    ):
-        return None
-    if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS:
-        return None
-    return "verify"
-
-
 def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
     """What the padded-pages log tells the user: a fix that works for this
     backend and chip, or why SEQ_ALONG_LANE pages were not chosen."""
     from vllm_torchtpu.layers.adapter.attention import (
         PallasBatchedRPAAttentionBackend,
+        _is_tpu7x,
+        _subpage_packing_beats_seq_along_lane,
     )
 
     if backend is not PallasBatchedRPAAttentionBackend:
         # Suggest CUSTOM only where CUSTOM would switch.
-        if _seq_along_lane_reason(vllm_config) is not None:
+        if PallasBatchedRPAAttentionBackend.seq_along_lane_reason(vllm_config):
             return "Use --attention-backend CUSTOM for unpadded SEQ_ALONG_LANE pages."
         if not _is_tpu7x():
             return (
@@ -1483,6 +1279,8 @@ class TpuPlatform(Platform):
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            _has_head_size_64_layer,
+            _padded_kv_heads_costing_capacity,
         )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
@@ -1513,9 +1311,9 @@ class TpuPlatform(Platform):
             vllm_config.cache_config.kv_cache_layout is None
             and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
         )
-        seq_along_lane_reason = None
-        if backend is PallasBatchedRPAAttentionBackend and no_explicit_layout:
-            seq_along_lane_reason = _seq_along_lane_reason(vllm_config)
+        seq_along_lane_reason = (
+            backend.seq_along_lane_reason(vllm_config) if no_explicit_layout else None
+        )
         if (
             vllm_config.model_config is not None
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
@@ -1553,7 +1351,7 @@ class TpuPlatform(Platform):
             and padded_heads is not None
         ):
             # No layout was set and the padding costs KV cache. Either the
-            # backend offers no SEQ_ALONG_LANE pages, or _seq_along_lane_reason
+            # backend offers no SEQ_ALONG_LANE pages, or seq_along_lane_reason
             # returned None (a hard blocker, a speculative method not measured
             # on them such as EAGLE3, or sub-page packing that leaves some
             # layer's page below the largest SEQ_ALONG_LANE page).
