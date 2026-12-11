@@ -182,7 +182,11 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         per = [dict(zip(per_names, take(len(per_names)))) for _ in range(nl)]
         stk = dict(zip(stacked_names, take(len(stacked_names))))
         for li in range(nl):  # stacked per-layer groups: this layer's row of the stack
-            per[li].update({n: stk[n].at[l0_s[0] + li + off.get(n, 0)] for n in stack})
+            for n in stack:
+                row = l0_s[0] + li + off.get(n, 0)
+                # [L, X] vector stacks (o_s / s1 / s2 as the layout stores them) keep the [1, X] row shape
+                # the per-layer operand has; [L, 1, X] / weight stacks drop the leading dim.
+                per[li][n] = stk[n].at[pl.ds(row, 1)] if len(stk[n].shape) == 2 else stk[n].at[row]
         qkv_out, res_out = take(2)
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,

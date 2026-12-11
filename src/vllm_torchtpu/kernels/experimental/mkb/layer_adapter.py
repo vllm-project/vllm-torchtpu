@@ -211,8 +211,9 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False, st
     stacked = dict(ep_gate=w("gate_w")[None], ep_bias=w("bias").reshape(1, 1, -1).astype(F32),
                    ep_w13=w13[None], ep_s13=w("ep_s13")[None], ep_w2=w("ep_w2")[None],
                    ep_s2=w("ep_s2")[None], ep_rx_moves=mv[None])
-    for n in stack:  # row 0: a perturbed copy (must not be read), row 1: this layer's
-        stacked[n] = jnp.stack([per[n] * 2 if per[n].dtype != jnp.float8_e4m3fn else per[n][::-1], per[n]])
+    for n in stack:  # row 0: a perturbed copy (must not be read), row 1: this layer's; vectors as [L, X] (layout)
+        v = per[n][0] if per[n].shape[0] == 1 else per[n]
+        stacked[n] = jnp.stack([v * 2 if v.dtype != jnp.float8_e4m3fn else v[::-1], v])
     per_n, stk_n = ly.operand_groups(moe, tuple(stack))
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
@@ -227,6 +228,7 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False, st
 mkb_ep_layer_negctl = functools.partial(mkb_ep_layer, negctl=True)
 # o_proj (and, once Kernel A takes the shared stacks whole, the shared expert) from [L, ...] stacks (WS8 / 33).
 mkb_ep_layer_ostack = functools.partial(mkb_ep_layer, stack=("o_w", "o_s"))
+mkb_ep_layer_allstack = functools.partial(mkb_ep_layer, stack=("o_w", "o_s", "w1", "w2", "s1", "s2"))
 
 
 # iq rows without the bf16 rounding (XLA excess-precision form of the served pad(rotate(index_q).astype(f32))).
