@@ -343,8 +343,17 @@ def get_tuned_fp8_moe_tiles(
     m: int, k: int, n: int, fuse_act: str | None
 ) -> tuple[int, int] | None:
     """The tuned (tile_m, bucket_base) of a quantized-lhs FP8 MoE grouped
-    matmul (TUNED_FP8_MOE_TILES), or None for a shape without an entry."""
-    return TUNED_FP8_MOE_TILES.get((m, k, n, fuse_act))
+    matmul (TUNED_FP8_MOE_TILES), or None for a shape without an entry, which
+    is logged once per key; calculate_tiling then takes the tuned regime's
+    heuristic tiles."""
+    key = (m, k, n, fuse_act)
+    entry = TUNED_FP8_MOE_TILES.get(key)
+    if entry is None:
+        logger.warning_once(
+            "[GMM kernel] no tuned FP8 MoE tiles for (m, k, n, fuse_act) = "
+            f"{key}; using the heuristic tiles"
+        )
+    return entry
 
 
 # TODO (jacobplatin): make this more generic

@@ -25,6 +25,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.megablox.tuned_block_sizes import get_tuned_fp8_moe_tiles
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 # Util.
 
@@ -1244,6 +1247,13 @@ def calculate_tiling(
                     tile_n=tile_n,
                     bucket_base=cand_bb,
                 )
+            logger.warning_once(
+                "[GMM kernel] the tuned FP8 MoE tiles "
+                f"(tile_m, bucket_base) = {table_entry} for (m, k, n, fuse_act) = "
+                f"{(dims.size_m, dims.size_k, dims.size_n, fuse_act)} do not fit "
+                f"(sublane tile {dims.size_lhs_sublane}, VMEM limit "
+                f"{vmem_limit_bytes}); using the heuristic tiles"
+            )
 
     # Multiple k tiles will introduce accumulation overhead. Thus, we first try
     # to fit the tensors into vmem by only adjusting tile_n.
