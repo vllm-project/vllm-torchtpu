@@ -100,10 +100,10 @@ def test_token_ranges():
     g = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g)
     assert g.token_ranges("") == {}
-    assert g.token_ranges("rows=352-512, q=1-48") == {
+    assert g.token_ranges("rows = 352-512, q=1-48") == {
         "rows": (352, 512),
         "q": (1, 48),
     }
-    for bad in ("kv=1-2", "rows=352", "rows=a-b"):
+    for bad in ("kv=1-2", "rows=352", "rows=a-b", "rows=512-352", "q=1-2,q=3-4"):
         with pytest.raises(ValueError):
             g.token_ranges(bad)

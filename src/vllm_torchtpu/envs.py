@@ -411,7 +411,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
-    TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=352-512"
+    TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=1-512,shared=1-512,cand=1-512,q=1-48"
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
@@ -2974,11 +2974,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # comma-separated `<gather>=<lo>-<hi>` token intervals of the step:
     # `rows` (a Full layer's K/V/index-query rows), `shared` (a Shared layer's
     # K/V rows), `cand` (the DCP attention's candidates), `q` (its query
-    # heads). The default keeps a Full layer's K/V rows off libtpu's
-    # SparseCore all-gather offload, where from 352 tokens (1 MiB gathered)
-    # they queue behind the layer's query gather. "" = off.
+    # heads). The default routes every decode-sized step's rows and
+    # candidates, and the query heads up to 48 tokens (where the gathered heads
+    # stay under 1 MiB, libtpu's SparseCore all-gather offload size on the
+    # decode leg of a 2x2x1 / DCP 8). Its win is at small steps, where no
+    # SparseCore query gather runs beside these gathers (c32 decode twin
+    # served_device 1.0439x; c128 0.9996x, j-a16458e6 / j-c9cfb1ac,
+    # j-a074cd42 / j-8941ace0). "" = off.
     "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
-        "TPU_MINIMAX_M3_DCP_PALLAS_GATHER", "rows=352-512"
+        "TPU_MINIMAX_M3_DCP_PALLAS_GATHER",
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48",
     ),
     # MiniMax M3 DCP attention over several KV heads at DCP 8 on a 2x2x1 (4
     # chips x 2 cores): DCP-attention steps of at most this many rows merge the

@@ -19,8 +19,10 @@ at once.
 The MSA DCP decode gathers (K/V rows, candidates, small query gathers) move
 tens to hundreds of KiB per rank. At 8 ranks of a 2x2x1, XLA's TensorCore
 all-gather costs 10-12 us per call there whatever the payload, this gather
-4.8 us plus ~10 us per MiB of output (j-a35cdc6b, standalone loop): it wins up
-to about 1.5 MiB of output.
+4.8 us plus ~10 us per MiB of output (j-a35cdc6b, standalone loop). In a
+decode step it wins only while no SparseCore all-gather (the layer's query
+gather, from 1 MiB) runs beside it: its 7 DMAs in flight slow down more under
+that traffic than XLA's gather does.
 """
 
 import functools
@@ -41,9 +43,15 @@ def token_ranges(spec: str) -> dict[str, tuple[int, int]]:
     (``"rows=352-512,q=1-48"``)."""
     ranges = {}
     for item in filter(None, (x.strip() for x in spec.split(","))):
-        name, _, span = item.partition("=")
-        lo, _, hi = span.partition("-")
-        if name not in GATHERS or not lo.isdigit() or not hi.isdigit():
+        name, _, span = (x.strip() for x in item.partition("="))
+        lo, _, hi = (x.strip() for x in span.partition("-"))
+        if (
+            name not in GATHERS
+            or name in ranges
+            or not lo.isdigit()
+            or not hi.isdigit()
+            or int(lo) > int(hi)
+        ):
             raise ValueError(
                 f"TPU_MINIMAX_M3_DCP_PALLAS_GATHER={spec!r}: want "
                 f"<gather>=<lo>-<hi> items, gather one of {GATHERS}"
