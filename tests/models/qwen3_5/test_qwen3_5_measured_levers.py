@@ -61,9 +61,9 @@ def _mains_default(monkeypatch):
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
     # The few-token kernel's armed cap and the grouped path's routed-ids
     # switch it sets; both start unarmed and are restored after each test.
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
     monkeypatch.setattr(scores, "_LAYERS", [])
     monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
 
 
 def _levers() -> tuple[bool, bool, bool]:
@@ -76,19 +76,12 @@ def _model(shape: dict, arch: str = QWEN3_5_ARCHS[0]) -> SimpleNamespace:
     )
 
 
-def _engine(shape: dict, ep: bool = True) -> SimpleNamespace:
-    return SimpleNamespace(
-        model_config=_model(shape),
-        parallel_config=SimpleNamespace(enable_expert_parallel=ep),
-    )
-
-
-def _arm(monkeypatch, engine, ep_size: int, sequence_parallel: bool = False) -> int:
-    """The few-token kernel's prebuild for one MoE layer of `engine` at
-    `ep_size`; returns the row cap the grouped path is armed with."""
-    import vllm.config
-
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: engine)
+def _arm(monkeypatch, model, ep_size: int, sequence_parallel: bool = False) -> int:
+    """The Qwen3.5 rule for `model` (the patch registry runs it before the
+    weights load), then the few-token kernel's prebuild for one MoE layer at
+    `ep_size` (1 without expert parallelism); returns the row cap the grouped
+    path is armed with."""
+    hooks.apply_kernel_numerics(model)
     layer = SimpleNamespace(
         layer_name="model.layers.0.mlp.experts",
         # Not expert-parallel itself, so the prebuild stops at the layer's
@@ -176,13 +169,15 @@ def test_few_token_kernel_is_armed_only_where_it_was_measured(
     monkeypatch, shape, ep_size, chip, cap
 ):
     monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
-    assert _arm(monkeypatch, _engine(shape), ep_size) == cap
+    assert _arm(monkeypatch, _model(shape), ep_size) == cap
     # Unarmed, no layer is recorded either: main's MoE path, no summary line.
     assert len(scores._LAYERS) == (1 if cap else 0)
 
 
 def test_few_token_kernel_needs_expert_parallelism(monkeypatch):
-    assert _arm(monkeypatch, _engine(SHAPE_397B, ep=False), 8) == 0
+    """Without expert parallelism vLLM gives every MoE layer an
+    expert-parallel size of 1, which no rule sets a cap for."""
+    assert _arm(monkeypatch, _model(SHAPE_397B), 1) == 0
     assert scores._LAYERS == []
 
 
@@ -236,31 +231,37 @@ def test_validation_legs_take_the_levers_this_tree_gives_them(monkeypatch, path)
     monkeypatch.setattr(fused_moe_ep_v3, "_tensor_parallel_size", lambda: tp)
     assert tp > 1 and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"
     # In this tree the sequence-parallel row threshold is 0 on every layout, so
-    # fused EP v3 takes the decode legs' sequence-parallel steps from one row
-    # and the few-token kernel stays off (fused_moe_ep_v3.
-    # sequence_parallel_threshold_unset): the cap these legs get is 0.
-    engine = _engine(SHAPE_397B)
+    # fused EP v3 takes the decode legs' sequence-parallel steps from one row,
+    # the two kernels cannot meet and the few-token kernel stays off
+    # (fused_moe_ep_v3.lowtok_cap_gap): the cap these legs get is 0.
+    engine = _model(SHAPE_397B)
     assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 0
     assert scores._LAYERS == []
-    # With a nonzero threshold, which the model sets once it follows each
-    # step's form, the same leg arms the kernel at 448 rows.
-    monkeypatch.setattr(sequence_parallel, "min_rows", lambda *args: 1)
+    # A threshold below the fused kernel's gate per rank keeps it off too:
+    # armed, fused EP v3's check would refuse the cap at weight load.
+    gate = fused_moe_ep_v3.step_min_tokens()
+    monkeypatch.setattr(sequence_parallel, "min_rows", lambda *args: gate * tp - 1)
+    assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 0
+    # Once every sequence-parallel step reaches the gate, which the model sets
+    # when it follows each step's form, the same leg arms the kernel at 448.
+    monkeypatch.setattr(sequence_parallel, "min_rows", lambda *args: gate * tp)
     assert _arm(monkeypatch, engine, decode_ep, sequence_parallel=True) == 448
+    fused_moe_ep_v3.check_kernel_threshold(decode_ep, tp, scores.armed_max_tokens())
     # The prefill leg is PP8 x TP1, one expert-parallel rank: no expert
     # parallelism, so the kernel does not serve it.
     assert _expert_parallel_size(legs["prefill"]["serve_args"]) == 1
 
 
-# Point entries whose decode leg is TP8 (their KV budget is the calibrated
-# one, which needs fused EP v3).
+# Point entries whose decode leg is TP8 (their record runs took fused EP v3
+# on those legs).
 TP8_POINTS = [p for p in POINTS if "-tp8-" in p.stem]
 
 
 @pytest.mark.parametrize("path", TP8_POINTS, ids=lambda p: p.stem)
 def test_tp8_decode_legs_read_fused_ep_v3_from_their_environment(monkeypatch, path):
     """Through the real environment readers, not a patched attribute: each
-    TP8 decode leg's environment selects fused EP v3, the MoE kernel its KV
-    budget and its fused EP wiring were measured with."""
+    TP8 decode leg's environment selects fused EP v3, the MoE kernel its
+    record run took."""
     _set_moe_env(monkeypatch, _legs(path)["decode"]["env"])
     assert envs.USE_MOE_FUSED_EP_KERNEL is True
     assert envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"
