@@ -101,15 +101,23 @@ _SIZES_AND_GARBAGE = [5, 7, 9, 12, 0, 0, 0, 0, 3, 3, 3, 3]
         # A copy-slot rhs at offset 0: the bound is the lhs groups.
         (8, 0, [0, 0, 4, 0, 0, 0, 0, 0], 2, 8),
         (8, 0, [0] * 8 + [3], 8, 8),
+        # More lhs groups past the offset (12) than rhs groups (8), as in a
+        # sharded call: the bound is the rhs groups. No local group has rows,
+        # and lhs group 12, the first non-empty one, is past them, so nothing
+        # is streamed (a first group of 8 would copy rhs group 8, past the 8
+        # the kernel holds).
+        (16, 4, [5, 7, 9, 12] + [0] * 8 + [3, 0, 0, 0], 8, 8),
     ],
 )
 def test_the_first_streamed_group_stays_inside_the_lhs_groups(
     lhs_groups, offset, sizes, first, bound
 ):
     """The stream starts its first slab only for a local group below
-    fill_metadata's bound, which clips the rhs groups to the lhs groups past
-    the offset, so a copy-slot rhs (more weight slots than lhs groups) never
-    streams a slab for rows past the array."""
+    fill_metadata's bound, the fewer of the rhs groups and the lhs groups past
+    the offset: a copy-slot rhs (more weight slots than lhs groups) never
+    streams a slab for rows past the array, and a sharded call (more lhs
+    groups past the offset than rhs groups) never streams a slab past the rhs
+    groups it holds."""
     dims = SimpleNamespace(size_group=8, size_lhs_group=lhs_groups)
     cfgs = SimpleNamespace(dims=dims)
     got_first, got_bound = gmm_v2.first_stream_group(
