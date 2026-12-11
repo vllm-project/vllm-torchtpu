@@ -242,6 +242,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
     VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 8
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
+    VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD: float = 32.0
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = True
     VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD: bool = False
 
@@ -1581,6 +1582,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE": env_int(
         "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE", 65536
+    ),
+    # From this smoothed server-wide request load on (running plus waiting,
+    # summed over the DP engines), the prefix holder is kept however far past
+    # LOAD_MARGIN it is (core/dp_prefix_affinity.py); 0 applies LOAD_MARGIN at
+    # every load. The default is the SRPT step budget's 128-token level
+    # (core/dp_load_budget.py LEVELS). On DeepSeek-V4.1 AgentX, DP8 on one
+    # 2x2x1 host, that load stays below 29 up to client concurrency 64, where a
+    # holder is almost never past the margin, and is above 32 most of the time
+    # from 128 on, where up to 40% of held requests are.
+    "VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD": env_nonnegative_float(
+        "VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD", 32.0
     ),
     # Keep the prefix holder past LOAD_MARGIN while its pending prompt tokens
     # exceed the least backlogged engine's by at most the remembered prefix

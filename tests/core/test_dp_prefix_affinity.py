@@ -26,6 +26,7 @@ from vllm_torchtpu.core import dp_prompt_backlog as backlog
 
 CHUNK = 64
 ENGINES = 8
+STICKY_LOAD = 32.0
 
 
 class Client(DPLBAsyncMPClient):
@@ -272,3 +273,109 @@ def test_switch_installs_on_the_client_class(monkeypatch):
     register_tokenizers()
     patched = DPLBAsyncMPClient.get_core_engine_for_request
     assert patched is not stock and patched.stock is stock
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def sticky_router(clock: Clock):
+    return affinity.make_router(
+        DPLBAsyncMPClient.get_core_engine_for_request,
+        CHUNK,
+        load_margin=2,
+        capacity=4096,
+        sticky_load=STICKY_LOAD,
+        clock=clock,
+    )
+
+
+def set_load(client: Client, busy: dict[int, int], per_engine: int) -> None:
+    """Engines in `busy` run their given count, every other one `per_engine`."""
+    for idx in range(ENGINES):
+        client.lb_engines[idx] = [0, busy.get(idx, per_engine), 0.0]
+
+
+def test_holder_past_the_margin_is_kept_only_at_sticky_load():
+    clock = Clock()
+    router = sticky_router(clock)
+    client = Client()
+    prompt = list(range(4 * CHUNK))
+    first = router(client, request("a", prompt))
+    owner = client.core_engines.index(first)
+
+    # Light server: 4 + 7 x 0 requests, the holder is past the margin of 2.
+    set_load(client, {owner: 4}, 0)
+    clock.t += 1.0
+    second = router(client, request("b", prompt + [7]))
+    assert second != first
+    holders = {owner, client.core_engines.index(second)}
+
+    # Saturated server: both holders run 12, the rest 6 (60 requests), held
+    # for many time constants.
+    busy = dict.fromkeys(holders, 12)
+    set_load(client, busy, 6)
+    clock.t += 1.0
+    router(client, request("warm", list(range(10**6, 10**6 + 4 * CHUNK))))
+    clock.t += 10 * affinity.TAU_S
+    set_load(client, busy, 6)
+    third = router(client, request("c", prompt + [8]))
+    assert client.core_engines.index(third) in holders
+    stats = router.affinity_stats
+    assert stats.sticky_kept == 1 and stats.server_load.sticky
+
+
+def test_sticky_load_is_left_below_its_hysteresis():
+    clock = Clock()
+    load = affinity.ServerLoad(STICKY_LOAD, clock=clock)
+    client = Client()
+    set_load(client, {0: 0}, 5)  # 35 requests
+    assert load.update(client)
+    set_load(client, {0: 0}, 4)  # 28: below the level, above 0.75 x 32
+    clock.t += 10 * affinity.TAU_S
+    assert load.update(client)
+    clock.t += 10 * affinity.TAU_S
+    assert load.update(client) and load.ema == pytest.approx(28.0, abs=0.01)
+    set_load(client, {0: 0}, 3)  # 21
+    clock.t += 10 * affinity.TAU_S
+    load.update(client)
+    clock.t += 10 * affinity.TAU_S
+    assert not load.update(client)
+
+
+def test_server_load_is_the_step_budget_average():
+    """The front end smooths the summed counts as the step budget does."""
+    from vllm_torchtpu.core.dp_load_budget import LoadBudget
+
+    clock = Clock()
+    budget = LoadBudget(0, ENGINES, None, clock=clock)
+    load = affinity.ServerLoad(STICKY_LOAD, clock=clock)
+    client = Client()
+    for step, per_engine in enumerate([0, 3, 9, 9, 2, 6, 6, 1]):
+        clock.t = 3.7 * step
+        set_load(client, {}, per_engine)
+        budget._rows[:, 1:] = 0.0
+        budget._rows[:, 1] = per_engine
+        budget.budget()
+        load.update(client)
+        assert load.ema == pytest.approx(budget.smoothed_load)
+
+
+@pytest.mark.parametrize(("sticky_load", "expected"), [(None, 32.0), ("0", None)])
+def test_sticky_load_switch(monkeypatch, sticky_load, expected):
+    """On by default whatever the margin; 0 turns it off."""
+    stock = DPLBAsyncMPClient.get_core_engine_for_request
+    monkeypatch.setattr(DPLBAsyncMPClient, "get_core_engine_for_request", stock)
+    monkeypatch.setenv("VLLM_TPU_DP_PREFIX_AFFINITY", "1")
+    monkeypatch.setenv("VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN", "8")
+    if sticky_load is None:
+        monkeypatch.delenv("VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD", sticky_load)
+    affinity.install_if_enabled()
+    load = DPLBAsyncMPClient.get_core_engine_for_request.affinity_stats.server_load
+    assert (None if load is None else load.sticky_load) == expected

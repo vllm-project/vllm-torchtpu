@@ -142,6 +142,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # builds the request.
     "VLLM_TPU_DELTA_PROMPT_IDS",
     "VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD",
+    "VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD",
     "VLLM_TPU_RENDERER_NUM_WORKERS",
     # Engine core to workers: resumed requests' token lists cut to the ids
     # the runner reads; the same inputs reach the same programs.

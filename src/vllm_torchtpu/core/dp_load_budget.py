@@ -69,6 +69,11 @@ HYSTERESIS = 0.75
 _T_LAST, _EMA, _LOAD_LAST, _LEVEL = range(4)
 
 
+def smooth(ema: float, held_load: float, dt: float, tau_s: float) -> float:
+    """The moving average after the load held ``held_load`` for ``dt`` s."""
+    return ema + (1.0 - math.exp(-max(dt, 0.0) / tau_s)) * (held_load - ema)
+
+
 def select_level(levels: tuple[Level, ...], level: int, load: float) -> int:
     """The level (-1: none) after ``load``, moving one way per call."""
     while level + 1 < len(levels) and load >= levels[level + 1].load:
@@ -143,9 +148,7 @@ class LoadBudget:
                 ema = load
             else:
                 # The load held load_last since t_last.
-                ema += (1.0 - math.exp(-max(now - t_last, 0.0) / self.tau_s)) * (
-                    load_last - ema
-                )
+                ema = smooth(ema, load_last, now - t_last, self.tau_s)
             level = select_level(self.levels, int(level), ema)
             self._state[:] = (now, ema, load, float(level))
         return None if level < 0 else self.levels[level].tokens

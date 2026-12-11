@@ -48,14 +48,33 @@ burst they move long conversations off their cache. A request this choice
 routes then adds only the part of its prompt past the remembered prefix to
 that engine's pending prompt tokens.
 
+The margin applies only while the server is lightly loaded. The front end
+smooths the server-wide load as the step budget does (core/dp_load_budget.py:
+running plus waiting requests summed over the engines, averaged over TAU_S
+seconds), from the engines' counts it already holds. Those counts include
+the requests it routed since the engines last published theirs, and it
+samples them as requests arrive, so its average approximates the step
+budget's rather than equals it. From a smoothed load of
+VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD requests on, a holder is kept however
+busy it is (the backlog guard then has nothing to decide), until the load
+falls below HYSTERESIS times that level: at such loads every engine has a
+queue, and a request moved off its holder adds its whole conversation as
+prefill work to an engine that is just as saturated. Nothing bounds the
+imbalance this allows; it assumes conversations spread over the engines, as
+the margin spreads them at lower load. The level is a summed request count,
+calibrated on one configuration (envs.py); 0 applies the margin at every
+load.
+
 Run with one API server process (--api-server-count 1): each API server
 process has its own client and table, and the stock front end spreads a
 conversation's turns over all of them.
 """
 
+import time
 from collections import OrderedDict
 from collections.abc import Sequence
 
+from vllm_torchtpu.core.dp_load_budget import HYSTERESIS, TAU_S, smooth
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -116,6 +135,53 @@ def load_scores(client) -> list[float]:
     return scores
 
 
+class ServerLoad:
+    """The smoothed server-wide request load seen from the front end, and
+    whether it is at the level where prefix holders are kept whatever their
+    load."""
+
+    def __init__(self, sticky_load: float, tau_s: float = TAU_S, clock=time.monotonic):
+        self.sticky_load = sticky_load
+        self.tau_s = tau_s
+        self.clock = clock
+        self.ema = 0.0
+        self.sticky = False
+        self._t_last: float | None = None
+        self._load_last = 0.0
+
+    def update(self, client) -> bool:
+        """Folds the engines' current running and waiting counts in, and
+        returns whether holders are kept whatever their load."""
+        now = self.clock()
+        load = float(
+            sum(waiting + running for waiting, running, _ in client.lb_engines)
+        )
+        if self._t_last is None:
+            self.ema = load
+        else:
+            # The load held _load_last since _t_last.
+            self.ema = smooth(self.ema, self._load_last, now - self._t_last, self.tau_s)
+        self._t_last, self._load_last = now, load
+        sticky = self.ema >= self.sticky_load or (
+            self.sticky and self.ema >= HYSTERESIS * self.sticky_load
+        )
+        if sticky != self.sticky:
+            self.sticky = sticky
+            if sticky:
+                logger.info(
+                    "dp prefix affinity: smoothed load %.1f requests, prefix "
+                    "holders kept whatever their load",
+                    self.ema,
+                )
+            else:
+                logger.info(
+                    "dp prefix affinity: smoothed load %.1f requests, load margin "
+                    "applies again",
+                    self.ema,
+                )
+        return sticky
+
+
 def backlog_guard_choice(client, match: set[int], prefix_tokens: int) -> int | None:
     """The holder in `match` with the fewest pending prompt tokens if those
     exceed the least backlogged engine's by at most `prefix_tokens`, else
@@ -139,17 +205,25 @@ class AffinityStats:
         self.kept = 0
         self.over_margin = 0
         self.guard_kept = 0
+        self.sticky_kept = 0
+        self.server_load: ServerLoad | None = None
 
     def log(self) -> None:
+        load = self.server_load
         logger.info(
             "dp prefix affinity: %d requests, %d with a prefix some engines hold, "
             "%d kept on a holder (%d of them by the backlog guard), %d holders "
-            "past the load margin",
+            "past the load margin (%d of them kept at sticky load); smoothed "
+            "load %s",
             self.requests,
             self.held,
             self.kept,
             self.guard_kept,
             self.over_margin,
+            self.sticky_kept,
+            "n/a"
+            if load is None
+            else f"{load.ema:.1f}" + (" sticky" if load.sticky else ""),
         )
 
 
@@ -159,12 +233,18 @@ def make_router(
     load_margin: int,
     capacity: int,
     backlog_guard: bool = False,
+    sticky_load: float | None = None,
+    clock=time.monotonic,
 ):
     """A get_core_engine_for_request that prefers the engine holding the
-    prompt's deepest remembered prefix and otherwise calls `stock`."""
+    prompt's deepest remembered prefix and otherwise calls `stock`. With
+    `sticky_load`, a holder past `load_margin` is still kept while the
+    smoothed server-wide load is at that level."""
     from vllm_torchtpu.core import dp_prompt_backlog
 
     stats = AffinityStats()
+    if sticky_load is not None:
+        stats.server_load = ServerLoad(sticky_load, clock=clock)
 
     def get_core_engine_for_request(self, request):
         token_ids = request.prompt_token_ids
@@ -185,6 +265,7 @@ def make_router(
         prefix_tokens = depth * chunk_tokens
         chosen_index = None
         stats.requests += 1
+        sticky = stats.server_load is not None and stats.server_load.update(self)
         if match is not None and len(match) < len(self.core_engines):
             stats.held += 1
             scores = load_scores(self)
@@ -193,7 +274,10 @@ def make_router(
                 chosen_index = engine_index
             else:
                 stats.over_margin += 1
-                if backlog_guard:
+                if sticky:
+                    chosen_index = engine_index
+                    stats.sticky_kept += 1
+                elif backlog_guard:
                     chosen_index = backlog_guard_choice(self, match, prefix_tokens)
                     stats.guard_kept += chosen_index is not None
 
@@ -226,7 +310,11 @@ def make_router(
 
 
 def install(
-    chunk_tokens: int, load_margin: int, capacity: int, backlog_guard: bool = False
+    chunk_tokens: int,
+    load_margin: int,
+    capacity: int,
+    backlog_guard: bool = False,
+    sticky_load: float | None = None,
 ) -> None:
     from vllm.v1.engine.core_client import DPLBAsyncMPClient
 
@@ -234,13 +322,16 @@ def install(
     if hasattr(stock, "stock"):
         return
     DPLBAsyncMPClient.get_core_engine_for_request = make_router(
-        stock, chunk_tokens, load_margin, capacity, backlog_guard
+        stock, chunk_tokens, load_margin, capacity, backlog_guard, sticky_load
     )
     logger.info(
-        "dp prefix affinity on: %d-token chunks, load margin %d requests, "
+        "dp prefix affinity on: %d-token chunks, load margin %d requests%s, "
         "table of %d prefixes, backlog guard %s",
         chunk_tokens,
         load_margin,
+        ""
+        if sticky_load is None
+        else f" below a smoothed load of {sticky_load:g} requests, none from it on",
         capacity,
         "on" if backlog_guard else "off",
     )
@@ -255,4 +346,5 @@ def install_if_enabled() -> None:
             envs.VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN,
             envs.VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE,
             envs.VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD,
+            envs.VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD or None,
         )
