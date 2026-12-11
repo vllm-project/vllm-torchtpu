@@ -126,7 +126,8 @@ def _seg_jit(cfg, rows, interpret, qkvn, stack, ep):
                               stack_offset=_stack_offsets(stack, cfg.layers if ep else 0))
         per_n, stk_n = ly.operand_groups(moe, stack)
         extra = [jnp.asarray(tab)] if hier else []
-        return call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *extra, *[shared[n] for n in ly.SHARED],
+        lead = () if me is None else (me,)  # the interpreter's rank operand (layers_call me=)
+        return call(*lead, *[smem[n] for n in SMEM_NAMES], smem["l0"], *extra, *[shared[n] for n in ly.SHARED],
                     *[per[n] for per in pers for n in per_n], *[stacked[n] for n in stk_n])
 
     return jax.jit(f)

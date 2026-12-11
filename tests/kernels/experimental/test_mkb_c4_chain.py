@@ -5,11 +5,9 @@
   even): indexer_loop.decode_options equals what the served `_class_scores` hands the gridless loop, at the plan's
   256-page groups, and its scores equal the served gridded call's (and the c16 tiles', the items being bitwise);
 - the step prologue builds the fused operands without "cs" (c4) and still refuses "ai";
-- served_c4 vs mkb_c4 through the microbench harness in smoke mode (2 ranks, 2 layers): bitwise, every cache
-  included, and the negative control (one residual row perturbed) is caught.
+- the c4 case factories: env, shared operands, every layer's caches compared (the pair's bitwise check runs on TPU:
+  the stages' barrier rounds use remote semaphore signals, which the CPU interpreter does not implement).
 Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
-
-import json
 
 import numpy as np
 import pytest
@@ -161,16 +159,26 @@ def restore_env():
     jax.clear_caches()
 
 
-def test_c4_chain_smoke_bitwise_and_negctl(capsys, restore_env):
-    from vllm_torchtpu.kernels.experimental.mkb.tools import mb
-    m = "vllm_torchtpu.kernels.experimental.mkb.c4_chain"
-    mb.main(["--smoke", "--tokens", "8", "--arms", f"{m}:served_c4,{m}:mkb_c4,{m}:mkb_c4_negctl",
-             "--pairs", "served_c4:mkb_c4,served_c4:mkb_c4_negctl", "--set", "layers=2",
-             "--set", "pages_per_seq=256"])
-    recs = [json.loads(ln[3:]) for ln in capsys.readouterr().out.splitlines() if ln.startswith("MB {")]
-    assert all("err" not in r for r in recs), recs
-    pairs = {r["pair"]: r for r in recs if "pair" in r}
-    ok, neg = pairs["served_c4:mkb_c4"], pairs["served_c4:mkb_c4_negctl"]
-    assert ok["bitwise"], ok
-    assert set(ok["ndiff"]) >= {"qkv", "residual", "kv_00", "idx_00", "kv_01", "idx_01"}, ok["ndiff"]
-    assert not neg["bitwise"] and neg["ndiff"]["residual"] > 0, neg
+def test_c4_cases(restore_env):
+    """The c4 factories set the c4 env and the pair shares its operands: every MKB operand is a served operand or
+    built from served operands (stacks / load-time casts), and every layer's caches are compared. (The full chain
+    does not run in the CPU interpreter - the stages' barrier rounds use remote semaphore signals - so the bitwise
+    check of the pair is the TPU bench, CHAIN.md: j-9d6aacf5 bitwise T8/16/24 with the negative control caught.)"""
+    import os
+    from vllm_torchtpu.kernels.experimental.mkb import c4_chain
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    cfg = cases.served(layers=57)
+    served = c4_chain.served_c4(8, cfg)
+    mkb = c4_chain.mkb_c4(8, cfg)
+    neg = c4_chain.mkb_c4_negctl(8, cfg)
+    assert os.environ["TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"] == c4_chain.C4_ENV["TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"]
+    assert not any(k in os.environ for k in c4_chain.C4_UNSET)
+    names = set(served.names())
+    for o in mkb.operands:
+        srcs = o.stack or (o.derive[1] if o.derive else ())
+        assert o.name in names or (srcs and {x.name for x in srcs} <= names) or o.name == "s_table", o.name
+    want = {f"{k}_{l:02d}" for k in ("kv", "idx") for l in range(57)} | {"qkv", "residual"}
+    assert want <= set(served.compare) and want <= set(mkb.compare)
+    assert neg.name == "mkb_c4_negctl" and neg.fn is not mkb.fn
+    assert c4_chain._exposure(cases.served(probe="oproj_zero+xch")).probe == "oproj_zero"
+    assert os.environ["TPU_MINIMAX_M3_DCP_FUSED_DECODE_PROBE"] == "noxin+noxout+nobar"

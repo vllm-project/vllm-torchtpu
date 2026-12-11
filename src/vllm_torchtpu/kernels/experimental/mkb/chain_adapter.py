@@ -85,7 +85,8 @@ def _layer_jit(cfg, rows, interpret, stack=(), wdma_at=None, prestage=""):
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=interpret, me=me, stack=stack, stack_offset={n: 0 for n in stack})
         per_n, stk_n = ly.operand_groups(None, stack)
-        q2, r2 = call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
+        lead = () if me is None else (me,)  # the interpreter's rank operand (layers_call me=)
+        q2, r2 = call(*lead, *[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
                       *[per[n] for per in pers for n in per_n], *[stacked[n] for n in stk_n])
         return q2, r2
 
