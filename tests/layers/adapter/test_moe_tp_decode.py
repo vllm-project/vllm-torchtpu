@@ -450,17 +450,34 @@ def test_arming_reads_the_gmm_schedule_into_the_op_statics(
 ):
     """The op's usual TP path runs the grouped matmul schedule the GMM custom
     op takes, so arming reads the schedule set at load into the op's statics,
-    which key the op and enter the ranks' arming signature."""
+    which key the op and enter the ranks' arming signature: the same model
+    armed twice under the default schedule gives one signature, and armed
+    under another schedule a different one, so ranks that disagree on the
+    schedule refuse to arm (test_ranks_must_agree)."""
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
-    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
-    statics = []
+    statics, sigs = [], []
     monkeypatch.setattr(
         moe_tp_decode, "_get_op", lambda mesh, st: statics.append(st) or harness.op
     )
+
+    def gather(obj):
+        if "sig" in obj:
+            sigs.append(obj["sig"])
+        return [obj]
+
+    monkeypatch.setattr(moe_tp_decode, "_gather", gather)
     assert moe_tp_decode.arm(harness.model({})) == 1
-    assert [st.gmm_schedule for st in statics] == [(stream, tuned)]
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert [st.gmm_schedule for st in statics] == [
+        (False, False),
+        (False, False),
+        (stream, tuned),
+    ]
+    assert len(sigs) == 3 and sigs[0] == sigs[1] != sigs[2]
 
 
 @pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])

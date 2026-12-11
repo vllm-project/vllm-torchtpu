@@ -205,8 +205,8 @@ class TestTpuCompilerCache:
             assert key(448) == armed
 
     def test_tpu_hash_covers_the_grouped_matmul_schedule(self, monkeypatch):
-        """A model rule sets the fused MoE op's grouped matmul schedule (the
-        rhs stream, the tuned tiles and rhs-scale hoist) at load without
+        """A model rule sets the MoE ops' grouped matmul schedule (the rhs
+        stream, the tuned tiles and rhs-scale hoist) at load without
         changing the config, and each part changes the traced program, so
         every setting has its own key."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
