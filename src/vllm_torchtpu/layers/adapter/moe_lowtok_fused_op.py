@@ -154,7 +154,9 @@ def prebuild() -> None:
     )
 
 
-def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
+def program(
+    mesh: Mesh, topk: int, cap: int, *, topk_weights_dtype: jnp.dtype
+) -> Callable[..., jax.Array]:
     """The op's JAX program over ``mesh``, whose axes are (DP_AXIS, TP_AXIS)
     of fused_collectives.
 
@@ -165,10 +167,11 @@ def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
     all-gather, ``moe_lowtok_scores.moe_scores_fn``, XLA's DP reduce-scatter
     and TP all-reduce. Returns each engine's rows summed over every rank.
 
-    The fused kernel's routing weights take fused_moe_gmm's top-k weight
-    dtype for the rows (float32 under TPU_MOE_TOPK_WEIGHTS_FLOAT32, else the
-    rows' dtype), the rule ``moe_scores_fn`` follows for the unfused kernel
-    and ``fused_moe_func`` above the cap.
+    ``topk_weights_dtype`` is the fused kernel's routing-weight dtype:
+    :func:`_build_op` picks it by fused_moe_gmm's rule (float32 under
+    TPU_MOE_TOPK_WEIGHTS_FLOAT32, else the rows' bf16), the rule
+    ``moe_scores_fn`` follows for the unfused kernel and ``fused_moe_func``
+    above the cap.
     """
     dp_axis, tp_axis = fused_collectives.DP_AXIS, fused_collectives.TP_AXIS
     dp, tp = mesh.shape[dp_axis], mesh.shape[tp_axis]
@@ -177,7 +180,6 @@ def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
         start = experts_start[0]
         rows_l = x.shape[0]
         if 0 < dp * rows_l <= cap:
-            topk_weights_dtype = _get_topk_weights_dtype(x.dtype)
             # The rows travel as per-row FP8 wherever the kernel takes them.
             return fused_collectives.moe_lowtok_fused(
                 x,
@@ -230,9 +232,11 @@ def program(mesh: Mesh, topk: int, cap: int) -> Callable[..., jax.Array]:
 
 
 def _build_op(topk: int) -> torch.library.CustomOpDef:
-    # The routing weights' dtype the program takes for the op's bf16 rows,
-    # by the same rule: bf16 and float32 are two programs, two names, two keys.
-    weights_f32 = jnp.dtype(_get_topk_weights_dtype(jnp.bfloat16)) == jnp.float32
+    # The routing weights' dtype for the op's bf16 rows, by fused_moe_gmm's
+    # rule, chosen once: it picks the op's key, its name and the program's
+    # dtype, so they cannot disagree. bf16 and float32 are two programs.
+    topk_weights_dtype = jnp.dtype(_get_topk_weights_dtype(jnp.bfloat16))
+    weights_f32 = topk_weights_dtype == jnp.float32
     key = (topk, weights_f32)
     op = _OPS.get(key)
     if op is not None:
@@ -249,7 +253,12 @@ def _build_op(topk: int) -> torch.library.CustomOpDef:
 
     op = sharded_jax_op(
         f"pallas::moe_lowtok_fused_k{topk}" + ("_wf32" if weights_f32 else ""),
-        program(mesh2, topk, moe_lowtok_scores.armed_max_tokens()),
+        program(
+            mesh2,
+            topk,
+            moe_lowtok_scores.armed_max_tokens(),
+            topk_weights_dtype=topk_weights_dtype,
+        ),
         mesh=mesh2,
         input_partition_specs=_IN_SPECS,
         output_partition_specs=_OUT_SPEC,

@@ -97,10 +97,12 @@ F32_CASES = {
     "served_32": (32, True),
     "padded_13": (13, False),
 }
-# The op's program traced with the flag, at its cap (the fused kernel) and one
-# row per engine above it (moe_scores_fn, which reads the flag).
+# The op's program built with float32 top-k weights and traced with the flag
+# on: at its cap (the fused kernel, FP8 rows), below it (the fused kernel, bf16
+# rows) and one row per engine above it (moe_scores_fn, which reads the flag).
 OP_F32_CASES = {
     "op_at_cap_32": (32, True, True),
+    "op_below_cap_13": (13, True, False),
     "op_above_cap_33": (33, False, False),
 }
 # With paired experts, the share of output elements whose bits differ between
@@ -397,15 +399,25 @@ def _junk_summary(run, rows, fp8, junk, geometry=(E, H, INTER, TOPK)):
     )
 
 
-def _op_runner(mesh, cap, geometry=(E, H, INTER, TOPK), scores_cap=None, paired=False):
+def _op_runner(
+    mesh,
+    cap,
+    geometry=(E, H, INTER, TOPK),
+    scores_cap=None,
+    paired=False,
+    weights_f32=False,
+):
     """``run(rows)`` on ``mesh``: the torch op's program (armed with ``cap``)
     on every engine's rows, with operands in apply()'s order. Returns its
     output [DP * rows, hidden] (float64), the float32 reference, the served
     path's sum (each core's moe_scores_fn on every engine's rows, summed over
     the cores), and which forms the traced program holds. ``scores_cap`` is
     the scores entry's cap moe_scores_fn reads (default ``cap``, as the rule
-    arms both). ``paired``: :func:`_setup`'s paired experts."""
+    arms both). ``paired``: :func:`_setup`'s paired experts. ``weights_f32``:
+    the program is built with float32 top-k weights (else bf16, as
+    ``_build_op`` builds it with the flag off)."""
     import jax
+    import jax.numpy as jnp
     import numpy as np
     from jax.sharding import PartitionSpec as P
 
@@ -419,7 +431,12 @@ def _op_runner(mesh, cap, geometry=(E, H, INTER, TOPK), scores_cap=None, paired=
     # multichip tests take the armed_scores_cap fixture, which restores it.
     moe_lowtok_scores._ARMED_MAX_TOKENS = cap if scores_cap is None else scores_cap
     topk = geometry[3]
-    fn = moe_lowtok_fused_op.program(mesh, topk, cap)
+    fn = moe_lowtok_fused_op.program(
+        mesh,
+        topk,
+        cap,
+        topk_weights_dtype=jnp.dtype(jnp.float32 if weights_f32 else jnp.bfloat16),
+    )
     core = P(("dp", "tp"))
 
     def served_partial(x, logits, w13, w2, s13, s2, start):
@@ -519,15 +536,20 @@ def _weights_summary(mesh, rows, fp8):
 
 
 def _op_weights_summary(mesh, rows):
-    """The op's program traced with TPU_MOE_TOPK_WEIGHTS_FLOAT32 on (both
-    sides of its cap read it), on paired experts: its usual checks, and its
-    rows against the reference with the weights the path above the cap
-    computes, kept in float32 or rounded through bf16."""
+    """The op's program as ``_build_op`` builds it under
+    TPU_MOE_TOPK_WEIGHTS_FLOAT32 (float32 top-k weights) and traced with the
+    flag on (the path above the cap reads it), on paired experts: its usual
+    checks, and its rows against the reference with the weights the path
+    above the cap computes, kept in float32 or rounded through bf16."""
     from vllm_torchtpu.kernels.experimental.moe_lowtok import kernel
 
     with _topk_weights_float32(True):
         run = _op_runner(
-            mesh, OP_CAP, scores_cap=kernel.MOE_LOWTOK_MAX_TOKENS, paired=True
+            mesh,
+            OP_CAP,
+            scores_cap=kernel.MOE_LOWTOK_MAX_TOKENS,
+            paired=True,
+            weights_f32=True,
         )
         got, want, want_served, forms = run(rows)
     _, _, _, inputs, reference = _setup(mesh, paired=True)
@@ -803,6 +825,9 @@ def on_8_devices():
         XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={DP * TP}",
         # As the DP4 x TP2 decode leg runs the path above the op's cap.
         TPU_MOE_SKIP_PADDED_TOKENS="1",
+        # Off, whatever the shell sets: the float32 cases turn it on in the
+        # worker, where envs' module dict shadows the environment.
+        TPU_MOE_TOPK_WEIGHTS_FLOAT32="0",
     )
     # Below the CPU lane's 600 s pytest timeout, which this module-scoped
     # setup counts against, so this one fires first and shows the child's
@@ -906,8 +931,9 @@ def test_float32_top_k_weights_reach_the_fused_kernel(on_8_devices, name):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("name", sorted(OP_F32_CASES))
 def test_op_program_built_with_float32_top_k_weights(on_8_devices, name):
-    """The op's program traced under TPU_MOE_TOPK_WEIGHTS_FLOAT32, on paired
-    experts, on either side of its cap: the usual checks, and its rows match
+    """The op's program built with float32 top-k weights and traced under
+    TPU_MOE_TOPK_WEIGHTS_FLOAT32, on paired experts, at and below its cap
+    (FP8 and bf16 rows) and above it: the usual checks, and its rows match
     the reference with float32 weights, while most elements differ from the
     reference with bf16-rounded ones."""
     case = on_8_devices["op_f32_cases"][name]

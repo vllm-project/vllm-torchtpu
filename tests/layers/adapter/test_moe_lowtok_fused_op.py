@@ -233,8 +233,8 @@ def recorded_build(monkeypatch):
     monkeypatch.setattr(op.moe_lowtok_scores, "armed_max_tokens", lambda: 448)
     programs, names = [], []
 
-    def program(mesh, topk, cap):
-        programs.append((topk, cap))
+    def program(mesh, topk, cap, *, topk_weights_dtype):
+        programs.append((topk, cap, str(topk_weights_dtype)))
         return Mock(name="program")
 
     def register(name, fn, **kwargs):
@@ -248,9 +248,10 @@ def recorded_build(monkeypatch):
 
 def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
     """Under TPU_MOE_TOPK_WEIGHTS_FLOAT32 the program keeps its routing
-    weights in float32, which is another program: _build_op registers it
-    under its own name and its own key, so the bf16 op is never reused for it
-    nor it for the bf16 op; each is built once."""
+    weights in float32, which is another program: _build_op builds it with
+    float32 weights and registers it under its own name and its own key, so
+    the bf16 op is never reused for it nor it for the bf16 op; each is built
+    once."""
     programs, names = recorded_build
     _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
     bf16 = op._build_op(TOPK)
@@ -261,7 +262,7 @@ def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
         f"pallas::moe_lowtok_fused_k{TOPK}",
         f"pallas::moe_lowtok_fused_k{TOPK}_wf32",
     ]
-    assert programs == [(TOPK, 448), (TOPK, 448)]
+    assert programs == [(TOPK, 448, "bfloat16"), (TOPK, 448, "float32")]
     assert op._build_op(TOPK) is f32
     _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
     assert op._build_op(TOPK) is bf16
