@@ -757,7 +757,7 @@ def fused_conv1d_gdn(
     prefill_only: bool = False,
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
-    # TODO(kyuyeunk): Calculate tile size based on input dimensions.
+    # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
     per_seq_inputs: tuple[jax.Array, ...] | None = None,
@@ -1092,7 +1092,7 @@ def fused_conv1d_gdn(
         a = a.reshape(padded_batch_size, 1, -1)
 
     # Step 3: States and weights pre-processing.
-    # TODO(kyuyeunk): To eliminate runtime cost, move this logic into model
+    # TODO: To eliminate runtime cost, move this logic into model
     # loading stage.
     if not pooled:
         conv_state_shape = cast(jax.Array, conv_state).shape

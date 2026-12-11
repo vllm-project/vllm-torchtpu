@@ -310,7 +310,7 @@ class PcpShardingPlan(ABC):
     def split_mask(self, q_lens: Any) -> np.ndarray:
         """Which requests are split over the PCP ranks: those scheduling more
         than one token. The rest (decodes) are replicated on every rank."""
-        # TODO(weiyulin): Spec decode verify windows also schedule several
+        # TODO: Spec decode verify windows also schedule several
         # tokens; tell them apart here once PCP x DCP supports spec decode.
         return np.asarray(q_lens) > 1
 
@@ -322,7 +322,7 @@ class PcpShardingPlan(ABC):
         del seq_lens
         if self.local_reqs_per_req == 1:
             return min(len(q_lens), max(capacity, 1))
-        # TODO(weiyulin): Remove once the head and tail chunks share one
+        # TODO: Remove once the head and tail chunks share one
         # page table row.
         num_local = 0
         is_split = self.split_mask(q_lens)

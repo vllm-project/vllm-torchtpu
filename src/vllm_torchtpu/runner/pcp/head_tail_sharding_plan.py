@@ -450,7 +450,7 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
         counts as two requests; decodes are not split, so a step holds at most
         `max_num_seqs` of them.
         """
-        # TODO(weiyulin): Evaluate if we need to bucket the window by the step's
+        # TODO: Evaluate if we need to bucket the window by the step's
         # decode count (`num_reqs_paddings`) and compile each size, so steps with
         # few or no decodes don't run `max_num_seqs` padding rows.
         num_reqs = max(min(target_num_reqs, self._max_num_seqs), 1)

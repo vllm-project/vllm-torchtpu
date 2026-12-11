@@ -615,7 +615,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
             block_tables = flat.view(target_num_reqs, target_num_blocks)
             # Head-tail PCP layers read block tables inside pcp_metadata.
-            # TODO(weiyulin): Evaluate if we want to derive split/replicated block
+            # TODO: Evaluate if we want to derive split/replicated block
             # tables for pcpmanager from md.blocktable
             if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
                 source_block_tables = block_table_obj.get_cpu_tensor()
