@@ -47,12 +47,14 @@ def _worker():
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
 
+    from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, TP_AXIS_NAME, dp_tp_view
     from vllm_torchtpu.kernels.experimental.small_collectives import all_reduce
 
     devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
     assert len(devices) == DP * TP, devices
-    mesh = Mesh(np.asarray(devices).reshape(DP, TP), ("dp_", "tp_"))
-    spec = P(("dp_", "tp_"))
+    # The (dp, tp) view the TP-pair op runs over, of a one-axis EP mesh.
+    mesh = dp_tp_view(Mesh(np.asarray(devices), (EP_AXIS_NAME,)), TP)
+    spec = P(mesh.axis_names)
     tp_rank = jnp.asarray([i % TP for i in range(DP * TP)], jnp.int32)
     result = {"cases": {}}
 
@@ -62,7 +64,7 @@ def _worker():
 
         def body(block, rank):
             return all_reduce.small_all_reduce(
-                block, num_cores=TP, axis="tp_", rank=rank, form=form
+                block, num_cores=TP, axis=TP_AXIS_NAME, rank=rank, form=form
             )
 
         f = jax.jit(

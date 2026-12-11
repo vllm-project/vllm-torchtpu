@@ -19,16 +19,17 @@ from collections.abc import Collection, Sequence
 from typing import Any
 
 import jax
-import numpy as np
 import torch
 import torch.distributed as dist
-from jax.sharding import Mesh, PartitionSpec
+from jax.sharding import PartitionSpec
 
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import collectives_options
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
+    TP_AXIS_NAME,
     build_ep_mesh,
+    dp_tp_view,
     ep_mesh_index,
     ep_rank_order,
     get_ep_group,
@@ -68,10 +69,8 @@ _TP_RANKS: tuple[int, ...] = ()
 # The TP-pair all-reduce serves a TP group of one chip's cores
 # (sc_common.devices_per_chip) inside a larger mesh (so DP > 1), the only layout
 # it was measured on (DP4 x TP2 decode). Its form: every such decode leg ran
-# "oneshot". It runs over a (dp, tp) view of the EP mesh with these axis names.
+# "oneshot". It runs over the (dp, tp) view of the EP mesh (ep_mesh.dp_tp_view).
 TP_PAIR_FORM = "oneshot"
-_PAIR_DP_AXIS = "dp_"
-_PAIR_TP_AXIS = "tp_"
 # The TP size of those measured layouts. Arming reads the device info; this
 # only decides when a TP group the device info does not call one chip is
 # worth a warning (tp_group_is_one_chip).
@@ -135,20 +134,18 @@ def _build_tp_all_reduce(mesh, tp: int):
     group of mesh index i is the other cores of its block of tp consecutive
     indices, which `prebuild` checks against the torch TP group before
     arming."""
-    n = mesh.shape[EP_AXIS_NAME]
-    axes = (_PAIR_DP_AXIS, _PAIR_TP_AXIS)
-    mesh2 = Mesh(np.asarray(mesh.devices).reshape(n // tp, tp), axis_names=axes)
-    spec = PartitionSpec(axes)
+    mesh2 = dp_tp_view(mesh, tp)
+    spec = PartitionSpec(mesh2.axis_names)
 
     def body(block, rank):
         # A forced region (force_small_all_reduce) reaches here with any row
         # count; blocks above the cap take XLA's all-reduce inside the op.
         if block.shape[0] > MAX_ROWS:
-            return jax.lax.psum(block, axis_name=_PAIR_TP_AXIS)
+            return jax.lax.psum(block, axis_name=TP_AXIS_NAME)
         # The rank is the TP index, so the kernel's peer ids name the tp axis
         # alone; JAX fills the dp axis with this core's own index.
         return all_reduce.small_all_reduce(
-            block, num_cores=tp, axis=_PAIR_TP_AXIS, rank=rank, form=TP_PAIR_FORM
+            block, num_cores=tp, axis=TP_AXIS_NAME, rank=rank, form=TP_PAIR_FORM
         )
 
     def fn(x: jax.Array, rank: jax.Array) -> jax.Array:

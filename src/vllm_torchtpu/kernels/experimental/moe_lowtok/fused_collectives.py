@@ -30,9 +30,9 @@ halves intra-chip, each core pushes its half of the foreign blocks to the
 owners, and the pair exchanges the finished halves. Both need tp == 2.
 
 Every stage sums in float32 and rounds once; the two cores of a TP pair end with
-the same bytes. The caller runs the entry inside a shard_map over a mesh whose
-axes are (DP_AXIS, TP_AXIS) in that order, with TP pairs on one chip, and passes
-the core's index on each axis as data.
+the same bytes. The caller runs the entry inside a shard_map over a (dp, tp)
+mesh, in that order, with TP pairs on one chip, and passes the core's index on
+each axis as data.
 """
 
 import functools
@@ -74,8 +74,6 @@ _PIECES = 3
 # Barrier semaphore group, kept apart from the others in
 # small_collectives/common.py.
 COLLECTIVE_ID = MOE_LOWTOK_FUSED_COLLECTIVE_ID
-DP_AXIS = "dp"
-TP_AXIS = "tp"
 # Cores in a TP pair: the dispatch and combine split each row block into two
 # column halves, one per core of a chip.
 TP_PAIR = 2
@@ -808,7 +806,7 @@ def moe_lowtok_fused(
 ):
     """The routed-expert sum of this engine's rows, with the collectives in the kernel.
 
-    Inside a shard_map over a (DP_AXIS, TP_AXIS) mesh; `rank` ([2] int32) is
+    Inside a shard_map over a (dp, tp) mesh; `rank` ([2] int32) is
     this core's index on each axis, as data: outside a kernel
     `lax.axis_index` lowers to `partition-id`, which the torch bridge's
     export path refuses. `x` [rows, hidden] bf16 and `logits`

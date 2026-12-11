@@ -31,7 +31,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
+from vllm_torchtpu.distributed.ep_mesh import DP_AXIS_NAME, EP_AXIS_NAME, TP_AXIS_NAME
 from vllm_torchtpu.kernels.experimental.small_collectives import common as sc_common
 from vllm_torchtpu.layers.adapter import (
     fused_moe_ep,
@@ -231,7 +231,7 @@ def recorded_build(monkeypatch):
     monkeypatch.setattr(
         op, "build_ep_mesh", lambda: SimpleNamespace(devices=list(range(8)))
     )
-    monkeypatch.setattr(op, "Mesh", lambda devices, axis_names: object())
+    monkeypatch.setattr(op, "dp_tp_view", lambda mesh, tp: object())
     monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 448)
     # What prebuild reads when it arms the op.
     monkeypatch.setattr(op, "_STATICS", op.moe_lowtok_scores.op_statics())
@@ -341,7 +341,7 @@ def test_the_program_runs_the_served_path_with_its_gmm_schedule(
     monkeypatch.setattr(op.moe_lowtok_scores, "moe_scores_fn", scores_fn)
     mesh = Mesh(
         np.asarray(jax.devices()[:1]).reshape(1, 1),
-        axis_names=(op.fused_collectives.DP_AXIS, op.fused_collectives.TP_AXIS),
+        axis_names=(DP_AXIS_NAME, TP_AXIS_NAME),
     )
     fn = op.program(
         mesh,
@@ -393,7 +393,7 @@ def test_the_program_runs_the_kernel_only_where_its_vmem_plan_fits(monkeypatch, 
     monkeypatch.setattr(op.moe_lowtok_scores, "moe_scores_fn", scores_fn)
     mesh = Mesh(
         np.asarray(jax.devices()[:1]).reshape(1, 1),
-        axis_names=(op.fused_collectives.DP_AXIS, op.fused_collectives.TP_AXIS),
+        axis_names=(DP_AXIS_NAME, TP_AXIS_NAME),
     )
     fn = op.program(
         mesh,

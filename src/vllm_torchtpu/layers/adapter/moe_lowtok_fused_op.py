@@ -29,15 +29,17 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import torch
 from jax import lax
 from jax.sharding import Mesh, PartitionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.ep_mesh import (
+    DP_AXIS_NAME,
     EP_AXIS_NAME,
+    TP_AXIS_NAME,
     build_ep_mesh,
+    dp_tp_view,
     ep_mesh_index,
 )
 from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
@@ -64,10 +66,8 @@ _OPS: dict[_OpKey, torch.library.CustomOpDef] = {}
 # The program's operand and result specs: rows by DP engine; the experts'
 # weights, scales and experts_start, and the core's mesh index (fused EP v3's
 # rank buffer), by core.
-_OUT_SPEC = PartitionSpec(fused_collectives.DP_AXIS)
-_IN_SPECS = (_OUT_SPEC, _OUT_SPEC) + (
-    PartitionSpec((fused_collectives.DP_AXIS, fused_collectives.TP_AXIS)),
-) * 6
+_OUT_SPEC = PartitionSpec(DP_AXIS_NAME)
+_IN_SPECS = (_OUT_SPEC, _OUT_SPEC) + (PartitionSpec((DP_AXIS_NAME, TP_AXIS_NAME)),) * 6
 _DP = 0
 _TP = 0
 _ARMED = False
@@ -189,8 +189,8 @@ def program(
     topk_weights_dtype: jnp.dtype,
     statics: moe_lowtok_scores.OpStatics,
 ) -> Callable[..., jax.Array]:
-    """The op's JAX program over ``mesh``, whose axes are (DP_AXIS, TP_AXIS)
-    of fused_collectives.
+    """The op's JAX program over ``mesh``, the (dp, tp) view of the EP mesh
+    (``ep_mesh.dp_tp_view``).
 
     Operands in :func:`apply`'s order: each engine's rows and router logits,
     then w13, w2, their scales, experts_start and the core's mesh index
@@ -209,7 +209,7 @@ def program(
     op_statics``, read when the op is built), which that served path runs
     ``moe_scores_fn`` with.
     """
-    dp_axis, tp_axis = fused_collectives.DP_AXIS, fused_collectives.TP_AXIS
+    dp_axis, tp_axis = DP_AXIS_NAME, TP_AXIS_NAME
     dp, tp = mesh.shape[dp_axis], mesh.shape[tp_axis]
 
     def body(x, scores, w13, w2, s13, s2, experts_start, rank):
@@ -297,10 +297,7 @@ def _build_op(topk: int) -> torch.library.CustomOpDef:
         return op
     mesh = build_ep_mesh()
     assert mesh is not None  # prebuild armed the op on this mesh
-    mesh2 = Mesh(
-        np.asarray(mesh.devices).reshape(_DP, _TP),
-        axis_names=(fused_collectives.DP_AXIS, fused_collectives.TP_AXIS),
-    )
+    mesh2 = dp_tp_view(mesh, _TP)
 
     def fake(x, scores, w13, w2, s13, s2, experts_start, rank):
         return torch.empty_like(x)
