@@ -872,6 +872,7 @@ def msa_write_and_candidates_dcp(
         tokens=(seq_id, pos, valid),
     )
     if fp4:
+        # pyrefly: ignore[bad-return]
         return kv_cache, index_cache, scale_cache, packed
     return kv_cache, index_cache, packed
 

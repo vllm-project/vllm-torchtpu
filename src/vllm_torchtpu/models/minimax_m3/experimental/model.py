@@ -484,7 +484,9 @@ class MiniMaxM3Model(nn.Module):
         # MSA index reuse (`index_reuse`): the layers share one dict per step;
         # only when some layer's op runs it (else the calls are unchanged).
         self.index_reuse = any(
-            layer.self_attn.index_reuse_full is not None for layer in self.layers
+            # pyrefly: ignore[missing-attribute]
+            layer.self_attn.index_reuse_full is not None
+            for layer in self.layers
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -510,6 +512,7 @@ class MiniMaxM3Model(nn.Module):
             shard, update = None, None
             for idx, layer in enumerate(self.layers):
                 # Layer idx materializes its input residual (entry idx).
+                # pyrefly: ignore[not-callable]
                 layer_input, shard, update = layer.forward_sp(
                     positions, inputs_embeds, shard, update
                 )
@@ -577,6 +580,7 @@ class MiniMaxM3Model(nn.Module):
                         continue
                     name = name.replace(weight_name, param_name)
                     param = params_dict[name]
+                    # pyrefly: ignore[missing-attribute]
                     param.weight_loader(
                         param,
                         loaded_weight,
@@ -595,6 +599,7 @@ class MiniMaxM3Model(nn.Module):
                         continue
                     name = name.replace(weight_name, param_name)
                     param = params_dict[name]
+                    # pyrefly: ignore[missing-attribute]
                     param.weight_loader(param, loaded_weight, shard_id)
                     break
                 else:
@@ -625,7 +630,9 @@ class MiniMaxM3Model(nn.Module):
         if not attns:
             return
         msa_attention_lse.configure_max_free(  # logs the bounds
+            # pyrefly: ignore[missing-attribute]
             max(a.score_bound() for a in attns),
+            # pyrefly: ignore[missing-attribute]
             bf16_query_bound=max(a.score_bound(fp8_queries=False) for a in attns),
         )
 

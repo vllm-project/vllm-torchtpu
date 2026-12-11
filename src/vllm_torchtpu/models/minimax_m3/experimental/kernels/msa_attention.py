@@ -523,6 +523,7 @@ def _attention_call(
 
     def scale_block(g):  # the page's scale page, same page index
         def index_map(*args):
+            # pyrefly: ignore[not-callable]
             return page_block(g).index_map(*args)[:3]
 
         # pyrefly: ignore[missing-attribute]

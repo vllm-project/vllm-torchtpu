@@ -380,6 +380,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # global->local expert map before the weights load; off by default.
         moe_permute.prepare(layer)
         ModelOptNvFp4FusedMoE.create_weights(
+            # pyrefly: ignore[bad-argument-type]
             self,
             layer,
             num_experts,
@@ -726,6 +727,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             activation=activation_str,
             # Same subgraph inputs as apply_monolithic's TP-dense op.
             tp_dense=(
+                # pyrefly: ignore[bad-argument-type]
                 (layer._tpd_w, layer._tpd_s) if moe_tp_dense.active(layer) else None
             ),
             native_experts=moe_redundant.native_experts(layer),

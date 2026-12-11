@@ -137,6 +137,7 @@ def get_msa_op(
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        # pyrefly: ignore[bad-return]
         return msa.msa_forward(
             q,
             k,
@@ -219,6 +220,7 @@ def _get_msa_fp4_op(
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        # pyrefly: ignore[bad-return]
         return msa.msa_forward(
             q,
             k,
@@ -556,6 +558,7 @@ def gather_group_kv(
     tokens: a replica-split all-gather moves ``1 / kv_head_replicas`` of the
     bytes of gathering every rank's rows and keeping one replica's (c64
     decode twin: 17.3 us per layer for ``bf16[4096, 3, 128]``)."""
+    # pyrefly: ignore[bad-return]
     return _gather_group_rows((k, v, index_q), group, dcp, kv_head_replicas, dcp_rank)
 
 
@@ -621,6 +624,7 @@ def split_head_major_kv(kvq: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array
     into its consumers)."""
     head_dim = kvq.shape[2] // 3
     rows = kvq.transpose(1, 0, 2)
+    # pyrefly: ignore[bad-return]
     return tuple(rows[:, :, i * head_dim : (i + 1) * head_dim] for i in range(3))
 
 
@@ -712,6 +716,7 @@ def get_msa_dcp_op(
         request_distribution: jax.Array,
         dcp_rank: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        # pyrefly: ignore[bad-return]
         return msa_dcp.msa_write_and_candidates_dcp(
             k,
             v,
@@ -739,6 +744,7 @@ def get_msa_dcp_op(
         query_start_loc: jax.Array,
         dcp_rank: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
+        # pyrefly: ignore[bad-return]
         return msa_dcp.msa_attend_dcp(
             q,
             kv_cache,
@@ -988,6 +994,7 @@ def _get_msa_dcp_write_op(
         query_start_loc: jax.Array,
         dcp_rank: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
+        # pyrefly: ignore[bad-return]
         return msa_dcp.msa_write_dcp(
             k,
             v,
@@ -1025,6 +1032,7 @@ def _get_msa_dcp_write_op(
             query_start_loc,
             rank=dcp_rank,
             dcp=dcp,
+            # pyrefly: ignore[bad-argument-type]
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
         )
         return (
@@ -1114,6 +1122,7 @@ def _get_msa_dcp_fp4_op(
                 local_blocks=local_blocks,
                 rank=dcp_rank,
                 dcp=dcp,
+                # pyrefly: ignore[bad-argument-type]
                 scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
             )
         )
@@ -1167,6 +1176,7 @@ def _get_msa_dcp_fp4_op(
         query_start_loc: jax.Array,
         dcp_rank: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
+        # pyrefly: ignore[bad-return]
         return msa_dcp.msa_attend_dcp(
             q,
             kv_cache,
@@ -1178,6 +1188,7 @@ def _get_msa_dcp_fp4_op(
             topk=topk,
             rank=dcp_rank,
             dcp=dcp,
+            # pyrefly: ignore[bad-argument-type]
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
         )
 
@@ -1479,7 +1490,10 @@ def _get_msa_dcp_fp4_op(
         q_all = q_dec = None
         if early_q_op is not None:
             if msa_dcp_heads.uses_dcp_attention(
-                q.shape[0], metadata.seq_lens.shape[0], decode_rows
+                q.shape[0],
+                # pyrefly: ignore[missing-attribute]
+                metadata.seq_lens.shape[0],
+                decode_rows,
             ):
                 q_all = gather_query_heads(q, group)
             else:  # head-parallel step: only its decode rows take the gather
@@ -1521,7 +1535,9 @@ def _get_msa_dcp_fp4_op(
             <= k.shape[0]
             <= split_max
             and not msa_indexer.is_prefill_step(
-                kv_heads * k.shape[0], metadata.seq_lens.shape[0]
+                kv_heads * k.shape[0],
+                # pyrefly: ignore[missing-attribute]
+                metadata.seq_lens.shape[0],
             )
         ):
             # Index heads of every TP rank (rank i holds head
@@ -1564,7 +1580,10 @@ def _get_msa_dcp_fp4_op(
             and q_all is None
             and q_dec is None
             and not msa_dcp_heads.uses_dcp_attention(
-                q.shape[0], metadata.seq_lens.shape[0], decode_rows
+                q.shape[0],
+                # pyrefly: ignore[missing-attribute]
+                metadata.seq_lens.shape[0],
+                decode_rows,
             )
         ):
             # Head-parallel step: the writes alone, then the indexer inside
@@ -1793,6 +1812,7 @@ def _get_msa_dcp_split_ops(
             query_start_loc,
             rank=dcp_rank,
             dcp=dcp,
+            # pyrefly: ignore[bad-argument-type]
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
         )
         parts = msa_dcp.split_candidates(

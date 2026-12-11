@@ -1327,6 +1327,7 @@ def _kernel(
                 m_prev = m_ref[...] if not single else msa_attention._MASK_VALUE
             if mshift_t and packing == 4:
                 # Raw scores of the first page (finite: slots no token sees zeroed).
+                # pyrefly: ignore[unsupported-operation]
                 k0 = jnp.where(row_slots < mdot_seen, keys[0], 0).astype(k.dtype)
                 s0 = jax.lax.dot_general(
                     k0, q, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
@@ -1695,6 +1696,7 @@ def _kernel(
                                     preferred_element_type=jnp.float32,
                                 )
                                 i = (g0 + j) % k16_chains
+                                # pyrefly: ignore[unsupported-operation]
                                 pv[i] = pv_j if pv[i] is None else pv[i] + pv_j
                             if g1 == width:
                                 chains = [x for x in pv if x is not None]
@@ -1710,6 +1712,7 @@ def _kernel(
                             preferred_element_type=jnp.float32,
                         )
                         pv = pv_c if pv is None else pv + pv_c
+                    # pyrefly: ignore[bad-argument-type]
                     l_cur = jnp.sum(p_sum, axis=1, keepdims=True)
                     if k16_one:
                         k16_epilogue(single, l_cur, pv, part, rows_at)
@@ -2855,9 +2858,11 @@ def _bitonic_sort_flat(x, payload=None):
             keep_min = lower if asc is None else lower == asc
             px = partner(x, j, lower)
             if payload is None:
+                # pyrefly: ignore[bad-argument-type]
                 x = jnp.where(keep_min, jnp.minimum(x, px), jnp.maximum(x, px))
             else:
                 pp = partner(payload, j, lower)
+                # pyrefly: ignore[bad-argument-type]
                 take = jnp.where(keep_min, px < x, px > x)
                 x = jnp.where(take, px, x)
                 payload = jnp.where(take, pp, payload)
@@ -2991,6 +2996,7 @@ def _plan_kernel(
         sk, sp = v >> pos_bits, v & ((1 << pos_bits) - 1)
     else:
         sk, sp = _bitonic_sort_flat(key, position)
+    # pyrefly: ignore[bad-argument-type]
     prev = pltpu.roll(sk, 1, axis=1)
     prev = jnp.where(plane == 0, pltpu.roll(prev, 1, axis=0), prev)
     new = (sk != big) & ((position == 0) | (sk != prev))
@@ -3009,7 +3015,10 @@ def _plan_kernel(
     c_rows = cache_size // lanes
     r4 = offsets[4] // lanes
     o_ref[r4 : r4 + c_rows, :] = jnp.where(
-        distinct[:c_rows] == big, 0, distinct[:c_rows]
+        distinct[:c_rows] == big,
+        0,
+        # pyrefly: ignore[bad-argument-type]
+        distinct[:c_rows],
     )
     tail_lane = jax.lax.broadcasted_iota(i32, (1, lanes), 1)
     o_ref[r4 + c_rows : r4 + c_rows + 1, :] = jnp.where(

@@ -464,6 +464,7 @@ def gmm_decode_stream_mlp(
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return call(
         kernel,
+        # pyrefly: ignore[bad-argument-type]
         **extra,
         out_shape=jax.ShapeDtypeStruct((size_m, n), out_dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(

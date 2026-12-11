@@ -42,6 +42,7 @@ def cat_rows(pieces: "Rows | list[Rows]") -> Rows:
         return pieces
     if isinstance(pieces[0], tuple):
         return (torch.cat([p[0] for p in pieces]), torch.cat([p[1] for p in pieces]))
+    # pyrefly: ignore[bad-argument-type]
     return torch.cat(pieces)
 
 
@@ -228,6 +229,7 @@ class MiniMaxM3MoE(nn.Module):
         rows = None
         if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED and isinstance(pieces[0], tuple):
             rows = cat_rows(pieces)
+        # pyrefly: ignore[bad-return]
         return hidden_states, rows, router_logits
 
     def _shared_in_combine(self, num_tokens: int) -> bool:
@@ -254,6 +256,7 @@ class MiniMaxM3MoE(nn.Module):
             and runner.routed_scaling_factor == 1.0
             and down.weight.dtype == torch.float8_e4m3fn
             and getattr(down, "weight_scale", None) is not None
+            # pyrefly: ignore[not-callable]
             and down.weight_scale.dim() == 1
             and getattr(down, "bias", None) is None
         )
@@ -279,9 +282,12 @@ class MiniMaxM3MoE(nn.Module):
         # different order than the small-bucket trace, which refuses the
         # bucket hand-over (ShapeSpecializationError at startup). The views
         # are free.
+        # pyrefly: ignore[no-matching-overload, not-callable]
         shared_w = down.weight.view(down.weight.shape)
+        # pyrefly: ignore[no-matching-overload, not-callable]
         shared_scale = down.weight_scale.view(down.weight_scale.shape)
         routed = self.experts.routed_experts
+        # pyrefly: ignore[missing-attribute]
         return routed.quant_method.apply_monolithic_shared(
             routed,
             hidden_states,

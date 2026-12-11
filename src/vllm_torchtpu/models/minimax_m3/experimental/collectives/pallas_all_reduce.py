@@ -142,6 +142,7 @@ def _body(
         if rh_applies(rows, hidden, n, rh_min_rows if rh_tab is not None else 0):
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
+            # pyrefly: ignore[bad-argument-type]
             out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (
@@ -347,6 +348,7 @@ def _make_op(
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
         + (f"_rh_{envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE}" if rh_tab is not None else "")
     )
+    # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_tp_all_reduce{op_suffix}",
         fn,
@@ -452,6 +454,7 @@ def _make_rs_op(mesh, min_rows: int, hier: bool = False):
     op_name = "pallas::minimax_m3_tp_hier_reduce_scatter"
     if not hier:
         op_name = "pallas::minimax_m3_tp_qar_reduce_scatter"
+    # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         op_name,
         fn,

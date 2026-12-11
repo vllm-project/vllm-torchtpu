@@ -139,6 +139,7 @@ def tp_dense_moe(
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return pl.pallas_call(
         kern,
+        # pyrefly: ignore[bad-argument-type]
         **extra,
         out_shape=jax.ShapeDtypeStruct((mp, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -364,6 +365,7 @@ def tp_dense_moe_packed(
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return pl.pallas_call(
         kern,
+        # pyrefly: ignore[bad-argument-type]
         **extra,
         out_shape=jax.ShapeDtypeStruct((mp, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
