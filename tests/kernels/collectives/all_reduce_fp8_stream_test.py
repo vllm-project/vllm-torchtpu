@@ -169,3 +169,17 @@ def test_plan_holds_a_matmul_weight_and_an_mlp_prefix():
     assert 0 < prefix <= tiles1 - fp8_stream._NBUF
     assert vmem <= arf._MAX_VMEM_BYTES
     assert arf._plan(32, 12288, 7168, 12288, max_prefix=0)[4] == 0
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("m", [16, 32])
+def test_plan_fills_the_vmem_limit_with_the_built_scratch(m):
+    # A Mistral 3 decode layer's MLP call with o_proj in front, over 8 ranks.
+    n, h, n1, n2, kx = 8, 12288, 7168, 12288, 1536
+    rows1, tiles1, _, _, prefix, vmem = arf._plan(m, h, n1, n2, kx=kx, n=n)
+    # _plan counts the norm weight as f32, whatever the caller passes.
+    scratch = arf._scratch(n, m, h, n1, n2, kx, prefix, jnp.float32)
+    assert vmem == arf._vmem_bytes(scratch) + arf._vmem_headroom(m, h)
+    assert vmem <= arf._MAX_VMEM_BYTES
+    assert arf._MAX_VMEM_BYTES - vmem < rows1 * n1  # no further tile fits
+    assert fp8_stream._NBUF <= prefix <= tiles1 - fp8_stream._NBUF

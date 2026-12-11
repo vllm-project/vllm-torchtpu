@@ -67,6 +67,77 @@ _MESH = pl.DeviceIdType.MESH
 _MAX_VMEM_BYTES = 48 * 1024 * 1024
 
 
+def _vmem_headroom(m: int, h: int) -> int:
+    """VMEM left beside the scratch for Mosaic's own values: the f32 RMSNorm
+    rows and 1 MiB (at h 12288, 16 and 32 rows compile with up to 2 more
+    weight tiles than planned)."""
+    return m * h * 4 + (1 << 20)
+
+
+def _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype) -> list:
+    """The call's scratch, in the order `_kernel` takes it, with `slots1`
+    slots for the first weight's prefix and ring."""
+    w = h // n
+    nout = n1 if n2 is None else n2
+    rows1 = fp8_stream._tile_rows(h, n1)
+    scratch = [
+        *sar.scratch_shapes(n, m, w),
+        pltpu.VMEM((m, h), BF16),  # all-reduced sum
+        pltpu.VMEM((m, h), BF16),  # residual
+        pltpu.VMEM((h,), norm_dtype),  # norm weight
+        pltpu.VMEM((n1,), F32),  # first weight's scale
+        pltpu.VMEM((m, nout), BF16),  # out
+        pltpu.SemaphoreType.DMA((6,)),
+        pltpu.VMEM((m, h), FP8),  # quantized normed rows
+        pltpu.VMEM((m, 1), F32),
+        pltpu.VMEM((slots1, rows1, n1), FP8),  # first weight's prefix + ring
+        pltpu.SemaphoreType.DMA((slots1,)),
+        pltpu.VMEM((m, n1), F32),
+    ]
+    if n2 is not None:
+        inter = n1 // 2
+        scratch += [
+            pltpu.VMEM((n2,), F32),  # down scale
+            pltpu.VMEM((m, inter), FP8),  # quantized activation
+            pltpu.VMEM((m, 1), F32),
+            pltpu.VMEM((_NBUF, fp8_stream._tile_rows(inter, n2), n2), FP8),  # down ring
+            pltpu.SemaphoreType.DMA((_NBUF,)),
+            pltpu.VMEM((m, n2), F32),
+        ]
+    if kx is not None:
+        scratch += [
+            pltpu.VMEM((m, kx), BF16),  # front input rows
+            pltpu.VMEM((m, kx), FP8),
+            pltpu.VMEM((m, 1), F32),
+            pltpu.VMEM((n, w), F32),  # front scale, one chunk per step
+            pltpu.VMEM((_NBUF, kx // _FRONT_PIECES, w), FP8),  # front weight ring
+            pltpu.SemaphoreType.DMA((_NBUF,)),
+            pltpu.VMEM((m, w), F32),  # chunk accumulator
+            pltpu.VMEM((n - 1, m, w), BF16),  # chunks in flight to their owners
+            pltpu.SemaphoreType.DMA((n + 1,)),
+        ]
+    return scratch
+
+
+def _vmem_bytes(scratch) -> int:
+    """VMEM of the scratch's buffers, each padded to whole (sublane, lane)
+    tiles of its dtype; a 1-D buffer counts as one row of tiles, which
+    overstates it by up to the tile's sublanes."""
+    total = 0
+    for ref in scratch:
+        if ref.memory_space != pltpu.MemorySpace.VMEM:
+            continue
+        size = jnp.dtype(ref.dtype).itemsize
+        sublanes = 32 // size
+        *lead, cols = ref.shape
+        rows = lead.pop() if lead else 1
+        tiles = -(-rows // sublanes) * -(-cols // fp8_stream._LANES)
+        for d in lead:
+            tiles *= d
+        total += tiles * sublanes * fp8_stream._LANES * size
+    return total
+
+
 def _plan(
     m: int,
     h: int,
@@ -79,35 +150,19 @@ def _plan(
     """(rows1, tiles1, rows2, tiles2, prefix, vmem_bytes) of one call.
 
     A plain matmul (n2 None) holds its whole weight; a gated MLP holds as
-    many gate|up tiles as fit `_MAX_VMEM_BYTES` beside the down ring (and,
-    given kx, the front linear's ring and buffers over n ranks), and leaves
-    `_NBUF` gate|up tiles to stream after the prefix.
+    many gate|up tiles as fit `_MAX_VMEM_BYTES` beside the rest of its
+    scratch and `_vmem_headroom`, and leaves `_NBUF` gate|up tiles to
+    stream after the prefix.
     """
-    pm = -(-m // 32) * 32
     rows1 = fp8_stream._tile_rows(h, n1)
     tiles1 = h // rows1
-    nout = n1 if n2 is None else n2
-    fixed = (
-        sar.vmem_limit_bytes(8, pm, h) // 2  # all-reduce scratch, 8 ranks at most
-        + pm * h * (2 + 2 + 2 + 1 + 8)  # sum, residual, normed, FP8 rows, f32 temps
-        + pm * (n1 * 4 + nout * 6)  # accumulator, output
-        + 8 * (h + n1 + nout) * 4
-        + (4 << 20)
-    )
-    if kx is not None:
-        w = h // n
-        fixed += (
-            _NBUF * (kx // _FRONT_PIECES) * w  # front weight ring
-            + pm * kx * 3  # input rows, FP8 rows
-            + n * pm * w * (2 + 4)  # send slots, chunk accumulator
-            + n * w * 4  # front scale chunks
-        )
-    tile1 = rows1 * n1
+    tile1 = _vmem_bytes([pltpu.VMEM((1, rows1, n1), FP8)])
+    # The norm weight's dtype is the caller's: count it as F32.
+    fixed = _vmem_bytes(_scratch(n, m, h, n1, n2, kx, 0, F32)) + _vmem_headroom(m, h)
     if n2 is None:
         return rows1, tiles1, 0, 0, tiles1, fixed + tiles1 * tile1
     inter = n1 // 2
     rows2 = fp8_stream._tile_rows(inter, n2)
-    fixed += _NBUF * rows2 * n2 + pm * inter * 5
     prefix = min((_MAX_VMEM_BYTES - fixed) // tile1, tiles1 - _NBUF)
     if max_prefix is not None:
         prefix = min(prefix, max_prefix)
@@ -393,44 +448,8 @@ def _build(n, m, h, n1, n2, eps, norm_dtype, kx=None, max_prefix=None):
     gated = n2 is not None
     nout = n2 if gated else n1
     slots1 = tiles1 if not gated else max(prefix, _NBUF)
-    scratch = [
-        *sar.scratch_shapes(n, m, w),
-        pltpu.VMEM((m, h), BF16),  # all-reduced sum
-        pltpu.VMEM((m, h), BF16),  # residual
-        pltpu.VMEM((h,), norm_dtype),  # norm weight
-        pltpu.VMEM((n1,), F32),  # first weight's scale
-        pltpu.VMEM((m, nout), BF16),  # out
-        pltpu.SemaphoreType.DMA((6,)),
-        pltpu.VMEM((m, h), FP8),  # quantized normed rows
-        pltpu.VMEM((m, 1), F32),
-        pltpu.VMEM((slots1, rows1, n1), FP8),  # first weight's prefix + ring
-        pltpu.SemaphoreType.DMA((slots1,)),
-        pltpu.VMEM((m, n1), F32),
-    ]
-    if gated:
-        inter = n1 // 2
-        scratch += [
-            pltpu.VMEM((n2,), F32),  # down scale
-            pltpu.VMEM((m, inter), FP8),  # quantized activation
-            pltpu.VMEM((m, 1), F32),
-            pltpu.VMEM((_NBUF, rows2, n2), FP8),  # down ring
-            pltpu.SemaphoreType.DMA((_NBUF,)),
-            pltpu.VMEM((m, n2), F32),
-        ]
-    rows_x = None
-    if kx is not None:
-        rows_x = fp8_stream._tile_rows(kx, h)
-        scratch += [
-            pltpu.VMEM((m, kx), BF16),  # front input rows
-            pltpu.VMEM((m, kx), FP8),
-            pltpu.VMEM((m, 1), F32),
-            pltpu.VMEM((n, w), F32),  # front scale, one chunk per step
-            pltpu.VMEM((_NBUF, kx // _FRONT_PIECES, w), FP8),  # front weight ring
-            pltpu.SemaphoreType.DMA((_NBUF,)),
-            pltpu.VMEM((m, w), F32),  # chunk accumulator
-            pltpu.VMEM((n - 1, m, w), BF16),  # chunks in flight to their owners
-            pltpu.SemaphoreType.DMA((n + 1,)),
-        ]
+    scratch = _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype)
+    rows_x = None if kx is None else fp8_stream._tile_rows(kx, h)
     any_space = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The residual crosses attention: kept in HBM, XLA adds no copy around it.
