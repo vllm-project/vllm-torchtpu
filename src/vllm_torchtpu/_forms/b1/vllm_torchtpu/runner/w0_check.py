@@ -622,7 +622,7 @@ def shadow_verdict(
     mixed: tuple[np.ndarray, np.ndarray],
     streams: tuple[np.ndarray, np.ndarray],
     top1: tuple[np.ndarray, np.ndarray],
-    sink: tuple[np.ndarray, np.ndarray],
+    sink: tuple[np.ndarray, np.ndarray] | None,
     written: Sequence[tuple[str, np.ndarray, int, Sequence[float]]],
     live_rows: int,
     ctx: Sequence[int],
@@ -660,8 +660,14 @@ def shadow_verdict(
         "live_rows": live_rows,
         "judged_rows": n,
     }
-    m["sink"], sink_fails = sink_check(
-        *sink, live_rows, sink_lens, sink_ratio, rows=None if judged is None else rows
+    # None: no stock selection to compare (the program's sink goes to a
+    # private buffer when the MTP draft runs its own selection).
+    m["sink"], sink_fails = (
+        (None, [])
+        if sink is None
+        else sink_check(
+            *sink, live_rows, sink_lens, sink_ratio, rows=None if judged is None else rows
+        )
     )
     if not m["mixed_row_max_rel"] <= ROW_MAX_REL:
         reasons.append(

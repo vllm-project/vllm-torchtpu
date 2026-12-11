@@ -740,6 +740,23 @@ def _ple_held_off(layer):
         layer.ple = saved
 
 
+def require_split_keys(layers) -> None:
+    """Refuses a target whose QSA layers keep whole compressed keys on every
+    rank: the programs write each rank's owned compressed-key units only
+    (w0_tables.KeySource), so the other ranks' copies would go stale."""
+    whole = [
+        layer.self_attn.prefix
+        for layer in layers
+        if getattr(layer, "layer_type", None) == "full_attention"
+        and not getattr(layer.self_attn, "_compressed_dcp", False)
+    ]
+    if whole:
+        raise RuntimeError(
+            f"{ENV}: {len(whole)} QSA layers keep whole compressed keys ({whole[0]} "
+            "first); the programs need VLLM_TPU_QSA_COMPRESSED_DCP"
+        )
+
+
 def program_part(module, w0, entry, tables, plant, sink, host_pack, update_rows_):
     """The step past the front and the fill: the planted tables, the entry
     rows (``entry``: the streams after layer 1's PLE, or for a program from
@@ -763,8 +780,14 @@ def program_part(module, w0, entry, tables, plant, sink, host_pack, update_rows_
     )
     check_operands(w0.program, args)
     got = outputs_by_role(w0.program.spec, w0.program_op(args))
-    rows = got["sink"][: got["out_mixed"].shape[0]]
-    update_rows_(sink, rows)
+    n = got["out_mixed"].shape[0]
+    if "sink" in got:
+        rows = got["sink"][:n]
+        update_rows_(sink, rows)
+    else:
+        # A program without a qsa.sink output (bound only beside a private
+        # sink): the buffer's own rows, which no step writes.
+        rows = sink[:n]
     return (got["out_mixed"], got["out_streams"], rows, *got["others"])
 
 
@@ -2007,6 +2030,8 @@ class W0:
     drafts_guarded: dict | None = None
     # ``VLLM_TPU_W0_DRAFTS_PAGE_GUARD`` at bind.
     drafts_page_guard: bool = False
+    # The program's sink rows go to a buffer nobody reads (no shared selection).
+    private_sink: bool = False
 
     @property
     def reports(self) -> bool:
@@ -2292,18 +2317,12 @@ class W0:
             or not backbone.last_stage
         ):
             raise RuntimeError(f"{ENV}: needs every layer in one stage")
-        sinks = [
-            m
-            for m in runner.model.modules()
-            if isinstance(getattr(m, "_selection_sink", None), torch.Tensor)
-        ]
-        if len(sinks) != 1:
-            raise RuntimeError(
-                f"{ENV}: {len(sinks)} modules hold a selection sink "
-                "(needs VLLM_TPU_QSA_DRAFT_SHARED_SELECTION and one target layer)"
-            )
-        self.sink_owner = sinks[0]
-        self.sink = self.sink_owner._selection_sink
+        require_split_keys(layers)
+        # Without VLLM_TPU_QSA_DRAFT_SHARED_SELECTION the step writes the
+        # program's sink rows into a private buffer nobody reads.
+        self.sink_owner, self.sink, self.private_sink = w0_standin.selection_sink(
+            runner.model, self._rows(runner), env=ENV
+        )
         self.pool = max(runner.kv_caches, key=lambda t: t.numel())
         if self.pool.dtype != torch.float8_e4m3fn or tuple(self.pool.shape[1:]) != (
             512,
@@ -2431,6 +2450,7 @@ class W0:
             constants=(self.kv_scales, self.rope_rows),
             share=self.share,
             engine_tensor=self.engine_tensor,
+            private_sink=self.private_sink,
         )
         free_after = hbm_free(device)
         if free_before is not None and free_after is not None:
@@ -2719,6 +2739,12 @@ class W0:
         conf = ProgramFile.read(self.program_file, program_root())
         if not conf.drafts_module:
             return
+        if self.private_sink:
+            raise RuntimeError(
+                f"{ENV}: the drafts part attends part 0's qsa.sink (layer 47's "
+                "selection) as the MTP draft's; refused without "
+                "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION (the draft runs its own selection)"
+            )
         # The part reads part 0's outputs by index and is built for the one
         # 64-slot program; with the spare-rows ring or two programs it is not
         # checked.
@@ -4884,7 +4910,10 @@ class W0:
             mixed=mixed,
             streams=streams,
             top1=(t_w.cpu().numpy(), t_s.cpu().numpy()),
-            sink=(_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
+            # A private sink: the stock step writes no selection to compare.
+            sink=None
+            if self.private_sink
+            else (_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
             written=[
                 (
                     "gdn",
@@ -5561,6 +5590,8 @@ class W0:
             verdict.metrics,
         )
         sk = verdict.metrics["sink"]
+        if sk is None:
+            return
         low = sk["lowest"]
         logger.info(
             "q38 W0 SHADOW SINK (%s, shadow %d): rows equal %.4f; %d rows with at "

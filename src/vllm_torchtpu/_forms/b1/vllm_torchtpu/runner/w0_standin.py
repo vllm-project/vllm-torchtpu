@@ -151,6 +151,48 @@ def e_bin(num_reqs: int) -> str:
 # Selection sink -------------------------------------------------------------
 
 
+def selection_sink(
+    model: torch.nn.Module, rows: int, env: str = ENV
+) -> tuple[torch.nn.Module, torch.Tensor, bool]:
+    """The target QSA layer whose selection the program's sink output holds
+    and the buffer a step writes those rows into: ``(owner, sink, private)``.
+
+    With VLLM_TPU_QSA_DRAFT_SHARED_SELECTION the MTP draft's bound source
+    (``bind_shared_selection``, the one module holding ``_selection_sink``).
+    Without it the draft runs its own selection and nothing reads the
+    program's sink: the target's last QSA layer and a private buffer of the
+    shape the shared selection binds (``rows`` + 1 rows of
+    ``max_selected_tokens``), written by the step only."""
+    sinks = [
+        m
+        for m in model.modules()
+        if isinstance(getattr(m, "_selection_sink", None), torch.Tensor)
+    ]
+    if len(sinks) > 1:
+        raise RuntimeError(
+            f"{env}: {len(sinks)} modules hold a selection sink (one target layer at most)"
+        )
+    if sinks:
+        return sinks[0], sinks[0]._selection_sink, False
+    backbone = getattr(model, "model", None)
+    layers = [
+        layer
+        for layer in getattr(backbone, "layers", ())
+        if getattr(layer, "layer_type", None) == "full_attention"
+    ]
+    if not layers:
+        raise RuntimeError(f"{env}: no target QSA layer holds the program's sink selection")
+    owner = layers[-1].self_attn
+    sink = torch.full(
+        (rows + 1, int(owner.max_selected_tokens)),
+        -1,
+        dtype=torch.int32,
+        device=owner.rope_cache.device,
+    )
+    return owner, sink, True
+
+
+
 def sink_blocks_np(lengths: np.ndarray, rel: np.ndarray, ratio: int) -> np.ndarray:
     """Reference of ``sink_blocks``: groups [rows, rel width] per row of
     causal length ``lengths`` (0 for a pad row)."""
@@ -457,18 +499,9 @@ class StandIn:
                 f"{ENV}: EP mesh {None if mesh is None else dict(mesh.shape)}"
             )
         self.tp = tp
-        sinks = [
-            m
-            for m in runner.model.modules()
-            if isinstance(getattr(m, "_selection_sink", None), torch.Tensor)
-        ]
-        if len(sinks) != 1:
-            raise RuntimeError(
-                f"{ENV}: {len(sinks)} modules hold a selection sink "
-                "(needs VLLM_TPU_QSA_DRAFT_SHARED_SELECTION and one target layer)"
-            )
-        owner = sinks[0]
-        self.sink = owner._selection_sink
+        owner, self.sink, self.private_sink = selection_sink(
+            runner.model, int(runner.max_num_tokens)
+        )
         self.ratio = int(owner.compress_ratio)
         self.token_topk = int(owner.token_topk)
         if self.sink.shape[1] != self.token_topk + self.ratio - 1:

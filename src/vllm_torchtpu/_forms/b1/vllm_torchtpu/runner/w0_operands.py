@@ -261,11 +261,14 @@ def bind_pools(slots, pool: torch.Tensor) -> dict[str, torch.Tensor]:
     return {o.name: pool for o in slots}
 
 
-def check_outputs(spec: Any, sink: torch.Tensor) -> dict[str, str]:
+def check_outputs(
+    spec: Any, sink: torch.Tensor, private_sink: bool = False
+) -> dict[str, str]:
     """The call's outputs by role: one each of the streams, the mixed rows
     and the sink, at the shapes the tail reads and the engine's sink takes
     (the program's sink rows past ``rows`` are never written and not
-    copied); returns {role: output name}."""
+    copied); returns {role: output name}. ``private_sink`` (no MTP draft
+    reads the sink): a program may return no sink."""
     b = spec.binding
     unknown = sorted({o.role for o in spec.outputs} - set(OUTPUT_ROLES))
     if unknown:
@@ -277,9 +280,18 @@ def check_outputs(spec: Any, sink: torch.Tensor) -> dict[str, str]:
     names = {}
     for role in ROW_OUTPUT_ROLES:
         slots = [o for o in spec.outputs if o.role == role]
+        if role == "sink" and not slots and private_sink:
+            # A program without qsa.sink: nothing reads a target selection.
+            continue
         if len(slots) != 1:
             raise W0BindError(
                 f"W0 needs one {role} output, the program declares {len(slots)}"
+                + (
+                    " (the MTP draft reads the sink under "
+                    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION)"
+                    if role == "sink"
+                    else ""
+                )
             )
         (o,) = slots
         if role == "sink":
@@ -345,6 +357,7 @@ def bind(
     constants: tuple | None = None,
     share: Operands | None = None,
     engine_tensor: Any = None,
+    private_sink: bool = False,
 ) -> Operands:
     """Binds the engine's pool to every pool operand and the outputs by role,
     checks every per-step operand's filler, packs the non-expert weights
@@ -372,7 +385,7 @@ def bind(
             f"operand; the program declares {rows}"
         )
     pools = bind_pools(by_role["pool"], pool)
-    check_outputs(spec, sink)
+    check_outputs(spec, sink, private_sink)
     check_fills(program)
     if share is None:
         weights = dict(program.pack_weights(model, tensors))

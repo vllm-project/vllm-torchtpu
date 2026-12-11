@@ -425,10 +425,13 @@ def output_slots(binding: Any, want: Sequence[str], out_avals=None) -> tuple:
     first rows)."""
     roles = {**ROW_OUTPUTS, **COUNTER_OUTPUTS}
     unknown = [n for n in want if n not in roles]
-    if not set(ROW_OUTPUTS) <= set(want) or unknown:
+    # qsa.sink is optional: a sel_sink 0 store returns no sink (bound only
+    # where no MTP draft reads one, w0_operands.check_outputs).
+    needed = set(ROW_OUTPUTS) - {"qsa.sink"}
+    if not needed <= set(want) or unknown:
         raise W0ProgramError(
-            f"the call returns {list(want)}: needs {sorted(ROW_OUTPUTS)}, binds "
-            f"also {sorted(COUNTER_OUTPUTS)}, not {unknown}"
+            f"the call returns {list(want)}: needs {sorted(needed)}, binds "
+            f"also qsa.sink and {sorted(COUNTER_OUTPUTS)}, not {unknown}"
         )
     b = binding
     shapes = {
