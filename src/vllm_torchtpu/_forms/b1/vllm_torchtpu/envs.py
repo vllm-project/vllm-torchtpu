@@ -432,6 +432,7 @@ if TYPE_CHECKING:
     VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
     VLLM_TPU_KV_LOAD_LOOKAHEAD: int = 16
+    VLLM_TPU_KV_LOAD_MAX_HELD: int = 0
     VLLM_TPU_PROMPT_TOKEN_ARRAY: bool = False
     VLLM_TPU_GC_AT_WAITS: bool = False
     VLLM_TPU_GC_FREEZE: bool = False
@@ -3206,6 +3207,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fewer than max_num_seqs + this (core/kv_load_pacing.py). Host-only.
     "VLLM_TPU_KV_LOAD_LOOKAHEAD": env_nonnegative_int(
         "VLLM_TPU_KV_LOAD_LOOKAHEAD", 16
+    ),
+    # Scheduler, with VLLM_TPU_KV_LOAD_STARTS_PER_STEP: a remote KV load starts
+    # only while fewer than this many waiting requests hold KV (loads in flight,
+    # landed loads waiting for a slot); 0 is no cap (core/kv_load_pacing.py).
+    # Host-only.
+    "VLLM_TPU_KV_LOAD_MAX_HELD": env_nonnegative_int(
+        "VLLM_TPU_KV_LOAD_MAX_HELD", 0
     ),
     # Engine core: a new request's prompt reaches the workers as an int32
     # array instead of a list (core/prompt_token_array.py). Host-only.

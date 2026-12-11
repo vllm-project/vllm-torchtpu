@@ -87,3 +87,21 @@ def test_room_follows_the_lookahead_knob(lookahead, running, held, room):
     finally:
         klp.set_lookahead(klp.LOOKAHEAD)
     assert klp.load_room(s, held)
+
+
+@pytest.mark.parametrize(
+    "running,held,room",
+    [(40, 23, True), (40, 24, False), (120, 23, True), (128, 16, False)],
+)
+def test_room_caps_the_held_requests(running, held, room):
+    """VLLM_TPU_KV_LOAD_MAX_HELD=24 at 128 seats: 24 held stop loads at any
+    running count, and the seats-plus-lookahead bound still holds at 128
+    running; control: unset, 40 running let 24 and more through."""
+    s = _sched(running, [], seqs=128)
+    try:
+        klp.set_max_held(24)
+        assert klp.load_room(s, held) is room
+    finally:
+        klp.set_max_held(0)
+    assert klp.load_room(_sched(40, [], seqs=128), 24)
+    assert klp.load_room(_sched(40, [], seqs=128), 100)
