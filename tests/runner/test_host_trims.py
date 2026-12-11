@@ -394,13 +394,26 @@ def test_process_settings_parse_strictly(raw, match):
         runner_options.get(types.SimpleNamespace(additional_config={"tpu_runner": raw}))
 
 
-@pytest.mark.parametrize("max_num_seqs", [1, 4], ids=["rule", "off"])
+@pytest.mark.parametrize(
+    "max_num_seqs, kv_role, mtp, rule_on",
+    [
+        (1, None, False, True),
+        (4, None, False, False),
+        (1, None, True, True),
+        (4, None, True, False),
+        (1, "kv_consumer", True, True),
+        (1, "kv_producer", False, False),
+    ],
+    ids=["b1", "b4", "b1-mtp", "b4-mtp", "b1-mtp-consumer", "b1-producer"],
+)
 def test_the_runner_applies_the_rule_when_it_is_built(
-    monkeypatch, restore_trims, max_num_seqs
+    monkeypatch, restore_trims, max_num_seqs, kv_role, mtp, rule_on
 ):
-    """Building a TPUModelRunner applies the batch-1 rule for its config. The
-    real __init__ runs up to the libtpu check, which ends the run; vLLM's
-    GPUModelRunner.__init__ is a stand-in that sets the config attributes."""
+    """Building a TPUModelRunner applies the batch-1 rule for its config:
+    on for a decoding engine at max_num_seqs 1, with MTP or without, and off
+    at 4 or for a pure KV producer. The real __init__ runs up to the libtpu
+    check, which ends the run; vLLM's GPUModelRunner.__init__ is a stand-in
+    that sets the config attributes."""
 
     class _Stop(Exception):
         pass
@@ -412,7 +425,6 @@ def test_the_runner_applies_the_rule_when_it_is_built(
     def validate_libtpu_version():
         raise _Stop
 
-    rule_on = max_num_seqs == 1
     # The opposite state first, so that only building the runner can set it.
     host_trims.configure(_config(4 if rule_on else 1))
     monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
@@ -420,10 +432,12 @@ def test_the_runner_applies_the_rule_when_it_is_built(
     monkeypatch.setattr(tpu_runner.TPUModelRunner, "_settle_dp", lambda self: None)
     monkeypatch.setattr(tpu_runner, "_validate_libtpu_version", validate_libtpu_version)
     monkeypatch.setattr(tpu_runner, "_torch_tpu_wrapper", contextlib.nullcontext)
-    config = _config(max_num_seqs)
+    config = _config(max_num_seqs, kv_role)
     config.parallel_config = ParallelConfig()
     config.scheduler_config.async_scheduling = False
-    config.speculative_config = None
+    config.speculative_config = (
+        types.SimpleNamespace(method="mtp", num_speculative_tokens=2) if mtp else None
+    )
     config.compilation_config = types.SimpleNamespace()
     runner = tpu_runner.TPUModelRunner.__new__(tpu_runner.TPUModelRunner)
     with pytest.raises(_Stop):
