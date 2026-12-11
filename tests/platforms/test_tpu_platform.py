@@ -57,6 +57,17 @@ from vllm_torchtpu.platforms.tpu_platform import (
     _validate_routed_experts_config,
     get_tpu_multihost_topology,
 )
+from vllm_torchtpu.tpu_info import get_chip_version
+
+
+@pytest.fixture(autouse=True)
+def _uncached_chip_version():
+    """The layout checks size SEQ_ALONG_LANE pages through the cached
+    get_chip_version. A test that patches get_tpu_type must not leave its
+    chip cached for the next one."""
+    get_chip_version.cache_clear()
+    yield
+    get_chip_version.cache_clear()
 
 
 @pytest.mark.parametrize(

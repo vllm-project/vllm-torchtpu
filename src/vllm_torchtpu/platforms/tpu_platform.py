@@ -841,7 +841,9 @@ def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
     not shrink the largest per-token page.
 
     Without sub-page packing the runner pads every attention layer's page up
-    to the largest, so only the largest page sets the KV cache capacity. At
+    to the largest, so only the largest attention page sets the KV cache
+    capacity. This compares attention pages only: a hybrid model off the
+    unified pool also pads to its Mamba page, which neither layout changes. At
     TP2, Gemma-4-26B's global pages pad on heads, yet they match its sliding
     pages (2048 bytes per token at FP8); SEQ_ALONG_LANE pages would shrink
     the global pages only, so the capacity would not grow.
