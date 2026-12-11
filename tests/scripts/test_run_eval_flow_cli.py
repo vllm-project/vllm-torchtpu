@@ -536,6 +536,59 @@ def test_choose_served_model_raises_for_a_name_the_endpoint_does_not_list(
     assert str(excinfo.value) == message
 
 
+def test_resolve_model_info_and_cli_subcommand(make_gateway, monkeypatch, capsys):
+    gw = make_gateway(
+        "/gw",
+        ["model-a", "model-b"],
+        required_api_key="gw-secret",
+        max_model_len=65536,
+    )
+    assert endpoint_url.resolve_model_info(gw.url, api_key="gw-secret") == (
+        "model-a",
+        65536,
+    )
+    assert endpoint_url.resolve_model_info(
+        gw.url, model="model-b", api_key="gw-secret"
+    ) == ("model-b", 65536)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "gw-secret")
+    assert endpoint_url.main(["model-info", gw.url, "--model", "model-b"]) == 0
+    assert capsys.readouterr().out.strip() == "model-b\t65536"
+
+    assert endpoint_url.main(["model-info", gw.url, "--model", "missing"]) == 3
+    err = capsys.readouterr().err
+    assert "missing" in err and "model-a, model-b" in err
+
+
+@pytest.mark.parametrize(
+    ("raw_cards", "expected_len"),
+    [
+        pytest.param([{"id": "m"}], None, id="absent"),
+        pytest.param([{"id": "m", "max_model_len": 0}], None, id="zero"),
+        pytest.param([{"id": "m", "max_model_len": -1}], None, id="negative"),
+        pytest.param([{"id": "m", "max_model_len": True}], None, id="bool"),
+        pytest.param([{"id": "m", "max_model_len": "4096"}], None, id="string"),
+        pytest.param([{"id": "m", "max_model_len": 32768}], 32768, id="valid_int"),
+    ],
+)
+def test_resolve_model_info_validates_max_model_len(
+    make_gateway, raw_cards, expected_len
+):
+    body = json.dumps({"data": raw_cards}).encode("utf-8")
+    gw = make_gateway("", [], models_reply=(200, body))
+    assert endpoint_url.resolve_model_info(gw.url) == ("m", expected_len)
+
+
+def test_model_info_cli_exits_1_on_empty_or_malformed_models(make_gateway, capsys):
+    empty_gw = make_gateway("", [])
+    assert endpoint_url.main(["model-info", empty_gw.url]) == 1
+    assert "no model ids" in capsys.readouterr().err
+
+    bad_gw = make_gateway("", [], models_reply=(200, b"{not json"))
+    assert endpoint_url.main(["model-info", bad_gw.url]) == 1
+    assert "Could not list the served models" in capsys.readouterr().err
+
+
 # --- Direct run_benchmarks.sh validation tests ---
 
 

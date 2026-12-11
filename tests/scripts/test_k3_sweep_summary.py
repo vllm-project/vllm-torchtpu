@@ -274,3 +274,194 @@ def test_dotted_get_ignores_bools_and_missing():
     assert summary.dotted_get({"a": {"b": True}}, "a.b") is None
     assert summary.dotted_get({"a": 1}, "a.b") is None
     assert summary.dotted_get({}, "a") is None
+
+
+def test_ensure_check_regression_metric_keeps_existing_acc_key():
+    metrics = {
+        "exact_match,flexible-extract": 0.92,
+        "exact_match_stderr,flexible-extract": 0.01,
+    }
+    assert summary.ensure_check_regression_metric(metrics, copy_stderr=True) is True
+    assert "acc,none" not in metrics
+
+
+def test_ensure_check_regression_metric_strict_match_and_stderr_toggle():
+    gsm = {
+        "exact_match,strict-match": 0.91,
+        "exact_match_stderr,strict-match": 0.015,
+    }
+    assert summary.ensure_check_regression_metric(gsm, copy_stderr=True) is True
+    assert gsm["acc,none"] == 0.91
+    assert gsm["acc_stderr,none"] == 0.015
+
+    vendor = {
+        "exact_match,strict-match": 0.965,
+        "exact_match_stderr,strict-match": 0.0,
+    }
+    assert summary.ensure_check_regression_metric(vendor, copy_stderr=False) is True
+    assert vendor["acc,none"] == 0.965
+    assert "acc_stderr,none" not in vendor
+
+
+@pytest.mark.parametrize(
+    ("metrics", "copy_stderr", "expected_acc", "expected_stderr"),
+    [
+        pytest.param(
+            {
+                "exact_match_stderr,custom-filter": 0.02,
+                "exact_match,custom-filter": 0.88,
+            },
+            True,
+            0.88,
+            0.02,
+            id="exact_match_other_filter_with_stderr",
+        ),
+        pytest.param(
+            {"acc,custom-filter": 0.75, "acc_stderr,custom-filter": 0.03},
+            False,
+            0.75,
+            None,
+            id="acc_other_filter_without_stderr",
+        ),
+        pytest.param(
+            {
+                "exact_match,strict-match": 0.8,
+                "exact_match_stderr,strict-match": float("nan"),
+            },
+            True,
+            0.8,
+            None,
+            id="ignores_nan_stderr",
+        ),
+        pytest.param(
+            {
+                "exact_match,strict-match": 0.8,
+                "exact_match_stderr,strict-match": 1.5,
+            },
+            True,
+            0.8,
+            None,
+            id="ignores_out_of_range_stderr",
+        ),
+    ],
+)
+def test_ensure_check_regression_metric_other_filters_and_stderr_guards(
+    metrics, copy_stderr, expected_acc, expected_stderr
+):
+    assert summary.ensure_check_regression_metric(metrics, copy_stderr=copy_stderr)
+    assert metrics["acc,none"] == expected_acc
+    assert metrics.get("acc_stderr,none") == expected_stderr
+
+
+@pytest.mark.parametrize(
+    "bad_metrics",
+    [
+        pytest.param(None, id="not_a_dict"),
+        pytest.param({}, id="empty_dict"),
+        pytest.param({"exact_match,flexible-extract": float("nan")}, id="nan_acc_key"),
+        pytest.param({"exact_match,strict-match": float("nan")}, id="nan_fallback"),
+        pytest.param({"acc,none": float("inf")}, id="pos_inf"),
+        pytest.param({"acc,none": float("-inf")}, id="neg_inf"),
+        pytest.param({"exact_match,strict-match": -0.01}, id="below_zero"),
+        pytest.param({"exact_match,strict-match": 1.01}, id="above_one"),
+        pytest.param({"acc,custom": 95.0}, id="percent_out_of_range"),
+        pytest.param({"acc,none": True}, id="bool_true"),
+        pytest.param({"exact_match,strict-match": False}, id="bool_false"),
+        pytest.param({"exact_match,strict-match": "0.95"}, id="string_score"),
+        pytest.param(
+            {"exact_match_stderr,custom": 0.01, "other_metric,none": 0.9},
+            id="stderr_and_unrelated_only",
+        ),
+    ],
+)
+def test_ensure_check_regression_metric_rejects_invalid_scores(bad_metrics):
+    assert (
+        summary.ensure_check_regression_metric(bad_metrics, copy_stderr=True) is False
+    )
+
+
+def test_normalize_eval_results_picks_newest_and_maps_gsm8k_variant(tmp_path):
+    suite_dir = tmp_path / "gsm8k"
+    old = _write_results(
+        suite_dir,
+        "run1",
+        "results_old.json",
+        {"gsm8k": {"exact_match,flexible-extract": 0.1}},
+    )
+    new = _write_results(
+        suite_dir,
+        "run2",
+        "results_new.json",
+        {
+            "gsm8k_cot": {
+                "exact_match,custom-filter": 0.93,
+                "exact_match_stderr,custom-filter": 0.012,
+            }
+        },
+    )
+    now = time.time()
+    os.utime(old, (now - 100, now - 100))
+    os.utime(new, (now, now))
+
+    out = tmp_path / "gate" / "results_gsm8k.json"
+    rc = summary.main(
+        [
+            "normalize-eval-results",
+            "--suite",
+            "gsm8k",
+            "--suite-dir",
+            str(suite_dir),
+            "--output",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out.read_text())
+    assert payload["results"]["gsm8k"]["acc,none"] == 0.93
+    assert payload["results"]["gsm8k"]["acc_stderr,none"] == 0.012
+
+
+def test_normalize_eval_results_cli_errors_exit_nonzero(tmp_path, capsys):
+    out = tmp_path / "gate" / "results_gsm8k.json"
+    # Missing results file.
+    assert (
+        summary.main(
+            [
+                "normalize-eval-results",
+                "--suite",
+                "gsm8k",
+                "--suite-dir",
+                str(tmp_path / "empty"),
+                "--output",
+                str(out),
+            ]
+        )
+        == 1
+    )
+    assert "No results_*.json found for gsm8k" in capsys.readouterr().err
+    assert not out.exists()
+
+    # Invalid score in JSON.
+    bad_dir = tmp_path / "bad"
+    _write_results(
+        bad_dir,
+        "m",
+        "results_1.json",
+        {"gsm8k": {"exact_match,strict-match": 1.5}},
+    )
+    assert (
+        summary.main(
+            [
+                "normalize-eval-results",
+                "--suite",
+                "gsm8k",
+                "--suite-dir",
+                str(bad_dir),
+                "--output",
+                str(out),
+            ]
+        )
+        == 1
+    )
+    assert "does not contain a valid accuracy metric" in capsys.readouterr().err
+    assert not out.exists()
