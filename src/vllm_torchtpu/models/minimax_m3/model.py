@@ -885,6 +885,9 @@ class MiniMaxM3Model(nn.Module):
 class MiniMaxM3SparseForCausalLM(nn.Module):
     """Text-only MiniMax M3; also serves the vision-language architecture."""
 
+    # Few-row logits calls (spec-decode verify, the DSpark draft that shares
+    # this head) stream the vocab shard (layers/adapter/lm_head_stream.py).
+    stream_lm_head = True
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],

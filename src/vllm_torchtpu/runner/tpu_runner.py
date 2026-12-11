@@ -6634,6 +6634,11 @@ class TPUModelRunner(GPUModelRunner):
                 self._lm_head_dump = lm_head_e4m3.HeadDump.maybe_create(
                     self.model.lm_head, envs.TPU_LM_HEAD_E4M3_DUMP
                 )
+        # After the drafter (shares the head) and the e4m3 head (replaces it).
+        if envs.TPU_LM_HEAD_STREAM and self._pp_is_last:
+            from vllm_torchtpu.layers.adapter import lm_head_stream
+
+            lm_head_stream.arm(self.model)
 
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:

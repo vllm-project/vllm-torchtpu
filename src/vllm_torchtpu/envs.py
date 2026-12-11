@@ -362,6 +362,7 @@ if TYPE_CHECKING:
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
+    TPU_LM_HEAD_STREAM: bool = True
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -2614,6 +2615,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for this many decode steps, the LM head inputs under
     # $CDK_OUTPUT_DIR/lm_head_dump. 0 = off.
     "TPU_LM_HEAD_E4M3_DUMP": env_nonnegative_int("TPU_LM_HEAD_E4M3_DUMP", 0),
+    # bf16 LM head calls of models that opt in (`stream_lm_head`, MiniMax-M3)
+    # run as one Pallas pass over the vocab shard (`layers.adapter.
+    # lm_head_stream`) when a weight tile fits VMEM beside the call's rows
+    # (decode verify and DSpark draft logits): logits rounded once from an f32
+    # sum instead of XLA's matmul. 0 = the XLA matmul everywhere.
+    "TPU_LM_HEAD_STREAM": env_bool("TPU_LM_HEAD_STREAM", default=True),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).

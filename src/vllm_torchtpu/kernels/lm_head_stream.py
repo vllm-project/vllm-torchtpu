@@ -1,0 +1,98 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""bf16 LM head for few rows: stream the ``[vocab, hidden]`` weight once.
+
+A decode logits call (spec-decode verify rows, DSpark draft rows) is a pass
+over the rank's whole vocab shard with a handful of activation rows. The
+weight goes through VMEM in ``BLOCK_V``-row tiles, each contracted
+transposed against every row at once (bf16 x bf16 on the MXU, f32
+accumulation, rounded to the output dtype once), so the weight is read from
+HBM exactly once per call.
+"""
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+# Vocab rows per weight tile, largest first: each divides the DSpark Markov
+# kernel's padded shard width (7 x 3584). The largest whose buffers fit the
+# VMEM budget is used; at a 6144 hidden size that is 1792 rows (2 x 22 MB of
+# weight tiles) up to ~300 rows. Smaller tiles do not beat XLA's matmul
+# (512 rows: 115 -> 118 us at 16 x 6144 @ 25008 x 6144, tpu7x).
+BLOCKS_V = (1792, 896)
+# The most rows a call streams: the largest row count measured to win
+# (448 rows: 178 -> 137 us at a 6144 hidden size, tpu7x); past it the matmul
+# turns MXU-bound and XLA's tiling is the better one.
+MAX_ROWS = 512
+# VMEM left to the compiler beside a call's buffers.
+VMEM_HEADROOM = 8 << 20
+
+
+def _vmem_bytes(rows: int, hidden: int, bv: int, out_rows: int) -> int:
+    return (
+        2 * rows * hidden * 2  # activation rows (bf16)
+        + 2 * bv * hidden * 2  # weight tiles (bf16)
+        + 2 * out_rows * bv * 2  # output tiles (bf16)
+        + rows * bv * 4  # f32 product
+    )
+
+
+def vmem_budget() -> int:
+    """This TPU's VMEM capacity less `VMEM_HEADROOM`."""
+    return pltpu.get_tpu_info().vmem_capacity_bytes - VMEM_HEADROOM
+
+
+def block_v(rows: int, hidden: int, budget: int, out_rows: int | None = None):
+    """The largest `BLOCKS_V` tile whose buffers fit ``budget`` bytes, or None
+    when none does (the call cannot stream)."""
+    for bv in BLOCKS_V:
+        if _vmem_bytes(rows, hidden, bv, out_rows or rows) <= budget:
+            return bv
+    return None
+
+
+def _dot(x, w):
+    return jax.lax.dot_general(
+        x, w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    )
+
+
+def _logits_kernel(x_ref, w_ref, o_ref):
+    o_ref[...] = _dot(x_ref[...], w_ref[...]).astype(o_ref.dtype)
+
+
+def lm_head_logits(x: jax.Array, w: jax.Array, bv: int, interpret=False) -> jax.Array:
+    """``x [rows, hidden] @ w[vocab, hidden].T`` -> ``[rows, vocab]`` in x's
+    dtype, the weight in ``bv``-row tiles (`block_v`)."""
+    rows, hidden = x.shape
+    vocab = w.shape[0]
+    bv = min(bv, vocab)
+    return pl.pallas_call(
+        _logits_kernel,
+        grid=(pl.cdiv(vocab, bv),),
+        in_specs=[
+            pl.BlockSpec((rows, hidden), lambda j: (0, 0)),
+            pl.BlockSpec((bv, hidden), lambda j: (j, 0)),
+        ],
+        out_specs=pl.BlockSpec((rows, bv), lambda j: (0, j)),
+        out_shape=jax.ShapeDtypeStruct((rows, vocab), x.dtype),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_vmem_bytes(rows, hidden, bv, rows) + VMEM_HEADROOM,
+        ),
+        name="lm_head_stream",
+        interpret=interpret,
+    )(x, w)
+
