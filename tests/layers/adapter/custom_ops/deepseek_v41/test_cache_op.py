@@ -74,7 +74,7 @@ def _dequantize_packed_nope(nope_words: np.ndarray) -> np.ndarray:
 
 
 def test_should_export_dsv41_cache_ops_with_single_bank_signatures() -> None:
-    expected_exports = [
+    expected_callable_exports = [
         "dsv41_gather_cache_rows",
         "dsv41_gather_sparse_fp8_kv",
         "dsv41_gather_swa_windows",
@@ -86,9 +86,10 @@ def test_should_export_dsv41_cache_ops_with_single_bank_signatures() -> None:
         "dsv41_write_sub_rows_in_place",
         "get_mhc_post_op",
     ]
-    assert dsv41_ops.__all__ == expected_exports
-    for name in expected_exports:
+    assert set(dsv41_ops.__all__) == set(expected_callable_exports) | {"csa2_adapter"}
+    for name in expected_callable_exports:
         assert callable(getattr(dsv41_ops, name))
+    assert inspect.ismodule(dsv41_ops.csa2_adapter)
 
     write_sig = inspect.signature(dsv41_write_sub_rows_in_place)
     assert list(write_sig.parameters) == [

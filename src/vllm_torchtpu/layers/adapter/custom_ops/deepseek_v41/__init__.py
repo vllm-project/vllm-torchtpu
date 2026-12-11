@@ -13,6 +13,7 @@
 # limitations under the License.
 """DeepSeek-V4.1 cache, indexer, attention, and mHC custom-op bridges."""
 
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import csa2_adapter
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.attention_op import (
     dsv41_gather_sparse_fp8_kv,
     dsv41_sparse_mla_swa_attention,
@@ -35,6 +36,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.swa_window_op import (
 )
 
 __all__ = [
+    "csa2_adapter",
     "dsv41_gather_cache_rows",
     "dsv41_gather_sparse_fp8_kv",
     "dsv41_gather_swa_windows",
