@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental launch profiles: a name, the variant it serves and its overrides.
+"""Experimental launch profiles: each maps a slot of `variants.VARIANTS` to a variant.
 
 Nothing in the serving path reads these yet.
 """
 
+DEFAULT_PROFILE = "baseline"
+
 PROFILES = {
-    "baseline": {"variant": "default", "overrides": {}},
+    "baseline": {"model": "default"},
 }

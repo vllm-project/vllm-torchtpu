@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental variants: not served by default, not in the plan snapshots."""
+"""Experimental variants by slot: not served by default, not in the plan snapshots."""
 
-EXPERIMENTAL_VARIANTS = {}
+VARIANTS = {
+    "model": {
+        "default": {"description": "the checkpoint as published (bf16), text only"},
+    },
+}

@@ -45,7 +45,8 @@ Measured on one tpu7x 2x2x1 host at `tp8` with the serve command above
   float32 run (cosine distance at most 0.041 against a 0.105 bound); greedy
   next tokens agree on 237 of 240 positions, the 3 others being near ties.
 - **Accuracy** (lm-eval, greedy), each against the same requests replayed
-  through the float32 JAX implementation:
+  through the float32 JAX implementation (a standalone script written for
+  this validation, not part of this repository; it shares no code with vLLM):
 
   | task | protocol | served | float32 reference |
   | :--- | :--- | ---: | ---: |
