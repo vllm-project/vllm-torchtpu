@@ -46,7 +46,7 @@ def test_dense_decode_out_matches_reference(num_decode, mixed_q_len, monkeypatch
     num_seqs = num_decode + (1 if mixed_q_len else 0)
     q_lens = [1] * num_decode + ([mixed_q_len] if mixed_q_len else [])
     kv_lens = np.zeros(max_num_seqs, np.int32)
-    kv_lens[:num_seqs] = [900 + 13 * i for i in range(num_decode)] + (
+    kv_lens[:num_seqs] = [900 + 7 * i for i in range(num_decode)] + (
         [300 + mixed_q_len] if mixed_q_len else []
     )
     cu_q_lens = np.zeros(max_num_seqs + 1, np.int32)
