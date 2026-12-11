@@ -455,9 +455,8 @@ def monolithic(monkeypatch):
     monkeypatch.setattr(
         mod,
         "moe_prefill_one_core",
-        lambda qm, layer, x, w, i: (
-            calls.append(("one_core", (qm, layer, x, w, i))) or "one_core"
-        ),
+        lambda qm, layer, x, w, i: calls.append(("one_core", (qm, layer, x, w, i)))
+        or "one_core",
     )
 
     def run(armed: bool):
