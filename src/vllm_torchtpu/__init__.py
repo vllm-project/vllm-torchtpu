@@ -679,10 +679,14 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
     from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+    from vllm_torchtpu.platforms.pp_validation import (
+        patch_engine_core_for_pp_mtp_prefill_kv,
+    )
 
     patch_executor_for_pp_wave(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
     patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
+    patch_engine_core_for_pp_mtp_prefill_kv(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
 
@@ -851,6 +855,47 @@ def _patch_vllm_offloading_config_build() -> None:
         connector_module.build_offloading_config = build_offloading_config_tpu
 
     logger.info("Applied TPU patch: CP-aware OffloadingConfig build.")
+
+
+def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
+    """Record every worker's KV bytes per block where the per-worker configs
+    pass by.
+
+    The engine core turns the per-worker KV cache configs into the scheduler's
+    config and keeps only that one; each worker is handed the whole list and
+    keeps its own entry. The Raiden offloading spec sizes the host capacity
+    from the bytes behind one block on all ranks, which under pipeline
+    parallelism differ between stages, so both places record the sum first.
+    """
+    from vllm.v1.engine import core as engine_core_module
+    from vllm.v1.worker.worker_base import WorkerWrapperBase
+
+    from vllm_torchtpu.offload.raiden_store import record_all_ranks_kv_bytes_per_block
+
+    marker = "_tpu_all_ranks_kv_bytes_patch"
+    original_generate = engine_core_module.generate_scheduler_kv_cache_config
+    if not original_generate.__dict__.get(marker, False):
+
+        def generate_scheduler_kv_cache_config_tpu(kv_cache_configs):
+            record_all_ranks_kv_bytes_per_block(kv_cache_configs)
+            return original_generate(kv_cache_configs)
+
+        generate_scheduler_kv_cache_config_tpu.__dict__[marker] = True
+        engine_core_module.generate_scheduler_kv_cache_config = (
+            generate_scheduler_kv_cache_config_tpu
+        )
+
+    original_initialize = WorkerWrapperBase.initialize_from_config
+    if not original_initialize.__dict__.get(marker, False):
+
+        def initialize_from_config_tpu(self, kv_cache_configs):
+            record_all_ranks_kv_bytes_per_block(kv_cache_configs)
+            return original_initialize(self, kv_cache_configs)
+
+        initialize_from_config_tpu.__dict__[marker] = True
+        WorkerWrapperBase.initialize_from_config = initialize_from_config_tpu
+
+    logger.info("Applied TPU patch: all-ranks KV bytes per block for offloading.")
 
 
 def _patch_vllm_kimi_kda_layer_counts() -> None:
