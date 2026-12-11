@@ -22,7 +22,7 @@ the real children). No TPU or network access is required.
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config.kv_transfer import KVTransferConfig
@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
 from vllm_torchtpu.distributed.kv_transfer import tpu_multi_connector
 from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import TPUMultiConnector
 
@@ -240,10 +241,40 @@ class TestTPUMultiConnectorSchedulerHooks:
     the pipeline chunk scheduler's prefix-aware admission calls."""
 
     @staticmethod
-    def _multi(*children):
+    def _multi(*children, producer_divergent_hits=True):
         connector = object.__new__(TPUMultiConnector)
         connector._connectors = list(children)
+        connector._producer_divergent_hits = producer_divergent_hits
         return connector
+
+    def test_divergent_hits_claimed_when_any_child_supports_them(self):
+        producer = SimpleNamespace(supports_divergent_local_hybrid_hits=False)
+        offload = SimpleNamespace(supports_divergent_local_hybrid_hits=True)
+
+        assert self._multi(producer, offload).supports_divergent_local_hybrid_hits
+        assert not self._multi(producer).supports_divergent_local_hybrid_hits
+
+    def test_divergent_hit_resolved_by_first_child_with_an_answer(self):
+        disagg = SimpleNamespace()
+        declines = SimpleNamespace(resolve_divergent_local_hit_tokens=lambda *a: None)
+        offload = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=MagicMock(return_value=256)
+        )
+        later = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=MagicMock(return_value=128)
+        )
+
+        multi = self._multi(disagg, declines, offload, later)
+        assert multi.resolve_divergent_local_hit_tokens("req", 512, 128, 128) == 256
+        offload.resolve_divergent_local_hit_tokens.assert_called_once_with(
+            "req", 512, 128, 128
+        )
+        # The first answer is taken: a later child is not asked.
+        later.resolve_divergent_local_hit_tokens.assert_not_called()
+        assert (
+            self._multi(disagg).resolve_divergent_local_hit_tokens("req", 512, 128, 128)
+            is None
+        )
 
     def test_transfer_polls_merge_into_one_output_shaped_like_the_echo(self):
         first_meta, third_meta = object(), object()
@@ -302,3 +333,134 @@ class TestTPUMultiConnectorSchedulerHooks:
         multi = self._multi(child(None), child(meta))
         multi.update_connector_output(multi.poll_and_complete_transfers(False))
         assert seen == [(None, {"r1"}), (meta, {"r1"})]
+
+
+class TestProducerDivergentHitsOption:
+    """producer_divergent_hits is opt-in: unset, upstream's every-child rule
+    decides, which on a producer is False (the transfer child never loads)."""
+
+    @staticmethod
+    def _config(kv_role, option, pp=8, scheduler_cls=SCHEDULER_CLS, section=None):
+        """By default the engine of a prefill leg that sets the option: a
+        pipeline whose platform installed the pipeline chunk scheduler, with
+        ``tpu_pp_scheduler.prefix_aware``."""
+        cfg = _make_vllm_config(kv_role, children=("_IncapableChild", "_CapableChild"))
+        if option is not None:
+            cfg.kv_transfer_config.kv_connector_extra_config[
+                "producer_divergent_hits"
+            ] = option
+        cfg.parallel_config = SimpleNamespace(pipeline_parallel_size=pp)
+        cfg.scheduler_config.scheduler_cls = scheduler_cls
+        cfg.additional_config = {
+            "tpu_pp_scheduler": {"prefix_aware": True} if section is None else section
+        }
+        return cfg
+
+    @pytest.mark.parametrize(
+        ("kv_role", "option", "expected"),
+        [
+            ("kv_producer", None, False),
+            ("kv_producer", False, False),
+            ("kv_producer", True, True),
+            # kv_both is a producer too (is_kv_producer).
+            ("kv_both", True, True),
+            # A consumer keeps upstream's rule: every child must agree.
+            ("kv_consumer", False, False),
+            ("kv_consumer", None, False),
+        ],
+    )
+    def test_capability(self, kv_role, option, expected):
+        connector = TPUMultiConnector(
+            self._config(kv_role, option), KVConnectorRole.SCHEDULER, MagicMock()
+        )
+        assert connector.supports_divergent_local_hybrid_hits is expected
+
+    def test_the_option_is_refused_on_a_consumer(self):
+        """On a consumer the option would do nothing (Knob hygiene: an
+        explicit value that cannot work raises), refused before upstream's
+        __init__ builds the children."""
+        with (
+            patch.object(
+                MultiConnector, "__init__", side_effect=AssertionError("built")
+            ),
+            pytest.raises(
+                ValueError,
+                match=r"\['producer_divergent_hits'\] applies to a KV producer, "
+                "not to kv_role 'kv_consumer'",
+            ),
+        ):
+            TPUMultiConnector(
+                self._config("kv_consumer", True),
+                KVConnectorRole.SCHEDULER,
+                MagicMock(),
+            )
+
+    @pytest.mark.parametrize(
+        ("engine", "runs"),
+        [
+            # One pipeline stage: the platform installs no pipeline scheduler.
+            ({"pp": 1, "scheduler_cls": None}, "does not run the pipeline"),
+            # Another scheduler class on a pipeline.
+            (
+                {
+                    "scheduler_cls": (
+                        "vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler"
+                    )
+                },
+                "does not run the pipeline",
+            ),
+            # The pipeline chunk scheduler without the prefix-aware admission.
+            ({"section": {}}, "without prefix_aware"),
+            ({"section": {"prefix_aware": False}}, "without prefix_aware"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER]
+    )
+    def test_the_option_is_refused_without_the_resolving_scheduler(
+        self, engine, runs, role
+    ):
+        """Only the pipeline chunk scheduler's prefix-aware admission asks the
+        offloading child how much of a divergent hit to keep. Elsewhere vLLM
+        starts the host-tier lookup at the full-attention hit the option
+        reports, and a miss there recomputes blocks the host tier holds, so
+        the option is refused before upstream's __init__ builds the
+        children."""
+        with (
+            patch.object(
+                MultiConnector, "__init__", side_effect=AssertionError("built")
+            ),
+            pytest.raises(
+                ValueError,
+                match=r"\['producer_divergent_hits'\] needs the pipeline chunk "
+                r"scheduler with additional_config\.tpu_pp_scheduler\."
+                rf"prefix_aware.*this engine .*{runs}",
+            ),
+        ):
+            TPUMultiConnector(
+                self._config("kv_producer", True, **engine), role, MagicMock()
+            )
+
+    @pytest.mark.parametrize("option", [None, False])
+    def test_without_the_option_any_scheduler_is_accepted(self, option):
+        connector = TPUMultiConnector(
+            self._config("kv_producer", option, pp=1, scheduler_cls=None, section={}),
+            KVConnectorRole.SCHEDULER,
+            MagicMock(),
+        )
+        assert not connector.supports_divergent_local_hybrid_hits
+
+    @pytest.mark.parametrize("value", ["true", 1, "1"])
+    def test_option_must_be_a_json_boolean(self, value):
+        # Refused before upstream's __init__ builds the children.
+        with (
+            patch.object(
+                MultiConnector, "__init__", side_effect=AssertionError("built")
+            ),
+            pytest.raises(ValueError, match="producer_divergent_hits"),
+        ):
+            TPUMultiConnector(
+                self._config("kv_producer", value),
+                KVConnectorRole.SCHEDULER,
+                MagicMock(),
+            )

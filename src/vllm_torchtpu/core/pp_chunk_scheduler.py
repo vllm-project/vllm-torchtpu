@@ -67,11 +67,13 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
     _TIER_PREEMPTED,
     PrefixAwareAdmission,
     _is_decoding,
+    emits_reused_block_events,
     memo_local_prefix_cache_hit,
     trim_resend_token_ids,
 )
 from vllm_torchtpu.core.scheduler_utils import kv_roles, run_decoders_first
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    DivergentHitResolver,
     TransferPoller,
 )
 from vllm_torchtpu.logger import init_logger
@@ -227,10 +229,19 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
             options.prefix_aware
             and scheduler_options.get(self.vllm_config).promote_warmest
         )
-        # The connector's async-load poll, which the prefix-aware admission
-        # uses.
+        # The connector's async-load poll and divergent-hit decision, which
+        # the prefix-aware admission uses.
         self._transfer_poller: TransferPoller | None = (
             self.connector if isinstance(self.connector, TransferPoller) else None
+        )
+        # A decode leg (kv_consumer) keeps vLLM's handling of a diverged hit:
+        # its transfer connector loads the suffix (Stage-3), which the
+        # resolver, a host-tier decision, knows nothing of.
+        self._hit_resolver: DivergentHitResolver | None = (
+            self.connector
+            if not self._is_kv_consumer
+            and isinstance(self.connector, DivergentHitResolver)
+            else None
         )
         self._retention: HybridStateRetention | None = None
         # The platform's check refuses the option off a KV producer.
@@ -546,13 +557,56 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
     def _get_local_prefix_cache_hit(
         self, request: Any, max_cache_hit_length: int | None = None
     ) -> tuple["KVCacheBlocks", int, int, bool]:
-        """With prefix_aware, the admission lookup is answered from a
-        still-exact memo when it can be (as in PrefixAwareScheduler)."""
-        if self._prefix_aware:
-            hit = memo_local_prefix_cache_hit(self, request, max_cache_hit_length)
-            if hit is not None:
-                return hit
-        return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        if not self._prefix_aware:
+            return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        hit = memo_local_prefix_cache_hit(self, request, max_cache_hit_length)
+        if hit is not None:
+            request._tpu_local_hit_tokens = hit[1]
+            return hit
+        blocks, num_local, shared_prefix_boundary, hit_diverged = (
+            super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        )
+        kvm = self.kv_cache_manager
+        if (
+            hit_diverged
+            and self._hit_resolver is not None
+            # vLLM looks the reconciled hit up only when nothing loads. A
+            # request whose events get_computed_blocks emits keeps vLLM's
+            # handling, so its events are emitted as vLLM emits them.
+            and not emits_reused_block_events(kvm, request)
+        ):
+            reconciled_blocks, num_reconciled, reconciled_boundary = (
+                kvm.get_computed_blocks(request, max_cache_hit_length)
+            )
+            block_size = self._get_block_size()
+            # The resolver's host-tier probes read the recorded local hit as
+            # their partial-tail floor: record the reconciled hit first, so a
+            # hit recorded on an earlier step cannot hide a tail above it.
+            request._tpu_local_hit_tokens = num_reconciled
+            target_local = self._hit_resolver.resolve_divergent_local_hit_tokens(
+                request, num_local, num_reconciled, block_size
+            )
+            if target_local is None:
+                request._tpu_local_hit_tokens = num_reconciled
+                return (
+                    reconciled_blocks,
+                    num_reconciled,
+                    reconciled_boundary,
+                    False,
+                )
+            if target_local <= 0:
+                request._tpu_local_hit_tokens = 0
+                return (
+                    kvm.empty_kv_cache_blocks,
+                    0,
+                    reconciled_boundary,
+                    False,
+                )
+            if target_local < num_local:
+                blocks = kvm.truncate_computed_blocks(blocks, target_local)
+                num_local = target_local
+        request._tpu_local_hit_tokens = num_local
+        return blocks, num_local, shared_prefix_boundary, hit_diverged
 
     def install_chunk_limits(
         self, granularity: int, schedule: tuple[int, int, int] | None

@@ -1857,6 +1857,7 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
             # compare the function with itself.
             for name in (
                 "get_num_new_matched_tokens",
+                "_lookup_partial_tail",
                 "update_state_after_alloc",
                 "_build_store_jobs",
             ):
@@ -1943,8 +1944,8 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         sched._touch.assert_called_once_with(req_status)
 
     def _local_hit_tail_sched(self, transfer_jobs):
-        """A request the scheduler asks about at 4 tokens, whose partial tail
-        at 6 tokens the touch could refresh."""
+        """A request whose local HBM hit (6 tokens) ends on a partial-tail
+        boundary past the 4 tokens the scheduler asks about."""
         sched = self._sched()
         sched.config = SimpleNamespace(
             kv_group_configs=(SimpleNamespace(tokens_per_chunk=4, group_idx=0),),
@@ -1955,7 +1956,9 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         sched._eagle_proof_margins = {}
         sched.manager = MagicMock()
         sched._make_boundary_key = MagicMock(return_value="tail6")
-        req = SimpleNamespace(request_id="r1", block_hashes=["h0", "h1", "h2"])
+        req = SimpleNamespace(
+            request_id="r1", _tpu_local_hit_tokens=6, block_hashes=["h0", "h1", "h2"]
+        )
         req_status = SimpleNamespace(
             transfer_jobs=set(transfer_jobs),
             num_locally_computed_tokens=4,
@@ -1979,6 +1982,31 @@ class TestSchedulerUpstreamContract(unittest.TestCase):
         sched._touch.assert_not_called()
         # Not even the local hit's partial tail: no lookup ran.
         sched.manager.touch.assert_not_called()
+        self.assertEqual(req_status.num_locally_computed_tokens, 4)
+
+    def test_matched_tokens_without_a_host_tier_hit_touch_the_local_hit_tail(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        sched, req, req_status = self._local_hit_tail_sched(transfer_jobs=())
+        # The real touch, over one FullAttention group with nothing offloaded.
+        del sched._touch
+        sched.config.kv_group_configs[0].sliding_window_size_in_chunks = None
+        req_status.group_states = (SimpleNamespace(offload_keys=[], num_hit_chunks=0),)
+        req_status.partial_tail_boundary = None
+        req_status.req = req
+        req.shared_prefix_boundary = 0
+        with patch.object(
+            OffloadingConnectorScheduler,
+            "get_num_new_matched_tokens",
+            return_value=(0, False),
+        ):
+            self.assertEqual(sched.get_num_new_matched_tokens(req, 4), (0, False))
+        # The local hit's partial tail is refreshed once, by the touch.
+        sched.manager.touch.assert_called_once_with(("tail6",), "ctx")
+        sched._make_boundary_key.assert_called_once_with(req, 0, 6, "ctx")
+        # The lookup's state stays at the tokens it was asked about.
         self.assertEqual(req_status.num_locally_computed_tokens, 4)
 
     def test_store_jobs_refresh_each_offloading_request_once(self):
@@ -2260,6 +2288,37 @@ class TestHostTierRecency(unittest.TestCase):
                 [("tail", 0, 6), ("tail", 1, 6)],
             ],
         )
+
+    def test_touch_refreshes_the_local_hit_tail_above_the_computed_tokens(self):
+        """A local hit the pipeline chunk scheduler recorded past the
+        computed tokens (6 over 4) ends on the partial tail HBM holds, which
+        the touch refreshes; at or below the computed tokens it adds none."""
+        sched = self._sched()
+
+        def touched(local_hit):
+            req_status = SimpleNamespace(
+                num_locally_computed_tokens=4,
+                req=SimpleNamespace(
+                    block_hashes=[0] * 8,
+                    shared_prefix_boundary=0,
+                    _tpu_local_hit_tokens=local_hit,
+                ),
+                req_context="ctx",
+                partial_tail_boundary=None,
+                group_states=(
+                    SimpleNamespace(offload_keys=["fa0"], num_hit_chunks=0),
+                    SimpleNamespace(offload_keys=["s0"], num_hit_chunks=1),
+                ),
+            )
+            sched.manager.touch.reset_mock()
+            sched._touch(req_status)
+            return [list(c.args[0]) for c in sched.manager.touch.call_args_list]
+
+        self.assertEqual(
+            touched(6), [["fa0"], ["s0"], [("tail", 0, 6), ("tail", 1, 6)]]
+        )
+        self.assertEqual(touched(4), [["fa0"], ["s0"]])
+        self.assertEqual(touched(2), [["fa0"], ["s0"]])
 
     def test_touch_refreshes_the_fork_chunks_state_outside_the_window(self):
         """A request that shares a prefix with another conversation forks at
@@ -5510,6 +5569,119 @@ class TestDenseDpIndex(unittest.TestCase):
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
 
 
+class TestResolveDivergentLocalHit(unittest.TestCase):
+    """resolve_divergent_local_hit_tokens: the block-aligned full-attention
+    prefix a producer keeps in HBM when its local hybrid hit diverged, found
+    through the real _quiet_lookup over a recorded _lookup. The answers per
+    host-tier layout run upstream's lookup on the real scheduler
+    (TestMatchedTokensOnTheRealScheduler)."""
+
+    BS = 4
+
+    def _sched(self, hits, transfer_jobs=()):
+        """``hits`` maps the lookup's start (num_locally_computed_tokens) to
+        the host-tier tokens _lookup answers past it (None while pending)."""
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched._events_tracker = MagicMock()
+        # vLLM's default manager lock, which RaidenOffloadingManager keeps.
+        sched.manager = SimpleNamespace(lock=contextlib.nullcontext())
+        req_status = SimpleNamespace(
+            transfer_jobs=set(transfer_jobs),
+            update_offload_keys=MagicMock(),
+            num_locally_computed_tokens=0,
+            partial_tail_boundary=None,
+        )
+        sched._req_status = {"r": req_status}
+        starts: list[int] = []
+
+        def lookup(status, max_num_new_tokens=None):
+            # A real lookup records its hits; the probe leaves that to it.
+            sched._events_tracker.record_lookup(status)
+            start = status.num_locally_computed_tokens
+            starts.append(start)
+            hit = hits.get(start, 0)
+            # A hit that ends inside a block is a partial tail.
+            if hit and (start + hit) % self.BS:
+                status.partial_tail_boundary = start + hit
+            return hit
+
+        sched._lookup = lookup
+        return sched, starts
+
+    def _resolve(self, sched, num_local, num_reconciled, skip=False):
+        request = SimpleNamespace(request_id="r", skip_reading_prefix_cache=skip)
+        return sched.resolve_divergent_local_hit_tokens(
+            request, num_local, num_reconciled, self.BS
+        )
+
+    def test_the_probes_hold_the_manager_outside_the_step_region(self):
+        lock = _RecordingLock()
+        sched, _ = self._sched({8: 4})
+        sched.manager = SimpleNamespace(lock=lock)
+        self.assertEqual(self._resolve(sched, 10, 4), 8)
+        self.assertEqual(lock.entries, 1)
+        self.assertFalse(lock.held)
+        # Inside schedule()'s region, which already holds the manager, the
+        # probes run without entering the lock again.
+        sched._step_region = object()
+        self.assertEqual(self._resolve(sched, 10, 4), 8)
+        self.assertEqual(lock.entries, 1)
+
+    def test_a_rejected_probe_leaves_the_lookup_state_as_it_was(self):
+        """The probe a block back finds a partial tail at 6 that ends at the
+        reconciled hit, so the hit is not kept. The probes leave neither their
+        start nor that partial tail on the request: a later touch would
+        otherwise keep refreshing the tail the resolution rejected."""
+        sched, seen = self._sched({4: 2})
+        status = sched._req_status["r"]
+        status.num_locally_computed_tokens = 6
+        self.assertIsNone(self._resolve(sched, 8, 6))
+        self.assertEqual(seen, [8, 4])
+        self.assertEqual(status.num_locally_computed_tokens, 6)
+        self.assertIsNone(status.partial_tail_boundary)
+
+    def test_resolve_through_the_connector_facade(self):
+        """The pipeline chunk scheduler and the multi-connector hold the
+        TPURaidenOffloadingConnector facade: it is a DivergentHitResolver,
+        hands the request and the three counts to its scheduler side in
+        order, returns that side's answer, and answers None on a worker (no
+        scheduler side)."""
+        from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+            DivergentHitResolver,
+        )
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+        )
+
+        connector = object.__new__(TPURaidenOffloadingConnector)
+        self.assertIsInstance(connector, DivergentHitResolver)
+        resolve = MagicMock(return_value=256)
+        connector.connector_scheduler = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=resolve
+        )
+        request = object()
+        self.assertEqual(
+            connector.resolve_divergent_local_hit_tokens(request, 512, 128, 64), 256
+        )
+        resolve.assert_called_once_with(request, 512, 128, 64)
+        connector.connector_scheduler = None
+        self.assertIsNone(
+            connector.resolve_divergent_local_hit_tokens(request, 512, 128, 64)
+        )
+
+    def test_a_request_with_a_transfer_in_flight_keeps_its_aligned_hit(self):
+        sched, seen = self._sched({8: 4}, transfer_jobs=[3])
+        self.assertEqual(self._resolve(sched, 10, 4), 8)
+        self.assertEqual(seen, [])
+
+    def test_a_request_that_skips_the_prefix_cache_resolves_nothing(self):
+        sched, seen = self._sched({8: 4})
+        self.assertIsNone(self._resolve(sched, 10, 4, skip=True))
+        self.assertEqual(seen, [])
+
+
 class TestQuietLookup(unittest.TestCase):
     """_quiet_lookup runs the lookup from a given base and puts back the
     lookup state it moved, also when the lookup raises. It leaves the events
@@ -5571,17 +5743,18 @@ class TestQuietLookup(unittest.TestCase):
 
 class TestPartialTailLookup(unittest.TestCase):
     """_lookup under host_tier_recency is upstream's: partial-tail boundaries
-    are probed from the top down, and a pending boundary makes a lookup with
-    no complete hit wait."""
+    are probed from the top down, a pending boundary makes a lookup with no
+    complete hit wait, and the override of _lookup_partial_tail skips the
+    boundaries at or below the local HBM hit."""
 
-    def _sched(self, results, complete_hit=0, local_hit=0, margins=None):
+    def _sched(self, results, complete_hit=0, local_hit=0, margins=None, recency=True):
         """``results`` maps a boundary to the store's answer per group, or,
         with EAGLE proof ``margins`` per group, a (group, key position) key to
         the store's answer."""
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
         sched = object.__new__(TPURaidenOffloadingScheduler)
-        sched._host_tier_recency = True
+        sched._host_tier_recency = recency
         sched.config = SimpleNamespace(
             supports_partial_tail=True,
             tokens_per_hash=2,
@@ -5664,6 +5837,37 @@ class TestPartialTailLookup(unittest.TestCase):
         self.assertEqual(sched._lookup(status), 4)
         self.assertEqual(probed, [(0, 6), (1, 6), (0, 4), (1, 4)])
 
+    def test_boundaries_at_or_below_the_local_hit_are_not_probed(self):
+        hit = (LookupResult.HIT, LookupResult.HIT)
+        # HBM already holds 4 tokens: only boundary 6 can load anything.
+        sched, status, probed = self._sched({4: hit}, local_hit=4)
+        self.assertEqual(sched._lookup(status), 0)
+        self.assertIsNone(status.partial_tail_boundary)
+        self.assertEqual(probed, [(0, 6)])
+        # Without host_tier_recency there is no floor: boundary 4 is probed.
+        sched, status, probed = self._sched({4: hit}, local_hit=4, recency=False)
+        self.assertEqual(sched._lookup(status), 4)
+        self.assertEqual(status.partial_tail_boundary, 4)
+        self.assertIn((0, 4), probed)
+
+    def test_the_local_hit_floor_counts_from_the_locally_computed_tokens(self):
+        """The block the floor applies in starts at the locally computed
+        tokens: from 8 computed tokens with a local hit of 12, boundary 12
+        (and 10) lie in that block at or below the hit and are not probed,
+        and 14 is."""
+        sched, status, probed = self._sched({}, local_hit=12)
+        status.num_locally_computed_tokens = 8
+        self.assertEqual(sched._lookup(status), 0)
+        self.assertEqual(probed, [(0, 14)])
+
+    def test_the_local_hit_floor_applies_only_in_the_local_hits_block(self):
+        hit = (LookupResult.HIT, LookupResult.HIT)
+        # Past a complete hit, a boundary at or below a recorded local hit
+        # lies beyond the block HBM holds, so it is probed and loads.
+        sched, status, probed = self._sched({12: hit}, complete_hit=8, local_hit=12)
+        self.assertEqual(sched._lookup(status), 12)
+        self.assertEqual(status.partial_tail_boundary, 12)
+
     def test_a_pending_boundary_without_a_complete_hit_waits(self):
         for pending in (LookupResult.HIT_PENDING, LookupResult.RETRY):
             with self.subTest(pending.name):
@@ -5724,7 +5928,12 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
         init_none_hash(sha256)
         self.store = FakeKVCacheStore()
 
-    def _scheduler(self, **options):
+    def _scheduler(self, *, eagle_margin=None, **options):
+        """The scheduler with connector ``options``. ``eagle_margin`` (one
+        hash or one block) turns on EAGLE/MTP: vLLM marks the KV cache group
+        that holds the draft's attention layer, as an MTP layer shares the
+        target's attention group, and the margin follows the hit alignment
+        (one hash under hash-unit hits, else one block)."""
         import torch
         from vllm.v1.kv_cache_interface import (
             FullAttentionSpec,
@@ -5736,6 +5945,7 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
 
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
+        eagle = eagle_margin is not None
         manager = make_manager(self.store)
         attn = FullAttentionSpec(
             block_size=self.BLOCK, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
@@ -5750,9 +5960,12 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
             num_blocks=64,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["attn"], attn),
+                KVCacheGroupSpec(["attn"], attn, is_eagle_group=eagle),
                 KVCacheGroupSpec(["gdn"], mamba),
             ],
+            cache_hit_alignment_tokens=(
+                self.HASH if eagle_margin == self.HASH else None
+            ),
         )
         spec = SimpleNamespace(
             config=SimpleNamespace(
@@ -5783,13 +5996,16 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
             cache_config=SimpleNamespace(
                 prefix_cache_retention_interval=None, enable_prefix_caching=True
             ),
-            speculative_config=None,
+            speculative_config=(
+                SimpleNamespace(use_eagle_block_drop=lambda: True) if eagle else None
+            ),
             parallel_config=SimpleNamespace(
                 world_size=2, decode_context_parallel_size=1
             ),
         )
         sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
         self.assertTrue(sched.config.supports_partial_tail)
+        self.assertEqual(sched._max_eagle_proof_margin, eagle_margin or 0)
         return sched
 
     def _request(self, req_id="req"):
@@ -5873,6 +6089,30 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                 try:
                     with self.assertRaises(KeyError):
                         sched.get_num_new_matched_tokens(stray, local_hit)
+                    self.assertIs(sched._step_region, region)
+                    self.assertNotIn("stray", sched._req_status)
+                finally:
+                    sched._release_step()
+
+    def test_the_resolver_reads_the_request_vllm_registered(self):
+        """The divergent-hit resolver runs in schedule()'s waiting loop, just
+        before upstream's hook, and reads the request's status directly as
+        that hook does: a request nobody registered raises KeyError and stays
+        unregistered, before and after an earlier request's hook opened the
+        step region, which stays open. Registering it here would run
+        upstream's on_new_request, which releases that region."""
+        for region_open in (False, True):
+            with self.subTest(step_region_open=region_open):
+                sched, _ = self._resolver()
+                if region_open:
+                    sched._acquire_step()
+                region = sched._step_region
+                stray = self._request("stray")
+                try:
+                    with self.assertRaises(KeyError):
+                        sched.resolve_divergent_local_hit_tokens(
+                            stray, 4 * self.BLOCK, self.BLOCK, self.BLOCK
+                        )
                     self.assertIs(sched._step_region, region)
                     self.assertNotIn("stray", sched._req_status)
                 finally:
@@ -5962,6 +6202,283 @@ class TestMatchedTokensOnTheRealScheduler(unittest.TestCase):
                     answer,
                 )
                 sched._release_step()
+
+    def _seed_keys(self, request, groups, *boundaries, pending=False):
+        """Seeds the host-tier keys of ``groups`` at token ``boundaries``: a
+        chunk's end (its attention chunk, or the recurrent state there) or a
+        partial tail. ``pending`` marks them as stores still in flight, which
+        the manager's lookup answers HIT_PENDING."""
+        from vllm.v1.kv_offload.base import make_offload_key
+
+        for boundary in boundaries:
+            block_hash = request.block_hashes[boundary // self.HASH - 1]
+            for group in groups:
+                key = make_offload_key(block_hash, group)
+                seed_host_entries(self.store, key)
+                if pending:
+                    self._manager._inflight_store_keys.add(key)
+
+    def _resolver(self, **options):
+        """The scheduler over an empty host tier, and a registered request,
+        as vLLM's add_request leaves them."""
+        self.store = FakeKVCacheStore()
+        sched = self._scheduler(**options)
+        self._manager = sched.manager
+        request = self._request()
+        sched.on_new_request(request)
+        return sched, request
+
+    def _resolve(self, sched, request, num_local, num_reconciled):
+        """resolve_divergent_local_hit_tokens as the pipeline chunk scheduler
+        calls it (it records the reconciled hit first). Returns the answer
+        and each probe's base, bound and number of manager lookups."""
+        request._tpu_local_hit_tokens = num_reconciled
+        lookup = sched._lookup
+        probes = []
+        with patch.object(
+            sched.manager, "lookup", wraps=sched.manager.lookup
+        ) as manager_lookup:
+
+            def probe(req_status, max_num_new_tokens=None):
+                base = req_status.num_locally_computed_tokens
+                before = manager_lookup.call_count
+                hit = lookup(req_status, max_num_new_tokens)
+                probes.append(
+                    (base, max_num_new_tokens, manager_lookup.call_count - before)
+                )
+                return hit
+
+            with patch.object(sched, "_lookup", probe):
+                answer = sched.resolve_divergent_local_hit_tokens(
+                    request, num_local, num_reconciled, self.BLOCK
+                )
+        return answer, probes
+
+    def test_a_store_in_flight_past_the_block_is_left_to_the_hook(self):
+        """The host tier holds chunk 0 with its state, and chunk 4 with the
+        state at 80; chunk 1's attention store is still in flight, and chunk
+        2 is not there. Unbounded, the probe at 16 looked past its block and
+        answered "wait" for that store, although no state ends chunk 1. The
+        bounded probe looks at chunk 1 only, finds no state at its end, and
+        the resolver keeps the reconciled hit. Upstream's hook, asked there,
+        still waits for the store."""
+        A, M = self.ATTN, self.MAMBA
+        for recency in (False, True):
+            with self.subTest(host_tier_recency=recency):
+                sched, request = self._resolver(host_tier_recency=recency)
+                self._seed_keys(request, (A, M), 16, 80)
+                self._seed_keys(request, (A,), 32, pending=True)
+                answer, probes = self._resolve(sched, request, 32, 16)
+                self.assertIsNone(answer)
+                self.assertEqual([p[:2] for p in probes], [(32, None), (16, 17)])
+                self.assertEqual(
+                    sched.get_num_new_matched_tokens(request, 16), (None, False)
+                )
+                sched._release_step()
+
+    def test_the_resolvers_probes_look_one_block_past_their_base(self):
+        """The host tier holds the attention chunks of the whole local hit
+        (80 tokens) but the recurrent state at most at the end of chunk 1.
+        From the aligned hit down, each probe below the first one looks one
+        block plus one token past its base, so it looks up one key per group
+        and the partial-tail boundaries inside that block, not every chunk
+        up to the first miss. The answer is the highest base whose block the
+        host tier completes, or None without any state."""
+        A, M = self.ATTN, self.MAMBA
+        bound = self.BLOCK + 1
+        per_probe = 2 + self.BLOCK // self.HASH - 1
+        cases = (
+            # (recurrent state at, answer, bases of the bounded probes)
+            ([32], 16, [64, 48, 32, 16]),
+            ([], None, [64, 48, 32, 16, 0]),
+        )
+        for state, answer, bases in cases:
+            with self.subTest(state=state):
+                sched, request = self._resolver()
+                self._seed_keys(request, (A,), 16, 32, 48, 64, 80)
+                self._seed_keys(request, (M,), *state)
+                got, probes = self._resolve(sched, request, 80, 0)
+                self.assertEqual(got, answer)
+                # The first probe, at the aligned hit, is not bounded.
+                self.assertEqual(probes[0][:2], (80, None))
+                self.assertEqual(
+                    [p[:2] for p in probes[1:]], [(b, bound) for b in bases]
+                )
+                for base, _, lookups in probes[1:]:
+                    self.assertLessEqual(lookups, per_probe, base)
+
+    def test_the_hook_loads_at_the_resolvers_answer(self):
+        """Per host-tier layout, the resolver's answer and its probes, then
+        upstream's hook asked at that answer, as vLLM's waiting loop asks it
+        once the pipeline chunk scheduler has cut the local hit there: it
+        loads past the reconciled hit, or waits for a pending store."""
+        A, M, B = self.ATTN, self.MAMBA, self.BLOCK + 1
+        AM = (A, M)
+        deep = [(80, None), (64, B), (48, B), (32, B), (16, B)]
+        cases = (
+            # (case,
+            #  (local hit, reconciled hit, seeded keys [(groups, boundaries)],
+            #   pending keys [(group, boundary)]),
+            #  (answer, probes [(base, bound)], the hook at the answer))
+            (
+                "a partial tail past the aligned hit",
+                (70, 16, [(AM, [72])], []),
+                (64, [(64, None)], (8, True)),
+            ),
+            (
+                "that partial tail pending",
+                (70, 16, [(AM, [72])], [(M, 72)]),
+                (64, [(64, None)], (None, False)),
+            ),
+            (
+                "the last block's state, one block back",
+                (64, 16, [((A,), [32, 48, 64]), ((M,), [64])], []),
+                (48, [(64, None), (48, B)], (16, True)),
+            ),
+            (
+                "that state pending",
+                (64, 16, [((A,), [32, 48, 64]), ((M,), [64])], [(M, 64)]),
+                (48, [(64, None), (48, B)], (None, False)),
+            ),
+            (
+                "a partial tail two blocks back",
+                (80, 16, [(AM, [48, 56])], []),
+                (48, [(80, None), (64, B), (48, B)], (8, True)),
+            ),
+            (
+                "the state in a deeper chunk",
+                (80, 0, [((A,), [16, 32, 48, 64, 80]), ((M,), [32])], []),
+                (16, deep, (16, True)),
+            ),
+            (
+                "the state in a deeper chunk, pending",
+                (80, 0, [((A,), [16, 32, 48, 64, 80]), ((M,), [32])], [(M, 32)]),
+                (16, deep, (None, False)),
+            ),
+            (
+                "a hit past the aligned hit that ends at the reconciled hit",
+                (78, 72, [(AM, [72])], []),
+                (None, [(64, None)], None),
+            ),
+            (
+                "a hit one block back that ends at the reconciled hit",
+                (64, 56, [(AM, [56])], []),
+                (None, [(64, None), (48, B)], None),
+            ),
+            (
+                "attention without any state",
+                (80, 0, [((A,), [16, 32, 48, 64, 80])], []),
+                (None, [*deep, (0, B)], None),
+            ),
+        )
+        for case, (local, reconciled, seeds, pending), expected in cases:
+            answer, probes, hook = expected
+            for recency in (False, True):
+                with self.subTest(case, host_tier_recency=recency):
+                    sched, request = self._resolver(host_tier_recency=recency)
+                    for groups, boundaries in seeds:
+                        self._seed_keys(request, groups, *boundaries)
+                    for group, boundary in pending:
+                        self._seed_keys(request, (group,), boundary, pending=True)
+                    got, seen = self._resolve(sched, request, local, reconciled)
+                    self.assertEqual(got, answer)
+                    self.assertEqual([p[:2] for p in seen], probes)
+                    if answer is None:
+                        continue
+                    self.assertEqual(
+                        sched.get_num_new_matched_tokens(request, answer), hook
+                    )
+                    if hook[0]:
+                        self.assertGreater(answer + hook[0], reconciled)
+                    sched._release_step()
+
+    def test_a_partial_tail_is_found_from_each_base_below_it(self):
+        """The host tier holds chunk 2 and a partial tail at 56 tokens.
+        Upstream's lookup answers 24 from 32 and 8 from 48, so the probe at
+        48 finds the partial tail before the probe at 32 runs: the resolver
+        answers 48, the highest base below the local hit whose block the
+        host tier completes."""
+        sched, request = self._resolver()
+        self._seed_keys(request, (self.ATTN, self.MAMBA), 48, 56)
+        req_status = sched._req_status["req"]
+        req_status.update_offload_keys()
+        with sched._manager_locked():
+            self.assertEqual(sched._quiet_lookup(req_status, 32), 24)
+            self.assertEqual(sched._quiet_lookup(req_status, 48), 8)
+        answer, probes = self._resolve(sched, request, 80, 16)
+        self.assertEqual(answer, 48)
+        self.assertEqual([p[0] for p in probes], [80, 64, 48])
+
+    def test_with_an_eagle_group_a_bounded_probe_finds_its_blocks_hits(self):
+        """With EAGLE/MTP on, upstream's lookup confirms the draft group's
+        chunk only with the chunk after it, which it then pops, and keys
+        that group's partial tail at the proof position, one hash or one
+        block past the boundary. A probe bounded at one block plus one token
+        finds what the unbounded lookup finds from its base: the block's
+        full hit, which needs the next chunk, and each partial tail inside
+        the block. Without the next chunk, neither finds the block."""
+        A, M, B = self.ATTN, self.MAMBA, self.BLOCK
+        for margin in (self.HASH, self.BLOCK):
+            for base in (B, 2 * B, 3 * B):
+                end = base + B
+                block = [(A, end), (M, end)]
+                layouts = [
+                    # (case, seeded keys [(group, boundary)], hit)
+                    ("the block and the next chunk", [*block, (A, end + B)], B),
+                    ("the block alone", block, 0),
+                ]
+                for k in range(self.HASH, B, self.HASH):
+                    # The draft group keys a partial tail at its proof position.
+                    tail = [(A, base + k + margin), (M, base + k)]
+                    layouts.append((f"a partial tail at {base + k}", tail, k))
+                for case, seeds, hit in layouts:
+                    with self.subTest(case, eagle_margin=margin, base=base):
+                        sched, request = self._resolver(eagle_margin=margin)
+                        for group, boundary in seeds:
+                            self._seed_keys(request, (group,), boundary)
+                        req_status = sched._req_status["req"]
+                        req_status.update_offload_keys()
+                        with sched._manager_locked():
+                            bounded = sched._quiet_lookup(req_status, base, B + 1)
+                            unbounded = sched._quiet_lookup(req_status, base)
+                        self.assertEqual((bounded, unbounded), (hit, hit))
+
+    def test_with_an_eagle_group_the_hook_loads_at_the_resolvers_answer(self):
+        """The host tier holds attention chunks 1 to 3 and the recurrent
+        state at 64, with EAGLE/MTP on. The probe one block back finds that
+        block only with attention chunk 4 there too, which upstream's lookup
+        pops: with it, the bounded probe finds the block and the resolver
+        answers 48, where upstream's hook loads the block; without it, no
+        probe finds a hit and the resolver keeps the reconciled hit."""
+        A, M, B = self.ATTN, self.MAMBA, self.BLOCK + 1
+        cases = (
+            # (attention chunks seeded up to, answer, probes [(base, bound)],
+            #  the hook at the answer)
+            (80, 48, [(64, None), (48, B)], (16, True)),
+            (64, None, [(64, None), (48, B), (32, B), (16, B)], None),
+        )
+        for margin in (self.HASH, self.BLOCK):
+            for last, answer, probes, hook in cases:
+                for recency in (False, True):
+                    with self.subTest(
+                        eagle_margin=margin,
+                        attention_to=last,
+                        host_tier_recency=recency,
+                    ):
+                        sched, request = self._resolver(
+                            eagle_margin=margin, host_tier_recency=recency
+                        )
+                        self._seed_keys(request, (A,), *range(32, last + 1, self.BLOCK))
+                        self._seed_keys(request, (M,), 64)
+                        got, seen = self._resolve(sched, request, 64, 16)
+                        self.assertEqual(got, answer)
+                        self.assertEqual([p[:2] for p in seen], probes)
+                        if answer is None:
+                            continue
+                        self.assertEqual(
+                            sched.get_num_new_matched_tokens(request, answer), hook
+                        )
+                        sched._release_step()
 
 
 if __name__ == "__main__":
