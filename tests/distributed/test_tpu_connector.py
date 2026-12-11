@@ -98,6 +98,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
 # ---------------------------------------------------------------------------
 
 _MOD = "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
+_RO = "vllm_torchtpu.distributed.kv_transfer.raiden_options"
 _BASE = "vllm_torchtpu.distributed.kv_transfer.zmq_shm_base"
 # Drops a key from a kv_transfer_params fixture.
 _MISSING = object()
@@ -7050,6 +7051,8 @@ def test_glm_dcp_producer_publishes_whole_scheduler_blocks():
     with (
         patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        # _uses_tp_stage3_source reads the admission in raiden_options.
+        patch(f"{_RO}._use_raiden_glm_admission", return_value=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 16),
@@ -9274,11 +9277,13 @@ class TestStage3ConnectorOptions:
         self, connectors, on_zmq, on_raiden, monkeypatch
     ):
         """platforms/dcp_validation.py keeps its own copy of this walk
-        (_child_configs, _raiden_connector) for its attention-DP refusal.
-        Both must find the same connectors that run the Raiden worker, in the
-        same order, and build each child's config as vLLM's MultiConnector
-        does (its private _get_connector_classes_and_configs, compared here
-        so that a change in vLLM fails this test rather than the check)."""
+        (_child_configs, _raiden_connector) for its attention-DP refusal; it
+        resolves the connector classes, while this walk goes by name so that
+        the start-up check loads no connector module. Both must find the same
+        connectors that run the Raiden worker, in the same order, and build
+        each child's config as vLLM's MultiConnector does (its private
+        _get_connector_classes_and_configs, compared here so that a change in
+        vLLM fails this test rather than the check)."""
         monkeypatch.delenv("TPU_USE_RAIDEN_CONNECTOR", raising=False)
         config = _raiden_engine_config(
             "kv_both", {"connectors": connectors}, connector="TPUMultiConnector"
@@ -9314,9 +9319,8 @@ class TestStage3ConnectorOptions:
         with (
             patch.object(worker, "_ensure_raiden_transfer_engine"),
             patch.object(worker, "_raiden_stage3_enabled", return_value=True),
-            patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=False),
-            patch(f"{_MOD}._use_raiden_glm_admission", return_value=False),
-            patch(f"{_MOD}._uses_tp_stage3_source", return_value=False),
+            # The default admission: the registration gate answers None.
+            patch(f"{_MOD}._stage3_inline_registration_admission", return_value=None),
             patch.object(worker, "_register_stage3_request_blocks") as inline,
             patch.object(worker, "_submit_stage3_registration") as side,
         ):

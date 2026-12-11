@@ -33,6 +33,9 @@ from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_torchtpu import envs, patch_registry
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
+from vllm_torchtpu.distributed.kv_transfer.raiden_options import (
+    check_raiden_connector_options,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.dcp_validation import DcpStaticSupportValidator
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
@@ -858,15 +861,8 @@ class TpuPlatform(Platform):
         _register_tpu_kv_connectors()
         if vllm_config.kv_transfer_config is not None:
             # Before the model loads: a Raiden connector setting the worker
-            # would ignore fails here, not when the worker is built. Lazy:
-            # tpu_connector's imports, the model runner among them, need
-            # vllm.platforms while it is still loading, so importing it at
-            # the top of this module is a cycle; and an engine without a KV
-            # transfer config does not load them here.
-            from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
-                check_raiden_connector_options,
-            )
-
+            # would ignore fails here, not when the worker is built. The
+            # check loads neither the connector nor the model runner.
             check_raiden_connector_options(vllm_config)
         # Apply before VllmConfig is pickled so EngineCore and all workers see
         # the same setting.
