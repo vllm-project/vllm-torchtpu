@@ -437,13 +437,23 @@ def _install_cpu_expert_emulator(monkeypatch: pytest.MonkeyPatch) -> None:
         nb: int = 4,
         rung_rows: int | None = None,
         w2_n_chunk: int = 2048,
+        i_chunk: int | None = None,
+        skew: bool = False,
+        rungs: tuple[int, ...] | None = None,
     ):
-        del nb
+        # The chunked one-core build has no shared operand: not emulated here.
+        assert i_chunk is None, "the CPU emulator covers the unchunked build"
+        # Chunk-step skew reorders the kernel's steps; the arithmetic is unchanged.
+        del nb, skew
         has_act_scale = act_mode == "w4a8"
         act_dtype = FP8 if has_act_scale else BF16
         window = tile_rows + _LANES
-        n_rungs = _TILE_RUNGS if rung_rows is None else tile_rows // rung_rows
-        rungs = [tile_rows * (r + 1) // n_rungs for r in range(n_rungs)]
+        if rungs is None:
+            n_rungs = _TILE_RUNGS if rung_rows is None else tile_rows // rung_rows
+            rungs = [tile_rows * (r + 1) // n_rungs for r in range(n_rungs)]
+        else:
+            rungs = list(rungs)
+            n_rungs = len(rungs)
         lane_blocks = h // _LANES
         qb1 = h // b13
         bk2 = i // b2
