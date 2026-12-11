@@ -35,8 +35,9 @@ def test_unset_options_are_the_defaults(options_cls, extra_config):
 
 def test_set_options_are_read():
     assert read_options(
-        RaidenTransferOptions, {"async_complete": True, "late_poll": True}
-    ) == RaidenTransferOptions(async_complete=True, late_poll=True)
+        RaidenTransferOptions,
+        {"async_complete": True, "async_register": True, "late_poll": True},
+    ) == RaidenTransferOptions(async_complete=True, async_register=True, late_poll=True)
     assert read_options(
         RaidenOffloadingOptions,
         {"host_tier_recency": True, "max_async_loads": 16, "cpu_bytes_to_use": 1},

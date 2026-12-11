@@ -187,7 +187,7 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Unique engine replica ID within the job role. |
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of concurrent DMA transfer streams per worker. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
-| `TPU_KV_RESHARD_TRANSPORT` | `"zmq"` | Transport protocol for host-side KV resharding (`zmq` or `tcp`). |
+| `TPU_KV_RESHARD_TRANSPORT` | `"zmq"` | KV transfer transport: `zmq` (the default connector protocol) or `raiden` (the controller-driven Stage-3 path, which the `TPURaidenConnector` options of section 7 require). |
 
 ---
 
