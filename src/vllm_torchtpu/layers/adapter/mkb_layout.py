@@ -91,6 +91,7 @@ def stats() -> dict[str, Any]:
 
 # ------------------------------------------------------------------ restack
 _PUT_OP = None
+_INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 _PUT_COMPILED = None
 
 
@@ -127,7 +128,11 @@ def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
 
         _PUT_COMPILED = _compiled
     idx = torch.tensor([r], dtype=torch.int32, device=stack_.device)
-    _PUT_COMPILED(stack_, piece, idx)
+    # A bitwise copy through a same-width integer view: torch_tpu maps packed sub-byte dtypes (float4_e2m1fn_x2,
+    # one byte = 2 values) to JAX's unpacked float4 (2x the elements), so the put's output would not fit the
+    # stack's storage (IndexError in copy_ at arm on TPU).
+    iv = _INT_VIEW[stack_.element_size()]
+    _PUT_COMPILED(stack_.view(iv), piece.view(iv), idx)
     return stack_
 
 
