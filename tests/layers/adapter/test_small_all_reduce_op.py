@@ -357,9 +357,16 @@ def test_a_forced_region_takes_the_tp_pair_kernel_above_the_cap(armed, pair_arme
     ids=["fp32", "width", "other_pair"],
 )
 def test_ineligible_tp_pair_calls_fall_back(armed, pair_armed, x, ranks):
+    ar, _ = armed
     fallback = Mock(return_value=object())
     assert op.all_reduce_or(x, ranks, fallback) is fallback.return_value
+    fallback.assert_called_once_with(x)
     pair_armed.assert_not_called()
+    ar.assert_not_called()
+
+
+# This core's index on the EP mesh in the prebuild tests: TP rank 1 of a pair.
+MESH_INDEX = 3
 
 
 @pytest.fixture
@@ -379,7 +386,7 @@ def prebuild_layout(monkeypatch):
     mesh = SimpleNamespace(shape={op.EP_AXIS_NAME: CORES})
     monkeypatch.setattr(op, "build_ep_mesh", lambda: mesh)
     monkeypatch.setattr(op, "get_ep_group", lambda: SimpleNamespace(ranks=MESH))
-    monkeypatch.setattr(op, "ep_mesh_index", lambda: 3)
+    monkeypatch.setattr(op, "ep_mesh_index", lambda: MESH_INDEX)
     monkeypatch.setattr(op, "_build_all_reduce", builders.ar)
     monkeypatch.setattr(op, "_build_reduce_scatter", builders.rs)
     monkeypatch.setattr(op, "_build_tp_all_reduce", builders.tp)
@@ -405,7 +412,7 @@ def prebuild_layout(monkeypatch):
 
     def layout(tp_ranks):
         tp = len(tp_ranks)
-        dp_ranks = tuple(r for r in MESH if r % tp == 3 % tp)
+        dp_ranks = tuple(r for r in MESH if r % tp == MESH_INDEX % tp)
         monkeypatch.setattr(
             ps,
             "get_tp_group",
@@ -426,9 +433,9 @@ def test_prebuild_arms_the_tp_pair_on_dp4_tp2(prebuild_layout):
     op.prebuild(ON)
     assert op._AR_TP_OP is builders.tp.return_value
     assert op._TP_RANKS == (2, 3)
-    assert op._TP_RANK.tolist() == [1]  # mesh index 3 is TP rank 1
+    assert op._TP_RANK.tolist() == [1]  # MESH_INDEX 3 is TP rank 1
     builders.tp.assert_called_once_with(mesh, 2)
-    builders.pairs.assert_called_once_with(3, 2)
+    builders.pairs.assert_called_once_with(MESH_INDEX, 2)
 
 
 @pytest.mark.parametrize(

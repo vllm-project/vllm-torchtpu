@@ -21,10 +21,14 @@ tests/kernels/experimental/test_moe_lowtok_fused_collectives.py.
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 import torch
 import vllm.distributed.parallel_state as ps
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
@@ -238,7 +242,15 @@ def recorded_build(monkeypatch):
     programs, names = [], []
 
     def program(mesh, topk, cap, *, topk_weights_dtype, **gmm):
-        programs.append((topk, cap, str(topk_weights_dtype), *gmm.values()))
+        programs.append(
+            (
+                topk,
+                cap,
+                str(topk_weights_dtype),
+                gmm["gmm_rhs_stream"],
+                gmm["gmm_tuned_fp8_moe"],
+            )
+        )
         return Mock(name="program")
 
     def register(name, fn, **kwargs):
@@ -305,11 +317,6 @@ def test_the_program_runs_the_served_path_with_its_gmm_schedule(
 ):
     """Above its cap the program's served path hands moe_scores_fn the grouped
     matmul schedule program() was given (a one-core mesh, cap 0)."""
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-    from jax.sharding import Mesh
-
     calls = []
 
     def scores_fn(x, *args, **kwargs):

@@ -415,7 +415,9 @@ def _op_runner(
     the scores entry's cap moe_scores_fn reads (default ``cap``, as the rule
     arms both). ``paired``: :func:`_setup`'s paired experts. ``weights_f32``:
     the program is built with float32 top-k weights (else bf16, as
-    ``_build_op`` builds it with the flag off)."""
+    ``_build_op`` builds it with the flag off). The program is built with
+    the default grouped matmul schedule (program()'s defaults), which is
+    what its path above the cap passes to moe_scores_fn."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -787,7 +789,7 @@ def _worker():
         )
     # Without the flag the program's fused step gives the bits of the kernel
     # called as before the weight dtype existed, on the same rows.
-    rows, fp8, _ = OP_CASES["op_at_cap_32"]
+    rows, _, fp8 = OP_CASES["op_at_cap_32"]
     _, _, _, op_inputs, _ = _setup(mesh)
     as_before, _ = run(
         rows,
