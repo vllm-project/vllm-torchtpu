@@ -127,8 +127,9 @@ def test_fused_stacked_parts(monkeypatch):
     monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, SERVED)
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", "6")
     msa_attention_lse.configure_max_free(0.0, enabled=True, mxu_mask=True)
-    x = _inputs([300], True)
+    x = _inputs([900, 40], True)
     want = _run(x, True, kv=x["kv"], scale=[s[0] for s in x["shared"]], row0=x["row0"])
+    assert np.isfinite(want).all() and np.abs(want).max() > 0
     st = dict(kv=x["kv_stack"], scale=x["shared"], row0=x["row0"], parts=True)
     np.testing.assert_array_equal(_run(x, True, layer=f"t{LAYER}", **st), want)
     assert not np.array_equal(_run(x, True, layer="t2", **st), want)
