@@ -188,10 +188,15 @@ def _step_inputs(seed=0):
         request_distribution=torch.tensor([0, 0, NUM_REQS], dtype=torch.int32),
     )
     aux = [torch.randn(TOKENS, 6, generator=g) for _ in range(2)]
+    # As `AttentionMetadataBuilder.build`: the target step's per-layer
+    # metadata holds the chunk context's query start locs and seq_lens.
+    target_md = SimpleNamespace(
+        query_start_loc=attn_ctx.query_start_loc, seq_lens=attn_ctx.seq_lens
+    )
     chunk = SimpleNamespace(
         aux_hidden_states=aux,
         position_ids=torch.arange(64, dtype=torch.int32),
-        attn_metadata="target_md",
+        attn_metadata=target_md,
         num_reqs=NUM_REQS,
         attn_ctx=attn_ctx,
         draft_lengths=draft_lengths,
@@ -646,7 +651,7 @@ def _fused_args(r, hidden, logits_indices, md, chunk, counter):
         hidden, logits_indices, md.bonus_logits_indices, md.target_logits_indices,
         md.draft_token_ids, md.draft_lengths, md.segment_ids, md.group_indices,
         temps, top_k, top_p, counter, None, aux, positions, md_tuple,
-        ctx.query_start_loc, ctx.seq_lens, ctx.request_distribution, buf,
+        ctx.request_distribution, buf,
         K, False, 0, True, False, BLOCK, padded_len, d.mask_token_id,
         INVALID_TOKEN_ID, md.draft_lengths.shape[0], SRC_LEN, REJECTED_LEN,
     )
@@ -945,3 +950,220 @@ def test_fused_post_tally_counts_and_logs(caplog):
     assert out == [True, False, True, True]
     assert r._fused_post_counts == [4, 3]
     assert any("fused 3 / 4" in m and "fallback 25.0%" in m for m in caplog.messages)
+
+
+# --- (6) warm-up and served calls key one compiled program ---------------------
+#
+# A served step's draft metadata carries the chunk context's query start locs
+# and seq_lens (`AttentionMetadataBuilder.build`). When `_fused_post_launch`
+# also passed those context tensors, the program received one tensor twice;
+# the warm-up's dummies were distinct tensors, so Dynamo's no-aliasing guard
+# failed on the first served step of each token bucket and recompiled
+# `_fused_post_backbone` mid-serving (c16 perf: 3 recompiles, ~18 s each).
+
+
+def _tensor_ids(obj, out):
+    """Ids of every tensor in ``obj``: tensors, lists/tuples of them and the
+    tensor attributes of metadata objects (what Dynamo guards on)."""
+    if isinstance(obj, torch.Tensor):
+        out.append(id(obj))
+    elif isinstance(obj, (list, tuple)):
+        for x in obj:
+            _tensor_ids(x, out)
+    elif hasattr(obj, "__dict__") and not callable(obj):
+        for x in vars(obj).values():
+            if isinstance(x, torch.Tensor):
+                out.append(id(x))
+    return out
+
+
+def _launch_args(r, state):
+    captured = []
+
+    def compiled_call(name, fn, *args):
+        captured.append(args)
+        return fn(*args)
+
+    r._compiled_call = compiled_call
+    with torch.compiler.set_stance("force_eager"):
+        TPUModelRunner._fused_post_launch(r, state)
+    (args,) = captured
+    return args
+
+
+def test_fused_launch_passes_no_tensor_twice(env):
+    r = _runner([])
+    state = _state(r, fused=True)
+    args = _launch_args(r, state)
+    ids = _tensor_ids(list(args), [])
+    assert len(ids) > 0
+    # Each served metadata object is passed once per layer (the same object);
+    # count distinct objects' tensors, then demand no tensor arrives twice.
+    seen, dup = set(), []
+    for a in args:
+        group = []
+        if isinstance(a, tuple) and a and not isinstance(a[0], torch.Tensor):
+            for md in dict.fromkeys(id(m) for m in a):
+                obj = next(m for m in a if id(m) == md)
+                group.extend(_tensor_ids(obj, []))
+        else:
+            group.extend(_tensor_ids(a, []))
+        for t in group:
+            if t in seen:
+                dup.append(t)
+            seen.add(t)
+    assert dup == []
+    # Fault control: the old call, which passed the context's query start
+    # locs and seq_lens next to the draft metadata, is caught.
+    ctx = state.draft_chunks[0].attn_ctx
+    md_ids = set(_tensor_ids(state.draft_chunks[0].attn_metadata, []))
+    assert id(ctx.query_start_loc) in md_ids and id(ctx.seq_lens) in md_ids
+
+
+def _warm_style(md_tuple):
+    """The warm-up's draft metadata: the same shapes, its own tensors (as
+    `DFlashProposer._dummy_kv_update_inputs` builds)."""
+    md = md_tuple[0]
+    fresh = SimpleNamespace(
+        query_start_loc=torch.zeros_like(md.query_start_loc),
+        seq_lens=torch.zeros_like(md.seq_lens),
+    )
+    return tuple([fresh] * len(md_tuple))
+
+
+def test_warm_and_served_inputs_share_one_graph(env):
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    hidden, logits_indices, md, chunk = _step_inputs()
+    r = _runner([])
+    counter = CompileCounterWithBackend("aot_eager")
+    torch._dynamo.reset()
+    fn = torch.compile(
+        T._uncompiled(TPUModelRunner._fused_post_backbone),
+        backend=counter,
+        fullgraph=True,
+    )
+    served = _fused_args(
+        r, hidden, logits_indices, md, chunk, torch.tensor(5, dtype=torch.int32)
+    )
+    md_pos = next(
+        i
+        for i, a in enumerate(served)
+        if isinstance(a, tuple) and a and isinstance(a[0], SimpleNamespace)
+    )
+    warm = list(served)
+    warm[md_pos] = _warm_style(served[md_pos])
+    fn(r, *warm)
+    r.drafter.calls.clear()  # the stand-ins' call log is guarded state
+    fn(r, *served)
+    assert counter.frame_count == 1
+    torch._dynamo.reset()
+
+
+def test_aliased_extra_argument_recompiles():
+    """Fault control of the test above: a program that also takes the
+    metadata's query start locs as an argument compiles once on distinct
+    warm-up tensors and again on the served (aliased) call."""
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    def body(md_tuple, qsl, seq_lens):
+        return md_tuple[0].query_start_loc.sum() + qsl.sum() + seq_lens.sum()
+
+    counter = CompileCounterWithBackend("aot_eager")
+    torch._dynamo.reset()
+    fn = torch.compile(body, backend=counter, fullgraph=True)
+    qsl = torch.tensor([0, 4, 8], dtype=torch.int32)
+    sl = torch.tensor([4, 4], dtype=torch.int32)
+    md = SimpleNamespace(query_start_loc=qsl, seq_lens=sl)
+    fn((SimpleNamespace(query_start_loc=qsl.clone(), seq_lens=sl.clone()),), qsl, sl)
+    fn((md,), qsl, sl)
+    assert counter.frame_count == 2
+    torch._dynamo.reset()
+
+
+# --- (7) the warm-up's draft block-table geometry covers the served one -------
+
+
+C16_K = 7
+C16_WIDTH = 4096  # rank-local draft block-table width per request (mocked)
+
+
+def _c16_runner():
+    """The c16 served shapes the fused path keys on: K=7 (draft block 8),
+    16 requests, the token buckets of the served argv, the split-head verify
+    from 32 rows (TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS=32), max-model-len
+    geometry only (no VLLM_TPU_MOST_MODEL_LEN)."""
+    r = _runner([])
+    r.speculative_config = SimpleNamespace(
+        num_speculative_tokens=C16_K, draft_tensor_parallel_size=8, method="dspark"
+    )
+    r.num_tokens_paddings = [4, 8, 16, 24, 32, 40, 48, 64, 80, 96, 128, 256, 384, 512]
+    r.num_reqs_paddings = [8, 16]
+    r.max_num_reqs = 16
+    r.num_reqs_max_model_len = 16
+    r.num_reqs_most_model_len = None
+    r.most_model_len = None
+    r.seq_lens_cpu = torch.zeros(1, dtype=torch.int32)
+    r._spec_verify_coarse_pad = False
+    r._verify_rows_split = lambda rows: rows >= 32
+    r.input_batch.block_table = {0: SimpleNamespace(max_num_blocks_per_req=C16_WIDTH)}
+    d = object.__new__(DFlashProposer)
+    d.runner = r
+    d.speculative_config = r.speculative_config
+    d._fold_seq_lens = {}
+    d._static_attn_tensors_cache = {}
+    r.drafter = r._async_drafter = d
+    return r, d
+
+
+def _record_geometries(d):
+    from vllm_torchtpu.layers.core.attention_metadata import (
+        AttentionMetadataBuilder,
+    )
+
+    seen = []
+
+    def build(**kw):
+        ctx = SimpleNamespace(use_max_model_len=kw["use_max_model_len"])
+        builder = SimpleNamespace(runner=d.runner, kv_cache_group_id=0)
+        _, width = AttentionMetadataBuilder._block_table_geometry(builder, ctx)
+        seen.append(kw["padded_num_reqs"] * width)
+        return {}
+
+    d._build_attn_metadata_for_draft = build
+    return seen
+
+
+def test_warm_geometry_covers_c16_served_geometry(env):
+    env.setenv("TPU_SAMPLER_KEYED_ROW_SPLIT", "1")
+    r, d = _c16_runner()
+    assert d.block_size == C16_K + 1
+    keys = TPUModelRunner._fused_post_warm_keys(r)
+    # The fused buckets at c16: 1..3 requests (T8/16/24); 4+ take the
+    # split-head verify (32+ rows).
+    assert [k[0] for k in keys] == [8, 16, 24]
+
+    warm = _record_geometries(d)
+    for _, _, padded_num_reqs, padded_len in keys:
+        with patch.object(T.token_padding, "mark_padding"):
+            d.dummy_fold_inputs(padded_len, padded_num_reqs, True)
+
+    def served_sizes(num_reqs_list):
+        served = _record_geometries(d)
+        for n in num_reqs_list:
+            chunk = SimpleNamespace(
+                num_reqs=n,
+                start_index=0,
+                attn_ctx=SimpleNamespace(
+                    use_max_model_len=True, position_ids_override=None
+                ),
+            )
+            padded_len = d._get_padded_len(n * d.block_size)
+            d._build_draft_attn_metadata(chunk, padded_len, torch.zeros(1))
+        return served
+
+    served = served_sizes([1, 2, 3])
+    assert served == [4096, 8192, 12288]
+    assert set(served) <= set(warm)
+    # Fault control: a 4-request step (not fused, not warmed here) is caught.
+    assert not set(served_sizes([4])) <= set(warm)
