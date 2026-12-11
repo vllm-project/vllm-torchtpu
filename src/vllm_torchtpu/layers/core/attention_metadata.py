@@ -40,6 +40,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.kernel_block_table import block_table_version
 
 logger = init_logger(__name__)
 
@@ -344,6 +345,11 @@ def _fast_reuse_lookup(
     for gid, block_table_obj, target_num_blocks in entries:
         parts.append((gid, target_num_blocks))
         if not dummy:
+            version = block_table_version(block_table_obj) if envs.TPU_HOST_PREP_REUSE_VERSION else None
+            if version is not None:
+                # TPU_HOST_PREP_REUSE_VERSION: the rows changed iff a mutator ran.
+                parts.append((id(block_table_obj), version, ctx.start_index))
+                continue
             source = block_table_obj.get_cpu_tensor()
             live = source[ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks]
             parts.append((source.dtype, live.numpy().tobytes()))

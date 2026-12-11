@@ -81,6 +81,7 @@ PATCHES = (
     Patch("vllm_torchtpu.runner.aot_fast_path:install_lean_epilogue", _ACTIVE),
     Patch("vllm_torchtpu.runner.aot_fast_path:install_split_direct_call", _ACTIVE),
     Patch("vllm_torchtpu.runner.aot_fast_path:install_params_as_graph_attrs", _ACTIVE),
+    Patch("vllm_torchtpu.runner.kernel_block_table:install_block_table_versions", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),

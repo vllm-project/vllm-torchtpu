@@ -259,6 +259,7 @@ if TYPE_CHECKING:
     TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
     TPU_HOST_SPLIT_DIRECT_CALL: bool = False
     TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
+    TPU_HOST_PREP_REUSE_VERSION: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
@@ -2969,6 +2970,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request distribution upload is reused while its values repeat. Same
     # device values.
     "TPU_HOST_PREP_REUSE": env_bool("TPU_HOST_PREP_REUSE", default=False),
+    # With TPU_HOST_PREP_REUSE: key the staged block-table reuse on a per-table
+    # version that every BlockTable row mutator bumps, instead of the live rows'
+    # bytes (runner/kernel_block_table.py).
+    "TPU_HOST_PREP_REUSE_VERSION": env_bool("TPU_HOST_PREP_REUSE_VERSION", default=False),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
     # dense XLA ranking (`msa_dcp.merge_head_candidates`). 32 moves DCP 2

@@ -581,6 +581,100 @@ class TestAttentionMetadataBuilderPlumbing:
         self._prep_walk(runner, 3)
         assert len(runner._unfenced_h2d_sources) == n + 2
 
+    def _versioned_runner(self, monkeypatch, num_groups, broken=False):
+        """A prep runner over real vLLM BlockTables with TPU_HOST_PREP_REUSE_VERSION
+        (row mutators bump a per-table version). broken: the version is ignored."""
+        from vllm.v1.worker.block_table import BlockTable, SlotMappingMode
+
+        import vllm_torchtpu.layers.core.attention_metadata as am
+        from vllm_torchtpu.runner import kernel_block_table as kbt
+
+        for name in kbt._ROW_MUTATORS:
+            monkeypatch.setattr(BlockTable, name, getattr(BlockTable, name))
+        monkeypatch.setattr(BlockTable, "_tpu_rows_versioned", False, raising=False)
+        kbt.install_block_table_versions(True)
+        monkeypatch.setattr(am.envs, "TPU_HOST_PREP_REUSE_VERSION", True, raising=False)
+        if broken:
+            monkeypatch.setattr(am, "block_table_version", lambda t: 0)
+        runner = self._prep_runner(monkeypatch, True, num_groups)
+        tables = []
+        for g in range(num_groups):
+            bt = BlockTable(16, 8, 16, 64, False, torch.device("cpu"), 1, slot_mapping_mode=SlotMappingMode.NONE)
+            bt.max_num_blocks_per_req = runner.input_batch.block_table[g].max_num_blocks_per_req
+            tables.append(bt)
+        runner.input_batch.block_table = tables
+        return runner, tables
+
+    def test_prep_reuse_version_hit_reads_no_rows(self, monkeypatch):
+        """A hit under TPU_HOST_PREP_REUSE_VERSION reads no table rows; a
+        mutator call uploads again."""
+        runner, (bt,) = self._versioned_runner(monkeypatch, 1)
+        bt.add_row([3, 4], 0)
+        bt.add_row([7], 1)
+        first = self._prep_walk(runner, 2)[0]
+        n = len(runner._unfenced_h2d_sources)
+        reads = []
+        orig = bt.get_cpu_tensor
+        monkeypatch.setattr(bt, "get_cpu_tensor", lambda: reads.append(1) or orig())
+        assert self._prep_walk(runner, 2)[0].data_ptr() == first.data_ptr()
+        assert not reads and len(runner._unfenced_h2d_sources) == n
+        bt.append_row([9], 1)
+        changed = self._prep_walk(runner, 2)[0]
+        assert len(runner._unfenced_h2d_sources) == n + 1 and not torch.equal(changed, first)
+
+    @pytest.mark.parametrize("broken", [False, True])
+    @pytest.mark.parametrize("num_groups", [1, 3])
+    def test_prep_reuse_version_matches_the_full_staging(self, monkeypatch, num_groups, broken):
+        """Random walks with the InputBatch mutators (add/append/clear/move/swap
+        rows, clear): the version key hands back exactly what the full staging
+        builds. Negative control: ignoring the version is caught."""
+        import vllm_torchtpu.layers.core.attention_metadata as am
+
+        fast, tables = self._versioned_runner(monkeypatch, num_groups, broken)
+        g = torch.Generator().manual_seed(7 + num_groups)
+        rnd = lambda n: int(torch.randint(0, n, (1,), generator=g))  # noqa: E731
+        mismatches = 0
+        for step in range(60):
+            t = tables[rnd(num_groups)]
+            op = rnd(6)
+            if op == 0:
+                t.add_row([1 + rnd(50) for _ in range(1 + rnd(3))], rnd(4))
+            elif op == 1:
+                row = rnd(4)
+                if t.num_blocks_per_row[row] < 12:
+                    t.append_row([1 + rnd(50)], row)
+            elif op == 2:
+                t.clear_row(rnd(4))
+            elif op == 3:
+                t.move_row(rnd(4), rnd(4))
+            elif op == 4:
+                t.swap_row(rnd(4), rnd(4))
+            num_reqs, start = 1 + rnd(2), rnd(2)
+            dummy = step % 17 == 16
+            got = self._prep_walk(fast, num_reqs, start=start, dummy=dummy)
+            ref = self._make_runner_mock(num_groups=num_groups)
+            self._make_attn_groups(ref, [self._make_builder(ref, x) for x in range(num_groups)])
+            for x in range(num_groups):
+                ref.input_batch.block_table[x].get_cpu_tensor.return_value = tables[x].get_cpu_tensor().clone()
+            monkeypatch.setattr(am.envs, "TPU_HOST_PREP_REUSE", False, raising=False)
+            monkeypatch.setattr(am.envs, "TPU_REUSE_UNCHANGED_BLOCK_TABLES", False, raising=False)
+            want = self._prep_walk(ref, num_reqs, start=start, dummy=dummy)
+            monkeypatch.setattr(am.envs, "TPU_HOST_PREP_REUSE", True, raising=False)
+            monkeypatch.setattr(am.envs, "TPU_REUSE_UNCHANGED_BLOCK_TABLES", True, raising=False)
+            mismatches += sum(not torch.equal(got[k], want[k]) for k in want)
+        assert (mismatches > 0) == broken, mismatches
+
+    def test_prep_reuse_version_off_reads_rows(self, monkeypatch):
+        """Versions off: the live-row key (rows read every walk) is used."""
+        runner, (bt,) = self._versioned_runner(monkeypatch, 1)
+        import vllm_torchtpu.layers.core.attention_metadata as am
+
+        monkeypatch.setattr(am.envs, "TPU_HOST_PREP_REUSE_VERSION", False, raising=False)
+        bt.add_row([3], 0)
+        self._prep_walk(runner, 1)
+        bt.get_cpu_tensor()[0, 0] = 11  # a write around the mutators: seen by the row key
+        assert self._prep_walk(runner, 1)[0][0] == 11
+
     @pytest.mark.parametrize("flag", [True, False])
     def test_prep_reuse_proof_line_only_on_a_hit(self, monkeypatch, flag):
         """The served proof line is logged on a fast-key hit only: not on the
