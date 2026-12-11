@@ -23,7 +23,9 @@ factory's own partition specs): the stacked score / attention ops give the
 per-layer ops' outputs bit for bit, write the layer's rows (and its scale
 page rows) exactly as the per-layer op, and leave every other row of the
 stacks untouched; a wrong layer differs. Served c16 decode (score "cs" +
-fused attention, T = 16) and a mixed step (score + attend+merge, T = 64).
+fused attention, T = 16), a mixed step (score + attend+merge, T = 64), the
+c4 fused options (score + fused, T = 16 / 32), the c32 non-split options
+(pair: score + fused, T = 32 / 64), both with the served indexer decode env.
 The real jax_ops are constructed (stacked score / attention / write ops)
 and the whole torch op runs under ``FakeTensorMode`` with the stacks.
 
@@ -57,14 +59,26 @@ PAGE, D, HL, TOPK, DCP = 128, 128, 8, 16, 2
 L, SHARE = 8, 4  # two shared scale pages per rank
 SCALE = D**-0.5
 SERVED = "rows+mt+pk+rp+et+cs"
+# c4 (allconc_env c4_j-ee66444a: fused decode <= 32 rows, no "cs": score + fused)
+C4_OPT, C4_MAX = "rows+mt+pk+rp+et+rls+one+pv1+g32", 32
+# c32 (c32_j-0049019a: pair+rows+mt+rls+one+pv1+g32+ip+pes, <= 256 rows). "pes"
+# is not a fused item in this tree (ValueError); "ip" only acts on index-split
+# steps, which the stacked ops refuse; "pair" drops "cs" (score + fused).
+C32_OPT, C32_MAX = "pair+rows+mt+rls+one+pv1+g32+ip", 256
+# The served indexer decode options (all of c4 / c16 / c32).
+IDX_ENV = {
+    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer+lanes+ds+spread+pages256+even",
+    "TPU_MINIMAX_M3_INDEXER_BSL": "st4",
+    "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL": "1",
+    "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT": "packed",
+}
 
 
-@pytest.fixture
-def served(monkeypatch):
-    """The served c16 decode options; the kernels in interpret mode."""
-    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, SERVED)
+def _configure(monkeypatch, opt, fused_max):
+    """A served fused option set; the kernels in interpret mode."""
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, opt)
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", "6")
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", "64")
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", str(fused_max))
     msa_attention_lse.configure_max_free(0.0, enabled=True, mxu_mask=True)
     for mod, name in (
         (msa_dcp, "msa_write_and_candidates_dcp"),
@@ -81,6 +95,12 @@ def served(monkeypatch):
     monkeypatch.setattr(
         dcp_mod, "get_dcp_group", lambda: types.SimpleNamespace(world_size=DCP)
     )
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The served c16 decode options; the kernels in interpret mode."""
+    _configure(monkeypatch, SERVED, 64)
 
 
 class _Rec:
@@ -106,13 +126,17 @@ def _bodies(monkeypatch, row0, stacked):
     ops._get_msa_dcp_fp4_op(SCALE, TOPK, 0, 1, DCP, 2, 8, scale_row0=row0, **stk)
 
     def one(pred):
-        (name,) = [n for n in recs if pred(n)]
+        names = [n for n in recs if pred(n)]
+        if not names:  # not built under these options
+            return None
+        (name,) = names
         assert ("_kvs4" in name) == stacked, name
         return recs[name]
 
     return dict(
         score=one(lambda n: n.startswith("pallas::minimax_m3_msa_dcp_fp4_score_t")),
         score_cs=one(lambda n: "_fp4_score_cs_" in n),
+        fused=one(lambda n: n.endswith("_fp41_fused")),
         fused_cs=one(lambda n: n.endswith("_fp41_fused_cs")),
         attend=one(lambda n: "attend_merge" in n and n.endswith("_fp41")),
     )
@@ -239,8 +263,9 @@ def _check_chain(monkeypatch, x, layer, score_role, attend_role):
     out_w = _attend(x, off[attend_role], want, False)
     assert np.isfinite(out_w).all() and np.abs(out_w).max() > 0
     np.testing.assert_array_equal(_attend(x, on[attend_role], got, True, layer), out_w)
-    # negative control: the same stacks read at another layer
-    wrong = layer + 1
+    # negative control: the same stacks read at another layer (in range: a
+    # dynamic row past L clamps back to the last one)
+    wrong = layer + 1 if layer + 1 < L else layer - 1
     neg = [_score(x, on[score_role], layer, True, r, wrong) for r in range(DCP)]
     assert not np.array_equal(_u(neg[0][3]), _u(want[0][3]))
     assert not np.array_equal(_attend(x, on[attend_role], got, True, wrong), out_w)
@@ -258,6 +283,64 @@ def test_mixed_score_attend_stacked(served, monkeypatch):
     candidates + the attend+merge op."""
     x = _case([900, 40, 200], [8, 8, 48], seed=7)
     _check_chain(monkeypatch, x, 5, "score", "attend")
+
+
+# ---- the c4 and c32 fused option sets ------------------------------------------
+
+
+@pytest.fixture
+def c4(monkeypatch):
+    _configure(monkeypatch, C4_OPT, C4_MAX)
+
+
+@pytest.fixture
+def c32(monkeypatch):
+    _configure(monkeypatch, C32_OPT, C32_MAX)
+
+
+@pytest.mark.parametrize(
+    "layer,q_lens", [(1, [8, 8]), (6, [16, 8, 8])], ids=["l1_t16", "l6_t32"]
+)
+def test_c4_decode_fused_stacked(c4, monkeypatch, layer, q_lens):
+    """Served c4 decode (rls+one+pv1+g32 on the c16 items, no cs): score
+    candidates + the fused call, T = 16 and T = 32 (the c4 fused max)."""
+    ctx = [900, 40, 300][: len(q_lens)]
+    x = _case(ctx, q_lens, seed=10 + layer)
+    _check_chain(monkeypatch, x, layer, "score", "fused")
+
+
+@pytest.mark.parametrize(
+    "layer,q_lens", [(2, [8, 8, 8, 8]), (7, [24, 16, 8, 16])], ids=["l2_t32", "l7_t64"]
+)
+def test_c32_decode_pair_fused_stacked(c32, monkeypatch, layer, q_lens):
+    """Served c32 decode, non-split (pair+rows+mt+rls+one+pv1+g32+ip; pair
+    has no cs, ip is idle off the split path): score + fused, T = 32 / 64."""
+    x = _case([900, 40, 300, 1500], q_lens, seed=20 + layer)
+    on = _bodies(monkeypatch, 2 * (layer % SHARE), True)
+    assert on["score_cs"] is None and on["fused_cs"] is None  # pair: no cs
+    _check_chain(monkeypatch, x, layer, "score", "fused")
+
+
+def test_c32_unsupported_with_kv_stack(c32, monkeypatch):
+    """The c32 items the stacked ops cannot take: "pes" is unknown in this
+    tree, and the split index scoring (c32: MIN 1 / MAX 224) is refused."""
+    with pytest.raises(ValueError, match="pes"):
+        msa_dcp_fused.fused_opt(C32_OPT + "+pes")
+    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", "1")
+    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "224")
+    with pytest.raises(NotImplementedError, match="split index scoring"):
+        _bodies(monkeypatch, 2, True)
+
+
+@pytest.mark.parametrize("opt", ["c4", "c32"])
+def test_served_indexer_env_stacked(monkeypatch, opt):
+    """c4 / c32 options with the served indexer decode env on: stacked ==
+    per-layer at T = 32."""
+    _configure(monkeypatch, *((C4_OPT, C4_MAX) if opt == "c4" else (C32_OPT, C32_MAX)))
+    for k, v in IDX_ENV.items():
+        monkeypatch.setenv(k, v)
+    x = _case([900, 40, 300, 1500], [8, 8, 8, 8], seed=31)
+    _check_chain(monkeypatch, x, 3, "score", "fused")
 
 
 # ---- the real jax_ops and the torch op ---------------------------------------
