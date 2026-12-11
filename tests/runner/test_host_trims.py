@@ -189,7 +189,6 @@ def _config(max_num_seqs, kv_role=None, runner=None):
 def restore_trims():
     yield
     host_trims.configure(_config(256))
-    host_trims._configured = False
 
 
 @pytest.mark.parametrize(
@@ -310,21 +309,6 @@ def test_process_settings_parse_strictly(raw, match):
     # The engine reads the section through get(), which must refuse it too.
     with pytest.raises(ValueError, match=match):
         runner_options.get(types.SimpleNamespace(additional_config={"tpu_runner": raw}))
-
-
-def test_scheduler_step_configures_its_process_once(monkeypatch, restore_trims):
-    calls = []
-    monkeypatch.setattr(host_trims, "_configured", False)
-    real = host_trims.configure
-    monkeypatch.setattr(
-        host_trims, "configure", lambda cfg: (calls.append(cfg), real(cfg))
-    )
-    steps = []
-    monkeypatch.setattr(host_trims, "on_step", lambda: steps.append(1))
-    cfg = _config(4, runner={"switch_interval_us": 200})
-    host_trims.on_scheduler_step(cfg)
-    host_trims.on_scheduler_step(cfg)
-    assert calls == [cfg] and len(steps) == 2
 
 
 def test_the_runner_applies_the_rule_when_it_is_built():

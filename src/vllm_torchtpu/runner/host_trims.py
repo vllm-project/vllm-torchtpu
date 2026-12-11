@@ -40,12 +40,9 @@ default, and are a documented trade-off:
   :data:`GC_FREEZE_GEN0_THRESHOLD`, so cyclic GC runs rarely in the decode
   loop. Objects created later are collected less often.
 
-The worker applies them from ``execute_model``. When the workers run in their
-own processes (TP > 1), the engine-core process gets them only through
-:func:`on_scheduler_step`, which nothing calls yet: the prefix-aware
-scheduler's ``schedule()`` will call it once this change and the change that
-adds the scheduler's decode-leg levers, which rewrites that method, are both
-in. Until then they apply in the worker processes only.
+The worker applies them from ``execute_model``, so they apply in the
+worker's process only: when the workers run in their own processes (TP > 1),
+the engine-core process keeps Python's defaults.
 """
 
 from __future__ import annotations
@@ -74,7 +71,6 @@ CONN_STATS_EVERY = 1
 SWITCH_US = 0
 GC_FREEZE = False
 STEP_HOOK = False
-_configured = False
 
 
 def rule(vllm_config: Any) -> bool:
@@ -92,7 +88,7 @@ def configure(vllm_config: Any) -> None:
     """Apply the batch-1 rule and the process-wide ``tpu_runner`` settings to
     this process. Called when the runner is built, before any step runs."""
     global ENABLED, CONN_STATS_EVERY, SWITCH_US, GC_FREEZE
-    global STEP_HOOK, _configured
+    global STEP_HOOK
     enabled = rule(vllm_config)
     options = runner_options.get(vllm_config)
     ENABLED = enabled
@@ -103,7 +99,6 @@ def configure(vllm_config: Any) -> None:
     GC_FREEZE = options.gc_freeze
     STEP_HOOK = bool(SWITCH_US > 0 or GC_FREEZE)
     _hook.update(n=0, applied=False)
-    _configured = True
     logger.info(
         "Batch-1 host trims: %s (max_num_seqs=%s); tpu_runner.switch_interval_us=%d "
         "gc_freeze=%s",
@@ -112,19 +107,6 @@ def configure(vllm_config: Any) -> None:
         SWITCH_US,
         GC_FREEZE,
     )
-
-
-def on_scheduler_step(vllm_config: Any) -> None:
-    """The engine core's per-step hook: configures this process from the
-    engine's config on first use (the workers may run in other processes),
-    then applies the process-wide settings.
-
-    No caller yet: the prefix-aware scheduler's ``schedule()`` will call it
-    (see the module docstring)."""
-    if not _configured:
-        configure(vllm_config)
-    if STEP_HOOK:
-        on_step()
 
 
 _DEFAULT_GC_THRESH = gc.get_threshold()
