@@ -23,6 +23,11 @@ and at least one nightly-only TPU v7x step passed in that same build: a
 PR-lane build alone doesn't run the nightly suites, so it can't vouch for a
 release.
 
+Passing does not mean the wheel smoke test ran. The gate reads statuses by
+commit, whatever branch the build ran on, and not every build that passes it
+runs the smoke test (runs_wheel_smoke_test in bootstrap.py). A build of the
+release branch does, which is the one README.md asks for.
+
 A step counts when its status context, after CONTEXT + "/", starts with
 V7X_STEP and contains "nightly", i.e. its label in the CI pipeline says
 "(Nightly)" and bootstrap.py put v7x's name before it (tpu_generations.py).
