@@ -150,27 +150,160 @@ def _caller_name(node):
     return None
 
 
-@pytest.mark.parametrize(
-    "path",
-    [pathlib.Path(m.__file__) for m in MAIN_SUITES]
-    + [pathlib.Path(kernel_package.__file__).with_name("vmem_test_utils.py")],
-    ids=lambda p: p.name,
-)
+# tests/, which is on sys.path: `kernels.gdn.v3.x` is tests/kernels/gdn/v3/x.py.
+_TESTS = pathlib.Path(kernel_package.__file__).resolve().parents[3]
+_KERNEL_PACKAGE = pathlib.Path(kernel_package.__file__).resolve()
+# What a scanned module may take from kernel_package.py.
+_KERNEL_PACKAGE_NAMES = {"V3", "GdnKernel"}
+
+
+def _import_targets(node):
+    """(module name, relative level) of each module an import may load."""
+    if isinstance(node, ast.Import):
+        return [(alias.name, 0) for alias in node.names]
+    module = node.module or ""
+    return [(module, node.level)] + [
+        (f"{module}.{alias.name}".lstrip("."), node.level) for alias in node.names
+    ]
+
+
+def _local_module(name, level, importer):
+    """The file under tests/ that importing `name` from `importer` loads, or
+    None."""
+    base = _TESTS if level == 0 else importer.parents[level - 1]
+    path = base.joinpath(*name.split(".")) if name else base
+    for candidate in (path.with_suffix(".py"), path / "__init__.py"):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _scanned_modules():
+    """The main suites and every module under tests/ that they import, directly
+    or through another such module. kernel_package.py is left out: it names the
+    packages, and the guard limits what the others take from it."""
+    todo = [pathlib.Path(m.__file__).resolve() for m in MAIN_SUITES]
+    seen = set()
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for name, level in _import_targets(node):
+                    module = _local_module(name, level, path)
+                    if module is not None:
+                        todo.append(module)
+    seen.discard(_KERNEL_PACKAGE)
+    return sorted(seen)
+
+
+_SCANNED = _scanned_modules()
+
+
+def test_the_guard_scans_the_helper_modules_of_the_suites():
+    names = {path.name for path in _SCANNED}
+    helpers = {"vmem_test_utils.py", "gdn_pool_state_utils.py"}
+    assert {pathlib.Path(m.__file__).name for m in MAIN_SUITES} | helpers <= names
+    assert _KERNEL_PACKAGE not in _SCANNED
+
+
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _is_class_kernel_module(node):
+    """`self.kernel.wrapper_module`: the module of the class's package."""
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "wrapper_module"
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "kernel"
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "self"
+    )
+
+
+def _own_scope(function):
+    """The nodes of `function` outside the functions and classes nested in it."""
+    todo = list(ast.iter_child_nodes(function))
+    while todo:
+        node = todo.pop()
+        yield node
+        if not isinstance(node, (*_SCOPES, ast.ClassDef)):
+            todo.extend(ast.iter_child_nodes(node))
+
+
+def _is_kernel_module_of_the_class(value, parents):
+    """Whether a `kernel_module=` value is the class's kernel module:
+    `self.kernel.wrapper_module` itself, a name that the nearest function
+    binding it assigns exactly once, from `self.kernel.wrapper_module`, or that
+    function's keyword-only `kernel_module` parameter without a default (its
+    callers must then pass `kernel_module=`, which this checks the same way)."""
+    if _is_class_kernel_module(value):
+        return True
+    if not isinstance(value, ast.Name):
+        return False
+    node = value
+    while id(node) in parents:
+        node = parents[id(node)]
+        if not isinstance(node, _SCOPES):
+            continue
+        args = node.args
+        params = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+        params += [a for a in (args.vararg, args.kwarg) if a is not None]
+        if any(param.arg == value.id for param in params):
+            return value.id == "kernel_module" and any(
+                param.arg == value.id and default is None
+                for param, default in zip(args.kwonlyargs, args.kw_defaults)
+            )
+        stores = [
+            n
+            for n in _own_scope(node)
+            if isinstance(n, ast.Name)
+            and n.id == value.id
+            and isinstance(n.ctx, ast.Store)
+        ]
+        if stores:
+            assign = parents[id(stores[0])]
+            return (
+                len(stores) == 1
+                and isinstance(assign, ast.Assign)
+                and len(assign.targets) == 1
+                and assign.targets[0] is stores[0]
+                and _is_class_kernel_module(assign.value)
+            )
+    return False
+
+
+@pytest.mark.parametrize("path", _SCANNED, ids=lambda p: p.name)
 def test_main_suites_reach_the_kernel_only_through_the_class(path):
     """No main suite reaches main's kernel except through its class's package,
-    so a subclass with another package cannot run main's kernel by mistake:
+    so a subclass with another package cannot run main's kernel by mistake.
+    This holds for the four suites and every module under tests/ that they
+    import (`_scanned_modules`), such as vmem_test_utils.py and
+    gdn_pool_state_utils.py:
 
     - the only import from kernels/gdn/v3 is `config as v3_config`, used in
       annotations only, and no string names that package;
     - nothing imports or names `gdn_v3_wrapper` or `gdn_kernel_wrapper`, or
       imports the `v3` package object from kernels/gdn;
+    - from kernel_package.py only `V3` and `GdnKernel` are imported, and
+      `GdnKernel` is used in annotations only;
     - every call of a layers/core GDN caller (`run_jax_gdn_attention*`),
-      directly or through `functools.partial`, passes `kernel_module=`;
+      directly or through `functools.partial`, passes `kernel_module=`, and
+      every `kernel_module=` value is the class's kernel module
+      (`_is_kernel_module_of_the_class`);
     - main's package object `V3` appears only outside functions (as a class's
       `kernel` value or a module-level parametrization input).
     """
     tree = ast.parse(path.read_text())
     annotations = _annotation_nodes(tree)
+    parents = {
+        id(child): node
+        for node in ast.walk(tree)
+        for child in ast.iter_child_nodes(node)
+    }
     covered = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and any(
@@ -180,6 +313,27 @@ def test_main_suites_reach_the_kernel_only_through_the_class(path):
             if node.args:
                 covered.add(id(node.args[0]))
     for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for keyword in node.keywords:
+                if keyword.arg == "kernel_module":
+                    assert _is_kernel_module_of_the_class(keyword.value, parents), (
+                        path.name,
+                        keyword.value.lineno,
+                    )
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            targets = _import_targets(node)
+            if isinstance(node, ast.ImportFrom) and (
+                _local_module(*targets[0], path) == _KERNEL_PACKAGE
+            ):
+                names = {alias.name for alias in node.names}
+                assert names <= _KERNEL_PACKAGE_NAMES, (path.name, node.lineno)
+                targets = targets[1:]
+            for name, level in targets:
+                # The kernel_package module object itself.
+                module = _local_module(name, level, path)
+                assert module != _KERNEL_PACKAGE, (path.name, node.lineno)
+        if isinstance(node, ast.Name) and node.id == "GdnKernel":
+            assert id(node) in annotations, (path.name, node.lineno)
         if isinstance(node, ast.ImportFrom):
             names = {alias.name for alias in node.names}
             assert names.isdisjoint(_MAIN_KERNEL_NAMES), (path.name, node.lineno)
