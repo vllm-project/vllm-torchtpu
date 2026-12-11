@@ -360,6 +360,7 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(sp.parse_mode(" On "), "on")
         self.assertEqual(sp.parse_mode("off"), "off")
         self.assertEqual(sp.parse_mode("shadow"), "shadow")
+        self.assertEqual(sp.parse_mode(" Split "), "split")
         # A value that is not a mode, such as a mistyped kill switch, is off.
         for raw in ("phase1", "false", "of"):
             self.assertEqual(sp.parse_mode(raw), "off", raw)
