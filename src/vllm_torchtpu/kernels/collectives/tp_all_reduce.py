@@ -146,10 +146,7 @@ def parts(n: int, m: int, h: int) -> Parts:
         sends += send_all(lambda t: red, chunk(out_ref, me), ag_send, ag_recv)
         recv_all(lambda t: chunk(out_ref, t), ag_recv)
         for copy in sends:
-            if interpret:
-                copy.wait()
-            else:
-                copy.wait_send()
+            copy.wait_send()
 
     view = m * h * jnp.dtype(BF16).itemsize
     scratch = (
@@ -211,10 +208,7 @@ def _gather_call(n: int, m: int, w: int, dtype):
             t = lax.rem(me + n - step, n)
             pltpu.make_async_copy(block(t), block(t), recv_sem.at[t]).wait_recv()
         for copy in sends:
-            if interpret:
-                copy.wait()
-            else:
-                copy.wait_send()
+            copy.wait_send()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
