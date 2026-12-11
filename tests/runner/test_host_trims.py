@@ -229,6 +229,24 @@ def test_after_warm_up_applies_the_process_settings(
     assert gc.get_threshold()[0] == 23456
 
 
+@pytest.mark.parametrize("max_num_seqs", [1, 4], ids=["rule", "off"])
+def test_building_the_runner_leaves_the_process_settings_alone(
+    restore_envs_cache, restore_process_settings, restore_trims, max_num_seqs
+):
+    # configure() runs when the runner is built, before warm-up and the heap
+    # freeze; the settings wait for after_warm_up(), with the rule or without.
+    config = _config(
+        max_num_seqs, runner={"switch_interval_us": 400, "gc_gen0_threshold": 45678}
+    )
+    interval, threshold = sys.getswitchinterval(), gc.get_threshold()
+    host_trims.configure(config)
+    assert sys.getswitchinterval() == interval
+    assert gc.get_threshold() == threshold
+    host_trims.after_warm_up(config)
+    assert abs(sys.getswitchinterval() - 400e-6) < 1e-9
+    assert gc.get_threshold() == (45678, threshold[1], threshold[2])
+
+
 # --- the batch-1 rule ------------------------------------------------------------
 
 
