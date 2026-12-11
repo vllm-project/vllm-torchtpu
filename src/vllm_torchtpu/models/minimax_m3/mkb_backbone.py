@@ -186,8 +186,8 @@ def _on(env: Mapping[str, str], name: str) -> bool:
     return str(env.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
-# 62's native fp4 restack (mkb-fp4stack) flips this: until then RESTACK=1 OOMs in profile_run on the served trees.
-RESTACK_OK = False
+# 62's native fp4 restack (mkb-fp4stack, typed stacks + eager donated put) makes RESTACK=1 fit profile_run.
+RESTACK_OK = True
 
 
 def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
@@ -759,7 +759,6 @@ def _log_avals(c: SiteCfg, args) -> None:
 def layer_body(c: SiteCfg):
     """The per-rank JAX body of one layer op: layer_arg_names(c) operands -> (next qkv, residual) (Tier A:
     (o_proj partial, residual))."""
-    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import (
         attn_stage,
         ep_layer,
@@ -816,13 +815,7 @@ def layer_body(c: SiteCfg):
             _cast_small(per, h, c)
             if "ep_bias" in per:  # unstacked: the layer's bias as the (1, E) f32 row the kernel DMAs
                 per["ep_bias"] = per["ep_bias"].reshape(1, -1).astype(F32)
-            for nm in ("tw", "ep_w13", "ep_w2"):
-                if nm in per:
-                    per[nm] = stacked_ops.as_fp4(per[nm])
         per = pers[0]
-        for nm in ("tw", "ep_w13", "ep_w2"):  # fp4 stacks arrive as uint8 bytes (mkb_layout)
-            if nm in stk:
-                stk[nm] = stacked_ops.as_fp4(stk[nm])
         pps = bt.shape[0] // sl.shape[0]
         max_runs = smem["run_page"].shape[0]
         k0 = jnp.zeros((ly.write_rows(t), 1, c.d), BF16)
