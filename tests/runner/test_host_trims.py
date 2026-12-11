@@ -247,6 +247,18 @@ def test_building_the_runner_leaves_the_process_settings_alone(
     assert gc.get_threshold() == (45678, threshold[1], threshold[2])
 
 
+def test_the_largest_gc_threshold_is_the_one_python_takes(restore_process_settings):
+    # The startup check's bound is gc.set_threshold's own: the largest value
+    # it allows applies, and one more raises in gc and changes nothing.
+    largest = runner_options.GC_THRESHOLD_MAX
+    gen1, gen2 = gc.get_threshold()[1:]
+    host_trims.apply_process_settings(_config(4, runner={"gc_gen0_threshold": largest}))
+    assert gc.get_threshold() == (largest, gen1, gen2)
+    with pytest.raises(OverflowError):
+        gc.set_threshold(largest + 1, gen1, gen2)
+    assert gc.get_threshold() == (largest, gen1, gen2)
+
+
 # --- the batch-1 rule ------------------------------------------------------------
 
 
@@ -349,6 +361,7 @@ def test_the_rule_keeps_every_guard_check(monkeypatch, restore_trims):
         ({"gc_gen0_threshold": True}, "must be a int"),
         ({"gc_gen0_threshold": 1.0}, "must be a int"),
         ({"gc_gen0_threshold": -1}, ">= 0"),
+        ({"gc_gen0_threshold": 2**31}, "must be <= 2147483647"),
         ({"gc_freeze": True}, "unknown keys"),
     ],
 )

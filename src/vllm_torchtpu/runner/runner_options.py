@@ -28,6 +28,11 @@ from vllm_torchtpu import config_section
 
 SECTION = "tpu_runner"
 
+GC_THRESHOLD_MAX = 2**31 - 1
+"""The largest ``gc_gen0_threshold``: ``gc.set_threshold`` takes a C ``int``
+and raises ``OverflowError`` above it, which would stop each worker after
+warm-up instead of at startup."""
+
 
 @dataclass(frozen=True)
 class RunnerOptions:
@@ -46,9 +51,9 @@ class RunnerOptions:
     (``gc.set_threshold``), set in each worker after warm-up, right after
     vLLM's ``freeze_gc_heap()`` has frozen the warmed heap, so the cyclic GC
     runs rarely in the decode loop (``runner.host_trims``). 0 keeps Python's
-    default. A trade-off for small-batch decode, off by default: it applies
-    to every thread of the process, and objects created after warm-up are
-    collected less often."""
+    default; at most :data:`GC_THRESHOLD_MAX`. A trade-off for small-batch
+    decode, off by default: it applies to every thread of the process, and
+    objects created after warm-up are collected less often."""
 
     switch_interval_us: int = 0
     """Python's thread switch interval (``sys.setswitchinterval``) in
@@ -67,6 +72,12 @@ class RunnerOptions:
                 raise ValueError(
                     f"additional_config.{SECTION}.{name} must be >= 0, got {value}"
                 )
+        if self.gc_gen0_threshold > GC_THRESHOLD_MAX:
+            raise ValueError(
+                f"additional_config.{SECTION}.gc_gen0_threshold must be <= "
+                f"{GC_THRESHOLD_MAX} (gc.set_threshold takes a C int), got "
+                f"{self.gc_gen0_threshold}"
+            )
 
 
 def parse(raw: Any) -> RunnerOptions:

@@ -541,6 +541,7 @@ class TestTpuPlatform:
         [
             ({"gc_gen0_threshold": True}, "must be a int"),
             ({"gc_gen0_threshold": -1}, "must be >= 0"),
+            ({"gc_gen0_threshold": 2**31}, "must be <= 2147483647"),
             ({"switch_interval_us": -1}, "must be >= 0"),
             ({"stage_timing": "off"}, "must be a bool"),
             ({"gc": True}, "unknown keys"),

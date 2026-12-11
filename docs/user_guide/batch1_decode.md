@@ -24,7 +24,7 @@ Two settings in the `tpu_runner` section of `--additional-config` change the Pyt
 | Setting | Default | Effect when set |
 |---|---|---|
 | `switch_interval_us` | `0` (Python's 5 ms) | Python's thread switch interval (`sys.setswitchinterval`), in microseconds, so that a background thread (the output, KV connector or submit thread) cannot hold the GIL for long while the step loop waits for it. A shorter interval adds switching overhead to busy threads. Must be 0 or more. |
-| `gc_gen0_threshold` | `0` (Python's default) | Python's generation-0 garbage-collection threshold (`gc.set_threshold`), so that the cyclic garbage collector runs rarely in the decode loop. Objects created after warm-up are collected less often. Must be 0 or more. |
+| `gc_gen0_threshold` | `0` (Python's default) | Python's generation-0 garbage-collection threshold (`gc.set_threshold`), so that the cyclic garbage collector runs rarely in the decode loop. Objects created after warm-up are collected less often. Must be from 0 to 2147483647, the largest value `gc.set_threshold` takes. |
 
 For example:
 
@@ -33,4 +33,4 @@ vllm serve <model> --max-num-seqs 1 \
   --additional-config '{"tpu_runner": {"switch_interval_us": 200, "gc_gen0_threshold": 50000}}'
 ```
 
-Each worker applies the two settings once, after warm-up, right after vLLM's `freeze_gc_heap()` has frozen the warmed heap, and logs `tpu_runner process settings: switch_interval_us=<n> gc_gen0_threshold=<n>`. When the workers run in their own processes (tensor parallelism above 1), the engine-core process keeps Python's defaults. The `tpu_runner` section only changes the host, so it is not part of the compile-cache key. A malformed section (an unknown key, a value of the wrong type, or a negative value) stops the server at startup.
+Each worker applies the two settings once, after warm-up, right after vLLM's `freeze_gc_heap()` has frozen the warmed heap, and logs `tpu_runner process settings: switch_interval_us=<n> gc_gen0_threshold=<n>`. When the workers run in their own processes (tensor parallelism above 1), the engine-core process keeps Python's defaults. The `tpu_runner` section only changes the host, so it is not part of the compile-cache key. A malformed section (an unknown key, a value of the wrong type, a negative value, or a `gc_gen0_threshold` above 2147483647) stops the server at startup.
