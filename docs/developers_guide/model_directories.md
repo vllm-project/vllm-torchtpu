@@ -205,10 +205,22 @@ that condition holds, the shared code keeps one path and the field is removed.
 Tuning values are feature values, not new
 environment variables or `additional_config` keys.
 
-The features that differ from their defaults (`model_features.non_default()`)
-are part of the TPU compile cache key (`compute_tpu_compilation_hash`), so a
-feature that changes a graph does not reuse a program compiled without it. With
-every feature at its default the key is unchanged.
+The features that differ from their defaults
+(`model_features.compile_key_features()`) are part of the TPU compile cache key
+(`compute_tpu_compilation_hash`), so a feature that changes a graph does not
+reuse a program compiled without it. With every feature at its default the key
+is unchanged.
+
+A field that changes no compiled program (for example one that only the API
+server or the engine-core scheduler reads, or a tolerance that only picks
+between equivalent runtime values) is declared with
+`dataclasses.field(default=..., metadata=model_features.GRAPH_NEUTRAL)` and
+stays out of the key (`model_features.compile_key_features()`), so turning it
+on, or changing its value, does not recompile anything. Its comment says why no
+traced program reads it, and a test turns the real field on and checks that
+`compile_key_features()` stays empty, so dropping the marker fails a test.
+`model_features.non_default()` still lists every field that differs from its
+default, graph-neutral or not.
 
 ## Order and overrides
 
