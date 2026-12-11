@@ -411,6 +411,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2929,6 +2930,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # those consumers take (stack, layer). Off: the served per-layer layout.
     "TPU_MINIMAX_M3_MK_BACKBONE": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE", default=False
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: also restack these XLA-consumed linear
+    # groups (comma list of "oproj", "shared": o_proj / shared-expert e4m3
+    # weight + scale) into [L, ...] stacks; every reader gets the static slice
+    # S[row] (copy-free, WS8). Off by default: stack slices lose XLA's weight
+    # prefetch (prefill dots 0-14% slower), pending a served A/B.
+    "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", ""
     ),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the

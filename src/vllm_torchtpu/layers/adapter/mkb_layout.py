@@ -285,7 +285,73 @@ def copy_ep(ep_decoder_layers: Sequence[Any], moe_offset: int) -> None:
     _STATS["ep_layers"] = len(ep_decoder_layers)
 
 
+# ------------------------------------------------------ XLA-consumed linears
+# TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS (WS8): o_proj / shared-expert e4m3 weight + scale as [L, ...] stacks. The
+# restacked buffer keeps the per-layer tiling, so an XLA reader of the static slice S[row] (python int) is
+# copy-free, and MKB reads (stack, l). Readers are many (quant apply forms, sp_o_proj, Kernel A, ...): the module's
+# class gets ``weight`` / ``weight_scale`` properties returning the slices, so every reader is unchanged.
+LINEAR_ATTRS = ("weight", "weight_scale")
+_VIEW_CLASSES: dict[tuple[type, str], type] = {}
+
+
+def _view_class(cls: type, group: str) -> type:
+    sub = _VIEW_CLASSES.get((cls, group))
+    if sub is None:
+        gw, gs = group + "_w", group + "_s"
+        sub = type(cls.__name__, (cls,), {
+            "__module__": cls.__module__,
+            "weight": property(lambda self: _STACKS[gw][self.__dict__[ROWS_ATTR][gw]]),
+            "weight_scale": property(lambda self: _STACKS[gs][self.__dict__[ROWS_ATTR][gs]]),
+            "_mkb_stacked_linear": group,
+        })
+        _VIEW_CLASSES[(cls, group)] = sub
+    return sub
+
+
+def restack_linears(group: str, linears: Sequence[Any]) -> None:
+    """Restacks weight / weight_scale of ``linears`` (layer order) into ``<group>_w`` / ``<group>_s`` and gives each
+    module static-slice properties in their place."""
+    restack(group + "_w", [(m, "weight") for m in linears])
+    restack(group + "_s", [(m, "weight_scale") for m in linears])
+    for m in linears:
+        m.__class__ = _view_class(type(m), group)
+
+
+XLA_GROUPS = ("oproj", "shared")
+
+
+def _xla_linear_groups(decoder_layers: Sequence[Any], names: Sequence[str]) -> dict[str, list[Any]]:
+    out: dict[str, list[Any]] = {}
+    for name in names:
+        if name == "oproj":
+            out["oproj"] = [ly.self_attn.o_proj for ly in decoder_layers]
+        elif name == "shared":
+            # Kernel A reads the shared expert inside its op: a slice there would be a graph node ahead of the op,
+            # moving the stack's first use ahead of norm_w (the compile-range input-list invariant). Needs Kernel A
+            # to take the whole stacks + row (layer= on sh_w1 / sh_w2 / scales) first.
+            raise NotImplementedError("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared needs stacked shared operands "
+                                      "in Kernel A first")
+            moe = [ly for ly in decoder_layers if getattr(ly, "is_moe_layer", False)]
+            out["sh_gu"] = [ly.block_sparse_moe.shared_experts.gate_up_proj for ly in moe]
+            out["sh_dn"] = [ly.block_sparse_moe.shared_experts.down_proj for ly in moe]
+        else:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: unknown group {name!r} (one of {XLA_GROUPS})")
+    for g, mods in out.items():
+        for m in mods:
+            for a in LINEAR_ATTRS:
+                if not isinstance(getattr(m, a, None), torch.Tensor):
+                    raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: {g} has no {a}")
+    return out
+
+
 # --------------------------------------------------------------------- arm
+def _decoder_layers(model: Any) -> list[Any]:
+    """Every target decoder layer, in layer order."""
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
+
+    return [mod for mod in model.modules() if isinstance(mod, MiniMaxM3DecoderLayer)]
+
+
 def _moe_decoder_layers(model: Any) -> list[Any]:
     """Every target MoE decoder layer, in layer order (the drafter's layers are not MiniMaxM3DecoderLayer)."""
     from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
@@ -353,6 +419,8 @@ def arm(model: Any) -> None:
     target model. After every load-time weight transform, before Kernel A is
     armed (its op keys on the stacked operands) and before the profile run
     (the KV pool is sized from the HBM freed here)."""
+    from vllm_torchtpu import envs
+
     moe_layers = _moe_decoder_layers(model)
     routed_layers = [ly.block_sparse_moe.experts.routed_experts for ly in moe_layers]
     if not routed_layers:
@@ -377,6 +445,10 @@ def arm(model: Any) -> None:
     ep_layers = [ly for ly, m in zip(moe_layers, routed_layers) if not moe_tp_dense.active(m)]
     if ep_layers:
         copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))
+    xla = [n.strip() for n in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.split(",") if n.strip()]
+    if xla:
+        for g, mods in _xla_linear_groups(_decoder_layers(model), xla).items():
+            restack_linears(g, mods)
     _prebuild_ep_ops(routed_layers)
     moved = sum(g["bytes"] for g in _STATS["groups"].values() if not g["copy"])
     copied = sum(g["bytes"] for g in _STATS["groups"].values() if g["copy"])

@@ -164,3 +164,44 @@ def test_copy_ep_keeps_originals_and_records_offset():
     st = mkb_layout.stats()
     assert st["ep_moe_offset"] == 5 and st["ep_layers"] == 3
     assert all(st["groups"][g]["copy"] for g in mkb_layout.EP_COPY_GROUPS)
+
+
+class _Lin(torch.nn.Module):
+    def __init__(self, seed):
+        super().__init__()
+        g = torch.Generator().manual_seed(200 + seed)
+        self.weight = torch.nn.Parameter(torch.randn(8, 4, generator=g), requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(torch.rand(4, generator=g) + 0.5, requires_grad=False)
+
+    def forward(self, x):
+        return (x @ self.weight) * self.weight_scale
+
+
+def test_restack_linears_views_keep_readers_and_cut_graph_inputs():
+    lins = [_Lin(i) for i in range(5)]
+    x = torch.randn(3, 8)
+    want = [m(x) for m in lins]
+    w0 = [m.weight.clone() for m in lins]
+    mkb_layout.restack_linears("oproj", lins)
+    for r, m in enumerate(lins):
+        assert isinstance(m, _Lin) and type(m).__name__ == "_Lin"
+        assert "weight" not in m._parameters and "weight_scale" not in m._parameters
+        assert torch.equal(m.weight, w0[r])
+        assert m.weight.untyped_storage().data_ptr() == mkb_layout.stack("oproj_w").untyped_storage().data_ptr()
+        assert torch.equal(m(x), want[r])
+    nph = {}
+
+    def backend(gm, ex):
+        nph["n"] = sum(1 for n in gm.graph.nodes if n.op == "placeholder")
+        return gm.forward
+
+    def chain(x):
+        for m in lins:
+            x = torch.cat([m(x), x[:, 4:]], dim=1)
+        return x
+
+    torch._dynamo.reset()
+    got = torch.compile(chain, backend=backend, fullgraph=True)(x)
+    assert torch.equal(got, chain(x))
+    assert nph["n"] == 3, f"x + two stacks expected, got {nph['n']} graph inputs"
+    torch._dynamo.reset()
