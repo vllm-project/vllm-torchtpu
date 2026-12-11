@@ -137,7 +137,7 @@ def main_kernel(
     recv_sem = sem_ref.at[0]
     send_sem = sem_ref.at[1]
 
-    # TODO(gxd): Investigate on using `pl.Indirect`, which may bring us additional
+    # TODO: Investigate on using `pl.Indirect`, which may bring us additional
     # performance benefit.
     @functools.partial(
         pltpu.emit_pipeline,
@@ -395,7 +395,7 @@ def main_kernel(
     inner_kernel()
 
 
-# TODO(gxd): investigate if we can make the preprocessing more efficient.
+# TODO: investigate if we can make the preprocessing more efficient.
 def _preprocess(
     indices: jax.Array,
     valid_rows_mask: jax.Array,

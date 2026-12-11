@@ -292,3 +292,48 @@ Run the default CPU unit tests locally with the project's test dependencies inst
 ```bash
 JAX_PLATFORMS=cpu pytest tests/ -m "not tpu_test and not multichip and not nightly"
 ```
+
+## Diff-aware test selection
+
+On a plain PR build, `bootstrap.py` works out which of the PR TPU steps the
+change needs and can skip the rest. `scripts/select_pr_tests.py` makes the
+choice from the PR's changed files, using the rules in `ci_paths.yaml`:
+
+- `selectable_steps`: the PR TPU steps it may skip. Every other step always
+  runs.
+- An integration script listed under `integration_scripts` needs only the
+  steps that run it.
+- A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
+  `bootstrap.py` skip CI for a docs-only change) or a path under `cpu_only`
+  needs no TPU step.
+- A test file under `tests/` needs the two PR unit-test steps that collect it
+  (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
+  `test_speculative_decoding.py` maps to its own two steps). A test module
+  that other tests import from needs the full build.
+- Any other file, an empty diff, or a selector error runs every step.
+
+Skipped steps still show in the build, with a "Diff-aware selection" skip
+reason. Each selecting build writes its decision to the `diff-aware` build
+meta-data as JSON: `mode`, `files` (how many changed), `rules` (which rules
+matched), `full_build_file` (the first file that needed every step, if any),
+`would_skip` (the steps the change does not need) and `skipped` (the steps
+this build skips: `would_skip` in `on` mode, none otherwise). Every stage's
+upload reads `skipped` from there. When anything would be skipped, the build
+also gets an info annotation. To see what a branch would skip, run
+`python3 .buildkite/scripts/select_pr_tests.py --base origin/main`.
+
+The `CI_DIFF_AWARE_MODE` pipeline variable turns it on:
+
+| `CI_DIFF_AWARE_MODE` | What a PR build does |
+|---|---|
+| `shadow` (the default: also when unset or empty) | Records what it would skip, skips nothing |
+| `on` | Skips the steps the change does not need |
+| `off` (also any value that is not a mode, with a warning) | Does not run the selector |
+
+PR builds and `/ci run` builds of the plain PR suite select. Merge-queue,
+post-merge, nightly, release and `run-full-ci` builds, any build with
+`NIGHTLY=1`, and a build that tests another vLLM commit
+(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step. The
+variable is temporary: once `on` has run with no misses (no skipped step whose
+change then broke Nightly or post-merge), `on` becomes the default and the
+variable is removed.

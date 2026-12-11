@@ -210,8 +210,8 @@ def get_kv_cache_shape(
     )
 
 
-def _is_sfs(tpu_info) -> bool:
-    """Returns True on Sunfish (TPU v8i).
+def _is_tpu_8i(tpu_info) -> bool:
+    """Returns True on TPU v8i.
 
     Accepts an enum or a string, since the unit tests mock chip_version with a
     plain string and a strict `==` against the enum would never match.
@@ -446,7 +446,7 @@ def calculate_block_sizes(
         is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
 
         match tpu_info.generation:
-            case 8 if _is_sfs(tpu_info):
+            case 8 if _is_tpu_8i(tpu_info):
                 threshold = 800
             case 7:
                 threshold = 1500
@@ -613,8 +613,9 @@ def ragged_paged_attention(
         debug_mode: Not used.
         out_dtype: Dtype of output. Defaults to dtype of queries.
         use_causal_mask: If False, every query attends to all of its sequence's
-            KV, including later tokens of the same step. Not supported with
-            sliding_window, cp_group_size, or a non-FULL attention_scope.
+            KV, including later tokens of the same step; a sliding window then
+            is symmetric (|q - k| < sliding_window). Not supported with
+            cp_group_size or a non-FULL attention_scope.
         skip_kv_update: If True, don't write keys/values back to kv_cache
             (KV-share). All kv, including this step's tokens, is read from kv_cache.
         update_kv_cache: If set, overrides skip_kv_update (update_kv_cache=False

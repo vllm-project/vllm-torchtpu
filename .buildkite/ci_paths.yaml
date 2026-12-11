@@ -19,7 +19,8 @@
 # rule matches needs every step, so anything unlisted runs the full build.
 # Steps not listed under `selectable_steps` always run. Docs files
 # (select_pr_tests.DOCS_RE, the same pattern bootstrap.py's docs-only check
-# uses) need no TPU step either.
+# uses) need no TPU step either. .buildkite/README.md describes the selector,
+# this file and the CI_DIFF_AWARE_MODE variable that turns it on.
 #
 # select_pr_tests.py parses this file without PyYAML: keep to plain mappings
 # and lists of strings. tests/scripts/test_select_pr_tests.py checks it
