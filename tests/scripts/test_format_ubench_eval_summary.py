@@ -311,7 +311,7 @@ def test_timeout_mode_renders_deterministic_error(
             "--run-id",
             "987654321",
             "--config-id",
-            "qwen3_5_397b_a17b_fp8_disagg_eval",
+            "qwen3_5_35b_a3b_fp8_eval",
             "--step-summary",
             str(step_summary),
         ]
@@ -325,7 +325,7 @@ def test_timeout_mode_renders_deterministic_error(
     assert "| Speed | ERROR |" in written
     assert "| Error Code | `POLL_TIMEOUT` |" in written
     assert "`987654321`" in written
-    assert "`qwen3_5_397b_a17b_fp8_disagg_eval`" in written
+    assert "`qwen3_5_35b_a3b_fp8_eval`" in written
     assert "280-minute" in written
 
 
@@ -646,7 +646,7 @@ def test_render_markdown_renders_hardware_family_only_when_redacted_true(
     ("requested_config_id", "expected_rc"),
     [
         ("qwen3_5_35b_a3b_fp8_eval", 0),
-        ("qwen3_5_397b_a17b_fp8_disagg_eval", 1),
+        ("other_config_id", 1),
     ],
 )
 def test_main_verifies_config_id_against_cli_flag(
@@ -726,7 +726,6 @@ def test_ubench_eval_workflow_security_contract() -> None:
     assert inputs["config_id"]["type"] == "choice"
     assert set(inputs["config_id"]["options"]) == {
         "qwen3_5_35b_a3b_fp8_eval",
-        "qwen3_5_397b_a17b_fp8_disagg_eval",
     }
     assert inputs["ref_type"]["type"] == "choice"
     assert set(inputs["ref_type"]["options"]) == {"main", "nightly"}
@@ -777,7 +776,7 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
     for config_id, ref_type, target_ref in (
         ("qwen3_5_35b_a3b_fp8_eval", "main", "61fafa7"),
         (
-            "qwen3_5_397b_a17b_fp8_disagg_eval",
+            "qwen3_5_35b_a3b_fp8_eval",
             "main",
             "61fafa7d90ce8383854f16c5b4ca84f61395b160",
         ),
@@ -808,11 +807,18 @@ def test_ubench_eval_workflow_run_name_wire_protocol() -> None:
             0,
         ),
         (
-            "qwen3_5_397b_a17b_fp8_disagg_eval",
+            "qwen3_5_35b_a3b_fp8_eval",
             "main",
             "61fafa7d90ce8383854f16c5b4ca84f61395b160",
             "https://example.invalid/ubench-eval",
             0,
+        ),
+        (
+            "qwen3_5_397b_a17b_fp8_disagg_eval",
+            "main",
+            "61fafa7",
+            "https://example.invalid/ubench-eval",
+            1,
         ),
         (
             "qwen3_5_35b_a3b_fp8_eval",

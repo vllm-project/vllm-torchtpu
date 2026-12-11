@@ -485,7 +485,7 @@ nothing and exits `0`.
 
 | Input | Type | Allowed values |
 |-------|------|----------------|
-| `config_id` | choice | `qwen3_5_35b_a3b_fp8_eval`, `qwen3_5_397b_a17b_fp8_disagg_eval` |
+| `config_id` | choice | `qwen3_5_35b_a3b_fp8_eval` |
 | `ref_type` | choice | `main` (default) or `nightly` |
 | `target_ref` | string | 7 to 40 hex commit SHA for `main`, or a valid `YYYYMMDD` date for `nightly` |
 

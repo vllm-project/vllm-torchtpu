@@ -29,7 +29,6 @@ on:
         type: choice
         options:
           - qwen3_5_35b_a3b_fp8_eval
-          - qwen3_5_397b_a17b_fp8_disagg_eval
       ref_type:
         description: Target reference type (main commit SHA or nightly date)
         required: true
@@ -80,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ ! "${CONFIG_ID}" =~ ^(qwen3_5_35b_a3b_fp8_eval|qwen3_5_397b_a17b_fp8_disagg_eval)$ ]]; then
+          if [[ ! "${CONFIG_ID}" =~ ^qwen3_5_35b_a3b_fp8_eval$ ]]; then
             echo "::error::Unsupported config_id." >&2
             exit 1
           fi
