@@ -20,7 +20,7 @@ SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "t
 
 def shapes(T, NB=21000, nl=1):
     max_tiles = indexer_loop.decode_max_tiles(T, S)
-    MR = msa_write.max_write_runs(T, S, 128)
+    MR = msa_write.max_write_runs(ly.write_rows(T), S, 128)
     return dict(
         num_runs=((1,), I32), run_page=((MR,), I32), run_lo=((MR,), I32), run_hi=((MR,), I32), run_tok0=((MR,), I32),
         work=((max_tiles * (PPS // 128),), I32), tile_info=((max_tiles,), I32), seq_pages=((S,), I32),
@@ -41,9 +41,10 @@ def body_fn(T, names, max_tiles, MR, interpret=False, nl=1):
     def body(*a):
         v = {k: x[0] for k, x in zip(names, a)}
         # The AOT/structure builder reuses one per-layer operand set for every layer (shapes only).
-        k = jnp.zeros((T, 1, D), BF16)
-        wp = msa_write.write_fp4_runs(v["kv"], v["idx"], v["sc"], 0, k, k, k[:, 0], jnp.zeros((T,), I32),
-                                      jnp.zeros((T,), I32), max_runs=MR, parts=True)
+        TW = ly.write_rows(T)
+        k = jnp.zeros((TW, 1, D), BF16)
+        wp = msa_write.write_fp4_runs(v["kv"], v["idx"], v["sc"], 0, k, k, k[:, 0], jnp.zeros((TW,), I32),
+                                      jnp.zeros((TW,), I32), max_runs=MR, parts=True)
         fp = msa_dcp_fused.fused_attend_and_merge(
             jnp.zeros((1,), I32), jnp.zeros((HL, T, D), BF16), v["kv"], jnp.zeros((T, 1, PPS), F32), v["seq_lens"],
             v["table"], v["cu"], v["sc"], jnp.zeros((D, D), BF16), axis=attn_stage.dcp_partner("x"), dcp=2,

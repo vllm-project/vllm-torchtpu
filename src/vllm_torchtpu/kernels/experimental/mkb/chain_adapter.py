@@ -56,7 +56,7 @@ def _layer_jit(cfg, row0, interpret):
         sl, bt, cu, dr = meta["sl"], meta["bt"], meta["cu"], meta["dr"]
         pps = bt.shape[0] // sl.shape[0]
         max_runs = smem["run_page"].shape[0]
-        k0 = jnp.zeros((t, 1, cases.D), BF16)
+        k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
         wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], meta["pages"], meta["slots"],
                                       max_runs=max_runs, parts=True)
         fp = msa_dcp_fused.fused_attend_and_merge(
@@ -96,19 +96,18 @@ def mkb_chain_fn(ops, cfg):
                              positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=ops["cos_sin"])
     plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv0, index_cache=idx0, dcp=cases.DCP,
                                                                   topk=cases.TOPK, decode_rows=cases.ROWS))
-    if not plan.write_fp4:
-        raise NotImplementedError(f"mkb_chain: T % 16 == 0 only (fp4 run-table write), got T={t}")
+    from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import write_plan
+    wpl = write_plan(plan, kv0.shape[0], sl.shape[0])
     if plan.attn_table.shape != plan.table.shape:
         raise NotImplementedError("mkb_chain: one table for the indexer and the fused call")
 
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
-    smem = dict(num_runs=plan.num_runs, run_page=plan.run_page, run_lo=plan.run_lo, run_hi=plan.run_hi,
-                run_tok0=plan.run_tok0, work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
+    smem = dict(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), wpl["tables"]), work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
                 nwork=plan.nwork, col=plan.col, sp=plan.sp)
     shared = dict(cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table, words=plan.words,
                   pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1), s_table=_s_table(interpret))
     # Static geometry rides as the shapes of dummy arrays (jit-cache friendly; DCE'd).
-    jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=plan.pages, slots=plan.slots, hadamard=ops["hadamard"],
+    jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=wpl["pages"], slots=wpl["slots"], hadamard=ops["hadamard"],
                  q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32))
     stacked = dict(tw=ops["tw"], ts=ops["ts"])
     out = {}

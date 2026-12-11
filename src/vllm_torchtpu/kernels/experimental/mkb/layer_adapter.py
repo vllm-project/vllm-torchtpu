@@ -71,6 +71,16 @@ def _probe(cfg):
     return frozenset(names)
 
 
+def write_plan(plan, num_pages, max_num_seqs):
+    """The write's run tables: the prologue's at T % 16 == 0 (the served fp4 path), else the 16-row-padded batch
+    (layer.padded_write_plan: padding rows have page -1)."""
+    if plan.write_fp4:
+        return dict(tables=(plan.num_runs, plan.run_page, plan.run_lo, plan.run_hi, plan.run_tok0),
+                    pages=plan.pages, slots=plan.slots, max_runs=plan.max_runs)
+    max_runs, tables, pages_p, slots_p = ly.padded_write_plan(plan.pages, plan.slots, num_pages, max_num_seqs)
+    return dict(tables=tables, pages=pages_p, slots=slots_p, max_runs=max_runs)
+
+
 def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     """Per rank: the served_layer (L = 1) operands -> its outputs, through one mkb.layer call."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
@@ -93,16 +103,15 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
                              positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=ops["cos_sin"])
     plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=cases.DCP,
                                                                   topk=cases.TOPK, decode_rows=cases.ROWS))
-    if not plan.write_fp4:
-        raise NotImplementedError(f"mkb_layer: T % 16 == 0 only (fp4 run-table write), got T={t}")
+    wpl = write_plan(plan, kv.shape[0], sl.shape[0])
     if plan.attn_table.shape != plan.table.shape:  # padded stream rows: not at the served S * P (128 | P)
         raise NotImplementedError("mkb_layer: one table for the indexer and the fused call")
     pps = bt.shape[0] // sl.shape[0]
 
     # Stage parts for this layer id (static scale row0).
-    k0 = jnp.zeros((t, 1, cases.D), BF16)
-    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], plan.pages, plan.slots,
-                                  max_runs=plan.max_runs, parts=True)
+    k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
+    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], wpl["pages"], wpl["slots"],
+                                  max_runs=wpl["max_runs"], parts=True)
     axis = attn_stage.dcp_partner("x")
     fp = msa_dcp_fused.fused_attend_and_merge(
         dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
@@ -111,15 +120,15 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     kp = _ka_parts(cfg, t, nq, interpret)
     isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype)[0]
     geom = ly.LayerGeom(t=t, h=h, nq_heads=cases.HQ, d=cases.D, rotary=ops["cos_sin"].shape[1], nq=nq,
-                        q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=plan.max_runs,
+                        q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=wpl["max_runs"],
                         iq_round=iq_round, e=cfg.e, is2=2 * cfg.is_)
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
                           interpret=interpret, me=me, debug=debug, probe=_probe(cfg))
 
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
-    smem = dict(num_runs=plan.num_runs, run_page=plan.run_page, run_lo=plan.run_lo, run_hi=plan.run_hi,
-                run_tok0=plan.run_tok0, work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
+    smem = dict(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), wpl["tables"]),
+                work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
                 nwork=plan.nwork, col=plan.col, sp=plan.sp, l0=jnp.zeros((1,), I32))
     shared = dict(qkv=qkv, res=res, cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table,
                   words=plan.words, pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1),

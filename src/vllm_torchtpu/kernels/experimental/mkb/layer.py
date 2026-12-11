@@ -85,6 +85,25 @@ def _sylvester(n, dtype):
     return msa_dcp_fused._sylvester(n, dtype)
 
 
+def write_rows(t):
+    """Rows of the fp4 write: the served _fp4_kernel path takes T % 16 == 0; other T (8, 24) write a 16-row-padded
+    batch whose padding rows have page -1 (token_runs drops them), so the same kernel and cache bytes."""
+    return -(-t // 16) * 16
+
+
+def padded_write_plan(pages, slots, num_pages, max_num_seqs, page_size=128):
+    """Run tables of the padded write (layer-invariant, once per step): pages / slots padded to write_rows(T) with
+    page -1. Returns (max_runs, (num_runs[1], run_page, run_lo, run_hi, run_tok0), pages_p, slots_p)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_write
+    t = pages.shape[0]
+    tw = write_rows(t)
+    pages_p = jnp.pad(pages.astype(jnp.int32), (0, tw - t), constant_values=-1)
+    slots_p = jnp.pad(slots.astype(jnp.int32), (0, tw - t))
+    max_runs = msa_write.max_write_runs(tw, max_num_seqs, page_size)
+    num_runs, *tables = msa_write.token_runs(pages_p, slots_p, num_pages, max_runs)
+    return max_runs, (jnp.reshape(num_runs, (1,)).astype(jnp.int32), *tables), pages_p, slots_p
+
+
 PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "bias", "s1", "s2", "w1", "w2",
              "nw2", "wq", "sq", "gate_w")
 SHARED = ("qkv", "res", "cos_sin", "partner", "factors", "table", "words", "pos", "mask", "s_table")
@@ -116,6 +135,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     t, h, d, hl = g.t, g.h, g.d, g.nq_heads
     n_sp_write, n_sp_idx = 5, 4
     n_fused_sp = fused_parts[0].num_sp
+    tw = int(write_parts[0]["inputs"][0].shape[0])  # write rows (16-padded for T8 / T24, see write_rows)
+    assert tw == write_rows(t), (tw, t)
 
     def parent(*refs):
         it = iter(refs)
@@ -137,6 +158,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         # entry, all in flight together and waited right before first use (stage.ToVmem would copy each one
         # serially at its stage's entry, on the critical path).
         (cs_v, pa_v, fa_v, wo_v, po_v, mk_v, qt_v, nw_v, bi_v, s1_v, s2_v, n2_v, sq_v, ssem) = take(14)
+        kp_v, vp_v, ikp_v = take(3) if tw != t else (None, None, None)
         shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
             ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
         for c in shared_cp:
@@ -176,8 +198,15 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
               stage.run(rope, [qkv_c, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
             # 2. fp4 write, write-through
             if "write" not in probe:
-              stage.run(wp["kern"], [k_v, v_v, ik_v, w["kv"], w["idx"], w["sc"]], [w["kv"], w["idx"], w["sc"]],
-                      wp["scratch"], lead=tuple(wr_sp))
+              if tw == t:
+                wk = (k_v, v_v, ik_v)
+              else:
+                for src, dst in ((k_v, kp_v), (v_v, vp_v), (ik_v, ikp_v)):
+                    dst[...] = jnp.zeros(dst.shape, BF16)
+                    dst[pl.ds(0, t), :] = src[...]
+                wk = (kp_v, vp_v, ikp_v)
+              stage.run(wp["kern"], [*wk, w["kv"], w["idx"], w["sc"]], [w["kv"], w["idx"], w["sc"]],
+                        wp["scratch"], lead=tuple(wr_sp))
             # 3. rotations
             qrows_v[...] = jnp.zeros(qrows_v.shape, F32)
             if "rot" in probe:
@@ -248,7 +277,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((t, 3), jnp.int32), pltpu.VMEM((1, 128), jnp.int32), pltpu.VMEM((t, 1), F32),
         pltpu.VMEM((11, d), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, g.e), F32),
         pltpu.VMEM((1, g.is2), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32),
-        pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))]
+        pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
+        [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else [])
     vmem = (max(ka_parts.vmem_used, fused_parts[0].vmem_limit) + (24 << 20))
     extra = {"interpret": True} if interpret else {}
     dbg_shapes = []
