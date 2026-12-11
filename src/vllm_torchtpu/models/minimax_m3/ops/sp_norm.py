@@ -31,19 +31,25 @@ def _fake(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
     )
 
 
+def _fake_words(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
+    words = shard.new_empty((shard.shape[0] // 4, shard.shape[1]), dtype=torch.int32)
+    return (*_fake(shard, update, weight), words)
+
+
 @functools.cache
 def get_add_norm_quant_op(
-    eps: float,
-) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """`sp_norm.add_norm_quant` as a torch op, built once per eps from module
-    ``__init__`` (as `ops.msa.get_msa_op`)."""
+    eps: float, words: bool = False
+) -> Callable[..., tuple[torch.Tensor, ...]]:
+    """`sp_norm.add_norm_quant` as a torch op, built once per (eps, words) from
+    module ``__init__`` (as `ops.msa.get_msa_op`)."""
 
     def _jax(
         shard: jax.Array, update: jax.Array, weight: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return sp_norm.add_norm_quant(shard, update, weight, eps=eps)
+    ) -> tuple[jax.Array, ...]:
+        return sp_norm.add_norm_quant(shard, update, weight, eps=eps, words=words)
 
     name = f"pallas::minimax_m3_sp_add_norm_quant_e{eps!r}"
+    name += "_words" if words else ""
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
-    op.register_fake(_fake)
+    op.register_fake(_fake_words if words else _fake)
     return op

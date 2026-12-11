@@ -340,11 +340,17 @@ def fused_moe_gmm(
     )
 
 
+def _num_rows(hidden_states: torch.Tensor) -> int:
+    """Token rows of the shared ops' hidden states: e4m3 rows come as int32
+    words [T / 4, H] on SP steps that gather them so (fused_moe_func)."""
+    return hidden_states.shape[0] * (4 if hidden_states.dtype == torch.int32 else 1)
+
+
 # Shared-expert-in-combine variant (TPU_MINIMAX_M3_SHARED_IN_COMBINE): the op
 # also takes the shared expert's activation [T, Ks], its e4m3/bf16 down weight
 # [Ks, H] and per-channel scale [H], and returns routed + shared. The hidden
-# states may come as e4m3 rows with f32 row scales [T, 1] (fused_moe_func's
-# hidden_scale); the result is then bf16.
+# states may come as e4m3 rows (or their int32 words) with f32 row scales
+# [T, 1] (fused_moe_func's hidden_scale); the result is then bf16.
 _fused_moe_shared_kernel_cache: dict[tuple, Callable] = {}
 
 
@@ -387,8 +393,10 @@ def _get_fused_moe_shared_custom_op(
     op = pallas.jax_op(f"pallas::fused_moe_shared_kernel_{kernel_instance_id}", wrapped_fn)
 
     def _fake(hidden_states, *args, **kwargs):
-        if hidden_states.dtype == torch.float8_e4m3fn:
-            return torch.empty_like(hidden_states, dtype=torch.bfloat16)
+        if hidden_states.dtype in (torch.float8_e4m3fn, torch.int32):
+            return hidden_states.new_empty(
+                (_num_rows(hidden_states), hidden_states.shape[1]), dtype=torch.bfloat16
+            )
         return torch.empty_like(hidden_states)
 
     op.register_fake(_fake)
@@ -701,7 +709,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
             hidden_scale=rest[-2],
             **kw,
         )
-        if out.shape != (x.shape[0] // n, x.shape[1]):
+        if out.shape != (rest[-2].shape[0] // n, x.shape[1]):
             raise ValueError(
                 f"fused combine reduce-scatter gave {out.shape} for {x.shape}"
             )
@@ -805,7 +813,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
     )
     op.register_fake(
         lambda x, *args: x.new_empty(
-            (x.shape[0] // n, x.shape[1]), dtype=torch.bfloat16
+            (_num_rows(x) // n, x.shape[1]), dtype=torch.bfloat16
         )
     )
     _fused_moe_shared_rs_cache[cache_key] = op
@@ -851,8 +859,8 @@ def fused_moe_gmm_shared(
     qar_reduce_scatter record (`pallas_all_reduce.qrs_armed_for`) of an EP
     step: the result is then this rank's reduce-scattered rows of the sum
     over ranks, from one fused combine + reduce-scatter kernel.
-    ``hidden_scale``: f32 [T, 1] row scales of e4m3 ``hidden_states``
-    (fused_moe_func); the result is bf16."""
+    ``hidden_scale``: f32 [T, 1] row scales of e4m3 ``hidden_states`` (or
+    their int32 words [T / 4, H], fused_moe_func); the result is bf16."""
     use_ep = experts_start is not None
     if reduce_scatter is not None:
         if not use_ep or hidden_scale is None:

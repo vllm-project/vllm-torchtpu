@@ -37,7 +37,7 @@ FP8_MAX = 448.0
 BLOCK_ROWS = 128
 
 
-def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
+def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref, *words):
     r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
     r = r.astype(jnp.bfloat16)
     res_ref[...] = r
@@ -46,11 +46,15 @@ def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
     normed = (rf * jax.lax.rsqrt(var + eps) * w_ref[...]).astype(jnp.bfloat16)
     nf = normed.astype(jnp.float32)
     scale = jnp.maximum(jnp.max(jnp.abs(nf), axis=-1, keepdims=True), 1e-12) / FP8_MAX
-    normed_ref[...] = (nf * (1.0 / scale)).astype(FP8)
+    q = (nf * (1.0 / scale)).astype(FP8)
+    normed_ref[...] = q
     scale_ref[...] = scale
+    if words:
+        (words_ref,) = words
+        words_ref[...] = pltpu.bitcast(q, jnp.int32)
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret"))
+@functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret", "words"))
 def add_norm_quant(
     shard: jax.Array,
     update: jax.Array,
@@ -59,25 +63,36 @@ def add_norm_quant(
     eps: float,
     block_rows: int = BLOCK_ROWS,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    words: bool = False,
+) -> tuple[jax.Array, ...]:
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
-    f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``."""
+    f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``.
+    ``words`` adds the e4m3 rows as int32 words [S / 4, H], four consecutive
+    rows per word (`ragged_gather_v2`'s ``rows_dtype``): an all-gather of
+    32-bit words hands a SparseCore gather the rows without the relayout an
+    8-bit array takes there."""
     rows, hidden = shard.shape
     tm = min(block_rows, rows)
     assert rows % tm == 0, (rows, tm)
+    assert not words or tm % 32 == 0, tm
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
+    out_specs = [row, row, col]
+    out_shape = [
+        jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, hidden), FP8),
+        jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+    ]
+    if words:
+        out_specs.append(pl.BlockSpec((tm // 4, hidden), lambda i: (i, 0)))
+        out_shape.append(jax.ShapeDtypeStruct((rows // 4, hidden), jnp.int32))
     return pl.pallas_call(
         functools.partial(_kernel, eps),
         grid=(rows // tm,),
         in_specs=[row, row, w_spec],
-        out_specs=[row, row, col],
-        out_shape=[
-            jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
-            jax.ShapeDtypeStruct((rows, hidden), FP8),
-            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
-        ],
+        out_specs=out_specs,
+        out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",), vmem_limit_bytes=48 << 20
         ),

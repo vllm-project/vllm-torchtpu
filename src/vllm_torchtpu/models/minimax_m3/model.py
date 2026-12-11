@@ -104,6 +104,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         if self.tp_size > 1 and envs.TPU_MINIMAX_M3_SP_FUSED_NORM:
             self._add_norm_quant = get_add_norm_quant_op(config.rms_norm_eps)
+            if self.is_moe_layer:
+                self._add_norm_quant_words = get_add_norm_quant_op(
+                    config.rms_norm_eps, words=True
+                )
 
     @contextlib.contextmanager
     def _layer_owned_reductions(self) -> Iterator[None]:
@@ -247,13 +251,29 @@ class MiniMaxM3DecoderLayer(nn.Module):
         route: Callable[[torch.Tensor, torch.Tensor], GatherRoute | None] | None = (
             None
         ),
+        words: bool = False,
     ) -> tuple[torch.Tensor, object]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
         ``e4m3_out`` returns the gathered e4m3 rows and their scales;
         ``route`` maps this rank's e4m3 rows and scales to their routing (or
-        None), which is gathered with the scales into a `_RoutedRows`."""
+        None), which is gathered with the scales into a `_RoutedRows`.
+        ``words`` (with ``route``, `MiniMaxM3MoE.gathers_words`): those rows
+        are gathered as int32 words [T / 4, H], four rows per word."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
+        if words and update is not None and fp8 and fused and e4m3_out:
+            weight = norm_hoist.gemma_weight(norm)
+            shard, q, scale, q_words = self._add_norm_quant_words(
+                shard, update, weight
+            )
+            local = route(q, scale)
+            if local is None:  # declined on the layer's weights: e4m3 rows
+                return shard, _gather_rows_e4m3(q, scale)
+            q, scale, (weights, ids) = _gather_rows_e4m3_with(
+                q_words, scale, (local.weights, local.ids)
+            )
+            gathered = local._replace(weights=weights, ids=ids)
+            return shard, _RoutedRows((q, scale), gathered)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
             shard, q, scale = self._add_norm_quant(shard, update, weight)
@@ -341,6 +361,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             gather = functools.partial(
                 self._norm_gather,
                 route=functools.partial(ffn.route_before_gather, tp_size=tp),
+                words=ffn.gathers_words(shard.shape[0] * tp),
             )
         else:
             gather = self._norm_gather

@@ -64,7 +64,10 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     token_block_alignment,
 )
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    ragged_gather_v2,
+    words_to_rows,
+)
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 
@@ -546,13 +549,15 @@ def prepare_routed_gmm_inputs(
     skip_padded_tokens: bool = False,
     with_valid_count: bool = False,
     defer_bounded_permute: bool = False,
+    rows_dtype: jnp.dtype | None = None,
     row_scale: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """Prepare the local-only routing layout using already-local expert ids.
 
-    ``row_scale`` (f32 [T, 1]): the routed rows come as (rows, their scales
-    [T * topk, 1]), both from the SparseCore ragged permute, the only path
-    that takes them.
+    ``rows_dtype``: ``hidden_states_local`` are 32-bit words holding rows of
+    that dtype (`ragged_gather_v2`'s). ``row_scale`` (f32 [T, 1]): the
+    routed rows come as (rows, their scales [T * topk, 1]), both from the
+    permute. Only the SparseCore ragged permute takes either.
 
     With `defer_bounded_permute`, the routed rows are None where the bounded
     one-hot permute would build them (the caller runs it, or folds it into
@@ -568,7 +573,7 @@ def prepare_routed_gmm_inputs(
     the mask filters out. Always running the masked branch keeps a single
     code path.
     """
-    num_tokens_local = hidden_states_local.shape[0]
+    num_tokens_local = topk_indices_local.shape[0]
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
     token_indices_flat = jnp.arange(num_tokens_local, dtype=jnp.int32).repeat(topk)
@@ -712,11 +717,14 @@ def prepare_routed_gmm_inputs(
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count,
+                rows_dtype=rows_dtype,
                 row_scale=row_scale,
             )
     else:
         x = hidden_states_local[token_indices_sorted]
-    assert row_scale is None or (use_ep and use_sparse_core and ragged_permute)
+    assert (rows_dtype is None and row_scale is None) or (
+        use_ep and use_sparse_core and ragged_permute
+    )
     out = (
         x,
         group_sizes_local,
@@ -1331,7 +1339,9 @@ def fused_moe_func(
     bf16. Where `_e4m3_rows_apply` holds, the SparseCore permute moves the
     e4m3 rows and gate_up contracts them with their scales as they are (its
     fp8 x fp8 buckets would requantize the bf16 rows per row); every other
-    path takes the bf16 rows.
+    path takes the bf16 rows. The e4m3 rows may come as int32 words
+    [T / 4, H], four rows per word (`ragged_gather_v2`'s ``rows_dtype``),
+    which the permute reads as they are.
 
     ``reduce_scatter`` (static) with ``rs_rank`` (this rank's mesh index):
     the shared-in-combine TensorCore combine runs fused with the TP row
@@ -1387,6 +1397,11 @@ def fused_moe_func(
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
+    rows_dtype = None
+    if hidden_states.dtype == jnp.int32:
+        assert hidden_scale is not None, "int32 words are e4m3 rows with scales"
+        rows_dtype = jnp.float8_e4m3fn
+        num_tokens = hidden_scale.shape[0]
     if hidden_scale is not None and not _e4m3_rows_apply(
         num_tokens,
         topk,
@@ -1402,6 +1417,13 @@ def fused_moe_func(
         rhs_quant_dtype=rhs_quant_dtype,
         dual_layout=tp_experts is not None,
     ):
+        if rows_dtype is not None:
+            logger.warning_once(
+                "MoE e4m3 row words relaid out in XLA: the step does not take "
+                "the SparseCore permute into fp8 x fp8 gate_up"
+            )
+            hidden_states = words_to_rows(hidden_states, rows_dtype)
+            rows_dtype = None
         hidden_states = (hidden_states.astype(jnp.float32) * hidden_scale).astype(
             jnp.bfloat16
         )
@@ -1627,6 +1649,7 @@ def fused_moe_func(
         skip_padded_tokens=skip_padded_tokens,
         with_valid_count=_VALID_COUNT_FROM_SORT,
         defer_bounded_permute=fold is not None,
+        rows_dtype=rows_dtype,
         row_scale=hidden_scale,
     )
     x, x_scale = x if hidden_scale is not None else (x, None)

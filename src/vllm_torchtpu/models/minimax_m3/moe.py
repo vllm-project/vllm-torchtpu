@@ -35,6 +35,8 @@ from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permute, moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import tc_combine_min_tokens
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.kernels import shared_gate_up
+from vllm_torchtpu.models.minimax_m3.ops.shared_gate_up import get_words_gate_up_act_op
 from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
 
 logger = init_logger(__name__)
@@ -42,7 +44,9 @@ logger = init_logger(__name__)
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
 
-# An SP step's gathered rows: bf16, or e4m3 with per-row f32 scales.
+# An SP step's gathered rows: bf16, or e4m3 with per-row f32 scales [T, 1]. The
+# e4m3 rows of a step routed before its gather may come as int32 words
+# [T / 4, H] (`MiniMaxM3MoE.gathers_words`).
 Rows = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
@@ -112,6 +116,8 @@ class MiniMaxM3MLP(nn.Module):
         )
         limit, alpha, beta = swiglu_params(config)
         self.act_fn = SiluAndMulWithClamp(swiglu_limit=limit, alpha=alpha, beta=beta)
+        # `words_activation`'s op: torch_tpu builds jax ops outside a trace.
+        self._words_gate_up_act = get_words_gate_up_act_op(limit, alpha, beta)
 
     def forward(self, x: Rows | list[Rows]) -> torch.Tensor:
         """``x`` may come as e4m3 rows with per-row f32 scales (an SP step's
@@ -131,6 +137,25 @@ class MiniMaxM3MLP(nn.Module):
         ):
             return None
         return qm.e4m3_weights(proj)
+
+    def words_activation_supported(self, num_tokens: int) -> bool:
+        """Whether `words_activation` tiles ``num_tokens`` rows. Reads no
+        tensor (a trace's graph inputs follow first use): the e4m3 weight
+        itself is `e4m3_gate_up`'s check."""
+        proj = self.gate_up_proj
+        return shared_gate_up.supported(
+            num_tokens, proj.input_size, proj.output_size_per_partition
+        )
+
+    def words_activation(
+        self,
+        rows: tuple[torch.Tensor, torch.Tensor],
+        gate_up_w: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """`activation` of e4m3 rows given as int32 words [T / 4, K] with
+        their f32 scales [T, 1] (`MiniMaxM3MoE.gathers_words`), as one kernel
+        (`shared_gate_up`); ``gate_up_w``: `e4m3_gate_up`'s views."""
+        return self._words_gate_up_act(*rows, *gate_up_w)
 
     def activation(
         self,
@@ -324,6 +349,27 @@ class MiniMaxM3MoE(nn.Module):
         weights, ids = moe_routing.route(routed, x, router_logits)
         return GatherRoute(weights, ids, gate_up, shared_down)
 
+    def gathers_words(self, num_tokens: int) -> bool:
+        """Whether an SP step of ``num_tokens`` that `route_before_gather`
+        routes gathers its e4m3 rows as int32 words [T / 4, H], four rows
+        per word (`sp_norm.add_norm_quant`'s ``words``;
+        TPU_MINIMAX_M3_SP_GATHER_WORDS): the routed experts' SparseCore
+        permute and the shared expert's `words_activation` read them as they
+        land, where an e4m3 array costs the permute a relayout of every row.
+        Reads no tensor (a trace's graph inputs follow first use); a step
+        `route_before_gather` declines keeps the e4m3 array."""
+        return (
+            envs.TPU_MINIMAX_M3_SP_GATHER_WORDS
+            # The routed experts read words only into fp8 x fp8 gate_up
+            # (fused_moe_func `_e4m3_rows_apply`); others would relay them out.
+            and envs.TPU_GMM_FP8_W8A8
+            and envs.TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER
+            and envs.TPU_MINIMAX_M3_SP_E4M3_SHARED
+            and num_tokens >= envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS
+            and num_tokens % tc_combine.TOKEN_BLOCK == 0
+            and self.shared_experts.words_activation_supported(num_tokens)
+        )
+
     def arm_combine_rs(self, armed) -> bool:
         """Build this layer's fused combine reduce-scatter op over the armed
         qar_reduce_scatter record ``armed`` (`pallas_all_reduce.arm`) when the
@@ -348,7 +394,7 @@ class MiniMaxM3MoE(nn.Module):
         the TP row reduce-scatter of its output (`arm_combine_rs`,
         `combine_reduce_scatter.supported`), so `forward` returns reduced
         rows; else None."""
-        num_tokens, hidden = rows[0].shape
+        num_tokens, hidden = rows[1].shape[0], rows[0].shape[1]
         min_tokens = self._combine_rs_min_tokens
         if min_tokens is None or num_tokens < min_tokens:
             return None
@@ -424,7 +470,10 @@ class MiniMaxM3MoE(nn.Module):
         None; `fused_moe_func`'s ``hidden_scale``)."""
         routed = self.experts.routed_experts
         if route is not None:
-            act = self.shared_experts.activation(rows, route.shared_gate_up)
+            if rows[0].dtype == torch.int32:
+                act = self.shared_experts.words_activation(rows, route.shared_gate_up)
+            else:
+                act = self.shared_experts.activation(rows, route.shared_gate_up)
             q8, row_scale = rows
             return routed.quant_method.apply_monolithic_shared(
                 routed,

@@ -196,19 +196,24 @@ def main_kernel_v2(
                 ).wait()
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("rows_dtype",))
 def ragged_gather_v2(
     x: jax.Array,
     indices: jax.Array,
     start: jax.Array,
     end: jax.Array,
     *,
+    rows_dtype: jnp.dtype | None = None,
     row_scale: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Row ``i`` of the result is ``x[indices[i]]`` for ``i`` in ``[start, end)``.
 
     Rows outside ``[start, end)``, rounded out to multiples of the SparseCore
     lane count, are not written.
+
+    ``rows_dtype``: ``x`` is 32-bit words ``[N / p, H]`` that hold rows of this
+    narrower dtype, ``p = 32 / bits`` consecutive rows per word (the bytes of
+    an ``[N, H]`` array's TensorCore tiles); the result is rows of that dtype.
 
     ``row_scale`` (f32 ``[N, 1]``): also gathers each row's scale, and returns
     (rows, f32 ``[len(indices), 1]`` scales) with the same rows written.
@@ -222,6 +227,11 @@ def ragged_gather_v2(
         end = end[None]
 
     dtype = x.dtype
+    if rows_dtype is not None:
+        if dtype == jnp.uint32:
+            x = jax.lax.bitcast_convert_type(x, jnp.int32)
+        assert x.dtype == jnp.int32, dtype
+        dtype = jnp.dtype(rows_dtype)
     if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.float8_e4m3fn, jnp.int4):
         raise ValueError(
             f"dtype must be f32, bf16, int8, float8_e4m3fn or int4, but got {dtype}"
@@ -229,6 +239,8 @@ def ragged_gather_v2(
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
+        if rows_dtype is not None:
+            x = words_to_rows(x, dtype)
         if row_scale is not None:
             return x[indices], row_scale[indices]
         return x[indices]
@@ -302,3 +314,17 @@ def ragged_gather_v2(
         rows, gathered_scales = out
         return rows[:out_size, :hidden_size], gathered_scales[:out_size]
     return out[:out_size, :hidden_size]
+
+
+def words_to_rows(words: jax.Array, rows_dtype: jnp.dtype) -> jax.Array:
+    """The ``[N, H]`` rows of ``rows_dtype`` that 32-bit ``words [N / p, H]``
+    hold (`ragged_gather_v2`'s ``rows_dtype``). A relayout in XLA: for paths
+    off the SparseCore gather."""
+    bits = jax.dtypes.itemsize_bits(rows_dtype)
+    per = 32 // bits
+    words = words.astype(jnp.uint32)
+    shifts = jnp.arange(per, dtype=jnp.uint32) * bits
+    parts = (words[:, None, :] >> shifts[None, :, None]) & ((1 << bits) - 1)
+    uint = jnp.dtype(f"uint{bits}")
+    rows = parts.astype(uint).reshape(-1, words.shape[1])
+    return jax.lax.bitcast_convert_type(rows, rows_dtype)

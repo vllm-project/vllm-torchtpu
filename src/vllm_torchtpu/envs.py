@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
     TPU_MINIMAX_M3_COMBINE_RS: bool = True
+    TPU_MINIMAX_M3_SP_GATHER_WORDS: bool = True
     TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 2
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
@@ -1147,6 +1148,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/collectives/combine_reduce_scatter.py), the combine under the
     # ring's transfers, with the same bits as the two kernels.
     "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=True),
+    # SP steps routed before their gather (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER)
+    # all-gather their e4m3 rows as int32 words, four rows per word, which the
+    # routed experts' SparseCore permute and the shared expert's fused gate_up
+    # read as they land (an 8-bit array costs the permute a relayout). Needs
+    # TPU_GMM_FP8_W8A8 (gate_up takes e4m3 rows only there); off without it.
+    "TPU_MINIMAX_M3_SP_GATHER_WORDS": env_bool(
+        "TPU_MINIMAX_M3_SP_GATHER_WORDS", default=True
+    ),
     # Row parts the fused combine reduce-scatter splits each rank chunk into
     # (as TPU_MINIMAX_M3_SP_QRS_PARTS for qar_reduce_scatter alone); a chunk
     # that does not split into that many 256-row tiles takes 2, 3 or 1
