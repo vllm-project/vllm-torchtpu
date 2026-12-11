@@ -128,7 +128,10 @@ EP_STACKED = ("ep_gate", "ep_bias", "ep_w13", "ep_s13", "ep_w2", "ep_s2", "ep_rx
 
 # Per-layer groups that may instead come as [L, ...] stacks (row = the call's l0 + i), when every consumer of the
 # group indexes the stack (WS8: o_proj, then the shared expert; qkv's wq and the router stay per-layer).
-STACKABLE = ("o_w", "o_s", "w1", "w2", "s1", "s2", "qk_tab", "norm_w", "nw2")
+STACKABLE = ("o_w", "o_s", "w1", "w2", "s1", "s2", "qk_tab", "norm_w", "nw2", "kv", "idx", "sc")
+# (kv / idx / sc: the layer-major KV stacks, TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: kv / index row = decoder layer, the
+# scale stack one page row per `share` layers, stack_offset (1, add, share).)
+KV_NAMES = ("kv", "idx", "sc")
 # (qk_tab / norm_w / nw2 from ea's norm_hoist stacks: qk f32[60, 11, 128] row = decoder layer; the 6144 norms
 # f32[121, 6144] with row 2 l = input_layernorm(l), 2 l + 1 = post_attention_layernorm(l), 120 = final norm, Gemma +1
 # folded: norm_w(l) = row 2 l + 1, nw2(l) = row 2 (l + 1); stack_offset (mul, add) maps them.)
@@ -148,7 +151,7 @@ def operand_groups(moe=None, stack=(), unstack=()):
     per-layer weights, e.g. before the restacked layout exists)."""
     assert set(stack) <= set(STACKABLE), stack
     if moe == ATTN:
-        assert set(stack) <= {"o_w", "o_s", "qk_tab"}, stack
+        assert set(stack) <= {"o_w", "o_s", "qk_tab", *KV_NAMES}, stack
         assert not unstack, unstack
         per, stk = ATTN_PER_LAYER, ()
     else:
@@ -490,7 +493,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     # The caches are written through (no input_output_aliases): pin them to HBM, or XLA, seeing read-only operands,
     # may prefetch a small one into VMEM and the writes land in that copy (c32_layer.hbm_caches).
     base = n_smem + len(SHARED)
-    caches = {base + li * len(per_names) + per_names.index(n) for li in range(nl) for n in ("kv", "idx", "sc")}
+    caches = {base + li * len(per_names) + per_names.index(n) for li in range(nl) for n in KV_NAMES
+              if n in per_names}
+    caches |= {base + nl * len(per_names) + stacked_names.index(n) for n in KV_NAMES if n in stacked_names}
 
     def pinned(*args):
         return call(*[pltpu.with_memory_space_constraint(a, pltpu.HBM) if i in caches else a

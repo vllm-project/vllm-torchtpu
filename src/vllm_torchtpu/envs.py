@@ -423,6 +423,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
+    TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: bool = False
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -3009,6 +3010,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # takes its layers' own tensors per layer (layers_call unstack=).
     "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", default=True
+    ),
+    # Step D: the MiniMax-M3 KV caches are layer-major stacks (kv / index [L, ...] row = decoder layer, scale
+    # [L / share, ...]); the MSA ops and the MKB calls index them by layer (no per-layer cache operands).
+    "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK", default=False
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): layers per MKB call, groups
     # aligned to layer id % NL (one compiled variant per segment).

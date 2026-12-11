@@ -68,6 +68,25 @@ _EP_STACK = dict(ep_gate="ep_gate", ep_bias="ep_bias", ep_w13="ep_w13", ep_s13="
 _NORM_STACK_MUL = dict(qk_tab=1, norm_w=2, nw2=2)
 
 
+def _kv_rows(attn: Any, layer_id: int, l0: int) -> tuple:
+    """Step D (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): the layer's KV caches are rows of the layer-major stacks
+    (kv / index [L, ...] row = decoder layer, scale [L / share, ...] row = layer // share); stack offsets mapping the
+    call's l0 to them. () with the flag off (per-layer cache operands)."""
+    if not envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
+        return ()
+    kv, idx, sc = attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache
+    if kv.dim() != 5 or idx.dim() != 5 or sc.dim() != 4:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the KV caches are not layer-major stacks "
+                           f"(kv {list(kv.shape)}, index {list(idx.shape)}, scale {list(sc.shape)})")
+    if idx.shape[0] != kv.shape[0] or kv.shape[0] % sc.shape[0]:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: stack rows kv {kv.shape[0]} index {idx.shape[0]} "
+                           f"scale {sc.shape[0]}")
+    share = kv.shape[0] // sc.shape[0]
+    if layer_id >= kv.shape[0]:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: layer {layer_id} past the {kv.shape[0]}-row stack")
+    return (("kv", layer_id - l0), ("idx", layer_id - l0), ("sc", (1, layer_id - l0, share)))
+
+
 def _norm_rows(site_layer: Any, nxt: Any, l0: int, mode: str):
     """(((mkb name, (mul, add)), ...), {mkb name: norm_hoist stack key}) of one site's rows into the norm stacks,
     or ((), {}) when TPU_MINIMAX_M3_NORM_STACK is off / a buffer is not stacked."""
@@ -319,7 +338,7 @@ def arm(model: Any) -> int:
         noffs, nkeys = _norm_rows(ly, nxt, l0, "full")
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a norm group spans two norm_hoist stacks")
-        sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs))
+        sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs + _kv_rows(attn, i, l0)))
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
                 norm_keys=norm_keys)
@@ -371,7 +390,7 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
         noffs, nkeys = _norm_rows(ly, ly, i, "attn")
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: q/k tables span two norm_hoist stacks")
-        sites.append(LayerSite(i, ly, "attn", int(attn.scale_row0), i, ly, offs + noffs))
+        sites.append(LayerSite(i, ly, "attn", int(attn.scale_row0), i, ly, offs + noffs + _kv_rows(attn, i, i)))
     if not sites or reasons:
         # one path per step: a partly armed backbone would mix the served and MKB attention in one trace
         raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: layers not armable: {reasons}")
@@ -635,7 +654,7 @@ def _layer_names(plan: Plan, s: LayerSite):
 
     moe = ly.ATTN if plan.mode == "attn" else (None if s.kind == "ka" else "ep")
     stack = tuple(n for n, _ in s.offsets) if plan.mode == "full" else tuple(
-        n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab"))
+        n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab", "kv", "idx", "sc"))
     unstack = () if moe == ly.ATTN or _restacked() else (ly.STACKED if moe is None else ly.EP_STACKED)
     per, stk = ly.operand_groups(moe, stack, unstack)
     return moe, stack, per, stk
@@ -764,6 +783,7 @@ def layer_body(c: SiteCfg):
         ep_layer,
         indexer_loop,
     )
+    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import layer as ly
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
     from vllm_torchtpu.models.minimax_m3.kernels import (
@@ -792,7 +812,9 @@ def layer_body(c: SiteCfg):
             qkv = jnp.pad(qkv, ((0, t - t_real), (0, 0)))
             res = jnp.pad(res, ((0, t - t_real), (0, 0)))
         # the prologue op pads its outputs to T = MAX_TOKENS sizes: back to this step's
-        kv0, idx0 = pers[0]["kv"], pers[0]["idx"]
+        def cache(pl_, nm):  # a layer's cache (KV_STACK: its abstract per-layer value, the stack row is in-kernel)
+            return pl_[nm] if nm in pl_ else stacked_ops.layer_view(stk[nm])
+        kv0, idx0 = cache(pers[0], "kv"), cache(pers[0], "idx")
         real = dict(zip(PLAN_OUT, jax.eval_shape(_prologue_fn(c.dcp, c.topk, c.decode_rows), *(
             jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
                 (sl.shape, sl.dtype), (bt.shape, bt.dtype), (cu.shape, cu.dtype), ((3,), I32), ((t,), I32),
@@ -821,14 +843,15 @@ def layer_body(c: SiteCfg):
         k0 = jnp.zeros((ly.write_rows(t), 1, c.d), BF16)
         wps, fps = [], []
         for pl_, r0 in zip(pers, row0s):
-            wps.append(msa_write.write_fp4_runs(pl_["kv"], pl_["idx"], pl_["sc"], r0, k0, k0, k0[:, 0], pages,
+            kv_l, idx_l, sc_l = (cache(pl_, nm) for nm in ("kv", "idx", "sc"))
+            wps.append(msa_write.write_fp4_runs(kv_l, idx_l, sc_l, r0, k0, k0, k0[:, 0], pages,
                                                 slots, max_runs=max_runs, parts=True))
             fps.append(msa_dcp_fused.fused_attend_and_merge(
-                dr, jnp.zeros((c.hq, t, c.d), BF16), pl_["kv"], jnp.zeros((t, 1, pps), F32), sl, bt, cu,
-                msa_fp4.with_row0(pl_["sc"], r0), hadamard, axis=attn_stage.dcp_partner(c.axis), dcp=c.dcp,
+                dr, jnp.zeros((c.hq, t, c.d), BF16), kv_l, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+                msa_fp4.with_row0(sc_l, r0), hadamard, axis=attn_stage.dcp_partner(c.axis), dcp=c.dcp,
                 sm_scale=c.sm_scale, topk=c.topk, from_scores=dict(c.from_scores), parts=True,
                 interpret=c.interpret))
-        idx = per["idx"]
+        idx = cache(per, "idx")
         isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
         w1 = per["w1"] if "w1" in per else stk.get("w1")
 
@@ -970,6 +993,8 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
             stk[nm] = mkb_layout.stack("ka_" + nm)
         elif nm in _EP_STACK:
             stk[nm] = mkb_layout.stack(_EP_STACK[nm])
+        elif nm in ("kv", "idx", "sc"):  # KV_STACK: the layer-major stack itself (every layer's cache is the same)
+            stk[nm] = src[nm]()
         elif nm in _NORM_STACK_MUL:
             stk[nm] = norm_hoist._STACKS[plan.norm_keys[nm]]
         else:
