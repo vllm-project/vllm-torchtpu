@@ -38,6 +38,7 @@ import torch
 from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import fit_rows, static_shape_args
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -64,6 +65,16 @@ def spec_tail(next_tokens, drafts, draft_lengths, rows, num_reqs, bound):
     if src.shape[0] < bound:
         src = torch.nn.functional.pad(src, (0, bound - src.shape[0]))
     return src, num_rejected
+
+
+def _bucketed_drafter(runner: TPUModelRunner) -> DFlashProposer | None:
+    """The runner's drafter when it keeps the sampler's padded draft rows
+    (`DFlashProposer.bucketed_drafts`; DFlash and DSpark), else None (an
+    exact-count drafter such as Eagle3 / MTP, or no drafter)."""
+    drafter = runner.drafter
+    if isinstance(drafter, DFlashProposer) and drafter.bucketed_drafts:
+        return drafter
+    return None
 
 
 def is_identity_substitution(
@@ -134,14 +145,13 @@ def assemble_spec_tail(
     if not (
         model_features.current().spec_tail_compiled
         and md0 is not None
-        and hasattr(runner, "max_num_reqs")
         and runner.speculative_config is not None
-        and getattr(runner, "_adaptive_verification", None) is None
+        and runner._adaptive_verification is None
     ):
         return None
     # Bucketed drafters keep the sampler's padded rows (an exact-count slice
     # would compile a program per request count); others keep exact rows.
-    bucketed = getattr(getattr(runner, "drafter", None), "bucketed_drafts", False)
+    bucketed = _bucketed_drafter(runner) is not None
     # Steady decode (one chunk, drafts verified): build the source and
     # rejected count in one program, with the source already padded to the
     # bound `sample_tokens` would pad it to.
@@ -188,7 +198,7 @@ def substitute_fresh_ids(
     n = len(input_ids)
     pre = runner._pre_async_results
     if not (
-        getattr(runner, "_fast_token_substitution", False)
+        runner._fast_token_substitution
         # The source `precompile_subst_fresh_ids` warms: what an async
         # drafter parks.
         and runner._is_async_drafter
@@ -255,7 +265,7 @@ def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
     `VLLM_TPU_FAST_TOKEN_SUBSTITUTION`, whose eager slice it replaces) and
     with an async drafter; otherwise nothing is warmed, and without fast token
     substitution a warning says that the field has no effect."""
-    if not getattr(runner, "_fast_token_substitution", False):
+    if not runner._fast_token_substitution:
         logger.warning_once(
             "subst_fresh_ids is on but VLLM_TPU_FAST_TOKEN_SUBSTITUTION is "
             "off: steady-decode substitution keeps the shared path"
@@ -310,8 +320,7 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
         return
     k = runner.speculative_config.num_speculative_tokens
     bound = runner.max_num_reqs * (1 + k)
-    drafter = getattr(runner, "drafter", None)
-    bucketed = getattr(drafter, "bucketed_drafts", False)
+    drafter = _bucketed_drafter(runner)
     with runner._precompile_timed("async-spec substitution tail"):
         for num_reqs in range(1, runner.max_num_reqs + 1):
             rows = _get_padded_num_reqs_with_upper_limit(num_reqs, runner.max_num_reqs)
@@ -319,9 +328,7 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
                 runner.device
             )
             draft_lengths = torch.zeros(rows, dtype=torch.int32).to(runner.device)
-            if bucketed:
-                # Only a drafter sets bucketed_drafts.
-                assert drafter is not None
+            if drafter is not None:
                 # The drafter's argmax output at its own row bucket.
                 drafts_list = [
                     torch.zeros((draft_rows, k), dtype=torch.int64).to(runner.device)
@@ -337,8 +344,8 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
                         next_tokens,
                         drafts,
                         draft_lengths,
-                        rows if bucketed else num_reqs,
-                        None if bucketed else num_reqs,
+                        rows if drafter is not None else num_reqs,
+                        None if drafter is not None else num_reqs,
                         bound,
                     )
                 )
