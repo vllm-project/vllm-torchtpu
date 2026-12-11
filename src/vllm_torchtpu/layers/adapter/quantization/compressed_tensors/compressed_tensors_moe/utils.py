@@ -72,6 +72,8 @@ def get_cpu_weight_loader_hook(
         # just use the original weight loader.
         if not is_main_weight:
             if orig_loader is not None:
+                # orig_loader remaps global -> local itself; passing local_expert_id
+                # would double-map under EP.
                 return orig_loader(
                     param,
                     loaded_weight,

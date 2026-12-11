@@ -108,6 +108,36 @@ class TestGetTpuCpuWeightLoaderHook(unittest.TestCase):
         # offset for w3 is scratch.shape[1] // 2 = 16 // 2 = 8
         self.assertEqual(scratch.data[1, 8:16, :].mean().item(), 3.0)
 
+    def test_non_main_weight_forwards_global_expert_id_under_ep(self):
+        layer = MagicMock()
+        layer._map_global_expert_id_to_local_expert_id = (
+            lambda e: e - 4 if e >= 4 else -1
+        )
+        seen = []
+
+        def _orig_loader(param, loaded, name, shard_id, expert_id):
+            seen.append((name, shard_id, expert_id))
+            return True
+
+        hook = get_cpu_weight_loader_hook(layer, _orig_loader, tp_size=1, tp_rank=0)
+        param = torch.nn.Parameter(torch.empty(4, 2), requires_grad=False)
+        self.assertTrue(hook(param, torch.zeros(2), "w13_weight_shape", "w1", 5))
+        self.assertEqual(seen, [("w13_weight_shape", "w1", 5)])
+        self.assertFalse(hook(param, torch.zeros(2), "w13_weight_shape", "w1", 1))
+
+    def test_weight_scale_scratch_preserves_loaded_dtype(self):
+        layer = MagicMock()
+        layer._map_global_expert_id_to_local_expert_id = lambda e: e
+        hook = get_cpu_weight_loader_hook(layer, None, tp_size=1, tp_rank=0)
+        param = torch.nn.Parameter(torch.empty(0, dtype=torch.bfloat16))
+        param._orig_shape = (2, 4, 8)
+        loaded = torch.ones((4, 4), dtype=torch.float32) * 0.12345678
+        self.assertTrue(hook(param, loaded, "w13_weight_scale", "w1", 0))
+        self.assertEqual(param._cpu_scratch.dtype, torch.float32)
+        torch.testing.assert_close(
+            param._cpu_scratch.data[0, :4, :], loaded, atol=0, rtol=0
+        )
+
 
 class TestRequantizeInt4SubnormalBlockScale(unittest.TestCase):
     def test_int4_block_quantizes_to_zeros(self):

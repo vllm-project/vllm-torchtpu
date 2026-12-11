@@ -11,10 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU W4A16 MoE implementation for Compressed Tensors.
+"""TPU W4A16/W4A8 MoE implementation for Compressed Tensors.
 
-This class supprts W4A16 and W4A8 quantization scheme where weights are quantized in
-int4 format.
+Supports both W4A16 and W4A8 quantization schemes where weights are packed in
+INT4 format (routed here via ``compressed_tensors_moe._is_int4_w4aN``).
 """
 
 import ctypes
@@ -53,7 +53,17 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     requantize_int4_to_fp4_weights,
     requantize_int4_weights,
 )
+from vllm_torchtpu.layers.adapter.routing_moe import (
+    ROUTING_MOE_OP_ATTR,
+    check_routing_moe_supported,
+    prebuild_routing_moe,
+    routing_moe,
+    routing_moe_supported,
+)
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.utils import (  # noqa: E501
@@ -92,6 +102,7 @@ def _repack_int4_to_fp4_carrier(
 def _format_routing_moe_scale(
     scale_raw: torch.Tensor, target_device: torch.device
 ) -> torch.Tensor:
+    """Transposes [E, N, K/G] group scales to [E, K/G, 1, N] float32 for routing_moe."""
     return fresh_buffer(
         scale_raw.transpose(1, 2)
         .unsqueeze(2)
@@ -111,6 +122,7 @@ class VllmCompressedTensorsW4A16MoEMethod(
     )
 
     _INT4_SIGN_XOR = ctypes.c_int32(0x88888888).value
+    _use_routing_moe_layout: bool = False
 
     def __init__(
         self,
@@ -192,8 +204,6 @@ class VllmCompressedTensorsW4A16MoEMethod(
 
     @property
     def supports_internal_mk(self) -> bool:
-        from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
-
         return enable_pipelined_collective_and_compute() or routing_moe_supported(self)
 
     @staticmethod
@@ -372,7 +382,7 @@ class VllmCompressedTensorsW4A16MoEMethod(
 
     def _process_routing_moe_weights(self, layer: "TpuRoutedExperts") -> str:
         """Repacks pre-quantized INT4 weights into Tokamax routing_moe layout."""
-        if not getattr(self.moe, "is_act_and_mul", True):
+        if not self.moe.is_act_and_mul:
             raise NotImplementedError(
                 "routing_moe INT4 packing requires fused gate/up (is_act_and_mul=True)."
             )
@@ -447,13 +457,14 @@ class VllmCompressedTensorsW4A16MoEMethod(
             return
 
         if envs.TPU_USE_ROUTING_MOE:
-            from vllm_torchtpu.layers.adapter.routing_moe import (
-                ROUTING_MOE_OP_ATTR,
-                check_routing_moe_supported,
-                prebuild_routing_moe,
-            )
-
             check_routing_moe_supported(layer)
+            moe_routing.validate_linear_ep_placement(layer)
+            if envs.MOE_REQUANTIZE_BLOCK_SIZE is not None:
+                logger.warning_once(
+                    "TPU_USE_ROUTING_MOE ignores MOE_REQUANTIZE_BLOCK_SIZE=%s "
+                    "for pre-quantized compressed-tensors INT4 weights.",
+                    envs.MOE_REQUANTIZE_BLOCK_SIZE,
+                )
             self.enable_routing_moe_weight_carrier()
             activation_str = self._process_routing_moe_weights(layer)
             setattr(
@@ -532,13 +543,16 @@ class VllmCompressedTensorsW4A16MoEMethod(
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
-        from vllm_torchtpu.layers.adapter.routing_moe import (
-            routing_moe,
-            routing_moe_supported,
-        )
-
-        use_routing_moe = routing_moe_supported(self)
-        if self._use_routing_moe_layout and not use_routing_moe:
+        if routing_moe_supported(self):
+            topk_weights, topk_ids = moe_routing.route(
+                layer,
+                x,
+                router_logits,
+                input_ids=input_ids,
+                topk_weights_float32=self._tpu_topk_weights_float32,
+            )
+            return routing_moe(self, layer, x, topk_weights, topk_ids)
+        if self._use_routing_moe_layout:
             raise RuntimeError(
                 "Weights were packed for an external routing_moe caller; "
                 "apply_monolithic is not supported in this mode."
@@ -548,11 +562,8 @@ class VllmCompressedTensorsW4A16MoEMethod(
             layer,
             x,
             router_logits,
-            input_ids=input_ids,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
-        if use_routing_moe:
-            return routing_moe(self, layer, x, topk_weights, topk_ids)
 
         kwargs = {
             "topk_weights_float32": self._tpu_topk_weights_float32,
