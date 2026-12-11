@@ -46,7 +46,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import additional_config_flags, envs
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -86,7 +86,6 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     SparseMLAKVCacheSpec,
 )
 from vllm_torchtpu.kernels.mla.v2 import kernel as mla_v2_kernel
-from vllm_torchtpu.layers.adapter import batched_rpa_decode
 from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp_mla_attention
 from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
@@ -592,7 +591,6 @@ def _pallas_rpa_kernel_batched(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout,
     decode_query_size: int = 1,
-    decode_lanes: int | None = None,
     tuned_tiles: bool = False,
     skip_empty_mixed: bool = False,
     block_major: bool = False,
@@ -600,7 +598,11 @@ def _pallas_rpa_kernel_batched(
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
-    kernel_kwargs = batched_rpa_decode.kernel_kwargs(decode_lanes, tuned_tiles)
+    kernel_kwargs: dict[str, Any] = {}
+    if tuned_tiles:
+        kernel_kwargs["tile_options"] = batched_rpa_configs.TileOptions(
+            tuned_tiles=True
+        )
     if decode_query_size > 1:
         kernel_kwargs["decode_query_size"] = decode_query_size
     if skip_empty_mixed:
@@ -963,14 +965,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
     )
     _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
-    # Decode lanes from the layer-shape table (batched_rpa_decode). They reach
-    # the batched kernel entry only; the DCP passes keep the wrapper's 8.
-    decode_lanes: int | None = None
-    # The tuned batched RPA tiles and decode lanes (wrapper.calculate_block_sizes,
-    # batched_rpa_decode); off by default, a model opts its layers in.
+    # The batched RPA kernel's tuned tiles and decode lanes
+    # (wrapper.calculate_block_sizes) and its skip of an empty MIXED call
+    # (the wrapper's skip_empty_mixed), for this layer's batched and DCP
+    # kernels. __init__ reads both from --additional-config
+    # (additional_config_flags); off by default.
     tuned_tiles: bool = False
-    # Skip an empty MIXED call (the batched RPA wrapper's skip_empty_mixed);
-    # off by default, a model opts its layers in.
     skip_empty_mixed: bool = False
     # Query tokens per request in RPA v3's fixed-length PREFILL stage. Set by a
     # speculative drafter whose forward holds exactly this many queries per
@@ -1044,6 +1044,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             vllm_config.cache_config.get_resolved_kv_cache_layout()
         ]
+        # A model's config hook turns these on with setdefault.
+        self.tuned_tiles = additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
+        )
+        self.skip_empty_mixed = additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY
+        )
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
@@ -1160,7 +1167,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
             max_model_len,
             pcp_kv_layout,
             self.decode_query_size,
-            self.decode_lanes,
             self.tuned_tiles,
             self.skip_empty_mixed,
             block_major,
@@ -1214,7 +1220,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.use_causal_mask,
             pcp_kv_layout,
             self.decode_query_size,
-            self.decode_lanes,
             self.tuned_tiles,
             self.skip_empty_mixed,
             block_major,
@@ -1259,8 +1264,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
-            if "decode_lanes" in entry_params:
-                entry_kwargs["decode_lanes"] = self.decode_lanes
             if "tuned_tiles" in entry_params:
                 entry_kwargs["tuned_tiles"] = self.tuned_tiles
             if "skip_empty_mixed" in entry_params:
@@ -1393,21 +1396,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
     ) -> torch.Tensor:
         return _forward_with_dcp(
             layer=layer,
+            cache_kernel=self.rpa_dcp_cache_kernel,
+            new_kernel=self.rpa_dcp_new_kernel,
             query=query,
             key=key,
             value=value,
             kv_cache=kv_cache,
             attn_metadata=attn_metadata,
-            sliding_window=self.sliding_window,
-            sm_scale=self.scale,
-            logits_soft_cap=self.logits_soft_cap,
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
-            dcp_world_size=self.dcp_world_size,
-            dcp_rank=self.dcp_rank,
-            kv_layout=self.kv_layout,
-            decode_query_size=self.decode_query_size,
-            tuned_tiles=self.tuned_tiles,
-            skip_empty_mixed=self.skip_empty_mixed,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1963,15 +1959,6 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
         # head_dim 64 is rerouted to the hd64 kernel.
         if spec is not None and self.head_size != 64:
             self.decode_query_size = spec.num_speculative_tokens + 1
-        model_config = vllm_config.model_config if vllm_config is not None else None
-        if self.tuned_tiles and model_config is not None and self.head_size != 64:
-            self.decode_lanes = batched_rpa_decode.decode_lanes(
-                chip_version=get_chip_version(),
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_size,
-                kv_cache_dtype=self.kv_cache_quantized_dtype,
-                max_model_len=model_config.max_model_len,
-            )
 
     def fixed_length_stage(self, q_len: int) -> Literal["decode", "prefill"] | None:
         """Batched RPA's DECODE stage takes exactly `decode_query_size` queries

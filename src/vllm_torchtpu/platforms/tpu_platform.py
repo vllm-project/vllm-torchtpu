@@ -1159,11 +1159,14 @@ class TpuPlatform(Platform):
             )
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
+        # Likewise for non-bool in-graph RoPE, dense SP, MoE scatter or
+        # batched RPA tile option values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+            additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY,
+            additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
