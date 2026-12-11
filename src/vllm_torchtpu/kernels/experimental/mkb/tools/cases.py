@@ -81,6 +81,8 @@ class Cfg:
     interpret: bool = False
     shared_cn: int = 0      # mega_moe.SHARED_CN override (smoke)
     probe: str = ""         # MKB timing-only removal arms, "+"-joined (layer_adapter; "all" = every stage)
+    oproj_at: str = "entry" # MKB o_proj weight DMA start (layer.LayerGeom.oproj_at: entry | idx | late)
+    oproj_ntile: int = 1    # MKB o_proj dot as N column tiles (oproj_stage.oproj_split ntile)
 
     @property
     def rows(self):
