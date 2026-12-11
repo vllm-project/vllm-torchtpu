@@ -69,6 +69,15 @@ def _configure_tpu_process_env(
         os.environ.pop("WORLD_SIZE", None)
 
 
+def profile_rank_selected(only_ranks: str, worker_rank: int) -> bool:
+    """Whether ``worker_rank`` traces under VLLM_TPU_PROFILE_ONLY_RANKS
+    (comma-separated profile ranks; empty selects every rank)."""
+    spec = (only_ranks or "").strip()
+    if not spec:
+        return True
+    return worker_rank in {int(r) for r in spec.split(",") if r.strip()}
+
+
 class TPUWorker(WorkerBase):
     def __init__(
         self,
@@ -709,6 +718,9 @@ class TPUWorker(WorkerBase):
         if self.profile_dir is None:
             logger.warning("Profile directory is not set. Skipping profiling.")
             return
+        only_ranks = envs.VLLM_TPU_PROFILE_ONLY_RANKS
+        if not profile_rank_selected(only_ranks, self.profile_rank):
+            return
 
         if is_start:
             if self.profile_context is not None:
@@ -724,8 +736,13 @@ class TPUWorker(WorkerBase):
             # sandbox under a run directory they agree on; stop merges them.
             self.profile_run_dir = profile_dir
             self.profile_session_key = self._next_profile_session_key()
+            # With VLLM_TPU_PROFILE_ONLY_RANKS rank 0 may not trace, so a
+            # selected rank names the run itself instead of waiting for rank
+            # 0's marker.
             self.profile_canonical_ts = profiler_trace.resolve_canonical_dst_ts(
-                profile_dir, self.profile_rank, session_key=self.profile_session_key
+                profile_dir,
+                0 if only_ranks else self.profile_rank,
+                session_key=self.profile_session_key,
             )
             self.profile_capture_dir = profiler_trace.rank_capture_dir(
                 profile_dir, self.profile_rank
@@ -782,7 +799,7 @@ class TPUWorker(WorkerBase):
                     self.profile_rank,
                     world_size=self.profile_world_size,
                 )
-                if self.profile_rank == 0:
+                if self.profile_rank == 0 or only_ranks:
                     profiler_trace.clear_canonical_ts_marker(
                         profile_dir, self.profile_session_key
                     )

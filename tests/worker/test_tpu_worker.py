@@ -26,7 +26,11 @@ from vllm.v1.engine.core import EngineCoreProc
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
-from vllm_torchtpu.worker.tpu_worker import TPUWorker, _configure_tpu_process_env
+from vllm_torchtpu.worker.tpu_worker import (
+    TPUWorker,
+    _configure_tpu_process_env,
+    profile_rank_selected,
+)
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -268,6 +272,46 @@ class TestProfileCaptureAndMerge:
 
         dst = tmp_path / "decode" / "plugins" / "profile" / canonical_ts
         assert (dst / "t1v-n-host-w-0.xplane.pb").read_text() == "trace"
+
+    def test_profile_rank_selected(self):
+        assert profile_rank_selected("", 3)
+        assert profile_rank_selected("7", 7)
+        assert not profile_rank_selected("7", 6)
+        assert profile_rank_selected(" 1, 7 ", 1)
+
+    def test_only_ranks_traces_the_listed_rank_without_rank_0(
+        self, tmp_path, monkeypatch
+    ):
+        from vllm_torchtpu import envs
+
+        monkeypatch.setattr(envs, "VLLM_TPU_PROFILE_ONLY_RANKS", "7", raising=False)
+        workers = [
+            self._make_worker(tmp_path, rank=rank, world_size=8) for rank in (0, 6, 7)
+        ]
+        with (
+            patch("vllm_torchtpu.worker.tpu_worker.torch.profiler") as profiler,
+            patch("vllm_torchtpu.profiler_trace.time.sleep") as sleep,
+        ):
+            for worker in workers:
+                worker.profile(is_start=True)
+            # Only rank 7 started a trace, and it named the run without
+            # polling for rank 0's marker.
+            assert profiler.profile.call_count == 1
+            sleep.assert_not_called()
+            assert [w.profile_context is not None for w in workers] == [
+                False,
+                False,
+                True,
+            ]
+            canonical_ts = workers[2].profile_canonical_ts
+            self._stage_capture(workers[2], "t1v-n-host-w-0.xplane.pb", "rank_7")
+            for worker in workers:
+                worker.profile(is_start=False)
+
+        dst = tmp_path / "plugins" / "profile" / canonical_ts
+        assert (dst / "rank7_t1v-n-host-w-0.xplane.pb").read_text() == "rank_7"
+        assert not list(tmp_path.glob(".canonical_ts_*"))
+        assert not (tmp_path / "rank_0").exists()
 
     def test_stop_without_start_is_a_noop(self, tmp_path):
         worker = self._make_worker(tmp_path, rank=0, world_size=1)
