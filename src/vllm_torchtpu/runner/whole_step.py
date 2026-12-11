@@ -84,13 +84,33 @@ def guard_filter(entries) -> list[bool]:
     step's metadata ints differ from the warm-up's and from step to step).
     The drafter's metadata, read after the region swaps the step globals in,
     is guarded through the region's arguments and stays guarded."""
-    return [
+    keep = [
         not (
             e.name.startswith(TARGET_CONTEXT_SOURCE)
             and e.guard_type != "TENSOR_MATCH"
         )
         for e in entries
     ]
+    dropped = sorted(
+        {
+            f"{e.name[len(TARGET_CONTEXT_SOURCE):]} {e.guard_type}"
+            + (f"={e.value!r}" if getattr(e, "has_value", False) else "")
+            for e, k in zip(entries, keep)
+            if not k
+        }
+    )
+    if dropped:
+        # Once per compile: what the program now holds as trace-time
+        # constants of the target metadata (auditable against the A/B).
+        from vllm_torchtpu.logger import init_logger
+
+        init_logger(__name__).info(
+            "TPU_MINIMAX_M3_WHOLE_STEP: dropped %d value guards on the target "
+            "forward context: %s",
+            len(dropped),
+            "; ".join(d[:160] for d in dropped[:200]),
+        )
+    return keep
 
 
 class _DraftPaddingUnset:

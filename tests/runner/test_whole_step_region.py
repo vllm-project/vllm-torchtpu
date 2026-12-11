@@ -112,7 +112,7 @@ def _gate_runner(split_head_applies=False):
     r._FUSED_POST_TALLY_EVERY = TPUModelRunner._FUSED_POST_TALLY_EVERY
     r._pp_wave = None
     r.sequence_layout_planner = AllSequenceLayoutPlanner()
-    for name in ("_fused_post_eligible", "_fused_post_tally"):
+    for name in ("_fused_post_eligible", "_fused_post_tally", "_whole_step_tally"):
         setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
     r._verify_split_head_applies = lambda md, t, rows: split_head_applies
     return r
@@ -302,8 +302,11 @@ def _ws_runner(calls, seed=0, aux=None):
     g = torch.Generator().manual_seed(200 + seed)
     r.embed = torch.randn(64, F.HIDDEN, generator=g)
     r.position_ids = torch.arange(TOKENS, dtype=torch.int32)
+    r._FUSED_POST_TALLY_EVERY = TPUModelRunner._FUSED_POST_TALLY_EVERY
     for name in (
         "_whole_step_launch",
+        "_whole_step_call",
+        "_whole_step_tally",
         "_whole_step_token_d2h",
         "_whole_step_body_fns",
         "_whole_step_verify_body",
@@ -998,3 +1001,171 @@ def test_served_metadata_ints_one_compile_per_key(env, mode, filtered):
             r._whole_step_launch(_input_ids(0), prep)
     assert counter.frame_count == (1 if filtered else len(steps))
     torch._dynamo.reset()
+
+
+# --- (7) a warm key's cache miss takes today's path -------------------------
+
+
+def _miss_runner(env, region):
+    hidden, logits_indices, md, chunk = F._step_inputs(0)
+    calls = []
+    r = _ws_runner(calls, 0, aux=chunk.aux_hidden_states)
+    r._whole_step_post = lambda *a: region(r, *a)
+    # The harness's compiled-call stand-in logs into the call list.
+    r._compiled_call = lambda name, fn, *a: fn(*a)
+    r._fused_post_counts = [0, 0]
+    aux = chunk.aux_hidden_states
+
+    def backbone(self, input_ids, positions):
+        # The stand-in's body without its call log (a guarded list length).
+        scale = get_forward_context().attn_metadata["scale"]
+        pad = token_padding._padding_state.get_local_padding_mask(input_ids.shape[0])
+        hidden = self.embed[input_ids.long()] * scale + positions[:, None] * 0.01
+        return hidden + pad.sum().to(hidden.dtype), list(aux)
+
+    r._whole_step_bodies = (backbone, r._whole_step_bodies[1])
+    prep = W.WholeStepPrep(md, NUM_REQS, chunk, logits_indices)
+
+    def launch(scale_dtype=torch.float32):
+        # The stand-ins log into these lists and the trace guards their
+        # lengths: each launch starts them alike.
+        calls.clear()
+        r.drafter.calls.clear()
+        r._fused_post_counts[0] += 1  # as `_whole_step_prep` tallies
+        r._fused_post_counts[1] += 1
+        target = _TargetStep()
+        target.ctx.attn_metadata["scale"] = torch.tensor(1.5, dtype=scale_dtype)
+        with (
+            target(),
+            patch.object(T, "synchronize_tensors", lambda *a, **k: None),
+            patch.object(
+                AsyncTPUCopyState,
+                "from_device_chunks",
+                side_effect=F._host_copy(calls),
+            ),
+        ):
+            return r._whole_step_launch(_input_ids(0), prep)
+
+    return r, launch
+
+
+def _post_region():
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    counter = CompileCounterWithBackend("aot_eager")
+    body = T._uncompiled(TPUModelRunner._whole_step_post)
+    region = torch.compile(
+        body,
+        backend=counter,
+        fullgraph=True,
+        options={"guard_filter_fn": W.guard_filter},
+    )
+    return counter, region
+
+
+@pytest.mark.parametrize("skip_stance", [False, True])
+def test_warm_key_miss_runs_nothing_and_takes_todays_path(env, caplog, skip_stance):
+    """A warm key whose lookup misses (a kept guard fails: the target md
+    tensor's dtype) runs nothing, compiles nothing, logs Dynamo's guard
+    failure and returns None, with the prep's tally taken back; under the
+    skip-guard stance too."""
+    torch._dynamo.reset()
+    counter, region = _post_region()
+    r, launch = _miss_runner(env, region)
+    assert launch() is not None
+    assert launch() is not None
+    assert counter.frame_count == 1
+    counter_before = r._synthetic_rng_counter
+    stance = (
+        torch.compiler.set_stance("default", skip_guard_eval_unsafe=True)
+        if skip_stance
+        else contextlib.nullcontext()
+    )
+    with stance, caplog.at_level("WARNING"):
+        assert launch(torch.float64) is None
+    assert counter.frame_count == 1
+    assert r._synthetic_rng_counter is counter_before
+    assert r._fused_post_counts == [2, 2]
+    assert "missed its programs at warm key" in caplog.text
+    assert "float64" in caplog.text or "dtype" in caplog.text
+    torch._dynamo.reset()
+
+
+def test_warm_key_miss_fault_control_a_new_key_compiles(env):
+    """Fault control: the same step at a key not launched before compiles
+    and launches."""
+    torch._dynamo.reset()
+    counter, region = _post_region()
+    r, launch = _miss_runner(env, region)
+    assert launch() is not None
+    frames = counter.frame_count
+    r._whole_step_keys.clear()
+    assert launch(torch.float64) is not None
+    assert counter.frame_count > frames
+    torch._dynamo.reset()
+
+
+def test_guard_filter_logs_the_dropped_guards(caplog):
+    src = W.TARGET_CONTEXT_SOURCE
+    entries = [
+        SimpleNamespace(
+            name=src + "attn_metadata['n']",
+            guard_type="CONSTANT_MATCH",
+            has_value=True,
+            value=7,
+        ),
+        SimpleNamespace(name="L['x']", guard_type="TENSOR_MATCH", has_value=False),
+    ]
+    with caplog.at_level("INFO"):
+        assert W.guard_filter(entries) == [False, True]
+    assert "dropped 1 value guards" in caplog.text
+    assert "attn_metadata['n'] CONSTANT_MATCH=7" in caplog.text
+
+
+def test_whole_step_tally_logs_the_split(caplog):
+    r = SimpleNamespace(_FUSED_POST_TALLY_EVERY=4, _whole_step_misses={("k",): 1})
+    tally = TPUModelRunner._whole_step_tally.__get__(r)
+    with caplog.at_level("INFO"):
+        for _ in range(3):
+            tally(0)
+            tally(1)
+        tally(2)
+        tally(0)
+    assert r._whole_step_counts == [4, 3, 1]
+    assert "whole-step 3 / 4 spec decode steps (75.0%), warm-key misses 1" in (
+        caplog.text
+    )
+
+
+def _variant_runner(enabled=True, ready=True):
+    r = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=K - 1 if K > 1 else 7),
+        num_tokens_paddings=[8, 16, 24, 32, 64],
+        _whole_step_ready=ready,
+        _WHOLE_STEP_WARM_SAMPLING=TPUModelRunner._WHOLE_STEP_WARM_SAMPLING,
+        batches=[],
+    )
+    r.speculative_config.num_speculative_tokens = 7
+    r._fused_post_warm_keys = lambda: [(8, 8, 8, 8), (16, 16, 8, 16), (24, 24, 8, 24)]
+    r._warmup_spec_batch = lambda R, P, greedy=True, **kw: r.batches.append(
+        (R, P, greedy, kw.get("sampling"))
+    )
+    for name in ("_whole_step_warm_counts", "_warmup_whole_step_sampler_variants"):
+        setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+    return r
+
+
+def test_warmup_runs_each_whole_step_bucket_in_the_other_sampler_variants(env):
+    r = _variant_runner()
+    assert r._whole_step_warm_counts() == [1, 2, 3]
+    r._warmup_whole_step_sampler_variants(16)
+    variants = TPUModelRunner._WHOLE_STEP_WARM_SAMPLING
+    assert r.batches == [(R, 16, False, v) for R in (1, 2, 3) for v in variants]
+
+
+@pytest.mark.parametrize("flag,ready", [("0", True), ("post", False)])
+def test_warmup_sampler_variants_off_without_the_whole_step(env, flag, ready):
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", flag)
+    r = _variant_runner(ready=ready)
+    r._warmup_whole_step_sampler_variants(16)
+    assert r.batches == []
