@@ -46,6 +46,8 @@ graph only), see ``DSparkProposer.load_model``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Literal, NamedTuple, overload
 
 import numpy as np
@@ -60,7 +62,6 @@ from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs, sample_draft_tokens
-from vllm_torchtpu.utils import synchronize_device
 
 logger = init_logger(__name__)
 
@@ -123,13 +124,6 @@ class DSparkProposer(DFlashProposer):
         self._max_draft_rows_seen: int | None = None
         # Whether the greedy fallback past those rows has been logged.
         self._greedy_fallback_logged = False
-        # (temperatures [rows, 1], uniform [K, rows, vocab]) for the next
-        # draft forward, built by `_prepare_draft_sampling`.
-        self._pending_sampling_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
-        # (draft logits [rows * block, vocab], input_ids) from
-        # `_run_draft_forward`, consumed by `_finish_draft_forward`
-        # (probabilistic path).
-        self._pending_logits: tuple[torch.Tensor, torch.Tensor] | None = None
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -212,12 +206,6 @@ class DSparkProposer(DFlashProposer):
                 self.probabilistic = False
             else:
                 logger.info("DSpark: probabilistic drafting enabled.")
-                # Create the sampling generator now, with no upload in flight:
-                # torch_tpu's Generator constructor uploads its state and can
-                # hang behind an in-flight non-blocking upload, such as the
-                # block table a draft forward stages before its first draw.
-                synchronize_device()
-                self.runner._get_sampling_generator()
         if self.speculative_config.enable_adaptive_verification:
             assert self.draft_model is not None
             if self.probabilistic:
@@ -286,80 +274,46 @@ class DSparkProposer(DFlashProposer):
             return True
         return chunk is not None and not self.runner.input_batch.all_greedy
 
-    def _prepare_draft_sampling(
+    def _draft_forward(
         self,
-        chunk: DraftChunkInputs | None,
-        input_ids: torch.Tensor,
-        block_size: int,
-        warmup: bool = False,
-    ) -> None:
-        self._pending_sampling_inputs = None
-        rows = input_ids.shape[0] // block_size
-        if not self._needs_sampling_inputs(chunk, warmup, rows):
-            return
-        self._pending_sampling_inputs = self._draft_sampling_inputs(rows, chunk)
-
-    def _run_draft_forward(
-        self,
+        forward_context: Callable[[], AbstractContextManager[None]],
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        block_size: int,
         chunk: DraftChunkInputs | None,
         warmup: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        block_size = self.block_size
         rows = input_ids.shape[0] // block_size
         if not self._needs_sampling_inputs(chunk, warmup, rows):
             if self.probabilistic and self._dp_lockstep_sharded():
                 # EP-DP lockstep pairs the draft's collectives across ranks,
-                # which needs the identical program on every rank (see
-                # TPUModelRunner._tpu_pin_drafts_to_rank0). A rank drafting
-                # greedily or replaying a padding chunk runs the program a
-                # sampling rank runs and keeps its greedy tokens.
-                draft_tokens, hidden, _ = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size, return_logits=True
-                )
+                # so a rank drafting greedily or replaying a padding chunk
+                # runs the program a sampling rank runs and keeps its greedy
+                # tokens (see TPUModelRunner._tpu_pin_drafts_to_rank0).
+                with forward_context():
+                    draft_tokens, hidden, _ = self._dflash_forward_and_sample(
+                        input_ids, positions, block_size, return_logits=True
+                    )
                 return draft_tokens, hidden
-            # Greedy drafting (config, or an all-greedy batch): same tokens
-            # and aux (hidden states, or confidence) as before, no q to keep.
-            return super()._run_draft_forward(
-                input_ids, positions, block_size, chunk, warmup
+            return super()._draft_forward(
+                forward_context, input_ids, positions, chunk, warmup
             )
-        if warmup and not self._dp_lockstep_sharded():
-            # Precompile the greedy graph too; a live step picks one by
-            # input_batch.all_greedy. Under EP-DP lockstep every live forward
-            # runs the logits variant instead (above), so it would go unused.
-            super()._run_draft_forward(input_ids, positions, block_size, chunk, warmup)
-        # Probabilistic drafting: the draft forward runs inside the forward
-        # context and also hands out the draft logits; `_finish_draft_forward`
-        # samples from them in a separate program after the context block.
-        # Adaptive verification is disabled whenever probabilistic drafting
-        # is (see load_model), so `hidden` here never feeds a confidence
-        # computation.
-        greedy_tokens, hidden, logits = self._dflash_forward_and_sample(
-            input_ids, positions, block_size, return_logits=True
-        )
-        self._pending_logits = (logits, input_ids)
-        # Placeholder: `_finish_draft_forward` replaces it with the sampled drafts.
-        return greedy_tokens, hidden
-
-    def _finish_draft_forward(
-        self,
-        draft_tokens_chunk: torch.Tensor,
-        chunk: DraftChunkInputs | None,
-        warmup: bool = False,
-    ) -> torch.Tensor:
-        if not self._needs_sampling_inputs(chunk, warmup, draft_tokens_chunk.shape[0]):
-            return draft_tokens_chunk
-        pending = self._pending_sampling_inputs
-        self._pending_sampling_inputs = None
-        assert pending is not None, "_prepare_draft_sampling() must run first"
-        temperatures, uniform = pending
-        pending_logits = self._pending_logits
-        self._pending_logits = None
-        assert pending_logits is not None, "_run_draft_forward() must run first"
-        logits, input_ids = pending_logits
-        block_size = self.block_size
-        draft_tokens_chunk, draft_probs = self._markov_sample_probs(
+        # Built and materialized before the forward context: inside it they
+        # hang the busy rank under EP-DP lockstep.
+        temperatures, uniform = self._draft_sampling_inputs(rows, chunk)
+        with forward_context():
+            if warmup and not self._dp_lockstep_sharded():
+                # Precompile the greedy graph too; a live step picks one by
+                # input_batch.all_greedy. Under EP-DP lockstep every live
+                # forward runs the logits variant (above).
+                self._dflash_forward_and_sample(input_ids, positions, block_size)
+            # Adaptive verification is off under probabilistic drafting (see
+            # load_model), so `hidden` feeds no confidence computation.
+            _, hidden, logits = self._dflash_forward_and_sample(
+                input_ids, positions, block_size, return_logits=True
+            )
+        # Sampling is its own program, after the forward context.
+        draft_tokens, draft_probs = self._markov_sample_probs(
             logits, input_ids, block_size, temperatures, uniform
         )
         if chunk is not None:
@@ -367,7 +321,7 @@ class DSparkProposer(DFlashProposer):
         else:
             # A precompile forward: compile this bucket's buffer write.
             self._write_draft_probs(0, draft_probs)
-        return draft_tokens_chunk
+        return draft_tokens, hidden
 
     def probabilistic_hbm_reserve_bytes(self) -> int:
         """What probabilistic drafting holds that profile_run, which never

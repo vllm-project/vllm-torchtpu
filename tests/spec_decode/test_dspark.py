@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import functools
 import inspect
 from types import SimpleNamespace
@@ -154,36 +155,6 @@ def test_greedy_drafting_is_the_default():
     assert p.probabilistic is False
 
 
-@pytest.mark.parametrize("method", ["probabilistic", "greedy"])
-def test_load_model_creates_sampling_generator_with_nothing_in_flight(method):
-    # torch_tpu's Generator constructor can hang behind an in-flight
-    # non-blocking upload, so probabilistic drafting creates the runner's
-    # generator at load, after a device sync, not inside a draft forward.
-    p = _make_proposer(
-        {"dspark_noise_token_id": 7, **_LAYER_IDS}, draft_sample_method=method
-    )
-    p.vllm_config.model_config.get_vocab_size = lambda: 5
-    p.draft_model = SimpleNamespace(
-        compute_draft_logits=None,
-        markov_embed=None,
-        markov_bias=None,
-        map_draft_to_target=None,
-        has_own_lm_head=False,
-        has_own_embed_tokens=False,
-    )
-    calls = []
-    p.runner._get_sampling_generator = lambda: calls.append("generator")
-    with (
-        mock.patch("vllm_torchtpu.spec_decode.dflash.DFlashProposer.load_model"),
-        mock.patch(
-            "vllm_torchtpu.spec_decode.dspark.synchronize_device",
-            side_effect=lambda: calls.append("sync"),
-        ),
-    ):
-        p.load_model(target_model=None)
-    assert calls == (["sync", "generator"] if method == "probabilistic" else [])
-
-
 @pytest.fixture(autouse=True)
 def _host_draft_probs_write(monkeypatch):
     # The q buffer write is a donating TPU op; on the host, copy the rows.
@@ -240,7 +211,19 @@ def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False, max_num_reqs=1
     return p
 
 
-def test_run_draft_forward_samples_and_records_q_per_chunk():
+def _recording_context(events):
+    """A forward context for `_draft_forward` that records entry and exit."""
+
+    @contextlib.contextmanager
+    def forward_context():
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    return forward_context
+
+
+def test_draft_forward_samples_and_records_q_per_chunk():
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=3, K=K, V=V)
     # Distinct temperatures, one of them greedy, so each chunk must read
@@ -254,31 +237,40 @@ def test_run_draft_forward_samples_and_records_q_per_chunk():
     ]
     rows_per_chunk = [4, 2]
     calls = []
+    events = []
 
     def fake_logits_graph(input_ids, positions, block_size, *, return_logits=False):
         assert return_logits, "a sampled batch runs the logits variant"
+        events.append("forward")
         rows = input_ids.shape[0] // block_size
         greedy = torch.zeros((rows, K), dtype=torch.int64)
         return greedy, None, torch.zeros((input_ids.shape[0], V))
 
     def fake_sample_graph(logits, input_ids, block_size, temperatures, uniform):
+        events.append("sample")
         rows = logits.shape[0] // block_size
         calls.append((rows, temperatures.squeeze(1).tolist(), tuple(uniform.shape)))
         probs = torch.arange(rows * K * V, dtype=torch.float32).view(rows, K, V)
         return torch.zeros((rows, K), dtype=torch.int64), probs
 
+    sampling_inputs = p._draft_sampling_inputs
+
+    def recorded_sampling_inputs(rows, chunk):
+        events.append("inputs")
+        return sampling_inputs(rows, chunk)
+
     p._dflash_forward_and_sample = fake_logits_graph
     p._markov_sample_probs = fake_sample_graph
+    p._draft_sampling_inputs = recorded_sampling_inputs
     for chunk, rows in zip(chunks, rows_per_chunk):
         ids = torch.zeros(rows * block_size, dtype=torch.int32)
-        # Sampling inputs are built before the forward context; the forward
-        # yields logits; sampling runs after it.
-        p._prepare_draft_sampling(chunk, ids, block_size)
-        assert p._pending_sampling_inputs is not None
-        out, _ = p._run_draft_forward(ids, ids, block_size, chunk)
-        out = p._finish_draft_forward(out, chunk)
+        events.clear()
+        out, _ = p._draft_forward(_recording_context(events), ids, ids, chunk)
         assert out.shape == (rows, K)
-        assert p._pending_sampling_inputs is None
+        # Sampling inputs are built before the forward context, and sampling
+        # runs after it: inside it, both hang a busy rank under EP-DP
+        # lockstep.
+        assert events == ["inputs", "enter", "forward", "exit", "sample"]
     # Each chunk's temperature upload, then its q's start row, holds its
     # host source until the runner's next input-staging fence.
     staged = [host.tolist() for host, _ in p.runner._unfenced_h2d_sources]
@@ -326,28 +318,30 @@ def test_lockstep_greedy_batch_runs_the_sampling_ranks_draft_program():
         return_value=(greedy_tokens, None, torch.zeros(1))
     )
     p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
+    p._draft_sampling_inputs = mock.MagicMock(side_effect=AssertionError)
     chunk = SimpleNamespace(start_index=0, num_reqs=2)
     ids = torch.zeros(2 * p.block_size, dtype=torch.int32)
-    p._prepare_draft_sampling(chunk, ids, p.block_size)
-    out, _ = p._run_draft_forward(ids, ids, p.block_size, chunk)
-    out = p._finish_draft_forward(out, chunk)
+    events = []
+    out, _ = p._draft_forward(_recording_context(events), ids, ids, chunk)
     assert out is greedy_tokens
+    assert events == ["enter", "exit"]
     assert p._dflash_forward_and_sample.call_args.kwargs == {"return_logits": True}
     assert p._draft_probs_rows == {}
 
 
-def test_run_draft_forward_stays_greedy_for_greedy_batches():
+def test_draft_forward_stays_greedy_for_greedy_batches():
     p = _probabilistic_proposer(num_reqs=2, all_greedy=True)
     greedy_tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
     p._dflash_forward_and_sample = mock.MagicMock(return_value=(greedy_tokens, None))
     p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
+    # Nothing to build for greedy drafting.
+    p._draft_sampling_inputs = mock.MagicMock(side_effect=AssertionError)
     chunk = SimpleNamespace(start_index=0, num_reqs=2)
     ids = torch.zeros(2 * p.block_size, dtype=torch.int32)
-    p._prepare_draft_sampling(chunk, ids, p.block_size)
-    assert p._pending_sampling_inputs is None  # nothing to build for greedy
-    out, aux = p._run_draft_forward(ids, ids, p.block_size, chunk)
-    out = p._finish_draft_forward(out, chunk)
+    events = []
+    out, aux = p._draft_forward(_recording_context(events), ids, ids, chunk)
     assert out is greedy_tokens
+    assert events == ["enter", "exit"]
     assert aux is None
     assert p._dflash_forward_and_sample.call_args.kwargs == {}  # greedy variant
     assert p._draft_probs_rows == {}
@@ -469,10 +463,7 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     # A live chunk at that bucket: rows - 1 requests pad to it.
     chunk = SimpleNamespace(start_index=0, num_reqs=rows - 1)
     ids = torch.zeros(rows * p.block_size, dtype=torch.int32)
-    p._prepare_draft_sampling(chunk, ids, p.block_size)
-    assert (p._pending_sampling_inputs is not None) == sampled
-    out, _ = p._run_draft_forward(ids, ids, p.block_size, chunk)
-    p._finish_draft_forward(out, chunk)
+    p._draft_forward(contextlib.nullcontext, ids, ids, chunk)
     if sampled:
         assert calls == precompile + ["logits", "sample"]
         assert writes == [(rows, [0])] * 2
@@ -827,10 +818,7 @@ def test_adaptive_verification_disabled_under_probabilistic_drafting(monkeypatch
     # Confidence-head scoring runs inside the greedy draft graph only; the
     # probabilistic graph never computes it, so adaptive verification is
     # disabled rather than silently scored from the wrong tensor.
-    with (
-        mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log,
-        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_device"),
-    ):
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
         p = _make_proposer(
             {"dspark_noise_token_id": 7, **_LAYER_IDS},
             enable_adaptive_verification=True,
@@ -853,10 +841,7 @@ def test_adaptive_verification_disabled_under_probabilistic_drafting(monkeypatch
 def test_reduced_vocab_drafter_keeps_adaptive_verification(monkeypatch):
     # A reduced-vocab drafter falls back to greedy drafting, so it runs the
     # greedy graph and keeps its confidence head.
-    with (
-        mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log,
-        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_device"),
-    ):
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
         p = _make_proposer(
             {"dspark_noise_token_id": 7, "draft_vocab_size": 8, **_LAYER_IDS},
             enable_adaptive_verification=True,
@@ -889,10 +874,7 @@ def test_replicated_drafter_under_tp_drafts_greedily(
     # Each rank of a replicated drafter keeps its own q while the runner pins
     # the draft tokens to rank 0's, so it drafts greedily (and then keeps
     # adaptive verification); a sharded drafter samples.
-    with (
-        mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log,
-        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_device"),
-    ):
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
         p = _make_proposer(
             {"dspark_noise_token_id": 7, **_LAYER_IDS},
             enable_adaptive_verification=True,
