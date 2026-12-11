@@ -46,9 +46,11 @@ selectable_steps:
     - integration_qwen35_gpc_correctness
 
 # Files no selectable PR TPU step reads, so they need none of those steps; the
-# steps that always run (the CPU checks, and non-selectable steps such as the
-# wheel smoke test, which runs .buildkite/release/smoke_test_wheels.sh) still
-# cover them. An entry ending in `/` matches everything under it.
+# steps that always run still cover them. For .buildkite/release/ those are the
+# CPU unit tests (tests/scripts/) and the wheel lane's build and check steps.
+# The wheel smoke test (release/smoke_test_wheels.sh) does not run on a PR: it
+# runs on main, release and vLLM-canary builds (runs_wheel_smoke_test in
+# bootstrap.py). An entry ending in `/` matches everything under it.
 cpu_only:
   - mkdocs.yml
   - .github/
