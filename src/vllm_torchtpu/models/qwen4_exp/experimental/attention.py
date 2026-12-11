@@ -959,12 +959,17 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                         **keywords,
                     )
 
-                # Under compressed DCP the draft attends the target's selection
-                # only: its own rows indexer would need the pair merge.
-                assert not compressed or self._shared_ops is not None, (
-                    "VLLM_TPU_QSA_COMPRESSED_DCP needs VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"  # noqa: E501
-                )
-                self._rows_op = draft(False, True)
+                if compressed:
+                    from .ops.qsa_op import build_pooled_qsa_compressed_dcp_rows_op
+
+                    self._rows_op = partial(
+                        build_pooled_qsa_compressed_dcp_rows_op(pair, self.main_kv_dcp),
+                        dcp_rank=self.dcp_rank,
+                        kv_heads=self.num_kv_heads,
+                        **keywords,
+                    )
+                else:
+                    self._rows_op = draft(False, True)
                 if self._shared_ops is not None:
                     self._shared_ops = (draft(True, False), draft(True, True))
                     self._shared_main_kv_op = None  # _attach_mtp_tail refuses DCP

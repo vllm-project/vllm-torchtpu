@@ -2305,6 +2305,189 @@ def build_pooled_qsa_compressed_dcp_op(pair_group, size: int):
     return run
 
 
+@functools.cache
+def _compressed_dcp_rows_ops():
+    """VLLM_TPU_QSA_COMPRESSED_DCP rows select/attend ops for the MTP draft."""
+    from ..kernels.pooled_qsa import (
+        pooled_qsa_compressed_dcp_attend_rows_step,
+        pooled_qsa_compressed_dcp_select_rows_step,
+    )
+
+    select_rows = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_compressed_dcp_select_rows",
+        pooled_qsa_compressed_dcp_select_rows_step,
+        donate_argnums=(10,),
+    )
+
+    @select_rows.register_fake
+    def select_rows_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        rows,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+        dcp_interleave=0,
+    ):
+        (tokens, width), head_dim = _qgate_dims(qgate), nq.shape[0]
+        slots = starts.shape[0]
+        if rows.shape[0] <= context.shape[0]:
+            tokens, slots = rows.shape[0], rows.shape[0] + 1
+        heads = width // (2 * head_dim)
+        k = token_topk // compress_ratio
+        return (
+            torch.empty_like(pool),
+            qgate.new_empty((tokens, heads, head_dim)),
+            qgate.new_empty((tokens, heads, head_dim)),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((slots,), dtype=torch.int32),
+            qgate.new_empty((tokens, k), dtype=torch.float32),
+            positions.new_empty((tokens, k), dtype=torch.int32),
+        )
+
+    attend_rows = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_compressed_dcp_attend_rows",
+        pooled_qsa_compressed_dcp_attend_rows_step,
+        donate_argnums=(7,),
+    )
+
+    @attend_rows.register_fake
+    def attend_rows_fake(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        vals_pair,
+        pos_pair,
+        rows,
+        dcp_rank,
+        kv_heads,
+        compress_ratio,
+        token_topk,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        main_slot=-1,
+        max_query_len=1,
+        dcp_interleave=0,
+        local_merge=False,
+    ):
+        out_rows = rows.shape[0]
+        return (
+            torch.empty_like(pool),
+            q.new_empty((out_rows, q.shape[1], q.shape[2]), dtype=torch.float32),
+            q.new_empty((out_rows, q.shape[1]), dtype=torch.float32),
+            lengths.new_empty(
+                (out_rows, token_topk + compress_ratio - 1), dtype=torch.int32
+            ),
+        )
+
+    return select_rows, attend_rows
+
+
+def build_pooled_qsa_compressed_dcp_rows_op(pair_group, size: int):
+    """``build_pooled_qsa_compressed_dcp_op`` restricted to ``rows`` (the MTP
+    draft running its own indexer under ``VLLM_TPU_QSA_COMPRESSED_DCP``)."""
+    select_rows, attend_rows = _compressed_dcp_rows_ops()
+    _, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
+
+    def run(*args, dcp_rank, kv_heads, global_selection=False, **kwargs):
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15, 16):
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        rows = args[16]
+        head_dim = args[4].shape[0]
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            pair_major=True,
+            q_gather=False,
+            need_gates=merge is not None and merge[0] == "proj",
+        )
+        pool = args[10]
+        updated, q, gate, lengths, req, starts, vals, pos = select_rows(
+            *args, dcp_rank, dcp_size=size, **kwargs
+        )
+        pool.copy_(updated)
+        vals_pair, pos_pair = _gathered_lists(vals, pos, pair_group, size, q.shape[0])
+        attend_kwargs = {
+            name: kwargs[name]
+            for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
+            if name in kwargs
+        }
+        updated, out, lse, selected = attend_rows(
+            q,
+            gate,
+            lengths,
+            req,
+            starts,
+            args[14],
+            args[12],
+            pool,
+            vals_pair,
+            pos_pair,
+            rows,
+            dcp_rank,
+            kv_heads=kv_heads,
+            compress_ratio=kwargs["compress_ratio"],
+            token_topk=kwargs["token_topk"],
+            dcp_size=size,
+            local_merge=_local_merge(global_selection),
+            **attend_kwargs,
+        )
+        pool.copy_(updated)
+        picked = rows.clamp_min(0)
+        gate_rows = qgate[picked]
+        gate_all = (
+            args[0][picked] if (merge is not None and merge[0] == "proj") else None
+        )
+        return _dcp_finish(
+            out,
+            lse,
+            gate_rows,
+            head_dim,
+            dcp_rank,
+            pair_group,
+            combine,
+            merge,
+            gate_all,
+        ), selected
+
+    return run
+
+
 def _pair_qgate(
     qgate,
     head_dim,

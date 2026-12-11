@@ -209,3 +209,108 @@ def test_compressed_dcp_matches_replicated(
     if not ON_TPU:
         monkeypatch.setattr(dcp_select, "_sc_topk", lax_topk)
     print(case, check_compressed(**OP_CASES[case]))
+
+
+@pytest.mark.parametrize("padded_over_context", [False, True])
+@pytest.mark.parametrize("local_merge", [False, True])
+def test_compressed_dcp_rows_matches_replicated(
+    interpret,
+    rpa_stand_in,
+    monkeypatch,
+    partial_kernels,  # noqa: F811
+    padded_over_context,
+    local_merge,
+):
+    """MTP draft rows step under compressed DCP matches single-rank rows step."""
+    monkeypatch.setattr(pooled_qsa, "select_blocks", stub_select_dcp)
+    if not ON_TPU:
+        monkeypatch.setattr(dcp_select, "_sc_topk", lax_topk)
+    query_lens = [3, 2, 4]
+    contexts = [10, 62, 70]
+    layout, full, keep, qgate, s, m, seq, starts = make_step(7, query_lens, contexts)
+    last_rows = [int(starts[i + 1]) - 1 for i in range(len(query_lens))]
+    rows_list = (
+        [*last_rows, -1, 0, -1]
+        if padded_over_context
+        else [last_rows[2], -1, last_rows[0]]
+    )
+    rows = jnp.asarray(rows_list, dtype=jnp.int32)
+    opts = dict(
+        compress_ratio=RATIO,
+        token_topk=TOPK,
+        norm_eps=1e-6,
+        rotary_dim=ROTARY,
+        k_scale=K_SCALE,
+        v_scale=V_SCALE,
+        main_slot=0,
+        max_query_len=4,
+    )
+    rep = [
+        pooled_qsa.pooled_qsa_rows_step(
+            *_args(qgate[r], s, full, m, layout.full_table), rows, **opts
+        )
+        for r in range(D)
+    ]
+    pair_qgate = jnp.concatenate(qgate, axis=1)
+    selects = []
+    for r in range(D):
+        pool = poison_tail_rows(
+            project_rank_pool(raw(full), layout, r, keep_pages=keep), layout, r, seq
+        )
+        selects.append(
+            pooled_qsa.pooled_qsa_compressed_dcp_select_rows_step(
+                *_args(pair_qgate, s, from_raw(pool), m, layout.dcp_table),
+                rows,
+                rank_operand(r),
+                dcp_size=D,
+                **opts,
+            )
+        )
+    vals_pair = jnp.stack([x[6] for x in selects])
+    pos_pair = jnp.stack([x[7] for x in selects])
+    expected_q = len(qgate[0]) if padded_over_context else len(rows_list)
+    assert vals_pair.shape[:2] == (D, expected_q)
+    dcp = []
+    for r in range(D):
+        pool, q, gate, lengths, req, st, _, _ = selects[r]
+        dcp.append(
+            pooled_qsa.pooled_qsa_compressed_dcp_attend_rows_step(
+                q,
+                gate,
+                lengths,
+                req,
+                st,
+                jnp.asarray(layout.dcp_table),
+                m["context"],
+                pool,
+                vals_pair,
+                pos_pair,
+                rows,
+                rank_operand(r),
+                kv_heads=1,
+                compress_ratio=RATIO,
+                token_topk=TOPK,
+                dcp_size=D,
+                k_scale=K_SCALE,
+                v_scale=V_SCALE,
+                main_slot=0,
+                max_query_len=4,
+                local_merge=local_merge,
+            )
+        )
+    keep_mask = np.asarray(rows_list) >= 0
+    if not local_merge:
+        for r in range(D):
+            got = np.sort(np.asarray(dcp[r][3]), axis=1)
+            want = np.sort(np.asarray(rep[r][2]), axis=1)
+            np.testing.assert_array_equal(got, want)
+    out_pair = jnp.stack([jnp.asarray(d[1], jnp.float32) for d in dcp])
+    lse_pair = jnp.stack([jnp.asarray(d[2], jnp.float32) for d in dcp])
+    live = np.broadcast_to(keep_mask[:, None], (len(rows_list), H)).copy()
+    picked = np.maximum(np.asarray(rows_list), 0)
+    for r in range(D):
+        gate = qgate[r][picked].reshape(len(rows_list), H, 2 * DH)[..., DH:]
+        got = qsa_rpa.dcp_combine(out_pair, lse_pair, gate, rank_operand(r))
+        want = np.asarray(rep[r][1], np.float32).reshape(-1, H, DH)
+        check_gated(got, want, live, what=f"compressed DCP rows rank {r}")
+        np.testing.assert_array_equal(np.asarray(got)[~keep_mask], 0.0)

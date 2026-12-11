@@ -2897,7 +2897,8 @@ def _pooled_qsa(
         context = jnp.maximum(lengths - 1, 0)
         keep = picked = None
     if compressed_dcp and shared is None:
-        assert dcp is not None and rows is None and shard is None
+        assert dcp is not None and shard is None
+        assert rows is None or token_shard is None
         select = functools.partial(
             select_blocks,
             pool=pool,
@@ -2952,6 +2953,9 @@ def _pooled_qsa(
             vals, pos = token_shard_selection(
                 select, iq, lengths, req, starts, context, max_query_len, token_shard
             )
+        if picked is None and rows is not None:
+            # The rows' own decode batch: row i owns main table row req[i].
+            req = req_rows
         return pool, q, gate, lengths, req, starts, vals, pos
     if request_shard is not None:
         assert (
@@ -4302,6 +4306,80 @@ def pooled_qsa_compressed_dcp_select_step(
     )
 
 
+def pooled_qsa_compressed_dcp_select_rows_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    rows: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    dcp_interleave: int = 0,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """``pooled_qsa_compressed_dcp_select_step`` restricted to ``rows`` (the MTP
+    draft running its own indexer under ``VLLM_TPU_QSA_COMPRESSED_DCP``)."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        rows=rows,
+        dcp=(dcp_rank, dcp_size, dcp_interleave),
+        compressed_dcp=True,
+    )
+
+
 def pooled_qsa_token_select_compressed_dcp_step(
     qgate: jax.Array,
     key: jax.Array,
@@ -4650,6 +4728,67 @@ def pooled_qsa_compressed_dcp_attend_step(
         max_query_len=max_query_len,
         dcp_interleave=dcp_interleave,
         local_merge=local_merge,
+    )
+
+
+def pooled_qsa_compressed_dcp_attend_rows_step(
+    q: jax.Array,
+    gate: jax.Array,
+    lengths: jax.Array,
+    req: jax.Array,
+    starts: jax.Array,
+    main_table: jax.Array,
+    context: jax.Array,
+    pool: jax.Array,
+    vals_pair: jax.Array,
+    pos_pair: jax.Array,
+    rows: jax.Array,
+    dcp_rank: jax.Array,
+    kv_heads: int,
+    compress_ratio: int,
+    token_topk: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    dcp_interleave: int = 0,
+    local_merge: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_compressed_dcp_attend_step`` restricted to ``rows``."""
+    block_topk = token_topk // compress_ratio
+    if local_merge:
+        assert not dcp_interleave, (
+            "the local merge needs page ownership of both key kinds"
+        )
+        blocks = compressed_dcp_own_blocks(vals_pair, pos_pair, dcp_rank, block_topk)
+    else:
+        blocks = compressed_dcp_blocks(vals_pair, pos_pair, block_topk)
+    return _shard_attend(
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        blocks,
+        rows,
+        kv_heads=kv_heads,
+        compress_ratio=compress_ratio,
+        token_topk=token_topk,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        max_query_len=max_query_len,
+        merged=True,
+        dcp=(
+            (dcp_rank, dcp_size, dcp_interleave, True)
+            if local_merge
+            else (dcp_rank, dcp_size, dcp_interleave)
+        ),
+        union=False,
     )
 
 
