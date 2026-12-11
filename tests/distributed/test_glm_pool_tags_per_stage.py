@@ -49,6 +49,10 @@ from .test_tpu_connector import (
 )
 
 _MOD = "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
+# The rope-order helper the connector imports when it measures the layout.
+_ROPE_ORDER = (
+    "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op.glm_rope_half_split"
+)
 
 PAGE = 256
 PP = 8
@@ -909,7 +913,7 @@ def test_the_fingerprint_declares_the_tag_table_only_when_grouped():
             patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=False),
             patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
             patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=True),
-            patch(f"{_MOD}._glm_rope_half_split", return_value=(False, False)),
+            patch(_ROPE_ORDER, return_value=(False, False)),
             patch.object(
                 TPURaidenConnectorWorker,
                 "_measure_raiden_glm_layout",
@@ -993,7 +997,7 @@ def _register(controller, worker, manifest):
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_JOB_NAME", ""),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True),
         patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=False),
-        patch(f"{_MOD}._glm_rope_half_split", return_value=(False, False)),
+        patch(_ROPE_ORDER, return_value=(False, False)),
     ):
         worker._register_raiden_stage3_work_unit(
             engine=_FakeAdmissionRaidenEngine(),
