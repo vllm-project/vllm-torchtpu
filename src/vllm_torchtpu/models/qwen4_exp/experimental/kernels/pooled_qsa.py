@@ -4849,8 +4849,9 @@ def pooled_qsa_compressed_dcp_attend_blocks_step(
             if local_merge
             else (dcp_rank, dcp_size, dcp_interleave)
         ),
-        # The target layers' verify attention; the MTP draft attends through
-        # the shared-selection steps and keeps the per-row path.
+        # The target layers' verify steps, and the MTP draft's fused-loop steps
+        # (one row a request) when it runs its own selection: qsa_attention
+        # takes the union only when it covers every live request.
         union=True,
     )
 
