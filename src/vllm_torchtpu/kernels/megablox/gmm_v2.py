@@ -1578,11 +1578,11 @@ def gmm_v2(
             Packed along k-axis
         rhs_stream: Stream the rhs slabs of whole-expert tiles with the first
             slab's copy started before the metadata is filled
-            (use_rhs_stream). Off by default; the fused MoE op passes it.
+            (use_rhs_stream). Off by default; the MoE ops pass it.
         tuned_fp8_moe: Take the tuned FP8 MoE tiles (calculate_tiling) and
             apply the rhs scale once per k tile (hoist_rhs_scale), which
-            rounds the bf16 accumulator differently. Off by default; the fused
-            MoE op passes it.
+            rounds the bf16 accumulator differently. Off by default; the MoE
+            ops pass it.
 
     Returns:
         Output of shape [size_m, size_n].
