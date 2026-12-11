@@ -66,7 +66,7 @@ import time
 from datetime import timedelta
 
 import torch.distributed as dist
-from vllm.utils.network_utils import get_ip
+from vllm.utils.network_utils import get_ip, join_host_port
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.slicebuilder_hosts import (
@@ -99,11 +99,20 @@ def _rendezvous_port(base_port: int) -> int:
 
 
 def _rendezvous_hosts(
-    *, num_peers: int, peer_index: int, master_addr: str, port: int, key_prefix: str
+    *,
+    num_peers: int,
+    peer_index: int,
+    master_addr: str,
+    port: int,
+    key_prefix: str,
+    resolve_sb_hosts: bool = True,
 ) -> tuple[list[str], list[str], str]:
     """Exchange each peer's IP, slicebuilder host, and xprof session id via TCPStore.
 
-    Returns (host_ips, sb_hosts, xprof_session_id) ordered by peer_index.
+    Returns (host_ips, sb_hosts, xprof_session_id) ordered by peer_index. When
+    ``resolve_sb_hosts`` is False (caller already populated
+    ``TORCH_TPU_SLICEBUILDER_ADDRESSES``), skip DNS-based slicebuilder host
+    resolution and return ``host_ips`` as ``sb_hosts``.
     """
     is_master = peer_index == 0
     store = dist.TCPStore(
@@ -118,20 +127,28 @@ def _rendezvous_hosts(
         _keepalive_stores.append(store)
 
     local_ip = get_ip()
-    local_sb_host = resolve_local_slicebuilder_host(local_ip)
     store.set(f"{key_prefix}_ip_{peer_index}", local_ip)
-    store.set(f"{key_prefix}_sb_host_{peer_index}", local_sb_host)
+    if resolve_sb_hosts:
+        local_sb_host = resolve_local_slicebuilder_host(local_ip)
+        store.set(f"{key_prefix}_sb_host_{peer_index}", local_sb_host)
     if is_master:
         store.set(f"{key_prefix}_xprof_session_id", str(time.time_ns()))
 
     ip_keys = [f"{key_prefix}_ip_{i}" for i in range(num_peers)]
-    sb_host_keys = [f"{key_prefix}_sb_host_{i}" for i in range(num_peers)]
+    sb_host_keys = (
+        [f"{key_prefix}_sb_host_{i}" for i in range(num_peers)]
+        if resolve_sb_hosts
+        else []
+    )
     wait_keys = ip_keys + sb_host_keys + [f"{key_prefix}_xprof_session_id"]
     store.wait(wait_keys, timedelta(seconds=_RENDEZVOUS_TIMEOUT_S))
     host_ips = [store.get(key).decode() for key in ip_keys]
-    sb_hosts = validate_slicebuilder_hosts(
-        host_ips, [store.get(key).decode() for key in sb_host_keys]
-    )
+    if resolve_sb_hosts:
+        sb_hosts = validate_slicebuilder_hosts(
+            host_ips, [store.get(key).decode() for key in sb_host_keys]
+        )
+    else:
+        sb_hosts = list(host_ips)
     xprof_session_id = store.get(f"{key_prefix}_xprof_session_id").decode()
     return host_ips, sb_hosts, xprof_session_id
 
@@ -171,23 +188,28 @@ def prepare_mp_multihost_env(parallel_config) -> None:
         rendezvous_port,
     )
 
+    has_preset_sb = bool(os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"))
     host_ips, sb_hosts, xprof_session_id = _rendezvous_hosts(
         num_peers=nnodes,
         peer_index=node_rank,
         master_addr=master_addr,
         port=rendezvous_port,
         key_prefix="tpu_mp_nnodes",
+        resolve_sb_hosts=not has_preset_sb,
     )
 
     # Same construction as ray_distributed_executor_v2.py: one address per chip,
-    # ordered by (host, local_rank), spanning every host in the slice.
-    base_port = envs.TORCH_TPU_BASE_PORT
-    sb_addresses = [
-        f"{sb_host}:{base_port + local_rank}"
-        for sb_host in sb_hosts
-        for local_rank in range(local_world_size)
-    ]
-    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(sb_addresses)
+    # ordered by (host, local_rank), spanning every host in the slice. Preserve
+    # a pre-populated TORCH_TPU_SLICEBUILDER_ADDRESSES when an external
+    # orchestrator has already assigned non-contiguous per-worker ports.
+    if not has_preset_sb:
+        base_port = envs.TORCH_TPU_BASE_PORT
+        sb_addresses = [
+            join_host_port(sb_host, base_port + local_rank)
+            for sb_host in sb_hosts
+            for local_rank in range(local_world_size)
+        ]
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(sb_addresses)
 
     # Lazy import: tpu_platform.py imports this module from inside
     # check_and_update_config to avoid a top-level circular import. Mirrors
@@ -252,9 +274,13 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
     # on every host from data_parallel_rpc_port (already CLI-identical), so
     # every host agrees without needing coordination of its own.
     dp_rpc_port = parallel_config.data_parallel_rpc_port
-    parallel_config._data_parallel_master_port_list = [
-        dp_rpc_port + 100 + i for i in range(5)
-    ]
+    dp_init_ports = envs.VLLM_DP_INIT_PORTS
+    if dp_init_ports:
+        parallel_config._data_parallel_master_port_list = list(dp_init_ports)
+    else:
+        parallel_config._data_parallel_master_port_list = [
+            dp_rpc_port + 100 + i for i in range(5)
+        ]
 
     if os.environ.get(_DP_DONE_SENTINEL) == str(dp_size):
         return True
@@ -277,12 +303,14 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
         rendezvous_port,
     )
 
+    has_preset_sb = bool(os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"))
     host_ips, sb_hosts, xprof_session_id = _rendezvous_hosts(
         num_peers=num_hosts,
         peer_index=node_index,
         master_addr=master_addr,
         port=rendezvous_port,
         key_prefix="tpu_mp_dp",
+        resolve_sb_hosts=not has_preset_sb,
     )
 
     # One address per local chip on each host (world_size per DP replica x
@@ -290,14 +318,15 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
     # slot). This matches the global-rank order tpu_rank_binding.py computes
     # for DP workers (dp_rank * world_size + rank), since data_parallel_rank
     # increases in host-major order under --data-parallel-start-rank.
-    local_chip_count = local_tpu_worker_count(parallel_config)
-    base_port = envs.TORCH_TPU_BASE_PORT
-    sb_addresses = [
-        f"{sb_host}:{base_port + local_slot}"
-        for sb_host in sb_hosts
-        for local_slot in range(local_chip_count)
-    ]
-    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(sb_addresses)
+    if not has_preset_sb:
+        local_chip_count = local_tpu_worker_count(parallel_config)
+        base_port = envs.TORCH_TPU_BASE_PORT
+        sb_addresses = [
+            join_host_port(sb_host, base_port + local_slot)
+            for sb_host in sb_hosts
+            for local_slot in range(local_chip_count)
+        ]
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(sb_addresses)
 
     from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
 

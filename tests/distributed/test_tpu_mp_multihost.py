@@ -38,6 +38,7 @@ def isolated_environment(monkeypatch):
         "NODE_RANK",
         "LWS_LEADER_ADDRESS",
         "LWS_WORKER_INDEX",
+        "VLLM_DP_INIT_PORTS",
         mp._DONE_SENTINEL,
         mp._DP_DONE_SENTINEL,
     ):
@@ -150,6 +151,7 @@ def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_nnodes",
+        resolve_sb_hosts=True,
     )
     topology.assert_called_once_with(8)
     ports = "8500,8501,8502,8503" if base_port else "8070,8071,8072,8073"
@@ -212,6 +214,7 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_dp",
+        resolve_sb_hosts=True,
     )
     topology.assert_called_once_with(8)
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
@@ -348,3 +351,132 @@ def test_rendezvous_publishes_local_lws_ipv6_hostname(monkeypatch):
     assert host_ips == ["2001:db8::9", "fd00:1::a"]
     assert sb_hosts == [leader_dns, worker1_dns]
     assert session == "99"
+
+
+def test_rendezvous_skips_sb_host_resolution_when_disabled(monkeypatch):
+    values = {
+        "test_ip_0": b"2001:db8::1",
+        "test_ip_1": b"2001:db8::2",
+        "test_xprof_session_id": b"12345",
+    }
+    store = Mock()
+    store.get.side_effect = values.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "2001:db8::1")
+    resolve = Mock(side_effect=AssertionError("should not resolve sb_host"))
+    monkeypatch.setattr(mp, "resolve_local_slicebuilder_host", resolve)
+
+    host_ips, sb_hosts, session = mp._rendezvous_hosts(
+        num_peers=2,
+        peer_index=0,
+        master_addr="2001:db8::1",
+        port=9001,
+        key_prefix="test",
+        resolve_sb_hosts=False,
+    )
+    resolve.assert_not_called()
+    assert host_ips == ["2001:db8::1", "2001:db8::2"]
+    assert sb_hosts == ["2001:db8::1", "2001:db8::2"]
+    assert session == "12345"
+
+
+def test_mp_bootstrap_formats_ipv6_addresses(monkeypatch):
+    rendezvous = Mock(
+        return_value=(
+            ["2001:db8::1", "2001:db8::2"],
+            ["2001:db8::1", "2001:db8::2"],
+            "session",
+        )
+    )
+    topology = Mock(return_value="2,2,2")
+    monkeypatch.setattr(mp, "_rendezvous_hosts", rendezvous)
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    config = SimpleNamespace(
+        nnodes=2,
+        node_rank=0,
+        local_world_size=2,
+        master_addr="2001:db8::1",
+        master_port=9000,
+    )
+    mp.prepare_mp_multihost_env(config)
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
+        "[2001:db8::1]:8070,[2001:db8::1]:8071,[2001:db8::2]:8070,[2001:db8::2]:8071"
+    )
+
+
+def test_mp_bootstrap_preserves_preset_slicebuilder_addresses(monkeypatch, bootstrap):
+    rendezvous, _ = bootstrap
+    preset = "[2001:db8::1]:18001,[2001:db8::2]:19005"
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", preset)
+    config = SimpleNamespace(
+        nnodes=2,
+        node_rank=0,
+        local_world_size=1,
+        master_addr="10.0.0.1",
+        master_port=9000,
+    )
+    mp.prepare_mp_multihost_env(config)
+    rendezvous.assert_called_once_with(
+        num_peers=2,
+        peer_index=0,
+        master_addr="10.0.0.1",
+        port=9001,
+        key_prefix="tpu_mp_nnodes",
+        resolve_sb_hosts=False,
+    )
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == preset
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "1,2,2,2"
+
+
+def test_dp_bootstrap_ipv6_preset_addresses_and_dp_init_ports(monkeypatch):
+    rendezvous = Mock(
+        return_value=(
+            ["2001:db8::1", "2001:db8::2"],
+            ["2001:db8::1", "2001:db8::2"],
+            "session",
+        )
+    )
+    topology = Mock(return_value="2,2,1")
+    monkeypatch.setattr(mp, "_rendezvous_hosts", rendezvous)
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    monkeypatch.setenv("VLLM_DP_INIT_PORTS", "15000,15001,15002,15003,15004")
+
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_rank=0,
+        data_parallel_rpc_port=9000,
+        data_parallel_master_ip="2001:db8::1",
+        world_size=1,
+        local_world_size=1,
+    )
+    assert mp.prepare_mp_multihost_dp_env(config, 4)
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
+        "[2001:db8::1]:8070,[2001:db8::1]:8071,[2001:db8::2]:8070,[2001:db8::2]:8071"
+    )
+    assert config._data_parallel_master_port_list == [
+        15000,
+        15001,
+        15002,
+        15003,
+        15004,
+    ]
+
+    # Re-entry with pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES on a fresh run
+    monkeypatch.delenv(mp._DP_DONE_SENTINEL)
+    preset = (
+        "[2001:db8::1]:21000,[2001:db8::1]:21007,"
+        "[2001:db8::2]:22001,[2001:db8::2]:22009"
+    )
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", preset)
+    config._data_parallel_master_port_list = [42]
+    assert mp.prepare_mp_multihost_dp_env(config, 4)
+    assert rendezvous.call_args.kwargs["resolve_sb_hosts"] is False
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == preset
+    assert config._data_parallel_master_port_list == [
+        15000,
+        15001,
+        15002,
+        15003,
+        15004,
+    ]

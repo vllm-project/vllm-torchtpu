@@ -282,6 +282,15 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     )
 
 
+def _weight_scales(layer) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(w13_scale, w2_scale)` for FP8 (`*_scale_inv`) or NVFP4 (`*_scale`)."""
+    w13_scale = getattr(layer, "w13_weight_scale_inv", None)
+    w2_scale = getattr(layer, "w2_weight_scale_inv", None)
+    if w13_scale is not None and w2_scale is not None:
+        return w13_scale, w2_scale
+    return layer.w13_weight_scale, layer.w2_weight_scale
+
+
 def routing_moe(
     owner: Any,
     layer,
@@ -298,13 +307,14 @@ def routing_moe(
     scales [E, blocks, 1, N]. Returns this rank's [tokens, hidden].
     """
     op = getattr(owner, ROUTING_MOE_OP_ATTR)
+    w13_scale, w2_scale = _weight_scales(layer)
     return op(
         hidden_states,
         topk_weights,
         topk_ids.to(torch.int32),
         layer.w13_weight,
         layer.w2_weight,
-        layer.w13_weight_scale_inv,
-        layer.w2_weight_scale_inv,
+        w13_scale,
+        w2_scale,
         getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR),
     )
