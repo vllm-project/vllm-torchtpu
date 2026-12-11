@@ -11,9 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the TPU OLMo 3 model: registration, config checks and the
-TP-sharded full-width Q/K RMSNorm, on CPU."""
+"""Unit tests for the TPU OLMo 3 model: registration, config checks, plan
+snapshots and the TP-sharded full-width Q/K RMSNorm, on CPU."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +27,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 import vllm_torchtpu.models.olmo_31_32b_think.model as olmo3_model
 from vllm_torchtpu.models import register_model_directories
+from vllm_torchtpu.models.olmo_31_32b_think import plans
 from vllm_torchtpu.models.olmo_31_32b_think.config import TPUOlmo3Config
 from vllm_torchtpu.models.olmo_31_32b_think.model import (
     Olmo3ForCausalLM,
@@ -147,3 +150,14 @@ def test_tp_qk_rms_norm_matches_full_width_norm(monkeypatch, tp_size):
         torch.testing.assert_close(
             got_k, want_k.chunk(tp_size, -1)[rank], rtol=8e-3, atol=0
         )
+
+
+def test_plans_match_their_snapshots():
+    """A change to a served layout must come with its reviewed snapshot."""
+    snapshots = Path(plans.__file__).parent / "validation" / "plan_snapshots"
+    on_disk = {
+        path.stem: json.loads(path.read_text()) for path in snapshots.glob("*.json")
+    }
+    assert set(on_disk) == set(plans.PLANS)
+    for name, plan in plans.PLANS.items():
+        assert on_disk[name] == {"plan": name, **plan}
