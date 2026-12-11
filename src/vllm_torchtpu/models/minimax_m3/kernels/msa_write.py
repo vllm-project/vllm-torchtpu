@@ -25,6 +25,7 @@ flight.
 """
 
 import functools
+import math
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -33,6 +34,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
@@ -352,6 +354,7 @@ def write_runs(
     max_runs: int,
     interpret: bool = False,
     runs_in_kernel: bool = False,
+    layer: jax.Array | int | None = None,
 ) -> list[jax.Array]:
     """Write token ``t``'s rows / values of every target at ``(pages[t],
     slots[t])`` of its cache; returns the caches in `targets` order.
@@ -366,7 +369,13 @@ def write_runs(
     being written back; tokens map to pages by whole blocks, so a request's
     tokens in one page are one run).
     `max_runs` bounds the number of runs (see `max_write_runs`).
+    With `layer`, every target's cache is an ``[L, ...]`` layer stack written
+    at `layer` in place (the whole stack is the aliased output;
+    `kernels.stacked`).
     """
+    stack_caches = [t.cache for t in targets]
+    if layer is not None:  # shapes below are a layer's
+        targets = [t._replace(cache=stacked_ops.layer_view(t.cache)) for t in targets]
     num_tokens = pages.shape[0]
     num_pages = targets[0].cache.shape[0]
     if any(t.cache.shape[0] != num_pages for t in targets):
@@ -443,7 +452,9 @@ def write_runs(
         for w in words
     )
     vmem_bytes += _DEPTH * buffer_rows * _LANES * 4 * has_lanes
-    vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
+    vmem_bytes += 2 * sum(
+        _DEPTH * math.prod(c.shape[1:]) * c.dtype.itemsize for c in caches
+    )
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     kernel_kw = dict(
         specs=tuple(specs),
@@ -463,6 +474,14 @@ def write_runs(
     else:
         kernel = functools.partial(_kernel, **kernel_kw)
         scalars = (num_runs[None], run_page, run_lo, run_hi, run_tok0)
+    if layer is not None:
+        # refs after the scalar prefetch: inputs, caches in, caches out
+        n_in, n_c = len(inputs), len(caches)
+        kernel = stacked_ops.layer_kernel(
+            kernel, len(scalars), range(n_in, n_in + 2 * n_c)
+        )
+        scalars += (stacked_ops.layer_index(layer),)
+    caches = stack_caches
     first_cache = len(scalars) + len(inputs)
     return tight_vmem.pallas_call(
         kernel,

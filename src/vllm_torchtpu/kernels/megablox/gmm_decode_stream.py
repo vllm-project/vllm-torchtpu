@@ -690,21 +690,26 @@ def gmm_decode_stream_mlp(
     w_load: str = "tile",
     zero_tail: bool = False,
     row_mask: bool = False,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """With zero_tail, every out row past the expert-sorted prefix
+    """With layer (see gmm_v2.gmm_v2), rhs1/rhs2 and their (float32) scales are
+    stacked over layers and the kernel DMAs layer `layer` in place. With zero_tail, every out row past the expert-sorted prefix
     (sum(group_sizes) rows) is zero, so a consumer need not mask them
     (TPU_MOE_DECODE_STREAM_ZERO_TAIL); else rows past the prefix's last
     16-row slab are left unwritten. With row_mask, also returns int32
     [Mp, 1], 1 on the prefix's rows (a VMEM output the consumer masks with,
     in place of an XLA iota < sum(group_sizes); TPU_MOE_DECODE_STREAM_ROW_MASK)."""
+    stacked = layer is not None
+    if stacked:
+        _gmm._check_f32_scales(rhs1_scale, rhs2_scale)
     size_m, k1 = lhs.shape
-    g, _, n = rhs1.shape
-    f = rhs2.shape[1]
+    g, _, n = rhs1.shape[-3:]
+    f = rhs2.shape[-2]
     buckets, bf16_from = plan(size_m, max_group_size)
     mcap = buckets[-1]
     max_ent = g + pl.cdiv(size_m, _SUB)
     out_dtype = jnp.dtype(out_dtype or lhs.dtype)
-    qb = k1 // rhs1_scale.shape[1]
+    qb = k1 // rhs1_scale.shape[-3]
     need = vmem_bytes(k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize, qb)
     if zero_tail:
         need += _SUB * n * out_dtype.itemsize
@@ -725,6 +730,11 @@ def gmm_decode_stream_mlp(
         w_load=w_load,
         row_mask=row_mask,
     )
+    prefetch = (group_sizes, group_offset)
+    if stacked:
+        # inputs after the prefetch: lhs, w1, s1, w2, s2
+        kernel = _gmm.layer_kernel(kernel, 2, (1, 2, 3, 4))
+        prefetch += (_gmm._layer_index(layer),)
     w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * n * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
@@ -740,7 +750,7 @@ def gmm_decode_stream_mlp(
             else jax.ShapeDtypeStruct((size_m, n), out_dtype)
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(prefetch),
             in_specs=[hbm, hbm, hbm, hbm, hbm],
             out_specs=(
                 (hbm, pl.BlockSpec(memory_space=pltpu.VMEM)) if row_mask else hbm
@@ -777,8 +787,7 @@ def gmm_decode_stream_mlp(
             transcendentals=0,
         ),
     )(
-        group_sizes,
-        group_offset,
+        *prefetch,
         lhs,
         rhs1,
         rhs1_scale.astype(jnp.float32),

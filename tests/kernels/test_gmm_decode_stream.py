@@ -252,3 +252,46 @@ def test_stream_row_mask(group_sizes, m):
     a = np.asarray(out.astype(jnp.float32))[:slab]
     b = np.asarray(base.astype(jnp.float32))[:slab]
     assert np.array_equal(a, b)
+
+
+@pytest.mark.parametrize("zero_tail,row_mask", [(False, False), (True, True)])
+def test_stream_stacked_layer_matches_per_layer(zero_tail, row_mask):
+    """layer=l on [L, ...] stacks == the per-layer call on stack[l], bitwise,
+    for a static and a traced layer index."""
+    k, f, g, L, m = 512, 512, 6, 3, 64
+    keys = jax.random.split(jax.random.key(7), 5)
+    w1 = (jax.random.normal(keys[0], (L, g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (L, g, f, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (L, g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (L, g, f // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    lhs = jax.random.uniform(keys[4], (m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray([3, 0, 5, 9, 0, 1], jnp.int32)
+    go = jnp.zeros((1,), jnp.int32)
+    kw = dict(fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=256, slots=3,
+              max_group_size=32, interpret=True, zero_tail=zero_tail, row_mask=row_mask)
+
+    def leaves(o):
+        return [np.asarray(x) for x in (o if isinstance(o, tuple) else (o,))]
+
+    traced = jax.jit(lambda l: S.gmm_decode_stream_mlp(lhs, w1, w2, gs, s1, s2, go, layer=l, **kw))
+    for l in range(L):
+        ref = leaves(S.gmm_decode_stream_mlp(lhs, w1[l], w2[l], gs, s1[l], s2[l], go, **kw))
+        for got in (S.gmm_decode_stream_mlp(lhs, w1, w2, gs, s1, s2, go, layer=l, **kw),
+                    traced(jnp.int32(l))):
+            for a, b in zip(leaves(got), ref):
+                assert a.dtype == b.dtype and np.array_equal(a.view(np.uint8), b.view(np.uint8))
+    # different layers really differ (the index is used)
+    a = leaves(S.gmm_decode_stream_mlp(lhs, w1, w2, gs, s1, s2, go, layer=0, **kw))[0]
+    b = leaves(S.gmm_decode_stream_mlp(lhs, w1, w2, gs, s1, s2, go, layer=1, **kw))[0]
+    assert not np.array_equal(a, b)
+
+
+def test_stream_stacked_rejects_non_f32_scales():
+    k, f, g, L = 512, 512, 6, 2
+    w = jnp.zeros((L, g, k, 2 * f), jnp.float4_e2m1fn)
+    s = jnp.ones((L, g, k // 128, 1, 2 * f), jnp.bfloat16)
+    with pytest.raises(ValueError, match="float32"):
+        S.gmm_decode_stream_mlp(
+            jnp.zeros((32, k), jnp.bfloat16), w, w, jnp.zeros((g,), jnp.int32), s, s,
+            jnp.zeros((1,), jnp.int32), fuse_act="swigluoai", out_dtype=jnp.bfloat16,
+            chunk_rows=256, slots=3, interpret=True, layer=0)

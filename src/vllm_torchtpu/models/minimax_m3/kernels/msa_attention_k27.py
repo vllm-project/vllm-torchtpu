@@ -57,6 +57,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
@@ -935,13 +936,15 @@ def _kernel(
 
 
 def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
-         *, head, k_row, v_row, sm_scale, cache_size, lv, fallback, interpret=False):
+         *, head, k_row, v_row, sm_scale, cache_size, lv, fallback, interpret=False, layer=None):
     """K27 attention of one KV head: ``q_tok [T, Hg, D]`` token-major (T a
     multiple of the chunk step), ``sel [T, K]`` page keys, ``local_page`` /
     ``local_limit [T]``. Returns ``(out [T, Hg, D], lse [T, Hg])`` (h1:
     head-major ``[Hg, T, D]``, ``[Hg, T]``), or
     `fallback()` (the same) when some chunk's distinct pages overflow the
-    cache (a run-time `lax.cond`); None when the shapes are not supported."""
+    cache (a run-time `lax.cond`); None when the shapes are not supported.
+    With `layer`, kv_cache and scale_cache are ``[L, ...]`` layer stacks read
+    at `layer` in place (`kernels.stacked`)."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_attention
 
     T, Hg, D = q_tok.shape
@@ -985,7 +988,17 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
     # s1: the two scale rows of a page copy into one [2S] row of a 2D cache
     # (no (8, 128) tile padding of a [R, S] page: 1 KB a slot instead of 4).
     SC = lv["s"] and k_row + 1 == v_row
-    scale_in = scale_cache.reshape(scale_cache.shape[0], -1) if SC else scale_cache
+    stacked = layer is not None
+    if stacked and SC:
+        # The 2D scale view is an XLA reshape of the tiled [R, S] pages: on a
+        # stack it would relayout every layer. Not supported (callers fall back).
+        return None
+    if stacked:
+        stacked_ops.check_dtype(jnp.float32, scale_cache)
+    lead = scale_cache.shape[:2] if stacked else scale_cache.shape[:1]
+    scale_in = scale_cache.reshape(*lead, -1) if SC else scale_cache
+    kv_v = stacked_ops.layer_view(kv_cache) if stacked else kv_cache
+    sc_v = stacked_ops.layer_view(scale_cache) if stacked else scale_cache
     if TBL:
         pages = distinct.astype(jnp.int32)  # keys: the kernel looks pages up
     else:
@@ -993,7 +1006,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         pages = table[distinct].astype(jnp.int32)
     limits = local_limit.reshape(num_chunks, step).astype(jnp.int32)
     q_rows = q_tok.reshape(T * Hg, D)
-    rows_per_page, packing, _ = kv_cache.shape[1:]
+    rows_per_page, packing, _ = kv_v.shape[1:]
     row_width = 2 * D
 
     def one(c, out):
@@ -1013,7 +1026,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
             return ((prefetch[4][2] + w) * (W * Hg), 0)
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=6 + R + TBL,
+            num_scalar_prefetch=6 + R + TBL + stacked,
             grid=(nw,),
             in_specs=[
                 pl.BlockSpec((W * Hg, D), blk),
@@ -1030,23 +1043,27 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
                 *[pltpu.VMEM(((W + 1) * Hg, 128), jnp.float32) for _ in range(B)],
                 *([pltpu.VMEM((2, U, I * Hg, 128), jnp.bfloat16)] if lv["p"] else []),
                 pltpu.VMEM(((W + 1) * Hg, D), q_tok.dtype),
-                pltpu.VMEM((cache_size, 1, rows_per_page, packing, row_width), kv_cache.dtype),
-                pltpu.VMEM((cache_size, 2 * scale_cache.shape[2]), jnp.float32)
+                pltpu.VMEM((cache_size, 1, rows_per_page, packing, row_width), kv_v.dtype),
+                pltpu.VMEM((cache_size, 2 * sc_v.shape[2]), jnp.float32)
                 if SC
-                else pltpu.VMEM((cache_size, 1) + scale_cache.shape[1:], jnp.float32),
+                else pltpu.VMEM((cache_size, 1) + sc_v.shape[1:], jnp.float32),
                 pltpu.SemaphoreType.DMA((2,)),
             ],
         )
         page_bytes = rows_per_page * packing * row_width + (
-            2 if SC else scale_cache.shape[1]) * scale_cache.shape[2] * 4
+            2 if SC else sc_v.shape[1]) * sc_v.shape[2] * 4
         vmem = cache_size * page_bytes + 5 * W * Hg * D * 2 + 2 * B * (W + 1) * Hg * 128 * 4
         vmem = min(63 * 1024 * 1024, vmem + 4 * 1024 * 1024)
-        num_inputs = 6 + R + TBL + 3
+        num_inputs = 6 + R + TBL + stacked + 3
+        kernel = functools.partial(
+            _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, R=R, TBL=TBL, SC=SC, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
+            v_row=v_row, aliased=aliased,
+        )
+        if stacked:
+            # inputs after the scalar prefetch: q_rows, kv, scales[, out, lse]
+            kernel = stacked_ops.layer_kernel(kernel, 6 + R + TBL, (1, 2))
         return tight_vmem.pallas_call(
-            functools.partial(
-                _kernel, W=W, I=I, U=U, B=B, N=N, Z=lv["z"], P=lv["p"], G=G, HM=HM, R=R, TBL=TBL, SC=SC, Hg=Hg, sm_scale=sm_scale, k_row=k_row,
-                v_row=v_row, aliased=aliased,
-            ),
+            kernel,
             grid_spec=grid_spec,
             out_shape=[
                 jax.ShapeDtypeStruct((Hg, T, D) if HM else (T * Hg, D), q_tok.dtype),
@@ -1065,6 +1082,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
             item_a[c], item_b[c], starts[c], pages[c], misc, limits[c],
             *([item_idx[0][c]] if R else []),
             *([page_table] if TBL else []),
+            *([stacked_ops.layer_index(layer)] if stacked else []),
             q_rows, kv_cache, scale_in, *(out if aliased else ()),
         )
 

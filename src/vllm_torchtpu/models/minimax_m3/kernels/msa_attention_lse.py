@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
@@ -2264,6 +2265,7 @@ def _attention_call(
     pair=False,
     carry_full_width=False,
     pair_rows=False,
+    layer=None,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2285,10 +2287,17 @@ def _attention_call(
     t``): into `out` in place when given (an earlier call's
     result), else into new arrays whose other rows are unset. A 4-bit
     `kv_cache` takes its `scale_cache` and `scale_rows` (`_kernel`'s
-    `fp4_rows`)."""
+    `fp4_rows`). With `layer`, kv_cache and scale_cache are ``[L, ...]``
+    layer stacks read at `layer` in place (`kernels.stacked`; the layer is the
+    last scalar-prefetch operand)."""
+    stacked = layer is not None
+    if stacked and scale_cache is not None:
+        stacked_ops.check_dtype(jnp.float32, scale_cache)
+    kv_v = stacked_ops.layer_view(kv_cache) if stacked else kv_cache
+    sc_v = stacked_ops.layer_view(scale_cache) if stacked else scale_cache
     num_q_heads, num_tokens, head_dim = q.shape
     num_heads = q_per_head
-    _, rows_per_page, packing, _ = kv_cache.shape
+    _, rows_per_page, packing, _ = kv_v.shape
     # One KV head's [K | V] slice of each row.
     row_width = 2 * head_dim
     topk = selected.shape[2]
@@ -2328,7 +2337,9 @@ def _attention_call(
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
 
-    def tile_block(b, *prefetch):  # (packed, [table], heads, offset)
+    def tile_block(b, *prefetch):  # (packed, [table], heads, offset[, layer])
+        if stacked:
+            prefetch = prefetch[:-1]
         if steps_per_head:
             return (b % steps_per_head, 0)
         return (prefetch[-1][0] // tiles_per_step + b, 0)
@@ -2336,7 +2347,7 @@ def _attention_call(
     def head_major_block(w, *prefetch):
         if steps_per_head:
             return (w // steps_per_head, *tile_block(w, *prefetch))
-        return (prefetch[-2][1], *tile_block(w, *prefetch))
+        return (prefetch[-3 if stacked else -2][1], *tile_block(w, *prefetch))
 
     def lse_block(w, *prefetch):
         return (*head_major_block(w, *prefetch), 0)
@@ -2377,7 +2388,7 @@ def _attention_call(
         semaphores = (ring, 1)
     scale_scratch = (
         (
-            pltpu.VMEM(buffers + (1,) + scale_cache.shape[1:], jnp.float32),
+            pltpu.VMEM(buffers + (1,) + sc_v.shape[1:], jnp.float32),
             pltpu.SemaphoreType.DMA(semaphores),
         )
         if fp4
@@ -2392,7 +2403,7 @@ def _attention_call(
     if row_split < 1 or num_heads % row_split or (num_heads // row_split * block_q) % 128:
         row_split = 1
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3 if table_rows else 4,
+        num_scalar_prefetch=(3 if table_rows else 4) + stacked,
         grid=(num_steps,),
         in_specs=[
             pl.BlockSpec(
@@ -2428,7 +2439,7 @@ def _attention_call(
                 ]
             ),
             pltpu.VMEM(
-                buffers + (1, rows_per_page, packing, row_width), kv_cache.dtype
+                buffers + (1, rows_per_page, packing, row_width), kv_v.dtype
             ),
             pltpu.SemaphoreType.DMA(semaphores),
             *scale_scratch,
@@ -2446,9 +2457,8 @@ def _attention_call(
             ),
         ],
     )
-    num_inputs = 4 + 5 + len(scale_inputs)
-    return tight_vmem.pallas_call(
-        functools.partial(
+    num_inputs = 4 + 5 + len(scale_inputs) + stacked
+    kernel_fn = functools.partial(
             kernel,
             sm_scale=sm_scale,
             aliased=aliased,
@@ -2465,7 +2475,16 @@ def _attention_call(
             pair=pair,
             carry_full_width=carry_full_width,
             **({"fp4_rows": scale_rows} if fp4 else {}),
-        ),
+        )
+    if stacked:
+        # inputs after the scalar prefetch: q, selected, local_page,
+        # local_limit, [table], kv, [scales], [out, lse]
+        kv_at = 4 + table_rows
+        kernel_fn = stacked_ops.layer_kernel(
+            kernel_fn, 3 if table_rows else 4, (kv_at, kv_at + 1) if fp4 else (kv_at,)
+        )
+    return tight_vmem.pallas_call(
+        kernel_fn,
         grid_spec=grid_spec,
         out_shape=[
             jax.ShapeDtypeStruct((num_q_heads, num_tokens, head_dim), q.dtype),
@@ -2496,7 +2515,7 @@ def _attention_call(
                     min(
                         63 * 1024 * 1024,
                         buffers[0] * (rows_per_page * packing * row_width + (
-                            scale_cache.shape[1] * scale_cache.shape[2] * 4 if fp4 else 0
+                            sc_v.shape[1] * sc_v.shape[2] * 4 if fp4 else 0
                         )) + 16 * 1024 * 1024,
                     ),
                 )
@@ -2513,6 +2532,7 @@ def _attention_call(
         *(() if table_rows else (page_table,)),
         head,
         tile_offset,
+        *((stacked_ops.layer_index(layer),) if stacked else ()),
         q,
         selected,
         local_page,
@@ -3419,6 +3439,7 @@ def _chunked_call(
     q_head_major=False,
     prefill_precision=None,
     _no_k27=False,
+    layer=None,
 ):
     """`_attention_call` per KV head and chunk of at most
     `MAX_TOKENS_PER_CALL` tokens (the work list lives in SMEM).
@@ -3445,6 +3466,7 @@ def _chunked_call(
             page_cache_slots=page_cache_slots, page_cache_bf16=page_cache_bf16,
             row_split=row_split, page_cache_tile_pages=page_cache_tile_pages,
             q_head_major=q_head_major, prefill_precision=prefill_precision,
+            layer=layer,
         )
         if routed is not None:
             return routed
@@ -3467,6 +3489,7 @@ def _chunked_call(
         scale_rows=scale_rows,
         step_widths=step_widths,
         row_split=row_split,
+        layer=layer,
     )
     cache_size = page_cache_slots if scale_cache is not None else 0
     if cache_size:
@@ -3693,7 +3716,7 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
         q_tok, kv_cache, kw["scale_cache"], sel, lp, ll, page_table,
         head=first_head, k_row=scale_rows[0], v_row=scale_rows[1],
         sm_scale=kw["sm_scale"], cache_size=cache_size, lv=lv, fallback=fallback,
-        interpret=kw["interpret"],
+        interpret=kw["interpret"], layer=kw.get("layer"),
     )
     if res is None:
         _proof(f"{k27.ENV}:skip unsupported {shape}", "tile kernel kept (k27.supported)")
@@ -3854,6 +3877,7 @@ def msa_sparse_attention_lse(
     page_cache_tile_pages: int = 0,
     q_head_major: bool = False,
     prefill_precision: str | None = None,
+    layer: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention.msa_sparse_attention` (kernel v2, page keys translated
     by `page_table`) returning ``(out [T, H, D], lse [T, H] f32)``.
@@ -3865,12 +3889,15 @@ def msa_sparse_attention_lse(
     A 4-bit cache takes its `scale_cache` (`msa_attention.msa_sparse_attention`).
     With `head_major`, the results come back head-major: ``out [H, T, D]``,
     ``lse [H, T]``; with `q_head_major`, q comes head-major, ``[H, T, D]``.
+    With `layer`, kv_cache and the scale pages are ``[L, ...]`` layer stacks
+    read at `layer` in place (`kernels.stacked`).
     """
     num_tokens, head_dim = selected.shape[0], q.shape[2]
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
     k_scale_row, v_scale_row = k_scale_row + row0, v_scale_row + row0
-    msa_attention.check_cache(kv_cache, scale_cache)
-    _check_rows(kv_cache, head_dim, head)
+    view = stacked_ops.layer_view if layer is not None else (lambda x: x)
+    msa_attention.check_cache(view(kv_cache), view(scale_cache))
+    _check_rows(view(kv_cache), head_dim, head)
     q, selected, local_page, local_limit = _pad_tokens(
         q, selected, local_page, local_limit, block_q, q_head_major
     )
@@ -3896,6 +3923,7 @@ def msa_sparse_attention_lse(
         page_cache_tile_pages=page_cache_tile_pages,
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
+        layer=layer,
     )
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]
@@ -3940,6 +3968,7 @@ def msa_sparse_attention_lse_heads(
     page_cache_tile_pages: int = 0,
     q_head_major: bool = False,
     prefill_precision: str | None = None,
+    layer: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_sparse_attention_lse` for every KV head of the cache rows at once.
 
@@ -3951,17 +3980,18 @@ def msa_sparse_attention_lse_heads(
 
     With a 4-bit cache, `scale_cache` ``[pages, R, S]`` holds head ``h``'s K / V
     scales in rows ``2h`` / ``2h + 1``. `head_major` and `q_head_major` as
-    `msa_sparse_attention_lse`.
+    `msa_sparse_attention_lse` (and `layer`: stacked caches).
     """
     num_tokens, num_heads = selected.shape[:2]
     num_q_heads, head_dim = q.shape[0 if q_head_major else 1], q.shape[2]
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
-    msa_attention.check_cache(kv_cache, scale_cache)
-    if scale_cache is not None and scale_cache.shape[1] < row0 + 2 * num_heads:
+    view = stacked_ops.layer_view if layer is not None else (lambda x: x)
+    msa_attention.check_cache(view(kv_cache), view(scale_cache))
+    if scale_cache is not None and view(scale_cache).shape[1] < row0 + 2 * num_heads:
         raise ValueError(
             f"scale pages {scale_cache.shape} miss K/V rows of {num_heads} heads."
         )
-    if _check_rows(kv_cache, head_dim) < num_heads or num_q_heads % num_heads:
+    if _check_rows(view(kv_cache), head_dim) < num_heads or num_q_heads % num_heads:
         raise ValueError(
             f"{num_heads} KV heads of {num_q_heads} query heads do not fit cache "
             f"rows {kv_cache.shape}."
@@ -3993,6 +4023,7 @@ def msa_sparse_attention_lse_heads(
         page_cache_tile_pages=page_cache_tile_pages,
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
+        layer=layer,
     )
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]
