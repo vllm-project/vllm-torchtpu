@@ -19,7 +19,14 @@ weight goes through VMEM in ``BLOCK_V``-row tiles, each contracted
 transposed against every row at once (bf16 x bf16 on the MXU, f32
 accumulation, rounded to the output dtype once), so the weight is read from
 HBM exactly once per call.
+
+`lm_head_logits_slots` writes the DSpark Markov kernel's layout directly
+(``kernels/collectives/markov_argmax.py``): slot-major ``[k, rp, vp]`` with
+pad columns at -inf and pad rows 0, which otherwise takes three XLA
+relayouts of the request-major logits.
 """
+
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -96,3 +103,57 @@ def lm_head_logits(x: jax.Array, w: jax.Array, bv: int, interpret=False) -> jax.
         interpret=interpret,
     )(x, w)
 
+
+def _slots_kernel(x_ref, w_ref, o_ref, acc_ref, *, k: int, rows: int, vs: int):
+    bv = w_ref.shape[0]
+    acc_ref[...] = _dot(x_ref[...], w_ref[...])
+    col = pl.program_id(0) * bv + jax.lax.broadcasted_iota(jnp.int32, (rows, bv), 1)
+    rp = o_ref.shape[1]
+    for s in range(k):
+        # x rows are slot-major: request r's slot s is row s * rows + r.
+        v = acc_ref[pl.ds(s * rows, rows), :]
+        o_ref[s, :rows, :] = jnp.where(col < vs, v, -jnp.inf).astype(o_ref.dtype)
+        if rp > rows:
+            o_ref[s, rows:, :] = jnp.zeros((rp - rows, bv), o_ref.dtype)
+
+
+def lm_head_logits_slots(
+    x: jax.Array,
+    w: jax.Array,
+    k: int,
+    rp: int,
+    vp: int,
+    bv: int,
+    interpret=False,
+) -> jax.Array:
+    """Logits of the request-major rows ``x [rows * k, hidden]`` against
+    ``w [vs, hidden]`` as ``[k, rp, vp]``: ``out[s, r] = x[r * k + s] @ w.T``,
+    columns ``>= vs`` -inf, rows ``>= rows`` 0."""
+    m, hidden = x.shape
+    vs = w.shape[0]
+    rows = m // k
+    assert rows * k == m and rp >= rows and vp >= vs, (m, k, rp, vs, vp)
+    # Slot-major rows, so each slot's rows are one contiguous block.
+    x = x.reshape(rows, k, hidden).transpose(1, 0, 2).reshape(m, hidden)
+    bv = min(bv, vp)
+    assert vp % bv == 0, (vp, bv)
+    last_w = pl.cdiv(vs, bv) - 1
+    return pl.pallas_call(
+        functools.partial(_slots_kernel, k=k, rows=rows, vs=vs),
+        grid=(vp // bv,),
+        in_specs=[
+            pl.BlockSpec((m, hidden), lambda j: (0, 0)),
+            # A tile wholly past the weight's rows (vp - vs >= bv) re-reads
+            # the last one: its columns are all pad, written as -inf.
+            pl.BlockSpec((bv, hidden), lambda j: (jnp.minimum(j, last_w), 0)),
+        ],
+        out_specs=pl.BlockSpec((k, rp, bv), lambda j: (0, 0, j)),
+        out_shape=jax.ShapeDtypeStruct((k, rp, vp), x.dtype),
+        scratch_shapes=[pltpu.VMEM((m, bv), jnp.float32)],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_vmem_bytes(m, hidden, bv, k * rp) + VMEM_HEADROOM,
+        ),
+        name="lm_head_stream_slots",
+        interpret=interpret,
+    )(x, w)

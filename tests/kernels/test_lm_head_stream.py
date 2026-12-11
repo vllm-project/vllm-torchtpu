@@ -13,7 +13,7 @@
 # limitations under the License.
 """The streaming bf16 LM head (TPU_LM_HEAD_STREAM) in interpret
 mode: logits against an f32 reference rounded once, a vocab that is not a
-whole number of weight tiles, and the tile choice."""
+whole number of weight tiles, and the slot-major Markov layout."""
 
 import numpy as np
 import pytest
@@ -54,6 +54,27 @@ def test_logits_match_reference(rows, vocab, block):
     # One bf16 rounding of an f32 sum in either order: at most an ulp apart.
     np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
     assert np.mean(got == ref) > 0.99
+
+
+@pytest.mark.parametrize("rows,rp", [(2, 16), (5, 16), (18, 32)])
+def test_slots_layout(rows, rp):
+    k, vs = 7, 4000
+    vp = 7168  # markov_argmax.padded_vocab(4000); 4 tiles of 1792
+    x, w = _inputs(rows * k, vs, seed=rows)
+    out = kernel.lm_head_logits_slots(
+        x, w, k, rp, vp, bv=1792, interpret=pltpu.InterpretParams()
+    )
+    assert out.shape == (k, rp, vp) and out.dtype == jnp.bfloat16
+    got = np.asarray(out, np.float32)
+    flat = np.asarray(
+        kernel.lm_head_logits(x, w, bv=1792, interpret=pltpu.InterpretParams()),
+        np.float32,
+    )
+    # out[s, r] is request r's slot s = row r * k + s, bit for bit.
+    want = flat.reshape(rows, k, vs).transpose(1, 0, 2)
+    np.testing.assert_array_equal(got[:, :rows, :vs], want)
+    assert np.all(got[:, :rows, vs:] == -np.inf)
+    assert np.all(got[:, rows:, :] == 0)
 
 
 def test_block_fits_budget():

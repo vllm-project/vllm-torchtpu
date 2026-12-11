@@ -59,7 +59,7 @@ from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import pallas_all_reduce
-from vllm_torchtpu.layers.adapter import cp_draft_attention
+from vllm_torchtpu.layers.adapter import cp_draft_attention, lm_head_stream
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import norm_hoist
@@ -591,6 +591,26 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         and each row's anchor id, equal to k steps of markov_argmax_shard."""
         assert self._fused_markov is not None
         return self._fused_markov.draft(logits_3d, prev)
+
+    def markov_draft_fused_hidden(
+        self, hidden_rows: torch.Tensor, prev: torch.Tensor
+    ) -> torch.Tensor | None:
+        """`markov_draft_fused` of ``compute_draft_logits_shard(hidden_rows)``
+        (request-major ``[rows * k, hidden]``) with the LM head fused into the
+        Markov op, or None when the head is not on the streaming kernel for
+        this many rows (TPU_LM_HEAD_STREAM)."""
+        head, fused = self.lm_head, self._fused_markov
+        method = head.quant_method
+        if (
+            fused is None
+            or fused.head_op is None
+            or not isinstance(method, lm_head_stream.StreamLMHeadMethod)
+            or head.bias is not None
+            or method.block(hidden_rows.shape[0], hidden_rows, head.weight) is None
+            or fused.head_block(hidden_rows) is None
+        ):
+            return None
+        return self._fused_markov.draft_from_hidden(hidden_rows, head.weight, prev)
 
     def compute_draft_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_draft_logits`` (pad columns

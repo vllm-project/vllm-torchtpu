@@ -346,9 +346,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
     # Adapter modules that build or select Pallas ops: the DSpark draft
-    # attention kernel and the streaming LM head.
+    # attention kernel, the streaming LM head and the fused Markov op.
     "vllm_torchtpu/layers/adapter/cp_draft_attention.py",
     "vllm_torchtpu/layers/adapter/lm_head_stream.py",
+    "vllm_torchtpu/spec_decode/markov_kernel_op.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they
     # export is chosen from their source, so an edit here has to invalidate

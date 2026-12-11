@@ -34,6 +34,7 @@ from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
+from vllm_torchtpu.kernels import lm_head_stream
 from vllm_torchtpu.kernels.collectives import markov_argmax as kernel
 from vllm_torchtpu.logger import init_logger
 
@@ -53,6 +54,36 @@ class FusedMarkov:
     w1: torch.Tensor  # [vocab, r]
     w2p: torch.Tensor  # [padded_vocab(vs), r] bf16
     vs: int
+    k: int
+    # The LM head fused in front of the chain (lanes only), or None, and the
+    # VMEM budget its weight tiles are sized against.
+    head_op: object = None
+    head_vmem_budget: int = 0
+
+    def head_block(self, hidden: torch.Tensor) -> int | None:
+        """The fused LM head's weight tile for ``hidden [rows * k, h]``
+        (`_make_head_op`), or None when none fits VMEM."""
+        m, h = hidden.shape
+        out_rows = kernel.padded_rows(m // self.k) * self.k
+        return lm_head_stream.block_v(m, h, self.head_vmem_budget, out_rows)
+
+    def draft_from_hidden(
+        self, hidden: torch.Tensor, head_weight: torch.Tensor, prev0: torch.Tensor
+    ) -> torch.Tensor:
+        """`draft` of the logits ``hidden [rows * k, hidden] @ head_weight.T``
+        (request-major rows, this rank's ``[vs, hidden]`` LM head shard),
+        computed by the streaming LM head straight into the kernel's layout."""
+        assert self.head_op is not None
+        ids = self.head_op(
+            hidden.contiguous(),
+            head_weight,
+            prev0.to(torch.int32),
+            self.w1,
+            self.w2p,
+            self.rank,
+            self.start,
+        )
+        return ids.to(torch.int64)
 
     def draft(self, logits: torch.Tensor, prev0: torch.Tensor) -> torch.Tensor:
         """``[rows, k]`` int64 greedy drafts from this rank's ``[rows, k, vs]``
@@ -112,6 +143,62 @@ def _make_op(mesh, vs: int, lanes: bool = False):
     return op
 
 
+def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
+    """`_make_op` (lanes) with the draft LM head in front of the chain:
+    `lm_head_stream.lm_head_logits_slots` writes the slot-major, -inf padded
+    logits the kernel reads, in place of the request-major logits and their
+    transpose and pads."""
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    specs = (P(axis),) * 7
+
+    def body(hidden, head_w, prev0, w1, w2p, rank, start):
+        rows = prev0.shape[0]
+        rp = kernel.padded_rows(rows)
+        bv = lm_head_stream.block_v(*hidden.shape, vmem_budget, k * rp)
+        assert bv is not None, "callers check FusedMarkov.head_block"
+        logits = lm_head_stream.lm_head_logits_slots(
+            hidden, head_w, k, rp, w2p.shape[0], bv
+        )
+        return kernel.markov_argmax_slots(
+            logits, prev0, w1, w2p, rank, start, n, vs, lanes=True
+        )
+
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(
+        hidden: jax.Array,
+        head_w: jax.Array,
+        prev0: jax.Array,
+        w1: jax.Array,
+        w2p: jax.Array,
+        rank: jax.Array,
+        start: jax.Array,
+    ) -> jax.Array:
+        args = (hidden, head_w, prev0, w1, w2p, rank, start)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::dspark_markov_argmax_head",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(
+        lambda hidden, head_w, prev0, w1, w2p, rank, start: prev0.new_empty(
+            (prev0.shape[0], k), dtype=torch.int32
+        )
+    )
+    return op
+
+
 def _bf16(x: np.ndarray) -> np.ndarray:
     return torch.from_numpy(x).to(torch.bfloat16).float().numpy()
 
@@ -139,6 +226,26 @@ def selftest_inputs(n: int, vs: int, vocab: int, rank_dim: int, k: int):
         prev = scores.argmax(-1)  # first max = lowest id
         expected.append(prev)
     return logits, w1, w2, prev0, np.stack(expected, 1)
+
+
+def _head_selftest(test: FusedMarkov, logits: np.ndarray, prev0, expected) -> bool:
+    """Whether `test.draft_from_hidden` gives ``expected`` for this rank's
+    self-test ``logits [rows, k, vs]``: one-hot hidden rows against a head
+    whose columns are those logits make the same logits, exactly."""
+    rows, k, vs = logits.shape
+    m = rows * k
+    hidden = -(-m // 128) * 128
+    x = np.zeros((m, hidden), np.float32)
+    x[np.arange(m), np.arange(m)] = 1.0
+    head = np.zeros((vs, hidden), np.float32)
+    head[:, :m] = logits.reshape(m, vs).T  # request-major rows, as served
+    device = test.w2p.device
+    got = test.draft_from_hidden(
+        torch.from_numpy(x).to(torch.bfloat16).to(device),
+        torch.from_numpy(head).to(torch.bfloat16).to(device),
+        torch.from_numpy(prev0).to(device),
+    )
+    return bool(np.array_equal(got.cpu().numpy(), expected))
 
 
 def _gather(obj) -> list:
@@ -217,20 +324,38 @@ def arm(
         torch.from_numpy(tw1).to(torch.bfloat16).to(w1_dtype).to(device),
         t_w2.to(device),
         vs,
+        k,
     )
     got = test.draft(
         torch.from_numpy(lg[tp_rank]).to(torch.bfloat16).to(device),
         torch.from_numpy(p0).to(device),
     ).cpu().numpy()
     ok = bool(np.array_equal(got, expected))
+    # The fused LM head writes -inf pad columns, the lanes kernel's layout.
+    budget = lm_head_stream.vmem_budget()
+    stream = lanes and envs.TPU_LM_HEAD_STREAM
+    head_op = _make_head_op(mesh, vs, k, budget) if stream else None
+    head_ok = head_op is not None and _head_selftest(
+        dataclasses.replace(test, head_op=head_op, head_vmem_budget=budget),
+        lg[tp_rank],
+        p0,
+        expected,
+    )
     del test
-    results = _gather(ok)
-    if not all(results):
+    results = _gather((ok, head_ok))
+    if not all(r[0] for r in results):
         logger.warning(
             "TPU_DSPARK_MARKOV_KERNEL=1 not armed: self-test failed on ranks %s",
-            [i for i, r in enumerate(results) if not r],
+            [i for i, r in enumerate(results) if not r[0]],
         )
         return None
+    if head_op is not None and not all(r[1] for r in results):
+        logger.warning(
+            "TPU_DSPARK_MARKOV_KERNEL=1: the draft LM head stays outside the "
+            "Markov op: its self-test failed on ranks %s",
+            [i for i, r in enumerate(results) if not r[1]],
+        )
+        head_op = None
 
     w2p = torch.zeros((vp, rank_dim), dtype=torch.bfloat16, device=device)
     w2p[: min(vs, w2_shard.shape[0])] = w2_shard[:vs].to(torch.bfloat16)
@@ -241,6 +366,9 @@ def arm(
         w1.detach().to(w1_dtype).contiguous(),
         w2p,
         vs,
+        k,
+        head_op,
+        budget,
     )
     logger.info(
         "TPU_DSPARK_MARKOV_KERNEL=1: fused DSpark Markov kernel armed over %d "

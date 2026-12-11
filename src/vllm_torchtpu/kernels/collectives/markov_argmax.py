@@ -391,11 +391,9 @@ def markov_argmax(
       start  [1] int32           global id of this rank's first vocab column
     """
     rows, k, width = logits.shape
-    assert rows <= MAX_ROWS, (rows, MAX_ROWS)
     assert width == vs, (width, vs)
-    vp, rank_dim = w2p.shape
+    vp = w2p.shape[0]
     assert vp == padded_vocab(vs), (vp, vs)
-    vocab = w1.shape[0]
     rp = padded_rows(rows)
     lg = jnp.transpose(logits, (1, 0, 2))
     if lanes:
@@ -404,6 +402,34 @@ def markov_argmax(
         lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, 0)))
     else:
         lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, vp - vs)))
+    return markov_argmax_slots(
+        lg, prev0, w1, w2p, rank, start, n, vs, interpret, ablate, lanes
+    )
+
+
+def markov_argmax_slots(
+    logits: jax.Array,
+    prev0: jax.Array,
+    w1: jax.Array,
+    w2p: jax.Array,
+    rank: jax.Array,
+    start: jax.Array,
+    n: int,
+    vs: int,
+    interpret=None,
+    ablate: frozenset = frozenset(),
+    lanes: bool = False,
+) -> jax.Array:
+    """`markov_argmax` on logits already in the kernel's layout: slot-major
+    ``[k, padded_rows(rows), padded_vocab(vs)]``, pad columns -inf with
+    ``lanes`` (0 without), rows taken from ``prev0 [rows]``."""
+    k, rp, vp = logits.shape
+    rows = prev0.shape[0]
+    assert rows <= MAX_ROWS, (rows, MAX_ROWS)
+    assert rp == padded_rows(rows), (rp, rows)
+    assert vp == w2p.shape[0] == padded_vocab(vs), (vp, w2p.shape, vs)
+    rank_dim = w2p.shape[1]
+    vocab = w1.shape[0]
     p0 = jnp.pad(prev0.astype(jnp.int32), (0, rp - rows))
     out = _call(
         n, k, rp, vp, vs, rank_dim, vocab, jnp.dtype(w1.dtype), rows, interpret, ablate,
@@ -412,7 +438,7 @@ def markov_argmax(
         rank.reshape(1).astype(jnp.int32),
         start.reshape(1).astype(jnp.int32),
         p0,
-        lg,
+        logits,
         w1,
         w2p,
     )

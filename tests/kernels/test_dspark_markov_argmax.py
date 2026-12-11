@@ -162,3 +162,68 @@ def test_arm_selftest_expectation_matches_kernel():
     out = _run(lg, w1, w2, p0, vs)
     np.testing.assert_array_equal(out[0], expected)
     np.testing.assert_array_equal(expected, _reference(lg, w1, w2, p0, vs))
+
+
+def test_markov_argmax_slots_from_lm_head():
+    """The draft LM head written straight into the kernel's layout
+    (`lm_head_stream.lm_head_logits_slots`) gives the ids of the request-major
+    logits through `markov_argmax`. Integer-valued hidden rows and head keep
+    every logit exact."""
+    from vllm_torchtpu.kernels import lm_head_stream
+
+    vs, rows, hidden = 4000, 5, 128
+    vp = mk.padded_vocab(vs)
+    rng = np.random.default_rng(3)
+    _, w1, w2, p0 = _inputs(rows, vs, seed=3, tie_heavy=False)
+    x = (rng.integers(-2, 3, size=(rows * K, hidden)) / 2).astype(np.float32)
+    head = (rng.integers(-2, 3, size=(N * vs, hidden)) / 4).astype(np.float32)
+    # [N, rows, K, vs]: each rank's vocab shard of the request-major logits.
+    lg = np.einsum("mh,vh->mv", x, head).reshape(rows, K, N, vs).transpose(2, 0, 1, 3)
+    want = _run(lg, w1, w2, p0, vs, lanes=True)[0]
+
+    interp = pltpu.InterpretParams()
+    head_bf16 = jnp.asarray(head, jnp.bfloat16).reshape(N, vs, hidden)
+    w2p = jnp.pad(
+        jnp.asarray(w2, jnp.bfloat16).reshape(N, vs, RD), ((0, 0), (0, vp - vs), (0, 0))
+    )
+    got = []
+    for r in range(N):
+        slots = lm_head_stream.lm_head_logits_slots(
+            jnp.asarray(x, jnp.bfloat16), head_bf16[r], K, mk.padded_rows(rows), vp,
+            bv=1792, interpret=interp,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(slots[:, :rows, :vs], np.float32), lg[r].transpose(1, 0, 2)
+        )
+        got.append(slots)
+    devs = jax.devices()
+    mesh = Mesh(np.array(devs[:N]), ("x",))
+
+    def body(slots, p0, w1, w2p, rank, start):
+        return mk.markov_argmax_slots(
+            slots[0], p0[0], w1, w2p[0], rank[0], start[0], N, vs,
+            interpret=interp, lanes=True,
+        )[None]
+
+    f = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh,
+            in_specs=(P("x"), P("x"), P(), P("x"), P("x"), P("x")),
+            out_specs=P("x"), check_vma=False,
+        )
+    )
+
+    def put(a, s):
+        return jax.device_put(a, NamedSharding(mesh, s))
+
+    out = f(
+        put(jnp.stack(got), P("x")),
+        put(jnp.tile(jnp.asarray(p0, jnp.int32)[None], (N, 1)), P("x")),
+        put(jnp.asarray(w1, jnp.bfloat16), P()),
+        put(w2p, P("x")),
+        put(jnp.arange(N, dtype=jnp.int32).reshape(N, 1), P("x")),
+        put(jnp.asarray(np.arange(N) * vs, jnp.int32).reshape(N, 1), P("x")),
+    )
+    out = np.asarray(out)
+    assert (out == out[0:1]).all(), "ranks disagree"
+    np.testing.assert_array_equal(out[0], want)
