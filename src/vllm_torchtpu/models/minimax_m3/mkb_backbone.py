@@ -594,13 +594,13 @@ def layer_arg_names(c: SiteCfg) -> tuple:
 def layer_body(c: SiteCfg):
     """The per-rank JAX body of one layer op: layer_arg_names(c) operands -> (next qkv, residual) (Tier A:
     (o_proj partial, residual))."""
+    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import (
         attn_stage,
         ep_layer,
         indexer_loop,
     )
     from vllm_torchtpu.kernels.experimental.mkb import layer as ly
-    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
     from vllm_torchtpu.models.minimax_m3.kernels import (
         msa_dcp_fused,
