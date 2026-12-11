@@ -69,6 +69,8 @@ _FREE_READS_PER_COPY = 2
 _MESH = pl.DeviceIdType.MESH
 # VMEM one call may plan: the weight prefix is sized to fill it.
 _MAX_VMEM_BYTES = 48 * 1024 * 1024
+# Mosaic's runtime semaphore and bounds checks; tests turn them on.
+_CHECKS = False
 
 
 def _vmem_headroom(m: int, h: int) -> int:
@@ -879,7 +881,13 @@ def _build(
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=vmem, collective_id=sar.COLLECTIVE_ID
+            vmem_limit_bytes=vmem,
+            collective_id=sar.COLLECTIVE_ID,
+            # Every semaphore is balanced by construction (the tests run the
+            # kernel with the checks on); the exit checks and per-ref bounds
+            # checks cost ~2 us per call at 16 rows.
+            disable_semaphore_checks=not _CHECKS,
+            disable_bounds_checks=not _CHECKS,
         ),
         name=f"{front}all_reduce_fp8_stream_{kind}-m_{m}-h_{h}-n_{n}",
     )

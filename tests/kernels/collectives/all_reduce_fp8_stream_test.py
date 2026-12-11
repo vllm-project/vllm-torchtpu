@@ -31,6 +31,16 @@ P = jax.sharding.PartitionSpec
 EPS = 1e-5
 
 
+@pytest.fixture(autouse=True)
+def _runtime_checks(monkeypatch):
+    # The served kernel skips Mosaic's semaphore and bounds checks: run every
+    # test with them, so an unbalanced semaphore halts instead of passing.
+    monkeypatch.setattr(arf, "_CHECKS", True)
+    arf._build.cache_clear()
+    yield
+    arf._build.cache_clear()
+
+
 def _needs_tpus():
     # Called inside tests: touching the backend during collection claims the
     # TPU (tests/conftest.py).
