@@ -63,6 +63,16 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Worker: keep env reads after warmup (envs_freeze.freeze_reads, called
+    # last in TPUWorker.compile_or_warm_up_model).
+    # Off by default: a test or tool that changes os.environ after warmup would no
+    # longer see the change in the worker. TODO(DRZDONG): default once the Qwen3.8
+    # same-rig A/B shows the step-time gain and no shared path reads a changed env
+    # after warmup; then the field is removed.
+    # Graph-neutral: it runs after warmup and keeps the values the env reads
+    # already return, so no traced program changes.
+    envs_freeze: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
