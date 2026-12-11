@@ -326,7 +326,7 @@ def operands(t, cfg, g: Geom, layer=0):
     sfx = f"_{layer:02d}"
     return [
         C.Operand("xa", (t, h), BF16, True, C.normal(0.3)),
-        C.Operand("residual", (t, h), BF16, False, C.normal(1.0)),  # identical on every TP rank
+        C.Operand("residual", (t, h), BF16, True, C.normal(1.0)),  # sharded: the chain carries outputs as P("x")
         C.Operand("norm_w" + sfx, (h,), F32, False, C.normal(0.1, 1.0)),
         C.Operand("gate_w" + sfx, (g.e, h), F32, False, C.normal(0.05), weight=True),
         C.Operand("bias" + sfx, (g.e,), F32, False, C.normal(0.01)),
