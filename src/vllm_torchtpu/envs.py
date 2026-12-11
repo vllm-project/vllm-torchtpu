@@ -271,6 +271,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_DSPARK_CTX_WAIT_MIN_TOKENS: int = 0
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
@@ -2216,6 +2217,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replacing it (same executables per draft bucket). Same drafts.
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
+    ),
+    # DSpark/DFlash propose after a target chunk of at least this many tokens
+    # (a prefill chunk): wait for the target forward to finish before the
+    # draft's context-KV / draft programs are dispatched. A long prefill holds
+    # the device's free HBM until it ends, so draft output buffers allocated
+    # while it runs make the runtime evict loaded programs (LRU under HBM
+    # backpressure) and reload the prefill / decode executables next step
+    # (~15-36 ms each at c16, GMU 0.91). The host already blocks on those
+    # allocations; the wait only moves the block ahead of them. 0 = off.
+    "TPU_DSPARK_CTX_WAIT_MIN_TOKENS": lambda: int(
+        os.getenv("TPU_DSPARK_CTX_WAIT_MIN_TOKENS", "0")
     ),
     # Async DSpark/DFlash decode step with one verify chunk: the verify head,
     # the bonus/target row gather, the keyed verify, the draft context-KV
