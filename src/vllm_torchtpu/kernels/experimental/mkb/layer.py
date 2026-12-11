@@ -195,7 +195,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     tw = int(write_parts[0]["inputs"][0].shape[0])  # write rows (16-padded for T8 / T24, see write_rows)
     assert tw == write_rows(t), (tw, t)
     assert len(write_parts) == nl and len(fused_parts) == nl, (len(write_parts), len(fused_parts), nl)
-    pre = g.ka_prestage if (moe is None and not attn) else ""
+    pre = g.ka_prestage if (moe is None and not attn and qkvn) else ""  # prestage needs the qkvn wq slot
     assert pre in ("", "entry", "idx"), pre
     ka_scratch = ka_parts.scratch if ka_parts is not None else ()
     pre_specs, pre_bytes = [], 0

@@ -246,6 +246,8 @@ mkb_chain_pc_stk_war1 = functools.partial(mkb_chain_pc, stack=_STK, wdma_at="ar1
 mkb_chain_pc_stk_pre = functools.partial(mkb_chain_pc, stack=_STK, prestage="entry")
 mkb_chain_pc_stk_preidx = functools.partial(mkb_chain_pc, stack=_STK, prestage="idx")
 mkb_chain_pc_stk_nl2_pre = functools.partial(mkb_chain_pc, stack=_STK, nl=2, prestage="entry")
+# 4 layers per call: the 4 scale rows of a call are one cycle (row0 0, 2, 4, 6), so one compiled kernel for L = 28
+mkb_chain_pc_stk_nl4 = functools.partial(mkb_chain_pc, stack=_STK, nl=4)
 # o_proj weight / scale / table DMA start: after the indexer / at use (default: layer entry)
 mkb_chain_pc_stk_oidx = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="idx")
 mkb_chain_pc_stk_olate = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="late")
