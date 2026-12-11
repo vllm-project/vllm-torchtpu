@@ -795,6 +795,9 @@ class TPUModelRunner(GPUModelRunner):
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
+    # Installed dynamically by allocators needing worker-side block zeroing
+    # (no default value: base GPUModelRunner._zero_block_ids checks hasattr).
+    _kv_block_zeroer: Any
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
