@@ -56,6 +56,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _wait_device() -> None:
+    """Block the host until the work queued on the current device stream is done."""
+    ev = torch.tpu.Event()
+    ev.record()
+    ev.synchronize()
+
 # Draft buckets of TPU_DRAFT_BUCKET_STEP start above this many tokens.
 _FINE_DRAFT_BUCKETS_FROM = 64
 
@@ -776,6 +783,20 @@ class DFlashProposer:
                 )
         self._update_context_kv(chunks)
 
+    def _wait_target_before_context_kv(self, chunks: list[DraftChunkInputs]) -> bool:
+        """TPU_DSPARK_CTX_WAIT_MIN_TOKENS: after a target chunk of at least that
+        many tokens, wait for the target forward before any draft program is
+        dispatched, so the draft's output buffers are allocated once the
+        prefill has released its HBM instead of evicting loaded programs while
+        it runs. Returns whether it waited."""
+        min_tokens = int(envs.TPU_DSPARK_CTX_WAIT_MIN_TOKENS)
+        if min_tokens <= 0 or not chunks:
+            return False
+        if max(int(c.position_ids.shape[-1]) for c in chunks) < min_tokens:
+            return False
+        _wait_device()
+        return True
+
     @torch.no_grad()
     def propose(
         self,
@@ -817,6 +838,7 @@ class DFlashProposer:
         # ALL KV updates before ALL draft forwards, so the padding must
         # follow the same phase structure (never interleave per chunk).
         # 1. Hoist all KV cache updates across chunks to the top of propose
+        self._wait_target_before_context_kv(chunks)
         extra_chunks = self._update_context_kv(chunks)
 
         # 2. Process each chunk

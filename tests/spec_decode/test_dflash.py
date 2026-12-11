@@ -1129,3 +1129,70 @@ def test_compiled_input_builders_compile_no_program_per_request_count(device, bu
     assert programs() == before, (
         f"{builder} builder compiled a program per request count"
     )
+
+
+def _ctx_wait_proposer(device, num_tokens):
+    proposer = _make_proposer(draft_tp=1)
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer._draft_attn_layer_names = {"dummy_layer"}
+    proposer.runner = SimpleNamespace(
+        device=device,
+        input_batch=SimpleNamespace(num_reqs=2),
+        _attn_metadata_builder_ctx=None,
+        max_num_blocks_per_req=2,
+        _attn_layer_names={"dummy_layer"},
+        build_attention_metadata_for_layers=mock.MagicMock(return_value={}),
+        mesh=None,
+        _is_async_drafter=True,
+        _dp_lockstep_enabled=lambda: False,
+        _dp_num_tokens_across_dp=lambda num_tokens: None,
+        _dp_step_num_chunks=0,
+    )
+    chunk = _make_chunk(
+        num_reqs=2,
+        start_index=0,
+        device=device,
+        query_start_loc_np=np.array([0, num_tokens // 2, num_tokens]),
+        position_ids=torch.zeros(num_tokens),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer._prepare_dflash_inputs = mock.MagicMock(
+        return_value=(
+            torch.zeros(8, dtype=torch.int32, device=device),
+            torch.zeros(8, dtype=torch.int32, device=device),
+            torch.zeros(2, dtype=torch.int32, device=device),
+        )
+    )
+    proposer._dflash_forward_and_sample = mock.MagicMock(
+        return_value=(torch.zeros((2, 3), dtype=torch.int64, device=device),
+                      torch.zeros(8, 32, device=device))
+    )
+    return proposer
+
+
+@pytest.mark.parametrize(
+    "min_tokens,num_tokens,waits",
+    [("1024", 4096, True), ("1024", 1024, True), ("1024", 64, False), ("0", 4096, False)],
+)
+def test_ctx_wait_before_context_kv(monkeypatch, min_tokens, num_tokens, waits):
+    """TPU_DSPARK_CTX_WAIT_MIN_TOKENS: a target chunk of >= N tokens (a prefill chunk)
+    waits for the device once, BEFORE the draft context-KV update is dispatched;
+    decode-size chunks and the default (0) never wait (negative controls)."""
+    from vllm_torchtpu.spec_decode import dflash as dflash_mod
+
+    device = torch.device("cpu")
+    monkeypatch.setenv("TPU_DSPARK_CTX_WAIT_MIN_TOKENS", min_tokens)
+    order = []
+    monkeypatch.setattr(dflash_mod, "_wait_device", lambda: order.append("wait"))
+    proposer = _ctx_wait_proposer(device, num_tokens)
+    proposer._update_draft_kv_cache_from_target = mock.MagicMock(
+        side_effect=lambda chunk: order.append("ctx_kv")
+    )
+    proposer.propose(
+        sampled_token_ids=[[10], [20]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=np.array([0, 0]),
+        scheduler_output=None,
+        next_tokens_per_chunk=[torch.zeros((2, 4), dtype=torch.int32, device=device)],
+    )
+    assert order == (["wait", "ctx_kv"] if waits else ["ctx_kv"])
