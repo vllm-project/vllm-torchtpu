@@ -68,6 +68,7 @@ def _barrier_semaphore():
     return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
 
 
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -1091,6 +1092,26 @@ def _final_waits(
             _wait(part_lse.at[:, pl.ds(t0, t1 - t0)], send_sem.at[lse_sem])
 
 
+def _check_stacked(kv_stack, scale_stack, row0, layer, share, kv_heads):
+    """`layer=` checks: the stacks' ranks, and for a static `layer` that the
+    static scale row0 is that layer's (``2 * kv_heads * (layer % share)``).
+    Returns the scale share."""
+    if share is None:
+        share = msa_fp4.layers_per_scale_page(kv_heads)
+    if kv_stack.ndim != 5 or (scale_stack is not None and scale_stack.ndim != 4):
+        raise ValueError(
+            f"layer=: kv [L, pages, rows, 4, W] / scales [L / share, pages, R, S] stacks, got "
+            f"{kv_stack.shape} / {None if scale_stack is None else scale_stack.shape}"
+        )
+    stacked_ops.check_dtype(jnp.float32, scale_stack)
+    if isinstance(layer, int) and scale_stack is not None:
+        if row0 != 2 * kv_heads * (layer % share):
+            raise ValueError(f"layer {layer}: scale row0 {row0}, want {2 * kv_heads * (layer % share)}")
+        if layer // share >= scale_stack.shape[0] or layer >= kv_stack.shape[0]:
+            raise ValueError(f"layer {layer} past the stacks {kv_stack.shape[0]} / {scale_stack.shape[0]}")
+    return share
+
+
 @dataclasses.dataclass(frozen=True)
 class FusedParts:
     """fused_attend_and_merge(parts=True): the body, its operands (the first num_sp are the scalar-prefetch ones)
@@ -1124,8 +1145,19 @@ def fused_attend_and_merge(
     selection: str = "candidates",
     from_scores: dict | None = None,
     parts: bool = False,
+    layer: jax.Array | int | None = None,
+    scale_share: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """`from_scores` (``init_blocks``, ``local_blocks``, ``depth``; with
+    """`layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
+    at row `layer` in place, and `scale_cache` (or its `SharedScales` view,
+    static row0 as for that layer alone) an ``[L / scale_share, ...]`` stack
+    read at row ``layer // scale_share`` (`scale_share` default
+    `msa_fp4.layers_per_scale_page` of one KV head: 4); one compiled call
+    for every layer, `layer` may be traced. With `parts`, the returned kern
+    takes the layer index as its last scalar operand (``num_sp`` counts it)
+    and indexes the stacks itself.
+
+    `from_scores` (``init_blocks``, ``local_blocks``, ``depth``; with
     OPT "pk"): `candidates` is this rank's block scores ``[T, 1, P]``; the
     call runs `msa_dcp.decode_candidates_packed`'s kernel itself, between
     its barrier signal and wait, in place of the separate candidates call
@@ -1151,6 +1183,10 @@ def fused_attend_and_merge(
             f"{num_tokens} rows: need a multiple of {_BLOCK_Q} up to {MAX_TOKENS}"
         )
     scale_cache, scale_row0 = msa_fp4.split_scales(scale_cache)
+    kv_stack, scale_stack = kv_cache, scale_cache
+    if layer is not None:  # shapes below are a layer's
+        scale_share = _check_stacked(kv_cache, scale_cache, scale_row0, layer, scale_share, 1)
+        kv_cache, scale_cache = (stacked_ops.layer_view(c) for c in (kv_stack, scale_stack))
     msa_attention.check_cache(kv_cache, scale_cache)
     msa_attention_lse._check_rows(kv_cache, head_dim, 0)
     rank = msa_dcp.rank_array(rank)
@@ -1305,7 +1341,7 @@ def fused_attend_and_merge(
         )
         pk_scratch = []
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=num_sp,
+        num_scalar_prefetch=num_sp + (layer is not None),
         grid=(1,),
         in_specs=in_specs,
         out_specs=(vmem, vmem) if selection == "return" else vmem,
@@ -1403,8 +1439,8 @@ def fused_attend_and_merge(
                 else ()
             ),
             *((table,) if stream_rows else ()),
-            kv_cache,
-            *((scale_cache,) if fp4 else ()),
+            kv_stack,
+            *((scale_stack,) if fp4 else ()),
         )
         if packed
         else (
@@ -1418,10 +1454,17 @@ def fused_attend_and_merge(
             local_limit[:, None],
             base[:, None],
             *((table,) if stream_rows else ()),
-            kv_cache,
-            *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
+            kv_stack,
+            *((scale_stack, hadamard.astype(q.dtype)) if fp4 else ()),
         )
     )
+    if layer is not None:
+        # The layer index is the last scalar operand; the body sees kv / scale stacks at their rows.
+        kv_at = len(operands) - num_sp - (1 + fp4 * (1 if packed else 2))
+        stacked_at = (kv_at, kv_at + 1) if fp4 else (kv_at,)
+        kern = stacked_ops.layer_kernel(kern, num_sp, stacked_at, {kv_at + 1: scale_share})
+        operands = (*operands[:num_sp], stacked_ops.layer_index(layer), *operands[num_sp:])
+        num_sp += 1
     if parts:
         return FusedParts(kern=kern, num_sp=num_sp, operands=operands, in_specs=tuple(in_specs),
                           out_shape=out_shape, scratch=tuple(grid_spec.scratch_shapes),

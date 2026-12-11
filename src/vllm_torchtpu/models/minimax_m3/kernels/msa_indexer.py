@@ -38,6 +38,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
@@ -1398,6 +1399,7 @@ def _class_scores(
     fp8_q=False,
     loop=False,
     plan_only=False,
+    layer=None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -1406,8 +1408,15 @@ def _class_scores(
     `block_q`): classes sharing it share one padded copy. `loop`: score the
     table-runs decode tiles with the gridless body (`mkb.indexer_loop`, the
     same bits; tests and the megakernel). `plan_only`: return the
-    layer-invariant plan (`IndexerPlan`) without scoring (`mkb.prologue`)."""
+    layer-invariant plan (`IndexerPlan`) without scoring (`mkb.prologue`).
+    `layer` (`kernels.stacked`, kernel v3): `index_cache` is an ``[L, ...]``
+    stack read at row `layer` in place (may be traced)."""
     num_tokens, _, head_dim = index_q.shape
+    index_stack = index_cache
+    if layer is not None:  # shapes below are a layer's
+        if index_cache.ndim != 5:
+            raise ValueError(f"layer=: index cache stack [L, pages, rows, 4, D], got {index_cache.shape}")
+        index_cache = stacked_ops.layer_view(index_cache)
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
     fp4 = scale_row is not None
@@ -1613,23 +1622,30 @@ def _class_scores(
                 pltpu.SMEM(table.shape, table.dtype),
                 pltpu.SemaphoreType.DMA((2,)),
             ]
-            operands = (work, tile_info, seq_pages, q_rows, index_cache, table)
+            operands = (work, tile_info, seq_pages, q_rows, index_stack, table)
             if loop:
                 from vllm_torchtpu.kernels.experimental.mkb import indexer_loop
 
                 nwork = jnp.maximum(group_ends[-1:], 1).astype(jnp.int32)
                 scores_t = indexer_loop.block_scores_loop_call(
-                    work, tile_info, seq_pages, nwork, q_rows, index_cache, table,
+                    work, tile_info, seq_pages, nwork, q_rows, index_stack, table,
                     max_tiles=max_tiles, pages_per_seq=pages_per_seq, block_q=block_q,
                     pages_per_step=pages_per_step, slots=dopt.slots,
-                    interpret=interpret, **v3_options,
+                    interpret=interpret, layer=layer, **v3_options,
                 )
         elif loop:
             raise NotImplementedError("loop: table-runs decode tiles only")
         else:
             kernel_fn = functools.partial(_kernel_v3, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
-            operands = (work, tile_info, table, seq_pages, q_rows, index_cache)
+            operands = (work, tile_info, table, seq_pages, q_rows, index_stack)
+        if layer is not None and not loop:
+            # refs after the scalar prefetch: q rows, index cache (, table); the layer is the last scalar.
+            kernel_fn = stacked_ops.layer_kernel(kernel_fn, num_prefetch, (1,))
+            operands = (
+                *operands[:num_prefetch], stacked_ops.layer_index(layer), *operands[num_prefetch:]
+            )
+            num_prefetch += 1
         scores_t = scores_t if loop else pl.pallas_call(
             kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1645,6 +1661,8 @@ def _class_scores(
             name="minimax_m3_msa_block_scores",
         )(*operands)
     else:
+        if layer is not None:
+            raise NotImplementedError(f"layer=: kernel v3 only, got {kernel}")
         kernel_fn = _KERNELS[kernel]
         if fp4:
             kernel_fn = functools.partial(kernel_fn, scale_row=scale_row)
@@ -1753,9 +1771,13 @@ def class_plan(
     transposed_tile_q: int = _SMALL_TILE_Q_TRANSPOSED,
     interpret: bool = False,
     fp8_q: bool = False,
+    layer: jax.Array | int | None = None,
 ) -> _ClassPlan:
     """`block_scores`' tile classes, unscored (arguments as `block_scores`)."""
     num_tokens, num_heads, _ = index_q.shape
+    index_stack = index_cache
+    if layer is not None:  # checks on a layer's shape; the classes read the stack
+        index_cache = stacked_ops.layer_view(index_cache)
     if num_heads != 1:
         raise NotImplementedError(
             f"MSA indexer scores one index head per rank, got {num_heads}."
@@ -1783,7 +1805,7 @@ def class_plan(
     score = functools.partial(
         _class_scores,
         index_q,
-        index_cache,
+        index_stack,
         seq_lens,
         block_tables,
         cu_q_lens,
@@ -1793,6 +1815,7 @@ def class_plan(
         # One padded f32 copy of the queries for both classes (~32 us per
         # layer each at DCP 8, c64 twin j-0a66fa2e).
         q_pad=max(block_q, large_block_q),
+        **({} if layer is None else {"layer": layer}),
     )
     # Large requests have more than block_q tokens each.
     max_large = min(max_num_seqs, num_tokens // (block_q + 1))
@@ -1901,6 +1924,7 @@ def block_scores(
     fp8_q: bool | None = None,
     row_order: jax.Array | None = None,
     col_lookup: bool = False,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array:
     """Block-max index scores ``[T, 1, P]`` (``P`` padded to the page group).
 
@@ -1933,6 +1957,8 @@ def block_scores(
       col_lookup: on decode steps, compose ``small_col[row_order]`` by a
         one-hot `lookup` ahead of the large/small conditional instead of a
         gather inside it (TPU_MINIMAX_M3_INDEXER_COL_LOOKUP); same indices.
+      layer: `index_cache` is an ``[L, ...]`` layer stack read at row `layer`
+        in place (`kernels.stacked`; kernel v3; may be traced).
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
@@ -1954,6 +1980,7 @@ def block_scores(
         transposed_tile_q=transposed_tile_q,
         interpret=interpret,
         fp8_q=fp8_queries_enabled() if fp8_q is None else fp8_q,
+        **({} if layer is None else {"layer": layer}),
     )
     num_tokens = index_q.shape[0]
     max_num_seqs = seq_lens.shape[0]
