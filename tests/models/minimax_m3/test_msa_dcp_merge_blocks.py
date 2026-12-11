@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """`msa_dcp.merge_head_candidates` picks `merge_candidates`' selection at every
-row-block size it chooses: lane-major blocks below 128 tokens, one transposed
-block of whole 128-row tiles for 128..512 tokens, 256-row blocks above (Pallas
+row-block size it chooses: one transposed block of whole 128-row tiles up to
+512 tokens, 256-row blocks above (Pallas
 interpret mode, DCP 8 x 4 KV heads, ties and missing candidates)."""
 
 import jax.numpy as jnp
@@ -46,7 +46,7 @@ def _candidates(num_tokens, seed):
     return jnp.asarray(c)
 
 
-@pytest.mark.parametrize("num_tokens", [96, 128, 192, 300, 512, 520])
+@pytest.mark.parametrize("num_tokens", [16, 96, 128, 192, 300, 512, 520])
 def test_merge_blocks_match_reference(num_tokens):
     c = _candidates(num_tokens, num_tokens)
     got = msa_dcp.merge_head_candidates(c, TOPK, interpret=True)
@@ -56,8 +56,9 @@ def test_merge_blocks_match_reference(num_tokens):
 
 
 def test_merge_block_sizes():
-    assert [msa_dcp._merge_block_tokens(t) for t in (96, 128, 192, 300, 512, 520)] == [
-        96,
+    assert [msa_dcp._merge_block_tokens(t) for t in (16, 96, 128, 192, 300, 512, 520)] == [
+        128,
+        128,
         128,
         256,
         384,

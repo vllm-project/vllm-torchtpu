@@ -1314,15 +1314,16 @@ if _KERNEL_MERGE_MIN_CANDIDATES != 64:
         _KERNEL_MERGE_MIN_CANDIDATES,
     )
 _MERGE_BLOCK_TOKENS = 256
-# Steps of `_TRANSPOSED_ROWS` up to this many tokens merge as one row block of
-# whole transposed tiles: the call's cost follows its padded rows, so T=192
-# no longer takes the lane-major kernel (15.0 -> 5.0 us standalone) and 288..384
-# pad to 384 rows, not 512 (8.5 -> 6.5 us).
+# Steps of up to this many tokens merge as one row block of whole transposed
+# tiles: the call's cost follows its padded rows, so T=192 no longer takes the
+# lane-major kernel (15.0 -> 5.0 us standalone), 288..384 pad to 384 rows, not
+# 512 (8.5 -> 6.5 us), and steps under 128 tokens pad to one tile (T=16..96:
+# 5.0..6.9 -> 3.1..3.3 us, anvil tpu7x, identical picks).
 _MERGE_ONE_BLOCK_MAX_TOKENS = 512
 
 
 def _merge_block_tokens(num_tokens: int) -> int:
-    if _TRANSPOSED_ROWS <= num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS:
+    if num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS:
         return -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
     return min(_MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
 
