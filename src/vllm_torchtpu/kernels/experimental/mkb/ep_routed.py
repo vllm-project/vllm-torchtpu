@@ -18,6 +18,7 @@ routed(...) is called inside a parent kernel; routed_call(...) wraps it in its o
 
 import dataclasses
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -129,7 +130,11 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     x_v[pl.ds(0, rows), :] = x
     c2.wait()
     # 5. expert MLP (served body): gs, go, lhs, w1, s1, w2, s2, out, mask, *scratch.
-    skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *sscr)
+    if os.environ.get("MKB_EP_PROBE") == "no_stream":  # localization only: out = the gathered rows
+        o_v[...] = x_v[...]
+        mask_v[...] = jnp.ones(mask_v.shape, I32)
+    else:
+        skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *sscr)
     # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
     o = o_v[pl.ds(0, rows), :]
     o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
