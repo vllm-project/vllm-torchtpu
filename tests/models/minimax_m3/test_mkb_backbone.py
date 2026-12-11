@@ -59,8 +59,10 @@ def _meta(t):
 
 
 def _cfg(kind, stack=(), offsets=()):
-    moe_kind = None if kind == "ka" else "ep"
-    if moe_kind == "ep":
+    moe_kind = {"ka": None, "ep": "ep", "attn": ly.ATTN}[kind]
+    if moe_kind == ly.ATTN:
+        per, stk = ly.operand_groups(ly.ATTN, tuple(stack))
+    elif moe_kind == "ep":
         per = tuple(x for x in ly.EP_PER_LAYER if x not in stack)
         stk = ly.EP_STACKED + tuple(stack)
     else:
@@ -83,7 +85,7 @@ STK_SHAPES = dict(tw=((23, 128, 9216, 768), FP4), ts=((23, 128, 72, 768), F32),
 
 
 @pytest.mark.parametrize("t", [8, 16, 32])
-@pytest.mark.parametrize("kind", ["ka", "ep"])
+@pytest.mark.parametrize("kind", ["ka", "ep", "attn"])
 def test_prologue_and_layer_body_trace_at_served_shapes(t, kind):
     mesh = _mesh()
     meta = _meta(t)
@@ -101,7 +103,7 @@ def test_prologue_and_layer_body_trace_at_served_shapes(t, kind):
     args += [_sds(*PER_SHAPES[nm]) for nm in c.per_names] + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names]
     assert len(args) == len(mb.layer_arg_names(c))
     q2, r2 = jax.eval_shape(_local(mb.layer_body(c), mesh, len(args), 2), *args)
-    assert q2.shape == (t * N, 1536) and q2.dtype == BF16
+    assert q2.shape == ((t * N, H) if kind == "attn" else (t * N, 1536)) and q2.dtype == BF16
     assert r2.shape == (t * N, H) and r2.dtype == BF16
 
 

@@ -7044,8 +7044,9 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
-        if envs.TPU_MINIMAX_M3_MK_BACKBONE:
-            # Stacked [L, ...] weight groups (MKB layout): after every
+        if envs.TPU_MINIMAX_M3_MK_BACKBONE and envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE != "attn":
+            # Stacked [L, ...] weight groups (MKB layout; Tier A attn mode
+            # keeps the served per-layer layout): after every
             # load-time weight transform, before Kernel A is armed (its op keys
             # on the stacked operands) and before profile_run sizes the KV pool.
             from vllm_torchtpu.layers.adapter import mkb_layout

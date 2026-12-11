@@ -127,6 +127,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         index_reuse: dict | None = None,
         attn_rs: bool = False,
         qkv_in: bool = False,
+        mkb_step: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Residual-deferred layer. `index_reuse` (MSA index reuse on) is the
         step's shared selection dict (`MiniMaxM3SparseAttention.forward`);
@@ -137,7 +138,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         layer's qkv and residual the residual stream."""
         if qkv_in:
             return mega_moe.forward(
-                self, positions, None, residual, index_reuse, qkv=hidden_states
+                self, positions, None, residual, index_reuse, qkv=hidden_states,
+                mkb_step=mkb_step,
             )
         if residual is None:
             residual = hidden_states
@@ -159,8 +161,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if mega_moe.applies(self, hidden_states.shape[0]):
             # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: o_proj all-reduce through the
             # MoE output in one kernel.
-            return mega_moe.forward(self, positions, hidden_states, residual, index_reuse)
-        if index_reuse is None:
+            return mega_moe.forward(
+                self, positions, hidden_states, residual, index_reuse, mkb_step=mkb_step
+            )
+        if mkb_step is not None:
+            # TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: the attention chain as one MKB call.
+            hidden_states = self.self_attn(positions, hidden_states, mkb_step=mkb_step)
+        elif index_reuse is None:
             hidden_states = self.self_attn(positions, hidden_states)
         else:
             hidden_states = self.self_attn(positions, hidden_states, index_reuse)
@@ -637,6 +644,10 @@ class MiniMaxM3Model(nn.Module):
             mkb_on = mkb is not None and not sp_step and mkb_backbone.applies(
                 self, inputs_embeds.shape[0]
             )
+            if mkb_on and mkb.mode == "attn":
+                # Tier A: the layers stay served; their attention reads the step's MKB plan.
+                kwargs["mkb_step"] = mkb_backbone.begin_step(self, positions, inputs_embeds)
+                mkb_on = False
             for idx, layer in enumerate(self.layers):
                 if mkb_on and idx == mkb.first:
                     # The decode megakernel runs this layer and every later one.

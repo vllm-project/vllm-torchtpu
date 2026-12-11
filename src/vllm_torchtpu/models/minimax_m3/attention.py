@@ -556,6 +556,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         index_reuse: dict | None = None,
         project: bool = True,
         qkv: torch.Tensor | None = None,
+        mkb_step: dict | None = None,
     ) -> torch.Tensor:
         """``index_reuse`` (MSA index reuse on) is a dict the step's layers
         share: on a decode step a Full layer leaves its selection in it for
@@ -566,7 +567,14 @@ class MiniMaxM3SparseAttention(nn.Module):
         as a list of such gathered row pieces (model.py `_norm_gather_pieces`).
         ``project=False`` returns this rank's heads before o_proj. ``qkv``
         (with hidden_states None) is qkv_proj's output, already computed
-        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR). ``mkb_step``: the step's MKB plan
+        (TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn): the chain runs as one MKB call."""
+        if mkb_step is not None:
+            from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+            if qkv is None:
+                qkv = self._qkv(hidden_states)
+            return mkb_backbone.attn_forward(self, mkb_step, qkv)
         if qkv is None and isinstance(hidden_states, list):
             # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
             # project each as it lands, then put the rows in step order.

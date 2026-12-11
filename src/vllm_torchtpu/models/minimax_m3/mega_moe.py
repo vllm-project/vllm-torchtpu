@@ -473,7 +473,8 @@ def _note_use(hidden_states: torch.Tensor) -> None:
 
 
 def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | None, residual: torch.Tensor,
-            index_reuse: dict | None, qkv: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+            index_reuse: dict | None, qkv: torch.Tensor | None = None,
+            mkb_step: dict | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The decoder layer after its input norm, on a Kernel A step: attention
     with the o_proj partial, then the op. Returns (MoE output, residual), or
     (next layer's qkv, residual stream) when the layer folds the next input
@@ -487,7 +488,10 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
 
     _note_use(hidden_states if qkv is None else qkv)
     with _o_proj_partial(layer):
-        if qkv is not None:
+        if mkb_step is not None:
+            # TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: the attention chain as one MKB call (the o_proj partial).
+            partial = layer.self_attn(positions, hidden_states, qkv=qkv, mkb_step=mkb_step)
+        elif qkv is not None:
             partial = layer.self_attn(positions, None, index_reuse, qkv=qkv)
         elif index_reuse is None:
             partial = layer.self_attn(positions, hidden_states)
