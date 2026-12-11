@@ -5,7 +5,8 @@
 On a TPU, at GLM-5.2's shared-expert shapes, the kernel's fp8 rows and scales are
 bit for bit the XLA chain it replaces: ``xla_prequantized_matmul`` (the shared
 gate_up_proj on the norm's rows), the runner's SiluAndMul and ``quantize_tensor``.
-On CPU, in interpret mode at a small shape, it runs every tile and chunk.
+On CPU, in interpret mode at a small shape, every row tile and column chunk lands
+where the same arithmetic (one rounding of silu * up) puts it.
 """
 
 import jax
@@ -92,6 +93,22 @@ def test_one_ulp_off_is_caught(tpu):
     got = jax.jit(sgu.shared_gate_up_quant)(x_q, bumped, w, w_scale)
     with pytest.raises(AssertionError):
         _assert_bits_equal(got, _reference(*operands))
+
+
+def test_interpret_tiles_and_chunks():
+    """Two row tiles and two column chunks, zero rows included, bit for bit the
+    kernel's arithmetic written over the whole array."""
+    x_q, x_scale, w, w_scale = _operands(1024, 256, 1024)
+    got = sgu.shared_gate_up_quant(x_q, x_scale, w, w_scale, interpret=True)
+    acc = jnp.dot(x_q, w, preferred_element_type=jnp.float32)
+    gate_up = (acc * x_scale * w_scale[None, :]).astype(jnp.bfloat16)
+    mid = sgu._silu_and_mul_f32(gate_up[:, :1024], gate_up[:, 1024:])
+    amax = jnp.max(jnp.abs(mid), axis=-1, keepdims=True).astype(jnp.float32)
+    scale = amax * jnp.float32(1.0 / 448.0)
+    scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+    q = jnp.clip(mid.astype(jnp.float32) / scale, -448.0, 448.0).astype(FP8)
+    _assert_bits_equal(got, (q, scale))
+    assert np.all(np.asarray(got[1])[-ZERO_ROWS:] == 1.0)
 
 
 def test_unsupported_shapes():

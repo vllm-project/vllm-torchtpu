@@ -63,14 +63,19 @@ def _vmem_bytes(tile_rows: int, hidden: int, inter: int) -> int:
     )
 
 
-def unsupported_reason(tokens: int, hidden: int, inter: int) -> str | None:
-    """None if the kernel takes these shapes, else the reason."""
+def unsupported_reason(
+    tokens: int, hidden: int, inter: int, *, interpret: bool = False
+) -> str | None:
+    """None if the kernel takes these shapes, else the reason (interpret mode
+    has no VMEM to fit)."""
     if tokens % TILE_ROWS:
         return f"tokens {tokens} is not a multiple of the {TILE_ROWS}-row tile"
     if inter % CHUNK or hidden % _LANES:
         return (
             f"intermediate {inter} / hidden {hidden} do not split in {CHUNK} / {_LANES}"
         )
+    if interpret:
+        return None
     need = _vmem_bytes(TILE_ROWS, hidden, inter)
     vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
     if need > vmem:
@@ -109,18 +114,23 @@ def _whole(i):
 
 
 def shared_gate_up_quant(
-    x_q: jax.Array, x_scale: jax.Array, w13: jax.Array, w13_scale: jax.Array
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w13: jax.Array,
+    w13_scale: jax.Array,
+    *,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """x_q fp8 [T, H], x_scale f32 [T, 1], w13 fp8 [H, 2I] (gate columns, then
     up), w13_scale f32 [2I] -> (mid_q fp8 [T, I], mid_scale f32 [T, 1]), the
     ``quantize_tensor(silu_and_mul(xla_prequantized_matmul(...)))`` pair."""
     tokens, hidden = x_q.shape
     inter = w13.shape[1] // 2
-    reason = unsupported_reason(tokens, hidden, inter)
+    reason = unsupported_reason(tokens, hidden, inter, interpret=interpret)
     if reason is not None:
         raise ValueError(f"shared_gate_up_quant: {reason}")
     q_dtype = w13.dtype
-    vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
+    vmem = None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
     return pl.pallas_call(
         functools.partial(_kernel, q_max=float(jnp.finfo(q_dtype).max)),
         grid=(tokens // TILE_ROWS,),
@@ -142,5 +152,6 @@ def shared_gate_up_quant(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",), vmem_limit_bytes=vmem
         ),
+        interpret=interpret,
         name=f"moe_shared_gate_up_quant_t{tokens}_h{hidden}_i{inter}",
     )(x_q, w13, x_scale, w13_scale.reshape(1, 2 * inter).astype(jnp.float32))
