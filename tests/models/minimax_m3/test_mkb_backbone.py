@@ -35,20 +35,34 @@ F32, BF16, I32, U8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint8
 E4M3, FP4 = jnp.float8_e4m3fn, jnp.float4_e2m1fn
 
 
+_MESH = []
+
+
+@pytest.fixture(autouse=True)
+def _tpu7x_info(monkeypatch):
+    """The EP routed stage sizes its tiles from the chip (gmm_decode_stream): trace as on tpu7x."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1))
+
+
 def _mesh():
     if len(jax.devices()) < N:
         pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
-    return jax.make_mesh((N,), ("x",))
+    if not _MESH:
+        _MESH.append(jax.make_mesh((N,), ("x",)))
+    return _MESH[0]
 
 
 def _sds(shape, dt):
     """Per-rank shape -> the global ShapeDtypeStruct of a P('x') operand."""
-    return jax.ShapeDtypeStruct((shape[0] * N, *shape[1:]) if shape else (N,), dt)
+    return jax.ShapeDtypeStruct((shape[0] * N, *shape[1:]) if shape else (N,), dt,
+                                sharding=jax.sharding.NamedSharding(_mesh(), P("x")))
 
 
 def _local(fn, mesh, nin, nout):
-    return jax.shard_map(fn, mesh=mesh, in_specs=tuple(P("x") for _ in range(nin)),
-                         out_specs=tuple(P("x") for _ in range(nout)), check_vma=False)
+    return jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=tuple(P("x") for _ in range(nin)),
+                                 out_specs=tuple(P("x") for _ in range(nout)), check_vma=False))
 
 
 def _meta(t):
@@ -96,7 +110,7 @@ def test_prologue_and_layer_body_trace_at_served_shapes(t, kind):
     p = dict(zip(mb.PLAN_OUT, outs))
     assert p["cos_sin"].shape == (t * N, 64) and p["mask"].shape == (t * N, 1)
     c = _cfg(kind)
-    fixed = dict(l0=jax.ShapeDtypeStruct((N,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
+    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
                  sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
     fixed.update({nm: p[nm] for nm in mb.PLAN_OUT})
     args = [fixed[nm] for nm in mb.LAYER_FIXED]
@@ -115,7 +129,7 @@ def test_ka_body_traces_with_oproj_stack():
     p = dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), mesh, len(ins), len(mb.PLAN_OUT)),
                                              *ins)))
     c = _cfg("ka", stack=("o_w", "o_s"), offsets=(("o_w", 3), ("o_s", 3)))
-    fixed = dict(l0=jax.ShapeDtypeStruct((N,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
+    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
                  sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
     fixed.update(p)
     args = ([fixed[nm] for nm in mb.LAYER_FIXED] + [_sds(*PER_SHAPES[nm]) for nm in c.per_names]
