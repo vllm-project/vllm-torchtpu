@@ -26,6 +26,7 @@ import sys
 import types
 
 import pytest
+import torch
 
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -325,7 +326,6 @@ def test_main_runs_sample_at_supported_temperatures(monkeypatch, temperature):
 
 
 def test_score_aligns_reference_logprobs_with_tokens(monkeypatch, tmp_path):
-    torch = pytest.importorskip("torch")
     vocab = 7
     table = torch.randn(16, vocab, generator=torch.Generator().manual_seed(0))
 
