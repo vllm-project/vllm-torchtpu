@@ -263,6 +263,22 @@ def test_zero_routing_weights_for_padding_is_local_tensor(monkeypatch):
         token_padding.set_padding_state(None)
 
 
+def test_mask_padded_router_logits():
+    """Padded rows at -inf, the rest unchanged; without a padding state the
+    logits themselves. Local: this rank's own mask, no DP gather."""
+    provider = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
+    token_padding.set_padding_state(provider)
+    try:
+        provider.update(1, 4)
+        logits = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+        masked = token_padding.mask_padded_router_logits(logits, is_local_tensor=True)
+        assert torch.equal(masked[0], logits[0])
+        assert torch.isneginf(masked[1:]).all()
+    finally:
+        token_padding.set_padding_state(None)
+    assert token_padding.mask_padded_router_logits(logits) is logits
+
+
 def test_mask_router_logits_for_padding():
     provider = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
     token_padding.set_padding_state(provider)

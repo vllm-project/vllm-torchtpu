@@ -608,13 +608,7 @@ def apply(
 ) -> torch.Tensor:
     logits = router_logits
     if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        is_padding = token_padding.padding_mask_for(logits.shape[0])
-        if is_padding is not None:
-            logits = torch.where(
-                is_padding[:, None],
-                torch.full_like(logits, float("-inf")),
-                logits,
-            )
+        logits = token_padding.mask_padded_router_logits(logits)
     if layer._lowtok_has_copies:
         return op(
             x,

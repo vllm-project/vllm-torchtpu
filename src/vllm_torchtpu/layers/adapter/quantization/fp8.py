@@ -1337,7 +1337,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 value = experts_start.to(out.dtype)
                 out = out + (value - value)
             out = small_all_reduce_op.retain(out)
-            out = moe_lowtok_fused_op.retain(out)
             return token_padding.retain_padding_graph_input(out)
 
         ep = get_ep_group()
@@ -1357,7 +1356,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         # the mesh), this side must read it too, or the warmup cannot hand a
         # bucket from one side's trace to the other's.
         out = small_all_reduce_op.retain(ep.combine(out, sequence_parallel_flag))
-        out = moe_lowtok_fused_op.retain(out)
         return retain_fused_ep_graph_inputs(out)
 
     def apply_monolithic_external_dispatch(

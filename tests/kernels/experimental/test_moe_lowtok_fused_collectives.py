@@ -430,9 +430,9 @@ def _op_runner(
     from vllm_torchtpu.layers.adapter import moe_lowtok_fused_op
     from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
 
-    (w13, w2, s13, s2), starts, ranks, inputs, reference = _setup(
-        mesh, geometry, paired
-    )
+    (w13, w2, s13, s2), starts, _, inputs, reference = _setup(mesh, geometry, paired)
+    # Each core's mesh index, as fused EP v3's rank buffer holds it ([1, 1]).
+    indices = jnp.arange(DP * TP, dtype=jnp.int32).reshape(DP * TP, 1)
     # The scores op's statics as the process reads them, at the scores cap.
     statics = moe_lowtok_scores.op_statics()._replace(
         max_tokens=cap if scores_cap is None else scores_cap
@@ -464,7 +464,7 @@ def _op_runner(
 
     def run(rows):
         x, logits = inputs(rows, padded_row=PADDED_ROW)
-        args = (x, logits, w13, w2, s13, s2, starts, ranks.reshape(-1))
+        args = (x, logits, w13, w2, s13, s2, starts, indices)
         program = str(jax.make_jaxpr(fn)(*args))
         with contextlib.redirect_stdout(io.StringIO()):
             out = np.asarray(jax.block_until_ready(jax.jit(fn)(*args)))
@@ -623,7 +623,7 @@ def _built_op(mesh):
                 s((n, 1, 1, 2 * INTER), jnp.float32),
                 s((n, 1, 1, H), jnp.float32),
                 s((DP * TP,), jnp.int32),
-                s((DP * TP * 2,), jnp.int32),
+                s((DP * TP, 1), jnp.int32),
             )
         )
         return dict(

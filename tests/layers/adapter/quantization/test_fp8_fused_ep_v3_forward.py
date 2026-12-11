@@ -360,9 +360,9 @@ def test_dp4_tp2_warmup_hands_over_across_the_fused_few_token_branch(
     sequence-parallel row threshold) takes the fused few-token op, a sliced
     step below the gate takes vLLM's dispatch, the scores op and the combine,
     and a larger sliced step takes fused EP v3. The warmup traces each path
-    once and hands buckets between all three only if each reads both rank
-    buffers, the small collectives' and the fused few-token op's: the fused
-    few-token branch retains the first, the combine side retains the second."""
+    once and hands buckets between all three only if each reads the same
+    buffers: the fused few-token op takes fused EP v3's rank buffer, which
+    every branch reads, and its branch retains the small collectives'."""
     import torch._dynamo
 
     from vllm_torchtpu.compilation import shape_variants
@@ -371,7 +371,6 @@ def test_dp4_tp2_warmup_hands_over_across_the_fused_few_token_branch(
     method, layer, step = dp4_tp2_leg
     for name, value in (
         ("_ARMED", True),
-        ("_RANK", torch.tensor([2, 1], dtype=torch.int32)),
         ("_DP", 4),
         ("_TP", 2),
     ):

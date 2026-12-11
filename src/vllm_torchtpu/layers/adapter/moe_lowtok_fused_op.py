@@ -43,6 +43,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
 from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
 from vllm_torchtpu.kernels.experimental.moe_lowtok import fused_collectives
 from vllm_torchtpu.layers.adapter import (
+    fused_moe_ep_v3,
     sequence_parallel,
     small_all_reduce_op,
     token_padding,
@@ -61,13 +62,12 @@ logger = init_logger(__name__)
 _OpKey = tuple[int, bool, moe_lowtok_scores.OpStatics]
 _OPS: dict[_OpKey, torch.library.CustomOpDef] = {}
 # The program's operand and result specs: rows by DP engine; the experts'
-# weights, scales and experts_start, and the core's index, by core.
+# weights, scales and experts_start, and the core's mesh index (fused EP v3's
+# rank buffer), by core.
 _OUT_SPEC = PartitionSpec(fused_collectives.DP_AXIS)
 _IN_SPECS = (_OUT_SPEC, _OUT_SPEC) + (
     PartitionSpec((fused_collectives.DP_AXIS, fused_collectives.TP_AXIS)),
 ) * 6
-# This core's (dp, tp) index on the mesh view, as an int32 [2] device tensor.
-_RANK = None
 _DP = 0
 _TP = 0
 _ARMED = False
@@ -130,7 +130,7 @@ def prebuild() -> None:
     layout is DP x TP over the EP mesh with TP pairs on consecutive cores;
     otherwise a no-op.
     """
-    global _RANK, _DP, _TP, _ARMED, _CHECKED, _STATICS
+    global _DP, _TP, _ARMED, _CHECKED, _STATICS
     if _CHECKED:
         return
     _CHECKED = True
@@ -171,7 +171,6 @@ def prebuild() -> None:
         )
         return
     _DP, _TP = dp, tp
-    _RANK = torch.tensor([index // tp, index % tp], dtype=torch.int32, device="tpu")
     _STATICS = moe_lowtok_scores.op_statics()
     _ARMED = True
     logger.info(
@@ -194,10 +193,11 @@ def program(
     of fused_collectives.
 
     Operands in :func:`apply`'s order: each engine's rows and router logits,
-    then w13, w2, their scales, experts_start and the core's (dp, tp) index,
-    by core. A step of at most ``cap`` rows over the DP engines whose VMEM
-    plan fits the chip (``fused_collectives.fits_vmem``) runs the fused
-    kernel; any other takes the served path inside the op: XLA's DP
+    then w13, w2, their scales, experts_start and the core's mesh index
+    (fused EP v3's rank buffer), by core. A step of at most ``cap`` rows over
+    the DP engines whose VMEM plan fits the chip
+    (``fused_collectives.fits_vmem``) runs the fused kernel; any other takes
+    the served path inside the op: XLA's DP
     all-gather, ``moe_lowtok_scores.moe_scores_fn``, XLA's DP reduce-scatter
     and TP all-reduce. Returns each engine's rows summed over every rank.
 
@@ -215,6 +215,9 @@ def program(
     def body(x, scores, w13, w2, s13, s2, experts_start, rank):
         start = experts_start[0]
         rows_l = x.shape[0]
+        # Mesh index i is (i // tp, i % tp) on the (dp, tp) view.
+        index = rank.reshape(())
+        core = jnp.stack([index // tp, index % tp]).astype(jnp.int32)
         if 0 < dp * rows_l <= cap and fused_collectives.fits_vmem(
             rows_l,
             x.shape[1],
@@ -233,7 +236,7 @@ def program(
                 w2,
                 s2,
                 start,
-                rank=rank,
+                rank=core,
                 topk=topk,
                 dp=dp,
                 tp=tp,
@@ -334,28 +337,12 @@ def serves(layer, is_sequence_parallel: bool) -> bool:
     )
 
 
-def retain(out: torch.Tensor) -> torch.Tensor:
-    """``out`` plus a zero read from this op's rank buffer
-    (``small_all_reduce_op.retain``), for a MoE path that does not take the op
-    while another token-count branch of the same model does: a bucket is
-    handed over only between traces that lift the same buffers."""
-    if _RANK is None:
-        return out
-    return small_all_reduce_op.retain(out, _RANK)
-
-
 def apply(layer, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
     """This engine's rows summed over every rank."""
     logits = router_logits
     if envs.TPU_MOE_SKIP_PADDED_TOKENS:
         # The op takes this engine's own rows, so the mask is the local one.
-        is_padding = token_padding.padding_mask_for(
-            logits.shape[0], is_local_tensor=True
-        )
-        if is_padding is not None:
-            logits = torch.where(
-                is_padding[:, None], torch.full_like(logits, float("-inf")), logits
-            )
+        logits = token_padding.mask_padded_router_logits(logits, is_local_tensor=True)
     return layer._lowtok_fused_op(
         x,
         logits,
@@ -364,5 +351,5 @@ def apply(layer, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
         layer.w13_weight_scale_inv,
         layer.w2_weight_scale_inv,
         layer._experts_start.reshape(1),
-        _RANK,
+        fused_moe_ep_v3._RANK_BUFFER,
     )

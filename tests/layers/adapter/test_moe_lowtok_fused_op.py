@@ -31,7 +31,6 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
 from vllm_torchtpu.kernels.experimental.small_collectives import common as sc_common
 from vllm_torchtpu.layers.adapter import (
@@ -62,10 +61,9 @@ def _set_env(monkeypatch, name, value):
 
 @pytest.fixture
 def fresh(monkeypatch):
-    """Unarmed module state, the op build stubbed, and rank tensors on the host."""
+    """Unarmed module state and the op build stubbed."""
     for name, value in (
         ("_OPS", {}),
-        ("_RANK", None),
         ("_DP", 0),
         ("_TP", 0),
         ("_ARMED", False),
@@ -75,12 +73,6 @@ def fresh(monkeypatch):
         monkeypatch.setattr(op, name, value)
     build = Mock(name="_build_op")
     monkeypatch.setattr(op, "_build_op", build)
-    host_tensor = torch.tensor
-
-    def tensor(*args, device=None, **kwargs):
-        return host_tensor(*args, **kwargs)
-
-    monkeypatch.setattr(op.torch, "tensor", tensor)
     return build
 
 
@@ -120,8 +112,6 @@ def test_dp4_tp2_arms_the_op(monkeypatch, fresh):
     assert (op._DP, op._TP) == (4, 2)
     # The scores op's statics, read once here, outside any trace.
     assert op.moe_lowtok_scores.op_statics() == op._STATICS
-    # Mesh index 5 is DP rank 2, TP rank 1 of the (dp, tp) view.
-    assert op._RANK.tolist() == [2, 1]
     check.assert_called_once_with(5, 2, 4)
 
 
@@ -157,7 +147,6 @@ def test_other_layouts_leave_it_unarmed_without_the_groups_collective(
     monkeypatch.setattr(op, "logger", logger)
     op.prebuild()
     assert op._ARMED is False
-    assert op._RANK is None
     check.assert_not_called()
     logger.warning_once.assert_not_called()
 
@@ -361,7 +350,7 @@ def test_the_program_runs_the_served_path_with_its_gmm_schedule(
         jax.ShapeDtypeStruct((experts, 1, 1, 2 * hidden), jnp.float32),
         jax.ShapeDtypeStruct((experts, 1, 1, hidden), jnp.float32),
         jax.ShapeDtypeStruct((1,), jnp.int32),
-        jax.ShapeDtypeStruct((2,), jnp.int32),
+        jax.ShapeDtypeStruct((1, 1), jnp.int32),
     )
     assert [(c["gmm_rhs_stream"], c["gmm_tuned_fp8_moe"]) for c in calls] == [
         (stream, tuned)
@@ -411,7 +400,7 @@ def test_the_program_runs_the_kernel_only_where_its_vmem_plan_fits(monkeypatch, 
         jax.ShapeDtypeStruct((experts, 1, 1, 2 * inter), jnp.float32),
         jax.ShapeDtypeStruct((experts, 1, 1, hidden), jnp.float32),
         jax.ShapeDtypeStruct((1,), jnp.int32),
-        jax.ShapeDtypeStruct((2,), jnp.int32),
+        jax.ShapeDtypeStruct((1, 1), jnp.int32),
     )
     assert asked == [(rows, hidden, inter, experts, experts, jnp.bfloat16, 1)]
     assert (kernel_calls, scores_calls) == (
@@ -440,26 +429,6 @@ def test_does_not_serve(monkeypatch, armed, fused_op, sp, active):
     assert op.serves(_layer(fused_op), is_sequence_parallel=sp) is False
 
 
-def test_retain_is_the_identity_when_unarmed(monkeypatch):
-    """Unarmed, even in the warmup and with the small collectives' mesh rank
-    buffer set: that buffer is not this op's."""
-    monkeypatch.setattr(shape_variants, "in_warmup", lambda: True)
-    monkeypatch.setattr(op, "_RANK", None)
-    monkeypatch.setattr(small_all_reduce_op, "_RANK", torch.tensor([float("nan")]))
-    out = torch.randn(4, 8)
-    assert op.retain(out) is out
-
-
-def test_retain_reads_the_rank_buffer_in_the_warmup(monkeypatch):
-    """A live read: a NaN rank buffer poisons the result."""
-    monkeypatch.setattr(shape_variants, "in_warmup", lambda: True)
-    monkeypatch.setattr(op, "_RANK", torch.tensor([float("nan"), 0.0]))
-    assert torch.isnan(op.retain(torch.zeros(4, 8))).all()
-    monkeypatch.setattr(op, "_RANK", torch.tensor([3, 1], dtype=torch.int32))
-    out = torch.randn(4, 8)
-    torch.testing.assert_close(op.retain(out), out, rtol=0, atol=0)
-
-
 def _served_layer(fused_op):
     """A MoE layer with distinct weight, scale and experts_start tensors, and
     the op maybe_prebuild kept on it."""
@@ -476,13 +445,14 @@ def _served_layer(fused_op):
 
 @pytest.fixture
 def recorded_op(monkeypatch):
-    """The op on the layer, one that returns its operands; a rank buffer; and
-    _build_op replaced by one that fails the test: apply() builds nothing."""
+    """The op on the layer, one that returns its operands; fused EP v3's rank
+    buffer; and _build_op replaced by one that fails the test: apply() builds
+    nothing."""
     monkeypatch.setattr(
         op, "_build_op", Mock(name="_build_op", side_effect=AssertionError)
     )
-    rank = torch.tensor([2, 1], dtype=torch.int32)
-    monkeypatch.setattr(op, "_RANK", rank)
+    rank = torch.tensor([[5]], dtype=torch.int32)
+    monkeypatch.setattr(fused_moe_ep_v3, "_RANK_BUFFER", rank)
     return (lambda *operands: operands), rank
 
 
@@ -493,7 +463,8 @@ def test_apply_masks_padded_rows_and_passes_the_programs_operand_order(
     """apply() calls the op maybe_prebuild kept on the layer with program()'s
     operands: this engine's rows; the router logits, with each padded row at
     -inf under TPU_MOE_SKIP_PADDED_TOKENS (this engine's own mask, no DP
-    gather); w13, w2, their scales; experts_start as [1]; the rank buffer."""
+    gather); w13, w2, their scales; experts_start as [1]; fused EP v3's rank
+    buffer, the core's mesh index."""
     _set_env(monkeypatch, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded)
     fused_op, rank = recorded_op
     layer = _served_layer(fused_op)
