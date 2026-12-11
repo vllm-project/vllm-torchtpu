@@ -1025,6 +1025,129 @@ def build_exchange_rows_tables_split(
     )
 
 
+def _local_route_kernel(
+    pairs_ref, bits_ref, packed_ref, tok_ref, seg_ref, *, n, topk, t_local, e_total,
+    layout,
+):  # fmt: skip
+    """See build_local_route. pairs_ref [1, L] (lanes past n hold e_total),
+    bits_ref [1, B] or None; packed_ref [width / 128, 128], tok_ref [1, L],
+    seg_ref [1, E]."""
+    i32 = jnp.int32
+    scale_at, count_at, width = layout
+    p_row = pairs_ref[...]
+    lanes = p_row.shape[1]
+    lane = lax.broadcasted_iota(i32, (1, lanes), 1)
+    # The pairs down the sublanes too: [L, 1].
+    p_col = jnp.broadcast_to(p_row, (8, lanes)).T[:, :1]
+    sub = lax.broadcasted_iota(i32, (lanes, 1), 0)
+    # Stable order by (expert, pair index): unique keys.
+    rank = jnp.sum(
+        (p_row * lanes + lane < p_col * lanes + sub).astype(i32), 1, keepdims=True
+    )
+    e_lanes = seg_ref.shape[1]
+    e = lax.broadcasted_iota(i32, (1, e_lanes), 1)
+    counts = jnp.sum((p_col == e).astype(i32), 0, keepdims=True)
+    counts = jnp.where(e < e_total, counts, 0)
+    seg_ref[...] = jnp.sum((p_col < e).astype(i32), 0, keepdims=True)
+    n_valid = jnp.sum(counts)
+    tok = jnp.sum(jnp.where(rank == lane, sub // topk, 0), 0, keepdims=True)
+    tok_ref[...] = jnp.where(lane < n_valid, tok, i32(t_local - 1))
+    # The flat payload, one 128-word row at a time: pairs, row-scale bits,
+    # counts, zero past each.
+    rows = []
+    for r in range(width // LANES):
+        lo = r * LANES
+        if lo < scale_at:
+            row = p_row[:, lo : lo + LANES]
+            row = jnp.where(lane[:, :LANES] + lo < n, row, 0)
+        elif lo < count_at:
+            off = lo - scale_at
+            row = jnp.zeros((1, LANES), i32)
+            if bits_ref is not None and off < bits_ref.shape[1]:
+                row = bits_ref[:, off : off + LANES]
+                row = jnp.where(lane[:, :LANES] + off < t_local, row, 0)
+        else:
+            off = lo - count_at
+            row = jnp.zeros((1, LANES), i32)
+            if off < e_lanes:
+                row = counts[:, off : off + LANES]
+        rows.append(row)
+    packed_ref[...] = jnp.concatenate(rows, axis=0)
+
+
+def local_route_applies(t_local, topk, layout):
+    """Whether build_local_route serves this shard's routing."""
+    scale_at, count_at, _ = layout
+    n = t_local * topk
+    return (
+        n <= LOCAL_ROUTE_MAX_PAIRS
+        and scale_at == _align(n, LANES)
+        and (count_at - scale_at in (0, _align(t_local, LANES)))
+    )
+
+
+# The kernel's [pairs, pairs] and [pairs, experts] compares grow
+# quadratically; decode buckets of up to 64 rows at top-6/8 fit.
+LOCAL_ROUTE_MAX_PAIRS = 512
+
+
+@functools.cache
+def _build_local_route(n, topk, t_local, e_total, layout, has_bits, interpret=False):
+    lanes = _align(n, LANES)
+    e_lanes = _align(e_total, LANES)
+    kern = functools.partial(
+        _local_route_kernel, n=n, topk=topk, t_local=t_local, e_total=e_total,
+        layout=layout,
+    )  # fmt: skip
+    if not has_bits:
+        base = kern
+
+        def kern(pairs_ref, *outs):
+            return base(pairs_ref, None, *outs)
+
+    vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
+    return pl.pallas_call(
+        kern,
+        in_specs=[vmem] * (1 + has_bits),
+        out_specs=(vmem,) * 3,
+        out_shape=(
+            jax.ShapeDtypeStruct((layout[2] // LANES, LANES), jnp.int32),
+            jax.ShapeDtypeStruct((1, lanes), jnp.int32),
+            jax.ShapeDtypeStruct((1, e_lanes), jnp.int32),
+        ),
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+        interpret=interpret,
+        name=f"moe_push_local_route_n{n}_e{e_total}",
+    )
+
+
+def build_local_route(pairs, scale_bits, *, topk, e_total, layout, interpret=False):
+    """This shard's routing payload and local sort in one kernel, for decode
+    buckets (local_route_applies).
+
+    pairs [t_local * topk]: the shard's selections, token-major (e_total =
+    routes nowhere); scale_bits [t_local] i32 or None; layout = the payload's
+    (scale offset, count offset, width). Returns (packed [width],
+    tok [t_local * topk], seg_start [e_total]) equal to layer
+    _pack_routing_exchange(pairs, scale_bits, counts, layout) and
+    host.local_sort_tokens(pairs, counts) with counts the per-expert pair
+    counts. In XLA these are some fifteen small fusions whose fixed cost per
+    op dominates at decode sizes."""
+    n = pairs.shape[0]
+    t_local = n // topk
+    lanes = _align(n, LANES)
+    p = jnp.pad(pairs.astype(jnp.int32), (0, lanes - n), constant_values=e_total)
+    args = [p.reshape(1, lanes)]
+    if scale_bits is not None:
+        bits = scale_bits.astype(jnp.int32)
+        args.append(jnp.pad(bits, (0, _align(t_local, LANES) - t_local)).reshape(1, -1))
+    packed, tok, seg = _build_local_route(
+        n, int(topk), t_local, int(e_total), tuple(int(v) for v in layout),
+        scale_bits is not None, bool(interpret),
+    )(*args)  # fmt: skip
+    return packed.reshape(-1), tok[0, :n], seg[0, :e_total]
+
+
 def pair_tables_apply(t_local, topk, scale_at, scale_rows):
     """Whether build_pair_tables serves this step: every shard's routed pairs
     in one payload row, its row scales in the next, and an f32 scale slab."""

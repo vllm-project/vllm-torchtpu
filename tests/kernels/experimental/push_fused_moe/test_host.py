@@ -1104,3 +1104,55 @@ def test_large_step_copy_slots_splits_hot_rows(replicas, split_rows):
         got, _large_step_copy_reference(ids, ep, g, replicas, split_rows)
     )
     assert (got != ids).any() == (split_rows <= 64)
+
+
+@pytest.mark.parametrize(
+    "t_local,topk,e_total,quantized",
+    [
+        (16, 6, 416, True),
+        (16, 6, 416, False),
+        (32, 6, 384, True),
+        (64, 8, 256, True),
+        (16, 3, 128, True),
+    ],
+)
+def test_local_route_kernel_matches_the_xla_payload_and_sort(
+    t_local, topk, e_total, quantized
+):
+    """plan_kernel.build_local_route (interpret mode) gives the payload
+    layer._pack_routing_exchange packs and host.local_sort_tokens' row order,
+    with rows routed nowhere and hot experts shared by many rows."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        _exchange_layout,
+        _pack_routing_exchange,
+    )
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        build_local_route,
+        local_route_applies,
+    )
+
+    layout = _exchange_layout(t_local, topk, e_total, quantized)
+    assert local_route_applies(t_local, topk, layout)
+    rng = np.random.default_rng(t_local * topk)
+    for rows in (0, 1, t_local // 3, t_local):
+        ids = np.full((t_local, topk), e_total, np.int32)
+        for t in range(rows):
+            pool = e_total if t % 2 else min(e_total, 2 * topk)
+            ids[t] = rng.choice(pool, topk, replace=False)
+        pairs = jnp.asarray(ids.reshape(-1))
+        bits = (
+            jnp.asarray(rng.integers(-(2**31), 2**31 - 1, t_local), jnp.int32)
+            if quantized
+            else None
+        )
+        counts = jnp.sum(pairs[:, None] == jnp.arange(e_total)[None, :], axis=0)
+        want_packed = _pack_routing_exchange(pairs, bits, counts, layout)
+        want_tok, want_seg = push_host.local_sort_tokens(
+            pairs, counts, e_total=e_total, topk=topk
+        )
+        packed, tok, seg = build_local_route(
+            pairs, bits, topk=topk, e_total=e_total, layout=layout, interpret=True
+        )
+        np.testing.assert_array_equal(np.asarray(packed), np.asarray(want_packed))
+        np.testing.assert_array_equal(np.asarray(tok), np.asarray(want_tok))
+        np.testing.assert_array_equal(np.asarray(seg), np.asarray(want_seg))

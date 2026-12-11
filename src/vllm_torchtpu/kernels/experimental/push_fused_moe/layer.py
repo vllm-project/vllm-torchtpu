@@ -64,11 +64,13 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_exchange_rows_tables,
     build_exchange_rows_tables_split,
     build_local_ranks,
+    build_local_route,
     build_pair_rows,
     build_pair_tables,
     build_push_tables,
     chosen_slots,
     large_step_copy_slots,
+    local_route_applies,
     pair_tables_apply,
     wide_pair_tables_apply,
 )
@@ -757,6 +759,14 @@ def fused_ep_moe_push(
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    # The routing payload and the exchange kernel's row order in one kernel
+    # (plan_kernel.build_local_route) where the exchange copies the rows.
+    local_route = (
+        tc_exchange
+        and exchange_row_gather
+        and not wide_pairs
+        and local_route_applies(t_local, topk, layout)
+    )
     # The copy choice runs in the exchange-tables kernel at decode sizes; the
     # per-pair tables (pair kernel, or routing_pairs_from_tables) read it
     # back. Larger steps keep every pair on its primary slot.
@@ -912,8 +922,23 @@ def fused_ep_moe_push(
                 )
             )
         )
-        packed = _pack_routing_exchange(pairs, scale_bits_l, counts, layout)
-        return topk_weights, packed, local_blocks, block_hist, row_routes, local_ranks
+        early_sort = None
+        if local_route:
+            packed, tok, seg_start = build_local_route(
+                pairs, scale_bits_l, topk=topk, e_total=e_total, layout=layout
+            )
+            early_sort = (tok, seg_start)
+        else:
+            packed = _pack_routing_exchange(pairs, scale_bits_l, counts, layout)
+        return (
+            topk_weights,
+            packed,
+            local_blocks,
+            block_hist,
+            row_routes,
+            local_ranks,
+            early_sort,
+        )
 
     def compute_local(
         q_sorted,
@@ -1328,10 +1353,16 @@ def fused_ep_moe_push(
             bias_it,
         ) = unpack_operands(scales_gating_biases)
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
-        topk_weights, packed, local_blocks, block_hist, row_routes, local_ranks = (
-            select_local(
-                gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
-            )
+        (
+            topk_weights,
+            packed,
+            local_blocks,
+            block_hist,
+            row_routes,
+            local_ranks,
+            early_sort,
+        ) = select_local(
+            gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
         )
         pre_tables = None
         exchange_slab = None
@@ -1371,6 +1402,8 @@ def fused_ep_moe_push(
             if wide_pairs:
                 # The row map: build_local_ranks' scatter form of `tok`.
                 _, seg_start, tok, _ = local_ranks
+            elif early_sort is not None:
+                tok, seg_start = early_sort
             else:
                 with jax.named_scope("moe_early_qsort"):
                     tok, seg_start = local_sort_tokens(
