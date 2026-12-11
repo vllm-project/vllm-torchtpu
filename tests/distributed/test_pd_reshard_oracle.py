@@ -33,6 +33,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
@@ -378,7 +379,6 @@ def _set_env(name: str, value) -> None:
 
 
 def _environment(monkeypatch, topo: Topology, per_layer_tags: bool) -> None:
-    monkeypatch.setattr(tc, "raiden_seq_on_lane_layout", lambda *_: True)
     _set_env("TPU_RAIDEN_TRANSFER_PARALLELISM", topo.units)
     _set_env("TPU_RAIDEN_DST_SHARDS", topo.dtp)
     _set_env("TPU_RAIDEN_CONTROLLER_ADDRESS", CONTROLLER)
@@ -404,7 +404,11 @@ def _set_model(config, topo: Topology) -> None:
 def _produce(monkeypatch, topo: Topology, num_tokens: int, per_layer_tags: bool):
     _set_env("TPU_RAIDEN_ENGINE_ID", "producer")
     scheduler = _make_raiden_scheduler(
-        is_producer=True, tp_size=topo.ptp, pcp_size=topo.pcp, block_size=topo.src_block
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        is_producer=True,
+        tp_size=topo.ptp,
+        pcp_size=topo.pcp,
+        block_size=topo.src_block,
     )
     config = scheduler.vllm_config
     config.parallel_config.pipeline_parallel_size = topo.pp
@@ -441,6 +445,7 @@ def _produce(monkeypatch, topo: Topology, num_tokens: int, per_layer_tags: bool)
         for p in range(topo.pcp):
             for t in range(topo.ptp):
                 worker = _make_raiden_worker(
+                    kv_cache_layout=KVCacheLayout.LBHNC,
                     tp_rank=t,
                     tp_size=topo.ptp,
                     pcp_size=topo.pcp,
@@ -536,6 +541,7 @@ def _decode_request(monkeypatch, topo: Topology, params: dict, per_layer_tags: b
     _set_env("TPU_RAIDEN_ENGINE_ID", "decode")
     num_tokens = params["num_tokens"]
     scheduler = _make_raiden_scheduler(
+        kv_cache_layout=KVCacheLayout.LBHNC,
         is_producer=False,
         tp_size=topo.dtp,
         block_size=topo.dst_block,
@@ -563,6 +569,7 @@ def _decode_request(monkeypatch, topo: Topology, params: dict, per_layer_tags: b
     assert load.mamba_state_block_ids == [DST_STATE_BLOCK]
 
     worker = _make_raiden_worker(
+        kv_cache_layout=KVCacheLayout.LBHNC,
         is_producer=False,
         tp_rank=0,
         tp_size=topo.dtp,

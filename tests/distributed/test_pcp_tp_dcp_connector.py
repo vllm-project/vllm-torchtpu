@@ -13,6 +13,7 @@
 # limitations under the License.
 """Real connector methods with only network/device construction replaced."""
 
+import functools
 import math
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -24,20 +25,22 @@ from vllm.v1.request import RequestStatus
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
-from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
-    raiden_qwen35_admission_topology,
-)
 
 from .raiden_test_utils import FakeTensor
-from .test_tpu_connector import (
-    _FakeRaidenControllerFacade,
-    _make_raiden_scheduler,
-    _make_raiden_worker,
+from .test_tpu_connector import _FakeRaidenControllerFacade
+from .test_tpu_connector import _make_raiden_scheduler as _any_layout_scheduler
+from .test_tpu_connector import _make_raiden_worker as _any_layout_worker
+
+# These tests run on SEQ_ALONG_LANE pages unless one passes another layout.
+_make_raiden_scheduler = functools.partial(
+    _any_layout_scheduler, kv_cache_layout=KVCacheLayout.LBHNC
+)
+_make_raiden_worker = functools.partial(
+    _any_layout_worker, kv_cache_layout=KVCacheLayout.LBHNC
 )
 
 
 def _environment(monkeypatch, pcp=4, tp=2, dtp=8):
-    monkeypatch.setattr(tc, "raiden_seq_on_lane_layout", lambda *_: True)
     monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", str(pcp * tp))
     monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", str(dtp))
     monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "localhost:27000")
@@ -323,36 +326,28 @@ def test_hnd_pd_topology_admission(monkeypatch, producer, pcp, tp, dcp, name):
 def test_pd_topology_follows_the_resolved_layout(monkeypatch, layout):
     """The platform or a KV connector can resolve the layout with
     VLLM_KV_CACHE_LAYOUT unset; admission must follow the pool it allocated."""
-    resolved_layout_check = tc.raiden_seq_on_lane_layout
     _environment(monkeypatch)
-    monkeypatch.setattr(tc, "raiden_seq_on_lane_layout", resolved_layout_check)
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
-    worker = _make_raiden_worker(is_producer=False, tp_size=8, tp_rank=0, dp_size=1)
+    worker = _make_raiden_worker(
+        is_producer=False, tp_size=8, tp_rank=0, dp_size=1, kv_cache_layout=layout
+    )
     worker.vllm_config.parallel_config.decode_context_parallel_size = 8
-    worker.vllm_config.cache_config.kv_cache_layout = layout.name
-    worker.vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: layout
-    # The worker passes its layout check in; the startup checks
-    # (check_and_update_config, TPURaidenConnector) leave it to the validation copy.
-    checks = [
-        worker._raiden_qwen35_admission_topology,
-        lambda: raiden_qwen35_admission_topology(
-            worker.vllm_config, is_producer=False, tp_size_fallback=8
-        ),
-    ]
-    for check in checks:
-        if layout is KVCacheLayout.LBHNC:
-            assert check() == "tp8dcp8_decode"
-        else:
-            # DCP decode is admitted only on SEQ_ALONG_LANE pages.
-            with pytest.raises(ValueError):
-                check()
+    if layout is KVCacheLayout.LBHNC:
+        assert worker._raiden_qwen35_admission_topology() == "tp8dcp8_decode"
+    else:
+        # DCP decode is admitted only on SEQ_ALONG_LANE pages.
+        with pytest.raises(ValueError):
+            worker._raiden_qwen35_admission_topology()
 
 
-@pytest.mark.parametrize("layout,dcp", [("NHD", 8), ("HND", 3)])
+@pytest.mark.parametrize(
+    "layout,dcp", [(KVCacheLayout.LBNHC, 8), (KVCacheLayout.LBHNC, 3)]
+)
 def test_pd_topology_rejects_invalid_layout_or_dcp(monkeypatch, layout, dcp):
     _environment(monkeypatch)
-    monkeypatch.setattr(tc, "raiden_seq_on_lane_layout", lambda *_: layout == "HND")
-    worker = _make_raiden_worker(is_producer=False, tp_size=8, tp_rank=0, dp_size=1)
+    worker = _make_raiden_worker(
+        is_producer=False, tp_size=8, tp_rank=0, dp_size=1, kv_cache_layout=layout
+    )
     worker.vllm_config.parallel_config.decode_context_parallel_size = dcp
     with pytest.raises(ValueError):
         worker._raiden_qwen35_admission_topology()
@@ -474,7 +469,7 @@ def test_pp_pcp_producer_topology_rejects_unsupported_shapes(
     monkeypatch, pp, pcp, tp, hnd
 ):
     worker = _pp_pcp_worker(monkeypatch, pp=pp, pcp=pcp, tp=tp)
-    monkeypatch.setattr(tc, "raiden_seq_on_lane_layout", lambda *_: hnd)
+    worker.vllm_config.cache_config.kv_cache_layout = "LBHNC" if hnd else "LBNHC"
     with pytest.raises(ValueError, match=r"pp\{2,4,8\}pcp\{N\}_prefill"):
         worker._raiden_qwen35_admission_topology()
 

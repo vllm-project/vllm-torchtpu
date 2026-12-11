@@ -221,8 +221,7 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
 def is_seq_along_lane_vllm_layout(layout: VllmKVCacheLayout) -> bool:
     """Return whether `layout` selects the `SEQ_ALONG_LANE` KV page layout."""
     return (
-        KV_LAYOUT_BY_VLLM_LAYOUT.get(layout)
-        is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+        KV_LAYOUT_BY_VLLM_LAYOUT[layout] is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
     )
 
 
