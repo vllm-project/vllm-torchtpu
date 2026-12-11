@@ -1,0 +1,114 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""`msa_dcp_merge_rh.merge` in interpret mode over 8 CPU devices against a
+float64 LSE merge (XLA_FLAGS=--xla_force_host_platform_device_count=8)."""
+
+import dataclasses
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+import jax.numpy as jnp  # noqa: E402
+from jax.sharding import Mesh  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_merge_rh as rhm  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4  # noqa: E402
+
+N, H, D = 8, 64, 128
+
+
+@dataclasses.dataclass(frozen=True)
+class _Dev:
+    id: int
+    coords: tuple
+    core_on_chip: int
+
+
+def _devices(order):
+    return [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in order]
+
+
+ORDERS = [tuple(range(N)), (3, 6, 0, 5, 1, 7, 2, 4)]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_layout_table_owners(order):
+    tab = rhm.layout_table(_devices(order))
+    for k in range(N):
+        assert tab[rhm.rh.OWN, tab[rhm.OWNER + k, 0]] == k
+    assert (tab[rhm.OWNER:] == tab[rhm.OWNER:, :1]).all()
+
+
+def _inputs(num_tokens, seed=3):
+    rng = np.random.default_rng(seed)
+    o = rng.standard_normal((N, H, num_tokens, D)).astype(np.float32)
+    o = np.array(jnp.asarray(o, jnp.bfloat16).astype(jnp.float32))
+    lse = rng.uniform(-30.0, 30.0, (N, H, num_tokens)).astype(np.float32)
+    # Ranks that attended nothing for a token: -inf LSE and a garbage partial.
+    dead = rng.random((N, H, num_tokens)) < 0.2
+    lse[dead] = -np.inf
+    o[dead] = np.nan
+    lse[:, :, 5] = -np.inf  # a token no rank attended
+    o[:, :, 5] = np.nan
+    return o, lse
+
+
+def _reference(o, lse):
+    """float64 merge, rounded to bf16, unrotated: [T, H, D]."""
+    lse64 = lse.astype(np.float64)
+    peak = lse64.max(axis=0)
+    peak = np.where(np.isinf(peak), 0.0, peak)
+    w = np.exp(lse64 - peak[None])
+    s = w.sum(axis=0)
+    w = np.where(s[None] > 0, w / np.where(s > 0, s, 1.0)[None], 0.0)
+    merged = np.where(w[..., None] > 0, o.astype(np.float64) * w[..., None], 0.0).sum(axis=0)
+    merged = np.asarray(jnp.asarray(merged, jnp.bfloat16).astype(jnp.float32), np.float64)
+    out = merged @ msa_fp4.hadamard(D).T.astype(np.float64) / D
+    return out.transpose(1, 0, 2)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,wire,order",
+    [(32, "i8", ORDERS[0]), (16, "bf16", ORDERS[1]), (64, "bf16", ORDERS[0]),
+     (96, "i8", ORDERS[1])],
+)
+def test_merge_matches_reference(num_tokens, wire, order):
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    rhm._call.cache_clear()
+    tab = rhm.layout_table(_devices(order))
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def body(o, lse, rank):
+        return rhm.merge(o[0], lse[0], rank, tab, "x", wire=wire, interpret=True)[None]
+
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("x"),) * 3, out_specs=P("x"),
+                              check_vma=False))
+    o, lse = _inputs(num_tokens)
+    got = f(jnp.asarray(o, jnp.bfloat16), jnp.asarray(lse), jnp.arange(N, dtype=jnp.int32))
+    got = np.asarray(got.astype(jnp.float32))  # [N, T, H / N, D]
+    got = got.transpose(1, 0, 2, 3).reshape(num_tokens, H, D)
+    ref = _reference(o, lse)
+    assert np.isfinite(got).all()
+    assert (got[5] == 0).all()
+    err = np.linalg.norm(got - ref, axis=-1) / np.maximum(np.linalg.norm(ref, axis=-1), 1e-30)
+    live = np.linalg.norm(ref, axis=-1) > 0
+    # bf16: one rounding of each wire partial (~2^-9) on top of the reference's;
+    # int8: per-row absmax (~1/254 of the row's max per element) twice.
+    tol = 2e-2 if wire == "i8" else 8e-3
+    assert np.median(err[live]) < tol / 3, np.median(err[live])
+    assert err[live].max() < tol, err[live].max()
