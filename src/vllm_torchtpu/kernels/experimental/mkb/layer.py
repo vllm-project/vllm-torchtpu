@@ -144,7 +144,7 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
 
 
 def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False,
-                probe=frozenset(), moe=None, stack=()):
+                probe=frozenset(), moe=None, stack=(), stack_offset=None):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
@@ -153,7 +153,11 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     (qkv for the layer after the last, residual). The carry (qkv, residual) stays in VMEM between layers.
     debug (bitwise localization only): also output the last layer's stage intermediates, DEBUG_OUTPUTS.
     moe (EP segment, layers 31-59): an ep_layer.EpMoe; step 7 runs its Kernel A parts with the EP routed experts
-    (ka_parts is unused) and the operand groups are operand_groups(moe)."""
+    (ka_parts is unused) and the operand groups are operand_groups(moe).
+    stack_offset: static row offset per stacked group, {name: off}: layer i of the call reads row l0 + i + off. The
+    stacks live in different row spaces (the o_proj / shared stacks over every decoder layer, the KA / EP copies
+    over their segment, the EP experts over the MoE layers); l0 is the segment's own row, the offsets map it."""
+    off = dict(stack_offset or {})
     per_names, stacked_names = operand_groups(moe, stack)
     if moe is not None:
         from vllm_torchtpu.kernels.experimental.mkb import ep_layer
@@ -178,7 +182,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         per = [dict(zip(per_names, take(len(per_names)))) for _ in range(nl)]
         stk = dict(zip(stacked_names, take(len(stacked_names))))
         for li in range(nl):  # stacked per-layer groups: this layer's row of the stack
-            per[li].update({n: stk[n].at[l0_s[0] + li] for n in stack})
+            per[li].update({n: stk[n].at[l0_s[0] + li + off.get(n, 0)] for n in stack})
         qkv_out, res_out = take(2)
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,

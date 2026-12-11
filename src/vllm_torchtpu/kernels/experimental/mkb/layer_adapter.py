@@ -152,9 +152,11 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     return out
 
 
-def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False):
+def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False, stack=()):
     """Per rank: the served_ep_layer operands -> its outputs through one mkb.layer call with moe=EpMoe (WS5).
-    negctl: the EP expert slots rolled by one in the stack (another expert's weights) -> outputs must differ."""
+    negctl: the EP expert slots rolled by one in the stack (another expert's weights) -> outputs must differ.
+    stack: STACKABLE groups passed as stacks: a 2-row stack [another layer's, this layer's] read with
+    stack_offset 1 (the o_proj / shared stacks' row space differs from the EP copies')."""
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     l, lid = 0, cfg.first_layer
@@ -192,7 +194,8 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False):
                         oproj_at=getattr(cfg, "oproj_at", "entry"))
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
-                          interpret=interpret, me=me, moe=moe, debug=debug)
+                          interpret=interpret, me=me, moe=moe, debug=debug, stack=tuple(stack),
+                          stack_offset={n: 1 for n in stack})
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
     smem = dict(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), wpl["tables"]),
                 work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
@@ -208,7 +211,9 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False):
     stacked = dict(ep_gate=w("gate_w")[None], ep_bias=w("bias").reshape(1, 1, -1).astype(F32),
                    ep_w13=w13[None], ep_s13=w("ep_s13")[None], ep_w2=w("ep_w2")[None],
                    ep_s2=w("ep_s2")[None], ep_rx_moves=mv[None])
-    per_n, stk_n = ly.operand_groups(moe)
+    for n in stack:  # row 0: a perturbed copy (must not be read), row 1: this layer's
+        stacked[n] = jnp.stack([per[n] * 2 if per[n].dtype != jnp.float8_e4m3fn else per[n][::-1], per[n]])
+    per_n, stk_n = ly.operand_groups(moe, tuple(stack))
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
     q2, r2, *dbg = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED], *[per[n] for n in per_n],
@@ -220,6 +225,8 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False):
 
 
 mkb_ep_layer_negctl = functools.partial(mkb_ep_layer, negctl=True)
+# o_proj (and, once Kernel A takes the shared stacks whole, the shared expert) from [L, ...] stacks (WS8 / 33).
+mkb_ep_layer_ostack = functools.partial(mkb_ep_layer, stack=("o_w", "o_s"))
 
 
 # iq rows without the bf16 rounding (XLA excess-precision form of the served pad(rotate(index_q).astype(f32))).
