@@ -2930,6 +2930,9 @@ class TPURaidenConnectorWorker:
         # Native terminal records a late poll consumed but did not report;
         # the next model-runner poll replays them ahead of its own.
         self._stage3_late_native: list[tuple[list, list, list]] = []
+        # The trace annotations of the loads a late poll reported; the next
+        # model-runner poll writes them (_report_stage3_load_complete).
+        self._stage3_late_annotations: list[dict[str, Any]] = []
         # Producer registrations handed to the side thread (the
         # async_register option): one future per step, the
         # request ids it carries, and the thread's own controller client.
@@ -7175,6 +7178,14 @@ class TPURaidenConnectorWorker:
             and not self._stage3_sharded_consumer()
         ):
             self._drain_stage3_submit_outcomes()
+        if self._stage3_late_annotations:
+            # The trace annotations of the loads a late poll reported, written
+            # on this thread, where the profiler records them.
+            annotations = self._stage3_late_annotations
+            self._stage3_late_annotations = []
+            for annotation in annotations:
+                with TraceAnnotation("KV_Cache_Decode_Recv_Complete", **annotation):
+                    pass
         done_sending, done_recving, failed_recving = engine.poll_stats()
         if self._stage3_late_native:
             # Records a late poll took off the manager and left for this
@@ -7366,8 +7377,16 @@ class TPURaidenConnectorWorker:
             self._stage3_terminal_loads.add(req_id)
 
     def _report_stage3_load_complete(self, req_id: str, *, late: bool) -> None:
-        """Writes a completed load's trace annotation and log line, for the
-        regular poll or the late poll (``late``)."""
+        """Writes a completed load's log line and trace annotation, for the
+        regular poll or the late poll (``late``).
+
+        The late poll runs on vLLM's async output thread. PyTorch keeps the
+        profiler's state per thread and TPUWorker.profile starts the
+        profiler on the worker's main thread, so an annotation written there
+        would not be recorded: the late poll logs the load and leaves its
+        annotation to the next regular poll (_poll_finished_locked), which
+        runs on the model-runner thread. Both callers hold the poll lock.
+        """
         uuid = self._stage3_submitted_loads.get(req_id)
         num_tokens = self._stage3_submitted_load_tokens.get(req_id)
         if uuid is None or num_tokens is None:
@@ -7377,31 +7396,33 @@ class TPURaidenConnectorWorker:
         latency_ms = None
         if start_time is not None:
             latency_ms = (time.perf_counter() - start_time) * 1000
-        with TraceAnnotation(
-            "KV_Cache_Decode_Recv_Complete",
-            uuid=uuid,
-            request_id=str(req_id),
-            source_req_id=str(source_req_id),
-            num_tokens=num_tokens,
-            reshard_e2e_latency_ms=(
+        annotation = {
+            "uuid": uuid,
+            "request_id": str(req_id),
+            "source_req_id": str(source_req_id),
+            "num_tokens": num_tokens,
+            "reshard_e2e_latency_ms": (
                 round(latency_ms, 3) if latency_ms is not None else 0.0
             ),
-        ):
-            logger.info(
-                "%s",
-                json.dumps(
-                    {
-                        "event": "raiden_stage3_receiver_complete",
-                        "req_id": source_req_id,
-                        "destination_req_id": req_id,
-                        "uuid": uuid,
-                        "num_tokens": num_tokens,
-                        "reshard_e2e_latency_ms": latency_ms,
-                        "late": late,
-                    },
-                    sort_keys=True,
-                ),
-            )
+        }
+        log_line = json.dumps(
+            {
+                "event": "raiden_stage3_receiver_complete",
+                "req_id": source_req_id,
+                "destination_req_id": req_id,
+                "uuid": uuid,
+                "num_tokens": num_tokens,
+                "reshard_e2e_latency_ms": latency_ms,
+                "late": late,
+            },
+            sort_keys=True,
+        )
+        if late:
+            logger.info("%s", log_line)
+            self._stage3_late_annotations.append(annotation)
+            return
+        with TraceAnnotation("KV_Cache_Decode_Recv_Complete", **annotation):
+            logger.info("%s", log_line)
 
     def _submit_stage3_async_complete(self, req_id: str, uuid: int) -> None:
         """Hand one complete_request_blocks RPC to the background thread.

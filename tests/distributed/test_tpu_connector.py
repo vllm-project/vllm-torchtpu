@@ -8777,8 +8777,8 @@ class TestStage3LatePoll:
     """late_poll_finished_recving reports accepted loads off the step and
     hands every other manager record to the next model-runner poll."""
 
-    def _consumer(self):
-        worker = _make_raiden_worker(tp_rank=0, tp_size=2, is_producer=False)
+    def _consumer(self, tp_size=2):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=tp_size, is_producer=False)
         engine = MagicMock()
         worker._raiden_transfer_engine = engine
         worker._stage3_destination_req_ids = {"src-a": "dst-a", "src-b": "dst-b"}
@@ -8815,6 +8815,11 @@ class TestStage3LatePoll:
         ):
             if late:
                 assert worker.late_poll_finished_recving() == {"dst-a"}
+                # The next model-runner poll writes it, once.
+                assert annotations == []
+                engine.poll_stats.return_value = ([], [], [])
+                worker._poll_finished(engine)
+                worker._poll_finished(engine)
             else:
                 worker._poll_finished(engine)
                 assert worker._done_recving == {"dst-a"}
@@ -8822,6 +8827,75 @@ class TestStage3LatePoll:
             (name, kwargs["request_id"], kwargs["uuid"], kwargs["num_tokens"])
             for name, kwargs in annotations
         ] == [("KV_Cache_Decode_Recv_Complete", "dst-a", 1, 10)]
+
+    # TP2 is a head-sharded consumer; TP1 is not (a DP x TP1 decode leg).
+    @pytest.mark.parametrize("tp_size", [1, 2])
+    def test_a_late_reported_load_is_annotated_on_the_model_runner_thread(
+        self, tp_size
+    ):
+        """The late poll runs on vLLM's async output thread; the annotation of
+        a load it reports is entered on the thread of the next regular poll."""
+        worker, engine = self._consumer(tp_size)
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        entered: list = []
+
+        class _Recorder:
+            def __init__(self, name, **kwargs):
+                self.name, self.kwargs = name, kwargs
+
+            def __enter__(self):
+                entered.append(
+                    (self.name, self.kwargs["request_id"], threading.current_thread())
+                )
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        reported: list = []
+        with (
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            patch(f"{_MOD}.TraceAnnotation", _Recorder),
+        ):
+            late = threading.Thread(
+                target=lambda: reported.append(worker.late_poll_finished_recving())
+            )
+            late.start()
+            late.join(5.0)
+            assert reported == [{"dst-a"}]
+            assert entered == []
+            engine.poll_stats.return_value = ([], [], [])
+            with patch.object(worker, "_drain_stage3_submit_outcomes"):
+                worker.get_finished(set())
+        assert entered == [
+            ("KV_Cache_Decode_Recv_Complete", "dst-a", threading.current_thread())
+        ]
+
+    def test_the_profiler_records_a_load_the_late_poll_reports(self):
+        """The profiler runs on this thread, as TPUWorker.profile starts it on
+        the worker's main thread, and the late poll on another one: the trace
+        holds the load's annotation once."""
+        worker, engine = self._consumer()
+        engine.poll_stats.return_value = ([], ["src-a"], [])
+        with (
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profile,
+        ):
+            late = threading.Thread(target=worker.late_poll_finished_recving)
+            late.start()
+            late.join(5.0)
+            engine.poll_stats.return_value = ([], [], [])
+            with patch.object(worker, "_drain_stage3_submit_outcomes"):
+                worker.get_finished(set())
+        names = [
+            event.name
+            for event in profile.events()
+            if event.name.startswith("KV_Cache_Decode_Recv_Complete")
+        ]
+        assert len(names) == 1, names
+        assert "request_id=dst-a," in names[0]
 
     def test_an_accepted_load_whose_submission_is_in_flight_waits(self):
         worker, engine = self._consumer()
