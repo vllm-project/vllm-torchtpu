@@ -13,7 +13,8 @@
 # limitations under the License.
 """The grouped matmul's hand-streamed whole-expert rhs slabs are off unless
 the caller passes gmm_v2's rhs_stream, and then cover only whole-expert tiles
-of non-fused projections without bias or packed weights."""
+of non-fused projections with more than one weight group and without bias or
+packed weights."""
 
 import inspect
 from types import SimpleNamespace
@@ -33,6 +34,7 @@ def _cfgs(
     has_bias=False,
     unpack=False,
     rhs_stream=True,
+    groups=8,
 ):
     """The fields use_rhs_stream reads: a GMM2 of 4096 x 1024 per expert."""
     return SimpleNamespace(
@@ -40,7 +42,7 @@ def _cfgs(
         fuse_act=fuse_act,
         out_size_n=1024,
         tiles=SimpleNamespace(tile_n=tile_n, tile_k=tile_k),
-        dims=SimpleNamespace(size_k=4096),
+        dims=SimpleNamespace(size_k=4096, size_group=groups),
         rhs_cfgs=SimpleNamespace(has_bias=has_bias, should_unpack=unpack),
     )
 
@@ -63,8 +65,21 @@ def test_off_whole_expert_tiles_keep_emit_pipeline():
         (_cfgs(tile_k=2048), False),
         (_cfgs(has_bias=True), False),
         (_cfgs(unpack=True), False),
+        # One weight group, as the linear layers pass: one slab, nothing to
+        # fetch ahead.
+        (_cfgs(groups=1), False),
+        (_cfgs(groups=2), True),
     ],
-    ids=["whole_expert", "fused", "split_n", "split_k", "bias", "packed"],
+    ids=[
+        "whole_expert",
+        "fused",
+        "split_n",
+        "split_k",
+        "bias",
+        "packed",
+        "one_group",
+        "two_groups",
+    ],
 )
 def test_on_only_whole_expert_tiles_stream(cfgs, streamed):
     assert bool(gmm_v2.use_rhs_stream(cfgs)) is streamed

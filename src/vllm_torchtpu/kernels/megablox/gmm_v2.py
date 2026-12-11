@@ -247,13 +247,16 @@ def use_rhs_stream(cfgs: "GmmConfigs") -> bool:
     """Whether rhs slabs are streamed by hand instead of by emit_pipeline.
 
     Covers whole-expert tiles (one n tile, one k tile) on non-fused projections
-    (GMM2), where every grid step of a group needs the same slab. Streaming them
+    (GMM2) with more than one weight group, where every grid step of a group
+    needs the same slab and a later group's slab can be fetched ahead (one
+    group has one slab, so there is nothing to stream). Streaming them
     by hand lets the first slab's DMA start before fill_metadata instead of
     after it, and queues the second slab after the first LHS copy. Only when
     the caller asks for gmm_v2's rhs_stream.
     """
     return cfgs.rhs_stream and (
         cfgs.fuse_act is None
+        and cfgs.dims.size_group > 1
         and cfgs.tiles.tile_n == cfgs.out_size_n
         and cfgs.tiles.tile_k == cfgs.dims.size_k
         and not cfgs.rhs_cfgs.has_bias
