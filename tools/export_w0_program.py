@@ -229,6 +229,7 @@ def _verify_manifest(
         tp=ranks,
         sink_rows=rows + 1,
         pool_pages=pool_pages,
+        start_layer=int(cfg["start_layer"]),
     )
     program = w0_program.StepServeProgram.load(
         str(manifest_path),
@@ -260,6 +261,14 @@ def _verify_manifest(
             raise RuntimeError(
                 f"rank {rank} static pack shape {pack.shape} != {(static_len,)}"
             )
+
+
+def _resolve_start_layer(plan_cfg: dict[str, Any], override: int | None) -> int:
+    if override is not None:
+        return int(override)
+    if "start_layer" in plan_cfg:
+        return int(plan_cfg["start_layer"])
+    return 0 if plan_cfg.get("ple_served") is not None else 1
 
 
 def _export(args: argparse.Namespace) -> Path:
@@ -304,10 +313,11 @@ def _export(args: argparse.Namespace) -> Path:
         if args.mesh_order is not None
         else [int(r) for r in plan_cfg["mesh_order"]]
     )
+    start_layer = _resolve_start_layer(plan_cfg, args.start_layer)
     cfg = ss.serve_config(
         plan_cfg,
         requests=requests,
-        start_layer=1,
+        start_layer=start_layer,
         pool_pages=pool_pages,
         mesh_order=mesh_order,
     )
@@ -428,6 +438,8 @@ def _export(args: argparse.Namespace) -> Path:
         "lower_s": round(lower_s, 3),
         "static_pack_s": round(static_pack_s, 3),
     }
+    if caps.get("fin_entry") is not None:
+        side["fin_entry"] = caps["fin_entry"]
 
     if serve.device_fill():
         call_form_by_arg = {entry["arg"]: entry for entry in call_form}
@@ -498,6 +510,7 @@ def _export(args: argparse.Namespace) -> Path:
         "plan": os.path.relpath(plan_path, root),
         "step": args.step,
         "module": os.path.relpath(sidecar_path, root),
+        "start_layer": int(cfg["start_layer"]),
     }
     _atomic_write_json(manifest_path, manifest)
 
@@ -574,6 +587,15 @@ def _parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Override plan unified KV pool page count.",
+    )
+    parser.add_argument(
+        "--start-layer",
+        type=int,
+        default=None,
+        help=(
+            "Override plan start_layer (defaults to plan value, 0 with ple_served, "
+            "else 1)."
+        ),
     )
     parser.add_argument(
         "--mesh-order",
