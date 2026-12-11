@@ -66,8 +66,10 @@ MAX_SEPARATE_WRITE_ROUNDS = 2
 # copies WINDOW_ROWS cache rows (the request's newest) into each SparseCore's
 # Spmem, and lane 0 of each 16-slot stream of the index list picks the
 # stream's source: a cache row reads HBM as today, WINDOW_SPMEM | offset reads
-# the window's copy, WINDOW_SKIP (no live slot) reads nothing.
-WINDOW_ROWS = 4096
+# the window's copy, WINDOW_SKIP (no live slot) reads nothing. 8192 rows is
+# the most the 128-lane meta row can name (128 pieces of 64 rows); with packed
+# rope the copy takes 4.5 MiB of each SparseCore's Spmem.
+WINDOW_ROWS = 8192
 WINDOW_PIECE_ROWS = OCCURRENCES_PER_ATOM
 WINDOW_PIECES = WINDOW_ROWS // WINDOW_PIECE_ROWS
 WINDOW_SPMEM = 1 << 30

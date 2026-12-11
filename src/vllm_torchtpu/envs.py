@@ -1425,10 +1425,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPARSE_MLA_TQ_FUSE_QK": env_bool("TPU_SPARSE_MLA_TQ_FUSE_QK", default=False),
     # Prefill buckets on the live-group fused prep (TPU_DCP_MLA_MIXED_FUSED_PREP)
     # and on the non-DCP SparseCore path's ring gather: each chunk's SparseCore
-    # gather copies the request's newest 4096 cache rows into Spmem once and
-    # serves every 16-key stream that lies there from that copy, so the keys
-    # most tokens pick are read from HBM once per call; streams with no live key
-    # are not read. Same bytes on every live key.
+    # gather copies the request's newest `native_sc_gather.WINDOW_ROWS` cache
+    # rows into Spmem once and serves every 16-key stream that lies there from
+    # that copy, so the keys most tokens pick are read from HBM once per call;
+    # streams with no live key are not read. Same bytes on every live key.
     "TPU_PREFILL_GATHER_WINDOW_CACHE": env_bool(
         "TPU_PREFILL_GATHER_WINDOW_CACHE", default=False
     ),
