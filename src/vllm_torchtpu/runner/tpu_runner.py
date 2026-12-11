@@ -382,17 +382,9 @@ def _update_read_offsets_verify_impl(
     stacked_groups: torch.Tensor,
     next_tokens: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute accepted-token read offsets on bucketed `next_tokens` [B, K+1]
-    and scatter across all mamba groups `stacked_groups` ([width] or [G, width])
-    in one program. When `B < width` (e.g. `next_tokens` padded to `padded_num_reqs`
-    while `stacked_groups` is sized to `target_num_reqs`), pads `offsets` to
-    `width` in-graph so no eager `F.pad` or view materialization runs outside
-    compile. Padded tail positions carry slot 0 (the null block) and receive
-    offset 0.
-
-    Returns the `[width]` offsets, one per batch position, for the
-    boundary-state copy (`spec_boundary_state.copy_states`), which reads only
-    the chunk's real rows."""
+    """Scatter each row's accepted-token read offset of `next_tokens`
+    [B, K+1] to every mamba group of `stacked_groups` ([width] or [G, width])
+    in one program, padding to `width` in-graph; returns the [width] offsets."""
     if stacked_groups.ndim == 1:
         stacked_groups = stacked_groups.unsqueeze(0)
     width = stacked_groups.shape[1]
@@ -8336,16 +8328,9 @@ class TPUModelRunner(GPUModelRunner):
                 self._precompile_draft_extract()
 
     def _precompile_draft_extract(self) -> None:
-        """Warm the separate draft extract (`_compiled_extract_draft_token_ids`)
-        at every shape an async spec step can give it.
-
-        It runs when a step's logits rows do not cover its tokens (a verify
-        step that also schedules prefill tokens), so the fused substitute and
-        extract above does not apply. Its logits and target indices have the
-        padded logits length L, at most the bucket of `max_num_reqs * (K + 1)`
-        rows, and its input the step's N >= L padded tokens. Called under
-        no_grad.
-        """
+        """Warm `_compiled_extract_draft_token_ids` at every (N, L) pair of
+        padded token count N >= padded logits length L that a verify step with
+        prefill tokens can give it. Called under no_grad."""
         from vllm_torchtpu.runner.tpu_runner_async_output import (
             _compiled_extract_draft_token_ids,
         )

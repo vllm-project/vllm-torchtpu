@@ -32,14 +32,9 @@ SECTION = "tpu_runner"
 @dataclass(frozen=True)
 class RunnerOptions:
     stage_timing: bool = True
-    """Record each step's per-stage device and host timings
-    (``RunnerStageTiming``) for the KV connector's transfer statistics. It takes
-    effect only when the KV connector has a ``TpuKVConnectorStats`` sink
-    (``TPUConnector`` or ``TPURaidenConnector``, alone or inside a
-    multi-connector), because nothing else reads the timings. On by default, so
-    those connectors' statistics are unchanged; set it to false to save the
-    per-stage event records, which cost about 0.4-0.5 ms per decode step at
-    batch 1-2 under P/D."""
+    """Add the runner's per-stage timings to the KV-transfer statistics of a
+    connector with a ``TpuKVConnectorStats`` sink (see
+    docs/user_guide/disaggregated_serving.md)."""
 
 
 def parse(raw: Any) -> RunnerOptions:
