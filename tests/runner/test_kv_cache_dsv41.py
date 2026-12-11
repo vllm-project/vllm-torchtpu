@@ -47,6 +47,7 @@ from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
     dsv41_gather_cache_rows,
 )
+from vllm_torchtpu.layers.adapter.dsv41_kv_cache import DsV41CacheLayer
 from vllm_torchtpu.models.vllm.deepseek_v41 import DsV41CacheMixin
 from vllm_torchtpu.models.vllm.deepseek_v41 import cache as cache_mod
 from vllm_torchtpu.offload import raiden_store
@@ -59,7 +60,6 @@ from vllm_torchtpu.offload.raiden_store import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv41 import (
-    DsV41CacheLayer,
     DsV41KVCacheAllocator,
     is_cache_for_ds_v41,
 )
@@ -153,9 +153,8 @@ class _ZeroBlockHarness(TPUModelRunner):
         self._fenced_h2d_sources: list[Any] = []
         self._free_h2d_sources: dict[Any, list[torch.Tensor]] = {}
         self._registered_h2d_sources: set[int] = set()
-        self.ds_v41_zero_owner = (
-            DsV41KVCacheAllocator(self) if enable_dsv41_owner else None
-        )
+        if enable_dsv41_owner:
+            self._kv_block_zeroer = DsV41KVCacheAllocator(self)
         self.recorded_copies: list[tuple[list[int], list[int]]] = []
 
     def _copy_mamba_state_blocks(
@@ -282,6 +281,7 @@ def _make_manager_runner(
         _mamba_num_blocks=None,
         _uniform_mamba_layout=False,
         _subpage_kernel_block_size=None,
+        _pool_block_split=1,
         use_spmd=False,
         enforce_eager=True,
         max_num_reqs=4,
@@ -292,7 +292,6 @@ def _make_manager_runner(
         runner_only_attn_layers=set(),
         block_table_cpu=torch.zeros((4, 8), dtype=torch.int32),
         attn_groups=[],
-        ds_v41_zero_owner=None,
         may_reinitialize_input_batch=_may_reinit,
         precompile_seed_spy=precompile_seed_spy,
         _precompile_dense_kv_cache_block_copies=MagicMock(),
@@ -319,7 +318,10 @@ def cpu_cache_ops(monkeypatch: pytest.MonkeyPatch) -> None:
         after: torch.Tensor | None = None,
         page_tokens: int = 16,
     ) -> None:
-        del after, page_tokens
+        del after
+        assert page_tokens > 0 and (page_tokens & (page_tokens - 1)) == 0, (
+            f"page_tokens must be a positive power of two; got {page_tokens}"
+        )
         sub = bank.view(-1, updates.shape[1])
         loc = slots.long()
         valid = (loc >= 0) & (loc < sub.shape[0])
@@ -362,6 +364,23 @@ def test_should_keep_runner_imports_acyclic_and_base_layer_abstract() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+    model_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "import vllm_torchtpu.models.vllm.deepseek_v41.cache; "
+                "assert not any("
+                "m.startswith('vllm_torchtpu.runner') for m in sys.modules)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert model_proc.returncode == 0, model_proc.stderr
 
 
 @pytest.mark.parametrize(
@@ -455,7 +474,7 @@ def test_should_enable_blhnc_and_multi_shape_raiden_offload_when_arch_is_dsv41(
     for idx, pool in enumerate(runner.kv_cache_raw_tensors):
         pool[2].fill_(idx + 11)
     saved_block2 = [entry.tensor[2].clone() for entry in canonical.tensors]
-    allocator.zero_blocks([2])
+    allocator.zero_block_ids([2])
     for pool in runner.kv_cache_raw_tensors:
         assert int(pool[2].abs().max().item()) == 0
     for entry, host_bytes in zip(canonical.tensors, saved_block2, strict=True):
@@ -516,7 +535,7 @@ def test_should_prioritize_dsv41_before_dsv4_in_kv_cache_manager(
         manager.initialize_kv_cache(kv_cfg)
     ds_v4_spy.assert_not_called()
     dsv41_cover_spy.assert_called_once()
-    assert runner.ds_v41_zero_owner is manager.ds_v41
+    assert runner._kv_block_zeroer is manager.ds_v41
     assert dual_swa.paged_cache_rows is not None
 
     v4_swa = _PureDsV4SWACache(raw_specs["model.layers.0.attn.swa_cache"])
@@ -543,7 +562,7 @@ def test_should_prioritize_dsv41_before_dsv4_in_kv_cache_manager(
     v4_init_spy.assert_called_once()
     v41_init_spy.assert_not_called()
     v4_cover_spy.assert_not_called()
-    assert v4_runner.ds_v41_zero_owner is None
+    assert not hasattr(v4_runner, "_kv_block_zeroer")
 
     monkeypatch.setattr("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", 1)
     with (
@@ -583,7 +602,7 @@ def test_should_prioritize_dsv41_before_dsv4_in_kv_cache_manager(
         plain_mgr.initialize_kv_cache(plain_cfg)
     plain_v4_spy.assert_not_called()
     plain_v41_spy.assert_not_called()
-    assert plain_runner.ds_v41_zero_owner is None
+    assert not hasattr(plain_runner, "_kv_block_zeroer")
     assert len(plain_runner.kv_caches) == 1
 
 
@@ -937,7 +956,7 @@ def test_should_leave_non_dsv41_unified_pool_untouched_when_owner_is_absent(
         profiler_rank=0,
         profiler_world_size=1,
     )
-    assert fresh_runner.ds_v41_zero_owner is None
+    assert not hasattr(fresh_runner, "_kv_block_zeroer")
 
     mamba_pool = torch.full((8, 4, 128), 321, dtype=torch.int32)
     mamba_pool[0].zero_()
@@ -961,13 +980,6 @@ def test_should_fail_fast_when_dsv41_null_block_zero_invariant_is_violated() -> 
 
     with pytest.raises(RuntimeError, match="null_block=0 must remain all-zero"):
         harness.zero_blocks_public([2])
-
-    tpu_backing = torch.zeros((8, 4, 128), dtype=torch.int32)
-    fake_tpu_pool = _FakeTpuPool(tpu_backing)
-    tpu_harness = _ZeroBlockHarness([fake_tpu_pool], torch.device("cpu"))
-    assert tpu_harness.ds_v41_zero_owner is not None
-    with pytest.raises(ValueError, match="copy_blocks_fn is required"):
-        tpu_harness.ds_v41_zero_owner.zero_blocks([2])
 
 
 def test_should_reject_overlapping_same_group_bindings_when_corrupted() -> None:
@@ -1330,9 +1342,27 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
     allocator_over = DsV41KVCacheAllocator(cast(TPUModelRunner, runner_over))
     with (
         FakeTensorMode(),
-        pytest.raises(ValueError, match="16 GiB single-bank SparseCore limit"),
+        pytest.raises(
+            ValueError,
+            match=(
+                f"16 GiB single-bank SparseCore limit.*"
+                f"largest legal num_blocks is {MAX_L20_SINGLE_BANK_BLOCKS}.*"
+                f"--num-gpu-blocks-override={MAX_L20_SINGLE_BANK_BLOCKS}"
+            ),
+        ),
     ):
         allocator_over.initialize_kv_cache(over_cfg, lambda n: prepared[n], {})
+
+    # Regression: when allocated bytes/block exceed vLLM's budgeted block_stride
+    # (e.g. unbudgeted overflow pools), fail fast instead of oversubscribing HBM.
+    tight_tensor = dataclasses.replace(
+        small_cfg.kv_cache_tensors[0], block_stride=upstream_bpb - 512
+    )
+    underbudget_cfg = dataclasses.replace(small_cfg, kv_cache_tensors=[tight_tensor])
+    with pytest.raises(ValueError, match="exceeding vLLM's budgeted block_stride"):
+        DsV41KVCacheAllocator(
+            cast(TPUModelRunner, _make_manager_runner(vcfg, {}))
+        ).initialize_kv_cache(underbudget_cfg, lambda n: prepared[n], {})
 
     # Regression: when num_blocks is so large that raw_max_sc_rows < 8,
     # clamping max_mla_rows_per_block to 8 must not bypass the 16 GiB fail-fast guard.
@@ -1352,12 +1382,18 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
         .block_stride
     )
     min_cfg = kcu.get_kv_cache_config_from_groups(vcfg, min_groups, min_bpb * 4)
-    extreme_over_cfg = dataclasses.replace(
-        min_cfg, num_blocks=(SPARSECORE_CAP_BYTES // (8 * 512)) + 1
-    )
+    min_max_blocks = SPARSECORE_CAP_BYTES // (8 * 512)
+    extreme_over_cfg = dataclasses.replace(min_cfg, num_blocks=min_max_blocks + 1)
     with (
         FakeTensorMode(),
-        pytest.raises(ValueError, match="16 GiB single-bank SparseCore limit"),
+        pytest.raises(
+            ValueError,
+            match=(
+                f"16 GiB single-bank SparseCore limit.*"
+                f"largest legal num_blocks is {min_max_blocks}.*"
+                f"--num-gpu-blocks-override={min_max_blocks}"
+            ),
+        ),
     ):
         DsV41KVCacheAllocator(
             cast(TPUModelRunner, _make_manager_runner(vcfg, {}))

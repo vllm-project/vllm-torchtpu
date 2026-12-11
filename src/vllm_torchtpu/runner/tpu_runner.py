@@ -269,8 +269,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
-    from vllm_torchtpu.runner.kv_cache_dsv41 import DsV41KVCacheAllocator
-
 
 @dataclass
 class ExecuteModelState:
@@ -797,7 +795,6 @@ class TPUModelRunner(GPUModelRunner):
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
-    ds_v41_zero_owner: "DsV41KVCacheAllocator | None" = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -2693,15 +2690,17 @@ class TPUModelRunner(GPUModelRunner):
         (pool,) = raws
         copy_mamba_state_rows(pool, src, dst, layout.num_pools, layout.split)
 
-    def _zero_block_ids(self, block_ids: list[int]) -> None:
-        if self.ds_v41_zero_owner is not None:
-            self.ds_v41_zero_owner.zero_blocks(
-                block_ids,
-                split=self._pool_block_split,
-                copy_blocks_fn=self._copy_mamba_state_blocks,
-            )
-            return
-        super()._zero_block_ids(block_ids)
+    def _mamba_seed_copy_bucket_limit(self) -> int:
+        num_groups = max(
+            1,
+            len(self._mamba_copy_plan),
+            len(self.kv_cache_config.kv_cache_groups)
+            if self.kv_cache_config is not None
+            else 0,
+        )
+        return self._bucket_len(
+            num_groups * max(1, self.max_num_reqs) * self._pool_block_split
+        )
 
     def is_unified_pool_used(self) -> bool:
         """Whether the attention-shaped unified KV block pool is active
@@ -3163,9 +3162,9 @@ class TPUModelRunner(GPUModelRunner):
         # The base implementation uses an advanced-index assignment which
         # TorchTPU functionalizes into a full raw-storage result. Hide only
         # the copy field from it; state updates stay intact. For DeepSeek-V4.1,
-        # our `_zero_block_ids` override zeroes `new_block_ids_to_zero` on word
-        # pools via `ds_v41_zero_owner`. Other models do not need block zeroing
-        # on TPU (only GPU workers build a `_kv_block_zeroer`): for a request
+        # `DsV41KVCacheAllocator` installs itself as `self._kv_block_zeroer` so
+        # base `_zero_block_ids` zeroes `new_block_ids_to_zero` on word pools.
+        # Other models do not set `_kv_block_zeroer` on TPU: for a request
         # with no history, GDN kernels read state only when
         # `has_initial_state = (seq_lens - query_lens) > 0`
         # (kernels/gdn/v3/metadata.py) and use zeros otherwise
@@ -9176,16 +9175,7 @@ class TPUModelRunner(GPUModelRunner):
                 self.kv_cache_raw_tensors,
             )
         with self._precompile_timed("mamba state seed copies"):
-            num_groups = max(
-                1,
-                len(self._mamba_copy_plan),
-                len(self.kv_cache_config.kv_cache_groups)
-                if self.kv_cache_config is not None
-                else 0,
-            )
-            limit = self._bucket_len(
-                num_groups * self.max_num_reqs * self._pool_block_split
-            )
+            limit = self._mamba_seed_copy_bucket_limit()
             n = 8
             while n <= limit:
                 src = torch.zeros(n, dtype=torch.int32).to(self.device)

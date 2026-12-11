@@ -16,8 +16,11 @@
 vLLM's stock ``SingleTypeKVCacheManager.__init__`` excludes
 ``CircularBufferSpec`` from ``_record_new_block_ids`` even when
 ``needs_kv_cache_zeroing=True``. DeepSeek-V4.1's single-bank BLHNC pool
-co-locates float32 compressor ring states inside mixed-dtype physical blocks,
-so newly claimed ring blocks must be zeroed on the worker before first use.
+co-locates float32 compressor ring states inside mixed-dtype physical blocks;
+``DeepseekCompressor`` reads ``state_cache[prev_blocks, prev_slot]`` as float32
+score/state pairs before masking, where stale non-zero or NaN bit patterns from
+a prior MLA/SWA/ring occupant corrupt the softmax gate. Newly claimed ring
+blocks must therefore be zeroed on the worker before first use.
 
 Mirroring ``core/runner_slot_mamba.py``, this module registers a dedicated
 ``ZeroingCircularBufferSpec`` / ``ZeroingCircularBufferManager`` pair via

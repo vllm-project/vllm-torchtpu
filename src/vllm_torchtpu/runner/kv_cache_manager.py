@@ -2060,7 +2060,8 @@ class KVCacheManager:
         _is_ds_v4 = not _is_ds_v41 and any(
             is_cache_for_ds_v4(module) for module in forward_context.values()
         )
-        self.runner.ds_v41_zero_owner = None
+        if hasattr(self.runner, "_kv_block_zeroer"):
+            del self.runner._kv_block_zeroer
 
         # ---- Block-major KV Cache Initialization (VLLM_TPU_BLOCK_MAJOR_KV) ----
         # Bundles all attention layer fragments into a single contiguous array in HBM:
