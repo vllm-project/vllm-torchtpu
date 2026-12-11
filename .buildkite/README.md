@@ -187,24 +187,43 @@ exclusive (`bootstrap.py` fails the build if more than one is set; `ready`,
 
 Repository collaborators and maintainers can add the `run-ubench-eval` label to
 an in-repo (non-fork) PR in `vllm-project/vllm-torchtpu` to opt that PR into
-publishing an immutable Artifact Registry marker tag for downstream evaluation
-runners. Adding `run-ubench-eval` does not change which CI lanes `bootstrap.py`
-uploads (the PR still needs a CI build, such as via `ready`), and fork PRs never
-publish marker tags. In `vllm-torchtpu-ci`, `.buildkite/scripts/setup_docker_env.sh`
-aliases the pushed or reused base CI image (`<commit>-<vllm><suffix>`, where
-`<suffix>` is empty for `dev`, `-omni` for `omni`, or `-prod` for `prod`) with:
+publishing an Artifact Registry marker tag. Adding `run-ubench-eval` does not
+change which CI lanes `bootstrap.py` uploads (the PR still needs a CI build,
+such as via `ready`), and fork PRs never publish marker tags.
 
-- `main-<commit>-<vllm><suffix>` on true post-merge `main` builds (non-PR,
-  non-merge-queue, non-tag, non-canary, 7-to-40 character lowercase hex commit
-  SHA verified as an ancestor of `origin/main` when present, and no `CI_IMAGE`
-  or `VLLM_COMMIT_HASH_OVERRIDE` overrides).
+`bootstrap.py` resolves marker eligibility once from `BuildContext` and
+publishes the canonical prefix (`main` or `pr-<number>`) to Buildkite
+meta-data (`CI_IMAGE_MARKER_PREFIX`), mirroring `TORCHTPU_NIGHTLY_LEG`. In
+`vllm-torchtpu-ci`, `.buildkite/scripts/setup_docker_env.sh` reads
+`CI_IMAGE_MARKER_PREFIX` and aliases the pushed or reused base CI image
+(`<commit>-<vllm><suffix>`, where `<suffix>` is empty for `dev`, `-omni` for
+`omni`, or `-prod` for `prod`) only when `<commit>` is a full 40-character
+lowercase hex SHA (matching `org.opencontainers.image.revision`):
+
+- `main-<commit>-<vllm><suffix>` on `main` builds in `vllm-torchtpu-ci`
+  (non-PR, non-`/ci`, non-merge-queue, non-tag, non-canary, full 40-character
+  lowercase hex commit SHA verified as an ancestor of `origin/main` when
+  present, and no `CI_IMAGE` or `VLLM_COMMIT_HASH_OVERRIDE` overrides). The
+  external outbound-only uBench evaluation poller triggered via
+  `.github/workflows/ubench-eval.yml`
+  ([#4450](https://github.com/vllm-project/vllm-torchtpu/pull/4450)) reads
+  these tags. For a `ref_type=main` run with `target_ref=<sha>`, the poller
+  queries tags matching `main-<sha>*` in the `vllm-torchtpu-ci` Artifact
+  Registry repository and resolves the matching tag to its immutable `@sha256`
+  digest.
 - `pr-<number>-<commit>-<vllm><suffix>` on trusted non-fork PR builds carrying
-  `run-ubench-eval` under the same canonical-build checks.
+  `run-ubench-eval` under the same canonical-build checks (ignored once
+  `CI_PR_PUSH_CPU_ONLY=1` drops PR labels in `BuildContext`). These tags are
+  opt-in non-fork smoke and validation tags only. No code in this repository
+  and no automated external trigger reads `pr-*` tags yet while cluster IAM
+  hardening is pending, and collaborators can inspect or pass the tag directly
+  for manual validation.
 
-Marker publication skips re-tagging when the tag already exists, leaves
-`CI_IMAGE_TAG*` metadata unchanged, and is advisory (a tagging failure logs a
-warning and posts a non-fatal Buildkite annotation under context
-`ubench-marker-tag<suffix>`).
+Marker publication skips re-tagging when the marker tag already exists unless
+`CI_IMAGE_REBUILD=1` rebuilds the base image (in which case the marker tag is
+updated to the rebuilt image digest). It leaves `CI_IMAGE_TAG*` metadata
+unchanged and is advisory (a tagging failure logs a warning and posts a
+non-fatal Buildkite annotation under context `ubench-marker-tag<suffix>`).
 
 GitHub merge-queue builds (`BUILDKITE_MERGE_QUEUE_BASE_BRANCH`) and `/ci run`
 builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS=perf-eval,nightly-suite`) use

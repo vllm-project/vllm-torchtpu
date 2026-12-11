@@ -3248,6 +3248,303 @@ class TestBootstrapUnits(unittest.TestCase):
                 if prefixes:
                     self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
 
+    def test_resolve_image_marker_prefix_and_metadata(self) -> None:
+        bp = self.bp
+        full_sha = "0123456789abcdef0123456789abcdef01234567"
+        main_env = {
+            "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_COMMIT": full_sha,
+            "BUILDKITE_PULL_REQUEST": "false",
+        }
+        pr_env = {
+            "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
+            "BUILDKITE_BRANCH": "feat/topic",
+            "BUILDKITE_COMMIT": full_sha,
+            "BUILDKITE_PULL_REQUEST": "4321",
+            "BUILDKITE_PULL_REQUEST_REPO": (
+                "https://github.com/vllm-project/vllm-torchtpu.git"
+            ),
+            "BUILDKITE_PULL_REQUEST_LABELS": "ready,run-ubench-eval",
+        }
+
+        # Eligible main builds (post-merge, scheduled nightly/perf, UI rebuild,
+        # and post-cutover main builds).
+        for name, overrides in (
+            ("post_merge_main", {"BUILDKITE_SOURCE": "webhook"}),
+            ("nightly_main", {"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"}),
+            ("perf_schedule_main", {"CI_SUITE": "perf"}),
+            ("manual_ui_main", {"BUILDKITE_SOURCE": "ui"}),
+            ("post_cutover_main", {"CI_PR_PUSH_CPU_ONLY": "1"}),
+        ):
+            with self.subTest(case=name):
+                ctx = bp.BuildContext.from_env({**main_env, **overrides})
+                self.assertEqual(bp.resolve_image_marker_prefix(ctx), "main")
+
+        # Eligible non-fork PR builds across trusted URL schemes and label formats.
+        for name, repo_url, labels in (
+            (
+                "https_comma_with_space",
+                "https://github.com/vllm-project/vllm-torchtpu.git",
+                "ready, run-ubench-eval",
+            ),
+            (
+                "ssh_scp_newline_labels",
+                "git@github.com:vllm-project/vllm-torchtpu.git",
+                "ready\nrun-ubench-eval\n",
+            ),
+            (
+                "git_scheme",
+                "git://github.com/vllm-project/vllm-torchtpu.git",
+                "run-ubench-eval",
+            ),
+            (
+                "ssh_scheme",
+                "ssh://git@github.com/vllm-project/vllm-torchtpu.git",
+                "run-ubench-eval",
+            ),
+            (
+                "mixed_case_https_no_git_suffix",
+                "HTTPS://GitHub.com/VLLM-Project/vLLM-TorchTPU",
+                "run-ubench-eval",
+            ),
+            (
+                "mixed_case_git_scheme_trailing_slash",
+                "git://GitHub.com/VLLM-Project/vllm-torchtpu/",
+                "run-ubench-eval",
+            ),
+            (
+                "mixed_case_ssh_scheme_no_git_suffix",
+                "SSH://Git@GitHub.com/VLLM-Project/vLLM-TorchTPU",
+                "run-ubench-eval",
+            ),
+            (
+                "orthogonal_with_suite_and_oncall_labels",
+                "https://github.com/vllm-project/vllm-torchtpu.git",
+                "ready,oncall-fix,run-perf-eval,run-ubench-eval",
+            ),
+        ):
+            with self.subTest(case=name):
+                ctx = bp.BuildContext.from_env(
+                    {
+                        **pr_env,
+                        "BUILDKITE_PULL_REQUEST_REPO": repo_url,
+                        "BUILDKITE_PULL_REQUEST_LABELS": labels,
+                    }
+                )
+                ctx.check_suite_labels()
+                self.assertEqual(bp.resolve_image_marker_prefix(ctx), "pr-4321")
+
+        # Ineligible main builds: overrides, canaries, merge queue, /ci, non-40
+        # SHAs, tags, non-main branches, and non-canonical pipeline slugs.
+        main_skips: tuple[tuple[str, dict[str, str | None]], ...] = (
+            ("merge_queue", {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"}),
+            ("tag_build", {"BUILDKITE_TAG": "v0.32.0"}),
+            ("non_main_branch", {"BUILDKITE_BRANCH": "feat/topic"}),
+            ("release_branch", {"BUILDKITE_BRANCH": "releases/v0.32.0"}),
+            ("ci_image_override", {"CI_IMAGE": "example.com/repo:prebuilt"}),
+            ("vllm_commit_override", {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
+            ("vllm_canary_suite", {"CI_SUITE": "vllm-canary"}),
+            ("legacy_integration_suite", {"CI_SUITE": "integration"}),
+            (
+                "vllm_canary_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
+            ),
+            (
+                "legacy_integration_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
+            ),
+            ("torchtpu_nightly_env", {"TORCHTPU_NIGHTLY": "1"}),
+            ("torchtpu_canary_leg", {"TORCHTPU_NIGHTLY_LEG": "tpu-sync"}),
+            (
+                "torch_tpu_version_override",
+                {"TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1"},
+            ),
+            (
+                "tpu_sync_version_override",
+                {"TPU_SYNC_TORCH_VERSION_OVERRIDE": "0.0.1.dev1"},
+            ),
+            (
+                "canary_torchtpu_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-torchtpu"},
+            ),
+            (
+                "canary_tpu_sync_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-tpu-sync"},
+            ),
+            ("dev_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev"}),
+            (
+                "coverage_pipeline_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-coverage"},
+            ),
+            (
+                "mq_canary_pipeline_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci-mq-canary"},
+            ),
+            (
+                "legacy_torchtpu_nightly_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-torchtpu-nightly"},
+            ),
+            ("unset_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": None}),
+            ("empty_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": ""}),
+            ("ci_run_tpu_on_main", {"CI_RUN_TPU": "1"}),
+            ("ci_precheck_on_main", {"CI_PRECHECK": "1"}),
+            ("head_commit", {"BUILDKITE_COMMIT": "HEAD"}),
+            ("non_hex_commit", {"BUILDKITE_COMMIT": "main"}),
+            ("short_8char_commit", {"BUILDKITE_COMMIT": "deadbeef"}),
+            ("short_39char_commit", {"BUILDKITE_COMMIT": "a" * 39}),
+            ("long_41char_commit", {"BUILDKITE_COMMIT": "a" * 41}),
+            ("uppercase_40char_commit", {"BUILDKITE_COMMIT": "A" * 40}),
+            ("trailing_newline_commit", {"BUILDKITE_COMMIT": f"{full_sha}\n"}),
+        )
+        for name, overrides in main_skips:
+            with self.subTest(case=f"main_skip_{name}"):
+                env = dict(main_env)
+                for key, value in overrides.items():
+                    if value is None:
+                        env.pop(key, None)
+                    else:
+                        env[key] = value
+                ctx = bp.BuildContext.from_env(env)
+                self.assertIsNone(bp.resolve_image_marker_prefix(ctx))
+
+        # Ineligible PR builds: CI_PR_PUSH_CPU_ONLY=1, /ci commands, plaintext
+        # http://, forks, missing/substring/glob labels, invalid PR numbers,
+        # short SHAs, merge queue, and overrides.
+        pr_skips: tuple[tuple[str, dict[str, str | None]], ...] = (
+            ("ci_pr_push_cpu_only_drops_labels", {"CI_PR_PUSH_CPU_ONLY": "1"}),
+            ("ci_run_tpu_drops_labels", {"CI_RUN_TPU": "1"}),
+            ("ci_precheck_drops_labels", {"CI_PRECHECK": "1"}),
+            ("merge_queue_on_opt_in_pr", {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"}),
+            (
+                "plaintext_http_repo_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "http://github.com/vllm-project/vllm-torchtpu.git"
+                    )
+                },
+            ),
+            (
+                "uppercase_plaintext_http_repo_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "HTTP://github.com/vllm-project/vllm-torchtpu"
+                    )
+                },
+            ),
+            ("missing_repo_fails_closed", {"BUILDKITE_PULL_REQUEST_REPO": ""}),
+            (
+                "https_fork_repo_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "https://github.com/external-fork/vllm-torchtpu.git"
+                    )
+                },
+            ),
+            (
+                "fork_pr_named_main_rejected",
+                {
+                    "BUILDKITE_BRANCH": "main",
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "https://github.com/external-fork/vllm-torchtpu.git"
+                    ),
+                },
+            ),
+            (
+                "git_scheme_fork_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "git://github.com/external-fork/vllm-torchtpu.git"
+                    )
+                },
+            ),
+            (
+                "ssh_scheme_fork_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "ssh://git@github.com/external-fork/vllm-torchtpu.git"
+                    )
+                },
+            ),
+            (
+                "ssh_non_git_user_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "ssh://attacker@github.com/vllm-project/vllm-torchtpu.git"
+                    )
+                },
+            ),
+            (
+                "non_github_host_rejected",
+                {
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "https://evil.example.com/vllm-project/vllm-torchtpu.git"
+                    )
+                },
+            ),
+            (
+                "bare_slug_rejected",
+                {"BUILDKITE_PULL_REQUEST_REPO": "vllm-project/vllm-torchtpu"},
+            ),
+            ("missing_opt_in_label", {"BUILDKITE_PULL_REQUEST_LABELS": "ready"}),
+            (
+                "substring_label_rejected",
+                {"BUILDKITE_PULL_REQUEST_LABELS": "dry-run-ubench-eval-2"},
+            ),
+            ("glob_label_rejected", {"BUILDKITE_PULL_REQUEST_LABELS": "*,ready"}),
+            ("non_numeric_pr", {"BUILDKITE_PULL_REQUEST": "not-a-number"}),
+            ("zero_pr_number", {"BUILDKITE_PULL_REQUEST": "0"}),
+            ("leading_zero_pr_number", {"BUILDKITE_PULL_REQUEST": "04321"}),
+            ("vllm_commit_override", {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
+            ("short_commit_on_pr", {"BUILDKITE_COMMIT": "deadbeef"}),
+            ("unset_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": None}),
+            ("dev_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev"}),
+        )
+        for name, overrides in pr_skips:
+            with self.subTest(case=f"pr_skip_{name}"):
+                env = dict(pr_env)
+                for key, value in overrides.items():
+                    if value is None:
+                        env.pop(key, None)
+                    else:
+                        env[key] = value
+                ctx = bp.BuildContext.from_env(env)
+                self.assertIsNone(bp.resolve_image_marker_prefix(ctx))
+
+        # End-to-end run_bootstrap publishes CI_IMAGE_MARKER_PREFIX only for
+        # eligible builds and omits it for ineligible builds (including
+        # CI_PR_PUSH_CPU_ONLY=1 and fork PRs).
+        rec_main = self._run_bootstrap({**main_env, "BUILDKITE_SOURCE": "webhook"})
+        self.assertIn(("CI_IMAGE_MARKER_PREFIX", "main"), rec_main.meta)
+        self.assertIn("Using CI image marker prefix: main", rec_main.stdout)
+
+        rec_pr = self._run_bootstrap(pr_env)
+        self.assertIn(("CI_IMAGE_MARKER_PREFIX", "pr-4321"), rec_pr.meta)
+        self.assertIn("Using CI image marker prefix: pr-4321", rec_pr.stdout)
+
+        for name, env in (
+            ("pr_after_cutover", {**pr_env, "CI_PR_PUSH_CPU_ONLY": "1"}),
+            (
+                "fork_pr",
+                {
+                    **pr_env,
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "https://github.com/external-fork/vllm-torchtpu.git"
+                    ),
+                },
+            ),
+            ("merge_queue", {**main_env, "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"}),
+            ("vllm_canary", {**main_env, "CI_SUITE": "vllm-canary"}),
+            ("torchtpu_canary", {**main_env, "TORCHTPU_NIGHTLY": "1"}),
+            ("vllm_override", {**main_env, "VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
+        ):
+            with self.subTest(run_bootstrap_skip=name):
+                rec = self._run_bootstrap(env)
+                self.assertNotIn(
+                    "CI_IMAGE_MARKER_PREFIX",
+                    {key for key, _ in rec.meta},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

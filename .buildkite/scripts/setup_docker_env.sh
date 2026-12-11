@@ -82,93 +82,66 @@ if [ -z "${CANARY_LEG}" ]; then
   fi
 fi
 
-# Common eligibility checks for publishing immutable CI marker tags (pinned
-# vLLM, non-merge-queue, non-tag, non-canary, real commit SHA, canonical CI
-# pipeline, and no custom image or vLLM overrides).
-is_canonical_ci_image_build() {
-  [[ -z "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]] || return 1
-  [[ -z "${BUILDKITE_TAG:-}" ]] || return 1
-  [[ -z "${CI_IMAGE:-}" ]] || return 1
-  [[ -z "${CANARY_LEG}" && "${TORCHTPU_NIGHTLY:-0}" != "1" ]] || return 1
-  [[ -z "${VLLM_COMMIT_HASH_OVERRIDE:-}" ]] || return 1
-  [[ "${COMMIT_HASH}" =~ ^[0-9a-f]{7,40}$ ]] || return 1
-  case "${CI_SUITE:-}" in
-    vllm-canary | integration) return 1 ;;
-  esac
-  [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "vllm-torchtpu-ci" ]] || return 1
-  return 0
-}
+# bootstrap.py resolves build eligibility and PR trust once and publishes only
+# 'main' or 'pr-<num>' to CI_IMAGE_MARKER_PREFIX meta-data.
+MARKER_PREFIX="$(buildkite-agent meta-data get "CI_IMAGE_MARKER_PREFIX" --default "")"
 
-# Publish main-<sha>-<vllm_sha> marker tags only for true main builds.
-is_true_main_build() {
-  is_canonical_ci_image_build || return 1
-  [[ "${BUILDKITE_BRANCH:-}" == "main" ]] || return 1
-  [[ -z "${BUILDKITE_PULL_REQUEST:-}" || "${BUILDKITE_PULL_REQUEST}" == "false" ]] || return 1
-  if [[ -e .git ]] && command -v git >/dev/null 2>&1 \
-      && git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null 2>&1; then
-    if ! git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
-      # Refresh origin/main once in case a reused or shallow agent checkout has
-      # a stale or truncated remote-tracking ref.
-      if git remote get-url origin >/dev/null 2>&1; then
-        local fetch_args=(--quiet)
-        if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
-          fetch_args+=(--depth=20)
+# Verify COMMIT_HASH is an ancestor of refs/remotes/origin/main when the
+# checkout has that ref. On shallow checkouts, deepen in the same steps as
+# _PR_FETCH_DEPTHS in .buildkite/scripts/bootstrap.py before skipping.
+is_origin_main_ancestor() {
+  if [[ ! -e .git ]] || ! command -v git >/dev/null 2>&1 \
+      || ! git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null 2>&1; then
+    return 0
+  fi
+  if git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+    return 0
+  fi
+  if git remote get-url origin >/dev/null 2>&1; then
+    if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
+      local depth
+      for depth in 20 200 1000; do
+        git fetch --quiet "--depth=${depth}" origin +refs/heads/main:refs/remotes/origin/main >/dev/null 2>&1 || true
+        if git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+          return 0
         fi
-        git fetch "${fetch_args[@]}" origin +refs/heads/main:refs/remotes/origin/main >/dev/null 2>&1 || true
-      fi
-      if ! git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
-        echo "WARNING: Commit ${COMMIT_HASH} is not an ancestor of origin/main; skipping main marker tag." >&2
-        return 1
+        if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" != "true" ]]; then
+          break
+        fi
+      done
+    else
+      git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main >/dev/null 2>&1 || true
+      if git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+        return 0
       fi
     fi
   fi
-  return 0
-}
-
-# Publish pr-<num>-<sha>-<vllm_sha> marker tags only for trusted non-fork PRs
-# carrying the exact opt-in `run-ubench-eval` label.
-is_opt_in_pr_eval_build() {
-  is_canonical_ci_image_build || return 1
-  [[ "${BUILDKITE_PULL_REQUEST:-}" =~ ^[1-9][0-9]*$ ]] || return 1
-
-  # Fail closed on missing or fork PR repositories.
-  local pr_repo="${BUILDKITE_PULL_REQUEST_REPO:-}"
-  pr_repo="$(printf '%s' "${pr_repo}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-  case "${pr_repo}" in
-    https://github.com/*) pr_repo="${pr_repo#https://github.com/}" ;;
-    http://github.com/*) pr_repo="${pr_repo#http://github.com/}" ;;
-    git://github.com/*) pr_repo="${pr_repo#git://github.com/}" ;;
-    ssh://git@github.com/*) pr_repo="${pr_repo#ssh://git@github.com/}" ;;
-    git@github.com:*) pr_repo="${pr_repo#git@github.com:}" ;;
-    *) return 1 ;;
-  esac
-  pr_repo="${pr_repo%/}"
-  pr_repo="${pr_repo%.git}"
-  [[ "${pr_repo}" == "vllm-project/vllm-torchtpu" ]] || return 1
-
-  local raw_labels="${BUILDKITE_PULL_REQUEST_LABELS:-}"
-  local label
-  local nl=$'\n'
-  while IFS= read -r label; do
-    label="${label#"${label%%[![:space:]]*}"}"
-    label="${label%"${label##*[![:space:]]}"}"
-    if [[ "${label}" == "run-ubench-eval" ]]; then
-      return 0
-    fi
-  done <<< "${raw_labels//,/${nl}}"
+  echo "WARNING: Commit ${COMMIT_HASH} is not an ancestor of origin/main; skipping main marker tag." >&2
   return 1
 }
 
 publish_ci_marker_tag() {
-  local marker_tag=""
-  if is_true_main_build; then
-    marker_tag="${IMAGE_REPO}:main-${BASE_TAG}"
-  elif is_opt_in_pr_eval_build; then
-    marker_tag="${IMAGE_REPO}:pr-${BUILDKITE_PULL_REQUEST}-${BASE_TAG}"
-  else
+  if [[ -z "${MARKER_PREFIX}" ]]; then
     return 0
   fi
-  if docker buildx imagetools inspect "${marker_tag}" >/dev/null 2>&1; then
+  if [[ -n "${CI_IMAGE:-}" || -n "${CANARY_LEG}" ]]; then
+    return 0
+  fi
+  # Require a full 40-char lowercase hex SHA matching line 50's revision label
+  # so every marker tag names an image whose revision label verifies the commit.
+  if [[ ! "${COMMIT_HASH}" =~ ^[0-9a-f]{40}$ ]]; then
+    return 0
+  fi
+  if [[ "${MARKER_PREFIX}" == "main" ]]; then
+    is_origin_main_ancestor || return 0
+  elif [[ ! "${MARKER_PREFIX}" =~ ^pr-[1-9][0-9]*$ ]]; then
+    echo "WARNING: Ignoring invalid CI_IMAGE_MARKER_PREFIX '${MARKER_PREFIX}'." >&2
+    return 0
+  fi
+
+  local marker_tag="${IMAGE_REPO}:${MARKER_PREFIX}-${BASE_TAG}"
+  if [[ "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
+      && docker buildx imagetools inspect "${marker_tag}" >/dev/null 2>&1; then
     echo "--- Immutable CI marker tag ${marker_tag} already exists; skipping re-tag"
     return 0
   fi
