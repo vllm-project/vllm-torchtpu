@@ -487,15 +487,57 @@ def test_bf16_shared_expert_alone_is_unquantized(setup_n, path, glm):
         functools.partial(_PATHS[path], glm=glm, n_ranks=n_ranks)
     )
     fp8_err = _max_rel(fp8[0], ref[0])
-    # The kernel rounds where the stock path above the cap rounds.
-    stock = run(functools.partial(_bf16_shared, _fallback, glm=glm, n_ranks=n_ranks))
-    stock_err = _max_rel(got[0], stock[0])
-    print(
-        f"bf16 shared max rel err {err:.5f}; FP8 shared {fp8_err:.5f}; "
-        f"vs stock {stock_err:.5f}"
-    )
+    print(f"bf16 shared max rel err {err:.5f}; FP8 shared {fp8_err:.5f}")
     assert err < _BF16_SHARED_BOUND, (err, fp8_err)
     assert fp8_err > _BF16_SHARED_BOUND, (err, fp8_err)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("path", ["kernel", "blocked"])
+def test_bf16_shared_expert_rounds_like_stock(path):
+    """The bf16 shared expert rounds where vLLM's linears and SiluAndMul round,
+    as the stock path above the token cap does. Every gate_up element is
+    1 + 2^-9, which bf16 rounds to 1, and w2 copies the intermediate to the
+    output, so the output is bf16(SiLU(1) * 1) when gate_up is rounded and
+    bf16(SiLU(g) * g) (one bf16 step higher) when it stays FP32, as the kernel
+    used to compute it. Random weights cannot tell the two apart: both differ
+    from FP32 math by bf16 noise. 1 rank, ungated, no routed experts; whole
+    and blocked modes (the GMM fallback above the cap is the stock math)."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires a TPU")
+    f32, bf16 = jnp.float32, jnp.bfloat16
+    m, h, i, i_s, e = 16, 512, 128, 128, 4
+    g = jnp.float32(1 + 2**-9)
+    rounded = g.astype(bf16).astype(f32)
+    stock = (jax.nn.silu(rounded) * rounded).astype(bf16)
+    old_fp32 = (jax.nn.silu(g) * g).astype(bf16)
+    assert stock != old_fp32
+    x = jnp.zeros((m, h), bf16).at[:, :2].set(1)
+    shared_w1 = jnp.zeros((h, 2 * i_s), bf16).at[0].set(1).at[1].set(2**-9)
+    shared_w2 = jnp.zeros((i_s, h), bf16).at[:, :i_s].set(jnp.eye(i_s, dtype=bf16))
+    args = (
+        x,
+        jnp.zeros((e, h, 2 * i), F8),
+        jnp.zeros((e, i, h), F8),
+        jnp.ones((e, 1, 1, 2 * i), f32),
+        jnp.ones((e, 1, 1, h), f32),
+        shared_w1,
+        None,
+        shared_w2,
+        None,
+        None,
+        jnp.zeros((m, 2), bf16),
+        jnp.zeros((m, 2), jnp.int32),
+    )
+    out = jax.jit(
+        functools.partial(
+            fused_moe_decode, n_ranks=1, i_block=128 if path == "blocked" else None
+        )
+    )(jnp.zeros((1,), jnp.int32), *args)
+    out = np.asarray(out.astype(f32))
+    assert np.array_equal(out[:, :i_s], np.full((m, i_s), float(stock), np.float32))
+    assert not np.isclose(out[:, :i_s], float(old_fp32)).any()
+    assert not out[:, i_s:].any()
 
 
 def test_vmem_bf16_shared_expert_bytes(monkeypatch):
@@ -529,9 +571,10 @@ def test_qwen35_397b_ep_bf16_shared_builds_at_256_tokens():
     """The arming gate's bf16 shared-expert estimate against a real build:
     Qwen3.5-397B at EP8 (64 local experts of i 1024, h 4096, shared slice
     i_s 128 in bf16) compiles at the default cap of 256 tokens on v7x, whole
-    experts. vmem_bytes declares 56.2 MB of 67.1 MB here (54.6 MB with an FP8
-    shared expert); compiler temporaries are not counted, so only a build
-    shows it fits. Recorded on v7x 2x2x1: builds."""
+    experts. vmem_bytes declares 56,172,544 B of v7x's 67,108,864 here
+    (54,617,088 B with an FP8 shared expert), both asserted below; compiler
+    temporaries are not counted, so only a build shows it fits. Recorded on
+    v7x 2x2x1: builds."""
     if jax.default_backend() != "tpu" or jax.device_count() < N:
         pytest.skip(f"requires {N} TPU devices")
     from jax.experimental.pallas import tpu as pltpu
@@ -541,6 +584,9 @@ def test_qwen35_397b_ep_bf16_shared_builds_at_256_tokens():
     m, h, i, i_s, e, topk = 256, 4096, 1024, 128, 64, 10
     plan = plan_weight_ring(m, h, i, i_s, e, N, F8, shared_dtype=jnp.bfloat16)
     assert plan[0] is None  # whole experts
+    bf16 = jnp.bfloat16
+    assert vmem_bytes(m, h, i, i_s, e, N, F8, shared_dtype=bf16) == 56_172_544
+    assert vmem_bytes(m, h, i, i_s, e, N, F8) == 54_617_088
     mesh = Mesh(np.asarray(jax.devices()[:N]), ("d",))
     sh, rep = NamedSharding(mesh, P("d")), NamedSharding(mesh, P())
 
