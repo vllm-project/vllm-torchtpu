@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
@@ -115,6 +116,23 @@ def test_promotes_warmest_within_window():
 
     with patch.object(AsyncScheduler, "schedule", side_effect=schedule):
         assert s.schedule(throttle_prefills=True) is expected
+
+
+def test_schedule_ranks_waiting_while_a_kv_load_is_in_flight():
+    now = time.time()
+    r_loading = _make_request("loading", num_tokens=1000, arrival_time=now - 20)
+    r_loading.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    r_cold = _make_request("cold", num_tokens=1000, arrival_time=now - 10)
+    r_warm = _make_request("warm", num_tokens=1000, arrival_time=now - 5)
+    s = _make_scheduler([r_cold, r_warm], {"cold": 0, "warm": 800})
+    s.kv_holding_waiting.add_request(r_loading)
+
+    def schedule(throttle_prefills):
+        assert [r.request_id for r in s.kv_holding_waiting] == ["loading"]
+        assert [r.request_id for r in s.waiting] == ["warm", "cold"]
+
+    with patch.object(AsyncScheduler, "schedule", side_effect=schedule):
+        s.schedule()
 
 
 def test_ranks_by_uncached_tokens_not_hit_ratio():
