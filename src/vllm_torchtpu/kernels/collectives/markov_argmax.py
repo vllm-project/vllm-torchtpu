@@ -89,6 +89,304 @@ def vmem_bytes(rows: int, vp: int, rank_dim: int) -> int:
     )
 
 
+# A parent kernel (kernels/experimental/mkb) running the body next to other stages sets BARRIER_OVERRIDE[0] to a
+# REGULAR semaphore of its own scratch (same address on every rank) owned by this stage while it traces it:
+# barrier counts are fungible, so stages sharing the call's barrier semaphore could consume each other's
+# signals. None = the call's barrier semaphore (the standalone served call).
+BARRIER_OVERRIDE = [None]
+
+
+def _barrier_semaphore():
+    return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
+
+
+def markov_body(
+    rank_ref,  # SMEM [1] mesh index (remote DMA addressing)
+    start_ref,  # SMEM [1] global id of this rank's first vocab column
+    prev0_ref,  # SMEM [rp]
+    logits_hbm,  # ANY [k, rp, vp] bf16
+    w1_hbm,  # ANY [vocab, rank_dim] bf16
+    w2_hbm,  # ANY [vp, rank_dim] bf16
+    out_ref,  # SMEM [k, rp] int32
+    w2_v,
+    lg_v,
+    e_v,
+    send_v,
+    recv_v,
+    prev_s,
+    load_sem,
+    lg_sem,
+    e_sem,
+    send_sem,
+    recv_sem,
+    *,
+    n,
+    k,
+    rp,
+    vp,
+    vs,
+    rank_dim,
+    w1_dtype,
+    vocab,
+    rows,
+    ablate,
+    lanes,
+):
+    nt = vp // TILE_COLS
+    chunks = TILE_COLS // _LANES
+    blk = _SUBLANES_32 * 4 // jnp.dtype(w1_dtype).itemsize
+    me = rank_ref[0]
+
+    # The Markov rows load one tile per DMA; step 0 waits for each tile
+    # just before it uses it, so the load overlaps the barrier, the first
+    # gathers and step 0's own tiles.
+    def w2_copy(t):
+        c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
+        return pltpu.make_async_copy(
+            w2_hbm.at[pl.ds(c0, TILE_COLS)],
+            w2_v.at[pl.ds(c0, TILE_COLS)],
+            load_sem.at[t],
+        )
+
+    if "w2load" not in ablate:
+        for t in range(nt):
+            w2_copy(t).start()
+
+    def lg_copy(i):
+        return pltpu.make_async_copy(
+            logits_hbm.at[i], lg_v.at[i % 2], lg_sem.at[i % 2]
+        )
+
+    lg_copy(0).start()
+    for r in range(rows):
+        prev_s[r] = prev0_ref[r]
+
+    if "barrier" not in ablate:
+        barrier = _barrier_semaphore()
+        for d in range(n):
+            pl.semaphore_signal(
+                barrier, inc=1, device_id=(d,), device_id_type=_MESH
+            )
+        pl.semaphore_wait(barrier, n)
+
+    lane = lax.broadcasted_iota(jnp.int32, (rp, _LANES), 1)
+    lane_f = lane.astype(F32)
+    col = lax.broadcasted_iota(jnp.int32, (rp, TILE_COLS), 1)
+    start = start_ref[0]
+
+    for i in range(k):
+        par = i % 2
+        # A DMA offset along the tiled row axis must be tile aligned:
+        # fetch the aligned block of `blk` rows holding each row.
+        gathers = []
+        for r in range(0 if "gather" in ablate else rows):
+            b0 = pl.multiple_of((prev_s[r] // blk) * blk, blk)
+            g = pltpu.make_async_copy(
+                w1_hbm.at[pl.ds(b0, blk)], e_v.at[r], e_sem.at[0]
+            )
+            g.start()
+            gathers.append(g)
+        if i + 1 < k:
+            lg_copy(i + 1).start()
+        lg_copy(i).wait()
+        for g in gathers:
+            g.wait()
+        # Pick row prev % blk of each block and assemble [rp, r] in f32
+        # (exact for bf16 values).
+        erow = lax.broadcasted_iota(jnp.int32, (rp, rank_dim), 0)
+        bsub = lax.broadcasted_iota(jnp.int32, (blk, rank_dim), 0)
+        e = jnp.zeros((rp, rank_dim), F32)
+        for r in range(rows):
+            hit = bsub == lax.rem(prev_s[r], blk)
+            row = jnp.sum(
+                jnp.where(hit, e_v[r].astype(F32), 0.0), axis=0, keepdims=True
+            )
+            e = jnp.where(erow == r, row, e)
+        e = e.astype(BF16)
+        if "T" in ablate:
+            # Markov rows as the streamed operand, embeddings stationary.
+            e = jnp.concatenate([e, jnp.zeros((_LANES - rp, rank_dim), BF16)], 0)
+
+        def tile_lanes(t, carry, par=par, e=e, first=(i == 0)):
+            # acc_m [rp, 128]: each lane's running max; acc_q: the
+            # 128-column chunk (global within the shard) it was first seen.
+            acc_m, acc_q = carry
+            if first and "w2load" not in ablate:
+                w2_copy(t).wait()
+            c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
+            w = w2_v[pl.ds(c0, TILE_COLS), :]
+            if "dot" in ablate:
+                bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
+            else:
+                bias = lax.dot_general(
+                    e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
+                ).astype(BF16)
+            q0 = jnp.zeros((rp, _LANES), jnp.int32) + t * chunks
+            for c in range(chunks):
+                lg = lg_v[par, :, pl.ds(c0 + c * _LANES, _LANES)]
+                b = bias[:, c * _LANES : (c + 1) * _LANES]
+                sc = (lg.astype(F32) + b.astype(F32)).astype(BF16).astype(F32)
+                take = sc > acc_m
+                acc_m = jnp.where(take, sc, acc_m)
+                acc_q = jnp.where(take, q0 + c, acc_q)
+            return acc_m, acc_q
+
+        def tile(t, carry, par=par, e=e, first=(i == 0)):
+            best_m, best_i = carry
+            if first and "w2load" not in ablate:
+                w2_copy(t).wait()
+            c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
+            w = w2_v[pl.ds(c0, TILE_COLS), :]
+            if "dot" in ablate:
+                bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
+            elif "T" in ablate:
+                bias_t = lax.dot_general(
+                    w, e, (((1,), (1,)), ((), ())), preferred_element_type=F32
+                )
+                bias = bias_t.T[:rp].astype(BF16)
+            else:
+                bias = lax.dot_general(
+                    e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
+                ).astype(BF16)
+            lg = lg_v[par, :, pl.ds(c0, TILE_COLS)]
+            s = (lg.astype(F32) + bias.astype(F32)).astype(BF16).astype(F32)
+            # Column ids in f32 (exact below 2**24): the first max by min.
+            gcol = (col + c0).astype(F32)
+            s = jnp.where(gcol < vs, s, -jnp.inf)
+            m = jnp.max(s, axis=1, keepdims=True)
+            idx = jnp.min(jnp.where(s == m, gcol, 2.0**30), axis=1, keepdims=True)
+            take = m > best_m
+            return jnp.where(take, m, best_m), jnp.where(take, idx, best_i)
+
+        if lanes:
+            acc_m, acc_q = lax.fori_loop(
+                0,
+                0 if "score" in ablate else nt,
+                tile_lanes,
+                (
+                    jnp.full((rp, _LANES), -jnp.inf, F32),
+                    jnp.zeros((rp, _LANES), jnp.int32),
+                ),
+            )
+            # The first column of the maximum: the lowest of the lanes'
+            # first-maximum columns among lanes that reach it.
+            best_m = jnp.max(acc_m, axis=1, keepdims=True)
+            best_i = jnp.min(
+                jnp.where(
+                    acc_m == best_m, (acc_q * _LANES).astype(F32) + lane_f, 2.0**30
+                ),
+                axis=1,
+                keepdims=True,
+            )
+        else:
+            best_m, best_i = lax.fori_loop(
+                0,
+                0 if "score" in ablate else nt,
+                tile,
+                (
+                    jnp.full((rp, 1), -jnp.inf, F32),
+                    jnp.zeros((rp, 1), F32),
+                ),
+            )
+        if i == 0 and "score" in ablate and "w2load" not in ablate:
+            for t in range(nt):
+                w2_copy(t).wait()
+        gid = best_i + (jnp.zeros((rp, 1), jnp.int32) + start).astype(F32)
+        pair = jnp.where(lane == 0, best_m, jnp.where(lane == 1, gid, 0.0))
+        send_v[par] = pair
+        recv_v[par, me] = pair
+        sends = []
+        for step in range(1, 1 if "exchange" in ablate else n):
+            t = lax.rem(me + step, n)
+            cp = pltpu.make_async_remote_copy(
+                send_v.at[par],
+                recv_v.at[par, me],
+                send_sem.at[par, step],
+                recv_sem.at[par, me],
+                device_id=(t,),
+                device_id_type=_MESH,
+            )
+            cp.start()
+            sends.append(cp)
+        for step in range(1, 1 if "exchange" in ablate else n):
+            t = lax.rem(me + n - step, n)
+            pltpu.make_async_copy(
+                recv_v.at[par, t], recv_v.at[par, t], recv_sem.at[par, t]
+            ).wait_recv()
+        # Largest max; equal maxima -> the lower global id, whatever the
+        # mesh order of the ranks.
+        win = recv_v[par, 0]
+        for s_ in range(1, n):
+            cand = recv_v[par, s_]
+            cv, wv = cand[:, 0:1], win[:, 0:1]
+            better = (cv > wv) | ((cv == wv) & (cand[:, 1:2] < win[:, 1:2]))
+            win = jnp.where(better, cand, win)
+        ids = win[:, 1:2].astype(jnp.int32)  # [rp, 1]
+        row = lax.broadcasted_iota(jnp.int32, (rp, 1), 0)
+        for r in range(rows):
+            v = jnp.sum(jnp.where(row == r, ids, 0))
+            v = jnp.clip(v, 0, vocab - 1)
+            prev_s[r] = v
+            out_ref[i, r] = v
+        for cp in sends:
+            cp.wait_send()
+
+
+def _parts(
+    n: int,
+    k: int,
+    rp: int,
+    vp: int,
+    vs: int,
+    rank_dim: int,
+    vocab: int,
+    w1_dtype,
+    rows: int,
+    ablate: frozenset = frozenset(),
+    lanes: bool = False,
+):
+    """The body bound to its statics, and its scratch in the body's order."""
+    # `ablate` (timing attribution only; wrong ids): "gather" skips the
+    # embedding DMAs, "dot" the bias matmul, "score" the whole tile loop,
+    # "exchange" the remote DMAs, "w2load" the Markov row load, "barrier"
+    # the entry barrier (only with "exchange"). "T" (same ids) streams the
+    # Markov rows through the MXU against stationary embeddings.
+    # Only the `rows` real rows gather embeddings and hand ids to the scalar
+    # core; pad rows up to rp keep zero embeddings and are never read.
+    nt = vp // TILE_COLS
+    # Rows per (sublane) tile of markov_w1: 8 for 32-bit, 16 for bf16.
+    blk = _SUBLANES_32 * 4 // jnp.dtype(w1_dtype).itemsize
+    assert vocab % blk == 0, (vocab, blk)
+    kernel = functools.partial(
+        markov_body,
+        n=n,
+        k=k,
+        rp=rp,
+        vp=vp,
+        vs=vs,
+        rank_dim=rank_dim,
+        w1_dtype=w1_dtype,
+        vocab=vocab,
+        rows=rows,
+        ablate=ablate,
+        lanes=lanes,
+    )
+    scratch = (
+        pltpu.VMEM((vp, rank_dim), BF16),
+        pltpu.VMEM((2, rp, vp), BF16),
+        pltpu.VMEM((rp, blk, rank_dim), w1_dtype),
+        pltpu.VMEM((2, rp, _LANES), F32),
+        pltpu.VMEM((2, n, rp, _LANES), F32),
+        pltpu.SMEM((rp,), jnp.int32),
+        pltpu.SemaphoreType.DMA((nt,)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((1,)),
+        pltpu.SemaphoreType.DMA((2, n)),
+        pltpu.SemaphoreType.DMA((2, n)),
+    )
+    return kernel, scratch
+
+
 @functools.cache
 def _call(
     n: int,
@@ -104,235 +402,7 @@ def _call(
     ablate: frozenset = frozenset(),
     lanes: bool = False,
 ):
-    # `ablate` (timing attribution only; wrong ids): "gather" skips the
-    # embedding DMAs, "dot" the bias matmul, "score" the whole tile loop,
-    # "exchange" the remote DMAs, "w2load" the Markov row load, "barrier"
-    # the entry barrier (only with "exchange"). "T" (same ids) streams the
-    # Markov rows through the MXU against stationary embeddings.
-    # Only the `rows` real rows gather embeddings and hand ids to the scalar
-    # core; pad rows up to rp keep zero embeddings and are never read.
-    nt = vp // TILE_COLS
-    chunks = TILE_COLS // _LANES
-    # Rows per (sublane) tile of markov_w1: 8 for 32-bit, 16 for bf16.
-    blk = _SUBLANES_32 * 4 // jnp.dtype(w1_dtype).itemsize
-    assert vocab % blk == 0, (vocab, blk)
-
-    def kernel(
-        rank_ref,  # SMEM [1] mesh index (remote DMA addressing)
-        start_ref,  # SMEM [1] global id of this rank's first vocab column
-        prev0_ref,  # SMEM [rp]
-        logits_hbm,  # ANY [k, rp, vp] bf16
-        w1_hbm,  # ANY [vocab, rank_dim] bf16
-        w2_hbm,  # ANY [vp, rank_dim] bf16
-        out_ref,  # SMEM [k, rp] int32
-        w2_v,
-        lg_v,
-        e_v,
-        send_v,
-        recv_v,
-        prev_s,
-        load_sem,
-        lg_sem,
-        e_sem,
-        send_sem,
-        recv_sem,
-    ):
-        me = rank_ref[0]
-
-        # The Markov rows load one tile per DMA; step 0 waits for each tile
-        # just before it uses it, so the load overlaps the barrier, the first
-        # gathers and step 0's own tiles.
-        def w2_copy(t):
-            c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
-            return pltpu.make_async_copy(
-                w2_hbm.at[pl.ds(c0, TILE_COLS)],
-                w2_v.at[pl.ds(c0, TILE_COLS)],
-                load_sem.at[t],
-            )
-
-        if "w2load" not in ablate:
-            for t in range(nt):
-                w2_copy(t).start()
-
-        def lg_copy(i):
-            return pltpu.make_async_copy(
-                logits_hbm.at[i], lg_v.at[i % 2], lg_sem.at[i % 2]
-            )
-
-        lg_copy(0).start()
-        for r in range(rows):
-            prev_s[r] = prev0_ref[r]
-
-        if "barrier" not in ablate:
-            barrier = pltpu.get_barrier_semaphore()
-            for d in range(n):
-                pl.semaphore_signal(
-                    barrier, inc=1, device_id=(d,), device_id_type=_MESH
-                )
-            pl.semaphore_wait(barrier, n)
-
-        lane = lax.broadcasted_iota(jnp.int32, (rp, _LANES), 1)
-        lane_f = lane.astype(F32)
-        col = lax.broadcasted_iota(jnp.int32, (rp, TILE_COLS), 1)
-        start = start_ref[0]
-
-        for i in range(k):
-            par = i % 2
-            # A DMA offset along the tiled row axis must be tile aligned:
-            # fetch the aligned block of `blk` rows holding each row.
-            gathers = []
-            for r in range(0 if "gather" in ablate else rows):
-                b0 = pl.multiple_of((prev_s[r] // blk) * blk, blk)
-                g = pltpu.make_async_copy(
-                    w1_hbm.at[pl.ds(b0, blk)], e_v.at[r], e_sem.at[0]
-                )
-                g.start()
-                gathers.append(g)
-            if i + 1 < k:
-                lg_copy(i + 1).start()
-            lg_copy(i).wait()
-            for g in gathers:
-                g.wait()
-            # Pick row prev % blk of each block and assemble [rp, r] in f32
-            # (exact for bf16 values).
-            erow = lax.broadcasted_iota(jnp.int32, (rp, rank_dim), 0)
-            bsub = lax.broadcasted_iota(jnp.int32, (blk, rank_dim), 0)
-            e = jnp.zeros((rp, rank_dim), F32)
-            for r in range(rows):
-                hit = bsub == lax.rem(prev_s[r], blk)
-                row = jnp.sum(
-                    jnp.where(hit, e_v[r].astype(F32), 0.0), axis=0, keepdims=True
-                )
-                e = jnp.where(erow == r, row, e)
-            e = e.astype(BF16)
-            if "T" in ablate:
-                # Markov rows as the streamed operand, embeddings stationary.
-                e = jnp.concatenate([e, jnp.zeros((_LANES - rp, rank_dim), BF16)], 0)
-
-            def tile_lanes(t, carry, par=par, e=e, first=(i == 0)):
-                # acc_m [rp, 128]: each lane's running max; acc_q: the
-                # 128-column chunk (global within the shard) it was first seen.
-                acc_m, acc_q = carry
-                if first and "w2load" not in ablate:
-                    w2_copy(t).wait()
-                c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
-                w = w2_v[pl.ds(c0, TILE_COLS), :]
-                if "dot" in ablate:
-                    bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
-                else:
-                    bias = lax.dot_general(
-                        e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    ).astype(BF16)
-                q0 = jnp.zeros((rp, _LANES), jnp.int32) + t * chunks
-                for c in range(chunks):
-                    lg = lg_v[par, :, pl.ds(c0 + c * _LANES, _LANES)]
-                    b = bias[:, c * _LANES : (c + 1) * _LANES]
-                    sc = (lg.astype(F32) + b.astype(F32)).astype(BF16).astype(F32)
-                    take = sc > acc_m
-                    acc_m = jnp.where(take, sc, acc_m)
-                    acc_q = jnp.where(take, q0 + c, acc_q)
-                return acc_m, acc_q
-
-            def tile(t, carry, par=par, e=e, first=(i == 0)):
-                best_m, best_i = carry
-                if first and "w2load" not in ablate:
-                    w2_copy(t).wait()
-                c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
-                w = w2_v[pl.ds(c0, TILE_COLS), :]
-                if "dot" in ablate:
-                    bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
-                elif "T" in ablate:
-                    bias_t = lax.dot_general(
-                        w, e, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    )
-                    bias = bias_t.T[:rp].astype(BF16)
-                else:
-                    bias = lax.dot_general(
-                        e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    ).astype(BF16)
-                lg = lg_v[par, :, pl.ds(c0, TILE_COLS)]
-                s = (lg.astype(F32) + bias.astype(F32)).astype(BF16).astype(F32)
-                # Column ids in f32 (exact below 2**24): the first max by min.
-                gcol = (col + c0).astype(F32)
-                s = jnp.where(gcol < vs, s, -jnp.inf)
-                m = jnp.max(s, axis=1, keepdims=True)
-                idx = jnp.min(jnp.where(s == m, gcol, 2.0**30), axis=1, keepdims=True)
-                take = m > best_m
-                return jnp.where(take, m, best_m), jnp.where(take, idx, best_i)
-
-            if lanes:
-                acc_m, acc_q = lax.fori_loop(
-                    0,
-                    0 if "score" in ablate else nt,
-                    tile_lanes,
-                    (
-                        jnp.full((rp, _LANES), -jnp.inf, F32),
-                        jnp.zeros((rp, _LANES), jnp.int32),
-                    ),
-                )
-                # The first column of the maximum: the lowest of the lanes'
-                # first-maximum columns among lanes that reach it.
-                best_m = jnp.max(acc_m, axis=1, keepdims=True)
-                best_i = jnp.min(
-                    jnp.where(
-                        acc_m == best_m, (acc_q * _LANES).astype(F32) + lane_f, 2.0**30
-                    ),
-                    axis=1,
-                    keepdims=True,
-                )
-            else:
-                best_m, best_i = lax.fori_loop(
-                    0,
-                    0 if "score" in ablate else nt,
-                    tile,
-                    (
-                        jnp.full((rp, 1), -jnp.inf, F32),
-                        jnp.zeros((rp, 1), F32),
-                    ),
-                )
-            if i == 0 and "score" in ablate and "w2load" not in ablate:
-                for t in range(nt):
-                    w2_copy(t).wait()
-            gid = best_i + (jnp.zeros((rp, 1), jnp.int32) + start).astype(F32)
-            pair = jnp.where(lane == 0, best_m, jnp.where(lane == 1, gid, 0.0))
-            send_v[par] = pair
-            recv_v[par, me] = pair
-            sends = []
-            for step in range(1, 1 if "exchange" in ablate else n):
-                t = lax.rem(me + step, n)
-                cp = pltpu.make_async_remote_copy(
-                    send_v.at[par],
-                    recv_v.at[par, me],
-                    send_sem.at[par, step],
-                    recv_sem.at[par, me],
-                    device_id=(t,),
-                    device_id_type=_MESH,
-                )
-                cp.start()
-                sends.append(cp)
-            for step in range(1, 1 if "exchange" in ablate else n):
-                t = lax.rem(me + n - step, n)
-                pltpu.make_async_copy(
-                    recv_v.at[par, t], recv_v.at[par, t], recv_sem.at[par, t]
-                ).wait_recv()
-            # Largest max; equal maxima -> the lower global id, whatever the
-            # mesh order of the ranks.
-            win = recv_v[par, 0]
-            for s_ in range(1, n):
-                cand = recv_v[par, s_]
-                cv, wv = cand[:, 0:1], win[:, 0:1]
-                better = (cv > wv) | ((cv == wv) & (cand[:, 1:2] < win[:, 1:2]))
-                win = jnp.where(better, cand, win)
-            ids = win[:, 1:2].astype(jnp.int32)  # [rp, 1]
-            row = lax.broadcasted_iota(jnp.int32, (rp, 1), 0)
-            for r in range(rows):
-                v = jnp.sum(jnp.where(row == r, ids, 0))
-                v = jnp.clip(v, 0, vocab - 1)
-                prev_s[r] = v
-                out_ref[i, r] = v
-            for cp in sends:
-                cp.wait_send()
-
+    kernel, scratch = _parts(n, k, rp, vp, vs, rank_dim, vocab, w1_dtype, rows, ablate, lanes)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     return pl.pallas_call(
         kernel,
@@ -341,19 +411,7 @@ def _call(
             num_scalar_prefetch=3,
             in_specs=[hbm, hbm, hbm],
             out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
-            scratch_shapes=[
-                pltpu.VMEM((vp, rank_dim), BF16),
-                pltpu.VMEM((2, rp, vp), BF16),
-                pltpu.VMEM((rp, blk, rank_dim), w1_dtype),
-                pltpu.VMEM((2, rp, _LANES), F32),
-                pltpu.VMEM((2, n, rp, _LANES), F32),
-                pltpu.SMEM((rp,), jnp.int32),
-                pltpu.SemaphoreType.DMA((nt,)),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((1,)),
-                pltpu.SemaphoreType.DMA((2, n)),
-                pltpu.SemaphoreType.DMA((2, n)),
-            ],
+            scratch_shapes=list(scratch),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
@@ -376,7 +434,8 @@ def markov_argmax(
     interpret=None,
     ablate: frozenset = frozenset(),
     lanes: bool = False,
-) -> jax.Array:
+    parts: bool = False,
+) -> jax.Array | dict:
     """Greedy Markov drafts ``[rows, k]`` int32 (global ids).
 
     Call under shard_map over the 1-D TP mesh, per rank:
@@ -404,6 +463,22 @@ def markov_argmax(
     else:
         lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, vp - vs)))
     p0 = jnp.pad(prev0.astype(jnp.int32), (0, rp - rows))
+    if parts:
+        # For a parent kernel (kernels/experimental/mkb): body(rank, start, prev0 (SMEM), logits, w1, w2p (HBM),
+        # out (SMEM [k, rp]), *scratch); the drafts are out.T[:rows]. Its barrier round signals and waits for every
+        # rank; the parent sets BARRIER_OVERRIDE.
+        kernel, scratch = _parts(
+            n, k, rp, vp, vs, rank_dim, vocab, jnp.dtype(w1.dtype), rows, ablate, lanes
+        )
+        return dict(
+            kern=kernel,
+            scalars=(rank.reshape(1).astype(jnp.int32), start.reshape(1).astype(jnp.int32), p0),
+            inputs=(lg, w1, pin_hbm(w2p)),
+            out_shape=jax.ShapeDtypeStruct((k, rp), jnp.int32),
+            scratch=scratch,
+            rows=rows,
+            vmem_limit_bytes=vmem_bytes(rp, vp, rank_dim) + (8 << 20),
+        )
     out = _call(
         n, k, rp, vp, vs, rank_dim, vocab, jnp.dtype(w1.dtype), rows, interpret, ablate,
         lanes,
