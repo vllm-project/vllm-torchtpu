@@ -280,11 +280,9 @@ def test_rule_fails_on_a_config_without_its_fields():
 
 def test_configure_turns_every_trim_on_and_off(restore_trims):
     host_trims.configure(_config(1, "kv_consumer"))
-    assert host_trims.ENABLED
     assert host_trims.CONN_STATS_EVERY == host_trims.CONN_STATS_EVERY_ON == 16
     assert ffc.enabled()
     host_trims.configure(_config(2, "kv_consumer"))
-    assert not host_trims.ENABLED
     assert host_trims.CONN_STATS_EVERY == 1
     assert not ffc.enabled()
 
@@ -303,7 +301,7 @@ def test_the_rule_keeps_every_guard_check(monkeypatch, restore_trims):
     module global the program reads changes, the next call with the same
     arguments runs a program compiled for the new value."""
     host_trims.configure(_config(1))
-    assert host_trims.ENABLED
+    assert ffc.enabled()
     torch._dynamo.reset()
     fd.configure(fast=True)
     try:
@@ -417,7 +415,7 @@ def _drafter_calls(monkeypatch, rule_on, fused):
     # The rule as the runner applies it, with the context switch then pinned
     # to the rule (configure() would turn the real cached context on).
     host_trims.configure(_config(1 if rule_on else 2))
-    assert host_trims.ENABLED is rule_on
+    assert ffc.enabled() is rule_on
     monkeypatch.setattr(ffc, "enabled", lambda: rule_on)
     monkeypatch.setattr(
         eagle3, "set_vllm_model_wrapper_context", lambda **_: contextlib.nullcontext()

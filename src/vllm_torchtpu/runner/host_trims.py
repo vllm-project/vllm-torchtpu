@@ -65,9 +65,7 @@ CONN_STATS_EVERY_ON = 16
 """Under the rule, the KV connector's stats are polled every this many decode
 steps, and on each step that finishes a transfer or a request."""
 
-# Set by configure(); off until a runner applies the rule.
-ENABLED = False
-"""Whether the batch-1 rule holds for this process's engine."""
+# Set by configure(); every step until a runner applies the rule.
 CONN_STATS_EVERY = 1
 
 
@@ -85,9 +83,8 @@ def rule(vllm_config: Any) -> bool:
 def configure(vllm_config: Any) -> None:
     """Apply the batch-1 rule to this process. Called when the runner is
     built, before any step runs."""
-    global ENABLED, CONN_STATS_EVERY
+    global CONN_STATS_EVERY
     enabled = rule(vllm_config)
-    ENABLED = enabled
     CONN_STATS_EVERY = CONN_STATS_EVERY_ON if enabled else 1
     fast_forward_context.set_enabled(enabled)
     logger.info(
