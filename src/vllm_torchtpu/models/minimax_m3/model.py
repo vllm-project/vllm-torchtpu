@@ -49,6 +49,7 @@ from vllm_torchtpu.layers.adapter import moe_permutation, token_padding
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import (
     mega_moe,
+    mkb_backbone,
     norm_hoist,
     quant,
     residual_ar,
@@ -584,6 +585,10 @@ class MiniMaxM3Model(nn.Module):
         aux_hidden_states = []
         if 0 in self.aux_hidden_state_layers:
             aux_hidden_states.append(inputs_embeds)
+        mkb = mkb_backbone.plan_of(self)
+        if mkb is not None:
+            # TPU_MINIMAX_M3_MK_BACKBONE: every trace first reads the MKB layers' tensors here, in one order.
+            positions = mkb_backbone.anchor(self, positions)
         # Sequence parallelism (TPU_MINIMAX_M3_SP_MODE) only on large steps,
         # MSA index reuse only on decode steps: a step takes at most one.
         sp_mode = getattr(self, "sp_mode", "off")
@@ -629,7 +634,16 @@ class MiniMaxM3Model(nn.Module):
             # next layer's input norm + qkv projection returns (next qkv,
             # residual stream); the stream is then the aux hidden state.
             qkv_in = False
+            mkb_on = mkb is not None and not sp_step and mkb_backbone.applies(
+                self, inputs_embeds.shape[0]
+            )
             for idx, layer in enumerate(self.layers):
+                if mkb_on and idx == mkb.first:
+                    # The decode megakernel runs this layer and every later one.
+                    hidden_states = mkb_backbone.forward(
+                        self, positions, hidden_states, residual, aux_hidden_states
+                    )
+                    break
                 if qkv_in:
                     hidden_states, residual = layer(
                         positions, hidden_states, residual, qkv_in=True, **kwargs
@@ -643,7 +657,8 @@ class MiniMaxM3Model(nn.Module):
                     aux_hidden_states.append(
                         residual if qkv_in else hidden_states + residual
                     )
-            hidden_states, _ = self.norm(hidden_states, residual)
+            else:
+                hidden_states, _ = self.norm(hidden_states, residual)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

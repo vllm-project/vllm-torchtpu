@@ -415,6 +415,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             sparse_cfg.get("sparse_init_block", 0),
             sparse_cfg.get("sparse_local_block", 0),
         )
+        # (sm_scale, top-k blocks, init blocks, local blocks): read by the MKB call site (mkb_backbone).
+        self.msa_config = msa_config
         # Cross-layer reuse of the block selection on decode steps
         # (`index_reuse`, TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE; lossy).
         plan = (

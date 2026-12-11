@@ -7056,6 +7056,12 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.minimax_m3 import mega_moe
 
             mega_moe.arm(self.model)
+        if envs.TPU_MINIMAX_M3_MK_BACKBONE:
+            # The decode megakernel call site: after Kernel A (its statics,
+            # qkvn links and router copies) and the stacked layout.
+            from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+            mkb_backbone.arm(self.model)
         if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR > 0:
             from vllm_torchtpu.models.minimax_m3 import residual_ar
 

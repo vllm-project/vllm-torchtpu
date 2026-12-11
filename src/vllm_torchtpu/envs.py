@@ -412,6 +412,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2938,6 +2939,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefetch (prefill dots 0-14% slower), pending a served A/B.
     "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", ""
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: what the decode megakernel runs on
+    # decode steps of <= 32 rows (models/minimax_m3/mkb_backbone.py). "full":
+    # one MKB call per MoE layer from the first Kernel A layer (attention +
+    # MoE); "attn": attention-only MKB calls, the served MoE after each;
+    # "layout": the stacked layout only (no MKB call site).
+    "TPU_MINIMAX_M3_MK_BACKBONE_MODE": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full"
     ),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
