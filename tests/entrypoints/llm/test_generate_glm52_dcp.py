@@ -160,6 +160,9 @@ def test_glm52_dcp_generates(
     monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
     # apply_model sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # 8-worker PCP+DCP teardown can exceed the 5s default grace period; let
+    # workers exit cleanly so /dev/vfio is released before the next test.
+    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "30")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     pcp_enabled = pcp_size > 1
@@ -198,6 +201,7 @@ def test_glm52_dcp_generates(
             ),
         )
     finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
         del llm
         cleanup_dist_env_and_memory()
 
