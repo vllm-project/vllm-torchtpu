@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU_MINIMAX_M3_K29_GLUE "qsend": (host devices, interpret) the queries
-rotated and exchanged by `rotate_queries_exchange` are the bits of the
-rotation followed by the row split's all-to-all, and give the same
-head-parallel attention as rotated token-major queries (one round, and
-further rounds that exchange them back), at DCP 4 and DCP 8."""
+rotated and exchanged by `rotate_queries_exchange`, token-major or as the
+all-to-all lands them, are the bits of the rotation followed by the row
+split's all-to-all, and give the same head-parallel attention as rotated
+token-major queries (one round, and further rounds that exchange them
+back), at DCP 4 and DCP 8."""
 
 import os
 import subprocess
@@ -27,7 +28,7 @@ import pytest
 _E2E = textwrap.dedent(
     """
     import os, sys
-    dcp, nreq = int(sys.argv[1]), int(sys.argv[2])
+    dcp, nreq, token_major = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1"
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
     os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
@@ -40,6 +41,7 @@ _E2E = textwrap.dedent(
     # Prefill-sized rotation kernels at a test-sized step: 4 blocks of 32 rows.
     msa_fp4.ROT_INTERPRET = True
     msa_fp4._ROT_MIN_ROWS, msa_fp4._ROT_BLOCK, H._Q_EXCHANGE_BLOCK = 128, 32, 32
+    H.q_exchange_token_major = lambda: token_major
     R, Hl, D, S, K = 2, 8, 128, 128, 16
     heads = dcp // R
     C, T, TREAL = 8, 128, 104
@@ -65,7 +67,9 @@ _E2E = textwrap.dedent(
         # The row split's all-to-all of runs of 8 rows.
         send = jnp.moveaxis(rot.reshape(T // (R * 8), R, 8, Hl, D), 1, 0)
         recv = jax.lax.all_to_all(send, "d", 0, 0, axis_index_groups=groups)
-        return rot, jnp.moveaxis(recv, 0, 2).reshape(q.shape), rot
+        # [src replica, tiles, 8, Hl, D]: token-major, or [src, Hl, tiles, 8, D].
+        recv = jnp.moveaxis(recv, 0, 2) if token_major else jnp.moveaxis(recv, 3, 1)
+        return rot, recv.reshape(q.shape), rot
 
     def exchanged(rank, q):
         x = H.rotate_queries_exchange(q, rank, axis="d", replicas=R, interpret=True)
@@ -122,10 +126,11 @@ _E2E = textwrap.dedent(
 )
 
 
+@pytest.mark.parametrize("token_major", [1, 0])
 @pytest.mark.parametrize("dcp,nreq", [(4, 1), (8, 1), (4, 2)])
-def test_q_exchange_same_bits(dcp, nreq):
+def test_q_exchange_same_bits(dcp, nreq, token_major):
     r = subprocess.run(
-        [sys.executable, "-c", _E2E, str(dcp), str(nreq)],
+        [sys.executable, "-c", _E2E, str(dcp), str(nreq), str(token_major)],
         capture_output=True,
         text=True,
         env=dict(os.environ),

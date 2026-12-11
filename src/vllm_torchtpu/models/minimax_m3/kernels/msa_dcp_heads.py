@@ -1615,9 +1615,13 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     if keys_split and keys.shape[0] != tiles * block_q:
         raise ValueError(f"split keys {keys.shape} for {tiles} tiles of {block_q} rows")
 
-    if q_sent:
+    if q_sent and q_exchange_token_major():
         # [tiles, block_q, src replica, Hl, D], exchanged with the rotation.
         recv = q.reshape(tiles, block_q, replicas, num_q_heads, head_dim)
+    elif q_sent:
+        # [src replica, Hl, tiles, block_q, D], exchanged with the rotation.
+        recv = q.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
+        recv = jnp.transpose(recv, (2, 3, 0, 1, 4))
     else:
         # [dst replica, tiles, block_q, Hl, D] -> [src replica, ...].
         send = q.reshape(tiles, replicas, block_q, num_q_heads, head_dim)
@@ -1642,29 +1646,49 @@ Q_SEND_RUN = 8  # rows per run of `rotate_queries_exchange`'s replicas
 _Q_EXCHANGE_BLOCK = 1024
 
 
+def q_exchange_token_major() -> bool:
+    """Whether `rotate_queries_exchange` delivers the queries token-major, as
+    the page-major pairs kernel takes them (`msa_prefill_pairs.threshold`;
+    read at trace time), or head-major as the all-to-all landed them, whose
+    transpose the tile kernel's own head-major one folds away."""
+    return msa_prefill_pairs.threshold() > 0
+
+
 def _rotate_exchange_kernel(
-    rank_ref, x_ref, h_ref, out_hbm, buf, y_ref, local_sem, send_sem, recv_sem, *, axis
+    rank_ref, x_ref, h_ref, out_hbm, buf, *scratch, axis, token_major
 ):
     """One block of ``x [rows, Hl * 128]`` (token-major query rows): each
-    row ``(x @ H) / 128`` per head (`msa_fp4._hadamard_kernel`'s bits),
-    token-major into ``buf [2, tiles, R, run, Hl, D]``, then run ``k`` of the
-    block's rows copied to replica ``k % R``'s ``out_hbm [T / (R * run), run,
-    R, Hl, D]`` at this replica's head slot, by local or remote DMA. The
-    block's copies retire two blocks later (``buf`` is double-buffered) and
-    the received ones at the last block."""
+    row ``(x @ H) / 128`` per head (`msa_fp4._hadamard_kernel`'s bits) into
+    ``buf``, then run ``k`` of the block's rows copied to replica ``k % R``'s
+    ``out_hbm`` at this replica's slot, by local or remote DMA. With
+    `token_major`, ``buf [2, tiles, R, run, Hl, D]`` (interleaved through the
+    f32 rows ``scratch[0]``, 32-bit strided stores) and ``out_hbm [T / (R *
+    run), run, R, Hl, D]`` (this replica's heads in slot R); else ``buf [2, R,
+    Hl, tiles, run, D]`` and ``out_hbm [R, Hl, T / (R * run), run, D]`` (from
+    this replica in slot R). The block's copies retire two blocks later
+    (``buf`` is double-buffered) and the received ones at the last block."""
+    *y_ref, local_sem, send_sem, recv_sem = scratch
     step, steps = pl.program_id(0), pl.num_programs(0)
-    _, run, replicas, heads, n = out_hbm.shape
-    per_block = buf.shape[1]
     me = rank_ref[0]
+    if token_major:
+        _, run, replicas, heads, n = out_hbm.shape
+        per_block = buf.shape[1]
+    else:
+        replicas, heads, _, run, n = out_hbm.shape
+        per_block = buf.shape[3]
     mine = me % replicas
 
+    def src(slot, replica):
+        return buf.at[slot, :, replica] if token_major else buf.at[slot, replica]
+
     def dst(block):
-        return out_hbm.at[pl.ds(block * per_block, per_block), :, mine]
+        tiles = pl.ds(block * per_block, per_block)
+        return out_hbm.at[tiles, :, mine] if token_major else out_hbm.at[mine, :, tiles]
 
     def remote(slot, block, k):
         peer = (mine + k) % replicas
         return pltpu.make_async_remote_copy(
-            buf.at[slot, :, peer],
+            src(slot, peer),
             dst(block),
             send_sem.at[slot],
             recv_sem,
@@ -1673,9 +1697,7 @@ def _rotate_exchange_kernel(
         )
 
     def copies(slot, block):
-        local = pltpu.make_async_copy(
-            buf.at[slot, :, mine], dst(block), local_sem.at[slot]
-        )
+        local = pltpu.make_async_copy(src(slot, mine), dst(block), local_sem.at[slot])
         return local, [remote(slot, block, k) for k in range(1, replicas)]
 
     def retire(slot, block):
@@ -1705,11 +1727,16 @@ def _rotate_exchange_kernel(
         y = jnp.dot(
             x_ref[:, i * n : (i + 1) * n], h, preferred_element_type=jnp.float32
         )
-        # Interleaved token-major through f32 rows (32-bit strided stores).
-        y_ref[pl.ds(i, rows, stride=heads), :] = y * (1.0 / n)
-    buf[slot] = (
-        y_ref[...].reshape(per_block, replicas, run, heads, n).astype(buf.dtype)
-    )
+        y = y * (1.0 / n)
+        if token_major:
+            y_ref[0][pl.ds(i, rows, stride=heads), :] = y
+        else:
+            y = y.astype(buf.dtype).reshape(per_block, replicas, run, n)
+            for r in range(replicas):
+                buf[slot, r, i] = y[:, r]
+    if token_major:
+        y = y_ref[0][...].reshape(per_block, replicas, run, heads, n)
+        buf[slot] = y.astype(buf.dtype)
     local, sends = copies(slot, step)
     local.start()
     for c in sends:
@@ -1735,14 +1762,16 @@ def rotate_queries_exchange(
     """Inside a ``shard_map`` over `axis`: `msa_fp4.rotate_queries` of this
     rank's (``rank``, ``int32[1]``) token-major queries ``q [T, Hl, 128]``,
     as `_attend_row_split`'s query all-to-all delivers them (runs of
-    `Q_SEND_RUN` rows to replica ``k % R`` in turn): ``[T / (R * run), run,
-    R, Hl, D]`` of this replica's tiles with every replica's heads,
-    replica-major, returned as ``[T, Hl, D]`` (TPU_MINIMAX_M3_K29_GLUE
-    "qsend"). Each rotated block is written token-major once and its runs are
-    copied straight into the replicas' outputs by DMA: a rotation into a
-    head-major send layout, an XLA all-to-all and relayouts on both sides of
-    it (a sub-tile transpose) cost ~2x this on the TensorCore at 8K tokens.
-    Needs `msa_fp4.rotate_send_enabled` and `msa_fp4.rotate_send_rows_ok`."""
+    `Q_SEND_RUN` rows to replica ``k % R`` in turn): this replica's tiles
+    with every replica's heads, returned as ``[T, Hl, D]``
+    (TPU_MINIMAX_M3_K29_GLUE "qsend"): ``[T / (R * run), run, R, Hl, D]``
+    with `q_exchange_token_major`, else ``[R, Hl, T / (R * run), run, D]``.
+    Each block is rotated into that layout once and its runs are copied
+    straight into the replicas' outputs by DMA: a rotation into a head-major
+    send layout, an XLA all-to-all and the relayouts around it (a sub-tile
+    transpose for the token-major queries) cost ~2x this on the TensorCore
+    at 8K tokens. Needs `msa_fp4.rotate_send_enabled` and
+    `msa_fp4.rotate_send_rows_ok`."""
     rows, heads, n = q.shape
     run = Q_SEND_RUN
     if not (
@@ -1757,10 +1786,20 @@ def rotate_queries_exchange(
     block = _Q_EXCHANGE_BLOCK
     if rows % block:
         raise ValueError(f"rotate_queries_exchange: {rows} rows, blocks of {block}")
-    msa_fp4.k29_route("qsend", True, q.shape)
+    token_major = q_exchange_token_major()
+    msa_fp4.k29_route("qsend", True, q.shape, "token-major" if token_major else "")
+    tiles, per_block = rows // (replicas * run), block // (replicas * run)
+    if token_major:
+        buf = (2, per_block, replicas, run, heads, n)
+        interleave = [pltpu.VMEM((block * heads, n), jnp.float32)]
+        out_shape = (tiles, run, replicas, heads, n)
+    else:
+        buf = (2, replicas, heads, per_block, run, n)
+        interleave = []
+        out_shape = (replicas, heads, tiles, run, n)
     h = jnp.asarray(msa_fp4.hadamard(n), jnp.bfloat16)
     out = pl.pallas_call(
-        functools.partial(_rotate_exchange_kernel, axis=axis),
+        functools.partial(_rotate_exchange_kernel, axis=axis, token_major=token_major),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(rows // block,),
@@ -1769,19 +1808,11 @@ def rotate_queries_exchange(
                 pl.BlockSpec((n, n), lambda i, *_: (0, 0)),
             ],
             out_specs=pl.BlockSpec(memory_space=pl.ANY),
-            scratch_shapes=[
-                pltpu.VMEM(
-                    (2, block // (replicas * run), replicas, run, heads, n), q.dtype
-                ),
-                pltpu.VMEM((block * heads, n), jnp.float32),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA(()),
-            ],
+            scratch_shapes=[pltpu.VMEM(buf, q.dtype), *interleave]
+            + [pltpu.SemaphoreType.DMA((2,))] * 2
+            + [pltpu.SemaphoreType.DMA(())],
         ),
-        out_shape=jax.ShapeDtypeStruct(
-            (rows // (replicas * run), run, replicas, heads, n), q.dtype
-        ),
+        out_shape=jax.ShapeDtypeStruct(out_shape, q.dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             collective_id=_EXCHANGE_COLLECTIVE_ID,
@@ -1797,16 +1828,19 @@ def q_exchanged_token_major(q, replicas, axis, dcp):
     row, token-major ``[T, Hl, D]`` (an all-to-all inside the replica
     group): for steps' rare paths that attend rows outside the row split."""
     rows, heads, n = q.shape
-    run = Q_SEND_RUN
+    tiles, run = rows // (replicas * Q_SEND_RUN), Q_SEND_RUN
     groups = [
         list(range(g * replicas, (g + 1) * replicas)) for g in range(dcp // replicas)
     ]
-    x = q.reshape(rows // (replicas * run), run, replicas, heads, n)
-    # [dst replica (= head owner), tiles, run, Hl, D] -> [src (= tile phase), ...].
-    recv = jax.lax.all_to_all(
-        jnp.moveaxis(x, 2, 0), axis, 0, 0, axis_index_groups=groups
-    )
-    return jnp.transpose(recv, (1, 0, 2, 3, 4)).reshape(q.shape)
+    if q_exchange_token_major():
+        x = jnp.moveaxis(q.reshape(tiles, run, replicas, heads, n), 2, 0)
+    else:
+        x = q.reshape(replicas, heads, tiles, run, n)
+    # [dst replica (= head owner), ...] -> [src replica (= tile phase), ...].
+    recv = jax.lax.all_to_all(x, axis, 0, 0, axis_index_groups=groups)
+    if q_exchange_token_major():
+        recv = jnp.moveaxis(recv, 3, 1)  # [src, Hl, tiles, run, D]
+    return jnp.transpose(recv, (2, 0, 3, 1, 4)).reshape(q.shape)
 
 
 def _head_parallel_attend(
@@ -2023,10 +2057,7 @@ def _head_parallel_attend(
         # makes XLA copy the whole cache ahead of it (0.45 ms per layer at
         # c64). `selection()` gives every token's selection, inside the cond.
         def more_rounds(state):
-            if q_sent:
-                q_rows = q_exchanged_token_major(q, replicas, axis, dcp)
-            else:
-                q_rows = q
+            q_rows = q_exchanged_token_major(q, replicas, axis, dcp) if q_sent else q
             selected = selection()
 
             def body(s):
