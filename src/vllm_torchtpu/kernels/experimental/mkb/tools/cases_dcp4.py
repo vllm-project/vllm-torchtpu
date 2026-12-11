@@ -62,6 +62,7 @@ QKV_W = (HL + 3 * NKV + 1) * D
 FUSED4_ENV = "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS"
 A2A_ENV = "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS"
 DECODE_OPT_ENV = "TPU_MINIMAX_M3_MSA_DECODE_OPT"
+MKB_ENV = "MKB_DCP4_STAGE"  # bench-only switch (cases_dcp4 reads it at trace time)
 
 # Arm variants: trace-time env overrides on top of the served c48 env (None = leave as served).
 VARIANTS = {
@@ -72,6 +73,10 @@ VARIANTS = {
     # ops/msa.py op(): early_q_op (EARLY_Q_GATHER, read when the op is built): the group's unrotated q heads
     # gathered ahead of the scoring op, attend_and_merge(q_gathered=True) rotates them after the gather.
     "earlyq": {"TPU_MINIMAX_M3_DCP_EARLY_Q_GATHER": "1"},
+    # heads_op = mkb.dcp4_stage.attend_merged (gathers, attention and merge in one call; bitwise vs the a2a
+    # merge), served env otherwise (pair + rows).
+    "mkb": {MKB_ENV: "1"},
+    "a2a": {A2A_ENV: "512"},  # served (pair + rows) with the a2a merge: mkb's bitwise reference
 }
 # Exposed-communication variants: the served chain (or its pair-off a2a twin) with collectives replaced by local
 # no-comm stand-ins of identical shape / dtype (local_collectives). Exposed(c) = chain - chain with c local.
@@ -175,9 +180,24 @@ def gather_group_kv(k, v, index_q, rank, axis):
     return tuple(per_head[:, :, i] for i in range(n))
 
 
+_MKB_CALLS = [0]
+
+
 def attend(rank, q, kv, sc, cand, meta, l, cfg, q_gathered=False):
-    """heads_op: msa_dcp_heads.attend_and_merge at the layer's scale row (ops/msa.py _get_msa_dcp_heads_op)."""
+    """heads_op: msa_dcp_heads.attend_and_merge at the layer's scale row (ops/msa.py _get_msa_dcp_heads_op);
+    with MKB_DCP4_STAGE=1 mkb.dcp4_stage.attend_merged (rotated q)."""
+    import os
     from vllm_torchtpu import envs
+    if os.environ.get(MKB_ENV, "0") == "1":
+        assert not q_gathered
+        from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
+        from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+        sl, bt, cu, _ = meta
+        out = dcp4_stage.attend_merged(
+            rank, q, kv, msa_fp4.with_row0(sc, _row0(l)), cand, sl, bt, cu, axis=_axis(cfg), dcp=DCP,
+            sm_scale=SM_SCALE, topk=TOPK, interpret=cfg.interpret)
+        _MKB_CALLS[0] += 1
+        return out
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads, msa_fp4
     sl, bt, cu, dist = meta
     return msa_dcp_heads.attend_and_merge(
@@ -441,6 +461,10 @@ served_heads_local_all = _factory("chain", "local_all", "served_heads_local_all"
 served_heads_nopair_a2a_local_a2a = _factory("chain", "a2a_local_a2a", "served_heads_nopair_a2a_local_a2a")
 served_heads_nopair_a2a_local_all = _factory("chain", "a2a_local_all", "served_heads_nopair_a2a_local_all")
 fused4_idx = _factory("chain", "fused4", "fused4_idx")
+mkb_idx = _factory("chain", "mkb", "mkb_idx")
+served_heads_a2a = _factory("chain", "a2a", "served_heads_a2a")
+served_core_a2a = _factory("core", "a2a", "served_core_a2a")
+mkb_core = _factory("core", "mkb", "mkb_core")
 served_core = _factory("core", "served", "served_core")
 served_core_nopair = _factory("core", "nopair", "served_core_nopair")
 served_core_nopair_a2a = _factory("core", "nopair_a2a", "served_core_nopair_a2a")

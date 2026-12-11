@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 import numpy as np
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mkb_dcp4_worker.py")
@@ -126,6 +127,18 @@ def test_core_fused4_wide_t136():
     _check_arms(r)
     assert _body(r, "fused4")["fused4_engaged"]
     _bitwise(r, "served_core_nopair_a2a", "fused4")
+
+
+@pytest.mark.parametrize("t,sets", [(16, ()), (136, ("max_seqs=17", "ctx=1500:3000"))])
+def test_mkb_stage_chain(t, sets):
+    """mkb.dcp4_stage.attend_merged as the heads op (2 layers: scale rows 0 and 4): bitwise to the served chain
+    with the a2a merge (o and both layers' caches; the RS merge's last-bit gap: mkb_dcp4_spmd.py)."""
+    arms = ("served_heads_a2a", "mkb_idx")
+    r = _run(t, arms, [("served_heads_a2a", "mkb_idx")], sets=sets, timeout=6000)
+    _check_arms(r)
+    assert _body(r, "served_heads_a2a")["merge"] == "a2a"
+    assert not _body(r, "mkb_idx")["calls"].get("_dcp_attend"), _body(r, "mkb_idx")
+    _bitwise(r, "served_heads_a2a", "mkb_idx")
 
 
 def test_fused4_eligible_without_pair(monkeypatch):
