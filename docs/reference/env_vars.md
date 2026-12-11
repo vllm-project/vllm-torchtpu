@@ -152,10 +152,10 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 ### Automatic KV cache layout
 
-`VLLM_KV_CACHE_LAYOUT` is read by vLLM. When neither it nor `CacheConfig.kv_cache_layout` is set, `--attention-backend CUSTOM` on TPU v7x picks SEQ_ALONG_LANE (`LBHNC`, HND) KV pages over HEAD_ALONG_SUBLANE (`LBNHC`, NHD) pages in two cases:
+`VLLM_KV_CACHE_LAYOUT` is read by vLLM. When neither it nor `CacheConfig.kv_cache_layout` is set, `--attention-backend CUSTOM` on TPU v7x can pick SEQ_ALONG_LANE (`LBHNC`, HND) KV pages over HEAD_ALONG_SUBLANE (`LBNHC`, NHD) pages. It does so only where some layer's `2 * KV heads per rank` is not a multiple of the KV cache dtype's packing (4 for FP8 and int8, 2 for BF16), so that its `LBNHC` page pads on heads. BF16 pages never pad. At one KV head per rank, half of each FP8 `LBNHC` page is padding. With that padding, it switches in two cases:
 
 - **MTP.** Speculative decoding with `method="mtp"`, `TP > 1`, and the draft at the target's TP.
-- **Unpadded pages.** No speculative decoding, and some layer's `2 * KV heads per rank` is not a multiple of the KV cache dtype's packing (4 for FP8 and int8, 2 for BF16), so its `LBNHC` page pads on heads. The platform switches only where `LBHNC` pages shrink the largest attention page. At one KV head per rank, half of each FP8 `LBNHC` page is padding.
+- **No speculative decoding.** `LBHNC` pages shrink the largest attention page.
 
 The platform keeps `LBNHC` with any of these:
 
