@@ -106,16 +106,22 @@ def supports(n: int, m: int, h: int, n1: int, n2: int | None = None) -> bool:
     return _plan(mp, h, n1, n2)[-1] <= _MAX_VMEM_BYTES
 
 
-def _operands_supported(n, x, w1, s1, w2, s2) -> bool:
+def _operands_supported(n, x, norm_w, w1, s1, w2, s2) -> bool:
     m, h = x.shape
     n1 = w1.shape[1]
     n2 = None if w2 is None else w2.shape[1]
     weights = [(h, w1, s1)] + ([] if w2 is None else [(n1 // 2, w2, s2)])
     return (
         x.dtype == BF16
+        and norm_w.shape == (h,)
         and all(fp8_stream._weight_supported(k, w, s) for k, w, s in weights)
         and supports(n, m, h, n1, n2)
     )
+
+
+def _row(ref):
+    """A 1-D VMEM ref's value as one row."""
+    return ref[...].reshape(1, ref.shape[0])
 
 
 def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
@@ -173,7 +179,7 @@ def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
     res_copy.start()
     y = r.astype(F32)
     y = y * jax.lax.rsqrt(jnp.mean(y * y, axis=1, keepdims=True) + eps)
-    y = (y * nw_v[...].astype(F32)).astype(BF16)
+    y = (y * _row(nw_v).astype(F32)).astype(BF16)
     xq_v[...], xs_v[...] = fp8_stream._quantize_rows(y)
 
     for g in range(started, min(_NBUF, tiles)):
@@ -204,7 +210,7 @@ def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
 
     stream(0, tiles1, rows1, xq_v, w1buf, acc1)
     small[2].wait()
-    h = (acc1[...] * xs_v[...] * s1_v[...]).astype(BF16)
+    h = (acc1[...] * xs_v[...] * _row(s1_v)).astype(BF16)
     if gated:
         inter = h.shape[1] // 2
         hq_v[...], hs_v[...] = fp8_stream._quantize_rows(
@@ -212,7 +218,7 @@ def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
         )
         stream(tiles1, tiles2, rows2, hq_v, w2buf, acc2)
         small[3].wait()
-        h = (acc2[...] * hs_v[...] * s2_v[...]).astype(BF16)
+        h = (acc2[...] * hs_v[...] * _row(s2_v)).astype(BF16)
     o_v[...] = h
     out_copy = pltpu.make_async_copy(o_v, out_hbm, io_sem.at[len(small) + 1])
     out_copy.start()
@@ -223,7 +229,7 @@ def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
 
 
 @functools.cache
-def _build(n, m, h, n1, n2, eps, max_prefix=None):
+def _build(n, m, h, n1, n2, eps, norm_dtype, max_prefix=None):
     rows1, tiles1, rows2, tiles2, prefix, vmem = _plan(m, h, n1, n2, max_prefix)
     w = h // n
     gated = n2 is not None
@@ -233,8 +239,8 @@ def _build(n, m, h, n1, n2, eps, max_prefix=None):
         *sar.scratch_shapes(n, m, w),
         pltpu.VMEM((m, h), BF16),  # all-reduced sum
         pltpu.VMEM((m, h), BF16),  # residual
-        pltpu.VMEM((1, h), BF16),  # norm weight
-        pltpu.VMEM((1, n1), F32),  # first weight's scale
+        pltpu.VMEM((h,), norm_dtype),  # norm weight
+        pltpu.VMEM((n1,), F32),  # first weight's scale
         pltpu.VMEM((m, nout), BF16),  # out
         pltpu.SemaphoreType.DMA((6,)),
         pltpu.VMEM((m, h), FP8),  # quantized normed rows
@@ -246,7 +252,7 @@ def _build(n, m, h, n1, n2, eps, max_prefix=None):
     if gated:
         inter = n1 // 2
         scratch += [
-            pltpu.VMEM((1, n2), F32),  # down scale
+            pltpu.VMEM((n2,), F32),  # down scale
             pltpu.VMEM((m, inter), FP8),  # quantized activation
             pltpu.VMEM((m, 1), F32),
             pltpu.VMEM((_NBUF, rows2, n2), FP8),  # down ring
@@ -254,6 +260,9 @@ def _build(n, m, h, n1, n2, eps, max_prefix=None):
             pltpu.VMEM((m, n2), F32),
         ]
     any_space = pl.BlockSpec(memory_space=pl.ANY)
+    hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    # The residual crosses attention: kept in HBM, XLA adds no copy around it.
+    in_specs = [any_space] + [hbm] * (6 if gated else 4)
     kind = f"gated_mlp_i{n1 // 2}_n{n2}_p{prefix}" if gated else f"matmul_n{n1}"
     return pl.pallas_call(
         functools.partial(
@@ -269,12 +278,12 @@ def _build(n, m, h, n1, n2, eps, max_prefix=None):
         ),
         out_shape=(
             jax.ShapeDtypeStruct((m, nout), BF16),
-            jax.ShapeDtypeStruct((m, h), BF16),
+            pltpu.MemorySpace.HBM((m, h), BF16),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[any_space] * (7 if gated else 5),
-            out_specs=(any_space, any_space),
+            in_specs=in_specs,
+            out_specs=(any_space, hbm),
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -289,10 +298,11 @@ def all_reduce_norm_linear(
 ):
     """Per-rank body (inside shard_map over the n ranks of the all-reduce):
     with t = x summed over the ranks, returns (linear(rms_norm(residual + t)),
-    residual + t), where linear is the per-channel FP8 matmul by w1 [h, n1]
-    or, given w2, down(SiluAndMul(gate_up)) with w1 the merged gate|up weight
-    and w2 [n1 / 2, n2] the down weight. Operands must pass `supports`."""
-    if not _operands_supported(n, x, w1, s1, w2, s2):
+    residual + t), with the RMSNorm weight norm_w [h] and linear the
+    per-channel FP8 matmul by w1 [h, n1] or, given w2, down(SiluAndMul(gate_up))
+    with w1 the merged gate|up weight and w2 [n1 / 2, n2] the down weight.
+    Operands must pass `supports`."""
+    if not _operands_supported(n, x, norm_w, w1, s1, w2, s2):
         raise ValueError(
             f"all_reduce_fp8_stream does not take x {x.shape} {x.dtype}, "
             f"w1 {w1.shape} {w1.dtype}, w2 {None if w2 is None else w2.shape}"
@@ -303,21 +313,23 @@ def all_reduce_norm_linear(
     if mp != m:
         pad = ((0, mp - m), (0, 0))
         x, residual = jnp.pad(x, pad), jnp.pad(residual, pad)
+    # Every weight and parameter stays in HBM in its stored shape, where the
+    # kernel copies it from: XLA would otherwise stage or relayout it with
+    # ops around the call.
     pin = functools.partial(
         pltpu.with_memory_space_constraint, memory_space=pltpu.MemorySpace.HBM
     )
-    n1 = w1.shape[1]
-    weights = [pin(s1.reshape(1, n1).astype(F32)), pin(w1)]
+    weights = [pin(s1.astype(F32)), pin(w1)]
     n2 = None
     if w2 is not None:
         n2 = w2.shape[1]
-        weights += [pin(s2.reshape(1, n2).astype(F32)), pin(w2)]
-    call = _build(n, mp, h, n1, n2, float(eps), max_prefix)
+        weights += [pin(s2.astype(F32)), pin(w2)]
+    call = _build(n, mp, h, w1.shape[1], n2, float(eps), norm_w.dtype, max_prefix)
     out, res = call(
         rank.reshape((1,)).astype(jnp.int32),
         x,
-        residual,
-        norm_w.reshape(1, h).astype(BF16),
+        pin(residual),
+        pin(norm_w),
         *weights,
     )
     return (out, res) if mp == m else (out[:m], res[:m])

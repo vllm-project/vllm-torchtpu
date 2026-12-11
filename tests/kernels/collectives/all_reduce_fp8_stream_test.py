@@ -71,7 +71,7 @@ def _operands(mesh, m, h, n1, n2, seed):
     args = [
         put(rng.standard_normal((n * m, h)), jnp.bfloat16),
         put(np.tile(rng.standard_normal((m, h)), (n, 1)), jnp.bfloat16),
-        put(np.tile(rng.uniform(0.5, 1.5, (1, h)), (n, 1)), jnp.bfloat16),
+        put(np.tile(rng.uniform(0.5, 1.5, h), n), jnp.bfloat16),
         put(np.arange(n), jnp.int32),
         fp8(h, n1),
         put(rng.uniform(0.5, 1.5, n * n1) * 1e-3, jnp.float32),
