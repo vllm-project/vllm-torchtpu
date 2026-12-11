@@ -167,7 +167,8 @@ def applies(model: Any, num_tokens: int) -> bool:
     from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
 
     plan = plan_of(model)
-    if plan is None or plan.mode == "layout" or not 0 < num_tokens <= MAX_TOKENS or num_tokens % 8:
+    # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
+    if plan is None or plan.mode == "layout" or not 0 < num_tokens <= MAX_TOKENS:
         return False
     attn = plan.sites[0].layer.self_attn
     md = get_forward_context().attn_metadata
@@ -253,7 +254,6 @@ def arm(model: Any) -> int:
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
                 norm_keys=norm_keys)
-    plan.prologue_op = _build_prologue_op(plan)
     plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
     for g in plan.groups:
         key = _group_key(plan, g, moe_offset)
@@ -307,7 +307,6 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
         raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: layers not armable: {reasons}")
     plan = Plan(first=sites[0].idx, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=n, mode="attn",
                 stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()), norm_keys=norm_keys)
-    plan.prologue_op = _build_prologue_op(plan)
     for s in sites:
         key = _site_key(plan, s, 0)
         if key not in plan.ops:
@@ -576,6 +575,7 @@ class SiteCfg:
     plus_one2: bool
     moe_offset: int
     interpret: bool = False
+    decode_rows: int = 8  # 1 + speculative tokens (the prologue's decode-step check)
     row0s: tuple = ()  # one static scale row0 per layer of the call (nl = len); () = (row0,)
     unstack: tuple = ()  # STACKED / EP_STACKED names passed per layer (RESTACK=0)
     qkvn: bool = True  # False: the call returns (MoE output, residual) for a served front / the final norm
@@ -606,12 +606,12 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
         eps=float(s.layer.post_attention_layernorm.variance_epsilon),
         plus_one=bool(statics[0]) if statics else False,
         plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None,
-        moe_offset=int(moe_offset),
+        moe_offset=int(moe_offset), decode_rows=int(attn.decode_rows),
         unstack=tuple(x for x in per_names if x in ("tw", "ts") or x.startswith("ep_")))
 
 
-LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
-                            "hadamard", "pages", "slots", "q_pad", "max_tiles")
+LAYER_FIXED = ("l0", "qkv", "res", "sl", "bt", "cu", "dr", "hadamard", "dist", "positions", "cos_cache",
+               "is_padding", "kv0", "idx0")
 
 
 # The op's schema: the fixed operands, then the per-layer operands of every layer as ONE Tensor[] argument and the
@@ -662,10 +662,15 @@ def layer_body(c: SiteCfg):
 
     def body(*args):
         it = iter(args)
-        smem = {nm: next(it) for nm in SMEM_NAMES}
-        l0 = next(it)
-        qkv, res, cos_sin, table, words, pos, mask = (next(it) for _ in range(7))
-        sl, bt, cu, dr, hadamard, pages, slots, q_pad, max_tiles = (next(it) for _ in range(9))
+        l0, qkv, res, sl, bt, cu, dr, hadamard, dist, positions, cos_cache, is_padding, kv0, idx0 = (
+            next(it) for _ in range(len(LAYER_FIXED)))
+        # The WS2 step prologue, in every call (a separate op's fake would specialize the symbolic T); identical
+        # operands in every call, XLA CSEs the repeats.
+        pv = dict(zip(PLAN_OUT, _prologue_fn(c.dcp, c.topk, c.decode_rows)(
+            sl, bt, cu, dist, positions, dr, cos_cache, is_padding, kv0, idx0)))
+        smem = {nm: pv[nm] for nm in SMEM_NAMES}
+        cos_sin, table, words, pos, mask = (pv[nm] for nm in ("cos_sin", "table", "words", "pos", "mask"))
+        pages, slots, q_pad, max_tiles = (pv[nm] for nm in ("pages", "slots", "q_pad", "max_tiles"))
         nl = _nl(c)
         row0s = c.row0s or (c.row0,)
         pers = [{nm: next(it) for nm in c.per_names} for _ in range(nl)]
@@ -857,18 +862,13 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     from vllm.forward_context import get_forward_context
 
     from vllm_torchtpu.layers.adapter import mkb_layout
-    from vllm_torchtpu.models.minimax_m3 import mega_moe
 
     plan = plan_of(inner)
     attn0 = plan.sites[0].layer.self_attn
     t = hidden_states.shape[0]
     qkv, residual = _front(plan.sites[0].layer, hidden_states, residual, t)
     md = get_forward_context().attn_metadata[attn0.kv_cache.prefix]
-    pad = mega_moe._padding(t, positions.device)
-    po = plan.prologue_op(md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions,
-                          attn0.dcp_rank, attn0.rotary_emb._match_cos_sin_cache_dtype(qkv), pad,
-                          attn0.kv_cache.kv_cache, attn0.index_cache.kv_cache)
-    p = dict(zip(PLAN_OUT, po))
+    step = _step_operands(attn0, md, positions, qkv)
     moe_offset = int(mkb_layout.stats().get("ep_moe_offset") or 0)
     res, hidden, front = residual, None, False
     for sites, qkvn in plan.groups:
@@ -884,10 +884,9 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
             pers.append(per)
         l0 = torch.full((1,), s0.l0, dtype=torch.int32, device=qkv.device)
         op = plan.ops[_group_key(plan, (sites, qkvn), moe_offset)]
-        out_a, out_b = op(*[p[nm] for nm in SMEM_NAMES], l0, qkv, res, p["cos_sin"], p["table"], p["words"],
-                          p["pos"], p["mask"], md_l.seq_lens, md_l.block_tables, md_l.query_start_loc, attn.dcp_rank,
-                          attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"],
-                          [per[nm] for per in pers for nm in per_names], [stk[nm] for nm in stk_names])
+        out_a, out_b = op(l0, qkv, res, md_l.seq_lens, md_l.block_tables, md_l.query_start_loc, attn.dcp_rank,
+                          attn.hadamard, *step, [per[nm] for per in pers for nm in per_names],
+                          [stk[nm] for nm in stk_names])
         if qkvn:
             qkv, res = out_a, out_b
         else:
@@ -918,24 +917,28 @@ def _front(layer: Any, hidden_states: torch.Tensor, residual: torch.Tensor | Non
     return attn._qkv(hidden_states), residual
 
 
+def _step_operands(attn0: Any, md: Any, positions: torch.Tensor, like: torch.Tensor) -> tuple:
+    """The prologue's step operands every call takes (the same tensors in every call: one CSE'd prologue)."""
+    from vllm_torchtpu.models.minimax_m3 import mega_moe
+
+    return (md.request_distribution, positions, attn0.rotary_emb._match_cos_sin_cache_dtype(like),
+            mega_moe._padding(positions.shape[0], positions.device), attn0.kv_cache.kv_cache,
+            attn0.index_cache.kv_cache)
+
+
 def begin_step(inner: Any, positions: torch.Tensor, like: torch.Tensor) -> dict:
     """Tier A (mode attn): the step's prologue, once, for every layer's attention call. `like`: a tensor in the
     activation dtype (the rotary cache is read in it, as the served norm_rope_heads does)."""
     from vllm.forward_context import get_forward_context
 
-    from vllm_torchtpu.models.minimax_m3 import mega_moe
 
     plan = plan_of(inner)
     attn0 = plan.sites[0].layer.self_attn
     t = positions.shape[0]
     md = get_forward_context().attn_metadata[attn0.kv_cache.prefix]
-    po = plan.prologue_op(md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions,
-                          attn0.dcp_rank, attn0.rotary_emb._match_cos_sin_cache_dtype(like),
-                          mega_moe._padding(t, positions.device), attn0.kv_cache.kv_cache,
-                          attn0.index_cache.kv_cache)
     # the call reads (and returns) a residual it does not change in attention-only mode: any [T, H] rows
     res0 = torch.zeros((t, like.shape[-1]), dtype=like.dtype, device=like.device)
-    return {"plan": plan, "p": dict(zip(PLAN_OUT, po)), "res0": res0}
+    return {"plan": plan, "step": _step_operands(attn0, md, positions, like), "res0": res0}
 
 
 def attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
@@ -944,17 +947,15 @@ def attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
     from vllm.distributed import tensor_model_parallel_all_reduce
     from vllm.forward_context import get_forward_context
 
-    plan, p = step["plan"], step["p"]
+    plan = step["plan"]
     s = plan.by_layer[attn.layer_id]
     md = get_forward_context().attn_metadata[attn.kv_cache.prefix]
     per, stk = _site_operands(plan, s, 0)
     _, _, per_names, stk_names = _layer_names(plan, s)
     l0 = torch.full((1,), s.l0, dtype=torch.int32, device=qkv.device)
     op = plan.ops[_site_key(plan, s, 0)]
-    partial, _ = op(*[p[nm] for nm in SMEM_NAMES], l0, qkv, step["res0"], p["cos_sin"], p["table"], p["words"],
-                    p["pos"], p["mask"], md.seq_lens, md.block_tables, md.query_start_loc, attn.dcp_rank,
-                    attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"],
-                    *[per[nm] for nm in per_names], *[stk[nm] for nm in stk_names])
+    partial, _ = op(l0, qkv, step["res0"], md.seq_lens, md.block_tables, md.query_start_loc, attn.dcp_rank,
+                    attn.hadamard, *step["step"], *[per[nm] for nm in per_names], *[stk[nm] for nm in stk_names])
     if attn.o_proj.reduce_results:
         partial = tensor_model_parallel_all_reduce(partial)
     return partial

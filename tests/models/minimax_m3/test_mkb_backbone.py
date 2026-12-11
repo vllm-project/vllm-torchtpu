@@ -83,6 +83,16 @@ def _cfg(kind, stack=(), offsets=(), unstack=False):
                       moe_offset=0 if unstack else 23, unstack=tuple(un))
 
 
+def _fixed(t):
+    """The layer op's fixed operands (per rank -> global P('x') structs): the prologue's step operands included."""
+    meta = _meta(t)
+    g = {nm: _sds(*meta[nm]) for nm in mb.META_IN}
+    return dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16), sl=g["seq_lens"],
+                bt=g["block_tables"], cu=g["query_start_loc"], dr=g["dcp_rank"], hadamard=_sds((128, 128), BF16),
+                dist=g["request_distribution"], positions=g["positions"], cos_cache=g["cos_sin_cache"],
+                is_padding=g["is_padding"], kv0=g["kv0"], idx0=g["idx0"])
+
+
 PER_SHAPES = dict(tw=((128, 9216, 768), FP4), ts=((128, 72, 768), F32), ep_gate=((128, H), F32),
                   ep_bias=((128,), F32), ep_w13=((18, H, H), FP4), ep_s13=((18, 48, 1, H), F32),
                   ep_w2=((18, 3072, H), FP4), ep_s2=((18, 24, 1, H), F32), ep_rx_moves=((32,), I32),
@@ -109,9 +119,7 @@ def test_prologue_and_layer_body_trace_at_served_shapes(t, kind):
     p = dict(zip(mb.PLAN_OUT, outs))
     assert p["cos_sin"].shape == (t * N, 64) and p["mask"].shape == (t * N, 1)
     c = _cfg(kind)
-    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
-                 sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
-    fixed.update({nm: p[nm] for nm in mb.PLAN_OUT})
+    fixed = _fixed(t)
     args = [fixed[nm] for nm in mb.LAYER_FIXED]
     args += [_sds(*PER_SHAPES[nm]) for nm in c.per_names] + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names]
     assert len(args) == len(mb.layer_arg_names(c))
@@ -128,9 +136,7 @@ def test_ka_body_traces_with_oproj_stack():
     p = dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), mesh, len(ins), len(mb.PLAN_OUT)),
                                              *ins)))
     c = _cfg("ka", stack=("o_w", "o_s"), offsets=(("o_w", 3), ("o_s", 3)))
-    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
-                 sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
-    fixed.update(p)
+    fixed = _fixed(t)
     args = ([fixed[nm] for nm in mb.LAYER_FIXED] + [_sds(*PER_SHAPES[nm]) for nm in c.per_names]
             + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
     q2, _ = jax.eval_shape(_local(mb.layer_body(c), mesh, len(args), 2), *args)
@@ -150,9 +156,7 @@ def test_body_traces_with_norm_stacks(kind):
     offs = (("qk_tab", (1, 3)),) if kind == "attn" else (("qk_tab", (1, 3)), ("norm_w", (2, 7)), ("nw2", (2, 8)))
     c = _cfg(kind, stack=tuple(n for n, _ in offs), offsets=offs)
     assert not set(c.stack) & set(c.per_names)
-    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
-                 sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
-    fixed.update(p)
+    fixed = _fixed(t)
     args = ([fixed[nm] for nm in mb.LAYER_FIXED] + [_sds(*PER_SHAPES[nm]) for nm in c.per_names]
             + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
     q2, _ = jax.eval_shape(_local(mb.layer_body(c), mesh, len(args), 2), *args)
@@ -202,9 +206,7 @@ def _body_args(c, t):
     ins = [_sds(*meta[nm]) for nm in mb.META_IN]
     p = dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), _mesh(), len(ins),
                                                     len(mb.PLAN_OUT)), *ins)))
-    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16), sl=ins[0], bt=ins[1],
-                 cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
-    fixed.update(p)
+    fixed = _fixed(t)
     return ([fixed[nm] for nm in mb.LAYER_FIXED]
             + [_sds(*PER_SHAPES[nm]) for _ in range(mb._nl(c)) for nm in c.per_names]
             + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
