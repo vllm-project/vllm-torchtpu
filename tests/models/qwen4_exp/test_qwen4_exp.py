@@ -317,9 +317,7 @@ def test_config_accepts_ple_on_a_gdn_layer() -> None:
 def test_config_rejects_ple_without_the_unified_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
-    )
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
     text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
     with pytest.raises(NotImplementedError, match="unified KV pool"):
         TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
@@ -335,9 +333,7 @@ def test_config_rejects_block_major_pool(
     text_overrides: dict[str, object],
     max_model_len: int,
 ) -> None:
-    monkeypatch.setattr(
-        "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
-    )
+    monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
     vllm_config = _vllm_config_for_checks(
         _text_config(**text_overrides), max_model_len=max_model_len
     )
@@ -370,14 +366,8 @@ def test_config_pins_lbnhc_for_sparse_qsa(
     """Sparse QSA has no attention plan on LBHNC pages, so an open layout
     choice is closed before the platform can prefer LBHNC."""
     if block_major:
-        monkeypatch.setattr(
-            "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL",
-            False,
-            raising=False,
-        )
-        monkeypatch.setattr(
-            "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
-        )
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
     if env_layout is None:
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     else:
