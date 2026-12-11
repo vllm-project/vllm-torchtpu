@@ -922,10 +922,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefetches it may run under the call). The kernel's scratch is ~13 MiB
     # at T = 64; 32 is the pinned fused small all-to-all calls' limit.
     "TPU_DCP_MLA_OUT_VMEM_MIB": env_int("TPU_DCP_MLA_OUT_VMEM_MIB", 32),
-    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: leave `q` and `q_pe` unpinned
-    # (instead of forcing them to HBM) on single-chunk decode calls up to this
-    # many tokens so VMEM producers like `fused_qb_absorb` feed attention
-    # directly from VMEM without a VMEM->HBM->VMEM round-trip. 0 = off.
+    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: on single-chunk decode calls up to
+    # this many tokens `q` and `q_pe` are VMEM operands (instead of forced to
+    # HBM), so VMEM producers like `fused_qb_absorb` feed attention without a
+    # VMEM->HBM->VMEM round-trip, and the kernel reads them and writes its
+    # output rows in place (3-D q, no send layout). 0 = off.
     "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS": env_nonnegative_int(
         "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS", 0
     ),
