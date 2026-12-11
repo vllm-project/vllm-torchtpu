@@ -327,6 +327,7 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
 
 
 _tpu_kv_connectors_registered = False
+_tpu_weight_transfer_engines_registered = False
 
 
 def _configure_torchtpu_eager_mode() -> None:
@@ -720,6 +721,28 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+def _register_tpu_weight_transfer_engines() -> None:
+    """Register TPU weight transfer engines in vLLM's factory registry.
+
+    Invoked from ``check_and_update_config()`` in processes that build a
+    ``VllmConfig`` and from ``TPUWorker.load_model()`` in spawned worker
+    processes. Defers imports lazily until a configured backend is created.
+    """
+    global _tpu_weight_transfer_engines_registered
+    if _tpu_weight_transfer_engines_registered:
+        return
+    _tpu_weight_transfer_engines_registered = True
+
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    if "raiden" not in WeightTransferEngineFactory._registry:
+        WeightTransferEngineFactory.register_engine(
+            "raiden",
+            "vllm_torchtpu.weight_sync.raiden_worker_sync",
+            "RaidenWeightTransferEngine",
+        )
+
+
 class TpuPlatform(Platform):
     # Registered via the `vllm.platform_plugins` entry point in pyproject.toml.
     _enum = PlatformEnum.OOT
@@ -782,6 +805,7 @@ class TpuPlatform(Platform):
         "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
+        "TPU_RAIDEN_DATA_NICS",
     ]
 
     @classmethod
@@ -1169,6 +1193,13 @@ class TpuPlatform(Platform):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
+        # Validate RL Raiden additional_config keys before any worker starts
+        # (deferred import keeps weight_sync out of early platform load).
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            get_raiden_sync_config,
+        )
+
+        get_raiden_sync_config(vllm_config)
         # Before the activation patches: some install only for the features
         # the served model directory turns on.
         model_features.configure(vllm_config)
@@ -1178,6 +1209,7 @@ class TpuPlatform(Platform):
             vllm_config=vllm_config,
         )
         _register_tpu_kv_connectors()
+        _register_tpu_weight_transfer_engines()
         # Apply before VllmConfig is pickled so EngineCore and all workers see
         # the same setting.
         apply_eagle_block_drop_override(vllm_config)
