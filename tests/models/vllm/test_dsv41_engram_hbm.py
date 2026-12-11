@@ -77,6 +77,7 @@ def _check_lookup():
         [offsets + rng.integers(0, HEAD_ROWS, (TOKENS, COLS)) for _ in range(WORLD)]
     ).astype(np.int32)
     hashes[3, 1, 5] = -1  # a dead n-gram reads as zeros
+    hashes[5, 3:] = engram_hbm.PADDING_HASH  # so do padding tokens
 
     expected = np.zeros((WORLD, TOKENS, COLS, DIM), ml_dtypes.bfloat16)
     for r in range(WORLD):
@@ -240,6 +241,22 @@ def test_hbm_embed_looks_up_the_stage_hashes():
     assert rank is e._hbm_rank_index
     assert rows.shape == (5, COLS, DIM)  # trimmed to the real hash columns
     assert torch.equal(rows[:, 0, 0], torch.arange(5, dtype=torch.bfloat16))
+
+
+def test_hbm_embed_marks_padding_rows():
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    e, seen = _hbm_engram()
+    state = token_padding.TokenPaddingState.create(8, torch.device("cpu"))
+    state.update(3, 8)
+    token_padding.set_padding_state(state)
+    try:
+        e.embed(torch.ones((8, COLS), dtype=torch.int64))
+    finally:
+        token_padding.set_padding_state(None)
+    ((got, *_),) = seen
+    assert torch.equal(got[:3], torch.ones((3, COLS), dtype=torch.int32))
+    assert torch.all(got[3:] == engram_hbm.PADDING_HASH)
 
 
 def test_hbm_embed_rows_follow_the_hash_token_dim():

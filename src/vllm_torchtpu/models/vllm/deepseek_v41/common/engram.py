@@ -25,6 +25,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import DirectCompiled
 from vllm_torchtpu.kernels.engram_hash import engram_hash, engram_prep, hash_tables
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.packed_suffix_op import packed_suffix
 from vllm_torchtpu.layers.adapter.upstream_bindings import (
     bind_device_ops,
@@ -1406,10 +1407,18 @@ class Engram(upstream.Engram):
         ``hash_ids`` [T, C] are the real device hashes the model passes into
         the stage. Under DP+EP lockstep every rank runs the same token bucket,
         so ``T`` is already the DP-wide size the lookup's collectives need.
+        Padding rows (``token_padding``) are marked, so the lookup spreads their
+        gather over distinct table rows and returns zeros for them.
         """
+        from .engram_hbm import PADDING_HASH
+
         assert self._hbm_op is not None, "upload_hbm_table() runs at load"
+        hash_ids = hash_ids.to(torch.int32)
+        padded = token_padding.local_padding_rows(hash_ids.shape[0])
+        if padded is not None:
+            hash_ids = hash_ids.masked_fill(padded[:, None], PADDING_HASH)
         return self._hbm_op(
-            hash_ids.to(torch.int32),
+            hash_ids,
             self._hbm_raw_table,
             self._hbm_scale_table,
             self._hbm_rank_index,

@@ -47,6 +47,8 @@ _ENV = "TPU_DEEPSEEK_V41_ENGRAM_HBM"
 AUTO_MIN_EP_SIZE = 16
 # Token buckets up to this size exchange rows and scales in one all-to-all.
 MERGED_EXCHANGE_MAX_TOKENS = 64
+# Hash of a padding token (``Engram._hbm_lookup``): never a table row.
+PADDING_HASH = -1
 
 
 def _tp_size() -> int:
@@ -220,7 +222,13 @@ def make_lookup(
             & (ids >= vocab_start[me])
             & (ids < vocab_end[me])
         )
-        row = jnp.clip(ids - vocab_start[me], 0, rows - 1).reshape(-1)
+        # Ids with no row here (padding tokens, dead n-grams) read distinct
+        # rows, dropped below by their invalid scale: lockstep pads decode
+        # ranks to a prefill chunk's bucket, and gathering one row for all of
+        # those padding tokens serializes the gather on it (~6x slower at
+        # 24,576 rows).
+        distinct = jnp.arange(ids.size, dtype=jnp.int32).reshape(ids.shape) % rows
+        row = jnp.where(valid, ids - vocab_start[me], distinct).reshape(-1)
         raw = jnp.take(table, row, axis=0, mode="clip").reshape(
             node_size, num_tokens, part_cols, dim
         )
