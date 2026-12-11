@@ -193,6 +193,11 @@ def test_mesh_chips_reads_the_coordinates_of_the_mesh_devices(monkeypatch):
     assert chips == (0, 0, 1, 1, 2, 2, 3, 3)
     assert kernel_sar.chip_routes(chips) is not None
 
+    # An id torch_tpu does not report (get_pallas_mesh numbers the devices
+    # by rank when it has no device assignment): the gather stays direct.
+    mesh.devices[0] = SimpleNamespace(id=8)
+    assert sar._mesh_chips(mesh, "ep") is None
+
 
 def test_selftest_sums_are_exact_in_bf16():
     x = sar.selftest_inputs(8, 32, HIDDEN)

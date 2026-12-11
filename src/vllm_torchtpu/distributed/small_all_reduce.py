@@ -160,7 +160,8 @@ def _mesh_chips(mesh: Any, axis_name: str) -> tuple[int, ...] | None:
     """The chip of each rank of a 1-D mesh, if the devices report it.
 
     get_pallas_mesh's devices carry only ids, so the coordinates come from
-    torch_tpu's attributes of every device of the job."""
+    torch_tpu's attributes of every device of the job; None when one of the
+    mesh's ids is not among them."""
     from torch_tpu._internal.distributed import tpu_distributed
 
     from vllm_torchtpu.kernels.collectives import small_all_reduce as kernel
@@ -169,7 +170,10 @@ def _mesh_chips(mesh: Any, axis_name: str) -> tuple[int, ...] | None:
     if len(devices) != int(mesh.shape[axis_name]):
         return None
     by_id = {int(d.id): d for d in tpu_distributed.global_device_attributes()}
-    return kernel.device_chips([by_id[int(d.id)] for d in devices])
+    attrs = [by_id.get(int(d.id)) for d in devices]
+    if None in attrs:
+        return None
+    return kernel.device_chips(attrs)
 
 
 def _build_norm_linear_op(
