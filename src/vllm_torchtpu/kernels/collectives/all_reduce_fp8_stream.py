@@ -62,6 +62,10 @@ BF16, F32, FP8 = jnp.bfloat16, jnp.float32, fp8_stream.FP8
 _NBUF = fp8_stream._NBUF
 # Row pieces each rank-sized column chunk of a front linear's weight streams in.
 _FRONT_PIECES = 2
+# A weight tile multiplied from VMEM takes about half its HBM copy's time
+# (an MXU weight push vs the HBM stream), so the ring advances one copy per
+# two tiles read from VMEM.
+_FREE_READS_PER_COPY = 2
 _MESH = pl.DeviceIdType.MESH
 # VMEM one call may plan: the weight prefix is sized to fill it.
 _MAX_VMEM_BYTES = 48 * 1024 * 1024
@@ -496,19 +500,50 @@ def _kernel(
         weight_copy(g).start()
     started = max(started, min(_NBUF, tiles))
 
+    waited = set()
+    free_reads = 0
+
+    def wait(g):
+        if g not in waited:
+            weight_copy(g).wait()
+            waited.add(g)
+
+    def startable(t, g):
+        """Whether tile t's slot is free once tile g is read."""
+        if t < tiles1:
+            return t < slots1 or t - slots1 <= g
+        return t - tiles1 < _NBUF or t - _NBUF <= g
+
     def refill(g):
-        """Start the copies due once tile g is read: past the prefix keep
-        _NBUF in flight."""
+        """Start the copies due once tile g is read: past the prefix and past
+        the copies already waited, keep _NBUF in flight."""
         nonlocal started
-        target = min(max(g + _NBUF, min(g + slots1, slots1 + _NBUF - 1)), tiles - 1)
-        while started <= target:
+        landed = max(waited, default=g)
+        target = max(g + _NBUF, min(g + slots1, slots1 + _NBUF - 1), landed + _NBUF)
+        while started <= min(target, tiles - 1) and startable(started, g):
             weight_copy(started).start()
             started += 1
+
+    def read_ahead(g):
+        """After tile g was read without waiting on HBM (a prefix tile, or one
+        waited ahead), wait the oldest copy in flight on every
+        _FREE_READS_PER_COPY-th such read and start the next one: the ring
+        keeps streaming while the tiles already in VMEM are multiplied."""
+        nonlocal free_reads
+        free_reads += 1
+        if free_reads % _FREE_READS_PER_COPY:
+            return
+        ring = range(max(g + 1, prefix), started)
+        pending = [t for t in ring if t not in waited]
+        if pending:
+            wait(pending[0])
+            refill(g)
 
     def stream(first, count, rows, lhs, buf, acc):
         for j in range(count):
             g = first + j
-            weight_copy(g).wait()
+            free = g < prefix or g in waited
+            wait(g)
             slot = j % (slots1 if g < tiles1 else _NBUF)
             y = jax.lax.dot_general(
                 lhs[:, pl.ds(j * rows, rows)],
@@ -521,6 +556,8 @@ def _kernel(
             else:
                 acc[...] += y
             refill(g)
+            if free:
+                read_ahead(g)
 
     stream(0, tiles1, rows1, xq_v, w1buf, acc1)
     small[2].wait()
@@ -538,7 +575,7 @@ def _kernel(
         for i in range(n):
             for p in range(pieces2):
                 q = i * pieces2 + p
-                weight_copy(tiles1 + q).wait()
+                wait(tiles1 + q)
                 for j in range(piece2 // rows2):
                     k = p * piece2 + j * rows2
                     y = jax.lax.dot_general(
