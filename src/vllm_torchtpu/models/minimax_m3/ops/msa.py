@@ -1044,8 +1044,8 @@ def _get_msa_dcp_write_op(
     4-bit score op does. `head_major` (fp4; TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
     ``k`` and ``v``. `queries_prerotated`: as `get_msa_dcp_op`'s. `q_sent`
-    (fp4, `head_major`): the queries come rotated (`msa_fp4.rotate_queries_send`)
-    and pass through unchanged."""
+    (fp4, `head_major`): the queries come rotated and exchanged
+    (`msa_dcp_heads.rotate_queries_exchange`) and pass through unchanged."""
 
     def _write_jax(
         k: jax.Array,
@@ -1551,8 +1551,8 @@ def _get_msa_dcp_fp4_op(
     # exchange.
     def indexed_ops(group=None):
         """The indexer-running head-parallel op, token-major and (K29
-        "kvhm") head-major, and the head-major one taking the queries in the
-        row split's send layout (K29 "qsend", else None), with XLA
+        "kvhm") head-major, and the head-major one taking the queries rotated
+        and exchanged across the row split (K29 "qsend", else None), with XLA
         scheduling group `group`."""
         return tuple(
             _get_msa_dcp_heads_indexed_op(
@@ -1577,8 +1577,9 @@ def _get_msa_dcp_fp4_op(
         )
 
     # TPU_MINIMAX_M3_K29_GLUE "qsend": a kv-first row split step rotates its
-    # queries into the row split's send layout while the KV all-gather is in
-    # flight (`msa_fp4.rotate_queries_send`), not after it.
+    # queries and exchanges them across the row split's replicas while the KV
+    # all-gather is in flight (`msa_dcp_heads.rotate_queries_exchange`), not
+    # after it.
     q_send_on = (
         msa_fp4.rotate_send_enabled()
         and msa_fp4.k29_glue("kvhm")
@@ -1631,7 +1632,7 @@ def _get_msa_dcp_fp4_op(
                 q_sent=True,
                 **qr,
             )
-            q_send_op = _get_q_rotate_send_op(kv_head_replicas)
+            q_send_op = _get_q_rotate_exchange_op(dcp, kv_head_replicas)
     # Under the SparseCore page exchange, each layer's own indexer ops
     # (`prepare_layer`), whose scheduling group ids differ between the
     # layers of a program; the shared ops otherwise (nothing to group).
@@ -1928,7 +1929,7 @@ def _get_msa_dcp_fp4_op(
                 )
             )
             if q_sent:
-                q = q_send_op(q.contiguous())
+                q = q_send_op(dcp_rank, q.contiguous())
             if kvq is not None and kv_first:
                 # A kv-first step's query heads are not inputs of the gather:
                 # finish them before anything reads its result, so they run
@@ -2672,15 +2673,43 @@ def _get_msa_dcp_heads_op(
 
 
 @functools.cache
-def _get_q_rotate_send_op(replicas: int) -> Callable[[torch.Tensor], torch.Tensor]:
-    """`msa_fp4.rotate_queries_send` of this rank's queries ``[T, Hl, D]`` as
-    a torch op (TPU_MINIMAX_M3_K29_GLUE "qsend")."""
+def _get_q_rotate_exchange_op(
+    dcp: int, replicas: int
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """`msa_dcp_heads.rotate_queries_exchange` of this rank's queries ``[T,
+    Hl, D]`` as a torch op over the DCP mesh (TPU_MINIMAX_M3_K29_GLUE
+    "qsend")."""
+    from jax.sharding import NamedSharding, PartitionSpec
 
-    def _send_jax(q: jax.Array) -> jax.Array:
-        return msa_fp4.rotate_queries_send(q, replicas, msa_dcp_heads.Q_SEND_RUN)
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
 
-    op = pallas.jax_op(f"pallas::minimax_m3_q_rotate_send_r{replicas}", _send_jax)
-    op.register_fake(lambda q: torch.empty_like(q))
+    mesh = get_or_create_dcp_mesh()
+    sharded = PartitionSpec(DCP_AXIS_NAME)
+    body = jax.shard_map(
+        functools.partial(
+            msa_dcp_heads.rotate_queries_exchange, axis=DCP_AXIS_NAME, replicas=replicas
+        ),
+        mesh=mesh,
+        in_specs=(sharded, sharded),
+        out_specs=sharded,
+        check_vma=False,
+    )
+
+    def _exchange_jax(dcp_rank: jax.Array, q: jax.Array) -> jax.Array:
+        return body(
+            jax.device_put(q, NamedSharding(mesh, sharded)),
+            jax.device_put(dcp_rank, NamedSharding(mesh, sharded)),
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::minimax_m3_q_rotate_exchange_d{dcp}_r{replicas}",
+        _exchange_jax,
+        mesh=mesh,
+        input_partition_specs=(sharded, sharded),
+        output_partition_specs=(sharded,),
+    )
+    op.register_fake(lambda dcp_rank, q: torch.empty_like(q))
     return op
 
 
@@ -2709,8 +2738,8 @@ def _get_msa_dcp_heads_indexed_op(
     `scheduling_group`: the op's XLA scheduling group id for the SparseCore
     page exchange and the indexer work it overlaps; ids must differ between
     the op's calls in one program, so each layer takes its own op.
-    `q_sent` (`head_major`): the queries come rotated, in the row split's
-    send layout (`msa_fp4.rotate_queries_send`)."""
+    `q_sent` (`head_major`): the queries come rotated and exchanged across
+    the row split's replicas (`msa_dcp_heads.rotate_queries_exchange`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh

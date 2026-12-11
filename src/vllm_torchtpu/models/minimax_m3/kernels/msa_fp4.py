@@ -333,19 +333,6 @@ def _pallas_hadamard(x: jax.Array, head_major: bool) -> jax.Array:
     return out.reshape(rows, heads, n)
 
 
-def _rotate_send_kernel(x_ref, h_ref, o_ref):
-    """Token-major ``x [rows, Hl * 128]`` -> ``o [R, Hl, rows / (R * run),
-    run, 128]``, each row ``(x @ H) / 128`` (`_hadamard_kernel`'s bits): run
-    ``k`` of the block's rows goes to ``o[k % R]``, head-major."""
-    replicas, heads, tiles, run, n = o_ref.shape
-    h = h_ref[...]
-    for i in range(heads):
-        y = jnp.dot(x_ref[:, i * n : (i + 1) * n], h, preferred_element_type=jnp.float32)
-        y = (y * (1.0 / n)).astype(o_ref.dtype).reshape(tiles, replicas, run, n)
-        for r in range(replicas):
-            o_ref[r, i] = y[:, r]
-
-
 def rotate_send_enabled() -> bool:
     """TPU_MINIMAX_M3_K29_GLUE "qsend" with `rotate_queries`' Pallas kernel
     on (TPU_MINIMAX_M3_MSA_PREFILL_K23 "rot")."""
@@ -353,9 +340,9 @@ def rotate_send_enabled() -> bool:
 
 
 def rotate_send_rows_ok(num_tokens: int, replicas: int, run: int) -> bool:
-    """Whether `rotate_queries_send` tiles a step of ``num_tokens`` rows (the
-    rows `rotate_queries` rotates with its Pallas kernel). Pure, so torch
-    code can call it while Dynamo traces."""
+    """Whether `msa_dcp_heads.rotate_queries_exchange` tiles a step of
+    ``num_tokens`` rows (the rows `rotate_queries` rotates with its Pallas
+    kernel). Pure, so torch code can call it while Dynamo traces."""
     return (
         replicas > 1
         and run == 8
@@ -363,43 +350,6 @@ def rotate_send_rows_ok(num_tokens: int, replicas: int, run: int) -> bool:
         and num_tokens % _ROT_BLOCK == 0
         and _ROT_BLOCK % (replicas * run) == 0
     )
-
-
-def rotate_queries_send(x: jax.Array, replicas: int, run: int) -> jax.Array:
-    """`rotate_queries` of token-major ``x [T, Hl, 128]``, laid out as a row
-    split's query all-to-all sends it (`msa_dcp_heads._attend_row_split`):
-    ``[R, Hl, T / (R * run), run, 128]`` (runs of ``run`` rows to replica
-    ``k % R`` in turn, head-major), returned as ``[T, Hl, 128]``, a bitcast
-    of both (8, 128)-tiled layouts. The rotation and the head-major relayout
-    in one pass that reads ``x`` as the ``[T, Hl * 128]`` rows qkv's norm +
-    rope writes. Needs `rotate_send_enabled` and `rotate_send_rows_ok`."""
-    rows, heads, n = x.shape
-    if not (
-        x.dtype == jnp.bfloat16
-        and n == 128
-        and rotate_send_enabled()
-        and rotate_send_rows_ok(rows, replicas, run)
-    ):
-        raise ValueError(f"rotate_queries_send: {x.shape} {x.dtype}, {replicas} replicas, run {run}")
-    k29_route("qsend", True, x.shape)
-    h = jnp.asarray(hadamard(n), jnp.bfloat16)
-    tiles = _ROT_BLOCK // (replicas * run)
-    out = pl.pallas_call(
-        _rotate_send_kernel,
-        grid=(rows // _ROT_BLOCK,),
-        in_specs=[
-            pl.BlockSpec((_ROT_BLOCK, heads * n), lambda i: (i, 0)),
-            pl.BlockSpec((n, n), lambda i: (0, 0)),
-        ],
-        out_specs=pl.BlockSpec((replicas, heads, tiles, run, n), lambda i: (0, 0, i, 0, 0)),
-        out_shape=jax.ShapeDtypeStruct(
-            (replicas, heads, rows // (replicas * run), run, n), x.dtype
-        ),
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        name="minimax_m3_q_rotate_send",
-        interpret=ROT_INTERPRET,
-    )(x.reshape(rows, heads * n), h)
-    return out.reshape(rows, heads, n)
 
 
 def unrotate_head_major(x: jax.Array) -> jax.Array:
