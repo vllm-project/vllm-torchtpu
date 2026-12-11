@@ -519,7 +519,7 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         nn.Module.__init__(self)
         assert head_sizes and all(size > 0 for size in head_sizes)
         assert sum(head_sizes) <= num_embeddings
-        # TODO(Wenqin): we could add a new flag for TPU to keep only the first
+        # TODO: we could add a new flag for TPU to keep only the first
         # layer of Engram on HBM.
         self.cpu_offload = bool(cpu_offload)
         self.dp_shared_memory = bool(dp_shared_memory)
