@@ -50,9 +50,14 @@ C32_ENV = {
     "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": "1",
     "TPU_TIGHT_VMEM": "1",
 }
-for _k, _v in C32_ENV.items():
-    os.environ[_k] = _v
-MKB_FUSED_OPT = "pair+rows+mt+rls+one+pv1+g32+pk"
+# C32A_MODE=cs: keep the c16 attention env (cases.SERVED_ENV: non-split indexer, fused rows+mt+pk+rp+et+cs) for the
+# quick Tier A arm `mkb_c32_ns` on c32 shapes (a numerics change vs c32 served: flag + GSM; time it against
+# served_c32 run in its own process under the c32 env).
+CS_MODE = os.environ.get("C32A_MODE", "") == "cs"
+if not CS_MODE:
+    for _k, _v in C32_ENV.items():
+        os.environ[_k] = _v
+MKB_FUSED_OPT = "rows+mt+pk+rp+et+cs" if CS_MODE else "pair+rows+mt+rls+one+pv1+g32+pk"
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
