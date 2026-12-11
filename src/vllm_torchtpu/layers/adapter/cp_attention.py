@@ -293,24 +293,14 @@ def build_dcp_kernels(
 def forward_with_dcp(
     *,
     layer,
+    cache_kernel,
+    new_kernel,
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     kv_cache: torch.Tensor,
     attn_metadata,
-    sliding_window: int | None,
-    sm_scale: float,
-    logits_soft_cap: float | None,
     kv_cache_quantized_dtype,
-    dcp_world_size: int,
-    dcp_rank: int,
-    kv_layout: _batched_rpa_configs.KVLayout = (
-        _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
-    ),
-    decode_query_size: int = 1,
-    attention_modes: native_fp8_scope.AttentionModes = native_fp8_scope.OFF,
-    tuned_tiles: bool = False,
-    skip_empty_mixed: bool = False,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -319,34 +309,24 @@ def forward_with_dcp(
         full local K/V for this step), so this rank's own heads attend
             directly; no gather/combine needed.
 
-    `attention_modes`, `tuned_tiles` and `skip_empty_mixed` must be the
-    layer's, as given to `build_dcp_kernels` when its kernels were prebuilt:
-    the lookup below then finds those ops instead of building new ones while
-    torch.compile traces.
+    `cache_kernel` and `new_kernel` are the layer's CACHE_ONLY and
+    NEW_TOKENS_ONLY ops, which `initialize_kernel` built with
+    `build_dcp_kernels` before torch.compile traces the model. The forward
+    takes them as they are and builds none: an op built here would be built
+    inside the trace.
     """
     dcp_group = get_dcp_group()
     if dcp_group is None:
         raise RuntimeError("DCP group not initialized; cannot run DCP attention.")
+    if cache_kernel is None or new_kernel is None:
+        raise RuntimeError(
+            "The layer's DCP kernels are not built; initialize_kernel builds "
+            "them before the forward."
+        )
 
     q_scale = None
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
     v_scale = layer._v_scale_float if kv_cache_quantized_dtype else None
-
-    cache_kernel, new_kernel = build_dcp_kernels(
-        sliding_window=sliding_window,
-        sm_scale=sm_scale,
-        logits_soft_cap=logits_soft_cap,
-        q_scale=q_scale,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        cp_group_size=dcp_world_size,
-        cp_rank=dcp_rank,
-        kv_layout=kv_layout,
-        decode_query_size=decode_query_size,
-        attention_modes=attention_modes,
-        tuned_tiles=tuned_tiles,
-        skip_empty_mixed=skip_empty_mixed,
-    )
 
     query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
 

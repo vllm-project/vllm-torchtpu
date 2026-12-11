@@ -20,7 +20,6 @@ the registry can be checked together, including reuse across layers/layouts.
 
 from types import SimpleNamespace
 
-import jax.experimental.pallas.tpu as pltpu
 import pytest
 import torch
 from vllm.config import (
@@ -31,6 +30,7 @@ from vllm.config import (
 )
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu import additional_config_flags
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import (
     AttentionScope,
     Fp8Operand,
@@ -65,22 +65,14 @@ def _impl(cls=attention.PallasBatchedRPAAttentionBackendImpl, head_size=256):
     )
 
 
-def _opted_in_impl(monkeypatch, tiles):
-    """A layer built the way a model that opts its layers in builds it: the
-    flags are set before __init__ looks up the decode lanes (TPU7x, a
-    262,144-token context), and stay on the layer."""
-    cls = attention.PallasBatchedRPAAttentionBackendImpl
-    serving = SimpleNamespace(
-        speculative_config=None, model_config=SimpleNamespace(max_model_len=262144)
-    )
-    with monkeypatch.context() as m:
-        m.setattr(cls, "tuned_tiles", tiles)
-        m.setattr(cls, "skip_empty_mixed", tiles)
-        m.setattr(attention, "get_chip_version", lambda: pltpu.ChipVersion.TPU_7X)
-        m.setattr(attention, "get_current_vllm_config_or_none", lambda: serving)
-        impl = _impl()
-    impl.tuned_tiles = impl.skip_empty_mixed = tiles
-    return impl
+def _opted_in_impl(tiles):
+    """A layer built the way a model that opts in builds it: its config hook
+    sets the batched RPA options in --additional-config, and the layer reads
+    them when it is built."""
+    additional_config = get_current_vllm_config().additional_config
+    additional_config[additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY] = tiles
+    additional_config[additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY] = tiles
+    return _impl()
 
 
 def _config():
@@ -139,10 +131,10 @@ def _dcp_forward(impl, layer, compiled):
 def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
     monkeypatch, rank, compiled, tiles, cpu_vllm_config_context
 ):
-    """With `tiles`, the layers carry tuned_tiles and skip_empty_mixed, set as a
-    model opting its layers in sets them, so the forward must look the ops up
-    with those values too. Such a layer has 4 decode lanes, which the DCP
-    passes do not take: they keep the wrapper's 8."""
+    """With `tiles`, the layers take tuned_tiles and skip_empty_mixed from
+    --additional-config, as a model's config hook sets them, and both DCP ops
+    carry them. The DCP ops take no decode lanes: calculate_block_sizes gives
+    the tuned lanes to FULL-scope calls only."""
     built, calls = [], []
 
     def build_op(_name, fn):
@@ -161,8 +153,8 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
     # The third layer must reuse NHD's ops after HND has populated the registry.
     for layout in ("LBNHC", "LBHNC", "LBNHC"):
         get_current_vllm_config().cache_config.kv_cache_layout = layout
-        impl = _opted_in_impl(monkeypatch, tiles)
-        assert impl.decode_lanes == (4 if tiles else None)
+        impl = _opted_in_impl(tiles)
+        assert (impl.tuned_tiles, impl.skip_empty_mixed) == (tiles, tiles)
         with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
             impl.initialize_kernel(layer)
         implementations.append(impl)
@@ -216,10 +208,10 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
 def test_dcp_forward_reuses_the_ops_built_with_the_layer_modes_and_tiles(
     monkeypatch, compiled, draft, cpu_vllm_config_context
 ):
-    """The forward pass must look up the DCP ops initialize_kernel built for the
-    layer, with the same reduced-precision modes (every mode off for a draft)
-    and tuned tiles. On a registry miss it would build an op while
-    torch.compile traces the forward, which torch_tpu's jax_op cannot do under
+    """The forward pass must run the DCP ops initialize_kernel built for the
+    layer, with the layer's reduced-precision modes (every mode off for a
+    draft) and tuned tiles. An op built in the forward would be built while
+    torch.compile traces it, which torch_tpu's jax_op cannot do under
     dynamo."""
     built = []
 
@@ -252,6 +244,76 @@ def test_dcp_forward_reuses_the_ops_built_with_the_layer_modes_and_tiles(
 
     _dcp_forward(impl, layer, compiled)
     assert len(built) == 2  # No op is built in the forward pass.
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_dcp_forward_runs_the_ops_built_at_init(
+    monkeypatch, compiled, cpu_vllm_config_context
+):
+    """The forward runs the DCP ops initialize_kernel built for the layer, the
+    cache pass and then the new-token pass, even after settings that select
+    the ops have changed: it looks nothing up, so it never builds an op inside
+    the torch.compile trace."""
+    torch._dynamo.reset()
+    built, calls = [], []
+
+    def build_op(_name, fn):
+        built.append(fn)
+
+        def kernel(_cache, query, *args):
+            calls.append(fn)
+            return torch.ones_like(query), torch.zeros(query.shape[:2])
+
+        return kernel
+
+    group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        all_gather=lambda tensor, dim: torch.cat([tensor, tensor], dim=dim),
+        reduce_scatter=lambda tensor, dim: (2 * tensor).chunk(2, dim)[0],
+    )
+    monkeypatch.setattr(attention, "_get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", build_op)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+    impl = _impl()
+    with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
+        impl.initialize_kernel(layer)
+    assert len(built) == 2
+    # Settings the ops were built with, changed after initialize_kernel.
+    impl.decode_query_size = 4
+    impl.skip_empty_mixed = True
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2, 3, 4], dtype=torch.int32),
+        block_tables=torch.zeros(3, 2, dtype=torch.int32),
+        query_start_loc=torch.arange(4, dtype=torch.int32),
+        request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+    )
+    forward = impl._run_dcp_forward
+    if compiled:
+        forward = torch.compile(forward, backend="eager", fullgraph=True)
+    key = torch.ones(3, 1, 256)
+    forward(layer, torch.ones(3, 8, 256), key, key, torch.empty(1), metadata)
+    assert len(built) == 2
+    assert calls == built
+
+
+def test_dcp_forward_needs_the_ops_built_at_init(monkeypatch, cpu_vllm_config_context):
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: SimpleNamespace())
+    impl = _impl()
+    key = torch.ones(3, 1, 256)
+    with pytest.raises(RuntimeError, match="DCP kernels are not built"):
+        impl._run_dcp_forward(
+            SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25),
+            torch.ones(3, 8, 256),
+            key,
+            key,
+            torch.empty(1),
+            SimpleNamespace(),
+        )
 
 
 def test_dcp_kernel_default_layout_reuses_explicit_nhd(monkeypatch):

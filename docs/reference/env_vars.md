@@ -125,6 +125,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 `--additional-config '{"tpu_moe_remote_scatter": true}'` (default `false`) enables tokamax routing MoE's `remote_scatter` mode under `TPU_USE_ROUTING_MOE=1`, sending each routed expert output row straight to the rank that owns its token. Whether that is faster depends on the TPU generation, so it is opt-in. It requires per-device tokens (`TPU_MOE_SEQUENCE_PARALLEL=1` or `DP > 1`); replicated-token layouts fail at model load. A non-bool value fails at startup. Without `TPU_USE_ROUTING_MOE=1`, startup logs a warning and ignores the setting.
 
+### Batched RPA tile options
+
+`--additional-config '{"tpu_batched_rpa_tuned_tiles": true}'` (default `false`) gives every batched RPA attention layer (`--attention-backend CUSTOM`) and both decode-context-parallel passes the tile rules tuned with the kernel (`calculate_block_sizes` in `kernels/experimental/batched_rpa/wrapper.py`), including its tuned decode lanes. They need an fp8 `SEQ_ALONG_LANE` (HND) KV cache; with any other cache the kernel fails when it is traced. `"tpu_batched_rpa_skip_empty_mixed": true` (default `false`) skips a batched RPA call's MIXED kernel when its schedule is empty. A model's config hook turns them on with `setdefault` (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)). A non-bool value fails at startup.
+
 ### MoE reference parity
 
 RL and distillation workloads that compare TPU rollouts with an unfused `bfloat16` MoE (the GPU vLLM path: `w13` GEMM -> `bfloat16` -> `SiluAndMul` -> `w2` GEMM -> `bfloat16` -> top-k combine) can turn on two independent `--additional-config` settings, each of which changes one rounding point:

@@ -11,66 +11,77 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Decode lanes and tuned tiles of the batched RPA kernel: the lanes table, the
-layers that look it up, and how the batched RPA and DCP entries hand both to the
-kernel."""
+"""The batched RPA options of an attention layer: the tuned tiles (with the
+tuned decode lanes, which `wrapper.calculate_block_sizes` resolves) and the
+skip of an empty MIXED call. A layer reads both from --additional-config, and
+the batched RPA and DCP entries hand them to the kernel."""
 
 import functools
 from types import SimpleNamespace
 
-import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import pytest
-import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu import additional_config_flags
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs
-from vllm_torchtpu.layers.adapter import attention, batched_rpa_decode, cp_attention
+from vllm_torchtpu.layers.adapter import attention, cp_attention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 
-FP8 = torch.float8_e4m3fn
-TPU7X, V6E = pltpu.ChipVersion.TPU_7X, pltpu.ChipVersion.TPU_V6E
+TUNED = additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
+SKIP = additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY
+
+
+def _layer_under(additional_config):
+    """A batched RPA layer built under a config with this --additional-config."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"), additional_config=additional_config
+    )
+    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    with set_current_vllm_config(config):
+        return attention.PallasBatchedRPAAttentionBackendImpl(
+            num_heads=16,
+            head_size=256,
+            scale=1.0,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="fp8",
+        )
 
 
 @pytest.mark.parametrize(
-    "chip, num_kv_heads, head_dim, dtype, max_model_len, lanes",
+    "additional_config, tuned_tiles, skip_empty_mixed",
     [
-        # The measured shape on the chip it was measured on: one KV head per
-        # device, head_dim 256, fp8 KV, long context (the DP4xTP2 decode leg
-        # serves max_model_len 262144).
-        (TPU7X, 1, 256, FP8, 262144, 4),
-        (TPU7X, 1, 256, torch.float8_e5m2, 98304, 4),
-        # Anything else keeps the wrapper default, another chip included.
-        (V6E, 1, 256, FP8, 262144, None),
-        (TPU7X, 1, 256, FP8, 98303, None),
-        (TPU7X, 1, 256, FP8, 8192, None),
-        (TPU7X, 2, 256, FP8, 262144, None),
-        (TPU7X, 1, 128, FP8, 262144, None),
-        (TPU7X, 1, 256, None, 262144, None),
-        (TPU7X, 1, 256, torch.uint8, 262144, None),
+        ({}, False, False),
+        ({TUNED: True}, True, False),
+        ({SKIP: True}, False, True),
+        ({TUNED: True, SKIP: True}, True, True),
+        ({TUNED: False, SKIP: False}, False, False),
     ],
 )
-def test_decode_lanes_table(chip, num_kv_heads, head_dim, dtype, max_model_len, lanes):
-    assert (
-        batched_rpa_decode.decode_lanes(
-            chip_version=chip,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            kv_cache_dtype=dtype,
-            max_model_len=max_model_len,
-        )
-        == lanes
-    )
+def test_a_layer_reads_its_batched_rpa_options_from_additional_config(
+    additional_config, tuned_tiles, skip_empty_mixed
+):
+    """A model's config hook turns the options on with setdefault, so the layer
+    reads them from the served config when it is built."""
+    impl = _layer_under(additional_config)
+    assert (impl.tuned_tiles, impl.skip_empty_mixed) == (tuned_tiles, skip_empty_mixed)
+
+
+@pytest.mark.parametrize("key", [TUNED, SKIP])
+def test_a_layer_refuses_a_batched_rpa_option_that_is_not_a_bool(key):
+    with pytest.raises(ValueError, match=key):
+        _layer_under({key: "true"})
 
 
 def _entry_rpa_func(
     monkeypatch,
     *,
     decode_query_size,
-    decode_lanes,
     tuned_tiles=False,
     skip_empty_mixed=False,
 ):
@@ -89,80 +100,34 @@ def _entry_rpa_func(
         skip_kv_update=False,
         kv_layout=None,
         decode_query_size=decode_query_size,
-        decode_lanes=decode_lanes,
         tuned_tiles=tuned_tiles,
         skip_empty_mixed=skip_empty_mixed,
     )
     return seen["rpa_func"]
 
 
-def test_decode_lanes_reach_the_kernel(monkeypatch):
-    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, decode_lanes=4)
+def test_no_options_keep_the_kernel_default(monkeypatch):
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=1)
+    assert rpa_func is attention.ragged_paged_attention_batched
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4)
     assert isinstance(rpa_func, functools.partial)
     assert rpa_func.func is attention.ragged_paged_attention_batched
-    assert rpa_func.keywords == {
-        "tile_options": configs.TileOptions(decode_batch_size=4),
-        "decode_query_size": 4,
-    }
-
-
-def test_no_lanes_keeps_the_kernel_default(monkeypatch):
-    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=1, decode_lanes=None)
-    assert rpa_func is attention.ragged_paged_attention_batched
-    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, decode_lanes=None)
     assert rpa_func.keywords == {"decode_query_size": 4}
 
 
 def test_tuned_tiles_reach_the_kernel(monkeypatch):
-    rpa_func = _entry_rpa_func(
-        monkeypatch, decode_query_size=4, decode_lanes=4, tuned_tiles=True
-    )
+    """The entry hands the kernel the tuned tiles at the default lanes; the
+    kernel's calculate_block_sizes resolves the tuned decode lanes."""
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, tuned_tiles=True)
     assert rpa_func.keywords == {
-        "tile_options": configs.TileOptions(decode_batch_size=4, tuned_tiles=True),
+        "tile_options": configs.TileOptions(tuned_tiles=True),
         "decode_query_size": 4,
     }
 
 
 def test_skip_empty_mixed_reaches_the_kernel_on_its_own(monkeypatch):
-    rpa_func = _entry_rpa_func(
-        monkeypatch,
-        decode_query_size=4,
-        decode_lanes=None,
-        skip_empty_mixed=True,
-    )
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, skip_empty_mixed=True)
     assert rpa_func.keywords == {"decode_query_size": 4, "skip_empty_mixed": True}
-
-
-def _lanes_after_init(monkeypatch, *, tuned_tiles, max_model_len=262144, chip=TPU7X):
-    """decode_lanes of a batched RPA layer with one fp8 KV head of 256 per
-    device, as its __init__ sets it; tuned_tiles stands in for a model opting
-    its layers in."""
-
-    def base_init(self, *args, **kwargs):
-        self.head_size = 256
-        self.num_kv_heads = 1
-        self.kv_cache_quantized_dtype = FP8
-
-    monkeypatch.setattr(attention.PallasAttentionBackendImpl, "__init__", base_init)
-    monkeypatch.setattr(
-        attention.PallasAttentionBackendImpl, "tuned_tiles", tuned_tiles
-    )
-    config = SimpleNamespace(
-        speculative_config=None,
-        model_config=SimpleNamespace(architectures=[], max_model_len=max_model_len),
-        additional_config={},
-    )
-    monkeypatch.setattr(attention, "get_current_vllm_config_or_none", lambda: config)
-    monkeypatch.setattr(attention, "get_chip_version", lambda: chip)
-    return attention.PallasBatchedRPAAttentionBackendImpl().decode_lanes
-
-
-def test_only_layers_with_tuned_tiles_look_up_the_lanes(monkeypatch):
-    # The lanes table's own shape: another model keeps the kernel default.
-    assert _lanes_after_init(monkeypatch, tuned_tiles=False) is None
-    assert _lanes_after_init(monkeypatch, tuned_tiles=True) == 4
-    # The layer looks the table up for its own chip.
-    assert _lanes_after_init(monkeypatch, tuned_tiles=True, chip=V6E) is None
 
 
 def test_dcp_kernels_take_the_tuned_tiles(monkeypatch):
@@ -336,7 +301,6 @@ def _wrapper_kwargs(monkeypatch, entry_fn):
 @pytest.mark.parametrize(
     "setting, value, wrapper_kwarg",
     [
-        ("decode_lanes", 4, ("tile_options", configs.TileOptions(decode_batch_size=4))),
         ("tuned_tiles", True, ("tile_options", configs.TileOptions(tuned_tiles=True))),
         ("skip_empty_mixed", True, ("skip_empty_mixed", True)),
     ],
@@ -344,10 +308,10 @@ def _wrapper_kwargs(monkeypatch, entry_fn):
 def test_the_builder_carries_the_layer_setting_to_the_kernel(
     monkeypatch, registered, cpu_vllm_config_context, setting, value, wrapper_kwarg
 ):
-    """_build_rpa_kernel binds the layer's decode_lanes, tuned_tiles and
-    skip_empty_mixed into the batched entry it registers, keys the registry on
-    each (a layer with the setting gets its own op), and the entry hands it to
-    the batched RPA wrapper."""
+    """_build_rpa_kernel binds the layer's tuned_tiles and skip_empty_mixed
+    into the batched entry it registers, keys the registry on each (a layer
+    with the setting gets its own op), and the entry hands it to the batched
+    RPA wrapper."""
     default_op = _build()
     setting_op = _build(**{setting: value})
     assert setting_op is not default_op
@@ -364,14 +328,13 @@ def test_the_builder_carries_the_layer_setting_to_the_kernel(
 def test_a_local_entry_takes_none_of_the_batched_settings(
     registered, cpu_vllm_config_context
 ):
-    """A tp=1 draft's local entry has none of the three arguments, so the
-    builder binds none of them, whatever the layer carries."""
+    """A tp=1 draft's local entry has neither argument, so the builder binds
+    neither, whatever the layer carries."""
     _build(
-        decode_lanes=4,
         tuned_tiles=True,
         skip_empty_mixed=True,
         _kernel_entry=attention._pallas_rpa_kernel_local,
         _kernel_op_prefix="pallas::rpa_kernel_local",
     )
     ((_, fn),) = registered
-    assert not {"decode_lanes", "tuned_tiles", "skip_empty_mixed"} & set(fn.keywords)
+    assert not {"tuned_tiles", "skip_empty_mixed"} & set(fn.keywords)
