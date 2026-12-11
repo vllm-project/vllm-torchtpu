@@ -140,17 +140,23 @@ ATTN = "attn"
 ATTN_PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s")
 
 
-def operand_groups(moe=None, stack=()):
+def operand_groups(moe=None, stack=(), unstack=()):
     """(PER_LAYER names, STACKED names) of a layers_call segment: Kernel A (moe None), EP (moe an EpMoe) or
     attention-only (moe ATTN), with the `stack` subset of STACKABLE moved from the per-layer operands to the stacked
-    ones."""
+    ones, and the `unstack` subset of STACKED / EP_STACKED moved the other way (appended to the per-layer names, in
+    their stacked order): each layer of the call then reads its own [1-layer] ref, no stack needed (nl > 1 on
+    per-layer weights, e.g. before the restacked layout exists)."""
     assert set(stack) <= set(STACKABLE), stack
     if moe == ATTN:
         assert set(stack) <= {"o_w", "o_s", "qk_tab"}, stack
+        assert not unstack, unstack
         per, stk = ATTN_PER_LAYER, ()
     else:
         per, stk = (PER_LAYER, STACKED) if moe is None else (EP_PER_LAYER, EP_STACKED)
-    return tuple(x for x in per if x not in stack), stk + tuple(stack)
+    assert set(unstack) <= set(stk), (unstack, stk)
+    unstack = tuple(x for x in stk if x in unstack)
+    return (tuple(x for x in per if x not in stack) + unstack,
+            tuple(x for x in stk if x not in unstack) + tuple(stack))
 # layers_call(debug=True) extra outputs: rope q [Hl,T,D], k, v, index q, index k [T,D], indexer q rows f32 [T+pad,D],
 # gathered scores f32 [T,P], fused attention out [T,Hl*D], o_proj partial [T,H].
 DEBUG_OUTPUTS = ("q", "k", "v", "iq", "ik", "qrows", "scores", "attn", "xa")
@@ -163,7 +169,7 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
 
 
 def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False,
-                probe=frozenset(), moe=None, stack=(), stack_offset=None, qkvn=True):
+                probe=frozenset(), moe=None, stack=(), stack_offset=None, qkvn=True, unstack=()):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
@@ -177,14 +183,16 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     row l0 + i + off (or (mul * (l0 + i) + add) // div: the norm_hoist stack's two rows per layer, the KV scale
     stack's one page row per `share` layers). The
     stacks live in different row spaces (the o_proj / shared stacks over every decoder layer, the KA / EP copies
-    over their segment, the EP experts over the MoE layers); l0 is the segment's own row, the offsets map it."""
+    over their segment, the EP experts over the MoE layers); l0 is the segment's own row, the offsets map it.
+    unstack: names of STACKED / EP_STACKED passed per layer instead (operand_groups): layer i reads its own ref,
+    picked statically, so nl > 1 needs no stack for them."""
     off = dict(stack_offset or {})
     attn = moe == ATTN
     assert not attn or nl == 1, "attention-only: one layer per call (the served MoE runs between calls)"
     # qkvn=False (nl = 1, a segment's last layer before an XLA front; ka_parts / moe built with nq = 0): the call
     # returns (MoE out after the second all-reduce [T, H], residual) instead of (next qkv, residual).
     assert qkvn or nl == 1, "qkvn=False: one layer per call"
-    per_names, stacked_names = operand_groups(moe, stack)
+    per_names, stacked_names = operand_groups(moe, stack, unstack)
     if moe is not None and not attn:
         from vllm_torchtpu.kernels.experimental.mkb import ep_layer
         ka_parts = moe.ka_parts
@@ -222,6 +230,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm, s_table) = take(len(SHARED))
         per = [dict(zip(per_names, take(len(per_names)))) for _ in range(nl)]
         stk = dict(zip(stacked_names, take(len(stacked_names))))
+
+        def sref(n, li, row):  # a STACKED / EP_STACKED group's ref for layer li: its own operand if unstacked
+            return per[li][n] if n in unstack else stk[n].at[row]
         for li in range(nl):  # stacked per-layer groups: this layer's row of the stack
             for n in stack:
                 o = off.get(n, 0)
@@ -278,7 +289,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                         c.start()
             layer_cp = [pltpu.make_async_copy(src, dst, ssem.at[6 + i]) for i, (src, dst) in enumerate(
                 ((w["qk_tab"], qt_v),) if attn else ((w["qk_tab"], qt_v), (w["norm_w"], nw_v),
-                 (w["bias"] if moe is None else stk["ep_bias"].at[l0_s[0] + li], bi_v), (w["s1"], s1_v), (w["s2"], s2_v),
+                 (w["bias"] if moe is None else sref("ep_bias", li, l0_s[0] + li), bi_v), (w["s1"], s1_v), (w["s2"], s2_v),
                  (w["nw2"], n2_v), (w["sq"], sq_v)))]
             for c in layer_cp:
                 c.start()
@@ -391,13 +402,13 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             l = l0_s[0] + li
             kern = ka_parts.kern
             if moe is None:
-                gate_op, tw_op, ts_op = w["gate_w"], stk["tw"].at[l], stk["ts"].at[l]
+                gate_op, tw_op, ts_op = w["gate_w"], sref("tw", li, l), sref("ts", li, l)
             else:
                 lm = l + moe.moe_offset
-                hook = ep_layer.routed_hook(moe, stk["ep_w13"].at[lm], stk["ep_s13"].at[lm], stk["ep_w2"].at[lm],
-                                            stk["ep_s2"].at[lm], stk["ep_rx_moves"].at[l])
+                hook = ep_layer.routed_hook(moe, *(sref(n, li, lm) for n in ("ep_w13", "ep_s13", "ep_w2", "ep_s2")),
+                                            sref("ep_rx_moves", li, l))
                 kern = functools.partial(kern, routed=hook)
-                gate_op, tw_op, ts_op = stk["ep_gate"].at[l], None, None
+                gate_op, tw_op, ts_op = sref("ep_gate", li, l), None, None
             ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gate_op, w["w1"], w["w2"],
                    tw_op, ts_op, n2_v, w["wq"], sq_v]
             if not qkvn:

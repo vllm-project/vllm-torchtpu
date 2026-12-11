@@ -103,6 +103,8 @@ def write_caches(
     *,
     max_num_seqs: int | None = None,
     interpret: bool = False,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> list[jax.Array]:
     """Write one row (or slot values) per token into each packed cache of
     `targets` in one `msa_write.write_runs` call; only the pages that
@@ -110,7 +112,8 @@ def write_caches(
     consecutive positions. `max_num_seqs` bounds the requests in the batch
     (default: one per token)."""
     num_tokens = pages.shape[0]
-    block_size = page_size(targets[0].cache)
+    view = (lambda c: c) if layer is None else (lambda c: jax.ShapeDtypeStruct(c.shape[1:], c.dtype))
+    block_size = page_size(view(targets[0].cache))
     max_runs = msa_write.max_write_runs(
         num_tokens,
         num_tokens if max_num_seqs is None else max_num_seqs,
@@ -118,7 +121,7 @@ def write_caches(
     )
     targets = [
         t
-        if isinstance(t, msa_write.SlotValues) or msa_fp4.is_fp4(t.cache)
+        if isinstance(t, msa_write.SlotValues) or msa_fp4.is_fp4(view(t.cache))
         else t._replace(rows=_cache_rows(t.cache, t.rows))
         for t in targets
     ]
@@ -129,6 +132,8 @@ def write_caches(
         max_runs=max_runs,
         interpret=interpret,
         runs_in_kernel=_runs_in_kernel(num_tokens),
+        layer=layer,
+        scale_share=scale_share,
     )
 
 
@@ -172,6 +177,8 @@ def write_fp4(
     *,
     max_num_seqs: int | None = None,
     interpret: bool = False,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Rotate, quantize and write one step's K/V (``[T, G, D]``) and index keys
     (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), in one
@@ -184,9 +191,10 @@ def write_fp4(
     """
     num_tokens, num_heads, _ = k.shape
     scale_pages, row0 = msa_fp4.split_scales(scale_cache)
-    block_size = page_size(kv_cache)
+    view = (lambda c: c) if layer is None else (lambda c: jax.ShapeDtypeStruct(c.shape[1:], c.dtype))
+    block_size = page_size(view(kv_cache))
     if _runs_in_kernel(num_tokens) and msa_write.fp4_fits(
-        kv_cache, scale_pages, row0, k, v, index_k
+        view(kv_cache), view(scale_pages), row0, k, v, index_k
     ):  # rotate and quantize in the write kernel
         kv_cache, index_cache, scale_cache = msa_write.write_fp4_runs(
             kv_cache,
@@ -204,6 +212,8 @@ def write_fp4(
                 block_size,
             ),
             interpret=interpret,
+            layer=layer,
+            scale_share=scale_share,
         )
         return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
     rot = msa_fp4.rotate_write_keys  # XLA dot unless WRITE_ROT_MIN_TOKENS
@@ -222,6 +232,8 @@ def write_fp4(
         pos,
         max_num_seqs=max_num_seqs,
         interpret=interpret,
+        layer=layer,
+        scale_share=scale_share,
     )
     return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
 
@@ -360,9 +372,12 @@ def _block_scores(
     scale_row=None,
     index_heads=1,
     row_order=None,
+    layer=None,
 ):
     """`index_q` must already be rotated for a 4-bit cache; its rows fold
-    `index_heads` heads per token (`block_score_options`)."""
+    `index_heads` heads per token (`block_score_options`). `layer`: the index
+    cache is an ``[L, ...]`` stack read at that row (pages with folded
+    scales only)."""
     from vllm_torchtpu import envs
 
     extra = {} if row_order is None else {"row_order": row_order}
@@ -380,6 +395,7 @@ def _block_scores(
         scale_row=scale_row,
         interpret=interpret,
         **extra,
+        **({} if layer is None else {"layer": layer}),
     )
 
 
@@ -642,6 +658,7 @@ def partial_block_scores(
     interpret: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row: int | None = None,
+    layer: jax.Array | int | None = None,
 ) -> jax.Array:
     """``[H, T, P]`` per-page maxima of all ``H`` index heads over this
     rank's keys (``index_q [T, H, D]``; the cache holds ``1 / shards`` of
@@ -669,6 +686,7 @@ def partial_block_scores(
         scale_row,
         index_heads=num_heads,
         row_order=rows.reshape(-1) if "compose" in index_fold_opt() else None,
+        layer=layer,
     )
     if "compose" in index_fold_opt():
         return scores.reshape(num_heads, -1, scores.shape[-1])

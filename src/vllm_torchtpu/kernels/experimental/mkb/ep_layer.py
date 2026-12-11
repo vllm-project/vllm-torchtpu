@@ -66,7 +66,16 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset))
 
 
-def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm):
+def hook_scratch_shapes(ep: EpMoe):
+    """The routed hook region's buffers (routed_hook(scratch=...) takes them from the parent instead of
+    pl.run_scoped)."""
+    g = ep.geom
+    return [pltpu.VMEM((g.rows, 1), I32), pltpu.VMEM((g.rows, 1), F32), pltpu.SMEM((1,), I32),
+            pltpu.SMEM((2 * g.num_moves,), I32), pltpu.SemaphoreType.DMA((1,)),
+            pltpu.VMEM((g.t, g.h), BF16), *epr.scratch_shapes(g, ep.sparts), *ep.sparts["scratch"]]
+
+
+def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None):
     """The routed= callable for Kernel A's step 5, on this layer's EP weights (HBM refs, e.g. stack.at[l]) and its
     replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM)."""
     g = ep.geom
@@ -91,9 +100,10 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm):
                        scr[n_own:], g=g, skern=ep.sparts["kern"])
             # served: shared_output + routed, one bf16 add (vLLM moe_runner)
             part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
-        pl.run_scoped(region, pltpu.VMEM((g.rows, 1), I32), pltpu.VMEM((g.rows, 1), F32), pltpu.SMEM((1,), I32),
-                      pltpu.SMEM((2 * g.num_moves,), I32), pltpu.SemaphoreType.DMA((1,)),
-                      pltpu.VMEM((t, g.h), BF16), *own, *ep.sparts["scratch"])
+        if scratch is not None:  # the parent's (persistent) buffers
+            region(*scratch)
+        else:
+            pl.run_scoped(region, *hook_scratch_shapes(ep))
     return hook
 
 
