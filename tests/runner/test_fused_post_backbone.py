@@ -282,6 +282,7 @@ def _runner(calls, seed=0):
     r._sampler_topk_candidates = lambda *a: 0
     r._sampler_applies_topk_topp = lambda: True
     r._sampler_applies_top_k = lambda: False
+    r._note_real_verify_variant = lambda *a: None  # the warm-up variant record (TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS)
     r._modify_prev_results = lambda: calls.append("modify_prev")
     r.maybe_wait_for_kv_save = lambda nan_check: calls.append("kv_save")
 
