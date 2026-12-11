@@ -165,6 +165,8 @@ if TYPE_CHECKING:
     TPU_IPC_SOCKET_DIR: str = "/tmp"
     TPU_KV_WARMUP_ENABLED: bool = True
     TPU_KV_LATENCY_LOG_INTERVAL: float = 30.0
+    TPU_STEP_SHAPE_LOG: str = ""
+    TPU_STEP_SHAPE_LOG_RANK: int = 0
     TPU_KV_PIN_SHM: bool = False
     TPU_USE_RAIDEN_CONNECTOR: bool = False
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
@@ -1116,6 +1118,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_KV_WARMUP_ENABLED": env_bool("TPU_KV_WARMUP_ENABLED", default=True),
     # Seconds; 0 disables the periodic summaries.
     "TPU_KV_LATENCY_LOG_INTERVAL": env_float("TPU_KV_LATENCY_LOG_INTERVAL", 30.0),
+    # Directory for per-step batch shape rows (step_shape_log.py); empty disables.
+    "TPU_STEP_SHAPE_LOG": env_str("TPU_STEP_SHAPE_LOG", ""),
+    # Global rank that writes the step shape rows.
+    "TPU_STEP_SHAPE_LOG_RANK": env_int("TPU_STEP_SHAPE_LOG_RANK", 0),
     # mlock(2) the KV shm pool at startup.
     "TPU_KV_PIN_SHM": env_bool("TPU_KV_PIN_SHM", default=False),
     # kv_connector_extra_config.use_raiden_connector takes precedence.
