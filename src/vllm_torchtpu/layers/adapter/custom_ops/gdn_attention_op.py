@@ -731,6 +731,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
+        # The GDN kernel this process serves, as in `_build_gdn_op`; it is also
+        # part of the shared pooled op's key below.
         kernel_module = model_features.current().gdn_kernel_module
         mesh = vllm_context.mesh
         n_kq = self.tp_head_geometry.local_num_kq_heads
