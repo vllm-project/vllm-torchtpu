@@ -58,12 +58,13 @@ def _inputs(num_tokens, seed=3):
     o = rng.standard_normal((N, H, num_tokens, D)).astype(np.float32)
     o = np.array(jnp.asarray(o, jnp.bfloat16).astype(jnp.float32))
     lse = rng.uniform(-30.0, 30.0, (N, H, num_tokens)).astype(np.float32)
-    # Ranks that attended nothing for a token: -inf LSE and a garbage partial.
+    # Ranks that attended nothing for a token: -inf LSE and a zero partial
+    # (as msa_sparse_attention_lse writes it).
     dead = rng.random((N, H, num_tokens)) < 0.2
     lse[dead] = -np.inf
-    o[dead] = np.nan
+    o[dead] = 0.0
     lse[:, :, 5] = -np.inf  # a token no rank attended
-    o[:, :, 5] = np.nan
+    o[:, :, 5] = 0.0
     return o, lse
 
 

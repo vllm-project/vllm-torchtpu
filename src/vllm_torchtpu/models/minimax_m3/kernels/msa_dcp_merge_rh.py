@@ -110,9 +110,9 @@ def vmem_bytes(num_heads: int, num_tokens: int, head_dim: int, wire: str) -> int
     lse = local * tp * 4
     wire_block = block * (1 if wire == "i8" else 2) + 2 * lse
     total = 2 * 4 * (block * 2 + lse)  # own blocks + the sibling's
-    total += 2 * (block * 4 + tp * _LANES * 4)  # kept merges
+    total += 2 * (block * 4 + lse)  # kept merges
     total += 6 * wire_block  # stage 2 (2 out, 2 in) and stage 3 (1 out, 1 in)
-    total += 2 * tp * _LANES * 4 + local * tp * 4  # side-row scratch
+    total += tp * _LANES * 4 + 2 * lse  # scale columns, weight rows
     total += num_tokens * local * head_dim * 2 + head_dim * head_dim * 2  # out, hadamard
     return total
 
@@ -140,9 +140,9 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
         return d if interpret else {axis: d}
 
     def kernel(rank_ref, tab_ref, o_hbm, lse_hbm, had_ref, y_ref,
-               own_o, own_l, s1_o, s1_l, keep_o, keep_c,
+               own_o, own_l, s1_o, s1_l, keep_o, keep_l,
                s2_src, s2_side, s2_in, s2_in_side, s3_src, s3_side, s3_in, s3_in_side,
-               cols_ref, rows_ref, pad_ref,
+               cols_ref, fac_ref,
                load_sem, s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv):
         me = rank_ref[0]
         sib = tab_ref[rh.SIB, me]
@@ -185,86 +185,62 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
             sends.append(remote(lse_hbm.at[heads(k)], s1_l.at[j], s1_send.at[i, 1],
                                 s1_recv.at[j, 1], sib))
 
-        def lse_cols(rows):
-            """f32 ``[local, T]`` LSE rows -> ``[tp, 128]``: lane h = head h."""
-            pad_ref[...] = jnp.full(pad_ref.shape, -jnp.inf, F32)
-            pad_ref[:, :T] = rows
-            return pad_ref[...].T
-
-        def side_cols(side):
-            """A wire chunk's side rows ``[2, local, tp]`` -> ``[tp, 128]``:
-            lane h = head h's LSE, lane local + h its scale."""
-            rows_ref[...] = jnp.zeros(rows_ref.shape, F32)
-            rows_ref[:local] = side[_LSE]
-            rows_ref[local:2 * local] = side[_SCALE]
-            return rows_ref[...].T
-
         lane = jax.lax.broadcasted_iota(jnp.int32, (T, _LANES), 1)
 
         def merge(a, b, emit):
-            """The LSE merge of partials a and b, per head: ``emit(h, o, lse)``
-            with ``o [T, D]`` f32 normalized and ``lse [T, 1]``. A partial is
-            ``(values(h) -> [T, D], cols [tp, 128], scaled, guard)``: cols lane
-            h is head h's LSE (and lane local + h its scale when scaled);
-            guard: zero-weight rows may hold anything (raw partials)."""
+            """The LSE merge of partials a and b: ``emit(h, o)`` per head with
+            ``o [T, D]`` f32 normalized; returns the merged LSE rows ``[local,
+            T]``. A partial is ``(values(h) -> [T, D], lse [local, T], scale
+            [local, T] or None)``. The per-row weights are computed on rows
+            (tokens on lanes) and turned into columns by one transpose."""
+            (va, la, sa), (vb, lb, sb) = a, b
+            m = jnp.maximum(la, lb)
+            m = jnp.where(m == -jnp.inf, 0.0, m)
+            wa, wb = jnp.exp(la - m), jnp.exp(lb - m)
+            s = wa + wb
+            inv = jnp.where(s > 0, 1.0 / jnp.where(s > 0, s, 1.0), 0.0)
+            fa, fb = wa * inv, wb * inv
+            fac_ref[:local, :T] = fa if sa is None else fa * sa
+            fac_ref[local:, :T] = fb if sb is None else fb * sb
+            fac = fac_ref[...].T  # [tp, 2 * local]
             for h in range(local):
-                la, lb = a[1][:T, h:h + 1], b[1][:T, h:h + 1]
-                m = jnp.maximum(la, lb)
-                m = jnp.where(m == -jnp.inf, 0.0, m)
-                wa, wb = jnp.exp(la - m), jnp.exp(lb - m)
-                s = wa + wb
-                inv = jnp.where(s > 0, 1.0 / jnp.where(s > 0, s, 1.0), 0.0)
-                o = None
-                for (values, cols, scaled, guard), w in ((a, wa), (b, wb)):
-                    f = w * inv
-                    if scaled:
-                        f = f * cols[:T, local + h:local + h + 1]
-                    term = values(h) * f
-                    if guard:
-                        term = jnp.where(w > 0, term, 0.0)
-                    o = term if o is None else o + term
-                emit(h, o, m + jnp.log(s))
+                # A zero weight meets a zero partial (a rank that attended
+                # nothing for a token writes zeros), never NaN.
+                emit(h, va(h) * fac[:T, h:h + 1] + vb(h) * fac[:T, local + h:local + h + 1])
+            return m + jnp.log(s)
 
         def raw(o_ref, l_ref, j):
-            return (lambda h: o_ref[j, h].astype(F32), lse_cols(l_ref[j]), False, True)
+            return (lambda h: o_ref[j, h].astype(F32), l_ref[j], None)
 
         def wired(q_ref, side_ref, s):
-            return (lambda h: q_ref[s, h].astype(F32), side_cols(side_ref[s]),
-                    wire == "i8", False)
+            scale = side_ref[s, _SCALE, :, :T] if wire == "i8" else None
+            return (lambda h: q_ref[s, h].astype(F32), side_ref[s, _LSE, :, :T], scale)
 
         def kept(s):
-            return (lambda h: keep_o[s, h], keep_c[s], False, False)
+            return (lambda h: keep_o[s, h], keep_l[s], None)
 
         def to_wire(src, dst, side_dst, s):
             """Merge into wire chunk ``dst[s]`` and its side rows."""
             acc = [jnp.zeros((T, _LANES), F32)]
 
-            def emit(h, o, lse):
-                c = jnp.where(lane == h, lse, acc[0])
+            def emit(h, o):
                 if wire == "i8":
                     q, scale = _quantize(o)
                     dst[s, h] = q
-                    c = jnp.where(lane == local + h, scale, c)
+                    acc[0] = jnp.where(lane == h, scale, acc[0])
                 else:
                     dst[s, h] = o.astype(BF16)
-                acc[0] = c
 
-            merge(*src, emit)
-            cols_ref[...] = jnp.zeros(cols_ref.shape, F32)
-            cols_ref[:T] = acc[0]
-            rows = cols_ref[...].T  # [128, tp]
-            side_dst[s, _LSE] = rows[:local]
-            side_dst[s, _SCALE] = rows[local:2 * local]
+            side_dst[s, _LSE, :, :T] = merge(*src, emit)
+            if wire == "i8":
+                cols_ref[:T] = acc[0]
+                side_dst[s, _SCALE] = cols_ref[...].T[:local]
 
         def to_keep(src, s):
-            acc = [jnp.zeros((T, _LANES), F32)]
-
-            def emit(h, o, lse):
+            def emit(h, o):
                 keep_o[s, h] = o
-                acc[0] = jnp.where(lane == h, lse, acc[0])
 
-            merge(*src, emit)
-            keep_c[s, :T] = acc[0]
+            keep_l[s] = merge(*src, emit)
 
         # Stage 1 merges (own + sibling); the first two go on to p2.
         for i in range(4):
@@ -305,7 +281,7 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
         wait(s3_in_side.at[0], s3_recv.at[1])
         hadamard = had_ref[...]
 
-        def emit_out(h, o, lse):
+        def emit_out(h, o):
             o = jnp.dot(o.astype(BF16), hadamard, preferred_element_type=F32)
             y_ref[:, h * D:(h + 1) * D] = (o * (1.0 / D)).astype(BF16)
 
@@ -318,14 +294,13 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
     scratch = [
         pltpu.VMEM((4, *block), BF16), pltpu.VMEM((4, local, T), F32),  # own
         pltpu.VMEM((4, *block), BF16), pltpu.VMEM((4, local, T), F32),  # sibling's
-        pltpu.VMEM((2, *block), F32), pltpu.VMEM((2, tp, _LANES), F32),  # kept
+        pltpu.VMEM((2, *block), F32), pltpu.VMEM((2, local, T), F32),  # kept
         pltpu.VMEM((2, *block), wdt), pltpu.VMEM((2, *side), F32),  # s2 out
         pltpu.VMEM((2, *block), wdt), pltpu.VMEM((2, *side), F32),  # s2 in
         pltpu.VMEM((1, *block), wdt), pltpu.VMEM((1, *side), F32),  # s3 out
         pltpu.VMEM((1, *block), wdt), pltpu.VMEM((1, *side), F32),  # s3 in
-        pltpu.VMEM((tp, _LANES), F32),  # cols_ref
-        pltpu.VMEM((_LANES, tp), F32),  # rows_ref
-        pltpu.VMEM((local, tp), F32),  # pad_ref
+        pltpu.VMEM((tp, _LANES), F32),  # cols_ref: scale columns
+        pltpu.VMEM((2 * local, tp), F32),  # fac_ref: merge weight rows
         pltpu.SemaphoreType.DMA((4, 2)),  # load
         pltpu.SemaphoreType.DMA((4, 2)),  # s1_send
         pltpu.SemaphoreType.DMA((4, 2)),  # s1_recv
@@ -359,8 +334,8 @@ def merge(out: jax.Array, lse: jax.Array, rank: jax.Array, table: np.ndarray, ax
     """Inside a ``shard_map`` over the DCP axis `axis` (mesh order
     `layout_table` ``table``; ``rank``: this rank's index on it): this
     rank's heads of the LSE merge of every rank's head-major partials ``out
-    [H, T, D]`` bf16 (rotated values; zero, or anything, where ``lse [H, T]``
-    is -inf), unrotated, ``[T, H / 8, D]`` bf16. Needs `supported`."""
+    [H, T, D]`` bf16 (rotated values; zero where ``lse [H, T]`` is -inf, as
+    `msa_sparse_attention_lse` writes them), unrotated, ``[T, H / 8, D]`` bf16. Needs `supported`."""
     num_heads, num_tokens, head_dim = out.shape
     if not supported(num_heads, num_tokens, head_dim, DCP, wire):
         raise ValueError(f"msa_dcp_merge_rh: unsupported {out.shape} wire {wire}")
