@@ -411,6 +411,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
@@ -2967,6 +2968,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP over several KV heads: steps of at most this many tokens
+    # gather the group's K/V/index-query rows and the candidates with the
+    # one-shot Pallas all-gather (`msa_dcp_gather`) instead of XLA's
+    # all-gather, which costs ~10 us per call at any decode payload. 0 = off.
+    "TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS", 512
     ),
     # MiniMax M3 DCP attention over several KV heads at DCP 8 on a 2x2x1 (4
     # chips x 2 cores): DCP-attention steps of at most this many rows merge the

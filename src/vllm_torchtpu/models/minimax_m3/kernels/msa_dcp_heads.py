@@ -51,6 +51,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention_lse,
     msa_dcp,
     msa_dcp_fused4,
+    msa_dcp_gather,
     msa_dcp_merge_rh,
     msa_exchange_sc,
     msa_fp4,
@@ -195,6 +196,13 @@ def decode_row_plan(
     req = jnp.minimum(req, max_num_seqs - 1)
     src_row = jnp.where(p < cu_d[-1], cu_q_lens[req] + p - cu_d[req], 0)
     return dcp_req, hp_req, cu_d, src_row
+
+
+def pallas_gather_max_tokens() -> int:
+    """TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS (read when a program is traced)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS
 
 
 def heads_fold_max_tokens() -> int:
@@ -582,16 +590,23 @@ def _dcp_attend(
     fold=False,
     q_rotated=False,
     rh_table=None,
+    pallas_gather=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
-    unrotated unless `q_rotated`."""
+    unrotated unless `q_rotated`. `pallas_gather`: the candidates take
+    `msa_dcp_gather` instead of XLA's all-gather (the same values)."""
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+    if pallas_gather:
+        cand_all = msa_dcp_gather.all_gather(
+            candidates, rank, axis=axis, dcp=dcp, interpret=interpret
+        )
+    else:
+        cand_all = jax.lax.all_gather(candidates, axis, axis=0)
     out, lse = msa_dcp.msa_attend_dcp(
         q_all,
         kv_cache,
@@ -2154,6 +2169,7 @@ def attend_and_merge(
             fold=fold,
             q_rotated=q_rotated,
             rh_table=rh_table,
+            pallas_gather=0 < num_tokens <= pallas_gather_max_tokens(),
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.

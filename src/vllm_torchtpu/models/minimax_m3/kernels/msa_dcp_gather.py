@@ -1,0 +1,106 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A one-shot all-gather over a mesh axis on the TensorCore, in the input's
+own dtype and layout: behind one entry barrier, every rank copies its block
+from HBM straight into every peer's output by remote DMA, all peers in flight
+at once.
+
+The MSA DCP decode gathers (K/V rows, candidates, small query gathers) move
+tens to hundreds of KiB per rank. At 8 ranks of a 2x2x1, XLA's TensorCore
+all-gather costs 10-12 us per call there whatever the payload, this gather
+4.8 us plus ~10 us per MiB of output (j-a35cdc6b, standalone loop): it wins up
+to about 1.5 MiB of output.
+"""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+_COLLECTIVE_ID = 0
+
+
+@functools.cache
+def _gather_call(shape: tuple[int, ...], dtype, axis: str, dcp: int, interpret: bool):
+    def device(d):
+        # The CPU interpreter's discharge of a remote DMA takes a bare index
+        # on a 1-D mesh; TPU takes the named axis.
+        return d if interpret else {axis: d}
+
+    def kernel(rank_ref, x_ref, out_ref, send_sem, recv_sem, local_sem):
+        me = rank_ref[0]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(dcp):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=device(jnp.int32(d)),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        # Every rank has entered the call: its output buffer is live.
+        pl.semaphore_wait(barrier, dcp)
+        sends = []
+        for step in range(1, dcp):
+            copy = pltpu.make_async_remote_copy(
+                x_ref,
+                out_ref.at[me],
+                send_sem.at[step],
+                recv_sem.at[me],
+                device_id=device(lax.rem(me + step, dcp)),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        local = pltpu.make_async_copy(x_ref, out_ref.at[me], local_sem)
+        local.start()
+        local.wait()
+        for step in range(1, dcp):
+            src = lax.rem(me + dcp - step, dcp)
+            pltpu.make_async_copy(
+                out_ref.at[src], out_ref.at[src], recv_sem.at[src]
+            ).wait_recv()
+        for copy in sends:
+            copy.wait_send()
+
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[any_spec],
+            out_specs=any_spec,
+            scratch_shapes=[
+                pltpu.SemaphoreType.DMA((dcp,)),
+                pltpu.SemaphoreType.DMA((dcp,)),
+                pltpu.SemaphoreType.DMA(()),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct((dcp, *shape), dtype),
+        compiler_params=pltpu.CompilerParams(collective_id=_COLLECTIVE_ID),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_gather",
+    )
+
+
+def all_gather(
+    x: jax.Array, rank: jax.Array, *, axis: str, dcp: int, interpret: bool = False
+) -> jax.Array:
+    """``jax.lax.all_gather(x, axis, axis=0)`` (``[dcp, *x.shape]``, rank
+    order) inside a ``shard_map`` over `axis`; ``rank`` is this rank's index
+    on `axis` (an int32 scalar or ``[1]``)."""
+    rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    return _gather_call(tuple(x.shape), x.dtype, axis, dcp, interpret)(rank, x)
