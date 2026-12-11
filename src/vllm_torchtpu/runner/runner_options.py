@@ -33,6 +33,14 @@ GC_THRESHOLD_MAX = 2**31 - 1
 and raises ``OverflowError`` above it, which would stop each worker after
 warm-up instead of at startup."""
 
+SWITCH_INTERVAL_US_MAX = 2**63 - 1536
+"""The largest ``switch_interval_us`` (about 292,000 years).
+``sys.setswitchinterval`` stores ``1e6 * seconds`` as a C ``unsigned long``,
+and the GIL's timed wait reads that count of microseconds as a signed 64-bit
+one, so from 2**63 on the wait ends at once: the interval is in effect zero
+(from 2**64 on it also reads back as 0). This is the largest whole number of
+microseconds whose ``us / 1e6`` is stored below 2**63."""
+
 
 @dataclass(frozen=True)
 class RunnerOptions:
@@ -59,9 +67,10 @@ class RunnerOptions:
     """Python's thread switch interval (``sys.setswitchinterval``) in
     microseconds, so a background thread (output, connector or submit thread)
     cannot hold the GIL for long while the step loop waits on it. 0 keeps
-    Python's 5 ms default. A trade-off for small-batch decode: it applies to
-    every thread of the process, and a shorter interval adds switching
-    overhead to busy threads."""
+    Python's 5 ms default; at most :data:`SWITCH_INTERVAL_US_MAX`. A
+    trade-off for small-batch decode: it applies to every thread of the
+    process, and a shorter interval adds switching overhead to busy
+    threads."""
 
     def __post_init__(self) -> None:
         # Here, not in parse(): get() builds the options through
@@ -77,6 +86,12 @@ class RunnerOptions:
                 f"additional_config.{SECTION}.gc_gen0_threshold must be <= "
                 f"{GC_THRESHOLD_MAX} (gc.set_threshold takes a C int), got "
                 f"{self.gc_gen0_threshold}"
+            )
+        if self.switch_interval_us > SWITCH_INTERVAL_US_MAX:
+            raise ValueError(
+                f"additional_config.{SECTION}.switch_interval_us must be <= "
+                f"{SWITCH_INTERVAL_US_MAX} (sys.setswitchinterval makes a "
+                f"larger value a zero interval), got {self.switch_interval_us}"
             )
 
 

@@ -21,7 +21,10 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import math
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -261,6 +264,45 @@ def test_the_largest_gc_threshold_is_the_one_python_takes(restore_process_settin
     assert gc.get_threshold() == (largest, gen1, gen2)
 
 
+def _gil_wait_s(hold_s=1.0):
+    """Seconds this thread waits for the GIL while another thread runs Python
+    code for hold_s, under the current switch interval. A pure-Python loop
+    gives the GIL up only when a waiting thread's timed wait for it ends."""
+    started = threading.Event()
+    set_at = []
+
+    def hold():
+        end = time.perf_counter() + hold_s
+        set_at.append(time.perf_counter())
+        started.set()
+        while time.perf_counter() < end:
+            pass
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    started.wait()
+    waited = time.perf_counter() - set_at[0]
+    holder.join()
+    return waited
+
+
+def test_the_largest_switch_interval_is_the_one_python_takes(
+    restore_process_settings,
+):
+    # The startup check's bound is sys.setswitchinterval's own: the largest
+    # value applies as a long interval (the holder keeps the GIL for its whole
+    # run), and one more microsecond is stored as 2**63, which the GIL's timed
+    # wait reads as a negative count, so the waiter takes the GIL at once.
+    largest = runner_options.SWITCH_INTERVAL_US_MAX
+    host_trims.apply_process_settings(
+        _config(4, runner={"switch_interval_us": largest})
+    )
+    assert math.isclose(sys.getswitchinterval(), largest / 1e6, rel_tol=1e-12)
+    assert _gil_wait_s() > 0.5
+    sys.setswitchinterval((largest + 1) / 1e6)
+    assert _gil_wait_s() < 0.5
+
+
 # --- the batch-1 rule ------------------------------------------------------------
 
 
@@ -364,6 +406,7 @@ def test_the_rule_keeps_every_guard_check(monkeypatch, restore_trims):
         ({"gc_gen0_threshold": 1.0}, "must be a int"),
         ({"gc_gen0_threshold": -1}, ">= 0"),
         ({"gc_gen0_threshold": 2**31}, "must be <= 2147483647"),
+        ({"switch_interval_us": 2**63}, "must be <= 9223372036854774272"),
         ({"gc_freeze": True}, "unknown keys"),
     ],
 )
