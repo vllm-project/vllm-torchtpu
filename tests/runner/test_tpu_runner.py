@@ -3929,6 +3929,7 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
     runner = SimpleNamespace(
         execute_model_state=None,
         _adaptive_verification=None,
+        _mtp_prefill_only=False,
         _update_states=lambda _so: None,
         _routed_experts=None,
         scheduler_config=SimpleNamespace(async_scheduling=True),
