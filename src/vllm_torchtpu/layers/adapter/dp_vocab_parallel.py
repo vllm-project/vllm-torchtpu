@@ -85,7 +85,7 @@ DP_VOCAB_ATTR = "_tpu_dp_vocab"
 # The shard bounds the TPU vocab patch registers as buffers on every
 # VocabParallelEmbedding, so the compiled graph carries no rank-specific
 # constants.
-_SHARD_BOUND_BUFFERS = (
+SHARD_BOUND_BUFFERS = (
     "org_vocab_start_index",
     "org_vocab_end_index",
     "num_org_vocab_padding",
@@ -203,7 +203,7 @@ def embedding_forward(
     if dp.world_size > 1:
         ids = dp.all_gather(ids, dim=0)
     masked, mask = vpe.get_masked_input_and_mask(
-        ids, *(getattr(layer, name) for name in _SHARD_BOUND_BUFFERS)
+        ids, *(getattr(layer, name) for name in SHARD_BOUND_BUFFERS)
     )
     out = layer.quant_method.embedding(layer, masked.long())
     out = out.masked_fill(mask.unsqueeze(-1), 0)

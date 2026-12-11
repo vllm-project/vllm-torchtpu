@@ -2033,6 +2033,7 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
     import torch
     import vllm.model_executor.layers.vocab_parallel_embedding as vpe
 
+    from vllm_torchtpu import model_features
     from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 
     if getattr(
@@ -2070,39 +2071,20 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
         if dp_vocab_group is not None:
             setattr(self, dp_vocab_parallel.DP_VOCAB_ATTR, True)
         if not hasattr(self, "org_vocab_start_index"):
-            self.register_buffer(
-                "org_vocab_start_index",
-                torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int64
-                ),
-                persistent=False,
+            # SharedFeatures.vocab_bounds_int32: int32 bounds keep the masking
+            # in get_masked_input_and_mask on the runner's int32 token ids
+            # instead of promoting them to int64.
+            dtype = (
+                torch.int32
+                if model_features.current().vocab_bounds_int32
+                else torch.int64
             )
-            self.register_buffer(
-                "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),
-                persistent=False,
-            )
-            self.register_buffer(
-                "num_org_vocab_padding",
-                torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int64
-                ),
-                persistent=False,
-            )
-            self.register_buffer(
-                "added_vocab_start_index",
-                torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int64
-                ),
-                persistent=False,
-            )
-            self.register_buffer(
-                "added_vocab_end_index",
-                torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int64
-                ),
-                persistent=False,
-            )
+            for name in dp_vocab_parallel.SHARD_BOUND_BUFFERS:
+                self.register_buffer(
+                    name,
+                    torch.tensor(getattr(self.shard_indices, name), dtype=dtype),
+                    persistent=False,
+                )
 
     def patched_forward(self, input_):
         if getattr(self, dp_vocab_parallel.DP_VOCAB_ATTR, False):
