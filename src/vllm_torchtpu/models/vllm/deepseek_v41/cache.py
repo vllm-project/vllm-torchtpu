@@ -277,6 +277,12 @@ class PagedCacheRows:
         valid: Tensor | None = None,
         after: Tensor | None = None,
     ) -> None:
+        """Write records into the pool in place.
+
+        Pass ``after`` (the output of an earlier read from the same pool) to
+        order the donated write after that read under ``torch.compile``; it is
+        ignored outside ``torch.compile``.
+        """
         dependency = (
             after if (after is not None and torch.compiler.is_compiling()) else None
         )
@@ -372,6 +378,12 @@ def write_cache(
     records: Tensor | None = None,
     after: Tensor | None = None,
 ) -> None:
+    """Write valid rows into a ``PagedCacheRows`` pool or dense fallback tensor.
+
+    When ``cache`` is a ``PagedCacheRows``, ``after`` (the output of an earlier
+    read from the same pool) orders the donated write after that read under
+    ``torch.compile`` and is ignored outside ``torch.compile``.
+    """
     num_records = values.shape[0]
     valid_mask = valid[:num_records]
     if isinstance(cache, PagedCacheRows):
