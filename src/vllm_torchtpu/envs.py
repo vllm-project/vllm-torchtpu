@@ -207,6 +207,7 @@ if TYPE_CHECKING:
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
+    TPU_GC_POLICY: str = "default"
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
@@ -1339,6 +1340,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # deterministic cap from the scheduler config, 0 disables the cap (all
     # post-profile HBM goes to KV), N > 0 caps KV at N tokens.
     "VLLM_TPU_POOLING_KV_CACHE_TOKENS": env_int("VLLM_TPU_POOLING_KV_CACHE_TOKENS", -1),
+    # How the Python cyclic collector runs while serving (gc_policy.py).
+    # 'freeze' turns automatic collection off after warmup and collects
+    # explicitly every 500 DP-coordinated steps, which every rank reaches
+    # together, and at each DP wave end. 'default' leaves CPython's own
+    # cadence. Copied to Ray workers (TpuPlatform.additional_env_vars).
+    "TPU_GC_POLICY": env_with_choices(
+        "TPU_GC_POLICY", "default", ["default", "freeze"]
+    ),
     # SrptPrefillScheduler: consecutive steps a running prefill chunk may go
     # without getting one KV block of tokens before it moves ahead of the
     # other prefill chunks and is no longer held (0 disables hold-back).
