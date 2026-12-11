@@ -389,3 +389,58 @@ def test_route_with_a_capture_fn_traces_fullgraph(monkeypatch):
 
     assert torch.equal(table[:4], topk_ids.to(torch.int32))
     assert torch.equal(table[4:], torch.full((4, 2), -1, dtype=torch.int32))
+
+
+def _softmax_topk_layer():
+    """A layer whose routing is a plain softmax top-k with renormalized
+    weights, the Qwen3.5 router."""
+    layer = _routing_layer()
+    layer.apply_router_weight_on_input = False
+    return layer
+
+
+@pytest.mark.parametrize(
+    "option, value, reason",
+    [
+        ("custom_routing_function", lambda **kw: None, "custom_routing_function"),
+        ("scoring_func", "sigmoid", "scoring_func 'sigmoid' is not softmax"),
+        ("renormalize", False, "renormalize=False"),
+        ("e_score_correction_bias", object(), "e_score_correction_bias"),
+        ("use_grouped_topk", True, "grouped top-k"),
+        ("hash_indices_table", object(), "hash routing"),
+        ("routed_scaling_factor", 2.5, "routed_scaling_factor 2.5"),
+        ("apply_router_weight_on_input", True, "apply_router_weight_on_input"),
+        ("simulation", "uniform_random", "VLLM_MOE_ROUTING_SIMULATION_STRATEGY"),
+    ],
+)
+def test_plain_softmax_topk_routing_refuses_what_it_does_not_compute(
+    monkeypatch, option, value, reason
+):
+    """The check the few-token kernel's router and fused EP v3's both make:
+    anything beyond a plain softmax top-k with renormalized weights is named,
+    uniform_random simulation included (neither router can take its draw)."""
+    layer = _softmax_topk_layer()
+    assert moe_routing.plain_softmax_topk_unsupported(layer, renormalize=True) is None
+    renormalize = True
+    if option == "simulation":
+        monkeypatch.setattr(moe_routing, "_SIMULATION_STRATEGY", object())
+        monkeypatch.setattr(moe_routing, "_strategy_name", value)
+    elif option == "renormalize":
+        renormalize = value
+    else:
+        setattr(layer, option, value)
+        if option == "use_grouped_topk":
+            layer.num_expert_group, layer.topk_group = 8, 4
+    got = moe_routing.plain_softmax_topk_unsupported(layer, renormalize=renormalize)
+    assert got is not None and reason in got
+
+
+def test_grouped_top_k_over_every_group_is_plain_top_k():
+    """With every group kept (or one group), grouped top-k selects what plain
+    top-k selects, so it is not refused."""
+    layer = _softmax_topk_layer()
+    layer.use_grouped_topk = True
+    for groups, keep in ((8, 8), (1, 1)):
+        layer.num_expert_group, layer.topk_group = groups, keep
+        got = moe_routing.plain_softmax_topk_unsupported(layer, renormalize=True)
+        assert got is None

@@ -429,21 +429,23 @@ def _op_runner(
     (w13, w2, s13, s2), starts, ranks, inputs, reference = _setup(
         mesh, geometry, paired
     )
-    # Set directly: the interpret checks run in their own subprocess, and the
-    # multichip tests take the armed_scores_cap fixture, which restores it.
-    moe_lowtok_scores._ARMED_MAX_TOKENS = cap if scores_cap is None else scores_cap
+    # The scores op's statics as the process reads them, at the scores cap.
+    statics = moe_lowtok_scores.op_statics()._replace(
+        max_tokens=cap if scores_cap is None else scores_cap
+    )
     topk = geometry[3]
     fn = moe_lowtok_fused_op.program(
         mesh,
         topk,
         cap,
         topk_weights_dtype=jnp.dtype(jnp.float32 if weights_f32 else jnp.bfloat16),
+        statics=statics,
     )
     core = P(("dp", "tp"))
 
     def served_partial(x, logits, w13, w2, s13, s2, start):
         return moe_lowtok_scores.moe_scores_fn(
-            x, logits, w13, w2, s13, s2, start[0], topk=topk
+            x, logits, w13, w2, s13, s2, start[0], topk=topk, **statics._asdict()
         )[None]
 
     served = jax.jit(
@@ -503,8 +505,10 @@ def _weights_summary(mesh, rows, fp8):
     from vllm_torchtpu.kernels.experimental.moe_lowtok import kernel
     from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
 
-    # Set directly, as _op_runner does: the subprocess's own module state.
-    moe_lowtok_scores._ARMED_MAX_TOKENS = kernel.MOE_LOWTOK_MAX_TOKENS
+    # The unfused kernel's statics, at its own cap.
+    statics = moe_lowtok_scores.op_statics()._replace(
+        max_tokens=kernel.MOE_LOWTOK_MAX_TOKENS
+    )
     run = _case_runner(mesh, paired=True)
     (w13, w2, s13, s2), _, _, inputs, reference = _setup(mesh, paired=True)
     x, logits = inputs(rows)
@@ -517,7 +521,15 @@ def _weights_summary(mesh, rows, fp8):
     for name, on in (("f32", True), ("bf16", False)):
         with _topk_weights_float32(on), contextlib.redirect_stdout(io.StringIO()):
             out = moe_lowtok_scores.moe_scores_fn(
-                x, logits, w13, w2, s13, s2, jnp.int32(0), topk=TOPK
+                x,
+                logits,
+                w13,
+                w2,
+                s13,
+                s2,
+                jnp.int32(0),
+                topk=TOPK,
+                **statics._asdict(),
             )
         unfused[name] = np.asarray(out).astype(np.float64)
         table = _above_cap_weights(logits, TOPK, round_to_bf16=not on)
@@ -577,6 +589,7 @@ def _built_op(mesh):
     from vllm_torchtpu.kernels.experimental.moe_lowtok import kernel
     from vllm_torchtpu.layers.adapter import moe_lowtok_fused_op as op
     from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
+    from vllm_torchtpu.layers.core import fused_moe_gmm
 
     devices = np.asarray(mesh.devices).reshape(-1)
     registered = {}
@@ -590,7 +603,8 @@ def _built_op(mesh):
     op.sharded_jax_op = record
     op._DP, op._TP = DP, TP
     op._OPS.clear()
-    moe_lowtok_scores._ARMED_MAX_TOKENS = OP_CAP
+    fused_moe_gmm.set_lowtok_max_tokens(OP_CAP)
+    op._STATICS = moe_lowtok_scores.op_statics()
     op._build_op(TOPK)
     view = registered["mesh"]
     n, s = E * DP * TP, jax.ShapeDtypeStruct
@@ -1099,12 +1113,9 @@ def test_compiled_kernel_keeps_junk_rows_out_of_the_gather_at_the_qwen3_5_shapes
 
 @pytest.fixture
 def armed_scores_cap(monkeypatch):
-    """The scores entry's cap left as the test found it, and padded-row
-    skipping on, as on the DP4 x TP2 decode leg."""
+    """Padded-row skipping on, as on the DP4 x TP2 decode leg."""
     from vllm_torchtpu import envs
-    from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
 
-    monkeypatch.setattr(moe_lowtok_scores, "_ARMED_MAX_TOKENS", 0)
     # In the module's dict: it shadows the environment and any attribute
     # another test left, and is removed afterwards.
     monkeypatch.setitem(vars(envs), "TPU_MOE_SKIP_PADDED_TOKENS", True)

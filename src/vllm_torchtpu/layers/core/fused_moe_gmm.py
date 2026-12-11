@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import jax
@@ -145,6 +146,34 @@ def set_lowtok_max_tokens(rows: int) -> None:
 def armed_lowtok_max_tokens() -> int:
     """The few-token kernel's row cap for routed ids, 0 when it is not armed."""
     return _MOE_LOWTOK_MAX_TOKENS
+
+
+# The few-token kernel's row cap per expert-parallel size, set by the rule of
+# a model it was measured on (set_lowtok_row_caps); empty, the default, keeps
+# every model on the grouped path. The FP8 MoE method's few-token prebuild
+# (layers/adapter/quantization/moe_lowtok_scores) arms a layer at its size's
+# cap.
+_LOWTOK_ROW_CAPS: dict[int, int] = {}
+
+
+def set_lowtok_row_caps(caps: Mapping[int, int]) -> None:
+    """The few-token kernel's row cap (rows per MoE call across the node, at
+    most MOE_LOWTOK_MAX_TOKENS) for each expert-parallel size in ``caps``;
+    every other size keeps the grouped path."""
+    global _LOWTOK_ROW_CAPS
+    for ep, rows in caps.items():
+        if not 0 < int(rows) <= MOE_LOWTOK_MAX_TOKENS:
+            raise ValueError(
+                f"the few-token MoE row cap at EP{ep} must be 1 to "
+                f"{MOE_LOWTOK_MAX_TOKENS}; got {rows}"
+            )
+    _LOWTOK_ROW_CAPS = {int(ep): int(rows) for ep, rows in caps.items()}
+
+
+def lowtok_row_cap(ep_size: int) -> int:
+    """The few-token kernel's row cap at this expert-parallel size, 0 where no
+    model rule set one."""
+    return _LOWTOK_ROW_CAPS.get(int(ep_size), 0)
 
 
 class GmmFp8MoeSchedule(NamedTuple):

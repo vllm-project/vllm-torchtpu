@@ -70,6 +70,7 @@ def fresh(monkeypatch):
         ("_TP", 0),
         ("_ARMED", False),
         ("_CHECKED", False),
+        ("_STATICS", None),
     ):
         monkeypatch.setattr(op, name, value)
     build = Mock(name="_build_op")
@@ -117,6 +118,8 @@ def test_dp4_tp2_arms_the_op(monkeypatch, fresh):
     op.prebuild()
     assert op._ARMED is True
     assert (op._DP, op._TP) == (4, 2)
+    # The scores op's statics, read once here, outside any trace.
+    assert op.moe_lowtok_scores.op_statics() == op._STATICS
     # Mesh index 5 is DP rank 2, TP rank 1 of the (dp, tp) view.
     assert op._RANK.tolist() == [2, 1]
     check.assert_called_once_with(5, 2, 4)
@@ -238,17 +241,20 @@ def recorded_build(monkeypatch):
         op, "build_ep_mesh", lambda: SimpleNamespace(devices=list(range(8)))
     )
     monkeypatch.setattr(op, "Mesh", lambda devices, axis_names: object())
-    monkeypatch.setattr(op.moe_lowtok_scores, "armed_max_tokens", lambda: 448)
+    monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 448)
+    # What prebuild reads when it arms the op.
+    monkeypatch.setattr(op, "_STATICS", op.moe_lowtok_scores.op_statics())
     programs, names = [], []
 
-    def program(mesh, topk, cap, *, topk_weights_dtype, **gmm):
+    def program(mesh, topk, cap, *, topk_weights_dtype, statics):
+        assert statics == op._STATICS
         programs.append(
             (
                 topk,
                 cap,
                 str(topk_weights_dtype),
-                gmm["gmm_rhs_stream"],
-                gmm["gmm_tuned_fp8_moe"],
+                statics.gmm_rhs_stream,
+                statics.gmm_tuned_fp8_moe,
             )
         )
         return Mock(name="program")
@@ -286,19 +292,24 @@ def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
     _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
     assert op._build_op(TOPK) is bf16
     assert len(names) == 2
-    default = fused_moe_gmm.GmmFp8MoeSchedule()
-    assert {(TOPK, False, default): bf16, (TOPK, True, default): f32} == op._OPS
+    statics = op._STATICS
+    assert {(TOPK, False, statics): bf16, (TOPK, True, statics): f32} == op._OPS
 
 
 @pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
 def test_the_gmm_schedule_gets_its_own_op(monkeypatch, recorded_build, stream, tuned):
     """Above the cap the program runs the served path's grouped matmuls with
-    the schedule set when the op was built, so a schedule set later builds
-    another op, under its own name and key, with that schedule."""
+    the schedule in the statics read when the op was armed, so statics with
+    another schedule build another op, under its own name and key, with that
+    schedule."""
     programs, names = recorded_build
     _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
     default = op._build_op(TOPK)
     fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    # Not until the op reads its statics again: the schedule is set before
+    # the weights load, where prebuild reads them.
+    assert op._build_op(TOPK) is default
+    monkeypatch.setattr(op, "_STATICS", op.moe_lowtok_scores.op_statics())
     scheduled = op._build_op(TOPK)
     assert scheduled is not default and op._build_op(TOPK) is scheduled
     assert names == [
@@ -315,8 +326,9 @@ def test_the_gmm_schedule_gets_its_own_op(monkeypatch, recorded_build, stream, t
 def test_the_program_runs_the_served_path_with_its_gmm_schedule(
     monkeypatch, stream, tuned
 ):
-    """Above its cap the program's served path hands moe_scores_fn the grouped
-    matmul schedule program() was given (a one-core mesh, cap 0)."""
+    """Above its cap the program's served path hands moe_scores_fn the scores
+    op's statics program() was given, its grouped matmul schedule among them
+    (a one-core mesh, cap 0)."""
     calls = []
 
     def scores_fn(x, *args, **kwargs):
@@ -333,8 +345,9 @@ def test_the_program_runs_the_served_path_with_its_gmm_schedule(
         TOPK,
         0,
         topk_weights_dtype=jnp.dtype(jnp.bfloat16),
-        gmm_rhs_stream=stream,
-        gmm_tuned_fp8_moe=tuned,
+        statics=op.moe_lowtok_scores.op_statics()._replace(
+            gmm_rhs_stream=stream, gmm_tuned_fp8_moe=tuned
+        ),
     )
     rows, hidden, experts = 4, 128, 8
     jax.eval_shape(

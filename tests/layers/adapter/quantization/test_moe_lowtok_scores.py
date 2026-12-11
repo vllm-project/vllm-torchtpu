@@ -33,11 +33,21 @@ from vllm_torchtpu.layers.core import fused_moe_gmm
 pytestmark = pytest.mark.cpu_test
 
 
+class _Layer(torch.nn.Module):
+    """A stand-in MoE layer: a module, so prebuild can register a placed
+    layer's copy tables on it as buffers."""
+
+    def __init__(self, **attrs):
+        super().__init__()
+        for name, value in attrs.items():
+            setattr(self, name, value)
+
+
 def make_layer(experts=64, hidden=512, inter=256, use_ep=True):
     def meta(*shape, dtype=torch.float8_e4m3fn):
         return torch.empty(shape, dtype=dtype, device="meta")
 
-    return SimpleNamespace(
+    return _Layer(
         layer_name="model.layers.0.mlp.experts",
         hidden_size=hidden,
         global_num_experts=512,
@@ -54,7 +64,8 @@ def make_layer(experts=64, hidden=512, inter=256, use_ep=True):
             experts_per_token=10,
             ep_size=8,
             in_dtype=torch.bfloat16,
-            moe_parallel_config=SimpleNamespace(use_ep=use_ep),
+            is_sequence_parallel=False,
+            moe_parallel_config=SimpleNamespace(use_ep=use_ep, pcp_size=1),
         ),
         w13_weight=meta(experts, hidden, 2 * inter),
         w2_weight=meta(experts, inter, hidden),
@@ -78,19 +89,32 @@ def _tpu7x(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_engine_config(monkeypatch):
-    """prebuild reads the engine config only through `enabled`, which the tests
-    set; the armed row cap starts unset."""
-    import vllm.config
+def _unarmed(monkeypatch):
+    """No model rule has set a row cap, and the armed row cap starts unset;
+    both are restored after each test."""
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
+    monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
 
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", SimpleNamespace)
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
-    monkeypatch.setattr(scores, "set_lowtok_max_tokens", Mock())
+
+def _statics(**kw):
+    """The scores op body's OpStatics keywords: unarmed, the "sort" router and
+    fused_moe_func's options off, unless given."""
+    return {
+        "max_tokens": 0,
+        "router": "sort",
+        "use_sparse_core": False,
+        "skip_padded_tokens": False,
+        "onehot_moe_permute_threshold": 0,
+        "gmm_rhs_stream": False,
+        "gmm_tuned_fp8_moe": False,
+        **kw,
+    }
 
 
 @pytest.fixture
 def enabled(monkeypatch):
-    monkeypatch.setattr(scores, "enabled", lambda vllm_config: True)
+    """A model rule set the EP8 cap, as the Qwen3.5 rule does."""
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {8: 448})
     monkeypatch.setattr(
         scores, "enable_pipelined_collective_and_compute", lambda: False
     )
@@ -110,8 +134,11 @@ def _logs(monkeypatch):
     return logs
 
 
-def test_disabled_builds_and_logs_nothing(monkeypatch):
-    monkeypatch.setattr(scores, "enabled", lambda vllm_config: False)
+@pytest.mark.parametrize("caps", [{}, {4: 448}], ids=["no_rule", "other_ep_size"])
+def test_disabled_builds_and_logs_nothing(monkeypatch, caps):
+    """Without a cap for the layer's expert-parallel size (8 here) the layer
+    keeps the default MoE path and is not recorded."""
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", caps)
     monkeypatch.setattr(scores, "_LAYERS", [])
     logs = _logs(monkeypatch)
     assert scores.prebuild(method(), make_layer(use_ep=False), "gelu") is None
@@ -124,7 +151,6 @@ def test_disabled_builds_and_logs_nothing(monkeypatch):
 def test_prebuild_gives_every_layer_the_copy_flag(monkeypatch):
     """The FP8 forward reads the flag directly on every layer it loads, one
     the rule leaves on the default MoE path included."""
-    monkeypatch.setattr(scores, "enabled", lambda vllm_config: False)
     layer = make_layer()
     del layer._lowtok_has_copies
     assert scores.prebuild(method(), layer, "silu") is None
@@ -136,6 +162,32 @@ def test_plain_softmax_router_moves_into_the_kernel(enabled):
     grouped fallback gets no bound (expert_placement.primary_experts)."""
     assert scores.prebuild(method(), make_layer(), "silu") is enabled
     scores._build_op.assert_called_once_with(10, None)
+
+
+def test_v3_at_dp8_tp1_keeps_the_kernel_off_with_one_warning(enabled, monkeypatch):
+    """Under MOE_FUSED_EP_KERNEL_IMPL=v3 at DP8 x TP1 the 448-row cap does not
+    reach v3's gate across the node (8 x 63 rows), so the kernel stays off on
+    every layer with one warning, and v3's check at weight load then sees no
+    cap instead of raising."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep_v3
+
+    monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v3")
+    monkeypatch.setattr(fused_moe_ep_v3, "_tensor_parallel_size", lambda: 1)
+    warning_once = Mock()
+    monkeypatch.setattr(scores.logger, "warning_once", warning_once)
+    for _ in range(2):
+        assert scores.prebuild(method(), make_layer(), "silu") is None
+    assert scores.armed_max_tokens() == 0
+    assert scores._LAYERS == []
+    first, second = warning_once.call_args_list
+    assert first == second
+    message = first.args[0] % first.args[1:]
+    assert "up to 448 rows across the node" in message
+    assert "(512 across the node)" in message
+    fused_moe_ep_v3.check_kernel_threshold(
+        ep=8, tp=1, lowtok_cap=scores.armed_max_tokens()
+    )
 
 
 @pytest.mark.parametrize(
@@ -160,25 +212,86 @@ def test_layer_the_kernel_cannot_serve_is_reported_at_the_summary(
     assert re.search(f"cannot serve.*{match}", message % tuple(args))
 
 
-@pytest.mark.parametrize(
-    "owner, reason",
-    [
-        ("adaptive", "adaptive fused MoE owns the layer"),
-        ("v2", "the fused EP kernel owns the layer"),
-    ],
-)
-def test_layer_a_fused_path_owns_is_declined_not_refused(
-    enabled, monkeypatch, owner, reason
-):
-    """A layer the kernel cannot serve but a fused path owns is counted as
+def test_layer_a_fused_path_owns_is_declined_not_refused(enabled, monkeypatch):
+    """A layer the kernel cannot serve but fused EP v2 owns is counted as
     declined in the summary line, not warned about as unservable."""
     logs = _logs(monkeypatch)
-    scores.prebuild(method(owner), make_layer(use_ep=False), "silu")
+    scores.prebuild(method("v2"), make_layer(use_ep=False), "silu")
     scores.log_summary()
     logs.warning.assert_not_called()
     (message, *args), _ = logs.info.call_args
     line = message % tuple(args)
-    assert "0/1 MoE layers armed" in line and f"1 x {reason}" in line
+    assert "0/1 MoE layers armed" in line
+    assert "1 x the fused EP kernel owns the layer" in line
+
+
+@pytest.mark.parametrize("impl", [None, "v3", "adaptive"])
+def test_fp8_weight_processing_prebuilds_the_entry_except_under_adaptive(
+    monkeypatch, impl
+):
+    """process_weights_after_loading prebuilds the few-token scores entry for a
+    layer the grouped path or fused EP serves, but not under adaptive fused
+    MoE, which serves every step: arming there would set the cap and allocate
+    copy tables that nothing reads. It does not build the small collectives
+    either; the runner builds them once after the models load."""
+    from vllm_torchtpu.layers.adapter import (
+        fused_moe_ep,
+        fused_moe_ep_v3,
+        small_all_reduce_op,
+    )
+
+    if impl is not None:
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", impl)
+    w13 = torch.zeros(4, 128, 512, dtype=torch.float8_e4m3fn)
+    w2 = torch.zeros(4, 256, 128, dtype=torch.float8_e4m3fn)
+    s13, s2 = torch.ones(4, 1, 1, 512), torch.ones(4, 1, 1, 128)
+    monkeypatch.setattr(
+        fp8,
+        "_process_fp8_moe_weights",
+        lambda layer, **kw: (w13, s13, w2, s2, "float8_e4m3fn", None),
+    )
+    monkeypatch.setattr(fp8.moe_routing, "validate_linear_ep_placement", Mock())
+    monkeypatch.setattr(fp8.moe_routing, "register_experts_start_buffer", Mock())
+    # With an engine config the removed call would build the collectives.
+    import vllm.config
+
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", object)
+    small_ar = Mock(name="small_all_reduce_op.prebuild")
+    monkeypatch.setattr(small_all_reduce_op, "prebuild", small_ar)
+    adaptive = Mock(name="prebuild_adaptive_fused_moe")
+    monkeypatch.setattr(fp8.adaptive_moe, "prebuild_adaptive_fused_moe", adaptive)
+    entry = Mock(name="moe_lowtok_scores.prebuild", return_value=None)
+    monkeypatch.setattr(fp8.moe_lowtok_scores, "prebuild", entry)
+    monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", Mock(return_value=None))
+
+    def v3_prebuild(layer, **kw):
+        layer._tpu_fused_ep_eligible = False
+
+    monkeypatch.setattr(fused_moe_ep_v3, "prebuild_fused_moe_ep", v3_prebuild)
+    method = object.__new__(fp8.VllmFp8MoEMethodTPU)
+    method.moe = SimpleNamespace(has_bias=False)
+    method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+    method.weight_block_size = None
+    method.weight_scale_name = "weight_scale_inv"
+    method._resolve_tpu_activation = lambda layer: "silu"
+    method._prebuild_grouped_path = Mock(name="_prebuild_grouped_path")
+    layer = fp8.RoutedExperts.__new__(fp8.RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.renormalize = True
+    layer.moe_config = SimpleNamespace(
+        experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=True)
+    )
+    method.process_weights_after_loading(layer)
+    small_ar.assert_not_called()
+    if impl == "adaptive":
+        adaptive.assert_called_once()
+        entry.assert_not_called()
+        method._prebuild_grouped_path.assert_not_called()
+        assert method._moe_lowtok_scores_op is None
+    else:
+        adaptive.assert_not_called()
+        entry.assert_called_once_with(method, layer, "silu")
+        method._prebuild_grouped_path.assert_called_once_with(layer, "silu")
 
 
 @pytest.mark.parametrize(
@@ -322,8 +435,6 @@ def test_in_op_row_cap_dispatches_lowtok_or_fused_moe_func(
 ):
     """The row-count fork lives inside the JAX op so torch tracing stays
     uniform; above the cap the grouped fallback gets the op's primary count."""
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 64)
-    monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", "sort")
     monkeypatch.setattr(scores, "moe_lowtok", Mock(return_value="lowtok"))
     monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
     x = jnp.zeros((rows, 8), dtype=jnp.bfloat16)
@@ -343,6 +454,7 @@ def test_in_op_row_cap_dispatches_lowtok_or_fused_moe_func(
         start,
         topk=2,
         num_primary_experts=num_primary_experts,
+        **_statics(max_tokens=64),
     )
     assert out == ("lowtok" if lowtok else "gmm")
     if lowtok:
@@ -366,7 +478,6 @@ def test_the_kernel_gets_the_top_k_weight_dtype_fused_moe_func_uses(
     when fused_moe_func would carry bf16 top-k weights: under
     TPU_MOE_TOPK_WEIGHTS_FLOAT32 it keeps them in float32."""
     monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "1" if float32 else "0")
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 64)
     monkeypatch.setattr(scores, "moe_lowtok", Mock(return_value="lowtok"))
     x = jnp.zeros((4, 8), dtype=jnp.bfloat16)
     s = jnp.zeros((4, 512), dtype=jnp.float32)
@@ -396,6 +507,7 @@ def test_the_kernel_gets_the_top_k_weight_dtype_fused_moe_func_uses(
             *tables,
             topk=10,
             has_copies=has_copies,
+            **_statics(max_tokens=64),
         )
         == "lowtok"
     )
@@ -409,8 +521,6 @@ def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch)
     (TPU_MOE_TOPK_WEIGHTS_FLOAT32, tested in tests/layers/core/
     test_fused_moe_gmm.py), as for the grouped path; a cast to the
     activations' bf16 in the op would discard the option."""
-    monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", "sort")
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
     monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
     rows = 3
     x = jnp.zeros((rows, 8), dtype=jnp.bfloat16)
@@ -423,7 +533,9 @@ def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch)
     w2 = jnp.zeros((4, 8, 8), dtype=jnp.float8_e4m3fn)
     s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
     s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
-    scores.moe_scores_fn(x, logits, w13, w2, s13, s2, jnp.int32(0), topk=2)
+    scores.moe_scores_fn(
+        x, logits, w13, w2, s13, s2, jnp.int32(0), topk=2, **_statics()
+    )
     weights = scores.fused_moe_func.call_args.args[7]
     top2 = jax.lax.top_k(logits, 2)[0]
     assert weights.dtype == jnp.float32
@@ -432,9 +544,7 @@ def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch)
 
 def test_grouped_fallback_runs_the_gmm_schedule_it_is_given(monkeypatch):
     """Above the cap the grouped fallback passes the op's grouped matmul
-    schedule to fused_moe_func, off unless given."""
-    monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", "sort")
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
+    schedule to fused_moe_func."""
     monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
     x = jnp.zeros((3, 8), dtype=jnp.bfloat16)
     logits = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
@@ -445,7 +555,7 @@ def test_grouped_fallback_runs_the_gmm_schedule_it_is_given(monkeypatch):
     seen = []
     for schedule in ({}, {"gmm_rhs_stream": True}, {"gmm_tuned_fp8_moe": True}):
         scores.moe_scores_fn(
-            x, logits, w13, w2, s13, s2, jnp.int32(0), topk=2, **schedule
+            x, logits, w13, w2, s13, s2, jnp.int32(0), topk=2, **_statics(**schedule)
         )
         kwargs = scores.fused_moe_func.call_args.kwargs
         seen.append((kwargs["gmm_rhs_stream"], kwargs["gmm_tuned_fp8_moe"]))
@@ -457,13 +567,12 @@ def test_grouped_fallback_routes_by_the_option_and_zeroes_padded_rows(
     monkeypatch, router
 ):
     """Above the cap the fallback takes the top k from the router kernel under
-    TPU_MOE_ROUTER_TOPK=rowmax (the default; the kernel runs here in interpret
-    mode) and from jax.lax.top_k under "sort". A padded row, all -inf as apply()
-    writes it under TPU_MOE_SKIP_PADDED_TOKENS, comes out of the kernel as NaN
-    and out of the sort as -inf, and its softmax is NaN either way; it reaches
-    fused_moe_func with zero weights, and the real rows with their softmax."""
-    monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", router)
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 0)
+    the router option "rowmax" (TPU_MOE_ROUTER_TOPK's default; the kernel runs
+    here in interpret mode) and from jax.lax.top_k under "sort". A padded row,
+    all -inf as apply() writes it under TPU_MOE_SKIP_PADDED_TOKENS, comes out
+    of the kernel as NaN and out of the sort as -inf, and its softmax is NaN
+    either way; it reaches fused_moe_func with zero weights, and the real rows
+    with their softmax."""
     monkeypatch.setattr(scores, "fused_moe_func", Mock(return_value="gmm"))
     selected = []
 
@@ -482,7 +591,17 @@ def test_grouped_fallback_routes_by_the_option_and_zeroes_padded_rows(
     w2 = jnp.zeros((4, 8, 8), dtype=jnp.float8_e4m3fn)
     s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
     s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
-    out = scores.moe_scores_fn(x, logits, w13, w2, s13, s2, jnp.int32(0), topk=topk)
+    out = scores.moe_scores_fn(
+        x,
+        logits,
+        w13,
+        w2,
+        s13,
+        s2,
+        jnp.int32(0),
+        topk=topk,
+        **_statics(router=router),
+    )
     assert out == "gmm"
     rowmax = [((rows, experts), "float32", topk)]
     assert selected == (rowmax if router == "rowmax" else [])
@@ -534,6 +653,57 @@ def test_the_scores_ops_take_the_gmm_schedule_set_when_built(
     after.fn(*operands)
     seen = [(kw["gmm_rhs_stream"], kw["gmm_tuned_fp8_moe"]) for kw in calls]
     assert seen == [(False, False), (stream, tuned)]
+
+
+@pytest.mark.parametrize("copies", [False, True], ids=["plain", "copies"])
+def test_the_scores_ops_bind_their_statics_when_built(monkeypatch, copies):
+    """The armed cap, the router option and fused_moe_func's SparseCore,
+    padded-token and one-hot options are read when a scores op is built and
+    bound into its body, not read while the body is traced, and the op cache
+    is keyed on them: options set after an op exists do not reach its body,
+    and the next build makes a new op that takes them."""
+    built = []
+
+    def jax_op(name, fn):
+        op = Mock()
+        op.name, op.fn = name, fn
+        built.append(op)
+        return op
+
+    calls = []
+    monkeypatch.setattr(scores, "jax_op", jax_op)
+    monkeypatch.setattr(scores, "_OPS", {})
+    monkeypatch.setattr(scores, "moe_scores_fn", lambda *args, **kw: calls.append(kw))
+
+    def options(cap, router, sparse_core, skip_padded, onehot):
+        monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", cap)
+        monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", router)
+        monkeypatch.setenv("USE_MOE_SPARSE_CORE", sparse_core)
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", skip_padded)
+        monkeypatch.setenv("ONEHOT_MOE_PERMUTE_THRESHOLD", onehot)
+
+    def build():
+        if copies:
+            return scores._build_copies_op(10, 8, 64)
+        return scores._build_op(10, None)
+
+    options(448, "rowmax", "1", "0", "7")
+    before = build()
+    options(0, "sort", "0", "1", "0")
+    operands = range(11 if copies else 7)
+    before.fn(*operands)
+    after = build()
+    assert after is not before and build() is after
+    after.fn(*operands)
+    names = (
+        "max_tokens",
+        "router",
+        "use_sparse_core",
+        "skip_padded_tokens",
+        "onehot_moe_permute_threshold",
+    )
+    seen = [tuple(kw[n] for n in names) for kw in calls]
+    assert seen == [(448, "rowmax", True, False, 7), (0, "sort", False, True, 0)]
 
 
 @pytest.mark.parametrize("skip_padded", [False, True])
@@ -650,7 +820,11 @@ def test_copy_enabled_placement_arms_60_backbone_plus_1_mtp_draft_layer(
         layer.moe_config.ep_rank = 3
         assert scores.prebuild(method(), layer, "silu") is copies_op
         assert layer._lowtok_has_copies is True
-        assert layer._lowtok_owned == 64
+        # Registered as the layer's non-persistent buffers: they move with
+        # the module and stay out of its state dict.
+        tables = {"_lowtok_prim", "_lowtok_copy", "_lowtok_hot1h", "_lowtok_tables"}
+        assert set(dict(layer.named_buffers())) == tables
+        assert not tables & set(layer.state_dict())
         assert layer._lowtok_prim.shape == (512,)
         assert layer._lowtok_copy.shape == (512,)
         assert layer._lowtok_hot1h.shape == (512, 128)
@@ -711,12 +885,56 @@ def test_a_768_expert_copies_layer_gets_tables_of_its_width(
     assert layer._lowtok_tables[0].item() == 2 * 96
 
 
+@pytest.mark.parametrize("copies, served", [(16, True), (17, False)])
+def test_copies_past_the_hot_table_keep_the_ids_entry(
+    enabled, monkeypatch, tmp_path, copies, served
+):
+    """The copy-aware kernel holds at most HOT_SLOTS (128) copied experts in
+    its hot table. At EP8, 16 copies per rank fill it and the layer takes the
+    copy-aware op; 17 (136 copied experts, 81 local slots, inside the
+    kernel's 128-slot envelope) would fail building the tables, so the layer
+    declines the scores entry and keeps the routed-ids one."""
+    import json
+
+    from vllm_torchtpu.kernels.experimental.moe_lowtok import HOT_SLOTS
+
+    assert HOT_SLOTS == 128
+    table = {
+        "experts": 512,
+        "shards": 8,
+        "copies_per_rank": copies,
+        "layers": {
+            "0": [
+                list(range(r * 64, (r + 1) * 64))
+                + [((r + 1) % 8) * 64 + j for j in range(copies)]
+                for r in range(8)
+            ]
+        },
+    }
+    pfile = tmp_path / f"copies{copies}.json"
+    pfile.write_text(json.dumps(table))
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(pfile))
+    monkeypatch.setattr(scores.expert_placement, "_target_layers", lambda: 60)
+    copies_op = Mock(name="copies_op")
+    monkeypatch.setattr(scores, "_build_copies_op", Mock(return_value=copies_op))
+    info = Mock()
+    monkeypatch.setattr(scores.logger, "info", info)
+    layer = make_layer(experts=64 + copies)
+    layer.layer_name = "language_model.model.layers.0.mlp.experts"
+    layer.moe_config.ep_rank = 1
+    out = scores.prebuild(method(), layer, "silu")
+    assert out is (copies_op if served else None)
+    assert layer._lowtok_has_copies is served
+    scores.log_summary()
+    line = info.call_args.args[0] % info.call_args.args[1:]
+    entry = "(scores 1, ids 0)" if served else "(scores 0, ids 1)"
+    assert line.startswith(f"moe_lowtok: 1/1 MoE layers armed {entry}")
+
+
 @pytest.mark.parametrize("rows, lowtok", [(64, True), (65, False)])
 def test_in_op_row_cap_dispatches_copy_aware_lowtok_or_fused_moe_func(
     monkeypatch, rows, lowtok
 ):
-    monkeypatch.setattr(scores, "_ARMED_MAX_TOKENS", 64)
-    monkeypatch.setenv("TPU_MOE_ROUTER_TOPK", "sort")
     # The kwargs below expect bf16 routing weights, whatever the shell sets.
     monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", "0")
     monkeypatch.setattr(scores, "moe_lowtok", Mock(return_value="lowtok_copies"))
@@ -748,6 +966,7 @@ def test_in_op_row_cap_dispatches_copy_aware_lowtok_or_fused_moe_func(
         ranks=8,
         owned=64,
         has_copies=True,
+        **_statics(max_tokens=64),
     )
     assert out == ("lowtok_copies" if lowtok else "gmm_copies")
     if lowtok:

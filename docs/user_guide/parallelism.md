@@ -77,12 +77,20 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
 | `USE_MOE_SPARSE_CORE` | `1` | Offloads MoE token routing/gather-reduce collectives to TPU SparseCores. |
-| `USE_MOE_FUSED_EP_KERNEL` | `0` | Enables the fused Expert-Parallel Pallas kernel (`v1` or `v2` via `MOE_FUSED_EP_KERNEL_IMPL`). |
+| `USE_MOE_FUSED_EP_KERNEL` | `0` | Enables the fused Expert-Parallel Pallas kernel, v2 unless `MOE_FUSED_EP_KERNEL_IMPL` selects another. |
+| `MOE_FUSED_EP_KERNEL_IMPL` | unset | Selects the fused EP implementation and also enables fused EP: `v2`, `adaptive` (owns its admission, supports FP4, never falls back to the grouped matmul) or `v3` (FP8 MoE layers; other MoE methods that would build the W4A8 fused EP kernel refuse it at weight load). See [Environment Variables](../reference/env_vars.md). |
 | `TPU_MOE_HIERARCHICAL_EP` | `0` | Enables two-level (intra-chip / inter-chip) hierarchical EP token dispatch on dual-core TPU v7x topologies. |
 | `TPU_MOE_EP_HIER_RS` | `off` | `bf16` runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore kernels. Off by default until it has an end-to-end evaluation. Needs one tpu7x 2x2x1 host with `DP=8, TP=1 + EP`, no `MOE_FUSED_EP_SORTED_GATHER` and no MTP; anywhere else it warns and keeps the group's reduce-scatter. No effect on layers the fused EP kernel serves. See [Environment Variables](../reference/env_vars.md). |
 | `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement: a JSON table (local path or `gs://` URI) giving, per MoE layer, which experts each EP rank holds, as a permutation that evens out their load. Applied at weight load; works with every MoE kernel. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
+
+### Qwen3.5-397B-A17B on TPU7x
+
+The kernel settings below were measured for Qwen3.5-397B-A17B on TPU7x (the validation entries in `src/vllm_torchtpu/models/qwen3_5/validation/`), so they apply by rule there, with no switch: on an engine of a Qwen3.5 architecture whose text config has that checkpoint's shape (512 experts, hidden size 4096, 60 layers) on a TPU7x device. Every other model, Qwen3.5 checkpoint and device keeps the defaults, because these settings change the last bits of the forward pass.
+
+- **Numerics.** The quantize helpers use the reciprocal scale, and the FP8 MoE grouped matmul (`gmm_v2`) streams whole-expert weight slabs and uses its tuned FP8 MoE tiles.
+- **Few-token MoE kernel.** At expert-parallel size 8, an FP8 MoE layer within the kernel's envelope (silu, FP8 weights with per-channel scales, no bias, at most 128 local experts) runs the steps no fused EP kernel takes through the few-token kernel up to 448 rows per MoE call across the node; larger steps take the grouped-matmul path. A layer whose routing is a plain softmax top-k with renormalized weights hands the kernel its router scores and the kernel routes; any other layer routes as before and hands the kernel the routed ids. Under a `TPU_EXPERT_PLACEMENT` table with copy slots (at most 128 copied experts per layer), the kernel also sends each copied expert's rows to its less-loaded holder. Other expert-parallel sizes keep the grouped-matmul path. The kernel stays off, with one warning, where its 448 rows cannot meet fused EP v3's step gate (`MOE_FUSED_EP_KERNEL_IMPL=v3` at DP8 x TP1, or under tensor parallelism while the sequence-parallel row threshold is below the gate). Under adaptive fused MoE it is not armed. With MoE chunk pipelining or `TPU_MOE_FP8_ALL_GATHER` it serves only the routed ids inside the grouped path, because the router input stays rank-local.
 
 ---
 

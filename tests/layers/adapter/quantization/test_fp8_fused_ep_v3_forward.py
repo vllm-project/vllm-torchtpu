@@ -495,3 +495,59 @@ def test_the_v3_forward_takes_one_path_per_step(
     else:
         # The EP exchange brackets the per-rank path, with the layer's flag.
         assert v3.ep.calls == [("dispatch", rows, flag), ("combine", rows, flag)]
+
+
+@pytest.mark.parametrize("skip_padded", ["0", "1"])
+def test_the_v3_side_below_the_gate_makes_the_grouped_call_apply_monolithic_makes(
+    monkeypatch, skip_padded
+):
+    """Below fused EP v3's gate, on the rows vLLM's EP dispatch gathered, the
+    layer takes the routed grouped-matmul call apply_monolithic makes for a
+    layer without a fused path: the same operands, with padded rows zeroed on
+    the gathered rows (not as this rank's own), and no collective of its own.
+    It takes no input_ids."""
+    import inspect
+
+    seen, zeroed = [], []
+
+    def grouped(**kwargs):
+        seen.append(kwargs)
+        return kwargs["hidden_states"]
+
+    def zero(ids, weights, is_local_tensor=False):
+        zeroed.append(is_local_tensor)
+        return ids, weights
+
+    def route(layer, x, logits):
+        weights, ids = torch.topk(logits.float(), 2)
+        return weights.softmax(-1), ids.to(torch.int32)
+
+    _setenv(monkeypatch, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded)
+    monkeypatch.setattr(fp8, "fused_moe_gmm", grouped)
+    pipelined = Mock(side_effect=AssertionError("a collective of its own"))
+    monkeypatch.setattr(fp8, "pipelined_fused_moe_gmm", pipelined)
+    monkeypatch.setattr(fp8, "enable_pipelined_collective_and_compute", lambda: False)
+    monkeypatch.setattr(fp8.moe_routing, "route", route)
+    monkeypatch.setattr(token_padding, "zero_routing_weights_for_padding", zero)
+    monkeypatch.setattr(fused_moe_ep_v3, "retain_fused_ep_graph_inputs", _identity)
+    method = object.__new__(fp8.VllmFp8MoEMethodTPU)
+    method._tpu_activation_str = "silu"
+    method._use_adaptive_fused_moe = False
+    method._moe_lowtok_scores_op = None
+    method._gmm_primary_experts = 2
+    layer = _layer(False)
+    x, logits = torch.randn(6, 8), torch.randn(6, 4)
+    method.apply_monolithic_external_dispatch(layer, x, logits)
+    method.apply_monolithic(layer, x, logits)
+    below_gate, plain = seen
+    assert below_gate.keys() == plain.keys()
+    for name, value in plain.items():
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(below_gate[name], value), name
+        else:
+            assert below_gate[name] == value, name
+    assert plain["num_primary_experts"] == 2
+    assert zeroed == ([False, False] if skip_padded == "1" else [])
+    dispatch = fp8.VllmFp8MoEMethodTPU.apply_monolithic_external_dispatch
+    params = list(inspect.signature(dispatch).parameters)
+    assert params == ["self", "layer", "x", "router_logits"]

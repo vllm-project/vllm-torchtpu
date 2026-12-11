@@ -28,7 +28,6 @@ from vllm.model_executor.models.config import (
 )
 
 from vllm_torchtpu import additional_config_sections, envs, tpu_info
-from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.models.qwen3_5 import hooks, settings
 from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
 from vllm_torchtpu.models.vllm import register_models
@@ -65,40 +64,29 @@ def test_hook_extends_vllms_qwen3_5_hook():
     assert issubclass(TPUQwen35MoeConfig, Qwen3_5ForConditionalGenerationConfig)
 
 
-# Qwen3.5-397B-A17B's text config. One FP8 expert slot in one MoE layer takes
-# 3 x hidden x moe_intermediate = 3 x 4096 x 1024 B.
-HIDDEN, INTER, EXPERTS, LAYERS = 4096, 1024, 512, 60
-SLOT_LAYER_BYTES = 3 * HIDDEN * INTER
-# Without a placement table, or with one that only permutes experts, a rank
-# holds 512 / EP8 = 64 slots, 16 fewer than the 80 the budget was measured
-# with, in each of the 60 layers: 960 slot-layers, so a TP8 + DCP4 decode leg
-# gets 33.5e9 B + 960 x 3 x 4096 x 1024 B = 45,579,595,520 B. (The validation
-# entries' TP8 decode legs place 68 slots per rank with the copies table,
-# TP8_TABLE, and get 42,509,364,992 B: RECORDED_DECODE_KV_BYTES.)
-CREDIT_EP8 = (80 - 64) * LAYERS * SLOT_LAYER_BYTES
+# Qwen3.5-397B-A17B's text config: the shape the hook checks.
+HIDDEN, EXPERTS, LAYERS = 4096, 512, 60
 
 
 def _vllm_config(
     arch: str = QWEN35,
     *,
-    kv_role: str | None = "kv_consumer",
+    kv_role: str | None = None,
     kv_cache_memory_bytes: int | None = None,
     prefix_match_unit: int | None = None,
-    tp: int = 8,
+    tp: int = 1,
     dp: int = 1,
-    dcp: int = 4,
+    dcp: int = 1,
     pcp: int = 1,
     pp: int = 1,
-    ep: bool = True,
+    ep: bool = False,
     max_num_seqs: int = 8,
     additional: dict | None = None,
 ) -> SimpleNamespace:
-    """A Qwen3.5-397B-A17B engine config as the hook sees it; by default the
-    TP8 + DCP4 decode leg with expert parallelism the KV budget was measured
-    on."""
+    """A Qwen3.5-397B-A17B engine config as the hook sees it; by default one
+    engine without KV transfer or any parallelism."""
     text = SimpleNamespace(
         hidden_size=HIDDEN,
-        moe_intermediate_size=INTER,
         num_experts=EXPERTS,
         num_hidden_layers=LAYERS,
         mamba_ssm_dtype="float32",
@@ -145,7 +133,7 @@ def _tpu7x(monkeypatch):
 
 def _set_moe_env(monkeypatch, env: dict) -> None:
     """Sets the fused EP MoE variables as ``env`` has them (unset if absent),
-    so the hook reads its MoE kernel through envs.py's own readers.
+    so code under test reads them through envs.py's own readers.
 
     envs.py reads these names lazily, so monkeypatch.setattr on one of them in
     another test restores a plain module attribute holding the value it read,
@@ -160,158 +148,26 @@ def _set_moe_env(monkeypatch, env: dict) -> None:
             monkeypatch.delenv(name, raising=False)
 
 
-# The fused EP MoE environment of the entries' TP8 + DCP4 decode legs.
-FUSED_EP_V3_ENV = {"USE_MOE_FUSED_EP_KERNEL": "1", "MOE_FUSED_EP_KERNEL_IMPL": "v3"}
-
-
-@pytest.fixture(autouse=True)
-def _fused_ep_v3(monkeypatch):
-    """The calibrated budget applies only with the MoE kernel the decode legs
-    ran; tests of another kernel set their own environment."""
-    _set_moe_env(monkeypatch, FUSED_EP_V3_ENV)
-
-
 def _run_hook(cfg) -> SimpleNamespace:
     TPUQwen35MoeConfig.verify_and_update_config(cfg)
     return cfg
 
 
-def test_tp8_dcp4_decode_leg_gets_the_calibrated_budget():
-    cfg = _run_hook(_vllm_config())
-    assert cfg.cache_config.kv_cache_memory_bytes == 33_500_000_000 + CREDIT_EP8
-    assert cfg.cache_config.kv_cache_memory_bytes == 45_579_595_520
-
-
-# The decode batch caps of the validation entries' TP8 + DCP4 legs.
-@pytest.mark.parametrize("seqs", [1, 3, 8, 16])
-def test_tp8_dcp4_budget_at_the_entries_batch_caps(seqs):
-    cfg = _run_hook(_vllm_config(dcp=4, max_num_seqs=seqs))
-    assert cfg.cache_config.kv_cache_memory_bytes == 33_500_000_000 + CREDIT_EP8
-
-
-@pytest.mark.parametrize(
-    "layout",
-    [
-        # Pipeline parallelism: a stage holds only its own layers, and the slot
-        # credit, which counts every MoE layer on every rank, does not model it.
-        dict(kv_role=None, tp=1, pp=8, dcp=1, max_num_seqs=32),
-        dict(kv_role="kv_consumer", tp=1, pp=8, dcp=1, max_num_seqs=32),
-        dict(kv_role=None, tp=4, pp=2, dcp=1, max_num_seqs=32),
-        dict(tp=8, pp=2),
-        # Experts over 4 ranks: 128 slots per rank, more than the 80 the budget
-        # was measured with, so the credit is negative.
-        dict(tp=4, dcp=1),
-        dict(tp=2, dp=2, dcp=1),
-        # Experts over 16 ranks.
-        dict(tp=8, dp=2),
-        # Main's nightly TP1 x DP8 decode leg.
-        dict(tp=1, dp=8, dcp=1, max_num_seqs=32),
-        # The DP4 x TP2 decode leg without its pinned 39.5e9 B: the auto value
-        # (44.58e9 B) failed program allocation at that leg's shape.
-        dict(tp=2, dp=4, dcp=1, max_num_seqs=28),
-        # TP8 at a decode context parallel size no entry ran.
-        dict(dcp=1),
-        dict(dcp=2),
-        dict(dcp=8),
-        # No expert parallelism: the slot count does not apply.
-        dict(ep=False),
-        # PCP: vLLM folds it into the EP size.
-        dict(tp=8, pcp=2),
-    ],
-    ids=[
-        "pp8-tp1-mixed",
-        "pp8-tp1-decode",
-        "pp2-tp4-mixed",
-        "pp2-tp8-decode",
-        "ep4",
-        "dp2-tp2",
-        "ep16",
-        "dp8-tp1",
-        "dp4-tp2",
-        "tp8-dcp1",
-        "tp8-dcp2",
-        "tp8-dcp8",
-        "no-ep",
-        "pcp2-tp8",
-    ],
-)
-def test_unmeasured_layouts_keep_mains_behaviour(layout):
-    """The budget was measured on TP8 + DCP4 decode legs with expert
-    parallelism and no PP or PCP. Any other layout stays on
-    gpu_memory_utilization, where the slot credit could go negative or the
-    budget not fit."""
-    cfg = _run_hook(_vllm_config(**layout))
+def test_the_hook_sets_no_kv_cache_size(monkeypatch):
+    """The record tree's hook set a KV cache size on its TP8 + DCP4 decode
+    legs (expert parallelism, fused EP MoE v3, TPU7x); this one sets none, so
+    such a leg sizes its KV cache by --gpu-memory-utilization unless it passes
+    --kv-cache-memory-bytes, as the entries' decode legs do."""
+    _set_moe_env(
+        monkeypatch, {"USE_MOE_FUSED_EP_KERNEL": "1", "MOE_FUSED_EP_KERNEL_IMPL": "v3"}
+    )
+    cfg = _run_hook(_vllm_config(kv_role="kv_consumer", tp=8, dcp=4, ep=True))
     assert cfg.cache_config.kv_cache_memory_bytes is None
-
-
-@pytest.mark.parametrize("kv_role", ["kv_consumer", None, "kv_producer", "kv_both"])
-def test_explicit_kv_cache_memory_bytes_is_kept(kv_role):
-    cfg = _run_hook(_vllm_config(kv_role=kv_role, kv_cache_memory_bytes=39_500_000_000))
-    assert cfg.cache_config.kv_cache_memory_bytes == 39_500_000_000
-
-
-def test_kv_producer_stays_on_gpu_memory_utilization():
-    cfg = _run_hook(_vllm_config(kv_role="kv_producer", tp=1, dcp=1, max_num_seqs=32))
-    assert cfg.cache_config.kv_cache_memory_bytes is None
-
-
-@pytest.mark.parametrize("kv_role", [None, "kv_both"])
-def test_mixed_engine_keeps_mains_behaviour(kv_role):
-    """The budget was measured on decode legs only."""
-    cfg = _run_hook(_vllm_config(kv_role=kv_role))
-    assert cfg.cache_config.kv_cache_memory_bytes is None
-
-
-@pytest.mark.parametrize(
-    "env",
-    [
-        {},
-        {"USE_MOE_FUSED_EP_KERNEL": "0"},
-        {"USE_MOE_FUSED_EP_KERNEL": "1"},
-        {"MOE_FUSED_EP_KERNEL_IMPL": "v2"},
-        {"MOE_FUSED_EP_KERNEL_IMPL": "adaptive"},
-    ],
-    ids=["no-fused-ep", "fused-ep-off", "v2-by-switch", "v2", "adaptive"],
-)
-def test_the_budget_needs_the_fused_ep_v3_kernel(monkeypatch, env):
-    """The decode legs ran the budget with fused EP MoE v3; with v2, the
-    adaptive kernel or the grouped-matmul MoE (no fused EP) the same layout
-    stays on gpu_memory_utilization."""
-    _set_moe_env(monkeypatch, env)
-    assert _run_hook(_vllm_config()).cache_config.kv_cache_memory_bytes is None
-
-
-@pytest.mark.parametrize(
-    ("use", "impl", "kernel"),
-    [
-        (None, None, None),
-        ("0", None, None),
-        ("1", None, "v2"),
-        (None, "v2", "v2"),
-        (None, "adaptive", "adaptive"),
-        # The TP8 decode legs' environment, and v3 alone (it turns fused EP on).
-        ("1", "v3", "v3"),
-        (None, "v3", "v3"),
-    ],
-)
-def test_the_moe_kernel_is_the_fused_ep_selection(monkeypatch, use, impl, kernel):
-    env = {"USE_MOE_FUSED_EP_KERNEL": use, "MOE_FUSED_EP_KERNEL_IMPL": impl}
-    _set_moe_env(monkeypatch, {k: v for k, v in env.items() if v is not None})
-    assert hooks._moe_kernel() == kernel
-
-
-def test_a_text_config_without_moe_fields_fails_loudly():
-    """A calibrated checkpoint whose text config lacks the MoE fields fails at
-    engine start rather than getting a budget without the slot credit."""
-    cfg = _vllm_config()
-    del cfg.model_config.hf_text_config.moe_intermediate_size
-    with pytest.raises(AttributeError, match="moe_intermediate_size"):
-        _run_hook(cfg)
 
 
 # Main's nightly Qwen3.5-397B-A17B configs (models/qwen3_5/README.md): C1, a
 # TP1 x DP8 engine with expert parallelism, and C3's TP1 x PCP8 prefill and
-# TP1 x DP8 decode legs. None of them was measured with the defaults.
+# TP1 x DP8 decode legs. None of them was measured with the default.
 NIGHTLY_CONFIGS = {
     "c1-interleaved": dict(kv_role=None, tp=1, dp=8, dcp=1, ep=True, max_num_seqs=64),
     "c3-prefill": dict(
@@ -414,9 +270,9 @@ def test_our_model_resolves_through_the_hook(restore_config_map):
     from vllm.config import VllmConfig
 
     register_models()
-    cfg = _vllm_config()
+    cfg = _measured_prefill_leg()
     VllmConfig.try_verify_and_update_config(cfg)
-    assert cfg.cache_config.kv_cache_memory_bytes == 33_500_000_000 + CREDIT_EP8
+    assert cfg.cache_config.prefix_match_unit == 128
 
 
 # Names no change will register: real section names (tpu_scheduler, ...) stop
@@ -431,7 +287,7 @@ def test_unread_tpu_section_fails_at_engine_start(key):
 
 
 def test_known_and_foreign_sections_pass():
-    cfg = _vllm_config(
+    cfg = _measured_prefill_leg(
         additional={
             "qwen3_5": {},
             "tpu_online_fp8": {},
@@ -444,7 +300,7 @@ def test_known_and_foreign_sections_pass():
         }
     )
     _run_hook(cfg)
-    assert cfg.cache_config.kv_cache_memory_bytes == 33_500_000_000 + CREDIT_EP8
+    assert cfg.cache_config.prefix_match_unit == 128
 
 
 @pytest.mark.parametrize("arch", OTHER_ARCHS)
@@ -454,33 +310,6 @@ def test_other_models_are_not_checked(restore_config_map, arch):
     register_models()
     cfg = _vllm_config(arch, additional={"tpu_typo": {}})
     VllmConfig.try_verify_and_update_config(cfg)
-
-
-# The calibrated budget applies only where it was measured: Qwen3.5-397B-A17B's
-# checkpoint shape on TPU7x (test_tp8_dcp4_decode_leg_gets_the_calibrated_budget).
-# Anything else keeps main's gpu_memory_utilization.
-
-
-@pytest.mark.parametrize(
-    "field, value",
-    [("num_experts", 256), ("hidden_size", 2048), ("num_hidden_layers", 40)],
-)
-def test_other_checkpoint_of_the_architecture_keeps_mains_behaviour(field, value):
-    cfg = _vllm_config()
-    setattr(cfg.model_config.hf_text_config, field, value)
-    assert _run_hook(cfg).cache_config.kv_cache_memory_bytes is None
-
-
-@pytest.mark.parametrize("chip", ["v6e", "v5e", "v5p", "7", None])
-def test_smaller_or_unknown_device_keeps_mains_behaviour(monkeypatch, chip):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
-    assert _run_hook(_vllm_config()).cache_config.kv_cache_memory_bytes is None
-
-
-def test_explicit_budget_is_kept_on_any_device(monkeypatch):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "v6e")
-    cfg = _run_hook(_vllm_config(kv_cache_memory_bytes=12_000_000_000))
-    assert cfg.cache_config.kv_cache_memory_bytes == 12_000_000_000
 
 
 @pytest.mark.parametrize(
@@ -497,7 +326,7 @@ def test_explicit_budget_is_kept_on_any_device(monkeypatch):
 )
 def test_chip_family_reads_the_accelerator_type(accelerator_type, value, family):
     """tpu_info resolves the chip, and an unknown one stays unknown (no TPU7x
-    default), so it never gets the calibrated budget."""
+    default), so it never gets the calibrated default."""
     accelerator_type(value)
     assert _REAL_CHIP_FAMILY() == family
 
@@ -664,21 +493,6 @@ def placement_table(path: pathlib.Path) -> pathlib.Path:
     return DP8_TABLE if "dp4tp2" in path.stem else TP8_TABLE
 
 
-def _set_placement(monkeypatch, env: dict, path: pathlib.Path) -> None:
-    """Sets TPU_EXPERT_PLACEMENT as the leg ``env`` of point ``path`` has it,
-    the placeholder resolved to the point's table (unset if absent), and
-    forgets any table read so far. A plain attribute another test's
-    monkeypatch.setattr left on envs.py is dropped, as in _set_moe_env."""
-    if "TPU_EXPERT_PLACEMENT" in vars(envs):
-        monkeypatch.delattr(envs, "TPU_EXPERT_PLACEMENT")
-    if "TPU_EXPERT_PLACEMENT" in env:
-        assert env["TPU_EXPERT_PLACEMENT"] == "$EXPERT_PLACEMENT_TABLE"
-        monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(placement_table(path)))
-    else:
-        monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
-    expert_placement.clear_cache()
-
-
 def _flag(args: list[str], name: str, default: str | None) -> str | None:
     return args[args.index(name) + 1] if name in args else default
 
@@ -701,11 +515,34 @@ def _leg_config(leg: dict) -> SimpleNamespace:
     )
 
 
-# The KV budget each point's decode leg ran with, as the record runs logged
-# it: every TP8 + DCP4 leg the auto budget with the copies table, 33.5e9 B +
-# (12 x 60 - 4) x 3 x 4096 x 1024 B (68 slots per rank in the 60 layers, and
-# the drafter's 4 copy slots); p01's DP4 x TP2 leg its
-# --kv-cache-memory-bytes, which the hook keeps.
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_validation_points_keep_their_defaults(path):
+    """Every point's prefill leg gets the 128-token unit; every decode leg
+    keeps the default unit. The KV cache size stays what each leg passes: the
+    prefill legs none (their --gpu-memory-utilization), and each decode leg
+    the --kv-cache-memory-bytes its record run used (RECORDED_DECODE_KV_BYTES)."""
+    with path.open() as f:
+        legs = yaml.safe_load(f)["legs"]
+    prefill = _run_hook(_leg_config(legs["prefill"]))
+    decode = _run_hook(_leg_config(legs["decode"]))
+    assert prefill.kv_transfer_config.kv_role == "kv_producer"
+    assert prefill.cache_config.prefix_match_unit == 128
+    assert prefill.cache_config.kv_cache_memory_bytes is None
+    assert decode.kv_transfer_config.kv_role == "kv_consumer"
+    assert decode.cache_config.prefix_match_unit is None
+    explicit = _flag(legs["decode"]["serve_args"], "--kv-cache-memory-bytes", None)
+    assert decode.cache_config.kv_cache_memory_bytes == (
+        None if explicit is None else int(explicit)
+    )
+    point = path.name.split("-")[0]
+    assert decode.cache_config.kv_cache_memory_bytes == RECORDED_DECODE_KV_BYTES[point]
+
+
+# The KV cache size each point's decode leg ran with, as its record run logged
+# it: p01's DP4 x TP2 leg passed 39.5e9 B; every TP8 + DCP4 leg took
+# 42,509,364,992 B from the record tree's config hook (fused EP MoE v3 and the
+# 68-slot copies table: 33.5e9 B + (12 x 60 - 4) x 3 x 4096 x 1024 B), which
+# its serve_args now pass.
 RECORDED_DECODE_KV_BYTES = {
     "p01": 39_500_000_000,
     "p05": 42_509_364_992,
@@ -713,59 +550,3 @@ RECORDED_DECODE_KV_BYTES = {
     "p10": 42_509_364_992,
     "p12": 42_509_364_992,
 }
-
-
-@pytest.fixture
-def placement_cache():
-    yield
-    expert_placement.clear_cache()
-
-
-@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
-def test_validation_points_keep_their_defaults(path, monkeypatch, placement_cache):
-    """Every point's prefill leg gets the 128-token unit and stays on
-    gpu_memory_utilization; every decode leg keeps the default unit and, with
-    the MoE kernel and expert placement table its environment selects, gets
-    the KV budget its record run logged: the measured legs are unchanged."""
-    with path.open() as f:
-        legs = yaml.safe_load(f)["legs"]
-    configs = {}
-    for name in ("prefill", "decode"):
-        _set_moe_env(monkeypatch, legs[name]["env"])
-        _set_placement(monkeypatch, legs[name]["env"], path)
-        configs[name] = _run_hook(_leg_config(legs[name]))
-    prefill, decode = configs["prefill"], configs["decode"]
-    assert prefill.kv_transfer_config.kv_role == "kv_producer"
-    assert prefill.cache_config.prefix_match_unit == 128
-    assert prefill.cache_config.kv_cache_memory_bytes is None
-    assert decode.kv_transfer_config.kv_role == "kv_consumer"
-    assert decode.cache_config.prefix_match_unit is None
-    point = path.name.split("-")[0]
-    assert decode.cache_config.kv_cache_memory_bytes == RECORDED_DECODE_KV_BYTES[point]
-
-
-def test_the_budget_admits_exactly_the_entries_auto_budget_layouts(monkeypatch):
-    """The calibrated decode layouts (TP, DP, DCP) are exactly those of the
-    point entries' decode legs that run on the auto budget (no
-    --kv-cache-memory-bytes), and every such leg runs the calibrated MoE
-    kernel; the gates reuse those legs."""
-    layouts = set()
-    for path in POINTS:
-        with path.open() as f:
-            decode = yaml.safe_load(f)["legs"]["decode"]
-        args = decode["serve_args"]
-        if "--kv-cache-memory-bytes" in args:
-            continue
-        _set_moe_env(monkeypatch, decode["env"])
-        assert hooks._moe_kernel() == hooks._CALIBRATED_MOE_KERNEL, path.name
-        layouts.add(
-            tuple(
-                int(_flag(args, name, "1"))
-                for name in (
-                    "--tensor-parallel-size",
-                    "--data-parallel-size",
-                    "--decode-context-parallel-size",
-                )
-            )
-        )
-    assert layouts == hooks._CALIBRATED_DECODE_LAYOUTS

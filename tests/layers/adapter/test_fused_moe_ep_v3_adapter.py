@@ -33,6 +33,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.fused_moe.v3 import ffn_kernel
 from vllm_torchtpu.kernels.fused_moe.v3 import layer as kernel_layer
 from vllm_torchtpu.kernels.fused_moe.v3 import layout as kernel_layout
+from vllm_torchtpu.kernels.quantized_matmul import util
 from vllm_torchtpu.layers.adapter import (
     expert_placement,
     moe_routing,
@@ -41,6 +42,7 @@ from vllm_torchtpu.layers.adapter import (
 )
 from vllm_torchtpu.layers.adapter import fused_moe_ep_v3 as v3
 from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
+from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.models.qwen3_5 import hooks
 
 pytestmark = pytest.mark.cpu_test
@@ -154,6 +156,81 @@ def test_tensor_parallel_gate_is_checked_at_the_first_sliced_bucket(
     v3.check_kernel_threshold(ep=8, tp=8, lowtok_cap=448)
 
 
+def _gap_layer(ep=8, sequence_parallel=True, pcp=1):
+    return SimpleNamespace(
+        moe_config=SimpleNamespace(
+            ep_size=ep,
+            is_sequence_parallel=sequence_parallel,
+            moe_parallel_config=SimpleNamespace(pcp_size=pcp),
+        )
+    )
+
+
+@pytest.fixture
+def v3_requested(monkeypatch):
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_KERNEL_IMPL", "v3")
+    monkeypatch.setattr(sequence_parallel, "enabled", lambda: True)
+
+
+@pytest.mark.parametrize(
+    "layout,threshold",
+    [
+        ((8, 1), 0),
+        ((1, 8), 0),
+        ((1, 8), 263),
+        ((1, 8), 264),
+        ((4, 2), 63),
+        ((4, 2), 64),
+    ],
+)
+@pytest.mark.parametrize("cap", [448, 503, 504])
+def test_the_gap_check_refuses_exactly_what_the_load_check_refuses(
+    groups, monkeypatch, v3_requested, layout, threshold, cap
+):
+    """lowtok_cap_gap, which the few-token prebuild asks before arming, names
+    a rule exactly when check_kernel_threshold, at v3's weight load, would
+    raise for that cap: DP8 x TP1 needs 8 x 63 rows, TP8 a threshold of 8 x 33
+    and DP4 x TP2 one of 2 x 32."""
+    monkeypatch.setattr(sequence_parallel, "DEFAULT_MIN_ROWS", threshold)
+    groups(*layout)
+    tp = layout[1]
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: tp)
+    gap = v3.lowtok_cap_gap(_gap_layer(), cap)
+    try:
+        v3.check_kernel_threshold(ep=8, tp=tp, lowtok_cap=cap)
+    except ValueError as e:
+        assert gap is not None and f"({gap})" in str(e)
+    else:
+        assert gap is None
+
+
+@pytest.mark.parametrize(
+    "case", ["no_fused_ep", "impl_v2", "pcp", "tp_without_sequence_parallel"]
+)
+def test_no_gap_where_v3_would_not_take_the_layer(
+    groups, monkeypatch, v3_requested, case
+):
+    """At DP8 x TP1 a 448-row cap does not meet v3's gate, but where v3 would
+    not arm (the checks prebuild_fused_moe_ep makes before its threshold
+    check) there is nothing to meet."""
+    groups(8, 1)
+    tp = 1
+    layer = _gap_layer()
+    if case == "no_fused_ep":
+        monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+    elif case == "impl_v2":
+        monkeypatch.setattr(envs, "MOE_FUSED_EP_KERNEL_IMPL", "v2")
+    elif case == "pcp":
+        layer = _gap_layer(pcp=2)
+    else:
+        groups(1, 8)
+        tp = 8
+        layer = _gap_layer(sequence_parallel=False)
+    monkeypatch.setattr(v3, "_tensor_parallel_size", lambda: tp)
+    assert v3.lowtok_cap_gap(layer, 448) is None
+
+
 def _layer(slots, primaries=None, hidden=128, inter=256):
     layer = SimpleNamespace(
         w13_weight=torch.zeros(slots, hidden, 2 * inter, dtype=torch.float8_e4m3fn),
@@ -168,6 +245,7 @@ def _layer(slots, primaries=None, hidden=128, inter=256):
         num_expert_group=None,
         topk_group=None,
         routed_scaling_factor=1.0,
+        apply_router_weight_on_input=False,
         moe_config=SimpleNamespace(
             experts_per_token=2,
             is_sequence_parallel=False,
@@ -324,12 +402,20 @@ def test_the_batch_floor_counts_one_scheduler_batch_per_dp_rank(
         dict(scoring_func="sqrtsoftplus"),
         dict(e_score_correction_bias=torch.zeros(4 * EP)),
         dict(routed_scaling_factor=2.5),
+        dict(apply_router_weight_on_input=True),
     ],
-    ids=["sigmoid", "sqrtsoftplus", "correction_bias", "routed_scaling"],
+    ids=[
+        "sigmoid",
+        "sqrtsoftplus",
+        "correction_bias",
+        "routed_scaling",
+        "router_weight_on_input",
+    ],
 )
 def test_routing_the_v3_router_cannot_compute_is_refused(armed, routing):
     """The v2 bridge's admission takes these (the v2 kernel has operands for
-    them); the v3 router is a plain softmax with no bias or scale."""
+    them); the v3 router is a plain softmax with no bias or scale, and the
+    kernel weights each expert's output, not its input."""
     layer = _layer(slots=4)
     for name, value in routing.items():
         setattr(layer, name, value)
@@ -761,27 +847,29 @@ def qwen3_5_397b_v3_sp(armed, groups, monkeypatch):
     """A Qwen3.5-397B-A17B engine on TPU7x with expert parallelism, fused EP
     v3 and sequence-parallel MoE; returns a function that sets the (dp, tp)
     layout and gives one MoE layer stand-in on an 8-wide EP mesh."""
-    import vllm.config
-
     _setenv(monkeypatch, "MOE_FUSED_EP_KERNEL_IMPL", "v3")
     _setenv(monkeypatch, "TPU_MOE_SEQUENCE_PARALLEL", "1")
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
-    monkeypatch.setattr(moe_lowtok_scores, "_ARMED_MAX_TOKENS", 0)
+    monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
     monkeypatch.setattr(moe_lowtok_scores, "_LAYERS", [])
-    monkeypatch.setattr(moe_lowtok_scores, "set_lowtok_max_tokens", lambda cap: None)
     # The few-token kernel's own layer checks are not what this is about: the
     # cap is armed before them.
     monkeypatch.setattr(
         moe_lowtok_scores, "_unsupported_reason", lambda layer, act: "a stand-in"
     )
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architectures=["Qwen3_5MoeForConditionalGeneration"],
-            hf_text_config=SimpleNamespace(**hooks._CALIBRATED_SHAPE),
-        ),
-        parallel_config=SimpleNamespace(enable_expert_parallel=True),
+    # The Qwen3.5 rule sets the few-token kernel's caps before the weights
+    # load (with the kernel numerics, restored here after the test).
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
+    monkeypatch.setattr(fused_moe_gmm, "NONEP_PERMUTE", "sorts")
+    model_config = SimpleNamespace(
+        architectures=["Qwen3_5MoeForConditionalGeneration"],
+        hf_text_config=SimpleNamespace(**hooks._CALIBRATED_SHAPE),
+    )
+    assert hooks.apply_kernel_numerics(model_config)
 
     def engine(dp, tp):
         groups(dp, tp)

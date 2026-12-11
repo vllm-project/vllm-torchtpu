@@ -1097,20 +1097,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
-            from vllm.config import get_current_vllm_config_or_none
-
-            from vllm_torchtpu.layers.adapter import small_all_reduce_op
-
-            # Under the loader's config context; a no-op unless the
-            # tpu_collectives.small_all_reduce option is on. Without a config
-            # context (weights processed directly) there is nothing to build.
-            vllm_config = get_current_vllm_config_or_none()
-            if vllm_config is not None:
-                small_all_reduce_op.prebuild(vllm_config)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
-        self._moe_lowtok_scores_op = moe_lowtok_scores.prebuild(
-            self, layer, activation_str
-        )
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,
@@ -1119,6 +1106,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 activation=activation_str,
             )
             return
+        self._moe_lowtok_scores_op = moe_lowtok_scores.prebuild(
+            self, layer, activation_str
+        )
         self._prebuild_grouped_path(layer, activation_str)
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
         # TPU device ids with an all_gather_object, and Dynamo cannot trace a
@@ -1197,16 +1187,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
 
     def served_before_fused_decode(self, layer: RoutedExperts) -> MoePath | None:
-        """The path `apply_monolithic` serves this layer by before it reaches
-        the fused MoE decode kernel's check, or None.
-
-        In `apply_monolithic`'s order: adaptive fused MoE, fused EP v2, the TP
-        decode MoE kernel, fused EP v3, the few-token scores entry, and the
-        grouped path that issues its own collectives. `fused_moe_decode`
-        arms only a layer this returns None for: arming makes the runner skip
-        the shared expert and the all-reduce, which the other paths' outputs
-        still need.
-        """
+        """The path `apply_monolithic` serves this layer by before the fused
+        MoE decode kernel's check, or None. `fused_moe_decode` arms only a
+        layer this returns None for: arming drops the runner's shared expert
+        and all-reduce, which the other paths' outputs still need."""
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
         from vllm_torchtpu.layers.adapter.fused_moe_ep_v3 import (
             fused_moe_ep_supported as fused_moe_ep_v3_supported,
@@ -1304,63 +1288,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 router_logits,
                 use_fused_kernel=_fused_kernel_takes(x.shape[0], step_min_tokens()),
             )
-        if self._moe_lowtok_scores_op is not None:
-            return moe_lowtok_scores.apply(
-                self._moe_lowtok_scores_op, layer, x, router_logits
-            )
-        # Step 1: Routing
-        # Quantization-independent routing decision (simulation override ->
-        # custom_routing_function -> select_experts); shared across all TPU MoE
-        # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
-
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third
         # reason, the fused EP kernel, returned above.)
         owns_collectives = (
             enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
         )
-
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-            topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
-                topk_ids,
-                topk_weights,
-                is_local_tensor=owns_collectives,
-            )
-
-        # Step 2: EP global->local remap happens inside fused_moe_gmm via an
-        # elementwise subtract from `experts_start` (scalar).
-        kwargs = {
-            "hidden_states": x,
-            "w1": layer.w13_weight,
-            "w2": layer.w2_weight,
-            "w1_scale": layer.w13_weight_scale_inv,
-            "w2_scale": layer.w2_weight_scale_inv,
-            "w1_bias": getattr(layer, "w13_bias", None),
-            "w2_bias": getattr(layer, "w2_bias", None),
-            "topk_weights": topk_weights,
-            "topk_ids": topk_ids,
-            "experts_start": layer._experts_start,
-            "topk": layer.moe_config.experts_per_token,
-            "activation": activation_str,
-            "num_primary_experts": self._gmm_primary_experts,
-        }
-        if owns_collectives:
-            return pipelined_fused_moe_gmm(**kwargs)
-
-        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
-            fused_moe_decode,
-            fused_moe_decode_supported,
+        return _apply_routed(
+            self, layer, x, router_logits, owns_collectives=owns_collectives
         )
-
-        if fused_moe_decode_supported(self):
-            # Armed layer: the runner no longer runs the shared expert or the
-            # all-reduce, so this returns the reduced shared + routed sum.
-            # Arming refuses a layer an earlier branch serves
-            # (served_before_fused_decode).
-            return fused_moe_decode(self, layer, x, topk_weights, topk_ids)
-
-        return fused_moe_gmm(**kwargs)
 
     def _apply_owning_dispatch_v3(
         self,
@@ -1429,46 +1365,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         layer: RoutedExperts,
         x: torch.Tensor,
         router_logits: torch.Tensor,
-        input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        del input_ids
-        layer = cast("TpuRoutedExperts", layer)
+        """`_apply_routed` on rows vLLM's EP dispatch gathered, so the grouped
+        path issues no collective; a layer with copy tables always has the
+        scores op, so this path keeps no tables as graph inputs."""
         from vllm_torchtpu.layers.adapter.fused_moe_ep_v3 import (
             retain_fused_ep_graph_inputs,
         )
 
-        if self._moe_lowtok_scores_op is not None:
-            out = moe_lowtok_scores.apply(
-                self._moe_lowtok_scores_op, layer, x, router_logits
-            )
-            return retain_fused_ep_graph_inputs(out)
-        # A layer with copy tables always has the scores op, which returned
-        # above, so this path never needs to keep them as graph inputs.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-            topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
-                topk_ids, topk_weights
-            )
-        activation_str = self._tpu_activation_str
-        assert activation_str is not None, (
-            "[moe] process_weights_after_loading did not run for this layer"
-        )
-        kwargs = {
-            "hidden_states": x,
-            "w1": layer.w13_weight,
-            "w2": layer.w2_weight,
-            "w1_scale": layer.w13_weight_scale_inv,
-            "w2_scale": layer.w2_weight_scale_inv,
-            "w1_bias": getattr(layer, "w13_bias", None),
-            "w2_bias": getattr(layer, "w2_bias", None),
-            "topk_weights": topk_weights,
-            "topk_ids": topk_ids,
-            "experts_start": layer._experts_start,
-            "num_primary_experts": self._gmm_primary_experts,
-            "topk": layer.moe_config.experts_per_token,
-            "activation": activation_str,
-        }
-        out = fused_moe_gmm(**kwargs)
+        out = _apply_routed(self, layer, x, router_logits, owns_collectives=False)
         return retain_fused_ep_graph_inputs(out)
 
 
@@ -1985,6 +1890,76 @@ def resolve_online_fp8(
     return method
 
 
+def _apply_routed(
+    method: VllmFp8MoEMethodTPU,
+    layer: RoutedExperts,
+    x: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    owns_collectives: bool,
+) -> torch.Tensor:
+    """The few-token scores entry, or routing and the grouped-matmul MoE:
+    what serves `method`'s layer after the fused paths, from
+    `apply_monolithic` and from fused EP v3's steps below its gate.
+    `owns_collectives`: the rows are this rank's own and the grouped path
+    gathers them."""
+    layer = cast("TpuRoutedExperts", layer)
+    if method._moe_lowtok_scores_op is not None:
+        return moe_lowtok_scores.apply(
+            method._moe_lowtok_scores_op, layer, x, router_logits
+        )
+    # Step 1: Routing
+    # Quantization-independent routing decision (simulation override ->
+    # custom_routing_function -> select_experts); shared across all TPU MoE
+    # methods so the routing-simulation hook lives in exactly one place.
+    topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+
+    if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
+            topk_ids,
+            topk_weights,
+            is_local_tensor=owns_collectives,
+        )
+    activation_str = method._tpu_activation_str
+    assert activation_str is not None, (
+        "[moe] process_weights_after_loading did not run for this layer"
+    )
+
+    # Step 2: EP global->local remap happens inside fused_moe_gmm via an
+    # elementwise subtract from `experts_start` (scalar).
+    kwargs = {
+        "hidden_states": x,
+        "w1": layer.w13_weight,
+        "w2": layer.w2_weight,
+        "w1_scale": layer.w13_weight_scale_inv,
+        "w2_scale": layer.w2_weight_scale_inv,
+        "w1_bias": getattr(layer, "w13_bias", None),
+        "w2_bias": getattr(layer, "w2_bias", None),
+        "topk_weights": topk_weights,
+        "topk_ids": topk_ids,
+        "experts_start": layer._experts_start,
+        "topk": layer.moe_config.experts_per_token,
+        "activation": activation_str,
+        "num_primary_experts": method._gmm_primary_experts,
+    }
+    if owns_collectives:
+        return pipelined_fused_moe_gmm(**kwargs)
+
+    from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+        fused_moe_decode,
+        fused_moe_decode_supported,
+    )
+
+    if fused_moe_decode_supported(method):
+        # Armed layer: the runner no longer runs the shared expert or the
+        # all-reduce, so this returns the reduced shared + routed sum.
+        # Arming refuses a layer an earlier branch serves
+        # (served_before_fused_decode).
+        return fused_moe_decode(method, layer, x, topk_weights, topk_ids)
+
+    return fused_moe_gmm(**kwargs)
+
+
 def _retain_copy_tables(layer: TpuRoutedExperts, tensor: torch.Tensor) -> torch.Tensor:
     """`tensor` plus a zero read from the layer's few-token copy tables, when
     it has them.
@@ -2006,16 +1981,11 @@ def _retain_copy_tables(layer: TpuRoutedExperts, tensor: torch.Tensor) -> torch.
 
 
 def _fused_kernel_takes(rows: int, gate: int) -> bool:
-    """Whether this step's MoE runs through the fused EP kernel.
-
-    Under tensor parallelism only a sequence-parallel step qualifies, and when
-    the SP threshold already puts every SP step's rows per rank at or above
-    the gate, that settles it without reading ``rows``. Comparing the traced
-    row count against the gate would put a lower bound on the token symbol;
-    a trace whose only bucket sits on that bound (the small all-reduce fork
-    bounds the same symbol from above at 128 rows) then specializes the
-    symbol, which vLLM's dynamic-shape trace rejects.
-    """
+    """Whether this step's MoE runs through the fused EP kernel. Under TP
+    only a sequence-parallel step qualifies; when the threshold gives every
+    such step the gate's rows per rank, ``rows`` is not read, since a traced
+    comparison would bound the token symbol from below and, with the small
+    all-reduce's bound from above, could specialize it."""
     from vllm_torchtpu.layers.adapter.fused_moe_ep_v3 import (
         sequence_parallel_rows_per_rank,
         tensor_parallel_size,

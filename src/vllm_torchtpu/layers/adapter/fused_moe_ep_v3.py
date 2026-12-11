@@ -81,7 +81,6 @@ from vllm_torchtpu.layers.adapter.fused_moe_ep import (
     _pcp_size,
     _squeeze_channel_scale,
     _squeeze_channel_scale_checked,
-    _unsupported_routing_reason,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -448,35 +447,19 @@ def sequence_parallel_rows_per_rank(tp: int) -> int:
     return _sp.min_rows() // tp
 
 
-def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
-    """Refuse thresholds that leave a gap between the few-token kernel and the
-    fused EP kernel. Without tensor parallelism the two meet at one row
-    count, so no step falls to the grouped-matmul path between them. Under
-    tensor parallelism the fused kernel takes only the sequence-parallel
-    steps, and a step between the few-token cap and the sequence-parallel
-    threshold takes the routed grouped-matmul path (the rule logged below
-    names that range); what must meet is the first sequence-parallel step's
-    share per rank and the fused kernel's gate. Row counts are per MoE call
-    across the node: the few-token cap is in those units already (a step's
-    rows replicated under tensor parallelism, an engine's rows gathered from
-    every engine under data parallelism). ``lowtok_cap`` is the few-token
-    kernel's row cap, 0 when that kernel is not armed; then the
-    grouped-matmul path is the kernel below the fused one by choice."""
-    if lowtok_cap <= 0:
-        return
-    cap = int(lowtok_cap)
+def _kernel_threshold_rule(ep: int, tp: int, cap: int) -> tuple[bool, str]:
+    """Whether the few-token kernel at ``cap`` rows meets this kernel's step
+    gate, and the rule that names both ranges. Row counts are per MoE call
+    across the node, the few-token cap's units."""
     gate = _step_min_tokens()
     if tp > 1:
         from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
+        # Under tensor parallelism this kernel takes only the sequence-parallel
+        # steps (at least `start` rows, split over `tp` ranks); a smaller step
+        # stays replicated and takes the few-token kernel up to `cap` rows and
+        # the routed grouped-matmul path above it.
         start = _sp.min_rows()
-        # Under tensor parallelism the fused kernel takes only the
-        # sequence-parallel steps. A step below `start` rows keeps its rows
-        # replicated and is served by the few-token kernel up to `cap` rows and
-        # by the routed grouped-matmul path between `cap` and `start`. A sliced
-        # step has at least `start` rows, split over `tp` ranks; the kernels
-        # meet when that share reaches the fused kernel's per-rank gate. With
-        # `start` at 0 every step is sliced and no few-token cap meets the gate.
         meets = gate <= sequence_parallel_rows_per_rank(tp)
         if cap * 2 >= start:
             rule = (
@@ -489,14 +472,24 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
                 f"in ({cap}, {start}), and sequence parallelism + fused EP "
                 f"from {start} rows ({gate} per rank)"
             )
-    else:
-        # an engine's rows below the gate are gathered from all ep engines
-        meets = cap >= ep * max(gate - 1, 0)
-        rule = (
-            f"the few-token kernel up to {cap} rows across the node, the "
-            f"fused EP kernel from {gate} rows per engine "
-            f"({ep * gate} across the node)"
-        )
+        return meets, rule
+    # An engine's rows below the gate are gathered from all ep engines.
+    meets = cap >= ep * max(gate - 1, 0)
+    rule = (
+        f"the few-token kernel up to {cap} rows across the node, the "
+        f"fused EP kernel from {gate} rows per engine "
+        f"({ep * gate} across the node)"
+    )
+    return meets, rule
+
+
+def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
+    """Refuse a few-token cap that leaves steps between the few-token kernel
+    and this one. ``lowtok_cap`` is 0 when the few-token kernel is not armed;
+    then the grouped-matmul path is the kernel below this one by choice."""
+    if lowtok_cap <= 0:
+        return
+    meets, rule = _kernel_threshold_rule(ep, tp, int(lowtok_cap))
     if not meets:
         raise ValueError(
             "The MoE kernel thresholds leave steps between the two kernels ("
@@ -507,26 +500,22 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
     logger.info_once("MoE kernels: %s.", rule)
 
 
-def sequence_parallel_threshold_unset(layer) -> bool:
-    """Whether this kernel would take ``layer``'s sequence-parallel steps under
-    tensor parallelism while the layout's sequence-parallel row threshold
-    (``sequence_parallel.min_rows``) is still 0.
-
-    The first sequence-parallel bucket is then one row, below every layout's
-    step gate, so the few-token kernel cannot meet this one there
-    (``check_kernel_threshold``) and must stay off; the threshold is 0 until
-    the model follows each step's form. The checks are the ones
-    ``prebuild_fused_moe_ep`` makes before it calls ``check_kernel_threshold``.
-    """
+def lowtok_cap_gap(layer, cap: int) -> str | None:
+    """The rule ``check_kernel_threshold`` would refuse for the few-token kernel
+    at ``cap`` rows and this kernel on ``layer``, or None: when they meet, or
+    when this kernel would not take the layer's steps (the checks
+    ``prebuild_fused_moe_ep`` makes before it calls the check)."""
     if not (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"):
-        return False
-    if _pcp_size(layer) > 1 or _tensor_parallel_size() <= 1:
-        return False
+        return None
+    if _pcp_size(layer) > 1:
+        return None
+    tp = _tensor_parallel_size()
     from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
-    return (
-        _sp.enabled() and layer.moe_config.is_sequence_parallel and _sp.min_rows() == 0
-    )
+    if tp > 1 and not (_sp.enabled() and layer.moe_config.is_sequence_parallel):
+        return None
+    meets, rule = _kernel_threshold_rule(int(layer.moe_config.ep_size), tp, cap)
+    return None if meets else rule
 
 
 def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) -> None:
@@ -658,9 +647,11 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
 
+    from vllm_torchtpu.layers.adapter import moe_routing
+
     reason = (
         _unsupported_layer_reason(layer, local_experts, ep)
-        or _unsupported_v3_routing_reason(layer, renormalize)
+        or moe_routing.plain_softmax_topk_unsupported(layer, renormalize=renormalize)
         or _unsupported_reason(
             w1, w2, w1_scale, w2_scale, local_experts, hidden, inter, activation
         )
@@ -752,50 +743,6 @@ def _unsupported_layer_reason(layer, local_experts: int, ep: int) -> str | None:
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "the bridge passes no expert biases"
-    return None
-
-
-def _unsupported_v3_routing_reason(layer, renormalize: bool) -> str | None:
-    """Why the v3 kernel's router cannot reproduce this layer's routing, or
-    None.
-
-    The shared check (`fused_moe_ep._unsupported_routing_reason`) refuses a
-    custom routing function, grouped top-k and hash routing. It admits the
-    sigmoid and sqrtsoftplus scores, an expert-score correction bias, a
-    routed scaling factor and uniform_random routing simulation, because
-    the v2 kernel takes them as operands. The v3 select kernel scores with
-    a plain softmax and takes no bias, no scale and no simulated routing,
-    and this bridge passes none, so a layer that uses any of them is refused
-    here rather than routed to different experts with different weights.
-    The kernel also refuses the raw top-k weights (`renormalize=False`) until
-    a TPU case covers them, so such a layer is refused here too and keeps the
-    grouped-matmul path instead of failing in its first traced forward.
-    """
-    from vllm_torchtpu.layers.adapter import moe_routing
-
-    reason = _unsupported_routing_reason(layer)
-    if reason is not None:
-        return reason
-    if not renormalize:
-        return (
-            "renormalize=False; the v3 kernel takes renormalized top-k weights "
-            "only (check_tested_routing)"
-        )
-    if layer.scoring_func != "softmax":
-        return (
-            f"scoring_func {layer.scoring_func!r}; the v3 router scores with "
-            "a plain softmax"
-        )
-    if layer.e_score_correction_bias is not None:
-        return "an e_score_correction_bias; the v3 router takes no expert bias"
-    scale = float(layer.routed_scaling_factor)
-    if scale != 1.0:
-        return f"routed_scaling_factor {scale}; the v3 kernel does not scale its output"
-    if moe_routing._SIMULATION_STRATEGY is not None:
-        return (
-            "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set and the v3 kernel "
-            "routes by itself, so the simulation would not be in effect"
-        )
     return None
 
 
