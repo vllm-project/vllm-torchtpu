@@ -2475,3 +2475,18 @@ class TestModelDirectoryCacheKey:
         (tree / "vllm_torchtpu/models/foo/layout/blocks.py").write_text("# y\n")
         edited = self._key()
         assert len({unregistered, registered, edited}) == 3
+
+
+@pytest.mark.parametrize(
+    "limit, size, expected",
+    [
+        ("0", 16, {}),
+        ("64", None, {}),
+        ("64", 16, {"xla_tpu_enable_deduplicated_calls": "DISABLED"}),
+        ("64", 64, {"xla_tpu_enable_deduplicated_calls": "DISABLED"}),
+        ("64", 8192, {}),
+    ],
+)
+def test_code_layout_overrides(monkeypatch, limit, size, expected):
+    monkeypatch.setenv("TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", limit)
+    assert tpu_compiler_module.code_layout_overrides(size) == expected

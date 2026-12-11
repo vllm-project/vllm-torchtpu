@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
+    TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
@@ -1042,6 +1043,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before the next group is even traced, so the groups run one after
     # another and most ranks wait. Needs TPU_PARALLEL_PRECOMPILE.
     "TPU_PRECOMPILE_TRACE_FIRST": env_bool("TPU_PRECOMPILE_TRACE_FIRST", default=False),
+    # Compile every program whose token bucket is at most this many tokens
+    # without XLA's shared code functions (HLO functions), so its layers' code
+    # runs in program order instead of reloading a shared function's code
+    # overlay at every layer. Larger buckets keep the compiler's choice: their
+    # code would not fit in HBM beside the KV cache. 0 leaves every program to
+    # the compiler.
+    "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 0
+    ),
     # Temporary opt-in workaround: reloads each newly compiled PJRT executable
     # from its serialized artifact to free compile-only host DRAM, until
     # torch_tpu / libtpu release that metadata natively. Mechanism:
