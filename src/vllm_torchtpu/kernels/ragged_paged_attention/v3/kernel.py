@@ -2110,7 +2110,13 @@ def ragged_paged_attention(
             and not skip_kv_mask
             and sliding_window is None
         ):
-            for n in (DECODE_SEQS_PER_STEP, 1):
+            # Two sequences per step take a larger kernel. In a program that
+            # shares one code function across layers, its code overlay is
+            # reloaded at every layer's call, which costs more than the pair
+            # saves on an 88-layer model; so pair only in programs compiled
+            # without shared code functions (TPU_NO_CODE_FUNCTIONS_MAX_TOKENS).
+            pair = max_num_tokens <= envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+            for n in (DECODE_SEQS_PER_STEP, 1) if pair else (1,):
                 if DECODE_KV_SLOTS * n * bkv_slot_bytes <= vmem_limit_bytes // 2:
                     num_bkv_slots, seqs_per_step, bq_rows = DECODE_KV_SLOTS * n, n, n
                     break

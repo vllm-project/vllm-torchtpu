@@ -32,9 +32,15 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as K
 )
 # A compute chunk smaller than the block keeps the double buffer.
 @pytest.mark.parametrize("bkv_csz_div", [1, 2])
-def test_decode_kv_ring_matches_reference(num_seqs, bkv_csz_div):
+# Two sequences per step only in programs without shared code functions.
+@pytest.mark.parametrize("no_code_functions_max_tokens", ["0", "64"])
+def test_decode_kv_ring_matches_reference(
+    num_seqs, bkv_csz_div, no_code_functions_max_tokens, monkeypatch
+):
     if jax.default_backend() != "tpu":
         pytest.skip("Requires TPU backend.")
+    monkeypatch.setenv("TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", no_code_functions_max_tokens)
+    jax.clear_caches()  # the ring is chosen at trace time
     rng = np.random.default_rng(num_seqs)
     dtype = jnp.bfloat16
     num_q_heads, num_kv_heads, head_dim = 12, 1, 128
