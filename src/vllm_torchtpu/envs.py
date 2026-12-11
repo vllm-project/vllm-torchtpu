@@ -256,6 +256,9 @@ if TYPE_CHECKING:
     TPU_HOST_DFLASH_CACHES: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
+    TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
+    TPU_HOST_SPLIT_DIRECT_CALL: bool = False
+    TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
@@ -2128,6 +2131,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_KEEP_INPUT_MUTATIONS": env_nonnegative_int(
         "TPU_HOST_KEEP_INPUT_MUTATIONS", 0
     ),
+    # Write AOTAutograd's mutated inputs (kv / index caches) back with one
+    # torch._foreach_copy_ (1) or a copy_ loop (2) instead of torch's per-input
+    # epilogue, after each graph's first call (runner/aot_fast_path.py). Same
+    # copies on the same tensors. 0 = off.
+    "TPU_HOST_AOT_LEAN_EPILOGUE": env_nonnegative_int("TPU_HOST_AOT_LEAN_EPILOGUE", 0),
+    # Call a one-partition torch_tpu split executable without its FX forward
+    # (runner/aot_fast_path.py).
+    "TPU_HOST_SPLIT_DIRECT_CALL": env_bool("TPU_HOST_SPLIT_DIRECT_CALL", default=False),
+    # Dynamo installs module parameters and buffers as graph attributes, lifted
+    # once by AOTAutograd, instead of re-reading them as graph inputs on every
+    # call (runner/aot_fast_path.py). Reorders graph inputs; changes the
+    # compile cache key.
+    "TPU_HOST_PARAMS_AS_GRAPH_ATTRS": env_bool("TPU_HOST_PARAMS_AS_GRAPH_ATTRS", default=False),
     # Pin each worker's host threads near its chip after warmup: "numa" (the
     # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
     # physical core of that node). See worker/cpu_pinning.py.
