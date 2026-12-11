@@ -927,6 +927,25 @@ def _ka_parts(*, n, t, h, gate_w, w1, tw, ts, nq, qkvn_eps, topk, routed_scale, 
 
 
 # ------------------------------------------------------------------------------------------------ the forward
+class _Lazy:
+    """A module reference resolved on first attribute access."""
+
+    def __init__(self, get):
+        self.__dict__["_get"] = get
+
+    def _obj(self):
+        if "_o" not in self.__dict__:
+            self.__dict__["_o"] = self.__dict__["_get"]()
+        return self.__dict__["_o"]
+
+    def __getattr__(self, name):
+        return getattr(self._obj(), name)
+
+
+def _unlazy(x):
+    return x._obj() if isinstance(x, _Lazy) else x
+
+
 def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dict]:
     """(per-layer, stacked) torch operands of a site, by mkb name."""
     from vllm_torchtpu.layers.adapter import mkb_layout
@@ -934,24 +953,26 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
 
     _, _, per_names, stk_names = _layer_names(plan, s)
     ly_, attn = s.layer, s.layer.self_attn
-    moe = ly_.block_sparse_moe
-    shared = moe.shared_experts
-    norm = ly_.post_attention_layernorm
-    nn2 = s.nxt.input_layernorm
-    nlin = s.nxt.self_attn.qkv_proj
+    # attn sites read none of the MoE / next-layer operands, and a dense decoder layer has no block_sparse_moe:
+    # resolve those modules only when a name asks for them
+    moe = _Lazy(lambda: ly_.block_sparse_moe)
+    shared = _Lazy(lambda: ly_.block_sparse_moe.shared_experts)
+    norm = _Lazy(lambda: ly_.post_attention_layernorm)
+    nn2 = _Lazy(lambda: s.nxt.input_layernorm)
+    nlin = _Lazy(lambda: s.nxt.self_attn.qkv_proj)
     src = dict(
         qk_tab=lambda: norm_hoist._stacked(attn, norm_hoist.QK_TABLE), kv=lambda: attn.kv_cache.kv_cache,
         idx=lambda: attn.index_cache.kv_cache, sc=lambda: attn.scale_cache.kv_cache,
         o_w=lambda: attn.o_proj.weight, o_s=lambda: attn.o_proj.weight_scale,
-        norm_w=lambda: norm_hoist._stacked(norm, norm_hoist._WEIGHT) if getattr(norm, norm_hoist._WEIGHT, None)
+        norm_w=lambda: norm_hoist._stacked(_unlazy(norm), norm_hoist._WEIGHT) if getattr(norm, norm_hoist._WEIGHT, None)
         is not None else norm.weight,
         bias=lambda: moe.e_score_correction_bias,
         s1=lambda: shared.gate_up_proj.weight_scale, s2=lambda: shared.down_proj.weight_scale,
         w1=lambda: shared.gate_up_proj.weight, w2=lambda: shared.down_proj.weight,
-        nw2=lambda: norm_hoist._stacked(nn2, norm_hoist._WEIGHT) if getattr(nn2, norm_hoist._WEIGHT, None)
+        nw2=lambda: norm_hoist._stacked(_unlazy(nn2), norm_hoist._WEIGHT) if getattr(nn2, norm_hoist._WEIGHT, None)
         is not None else nn2.weight,
-        wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(moe))
-    if not _restacked():  # RESTACK=0: the layer's own stacked-group tensors, per layer
+        wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(_unlazy(moe)))
+    if not _restacked() and s.kind != "attn":  # RESTACK=0: the layer's own stacked-group tensors, per layer
         from vllm_torchtpu.layers.adapter import moe_redundant, moe_tp_dense
 
         routed = moe.experts.routed_experts
