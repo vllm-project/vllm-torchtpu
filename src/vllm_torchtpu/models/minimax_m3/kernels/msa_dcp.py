@@ -393,6 +393,62 @@ _DENSE_SUBLANES, _DENSE_LANES = 8, 128
 _DENSE_ROWS = _DENSE_SUBLANES * _DENSE_LANES
 
 
+def candidate_key_bits(score_bits: int | None, num_ids: int) -> int:
+    """Low bits of a score's f32 pattern that `candidate_keys` replaces with
+    an id below `num_ids`, or 0 where that is not exact.
+
+    Scores that carry at most `score_bits` significant bits up to a positive
+    factor shared by every score compared with them (bf16 maxima scaled per
+    query row, `msa_indexer.ClassScores.score_bits`) stay ``2**-score_bits``
+    apart relatively when distinct: ``2**(23 - score_bits)`` f32 units, so
+    dropping fewer than ``23 - score_bits`` low bits keeps them distinct and
+    in order. Truncating more than one f32 rounding below that gap would
+    merge them; the margin is one bit."""
+    bits = max(1, (num_ids - 1).bit_length())
+    if score_bits is None or bits > 22 - score_bits:
+        return 0
+    return bits
+
+
+# `candidate_keys`' stand-in for a -inf score (a finite key: a -inf pattern
+# with id bits would be a NaN), below every real score.
+_NO_SCORE_KEY = -1e38
+
+
+def candidate_keys(scores: jax.Array, ids, key_bits: int) -> jax.Array:
+    """f32 keys ordered as (score descending, id ascending), so a pick
+    compares with one native f32 max / min (int32 ones take a compare and a
+    select). Exact where `candidate_key_bits` says so, for finite scores
+    above `_NO_SCORE_KEY` (map a -inf to it first).
+
+    The key is the score's f32 pattern with its low `key_bits` truncated
+    toward zero and the id in them, ``2**key_bits - 1 - id`` for a positive
+    score and ``id`` for a negative one (a lower id is the larger key in
+    either sign), its exponent one higher: a zero score's key is then a
+    normal number, not a subnormal a flush to zero would merge; -0 is taken
+    as +0, which it ties with."""
+    low = (1 << key_bits) - 1
+    # -0 as +0 (XLA folds an `x + 0.0`).
+    u = jnp.where(scores == 0, 0, jax.lax.bitcast_convert_type(scores, jnp.int32))
+    lo = ids ^ (low & ~(u >> 31))
+    return jax.lax.bitcast_convert_type(((u & ~low) + (1 << 23)) | lo, jnp.float32)
+
+
+def candidate_key_scores(keys: jax.Array, key_bits: int) -> tuple[jax.Array, ...]:
+    """`candidate_keys`' (scores with their low `key_bits` truncated, ids);
+    `_NO_SCORE_KEY`'s score is -inf and its id -1."""
+    low = (1 << key_bits) - 1
+    k = jax.lax.bitcast_convert_type(keys, jnp.int32)
+    none = jax.lax.bitcast_convert_type(
+        candidate_keys(jnp.float32(_NO_SCORE_KEY), 0, key_bits), jnp.int32
+    )
+    code = k & ~low
+    ids = (k & low) ^ (low & ~(k >> 31))
+    scores = jax.lax.bitcast_convert_type(code - (1 << 23), jnp.float32)
+    none = code == (none & ~low)
+    return jnp.where(none, _NEG_INF, scores), jnp.where(none, -1, ids)
+
+
 def _candidates_kernel_dense(
     rank_ref,
     widths_ref,
@@ -411,6 +467,7 @@ def _candidates_kernel_dense(
     chunk,
     step,
     num_blocks,
+    key_bits=0,
 ):
     """`_candidates_kernel_t`'s streamed picks of a `_DENSE_ROWS`-row block
     in one pass over its columns instead of `topk`.
@@ -427,7 +484,12 @@ def _candidates_kernel_dense(
     ``widths_ref [3 * num_blocks]``: each block's copied width (a multiple
     of `step`, `_stream_block`), its scanned width (a multiple of 8), and
     its count of leading pairs of column groups (``2 * 8`` columns) that
-    every row of the block sees and none of them forces."""
+    every row of the block sees and none of them forces.
+
+    `key_bits` (`candidate_key_bits` of the blocks): each row keeps its
+    top-k as `topk` `candidate_keys` of (score, block), so an insertion is
+    a max and a min per level instead of a compare and four selects; the
+    scores come out with their low `key_bits` truncated."""
     rank = rank_ref[0]
     i = pl.program_id(0)
     rows = score_out_ref.shape[1]
@@ -452,6 +514,15 @@ def _candidates_kernel_dense(
             new_blocks.append(b)
         return tuple(new_vals), tuple(new_blocks)
 
+    def insert_key(keys, x, block):
+        # Sorted keys (distinct but for the empty ones): a level takes its
+        # upper neighbour where x beats it, else x where x beats the level.
+        x = candidate_keys(x, block, key_bits)
+        return (jnp.maximum(keys[0], x),) + tuple(
+            jnp.maximum(keys[level], jnp.minimum(x, keys[level - 1]))
+            for level in range(1, topk)
+        )
+
     def group(j, lists, masked=True):
         base = pl.multiple_of(j * sub, sub)
         cols = s[pl.ds(base, sub), :].reshape(sub, sub, lanes)
@@ -462,25 +533,37 @@ def _candidates_kernel_dense(
                 x = jnp.where(block >= first_local, msa_select._FORCED_LOCAL_SCORE, x)
                 if init_blocks:
                     x = jnp.where(block < init_blocks, msa_select._FORCED_INIT_SCORE, x)
-                x = jnp.where(block < num_visible, x, _NEG_INF)
-            lists = insert(lists, x, block)
+                x = jnp.where(
+                    block < num_visible, x, _NO_SCORE_KEY if key_bits else _NEG_INF
+                )
+            lists = (insert_key if key_bits else insert)(lists, x, block)
         return lists
 
     def clear_pair(j, lists):
         return group(2 * j + 1, group(2 * j, lists, False), False)
 
-    empty = (
-        (jnp.full((sub, lanes), _NEG_INF, jnp.float32),) * topk,
-        (jnp.full((sub, lanes), -1, jnp.int32),) * topk,
-    )
     num_groups = widths_ref[num_blocks + i] // sub
     # The leading pairs of column groups that every row sees, none of them
     # forced, insert unmasked, two groups per loop step.
     clear_pairs = jnp.minimum(widths_ref[2 * num_blocks + i], num_groups // 2)
+    if key_bits:
+        no_key = candidate_keys(
+            jnp.float32(_NO_SCORE_KEY), (1 << key_bits) - 1, key_bits
+        )
+        empty = (jnp.full((sub, lanes), no_key, jnp.float32),) * topk
+    else:
+        empty = (
+            (jnp.full((sub, lanes), _NEG_INF, jnp.float32),) * topk,
+            (jnp.full((sub, lanes), -1, jnp.int32),) * topk,
+        )
     lists = jax.lax.fori_loop(0, clear_pairs, clear_pair, empty)
-    vals, blocks = jax.lax.fori_loop(2 * clear_pairs, num_groups, group, lists)
-    score_out_ref[...] = jnp.stack(vals).reshape(topk, rows)
-    block_out_ref[...] = jnp.stack(blocks).reshape(topk, rows)
+    lists = jax.lax.fori_loop(2 * clear_pairs, num_groups, group, lists)
+    if key_bits:
+        vals, blocks = candidate_key_scores(jnp.stack(lists), key_bits)
+    else:
+        vals, blocks = jnp.stack(lists[0]), jnp.stack(lists[1])
+    score_out_ref[...] = vals.reshape(topk, rows)
+    block_out_ref[...] = blocks.reshape(topk, rows)
 
 
 def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
@@ -503,6 +586,7 @@ def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
         "block_rows",
         "scores_in_hbm",
         "transposed_out",
+        "score_bits",
         "interpret",
     ),
 )
@@ -520,6 +604,7 @@ def local_candidates(
     live_rows: jax.Array | None = None,
     scores_in_hbm: bool = False,
     transposed_out: bool = False,
+    score_bits: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
@@ -530,6 +615,10 @@ def local_candidates(
     table that fits VMEM in ahead of a call that reads its live rows only.
     `transposed_out`: ``[topk, T]`` outputs, the transposing kernel's own
     layout (row blocks of a multiple of 128 rows only).
+    `score_bits`: each row's scores carry at most this many significant bits
+    up to a positive factor of the row (`candidate_key_bits`); the streamed
+    `_DENSE_ROWS`-row picks then insert keys, and their scores come out with
+    the key's low bits truncated, in the same order with the same ties.
 
     ``scores [T, 1, P]`` are this rank's block scores (column ``c`` is global
     block ``c * dcp + rank``), or ``[P, T]`` transposed (the large tiles'
@@ -641,6 +730,7 @@ def local_candidates(
                 chunk=chunk,
                 step=step,
                 num_blocks=num_blocks,
+                key_bits=candidate_key_bits(score_bits, num_cols * dcp),
                 **params,
             )
             widths = jnp.concatenate([row_widths, scan_widths, clear_pairs])
@@ -1781,6 +1871,7 @@ def _class_candidates(
                 live_rows=live,
                 scores_in_hbm=in_hbm,
                 transposed_out=transposed,
+                score_bits=scored.score_bits,
                 **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
             )
         # A token's G rows are consecutive in every tile (tiles start at

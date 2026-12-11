@@ -208,3 +208,86 @@ def test_pick_rows_take_whole_large_tiles():
     assert msa_dcp._pick_rows(1024, True, 1024, 6144) == {"block_rows": 1024}
     assert msa_dcp._pick_rows(1024, True, 1024, 1024) == {"block_rows": 1024}
     assert msa_dcp._pick_rows(1024, True, 1000, 1024) == {}  # no streamed pick
+
+
+def _truncated(scores, key_bits):
+    """Scores with their f32 pattern's low `key_bits` truncated toward zero."""
+    u = scores.astype(np.float32).view(np.int32)
+    return (u & np.int32(~((1 << key_bits) - 1))).view(np.float32)
+
+
+def _row_scaled_bf16(rng, num_tokens, num_cols):
+    """bf16 maxima on a coarse grid (exact ties, both signs, zeros) times a
+    positive f32 factor per row: the fp8 indexer tiles' scores."""
+    z = np.round(rng.standard_normal((num_tokens, num_cols)) * 8) / 8
+    z = z * 2.0 ** rng.integers(-3, 4, (num_tokens, num_cols))
+    bf16 = np.asarray(jnp.asarray(z, jnp.bfloat16).astype(jnp.float32))
+    row = rng.uniform(0.01, 3.0, (num_tokens, 1)).astype(np.float32)
+    return (bf16 * row).astype(np.float32)
+
+
+@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 1), (2, 0)])
+@pytest.mark.parametrize("rank,dcp", [(0, 2), (7, 8)])
+@pytest.mark.parametrize("num_cols", [384, 1024])
+def test_dense_keys_pick_like_the_reference(
+    init_blocks, local_blocks, rank, dcp, num_cols
+):
+    """Scores of 8 significant bits up to a row factor pick on keys: the same
+    blocks, and the scores truncated by the key's block bits."""
+    rng = np.random.default_rng(num_cols + rank + init_blocks)
+    num_tokens, live = 3072, 2500
+    scores = _row_scaled_bf16(rng, num_tokens, num_cols)
+    top = num_cols * dcp * BLOCK_SIZE
+    pos = np.sort(rng.integers(0, top, num_tokens)).astype(np.int32)
+    pos[:3] = [0, BLOCK_SIZE, 5 * BLOCK_SIZE]
+    visible_cols = -(-(pos // BLOCK_SIZE + 1) // dcp)
+    garbage = np.arange(num_cols)[None] >= visible_cols[:, None] + 1
+    scores = np.where(garbage & (np.arange(num_cols) % 2 == 0)[None], np.nan, scores)
+    scores = np.where(garbage & (np.arange(num_cols) % 2 == 1)[None], np.inf, scores)
+    kw = dict(init_blocks=init_blocks, local_blocks=local_blocks, rank=rank, dcp=dcp)
+    key_bits = msa_dcp.candidate_key_bits(8, num_cols * dcp)
+    assert key_bits == (num_cols * dcp - 1).bit_length()
+    got = msa_dcp.local_candidates(
+        jnp.asarray(scores.T),
+        jnp.asarray(pos),
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        block_rows=msa_dcp._DENSE_ROWS,
+        live_rows=jnp.int32(live),
+        score_bits=8,
+        interpret=True,
+        **kw,
+    )
+    want_s, want_b = _reference(scores[:live], pos[:live], **kw)
+    np.testing.assert_array_equal(np.asarray(got[1])[:live], want_b)
+    np.testing.assert_array_equal(
+        np.asarray(got[0])[:live], _truncated(want_s, key_bits)
+    )
+
+
+def test_dense_keys_need_coarse_scores():
+    """Control: full-precision scores closer than the key's truncation tie on
+    keys, so the key pick differs; `candidate_key_bits` refuses widths past
+    the margin."""
+    num_cols, dcp = 384, 2
+    scores = np.full((2048, num_cols), 1.0, np.float32)
+    scores[:, 7] = np.nextafter(np.float32(1.0), np.float32(2.0))
+    pos = np.full(2048, num_cols * dcp * BLOCK_SIZE - 1, np.int32)
+    kw = dict(init_blocks=0, local_blocks=0, rank=0, dcp=dcp)
+    common = dict(
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        block_rows=msa_dcp._DENSE_ROWS,
+        live_rows=jnp.int32(2048),
+        interpret=True,
+        **kw,
+    )
+    f32 = msa_dcp.local_candidates(jnp.asarray(scores.T), jnp.asarray(pos), **common)
+    keys = msa_dcp.local_candidates(
+        jnp.asarray(scores.T), jnp.asarray(pos), score_bits=8, **common
+    )
+    assert np.asarray(f32[1])[0, 0] == 7 * dcp
+    assert np.asarray(keys[1])[0, 0] == 0
+    assert msa_dcp.candidate_key_bits(8, 2**14) == 14
+    assert msa_dcp.candidate_key_bits(8, 2**14 + 1) == 0
+    assert msa_dcp.candidate_key_bits(None, 384) == 0

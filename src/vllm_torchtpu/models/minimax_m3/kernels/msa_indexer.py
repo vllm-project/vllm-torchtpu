@@ -571,7 +571,8 @@ def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.A
     lane): each popped f32 score is rounded to bf16 and multiplied by its
     slot's scale rounded to bf16, so a page maximum carries three bf16
     roundings (2^-8 relative each), well under the 4-bit keys' own
-    quantization error.
+    quantization error. `ClassScores.score_bits` (the candidate picks' f32
+    keys) relies on these maxima being bf16 values.
     """
     keys = [page_keys(j) for j in range(num_pages)]
     page_size = keys[0].shape[0]
@@ -1455,6 +1456,14 @@ class ClassScores(NamedTuple):
     num_tiles: jax.Array  # tiles in use
     first_tile: jax.Array  # [max_num_seqs] each request's first tile
     tile_start: jax.Array  # [max_num_seqs] query row of its first tile
+    # Significant bits of every score of a row, up to a positive factor of
+    # the row, where fewer than f32's (the fp8 prefill tiles' bf16 maxima
+    # scaled per row, `_chunk_maxima_split`); None otherwise.
+    score_bits: int | None = None
+
+
+# Significant bits of a bf16 value.
+_BF16_SIGNIFICANT_BITS = 8
 
 
 def _class_scores(
@@ -1492,6 +1501,7 @@ def _class_scores(
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
     fp4 = scale_row is not None
+    score_bits = None
     if fp4 and kernel == "v1":
         raise NotImplementedError("4-bit index caches need kernel v2 or v3")
     max_num_seqs = seq_lens.shape[0]
@@ -1633,6 +1643,10 @@ def _class_scores(
             )
         dopt = DecodeOpt()
         folded = msa_fp4.scales_in_page(rows_per_page, index_cache.dtype)
+        if v3_fp8_q and folded:
+            # Folded pages' maxima are scaled and folded in bf16, then
+            # multiplied by the row's query scale.
+            score_bits = _BF16_SIGNIFICANT_BITS
         if folded and _scores_transposed(block_q, rows_per_page, index_cache.dtype):
             dopt = decode_opt()
             if dopt.quad and chunk % 4:
@@ -1768,7 +1782,14 @@ def _class_scores(
     col = (lookup(first_tile, seq) + offset // block_q) * block_q + offset % block_q
     col = jnp.clip(col, 0, max_tiles * block_q - 1)
     return ClassScores(
-        scores_t, col, tile_seq, tile_row0, num_tiles, first_tile, tile_start
+        scores_t,
+        col,
+        tile_seq,
+        tile_row0,
+        num_tiles,
+        first_tile,
+        tile_start,
+        score_bits,
     )
 
 
