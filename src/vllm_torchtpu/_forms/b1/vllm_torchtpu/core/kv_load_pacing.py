@@ -19,11 +19,11 @@ check; on the decode every such request starts a load (a local prefix hit
 never covers the whole transfer), and a pass that fails to allocate for one
 stops scanning anyway.
 
-The cap also bounds how many requests the decode holds KV for beyond its
-running slots: a load starts only while the running requests plus the
-waiting ones that hold KV (a load in flight, or landed and waiting for a
-slot) number fewer than ``max_num_seqs`` plus the lookahead
-(VLLM_TPU_KV_LOAD_LOOKAHEAD, ``LOOKAHEAD`` unset). Without that bound,
+VLLM_TPU_KV_LOAD_LOOKAHEAD=L (unset: no bound) also bounds how many
+requests the decode holds KV for beyond its running slots: a load starts
+only while the running requests plus the waiting ones that hold KV (a load
+in flight, or landed and waiting for a slot) number fewer than
+``max_num_seqs`` plus L (``LOOKAHEAD`` is 16). Without that bound,
 every pass with a free running slot starts loads for the waiting queue
 until the KV pool is full; a running request that then cannot grow is
 preempted, comes back from its local prefix with a prefill chunk, and
@@ -31,7 +31,7 @@ VLLM_TPU_GDN_DECODE_BATCHED_ONLY refuses that step (2P1D legs with 96 and
 124 seats, KV 99.8% at 70-120 running and 100-140 waiting). admit_off's
 in-wait admissions check the same bound (``load_room``).
 
-VLLM_TPU_KV_LOAD_MAX_HELD=M (0 unset: no cap) also caps the KV-holding
+VLLM_TPU_KV_LOAD_MAX_HELD=M (0 unset: no cap) caps the KV-holding
 waiting requests at M whatever the running count. The seats-plus-lookahead
 bound lets them reach max_num_seqs plus the lookahead when few requests run;
 the stage-3 staging buffer moves about 20 loads at a time and the rest park
@@ -42,7 +42,8 @@ running, 100 held, KV 85-94%, local prefix hit 0.07-0.10).
 Loads start only in passes that have a free running slot (as without the
 cap), and requests whose load has landed, preempted requests and requests
 without remote-KV parameters are scheduled as before. N = 0 leaves the
-scheduler unpatched.
+scheduler unpatched, and with neither L nor M set the cap is the only
+change.
 """
 
 import inspect
@@ -58,12 +59,12 @@ _PATCH_FLAG = "_tpu_kv_load_pacing_patch"
 # requests holding KV], in the instance __dict__; created by the first
 # schedule() call.
 _STATE = "_tpu_kv_load_pacing"
-# Requests the decode may hold KV for beyond max_num_seqs, unset: about one
-# second of landings at 2P1D rates (8-12 a second), so a freed slot finds a
-# landed request.
+# A lookahead of about one second of landings at 2P1D rates (8-12 a second),
+# so a freed slot finds a landed request.
 LOOKAHEAD = 16
-# The lookahead in force (VLLM_TPU_KV_LOAD_LOOKAHEAD, read once at the patch).
-_lookahead = LOOKAHEAD
+# The lookahead in force (VLLM_TPU_KV_LOAD_LOOKAHEAD, read once at the patch);
+# negative: no seats-plus-lookahead bound.
+_lookahead = -1
 # The cap on KV-holding waiting requests (VLLM_TPU_KV_LOAD_MAX_HELD, read once
 # at the patch); 0 is no cap.
 _max_held = 0
@@ -105,6 +106,11 @@ def starts_remote_load(request) -> bool:
     )
 
 
+def bound_active() -> bool:
+    """Whether a KV-holding bound is set (the lookahead or the held cap)."""
+    return _lookahead >= 0 or _max_held > 0
+
+
 def held_requests(scheduler) -> int:
     """Waiting requests that hold KV blocks: a remote load in flight, or a
     landed load waiting for a running slot."""
@@ -127,11 +133,15 @@ def held_requests(scheduler) -> int:
 def load_room(scheduler, held: int | None = None) -> bool:
     """Whether one more remote load keeps the running and KV-holding waiting
     requests under ``max_num_seqs`` plus the lookahead, and the KV-holding
-    waiting ones under the held cap."""
+    waiting ones under the held cap; always with neither set."""
+    if not bound_active():
+        return True
     if held is None:
         held = held_requests(scheduler)
     if _max_held and held >= _max_held:
         return False
+    if _lookahead < 0:
+        return True
     limit = scheduler.scheduler_config.max_num_seqs + _lookahead
     return len(scheduler.running) + held < limit
 
@@ -163,7 +173,7 @@ def patch_kv_load_pacing() -> None:
         if state is None:
             state = self.__dict__[_STATE] = [_scheduler_cap(self, cap), 0, 0]
         state[1] = 0
-        state[2] = held_requests(self) if state[0] else 0
+        state[2] = held_requests(self) if state[0] and bound_active() else 0
         return original_schedule(self, *args, **kwargs)
 
     @wraps(original_handle)
@@ -186,10 +196,10 @@ def patch_kv_load_pacing() -> None:
     logger.info(
         "Applied TPU patch: a schedule pass starts at most %d remote KV loads, "
         "and loads start while running + KV-holding waiting requests < "
-        "max_num_seqs + %d and KV-holding waiting requests < %s "
+        "max_num_seqs + %s and KV-holding waiting requests < %s "
         "(VLLM_TPU_KV_LOAD_STARTS_PER_STEP, VLLM_TPU_KV_LOAD_LOOKAHEAD, "
         "VLLM_TPU_KV_LOAD_MAX_HELD).",
         cap,
-        _lookahead,
+        _lookahead if _lookahead >= 0 else "any (no bound)",
         _max_held or "no cap",
     )
