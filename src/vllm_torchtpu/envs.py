@@ -492,13 +492,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PCP_KV_WORKSPACE_TOKENS": env_int("TPU_PCP_KV_WORKSPACE_TOKENS", 1048576),
     # PCP manager: context tokens gathered per all-gather chunk.
     "TPU_PCP_KV_CHUNK_TOKENS": env_int("TPU_PCP_KV_CHUNK_TOKENS", 65536),
-    # DCP sparse MLA, decode buckets (<= 32 tokens): the kernel writes lse
-    # -inf and output 0 for a token whose top-k this rank does not own, so no
-    # dummy key or owns mask is needed. Same merge result.
+    # DCP sparse MLA, capped SparseCore path only (TPU_DCP_MLA_TOPK_CAP set),
+    # decode buckets of at most 32 tokens: the kernel writes lse -inf and
+    # output 0 for a token whose top-k this rank does not own, so no dummy
+    # key or owns mask is needed. Same merge result. Other steps ignore it.
     "TPU_DCP_MLA_MASK_IN_KERNEL": env_bool("TPU_DCP_MLA_MASK_IN_KERNEL", default=False),
-    # With TPU_DCP_MLA_MASK_IN_KERNEL, decode buckets: build the capped window
-    # indices and the SparseCore gather's live bound in one Pallas call.
-    # Same gathered rows.
+    # Requires TPU_DCP_MLA_MASK_IN_KERNEL (DCP attention raises otherwise).
+    # On the same capped path, decode buckets of 2 to 32 tokens: build the
+    # capped window indices and the SparseCore gather's live bound in one
+    # Pallas call. Same gathered rows. A 1-token bucket keeps the unfused prep.
     "TPU_DCP_MLA_FUSED_PREP": env_bool("TPU_DCP_MLA_FUSED_PREP", default=False),
     # With TPU_DCP_MLA_FUSED_PREP, decode buckets: the SparseCore gather that
     # feeds the attention kernel writes the step's KV rows into both caches
