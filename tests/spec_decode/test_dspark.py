@@ -486,3 +486,65 @@ def test_default_markov_argmax_matches_the_proposer_path(monkeypatch):
 def test_drafts_without_the_mixin_keep_the_proposer_path(monkeypatch):
     p = _draft_with(monkeypatch, _FakeDraft())
     assert p._draft_markov_argmax is False
+
+
+class _EmbedsDraft(_ShardedFakeDraft):
+    """Supplies the block's input embeddings (`embeds`; None lets the
+    backbone embed) and records the layout the proposer handed over."""
+
+    def __init__(self, embeds=None):
+        super().__init__(enable=True)
+        self.embeds = embeds
+        self.embed_args = None
+
+    def markov_input_embeds(self, input_ids, block_size, mask_token_id):
+        self.embed_args = (block_size, mask_token_id)
+        return self.embeds
+
+
+class _EmbedsBackbone(_FakeBackbone):
+    """Takes the embeds as a third positional parameter of its own name."""
+
+    def __call__(self, input_ids, positions, embeds_any_name=None):
+        self.embeds = embeds_any_name
+        return super().__call__(input_ids, positions)
+
+
+def test_draft_input_embeds_reach_the_backbone_positionally(monkeypatch):
+    embeds = torch.ones(12, 2)
+    draft = _EmbedsDraft(embeds)
+    draft.model = _EmbedsBackbone(confidence_head=False)
+    p = _draft_with(monkeypatch, draft)
+    DSparkProposer._dflash_forward_and_sample.__wrapped__(p, _IDS, _POSITIONS, 4)
+    assert draft.embed_args == (4, p.mask_token_id)
+    assert draft.model.embeds is embeds
+
+
+@_LAYOUTS
+def test_draft_input_embeds_none_keeps_the_backbone_embedding(
+    monkeypatch, sample_from_anchor, block_size, ids, positions
+):
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
+    expected, _ = forward(
+        _draft_with(
+            monkeypatch, _ShardedFakeDraft(), sample_from_anchor=sample_from_anchor
+        ),
+        ids,
+        positions,
+        block_size,
+    )
+    draft = _EmbedsDraft(None)
+    p = _draft_with(monkeypatch, draft, sample_from_anchor=sample_from_anchor)
+    drafts, _ = forward(p, ids, positions, block_size)
+    assert draft.embed_args == (block_size, p.mask_token_id)
+    assert drafts.tolist() == expected.tolist()
+
+
+def test_draft_input_embeds_need_markov_argmax(monkeypatch):
+    draft = _EmbedsDraft(torch.ones(12, 2))
+    draft.enable = False
+    draft.model = _EmbedsBackbone(confidence_head=False)
+    p = _draft_with(monkeypatch, draft)
+    DSparkProposer._dflash_forward_and_sample.__wrapped__(p, _IDS, _POSITIONS, 4)
+    assert draft.embed_args is None
+    assert draft.model.embeds is None
