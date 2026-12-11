@@ -33,9 +33,6 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
 )
 
-from vllm_torchtpu.core.zeroing_circular_buffer import (
-    to_zeroing_circular_buffer_spec,
-)
 from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
     ROPE_COMPANION_DIVISOR,
     ROW_BYTES,
@@ -285,13 +282,6 @@ class DsV41KVCacheAllocator:
             updated[name] = dataclasses.replace(
                 spec, block_size=mla_bs, page_size_padded=None
             )
-        # Opt DSv4.1 compressor ring specs into ZeroingCircularBufferManager so
-        # newly claimed mixed-dtype state blocks are zeroed before first use.
-        zeroing_state_specs: list[tuple[str, CircularBufferSpec]] = []
-        for name, spec in state_specs:
-            zeroing_spec = to_zeroing_circular_buffer_spec(spec)
-            updated[name] = zeroing_spec
-            zeroing_state_specs.append((name, zeroing_spec))
 
         # `anchor_bytes` sums MLA NoPE + separate RoPE banks and Indexer pages,
         # so `anchor_bytes // real_page_size_bytes` overcounts usable overlay
@@ -323,7 +313,7 @@ class DsV41KVCacheAllocator:
         # layers cannot share non-RoPE pools and would allocate unbudgeted HBM.
         _pad_group_specs_to_slot_cap(updated, swa_specs, swa_slots, target_block_bytes)
         _pad_group_specs_to_slot_cap(
-            updated, zeroing_state_specs, state_slots, target_block_bytes
+            updated, state_specs, state_slots, target_block_bytes
         )
 
         return updated
@@ -410,9 +400,13 @@ class DsV41KVCacheAllocator:
         All-zero ``null_block = 0`` invariant:
 
         - Every root pool is zero-initialized and bound with ``null_block=True``
-          (writes mask out block 0). ``zero_block_ids`` clears newly claimed ring
-          blocks by copying block 0 onto target block IDs via precompiled ``4^k``
-          seed-copy buckets.
+          (writes mask out block 0). ``zero_block_ids`` clears newly allocated
+          mixed-dtype attention/indexer/SWA blocks by copying block 0 onto target
+          block IDs via precompiled ``4^k`` seed-copy buckets.
+        - ``CircularBufferSpec`` compressor ring blocks follow upstream vLLM's
+          default (not zeroed on claim), because every cross-step ring read is
+          guarded by ``torch.where`` and only reads slots written by the same
+          request.
         """
         self._pending_bindings.clear()
         self._zero_src_by_bucket.clear()
