@@ -1092,6 +1092,14 @@ def sparse_mla_attention(
                 and topk_idx.shape[0] > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
                 else {}
             ),
+            # TPU_PREFILL_GATHER_WINDOW_CACHE: prefill / mixed buckets; the
+            # kernel takes it where the ring gather would run.
+            **(
+                {"gather_window_cache": True}
+                if envs.TPU_PREFILL_GATHER_WINDOW_CACHE
+                and topk_idx.shape[0] > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+                else {}
+            ),
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,

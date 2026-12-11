@@ -238,16 +238,61 @@ _PHYS_SUB_TOKENS = 8  # tokens per vreg of top-k slots (int32 sublanes)
 _PHYS_PAD_FLAG = 1 << 16  # `bounds` bit: the sub-block holds a -1 slot
 
 
+def _window_stream_sources(
+    idx: jax.Array,  # i32[8, topk] logical top-k positions, -1 = empty
+    phys: jax.Array,  # i32[8, topk] their cache rows
+    lo: jax.Array,  # i32[8, topk] each token's window start (`_plain_windows`)
+) -> list[jax.Array]:
+    """`phys` in the window cache's gather-list encoding, one i32[8, 128]
+    tile per 128-slot column.
+
+    A slot is in the window when it is live and `0 <= idx - lo <
+    WINDOW_ROWS`; its row is then the window copy's row at that offset (the
+    caller's `lo` promises it). A 16-slot stream whose live slots are all in
+    the window reads `WINDOW_SPMEM | offset` (dead slots offset 0), one
+    without a live slot is `WINDOW_SKIP`, any other keeps its rows. The
+    per-stream counts are one MXU product with a block-diagonal ones matrix:
+    each slot contributes 1 (in the window) or 33 (outside), so a stream's
+    sum is live + 32 * outside, exact in f32.
+    """
+    groups = idx.shape[1] // 128
+    lanes = native_sc_gather.NUM_LANES
+    live = idx != -1
+    offset = idx - lo
+    in_window = live & (offset >= 0) & (offset < native_sc_gather.WINDOW_ROWS)
+    weight = jnp.where(live, jnp.where(in_window, 1.0, 33.0), 0.0)
+    tiles = jnp.concatenate(
+        [weight[:, j * 128 : (j + 1) * 128] for j in range(groups)], axis=0
+    )
+    r = lax.broadcasted_iota(jnp.int32, (128, 128), 0)
+    c = lax.broadcasted_iota(jnp.int32, (128, 128), 1)
+    streams = (r // lanes == c // lanes).astype(jnp.float32)
+    sums = jnp.dot(tiles, streams, preferred_element_type=jnp.float32).astype(jnp.int32)
+    out = []
+    for j in range(groups):
+        cols = slice(j * 128, (j + 1) * 128)
+        total = sums[j * 8 : (j + 1) * 8]
+        num_live = total & 31
+        outside = lax.shift_right_logical(total, 5)
+        out.append(
+            jnp.where(
+                num_live == 0,
+                native_sc_gather.WINDOW_SKIP,
+                jnp.where(
+                    outside == 0,
+                    native_sc_gather.WINDOW_SPMEM
+                    | jnp.where(live[:, cols], offset[:, cols], 0),
+                    phys[:, cols],
+                ),
+            )
+        )
+    return out
+
+
 def _physical_rows_kernel(
     bounds_ref,  # SMEM i32[call_tokens // 8]: chunk count | _PHYS_PAD_FLAG
     seq_ref,  # SMEM i32[call_tokens]: token -> sequence
-    # VMEM i32[max_num_seqs * num_chunks, 1, 128]: the page table, one
-    # 128-word chunk per row (a leading index loads it whole)
-    table_ref,
-    topk_ref,  # VMEM i32[block_tokens, topk]: logical top-k positions
-    out_ref,  # VMEM i32[block_tokens * topk // 128, 128]: physical rows
-    win_ref,  # VMEM i32[8, 128]: one table chunk per sub-block token
-    *,
+    *refs,
     first_token: int,
     block_tokens: int,
     topk: int,
@@ -256,8 +301,17 @@ def _physical_rows_kernel(
     total_num_pages: int,
     pack: int,
     num_chunks: int,
+    window: bool = False,
 ):
     """`prepare_gather_indices`' physical rows for one token block.
+
+    refs: with `window`, SMEM i32[call_tokens] each token's window start
+    (`_plain_windows`) first; then the page table, VMEM
+    i32[max_num_seqs * num_chunks, 1, 128] (one 128-word chunk per row, a
+    leading index loads it whole); the block's logical top-k positions, VMEM
+    i32[block_tokens, topk]; the block's rows, VMEM
+    i32[block_tokens * topk // 128, 128]; and a VMEM i32[8, 128] scratch
+    holding one table chunk per sub-block token.
 
     Per 8-token sub-block: the page lookup walks the 128-word table chunks
     up to the one holding the sub-block's highest logical page (`bounds`),
@@ -266,8 +320,11 @@ def _physical_rows_kernel(
     in the low and high 16 bits of chunk c's word l, so a chunk spans 256
     pages. -1 slots take `scatter_padding_slots`' rows, hashed only in
     sub-blocks that hold one. Token t's slots [128 j, 128 j + 128) go to row
-    `t * topk // 128 + j`: the native gather's flat index list.
+    `t * topk // 128 + j`: the native gather's flat index list. With `window`
+    the rows are in the window cache's encoding (`_window_stream_sources`).
     """
+    lo_ref = refs[0] if window else None
+    table_ref, topk_ref, out_ref, win_ref = refs[1:] if window else refs
     b = pl.program_id(0)
     groups = topk // 128
     subs = block_tokens // _PHYS_SUB_TOKENS
@@ -300,11 +357,20 @@ def _physical_rows_kernel(
         phys = page * page_size + offset
         rows = sb * _PHYS_SUB_TOKENS * groups
 
-        def store(values, rows=rows):
+        if window:
+            sub = lax.broadcasted_iota(jnp.int32, idx.shape, 0)
+            lo = jnp.zeros_like(idx)
+            for i in range(_PHYS_SUB_TOKENS):
+                lo = jnp.where(sub == i, lo_ref[t + i], lo)
+
+        def store(values, rows=rows, idx=idx, lo=lo if window else None):
+            tiles = (
+                _window_stream_sources(idx, values, lo)
+                if window
+                else [values[:, j * 128 : (j + 1) * 128] for j in range(groups)]
+            )
             for j in range(groups):
-                out_ref[pl.ds(rows + j, _PHYS_SUB_TOKENS, stride=groups), :] = values[
-                    :, j * 128 : (j + 1) * 128
-                ]
+                out_ref[pl.ds(rows + j, _PHYS_SUB_TOKENS, stride=groups), :] = tiles[j]
 
         @pl.when(bound < _PHYS_PAD_FLAG)
         def _valid(phys=phys, store=store):
@@ -358,6 +424,135 @@ def prepare_physical_rows(
     gather start as soon as its own rows exist. Page-table entries must be
     page ids in [0, total_num_pages).
     """
+    rows, _ = _physical_rows(
+        topk_indices,
+        live_slots,
+        page_indices,
+        cu_q_lens,
+        chunk_tokens=chunk_tokens,
+        page_size=page_size,
+        total_num_pages=total_num_pages,
+    )
+    return rows
+
+
+def prepare_physical_window_rows(
+    topk_indices: jax.Array,  # i32[num_tokens, topk]
+    live_slots: jax.Array,  # i32[num_tokens]: non -1 slots per token
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    num_valid_tokens: jax.Array,  # i32
+    *,
+    chunk_tokens: int,
+    page_size: int,
+    total_num_pages: int,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+    """`prepare_physical_rows` for the window cache gather
+    (`dsa_gather_native_sc(window_cache=True, window_pieces=...)`).
+
+    Each chunk's window is the `WINDOW_ROWS` logical rows ending at the page
+    of the newest top-k pick among the chunk's real tokens of its last real
+    token's sequence (`_plain_windows`). Returns each chunk's rows in the
+    window encoding (`_window_stream_sources`) and its window's meta row,
+    i32[128]: lanes [0, WINDOW_PIECES) hold the 64-row pieces' first cache
+    rows. Every live slot gathers the bytes of its `prepare_physical_rows`
+    row.
+    """
+    rows, pieces = _physical_rows(
+        topk_indices,
+        live_slots,
+        page_indices,
+        cu_q_lens,
+        chunk_tokens=chunk_tokens,
+        page_size=page_size,
+        total_num_pages=total_num_pages,
+        window_valid_tokens=num_valid_tokens,
+    )
+    assert pieces is not None
+    return rows, pieces
+
+
+# `_plain_windows`' window start for a token outside its chunk's window
+# sequence: every logical position lies below it, so no slot is in a window.
+_WINDOW_NONE = native_sc_gather.WINDOW_SPMEM
+
+
+def _plain_windows(
+    tok_max: jax.Array,  # i32[padded_tokens]: each token's newest pick
+    seq_ids: jax.Array,  # i32[padded_tokens]
+    table: jax.Array,  # i32[max_num_seqs, pages_per_seq]
+    num_valid_tokens: jax.Array,  # i32
+    *,
+    num_tokens: int,
+    chunk_tokens: int,
+    page_size: int,
+) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Per chunk, the window of `prepare_physical_window_rows`: each token's
+    window start (its chunk window's first logical row when it belongs to the
+    window's sequence, else `_WINDOW_NONE`), i32[num_chunks * chunk_tokens],
+    and each chunk's meta row, i32[128]. The window copies its sequence's
+    pages through `table` with the physical rows' page clip, so a slot of that
+    sequence at window offset k has the copy's row k."""
+    pages_per_seq = table.shape[1]
+    window_pages = native_sc_gather.WINDOW_ROWS // page_size
+    num_chunks = cdiv(num_tokens, chunk_tokens)
+    padded = num_chunks * chunk_tokens
+    tokens = jnp.arange(padded, dtype=jnp.int32)
+    seq = jnp.pad(seq_ids[:num_tokens], (0, padded - num_tokens))
+    newest_pick = jnp.pad(
+        tok_max[:num_tokens], (0, padded - num_tokens), constant_values=-1
+    )
+    end = jnp.minimum(num_valid_tokens, num_tokens)
+    start = jnp.arange(num_chunks, dtype=jnp.int32) * chunk_tokens
+    last = jnp.clip(
+        jnp.minimum(start + chunk_tokens, end) - 1,
+        start,
+        jnp.minimum(start + chunk_tokens, num_tokens) - 1,
+    )
+    window_seq = seq[last]
+    mine = (seq.reshape(num_chunks, chunk_tokens) == window_seq[:, None]) & (
+        tokens.reshape(num_chunks, chunk_tokens) < end
+    )
+    newest = jnp.max(
+        jnp.where(mine, newest_pick.reshape(num_chunks, chunk_tokens), -1), axis=1
+    )
+    first_page = jnp.maximum(
+        jnp.maximum(newest, 0) // page_size - (window_pages - 1), 0
+    )
+    logical = jnp.clip(
+        first_page[:, None] + jnp.arange(window_pages, dtype=jnp.int32)[None, :],
+        0,
+        pages_per_seq - 1,
+    )
+    page_rows = table[window_seq[:, None], logical] * page_size
+    piece = jnp.arange(native_sc_gather.WINDOW_PIECES, dtype=jnp.int32)
+    piece_row = piece * native_sc_gather.WINDOW_PIECE_ROWS
+    pieces = page_rows[:, piece_row // page_size] + piece_row % page_size
+    pieces = jnp.pad(pieces, ((0, 0), (0, 128 - native_sc_gather.WINDOW_PIECES)))
+    in_window_seq = (
+        seq.reshape(num_chunks, chunk_tokens) == window_seq[:, None]
+    ).reshape(-1)
+    lo = jnp.where(
+        in_window_seq,
+        jnp.repeat(first_page * page_size, chunk_tokens),
+        _WINDOW_NONE,
+    ).astype(jnp.int32)
+    return lo, tuple(pieces[i] for i in range(num_chunks))
+
+
+def _physical_rows(
+    topk_indices: jax.Array,
+    live_slots: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    *,
+    chunk_tokens: int,
+    page_size: int,
+    total_num_pages: int,
+    window_valid_tokens: jax.Array | None = None,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...] | None]:
+    """`prepare_physical_rows`, and with `window_valid_tokens` the window
+    encoding and meta rows of `prepare_physical_window_rows`."""
     num_tokens, topk = topk_indices.shape
     if topk % 128:
         raise ValueError(f"topk ({topk}) must be a multiple of 128")
@@ -388,15 +583,28 @@ def prepare_physical_rows(
     # Per sub-block: the chunks its highest logical page reaches (floor and
     # clip are monotone, so that is the row maximum's page), and whether a
     # token holds a -1 slot (fewer than topk live slots).
-    sub_max = jnp.max(
-        jnp.max(topk_indices, axis=1).reshape(-1, _PHYS_SUB_TOKENS), axis=1
-    )
+    tok_max = jnp.max(topk_indices, axis=1)
+    sub_max = jnp.max(tok_max.reshape(-1, _PHYS_SUB_TOKENS), axis=1)
     max_page = jnp.clip(
         _floor_divmod_const(sub_max, page_size)[0], 0, pages_per_seq - 1
     )
     chunks = max_page // chunk_pages + 1
     padded_sub = jnp.min(live_slots.reshape(-1, _PHYS_SUB_TOKENS), axis=1) < topk
     bounds = (chunks + jnp.where(padded_sub, _PHYS_PAD_FLAG, 0)).astype(jnp.int32)
+
+    window = window_valid_tokens is not None
+    pieces = None
+    if window:
+        window_lo, pieces = _plain_windows(
+            tok_max,
+            seq_ids,
+            page_indices.reshape(max_num_seqs, pages_per_seq),
+            window_valid_tokens,
+            num_tokens=num_tokens,
+            chunk_tokens=chunk_tokens,
+            page_size=page_size,
+        )
+        window_lo = jnp.pad(window_lo, (0, max(0, padded_tokens - window_lo.shape[0])))
 
     groups = topk // 128
     rows = []
@@ -415,9 +623,10 @@ def prepare_physical_rows(
                 total_num_pages=total_num_pages,
                 pack=pack,
                 num_chunks=num_chunks,
+                window=window,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
+                num_scalar_prefetch=3 if window else 2,
                 in_specs=[
                     pl.BlockSpec(
                         table.shape,
@@ -444,11 +653,12 @@ def prepare_physical_rows(
         )(
             bounds[start // _PHYS_SUB_TOKENS : (start + span) // _PHYS_SUB_TOKENS],
             seq_ids[start : start + span],
+            *((window_lo[start : start + span],) if window else ()),
             table,
             topk_indices,
         )
         rows.append(out if span == tokens else out[: tokens * groups])
-    return tuple(rows)
+    return tuple(rows), pieces
 
 
 def _capped_window_indices_kernel(
@@ -920,6 +1130,36 @@ def gather_window_cache_supported(page_size: int, gather_atoms: int) -> bool:
         and native_sc_gather.WINDOW_ROWS % page_size == 0
         and native_sc_gather.window_cache_supported(gather_atoms)
     )
+
+
+def plain_window_gather_supported(
+    *,
+    chunk_tokens: int,
+    topk: int,
+    page_size: int,
+    atoms_per_batch: int,
+    ring_buffers: int,
+    pipelined: bool,
+    early_dma: bool,
+    small_chunk_live: bool,
+    turboquant: bool,
+) -> bool:
+    """Whether a chunk of the uncapped non-DCP SparseCore path takes the window
+    cache gather (`gather_window_cache`): where `sparse_attention_chunk` would
+    run the ring gather, on fp8 NoPE rows, with a window of whole pages."""
+    if not (
+        ring_buffers
+        and pipelined
+        and not early_dma
+        and not small_chunk_live
+        and not turboquant
+        and topk % 128 == 0
+    ):
+        return False
+    atoms = native_sc_gather.live_vec_geometry(chunk_tokens * topk, atoms_per_batch)[2]
+    return native_sc_gather.ring_gather_supported(
+        atoms, ring_buffers
+    ) and gather_window_cache_supported(page_size, atoms)
 
 
 def _stream_max(x: jax.Array) -> jax.Array:
@@ -4714,6 +4954,9 @@ def sparse_ragged_paged_attention(
         `native_sc_gather.WINDOW_ROWS` cache rows into Spmem once, serves
         the 16-slot streams whose live keys all lie there from that copy and
         skips streams without a live key. Every live key's bytes are unchanged.
+        On the uncapped non-DCP SparseCore path the same gather replaces the
+        ring gather wherever that would run (`plain_window_gather_supported`),
+        on `prepare_physical_window_rows`' rows.
       out_vmem: TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS. The attention call's scoped
         VMEM in bytes (0 = off). With `return_lse`, `lse_lane_dense` and
         `lse_mask_empty` on a single chunk, and without `lse_in_kernel`
@@ -5002,6 +5245,7 @@ def sparse_ragged_paged_attention(
     linear_rows = False  # `physical_indices` in `prepare_physical_rows`' form
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk
     window_cache = False
+    window_pieces: tuple[jax.Array, ...] | None = None  # `plain_window` meta rows
     group_tab = None
     group_num_live = None
     eff_fused_prep_max = fused_prep_max_tokens(small_chunk_tokens)
@@ -5184,16 +5428,58 @@ def sparse_ragged_paged_attention(
         linear_rows = linear_physical_rows_supported(
             cache_layout, topk, page_indices is not None, is_dcp_mode, topk_cap
         )
-        kv_lens, physical_indices = prepare_gather_indices(
-            topk_indices,
-            page_indices,
-            cu_q_lens,
-            page_size=page_size,
-            total_num_pages=cache_kv_nope.shape[0],
-            is_dcp_mode=is_dcp_mode,
-            num_valid_tokens=cu_q_lens[distribution[2]],
-            linear_chunk_tokens=(gather_and_attention_chunk_size if linear_rows else 0),
+        plain_window = (
+            gather_window_cache
+            and linear_rows
+            and kv_write is None
+            and all(
+                plain_window_gather_supported(
+                    chunk_tokens=min(
+                        gather_and_attention_chunk_size, q.shape[0] - start
+                    ),
+                    topk=topk,
+                    page_size=page_size,
+                    atoms_per_batch=sparsecore_atoms_per_batch,
+                    ring_buffers=sparsecore_gather_ring_buffers,
+                    pipelined=sparsecore_gather_pipelined,
+                    early_dma=sparsecore_gather_early_dma,
+                    small_chunk_live=small_chunk_live_gather
+                    and _chunk_kernel_batch_size(
+                        min(gather_and_attention_chunk_size, q.shape[0] - start),
+                        attention_kernel_batch_size,
+                        small_chunk_tokens,
+                        small_chunk_batch_size,
+                    )[0],
+                    turboquant=turboquant,
+                )
+                for start in range(0, q.shape[0], gather_and_attention_chunk_size)
+            )
         )
+        if plain_window:
+            kv_lens = jnp.sum(topk_indices != -1, axis=-1)
+            physical_indices, window_pieces = prepare_physical_window_rows(
+                topk_indices,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                cu_q_lens[distribution[2]],
+                chunk_tokens=gather_and_attention_chunk_size,
+                page_size=page_size,
+                total_num_pages=cache_kv_nope.shape[0],
+            )
+        else:
+            kv_lens, physical_indices = prepare_gather_indices(
+                topk_indices,
+                page_indices,
+                cu_q_lens,
+                page_size=page_size,
+                total_num_pages=cache_kv_nope.shape[0],
+                is_dcp_mode=is_dcp_mode,
+                num_valid_tokens=cu_q_lens[distribution[2]],
+                linear_chunk_tokens=(
+                    gather_and_attention_chunk_size if linear_rows else 0
+                ),
+            )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
     # sentinel, so a downstream merge weights them at exp(min - max) == 0
@@ -5358,6 +5644,7 @@ def sparse_ragged_paged_attention(
             out_vmem=out_vmem,
             q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
+            window_pieces=None if window_pieces is None else window_pieces[i],
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
             turboquant_fuse_qk=turboquant and turboquant_fuse_qk,
@@ -5609,6 +5896,7 @@ def sparse_attention_chunk(
     out_vmem: int = 0,
     q_vmem: bool = False,
     gather_window_cache: bool = False,
+    window_pieces: jax.Array | None = None,
     order_dep: jax.Array | None = None,
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
@@ -5670,6 +5958,11 @@ def sparse_attention_chunk(
     `gather_window_cache` (with `group_tab`): `window_indices` is the window
     prep's list (`prepare_capped_window_live_fused(window_cache=True)`),
     gathered by `dsa_gather_native_sc(window_cache=True)`.
+
+    `window_pieces` (uncapped non-DCP SparseCore path, linear indices): this
+    chunk's meta row from `prepare_physical_window_rows`, whose window-encoded
+    rows `indices` holds; the window cache gather then takes the place of the
+    ring gather.
     `out_vmem` (with `lse`; scoped VMEM bytes): the output and lse are VMEM
     arrays and the output does not alias `q` (see
     `sparse_ragged_paged_attention`).
@@ -6512,7 +6805,29 @@ def sparse_attention_chunk(
                     num_live_indices=num_valid_indices,
                     live_multiple=kernel_batch_size * topk,
                 )
-            if (
+            if window_pieces is not None:
+                if not (
+                    linear_indices
+                    and kv_write is None
+                    and plain_window_gather_supported(
+                        chunk_tokens=chunk_size,
+                        topk=topk,
+                        page_size=cache_kv_nope.shape[1] * nope_tokens_per_row,
+                        atoms_per_batch=sparsecore_atoms_per_batch,
+                        ring_buffers=sparsecore_gather_ring_buffers,
+                        pipelined=sparsecore_gather_pipelined,
+                        early_dma=sparsecore_gather_early_dma,
+                        small_chunk_live=small_chunk and small_chunk_live_gather,
+                        turboquant=nope_words != 128,
+                    )
+                ):
+                    raise ValueError(
+                        "window_pieces needs linear window rows where the ring "
+                        "gather would run (plain_window_gather_supported)"
+                    )
+                live_kwargs["window_cache"] = True
+                live_kwargs["window_pieces"] = window_pieces
+            elif (
                 sparsecore_gather_ring_buffers
                 and sparsecore_gather_pipelined
                 and not is_dcp_mode

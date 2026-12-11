@@ -312,6 +312,87 @@ class NativeScGatherTest(absltest.TestCase):
                     np.asarray(want[1])[: rows // keys_per_rope_row],
                 )
 
+    def test_window_pieces_gather_matches_the_ring_gather(self):
+        """``window_cache`` with ``window_pieces``: every live slot of a window
+        list (window, HBM and skipped streams) gets the ring gather's bytes for
+        its decoded row, with and without a live bound."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        pages, page_size = 64, 1024
+        cache_tokens = pages * page_size
+        query_tokens, topk = 64, 2048
+        count = query_tokens * topk
+        lanes = native_sc_gather.NUM_LANES
+        rng = np.random.default_rng(20261211)
+        nope_u8 = rng.integers(0, 256, (pages, page_size, 4, 128), np.uint8)
+        rope_u8 = rng.integers(0, 256, (pages, page_size, 64), np.uint8)
+        nope_i32 = jnp.asarray(native_sc_cache_layout.pack_nope(nope_u8))
+        rope_i32 = jnp.asarray(native_sc_cache_layout.pack_rope_packed(rope_u8))
+        piece_rows = native_sc_gather.WINDOW_PIECE_ROWS
+        pieces = np.zeros(128, np.int32)
+        pieces[: native_sc_gather.WINDOW_PIECES] = (
+            rng.permutation(cache_tokens // piece_rows)[
+                : native_sc_gather.WINDOW_PIECES
+            ]
+            * piece_rows
+        )
+        window_rows = (
+            pieces[: native_sc_gather.WINDOW_PIECES, None] + np.arange(piece_rows)
+        ).reshape(-1)
+        rows = rng.integers(0, cache_tokens, count, dtype=np.int32)
+        offsets = rng.integers(0, native_sc_gather.WINDOW_ROWS, count, dtype=np.int32)
+        live = rng.random(count) < 0.9
+        source = rng.choice(3, count // lanes, p=[0.5, 0.4, 0.1])  # window, HBM, skip
+        slot_source = np.repeat(source, lanes)
+        live &= slot_source != 2
+        encoded = np.where(
+            slot_source == 0,
+            native_sc_gather.WINDOW_SPMEM | np.where(live, offsets, 0),
+            np.where(slot_source == 2, native_sc_gather.WINDOW_SKIP, rows),
+        ).astype(np.int32)
+        decoded = np.where(slot_source == 0, window_rows[offsets], rows)
+        for live_bound in (None, 5 * topk + 1000):
+            with self.subTest(live=live_bound):
+                kw = dict(out_size=count, packed_rope=True, packed_out=True)
+                if live_bound is not None:
+                    kw.update(num_live_indices=jnp.int32(live_bound), live_multiple=1)
+                want = native_sc_gather.dsa_gather_native_sc(
+                    nope_i32,
+                    rope_i32,
+                    jnp.asarray(decoded.reshape(query_tokens, topk)),
+                    ring_buffers=4,
+                    **kw,
+                )
+                got = native_sc_gather.dsa_gather_native_sc(
+                    nope_i32,
+                    rope_i32,
+                    jnp.asarray(encoded.reshape(query_tokens, topk)),
+                    linear_indices=True,
+                    window_cache=True,
+                    window_pieces=jnp.asarray(pieces),
+                    **kw,
+                )
+                atoms = (live_bound or count) // native_sc_gather.OCCURRENCES_PER_ATOM
+                slot = live & (
+                    np.arange(count) < atoms * native_sc_gather.OCCURRENCES_PER_ATOM
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(got[0])[slot], np.asarray(want[0])[slot]
+                )
+                # Packed rope rows hold 8 keys: compare rows whose keys are all live.
+                rope_slot = slot.reshape(-1, 2 * native_sc_gather.ROPE_PACKING)
+                quads = native_sc_gather.QUADS_PER_ATOM
+                half = native_sc_gather.PACKED_OUT_ROWS
+                # Row p of an atom holds quads p and p + 8 (`packed_out`).
+                quad_live = rope_slot.reshape(
+                    -1, quads, native_sc_gather.ROPE_PACKING
+                ).all(-1)
+                row_live = (quad_live[:, :half] & quad_live[:, half:]).reshape(-1)
+                np.testing.assert_array_equal(
+                    np.asarray(got[1])[row_live], np.asarray(want[1])[row_live]
+                )
+
     def test_live_vec_geometry_steps_down_by_gcd(self):
         atom = native_sc_gather.OCCURRENCES_PER_ATOM
         topk = 2048

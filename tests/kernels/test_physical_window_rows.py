@@ -1,0 +1,218 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""`prepare_physical_window_rows` (the window cache on the uncapped non-DCP
+SparseCore path): every live slot's decoded row is its physical row, and the
+sparse MLA call attends bit-identically with the window cache on.
+
+Runs on TPU, or on CPU in the Pallas TPU interpreter (with the CPU stand-in
+for the SparseCore gather, which decodes the window list).
+"""
+
+import os
+import sys
+from unittest import mock
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import sparse_mla_cpu_interpret as cpu_interpret  # noqa: E402
+from test_physical_rows import _finite_words, _reference  # noqa: E402
+
+from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla  # noqa: E402
+from vllm_torchtpu.kernels.mla.sparse import native_sc_gather  # noqa: E402
+
+
+def _recent_inputs(
+    rng,
+    num_tokens,
+    topk,
+    max_num_seqs,
+    pages_per_seq,
+    prefix,
+    total_pages,
+    page_size,
+    used_tokens,
+    recent_frac,
+    pad_frac,
+):
+    """Requests of `prefix` cached tokens plus their new tokens; each token
+    picks `recent_frac` of its top-k among its newest positions and the rest
+    over its whole context, in column (position) order, -1 padding last;
+    garbage rows for the bucket's padding tokens."""
+    page_indices = rng.permutation(total_pages)[: max_num_seqs * pages_per_seq]
+    cuts = np.sort(rng.choice(np.arange(1, used_tokens), max_num_seqs - 1))
+    cu_q_lens = np.concatenate([[0], cuts, [used_tokens]]).astype(np.int32)
+    topk_indices = rng.integers(-3, 1 << 24, (num_tokens, topk))
+    for s in range(max_num_seqs):
+        for i, t in enumerate(range(cu_q_lens[s], cu_q_lens[s + 1])):
+            ctx = prefix + i + 1
+            recent = int(topk * recent_frac)
+            near = ctx - 1 - rng.integers(0, min(ctx, 3 * topk), recent)
+            far = rng.integers(0, ctx, topk - recent)
+            picks = np.sort(np.concatenate([near, far]))
+            picks[rng.random(topk) < pad_frac] = -1
+            topk_indices[t] = np.concatenate([picks[picks >= 0], picks[picks < 0]])
+    return (
+        topk_indices.astype(np.int32),
+        page_indices.astype(np.int32),
+        cu_q_lens,
+    )
+
+
+def _window_rows(topk, pages, cu, used, chunk, page_size, total_pages):
+    with cpu_interpret.cpu_interpret_context():
+        rows, pieces = sparse_mla.prepare_physical_window_rows(
+            jnp.asarray(topk),
+            jnp.sum(jnp.asarray(topk) != -1, axis=-1),
+            jnp.asarray(pages),
+            jnp.asarray(cu),
+            jnp.int32(used),
+            chunk_tokens=chunk,
+            page_size=page_size,
+            total_num_pages=total_pages,
+        )
+        return [np.asarray(r) for r in rows], [np.asarray(p) for p in pieces]
+
+
+def _decode(rows, pieces, num_rows):
+    return np.concatenate(
+        [
+            np.asarray(
+                cpu_interpret._decode_window_list(
+                    jnp.asarray(r.reshape(-1)), jnp.asarray(p), num_rows
+                )
+            )
+            for r, p in zip(rows, pieces, strict=True)
+        ]
+    )
+
+
+CASES = {
+    # served-like: 2 requests at a ~10K prefix, 256-token chunks, top-k 2048
+    "served": (512, 2048, 2, 64, 10240, 4096, 256, 512, 0.5, 0.0, 256),
+    # several requests per chunk, -1 padding, garbage padding tokens
+    "mixed": (192, 512, 5, 128, 6000, 3000, 64, 150, 0.6, 0.05, 64),
+    # a ragged last chunk, short contexts (window clipped at page 0)
+    "ragged": (88, 256, 3, 64, 100, 400, 64, 88, 0.3, 0.1, 32),
+}
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_window_rows_decode_to_the_physical_rows(case):
+    (num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad, chunk) = (
+        CASES[case]
+    )
+    rng = np.random.default_rng(3)
+    topk_idx, pages, cu = _recent_inputs(
+        rng, num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad
+    )
+    rows, pieces = _window_rows(topk_idx, pages, cu, used, chunk, page, total)
+    want = _reference(topk_idx, pages, cu, page, total).reshape(-1)
+    flat = np.concatenate([r.reshape(-1) for r in rows])
+    got = _decode(rows, pieces, total * page)
+    live = topk_idx.reshape(-1) != -1
+    np.testing.assert_array_equal(got[live], want[live])
+    # Streams that read HBM keep every row, dead slots included.
+    first = flat.reshape(-1, native_sc_gather.NUM_LANES)[:, :1]
+    hbm = np.broadcast_to(
+        (first >= 0) & (first < native_sc_gather.WINDOW_SPMEM),
+        (first.shape[0], native_sc_gather.NUM_LANES),
+    ).reshape(-1)
+    np.testing.assert_array_equal(flat[hbm], want[hbm])
+    in_window = first >= native_sc_gather.WINDOW_SPMEM
+    assert 0 < in_window.mean() < 1, in_window.mean()
+
+
+def test_window_rows_catch_a_shifted_window():
+    """Positive control: the window's pieces moved by one row must show up."""
+    (num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad, chunk) = (
+        CASES["served"]
+    )
+    rng = np.random.default_rng(3)
+    topk_idx, pages, cu = _recent_inputs(
+        rng, num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad
+    )
+    rows, pieces = _window_rows(topk_idx, pages, cu, used, chunk, page, total)
+    want = _reference(topk_idx, pages, cu, page, total).reshape(-1)
+    got = _decode(rows, [p + 1 for p in pieces], total * page)
+    live = topk_idx.reshape(-1) != -1
+    assert (got[live] != want[live]).sum() > 0
+
+
+@pytest.mark.parametrize("num_tokens,used", [(256, 256), (256, 201)])
+def test_sparse_attention_with_the_window_cache_is_bitwise(num_tokens, used):
+    """The uncapped SparseCore call with `gather_window_cache` attends exactly
+    as with the ring gather on the plain physical rows."""
+    heads, nope, rope, topk, page_size, pps, total = 16, 512, 64, 512, 64, 128, 400
+    rng = np.random.default_rng(1)
+    topk_idx, pages, cu = _recent_inputs(
+        rng, num_tokens, topk, 3, pps, 5000, total, page_size, used, 0.5, 0.05
+    )
+    distribution = jnp.array([0, 3, 3], jnp.int32)
+    q = jnp.asarray(rng.standard_normal((num_tokens, heads, nope)) * 0.25, jnp.bfloat16)
+    q_pe = jnp.asarray(
+        rng.standard_normal((num_tokens, heads, rope)) * 0.25, jnp.bfloat16
+    )
+    cache_nope = jnp.asarray(_finite_words(rng, (total, page_size, 128)))
+    cache_rope = jnp.asarray(_finite_words(rng, (total, page_size // 8, 128)))
+
+    gather = cpu_interpret.dsa_gather_cpu_interpret
+    windowed = []
+
+    def recording_gather(*args, **kwargs):
+        windowed.append(kwargs.get("window_pieces") is not None)
+        return gather(*args, **kwargs)
+
+    def run(window):
+        jax.clear_caches()  # trace again, so the gather calls are recorded
+        with (
+            mock.patch.object(
+                cpu_interpret, "dsa_gather_cpu_interpret", recording_gather
+            ),
+            cpu_interpret.cpu_interpret_context(),
+        ):
+            out = sparse_mla.sparse_ragged_paged_attention(
+                q,
+                cache_nope,
+                cache_rope,
+                jnp.asarray(topk_idx),
+                jnp.asarray(pages),
+                jnp.asarray(cu),
+                distribution,
+                sm_scale=(nope + rope) ** -0.5,
+                k_scale=1.0,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                gather_and_attention_chunk_size=64,
+                sparsecore_gather_ring_buffers=4,
+                plain_body_levers=sparse_mla.PLAIN_BODY_DEFAULT,
+                q_pe=q_pe,
+                packed_rope=True,
+                packed_gather=True,
+                gather_window_cache=window,
+            )
+            return np.asarray(jax.lax.bitcast_convert_type(out, jnp.uint16))
+
+    want = run(False)
+    assert windowed and not any(windowed)
+    windowed.clear()
+    got = run(True)
+    assert windowed and all(windowed)
+    rows = cu[-1]
+    assert np.isfinite(
+        np.asarray(jax.lax.bitcast_convert_type(want, jnp.bfloat16), np.float32)[:rows]
+    ).all()
+    np.testing.assert_array_equal(got[:rows], want[:rows])

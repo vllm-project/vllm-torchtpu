@@ -507,6 +507,7 @@ def _window_kernel(
     rope_hbm_ref: Any,
     indices_hbm_ref: Any,
     live_hbm_ref: Any,
+    pieces_hbm_ref: Any,
     nope_out_hbm_ref: Any,
     rope_out_hbm_ref: Any,
     *,
@@ -546,7 +547,8 @@ def _window_kernel(
 
     Every subcore copies its share of the window's 64-row pieces into its
     SparseCore's Spmem (direct DMAs, all in flight), then the subcores meet
-    once.
+    once. The pieces' first cache rows come past the index list, or from
+    `pieces_hbm_ref` when the caller passes them separately.
     The fill walks the owner's atoms with `WINDOW_BUFFERS` in flight; each
     16-slot stream reads HBM or Spmem by its list entry, or nothing. Spmem
     reads signal their own semaphores: an HBM read and a Spmem read in flight
@@ -697,10 +699,11 @@ def _window_kernel(
                     ] = data[band]
 
     def load_window():
-        pltpu.sync_copy(
-            indices_hbm_ref.at[pl.ds(window_offset, WINDOW_PIECES)],
-            piece_vmem_ref.at[pl.ds(0, WINDOW_PIECES)],
-        )
+        if pieces_hbm_ref is None:
+            pieces_src = indices_hbm_ref.at[pl.ds(window_offset, WINDOW_PIECES)]
+        else:
+            pieces_src = pieces_hbm_ref.at[pl.ds(0, WINDOW_PIECES)]
+        pltpu.sync_copy(pieces_src, piece_vmem_ref.at[pl.ds(0, WINDOW_PIECES)])
         pieces = WINDOW_PIECES // num_subcores
         copies = []
         for j in range(pieces):
@@ -832,11 +835,13 @@ def _window_gather(
     live: bool,
     nope_words: int = 128,
     ring_buffers: int = 0,
+    separate_pieces: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`dsa_gather_native_sc(window_cache=True)`'s kernel call; `operands` are
     the cache views, the flat index list with the window pieces past
-    `out_size`, and the live vector when `live`. With `ring_buffers` it is
-    the ring gather's call instead: no window, `ring_buffers` atoms in flight."""
+    `out_size` (or, with `separate_pieces`, as the last operand), and the live
+    vector when `live`. With `ring_buffers` it is the ring gather's call
+    instead: no window, `ring_buffers` atoms in flight."""
     window = not ring_buffers
     if not window:
         if not ring_gather_supported(atoms_per_batch, ring_buffers):
@@ -904,8 +909,9 @@ def _window_gather(
     def body(*refs, **scr):
         nope, rope, idx = refs[:3]
         live_ref = refs[3] if live else None
+        pieces_ref = refs[3 + live] if separate_pieces else None
         nope_o, rope_o = refs[-2:]
-        return inner(nope, rope, idx, live_ref, nope_o, rope_o, **scr)
+        return inner(nope, rope, idx, live_ref, pieces_ref, nope_o, rope_o, **scr)
 
     return core_map_helper.kernel(
         body,
@@ -1228,6 +1234,7 @@ def dsa_gather_native_sc(
     window_cache: bool = False,
     nope_words: int = 128,
     ring_buffers: int = 0,
+    window_pieces: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -1314,6 +1321,9 @@ def dsa_gather_native_sc(
     the window into Spmem once, reads window streams from there and skips
     streams without a live slot. Every live slot gets the same bytes; a
     skipped or window stream's dead slots get other finite rows.
+    ``window_pieces`` (i32[128], with ``window_cache``) carries the meta row
+    as its own operand instead (`kernel.prepare_physical_window_rows`), and
+    ``indices`` then holds exactly ``out_size`` entries.
 
     ``ring_buffers`` (> 0) gathers the same rows into the same outputs with
     that many atoms' row reads in flight per subcore (a manual ring) instead
@@ -1336,8 +1346,15 @@ def dsa_gather_native_sc(
         raise ValueError("native-SC ROPE must be quarter-major uint32[...,128]")
     if indices.dtype != jnp.int32 or indices.ndim != 2:
         raise ValueError("indices must be int32[query, topk]")
+    if window_pieces is not None and (
+        not window_cache
+        or window_pieces.shape != (128,)
+        or window_pieces.dtype != jnp.int32
+    ):
+        raise ValueError("window_pieces must be i32[128], with window_cache")
     if live_vec_offset is None:
-        expected_size = out_size + (WINDOW_META_ROWS * 128 if window_cache else 0)
+        meta = window_cache and window_pieces is None
+        expected_size = out_size + (WINDOW_META_ROWS * 128 if meta else 0)
         if indices.size != expected_size:
             raise ValueError(
                 f"indices has {indices.size} values, expected {expected_size}"
@@ -1488,6 +1505,8 @@ def dsa_gather_native_sc(
                 "window_cache takes linear indices bounded by num_live_indices or "
                 "live_vec, without row_live_atoms, kv_write or is_dcp_mode"
             )
+        if window_pieces is not None:
+            operands.append(window_pieces)
         return _window_gather(
             operands,
             out_size=out_size,
@@ -1500,6 +1519,7 @@ def dsa_gather_native_sc(
             packed_out=packed_out,
             live=live,
             nope_words=nope_words,
+            separate_pieces=window_pieces is not None,
         )
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,
