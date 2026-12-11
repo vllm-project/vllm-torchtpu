@@ -118,8 +118,8 @@ def _same(ref, got):
         (2, 4, 8, 512, 24, 16),  # mixed 1- and 2-group tiles: carried groups
         # run at the full width (`carry_full_width`, decode) in both calls
         (2, 4, 16, 512, 12, 16),  # 128 tokens: the whole table in SMEM, no rows
-        (2, 4, 18, 300, 6, 32),  # 144 tokens: 18 tiles a step, 4 sets of 4 + 2
-        (2, 4, 6, 512, 12, 16),  # 48 tokens (rows): 6 tiles, a set of 4 + 2
+        (2, 4, 18, 300, 6, 32),  # 144 tokens: 18 tiles a step, 2 sets of 8 + 2
+        (2, 4, 6, 512, 12, 16),  # 48 tokens (rows): 6 tiles, one set of 6
     ],
 )
 def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
@@ -187,9 +187,10 @@ def test_pair_rows_keeps_table_out_of_smem(served):
         (8, 12, 16),  # 64 tokens: rows streamed
         (16, 12, 16),  # 128 tokens: whole table
         (24, 14, 16),  # 192 tokens: one 24-tile grid step a head
-        (22, 10, 16),  # 176 tokens: 22-tile steps, 5 sets of 4 + 2
+        (22, 10, 16),  # 176 tokens: 22-tile steps, 2 sets of 8 + 6
         (36, 12, 16),  # 288 tokens: one 36-tile grid step a head
         (48, 10, 16),  # 384 tokens: one 48-tile grid step a head
+        (60, 8, 16),  # 480 tokens: 30-tile steps, four tiles a body (> 448)
     ],
 )
 def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):

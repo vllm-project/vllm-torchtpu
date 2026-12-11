@@ -2245,7 +2245,9 @@ def _pair_loop(
 
     def run_set(w, n, i):
         """Groups ``w .. w + n - 1`` (``n <= n_par`` tiles, set `i` of `n_par`
-        tiles from the step's first: its output rows) in one body."""
+        tiles from the step's first: its output rows) in one body. The rows
+        start at ``n_par * i * block_q``, a multiple of ``gcd(n, n_par) *
+        block_q`` for a closing set of ``n < n_par`` tiles too."""
         if lean and not table_rows:
             start_set(w + n_par, n)
         else:
@@ -4009,7 +4011,8 @@ def _chunked_call(
         )
         _proof(
             DECODE_OPT_ENV,
-            f"MSA decode tiles run up to {per_body} at a time"
+            f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time (up to "
+            f"{_DECODE_TILES_PER_BODY_LARGE} past {_DECODE_WIDE_BODY_MAX_TOKENS} tokens)"
             + (", table rows streamed" if rows else ""),
         )
         call = functools.partial(call, pair=per_body, pair_rows=rows)
