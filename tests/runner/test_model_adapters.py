@@ -216,7 +216,7 @@ def test_forward_model_passes_adapter_kwargs(model_kwargs):
         return torch.zeros(2, 4)
 
     out, aux = TPUModelRunner._forward_model_with_kwargs(
-        NS(model=model),
+        NS(model=model, _megakernel=None),
         torch.zeros(2, dtype=torch.int32),
         torch.zeros(2, dtype=torch.int32),
         None,
@@ -450,6 +450,7 @@ def test_capture_model_precompiles_the_adapter_inputs(monkeypatch):
     runner.vllm_config = runner.device = runner.model = None
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner._megakernel = None
     runner.num_tokens_paddings = [16, 32]
     runner.num_reqs_max_model_len, runner.num_reqs_most_model_len = 4, None
     calls = []

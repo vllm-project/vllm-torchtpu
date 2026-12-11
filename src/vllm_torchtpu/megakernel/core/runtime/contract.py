@@ -43,6 +43,7 @@ FEATURE_KV_OFFLOAD = "kv_offload"
 FEATURE_KV_TRANSFER = "kv_transfer"
 FEATURE_EPLB_DYNAMIC = "eplb_dynamic"
 FEATURE_SLEEP_MODE = "sleep_mode"
+FEATURE_ROUTED_EXPERTS = "routed_experts"  # writes the routed-expert table
 FEATURES: frozenset[str] = frozenset(
     {
         FEATURE_LORA,
@@ -55,11 +56,11 @@ FEATURES: frozenset[str] = frozenset(
         FEATURE_KV_TRANSFER,
         FEATURE_EPLB_DYNAMIC,
         FEATURE_SLEEP_MODE,
+        FEATURE_ROUTED_EXPERTS,
     }
 )
 
-# --- Parallelism kinds. A spec declares the kinds it serves under ("tp" is
-# required); the runtime detects the others from the config.
+# --- Parallelism kinds a spec serves under ("tp" required; others detected).
 PAR_TP = "tp"
 PAR_EP_IN_TP = "ep_in_tp"
 PAR_DP = "dp"
@@ -93,10 +94,9 @@ REQUIRES_KEYS: Mapping[str, str] = {
 
 NUMERICS: frozenset[str] = frozenset({"exact", "approx"})
 
-# --- Collective domains: the group of ranks a spec's kernel communicates
-# across, which is the group the runtime's startup / bind agreements must
-# span. Only "tp" (the TP group) is served today; the others decline at
-# startup with `parallelism_unsupported:<domain>`.
+# --- Collective domains: the ranks a spec's kernel communicates across (the
+# group the startup / bind agreements span). Only "tp" is served today; the
+# others decline at startup with `parallelism_unsupported:<domain>`.
 DOMAIN_TP = "tp"
 DOMAIN_TP_X_DCP = "tp_x_dcp"
 DOMAIN_KERNEL_MESH = "kernel_mesh"
@@ -216,9 +216,12 @@ class MonoProgram(Protocol):
     `view` is the adapter's read-only `RunnerView`; `fwd` its per-step
     `ForwardView`. Optional methods (looked up with `getattr`):
     `warmup_session()` (a context manager around warmup),
-    `check_compiled_ir(debug, bucket)`, `attach_draft(drafter)` /
-    `detach_draft()`, `on_warmup_done()` (called once per bind, after the
-    worker finishes its whole warmup).
+    `check_compiled_ir(debug, bucket)`, `attach_draft(drafter)` (after a
+    bind every rank agreed on, before warmup; only with a drafter) /
+    `detach_draft()` (on a bind decline), `on_warmup_done()` (called once per
+    bind, after the worker finishes its whole warmup), `hbm_reserve_bytes(view)`
+    (the HBM its compiled steps and `bind` buffers take, which the KV-cache
+    budget sets aside; 0 without it).
     `decide` may return `None` for a step it doesn't see (no metadata): stock,
     not counted in the step mix.
     """
