@@ -340,8 +340,10 @@ def served_layer(t, cfg, layers=None):
         return out
 
     donated = [x.name for x in ops if x.donate]
+    # Small L: the post-call caches are compared too (write-through drop-ins must show the written bytes).
+    cmp = ("qkv", "residual") + (tuple(k for k in donated if k not in ("qkv", "residual")) if nl <= 2 else ())
     return Case(f"served_layer_L{nl}", t, cfg, ops, fn, tuple(donated), {k: k for k in donated},
-                compare=("qkv", "residual"), family="layer", meta=dict(layers=nl, pages=pages))
+                compare=cmp, family="layer", meta=dict(layers=nl, pages=pages))
 
 
 def _ka_common(t, cfg):

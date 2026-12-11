@@ -60,6 +60,10 @@ class LayerGeom:
     max_tiles: int = 62
     pages_per_seq: int = 4096
     max_runs: int = 16
+    # Indexer q rows: True = f32 of the bf16-rounded rotation (rotate_rows); False = the f32 rotation without the
+    # bf16 rounding, as XLA:TPU computes the served pad(rotate_queries(index_q).astype(f32)) when its excess-precision
+    # simplification drops the f32 -> bf16 -> f32 convert pair (mkb_bitwise.md).
+    iq_round: bool = True
 
 
 @contextlib.contextmanager
@@ -142,7 +146,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                       wp["scratch"], lead=tuple(wr_sp))
             # 3. rotations
             qrows_v[...] = jnp.zeros(qrows_v.shape, F32)
-            qrows_v[pl.ds(0, t), :] = rotate_rows(iq_v[...], hmat).astype(F32)
+            if g.iq_round:
+                qrows_v[pl.ds(0, t), :] = rotate_rows(iq_v[...], hmat).astype(F32)
+            else:
+                qrows_v[pl.ds(0, t), :] = jnp.dot(iq_v[...], hmat, preferred_element_type=F32) * (1.0 / d)
             for i in range(hl):
                 qrot_v[i] = rotate_rows(q_v[i], hmat)
 

@@ -33,7 +33,8 @@ def _parse(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tokens", default="8,16,24")
     p.add_argument("--arms", default="served_layer1,served_layer,ka_seq,ka_loop")
-    p.add_argument("--pairs", default="ka_seq:ka_loop", help="a:b,... bitwise comparisons of arm outputs")
+    p.add_argument("--pairs", default="ka_seq:ka_loop",
+                   help="a:b,... bitwise comparisons of arm outputs (arm spec or case name, e.g. served_layer_L1:mkb_layer)")
     p.add_argument("--set", action="append", default=[], help="Cfg override k=v (layers=28, ctx=a:b, seed=0)")
     p.add_argument("--reps", type=int, default=8, help="chained calls for the device slope")
     p.add_argument("--iters", type=int, default=20)
@@ -79,6 +80,20 @@ def _bits(x):
     import numpy as np
     x = np.asarray(x)
     return x.view({1: np.uint8, 2: np.uint16, 4: np.uint32, 8: np.uint64}[x.dtype.itemsize])
+
+
+def _diff_detail(a, b):
+    """Where two outputs differ: rows (leading index, per rank block) with a difference, the first few, and the
+    largest |a - b| for floats."""
+    import numpy as np
+    d = _bits(a) != _bits(b)
+    rows = np.nonzero(d.reshape(d.shape[0], -1).any(axis=1))[0]
+    out = {"rows": int(rows.size), "first_rows": rows[:12].tolist()}
+    if np.issubdtype(np.asarray(a).dtype, np.floating) or np.asarray(a).dtype.name == "bfloat16":
+        fa, fb = np.asarray(a, np.float32), np.asarray(b, np.float32)
+        out["maxabs"] = float(np.nanmax(np.abs(fa - fb)))
+        out["ref_absmax"] = float(np.nanmax(np.abs(fa)))
+    return out
 
 
 def _prof(chain, args, reps_arr, tag):
@@ -234,6 +249,7 @@ def main(argv=None):
             try:
                 rec, cmp = run_arm(arm, t, cfg, mesh, pool, a)
                 cmps[arm] = cmp
+                cmps.setdefault(rec["case"], cmp)  # pairs may name the case (plug-in specs contain ':')
             except Exception as e:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
@@ -243,7 +259,9 @@ def main(argv=None):
         for x, y in pairs:
             if x in cmps and y in cmps:
                 nd = {k: int((_bits(cmps[x][k]) != _bits(cmps[y][k])).sum()) for k in cmps[x] if k in cmps[y]}
-                rec = dict(pair=f"{x}:{y}", t=t, bitwise=all(v == 0 for v in nd.values()), ndiff=nd)
+                rec = dict(pair=f"{x}:{y}", t=t, bitwise=all(v == 0 for v in nd.values()), ndiff=nd,
+                           size={k: int(cmps[x][k].size) for k in nd},
+                           detail={k: _diff_detail(cmps[x][k], cmps[y][k]) for k, v in nd.items() if v})
                 results.append(rec)
                 print("MB", json.dumps(rec), flush=True)
     if a.json:
