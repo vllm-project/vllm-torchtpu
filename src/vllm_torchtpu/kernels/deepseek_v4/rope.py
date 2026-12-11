@@ -168,13 +168,15 @@ def _rope_body(
     out_dtype: jnp.dtype,
     quant_dtype: jnp.dtype | None,
     power_of_two: bool = False,
+    weighted: bool = False,
 ) -> None:
     """Process one ``(tile_n, [num_heads,] LANE)`` chunk.
 
     Without ``quant_dtype`` the whole rotated chunk (NoPE lanes pass through via
     the identity rotation) is written to the single ``out_ref``. With it, the
     rotated chunk is quantized along the lanes and written to the
-    ``(q_ref, scale_ref)`` outputs instead.
+    ``(q_ref, scale_ref)`` outputs instead; ``weighted`` reads a per-row weight
+    ref first and writes ``weight * scale`` in place of the scale.
     """
     x = x_ref[...].astype(jnp.float32)
     cos, sin = _cos_sin_lanes(cos_sin_ref[...], rotary_dim=rotary_dim, inverse=inverse)
@@ -190,7 +192,10 @@ def _rope_body(
         out_ref[...] = y.astype(out_dtype)
         return
 
-    q_ref, scale_ref = out_refs
+    if weighted:
+        weight_ref, q_ref, scale_ref = out_refs
+    else:
+        q_ref, scale_ref = out_refs
     qmax = dtype_max(quant_dtype)
     if power_of_two:
         # Match a standalone RoPE output followed by the Indexer quantizer.
@@ -198,7 +203,10 @@ def _rope_body(
         amax = jnp.maximum(jnp.max(jnp.abs(y), axis=-1, keepdims=True), 1e-4)
         scale = jnp.exp2(jnp.ceil(jnp.log2(amax / qmax)))
         q_ref[...] = (y / scale).astype(quant_dtype)
-        scale_ref[...] = scale.reshape(scale_ref.shape)
+        scale = scale.reshape(scale_ref.shape)
+        if weighted:
+            scale = weight_ref[...].astype(jnp.float32) * scale
+        scale_ref[...] = scale
         return
 
     # One scale per row, i.e. over the whole ``LANE``-wide channel axis.
@@ -206,7 +214,10 @@ def _rope_body(
     scale = abs_max / qmax
     scale_inv = jnp.where(abs_max == 0.0, 0.0, 1.0 / scale)
     q_ref[...] = (y * scale_inv).astype(quant_dtype)
-    scale_ref[...] = scale.reshape(scale_ref.shape)
+    scale = scale.reshape(scale_ref.shape)
+    if weighted:
+        scale = weight_ref[...].astype(jnp.float32) * scale
+    scale_ref[...] = scale
 
 
 def _kernel(
@@ -215,7 +226,8 @@ def _kernel(
     # HBM inputs
     x_hbm_ref: jax.Ref,
     cos_sin_cache_hbm_ref: jax.Ref,
-    # HBM outputs: (out,) aliased onto x_hbm_ref, or (q, scales) when quantizing
+    # HBM outputs: (out,) aliased onto x_hbm_ref, or (q, scales) when quantizing,
+    # after the row weights' HBM input when weighted
     *out_hbm_refs: jax.Ref,
     num_tiles: int,
     tile_n: int,
@@ -229,6 +241,7 @@ def _kernel(
     cos_sin_dtype: jnp.dtype,
     quant_dtype: jnp.dtype | None,
     power_of_two: bool = False,
+    weight_dtype: jnp.dtype | None = None,
 ) -> None:
     def x_index_map(i):
         if len(x_block_shape) == 3:
@@ -267,7 +280,7 @@ def _kernel(
         x_alloc = pltpu.BufferedRef.input(x_spec, in_dtype, buffer_count=2)
         out_allocs = (pltpu.BufferedRef.output(x_spec, out_dtype, buffer_count=2),)
     else:
-        q_hbm_ref, scale_hbm_ref = out_hbm_refs
+        *weight_hbm_refs, q_hbm_ref, scale_hbm_ref = out_hbm_refs
         x_ref_args = (x_hbm_ref,)
         out_ref_args = (q_hbm_ref, scale_hbm_ref)
         q_spec = pl.BlockSpec(
@@ -287,6 +300,14 @@ def _kernel(
             pltpu.BufferedRef.output(q_spec, quant_dtype, buffer_count=2),
             pltpu.BufferedRef.output(scale_spec, jnp.float32, buffer_count=2),
         )
+    weighted = weight_dtype is not None
+    weight_specs, weight_allocs, weight_args = [], (), ()
+    if weighted:
+        weight_specs = [scale_spec]
+        weight_allocs = (
+            pltpu.BufferedRef.input(scale_spec, weight_dtype, buffer_count=2),
+        )
+        weight_args = tuple(weight_hbm_refs)
 
     pipeline = pltpu.emit_pipeline(
         functools.partial(
@@ -296,17 +317,19 @@ def _kernel(
             out_dtype=out_dtype,
             quant_dtype=quant_dtype,
             power_of_two=power_of_two,
+            weighted=weighted,
         ),
         grid=(num_tiles,),
-        in_specs=[x_spec, cos_sin_spec],
+        in_specs=[x_spec, cos_sin_spec, *weight_specs],
         out_specs=out_specs,
     )
 
-    @pl.with_scoped(allocations=(x_alloc, cos_sin_alloc, *out_allocs))
+    @pl.with_scoped(allocations=(x_alloc, cos_sin_alloc, *weight_allocs, *out_allocs))
     def _run(allocations):
         pipeline(
             *x_ref_args,
             (cos_sin_cache_hbm_ref, positions_ref),
+            *weight_args,
             *out_ref_args,
             allocations=allocations,
         )
@@ -415,6 +438,7 @@ def _rope_call(
     inverse: bool,
     quant_dtype: jnp.dtype | None,
     power_of_two: bool = False,
+    row_weights: jax.Array | None = None,
     name: str,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Builds the ``pallas_call``; see the public wrappers for the contract."""
@@ -456,7 +480,13 @@ def _rope_call(
         cos_sin_dtype=cos_sin_cache.dtype,
         quant_dtype=quant_dtype,
         power_of_two=power_of_two,
+        weight_dtype=None if row_weights is None else row_weights.dtype,
     )
+
+    weights = ()
+    if row_weights is not None:
+        assert quant_dtype is not None and row_weights.shape == x.shape[:-1]
+        weights = (row_weights,)
 
     if quant_dtype is None:
         out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
@@ -478,7 +508,8 @@ def _rope_call(
         in_specs=(
             pl.BlockSpec(memory_space=pltpu.HBM),  # x
             pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin_cache
-        ),
+        )
+        + (pl.BlockSpec(memory_space=pltpu.HBM),) * len(weights),  # row_weights
         out_specs=out_specs,
     )
 
@@ -492,7 +523,7 @@ def _rope_call(
             disable_bounds_checks=True,
         ),
         name=name,
-    )(positions, x, cos_sin_cache)
+    )(positions, x, cos_sin_cache, *weights)
 
 
 @functools.partial(
@@ -606,6 +637,7 @@ def rope_quant(
     inverse: bool = False,
     quant_dtype: jnp.dtype = jnp.float8_e4m3fn,
     power_of_two: bool = False,
+    row_weights: jax.Array | None = None,
     name: str = "rope_quant",
 ) -> tuple[jax.Array, jax.Array]:
     """RoPE fused with per-row dynamic quantization of the rotated values.
@@ -613,6 +645,8 @@ def rope_quant(
     Same rotation as ``rope``, but the result is quantized to ``quant_dtype``
     inside the kernel. ``power_of_two`` preserves input-dtype rounding after
     rotation, then uses the V4.1 Indexer E4M3 power-of-two scale contract.
+    ``row_weights`` (``x.shape[:-1]``) returns ``row_weights * scale`` (in
+    FP32) in place of the scale, saving the caller an XLA op over it.
     """
     return _rope_call(
         x,
@@ -621,5 +655,6 @@ def rope_quant(
         inverse=inverse,
         quant_dtype=quant_dtype,
         power_of_two=power_of_two,
+        row_weights=row_weights,
         name=name,
     )

@@ -261,8 +261,7 @@ def _quantize_query(
 ) -> tuple[jax.Array, jax.Array]:
     from vllm_torchtpu.kernels.deepseek_v4.rope import rope_quant
 
-    values, scales = rope_quant(q, positions, cos_sin, power_of_two=True)
-    return values, weights.astype(jnp.float32) * scales
+    return rope_quant(q, positions, cos_sin, power_of_two=True, row_weights=weights)
 
 
 def _write(

@@ -231,6 +231,27 @@ class RopeQuantTest(parameterized.TestCase):
         )
         assert_bits_equal(q, q_expected)
 
+    @parameterized.product(num_tokens=(16, 1024))
+    def test_row_weights_fold_into_scales(self, num_tokens):
+        """``row_weights`` returns ``weights * scale`` bit for bit, q unchanged."""
+        shape = (num_tokens, 32, 128)  # the V4.1 indexer query
+        rng = np.random.default_rng(1)
+        x = jnp.asarray(rng.normal(size=shape).astype(jnp.bfloat16))
+        positions = jnp.asarray(
+            rng.integers(0, 4096, size=(num_tokens,)).astype(np.int32)
+        )
+        cos_sin_cache = jnp.asarray(make_cos_sin_cache(4096, ROTARY_DIM, 1))
+        weights = jnp.asarray(rng.normal(size=shape[:2]).astype(jnp.bfloat16))
+        q, scales = rope_quant(x, positions, cos_sin_cache, power_of_two=True)
+        q_w, weighted = rope_quant(
+            x, positions, cos_sin_cache, power_of_two=True, row_weights=weights
+        )
+        assert_bits_equal(q_w, q)
+        expected = weights.astype(jnp.float32) * scales
+        assert_bits_equal(
+            np.ascontiguousarray(weighted), np.ascontiguousarray(expected)
+        )
+
 
 class QNormRopeTest(parameterized.TestCase):
     """RoPE fused with the per-head RMSNorm that precedes it on ``q``."""
