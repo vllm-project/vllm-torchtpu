@@ -58,6 +58,8 @@ ALLOWED = frozenset(
     }
 )
 _MODES = ("1", "check")
+# A site logs its counts every _LOG_EVERY direct (or checked) calls and at
+# every power of two of its dynamo calls.
 _LOG_EVERY = 20_000
 
 
@@ -231,12 +233,6 @@ def site(label: str, *, mode: str | None = None):
         return call
 
     return deco
-
-
-def report() -> None:
-    """Logs every site's counts (called with the host phase report)."""
-    for label, stats in STATS.items():
-        _log(label, stats, -1)
 
 
 def _log(label: str, stats: list[int], n_entries: int) -> None:
