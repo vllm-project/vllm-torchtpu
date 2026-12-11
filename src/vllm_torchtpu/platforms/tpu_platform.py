@@ -904,7 +904,8 @@ def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
     if spec is None:
         # No speculation: only the unpadded reason can apply, and only where
         # it grows the KV cache. SEQ_ALONG_LANE pages turn sub-page packing
-        # off, so keep HEAD_ALONG_SUBLANE pages where packing saves more.
+        # off, so keep HEAD_ALONG_SUBLANE pages where packing leaves some
+        # layer's page below the largest SEQ_ALONG_LANE page.
         if _padded_kv_heads_costing_capacity(vllm_config) is None:
             return None
         if _subpage_packing_beats_seq_along_lane(vllm_config):
@@ -1524,7 +1525,8 @@ class TpuPlatform(Platform):
             # No layout was set and the padding costs KV cache. Either the
             # backend offers no SEQ_ALONG_LANE pages, or _seq_along_lane_reason
             # returned None (a hard blocker, a speculative method not measured
-            # on them such as EAGLE3, or a model that sub-page packing serves).
+            # on them such as EAGLE3, or sub-page packing that leaves some
+            # layer's page below the largest SEQ_ALONG_LANE page).
             logger.info_once(
                 "KV cache pages (kv_cache_dtype=%s, %d KV heads per rank) are "
                 "padded on HEAD_ALONG_SUBLANE (NHD) pages. %s",

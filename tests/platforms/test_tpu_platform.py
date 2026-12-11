@@ -944,19 +944,23 @@ class TestTpuPlatform:
         assert "Use --attention-backend CUSTOM" not in padded
 
     @pytest.mark.parametrize(
-        "layer_kv_heads,disable_hma,expected,log_substring",
+        "head_sizes,layer_kv_heads,disable_hma,expected,log_substring",
         [
             # Gemma-4-26B at TP2: only the global pages pad, and they match
             # the sliding pages at 2048 bytes per token, so SEQ_ALONG_LANE
             # pages would not grow the KV cache. No switch, no log.
-            ((4, 1), None, "LBNHC", None),
+            ((256, 512), (4, 1), None, "LBNHC", None),
             # Gemma-4-26B at TP8: packing would pool the 1024 and 2048 byte
-            # pages, but unpadded pages pad both layers to 1024, which is no
-            # larger for either, so CUSTOM switches.
-            ((1, 1), None, "LBHNC", "would be padded"),
+            # pages, but the padded 1024-byte SEQ_ALONG_LANE pages are no
+            # larger than either packed page, so CUSTOM switches.
+            ((256, 512), (1, 1), None, "LBHNC", "would be padded"),
             # The same model with the hybrid KV cache manager off: the runner
             # does not pack, so unpadded pages halve the largest page.
-            ((1, 1), True, "LBHNC", "would be padded"),
+            ((256, 512), (1, 1), True, "LBHNC", "would be padded"),
+            # Packed pages of 512 and 2048 bytes per token: the 512 stays
+            # below the 1024 that SEQ_ALONG_LANE pads to, so CUSTOM keeps
+            # them for packing and says why.
+            ((128, 512), (1, 1), None, "LBNHC", "sub-page packing"),
         ],
     )
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -969,12 +973,14 @@ class TestTpuPlatform:
         mock_apply_patches,
         vllm_config,
         monkeypatch,
+        head_sizes,
         layer_kv_heads,
         disable_hma,
         expected,
         log_substring,
     ):
-        """FP8 CUSTOM with Gemma 4's hd256 sliding and hd512 global layers."""
+        """FP8 CUSTOM with a sliding and a global layer of differing geometry,
+        as in Gemma 4."""
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         from vllm_torchtpu.layers.adapter.attention import (
@@ -995,7 +1001,6 @@ class TestTpuPlatform:
             "info_once",
             lambda msg, *a, **k: logged.append(msg % a),
         )
-        head_sizes = (256, 512)
         arch_config = MagicMock(total_num_hidden_layers=2)
         arch_config.__getitem__.side_effect = lambda i: SimpleNamespace(
             head_size=head_sizes[i], kv_heads=layer_kv_heads[i]
