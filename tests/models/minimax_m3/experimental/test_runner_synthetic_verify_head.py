@@ -21,6 +21,7 @@ import types
 import pytest
 import torch
 
+from vllm_torchtpu.models.minimax_m3.experimental import runner as mm_runner
 from vllm_torchtpu.models.minimax_m3.experimental.sample.rejection_sampler import (
     _synthetic_sample_and_assemble_rng_impl,
     _synthetic_verify_rows_rng_impl,
@@ -28,12 +29,6 @@ from vllm_torchtpu.models.minimax_m3.experimental.sample.rejection_sampler impor
     unconditional_to_conditional_rates,
 )
 
-# The runner module needs `ModelHooks` (#3566); skip on a base without it.
-mm_runner = pytest.importorskip(
-    "vllm_torchtpu.models.minimax_m3.experimental.runner",
-    reason="needs ModelHooks from #3566",
-    exc_type=ImportError,
-)
 MiniMaxM3Hooks = mm_runner.MiniMaxM3Hooks
 
 

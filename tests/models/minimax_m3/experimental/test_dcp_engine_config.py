@@ -29,18 +29,13 @@ from pathlib import Path
 import pytest
 
 from vllm_torchtpu.models import MODEL_DIRECTORIES
-from vllm_torchtpu.runner import model_adapters
 
 # The general plugin runs minimax_m3.register() once MODEL_DIRECTORIES lists
-# it (#4221); register() needs `vllm_torchtpu.kv_cache_dtypes` (#3126) and
-# the runner ModelHooks setup (#3566).
+# it (#4221); register() needs `vllm_torchtpu.kv_cache_dtypes` (#3126).
 pytest.importorskip(
     "vllm_torchtpu.kv_cache_dtypes", reason="needs kv_cache_dtypes from #3126"
 )
 pytestmark = [
-    pytest.mark.skipif(
-        not hasattr(model_adapters, "_SETUPS"), reason="needs ModelHooks from #3566"
-    ),
     pytest.mark.skipif(
         "minimax_m3" not in MODEL_DIRECTORIES,
         reason="needs minimax_m3 in MODEL_DIRECTORIES from #4221",

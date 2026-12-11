@@ -17,18 +17,12 @@ warm-up runs in `precompile`."""
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from vllm_torchtpu.models.minimax_m3.experimental import envs
+from vllm_torchtpu.models.minimax_m3.experimental import runner as mm_runner
 from vllm_torchtpu.runner import model_adapters
 
-# The runner module needs `ModelHooks` (#3566); skip on a base without it.
-mm_runner = pytest.importorskip(
-    "vllm_torchtpu.models.minimax_m3.experimental.runner",
-    reason="needs ModelHooks from #3566",
-    exc_type=ImportError,
-)
 MiniMaxM3Hooks = mm_runner.MiniMaxM3Hooks
 VerifyChunk = model_adapters.VerifyChunk
 
