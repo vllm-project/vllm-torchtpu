@@ -466,6 +466,18 @@ def _at_scale_row(fn: Callable[..., Any], arg: int, row0: int) -> Callable[..., 
     return at_row
 
 
+def _at_stack_layer(fn: Callable[..., Any], scale_share: int) -> Callable[..., Any]:
+    """`fn` over layer-stacked caches: its last positional argument, the
+    layer's ``int32[1]``, becomes ``layer=`` (and ``scale_share``)."""
+
+    @functools.wraps(fn)
+    def at_layer(*args, **kwargs):
+        *args, layer_t = args
+        return fn(*args, layer=layer_t[0], scale_share=scale_share, **kwargs)
+
+    return at_layer
+
+
 def gather_query_heads(q: torch.Tensor, group: Any) -> torch.Tensor:
     """The DCP group's query heads ``[T, dcp * q_heads, D]``, gathered as
     they leave the rope: any op on `q` before the gather (a head-major
@@ -643,6 +655,8 @@ def get_msa_dcp_op(
     decode_rows: int = 1,
     index_reuse: bool = False,
     scale_row0: int = 0,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> Callable[..., torch.Tensor]:
     """`get_msa_op` for a KV head's context split over ``dcp`` ranks
     (`kernels.msa_dcp`).
@@ -669,6 +683,15 @@ def get_msa_dcp_op(
     tensor (``dcp_rank``, a module buffer of the caller), not a Python int:
     the rank then reaches the kernels as an input, every rank lowers to the
     same program, and one compile and one cache entry serve all ranks.
+
+    ``kv_stack`` (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK, 4-bit caches only):
+    the caches are layer-major stacks shared by every layer, kv / index
+    ``[L, ...]`` at row = the decoder layer and the scale pages ``[L /
+    scale_share, ...]`` at row ``layer // scale_share`` (``scale_row0`` as
+    for the layer alone). The op then also takes ``kv_stack_layer``, the
+    layer's ``int32[1]`` device tensor, as one more operand of its JAX ops
+    (one op set for every layer of a ``scale_row0``), and writes the
+    updated stacks back into the stack tensors.
 
     ``kv_head_replicas`` is the TP ranks per KV head. A DCP group wider than
     that spans ``dcp // kv_head_replicas`` KV heads; all-gathers then also
@@ -702,6 +725,12 @@ def get_msa_dcp_op(
             decode_rows,
             index_reuse,
             scale_row0,
+            **({"kv_stack": True, "scale_share": scale_share} if kv_stack else {}),
+        )
+    if kv_stack:
+        raise NotImplementedError(
+            "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK needs 4-bit MSA caches "
+            "(--kv-cache-dtype int4_per_token_head)"
         )
     if scale_row0:
         raise ValueError("shared scale pages need 4-bit caches")
@@ -971,15 +1000,42 @@ def _index_reuse_env() -> str:
     return f"{index_reuse.ENV}={envs.TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE!r}"
 
 
+def _stacked_kwargs(layer_t: jax.Array | None, scale_share: int) -> dict:
+    """`msa_dcp`'s stacked-cache kwargs for a JAX op body: none per layer
+    (the unchanged call), else the layer from its ``int32[1]`` operand."""
+    if layer_t is None:
+        return {}
+    return {"layer": layer_t[0], "scale_share": scale_share}
+
+
+def _kv_stack_refuse(what: str) -> None:
+    raise NotImplementedError(
+        f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: {what} does not take layer-stacked "
+        "MSA caches (served path only: int4 KV, DCP 2, one KV head per rank, "
+        "no index reuse / index split / early query gather / packed DCP "
+        "collectives)"
+    )
+
+
 def _get_msa_dcp_write_op(
-    dcp: int, suffix: str, fp4: bool, scale_row0: int = 0, head_major: bool = False
+    dcp: int,
+    suffix: str,
+    fp4: bool,
+    scale_row0: int = 0,
+    head_major: bool = False,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> Callable[..., Any]:
     """A Shared layer's writes of MSA index reuse (`msa_dcp.msa_write_dcp`:
     the score op's writes alone, the same bytes). With `fp4` it also takes
     and updates the scale cache and rotates this rank's queries, as the
     4-bit score op does. `head_major` (fp4; TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
-    ``k`` and ``v``."""
+    ``k`` and ``v``. `kv_stack` (fp4): layer-stacked caches
+    (`get_msa_dcp_op`), the layer's ``int32[1]`` operand just ahead of
+    ``q``; the stacks are returned whole."""
+    if kv_stack and not fp4:
+        _kv_stack_refuse("the 8/16-bit DCP write op")
 
     def _write_jax(
         k: jax.Array,
@@ -1005,19 +1061,10 @@ def _get_msa_dcp_write_op(
             dcp=dcp,
         )
 
-    def _write_fp4_jax(
-        k: jax.Array,
-        v: jax.Array,
-        index_k: jax.Array,
-        kv_cache: jax.Array,
-        index_cache: jax.Array,
-        scale_cache: jax.Array,
-        seq_lens: jax.Array,
-        block_tables: jax.Array,
-        query_start_loc: jax.Array,
-        dcp_rank: jax.Array,
-        q: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    def _write_fp4_body(
+        k, v, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+        block_tables, query_start_loc, dcp_rank, q, layer_t,
+    ):  # fmt: skip
         if not head_major and msa_fp4.k29_glue("kvhm"):
             msa_fp4.k29_route(
                 "kvhm", False, k.shape, "token-major write (reuse layer or T % replicas)"
@@ -1034,6 +1081,7 @@ def _get_msa_dcp_write_op(
             rank=dcp_rank,
             dcp=dcp,
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
+            **_stacked_kwargs(layer_t, scale_share),
         )
         return (
             kv_cache,
@@ -1041,6 +1089,43 @@ def _get_msa_dcp_write_op(
             msa_fp4.pages_of(scale_cache),
             msa_fp4.rotate_queries(q),
         )
+
+    def _write_fp4_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _write_fp4_body(
+            k, v, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, dcp_rank, q, None,
+        )  # fmt: skip
+
+    def _write_fp4_stk_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        dcp_rank: jax.Array,
+        kv_stack_layer: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _write_fp4_body(
+            k, v, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, dcp_rank, q, kv_stack_layer,
+        )  # fmt: skip
 
     def _write_fp4_hm_jax(
         kvq: jax.Array,
@@ -1070,10 +1155,30 @@ def _get_msa_dcp_write_op(
             q,
         )
 
+    def _write_fp4_hm_stk_jax(
+        kvq: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        dcp_rank: jax.Array,
+        kv_stack_layer: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        msa_fp4.k29_route("kvhm", True, kvq.shape)
+        k, v, _ = split_head_major_kv(kvq)
+        return _write_fp4_body(
+            k, v, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, dcp_rank, q, kv_stack_layer,
+        )  # fmt: skip
+
     if fp4 and head_major:
         op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}",
-            _write_fp4_hm_jax,
+            _write_fp4_hm_stk_jax if kv_stack else _write_fp4_hm_jax,
             donate_argnums=(2, 3, 4),
         )
         op.register_fake(
@@ -1087,7 +1192,7 @@ def _get_msa_dcp_write_op(
     elif fp4:
         op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_{suffix}",
-            _write_fp4_jax,
+            _write_fp4_stk_jax if kv_stack else _write_fp4_jax,
             donate_argnums=(3, 4, 5),
         )
         op.register_fake(
@@ -1123,10 +1228,36 @@ def _get_msa_dcp_fp4_op(
     decode_rows: int,
     index_reuse: bool = False,
     scale_row0: int = 0,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> Callable[..., torch.Tensor]:
-    """`get_msa_dcp_op` for 4-bit caches."""
+    """`get_msa_dcp_op` for 4-bit caches. `kv_stack`: layer-stacked caches
+    (`get_msa_dcp_op`); the stacked JAX ops take the layer's ``int32[1]``
+    operand after ``dcp_rank`` (score ops, ahead of ``q``) or last
+    (attention ops)."""
     kv_heads = max(1, dcp // kv_head_replicas)
     from vllm_torchtpu.distributed.dcp import get_dcp_group
+
+    if kv_stack:
+        for refused, what in (
+            (kv_heads != 1, f"a DCP group of {kv_heads} KV heads (head-parallel ops)"),
+            (index_reuse, "MSA index reuse (TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE)"),
+            (
+                msa_dcp_heads.early_q_gather_enabled(),
+                f"the early query gather ({msa_dcp_heads.EARLY_Q_GATHER_ENV})",
+            ),
+            (
+                _packed_collectives_enabled(),
+                "the packed DCP collectives (TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS"
+                " / TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS)",
+            ),
+            (
+                bool(index_split_max_tokens()),
+                "the split index scoring (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS)",
+            ),
+        ):
+            if refused:
+                _kv_stack_refuse(what)
 
     def _score_body(
         k: jax.Array,
@@ -1143,6 +1274,7 @@ def _get_msa_dcp_fp4_op(
         dcp_rank: jax.Array,
         q: jax.Array,
         return_scores: bool = False,
+        layer_t: jax.Array | None = None,
     ):
         # This rank's queries are rotated here, a 1 / DCP share of the
         # group's heads: inside a JAX op the rotation leaves the rope
@@ -1168,6 +1300,7 @@ def _get_msa_dcp_fp4_op(
                 scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
                 **({"return_scores": True} if return_scores else {}),
                 decode_rows=decode_rows,
+                **_stacked_kwargs(layer_t, scale_share),
             )
         )
         return (
@@ -1218,6 +1351,50 @@ def _get_msa_dcp_fp4_op(
             block_tables, query_start_loc, request_distribution, dcp_rank, q,
             return_scores=True,
         )
+
+    def _score_stk_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        kv_stack_layer: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _score_body(
+            k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, dcp_rank, q,
+            layer_t=kv_stack_layer,
+        )  # fmt: skip
+
+    def _score_cs_stk_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        kv_stack_layer: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        return _score_body(
+            k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, dcp_rank, q,
+            return_scores=True, layer_t=kv_stack_layer,
+        )  # fmt: skip
 
     def _score_hm_jax(
         kvq: jax.Array,
@@ -1313,6 +1490,9 @@ def _get_msa_dcp_fp4_op(
     ).replace(".", "p")
     if scale_row0:  # one op set per row of a shared scale page
         suffix += f"_sr{scale_row0}"
+    if kv_stack:  # layer-stacked caches: one op set for every layer of a row
+        suffix += f"_kvs{scale_share}"
+    stk = {"kv_stack": True, "scale_share": scale_share} if kv_stack else {}
     early = msa_dcp_heads.early_q_gather_enabled()
     attend_rot_op = None
     if early and kv_heads == 1:
@@ -1333,7 +1513,7 @@ def _get_msa_dcp_fp4_op(
         )
     score_op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_fp4_score_{suffix}",
-        _score_jax,
+        _score_stk_jax if kv_stack else _score_jax,
         donate_argnums=(
             _SHARD_KV_CACHE_ARG,
             _SHARD_INDEX_CACHE_ARG,
@@ -1384,7 +1564,7 @@ def _get_msa_dcp_fp4_op(
         score_hm_op.register_fake(_score_hm_fake)
     attend_merge_op = (
         _get_msa_dcp_attend_merge_op(
-            sm_scale, topk, dcp, True, suffix, scale_row0=scale_row0
+            sm_scale, topk, dcp, True, suffix, scale_row0=scale_row0, **stk
         )
         if kv_heads == 1
         else None
@@ -1397,6 +1577,7 @@ def _get_msa_dcp_fp4_op(
         True,
         suffix,
         **({"scale_row0": scale_row0} if scale_row0 else {}),
+        **stk,
     )
     # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT "cs": the fused steps' score op
     # returns the block scores and the fused call picks the candidates
@@ -1411,7 +1592,7 @@ def _get_msa_dcp_fp4_op(
 
         score_cs_op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_score_cs_{suffix}",
-            _score_cs_jax,
+            _score_cs_stk_jax if kv_stack else _score_cs_jax,
             donate_argnums=(
                 _SHARD_KV_CACHE_ARG,
                 _SHARD_INDEX_CACHE_ARG,
@@ -1438,6 +1619,7 @@ def _get_msa_dcp_fp4_op(
                 local_blocks=local_blocks,
                 depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
             ),
+            **stk,
         )  # fmt: skip
     attend_op = None
     if kv_heads == 1 and _packed_collectives_enabled():
@@ -1519,7 +1701,11 @@ def _get_msa_dcp_fp4_op(
         )
     if reuse or indexed_op is not None:
         write_op = _get_msa_dcp_write_op(
-            dcp, suffix, True, **({"scale_row0": scale_row0} if scale_row0 else {})
+            dcp,
+            suffix,
+            True,
+            **({"scale_row0": scale_row0} if scale_row0 else {}),
+            **stk,
         )
     # TPU_MINIMAX_M3_K29_GLUE "kvhm": that path's group K/V and index
     # queries cross one lane-dense head-major all-gather
@@ -1604,9 +1790,17 @@ def _get_msa_dcp_fp4_op(
         index_reuse: dict | None = None,
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
+        kv_stack_layer: torch.Tensor | None = None,
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
+        if kv_stack != (kv_stack_layer is not None):
+            raise ValueError(
+                "layer-stacked MSA caches (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK) "
+                "and the kv_stack_layer operand go together"
+            )
+        # The layer's int32[1] operand of the stacked JAX ops (none per layer).
+        lay = () if kv_stack_layer is None else (kv_stack_layer,)
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
             # SPLIT_MIN..SPLIT_MAX rows take it. The warmup's shape-variant
@@ -1908,6 +2102,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.query_start_loc,
                 metadata.request_distribution,
                 dcp_rank,
+                *lay,
                 q.contiguous(),
             )
         if index_reuse is not None and not shared and kv_heads > 1:
@@ -1980,6 +2175,7 @@ def _get_msa_dcp_fp4_op(
                     metadata.query_start_loc,
                     scale_cache,
                     hadamard,
+                    *lay,
                 )
             return attend_merge_op(
                 dcp_rank,
@@ -1991,6 +2187,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.query_start_loc,
                 scale_cache,
                 hadamard,
+                *lay,
             )
         # TPU_MINIMAX_M3_DCP_EARLY_Q_GATHER (query heads gathered ahead of the
         # scoring op) or the packed DCP collectives: attend, then merge.
@@ -2160,6 +2357,8 @@ def _fused_decode_op(
     fp4: bool,
     suffix: str,
     scale_row0: int = 0,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> tuple[int, Callable[..., Any] | None]:
     """TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: ``(max tokens, op)`` of
     the fused attention call (`msa_dcp_fused`) that small decode steps of a
@@ -2175,8 +2374,9 @@ def _fused_decode_op(
         msa_dcp_fused.FUSED_ENV,
         fused_max,
     )
+    stk = {"kv_stack": True, "scale_share": scale_share} if kv_stack else {}
     return fused_max, _get_msa_dcp_attend_merge_op(
-        sm_scale, topk, dcp, fp4, suffix, fused=True, scale_row0=scale_row0
+        sm_scale, topk, dcp, fp4, suffix, fused=True, scale_row0=scale_row0, **stk
     )
 
 
@@ -2190,6 +2390,8 @@ def _get_msa_dcp_attend_merge_op(
     fused: bool = False,
     scale_row0: int = 0,
     from_scores: dict | None = None,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> Callable[..., Any]:
     """The attention half of the DCP op over one KV head, as one SPMD op over
     the DCP mesh (`msa_dcp.attend_and_merge`): this rank's head-major
@@ -2200,7 +2402,16 @@ def _get_msa_dcp_attend_merge_op(
     returns this rank's copy of the merged selection ``[T, 1, topk]`` int32
     (two outputs: the JAX return annotation, from which torch_tpu derives
     the op schema, is a pair); "given" takes that selection in place of the
-    candidates."""
+    candidates.
+
+    ``kv_stack`` (fp4, "candidates"): layer-stacked caches (`get_msa_dcp_op`):
+    kv ``[L, NB, ...]`` and scale ``[L / scale_share, NB, ...]`` per rank,
+    DCP-sharded on their block dim (dim 1), and the layer's ``int32[1]``
+    operand last (replicated)."""
+    if kv_stack and (not fp4 or selection != "candidates"):
+        _kv_stack_refuse(
+            f"the DCP attend+merge op (fp4={fp4}, selection={selection!r})"
+        )
     if selection not in msa_dcp.SELECTIONS:
         raise ValueError(
             f"selection must be one of {msa_dcp.SELECTIONS}, got {selection!r}"
@@ -2220,15 +2431,18 @@ def _get_msa_dcp_attend_merge_op(
     # rank, q, kv_cache, candidates | seq_lens, block_tables, query_start_loc
     # | (scale_cache, hadamard)
     specs = (sharded,) * 4 + (replicated,) * 3 + ((sharded, replicated) if fp4 else ())
+    attend = (
+        msa_dcp_fused.fused_attend_and_merge if fused else msa_dcp.attend_and_merge
+    )
+    if kv_stack:
+        # The stacks' block dim (1) is the DCP-sharded one, not the layer dim.
+        stacked = PartitionSpec(None, DCP_AXIS_NAME)
+        specs = (sharded, sharded, stacked, sharded) + (replicated,) * 3
+        specs += (stacked, replicated, replicated)  # scale, hadamard, layer
+        attend = _at_stack_layer(attend, scale_share)
     body = jax.shard_map(
         functools.partial(
-            _at_scale_row(  # scale_cache: argument 7
-                msa_dcp_fused.fused_attend_and_merge
-                if fused
-                else msa_dcp.attend_and_merge,
-                7,
-                scale_row0,
-            ),
+            _at_scale_row(attend, 7, scale_row0),  # scale_cache: argument 7
             axis=DCP_AXIS_NAME,
             dcp=dcp,
             sm_scale=sm_scale,
@@ -2321,6 +2535,23 @@ def _get_msa_dcp_attend_merge_op(
             hadamard,
         )
 
+    def _attend_fp4_stk_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        candidates: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        scale_cache: jax.Array,
+        hadamard: jax.Array,
+        kv_stack_layer: jax.Array,
+    ) -> jax.Array:
+        return run(
+            dcp_rank, q, kv_cache, candidates, seq_lens, block_tables,
+            query_start_loc, scale_cache, hadamard, kv_stack_layer,
+        )  # fmt: skip
+
     name = f"pallas::minimax_m3_msa_dcp_attend_merge_{suffix}_fp4{int(fp4)}"
     if fused:
         name += "_fused"
@@ -2330,6 +2561,8 @@ def _get_msa_dcp_attend_merge_op(
         name += f"_sel_{selection}"
     if two:
         fn = _attend_fp4_two_jax if fp4 else _attend_two_jax
+    elif kv_stack:
+        fn = _attend_fp4_stk_jax
     else:
         fn = _attend_fp4_jax if fp4 else _attend_jax
     # pyrefly: ignore[no-matching-overload]
