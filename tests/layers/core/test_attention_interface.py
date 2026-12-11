@@ -53,8 +53,9 @@ from vllm_torchtpu.layers.core import attention_interface
 LKV_DIM = 512
 ROPE_DIM = 64
 KV_PACKING = sparse_mla_kernel.get_dtype_packing(jnp.float8_e4m3fn)
-# Two cache specs in the TensorCore layout and one in the SparseCore layout,
-# so a test can hand `sparse_mla_attention` a mismatched pair.
+# Cache specs in the TensorCore and SparseCore layouts. A test can hand
+# `sparse_mla_attention` a mismatched pair, or the DCP entry point a
+# SparseCore pair (the layout of the capped top-k path).
 NOPE_SPEC = SparseMLAKVCacheSpec.create(
     KVCacheType.NOPE, KVCacheLayout.TENSORCORE, 16, 32, LKV_DIM, KV_PACKING
 )
@@ -522,3 +523,134 @@ def test_dcp_kv_write_in_gather_plumbing(kv_write_in_gather: bool):
         return
     assert kv_write.shape == (3 * 16, 128) and kv_write.dtype == jnp.uint32
     assert (np.asarray(nope) == 1).all() and (np.asarray(rope) == 1).all()
+
+
+def _call_dcp_capped_gate(tokens: int, topk_width: int):
+    """Runs `sparse_mla_attention_dcp` on SparseCore caches with a fake kernel.
+
+    Each rank's top-k has `topk_width` slots. Row 0 of every rank is empty
+    (all -1, the rank owns none of that token's top-k); every other row holds
+    the valid positions 1 to `topk_width`.
+
+    Returns:
+      `(recorded, out, lse)`. `recorded` holds the static keyword arguments
+      the kernel received. The fake kernel writes `topk_idx[:, 0]` of each row
+      into every element of that row's output, so `out[:, 0, 0]` shows the
+      first top-k slot the kernel was handed. It returns lse 0.
+    """
+    dcp_size = 2
+    devices = jax.local_devices()
+    if len(devices) < dcp_size:
+        pytest.skip(f"needs {dcp_size} local devices, got {len(devices)}")
+    mesh = jax.sharding.Mesh(np.array(devices[:dcp_size]), ("dcp",))
+    recorded: dict[str, object] = {}
+
+    def fake_kernel(q, kv_nope, kv_rope, topk_idx, *args, **kwargs):
+        del kv_nope, kv_rope, args
+        recorded["topk_cap"] = kwargs.get("topk_cap")
+        recorded["lse_mask_empty"] = kwargs.get("lse_mask_empty", False)
+        recorded["fused_window_prep"] = kwargs.get("fused_window_prep", False)
+        first = topk_idx[:, 0].astype(q.dtype)[:, None, None]
+        return (
+            jnp.broadcast_to(first, q.shape),
+            jnp.zeros(q.shape[:2], jnp.float32),
+        )
+
+    one_rank = np.tile(np.arange(1, topk_width + 1, dtype=np.int32), (tokens, 1))
+    one_rank[0] = -1
+    local_topk = jnp.asarray(np.concatenate([one_rank] * dcp_size))
+    with (
+        mock.patch.object(
+            attention_interface.sparse_mla_kernel,
+            "sparse_ragged_paged_attention",
+            side_effect=fake_kernel,
+        ),
+        mock.patch.object(
+            attention_interface,
+            "update_sparse_mla_kv_cache_dcp",
+            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
+        ),
+    ):
+        _, _, out, lse = attention_interface.sparse_mla_attention_dcp(
+            jnp.ones((tokens, 1, LKV_DIM), jnp.bfloat16),
+            jnp.ones((tokens, 1, ROPE_DIM), jnp.bfloat16),
+            jnp.zeros((tokens, LKV_DIM), jnp.float8_e4m3fn),
+            jnp.zeros((tokens, ROPE_DIM), jnp.float8_e4m3fn),
+            jnp.zeros(
+                (dcp_size * NOPE_SC_SPEC.shape[0], *NOPE_SC_SPEC.shape[1:]),
+                NOPE_SC_SPEC.jax_dtype,
+            ),
+            jnp.zeros(
+                (dcp_size * ROPE_SC_SPEC.shape[0], *ROPE_SC_SPEC.shape[1:]),
+                ROPE_SC_SPEC.jax_dtype,
+            ),
+            local_topk,
+            jnp.ones((1,), jnp.int32),
+            jnp.zeros((tokens,), jnp.int32),
+            jnp.array([0, tokens], jnp.int32),
+            jnp.array([0, 0, 1], jnp.int32),
+            mesh,
+            NOPE_SC_SPEC,
+            ROPE_SC_SPEC,
+            dcp_axis_name="dcp",
+            dcp_size=dcp_size,
+            interleave_size=1,
+        )
+    return recorded, out, lse
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("mask_env", [False, True])
+@pytest.mark.parametrize("fused_env", [False, True])
+@pytest.mark.parametrize("cap", [0, 128])
+@pytest.mark.parametrize("tokens", [4, 32, 40])
+def test_dcp_mask_in_kernel_gate(
+    mask_env: bool, fused_env: bool, cap: int, tokens: int
+):
+    """`sparse_mla_attention_dcp` turns on the in-kernel empty-row mask only on
+    the capped path (`TPU_DCP_MLA_TOPK_CAP` below the top-k width) for
+    buckets of at most 32 tokens, and the fused prep only together with it.
+
+    With the mask, an empty row reaches the kernel as all -1. Without it, the
+    row gets the dummy key 0 and the wrapper sets its lse to -inf.
+    """
+    if fused_env and not mask_env:
+        pytest.skip("covered by test_dcp_fused_prep_requires_mask_in_kernel")
+    with (
+        mock.patch.object(
+            attention_interface.envs, "TPU_DCP_MLA_MASK_IN_KERNEL", mask_env
+        ),
+        mock.patch.object(
+            attention_interface.envs, "TPU_DCP_MLA_FUSED_PREP", fused_env
+        ),
+        mock.patch.object(attention_interface.envs, "TPU_DCP_MLA_TOPK_CAP", cap),
+    ):
+        recorded, out, lse = _call_dcp_capped_gate(tokens, topk_width=256)
+
+    expect_mask = mask_env and cap > 0 and tokens <= 32
+    assert recorded["topk_cap"] == (cap or None)
+    assert recorded["lse_mask_empty"] == expect_mask
+    assert recorded["fused_window_prep"] == (expect_mask and fused_env)
+    first = np.asarray(out[:, 0, 0], np.float32).reshape(2, tokens)
+    # Row 0 of each rank is empty; the other rows keep their first entry, 1.
+    np.testing.assert_array_equal(first[:, 0], -1.0 if expect_mask else 0.0)
+    np.testing.assert_array_equal(first[:, 1:], 1.0)
+    lse = np.asarray(lse).reshape(2, tokens, -1)
+    # The fake kernel does not mask, so -inf here comes from the wrapper.
+    np.testing.assert_array_equal(lse[:, 0], 0.0 if expect_mask else -np.inf)
+    np.testing.assert_array_equal(lse[:, 1:], 0.0)
+
+
+@pytest.mark.tpu_test
+def test_dcp_fused_prep_requires_mask_in_kernel():
+    """TPU_DCP_MLA_FUSED_PREP without TPU_DCP_MLA_MASK_IN_KERNEL raises instead
+    of silently serving the unfused prep."""
+    with (
+        mock.patch.object(
+            attention_interface.envs, "TPU_DCP_MLA_MASK_IN_KERNEL", False
+        ),
+        mock.patch.object(attention_interface.envs, "TPU_DCP_MLA_FUSED_PREP", True),
+        mock.patch.object(attention_interface.envs, "TPU_DCP_MLA_TOPK_CAP", 128),
+        pytest.raises(ValueError, match="TPU_DCP_MLA_MASK_IN_KERNEL"),
+    ):
+        _call_dcp_capped_gate(4, topk_width=256)

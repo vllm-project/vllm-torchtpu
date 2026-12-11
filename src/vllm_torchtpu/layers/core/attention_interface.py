@@ -1170,6 +1170,13 @@ def sparse_mla_attention_dcp(
             f"dcp_size={dcp_size} does not match mesh axis "
             f"{dcp_axis_name!r} of size {mesh.shape[dcp_axis_name]}."
         )
+    if envs.TPU_DCP_MLA_FUSED_PREP and not envs.TPU_DCP_MLA_MASK_IN_KERNEL:
+        # The fused prep hands rows with kv_len 0 to the kernel as they are,
+        # so it runs only where the kernel masks such rows itself. Fail
+        # instead of silently serving the unfused path.
+        raise ValueError(
+            "TPU_DCP_MLA_FUSED_PREP=1 requires TPU_DCP_MLA_MASK_IN_KERNEL=1"
+        )
     num_tokens = ql_nope.shape[0]
     if local_topk_indices.shape[0] != dcp_size * num_tokens:
         raise ValueError(
@@ -1232,11 +1239,22 @@ def sparse_mla_attention_dcp(
         request_distribution_,
     ):
         dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
-        # Decode buckets with TPU_DCP_MLA_MASK_IN_KERNEL: the kernel takes the
-        # true kv_len (0 = this rank owns none of the token's top-k) and writes
-        # that token's lse as -inf itself, so none of the glue below runs.
+        # The capped path (and its chunk) applies only where the kernel takes
+        # it: SparseCore caches and a top-k wider than the cap.
+        topk_cap = envs.TPU_DCP_MLA_TOPK_CAP
+        if not (
+            topk_cap
+            and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+            and topk_idx.shape[-1] > topk_cap
+        ):
+            topk_cap = None
+        # Decode buckets on the capped path with TPU_DCP_MLA_MASK_IN_KERNEL:
+        # the kernel takes the true kv_len (0 = this rank owns none of the
+        # token's top-k) and writes that token's lse as -inf itself, so none
+        # of the glue below runs.
         mask_in_kernel = (
             envs.TPU_DCP_MLA_MASK_IN_KERNEL
+            and topk_cap is not None
             and topk_idx.shape[0] <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
         )
         fused_prep = mask_in_kernel and envs.TPU_DCP_MLA_FUSED_PREP
@@ -1258,15 +1276,6 @@ def sparse_mla_attention_dcp(
             q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
-        # The capped path (and its chunk) applies only where the kernel takes
-        # it: SparseCore caches and a top-k wider than the cap.
-        topk_cap = envs.TPU_DCP_MLA_TOPK_CAP
-        if not (
-            topk_cap
-            and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
-            and topk_idx.shape[-1] > topk_cap
-        ):
-            topk_cap = None
         chunk_kwargs = (
             {"gather_and_attention_chunk_size": envs.TPU_DCP_MLA_TOPK_CAP_CHUNK}
             if topk_cap

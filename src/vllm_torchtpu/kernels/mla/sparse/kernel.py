@@ -520,9 +520,10 @@ def prepare_capped_window_fused(
           (`dsa_gather_native_sc(live_vec_offset=num_tokens * topk)`).
     """
     num_tokens, topk = topk_indices.shape
-    if num_tokens > FUSED_PREP_MAX_TOKENS:
+    # Mosaic fails to lower this kernel for a 1-token bucket.
+    if not 2 <= num_tokens <= FUSED_PREP_MAX_TOKENS:
         raise ValueError(
-            f"fused window prep serves <= {FUSED_PREP_MAX_TOKENS} tokens, "
+            f"fused window prep serves 2 to {FUSED_PREP_MAX_TOKENS} tokens, "
             f"got {num_tokens}"
         )
     if topk % topk_cap or topk_cap % 128:
@@ -1264,6 +1265,22 @@ def _chunk_kernel_batch_size(
     return small_chunk, _largest_divisor(chunk_size, batch_cap)
 
 
+def _gather_atoms_per_batch(
+    small_chunk: bool,
+    small_chunk_live_gather: bool,
+    small_chunk_gather_atoms: int,
+    sparsecore_atoms_per_batch: int,
+) -> int:
+    """`atoms_per_batch` of a chunk's SparseCore gather.
+
+    A small chunk with the live gather uses `small_chunk_gather_atoms`; every
+    other chunk uses `sparsecore_atoms_per_batch`.
+    """
+    if small_chunk and small_chunk_live_gather:
+        return small_chunk_gather_atoms
+    return sparsecore_atoms_per_batch
+
+
 def supports_split_q(q_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether `(q_nope, q_pe)` satisfies the `q_pe=` split-Q kernel envelope."""
     return (
@@ -1438,7 +1455,9 @@ def sparse_ragged_paged_attention(
         `FUSED_PREP_MAX_TOKENS` tokens (decode buckets), build the window
         indices and the gather's live bound in one Pallas call
         (`prepare_capped_window_fused`). Same gathered rows. Requires
-        `lse_mask_empty` (kv_len 0 rows are handed to the kernel as-is).
+        `lse_mask_empty` (kv_len 0 rows are handed to the kernel as-is) and
+        a `topk_cap` that is a multiple of 128 (the prep writes 128-lane
+        rows). A 1-token bucket keeps the unfused prep.
       kv_write: With `fused_window_prep`, this step's new tokens as
         `native_sc_gather.pack_write_rows` packs them. The SparseCore gather
         writes them into both caches in place before it gathers.
@@ -1573,12 +1592,15 @@ def sparse_ragged_paged_attention(
     )
     window_indices_all = None
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk
+    # The fused prep does not compile for a 1-token bucket (Mosaic does not
+    # lower its gather), so a 1-token bucket takes the path below.
     fused_prep = (
         fused_window_prep
         and window_prep
         and num_chunks == 1
-        and q.shape[0] <= FUSED_PREP_MAX_TOKENS
+        and 2 <= q.shape[0] <= FUSED_PREP_MAX_TOKENS
     )
+    fused_gather_atoms = None
     if fused_prep and not lse_mask_empty:
         raise ValueError("fused_window_prep requires lse_mask_empty")
     if kv_write is not None and not fused_prep:
@@ -1595,6 +1617,14 @@ def sparse_ragged_paged_attention(
             small_chunk_tokens,
             small_chunk_batch_size,
         )
+        # The prep counts the gather's live vector in units of this
+        # `atoms_per_batch`, so the gather below gets the same value.
+        fused_gather_atoms = _gather_atoms_per_batch(
+            prep_small,
+            small_chunk_live_gather,
+            small_chunk_gather_atoms,
+            sparsecore_atoms_per_batch,
+        )
         window_indices_all = prepare_capped_window_fused(
             topk_indices,
             page_indices,
@@ -1604,11 +1634,7 @@ def sparse_ragged_paged_attention(
             page_size=page_size,
             total_num_pages=cache_kv_nope.shape[0],
             kernel_batch_size=prep_batch,
-            gather_atoms=(
-                small_chunk_gather_atoms
-                if prep_small and small_chunk_live_gather
-                else sparsecore_atoms_per_batch
-            ),
+            gather_atoms=fused_gather_atoms,
         )
     elif window_prep:
         assert topk_cap is not None
@@ -1699,6 +1725,7 @@ def sparse_ragged_paged_attention(
                 ]
             ),
             gather_live_in_indices=fused_prep,
+            gather_atoms=fused_gather_atoms,
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
             lse_mask_empty=lse_mask_empty,
@@ -1806,6 +1833,7 @@ def sparse_attention_chunk(
     topk_override: int | None = None,
     window_indices: jax.Array | None = None,
     gather_live_in_indices: bool = False,
+    gather_atoms: int | None = None,
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
     lse_mask_empty: bool = False,
@@ -1833,13 +1861,18 @@ def sparse_attention_chunk(
     `gather_live_in_indices` (with `window_indices` from
     `prepare_capped_window_fused`): `window_indices` is its 128-lane form and
     carries the gather's live bound, already computed, in the tile after the
-    rows. `lse_mask_empty`: kv_len 0 tokens get lse -inf in-kernel.
+    rows. `gather_atoms` (required with `gather_live_in_indices`): the
+    `atoms_per_batch` the fused prep counted that live bound in; the gather
+    uses the same value. `lse_mask_empty`: kv_len 0 tokens get lse -inf
+    in-kernel.
     `kv_write` (with `gather_live_in_indices`): the gather first writes this
     step's packed tokens into both caches; returns `(result, (nope, rope))`.
     """
     if kv_write is not None and not gather_live_in_indices:
         raise ValueError("kv_write requires the fused window prep's gather")
     return_lse = lse is not None
+    if gather_live_in_indices and gather_atoms is None:
+        raise ValueError("gather_live_in_indices requires gather_atoms")
     if topk_override is not None:
         topk = topk_override
     else:
@@ -2059,9 +2092,13 @@ def sparse_attention_chunk(
         # (always window 0's live rows, so a chunk without overflow gathers
         # exactly `(batch_end - start) * topk_cap` rows).
         assert capped_windows is not None
-        gather_atoms = sparsecore_atoms_per_batch
-        if small_chunk and small_chunk_live_gather:
-            gather_atoms = small_chunk_gather_atoms
+        if not gather_live_in_indices:
+            gather_atoms = _gather_atoms_per_batch(
+                small_chunk,
+                small_chunk_live_gather,
+                small_chunk_gather_atoms,
+                sparsecore_atoms_per_batch,
+            )
         if gather_live_in_indices:
             # `window_indices` is then the fused prep's 128-lane form: hand it
             # to the gather flat (a bitcast, no relayout); its live vector
