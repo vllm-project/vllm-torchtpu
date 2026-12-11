@@ -80,6 +80,30 @@ def test_layer_op_constructs(kind):
     assert op is not None
 
 
+def test_dense_group_op_constructs():
+    """TPU_MINIMAX_M3_MK_BACKBONE_DENSE: the layers 0-2 group op (layers_call(moe=DENSE), nl = 3, the hier layout
+    table baked in) through the real builders, <= 64 schema arguments."""
+    per, stk = ly.operand_groups(ly.DENSE, ())
+    tab = tuple(tuple(i for i in range(8)) for _ in range(7))
+    c = mb.SiteCfg(kind="dense", moe_kind=ly.DENSE, row0=0, axis="x", n=8, hq=8, d=128, dcp=2,
+                   sm_scale=128 ** -0.5, topk=16, from_scores=(("depth", 6), ("init_blocks", 0), ("local_blocks", 1)),
+                   stack=(), per_names=per, stk_names=stk, offsets=(), qkvn_eps=1e-6, opts=frozenset(), topk_e=0,
+                   routed_scale=1.0, eps=1e-6, plus_one=False, plus_one2=False, moe_offset=0, row0s=(0, 2, 4),
+                   qkvn=True, swiglu=(7.0, 1.702, 1.0), ar_tab=tab)
+    assert len(mb.GROUP_ARGS) <= 64
+    op = mb._jax_op("pallas::gate_mkb_dense3", _mesh(), mb.group_body(c), mb.GROUP_ARGS, mb.group_specs(c),
+                    (P("x"), P("x")), lambda *a: (torch.empty(1), torch.empty(1)), list_names=mb.GROUP_LISTS)
+    assert op is not None
+
+
+def test_env_gate_dense_flag():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    assert env_gate.check(_C4_DESC, _OK + ("TPU_MINIMAX_M3_MK_BACKBONE_DENSE=1",)) == []
+    bad = env_gate.check(_C4_DESC, _OK + ("TPU_MINIMAX_M3_MK_BACKBONE_DENSE=1", "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS=8"))
+    assert any("no in-kernel dense all-reduce" in b for b in bad), bad
+
+
 def test_anchor_op_constructs():
     names = tuple(f"a{i}" for i in range(mb.ANCHOR_CHUNK))
     op = mb._jax_op("pallas::gate_mkb_anchor", _mesh(), lambda *a: jnp.zeros((1,), jnp.int32), names,

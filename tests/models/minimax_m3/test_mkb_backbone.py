@@ -297,3 +297,125 @@ def test_segment_last_ka_only():
         mb._segment_last(sites, "ep")
     groups = mb._groups([s for s in sites if s.idx <= 25], set(), 4)
     assert groups[-1] == ((sites[22],), False)  # layer 25 alone, qkvn=False: (hidden, residual) to the served 26
+
+
+# ------------------------------------------------------------------ TPU_MINIMAX_M3_MK_BACKBONE_DENSE (layers 0-2)
+import dataclasses  # noqa: E402
+
+DENSE_SHAPES = dict(PER_SHAPES, w1=((H, 3072), E4M3), s1=((3072,), BF16), w2=((1536, H), E4M3), s2=((H,), BF16))
+SWIGLU = (7.0, 1.702, 1.0)
+
+
+def _dense_cfg(stack=(), offsets=(), row0s=(0, 2, 4)):
+    from vllm_torchtpu.kernels.experimental.mkb import dense_chain
+
+    per, stk = ly.operand_groups(ly.DENSE, tuple(stack))
+    tab = tuple(tuple(int(x) for x in r) for r in dense_chain.hier_table(N))
+    return mb.SiteCfg(kind="dense", moe_kind=ly.DENSE, row0=row0s[0], axis="x", n=N, hq=8, d=128, dcp=2,
+                      sm_scale=128 ** -0.5, topk=16,
+                      from_scores=tuple(sorted(dict(init_blocks=0, local_blocks=1, depth=6).items())),
+                      stack=tuple(stack), per_names=per, stk_names=stk, offsets=tuple(offsets), qkvn_eps=1e-6,
+                      opts=frozenset(), topk_e=0, routed_scale=1.0, eps=1e-6, plus_one=False, plus_one2=False,
+                      moe_offset=0, row0s=row0s, qkvn=True, swiglu=SWIGLU, ar_tab=tab)
+
+
+def _dense_args(c, t):
+    args = _body_args(dataclasses.replace(c, per_names=(), stk_names=()), t)
+    return (args + [_sds(*DENSE_SHAPES[nm]) for _ in range(mb._nl(c)) for nm in c.per_names]
+            + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
+
+
+@pytest.fixture
+def _dash_ar(monkeypatch):
+    """The c16 dash env's all-reduce settings (flat below 24 rows, hier full from 24)."""
+    from vllm_torchtpu.kernels.experimental.mkb import dense_chain
+
+    for k, v in dense_chain.AR_ENV.items():
+        monkeypatch.setenv(k, v)
+
+
+@pytest.mark.parametrize("t", [4, 8, 16, 24, 32])
+@pytest.mark.parametrize("nstack", [False, True])
+def test_dense_group_body_traces(t, nstack, _dash_ar):
+    """The dense layers 0-2 as one layers_call(moe=DENSE) group (qkvn: layer 3's qkv), at every c16 decode bucket,
+    on per-layer norms and on the NORM_STACK rows (qk 1 l, norm_w 2 l + 1, nw2 2 (l + 1))."""
+    offs = (("qk_tab", (1, 0)), ("norm_w", (2, 1)), ("nw2", (2, 2))) if nstack else ()
+    c = _dense_cfg(stack=tuple(n for n, _ in offs), offsets=offs)
+    args = _dense_args(c, t)
+    assert len(args) == len(mb.layer_arg_names(c))
+    jx = jax.make_jaxpr(_local(mb.layer_body(c), _mesh(), len(args), 2))(*args)
+    assert "mkb_layers_dense-l3" in str(jx)
+    a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
+    assert a.shape == (t * N, 1536) and r.shape == (t * N, H) and a.dtype == BF16
+
+
+def test_dense_group_body_list_form(_dash_ar):
+    """group_body: the dense group behind (fixed..., per-layer list, stack list), nl = 1 and nl = 2."""
+    for row0s in ((4,), (0, 2)):
+        c = _dense_cfg(row0s=row0s)
+        args = _dense_args(c, 16)
+        nf = len(mb.LAYER_FIXED)
+        npl = mb._nl(c) * len(c.per_names)
+        fixed, pers, stks = list(args[:nf]), args[nf:nf + npl], args[nf + npl:]
+        fixed[mb.LAYER_FIXED.index("l0")] = jax.ShapeDtypeStruct((1,), I32, sharding=jax.sharding.NamedSharding(
+            _mesh(), P()))
+        fn = jax.jit(jax.shard_map(mb.group_body(c), mesh=_mesh(), in_specs=mb.group_specs(c),
+                                   out_specs=(P("x"), P("x")), check_vma=False))
+        a, r = jax.eval_shape(fn, *fixed, list(pers), list(stks))
+        assert a.shape == (16 * N, 1536) and r.shape == (16 * N, H)
+
+
+def test_dense_hier_needs_table(_dash_ar):
+    c = dataclasses.replace(_dense_cfg(), ar_tab=())
+    args = _dense_args(c, 24)
+    with pytest.raises(RuntimeError, match="no hier layout table"):
+        jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
+
+
+def test_groups_with_dense_sites():
+    """Dense 0-2 in one qkvn call (layer 3's front in-kernel), then the unchanged KA / EP layout."""
+    S_ = mb.LayerSite
+    kind = lambda i: "dense" if i < 3 else "ka" if i < 26 else "ep"  # noqa: E731
+    sites = [S_(i, None, kind(i), 2 * (i % 4), i, None, ()) for i in range(60)]
+    spans = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in mb._groups(sites, set(), 4)]
+    ref = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in mb._groups(sites[3:], set(), 4)]
+    assert spans == [(0, 2, True)] + ref
+    assert ref[0] == (3, 3, True)
+    # an aux hidden state read at layer 2's input ends the dense group after layer 1 (both calls qkvn)
+    spans2 = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in mb._groups(sites, {2}, 4)]
+    assert spans2[:2] == [(0, 1, True), (2, 2, True)]
+    # NL = 2: (0, 1) then (2,), never qkvn=False in the dense segment
+    spans3 = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in mb._groups(sites, set(), 2)]
+    assert spans3[:2] == [(0, 1, True), (2, 2, True)]
+    # NL = 8: still at most 3 dense layers per call
+    assert mb._groups(sites, set(), 8)[0][0][-1].idx == 2
+    # SEGMENTS=ka with dense: MKB 0..25, layer 25 alone qkvn=False
+    last = mb._segment_last(sites, "ka")
+    assert last == 25
+    g = mb._groups([s for s in sites if s.idx <= last], set(), 4)
+    assert g[0][0][-1].idx == 2 and g[0][1] and g[-1] == ((sites[25],), False)
+
+
+_DASH = {"TPU_MINIMAX_M3_MK_BACKBONE": "1", "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST": "1",
+         "TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES": "589824", "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS": "32",
+         "TPU_MINIMAX_M3_MEGA_MOE_OPTS": "gate_bf16+norank+dsc+wdma+qkvn", "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS": "16",
+         "TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS": "64", "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS": "24",
+         "TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE": "full", "TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS": "64"}
+
+
+def test_dense_env_refusals():
+    assert mb.env_refusals(_DASH) == []
+    on = dict(_DASH, TPU_MINIMAX_M3_MK_BACKBONE_DENSE="1")
+    assert mb.env_refusals(on) == []
+    assert mb.env_refusals(dict(on, TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS="ka")) == []
+    assert mb.env_refusals(dict(on, TPU_MINIMAX_M3_MK_BACKBONE_DENSE="0")) == []
+    bad = mb.env_refusals(dict(on, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS="32"))
+    assert any("no in-kernel dense all-reduce at T 32" in b for b in bad), bad
+    bad = mb.env_refusals(dict(on, TPU_TP_QAR_MIN_TOKENS="16"))
+    assert any("at T 16" in b and "qar" in b for b in bad), bad
+    bad = mb.env_refusals(dict(on, TPU_MINIMAX_M3_FUSED_RESIDUAL_AR="1"))
+    assert any("FUSED_RESIDUAL_AR" in b for b in bad), bad
+    bad = mb.env_refusals(dict(on, TPU_MINIMAX_M3_MK_BACKBONE_MODE="attn"))
+    assert any("DENSE needs TPU_MINIMAX_M3_MK_BACKBONE_MODE=full" in b for b in bad), bad
+    # the RH / qar items only matter with the dense flag on
+    assert mb.env_refusals(dict(_DASH, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS="32")) == []

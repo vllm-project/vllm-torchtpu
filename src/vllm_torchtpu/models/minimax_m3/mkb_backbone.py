@@ -134,7 +134,7 @@ class LayerSite:
 
     idx: int  # decoder id
     layer: Any
-    kind: str  # "ka" or "ep"
+    kind: str  # "ka", "ep" or "dense" (TPU_MINIMAX_M3_MK_BACKBONE_DENSE: the dense layers before the first KA one)
     row0: int
     l0: int  # the segment's own row (KA: TP-dense row; EP: EP-copy row)
     nxt: Any  # the layer whose input norm + qkv this call runs (the last layer: itself, a stand-in)
@@ -157,6 +157,7 @@ class Plan:
     groups: list = dataclasses.field(default_factory=list)  # full mode: (sites, qkvn) per MKB call
     norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
     last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
+    ar_tab: tuple = ()  # dense sites: the served tp_all_reduce_hier layout table (rows of the [7, n] i32), () = flat
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -245,6 +246,29 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
                 "0", "false", "no", "off"):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=0 (RESTACK=1, the default, "
                        "OOMs in profile_run until the native fp4 restack lands)")
+    if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_DENSE"):
+        out += dense_refusals(env, mode_, num("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", 32))
+    return out
+
+
+def dense_refusals(env: Mapping[str, str], mode_: str, max_tokens: int) -> list[str]:
+    """TPU_MINIMAX_M3_MK_BACKBONE_DENSE prerequisites: the full mode, and at every decode bucket an in-kernel form
+    of the served dense all-reduce (flat / hier; not qar, rh or psum), with the served layer path (no fused
+    residual all-reduce)."""
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage
+
+    out = []
+    if mode_ != "full":
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_DENSE needs TPU_MINIMAX_M3_MK_BACKBONE_MODE=full")
+    if str(env.get("TPU_MINIMAX_M3_FUSED_RESIDUAL_AR", "") or "0").strip().lower() not in ("0", "false", "no", "off"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_DENSE needs TPU_MINIMAX_M3_FUSED_RESIDUAL_AR off (the dense call "
+                   "runs the served per-layer all-reduces)")
+    for t in range(8, max(max_tokens, 8) + 1, 8):
+        try:
+            dense_stage.served_ar_mode(t, env=env)
+        except NotImplementedError as e:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_DENSE: no in-kernel dense all-reduce at T {t}: {e}")
+            break
     return out
 
 
@@ -288,6 +312,9 @@ def arm(model: Any) -> int:
         if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: stack {_XLA_STACK[n]} is not f32")
     sites, norm_keys = [], {}
+    dense_on = bool(getattr(envs, "TPU_MINIMAX_M3_MK_BACKBONE_DENSE", False))
+    if dense_on:
+        sites = _dense_sites(layers, first, norm_keys)
     for i in range(first, len(layers)):
         ly = layers[i]
         attn = ly.self_attn
@@ -328,9 +355,9 @@ def arm(model: Any) -> int:
         sites = [s for s in sites if s.idx <= last]
         logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=%s: MKB layers %d..%d, the rest served",
                        envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS, sites[0].idx, sites[-1].idx)
-    plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
+    plan = Plan(first=sites[0].idx, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
-                norm_keys=norm_keys, last=last)
+                norm_keys=norm_keys, last=last, ar_tab=_ar_tab(armed) if dense_on else ())
     plan.prologue_op = _build_prologue_op(plan)
     plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
     for g in plan.groups:
@@ -339,11 +366,57 @@ def arm(model: Any) -> int:
             plan.ops[key] = _build_group_op(plan, g, moe_offset)
     inner.__dict__[PLAN_ATTR] = plan
     logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode %s: layers %d..%d (%d Kernel A, %d EP) in %d calls %s, "
-                   "%d compiled variants, stacks %s, decode T <= %d (T %% 8 == 0); armed in %.1f s", plan.mode, first,
+                   "%d compiled variants, stacks %s, decode T <= %d (T %% 8 == 0); armed in %.1f s", plan.mode, plan.first,
                    len(layers) - 1, sum(s.kind == "ka" for s in sites), sum(s.kind == "ep" for s in sites),
                    len(plan.groups), [f"{g[0][0].idx}-{g[0][-1].idx}{'' if g[1] else '*'}" for g in plan.groups],
                    len(plan.ops), list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
+    if dense_on:
+        from vllm_torchtpu.kernels.experimental.mkb import dense_stage
+
+        dg = [g for g in plan.groups if g[0][0].kind == "dense"]
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_DENSE=1: dense layers %d..%d as layers_call(moe=dense) in %d "
+                       "calls %s, the last runs layer %d's input norm + qkv in-kernel (qkvn handoff); AR %s",
+                       dg[0][0][0].idx, dg[-1][0][-1].idx, len(dg), [f"{g[0][0].idx}-{g[0][-1].idx}" for g in dg],
+                       first, {t: dense_stage.served_ar_mode(t, n=plan.n) for t in range(8, MAX_TOKENS + 1, 8)})
     return len(sites)
+
+
+def _dense_sites(layers: list, first: int, norm_keys: dict) -> list:
+    """TPU_MINIMAX_M3_MK_BACKBONE_DENSE: one site per dense layer before the first Kernel A layer (kind "dense",
+    l0 = the decoder id: only the norm stacks are read by row)."""
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    out = []
+    for i in range(first):
+        ly = layers[i]
+        attn = ly.self_attn
+        if getattr(ly, "is_moe_layer", False) or getattr(ly, "mlp", None) is None:
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_DENSE: layer {i} before the first Kernel A layer is not a "
+                               "dense MLP layer")
+        if getattr(attn, norm_hoist.QK_TABLE, None) is None:
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST (the q/k table)")
+        if attn.scale_cache is None or attn.dcp_size != 2:
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs the int4 KV caches with DCP 2")
+        mlp = ly.mlp
+        for lin in (mlp.gate_up_proj, mlp.down_proj):
+            if lin.weight.dtype != torch.float8_e4m3fn or getattr(lin, "weight_scale", None) is None:
+                raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_DENSE: layer {i} dense MLP is not e4m3 + scale")
+        nxt = layers[i + 1]
+        eps = float(ly.post_attention_layernorm.variance_epsilon)
+        if float(nxt.input_layernorm.variance_epsilon) != eps:
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_DENSE: the two norms of a dense layer differ in eps")
+        noffs, nkeys = _norm_rows(ly, nxt, i, "full")
+        if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a norm group spans two norm_hoist stacks")
+        out.append(LayerSite(i, ly, "dense", int(attn.scale_row0), i, nxt, noffs))
+    return out
+
+
+def _ar_tab(armed: Any) -> tuple:
+    """The served Pallas all-reduce's two-level layout table (pallas_all_reduce._hier_table), as nested tuples, or
+    () when the hier kernel is not armed (the dense calls then take the flat protocol only)."""
+    tab = armed.op_args[5] if len(armed.op_args) > 5 else None
+    return () if tab is None else tuple(tuple(int(x) for x in row) for row in tab)
 
 
 def _attn_refusal(attn: Any) -> str | None:
@@ -415,6 +488,9 @@ def _segment_last(sites: list, segments: str) -> int:
     return -1 if ka[-1] == sites[-1].idx else ka[-1]
 
 
+DENSE_NL_MAX = 3  # layers_call(moe=DENSE) layers per call (the VMEM of the dense weight region, D3)
+
+
 def _groups(sites: list, aux: set, nl_max: int) -> list:
     """(sites, qkvn) per MKB call: up to nl_max consecutive layers of one segment, aligned to layer id % nl_max
     (so the scale-row pattern repeats: one compiled variant per segment), a group ending where an aux hidden state
@@ -428,18 +504,22 @@ def _groups(sites: list, aux: set, nl_max: int) -> list:
             segs.append([s])
     for k, seg in enumerate(segs):
         cur = []
+        # dense (layers_call moe=DENSE): at most DENSE_NL_MAX layers per call, always qkvn (its last layer runs the
+        # first Kernel A layer's input norm + qkv in-kernel, as served Kernel A layers do for the next layer)
+        dense = seg[0].kind == "dense"
+        cap = min(nl_max, DENSE_NL_MAX) if dense else nl_max
         for j, s in enumerate(seg):
             # a segment's last layer runs alone with qkvn=False: before the next segment (its served front) and
             # the model's last layer (the served final norm; no stand-in next layer, whose norm row would break
             # the group's consecutive stack rows)
-            if j == len(seg) - 1:
+            if j == len(seg) - 1 and not dense:
                 if cur:
                     out.append((tuple(cur), True))
                     cur = []
                 out.append(((s,), False))
                 continue
             cur.append(s)
-            if len(cur) == nl_max or (s.idx + 1) % nl_max == 0 or (s.idx + 1) in aux:
+            if len(cur) == cap or (s.idx + 1) % nl_max == 0 or (s.idx + 1) in aux:
                 out.append((tuple(cur), True))
                 cur = []
         if cur:
@@ -479,6 +559,10 @@ def _site_key(plan: Plan, s: LayerSite, moe_offset: int) -> tuple:
 
     if s.kind == "attn":
         return ("attn", s.row0, s.offsets)
+    if s.kind == "dense":
+        act = s.layer.mlp.act_fn
+        return ("dense", plan.mode, s.row0, s.offsets, float(s.layer.post_attention_layernorm.variance_epsilon),
+                (act.swiglu_limit, act.alpha, act.beta), plan.ar_tab)
     nxt_norm = s.nxt.input_layernorm
     statics = s.layer.__dict__.get("_mega_moe_statics")
     return (s.kind, plan.mode, s.row0, s.offsets, s.layer is s.nxt, float(nxt_norm.variance_epsilon),
@@ -658,10 +742,10 @@ def _tdt(dt) -> torch.dtype:
 def _layer_names(plan: Plan, s: LayerSite):
     from vllm_torchtpu.kernels.experimental.mkb import layer as ly
 
-    moe = ly.ATTN if plan.mode == "attn" else (None if s.kind == "ka" else "ep")
+    moe = ly.ATTN if plan.mode == "attn" else ly.DENSE if s.kind == "dense" else (None if s.kind == "ka" else "ep")
     stack = tuple(n for n, _ in s.offsets) if plan.mode == "full" else tuple(
         n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab"))
-    unstack = () if moe == ly.ATTN or _restacked() else (ly.STACKED if moe is None else ly.EP_STACKED)
+    unstack = () if moe in (ly.ATTN, ly.DENSE) or _restacked() else (ly.STACKED if moe is None else ly.EP_STACKED)
     per, stk = ly.operand_groups(moe, stack, unstack)
     return moe, stack, per, stk
 
@@ -706,6 +790,8 @@ class SiteCfg:
     row0s: tuple = ()  # one static scale row0 per layer of the call (nl = len); () = (row0,)
     unstack: tuple = ()  # STACKED / EP_STACKED names passed per layer (RESTACK=0)
     qkvn: bool = True  # False: the call returns (MoE output, residual) for a served front / the final norm
+    swiglu: tuple = ()  # dense: the MLP's SwiGLU-OAI (limit, alpha, beta)
+    ar_tab: tuple = ()  # dense: Plan.ar_tab (the served hier all-reduce layout table), () = flat only
 
 
 def _nl(c: SiteCfg) -> int:
@@ -718,6 +804,18 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
     from_scores = dict(init_blocks=int(init_blocks), local_blocks=int(local_blocks),
                        depth=int(envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS))
     moe_kind, stack, per_names, stk_names = _layer_names(plan, s)
+    if s.kind == "dense":
+        act = s.layer.mlp.act_fn
+        return SiteCfg(
+            kind="dense", moe_kind=moe_kind, row0=s.row0, axis=plan.axis, n=plan.n, hq=int(attn.num_heads),
+            d=int(attn.head_dim), dcp=int(attn.dcp_size), sm_scale=float(sm_scale), topk=int(topk),
+            from_scores=tuple(sorted(from_scores.items())), stack=stack, per_names=per_names, stk_names=stk_names,
+            offsets=s.offsets, qkvn_eps=float(s.nxt.input_layernorm.variance_epsilon), opts=frozenset(), topk_e=0,
+            routed_scale=1.0, eps=float(s.layer.post_attention_layernorm.variance_epsilon),
+            plus_one=getattr(s.layer.post_attention_layernorm, "_hoisted_weight_f32", None) is None,
+            plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None, moe_offset=0,
+            decode_rows=int(attn.decode_rows),
+            swiglu=(float(act.swiglu_limit), float(act.alpha), float(act.beta)), ar_tab=plan.ar_tab)
     statics = s.layer.__dict__.get("_mega_moe_statics")
     moe = getattr(s.layer, "block_sparse_moe", None)
     routed = moe.experts.routed_experts if moe is not None else dataclasses.make_dataclass(
@@ -859,9 +957,22 @@ def layer_body(c: SiteCfg):
 
         def grp(nm):  # a STACKED / EP_STACKED group's one-layer view (stacked: drop the leading L)
             return per[nm] if nm in per else stk[nm][0]
-        moe, kp = None, None
+        moe, kp, dkw, extra_smem = None, None, {}, []
         if c.moe_kind == ly.ATTN:
             moe = ly.ATTN
+        elif c.moe_kind == ly.DENSE:
+            from vllm_torchtpu.kernels.experimental.mkb import dense_stage
+
+            moe = ly.DENSE
+            # the served protocol of this step's all-reduce (pallas_all_reduce._body at the real T rows; the call
+            # runs it on the 8-row padded tile, each element summed in the same order)
+            ar = dense_stage.served_ar_mode(t_real, h, c.n)
+            if ar != "flat" and not c.ar_tab:
+                raise RuntimeError(f"mkb dense: served all-reduce {ar} at T {t_real} but no hier layout table")
+            dkw = dict(tp=c.n, rank_axis=c.axis, dense_ar=ar, dense_i=int(per["w2"].shape[0]), swiglu=c.swiglu,
+                       eps=c.eps)
+            tab = c.ar_tab or ((0,) * c.n,) * 7
+            extra_smem = [jnp.asarray(tab, I32)]
         elif c.moe_kind == "ep":
             e = int(grp("ep_gate").shape[0])
             moe = ep_layer.ep_stage(n=c.n, t=t, h=h, f=int(grp("ep_w2").shape[-2]), e=e, is2=int(w1.shape[-1]),
@@ -875,8 +986,9 @@ def layer_body(c: SiteCfg):
                            qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps, opts=c.opts,
                            axis=c.axis, interpret=c.interpret)
         geom = ly.LayerGeom(t=t, h=h, nq_heads=c.hq, d=c.d, rotary=cos_sin.shape[1], nq=nq, q_pad=q_pad.shape[0],
-                            max_tiles=max_tiles.shape[0], pages_per_seq=pps, max_runs=max_runs, e=mk_e(per, stk),
-                            is2=int(w1.shape[-1]) if w1 is not None else 0)
+                            max_tiles=max_tiles.shape[0], pages_per_seq=pps, max_runs=max_runs,
+                            e=mk_e(per, stk) or (128 if moe == ly.DENSE else 0),
+                            is2=int(w1.shape[-1]) if w1 is not None else 0, **dkw)
         me = jax.lax.axis_index(c.axis).reshape(1).astype(I32) if c.interpret else None
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=c.interpret, me=me, moe=moe, stack=c.stack,
@@ -884,7 +996,7 @@ def layer_body(c: SiteCfg):
         partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(c.d, cos_sin.shape[1]))
         shared = dict(qkv=qkv, res=res, cos_sin=cos_sin, partner=partner, factors=factors, table=table,
                       words=words, pos=pos, mask=mask, s_table=_s_table(c.interpret))
-        q2, r2 = call(*[smem[nm] for nm in SMEM_NAMES], l0, *[shared[nm] for nm in ly.SHARED],
+        q2, r2 = call(*[smem[nm] for nm in SMEM_NAMES], l0, *extra_smem, *[shared[nm] for nm in ly.SHARED],
                       *[pl_[nm] for pl_ in pers for nm in c.per_names], *[stk[nm] for nm in c.stk_names])
         return q2[:t_real], r2[:t_real]
 
@@ -962,8 +1074,9 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
 
     _, _, per_names, stk_names = _layer_names(plan, s)
     ly_, attn = s.layer, s.layer.self_attn
-    moe = ly_.block_sparse_moe
-    shared = moe.shared_experts
+    moe = getattr(ly_, "block_sparse_moe", None)
+    # dense sites: the MLP's gate_up / down in the shared expert's operand slots (w1 / s1, w2 / s2)
+    shared = ly_.mlp if s.kind == "dense" else moe.shared_experts
     norm = ly_.post_attention_layernorm
     nn2 = s.nxt.input_layernorm
     nlin = s.nxt.self_attn.qkv_proj
@@ -979,7 +1092,7 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
         nw2=lambda: norm_hoist._stacked(nn2, norm_hoist._WEIGHT) if getattr(nn2, norm_hoist._WEIGHT, None)
         is not None else nn2.weight,
         wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(moe))
-    if not _restacked():  # RESTACK=0: the layer's own stacked-group tensors, per layer
+    if not _restacked() and s.kind != "dense":  # RESTACK=0: the layer's own stacked-group tensors, per layer
         from vllm_torchtpu.layers.adapter import moe_redundant, moe_tp_dense
 
         routed = moe.experts.routed_experts

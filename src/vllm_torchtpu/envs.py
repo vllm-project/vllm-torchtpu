@@ -427,6 +427,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: str = "all"
+    TPU_MINIMAX_M3_MK_BACKBONE_DENSE: bool = False
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -3051,6 +3052,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # served (bitwise to served; the served EP path is faster than the MKB EP body).
     "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS", "all"
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): the dense layers before the
+    # first Kernel A layer (0-2) also run as MKB calls (layers_call moe=DENSE,
+    # up to 3 layers per call); the last one runs the first Kernel A layer's
+    # input norm + qkv in-kernel. Combines with either SEGMENTS value.
+    "TPU_MINIMAX_M3_MK_BACKBONE_DENSE": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_DENSE", default=False
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): layers per MKB call, groups
     # aligned to layer id % NL (one compiled variant per segment).
