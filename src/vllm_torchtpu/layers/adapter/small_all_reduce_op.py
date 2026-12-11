@@ -145,10 +145,11 @@ def _build_tp_all_reduce(mesh, tp: int):
         # count; blocks above the cap take XLA's all-reduce inside the op.
         if block.shape[0] > MAX_ROWS:
             return jax.lax.psum(block, axis_name=_PAIR_TP_AXIS)
-        with sc_common.mesh_axes(axes):
-            return all_reduce.small_all_reduce(
-                block, num_cores=tp, axis=_PAIR_TP_AXIS, rank=rank, form=TP_PAIR_FORM
-            )
+        # The rank is the TP index, so the kernel's peer ids name the tp axis
+        # alone; JAX fills the dp axis with this core's own index.
+        return all_reduce.small_all_reduce(
+            block, num_cores=tp, axis=_PAIR_TP_AXIS, rank=rank, form=TP_PAIR_FORM
+        )
 
     def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
         return jax.shard_map(

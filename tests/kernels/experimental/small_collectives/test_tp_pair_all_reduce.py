@@ -25,7 +25,6 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.experimental.small_collectives import all_reduce as ar
-from vllm_torchtpu.kernels.experimental.small_collectives import common
 
 from .oracle import N, blocks, exact_sum, sum_tolerance, within
 
@@ -52,10 +51,7 @@ def _pair_all_reduce(mesh, per_core, form):
     rank = jax.device_put(jnp.asarray([i % TP for i in range(n)], jnp.int32), sharding)
 
     def body(block, r):
-        with common.mesh_axes(AXES):
-            return ar.small_all_reduce(
-                block, num_cores=TP, axis="tp_", rank=r, form=form
-            )
+        return ar.small_all_reduce(block, num_cores=TP, axis="tp_", rank=r, form=form)
 
     fn = jax.jit(
         jax.shard_map(

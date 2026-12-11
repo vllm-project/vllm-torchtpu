@@ -11,15 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The small all-reduce over the TP pairs of a (dp, tp) = (4, 2) mesh, and
-the peer ids it addresses, on 8 CPU devices.
+"""The small all-reduce over the TP pairs of a (dp, tp) = (4, 2) mesh, on 8
+CPU devices.
 
 The checks run this file as a script in a subprocess, because the host device
 count (XLA_FLAGS) must be set before JAX starts. The kernel runs in TPU
 interpret mode with the race detector, so this checks the DMA and semaphore
-protocol and the arithmetic, not Mosaic lowering or TPU timing. The
-interpreter also accepts a peer id that names only the collective's axis, so
-the multi-axis ids are checked directly.
+protocol and the arithmetic, not Mosaic lowering or TPU timing. The kernel's
+peer ids name the tp axis alone and JAX fills in this core's dp index; each
+DP row's pairs hold different blocks, so a core addressing another row's
+pair would not get its own pair's sum.
 """
 
 import contextlib
@@ -46,10 +47,7 @@ def _worker():
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
 
-    from vllm_torchtpu.kernels.experimental.small_collectives import (
-        all_reduce,
-        common,
-    )
+    from vllm_torchtpu.kernels.experimental.small_collectives import all_reduce
 
     devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
     assert len(devices) == DP * TP, devices
@@ -63,10 +61,9 @@ def _worker():
         x = jnp.asarray(rng.standard_normal((DP * TP * rows, HIDDEN)), jnp.bfloat16)
 
         def body(block, rank):
-            with common.mesh_axes(("dp_", "tp_")):
-                return all_reduce.small_all_reduce(
-                    block, num_cores=TP, axis="tp_", rank=rank, form=form
-                )
+            return all_reduce.small_all_reduce(
+                block, num_cores=TP, axis="tp_", rank=rank, form=form
+            )
 
         f = jax.jit(
             jax.shard_map(
@@ -98,32 +95,6 @@ def _worker():
     for rows, form in ((8, "oneshot"), (16, "oneshot"), (128, "oneshot"), (8, None)):
         result["cases"][f"{rows}:{form}"] = run(rows, form)
 
-    def ids_body(dummy):
-        with common.mesh_axes(("dp_", "tp_")):
-            by_name = common.peer(1, "tp_", True)
-            in_order = common.peer(1, "tp_", False)
-        outside = common.peer(1, "tp_", True)
-        row = jnp.stack(
-            [
-                jax.lax.axis_index("dp_"),
-                by_name["dp_"],
-                by_name["tp_"],
-                in_order[0],
-                in_order[1],
-                jnp.int32(len(in_order)),
-                jnp.int32(len(outside)),
-            ]
-        ).astype(jnp.int32)
-        return row.reshape(1, -1) + dummy[:, :1] * 0
-
-    ids = np.asarray(
-        jax.jit(
-            jax.shard_map(
-                ids_body, mesh=mesh, in_specs=(spec,), out_specs=spec, check_vma=False
-            )
-        )(jnp.zeros((DP * TP, 1), jnp.int32))
-    )
-    result["peer_ids"] = ids.tolist()
     print("RESULT " + json.dumps(result))
 
 
@@ -152,17 +123,6 @@ def test_tp_pair_all_reduce_is_the_pair_sum(on_8_devices, case):
     got = on_8_devices["cases"][case]
     assert not got["races_found"], got
     assert got["exact"], got
-
-
-def test_peer_ids_name_every_mesh_axis_inside_mesh_axes(on_8_devices):
-    for row in on_8_devices["peer_ids"]:
-        dp_index, by_name_dp, by_name_tp, first, second, n_order, n_outside = row
-        # By name: the peer's TP index and this core's own DP index.
-        assert (by_name_dp, by_name_tp) == (dp_index, 1)
-        # In mesh order: (dp, tp).
-        assert (first, second, n_order) == (dp_index, 1, 2)
-        # Outside mesh_axes, the one-axis id.
-        assert n_outside == 1
 
 
 if __name__ == "__main__":

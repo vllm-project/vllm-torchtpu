@@ -14,8 +14,6 @@
 """Shared ring topology, barrier semaphore, and VMEM scratch utilities for small
 collectives."""
 
-import contextlib
-
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -40,42 +38,11 @@ def devices_per_chip() -> int:
     return info.chip_version.num_physical_tensor_cores_per_chip // info.num_cores
 
 
-# Axis names of the mesh the kernels are traced under, in mesh order, when it has more
-# axes than the collective's own: a mesh device id names every axis, so the peer id
-# carries this core's index on each other axis. () is a one-axis mesh.
-_MESH_AXES: tuple = ()
-
-
-@contextlib.contextmanager
-def mesh_axes(axes):
-    """Trace the enclosed collective calls for a mesh with these axes (mesh order)."""
-    global _MESH_AXES
-    prev = _MESH_AXES
-    _MESH_AXES = tuple(axes)
-    try:
-        yield
-    finally:
-        _MESH_AXES = prev
-
-
 def peer(j, axis, dict_ids):
-    """The device id of core ``j`` on ``axis``, with this core's index on the
-    mesh's other axes (``mesh_axes``).
-
-    ``lax.axis_index`` here runs inside the kernel body, where Mosaic lowers it
-    to the core's own mesh coordinates; only outside a kernel does it lower to
-    ``partition-id``, which the torch bridge's export path refuses, hence
-    ``rank`` as data for the collective's own axis (``split_rank``).
-    """
-    others = [a for a in _MESH_AXES if a != axis]
-    if dict_ids:
-        ids = {axis: jnp.int32(j)}
-        for a in others:
-            ids[a] = lax.axis_index(a)
-        return ids
-    if not others:
-        return (jnp.int32(j),)
-    return tuple(jnp.int32(j) if a == axis else lax.axis_index(a) for a in _MESH_AXES)
+    """The device id of core ``j`` on ``axis``. A dict id names only that axis:
+    JAX fills each other axis of the mesh with this core's own index, in the
+    Mosaic lowering and in the interpreter."""
+    return {axis: jnp.int32(j)} if dict_ids else (jnp.int32(j),)
 
 
 def barrier(num_cores, axis, dict_ids):
