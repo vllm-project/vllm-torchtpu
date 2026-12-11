@@ -132,6 +132,7 @@ from vllm_torchtpu.layers.adapter.quantization import get_tpu_quantization_confi
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online_fp8
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     RejectionSampler,
+    _random_rejection_sample_keyed_impl,
     _synthetic_sample_and_assemble_rng_impl,
     _synthetic_verify_rows_rng_impl,
     initial_rng_counter,
@@ -207,6 +208,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     SpecLogprobsChunk,
     TokenCopyHandoff,
+    _spec_substitution_glue_impl,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
@@ -255,6 +257,23 @@ class ExecuteModelState:
     # (TPU_GREEDY_TOP_TOKENS).
     top_tokens: bool = False
     kv_save_nan_check: KVSaveNanCheck | None = None
+    # TPU_SPEC_FUSED_POST_BACKBONE: the verify head's inputs, left for the
+    # fused post-backbone program (logits_list then holds None).
+    fused_post: "FusedPostHead | None" = None
+
+
+def _uncompiled(fn):
+    """The body of a ``torch.compile``d function (itself otherwise), for
+    tracing inline in another compiled program."""
+    return getattr(fn, "_torchdynamo_orig_callable", fn)
+
+
+class FusedPostHead(NamedTuple):
+    """The inputs of `compute_selected_logits` a TPU_SPEC_FUSED_POST_BACKBONE
+    step hands to sample_tokens instead of its logits."""
+
+    hidden_states: torch.Tensor
+    logits_indices: torch.Tensor
 
 
 # Per-step mamba read-offset operations, consolidated into single cached
@@ -872,6 +891,11 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_wave: PPWave | PPRing | None = None
     _dp_step_other_decode: bool = False
+    # TPU_SPEC_FUSED_POST_BACKBONE: the verify logits' dtype (the keyed
+    # sampling params take it), known once the warm-up ran the head; the
+    # fused path stays off until then.
+    _fused_post_logits_dtype: torch.dtype | None = None
+    _fused_post_bodies: tuple | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -4510,6 +4534,7 @@ class TPUModelRunner(GPUModelRunner):
             if has_kv_transfer_group()
             else None
         )
+        fused_post: FusedPostHead | None = None
         while chunk_index < target_num_chunks:
             if start_index >= self.input_batch.num_reqs:
                 assert self._dp_target_bucket is not None
@@ -4831,6 +4856,17 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self._verify_split_logits(
                             hidden_states, logits_indices, spec_decode_metadata
                         )
+                    elif envs.TPU_SPEC_FUSED_POST_BACKBONE and self._fused_post_eligible(
+                        scheduler_output,
+                        spec_decode_metadata,
+                        target_num_chunks,
+                        num_reqs,
+                        self._attn_metadata_builder_ctx,
+                    ):
+                        # The head runs inside the fused post-backbone
+                        # program (sample_tokens).
+                        fused_post = FusedPostHead(hidden_states, logits_indices)
+                        logits = None
                     else:
                         logits = self.compute_selected_logits(
                             hidden_states, logits_indices
@@ -4903,6 +4939,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_state_indices_list=mamba_state_indices_list,
             top_tokens=top_tokens,
             kv_save_nan_check=nan_check,
+            fused_post=fused_post,
         )
 
         if self.is_pooling_model:
@@ -6204,6 +6241,423 @@ class TPUModelRunner(GPUModelRunner):
             self._log_spec_glue_once("TPU_SAMPLER_KEYED_ROW_SPLIT")
         return split
 
+    # --- TPU_SPEC_FUSED_POST_BACKBONE ---------------------------------------
+
+    def _fused_post_eligible(
+        self,
+        scheduler_output: "SchedulerOutput",
+        md: "SpecDecodeMetadata | None",
+        num_chunks: int,
+        num_reqs: int,
+        attn_ctx: Any,
+        top_tokens: bool = False,
+        synthetic_verify: bool = False,
+        split_head: bool = False,
+    ) -> bool:
+        """Whether this step's post-backbone programs (verify head, row
+        gather, keyed verify, draft context-KV write, folded draft step,
+        substitution glue) run as one program (TPU_SPEC_FUSED_POST_BACKBONE).
+        Host state only: an async decode step of one verify chunk, every
+        request at K drafts, a non-greedy keyed verify, a sharded DSpark/
+        DFlash drafter on the folded program, and none of the per-step
+        features that need the logits, the eager draws or a host step
+        between the programs. Any other step keeps today's path."""
+        if not envs.TPU_SPEC_FUSED_POST_BACKBONE:
+            return False
+        if self._fused_post_logits_dtype is None:
+            # Not warmed (`_precompile_fused_post_backbone`).
+            return False
+        if (
+            not self.scheduler_config.async_scheduling
+            or not self._pp_is_last
+            or self.is_pooling_model
+            or not self._is_async_drafter
+            or self._mtp_prefill_only
+        ):
+            return False
+        drafter = self.drafter
+        spec = self.speculative_config
+        if (
+            not isinstance(drafter, DFlashProposer)
+            or not getattr(drafter, "bucketed_drafts", False)
+            or getattr(drafter, "use_confidence_head", False)
+            or spec is None
+            # A replicated drafter pins its drafts to rank 0's in between.
+            or getattr(spec, "draft_tensor_parallel_size", 1) == 1
+        ):
+            return False
+        if num_chunks != 1 or md is None or num_reqs <= 0:
+            return False
+        if top_tokens or synthetic_verify or split_head:
+            return False
+        if (
+            md.draft_token_ids is None
+            or md.fine_logits_indices is not None
+            or getattr(md, "synthetic_output", None) is not None
+            or getattr(md, "synthetic_verify", None) is not None
+        ):
+            return False
+        draft_lengths = np.asarray(md.draft_lengths_cpu)[:num_reqs]
+        if draft_lengths.shape[0] != num_reqs or not bool(
+            (draft_lengths == spec.num_speculative_tokens).all()
+        ):
+            return False
+        if self.input_batch.all_greedy:
+            return False
+        if not (envs.TPU_SAMPLER_KEYED_RNG and self._keyed_real_verify()):
+            return False
+        if envs.TPU_SAMPLER_KEYED_ROW_SPLIT and self._verify_rows_split(
+            md.draft_token_ids.shape[0]
+        ):
+            return False
+        if (
+            not envs.TPU_SPEC_GLUE_FUSION
+            or md.draft_lengths.shape[0] > self._spec_glue_rejected_len()
+        ):
+            return False
+        if not drafter._fold_applies(SimpleNamespace(attn_ctx=attn_ctx)):
+            return False
+        if (
+            scheduler_output.has_structured_output_requests
+            or self.input_batch.max_num_logprobs is not None
+            or self._min_tokens
+        ):
+            return False
+        if (
+            self._is_dspark_pd_producer
+            or self._fence_spec_kv_under_token_copy
+            or self.mamba_slot_read_offsets is not None
+            or self._dp_lockstep_enabled()
+            or self._lm_head_dump is not None
+        ):
+            return False
+        return True
+
+    def _fused_post_body_fns(self) -> tuple:
+        """The uncompiled bodies `_fused_post_backbone` traces inline: the
+        verify head, the row gather, the draft context-KV write and the
+        folded draft step."""
+        if self._fused_post_bodies is None:
+            cls = type(self)
+            drafter = self._async_drafter
+            assert isinstance(drafter, DFlashProposer)
+            self._fused_post_bodies = (
+                _uncompiled(cls.compute_selected_logits),
+                _uncompiled(cls.spec_gather_bonus_and_target_logits),
+                *drafter.fused_post_bodies(),
+            )
+        return self._fused_post_bodies
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _fused_post_backbone(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        req_temperatures: torch.Tensor,
+        req_top_k: torch.Tensor,
+        req_top_p: torch.Tensor,
+        rng_counter: torch.Tensor,
+        synthetic_conditional_rates: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor],
+        positions: torch.Tensor,
+        draft_md_tuple: tuple,
+        query_start_loc: torch.Tensor,
+        target_seq_lens: torch.Tensor,
+        request_distribution: torch.Tensor,
+        seq_lens_buffer: torch.Tensor,
+        max_draft_tokens: int,
+        synthetic_mode: bool,
+        topk_candidates: int,
+        apply_topk_topp: bool,
+        apply_top_k: bool,
+        block_size: int,
+        padded_len: int,
+        mask_token_id: int,
+        invalid_token_id: int,
+        rows: int,
+        src_len: int,
+        rejected_len: int,
+    ) -> tuple[torch.Tensor, ...]:
+        """The post-backbone programs of a spec decode step as one program
+        (TPU_SPEC_FUSED_POST_BACKBONE), each traced from its uncompiled
+        body in today's order: `compute_selected_logits`,
+        `spec_gather_bonus_and_target_logits`, the keyed verify
+        (`random_rejection_sample_keyed`), the draft context-KV write
+        (`_tpu_precompute_and_update_kv_cache`: the donated cache write and
+        its ``copy_``), the folded draft step
+        (`_dflash_folded_forward_and_sample`, with its ``seq_lens_buffer``
+        write) and the substitution glue (`spec_substitution_glue`).
+        Returns (verify tokens, advanced RNG counter, drafts, substitution
+        source, rejected count); the draft hidden states are dropped."""
+        head, gather, context_kv, folded_draft = self._fused_post_bodies
+        drafter = self.drafter
+        logits = head(self, hidden_states, logits_indices)
+        bonus_logits, target_logits = gather(
+            self, logits, bonus_logits_indices, target_logits_indices
+        )
+        out, rng_counter = _random_rejection_sample_keyed_impl(
+            draft_token_ids,
+            target_logits,
+            bonus_logits,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            rng_counter,
+            synthetic_conditional_rates,
+            synthetic_mode,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+        context_kv(drafter, aux_hidden_states, positions, draft_md_tuple)
+        drafts, _ = folded_draft(
+            drafter,
+            out,
+            query_start_loc,
+            target_seq_lens,
+            draft_lengths,
+            request_distribution,
+            seq_lens_buffer,
+            block_size,
+            padded_len,
+            mask_token_id,
+            invalid_token_id,
+        )
+        src, num_rejected = _spec_substitution_glue_impl(
+            out, drafts, draft_lengths, rows, None, src_len, rejected_len
+        )
+        return out, rng_counter, drafts, src, num_rejected
+
+    def _fused_post_launch(self, state: ExecuteModelState) -> tuple:
+        """Host prep, then the one launch of `_fused_post_backbone`, then the
+        RNG counter rebind. Returns (verify tokens, drafts, substitution
+        source, rejected count)."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        head = state.fused_post
+        md = state.spec_decode_metadata_list[0]
+        assert head is not None and md is not None
+        assert md.draft_token_ids is not None
+        num_reqs = state.num_reqs_list[0]
+        chunk = state.draft_chunks[0]
+        drafter = self._async_drafter
+        assert isinstance(drafter, DFlashProposer)
+        k = self.speculative_config.num_speculative_tokens
+        self._log_spec_glue_once("TPU_SPEC_FUSED_POST_BACKBONE")
+        # The keyed verify's host prep (`_sample_real_verify_keyed`).
+        assert self._fused_post_logits_dtype is not None
+        req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
+            0,
+            num_reqs,
+            md.bonus_logits_indices.shape[0],
+            self._fused_post_logits_dtype,
+            self.device,
+        )
+        topk_candidates = self._sampler_topk_candidates(0, num_reqs, None)
+        counter = self._get_synthetic_rng_counter()
+        # The drafter's host prep (`_update_draft_kv_cache_from_target`,
+        # `_folded_draft_step`).
+        aux_hidden_states, positions, draft_md_tuple = (
+            drafter.fused_context_kv_args(chunk)
+        )
+        block_size = drafter.block_size
+        padded_len, seq_lens_buffer, draft_attn_metadata = (
+            drafter.fused_draft_host_prep(chunk, block_size)
+        )
+        self._fused_post_body_fns()  # read by the traced body
+        ctx = chunk.attn_ctx
+        with (
+            drafter.fold_contexts(draft_attn_metadata, padded_len),
+            self._stage_timing.stage("fused_post_backbone"),
+        ):
+            out, counter, drafts, src, num_rejected = self._compiled_call(
+                "fused_post_backbone",
+                self._fused_post_backbone,
+                head.hidden_states,
+                head.logits_indices,
+                md.bonus_logits_indices,
+                md.target_logits_indices,
+                md.draft_token_ids,
+                md.draft_lengths,
+                md.segment_ids,
+                md.group_indices,
+                req_temperatures,
+                req_top_k,
+                req_top_p,
+                counter,
+                self.rejection_sampler.synthetic_conditional_rates,
+                aux_hidden_states,
+                positions,
+                draft_md_tuple,
+                ctx.query_start_loc,
+                ctx.seq_lens,
+                ctx.request_distribution,
+                seq_lens_buffer,
+                k,
+                self.rejection_sampler.synthetic_mode,
+                topk_candidates,
+                self._sampler_applies_topk_topp(),
+                self._sampler_applies_top_k(),
+                block_size,
+                padded_len,
+                drafter.mask_token_id,
+                INVALID_TOKEN_ID,
+                md.draft_lengths.shape[0],
+                self.max_num_reqs * (1 + k),
+                self._spec_glue_rejected_len(),
+            )
+        self._synthetic_rng_counter = counter
+        return out, drafts, src, num_rejected
+
+    def _fused_post_logits_now(self, state: ExecuteModelState) -> None:
+        """A step execute_model left to the fused program that sample_tokens
+        cannot take (grammar, min_tokens): the verify head now, as
+        execute_model would have run it, then today's path."""
+        head = state.fused_post
+        assert head is not None
+        state.logits_list[0] = self.compute_selected_logits(
+            head.hidden_states, head.logits_indices
+        )
+        state.fused_post = None
+
+    def _sample_tokens_fused_post(
+        self, state: ExecuteModelState
+    ) -> AsyncTPUModelRunnerOutput:
+        """`_sample_tokens` of a TPU_SPEC_FUSED_POST_BACKBONE step: the host
+        prep and the one fused launch, then the host steps of today's path
+        in their order: request bookkeeping, the token D2H start, the
+        previous step's rollback (its wait now overlaps the fused program),
+        the KV connector (after the drafter's KV writes are enqueued) and
+        the placeholders with the glue's host dicts."""
+        assert self.speculative_config is not None
+        scheduler_output = state.scheduler_output
+        md = state.spec_decode_metadata_list[0]
+        assert md is not None
+        chunk_num_reqs = state.num_reqs_list[0]
+        out, _drafts, src, spec_num_rejected = self._fused_post_launch(state)
+
+        mamba_indices = (state.mamba_state_indices_list or [None])[0]
+        self._update_mamba_slot_read_offsets(mamba_indices, out, chunk_num_reqs)
+        self._update_num_xla_graphs("spec_step")
+
+        discard_sampled_tokens_req_indices = []
+        num_reqs = self.input_batch.num_reqs
+        req_ids = cast(list[str], self.input_batch.req_ids[:num_reqs])
+        request_seq_lens = []
+        for i, req_id in enumerate(req_ids):
+            assert req_id is not None
+            req_state = self.requests[req_id]
+            seq_len = (
+                req_state.num_computed_tokens
+                + scheduler_output.num_scheduled_tokens[req_id]
+            )
+            # As `_sample_tokens`: a partial request's token is not sampled.
+            if seq_len < req_state.num_tokens:
+                generator = self.input_batch.generators.get(i)
+                if generator is not None:
+                    generator.set_offset(generator.get_offset() - 4)
+                discard_sampled_tokens_req_indices.append(i)
+            else:
+                request_seq_lens.append((i, req_state, seq_len, req_id))
+
+        with self._stage_timing.stage("sampled_token_d2h"):
+            copy_state = AsyncTPUCopyState.from_device_chunks(
+                [out],
+                [chunk_num_reqs],
+                spec_logprobs=[],
+                handoff=self._token_copy_handoff,
+            )
+
+        self._modify_prev_results()
+
+        # After the drafter's KV writes are enqueued (the fused program).
+        self.maybe_wait_for_kv_save(state.kv_save_nan_check)
+        (
+            finished_sending,
+            finished_recving,
+            failed_recving,
+            kv_worker_meta,
+            invalid_block_ids,
+            invalid_block_group_index,
+            kv_connector_stats,
+        ) = self.get_finished_kv_transfers(scheduler_output)
+        kv_connector_output = (
+            None
+            if (
+                finished_sending is None
+                and finished_recving is None
+                and not failed_recving
+                and kv_worker_meta is None
+                and not invalid_block_ids
+                and kv_connector_stats is None
+            )
+            else _build_kv_connector_output(
+                finished_sending=finished_sending,
+                finished_recving=finished_recving,
+                failed_recving=failed_recving,
+                kv_connector_worker_meta=kv_worker_meta,
+                invalid_block_ids=invalid_block_ids,
+                invalid_block_group_index=invalid_block_group_index,
+                kv_connector_stats=kv_connector_stats,
+            )
+        )
+
+        # `_fused_spec_substitution`'s host dicts.
+        num_draft_per_req = {
+            r: int(md.draft_lengths_cpu[r]) for r in range(chunk_num_reqs)
+        }
+        next_token_indices = {r: r for r in range(chunk_num_reqs)}
+        req_id_to_index_copy = self._update_placeholder(
+            discard_sampled_tokens_req_indices,
+            request_seq_lens,
+            next_token_indices,
+            num_draft_per_req,
+        )
+        next_tokens_tpu = src
+        bound = self.max_num_reqs * (1 + self.speculative_config.num_speculative_tokens)
+        if next_tokens_tpu.shape[0] < bound:
+            next_tokens_tpu = torch.nn.functional.pad(
+                next_tokens_tpu, (0, bound - next_tokens_tpu.shape[0])
+            )
+        self._pre_async_results = AsyncPreResults(
+            req_ids=req_ids,
+            next_tokens_tpu=next_tokens_tpu,
+            request_seq_lens=request_seq_lens,
+            discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+            req_id_to_index_copy=req_id_to_index_copy,
+            copy_state=copy_state,
+            spec_decode_num_rejected_tokens=spec_num_rejected,
+            num_draft_per_req=num_draft_per_req,
+        )
+
+        with self._stage_timing.host_stage("output_assembly"):
+            model_runner_output = ModelRunnerOutput(
+                req_ids=req_ids,
+                req_id_to_index=dict(self.input_batch.req_id_to_index),
+                sampled_token_ids=[],  # Filled in AsyncTPUModelRunnerOutput get_output
+                logprobs=[],
+                prompt_logprobs_dict={req_id: None for req_id in req_ids},
+                pooler_output=[],
+                kv_connector_output=kv_connector_output,
+            )
+            # pyrefly: ignore[missing-attribute]
+            model_runner_output.other_rank_decoding = self._dp_step_other_decode
+            return AsyncTPUModelRunnerOutput(
+                model_runner_output=model_runner_output,
+                copy_state=copy_state,
+                discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+            )
+
     @torch.no_grad()
     @_pp_step
     def sample_tokens(
@@ -6235,6 +6689,13 @@ class TPUModelRunner(GPUModelRunner):
         # Hand the per-chunk draft inputs to the drafter.
         if self._is_async_drafter:
             self._async_drafter.draft_chunks = state.draft_chunks
+
+        if getattr(state, "fused_post", None) is not None:
+            if grammar_output is None and not min_toks:
+                return self._sample_tokens_fused_post(state)
+            # A host condition execute_model could not see: the head's
+            # logits now, then today's path.
+            self._fused_post_logits_now(state)
 
         # Prepare inputs, the requests might be split into multiple
         # executions, combine the result of each execution.
@@ -8974,6 +9435,188 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(out)
 
+    def _fused_post_warm_keys(self) -> list[tuple[int, int, int, int]]:
+        """(token bucket, verify rows, padded requests, draft bucket) of every
+        decode-only step of 1..max chunk requests at K drafts each: the
+        shapes `_fused_post_backbone` is keyed on (at pure decode each is a
+        function of the request count). Steps the fused path does not take
+        (rows past the glue's rejected length, a keyed row split) are left
+        out. Like the drafter's `_fold_pairs`."""
+        assert self.speculative_config is not None
+        drafter = self._async_drafter
+        assert isinstance(drafter, DFlashProposer)
+        k = self.speculative_config.num_speculative_tokens
+        block_size = drafter.block_size
+        rejected_len = self._spec_glue_rejected_len()
+        verify_pads = verify_logits_paddings(self)
+        keys: list[tuple[int, int, int, int]] = []
+        for num_reqs in range(1, drafter._max_chunk_reqs() + 1):
+            n = num_reqs * (1 + k)
+            if n > self.num_tokens_paddings[-1] or n > verify_pads[-1]:
+                break
+            tokens = _get_padded_token_len(self.num_tokens_paddings, n)
+            rows = (
+                _get_padded_token_len(verify_pads, n)
+                if getattr(self, "_spec_verify_coarse_pad", False)
+                else tokens
+            )
+            if rows != tokens:
+                continue  # TPU_SPEC_VERIFY_COARSE_PAD fine rows: not fused
+            padded_num_reqs = _get_padded_num_reqs_with_upper_limit(
+                num_reqs, self.max_num_reqs
+            )
+            if padded_num_reqs > rejected_len:
+                continue
+            if envs.TPU_SAMPLER_KEYED_ROW_SPLIT and self._verify_rows_split(rows):
+                continue
+            key = (
+                tokens,
+                rows,
+                padded_num_reqs,
+                drafter._get_padded_len(num_reqs * block_size),
+            )
+            if key not in keys:
+                keys.append(key)
+        return keys
+
+    def _precompile_fused_post_backbone(self) -> None:
+        """`_fused_post_backbone` (TPU_SPEC_FUSED_POST_BACKBONE) at every key
+        of `_fused_post_warm_keys`, in each keyed-sampler variant and for
+        the max- and most-model-len block-table geometries, on the dummies
+        of the programs it replaces (whose warm-ups stay, for the steps that
+        keep today's path). Records the verify logits' dtype, which arms the
+        fused path (`_fused_post_eligible`)."""
+        if not (
+            envs.TPU_SPEC_FUSED_POST_BACKBONE
+            and self.scheduler_config.async_scheduling
+            and self._is_async_drafter
+            and not self._mtp_prefill_only
+            and isinstance(self.drafter, DFlashProposer)
+            and envs.TPU_SAMPLER_KEYED_RNG
+            and envs.TPU_SPEC_GLUE_FUSION
+            and envs.TPU_DSPARK_DRAFT_GLUE_FOLD
+            and self.rejection_sampler is not None
+            and self.speculative_config is not None
+            and self.drafter.draft_model is not None
+            and not self.drafter._dp_lockstep_sharded()
+        ):
+            if envs.TPU_SPEC_FUSED_POST_BACKBONE:
+                logger.warning(
+                    "TPU_SPEC_FUSED_POST_BACKBONE=1 needs async scheduling, a "
+                    "DSpark/DFlash drafter, TPU_SAMPLER_KEYED_RNG, "
+                    "TPU_SPEC_GLUE_FUSION and TPU_DSPARK_DRAFT_GLUE_FOLD; "
+                    "every step keeps the unfused programs."
+                )
+            return
+        drafter = self.drafter
+        sampler = self.rejection_sampler
+        k = self.speculative_config.num_speculative_tokens
+        device = self.device
+        hsize = self.model_config.get_hidden_size()
+        # The head's logits dtype (a program the sampling warm-up compiled).
+        probe = self.compute_selected_logits(
+            torch.zeros(
+                (self.num_tokens_paddings[0], hsize), dtype=self._hidden_states_dtype
+            ).to(device),
+            torch.zeros(self.num_reqs_paddings[0], dtype=torch.int32).to(device),
+        )
+        logits_dtype = probe.dtype
+        self._fused_post_body_fns()
+        num_layers = len(drafter.draft_model.model.layers)
+        geometries = [(True, self.num_reqs_max_model_len, self.max_num_blocks_per_req)]
+        if self.most_model_len is not None:
+            assert self.num_reqs_most_model_len is not None
+            assert self.num_blocks_per_most_len_req is not None
+            geometries.append(
+                (False, self.num_reqs_most_model_len, self.num_blocks_per_most_len_req)
+            )
+        variants = [(0, True, True), (0, False, True), (0, True, False)]
+        if blocks := self._topk_candidate_blocks():
+            variants.append((blocks, True, True))
+        keys = self._fused_post_warm_keys()
+        logger.info(
+            "TPU_SPEC_FUSED_POST_BACKBONE=1: warming the fused post-backbone "
+            "program at %d (tokens, verify rows, padded reqs, draft bucket) "
+            "keys %s x %d geometries x %d sampler variants",
+            len(keys),
+            keys,
+            len(geometries),
+            len(variants),
+        )
+        with self._precompile_timed("fused_post_backbone"):
+            for tokens, rows, padded_num_reqs, padded_len in keys:
+                hidden = torch.zeros((tokens, hsize), dtype=self._hidden_states_dtype)
+                row_idx = torch.zeros(rows, dtype=torch.int32).to(device)
+                segment_ids = torch.zeros(rows, dtype=torch.int64).to(device)
+                bonus_idx = torch.zeros(padded_num_reqs, dtype=torch.int32).to(device)
+                temps = torch.ones((padded_num_reqs, 1), dtype=logits_dtype).to(device)
+                top_k = torch.zeros((padded_num_reqs, 1), dtype=torch.int32).to(device)
+                top_p = torch.ones((padded_num_reqs, 1), dtype=torch.float32).to(
+                    device
+                )
+                counter = torch.zeros((), dtype=torch.int32).to(device)
+                hidden = hidden.to(device)
+                for use_max, target_rows, num_blocks in geometries:
+                    aux, kv_md = drafter._dummy_kv_update_inputs(
+                        tokens, target_rows, num_blocks
+                    )
+                    positions = cast(torch.Tensor, kv_md.input_positions)
+                    (
+                        qsl,
+                        target_seq_lens,
+                        draft_lengths,
+                        distribution,
+                        seq_lens_buffer,
+                        draft_md,
+                    ) = drafter.dummy_fold_inputs(padded_len, padded_num_reqs, use_max)
+                    drafter._fold_step_body = drafter._draft_step_body()
+                    for topk_candidates, apply_topk_topp, apply_top_k in variants:
+                        with drafter.fold_contexts(draft_md, padded_len):
+                            out = self._fused_post_backbone(
+                                hidden,
+                                row_idx,
+                                bonus_idx,
+                                row_idx,
+                                row_idx,
+                                draft_lengths,
+                                segment_ids,
+                                row_idx,
+                                temps,
+                                top_k,
+                                top_p,
+                                counter,
+                                sampler.synthetic_conditional_rates,
+                                aux,
+                                positions,
+                                tuple([kv_md] * num_layers),
+                                qsl,
+                                target_seq_lens,
+                                distribution,
+                                seq_lens_buffer,
+                                k,
+                                sampler.synthetic_mode,
+                                topk_candidates,
+                                apply_topk_topp,
+                                apply_top_k,
+                                drafter.block_size,
+                                padded_len,
+                                drafter.mask_token_id,
+                                INVALID_TOKEN_ID,
+                                padded_num_reqs,
+                                self.max_num_reqs * (1 + k),
+                                self._spec_glue_rejected_len(),
+                            )
+                            synchronize_tensors(out)
+                logger.info(
+                    "  -- tokens: %d, verify rows: %d, padded reqs: %d, draft "
+                    "bucket: %d",
+                    tokens,
+                    rows,
+                    padded_num_reqs,
+                    padded_len,
+                )
+        self._fused_post_logits_dtype = logits_dtype
+
     def _precompile_top_token_verify(
         self,
         num_tokens: int,
@@ -9188,6 +9831,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._precompile_rejection_sampler()
                 self._precompile_spec_logprobs()
                 self._precompile_spec_glue()
+                self._precompile_fused_post_backbone()
                 # The isolated precompiles above emit standalone fused
                 # programs; the real per-step propose+verify+sampling
                 # dispatch fuses them differently, so the first real
