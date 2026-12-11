@@ -24,6 +24,7 @@ import numpy as np
 import torch
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
@@ -49,6 +50,7 @@ from vllm_torchtpu.spec_decode.utils import (
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
+    shard_draft_eh_proj,
 )
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -294,6 +296,36 @@ class Eagle3Proposer:
         """
         return not self._draft_kv_shared
 
+    def _maybe_shard_draft_eh_proj(self) -> None:
+        """Applies TPU_MTP_EH_PROJ_TP: splits the draft eh_proj over TP ranks.
+
+        The split needs a draft sharded like the target, and the same eh_proj
+        input rows on every TP rank, which PCP does not give. When a condition
+        does not hold, a warning names the reason and the draft stays as is.
+        """
+        if self._draft_replicated:
+            reason = "the draft model is replicated"
+        elif not self._draft_tp_matches_target:
+            reason = "the draft TP size differs from the target TP size"
+        elif self.runner._pcp_enabled:
+            reason = (
+                "PCP is enabled, so TP ranks do not hold the same eh_proj input rows"
+            )
+        else:
+            reason = None
+        if reason is not None:
+            logger.warning_once("TPU_MTP_EH_PROJ_TP=1 has no effect: %s.", reason)
+            return
+        tp_group = get_tp_group()
+        n_eh = shard_draft_eh_proj(
+            self.draft_model, tp_group.rank_in_group, tp_group.world_size
+        )
+        logger.info(
+            "Draft eh_proj column-parallel over tp=%d: %d layer(s).",
+            tp_group.world_size,
+            n_eh,
+        )
+
     def load_model(self, target_model) -> None:
         """Load the draft model and share embeddings/lm_head with target.
 
@@ -335,6 +367,8 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        if envs.TPU_MTP_EH_PROJ_TP:
+            self._maybe_shard_draft_eh_proj()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
