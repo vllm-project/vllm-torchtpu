@@ -440,6 +440,9 @@ def markov_argmax_slots(
         p0,
         logits,
         w1,
-        w2p,
+        # The kernel DMAs its own w2 tiles (an ANY operand), but XLA places an
+        # operand by its aval: unpinned, it copied all of w2p (12.85 MB at
+        # MiniMax-M3's TP 8) into VMEM right before the call.
+        pltpu.with_memory_space_constraint(w2p, pltpu.HBM),
     )
     return jnp.transpose(out)[:rows]
