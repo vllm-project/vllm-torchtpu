@@ -116,6 +116,17 @@ def _hadamard_t_kernel(x_ref, h_ref, o_ref):
         o_ref[:, i, :] = (y * (1.0 / n)).astype(o_ref.dtype)
 
 
+def _hadamard_hm_kernel(x_ref, h_ref, o_ref):
+    """Token-major ``x [rows, Hl, 128]`` -> head-major ``o [Hl, rows, 128]``,
+    each row ``(x @ H) / 128`` (TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT,
+    `rotate_queries_head_major`)."""
+    n = h_ref.shape[0]
+    h = h_ref[...]
+    for i in range(x_ref.shape[1]):
+        y = jnp.dot(x_ref[:, i, :], h, preferred_element_type=jnp.float32)
+        o_ref[i] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+
 def _hadamard_t2d_kernel(x_ref, h_ref, o_ref):
     """Head-major ``x [Hl, rows, 128]`` -> token-major rows ``o [rows, Hl *
     128]``, head ``i`` in lanes ``[128 i, 128 (i + 1))``: aligned stores, no
@@ -325,6 +336,30 @@ def rotate_write_keys(x: jax.Array) -> jax.Array:
         interpret=ROT_INTERPRET,
     )(x.reshape(rows, n), h)
     return out.reshape(x.shape)
+
+
+def rotate_queries_head_major(x: jax.Array) -> jax.Array:
+    """`rotate_queries` of token-major ``x [T, Hl, D]``, written head-major
+    ``[Hl, T, D]`` (bitwise ``rotate_queries(x).transpose(1, 0, 2)``). With
+    TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT at decode sizes (128 <= T <= 512) one
+    Pallas pass writes the head-major layout, so a consumer that wants q
+    head-major (the DCP4 attend stage) needs no XLA transpose."""
+    if _decode_rot_ok(x):
+        rows, heads, n = x.shape
+        h = jnp.asarray(hadamard(n), jnp.bfloat16)
+        return pl.pallas_call(
+            _hadamard_hm_kernel,
+            grid=(1,),
+            in_specs=[
+                pl.BlockSpec((rows, heads, n), lambda i: (0, 0, 0)),
+                pl.BlockSpec((n, n), lambda i: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec((heads, rows, n), lambda i: (0, 0, 0)),
+            out_shape=jax.ShapeDtypeStruct((heads, rows, n), x.dtype),
+            name="minimax_m3_hadamard_rows_hm",
+            interpret=ROT_INTERPRET,
+        )(x, h)
+    return rotate_queries(x).transpose(1, 0, 2)
 
 
 def rotate_queries(x: jax.Array) -> jax.Array:

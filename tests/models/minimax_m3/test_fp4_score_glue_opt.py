@@ -176,3 +176,41 @@ def test_negative_control(served, monkeypatch, tokens):
     assert not np.array_equal(got, want), "the comparison missed a changed kernel"
     with pytest.raises(AssertionError):
         np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("tokens", [96, 128, 192, 256])
+def test_rotate_queries_head_major_bitwise(served, tokens):
+    """Head-major variant (for the DCP4 stage): flag on equals the flag-off
+    rotation transposed, bit for bit; the Pallas kernel runs from T = 128."""
+    x = _bf16(np.random.default_rng(tokens + 11), tokens, HL, D)
+    served(False)
+    want = _bits(jax.jit(msa_fp4.rotate_queries)(x).transpose(1, 0, 2))
+    off = _bits(jax.jit(msa_fp4.rotate_queries_head_major)(x))
+    np.testing.assert_array_equal(off, want)
+    served(True)
+    got = _bits(jax.jit(msa_fp4.rotate_queries_head_major)(x))
+    assert got.shape == (HL, tokens, D)
+    np.testing.assert_array_equal(got, want)
+    jaxpr = str(jax.make_jaxpr(msa_fp4.rotate_queries_head_major)(x))
+    assert ("minimax_m3_hadamard_rows_hm" in jaxpr) == (tokens >= 128)
+
+
+def test_rotate_queries_head_major_negative_control(served, monkeypatch):
+    x = _bf16(np.random.default_rng(5), 192, HL, D)
+    served(False)
+    want = _bits(jax.jit(msa_fp4.rotate_queries)(x).transpose(1, 0, 2))
+
+    def bad(x_ref, h_ref, o_ref):
+        n = h_ref.shape[0]
+        h = h_ref[...]
+        for i in range(x_ref.shape[1]):
+            xi = x_ref[:, i, :]
+            lo = jnp.dot(xi[:, : n // 2], h[: n // 2], preferred_element_type=jnp.float32)
+            hi = jnp.dot(xi[:, n // 2 :], h[n // 2 :], preferred_element_type=jnp.float32)
+            y = lo.astype(jnp.bfloat16).astype(jnp.float32) + hi.astype(jnp.bfloat16).astype(jnp.float32)
+            o_ref[i] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+    monkeypatch.setattr(msa_fp4, "_hadamard_hm_kernel", bad)
+    served(True)
+    got = _bits(jax.jit(msa_fp4.rotate_queries_head_major)(x))
+    assert not np.array_equal(got, want)
