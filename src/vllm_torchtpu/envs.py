@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     TPU_ACCELERATOR_TYPE: str | None = None
     TPU_NAME: str | None = None
     TPU_WORKER_ID: str | None = None
+    TPU_SKIP_MDS_QUERY: bool = False
     TPU_MULTIHOST_BACKEND: str = ""
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     PYTHON_TRACER_LEVEL: int = 1
@@ -618,6 +619,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_NAME": lambda: os.getenv("TPU_NAME", None),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
+    # Skip querying the GCE metadata server (metadata.google.internal) for TPU
+    # host attributes such as accelerator-type, instance-id, and worker id.
+    # When enabled, also set TPU_ACCELERATOR_TYPE (and TPU_NAME/TPU_WORKER_ID
+    # on multi-host); otherwise get_chip_version() falls back to TPU7x and
+    # env_override skips chip-family SC-offload flags.
+    "TPU_SKIP_MDS_QUERY": env_bool("TPU_SKIP_MDS_QUERY", default=False),
     # Backend for multi-host communication on TPU. "" auto-detects: "mp" is
     # used whenever --nnodes > 1 and this isn't set to "ray"; set explicitly
     # to "mp" to force it (e.g. to silence the auto-detection log line).
