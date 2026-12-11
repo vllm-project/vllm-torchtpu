@@ -60,6 +60,8 @@ class LayerGeom:
     max_tiles: int = 62
     pages_per_seq: int = 4096
     max_runs: int = 16
+    e: int = 128           # routed experts
+    is2: int = 384         # shared expert gate|up width per rank
     # Indexer q rows: True = f32 of the bf16-rounded rotation (rotate_rows); False = the f32 rotation without the
     # bf16 rounding, as XLA:TPU computes the served pad(rotate_queries(index_q).astype(f32)) when its excess-precision
     # simplification drops the f32 -> bf16 -> f32 convert pair (mkb_bitwise.md).
@@ -130,6 +132,14 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,
          bar, ow_v, os_v, tab_v, psem) = take(19)
+        # small operands staged up front (persistent VMEM): step-shared ones once per call, per-layer ones at layer
+        # entry, all in flight together and waited right before first use (stage.ToVmem would copy each one
+        # serially at its stage's entry, on the critical path).
+        (cs_v, pa_v, fa_v, wo_v, po_v, mk_v, qt_v, nw_v, bi_v, s1_v, s2_v, n2_v, sq_v, ssem) = take(14)
+        shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
+            ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
+        for c in shared_cp:
+            c.start()
 
         def cp(src, dst, i=0):
             c = pltpu.make_async_copy(src, dst, sem.at[i]); c.start(); c.wait()
@@ -147,14 +157,22 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if "oproj" not in probe:
                 for c in pf:
                     c.start()
+            layer_cp = [pltpu.make_async_copy(src, dst, ssem.at[6 + i]) for i, (src, dst) in enumerate(
+                ((w["qk_tab"], qt_v), (w["norm_w"], nw_v), (w["bias"], bi_v), (w["s1"], s1_v), (w["s2"], s2_v),
+                 (w["nw2"], n2_v), (w["sq"], sq_v)))]
+            for c in layer_cp:
+                c.start()
+            if li == 0:
+                for c in shared_cp[:3]:  # cos_sin, partner, factors: rope
+                    c.wait()
+            layer_cp[0].wait()  # qk table
             if me_ref is not None:
                 fp.kern.keywords["axis"].me_ref = me_ref
             # 1. qk_norm_rope
             rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary,
                                      eps=g.eps, q_head_major=True)
             if "rope" not in probe:
-              stage.run(rope, [qkv_c, stage.ToVmem(cos_sin), stage.ToVmem(w["qk_tab"]), stage.ToVmem(partner),
-                             stage.ToVmem(factors)], [q_v, k_v, v_v, iq_v, ik_v], ())
+              stage.run(rope, [qkv_c, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
             # 2. fp4 write, write-through
             if "write" not in probe:
               stage.run(wp["kern"], [k_v, v_v, ik_v, w["kv"], w["idx"], w["sc"]], [w["kv"], w["idx"], w["sc"]],
@@ -184,7 +202,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             # 5. fused DCP attention
             with barrier(msa_dcp_fused, bar.at[0]):
               if "fused" not in probe:
-                stage.run(fp.kern, [qrot_v, scores_v, stage.ToVmem(words), stage.ToVmem(pos), table, w["kv"],
+                if li == 0:
+                    for c in shared_cp[3:5]:  # words, pos
+                        c.wait()
+                stage.run(fp.kern, [qrot_v, scores_v, wo_v, po_v, table, w["kv"],
                                     w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
 
             # 6. o_proj (weights prefetched at layer entry)
@@ -193,9 +214,12 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                     c.wait()
                 xa_v[...] = oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...])
             # 7. Kernel A + qkvn -> carry
-            ops = [xa_v, res_v, stage.ToVmem(w["norm_w"]), stage.ToVmem(w["bias"]), stage.ToVmem(mask_hbm),
-                   stage.ToVmem(w["s1"]), stage.ToVmem(w["s2"]), gw_s.at[l0_s[0] + li], w["w1"], w["w2"],
-                   tw_s.at[l0_s[0] + li], ts_s.at[l0_s[0] + li], stage.ToVmem(w["nw2"]), w["wq"], stage.ToVmem(w["sq"])]
+            if li == 0:
+                shared_cp[5].wait()  # mask
+            for c in layer_cp[1:]:
+                c.wait()
+            ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gw_s.at[l0_s[0] + li], w["w1"], w["w2"],
+                   tw_s.at[l0_s[0] + li], ts_s.at[l0_s[0] + li], n2_v, w["wq"], sq_v]
             with barrier(mk, bar.at[1]):
               if "ka" not in probe:
                 stage.run(ka_parts.kern, ops, [qkv_c, res_n], ka_parts.scratch, lead=(None, None))
@@ -217,7 +241,13 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.SemaphoreType.REGULAR((2,)),
         # o_proj prefetch targets (persistent: the copies run under the attention stages)
         pltpu.VMEM((hl * d, h), E4M3), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, 768), F32),
-        pltpu.SemaphoreType.DMA((3,))]
+        pltpu.SemaphoreType.DMA((3,)),
+        # staged small operands: cos_sin, partner, factors, words, pos, mask | qk_tab, norm_w, bias, s1, s2, nw2, sq
+        pltpu.VMEM((t, g.rotary), BF16), pltpu.VMEM((d, d), BF16), pltpu.VMEM((2, g.rotary, d), BF16),
+        pltpu.VMEM((t, 3), jnp.int32), pltpu.VMEM((1, 128), jnp.int32), pltpu.VMEM((t, 1), F32),
+        pltpu.VMEM((11, d), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, g.e), F32),
+        pltpu.VMEM((1, g.is2), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32),
+        pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))]
     vmem = (max(ka_parts.vmem_used, fused_parts[0].vmem_limit) + (24 << 20))
     extra = {"interpret": True} if interpret else {}
     dbg_shapes = []
