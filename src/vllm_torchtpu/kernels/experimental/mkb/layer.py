@@ -100,7 +100,8 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
                        idx_scratch=idx_scratch, interpret=interpret, me=me)
 
 
-def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False):
+def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False,
+                probe=frozenset()):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
@@ -128,7 +129,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         qkv_out, res_out = take(2)
         dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,
-         bar) = take(15)
+         bar, ow_v, os_v, tab_v, psem) = take(19)
 
         def cp(src, dst, i=0):
             c = pltpu.make_async_copy(src, dst, sem.at[i]); c.start(); c.wait()
@@ -139,23 +140,34 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         for li in range(nl):
             w = per[li]
             wp, fp = write_parts[li], fused_parts[li]
+            # o_proj weight / scale / row-scale table: start at layer entry, ride under the attention stages
+            # (served XLA overlaps them with the previous calls; on MKB's critical path they cost ~2-4 us).
+            pf = [pltpu.make_async_copy(src, dst, psem.at[i]) for i, (src, dst) in
+                  enumerate(((w["o_w"], ow_v), (w["o_s"], os_v), (s_table, tab_v)))]
+            if "oproj" not in probe:
+                for c in pf:
+                    c.start()
             if me_ref is not None:
                 fp.kern.keywords["axis"].me_ref = me_ref
             # 1. qk_norm_rope
             rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary,
                                      eps=g.eps, q_head_major=True)
-            stage.run(rope, [qkv_c, stage.ToVmem(cos_sin), stage.ToVmem(w["qk_tab"]), stage.ToVmem(partner),
+            if "rope" not in probe:
+              stage.run(rope, [qkv_c, stage.ToVmem(cos_sin), stage.ToVmem(w["qk_tab"]), stage.ToVmem(partner),
                              stage.ToVmem(factors)], [q_v, k_v, v_v, iq_v, ik_v], ())
             # 2. fp4 write, write-through
-            stage.run(wp["kern"], [k_v, v_v, ik_v, w["kv"], w["idx"], w["sc"]], [w["kv"], w["idx"], w["sc"]],
+            if "write" not in probe:
+              stage.run(wp["kern"], [k_v, v_v, ik_v, w["kv"], w["idx"], w["sc"]], [w["kv"], w["idx"], w["sc"]],
                       wp["scratch"], lead=tuple(wr_sp))
             # 3. rotations
             qrows_v[...] = jnp.zeros(qrows_v.shape, F32)
-            if g.iq_round:
+            if "rot" in probe:
+                pass
+            elif g.iq_round:
                 qrows_v[pl.ds(0, t), :] = rotate_rows(iq_v[...], hmat).astype(F32)
             else:
                 qrows_v[pl.ds(0, t), :] = jnp.dot(iq_v[...], hmat, preferred_element_type=F32) * (1.0 / d)
-            for i in range(hl):
+            for i in range(hl if "rot" not in probe else 0):
                 qrot_v[i] = rotate_rows(q_v[i], hmat)
 
             # 4. indexer + score-row gather
@@ -167,28 +179,25 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                     scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                     return c
                 lax.fori_loop(0, t, row, 0)
-            pl.run_scoped(idx_region, pltpu.VMEM((g.max_tiles * 8, g.pages_per_seq), F32), *idx_scratch)
+            if "idx" not in probe:
+                pl.run_scoped(idx_region, pltpu.VMEM((g.max_tiles * 8, g.pages_per_seq), F32), *idx_scratch)
             # 5. fused DCP attention
             with barrier(msa_dcp_fused, bar.at[0]):
+              if "fused" not in probe:
                 stage.run(fp.kern, [qrot_v, scores_v, stage.ToVmem(words), stage.ToVmem(pos), table, w["kv"],
                                     w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
 
-            # 6. o_proj
-            def oproj_region(w_v, s_v, tab_v, sem2, o_w=w["o_w"], o_s=w["o_s"]):
-                cs = [pltpu.make_async_copy(src, dst, sem2.at[i])
-                      for i, (src, dst) in enumerate(((o_w, w_v), (o_s, s_v), (s_table, tab_v)))]
-                for c in cs:
-                    c.start()
-                for c in cs:
+            # 6. o_proj (weights prefetched at layer entry)
+            if "oproj" not in probe:
+                for c in pf:
                     c.wait()
-                xa_v[...] = oproj_split(attn_v[...], w_v[...], s_v[...], tab_v[...])
-            pl.run_scoped(oproj_region, pltpu.VMEM(w["o_w"].shape, w["o_w"].dtype), pltpu.VMEM(w["o_s"].shape, F32),
-                          pltpu.VMEM(s_table.shape, F32), pltpu.SemaphoreType.DMA((3,)))
+                xa_v[...] = oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...])
             # 7. Kernel A + qkvn -> carry
             ops = [xa_v, res_v, stage.ToVmem(w["norm_w"]), stage.ToVmem(w["bias"]), stage.ToVmem(mask_hbm),
                    stage.ToVmem(w["s1"]), stage.ToVmem(w["s2"]), gw_s.at[l0_s[0] + li], w["w1"], w["w2"],
                    tw_s.at[l0_s[0] + li], ts_s.at[l0_s[0] + li], stage.ToVmem(w["nw2"]), w["wq"], stage.ToVmem(w["sq"])]
             with barrier(mk, bar.at[1]):
+              if "ka" not in probe:
                 stage.run(ka_parts.kern, ops, [qkv_c, res_n], ka_parts.scratch, lead=(None, None))
             res_v[...] = res_n[...]
         cp(qkv_c, qkv_out)
@@ -205,7 +214,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((t, g.nq), BF16), pltpu.VMEM((t, h), BF16),
         pltpu.SemaphoreType.DMA((1,)),
         # one barrier semaphore per stage with a barrier round (fused attention, Kernel A): see barrier()
-        pltpu.SemaphoreType.REGULAR((2,))]
+        pltpu.SemaphoreType.REGULAR((2,)),
+        # o_proj prefetch targets (persistent: the copies run under the attention stages)
+        pltpu.VMEM((hl * d, h), E4M3), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, 768), F32),
+        pltpu.SemaphoreType.DMA((3,))]
     vmem = (max(ka_parts.vmem_used, fused_parts[0].vmem_limit) + (24 << 20))
     extra = {"interpret": True} if interpret else {}
     dbg_shapes = []
