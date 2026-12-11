@@ -74,6 +74,51 @@ def copy_mamba_state_blocks(
 copy_pool_blocks = copy_mamba_state_blocks
 
 
+def _copy_layer_major_fn(
+    stack: jax.Array, src: jax.Array, dst: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """``stack[:, dst[i]] = stack[:, src[i]]`` on a layer-major ``[L, NB, ...]``
+    stack (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): the free ``[L * NB, ...]``
+    reshape is block-major, so every row's pairs become ``l * NB + i``."""
+    rows, nb = stack.shape[:2]
+    flat = stack.reshape((rows * nb,) + stack.shape[2:])
+    base = (jnp.arange(rows, dtype=src.dtype) * nb)[:, None]
+    new = pool_adapters.copy_blocks(
+        flat, (base + src[None]).reshape(-1), (base + dst[None]).reshape(-1)
+    )
+    return new.reshape(stack.shape), src[0]
+
+
+_copy_layer_major_op = pallas.jax_op(
+    "pallas::layer_major_block_copy", _copy_layer_major_fn, donate_argnums=(0,)
+)
+_copy_layer_major_op.register_fake(_fake_copy)
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def copy_layer_major_blocks(
+    stacks: list[torch.Tensor], src: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor | None:
+    """`copy_pool_blocks` for layer-major ``[L, NB, ...]`` KV stacks: block
+    ids index dim 1, the same pairs on every row; one program, donated and
+    aliased in place (never a copy of the stack)."""
+    marker = None
+    for stack in stacks:
+        new_stack, marker = _copy_layer_major_op(stack, src, dst)
+        stack.copy_(new_stack)
+    return marker
+
+
+def is_layer_major(cache: torch.Tensor, num_blocks: int) -> bool:
+    """A layer-major KV stack ``[L, NB, ...]`` (block axis 1), as opposed to a
+    per-layer cache whose dim 0 is the block axis."""
+    return (
+        cache.dim() >= 3
+        and cache.shape[0] % num_blocks != 0
+        and cache.shape[1] % num_blocks == 0
+    )
+
+
 def _copy_step_budget_bytes() -> int:
     """Returns the per-step VMEM byte budget for `copy_blocks`.
 

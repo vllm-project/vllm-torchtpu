@@ -124,9 +124,11 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer imp
     static_verify_q_len,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
+    copy_layer_major_blocks,
     copy_mamba_state_blocks,
     copy_mamba_state_rows,
     copy_pool_blocks,
+    is_layer_major,
 )
 from vllm_torchtpu.layers.adapter.quantization import get_tpu_quantization_config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online_fp8
@@ -2626,7 +2628,7 @@ class TPUModelRunner(GPUModelRunner):
             self._dense_kv_copy_cache = cached
         return cached[1]
 
-    def _dense_kv_copy_pool_sets(self) -> dict[int, list[torch.Tensor]]:
+    def _dense_kv_copy_pool_sets(self) -> dict[tuple[int, bool], list[torch.Tensor]]:
         """Group the unique per-layer caches by manager-block split.
 
         ``kv_caches`` may alias one tensor under several layers (shared KV).
@@ -2634,20 +2636,26 @@ class TPUModelRunner(GPUModelRunner):
         kernel blocks (under DCP, the rank-local slice of the logical block;
         every rank copies its own slice under the same block ids). The MLA
         latent cache and the DSA indexer cache are both such tensors.
+        Keyed by ``(split, layer_major)``: a layer-major ``[L, NB, ...]`` KV
+        stack (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK, every layer binds the same
+        tensor) has its block axis at dim 1 and copies every row.
         """
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.num_blocks
-        pool_sets: dict[int, list[torch.Tensor]] = {}
+        pool_sets: dict[tuple[int, bool], list[torch.Tensor]] = {}
         seen: set[int] = set()
         for cache in self.kv_caches:
             if id(cache) in seen:
                 continue
             seen.add(id(cache))
+            if is_layer_major(cache, num_blocks):
+                pool_sets.setdefault((cache.shape[1] // num_blocks, True), []).append(cache)
+                continue
             assert cache.shape[0] % num_blocks == 0, (
                 f"KV cache dim 0 ({cache.shape[0]}) is not a multiple of "
                 f"num_blocks ({num_blocks})"
             )
-            pool_sets.setdefault(cache.shape[0] // num_blocks, []).append(cache)
+            pool_sets.setdefault((cache.shape[0] // num_blocks, False), []).append(cache)
         return pool_sets
 
     def _apply_dense_kv_cache_block_copies(self, copies) -> None:
@@ -2658,7 +2666,7 @@ class TPUModelRunner(GPUModelRunner):
         few fixed shapes instead of one per copy count.
         """
         assert copies, "dense KV block copy requires at least one pair"
-        for split, pools in self._dense_kv_copy_pool_sets().items():
+        for (split, layer_major), pools in self._dense_kv_copy_pool_sets().items():
             pairs = [
                 (c.src_block_id * split + j, c.dst_block_id * split + j)
                 for c in copies
@@ -2671,7 +2679,9 @@ class TPUModelRunner(GPUModelRunner):
             dst_t = torch.tensor([d for _, d in pairs], dtype=torch.int32).to(
                 self.device, non_blocking=True
             )
-            copy_pool_blocks(pools, src_t, dst_t)
+            (copy_layer_major_blocks if layer_major else copy_pool_blocks)(
+                pools, src_t, dst_t
+            )
 
     def _precompile_dense_kv_cache_block_copies(self) -> None:
         """Warm the dense CoW copy program at every bucket length.
@@ -2686,14 +2696,15 @@ class TPUModelRunner(GPUModelRunner):
         pool_sets = self._dense_kv_copy_pool_sets()
         # At most one CoW pair per newly scheduled request per step.
         with self._precompile_timed("dense KV CoW copies"), torch.no_grad():
-            for split, pools in pool_sets.items():
+            for (split, layer_major), pools in pool_sets.items():
+                copy = copy_layer_major_blocks if layer_major else copy_pool_blocks
                 synchronize_tensors(pools)
                 limit = self._bucket_len(self.max_num_reqs * split)
                 n = 8
                 while n <= limit:
                     src = torch.zeros(n, dtype=torch.int32).to(self.device)
                     dst = torch.zeros(n, dtype=torch.int32).to(self.device)
-                    copy_pool_blocks(pools, src, dst)
+                    copy(pools, src, dst)
                     n *= 4
                 synchronize_tensors(pools)
 
