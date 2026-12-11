@@ -792,6 +792,8 @@ class TPUModelRunner(GPUModelRunner):
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
+    # The per-layer specs the last get_kv_cache_spec() returned.
+    _kv_cache_spec: dict[str, KVCacheSpec] | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -2125,7 +2127,8 @@ class TPUModelRunner(GPUModelRunner):
             )
         self._refresh_smem_request_caps()
         with set_current_vllm_config(self.vllm_config):
-            return self.kv_cache_manager.get_kv_cache_spec()
+            self._kv_cache_spec = self.kv_cache_manager.get_kv_cache_spec()
+        return self._kv_cache_spec
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         self._init_prefill_checkpoint_units(kv_cache_config)
@@ -6979,7 +6982,8 @@ class TPUModelRunner(GPUModelRunner):
         with KV blocks.
         """
         return utils.HbmReserves(
-            kv_connector=utils.estimate_kv_connector_hbm_reserve(self.vllm_config),
+            kv_connector=utils.estimate_kv_connector_hbm_reserve(self.vllm_config)
+            + self._raiden_staging_hbm_reserve_bytes(),
             lora_slot_write=self.lora_slot_write_hbm_bytes(),
             pp_handoff=self.pp_handoff_hbm_reserve_bytes(),
             routed_experts=routed_experts.hbm_reserve_bytes(
@@ -6991,6 +6995,29 @@ class TPUModelRunner(GPUModelRunner):
                 ),
             ),
         )
+
+    def _raiden_staging_hbm_reserve_bytes(self) -> int:
+        """The Raiden offload staging rows (`offload.raiden_staging`), which
+        its connector allocates in register_kv_caches, after the profile."""
+        from vllm_torchtpu.offload.raiden_staging import (
+            parse_staging_blocks,
+            runner_staging_hbm_reserve_bytes,
+            staging_extra_config,
+        )
+
+        extra = staging_extra_config(self.vllm_config)
+        if extra is None or not parse_staging_blocks(extra):
+            return 0
+        # The engine reads the specs before it sizes the KV cache. A layout
+        # whose spec pass reads this budget (hybrid Mamba) gets here first.
+        if self._kv_cache_spec is None:
+            raise RuntimeError(
+                "TPURaidenOffloadingConnector: staging_blocks sizes its HBM "
+                "rows from the per-layer KV cache specs, but the KV cache "
+                "budget was read before get_kv_cache_spec() returned; staging "
+                "does not support this layout"
+            )
+        return runner_staging_hbm_reserve_bytes(self.vllm_config, self._kv_cache_spec)
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
