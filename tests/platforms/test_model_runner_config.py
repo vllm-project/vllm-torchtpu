@@ -134,6 +134,22 @@ def test_tpu_allows_dflash_only_draft_architectures_under_other_methods(arch):
     _validate_tpu_runner_features(config)
 
 
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "DFlash2DraftModel",
+        "DFlash2BeamDraftModel",
+        "DFlash2RicursiveDraftModel",
+        "LiLiCorrDraftModel",
+    ],
+)
+def test_tpu_rejects_all_dflash2_draft_architectures(arch):
+    config = _config(method="dflash")
+    config.speculative_config.draft_model_config.architectures = [arch]
+    with pytest.raises(ValueError, match="DFlash candidate-head drafts"):
+        _validate_tpu_runner_features(config)
+
+
 def test_tpu_validate_model_runner_runs_the_tpu_runner_check():
     # vLLM's own runner check is where v0.33.0 ran the V1 one.
     config = _config()

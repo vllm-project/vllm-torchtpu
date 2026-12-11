@@ -24,14 +24,13 @@ does carry is ``last_read``/``read_count``, so "first read since the previous
 report" is the available definition, and that is what these tests pin.
 """
 
-import contextlib
 import datetime as dt
-import logging
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.utils.logging import captured_report
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 T0 = dt.datetime(2026, 8, 20, 17, 40, 0)
@@ -62,33 +61,6 @@ def set_cache(monkeypatch, entries):
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(_get_cache_stats=lambda: stats), raising=False
     )
-
-
-@contextlib.contextmanager
-def captured_report(logger_name: str = "vllm"):
-    """Collect the INFO lines emitted under `logger_name`.
-
-    Deliberately not pytest's `caplog`: vLLM's dictConfig sets
-    `propagate=False` on the `vllm` logger, so these records never reach the
-    root logger where `caplog` installs its handler.
-    """
-    messages: list[str] = []
-    handler = logging.Handler(logging.INFO)
-    handler.emit = lambda record: messages.append(record.getMessage())
-    logger = logging.getLogger(logger_name)
-    old_level = logger.level
-    # Another test may have raised the level or called logging.disable();
-    # either drops the record before any handler runs.
-    old_disable = logging.root.manager.disable
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logging.disable(logging.NOTSET)
-    try:
-        yield messages
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(old_level)
-        logging.disable(old_disable)
 
 
 def capture(runner, case):
