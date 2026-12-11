@@ -93,8 +93,8 @@ ATT = dict(
 # the pair combine's f32 sums.
 TOL = Tolerance(max_ulp=3.0)
 # The production kernels on TPU attend with bf16 operands: against the float64
-# oracle each (row, head) vector is held to this error over its largest
-# element; against the replicated kernels to the harness's 2 ulps.
+# oracle and against the replicated kernels each (row, head) vector is held to
+# this error over its largest element (measured 2026-12-11: ~0.5%).
 ROW_REL_TPU = 0.02
 PRECISION = {"row_rel": None}
 
@@ -498,9 +498,20 @@ def check(
             )
         if rep is not None:
             want = np.asarray(rep[r], np.float32).reshape(-1, H, DH)[rows]
-            check_gated(
-                mine, want, live, tol=DEFAULT_TOL, what=f"{what} rank {r} vs replicated"
-            )
+            if ON_TPU:
+                # Two bf16 kernels with different partial sums: held to the
+                # float64 bar, not to ulps of each other.
+                _check_row_rel(
+                    mine, want, live, ROW_REL_TPU, f"{what} rank {r} vs replicated"
+                )
+            else:
+                check_gated(
+                    mine,
+                    want,
+                    live,
+                    tol=DEFAULT_TOL,
+                    what=f"{what} rank {r} vs replicated",
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -869,8 +880,6 @@ def test_union_route_misses_one_row_requests_past_its_coverage(
     monkeypatch.setattr(sys.modules[__name__], "K", topk // RATIO)
     monkeypatch.setattr(sys.modules[__name__], "OPTS", dict(OPTS, token_topk=topk))
     monkeypatch.setattr(sys.modules[__name__], "ATT", dict(ATT, token_topk=topk))
-    for k, v in UNION_ENV.items():
-        monkeypatch.setenv(k, v)
     calls = []
     real = qsa_rpa.union_decode_attention
 
@@ -883,8 +892,12 @@ def test_union_route_misses_one_row_requests_past_its_coverage(
     rows = jnp.arange(64, dtype=jnp.int32)
     full_after, rep_outs = replicated(step)
     (_, got, selected), lengths = run_all(step)
-    assert not calls, "the draft's attend took the union route"
     orc = oracle(step, full_after, rows, lengths[:64], np.arange(64), rep=rep_outs)
+    check(orc, got, selected, lengths[:64], what="draft")
+    for k, v in UNION_ENV.items():
+        monkeypatch.setenv(k, v)
+    (_, got, selected), lengths = run_all(step)
+    assert not calls, "the draft's attend took the union route"
     check(orc, got, selected, lengths[:64], what="draft, union settings")
     (_, got_u, selected_u), lengths_u = run_all(
         step, attend=pooled_qsa.pooled_qsa_compressed_dcp_attend_step
