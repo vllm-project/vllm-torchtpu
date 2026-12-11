@@ -238,8 +238,8 @@ class HbmReserves(NamedTuple):
       routed_experts:  what the routed-experts capture tables take.
       draft_probs:     what probabilistic DSpark drafting holds: the buffer
                        of draft distributions q, kept from precompile on,
-                       and while a step runs, one chunk's q and noise and
-                       the q a verify chunk gathers.
+                       and while a step runs, one chunk's q, noise and draft
+                       logits and the q a verify chunk gathers.
     """
 
     kv_connector: int

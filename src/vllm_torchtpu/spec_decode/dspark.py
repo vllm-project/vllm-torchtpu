@@ -27,21 +27,9 @@ FIRST prediction position and every slot predicts the NEXT token — versus
 DFlash's 1 + K (anchor is bonus only). Speculators-format checkpoints set
 ``sample_from_anchor=False`` and keep the DFlash layout.
 
-Draft sampling: greedy by default. With
-``draft_sample_method="probabilistic"``, each Markov step samples at the
-request temperature, and the draft distribution q goes to the rejection
-sampler: accept with min(1, p / q) (synthetic: by its schedule), recover
-from max(0, p - q). Reduced-vocab (d2t) drafters, and replicated drafters
-under TP > 1, stay greedy.
-
-On TPU, sampling runs in its own program after the draft forward
-(``_markov_sample_probs``); the forward stays the greedy graph plus its
-logits as an output. Other splits hang under DP + EP or return NaN logits.
-
-Adaptive verification scores the drafts with the checkpoint's confidence
-head (``adaptive_verification.py``); it is not implemented together with
-probabilistic drafting (confidence-head scoring runs inside the greedy draft
-graph only), see ``DSparkProposer.load_model``.
+Drafting is greedy unless ``draft_sample_method="probabilistic"``, which hands
+the rejection sampler the drafts' distribution q; adaptive verification then
+turns off (docs/user_guide/speculative_decoding.md).
 """
 
 from __future__ import annotations
@@ -119,15 +107,8 @@ class DSparkProposer(DFlashProposer):
         # forced off for probabilistic drafting (see load_model).
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
-        # Per-step draft distributions (probabilistic drafting). The draft
-        # chunks of the latest propose() write their q [rows, K, vocab]
-        # float32 one after another into one buffer (see
-        # `_draft_probs_buffer`), and each drafted request maps to its buffer
-        # row. The next step's verify gathers q for the drafts it checks; a
-        # request without a row (e.g. drafted before a greedy step) verifies
-        # as one-hot, which stays exact. The buffer's fixed shape keeps the
-        # write at one program per draft bucket and the gather at one per
-        # verify length, which precompile warms.
+        # The latest propose's q, by request row, for the next verify; a
+        # request without a row verifies one-hot, which stays exact.
         self._draft_probs_buf: torch.Tensor | None = None
         self._draft_probs_rows: dict[str, int] = {}
         # The buffer row the next chunk's q starts at: the requests the
@@ -325,7 +306,8 @@ class DSparkProposer(DFlashProposer):
             _, hidden, logits = self._dflash_forward_and_sample(
                 input_ids, positions, block_size, return_logits=True
             )
-        # Sampling is its own program, after the forward context.
+        # Its own program, after the forward context: other splits hang under
+        # EP-DP lockstep or return NaN logits on TPU.
         draft_tokens, draft_probs = self._markov_sample_probs(
             logits, input_ids, block_size, temperatures, uniform
         )
@@ -360,16 +342,9 @@ class DSparkProposer(DFlashProposer):
         )
 
     def _max_draft_rows(self) -> int:
-        """Rows of one chunk's q at the largest draft bucket, as first
-        computed.
-
-        The HBM reserve reads it before the KV cache exists, and
-        initialize_kv_cache can still raise the request caps the draft
-        buckets come from (`_refresh_smem_request_caps`, e.g. under DCP).
-        Keeping the first value keeps the q buffer, and each chunk's q and
-        noise, at the sizes the reserve counted: a draft bucket with more
-        rows drafts greedily (see `_needs_sampling_inputs`).
-        """
+        """Rows of one chunk's q at the largest draft bucket, as the HBM
+        reserve first read it: initialize_kv_cache can raise the request caps
+        later, and buckets past these rows then draft greedily."""
         if self._max_draft_rows_seen is None:
             self._max_draft_rows_seen = (
                 max(self.draft_forward_buckets()) // self.block_size
@@ -377,16 +352,9 @@ class DSparkProposer(DFlashProposer):
         return self._max_draft_rows_seen
 
     def _draft_probs_buffer(self) -> torch.Tensor:
-        """The q buffer `[max_num_reqs + rows, K, vocab]`, `rows` as in
-        `_max_draft_rows`, allocated at its first use (in precompile, after
-        the KV cache).
-
-        A step drafts at most max_num_reqs requests. Each chunk's q starts
-        at the requests drafted before it, so its padding rows land on rows
-        the next chunk then overwrites, and the last chunk's padding needs
-        at most `rows` more. Zeroed so the rows a verify reads as padding
-        hold finite values.
-        """
+        """The q buffer `[max_num_reqs + rows, K, vocab]`: a step's requests,
+        plus the last chunk's padding rows. Zeroed, so the rows a verify reads
+        as padding hold finite values."""
         if self._draft_probs_buf is None:
             K = self.speculative_config.num_speculative_tokens
             vocab_size = self.vllm_config.model_config.get_vocab_size()
@@ -410,14 +378,9 @@ class DSparkProposer(DFlashProposer):
     def _draft_sampling_inputs(
         self, rows: int, chunk: DraftChunkInputs | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-row temperatures `[rows, 1]` (0 past the live requests, so
-        padding rows draft greedily) and uniform draws `[K, rows, vocab]`
-        for the Gumbel-max draft sample.
-
-        K leads so each Markov step reads a contiguous `[rows, vocab]`
-        slice: a `[rows, K, vocab]` layout read as `uniform[:, i]` hangs the
-        TPU draft program under EP-DP lockstep (never completes, no error).
-        """
+        """Per-row temperatures `[rows, 1]` (0 on padding rows: greedy) and
+        uniform draws `[K, rows, vocab]`. K leads: `[rows, K, vocab]` read as
+        `uniform[:, i]` hangs the TPU draft program under EP-DP lockstep."""
         runner = self.runner
         K = self.speculative_config.num_speculative_tokens
         vocab_size = self.vllm_config.model_config.get_vocab_size()
@@ -518,17 +481,9 @@ class DSparkProposer(DFlashProposer):
         temperatures: torch.Tensor,
         uniform: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sequential Markov sampling over the draft logits that
-        `_dflash_forward_and_sample(..., return_logits=True)` returns.
-
-        `logits` is `[rows * block_size, vocab]`; the chain seeds from each
-        request's anchor (slot 0 of `input_ids`). Each step samples from
-        softmax((logits + bias) / T) (rows with T == 0 take the argmax) and
-        continues from the sampled token. `uniform` is `[K, rows, vocab]`
-        (see `_draft_sampling_inputs`). Returns the drafts `[rows, K]` and
-        the distributions `[rows, K, vocab]` float32 the tokens were drawn
-        from.
-        """
+        """The Markov chain sampled over the `return_logits` forward's logits
+        `[rows * block_size, vocab]`, seeded at each anchor; returns the drafts
+        `[rows, K]` and their distributions q `[rows, K, vocab]` float32."""
         assert self.draft_model is not None
         padded_num_reqs = logits.shape[0] // block_size
         logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])

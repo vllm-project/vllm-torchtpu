@@ -58,25 +58,9 @@ def sample_draft_tokens(
     temperatures: torch.Tensor,
     uniform: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sample one draft token per row and keep the distribution it came from.
-
-    Temperature-only draft sampling, as upstream vLLM's probabilistic draft
-    sampling: top-k / top-p are not applied to the draft so the draft
-    probabilities returned here are exactly the proposal the token was drawn
-    from and can serve as q in the accept ratio min(1, p / q) and in the
-    residual max(0, p - q).
-
-    Args:
-      logits: [rows, vocab] draft logits (any float dtype).
-      temperatures: [rows] or [rows, 1]; rows at 0 draft greedily (argmax of
-        the raw logits, as the greedy path does, so greedy requests draft
-        the same tokens with either method).
-      uniform: [rows, vocab] uniform(0, 1) draws; the Gumbel-max trick (in
-        logit space) turns them into one categorical sample per row.
-
-    Returns:
-      (token_ids [rows] int64, probs [rows, vocab] float32).
-    """
+    """Samples a token per row of `logits` `[rows, vocab]` at `temperatures`
+    (`[rows]` or `[rows, 1]`; 0 takes the argmax) and returns it with q,
+    softmax(logits / T) float32: no top-k/top-p, so q is the exact proposal."""
     temps = temperatures.reshape(-1, 1).to(torch.float32)
     is_greedy = temps <= 0
     scaled = logits.to(torch.float32) / torch.where(is_greedy, 1.0, temps)
