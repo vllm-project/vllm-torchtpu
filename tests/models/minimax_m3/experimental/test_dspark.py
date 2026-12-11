@@ -41,6 +41,7 @@ except ImportError:  # vLLM >= 0.34 takes the configs from transformers.
     from transformers import MiniMaxM3VLTextConfig as MiniMaxM3TextConfig
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from tests.spec_decode.test_dspark import _make_proposer
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedLinearMethod,
 )
@@ -59,6 +60,11 @@ from vllm_torchtpu.models.minimax_m3.experimental.quant import (
     MiniMaxM3QuantConfig,
     dequantize_mxfp8,
 )
+from vllm_torchtpu.models.minimax_m3.experimental.spec_decode.vocab_parallel_argmax import (  # noqa: E501
+    reduce_shard_argmax_pairs,
+)
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dspark import DraftMarkovArgmax, DSparkProposer
 
 HIDDEN = 64
 HEAD_DIM = 128
@@ -551,3 +557,134 @@ def test_context_kv_from_target_aux_states(tiny_draft) -> None:
         )
         torch.testing.assert_close(write["value"], v)
         assert write["query"].shape == (num_tokens, NUM_HEADS, HEAD_DIM)
+
+
+def _simulated_shard_argmax(model, logits, embed, tp_size, width):
+    """Run markov_shard_pair as each of tp_size ranks (``width`` padded local
+    columns, vLLM layout) and reduce the rank-major pairs."""
+    pairs = []
+    for rank in range(tp_size):
+        start = min(rank * width, VOCAB)
+        end = min(start + width, VOCAB)
+        model._set_markov_vocab_shard(start, end, width)
+        # Pad columns hold a large logit: only the mask may hide them.
+        local = torch.full((logits.shape[0], width), 100.0, dtype=logits.dtype)
+        local[:, : end - start] = logits[:, start:end]
+        pairs.append(model.markov_shard_pair(local, embed))
+    return reduce_shard_argmax_pairs(torch.cat(pairs, dim=-1), tp_size)
+
+
+@pytest.mark.parametrize("tp_size,width", [(4, 24), (2, 48), (4, 25), (8, 13)])
+def test_markov_shard_argmax_matches_gathered(tiny_draft, tp_size, width) -> None:
+    """Per-rank (max, id) of logits + Markov bias on the shard, reduced across
+    ranks, equals the gathered (logits + markov_bias).argmax: small integers
+    make every sum exact, so ties (within and across shards) are frequent."""
+    model = tiny_draft
+    _load(model, _checkpoint())
+    gen = torch.Generator().manual_seed(3)
+    head = model.model.markov_head
+    head.markov_w1.weight.data = torch.randint(
+        -1, 2, head.markov_w1.weight.shape, generator=gen
+    ).to(torch.bfloat16)
+    head.markov_w2.weight.data = torch.randint(
+        -1, 2, head.markov_w2.weight.shape, generator=gen
+    ).to(torch.bfloat16)
+    rows = 64
+    prev = torch.randint(0, VOCAB, (rows,), generator=gen)
+    logits = torch.randint(-3, 4, (rows, VOCAB), generator=gen).to(torch.bfloat16)
+    # A tie straddling every shard boundary.
+    for rank in range(1, tp_size):
+        logits[rank, :] = -100
+        logits[rank, rank * width - 1 : rank * width + 1] = 100
+    embed = model.markov_embed(prev)
+    expected = (logits + model.markov_bias(embed)).argmax(dim=-1)
+    got = _simulated_shard_argmax(model, logits, embed, tp_size, width)
+    assert got.tolist() == expected.tolist()
+
+
+def test_vocab_parallel_markov_needs_a_sharded_head(tiny_draft) -> None:
+    model = tiny_draft
+    _load(model, _checkpoint())
+    assert isinstance(model, DraftMarkovArgmax)
+    assert model.lm_head.tp_size == 1
+    assert model._vocab_parallel_markov_blocker() == (
+        "the LM head is not vocab-parallel"
+    )
+    assert model.enable_markov_argmax() is False
+    assert model.markov_w2_shard is None
+    # Without the gather the logits are the head's local columns.
+    model.lm_head.weight.data = torch.randn(model.lm_head.weight.shape).to(
+        torch.bfloat16
+    )
+    hidden = torch.randn(3, HIDDEN).to(torch.bfloat16)
+    shard = model.markov_logits(hidden)
+    assert shard.shape == (3, model.lm_head.num_embeddings_per_partition)
+    torch.testing.assert_close(
+        shard[:, :VOCAB], model.compute_draft_logits(hidden), rtol=0, atol=0
+    )
+
+
+def test_proposer_takes_the_drafts_block_input_embeds(tiny_draft, monkeypatch) -> None:
+    """ON path of DSparkProposer._dflash_forward_and_sample with this draft:
+    the real load_model leaves the argmax and chain off at TP1 (no vocab
+    shard), yet the backbone reads the draft's block_input_embeds, which
+    equal embed_input_ids of the block, so the drafts equal the
+    backbone-embedding path."""
+    model = tiny_draft
+    _load(model, _checkpoint())
+    gen = torch.Generator().manual_seed(4)
+    model.model.embed_tokens.weight.data.copy_(
+        torch.randn(model.model.embed_tokens.weight.shape, generator=gen)
+    )
+    model.lm_head.weight.data.copy_(
+        torch.randn(model.lm_head.weight.shape, generator=gen)
+    )
+    for layer in model.model.layers:
+        layer.self_attn.attn = _BlockAttention()
+
+    block_size = 4
+    p = _make_proposer(
+        {
+            "dspark_noise_token_id": VOCAB - 1,
+            "dspark_block_size": block_size,
+            "dspark_target_layer_ids": TARGET_LAYER_IDS,
+        },
+        num_speculative_tokens=block_size,
+    )
+    monkeypatch.setattr(
+        DFlashProposer,
+        "load_model",
+        lambda self, target_model: setattr(self, "draft_model", model),
+    )
+    p.load_model(None)
+    assert p.draft_model is model
+    assert p.mask_token_id == VOCAB - 1
+    assert p._draft_markov_argmax is False
+    assert p._draft_markov_chain is False
+
+    supplied = []
+    block_input_embeds = model.block_input_embeds
+
+    def record(*args):
+        embeds = block_input_embeds(*args)
+        supplied.append(embeds)
+        return embeds
+
+    monkeypatch.setattr(model, "block_input_embeds", record)
+    mask = VOCAB - 1
+    # Three blocks of anchor + noise, then one token past the last block.
+    input_ids = torch.tensor(
+        [7, mask, mask, mask, 30, mask, mask, mask, 2, mask, mask, mask, mask]
+    )
+    positions = torch.arange(input_ids.shape[0], dtype=torch.int32)
+    forward = DSparkProposer._dflash_forward_and_sample.__wrapped__
+    with set_current_vllm_config(VllmConfig()):
+        drafts, _ = forward(p, input_ids, positions, block_size)
+        assert len(supplied) == 1 and supplied[0] is not None
+        torch.testing.assert_close(
+            supplied[0], model.model.embed_input_ids(input_ids), rtol=0, atol=0
+        )
+        monkeypatch.setattr(model, "block_input_embeds", lambda *args: None)
+        expected, _ = forward(p, input_ids, positions, block_size)
+    assert drafts.shape == (3, block_size)
+    assert drafts.tolist() == expected.tolist()

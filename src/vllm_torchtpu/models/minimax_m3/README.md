@@ -32,6 +32,8 @@ change any supported configuration):
   pairs as an unsharded cache of its own head.
 - `experimental/hooks.py`: the vLLM config hook (block size, KV cache dtype,
   DCP, speculative decoding checks).
+- `experimental/spec_decode/`: the DSpark draft's vocab-parallel
+  greedy Markov argmax and its fused chain.
 - `experimental/variants.py`, `profiles.py`, `plan.py`: the model plan. The
   default profile is the proven-best served recipe, so `vllm serve` needs no
   extra flags; `--additional-config '{"model_plan": {"profile": "<name>"}}'`
