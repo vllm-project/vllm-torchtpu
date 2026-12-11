@@ -1036,6 +1036,10 @@ class TPUModelRunner(GPUModelRunner):
             )
         with _torch_tpu_wrapper():
             super().__init__(vllm_config, device)
+        # The DP size is fixed once the runner is built (the worker settles it
+        # in init_device), so the per-step DP checks read these two.
+        self._dp_size = utils.get_dp_size(self.parallel_config)
+        self._dp_lockstep = utils.dp_engines_in_lockstep(self.parallel_config)
         self.pcp_manager = pcp_manager
         self.sequence_layout_planner = sequence_layout_planner
         _validate_libtpu_version()
@@ -4880,7 +4884,7 @@ class TPUModelRunner(GPUModelRunner):
             return input_ids, None
 
     def _dp_lockstep_enabled(self) -> bool:
-        return utils.dp_engines_in_lockstep(self.parallel_config)
+        return self._dp_lockstep
 
     def _count_input_chunks(
         self, scheduler_output: "SchedulerOutput"
@@ -5132,7 +5136,7 @@ class TPUModelRunner(GPUModelRunner):
                 return None
             dp_size = 1
         else:
-            dp_size = utils.get_dp_size(self.parallel_config)
+            dp_size = self._dp_size
         cache = self._dp_tokens_cpu_cache
         key = (dp_size, int(num_tokens))
         t = cache.get(key)

@@ -4573,6 +4573,41 @@ def test_stage_timing_disabled_skips_thread_and_events():
     assert timing.take_samples() == ([], [])
 
 
+def test_the_dp_checks_read_the_dp_size_settled_at_init(monkeypatch):
+    """TPUModelRunner.__init__ settles the DP size and the DP-lockstep answer
+    once, in two unconditional statements of its body (no CPU test builds the
+    whole runner, so the parsed source is checked); the per-step checks then
+    read them and never ask utils.get_dp_size again."""
+    import ast
+    import textwrap
+
+    init = ast.parse(textwrap.dedent(inspect.getsource(TPUModelRunner.__init__)))
+    assigned = {
+        ast.unparse(stmt.targets[0]): ast.unparse(stmt.value)
+        for stmt in init.body[0].body
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+    }
+    assert assigned.get("self._dp_size") == "utils.get_dp_size(self.parallel_config)"
+    assert assigned.get("self._dp_lockstep") == (
+        "utils.dp_engines_in_lockstep(self.parallel_config)"
+    )
+
+    def refuse(_parallel_config):
+        raise AssertionError("utils.get_dp_size called after __init__")
+
+    monkeypatch.setattr(tpu_runner.utils, "get_dp_size", refuse)
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner._dp_tokens_cpu_cache = {}
+    # The config says one engine without EP; the settled values win.
+    runner.parallel_config = SimpleNamespace(
+        data_parallel_size=1, enable_expert_parallel=False
+    )
+    runner._dp_size, runner._dp_lockstep = 4, True
+    assert runner._dp_lockstep_enabled() is True
+    across = runner._dp_num_tokens_across_dp(8)
+    assert across is not None and across.tolist() == [8, 8, 8, 8]
+
+
 def test_dp_num_tokens_across_dp_caches_cpu_tensors():
     runner = TPUModelRunner.__new__(TPUModelRunner)
     runner._dp_tokens_cpu_cache = {}

@@ -13,8 +13,8 @@
 # limitations under the License.
 """The batch-1 host trims (``runner.host_trims``): the rule that turns them
 on, the ``envs`` cache after warm-up, the connector stats cadence, the
-DP-size cache, the process-wide ``tpu_runner`` settings and the drafter's
-cached forward context. CPU only: compiled functions use the eager backend.
+process-wide ``tpu_runner`` settings and the drafter's cached forward
+context. CPU only: compiled functions use the eager backend.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ import types
 import pytest
 import torch
 
-from vllm_torchtpu import utils as vu
 from vllm_torchtpu.compilation import fast_dispatch as fd
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
 from vllm_torchtpu.runner import fast_forward_context as ffc
@@ -176,23 +175,6 @@ def test_after_warm_up_applies_the_process_settings(
     assert gc.get_threshold()[0] == 23456
 
 
-def test_dp_size_cache(monkeypatch):
-    pc1 = types.SimpleNamespace(data_parallel_size=4)
-    pc2 = types.SimpleNamespace(data_parallel_size=2)
-    monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
-    monkeypatch.setattr(vu, "_dp_size_cache_on", False)
-    monkeypatch.setattr(vu, "_dp_size_config", None)
-    monkeypatch.setattr(vu, "_dp_size_value", 0)
-    assert vu.get_dp_size(pc1) == 4
-    vu.cache_dp_size(True)
-    assert vu.get_dp_size(pc1) == 4
-    pc1.data_parallel_size = 8  # cached for the same config object
-    assert vu.get_dp_size(pc1) == 4
-    assert vu.get_dp_size(pc2) == 2  # another config object refreshes
-    monkeypatch.setenv("TORCH_TPU_DP_SIZE", "3")
-    assert vu.get_dp_size(types.SimpleNamespace(data_parallel_size=1)) == 3
-
-
 # --- the batch-1 rule ------------------------------------------------------------
 
 
@@ -267,11 +249,11 @@ def test_configure_turns_every_trim_on_and_off(restore_trims):
     host_trims.configure(_config(1, "kv_consumer"))
     assert host_trims.ENABLED
     assert host_trims.CONN_STATS_EVERY == host_trims.CONN_STATS_EVERY_ON == 16
-    assert ffc.enabled() and vu._dp_size_cache_on
+    assert ffc.enabled()
     host_trims.configure(_config(2, "kv_consumer"))
     assert not host_trims.ENABLED
     assert host_trims.CONN_STATS_EVERY == 1
-    assert not ffc.enabled() and not vu._dp_size_cache_on
+    assert not ffc.enabled()
 
 
 _FACTOR = 2

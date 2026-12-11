@@ -24,7 +24,6 @@ with :func:`configure` when the runner is built:
 * the cached forward context (``runner.fast_forward_context``);
 * the KV connector's stats polled every :data:`CONN_STATS_EVERY_ON` steps
   instead of every step;
-* ``utils.get_dp_size`` answered from a per-config cache;
 * after warm-up, ``vllm_torchtpu.envs``' own cache (``enable_envs_cache``), so
   the KV connector's per-step transport checks, and every other read of an
   ``envs`` variable, reuse the value read then (:func:`after_warm_up`).
@@ -55,7 +54,7 @@ import os
 import sys
 from typing import Any
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import fast_forward_context, runner_options
 
@@ -89,7 +88,6 @@ def configure(vllm_config: Any) -> None:
     ENABLED = enabled
     CONN_STATS_EVERY = CONN_STATS_EVERY_ON if enabled else 1
     fast_forward_context.set_enabled(enabled)
-    utils.cache_dp_size(enabled)
     logger.info(
         "Batch-1 host trims: %s (max_num_seqs=%s)",
         "on" if enabled else "off",
