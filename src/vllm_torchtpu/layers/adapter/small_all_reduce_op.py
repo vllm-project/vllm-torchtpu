@@ -199,8 +199,8 @@ def _groups_on_mesh_blocks(
 ) -> bool:
     """Whether this core's TP group (``tp_ranks``) is the block of ``tp``
     consecutive mesh indices it sits in and, given ``dp_ranks``, its DP group
-    is the ``dp`` cores with its TP index. ``order`` maps mesh index to rank
-    (``ep_rank_order``)."""
+    is the ``dp`` cores with its TP index. ``order`` maps mesh index to the
+    global rank there, the ranks the TP and DP groups hold."""
     if order is None or len(tp_ranks) != tp:
         return False
     block = mesh_index - mesh_index % tp
@@ -217,19 +217,28 @@ def _groups_on_mesh_blocks(
 def groups_match_mesh(mesh_index: int, tp: int, dp: int = 0) -> bool:
     """Whether every core's TP group is the block of ``tp`` consecutive mesh
     indices it sits in and, when ``dp`` is given, every core's DP group is the
-    ``dp`` cores with its TP index; agreed over the EP group (a collective)."""
+    ``dp`` cores with its TP index; agreed over the EP group (a collective).
+
+    ``ep_rank_order`` gives the EP rank at each mesh index, an index into the
+    EP group's ranks, while the TP and DP groups hold global ranks. The two
+    agree only when the EP group is ranks 0..n-1 in order. Under pipeline
+    parallelism an EP group is one stage's ranks (``build_ep_mesh``): on a
+    later stage, and on any stage with DP, they are not 0..n-1, so the order
+    goes through the group's ranks first."""
     from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 
+    group = get_ep_group()
+    assert group is not None  # the caller found the EP mesh
+    ep_ranks = tuple(int(r) for r in group.ranks)
+    order = ep_rank_order()
     mine = _groups_on_mesh_blocks(
-        ep_rank_order(),
+        None if order is None else tuple(ep_ranks[e] for e in order),
         mesh_index,
         tuple(int(r) for r in get_tp_group().ranks),
         tp,
         tuple(int(r) for r in get_dp_group().ranks) if dp else None,
         dp,
     )
-    group = get_ep_group()
-    assert group is not None  # the caller found the EP mesh
     verdicts = [None] * group.world_size
     dist.all_gather_object(verdicts, bool(mine), group=group.cpu_group)
     return all(verdicts)

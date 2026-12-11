@@ -602,3 +602,63 @@ def test_groups_on_mesh_blocks_follows_the_rank_order():
 
 def test_groups_on_mesh_blocks_without_a_rank_order():
     assert op._groups_on_mesh_blocks(None, 3, (2, 3), 2) is False
+
+
+def _stage_groups(dp, pp, stage, tp=2):
+    """vLLM's groups on a world of dp x pp x tp ranks laid out as [dp, pp, tp]
+    (parallel_state): the stage's EP group (its DP x TP ranks, in that order)
+    and each of its ranks' TP and DP groups, all as global ranks."""
+    world = torch.arange(dp * pp * tp).reshape(dp, pp, tp)[:, stage, :]
+    ep = tuple(world.reshape(-1).tolist())
+    tp_of = {r: tuple(world[d].tolist()) for d in range(dp) for r in world[d].tolist()}
+    dp_of = {
+        r: tuple(world[:, t].tolist()) for t in range(tp) for r in world[:, t].tolist()
+    }
+    return ep, tp_of, dp_of
+
+
+@pytest.mark.parametrize(
+    "mesh_order,want",
+    [
+        # A TPU7x host's mesh in device-id order keeps each core pair together.
+        ((0, 1, 6, 7, 2, 3, 4, 5), True),
+        (ORDER, True),
+        # EP ranks 0 and 2 share mesh block 0..1, and each TP pair is split.
+        ((0, 2, 1, 3, 4, 6, 5, 7), False),
+    ],
+    ids=["device_order", "rank_order", "pairs_split"],
+)
+@pytest.mark.parametrize(
+    "pp,stage", [(1, 0), (2, 0), (2, 1)], ids=["pp1", "pp2_stage0", "pp2_stage1"]
+)
+@pytest.mark.parametrize("dp", [0, 4], ids=["tp_pairs", "tp_pairs_and_dp"])
+def test_groups_match_mesh_reads_the_ep_order_as_global_ranks(
+    monkeypatch, mesh_order, want, pp, stage, dp
+):
+    """ep_rank_order gives indices into the EP group's ranks and the TP and DP
+    groups hold global ranks. On a DP4 x TP2 stage of two pipeline stages the
+    EP group is ranks (0, 1, 4, 5, 8, 9, 12, 13) or (2, 3, 6, 7, 10, 11, 14, 15),
+    and every core must still find its pair (and its DP group) on the mesh's
+    blocks; at pp 1 the two numberings coincide. Every core's verdict is
+    checked, with the gather returning it alone."""
+    from vllm.distributed import parallel_state
+
+    ep_ranks, tp_of, dp_of = _stage_groups(4, pp, stage)
+    group = SimpleNamespace(ranks=list(ep_ranks), world_size=CORES, cpu_group=None)
+    monkeypatch.setattr(op, "get_ep_group", lambda: group)
+    monkeypatch.setattr(op, "ep_rank_order", lambda: mesh_order)
+
+    def all_gather_object(verdicts, mine, group):
+        verdicts[:] = [mine] * len(verdicts)
+
+    gather = SimpleNamespace(all_gather_object=all_gather_object)
+    monkeypatch.setattr(op, "dist", gather)
+    verdicts = []
+    for mesh_index in range(CORES):
+        rank = ep_ranks[mesh_order[mesh_index]]
+        tp_group = SimpleNamespace(ranks=list(tp_of[rank]), world_size=2)
+        dp_group = SimpleNamespace(ranks=list(dp_of[rank]), world_size=4)
+        monkeypatch.setattr(parallel_state, "get_tp_group", lambda g=tp_group: g)
+        monkeypatch.setattr(parallel_state, "get_dp_group", lambda g=dp_group: g)
+        verdicts.append(op.groups_match_mesh(mesh_index, 2, dp))
+    assert verdicts == [want] * CORES
