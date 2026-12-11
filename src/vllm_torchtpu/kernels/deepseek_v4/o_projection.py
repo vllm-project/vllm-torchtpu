@@ -44,15 +44,10 @@ def expand_cos_sin(
     *,
     inverse: bool = False,
 ) -> jax.Array:
-    """Expands per-token ``[T, rotary_dim]`` cos/sin to ``[T, 2 * LANE]`` fp32.
+    """Packs `[T, rotary_dim]` cos/sin into `[T, 2 * LANE]` fp32 as `[cos | sin]`.
 
-    The first ``LANE`` columns hold ``cos``: ``LANE - rotary_dim`` leading NoPE
-    lanes padded with ``1.0``, followed by each of the ``rotary_dim // 2``
-    cosine frequencies repeated twice for GPT-J pairs. The next ``LANE``
-    columns hold ``sin`` in the same layout, left-padded with ``0.0`` and
-    negated when ``inverse=True``. Uses ``jnp.repeat`` and ``jnp.pad`` rather
-    than ``lax.gather`` so XLA does not emit an HBM gather fusion outside
-    Pallas.
+    Leading `LANE - rotary_dim` NoPE lanes are filled with `1.0` (cos) and `0.0`
+    (sin); avoids `lax.gather` so XLA does not emit an HBM gather fusion.
     """
     assert cos_sin.ndim == 2
     rotary_dim = cos_sin.shape[1]

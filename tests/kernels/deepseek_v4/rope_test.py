@@ -198,7 +198,7 @@ class QNormRopeTest(parameterized.TestCase):
     """RoPE fused with the per-head RMSNorm that precedes it on ``q``."""
 
     @parameterized.product(
-        num_tokens=(8, 64, 256),
+        num_tokens=(8, 64, 120, 256),
     )
     def test_matches_reference_multi_head(self, num_tokens):
         """``qnorm_rope`` shape: [tokens, heads, head_dim]."""
