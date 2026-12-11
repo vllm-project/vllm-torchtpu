@@ -123,7 +123,7 @@ def _fold_reference(ids, w, start, skip_padded):
     return sizes, revert_t, np.where(valid, w, 0.0), [valid.sum()]
 
 
-@pytest.mark.parametrize("t", [128, 192, 256, 288, 480, 512])
+@pytest.mark.parametrize("t", [16, 48, 64, 96, 128, 192, 256, 288, 480, 512])
 @pytest.mark.parametrize("skip_padded", [True, False])
 @pytest.mark.parametrize("rank", [0, 5])
 def test_fold_plan_matches_reference(t, skip_padded, rank):

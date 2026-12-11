@@ -1633,6 +1633,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", 512
     ),
+    # Decode buckets of at most this many tokens (whole 16-token tiles) that
+    # TPU_MOE_DECODE_STREAM_FOLD_COMBINE folds too, through the route-plan
+    # fold, besides the 128.. buckets; their routed rows round up to one
+    # 128-row block. Same values. 0 = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS", 96
+    ),
     # gmm_decode_stream_fold: move epilogue work under the first weight
     # chunks' DMA. "+"-joined items: "comb" builds the combine matrix in the
     # prologue, "mask" zeroes the unwritten routed-buffer blocks there so the

@@ -944,18 +944,22 @@ def fold_vmem_bytes(
     return x + acc + buf + comb + ost + w + s
 
 
-def fold_rcap(num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0) -> int | None:
+def fold_rcap(
+    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, pad_rows=False
+) -> int | None:
     """Routed rows the folded kernel keeps in VMEM: all T * topk if they fit,
     else the largest power-of-two multiple of 128 that does (one of the
     bounded combine's slot caps, so its contraction length is kept); a step
     with more valid rows takes the unfolded path. None if 128 rows do not fit
     or the shapes do not suit the fold (T in whole 16-row tiles, T * topk in
-    whole 128-row blocks)."""
+    whole 128-row blocks, or with ``pad_rows`` rounded up to them: rows past
+    T * topk are never valid)."""
     size_m = num_tokens * topk
     buckets, _ = plan(size_m, num_tokens)
     mcap = buckets[-1]
-    if num_tokens % _SUB or size_m % _SLOT_BLOCK or n != k1:
+    if num_tokens % _SUB or n != k1 or (size_m % _SLOT_BLOCK and not pad_rows):
         return None
+    size_m = _gmm.align_to(size_m, _SLOT_BLOCK)
     try:
         capacity = pltpu.get_tpu_info().vmem_capacity_bytes
     except ValueError:  # not a TPU (CPU tests)
@@ -1021,7 +1025,8 @@ def gmm_decode_stream_fold(
     f = rhs2.shape[1]
     buckets, bf16_from = plan(size_m, num_tokens)
     mcap = buckets[-1]
-    assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0 and rcap <= size_m
+    assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0
+    assert rcap <= _gmm.align_to(size_m, _SLOT_BLOCK)
     # The combine matrix is built [Tp, rcap] from rev / weights on Tp lanes
     # (whole lane tiles for its transpose); tokens past T match no row.
     tp = _gmm.align_to(num_tokens, 128)

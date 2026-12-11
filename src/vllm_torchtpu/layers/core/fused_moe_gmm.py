@@ -1657,6 +1657,12 @@ def _fold_max_tokens() -> int:
     return max(_FOLD_MAX_TOKENS, envs.TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS)
 
 
+def _fold_small_max_tokens() -> int:
+    """Buckets below _FOLD_MIN_TOKENS the route-plan fold serves too
+    (TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS; 0 = none)."""
+    return min(envs.TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS, _FOLD_MIN_TOKENS - 1)
+
+
 def _large_fold_rcap() -> int:
     return envs.TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP
 
@@ -1684,7 +1690,10 @@ def _stream_fold_plan(
     rows = num_tokens * topk
     if (
         stream is None
-        or not _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
+        or not (
+            _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
+            or (route_plan_fold and num_tokens <= _fold_small_max_tokens())
+        )
         or tc_shared
         or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
@@ -1711,7 +1720,7 @@ def _stream_fold_plan(
         max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap,
+        max_rcap, pad_rows=route_plan_fold and num_tokens < _FOLD_MIN_TOKENS,
     )
     if rcap is None:
         return None

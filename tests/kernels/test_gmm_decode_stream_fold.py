@@ -98,6 +98,8 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (288, 4, 0.1, 3, 256, 3, None),  # 32-token last block, a hot expert
         (480, 4, 0.06, 2, 256, None, 470),  # 96-token last block
         (448, 4, 0.08, 3, 512, 1, None),  # 64-token last block, a hot expert
+        (16, 4, 0.3, 3, 128, None, 9),  # 64 routed rows in one 128-row block
+        (48, 4, 0.4, 3, 256, 1, None),  # 192 routed rows rounded up to 256
     ],
 )
 @pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
@@ -175,6 +177,9 @@ def test_fold_rcap():
     assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3, max_rcap=256) == 256
     assert S.fold_rcap(96, 4, K, F, K, CHUNK, 3) == 384  # any T in 16-row tiles
     assert S.fold_rcap(24, 4, K, F, K, CHUNK, 3) is None  # T % 16
+    # T * topk off 128-row blocks: only with pad_rows (the route-plan fold)
+    assert S.fold_rcap(48, 4, K, F, K, CHUNK, 3) is None
+    assert S.fold_rcap(48, 4, K, F, K, CHUNK, 3, pad_rows=True) == 256
     # Served shape (MiniMax M3 EP8 decode, T=256): fits with 3 and 4 slots.
     r3 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 3)
     r4 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 4)
@@ -316,12 +321,13 @@ def test_fold_plan_token_gate(monkeypatch):
     s1 = jax.ShapeDtypeStruct((g, k // 128, 1, 2 * f), jnp.float32)
     s2 = jax.ShapeDtypeStruct((g, f // 128, 1, k), jnp.float32)
 
-    def plan(t):
+    def plan(t, route_plan_fold=False):
         return M._stream_fold_plan(
             jax.ShapeDtypeStruct((t, k), jnp.bfloat16), w1, w2, s1, s2,
             jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
             activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
             onehot_moe_permute_threshold=2048, tc_shared=False,
+            route_plan_fold=route_plan_fold,
         )
 
     assert plan(128) == (1536, 3, 512)
@@ -329,6 +335,18 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) is None and plan(512) is None
     assert plan(96) is None and plan(64) is None  # below _FOLD_MIN_TOKENS
+    # Small buckets fold through the route plan up to the knob (default 96),
+    # routed rows rounded up to 128-row blocks.
+    assert plan(96, route_plan_fold=True) == (1536, 3, 384)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS", "0")
+    assert plan(32, route_plan_fold=True) is None
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS", "48")
+    assert plan(16, route_plan_fold=True) == (1536, 3, 128)
+    assert plan(32, route_plan_fold=True) == (1536, 3, 128)
+    assert plan(48, route_plan_fold=True) == (1536, 3, 256)
+    assert plan(64, route_plan_fold=True) is None and plan(48) is None
+    assert plan(128, route_plan_fold=True) == (1536, 3, 512)
+    monkeypatch.delenv("TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS")
     # Opt-in larger buckets keep a 512-row cap (further windows above it);
     # the default buckets are unchanged.
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
