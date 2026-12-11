@@ -289,14 +289,20 @@ class SelectPrTestsTest(unittest.TestCase):
             self.assertTrue(sp.is_docs_file(path), path)
         for path in ("src/a.py", ".pyrefly-baseline-full.json", "docs.py"):
             self.assertFalse(sp.is_docs_file(path), path)
-        # bootstrap.py keeps its own copy until it reads this one; the two must
-        # not drift.
+        # bootstrap.py's docs-only check reads this pattern, not a copy: change
+        # it and the check follows.
         had = "bootstrap" in sys.modules
         with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
             bootstrap = importlib.import_module("bootstrap")
         if not had:
             self.addCleanup(sys.modules.pop, "bootstrap", None)
-        self.assertEqual(bootstrap._DOCS_ONLY_RE.pattern, sp.DOCS_RE.pattern)
+        with mock.patch.object(
+            bootstrap.select_pr_tests, "DOCS_RE", re.compile(r"^only-this$")
+        ):
+            self.assertTrue(bootstrap.only_docs_changed(["only-this"]))
+            self.assertFalse(bootstrap.only_docs_changed(["README.md"]))
+        self.assertTrue(bootstrap.only_docs_changed(["CONTRIBUTING.md", "docs/a.md"]))
+        self.assertFalse(bootstrap.only_docs_changed(["CONTRIBUTING.md", "src/a.py"]))
 
     def test_tests_dir_is_read_once_and_parsed_only_where_named(self) -> None:
         with mock.patch.object(

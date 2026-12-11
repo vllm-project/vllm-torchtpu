@@ -58,5 +58,5 @@ export USE_PHASED_PROFILER="$CAPTURE_PROFILE"
 PROFILE_GCS_BASE="gs://tpu-commons-ci/xprof/deepseek-v4-flash/torchtpu"
 
 BENCHMARK_TEMPERATURE=0
-# todo(patemotter) decrease tolerance to 0.02 once we have more nightly results
+# TODO: decrease tolerance to 0.02 once we have more nightly results
 EVAL_TOLERANCE="0.03"

@@ -1047,6 +1047,11 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # when decode_context_parallel_size > 1.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        # Set before initialize_kernel() to keep this layer's KV whole on every
+        # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
+        # attends like a non-DCP layer, over pages of block_size * dcp tokens
+        # that line up with the DCP-sharded layers' logical blocks.
+        self.kv_replicated_over_dcp = False
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
@@ -1580,6 +1585,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         dcp_configured = (
             parallel_config is not None
             and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+            and not self.kv_replicated_over_dcp
         )
         if dcp_configured:
             # The DCP kernels take no causal flag, so a non-causal layer (e.g. a
@@ -1818,7 +1824,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             block_major=self._bm_kernel,
         )
 
-        # TODO (geyuhao) the support of this API is pending discussion.
+        # TODO: the support of this API is pending discussion.
         # This line will only influence performance, not functionality
         # # Mark kv_cache avaliable for donation
         # pallas.set_buffer_donor_(kv_cache, True)
@@ -1871,7 +1877,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Drop the padding added above so callers see the layer's own width.
         if outputs.shape[-1] > self.head_size:
             outputs = outputs[..., : self.head_size]
-        # TODO (geyuhao) ideally we don't want this
+        # TODO: ideally we don't want this
         if not torch.compiler.is_compiling():
             synchronize_tensors(
                 ctx.kv_cache_bundle if ctx.kv_cache_bundle is not None else kv_cache,
