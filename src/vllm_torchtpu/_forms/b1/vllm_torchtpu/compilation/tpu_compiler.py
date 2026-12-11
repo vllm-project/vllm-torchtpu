@@ -544,6 +544,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PLE_HOST_PREFETCH_CHECK",
     # Engine core loop phase log (core/engine_phases.py).
     "VLLM_TPU_ENGINE_PHASES",
+    # Ring pipeline per-forward timeline log (distributed/pp_timeline.py).
+    "VLLM_TPU_PP_TIMELINE",
     # Startup-only host memory release and compile-cache file drop after
     # warm-up (q38 exostier, worker/host_release.py): every program is
     # compiled before either runs.

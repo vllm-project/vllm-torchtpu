@@ -89,6 +89,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.distributed import pp_timeline
 from vllm_torchtpu.distributed.pp_push import ring_extra_steps
 from vllm_torchtpu.distributed.pp_wave import HIDDEN_STATES, RESIDUAL, _fence, _flush
 from vllm_torchtpu.logger import init_logger
@@ -316,6 +317,8 @@ class PPRing:
 
         self._verify_sends = self._verify_recvs = max(int(envs.TPU_PP_RING_VERIFY), 0)
         self._verify_flip = int(envs.TPU_PP_RING_VERIFY_MUTANT) == self.rank
+        # VLLM_TPU_PP_TIMELINE: this stage's per-forward timeline, or None.
+        self._timeline = pp_timeline.get(self.rank, self.last)
         logger.info(
             "PP ring: rank %d/%d column %d/%d (global rank %d, from %s, to %s), "
             "depth %d, hand-off carries %s",
@@ -547,6 +550,8 @@ class PPRing:
             try:
                 with TraceAnnotation("PP:PostReceives"):
                     received = self._post(transfer, rows)
+                if self._timeline is not None:
+                    self._timeline.set(transfer, "post")
             except BaseException as exc:  # re-raised on the worker thread
                 logger.exception(
                     "PP ring rank %d: posting transfer %d failed", self.rank, transfer
@@ -600,6 +605,8 @@ class PPRing:
                         )
                 self._raise_send_failure_locked()
             received = self._post(transfer, rows)
+            if self._timeline is not None:
+                self._timeline.set(transfer, "post")
         if transfer != self.transfers or posted_rows != rows:
             raise RuntimeError(
                 f"PP ring rank {self.rank}: forward {self.transfers} of {rows} "
@@ -625,10 +632,16 @@ class PPRing:
         """Called after the forward with its outgoing activations (None on
         the last stage); queues them for the next stage."""
         self._raise_send_failure()
+        timeline = self._timeline
+        if timeline is not None:
+            timeline.set(self._current, "disp")
         if self.rank == self.last:
             # The send thread only waits for the forward to complete, which
             # frees the receives it read.
-            self._queue_send(self._current, (), _fence())
+            fence = _fence()
+            if timeline is not None:
+                timeline.watch(self._current, "end")
+            self._queue_send(self._current, (), fence)
             return
         assert tensors is not None
         missing = [key for key in self.carried if key not in tensors]
@@ -662,7 +675,10 @@ class PPRing:
             self._verify_sends -= 1
             self._verify("send", self._current, outgoing[0])
         _flush(outgoing)
-        self._queue_send(self._current, outgoing, _fence())
+        fence = _fence()
+        if timeline is not None:
+            timeline.watch(self._current, "end")
+        self._queue_send(self._current, outgoing, fence)
 
     def _queue_send(
         self, transfer: int, outgoing: tuple[torch.Tensor, ...], fence: "TpuEvent"
@@ -700,9 +716,14 @@ class PPRing:
                 dist.isend(x, dst=self.next, tag=self._tag(transfer, i))
                 for i, x in enumerate(outgoing)
             ]
+            timeline = self._timeline if outgoing else None
+            if timeline is not None:
+                timeline.set(transfer, "credit")
             for work in works:
                 assert work is not None
                 work.wait()
+            if timeline is not None:
+                timeline.set(transfer, "land")
 
     def _send_loop(self) -> None:
         while True:
