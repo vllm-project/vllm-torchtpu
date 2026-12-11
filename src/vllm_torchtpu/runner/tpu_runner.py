@@ -6456,8 +6456,6 @@ class TPUModelRunner(GPUModelRunner):
         aux_hidden_states: list[torch.Tensor],
         positions: torch.Tensor,
         draft_md_tuple: tuple,
-        query_start_loc: torch.Tensor,
-        target_seq_lens: torch.Tensor,
         request_distribution: torch.Tensor,
         seq_lens_buffer: torch.Tensor,
         max_draft_tokens: int,
@@ -6509,11 +6507,19 @@ class TPUModelRunner(GPUModelRunner):
             apply_top_k,
         )
         context_kv(drafter, aux_hidden_states, positions, draft_md_tuple)
+        # The folded draft step's query start locs and target seq_lens are
+        # the draft layers' metadata tensors: a served step's draft metadata
+        # is built from the chunk context (`AttentionMetadataBuilder.build`
+        # keeps ``ctx.query_start_loc`` / ``ctx.seq_lens``), so passing the
+        # context tensors as well handed the program one tensor twice. The
+        # warm-up's dummies were distinct tensors, and Dynamo's no-aliasing
+        # guard then recompiled the program at each token bucket mid-serving.
+        draft_md = draft_md_tuple[0]
         drafts, _ = folded_draft(
             drafter,
             out,
-            query_start_loc,
-            target_seq_lens,
+            draft_md.query_start_loc,
+            draft_md.seq_lens,
             draft_lengths,
             request_distribution,
             seq_lens_buffer,
@@ -6588,8 +6594,6 @@ class TPUModelRunner(GPUModelRunner):
                 aux_hidden_states,
                 positions,
                 draft_md_tuple,
-                ctx.query_start_loc,
-                ctx.seq_lens,
                 ctx.request_distribution,
                 seq_lens_buffer,
                 k,
@@ -10079,9 +10083,13 @@ class TPUModelRunner(GPUModelRunner):
                         tokens, target_rows, num_blocks
                     )
                     positions = cast(torch.Tensor, kv_md.input_positions)
+                    # The body reads the folded step's query start locs and
+                    # target seq_lens off ``kv_md``, as a served step reads
+                    # them off its draft metadata (one tensor each, no alias
+                    # between arguments).
                     (
-                        qsl,
-                        target_seq_lens,
+                        _,
+                        _,
                         draft_lengths,
                         distribution,
                         seq_lens_buffer,
@@ -10107,8 +10115,6 @@ class TPUModelRunner(GPUModelRunner):
                                 aux,
                                 positions,
                                 tuple([kv_md] * num_layers),
-                                qsl,
-                                target_seq_lens,
                                 distribution,
                                 seq_lens_buffer,
                                 k,
