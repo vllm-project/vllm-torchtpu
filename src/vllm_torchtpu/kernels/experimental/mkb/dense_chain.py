@@ -175,7 +175,19 @@ def _dense_operands(t, cfg):
 DBG = ("attn", "xa") + ly.DENSE_DEBUG  # stage-by-stage compare (last layer), served_dense_dbg vs mkb_dense_dbg
 
 
-def _served_fn(cfg, o, debug=False):
+def _kernel_act(y, act, interpret=False):
+    """The activation as MKB computes it (dense_stage.ACTS[act] in a Pallas kernel): flagref only."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    vm = pl.BlockSpec(memory_space=pltpu.VMEM)
+
+    def body(y_ref, o_ref):
+        o_ref[...] = dense_stage.ACTS[act](y_ref[...], *SWIGLU)
+    return pl.pallas_call(body, out_shape=jax.ShapeDtypeStruct((y.shape[0], y.shape[1] // 2), BF16),
+                          in_specs=[vm], out_specs=vm, interpret=interpret, name="mkb_dense_act_ref")(y)
+
+
+def _served_fn(cfg, o, debug=False, flagref=False):
     from vllm_torchtpu.kernels.experimental.mkb import ep_chain
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     from vllm_torchtpu.models.minimax_m3 import fp8_split
@@ -189,12 +201,19 @@ def _served_fn(cfg, o, debug=False):
             o["hadamard"], cfg)
         xa = cases.o_proj(att, _w(o, "wo", l), _w(o, "so", l))
         ar1 = served_ar(xa, o["ar_tab"], t, cfg)
-        xn, res1 = dense_stage.ref_add_norm(ar1, res, _w(o, "norm_w", l).reshape(1, -1), EPS)
+        if flagref:  # MKB's in-kernel norm / activation bodies as standalone Pallas calls
+            xn, res1 = dense_stage.add_norm(ar1, res, _w(o, "norm_w", l), eps=EPS, interpret=cfg.interpret)
+        else:
+            xn, res1 = dense_stage.ref_add_norm(ar1, res, _w(o, "norm_w", l).reshape(1, -1), EPS)
         y = fp8_split.split_e4m3_matmul(xn, _w(o, "w1", l), _w(o, "s1", l))
-        hh = served_act(y)
+        hh = _kernel_act(y, act_name() or "logistic", cfg.interpret) if flagref else served_act(y)
         m = fp8_split.split_e4m3_matmul(hh, _w(o, "w2", l), _w(o, "s2", l))
         ar2 = served_ar(m, o["ar_tab"], t, cfg)
-        qkv, res = ep_chain.xla_front_fn(ar2, res1, _w(o, "nw2", l), _w(o, "wq", l), _w(o, "sq", l), EPS)
+        if flagref:
+            xn2, res = dense_stage.add_norm(ar2, res1, _w(o, "nw2", l), eps=EPS, interpret=cfg.interpret)
+            qkv = fp8_split.split_e4m3_matmul(xn2, _w(o, "wq", l), _w(o, "sq", l))
+        else:
+            qkv, res = ep_chain.xla_front_fn(ar2, res1, _w(o, "nw2", l), _w(o, "wq", l), _w(o, "sq", l), EPS)
     out = {"qkv": qkv, "residual": res}
     if debug:
         out.update(attn=att, xa=xa, ar1=ar1, xn=xn, res1=res1, y=y, h=hh, m=m, ar2=ar2)
@@ -363,3 +382,18 @@ def mkb_dense_dbg(t, cfg):
 def mkb_dense_dbg_bf16(t, cfg):
     """debug, activation form bf16 (per-op rounding)."""
     return _mkb_dbg(t, cfg, "mkb_dense_dbg_bf16", dense_act="bf16")
+
+
+def served_dense_flagref(t, cfg):
+    """NOT the served truth (rule 1: cannot gate): served_dense with the two add + norms and the activation replaced
+    by MKB's own bodies (dense_stage.add_norm_body / ACTS) as standalone Pallas calls; everything else served
+    (attention chain, o_proj, AR kernels, fp8_split dots). Isolates the MKB composition from the norm / act forms."""
+    base = served_dense(t, cfg)
+    base.name, base.fn = "served_dense_flagref", functools.partial(_served_fn, cfg, flagref=True)
+    return base
+
+
+def served_dense_flagref_dbg(t, cfg):
+    base = served_dense_dbg(t, cfg)
+    base.name, base.fn = "served_dense_flagref_dbg", functools.partial(_served_fn, cfg, debug=True, flagref=True)
+    return base
