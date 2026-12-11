@@ -144,7 +144,9 @@ def _arm_body(cfg, mesh, case):
                                        (32, "c32ns_nocond", "served_c32_nosplit"),
                                        (32, "c32ns_unpad", "served_c32_nosplit"),
                                        (32, "c32ns_hoisted", "served_c32_nosplit"),
-                                       (32, "c32ns_fb_zeros", "served_c32_nosplit")])
+                                       (32, "c32ns_fb_zeros", "served_c32_nosplit"),
+                                       (128, "c32ns_cf_co", "served_c32_nosplit"),
+                                       (160, "c32ns_mixed_cf_co", "served_c32_nosplit_mixed")])
 def test_c32ns_bench_arm_bitwise(t, arm, ref):
     """The mb pair's arms: same operands as their served reference (so mb --pairs compares them), and the c32ns
     arm's xa / caches equal the served non-split composition (computed per DCP pair, NS._nosplit) bitwise."""
@@ -164,7 +166,7 @@ def test_c32ns_bench_arm_bitwise(t, arm, ref):
     ops = {n: _np.asarray(a) for n, a in zip(case.names(), pool.args(case))}
     rops = {n: _np.asarray(a) for n, a in zip(rcase.names(), harness.Pool(mesh, seed=0).args(rcase))}
     assert all(_np.array_equal(ops[n], rops[n]) for n in rops)
-    if arm.endswith("mixed"):
+    if "mixed" in arm:
         assert (_np.diff(ops["cu_q_lens"]) > 128).any()  # the large class: the op's fallback branch
     want = NS._nosplit(cfg, mesh, rcase, ops)
     xa, kv, idx, sc = jax.jit(_arm_body(cfg, mesh, case))(*[ops[n] for n in case.names()])

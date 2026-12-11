@@ -561,7 +561,8 @@ def _ns_plan_operands(t, cfg, mixed=False):
     return ops
 
 
-def mkb_attn_c32ns_op(ops, cfg, *, cond=True, pad=True, prologue_only=False, fallback=None, hoisted=False):
+def mkb_attn_c32ns_op(ops, cfg, *, cond=True, pad=True, prologue_only=False, fallback=None, hoisted=False,
+                      force_cond=False):
     """Per rank: the _operands dict -> served_c32_nosplit's outputs through the c32ns call site's two op bodies as
     served (mkb_backbone.ns_prologue_padded(_ns_prologue_fn) padded to C32NS_MAX_T, then ns_layer_core =
     c32_ns.c32_ns_or_fallback: lax.cond(small_ok, c32_ns_layer, the served non-split composition)).
@@ -578,7 +579,9 @@ def mkb_attn_c32ns_op(ops, cfg, *, cond=True, pad=True, prologue_only=False, fal
     me = lax.axis_index("x").astype(I32).reshape(1)  # the bench's rank (served: the armed all-reduce rank operand)
     c = mb.C32Cfg(axis="x", n=cfg.n, dcp=DCP, hq=HQ, d=D, topk=TOPK, decode_rows=C.ROWS, eps=1e-6, row0=_row0(cfg),
                   interpret=cfg.interpret)
-    old, old_fb = mb.MAX_TOKENS, c32_ns.c32_ns_fallback_layer
+    old, old_fb, old_rows = mb.MAX_TOKENS, c32_ns.c32_ns_fallback_layer, c32_ns.LARGE_CLASS_ROWS
+    if force_cond:  # keep the in-op cond on buckets that cannot hold a large-class request (the 0fdae73da3 skip off)
+        c32_ns.LARGE_CLASS_ROWS = 0
     mb.MAX_TOKENS = max(t, C32NS_MAX_T) if pad else t  # trace-time static (the served op's padded sizes)
     if fallback is not None:
         c32_ns.c32_ns_fallback_layer = _fallback_stub(fallback)
@@ -621,7 +624,7 @@ def mkb_attn_c32ns_op(ops, cfg, *, cond=True, pad=True, prologue_only=False, fal
                 idx, sc, ops["wo_00"], ops["so_00"].reshape(1, -1).astype(F32), la_._s_table(cfg.interpret), me,
                 row0=_row0(cfg), geom=geom, interpret=cfg.interpret, alias_caches=cfg.interpret)
     finally:
-        mb.MAX_TOKENS, c32_ns.c32_ns_fallback_layer = old, old_fb
+        mb.MAX_TOKENS, c32_ns.c32_ns_fallback_layer, c32_ns.LARGE_CLASS_ROWS = old, old_fb, old_rows
     if not cfg.interpret and not prologue_only:  # write-through: the caches leave tied to the call
         xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))
     return {"xa": xa, "residual": ops["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
@@ -644,6 +647,7 @@ c32ns_nocond = _c32ns_variant("c32ns_nocond", cond=False)                 # (a) 
 c32ns_unpad = _c32ns_variant("c32ns_unpad", pad=False)                    # (b) cond, prologue at this T's sizes
 c32ns_nocond_unpad = _c32ns_variant("c32ns_nocond_unpad", cond=False, pad=False)  # ~ mkb_c32_nsx (control)
 c32ns_hoisted = _c32ns_variant("c32ns_hoisted", hoisted=True)       # (c) the plan as operands (served form)
+c32ns_hoisted_cond = _c32ns_variant("c32ns_hoisted_cond", hoisted=True, force_cond=True)  # the cond kept at any T
 c32ns_hoisted_nocond = _c32ns_variant("c32ns_hoisted_nocond", hoisted=True, cond=False)
 c32ns_fb_zeros = _c32ns_variant("c32ns_fb_zeros", fallback="zeros")  # cond, empty fallback branch
 c32ns_fb_mkb = _c32ns_variant("c32ns_fb_mkb", fallback="mkb")        # cond, both branches the MKB layer
@@ -679,3 +683,122 @@ def mkb_c32ns_mixed(t, cfg):
     served_c32_nosplit_mixed (same operands)."""
     _, pages = _operands(t, cfg, mixed=True)
     return _case("mkb_c32ns_mixed", t, cfg, functools.partial(mkb_attn_c32ns_op, cfg=cfg), pages, mixed=True)
+
+
+# ---- why the in-op cond costs: bench re-implementations of c32_ns.c32_ns_or_fallback with candidate fixes ----------
+# (condprobe, ns_callsite.md "Follow-up 3"). Deviceless HLO of the mb chain at T128 (cond forced) vs no cond:
+#   - the MKB kernel's small constants (rope partner [128,128] / factors [2,64,128] bf16, the o_proj scale table
+#     f32[1,768]) are sunk into the branch and copied to VMEM (copy-start / done) on every call, ahead of the kernel;
+#     without the cond XLA keeps them out of the per-call path;
+#   - the branch's result (the widen o_proj output bf16[T,6144]) lands in VMEM (S(1)) and is copied to HBM after the
+#     conditional (copy-start of the cond result); without the cond the o_proj fusion writes HBM directly;
+#   - the caches pass into the cond by reference (no copies), the plan slices are 3 small s32 slices.
+
+def _cf_plan(ops, cfg, t):
+    """The hoisted (c32ns_hoisted) plan operands -> (NsPlan, cos_sin) at this step's sizes."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+    sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)  # noqa: E731
+    sn = C._scale_name(cfg, 0)
+    meta = dict(seq_lens=ops["seq_lens"], block_tables=ops["block_tables"], query_start_loc=ops["cu_q_lens"],
+                request_distribution=ops["distribution"], positions=jnp.arange(t, dtype=I32),
+                dcp_rank=jnp.zeros((1,), I32), cos_sin_cache=ops["cos_sin"], hadamard=ops["hadamard"],
+                kv0=ops["kv_00"], idx0=ops["idx_00"], sc0=ops[sn])
+    plan_fn = mb._ns_plan_fn(DCP, TOPK, C.ROWS, HQ)
+    _, plan_real = jax.eval_shape(plan_fn, *[sds(meta[nm]) for nm in mb.NS_META_IN])
+    cut = lambda x, r: x[tuple(slice(0, d) for d in r.shape)]  # noqa: E731
+    leaves, tree = jax.tree_util.tree_flatten(plan_real)
+    vals = [cut(ops[f"p_{nm}"], r) for nm, r in zip(mb.NS_PLAN_OUT[1:-1], leaves[:-1])]
+    return jax.tree_util.tree_unflatten(tree, vals + [ops["p_small_ok"].reshape(-1)[0] != 0]), ops["cos_sin"]
+
+
+def mkb_attn_c32ns_condfix(ops, cfg, *, consts=False, oproj_out=False, pin_out=False):
+    """c32_ns.c32_ns_or_fallback's lax.cond (always on) re-implemented with candidate fixes, plan as operands:
+    consts: the MKB kernel's rope matrices and o_proj scale table built OUTSIDE the cond (optimization_barrier'd
+    values, passed in as cond operands rather than constants sunk into the branch); oproj_out: both branches return
+    the attention output and the (widen, T > FP8_SPLIT_MAX_ROWS) o_proj runs once after the cond; pin_out: the
+    branch result constrained to HBM (not usable in the mb chain: the <hbm> type leaks into the loop carry and
+    plain jnp ops reject it; kept for one-shot probes)."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, c32_ns, oproj_stage
+    from vllm_torchtpu.kernels.experimental.mkb import layer_adapter as la_
+    from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
+    from jax.experimental.pallas import tpu as pltpu
+    sn = C._scale_name(cfg, 0)
+    qkv = ops["qkv"]
+    t = qkv.shape[0]
+    interpret = cfg.interpret
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    plan, cos_sin = _cf_plan(ops, cfg, t)
+    meta = (ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"])
+    o_w, o_s = ops["wo_00"], ops["so_00"]
+    geom = c32_layer.C32Geom(t=t, h=cfg.h, nq_heads=HQ, d=D, rotary=int(cos_sin.shape[1]), nq=int(qkv.shape[1]),
+                             n=cfg.n, dcp=DCP, topk=TOPK)
+    if oproj_out:
+        form = oproj_stage.served_oproj_form(t, HQ * D, cfg.h)
+        assert form == "widen", (t, form)  # both branches then end in the same XLA dot
+    s_table = la_._s_table(interpret)
+    rope = None
+    if consts:
+        rope = tuple(lax.optimization_barrier(jnp.asarray(m, BF16)) for m in qnr._rope_matrices(D, geom.rotary))
+        s_table = lax.optimization_barrier(s_table)
+    o_s2 = o_s.reshape(1, -1).astype(F32)
+    if consts:
+        o_s2 = lax.optimization_barrier(o_s2)
+    alias = interpret
+    real_oproj, real_rope = oproj_stage.served_oproj_at, qnr._rope_matrices
+
+    def patched(fn, use_rope):
+        def run(*a, **k):
+            if oproj_out:
+                oproj_stage.served_oproj_at = lambda x, *_a, **_k: x
+            if use_rope and rope is not None:
+                qnr._rope_matrices = lambda *_a, **_k: rope
+            try:
+                return fn(*a, **k)
+            finally:
+                oproj_stage.served_oproj_at, qnr._rope_matrices = real_oproj, real_rope
+        return run
+
+    def out(res):
+        xa, rest = res[0], res[1:4]
+        if pin_out and not interpret:
+            xa = pltpu.with_memory_space_constraint(xa, pltpu.HBM)
+        return (xa, *rest) if alias else xa
+
+    def mkb(o):
+        q_, kv_, idx_, sc_ = o
+        return out(patched(c32_ns.c32_ns_layer, True)(
+            plan, meta[:3], q_, cos_sin, ops["qkt_00"], kv_, idx_, sc_, o_w, o_s2, s_table, me, row0=_row0(cfg), geom=geom, interpret=interpret, alias_caches=alias))
+
+    def fallback(o):
+        q_, kv_, idx_, sc_ = o
+        return out(patched(c32_ns.c32_ns_fallback_layer, False)(
+            plan, meta, q_, cos_sin, ops["qkt_00"], kv_, idx_, sc_, o_w, o_s, me, row0=_row0(cfg), geom=geom,
+            decode_rows=C.ROWS, interpret=interpret, alias_caches=alias))
+
+    kv, idx, sc = ops["kv_00"], ops["idx_00"], ops[sn]
+    res = lax.cond(plan.small_ok, mkb, fallback, (qkv, kv, idx, sc))
+    xa, kv, idx, sc = res if alias else (res, kv, idx, sc)
+    if oproj_out:
+        xa = real_oproj(xa, o_w, o_s.reshape(-1), interpret=interpret)
+    if not interpret:
+        xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))
+    return {"xa": xa, "residual": ops["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
+
+
+def _condfix_variant(name, mixed=False, **kw):
+    def factory(t, cfg):
+        _, pages = _operands(t, cfg, mixed)
+        case = _case(name, t, cfg, functools.partial(mkb_attn_c32ns_condfix, cfg=cfg, **kw), pages, mixed=mixed)
+        case.operands = case.operands + _ns_plan_operands(t, cfg, mixed)
+        return case
+    factory.__name__ = name
+    factory.__doc__ = f"c32ns cond-cost variant {kw} ({'mixed: pair with served_c32_nosplit_mixed' if mixed else 'pair with served_c32_nosplit'})"
+    return factory
+
+
+c32ns_cf_base = _condfix_variant("c32ns_cf_base")                              # the cond as served (control)
+c32ns_cf_consts = _condfix_variant("c32ns_cf_consts", consts=True)
+c32ns_cf_oproj = _condfix_variant("c32ns_cf_oproj", oproj_out=True)
+c32ns_cf_co = _condfix_variant("c32ns_cf_co", consts=True, oproj_out=True)
+c32ns_mixed_cf_base = _condfix_variant("c32ns_mixed_cf_base", mixed=True)
+c32ns_mixed_cf_co = _condfix_variant("c32ns_mixed_cf_co", mixed=True, consts=True, oproj_out=True)
