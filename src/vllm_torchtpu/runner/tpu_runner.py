@@ -6720,20 +6720,38 @@ class TPUModelRunner(GPUModelRunner):
         positions: torch.Tensor,
         draft_globals: "whole_step_lib.StepGlobals",
         verify_args: tuple,
-        draft_args: tuple,
+        draft_md_tuple: tuple,
+        draft_consts: tuple,
     ) -> tuple[torch.Tensor, ...]:
         """TPU_MINIMAX_M3_WHOLE_STEP=post: the backbone forward under the
         target step's contexts, then the fused post-backbone body
         (`_fused_post_backbone`: head, row gather, keyed verify, draft
         context-KV write, folded draft step, glue) under the drafter's, as
-        one program. ``verify_args`` and ``draft_args`` are
-        `_fused_post_backbone`'s arguments before and after its aux hidden
-        states. Returns its outputs."""
+        one program. ``verify_args`` are `_fused_post_backbone`'s arguments
+        before its aux hidden states, ``draft_consts`` its Python constants
+        after the seq_lens buffer. Returns its outputs.
+
+        Each tensor enters by one route, so the program's aliasing guards
+        do not depend on how a step's metadata shares tensors: the context-
+        KV positions are the step's positions (a view), the seq_lens buffer
+        is read off the drafter's forward-context metadata (which holds it,
+        `fused_draft_host_prep`), and the folded step's query start locs,
+        target seq_lens and request distribution off ``draft_md_tuple``."""
         forward, fused = self._whole_step_bodies
         hidden_states, aux_hidden_states = forward(self, input_ids, positions)
+        kv_positions = positions if positions.dim() == 1 else positions[0]
+        kv_positions = kv_positions[: input_ids.shape[0]]
+        seq_lens_buffer = whole_step_lib.draft_seq_lens_buffer(draft_globals)
         target_globals = whole_step_lib.swap_step_globals(draft_globals)
         result = fused(
-            self, hidden_states, *verify_args, aux_hidden_states, *draft_args
+            self,
+            hidden_states,
+            *verify_args,
+            aux_hidden_states,
+            kv_positions,
+            draft_md_tuple,
+            seq_lens_buffer,
+            *draft_consts,
         )
         whole_step_lib.swap_step_globals(target_globals)
         return result
@@ -6812,9 +6830,6 @@ class TPUModelRunner(GPUModelRunner):
         aux_hidden_states: list[torch.Tensor],
         positions: torch.Tensor,
         draft_md_tuple: tuple,
-        query_start_loc: torch.Tensor,
-        target_seq_lens: torch.Tensor,
-        request_distribution: torch.Tensor,
         seq_lens_buffer: torch.Tensor,
         block_size: int,
         padded_len: int,
@@ -6827,17 +6842,20 @@ class TPUModelRunner(GPUModelRunner):
         """TPU_MINIMAX_M3_WHOLE_STEP=post_split, launch 2: the draft half of
         `_fused_post_backbone`, in its order: draft context-KV write, folded
         draft step, glue. Returns (drafts, substitution source, rejected
-        count)."""
+        count). As there, the folded step's query start locs, target
+        seq_lens and request distribution are read off the draft metadata
+        (one route each)."""
         _, _, context_kv, folded_draft = self._fused_post_bodies
         drafter = self.drafter
         context_kv(drafter, aux_hidden_states, positions, draft_md_tuple)
+        draft_md = draft_md_tuple[0]
         drafts, _ = folded_draft(
             drafter,
             out,
-            query_start_loc,
-            target_seq_lens,
+            draft_md.query_start_loc,
+            draft_md.seq_lens,
             draft_lengths,
-            request_distribution,
+            draft_md.request_distribution,
             seq_lens_buffer,
             block_size,
             padded_len,
@@ -6930,13 +6948,11 @@ class TPUModelRunner(GPUModelRunner):
                 drafter.fold_contexts(draft_attn_metadata, padded_len),
                 whole_step_lib.DRAFT_PADDING_UNSET,
             )
-            draft_args = (
-                kv_positions,
-                draft_md_tuple,
-                ctx.query_start_loc,
-                ctx.seq_lens,
-                ctx.request_distribution,
-                seq_lens_buffer,
+            # The region reads the buffer off the drafter's metadata.
+            assert whole_step_lib.draft_seq_lens_buffer(draft_globals) is (
+                seq_lens_buffer
+            )
+            draft_consts = (
                 *verify_consts,
                 block_size,
                 padded_len,
@@ -6955,7 +6971,8 @@ class TPUModelRunner(GPUModelRunner):
                     positions,
                     draft_globals,
                     verify_args,
-                    draft_args,
+                    draft_md_tuple,
+                    draft_consts,
                 )
             self._synthetic_rng_counter = counter
             copy_state = self._whole_step_token_d2h(out, num_reqs)
@@ -6991,9 +7008,6 @@ class TPUModelRunner(GPUModelRunner):
                     aux_hidden_states,
                     kv_positions,
                     draft_md_tuple,
-                    ctx.query_start_loc,
-                    ctx.seq_lens,
-                    ctx.request_distribution,
                     seq_lens_buffer,
                     block_size,
                     padded_len,
