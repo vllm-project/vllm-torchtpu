@@ -67,3 +67,43 @@ def test_get_fused_moe_activation_compiles():
 
     res = compiled_fn(torch.ones(1).to("tpu"), _Activation.SILU)
     assert res.cpu() == 2.0
+
+
+class _Op:
+    """Stands in for the registered custom op; keeps the function it wraps."""
+
+    def __init__(self, name, fn):
+        self.name, self.fn = name, fn
+
+    def register_fake(self, fake):
+        del fake
+
+
+@pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
+def test_the_op_bakes_the_gmm_schedule_into_the_op_it_builds(
+    monkeypatch, stream, tuned
+):
+    """The fused MoE op takes the grouped matmul schedule set when it is built,
+    each part into its own keyword, and its cache is keyed on it: setting the
+    schedule after an op exists builds a new op, and the op built before keeps
+    the default schedule."""
+    from vllm_torchtpu.layers.adapter import fused_moe as bridge
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+
+    monkeypatch.setattr(bridge, "_fused_moe_kernel_cache", {})
+    monkeypatch.setattr(bridge.pallas, "jax_op", _Op)
+    monkeypatch.setattr(
+        fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
+    )
+
+    def get():
+        return bridge._get_fused_moe_custom_op(topk=4, activation="silu", use_ep=True)
+
+    before = get()
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
+    after = get()
+    assert after is not before and get() is after
+    assert before.fn.keywords["gmm_rhs_stream"] is False
+    assert before.fn.keywords["gmm_tuned_fp8_moe"] is False
+    assert after.fn.keywords["gmm_rhs_stream"] is stream
+    assert after.fn.keywords["gmm_tuned_fp8_moe"] is tuned
