@@ -22,6 +22,43 @@ import pytest
 from absl.testing import absltest, parameterized
 
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import metadata
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+    select_with_glm52_prefill_window,
+)
+
+
+@pytest.mark.parametrize(
+    ("pages", "lengths", "distribution", "expected_pages"),
+    [
+        (1024, [65536, 49152, 1048576], [0, 2, 2], 64),
+        (1024, [49152, 65536, 1048576], [1, 1, 2], 64),
+        (1024, [49152, 65537, 0], [0, 2, 2], 1024),
+        (1024, [1048576, 49152, 0], [1, 1, 2], 1024),
+        (1024, [49152, 49152, 0], [2, 2, 2], 1024),
+        (32, [16000, 32000, 0], [0, 2, 2], 32),
+    ],
+)
+def test_glm52_prefill_page_window(pages, lengths, distribution, expected_pages):
+    num_seqs = len(lengths)
+    # Distinct physical IDs expose slicing the flattened table across requests.
+    table = (
+        np.random.default_rng(42).permutation(num_seqs * pages).reshape(num_seqs, pages)
+    )
+
+    def probe(page_ids):
+        view = page_ids.reshape(num_seqs, -1)
+        return jnp.pad(view, ((0, 0), (0, pages - view.shape[1])), constant_values=-1)
+
+    @jax.jit
+    def run(page_ids, seq_lens, partitions):
+        return select_with_glm52_prefill_window(probe, page_ids, seq_lens, partitions)
+
+    actual = run(
+        jnp.asarray(table.ravel()), jnp.array(lengths), jnp.array(distribution)
+    )
+    expected = table.copy()
+    expected[:, expected_pages:] = -1
+    np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.tpu_test
