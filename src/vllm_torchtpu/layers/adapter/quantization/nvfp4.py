@@ -746,15 +746,19 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         shared_scale: torch.Tensor,
         picks: tuple[torch.Tensor, torch.Tensor] | None = None,
         reduce_scatter=None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
         (TPU_MINIMAX_M3_SHARED_IN_COMBINE). ``picks`` as `_gmm_route_ids`;
         ``reduce_scatter`` as `fused_moe_gmm_shared`'s (its op built by
-        `prebuild_shared_rs`)."""
+        `prebuild_shared_rs`). ``x_scale``: f32 [T, 1] row scales when ``x``
+        holds e4m3 rows (only with ``picks``: the router never reads ``x``
+        then)."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
+        assert x_scale is None or picks is not None
         topk_weights, topk_ids = self._gmm_route(layer, x, router_logits, picks)
         return fused_moe_gmm_shared(
             hidden_states=x,
@@ -776,6 +780,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             ),
             native_experts=moe_redundant.native_experts(layer),
             reduce_scatter=reduce_scatter,
+            hidden_scale=x_scale,
         )
 
 

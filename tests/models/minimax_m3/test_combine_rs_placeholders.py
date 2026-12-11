@@ -61,11 +61,11 @@ class _Experts(torch.nn.Module):
             "experts_start", torch.empty((), dtype=torch.int32, device="meta")
         )
 
-    def forward(self, x, weights, ids, act, reduce_scatter):
+    def forward(self, x, x_scale, weights, ids, act, reduce_scatter):
         from vllm_torchtpu.layers.adapter import fused_moe as fm
 
         return fm.fused_moe_gmm_shared(
-            hidden_states=x * 2,
+            hidden_states=x,
             w1=self.w13,
             w2=self.w2,
             w1_scale=self.w13_scale,
@@ -79,6 +79,7 @@ class _Experts(torch.nn.Module):
             topk=TOPK,
             activation=ACT,
             reduce_scatter=reduce_scatter,
+            hidden_scale=x_scale * 2,
         )
 
 
@@ -117,15 +118,16 @@ def test_fused_op_keeps_placeholders(monkeypatch):
     fm.prebuild_fused_moe_shared_rs_kernel(rec, parts=4, topk=TOPK, activation=ACT)
     layer = _Experts()
 
-    def served(x, weights, ids, act):
-        return model._reduce_scatter_rows(layer(x, weights, ids, act, None))
+    def served(x, x_scale, weights, ids, act):
+        return model._reduce_scatter_rows(layer(x, x_scale, weights, ids, act, None))
 
-    def fused(x, weights, ids, act):
-        return layer(x, weights, ids, act, rec)
+    def fused(x, x_scale, weights, ids, act):
+        return layer(x, x_scale, weights, ids, act, rec)
 
     def make_args(t):
         return (
-            torch.empty((t, H), dtype=torch.bfloat16, device="meta"),
+            torch.empty((t, H), dtype=torch.float8_e4m3fn, device="meta"),
+            torch.empty((t, 1), dtype=torch.float32, device="meta"),
             torch.empty((t, TOPK), dtype=torch.float32, device="meta"),
             torch.empty((t, TOPK), dtype=torch.int32, device="meta"),
             torch.empty((t, KS), dtype=torch.bfloat16, device="meta"),

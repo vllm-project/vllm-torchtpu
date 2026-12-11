@@ -233,17 +233,16 @@ class MiniMaxM3MoE(nn.Module):
     ) -> torch.Tensor:
         """``hidden_states`` may come as e4m3 rows with per-row f32 scales (an
         SP step's e4m3 all-gather): the router and the experts (shared expert
-        included) take them dequantized to bf16. An SP step with row pieces
-        (TPU_MINIMAX_M3_SP_FFN_PIECES) hands the gathered pieces as a list
-        (`_join_pieces`). ``route``: the gathered rows' routing from
+        included) take them dequantized to bf16, except with ``route``, where
+        the shared expert and the routed experts take them as e4m3. An SP step
+        with row pieces (TPU_MINIMAX_M3_SP_FFN_PIECES) hands the gathered
+        pieces as a list (`_join_pieces`). ``route``: the gathered rows' routing from
         `route_before_gather`, which replaces the router here.
         ``reduce_scatter``: `combine_rs_armed`'s record, with ``route``: the
         output is then this rank's TP reduce-scattered rows of the sum."""
         if route is not None:
-            q8, row_scale = hidden_states
-            x = (q8.float() * row_scale).to(torch.bfloat16)
             return self._forward_shared_in_combine(
-                x, None, hidden_states, route, reduce_scatter
+                None, None, hidden_states, route, reduce_scatter
             )
         if reduce_scatter is not None:
             raise ValueError("the fused combine reduce-scatter takes routed rows")
@@ -410,7 +409,7 @@ class MiniMaxM3MoE(nn.Module):
 
     def _forward_shared_in_combine(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | None,
         router_logits: torch.Tensor | None,
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         route: GatherRoute | None = None,
@@ -420,18 +419,22 @@ class MiniMaxM3MoE(nn.Module):
         down_proj run inside the TensorCore combine (same roundings).
         ``rows``: the e4m3 rows of TPU_MINIMAX_M3_SP_E4M3_SHARED, which the
         shared gate_up contracts as the runner's shared expert would.
-        ``route``: `route_before_gather`'s, in place of ``router_logits``."""
+        ``route``: `route_before_gather`'s, in place of ``router_logits``; the
+        routed experts then take the e4m3 ``rows`` as well (``hidden_states``
+        None; `fused_moe_func`'s ``hidden_scale``)."""
         routed = self.experts.routed_experts
         if route is not None:
             act = self.shared_experts.activation(rows, route.shared_gate_up)
+            q8, row_scale = rows
             return routed.quant_method.apply_monolithic_shared(
                 routed,
-                hidden_states,
+                q8,
                 None,
                 act,
                 *route.shared_down,
                 picks=(route.weights, route.ids),
                 reduce_scatter=reduce_scatter,
+                x_scale=row_scale,
             )
         down = self.shared_experts.down_proj
         act = self.shared_experts.activation(hidden_states if rows is None else rows)

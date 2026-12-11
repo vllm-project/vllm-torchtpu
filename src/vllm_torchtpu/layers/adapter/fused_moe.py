@@ -342,7 +342,9 @@ def fused_moe_gmm(
 
 # Shared-expert-in-combine variant (TPU_MINIMAX_M3_SHARED_IN_COMBINE): the op
 # also takes the shared expert's activation [T, Ks], its e4m3/bf16 down weight
-# [Ks, H] and per-channel scale [H], and returns routed + shared.
+# [Ks, H] and per-channel scale [H], and returns routed + shared. The hidden
+# states may come as e4m3 rows with f32 row scales [T, 1] (fused_moe_func's
+# hidden_scale); the result is then bf16.
 _fused_moe_shared_kernel_cache: dict[tuple, Callable] = {}
 
 
@@ -385,6 +387,8 @@ def _get_fused_moe_shared_custom_op(
     op = pallas.jax_op(f"pallas::fused_moe_shared_kernel_{kernel_instance_id}", wrapped_fn)
 
     def _fake(hidden_states, *args, **kwargs):
+        if hidden_states.dtype == torch.float8_e4m3fn:
+            return torch.empty_like(hidden_states, dtype=torch.bfloat16)
         return torch.empty_like(hidden_states)
 
     op.register_fake(_fake)
@@ -498,6 +502,7 @@ def _fused_moe_shared_func(
     shared_act: jax.Array,
     shared_w: jax.Array,
     shared_scale: jax.Array,
+    hidden_scale: jax.Array | None = None,
     topk: int = 1,
     activation: str = "silu",
     use_ep: bool = False,
@@ -531,6 +536,7 @@ def _fused_moe_shared_func(
         shared_w=shared_w,
         shared_scale=shared_scale,
         native_experts=native_experts,
+        hidden_scale=hidden_scale,
     )
 
 
@@ -548,6 +554,7 @@ def _fused_moe_shared_tp_dense_func(
     shared_scale: jax.Array,
     tp_dense_w: jax.Array,
     tp_dense_s: jax.Array,
+    hidden_scale: jax.Array | None = None,
     topk: int = 1,
     activation: str = "silu",
     use_ep: bool = False,
@@ -577,6 +584,7 @@ def _fused_moe_shared_tp_dense_func(
         shared_act,
         shared_w,
         shared_scale,
+        hidden_scale,
         topk=topk,
         activation=activation,
         use_ep=use_ep,
@@ -595,8 +603,9 @@ def prebuild_fused_moe_shared_kernel(**kwargs) -> None:
 
 # Shared-in-combine op fused with the TP row reduce-scatter of its output
 # (TPU_MINIMAX_M3_COMBINE_RS, kernels/collectives/combine_reduce_scatter.py):
-# the same operands plus this rank's mesh index, over the qar_reduce_scatter
-# op's mesh; returns this rank's [T / TP, H] rows of the sum over ranks. Built
+# the same operands with e4m3 rows (hidden_scale: their f32 [T, 1] row scales)
+# plus this rank's mesh index, over the qar_reduce_scatter op's mesh; returns
+# this rank's bf16 [T / TP, H] rows of the sum over ranks. Built
 # once the reduce-scatter is armed (`prebuild_fused_moe_shared_rs_kernel`),
 # outside the traced forward: the build reads the armed numpy layout table,
 # which dynamo would trace as a tensor. Keyed on the kernel statics only: the
@@ -672,8 +681,8 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
         shared_scale,
         *rest,
     ):
-        # rest: the TP-dense copy (unread, as _fused_moe_shared_tp_dense_func)
-        # and the rank.
+        # rest: the TP-dense copy (unread, as _fused_moe_shared_tp_dense_func),
+        # the row scales and the rank.
         out = fused_moe_func(
             x,
             w1,
@@ -689,6 +698,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
             shared_w=shared_w,
             shared_scale=shared_scale,
             rs_rank=rest[-1],
+            hidden_scale=rest[-2],
             **kw,
         )
         if out.shape != (x.shape[0] // n, x.shape[1]):
@@ -705,7 +715,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
     # device still reads its own buffer (tests/models/minimax_m3/
     # test_combine_rs_placeholders.py checks this).
     specs = tuple(
-        P() if i == _RS_EXPERTS_START else P(axis) for i in range(12 + 2 * tp_dense)
+        P() if i == _RS_EXPERTS_START else P(axis) for i in range(13 + 2 * tp_dense)
     )
     sharded = jax.shard_map(
         body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
@@ -731,6 +741,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
         shared_act: A,
         shared_w: A,
         shared_scale: A,
+        hidden_scale: A,
         rank: A,
     ) -> A:
         return put(
@@ -745,6 +756,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
             shared_act,
             shared_w,
             shared_scale,
+            hidden_scale,
             rank,
         )
 
@@ -762,6 +774,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
         shared_scale: A,
         tp_dense_w: A,
         tp_dense_s: A,
+        hidden_scale: A,
         rank: A,
     ) -> A:
         return put(
@@ -778,6 +791,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
             shared_scale,
             tp_dense_w,
             tp_dense_s,
+            hidden_scale,
             rank,
         )
 
@@ -789,7 +803,11 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
         input_partition_specs=specs,
         output_partition_specs=P(axis),
     )
-    op.register_fake(lambda x, *args: x.new_empty((x.shape[0] // n, x.shape[1])))
+    op.register_fake(
+        lambda x, *args: x.new_empty(
+            (x.shape[0] // n, x.shape[1]), dtype=torch.bfloat16
+        )
+    )
     _fused_moe_shared_rs_cache[cache_key] = op
 
 
@@ -822,6 +840,7 @@ def fused_moe_gmm_shared(
     tp_dense: tuple[torch.Tensor, torch.Tensor] | None = None,
     native_experts: int | None = None,
     reduce_scatter=None,
+    hidden_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
@@ -831,12 +850,15 @@ def fused_moe_gmm_shared(
     unread (`_fused_moe_shared_tp_dense_func`). ``reduce_scatter``: the armed
     qar_reduce_scatter record (`pallas_all_reduce.qrs_armed_for`) of an EP
     step: the result is then this rank's reduce-scattered rows of the sum
-    over ranks, from one fused combine + reduce-scatter kernel."""
+    over ranks, from one fused combine + reduce-scatter kernel.
+    ``hidden_scale``: f32 [T, 1] row scales of e4m3 ``hidden_states``
+    (fused_moe_func); the result is bf16."""
     use_ep = experts_start is not None
     if reduce_scatter is not None:
-        if not use_ep:
+        if not use_ep or hidden_scale is None:
             raise ValueError(
-                "the fused combine reduce-scatter needs expert parallelism"
+                "the fused combine reduce-scatter needs expert parallelism "
+                "and e4m3 rows"
             )
         op = _get_fused_moe_shared_rs_op(
             topk=topk,
@@ -859,6 +881,7 @@ def fused_moe_gmm_shared(
             shared_w,
             shared_scale,
             *(tp_dense or ()),
+            hidden_scale,
             reduce_scatter.rank,
         )
     op = _get_fused_moe_shared_custom_op(
@@ -885,4 +908,5 @@ def fused_moe_gmm_shared(
         shared_w,
         shared_scale,
         *(tp_dense or ()),
+        hidden_scale,
     )

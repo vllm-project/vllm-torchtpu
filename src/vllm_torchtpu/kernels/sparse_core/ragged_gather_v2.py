@@ -59,15 +59,17 @@ def main_kernel_v2(
     end_ref: jax.Ref,
     in_hbm_ref: jax.Ref,
     indices_hbm_ref: jax.Ref,
-    out_hbm_ref: jax.Ref,
-    start_vmem_ref: jax.Ref,
-    end_vmem_ref: jax.Ref,
-    idx_vmem_ref: jax.Ref,
-    sem_ref: jax.Ref,
-    *,
+    *refs: jax.Ref,
     core_axis_name: str,
     subcore_axis_name: str,
+    with_scales: bool = False,
 ):
+    if with_scales:
+        scale_hbm_ref, out_hbm_ref, scale_out_hbm_ref, *refs = refs
+        *refs, scale_vmem_ref, scale_col_ref = refs
+        start_vmem_ref, end_vmem_ref, idx_vmem_ref, sem_ref = refs
+    else:
+        out_hbm_ref, start_vmem_ref, end_vmem_ref, idx_vmem_ref, sem_ref = refs
     sc_info = pltpu.get_tpu_info().sparse_core
     assert sc_info is not None
     lanes = sc_info.num_lanes
@@ -173,15 +175,43 @@ def main_kernel_v2(
             ),
         )(in_hbm_i32, out_hbm_i32)
 
+        if with_scales:
+            # Each gathered row's scale: one 16-index gather per sub-chunk.
+            @pl.loop(0, count)
+            def _(r):
+                idx = idx_vmem_ref.at[pl.ds(pl.multiple_of(r * lanes, lanes), lanes)]
+                pltpu.async_copy(
+                    scale_hbm_ref.at[idx], scale_vmem_ref, sem_ref.at[0]
+                ).wait()
+                # [rows, 1], the layout gmm_v2's lhs_scale reads.
+                lane = lax.broadcasted_iota(jnp.int32, (lanes,), 0)
+                plsc.store_scatter(
+                    scale_col_ref, [lane, jnp.zeros_like(lane)], scale_vmem_ref[...]
+                )
+                row = pl.multiple_of((my_first + r) * lanes, lanes)
+                pltpu.async_copy(
+                    scale_col_ref,
+                    scale_out_hbm_ref.at[pl.ds(row, lanes)],
+                    sem_ref.at[0],
+                ).wait()
+
 
 @jax.jit
 def ragged_gather_v2(
-    x: jax.Array, indices: jax.Array, start: jax.Array, end: jax.Array
-) -> jax.Array:
+    x: jax.Array,
+    indices: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+    *,
+    row_scale: jax.Array | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Row ``i`` of the result is ``x[indices[i]]`` for ``i`` in ``[start, end)``.
 
     Rows outside ``[start, end)``, rounded out to multiples of the SparseCore
     lane count, are not written.
+
+    ``row_scale`` (f32 ``[N, 1]``): also gathers each row's scale, and returns
+    (rows, f32 ``[len(indices), 1]`` scales) with the same rows written.
     """
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
@@ -192,11 +222,15 @@ def ragged_gather_v2(
         end = end[None]
 
     dtype = x.dtype
-    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
-        raise ValueError(f"dtype must be f32, bf16, int8, or int4, but got {dtype}")
+    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.float8_e4m3fn, jnp.int4):
+        raise ValueError(
+            f"dtype must be f32, bf16, int8, float8_e4m3fn or int4, but got {dtype}"
+        )
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
+        if row_scale is not None:
+            return x[indices], row_scale[indices]
         return x[indices]
 
     hidden_size = x.shape[-1]
@@ -214,8 +248,12 @@ def ragged_gather_v2(
     indices = jnp.pad(indices, (0, padded_size - out_size))
     max_run = pl.cdiv(padded_size // lanes, num_workers)
     # Words of subcore VMEM: the double-buffered row pipeline, the run's
-    # indices and the two bound vectors.
+    # indices, the two bound vectors and, with row_scale, a sub-chunk's
+    # scales and their [lanes, 1] column (lane-padded).
+    with_scales = row_scale is not None
     vmem_words = 2 * (lanes + lanes // packing) * col_size + max_run * lanes + 32
+    if with_scales:
+        vmem_words += lanes + lanes * 128  # the column in (8, 128) tiles
     if 4 * vmem_words > sc_info.vmem_capacity_bytes:
         raise ValueError(
             f"{out_size} indices need {4 * vmem_words} B of SparseCore VMEM, "
@@ -228,24 +266,39 @@ def ragged_gather_v2(
         core_axis_name="core",
         subcore_axis_name="subcore",
     )
-    return core_map_helper.kernel(
+    out_type = jax.ShapeDtypeStruct((padded_size, aligned_hidden_size), dtype)
+    scratch_types = [
+        pltpu.VMEM((16,), jnp.int32),
+        pltpu.VMEM((16,), jnp.int32),
+        pltpu.VMEM((max_run * lanes,), jnp.int32),
+        pltpu.SemaphoreType.DMA((1,)),
+    ]
+    scales = ()
+    if with_scales:
+        out_type = (out_type, jax.ShapeDtypeStruct((padded_size, 1), jnp.float32))
+        scratch_types += [
+            pltpu.VMEM((lanes,), jnp.float32),
+            pltpu.VMEM((lanes, 1), jnp.float32),
+        ]
+        scales = (row_scale.reshape(-1).astype(jnp.float32),)
+    out = core_map_helper.kernel(
         functools.partial(
             main_kernel_v2,
             core_axis_name=vector_mesh.core_axis_name,
             subcore_axis_name=vector_mesh.subcore_axis_name,
+            with_scales=with_scales,
         ),
-        out_type=jax.ShapeDtypeStruct((padded_size, aligned_hidden_size), dtype),
+        out_type=out_type,
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             needs_layout_passes=True,
             disable_bounds_checks=True,
         ),
-        scratch_types=[
-            pltpu.VMEM((16,), jnp.int32),
-            pltpu.VMEM((16,), jnp.int32),
-            pltpu.VMEM((max_run * lanes,), jnp.int32),
-            pltpu.SemaphoreType.DMA((1,)),
-        ],
+        scratch_types=scratch_types,
         mesh=vector_mesh,
         name="sc_ragged_gather_v2",
-    )(start, end, x, indices)[:out_size, :hidden_size]
+    )(start, end, x, indices, *scales)
+    if with_scales:
+        rows, gathered_scales = out
+        return rows[:out_size, :hidden_size], gathered_scales[:out_size]
+    return out[:out_size, :hidden_size]

@@ -53,10 +53,13 @@ def _stand_in_op():
     lib = torch.library.Library("combine_rs_fake_tracing", "FRAGMENT")
     lib.define(
         "rs(Tensor x, Tensor w1, Tensor w2, Tensor s1, Tensor s2, Tensor tw, "
-        "Tensor ti, Tensor es, Tensor act, Tensor sw, Tensor ss, Tensor rank) -> Tensor"
+        "Tensor ti, Tensor es, Tensor act, Tensor sw, Tensor ss, Tensor xs, "
+        "Tensor rank) -> Tensor"
     )
     torch.library.register_fake("combine_rs_fake_tracing::rs", lib=lib)(
-        lambda x, *args: x.new_empty((x.shape[0] // 8, x.shape[1]))
+        lambda x, *args: x.new_empty(
+            (x.shape[0] // 8, x.shape[1]), dtype=torch.bfloat16
+        )
     )
     return lib, torch.ops.combine_rs_fake_tracing.rs
 
@@ -76,12 +79,12 @@ def test_fused_path_traces_fullgraph(armed):
         _combine_rs_min_tokens=T, experts=types.SimpleNamespace(routed_experts=routed)
     )
 
-    def step(q8, scale, sw, ss, x, w1, w2, s1, s2, tw, ti, es, act):
+    def step(q8, scale, sw, ss, w1, w2, s1, s2, tw, ti, es, act):
         route = moe.GatherRoute(tw, ti, None, (sw, ss))
         rec = moe.MiniMaxM3MoE.combine_rs_armed(layer, (q8, scale), route, range(8))
         assert rec is armed
         return fm.fused_moe_gmm_shared(
-            hidden_states=x,
+            hidden_states=q8,
             w1=w1,
             w2=w2,
             w1_scale=s1,
@@ -95,6 +98,7 @@ def test_fused_path_traces_fullgraph(armed):
             topk=TOPK,
             activation=ACT,
             reduce_scatter=rec,
+            hidden_scale=scale,
         )
 
     def meta(*shape, dtype=torch.bfloat16):
@@ -106,7 +110,6 @@ def test_fused_path_traces_fullgraph(armed):
         meta(T, 1, dtype=torch.float32),
         meta(KS, H, dtype=f8),
         meta(H, dtype=torch.float32),
-        meta(T, H),
         meta(E, 2, 2),
         meta(E, 2, 2),
         meta(E, 2),
@@ -121,7 +124,7 @@ def test_fused_path_traces_fullgraph(armed):
     assert tuple(out.shape) == (T // 8, H)
     # Below the layer's floor (`tc_combine_min_tokens`) the step keeps two ops.
     layer._combine_rs_min_tokens = T + 1
-    route = moe.GatherRoute(args[9], args[10], None, (args[2], args[3]))
+    route = moe.GatherRoute(args[8], args[9], None, (args[2], args[3]))
     assert moe.MiniMaxM3MoE.combine_rs_armed(layer, args[:2], route, range(8)) is None
     del lib
 

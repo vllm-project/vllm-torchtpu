@@ -351,3 +351,102 @@ def test_lowering_packed_down_scales(monkeypatch, size_m, unpack_pass):
     with use_abstract_mesh(mesh):
         txt = jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
     assert ("unpack_bf16_scale_pairs" in txt) is unpack_pass
+
+
+# --- e4m3 lhs with row scales (gmm_v2's lhs_scale) ------------------------
+
+
+def test_lhs_scale_supported(tpu7x):
+    w = jax.ShapeDtypeStruct((LOCAL, H, 2 * FE), F4)
+    s = jax.ShapeDtypeStruct((LOCAL, H // 128, 1, 2 * FE), jnp.float32)
+    act = "swigluoai"
+    assert not G.lhs_scale_supported(32768, w, s, LOCAL, fuse_act=act)  # key off
+    tpu7x.setenv(ENV, "1")
+    assert G.lhs_scale_supported(32768, w, s, LOCAL, fuse_act=act)
+    # Decode-sized calls keep bf16 lhs (no fp8 x fp8 bucket).
+    assert not G.lhs_scale_supported(2048, w, s, LOCAL, fuse_act=act)
+    # A bucket of <= 48 rows takes the fp8 rhs feed with a bf16 lhs.
+    tpu7x.setenv(G._PREFILL_TILES_ENV, "256:32/128/256")
+    G._tile_env.cache_clear()
+    assert not G.lhs_scale_supported(32768, w, s, LOCAL, fuse_act=act)
+
+
+def _lhs_scale_kernel(lhs_ref, ls_ref, w_ref, s_ref, out_ref, *, qbs, mxu):
+    # gmm_v2's _matmul on a fp8 x fp8 bucket given e4m3 rows and their scales.
+    rhs, col_scale = G.requantize_fp8_colscale(
+        w_ref[...], s_ref[...], qbs, jnp.bfloat16
+    )
+    accs = []
+    for start_n in range(0, rhs.shape[1], mxu):
+        acc = jnp.matmul(
+            lhs_ref[...],
+            rhs[:, start_n : start_n + mxu],
+            preferred_element_type=jnp.float32,
+        )
+        accs.append(acc * (col_scale[:, start_n : start_n + mxu] * ls_ref[...]))
+    out_ref[...] = jnp.concatenate(accs, axis=1)
+
+
+def test_lhs_scale_math_interpret():
+    m, k, n = 64, 512, 512
+    k1, k2 = jax.random.split(jax.random.key(7))
+    x = jax.random.normal(k1, (m, k), jnp.float32).astype(jnp.bfloat16)
+    q8, rs = G.quantize_rows_fp8(x)
+    wq, scale = _fp4_weights(k2, k, n)
+    out = pl.pallas_call(
+        lambda *r: _lhs_scale_kernel(*r, qbs=128, mxu=256),
+        out_shape=jax.ShapeDtypeStruct((m, n), jnp.float32),
+        interpret=True,
+    )(q8, rs, wq, scale)
+    # Requantizing bf16(q8 * rs) per row gives back q8 (up to the scale's
+    # rounding): the bf16-lhs bucket and the e4m3-lhs bucket agree closely.
+    xb = (q8.astype(jnp.float32) * rs).astype(jnp.bfloat16)
+    rhs8, cs = G.requantize_fp8_colscale(wq, scale, 128, jnp.bfloat16)
+    xq, xs = G.quantize_rows_fp8(xb)
+    ref = np.asarray(jnp.matmul(xq, rhs8, preferred_element_type=jnp.float32) * cs * xs)
+    np.testing.assert_array_equal(
+        np.asarray(xq.astype(jnp.float32)), np.asarray(q8.astype(jnp.float32))
+    )
+    np.testing.assert_allclose(np.asarray(out), ref, rtol=1e-2, atol=1e-6)
+
+
+def test_lowering_lhs_scale(monkeypatch):
+    pytest.importorskip("jaxlib.mlir")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    for name in (G._PREFILL_TILES_ENV, G._DECODE_W13_ENV, G._K1_BODY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    G._tile_env.cache_clear()
+    G._k1_body_env.cache_clear()
+    k, n, e, size_m = 1024, 1024, 4, 4096
+    args = (
+        jax.ShapeDtypeStruct((size_m, k), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((size_m, 1), jnp.float32),
+        jax.ShapeDtypeStruct((e, k, n), F4),
+        jax.ShapeDtypeStruct((e,), jnp.int32),
+        jax.ShapeDtypeStruct((e, k // 128, 1, n), jnp.float32),
+    )
+
+    def f(lhs, ls, w, gs, s):
+        return G.gmm_v2(
+            lhs,
+            w,
+            gs,
+            rhs_scale=s,
+            fuse_act="swigluoai",
+            maybe_quantize_lhs=False,
+            lhs_scale=ls,
+        )
+
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    monkeypatch.delenv(ENV, raising=False)
+    jax.clear_caches()
+    with use_abstract_mesh(mesh), pytest.raises(ValueError, match="lhs_scale"):
+        jax.jit(f).trace(*args)
+    monkeypatch.setenv(ENV, "1")
+    jax.clear_caches()
+    with use_abstract_mesh(mesh):
+        traced = jax.jit(f).trace(*args)
+        txt = traced.lower(lowering_platforms=("tpu",)).as_text()
+    assert traced.out_info.dtype == jnp.bfloat16
+    assert "lhs_row_scale" in txt

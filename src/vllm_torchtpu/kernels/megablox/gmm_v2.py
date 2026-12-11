@@ -479,6 +479,14 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    # lhs holds e4m3 codes with f32 per-row scales (gmm_v2's lhs_scale).
+    lhs_row_scale: bool = False
+
+    @property
+    def work_dtype(self) -> jnp.dtype:
+        """The dtype the kernel dequantizes rhs tiles in: lhs's, bf16 for
+        e4m3 rows with row scales."""
+        return jnp.bfloat16.dtype if self.lhs_row_scale else self.lhs_cfgs.dtype
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -532,6 +540,10 @@ class IndexMaps:
         row_size = row_end - row_start
 
         return (pl.ds(row_start, row_size), 0, k_id)
+
+    def lhs_scale_index_map(self, n_id: jax.Array, gm_id: jax.Array, k_id: jax.Array):
+        rows, _, _ = self.lhs_index_map(n_id, gm_id, k_id)
+        return (rows, 0, 0)
 
     def rhs_weight_index_map(self, n_id: jax.Array, gm_id: jax.Array, k_id: jax.Array):
         group_id = self.metadata_ref.gm_id_to_group_id[gm_id]
@@ -589,6 +601,14 @@ def generate_block_specs(
         (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_k),
         index_map.lhs_index_map,
     )
+    if cfgs.lhs_row_scale:
+        lhs_block_spec = (
+            lhs_block_spec,
+            pl.BlockSpec(
+                (bounded_slice_gm, cfgs.dims.size_lhs_sublane, 1),
+                index_map.lhs_scale_index_map,
+            ),
+        )
 
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
@@ -666,6 +686,10 @@ def inner_kernel(
             requant ratios in it (requantize_fp8_colscale).
         cfgs: GmmConfigs.
     """
+
+    tiled_lhs_scale_ref = None
+    if cfgs.lhs_row_scale:
+        tiled_lhs_ref, tiled_lhs_scale_ref = tiled_lhs_ref
 
     if scale_buf_ref is not None and cfgs.rhs_cfgs.packed_scale:
         scale = tiled_rhs_ref.get_scale()
@@ -936,15 +960,19 @@ def inner_kernel(
                 tiled_rhs,
                 tiled_rhs_ref.get_scale(),
                 rhs_qbs,
-                cfgs.lhs_cfgs.dtype,
+                cfgs.work_dtype,
                 ratio_buf=scale_buf_ref,
             )
-            valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
-            if is_last_k_step and valid_k != 0:
-                # Columns past size_k are stale VMEM; keep them out of the amax.
-                col = lax.broadcasted_iota(jnp.int32, tiled_lhs.shape, 1)
-                tiled_lhs = jnp.where(col < valid_k, tiled_lhs, 0)
-            tiled_lhs, row_scale = quantize_rows_fp8(tiled_lhs)
+            if tiled_lhs_scale_ref is not None:
+                # e4m3 rows already: their scales stand for the row quant.
+                row_scale = tiled_lhs_scale_ref.reshape(-1, 1)[:bucket_m]
+            else:
+                valid_k = cfgs.dims.size_k % cfgs.tiles.tile_k
+                if is_last_k_step and valid_k != 0:
+                    # Columns past size_k are stale VMEM; keep them out of the amax.
+                    col = lax.broadcasted_iota(jnp.int32, tiled_lhs.shape, 1)
+                    tiled_lhs = jnp.where(col < valid_k, tiled_lhs, 0)
+                tiled_lhs, row_scale = quantize_rows_fp8(tiled_lhs)
             rhs_qbs = cfgs.tiles.tile_k
         elif fp8_rhs is not None:
             # Skinny m: the MXU weight push binds, and fp8 halves it.
@@ -1502,7 +1530,7 @@ def kernel_main(
     lhs_group_sizes_ref: jax.Array,  # int32[size_lhs_group]
     group_offset_ref: jax.Array,  # int32[1]
     # In
-    lhs_ref: jax.Array,  # [size_m, size_k]
+    lhs_ref: jax.Array,  # [size_m, size_k]; lhs_row_scale: (lhs, f32[size_m, 1])
     rhs_ref: WeightsRef,  # [size_group, size_k, size_n]
     # Out
     out_ref: jax.Array,  # [size_m, size_n]
@@ -1576,7 +1604,7 @@ def kernel_main(
 
 
 def run_gmm_pipeline(
-    lhs_ref: jax.Array,  # [size_m, size_k]
+    lhs_ref: jax.Array,  # [size_m, size_k]; lhs_row_scale: (lhs, f32[size_m, 1])
     rhs_ref: WeightsRef,  # [size_group, size_k, size_n]
     out_ref: jax.Array,  # [size_m, size_n]
     partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
@@ -1632,7 +1660,14 @@ def run_gmm_pipeline(
 
     # Bounded slice requires second last dim to be aligned to the sublane size.
     # rhs_ref uses static tiling thus reshape is not needed.
-    lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
+    if cfgs.lhs_row_scale:
+        lhs_ref, lhs_scale_ref = lhs_ref
+        lhs_in = (
+            lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1]),
+            lhs_scale_ref.reshape(-1, cfgs.dims.size_lhs_sublane, 1),
+        )
+    else:
+        lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
     out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, out_ref.shape[-1])
     scratches = [partial_out_ref, acc_ref, metadata_ref]
     grid = (num_n, num_gm, num_k)
@@ -1678,7 +1713,7 @@ def run_gmm_pipeline(
         )(lhs_in, rhs_ref, out_in, scratches=scratches)
         return
 
-    assert cfgs.fuse_act is None
+    assert cfgs.fuse_act is None and not cfgs.lhs_row_scale
     rhs_spec = dataclasses.replace(
         rhs_spec,
         weight=dataclasses.replace(
@@ -1833,9 +1868,15 @@ def gmm_vmem_estimate(
 
     # 4. Output tile (double-buffered)
     out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
+    lhs_scale_vmem = 0
+    if lhs_cfgs.dtype == jnp.float8_e4m3fn:
+        # e4m3 rows with row scales (gmm_v2's lhs_scale): bf16 out, and the
+        # double-buffered f32 [tm, 1] scale blocks, lane-padded.
+        out_dtype_bytes = 2
+        lhs_scale_vmem = 2 * tm * pltpu.get_tpu_info().num_lanes * 4
     out_vmem = 2 * tm * tn * out_dtype_bytes
 
-    return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
+    return lhs_vmem + rhs_vmem + acc_vmem + out_vmem + lhs_scale_vmem
 
 
 # Opt-in tile overrides for fp4-rhs (NVFP4 W4A16) calls on one k tile, read
@@ -2237,6 +2278,7 @@ def make_gmm_configs(
     zero_initialize: bool,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    lhs_row_scale: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -2300,7 +2342,7 @@ def make_gmm_configs(
     )
 
     if out_dtype is None:
-        out_dtype = lhs.dtype
+        out_dtype = jnp.bfloat16 if lhs_row_scale else lhs.dtype
 
     if acc_dtype is None:
         if lhs_cfgs.quant_dtype is None:
@@ -2325,11 +2367,14 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        lhs_row_scale=lhs_row_scale,
     )
 
 
 def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     cfgs_dict = dataclasses.asdict(cfgs)
+    if not cfgs.lhs_row_scale:
+        del cfgs_dict["lhs_row_scale"]  # calls without lhs scales keep their key
     ret = {}
     for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
         key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -2399,6 +2444,7 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    lhs_scale: jax.Array | None = None,  # f32[size_m, 1]
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -2424,12 +2470,22 @@ def gmm_v2(
         fuse_act: Activation function to fuse with GMM, None if no fusion.
         rhs_quant_dtype: Quantized dtype encoded by a pre-packed RHS carrier.
             Packed along k-axis
+        lhs_scale: Optional f32 [size_m, 1] row scales of an e4m3 lhs: row i
+            stands for ``lhs[i] * lhs_scale[i]``, which the fp8 x fp8 buckets
+            (TPU_GMM_FP8_W8A8) contract as is in place of their per-row lhs
+            quantization. Every bucket of the call must run fp8 x fp8. The
+            output defaults to bf16.
 
     Returns:
         Output of shape [size_m, size_n].
     """
 
     del precision
+    lhs_row_scale = lhs_scale is not None
+    if lhs_row_scale:
+        assert lhs.dtype == jnp.float8_e4m3fn, lhs.dtype
+        assert lhs_scale.shape == (lhs.shape[0], 1), lhs_scale.shape
+        lhs_scale = lhs_scale.astype(jnp.float32)
 
     # The kernel reshapes lhs by its sublane block, so pad the rows up to it.
     # The extra rows sit past every group, so they add no work, and they are
@@ -2439,6 +2495,8 @@ def gmm_v2(
     padded_size_m = align_to(size_m, size_lhs_sublane)
     if padded_size_m != size_m:
         lhs = jnp.pad(lhs, ((0, padded_size_m - size_m), (0, 0)))
+        if lhs_row_scale:
+            lhs_scale = jnp.pad(lhs_scale, ((0, padded_size_m - size_m), (0, 0)))
 
     if group_offset is None:
         group_offset = jnp.array([0], dtype=jnp.int32)
@@ -2464,12 +2522,18 @@ def gmm_v2(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
+        lhs_row_scale=lhs_row_scale,
     )
     cfgs = make_cfgs(rhs_scale=rhs_scale)
     if cfgs.rhs_cfgs.packed_scale and not _tiles_widen_packed_scale(cfgs):
         rhs_scale = _f32_scale(rhs_scale, rhs)
         cfgs = make_cfgs(rhs_scale=rhs_scale)
     dims = cfgs.dims
+    if lhs_row_scale and _w8a8_buckets(cfgs) != cfgs.tiles.bucket_sizes:
+        raise ValueError(
+            f"lhs_scale needs every bucket fp8 x fp8 (TPU_GMM_FP8_W8A8): buckets "
+            f"{cfgs.tiles.bucket_sizes}, fp8 x fp8 {_w8a8_buckets(cfgs)}"
+        )
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = None
@@ -2520,7 +2584,9 @@ def gmm_v2(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[
-                pl.BlockSpec(memory_space=pltpu.HBM),
+                (pl.BlockSpec(memory_space=pltpu.HBM),) * 2
+                if lhs_row_scale
+                else pl.BlockSpec(memory_space=pltpu.HBM),
                 WeightsRef(
                     weight=pl.BlockSpec(memory_space=pltpu.HBM),
                     scale=rhs_scale_spec,
@@ -2537,7 +2603,52 @@ def gmm_v2(
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(
+        group_sizes,
+        group_offset,
+        (lhs, lhs_scale) if lhs_row_scale else lhs,
+        rhs_weights,
+    )[:size_m, : cfgs.out_size_n]
+
+
+def lhs_scale_supported(
+    size_m: int,
+    rhs: jax.Array,
+    rhs_scale: jax.Array | None,
+    num_lhs_groups: int,
+    *,
+    fuse_act: str | None = None,
+) -> bool:
+    """Whether `gmm_v2` takes an e4m3 lhs of ``size_m`` rows with its
+    ``lhs_scale`` against this rhs (as `gmm_v2_mlp` passes it, lhs not
+    quantized): every bucket of that call runs fp8 x fp8."""
+    if not envs.TPU_GMM_FP8_W8A8:
+        return False
+    fp8 = jnp.float8_e4m3fn
+    size_k = rhs.shape[1] * get_packing_factor(rhs.dtype, None)
+    lhs = jax.ShapeDtypeStruct(
+        (align_to(size_m, _get_lhs_sublane_size(fp8, size_m)), size_k), fp8
+    )
+    make_cfgs = functools.partial(
+        make_gmm_configs,
+        lhs,
+        rhs,
+        rhs_bias=None,
+        group_sizes=jax.ShapeDtypeStruct((num_lhs_groups,), jnp.int32),
+        group_offset=jax.ShapeDtypeStruct((1,), jnp.int32),
+        tile_info=calculate_tiling,
+        vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9),
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=False,
+        zero_initialize=False,
+        fuse_act=fuse_act,
+        lhs_row_scale=True,
+    )
+    cfgs = make_cfgs(rhs_scale=rhs_scale)
+    if cfgs.rhs_cfgs.packed_scale and not _tiles_widen_packed_scale(cfgs):
+        cfgs = make_cfgs(rhs_scale=jax.eval_shape(_f32_scale, rhs_scale, rhs))
+    return _w8a8_buckets(cfgs) == cfgs.tiles.bucket_sizes
 
 
 # kernel_mlp hands down's pipeline a prefetched block (newer Pallas TPU API).
@@ -2657,6 +2768,7 @@ def gmm_v2_mlp(
     preferred_element_type: jnp.dtype | None = None,
     maybe_quantize_lhs: bool = True,
     max_group_size: int | None = None,
+    lhs_scale: jax.Array | None = None,
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, rhs1, fuse_act), rhs2) for an MoE expert MLP.
 
@@ -2665,7 +2777,8 @@ def gmm_v2_mlp(
     calls, each exposes its first block's DMA. Otherwise it is two gmm_v2 calls.
     With TPU_GMM_V2_DECODE_STREAM, decode-sized fp4 calls run
     gmm_decode_stream instead. max_group_size bounds the rows of one group
-    (the token count of a top-k routing); None means size_m.
+    (the token count of a top-k routing); None means size_m. lhs_scale: the
+    first gmm's (gmm_v2's), which then always runs as its own call.
     """
 
     def two_calls():
@@ -2678,6 +2791,7 @@ def gmm_v2_mlp(
             zero_initialize=False,
             fuse_act=fuse_act,
             maybe_quantize_lhs=maybe_quantize_lhs,
+            lhs_scale=lhs_scale,
         )
         return gmm_v2(
             h[:, : rhs2.shape[1]],
@@ -2698,6 +2812,10 @@ def gmm_v2_mlp(
         group_offset = jnp.array([0], dtype=jnp.int32)
     elif jnp.isscalar(group_offset):
         group_offset = group_offset[None]
+    if lhs_scale is not None:
+        if padded_size_m != size_m:
+            lhs_scale = jnp.pad(lhs_scale, ((0, padded_size_m - size_m), (0, 0)))
+        return two_calls()[:size_m]
     stream = _decode_stream_spec()
     if stream is not None:
         from vllm_torchtpu.kernels.megablox import gmm_decode_stream
