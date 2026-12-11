@@ -18,7 +18,7 @@ import math
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -1700,6 +1700,12 @@ def gmm_vmem_estimate(
 #     larger ones dequantize before the matmul. "256:128,256" (or
 #     "256:128/256") keeps every bucket on the default numerics. An optional
 #     "@<max size_m>" suffix limits it to calls of at most that many rows.
+#     Two optional fields after the buckets, ":<tile_n>[:<rhs buffers>]",
+#     replace tile_n (a divisor of the per-rhs n, a multiple of 128) and the
+#     rhs pipeline depth. Several specs joined by "+" cover size_m ranges:
+#     the first spec whose "@" bound admits the call applies (no bound = any
+#     size), e.g. "256:128/256@12288+320:192/256/320@65536" (16K-token
+#     chunks of top-4 routes are m=65536). One spec parses as before.
 #   TPU_GMM_V2_DECODE_W13="<tile_n>:<gate_up buffers>[:<down buffers>]":
 #     decode-sized buffers. Up to FP8_SMALL_DECODE_MAX_M rows the gate_up
 #     (fused activation) call takes tile_n and its rhs pipeline depth and the
@@ -1710,22 +1716,60 @@ _PREFILL_TILES_ENV = "TPU_GMM_V2_PREFILL_TILES"
 _DECODE_W13_ENV = "TPU_GMM_V2_DECODE_W13"
 
 
+class _PrefillTiles(NamedTuple):
+    tile_m: int
+    buckets: tuple[int, ...]
+    max_m: int | None
+    tile_n: int | None = None
+    rhs_buffer_count: int | None = None
+
+
+def _parse_prefill_spec(raw: str, spec_raw: str) -> _PrefillTiles:
+    spec, _, max_m = spec_raw.strip().partition("@")
+    fields = spec.split(":")
+    if len(fields) < 2 or len(fields) > 4:
+        raise ValueError(
+            f"{_PREFILL_TILES_ENV}={raw!r}: want <tile_m>:<buckets>[:<tile_n>"
+            f"[:<rhs buffers>]][@<max size_m>] per spec, got {spec_raw!r}"
+        )
+    tm = int(fields[0])
+    # "," or "/" between buckets ("/" fits comma-separated env lists).
+    buckets = tuple(
+        sorted({int(b) for b in fields[1].replace("/", ",").split(",") if b.strip()})
+    )
+    if not buckets or buckets[-1] != tm:
+        raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: buckets must end at tile_m")
+    tile_n = int(fields[2]) if len(fields) > 2 and fields[2] else None
+    buffers = int(fields[3]) if len(fields) > 3 and fields[3] else None
+    if tile_n is not None and (tile_n <= 0 or tile_n % 128):
+        raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: tile_n {tile_n} not a multiple of 128")
+    if buffers is not None and buffers < 2:
+        raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: rhs buffers {buffers} < 2")
+    return _PrefillTiles(tm, buckets, int(max_m) if max_m else None, tile_n, buffers)
+
+
+def _parse_prefill_tiles(raw: str) -> tuple[_PrefillTiles, ...]:
+    return tuple(_parse_prefill_spec(raw, s) for s in raw.split("+") if s.strip())
+
+
+def _prefill_spec_for(
+    specs: tuple[_PrefillTiles, ...], size_m: int
+) -> _PrefillTiles | None:
+    """The first spec whose bound admits `size_m` rows."""
+    for spec in specs:
+        if spec.max_m is None or size_m <= spec.max_m:
+            return spec
+    return None
+
+
 @functools.cache
 def _tile_env() -> (
-    tuple[tuple[int, tuple[int, ...], int | None] | None, tuple[int, int, int] | None]
+    tuple[tuple[_PrefillTiles, ...] | None, tuple[int, int, int] | None]
 ):
     prefill = decode_w13 = None
     raw = os.environ.get(_PREFILL_TILES_ENV, "").strip()
     if raw:
-        spec, _, max_m = raw.partition("@")
-        tm, _, bks = spec.partition(":")
-        # "," or "/" between buckets ("/" fits comma-separated env lists).
-        buckets = tuple(
-            sorted({int(b) for b in bks.replace("/", ",").split(",") if b.strip()})
-        )
-        if not buckets or buckets[-1] != int(tm):
-            raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: buckets must end at tile_m")
-        prefill = (int(tm), buckets, int(max_m) if max_m else None)
+        prefill = _parse_prefill_tiles(raw) or None
     raw = os.environ.get(_DECODE_W13_ENV, "").strip()
     if raw:
         parts = [int(x) for x in raw.split(":")]
@@ -1770,14 +1814,24 @@ def _apply_tile_env(
         return tiles
     new, name = None, None
     if prefill is not None and dims.size_m > FP8_DECODE_MAX_M:
-        tile_m, buckets, max_m = prefill
+        spec = _prefill_spec_for(prefill, dims.size_m)
         sublane = _get_lhs_sublane_size(lhs_cfgs.dtype, dims.size_m)
-        if all(b % sublane == 0 for b in buckets) and (
-            max_m is None or dims.size_m <= max_m
+        size_n_per_rhs = dims.size_n // (2 if fuse_act is not None else 1)
+        if (
+            spec is not None
+            and all(b % sublane == 0 for b in spec.buckets)
+            and (spec.tile_n is None or size_n_per_rhs % spec.tile_n == 0)
         ):
             new = dataclasses.replace(
-                tiles, tile_m=tile_m, bucket_base=buckets[0], buckets=buckets
+                tiles,
+                tile_m=spec.tile_m,
+                bucket_base=spec.buckets[0],
+                buckets=spec.buckets,
             )
+            if spec.tile_n is not None:
+                new = dataclasses.replace(new, tile_n=spec.tile_n)
+            if spec.rhs_buffer_count is not None:
+                new = dataclasses.replace(new, rhs_buffer_count=spec.rhs_buffer_count)
             name = _PREFILL_TILES_ENV
     elif decode_w13 is not None and dims.size_m <= FP8_DECODE_MAX_M:
         tile_n, buffers_gate_up, buffers_down = decode_w13
