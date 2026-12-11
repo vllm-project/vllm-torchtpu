@@ -549,6 +549,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_ENGINE_PHASES",
     # Ring pipeline per-forward timeline log (distributed/pp_timeline.py).
     "VLLM_TPU_PP_TIMELINE",
+    # Which workers start a profiler trace (worker/tpu_worker.py profile()).
+    "VLLM_TPU_PROFILE_ONLY_RANKS",
     # Startup-only host memory release and compile-cache file drop after
     # warm-up (q38 exostier, worker/host_release.py): every program is
     # compiled before either runs.

@@ -487,6 +487,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_HOST_PREFETCH_CHECK: int = 0
     VLLM_TPU_ENGINE_PHASES: int = 0
     VLLM_TPU_PP_TIMELINE: str = ""
+    VLLM_TPU_PROFILE_ONLY_RANKS: str = ""
     VLLM_TPU_FUSED_ASYNC_DRAFT_SEED: bool = True
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
     VLLM_TPU_PAM_INCR: bool = False
@@ -3463,6 +3464,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # post, dispatch, device free / end, send credit / landing, last-stage
     # reply). Empty: off. Host-only, log only.
     "VLLM_TPU_PP_TIMELINE": env_str("VLLM_TPU_PP_TIMELINE", ""),
+    # Comma-separated profile ranks (worker/tpu_worker.py profile()): only these
+    # workers start a trace on /start_profile. Two workers on one chip cannot
+    # both hold its device tracer, and the one that does gets op names only for
+    # its own core, so tracing an odd rank's core with names needs its even
+    # neighbour left out. Empty: every worker traces. Host-only, diagnostic.
+    "VLLM_TPU_PROFILE_ONLY_RANKS": env_str("VLLM_TPU_PROFILE_ONLY_RANKS", ""),
     # Log one WARNING per torch.compile compile after warmup (runner/compile_watch.py).
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES": env_bool(
         "VLLM_TPU_LOG_POST_WARMUP_COMPILES", default=False
