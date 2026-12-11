@@ -474,6 +474,8 @@ if TYPE_CHECKING:
     TPU_SAMPLER_VP_RADIX_BITS: int = 3
     TPU_SAMPLER_VP_UNIFORM_SLICE: bool = False
     TPU_FUSED_PROJECT_UV: bool = True
+    TPU_FUSED_PROJECT_UV_VMEM: bool = True
+    TPU_DCP_ONLINE_LSE_COMBINE_UV: bool = True
     TPU_FUSED_VSPACE_WEIGHTED_HM: bool = True
     TPU_FUSED_VSPACE_FAST: int = 0
 
@@ -3582,6 +3584,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # project_uv_heads when TPU_DCP_MLA_UV_BEFORE_MERGE projects partials
     # ahead of the DCP merge. Default on.
     "TPU_FUSED_PROJECT_UV": env_bool("TPU_FUSED_PROJECT_UV", default=True),
+    # With TPU_FUSED_PROJECT_UV: decode buckets (<= 128 tokens) project with
+    # fused_project_uv_vmem, the partial and the output whole in VMEM.
+    "TPU_FUSED_PROJECT_UV_VMEM": env_bool("TPU_FUSED_PROJECT_UV_VMEM", default=True),
+    # With TPU_DCP_MLA_UV_BEFORE_MERGE on online-combine buckets: the combine
+    # takes the latent partial and W_UV and projects each head block under its
+    # exchange (`online_uv_combine_applies`) instead of a projection kernel
+    # ahead of it. Same values.
+    "TPU_DCP_ONLINE_LSE_COMBINE_UV": env_bool(
+        "TPU_DCP_ONLINE_LSE_COMBINE_UV", default=True
+    ),
     # Use the heads-major Pallas fused_vspace_weighted_hm kernel inside
     # dcp_vspace.vspace_weighted_heads_major_jax when TPU_DCP_MERGE_VSPACE_FUSED
     # builds chunked merge operands in V space. Default on.
