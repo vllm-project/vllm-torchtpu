@@ -19,7 +19,9 @@
 # keeps kernels/gdn/v3. models/qwen3_5/README.md ("GDN kernel copy") says when
 # it is copied again, when its changes go back to kernels/gdn/v3 and when it is
 # deleted.
-# Changes from the source: none.
+# Changes from the source: none. Its KDA lines (such as the comment on
+# compute_kda.chunked_kda_per_seq) describe kernels/gdn/v3's KDA path: this
+# copy has no compute_kda.py and refuses KDA (wrapper.py).
 
 """Dynamic tiling heuristics and VMEM memory estimation for Fused Conv1D-GDN."""
 

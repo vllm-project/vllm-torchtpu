@@ -116,7 +116,11 @@ def _tiles(md):
 
 
 # Every PER_SEQ tile size main's wrapper can run: the dynamic tiling candidates
-# and the static default, plus sizes off the power-of-two grid.
+# and the static default, plus sizes off the power-of-two grid. They parametrize
+# a test when the module is imported, and a subclass with another package
+# inherits the same list, so they come from main's package;
+# `test_the_tile_sizes_cover_the_kernel` checks that the class's own package
+# runs no other.
 _WRAPPER_MIXED_TILE_SIZE = (
     inspect.signature(V3.wrapper.fused_conv1d_gdn).parameters["mixed_tile_size"].default
 )
@@ -312,6 +316,14 @@ class TestPrefillCkptMetadata:
         # checkpoint.
         if row2_offset % tile_size == 0 and row4_offset % tile_size == 0:
             assert tiles == _tiles(plain)
+
+    def test_the_tile_sizes_cover_the_kernel(self):
+        """The tile sizes above include every one this class's package can
+        run: its dynamic tiling candidates and its wrapper's static default."""
+        wrapper = self.kernel.wrapper.fused_conv1d_gdn
+        default = inspect.signature(wrapper).parameters["mixed_tile_size"].default
+        tile_sizes = set(self.kernel.tiling.MIXED_TILE_SIZES) | {default}
+        assert tile_sizes <= set(_TILE_SIZES), sorted(tile_sizes - set(_TILE_SIZES))
 
     def test_without_checkpoints_the_metadata_is_unchanged(self):
         plain, _ = _per_seq_metadata(self.kernel, with_ckpt=False)
