@@ -1037,6 +1037,12 @@ class TPUModelRunner(GPUModelRunner):
         with _torch_tpu_wrapper():
             super().__init__(vllm_config, device)
         self._settle_dp()
+        # The batch-1 host trims, for every runner as it is built (the worker
+        # applies the process-wide tpu_runner settings after warm-up).
+        host_trims.configure(self.vllm_config)
+        # Steps since the KV connector's stats were last polled under the
+        # batch-1 rule (`get_finished_kv_transfers`).
+        self._conn_stats_step = 0
         self.pcp_manager = pcp_manager
         self.sequence_layout_planner = sequence_layout_planner
         _validate_libtpu_version()
@@ -1521,12 +1527,6 @@ class TPUModelRunner(GPUModelRunner):
         )
         logger.info("Runner stage timing: %s", "on" if stage_timing else "off")
         self._stage_timing = RunnerStageTiming(profiler_rank, enabled=stage_timing)
-        # The batch-1 host trims (the worker applies the process-wide
-        # tpu_runner settings after warm-up).
-        host_trims.configure(self.vllm_config)
-        # Steps since the KV connector's stats were last polled under the
-        # batch-1 rule (`get_finished_kv_transfers`).
-        self._conn_stats_step = 0
 
     @staticmethod
     def _stage_timing_enabled(

@@ -26,11 +26,13 @@ import types
 
 import pytest
 import torch
+from vllm.config import ParallelConfig
+from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from vllm_torchtpu.compilation import fast_dispatch as fd
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
 from vllm_torchtpu.runner import fast_forward_context as ffc
-from vllm_torchtpu.runner import host_trims, runner_options
+from vllm_torchtpu.runner import host_trims, runner_options, tpu_runner
 
 
 def _config(max_num_seqs, kv_role=None, runner=None):
@@ -373,29 +375,50 @@ def test_process_settings_parse_strictly(raw, match):
         runner_options.get(types.SimpleNamespace(additional_config={"tpu_runner": raw}))
 
 
-def test_the_runner_applies_the_rule_when_it_is_built():
-    # No CPU test can build a TPUModelRunner (its __init__ needs a TPU), so
-    # check the parsed __init__: host_trims.configure(self.vllm_config) must
-    # be an unconditional statement of its body (not in a branch, a nested
-    # function or a comment), so every runner applies the rule.
-    import ast
-    import inspect
-    import textwrap
+@pytest.mark.parametrize("max_num_seqs", [1, 4], ids=["rule", "off"])
+def test_the_runner_applies_the_rule_when_it_is_built(
+    monkeypatch, restore_trims, max_num_seqs
+):
+    """Building a TPUModelRunner applies the batch-1 rule for its config. The
+    real __init__ runs up to the libtpu check, which ends the run; vLLM's
+    GPUModelRunner.__init__ is a stand-in that sets the config attributes."""
 
-    from vllm_torchtpu.runner import tpu_runner as tr
+    class _Stop(Exception):
+        pass
 
-    init = ast.parse(textwrap.dedent(inspect.getsource(tr.TPUModelRunner.__init__)))
-    body = init.body[0].body
-    calls = [
-        stmt.value
-        for stmt in body
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
-    ]
-    assert any(
-        ast.unparse(call.func) == "host_trims.configure"
-        and [ast.unparse(a) for a in call.args] == ["self.vllm_config"]
-        for call in calls
-    )
+    def vllm_init(self, vllm_config, device):
+        self.vllm_config = vllm_config
+        self.parallel_config = vllm_config.parallel_config
+
+    def validate_libtpu_version():
+        raise _Stop
+
+    rule_on = max_num_seqs == 1
+    # The opposite state first, so that only building the runner can set it.
+    host_trims.configure(_config(4 if rule_on else 1))
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    monkeypatch.setattr(GPUModelRunner, "__init__", vllm_init)
+    monkeypatch.setattr(tpu_runner.TPUModelRunner, "_settle_dp", lambda self: None)
+    monkeypatch.setattr(tpu_runner, "_validate_libtpu_version", validate_libtpu_version)
+    monkeypatch.setattr(tpu_runner, "_torch_tpu_wrapper", contextlib.nullcontext)
+    config = _config(max_num_seqs)
+    config.parallel_config = ParallelConfig()
+    config.scheduler_config.async_scheduling = False
+    config.speculative_config = None
+    config.compilation_config = types.SimpleNamespace()
+    runner = tpu_runner.TPUModelRunner.__new__(tpu_runner.TPUModelRunner)
+    with pytest.raises(_Stop):
+        tpu_runner.TPUModelRunner.__init__(
+            runner,
+            config,
+            torch.device("cpu"),
+            profiler_rank=0,
+            profiler_world_size=1,
+        )
+    stats_every = host_trims.CONN_STATS_EVERY
+    assert ffc.enabled() is rule_on
+    assert stats_every == (host_trims.CONN_STATS_EVERY_ON if rule_on else 1)
+    assert runner._conn_stats_step == 0
 
 
 # --- The MTP drafter's calls under the rule -----------------------------------
