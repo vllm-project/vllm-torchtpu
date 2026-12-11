@@ -140,7 +140,11 @@ def _arm_body(cfg, mesh, case):
 
 
 @pytest.mark.parametrize("t,arm,ref", [(160, "mkb_c32ns_mixed", "served_c32_nosplit_mixed"),
-                                       (32, "mkb_c32ns_op", "served_c32_nosplit")])
+                                       (32, "mkb_c32ns_op", "served_c32_nosplit"),
+                                       (32, "c32ns_nocond", "served_c32_nosplit"),
+                                       (32, "c32ns_unpad", "served_c32_nosplit"),
+                                       (32, "c32ns_hoisted", "served_c32_nosplit"),
+                                       (32, "c32ns_fb_zeros", "served_c32_nosplit")])
 def test_c32ns_bench_arm_bitwise(t, arm, ref):
     """The mb pair's arms: same operands as their served reference (so mb --pairs compares them), and the c32ns
     arm's xa / caches equal the served non-split composition (computed per DCP pair, NS._nosplit) bitwise."""
@@ -151,11 +155,15 @@ def test_c32ns_bench_arm_bitwise(t, arm, ref):
     cfg = C.served(layers=1, interpret=True, ctx=ctx)
     mesh = Mesh(_np.array(jax.devices()[:N]), ("x",))
     case, rcase = getattr(M, arm)(t, cfg), getattr(M, ref)(t, cfg)
-    assert [(o.name, o.shape, o.dtype) for o in case.operands] == [(o.name, o.shape, o.dtype) for o in rcase.operands]
+    # the same operands (c32ns_hoisted: + the precomputed plan "p_*" after them)
+    k = len(rcase.operands)
+    assert [(o.name, o.shape, o.dtype) for o in case.operands[:k]] == [(o.name, o.shape, o.dtype)
+                                                                        for o in rcase.operands]
+    assert all(o.name.startswith("p_") for o in case.operands[k:])
     pool = harness.Pool(mesh, seed=0)
     ops = {n: _np.asarray(a) for n, a in zip(case.names(), pool.args(case))}
     rops = {n: _np.asarray(a) for n, a in zip(rcase.names(), harness.Pool(mesh, seed=0).args(rcase))}
-    assert all(_np.array_equal(ops[n], rops[n]) for n in ops)
+    assert all(_np.array_equal(ops[n], rops[n]) for n in rops)
     if arm.endswith("mixed"):
         assert (_np.diff(ops["cu_q_lens"]) > 128).any()  # the large class: the op's fallback branch
     want = NS._nosplit(cfg, mesh, rcase, ops)

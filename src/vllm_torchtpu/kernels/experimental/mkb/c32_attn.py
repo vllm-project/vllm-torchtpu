@@ -511,10 +511,66 @@ def mkb_c32_nsx(t, cfg):
 C32NS_MAX_T = int(os.environ.get("C32NS_MAX_T", "224"))  # the served MK_BACKBONE_MAX_TOKENS (prologue padding)
 
 
-def mkb_attn_c32ns_op(ops, cfg):
+def _fallback_stub(kind):
+    """c32_ns.c32_ns_fallback_layer stand-ins for the isolation variants: "zeros" (xa = 0, caches untouched: the
+    cond with an empty other branch) or "mkb" (the MKB layer again: the cond with two equal branches)."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_ns
+    from vllm_torchtpu.kernels.experimental.mkb import layer_adapter as la_
+
+    def stub(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, *, row0, geom, decode_rows=8,
+             interpret=False, alias_caches=None, debug=False):
+        if kind == "zeros":
+            return (jnp.zeros((geom.t, geom.h), BF16), kv, idx, sc)
+        return c32_ns.c32_ns_layer(plan, meta[:3], qkv, cos_sin, qk_tab, kv, idx, sc, o_w,
+                                   o_s.reshape(1, -1).astype(F32), la_._s_table(interpret), me, row0=row0,
+                                   geom=geom, interpret=interpret, alias_caches=alias_caches)[:4]
+    return stub
+
+
+def _ns_plan_operands(t, cfg, mixed=False):
+    """(c) the padded c32ns prologue op's outputs (but cos_sin) precomputed per rank on the host CPU backend from the
+    case's step metadata, as case operands "p_<name>" ([n, *shape] per rank): the layer op body then sees the plan as
+    inputs, as served (the prologue runs once per step in its own op), and the mb chain cannot recompute it."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+    (sl, bt, cu, dist), pages = (mixed_step_meta if mixed else C.step_meta)(t, cfg, cfg.seed)
+    old = mb.MAX_TOKENS
+    mb.MAX_TOKENS = max(t, C32NS_MAX_T)
+    try:
+        pro = jax.jit(mb.ns_prologue_padded(mb._ns_prologue_fn(dcp=DCP, topk=TOPK, decode_rows=C.ROWS, q_heads=HQ)))
+        cpu = jax.devices("cpu")[0]
+        per = []
+        with jax.default_device(cpu):
+            had = jnp.asarray(np.asarray(msa_fp4.hadamard(D), np.float32), BF16)
+            caches = (jnp.zeros((pages, C.PAGE // 8, 4, 2 * D), jnp.uint8),
+                      jnp.zeros((pages, C.PAGE // 8 + 1, 4, D), jnp.uint8),
+                      jnp.zeros((pages, msa_fp4.SCALE_ROWS, C.PAGE), F32))
+            for r in range(cfg.n):
+                outs = pro(jnp.asarray(sl), jnp.asarray(bt), jnp.asarray(cu), jnp.asarray(dist),
+                           jnp.arange(t, dtype=I32), jnp.asarray([r % DCP], I32), jnp.zeros((t, 64), BF16), had,
+                           *caches)
+                per.append([np.asarray(x) for x in outs])
+    finally:
+        mb.MAX_TOKENS = old
+    ops = []
+    for i, nm in enumerate(mb.NS_PLAN_OUT):
+        if nm == "cos_sin":
+            continue
+        v = np.stack([per[r][i] for r in range(cfg.n)])
+        ops.append(C.Operand(f"p_{nm}", v.shape[1:], v.dtype, True, v))
+    return ops
+
+
+def mkb_attn_c32ns_op(ops, cfg, *, cond=True, pad=True, prologue_only=False, fallback=None, hoisted=False):
     """Per rank: the _operands dict -> served_c32_nosplit's outputs through the c32ns call site's two op bodies as
     served (mkb_backbone.ns_prologue_padded(_ns_prologue_fn) padded to C32NS_MAX_T, then ns_layer_core =
-    c32_ns.c32_ns_or_fallback: lax.cond(small_ok, c32_ns_layer, the served non-split composition))."""
+    c32_ns.c32_ns_or_fallback: lax.cond(small_ok, c32_ns_layer, the served non-split composition)).
+    Isolation knobs (bench variants): cond=False calls c32_ns_layer directly on the unpadded plan (the MKB branch,
+    no lax.cond); pad=False pads the prologue to this step's T (no padding); prologue_only runs the prologue alone
+    (its outputs kept live through xa = residual + 0 * f(outputs)): its per-call cost in the chain; fallback=
+    "zeros" / "mkb" replaces the cond's fallback branch (_fallback_stub) at trace time."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, c32_ns
+    from vllm_torchtpu.kernels.experimental.mkb import layer_adapter as la_
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
     sn = C._scale_name(cfg, 0)
     qkv = ops["qkv"]
@@ -522,24 +578,94 @@ def mkb_attn_c32ns_op(ops, cfg):
     me = lax.axis_index("x").astype(I32).reshape(1)  # the bench's rank (served: the armed all-reduce rank operand)
     c = mb.C32Cfg(axis="x", n=cfg.n, dcp=DCP, hq=HQ, d=D, topk=TOPK, decode_rows=C.ROWS, eps=1e-6, row0=_row0(cfg),
                   interpret=cfg.interpret)
-    old = mb.MAX_TOKENS
-    mb.MAX_TOKENS = max(t, C32NS_MAX_T)  # trace-time static (the served op's padded sizes)
+    old, old_fb = mb.MAX_TOKENS, c32_ns.c32_ns_fallback_layer
+    mb.MAX_TOKENS = max(t, C32NS_MAX_T) if pad else t  # trace-time static (the served op's padded sizes)
+    if fallback is not None:
+        c32_ns.c32_ns_fallback_layer = _fallback_stub(fallback)
     try:
-        pro = mb.ns_prologue_padded(mb._ns_prologue_fn(dcp=DCP, topk=TOPK, decode_rows=C.ROWS, q_heads=HQ))
+        raw = mb._ns_prologue_fn(dcp=DCP, topk=TOPK, decode_rows=C.ROWS, q_heads=HQ)
+        pro = mb.ns_prologue_padded(raw)
         meta = dict(seq_lens=ops["seq_lens"], block_tables=ops["block_tables"], query_start_loc=ops["cu_q_lens"],
                     request_distribution=ops["distribution"], positions=jnp.arange(t, dtype=I32),
                     dcp_rank=C._dcp_rank(), cos_sin_cache=ops["cos_sin"], hadamard=ops["hadamard"],
                     kv0=ops["kv_00"], idx0=ops["idx_00"], sc0=ops[sn])
-        p = dict(zip(mb.NS_PLAN_OUT, pro(*[meta[nm] for nm in mb.NS_META_IN])))
-        la = dict(p, qkv=qkv, sl=ops["seq_lens"], bt=ops["block_tables"], cu=ops["cu_q_lens"],
-                  dist=ops["distribution"], tp_rank=me.reshape(1, 1), qk_tab=ops["qkt_00"], kv=ops["kv_00"],
-                  idx=ops["idx_00"], sc=ops[sn], o_w=ops["wo_00"], o_s=ops["so_00"])
-        xa, kv, idx, sc = mb.ns_layer_core(c)(*[la[nm] for nm in mb.NS_LAYER_ARGS])
+        if hoisted:  # the plan as operands (cos_sin: the case's rows, the prologue's take at positions 0..T-1)
+            p = {nm: ops[f"p_{nm}"] for nm in mb.NS_PLAN_OUT if nm != "cos_sin"}
+            p["cos_sin"] = ops["cos_sin"]
+            outs = list(p.values())
+        else:
+            outs = pro(*[meta[nm] for nm in mb.NS_META_IN])
+            p = dict(zip(mb.NS_PLAN_OUT, outs))
+        kv, idx, sc = ops["kv_00"], ops["idx_00"], ops[sn]
+        if prologue_only:
+            live = sum(jnp.sum(x.astype(F32)) for x in outs)
+            xa = ops["residual"] + (live * 0).astype(BF16)
+        elif cond:
+            la = dict(p, qkv=qkv, sl=ops["seq_lens"], bt=ops["block_tables"], cu=ops["cu_q_lens"],
+                      dist=ops["distribution"], tp_rank=me.reshape(1, 1), qk_tab=ops["qkt_00"], kv=kv, idx=idx,
+                      sc=sc, o_w=ops["wo_00"], o_s=ops["so_00"])
+            xa, kv, idx, sc = mb.ns_layer_core(c)(*[la[nm] for nm in mb.NS_LAYER_ARGS])
+        else:  # ns_layer_core's unpadding, then the MKB branch alone
+            plan_fn = mb._ns_plan_fn(DCP, TOPK, C.ROWS, HQ)
+            sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)  # noqa: E731
+            cs_real, plan_real = jax.eval_shape(plan_fn, *[sds(meta[nm]) for nm in mb.NS_META_IN])
+            cut = lambda x, r: x[tuple(slice(0, d) for d in r.shape)]  # noqa: E731
+            leaves, tree = jax.tree_util.tree_flatten(plan_real)
+            vals = [cut(p[nm], r) for nm, r in zip(mb.NS_PLAN_OUT[1:-1], leaves[:-1])]
+            plan = jax.tree_util.tree_unflatten(tree, vals + [p["small_ok"].reshape(-1)[0] != 0])
+            cos_sin = cut(p["cos_sin"], cs_real)
+            geom = c32_layer.C32Geom(t=t, h=cfg.h, nq_heads=HQ, d=D, rotary=int(cos_sin.shape[1]),
+                                     nq=int(qkv.shape[1]), n=cfg.n, dcp=DCP, topk=TOPK)
+            xa, kv, idx, sc = c32_ns.c32_ns_layer(
+                plan, (ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"]), qkv, cos_sin, ops["qkt_00"], kv,
+                idx, sc, ops["wo_00"], ops["so_00"].reshape(1, -1).astype(F32), la_._s_table(cfg.interpret), me,
+                row0=_row0(cfg), geom=geom, interpret=cfg.interpret, alias_caches=cfg.interpret)
     finally:
-        mb.MAX_TOKENS = old
-    if not cfg.interpret:  # write-through: the caches leave tied to the call
+        mb.MAX_TOKENS, c32_ns.c32_ns_fallback_layer = old, old_fb
+    if not cfg.interpret and not prologue_only:  # write-through: the caches leave tied to the call
         xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))
     return {"xa": xa, "residual": ops["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
+
+
+def _c32ns_variant(name, **kw):
+    def factory(t, cfg):
+        _, pages = _operands(t, cfg)
+        case = _case(name, t, cfg, functools.partial(mkb_attn_c32ns_op, cfg=cfg, **kw), pages)
+        if kw.get("hoisted"):
+            case.operands = case.operands + _ns_plan_operands(t, cfg)
+        return case
+    factory.__name__ = name
+    factory.__doc__ = f"mkb_c32ns_op isolation variant {kw} (pure decode; pair with served_c32_nosplit)"
+    return factory
+
+
+# isolation variants of mkb_c32ns_op (same operands as served_c32_nosplit; all but the prologue-only one bitwise)
+c32ns_nocond = _c32ns_variant("c32ns_nocond", cond=False)                 # (a) padded prologue, MKB branch only
+c32ns_unpad = _c32ns_variant("c32ns_unpad", pad=False)                    # (b) cond, prologue at this T's sizes
+c32ns_nocond_unpad = _c32ns_variant("c32ns_nocond_unpad", cond=False, pad=False)  # ~ mkb_c32_nsx (control)
+c32ns_hoisted = _c32ns_variant("c32ns_hoisted", hoisted=True)       # (c) the plan as operands (served form)
+c32ns_hoisted_nocond = _c32ns_variant("c32ns_hoisted_nocond", hoisted=True, cond=False)
+c32ns_fb_zeros = _c32ns_variant("c32ns_fb_zeros", fallback="zeros")  # cond, empty fallback branch
+c32ns_fb_mkb = _c32ns_variant("c32ns_fb_mkb", fallback="mkb")        # cond, both branches the MKB layer
+c32ns_prologue = _c32ns_variant("c32ns_prologue", prologue_only=True)     # (c) the padded prologue alone
+c32ns_prologue_unpad = _c32ns_variant("c32ns_prologue_unpad", prologue_only=True, pad=False)
+
+
+def nsx_prologue_only(t, cfg):
+    """mkb_c32_nsx's prologue alone (c32_ns.ns_prologue per call, outputs kept live): subtract from nsx."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_ns
+    _, pages = _operands(t, cfg)
+    sn = C._scale_name(cfg, 0)
+
+    def fn(o):
+        plan = c32_ns.ns_prologue(o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"],
+                                  o["hadamard"], num_tokens=t, dcp_rank=C._dcp_rank(), kv_cache=o["kv_00"],
+                                  index_cache=o["idx_00"], scale_cache=o[sn], dcp=DCP, topk=TOPK,
+                                  decode_rows=C.ROWS, q_heads=HQ)
+        live = sum(jnp.sum(x.astype(F32)) for x in jax.tree_util.tree_leaves(plan))
+        return {"xa": o["residual"] + (live * 0).astype(BF16), "residual": o["residual"], "kv_00": o["kv_00"],
+                "idx_00": o["idx_00"], sn: o[sn]}
+    return _case("nsx_prologue_only", t, cfg, fn, pages)
 
 
 def mkb_c32ns_op(t, cfg):
