@@ -138,6 +138,60 @@ _DRAIN_TIMEOUT_S = envs.VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S
 # be reused, so re-reading them would ship garbage.
 _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 
+# Failed load jobs get one warning each up to _LOAD_FAIL_LOG_FIRST, then one in
+# every _LOAD_FAIL_LOG_EVERY (the count covers every store of the process).
+_LOAD_FAIL_LOG_FIRST = 20
+_LOAD_FAIL_LOG_EVERY = 100
+_load_fail_lock = threading.Lock()
+_load_fail_count = 0
+
+
+def log_failed_load(
+    job_id: int,
+    req_id: str | None,
+    shard: str,
+    *,
+    sub_blocks: int,
+    local: int = 0,
+    remote: int = 0,
+    storage: int = 0,
+    pinned: bool = True,
+    pins_released: int = 0,
+    room_short: bool = False,
+    poisoned: bool = False,
+) -> None:
+    """Warns that a load job failed, naming where its failed sub-blocks came from.
+
+    ``local``, ``remote`` and ``storage`` count the failed sub-blocks read from
+    the host pool, a peer's store and the storage tier; ``pinned`` is False
+    when prepare_load lost an entry before the launch (nothing was read).
+    """
+    global _load_fail_count
+    with _load_fail_lock:
+        _load_fail_count += 1
+        n = _load_fail_count
+    if n > _LOAD_FAIL_LOG_FIRST and n % _LOAD_FAIL_LOG_EVERY:
+        return
+    logger.warning(
+        "TPURaidenOffloadingConnector: load job %d (req %s) failed on %s: failed "
+        "sub-blocks local=%d remote=%d storage=%d of %d, pinned=%s "
+        "pins_released=%d room_short=%s poisoned=%s; failed load jobs %d%s",
+        job_id,
+        req_id,
+        shard,
+        local,
+        remote,
+        storage,
+        sub_blocks,
+        pinned,
+        pins_released,
+        room_short,
+        poisoned,
+        n,
+        "" if n <= _LOAD_FAIL_LOG_FIRST else f" (one in {_LOAD_FAIL_LOG_EVERY} logged)",
+    )
+
+
 # Controller port of the offload store (the first of the host-tier class
 # stores) when the extra config sets none: below Linux's default ephemeral
 # range (32768-60999), so no listener bound to port 0 in the pod (a PD
@@ -437,6 +491,8 @@ class Admission:
     # poll, and marks the sub-hashes this job holds no pin for — such a read
     # neither takes one nor spends one.
     remote_sub_hashes: set[bytes] = field(default_factory=set)
+    # Loads only: the part of remote_sub_hashes read from the storage tier.
+    storage_sub_hashes: set[bytes] = field(default_factory=set)
     # Sub-hashes whose pin a completed transfer already spent. Releasing one of
     # these again would drop a pin the job no longer holds.
     consumed_sub_hashes: set[bytes] = field(default_factory=set)
@@ -529,6 +585,9 @@ class RaidenOffloadingManager(OffloadingManager):
         self._device_row_stride = device_row_stride
         self._device_row_offset = device_row_offset
         self._key_namespace = key_namespace
+        # Names this store in load-failure warnings: the TIER-X2 shard's pool
+        # group, else the Raiden job (one per host-tier class).
+        self._log_name = kv_pool_group or raiden_job_name
         # Cross-instance sharing: publishing blocks to the global registry
         # requires a peer-reachable store_server_ip.
         self._enable_global = bool(global_registry_address)
@@ -1611,6 +1670,13 @@ class RaidenOffloadingManager(OffloadingManager):
         if not pinned:
             # prepare_load lost the pin race; nothing is held, so fail the
             # job without touching the store and let vLLM recompute.
+            log_failed_load(
+                job_id,
+                req_id,
+                self.__dict__.get("_log_name", "?"),
+                sub_blocks=len(keys) * self._device_block_size_factor,
+                pinned=False,
+            )
             self._finished.append(
                 FinishedJob(
                     job_id=job_id,
@@ -1648,6 +1714,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 local_hashes.append(sub_hash)
                 dst_device_ids_for_local.append(dev_id)
 
+        storage_hashes = {
+            sub_hash
+            for sub_hash, block in zip(remote_hashes, remote_slices)
+            if cast(Any, block).status == self._block_status.SHARED_STORAGE
+        }
         room_short = False
         if remote_hashes and self.__dict__.get("_x2", False):
             # Read room: the peer read stages through this host pool.
@@ -1687,6 +1758,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 req_id=req_id,
                 dst_device_block_ids=list(device_block_ids),
                 remote_sub_hashes=set(remote_hashes),
+                storage_sub_hashes=storage_hashes,
                 failed_sub_hashes=list(failed_hashes),
                 room_short=room_short,
             )
@@ -1726,6 +1798,7 @@ class RaidenOffloadingManager(OffloadingManager):
             req_id=req_id,
             dst_device_block_ids=list(device_block_ids),
             remote_sub_hashes=set(remote_hashes),
+            storage_sub_hashes=storage_hashes,
             room_short=room_short,
         )
         self._admissions[job_id] = admission
@@ -1807,6 +1880,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 self._x2_counts["remote_read_blocks_done"] += (
                     len(admission.remote_sub_hashes) - failed
                 )
+            if not success:
+                self._note_failed_load(admission, len(held))
             if success and self.__dict__.get("_excl", False):
                 # The bytes are in HBM now: the host copy only duplicates them.
                 # Peer and storage reads left no local entry to evict.
@@ -1830,6 +1905,43 @@ class RaidenOffloadingManager(OffloadingManager):
                     ),
                 )
             )
+
+    def _note_failed_load(self, admission: Admission, pins_released: int) -> None:
+        """Logs a failed load job, and remembers each key whose peer read failed
+        as a registry miss for x2_miss_ttl_s.
+
+        vLLM recomputes the job's request and asks this store again at once; a
+        peer block that just failed to read (evicted from the node meanwhile, or
+        no free host block to land in) would be offered again and fail again.
+        """
+        failed = set(admission.failed_sub_hashes)
+        remote_failed = failed & admission.remote_sub_hashes
+        storage_failed = remote_failed & admission.storage_sub_hashes
+        log_failed_load(
+            admission.job_id,
+            admission.req_id,
+            self.__dict__.get("_log_name", "?"),
+            sub_blocks=len(admission.sub_hashes),
+            local=len(failed - remote_failed),
+            remote=len(remote_failed - storage_failed),
+            storage=len(storage_failed),
+            pins_released=pins_released,
+            room_short=admission.room_short,
+            poisoned=admission.poisoned,
+        )
+        peer_failed = remote_failed - storage_failed
+        if not (
+            peer_failed and self.__dict__.get("_x2", False) and self._x2_miss_ttl_s > 0
+        ):
+            return
+        until = time.monotonic() + self._x2_miss_ttl_s
+        with self._eviction_lock:
+            if len(self._x2_missed) >= _X2_MISSED_CAP:
+                self._x2_missed.clear()
+            for sub_hash in peer_failed:
+                parsed = self._sub_hash_to_offload_key(sub_hash)
+                if parsed is not None:
+                    self._x2_missed[parsed[0]] = until
 
     def _poll_once(self) -> None:
         if not self._admissions:

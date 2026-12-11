@@ -751,6 +751,13 @@ class TieredOffloadingManager(OffloadingManager):
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
         if not pinned:
             # prepare_load gave back every pin it took: nothing to launch.
+            raiden_store.log_failed_load(
+                job_id,
+                req_id,
+                "host tier classes",
+                sub_blocks=sum(len(self._sub_hashes(key)) for key in keys),
+                pinned=False,
+            )
             self._finished.append(
                 FinishedJob(
                     job_id=job_id,
