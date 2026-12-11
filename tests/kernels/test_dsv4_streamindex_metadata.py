@@ -1006,5 +1006,57 @@ class SmemBudgetCheckTest(absltest.TestCase):
             self.assertEqual(self._meta().bq_idx.shape[0], 1024)
 
 
+@pytest.mark.parametrize("cp_size,cp_rank,bkv_sz", [(1, 0, 4096), (8, 3, 512)])
+def test_causal_blocks_keep_only_the_blocks_a_chunk_sees(cp_size, cp_rank, bkv_sz):
+    """`causal_blocks`: a (chunk, sequence) segment schedules the KV blocks up
+    to its last row's causal limit, and every block the rows below it need."""
+    q_lens, seq_lens = (300, 600, 124), (8300, 4500, 3021)
+    chunk_tokens, bq_sz, page_size, interleave_c = 64, 256, 256, 4
+    cu_q_lens = np.concatenate([[0], np.cumsum(q_lens)]).astype(np.int32)
+    starts = tuple(range(0, int(cu_q_lens[-1]), chunk_tokens))
+    kwargs = dict(
+        seq_lens=jnp.array(seq_lens, jnp.int32),
+        cu_q_lens=jnp.array(cu_q_lens),
+        start_seq_idx=0,
+        end_seq_idx=len(q_lens),
+        bq_sz=bq_sz,
+        bkv_sz=bkv_sz,
+        pages_per_seq=40,
+        page_size=page_size,
+        max_num_tokens=int(cu_q_lens[-1]),
+        chunk_token_start=starts,
+        chunk_tokens=chunk_tokens,
+        cp_rank=cp_rank,
+        cp_size=cp_size,
+        interleave_c=interleave_c,
+    )
+    full = metadata.compute_metadata(**kwargs)
+    cut = metadata.compute_metadata(**kwargs, causal_blocks=True)
+
+    def local(n):
+        return int(metadata.cp_local_length(n, cp_rank, cp_size, interleave_c))
+
+    expected = []
+    for start in starts:
+        steps = 0
+        for s, (t, n) in enumerate(zip(q_lens, seq_lens)):
+            lo = np.clip(start, cu_q_lens[s], cu_q_lens[s + 1])
+            hi = np.clip(start + chunk_tokens, cu_q_lens[s], cu_q_lens[s + 1])
+            if hi > lo:
+                visible = min(n, n - t + (hi - cu_q_lens[s]))
+                num_bkv = max(1, -(-local(visible) // bkv_sz))
+                steps += -(-(hi - lo) // bq_sz) * num_bkv
+        expected.append(steps)
+    cut_steps = np.array(cut.num_steps)
+    np.testing.assert_array_equal(cut_steps, expected)
+    assert cut_steps.sum() < np.array(full.num_steps).sum(), "nothing was cut"
+    # Within a segment the blocks are still 0..num_bkv-1, in order.
+    total = int(cut_steps.sum())
+    bkv, tile = np.array(cut.bkv_idx)[:total], np.array(cut.batch_tile_idx)[:total]
+    for i in range(1, total):
+        if tile[i] == tile[i - 1] and bkv[i] != 0:
+            assert bkv[i] == bkv[i - 1] + 1
+
+
 if __name__ == "__main__":
     absltest.main()
