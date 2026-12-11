@@ -49,7 +49,6 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.model_arch import is_dsv4_config
 from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
 )
@@ -1225,7 +1224,10 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if is_dsv4_config(vllm_config):
+        if (
+            vllm_config.model_config is not None
+            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
+        ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
@@ -1715,10 +1717,17 @@ class TpuPlatform(Platform):
         from vllm.config.vllm import set_current_vllm_config
 
         with set_current_vllm_config(vllm_config):
-            if (
-                is_dsv4_config(vllm_config)
-                and not cache_config.user_specified_block_size
-            ):
+            architectures = (
+                getattr(
+                    getattr(vllm_config.model_config, "hf_config", None),
+                    "architectures",
+                    None,
+                )
+                or []
+            )
+            is_ds_v4 = any("DeepseekV4ForCausalLM" in a for a in architectures)
+
+            if is_ds_v4 and not cache_config.user_specified_block_size:
                 # DSv4 pages hold compressed rows. Its backend's
                 # get_preferred_block_size is a hardcoded 256, which does not fit
                 # the packed latent record, so take the MLA page size directly.

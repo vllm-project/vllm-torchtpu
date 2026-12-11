@@ -13,8 +13,6 @@
 # limitations under the License.
 """Deviceless goldens for the Stage-3 physical-layout identity."""
 
-import hashlib
-
 import pytest
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import layout_fingerprint as rlf
@@ -624,12 +622,3 @@ def test_glm_stage_without_indexer_fingerprints_like_every_layer():
     assert stage_fp == full_fp
     assert set(full_payload["layouts"]) == {"mla.nope", "mla.rope"}
     assert fingerprint(full)[0] != full_fp
-
-
-def test_canonical_layout_fingerprint_payload_matches_hash():
-    payload = {"z": 1, "a": {"rope_in_graph": True, "schema": "v1"}}
-    encoded = rlf.canonical_layout_fingerprint_payload(payload)
-    expected_digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()
-    assert encoded == '{"a":{"rope_in_graph":true,"schema":"v1"},"z":1}'
-    assert rlf.canonical_layout_fingerprint(payload) == expected_digest
-    assert sol.canonical_fingerprint(payload) == expected_digest

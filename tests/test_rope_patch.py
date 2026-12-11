@@ -27,7 +27,6 @@ import vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op  # noqa: F401
 import vllm_torchtpu.layers.adapter.rotary_embedding as tpu_rope_mod
 from tests.dispatch_test_utils import RecordOps
 from vllm_torchtpu import rope_in_graph, rope_in_graph_flag, rope_patch
-from vllm_torchtpu.model_arch import is_dsv4_config
 
 _HEAD_SIZE = 64
 _NUM_HEADS = 4
@@ -1183,88 +1182,65 @@ def test_in_graph_enabled_rejects_non_bool(value: object) -> None:
         rope_in_graph_flag.in_graph_enabled(config)
 
 
-def test_is_dsv4_config() -> None:
-    assert not is_dsv4_config(None)
-    assert not is_dsv4_config(SimpleNamespace(model_config=None))
-    assert not is_dsv4_config(
-        SimpleNamespace(model_config=SimpleNamespace(hf_config=None))
-    )
-    for architectures, expected in (
-        (None, False),
-        ([], False),
-        (["Qwen3ForCausalLM"], False),
-        (["NotDeepseekV4ForCausalLM"], False),
-        (["DeepseekV4ForCausalLM"], True),
-    ):
-        cfg = SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(architectures=architectures)
-            )
-        )
-        assert is_dsv4_config(cfg) is expected
-
-
-def test_effective_in_graph_enabled_gates_dsv4_on_registry_spec(
+@pytest.mark.parametrize(
+    "additional_config,has_spec,expected,warned",
+    [
+        ({"tpu_rope_in_graph": True}, False, {"tpu_rope_in_graph": False}, True),
+        ({"tpu_rope_in_graph": True}, True, {"tpu_rope_in_graph": True}, False),
+        ({}, False, {}, False),
+    ],
+)
+def test_dsv4_config_hook_turns_the_flag_off_without_a_rotary_spec(
     monkeypatch: pytest.MonkeyPatch,
+    additional_config: dict,
+    has_spec: bool,
+    expected: dict,
+    warned: bool,
 ) -> None:
-    from vllm.model_executor.layers import rotary_embedding as upstream
+    """The Raiden layout fingerprint and offload namespace record the setting
+    that the hook leaves in the config."""
+    import vllm.model_executor.models.config as models_config_mod
+    from vllm.config import AttentionConfig, VllmConfig
+    from vllm.model_executor.layers import rotary_embedding as rope_lib
 
-    def _cfg(architectures: list[str], additional_config: dict) -> SimpleNamespace:
-        return SimpleNamespace(
-            additional_config=additional_config,
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(architectures=architectures)
-            ),
-        )
-
-    dsv4_on = _cfg(["DeepseekV4ForCausalLM"], {"tpu_rope_in_graph": True})
-    dsv4_off = _cfg(["DeepseekV4ForCausalLM"], {"tpu_rope_in_graph": False})
-    dsv4_default = _cfg(["DeepseekV4ForCausalLM"], {})
-    qwen_on = _cfg(["Qwen3ForCausalLM"], {"tpu_rope_in_graph": True})
-    qwen_off = _cfg(["Qwen3ForCausalLM"], {"tpu_rope_in_graph": False})
-    qwen_default = _cfg(["Qwen3ForCausalLM"], {})
-
-    # Real unpatched registry: DSv4 stays in table mode while its rotary class
-    # has no in-graph spec, and other models follow the flag.
-    assert not rope_in_graph.dsv4_in_graph_supported()
-    assert not rope_in_graph.effective_in_graph_enabled(None)
-    assert not rope_in_graph.effective_in_graph_enabled(dsv4_on)
-    assert not rope_in_graph.effective_in_graph_enabled(dsv4_off)
-    assert not rope_in_graph.effective_in_graph_enabled(dsv4_default)
-    assert rope_in_graph.effective_in_graph_enabled(qwen_on)
-    assert not rope_in_graph.effective_in_graph_enabled(qwen_off)
-    assert not rope_in_graph.effective_in_graph_enabled(qwen_default)
-
-    # Preserve all other registry entries so a helper checking any entry's
-    # build_spec still fails when DSv4 itself has no spec.
-    real_registry = rope_in_graph.rope_class_registry()
-    monkeypatch.setattr(
-        rope_in_graph,
-        "rope_class_registry",
-        lambda: {
-            **real_registry,
-            upstream.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(),
-        },
-    )
-    assert not rope_in_graph.dsv4_in_graph_supported()
-    assert not rope_in_graph.effective_in_graph_enabled(dsv4_on)
-    assert rope_in_graph.effective_in_graph_enabled(qwen_on)
+    import vllm_torchtpu.models.vllm as tpu_models
 
     monkeypatch.setattr(
-        rope_in_graph,
-        "rope_class_registry",
-        lambda: {
-            **real_registry,
-            upstream.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(
-                build_spec=lambda m: None, tier1="custom_op"
-            ),
-        },
+        models_config_mod,
+        "MODELS_CONFIG_MAP",
+        dict(models_config_mod.MODELS_CONFIG_MAP),
     )
-    assert rope_in_graph.dsv4_in_graph_supported()
-    assert rope_in_graph.effective_in_graph_enabled(dsv4_on)
-    assert not rope_in_graph.effective_in_graph_enabled(dsv4_off)
-    assert not rope_in_graph.effective_in_graph_enabled(dsv4_default)
-    assert not rope_in_graph.effective_in_graph_enabled(None)
+    tpu_models.register_models()
+    if has_spec:
+        registry = {
+            **rope_in_graph.rope_class_registry(),
+            rope_lib.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(
+                build_spec=lambda module: None
+            ),
+        }
+        monkeypatch.setattr(rope_in_graph, "rope_class_registry", lambda: registry)
+    warning_once = MagicMock()
+    monkeypatch.setattr(tpu_models.logger, "warning_once", warning_once)
+    attention_config = AttentionConfig()
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV4ForCausalLM",
+            config_updated=False,
+            is_hybrid=False,
+            convert_type="none",
+            hf_text_config=SimpleNamespace(),
+        ),
+        attention_config=attention_config,
+        parallel_config=SimpleNamespace(),
+        additional_config=dict(additional_config),
+    )
+
+    VllmConfig.try_verify_and_update_config(vllm_config)
+
+    assert vllm_config.additional_config == expected
+    assert warning_once.called is warned
+    # The upstream DeepSeek-V4 hook still ran.
+    assert attention_config.indexer_sparse_logits is False
 
 
 @pytest.mark.parametrize("enabled", [False, True])

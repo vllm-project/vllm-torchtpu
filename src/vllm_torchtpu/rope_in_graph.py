@@ -27,7 +27,7 @@ import functools
 import math
 import types
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 import torch
 import torch.nn as nn
@@ -42,10 +42,6 @@ from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
 
 from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.model_arch import is_dsv4_config
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
@@ -897,25 +893,3 @@ def apply_in_graph_cache_transform(module: nn.Module, fn: Any) -> None:
         new_cache = cache.to(device=probe.device, dtype=probe.dtype)
         module.__dict__["cos_sin_cache"] = new_cache
         module.__dict__["_in_graph_rope_device"] = new_cache.device
-
-
-# TODO(#2747): remove `dsv4_in_graph_supported` and
-# `effective_in_graph_enabled` and call `rope_in_graph_flag.in_graph_enabled`
-# directly once `DeepseekV4ScalingRotaryEmbedding` has an in-graph spec.
-def dsv4_in_graph_supported() -> bool:
-    """True once DeepSeek-V4's rotary class has an in-graph spec."""
-    entry = rope_class_registry().get(upstream.DeepseekV4ScalingRotaryEmbedding)
-    return entry is not None and entry.build_spec is not None
-
-
-def effective_in_graph_enabled(vllm_config: VllmConfig | None) -> bool:
-    """Whether `vllm_config` actually computes RoPE in-graph for KV storage.
-
-    While DeepSeek-V4's rotary class has no in-graph spec in
-    `rope_class_registry()`, DSv4 keeps the precomputed cos/sin table even when
-    `tpu_rope_in_graph` is on. Returning `False` there keeps table-mode DSv4
-    peers compatible and flips automatically once DSv4 adopts an in-graph spec.
-    """
-    if not rope_in_graph_flag.in_graph_enabled(vllm_config):
-        return False
-    return not is_dsv4_config(vllm_config) or dsv4_in_graph_supported()

@@ -42,6 +42,7 @@ owned chunk == one kernel page), and both peers run the same
 import dataclasses
 import hashlib
 import importlib.metadata
+import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -52,9 +53,6 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     _region_value,
     lower_gdn_state_shard_spans,
     owned_token_ranges,
-)
-from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
-    canonical_layout_fingerprint_payload,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
     FaLayoutHook,
@@ -907,7 +905,9 @@ def _default_layout_getter(tensor: Any) -> Any:
 
 
 def canonical_fingerprint(payload: Mapping[str, Any]) -> str:
-    encoded = canonical_layout_fingerprint_payload(payload).encode("ascii")
+    encoded = json.dumps(
+        dict(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()
 
 

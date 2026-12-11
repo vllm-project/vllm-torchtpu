@@ -66,7 +66,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
-from vllm_torchtpu import rope_in_graph
+from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -2823,10 +2823,10 @@ class TPURaidenConnectorWorker:
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
         """Layout identity and page geometry of the admitted model."""
-        in_graph = rope_in_graph.effective_in_graph_enabled(self.vllm_config)
+        rope_in_graph = rope_in_graph_flag.in_graph_enabled(self.vllm_config)
         if _use_raiden_dsv4_admission():
             fingerprint, payload = self._measure_raiden_dsv4_layout(
-                manifest, rope_in_graph=in_graph
+                manifest, rope_in_graph=rope_in_graph
             )
             # DSv4's roles page at different sizes, so the page_tokens the
             # controller registers is nominal. The real per-tag geometry
@@ -2858,13 +2858,13 @@ class TPURaidenConnectorWorker:
                 page_tokens=page_tokens,
                 state_fragment_heads=total_heads // source_tp,
                 state_fragments=source_tp // self.tp_size,
-                rope_in_graph=in_graph,
+                rope_in_graph=rope_in_graph,
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
             page_tokens = int(self.vllm_config.cache_config.block_size)
             fingerprint, payload = self._measure_raiden_glm_layout(
-                manifest, page_tokens, rope_in_graph=in_graph
+                manifest, page_tokens, rope_in_graph=rope_in_graph
             )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -2874,7 +2874,7 @@ class TPURaidenConnectorWorker:
             )
 
             fingerprint, payload = measured_sol_layout_fingerprint(
-                manifest, rope_in_graph=in_graph
+                manifest, rope_in_graph=rope_in_graph
             )
             return fingerprint, payload, sol_fa_page_tokens(manifest)
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
@@ -2885,7 +2885,7 @@ class TPURaidenConnectorWorker:
         fingerprint, payload = self._measure_raiden_fa_layout(
             manifest,
             block_major=self.runner.bm_pool_layout is not None,
-            rope_in_graph=in_graph,
+            rope_in_graph=rope_in_graph,
         )
         return fingerprint, payload, fa_page_tokens(manifest)
 
@@ -3225,10 +3225,6 @@ class TPURaidenConnectorWorker:
                 )
                 time.sleep(0.5)
 
-        from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
-            canonical_layout_fingerprint_payload,
-        )
-
         self._raiden_controller_facade = facade
         self._raiden_controller_address = controller_address
         self._raiden_work_unit = unit
@@ -3248,7 +3244,7 @@ class TPURaidenConnectorWorker:
             transfer_parallelism,
             interleave_tokens,
             fingerprint,
-            canonical_layout_fingerprint_payload(fingerprint_payload),
+            json.dumps(fingerprint_payload, sort_keys=True),
         )
         return {
             "controller_address": controller_address,
