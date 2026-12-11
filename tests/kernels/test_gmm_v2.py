@@ -471,8 +471,8 @@ def test_gmm_v2_int4_packed_matches_reference():
 # The Qwen3.5 FP8 MoE paths behind gmm_v2's static rhs_stream (whole-expert
 # rhs slabs through emit_pipeline's look-ahead buffers, the first slab's copy
 # started by hand) and tuned_fp8_moe (tuned tiles and the rhs-scale hoist).
-# Both are off by default; the fused MoE op passes them when a model rule sets
-# its schedule (fused_moe_gmm.set_gmm_fp8_moe_schedule).
+# Both are off by default; the MoE ops pass them when a model rule sets the
+# schedule (fused_moe_gmm.set_gmm_fp8_moe_schedule).
 _FP8_MOE_K, _FP8_MOE_N = 1024, 4096  # GMM2: the down projection, one k tile
 # (lhs groups, weight slots, group offset, group sizes). "spread": local groups
 # 4..11 of 16, four of them non-empty with empty groups between and after,
