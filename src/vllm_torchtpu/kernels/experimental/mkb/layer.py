@@ -225,8 +225,16 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             # 1. qk_norm_rope
             rope = functools.partial(qnr._kernel, num_heads=hl, num_kv_heads=1, head_dim=d, rotary_dim=g.rotary,
                                      eps=g.eps, q_head_major=True)
+            # Timing arms ("probe") replace a removed stage's outputs with valid stand-ins of the same magnitude
+            # (raw qkv slices, zeros): stale VMEM would change the data-dependent work downstream (page selection,
+            # expert routing -> expert weight DMA) and misattribute its cost (agent A, j-9a55c9ae).
             if "rope" not in probe:
               stage.run(rope, [qkv_c, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
+            else:
+                for i in range(hl):
+                    q_v[i] = qkv_c[:, pl.ds(i * d, d)]
+                for j, ref in enumerate((k_v, v_v, iq_v, ik_v)):
+                    ref[...] = qkv_c[:, pl.ds((hl + j) * d, d)]
             # 2. fp4 write, write-through
             if "write" not in probe:
               if tw == t:
@@ -241,7 +249,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             # 3. rotations
             qrows_v[...] = jnp.zeros(qrows_v.shape, F32)
             if "rot" in probe:
-                pass
+                qrows_v[pl.ds(0, t), :] = iq_v[...].astype(F32)
+                for i in range(hl):
+                    qrot_v[i] = q_v[i]
             elif g.iq_round:
                 qrows_v[pl.ds(0, t), :] = rotate_rows(iq_v[...], hmat).astype(F32)
             else:
@@ -260,6 +270,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 lax.fori_loop(0, t, row, 0)
             if "idx" not in probe:
                 pl.run_scoped(idx_region, pltpu.VMEM((g.max_tiles * 8, g.pages_per_seq), F32), *idx_scratch)
+            else:
+                scores_v[...] = jnp.zeros(scores_v.shape, F32)
             if pf_on and g.oproj_at == "idx":
                 for c in pf:
                     c.start()
@@ -271,6 +283,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                         c.wait()
                 stage.run(fp.kern, [qrot_v, scores_v, wo_v, po_v, table, w["kv"],
                                     w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
+              else:
+                attn_v[...] = jnp.zeros(attn_v.shape, BF16)
 
             # 6. o_proj (weights prefetched at layer entry)
             if pf_on:
@@ -288,6 +302,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                         xa_v[...] = oproj_split(x_in, ow_v, os_v[...], tab_v[...], ntile=g.oproj_ntile)
                     else:  # "stage": the standalone stage body (~1 us measured alone)
                         oproj_stage.oproj_body(attn_v, ow_v, os_v, tab_v, xa_v, ntile=g.oproj_ntile)
+            if not pf_on or "oproj_dot" in probe:
+                xa_v[...] = jnp.zeros(xa_v.shape, BF16)
             # 7. Kernel A + qkvn -> carry (EP: Kernel A with the EP routed experts)
             if li == 0:
                 shared_cp[5].wait()  # mask
@@ -308,6 +324,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             with barrier(mk, bar.at[1]):
               if "ka" not in probe:
                 stage.run(kern, ops, [qkv_c, res_n], ka_parts.scratch, lead=(None, None))
+              else:
+                res_n[...] = res_v[...]
             res_v[...] = res_n[...]
             if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
                 for c in shared_cp[3:5]:
