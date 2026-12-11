@@ -845,6 +845,7 @@ def _kernel_v3(
     num_seqs=0,
     bsl_probes=(),
     picks=None,
+    tile_pages_at=0,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -895,7 +896,12 @@ def _kernel_v3(
         entry = work_ref[w]
         seq = tile_seq_ref[entry >> _TILE_SHIFT] & _SEQ_MASK
         first = (entry & _GROUP_MASK) * pages_per_step
-        return seq * pages_per_seq + first, jnp.maximum(seq_pages_ref[seq] - first, 1)
+        pages = seq_pages_ref[seq]
+        if tile_pages_at:
+            # TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP: the work item's tile (or
+            # super-tile) bound, at most its request's pages.
+            pages = seq_pages_ref[tile_pages_at + (entry >> _TILE_SHIFT)]
+        return seq * pages_per_seq + first, jnp.maximum(pages - first, 1)
 
     # A group's pages in one half of a packed table: one half test per group.
     run_safe = page_table_lib.run_safe(block_tables_ref, pages_per_seq, pages_per_step)
@@ -1805,6 +1811,51 @@ def _token_cols(cu_q_lens, tile_start, first_tile, num_tokens, block_q, max_tile
     return jnp.clip(col, 0, max_tiles * block_q - 1)
 
 
+class CausalPages(NamedTuple):
+    """What the prefill tiles need to skip the pages past their last token
+    (TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP): the requests' full lengths
+    (`seq_lens` [max_num_seqs], all ranks' tokens), this rank's DCP `rank`
+    (its local page ``j`` holds block ``j * dcp + rank``), the DCP width, the
+    KV block size, and the index heads folded into each request's rows
+    (``heads * q_len`` rows, head-major, as `msa.fold_index_heads`)."""
+
+    seq_lens: jax.Array
+    rank: jax.Array | int
+    dcp: int = 1
+    block_size: int = 128
+    heads: int = 1
+
+
+def causal_clamp_enabled() -> bool:
+    from vllm_torchtpu import envs
+
+    return bool(envs.TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP)
+
+
+def tile_visible_pages(
+    causal: CausalPages,
+    cu_q_lens: jax.Array,
+    tile_seq: jax.Array,
+    tile_row0: jax.Array,
+    block_q: int,
+) -> jax.Array:
+    """``[tiles]`` local pages a tile's rows may see: the pages up to the
+    block of its latest query position. A tile whose rows span two folded
+    heads sees up to its request's last token."""
+    per_tile = functools.partial(lookup, index=tile_seq)
+    start, end = per_tile(cu_q_lens[:-1]), per_tile(cu_q_lens[1:])
+    q_tok = jnp.maximum((end - start) // causal.heads, 1)
+    first = jnp.maximum(tile_row0 - start, 0)
+    last = jnp.maximum(jnp.minimum(tile_row0 + block_q, end) - 1 - start, 0)
+    latest = jnp.where(first // q_tok == last // q_tok, last % q_tok, q_tok - 1)
+    pos = per_tile(causal.seq_lens) - q_tok + latest
+    block = jnp.maximum(pos, 0) // causal.block_size
+    rank = jnp.asarray(causal.rank, jnp.int32).reshape(-1)[0]
+    return jnp.where(block >= rank, (block - rank) // causal.dcp + 1, 0).astype(
+        jnp.int32
+    )
+
+
 def _class_scores(
     index_q,
     index_cache,
@@ -1827,6 +1878,7 @@ def _class_scores(
     plan_only=False,
     layer=None,
     picks: FusedPicks | None = None,
+    causal=None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -1876,9 +1928,24 @@ def _class_scores(
 
     # Work list: every page group of every tile's request.
     seq_pages = -(-seq_lens // page_size)
+    tile_pages = lookup(seq_pages, tile_seq)
+    # TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP: a prefill tile (kernel v3,
+    # page-major scores) scores only up to its latest token's page; the
+    # pages past it are masked by the pickers like those past the request.
+    clamp = (
+        causal is not None
+        and causal_clamp_enabled()
+        and kernel == "v3"
+        and not token_major
+    )
+    if clamp:
+        tile_pages = jnp.minimum(
+            tile_pages,
+            tile_visible_pages(causal, cu_q_lens, tile_seq, tile_row0, block_q),
+        )
     groups_per_tile = jnp.where(
         jnp.arange(max_tiles) < num_tiles,
-        jnp.maximum(-(-lookup(seq_pages, tile_seq) // pages_per_step), 1),
+        jnp.maximum(-(-tile_pages // pages_per_step), 1),
         0,
     )
     group_ends = jnp.cumsum(groups_per_tile)
@@ -2068,9 +2135,16 @@ def _class_scores(
             v3_tile_info = (
                 jnp.clip(sup_row0, 0, num_tokens // _ROW_ALIGN * _ROW_ALIGN) << _ROW_SHIFT
             ) | sup_seq
+            sup_pages = lookup(seq_pages, sup_seq)
+            if clamp:
+                # A super-tile scores up to its last live tile's pages.
+                sup_pages = jnp.minimum(
+                    sup_pages,
+                    lookup(tile_pages, jnp.clip(tile0 + n_sub - 1, 0, max_tiles - 1)),
+                )
             gps = jnp.where(
                 sup < sup_ends[-1],
-                jnp.maximum(-(-lookup(seq_pages, sup_seq) // pages_per_step), 1),
+                jnp.maximum(-(-sup_pages // pages_per_step), 1),
                 0,
             )
             g_ends = jnp.cumsum(gps)
@@ -2086,6 +2160,8 @@ def _class_scores(
             v3_seq_pages = jnp.concatenate(
                 [seq_pages.astype(jnp.int32), (tile0 << 8) | n_sub]
             )
+            if clamp:
+                v3_seq_pages = jnp.concatenate([v3_seq_pages, sup_pages.astype(jnp.int32)])
             v3_grid = (jnp.maximum(g_ends[-1], 1),)
             q_spec = pl.BlockSpec(
                 (pl.Element(super_n * block_q), pl.Element(head_dim)),
@@ -2110,6 +2186,17 @@ def _class_scores(
             picks, super_n, None, block_q, pages_per_step, page_size
         ):
             fused = picks
+        if clamp:
+            if not super_n:
+                v3_seq_pages = jnp.concatenate(
+                    [seq_pages.astype(jnp.int32), tile_pages.astype(jnp.int32)]
+                )
+            # Each work item's own page bound sits past the per-request
+            # counts (and the super-tiles' entries).
+            v3_options.update(
+                num_seqs=max_num_seqs,
+                tile_pages_at=max_num_seqs + (max_tiles if super_n else 0),
+            )
         ring_scratch = [
             pltpu.VMEM(
                 (dopt.slots, pages_per_step, rows_per_page, head_dim), jnp.uint32
