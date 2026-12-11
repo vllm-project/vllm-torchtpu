@@ -49,6 +49,10 @@ DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 # generation has numbers, pick the default per generation and keep this key as
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
+# Qwen4Exp's model section, a mapping of the experimental model's options
+# (HC prefill tiles, the QSA prefill bound, engram CPU offload): read by
+# models/qwen4_exp/experimental/attention.py, model.py, mtp.py and plan.py.
+QWEN4_EXP_KEY = "qwen4_exp"
 # moe_reference_parity.py
 SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # layers/adapter/attention.py
@@ -78,6 +82,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         # keep-sorted start
         DENSE_SEQUENCE_PARALLEL_KEY,
         MOE_REMOTE_SCATTER_KEY,
+        QWEN4_EXP_KEY,
         SILU_BF16_KEY,
         SPARSE_MLA_SC_GATHER_RING_KEY,
         TOPK_WEIGHTS_FLOAT32_KEY,

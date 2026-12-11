@@ -145,6 +145,16 @@ NOT_SECTION_READS = frozenset(
     {
         # The artifact store's directory name.
         ("compilation/tpu_compiler.py", "tpu_artifact_store"),
+        # The model type a megakernel driver is registered for.
+        (
+            "models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+            "qwen4_exp",
+        ),
+        # The torch library namespace of the experimental megakernel ops.
+        (
+            "models/qwen4_exp/experimental/megakernel/runtime/exported_bridge.py",
+            "qwen4_exp",
+        ),
     }
 )
 

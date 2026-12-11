@@ -57,6 +57,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_torchtpu.additional_config_sections import QWEN4_EXP_KEY
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 from . import plan
@@ -133,10 +134,10 @@ def draft_additional_config(additional_config):
     """
     qwen = {
         k: v
-        for k, v in additional_config.get("qwen4_exp", {}).items()
+        for k, v in additional_config.get(QWEN4_EXP_KEY, {}).items()
         if not k.startswith("hc_prefill_")
     }
-    return {**additional_config, "qwen4_exp": qwen}
+    return {**additional_config, QWEN4_EXP_KEY: qwen}
 
 
 class Qwen4ExpMultiTokenPredictor(nn.Module):
@@ -178,7 +179,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             )
             for i, prefix in enumerate(prefixes)
         )
-        tiles = cfg.additional_config.get("qwen4_exp", {})
+        tiles = cfg.additional_config.get(QWEN4_EXP_KEY, {})
         hc_full_tile = tiles.get("hc_prefill_full_tile", 0)
         self.hyper_connection_mixer = GatedResidual(
             hc_config(t),
