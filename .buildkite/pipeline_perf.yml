@@ -342,12 +342,15 @@ steps:
       # Kimi-K3 1P1D (TP8 x DP4 x EP32 per role on two 2x2x4 slices) driven from
       # a chipless CPU client pod behind vllm-router: replays AgentX, runs the
       # Kimi tool-call schema check, and gates unified accuracy suites via
-      # run_eval_flow.sh.
+      # run_eval_flow.sh, uploading results to BigQuery (BQ_UPLOAD) on main.
       - label: "Perf/Eval: Nightly Kimi-K3 1P1D AgentX benchmark (2x2x4 x2)"
         <<: *perf_step
         concurrency_group: "tpu/v7x-2x2x4"
         concurrency: 1
         if: *nightly_v7x_only
+        env:
+          CREATED_BY: "${BUILDKITE_SOURCE:-buildkite}"
+          BQ_UPLOAD: "1"
         plugins:
           - *kube_plugin
         commands:

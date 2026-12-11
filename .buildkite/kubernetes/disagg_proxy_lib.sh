@@ -50,6 +50,16 @@ parse_disagg_perf_suites() {
   fi
 }
 
+# Only upload to BigQuery when BQ_UPLOAD=1, not on a PR, and either outside
+# Buildkite (BUILDKITE_BRANCH unset) or on main. Shared by publish_result in
+# disagg_benchmark.sh and run_disagg_eval_flow so speed cells and unified eval
+# rows follow the same gate.
+should_upload_bq() {
+  [ "${BQ_UPLOAD:-0}" = "1" ] \
+    && [ "${BUILDKITE_PULL_REQUEST:-false}" = "false" ] \
+    && { [ -z "${BUILDKITE_BRANCH:-}" ] || [ "$BUILDKITE_BRANCH" = "main" ]; }
+}
+
 # run_disagg_eval_flow <repo_dir> <config> <baseline_config> <proxy_port> \
 #   <perf_suites> [eval_suites]
 # Invokes run_eval_flow.sh against http://127.0.0.1:<proxy_port> with shared
@@ -67,8 +77,10 @@ run_disagg_eval_flow() {
     --baseline-config "$baseline_config"
     --base-url "http://127.0.0.1:${proxy_port}"
     --perf-suites "$perf_suites"
-    --skip-db-upload
   )
+  if ! should_upload_bq; then
+    flow_args+=(--skip-db-upload)
+  fi
   if [ -n "$eval_suites" ]; then
     flow_args+=(--eval-suites "$eval_suites")
   fi

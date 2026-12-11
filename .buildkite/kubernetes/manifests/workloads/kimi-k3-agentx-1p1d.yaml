@@ -388,6 +388,12 @@ spec:
                     # This pod's results are the step's only output.
                     - name: ARTIFACTS_DIR
                       value: perf_eval_results
+                    # Tagged like the Qwen3.5 1P1D lane; off unless the step
+                    # opts in (see pipeline_perf.yml).
+                    - name: RUN_TYPE
+                      value: "KUBE_DISAGG"
+                    - name: BQ_UPLOAD
+                      value: "0"
                     # On a chipless pod the torchtpu plugin makes vLLM's CLI
                     # call torch.device("tpu"), and `import torch` auto-imports
                     # torch_tpu, whose native init aborts without libtpu.
