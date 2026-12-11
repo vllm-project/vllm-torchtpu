@@ -87,3 +87,22 @@ def test_applies_token_window(monkeypatch):
     assert [t for t in (8, 16, 32, 40, 48, 56, 64, 72, 96) if mb.applies(model, t)] == [48, 56, 64]
     monkeypatch.setattr(mb, "MIN_TOKENS", 0)
     assert [t for t in (0, 8, 64, 72) if mb.applies(model, t)] == [8, 64]
+
+
+def test_tally(monkeypatch, caplog):
+    """The per-bucket step tally: MKB vs served counts per padded T, one log line every TALLY_EVERY steps."""
+    import types
+
+    model = types.SimpleNamespace()
+    monkeypatch.setattr(mb, "_TALLY", {"mkb": {}, "served": {}, "n": 0})
+    mb.tally(model, 48)  # not armed: nothing counted
+    assert mb._TALLY["n"] == 0
+    model.__dict__[mb.PLAN_ATTR] = object()
+    monkeypatch.setattr(mb, "applies", lambda m, t: 48 <= t <= 64)
+    monkeypatch.setattr(mb, "TALLY_EVERY", 4)
+    lines = []
+    monkeypatch.setattr(mb.logger, "warning", lambda fmt, *a: lines.append(fmt % a))
+    for t in (32, 48, 64, 64):
+        mb.tally(model, t)
+    assert mb._TALLY["mkb"] == {48: 1, 64: 2} and mb._TALLY["served"] == {32: 1}
+    assert lines == ["[mkb] step tally after 4 steps: mkb {48: 1, 64: 2} served {32: 1}"]

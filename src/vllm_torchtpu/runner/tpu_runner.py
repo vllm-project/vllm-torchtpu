@@ -4741,6 +4741,10 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 self._stage_timing.stage("main_forward"),
             ):
+                if envs.TPU_MINIMAX_M3_MK_BACKBONE:
+                    from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+                    mkb_backbone.tally(self.model, num_tokens_padded)
                 hidden_states, aux_hidden_states = self.forward_model(
                     input_ids=input_ids,
                     positions=self.position_ids,

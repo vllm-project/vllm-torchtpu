@@ -244,6 +244,23 @@ def applies(model: Any, num_tokens: int) -> bool:
     return not msa_indexer.is_prefill_step(num_tokens, num_seqs, attn.decode_rows)
 
 
+_TALLY: dict = {"mkb": {}, "served": {}, "n": 0}
+TALLY_EVERY = 500
+
+
+def tally(model: Any, num_tokens: int) -> None:
+    """Host-side count of the forward steps per padded T, MKB vs served (inside the step's forward context);
+    every TALLY_EVERY steps one "[mkb] step tally" line (which buckets an eval / run actually sent to the MKB)."""
+    if plan_of(model) is None:
+        return
+    side = _TALLY["mkb" if applies(model, num_tokens) else "served"]
+    side[num_tokens] = side.get(num_tokens, 0) + 1
+    _TALLY["n"] += 1
+    if _TALLY["n"] % TALLY_EVERY == 0:
+        logger.warning("[mkb] step tally after %d steps: mkb %s served %s", _TALLY["n"],
+                       dict(sorted(_TALLY["mkb"].items())), dict(sorted(_TALLY["served"].items())))
+
+
 # ------------------------------------------------------------------------------------------------------- arming
 def arm(model: Any) -> int:
     """After mkb_layout.arm and mega_moe.arm (Kernel A statics, qkvn links, the bf16 router copies). Builds the
