@@ -404,6 +404,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
+    TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16: bool = True
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
@@ -2901,6 +2902,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same values.
     "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST": env_bool(
         "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST", default=False
+    ),
+    # MiniMax M3: the MoE gate weight kept in bf16 after loading (f32 in the
+    # layer). The router dot runs at default precision, which rounds an f32
+    # weight to bf16 on the MXU, so the logits are the same; each step copies
+    # half the weight bytes (`MiniMaxM3MoE.router_logits`).
+    "TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16": env_bool(
+        "TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16", default=True
     ),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the

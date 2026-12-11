@@ -215,6 +215,32 @@ class MiniMaxM3MoE(nn.Module):
             e_score_correction_bias=self.e_score_correction_bias,
         )
 
+    def router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """f32 router logits of bf16 rows ``x``. A bf16 gate weight
+        (`store_router_weight_bf16`) is widened in the dot. The dot runs at
+        XLA's default precision, one bf16 MXU pass on TPU, which rounds an
+        f32 weight to bf16 anyway: same logits as the f32 weight, from half
+        the weight bytes. A higher default matmul precision would break that
+        equality; revisit TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16 with it."""
+        weight = getattr(self.gate, "weight", None)
+        if weight is None or weight.dtype != torch.bfloat16:
+            return self.gate(x)[0]
+        return nn.functional.linear(x.float(), weight.float())
+
+    def store_router_weight_bf16(self) -> None:
+        """Keep the gate weight in bf16 (TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16):
+        each step then copies 1.5 MiB of it per layer instead of 3 MiB."""
+        weight = self.gate.weight
+        if weight.dtype != torch.float32:
+            return
+        # A fresh bf16 buffer (replace_parameter would keep the f32 storage);
+        # the loader stays, so a reload still permutes the rows.
+        bf16 = nn.Parameter(weight.data.to(torch.bfloat16), requires_grad=False)
+        loader = getattr(weight, "weight_loader", None)
+        if loader is not None:
+            bf16.weight_loader = loader
+        self.gate.weight = bf16
+
     def forward(
         self, hidden_states: Rows | list[Rows], route: GatherRoute | None = None
     ) -> torch.Tensor:
@@ -238,7 +264,7 @@ class MiniMaxM3MoE(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED:
                 rows = (q8, row_scale)
         if router_logits is None:
-            router_logits, _ = self.gate(hidden_states)
+            router_logits = self.router_logits(hidden_states)
         if self._shared_in_combine(hidden_states.shape[0]):
             return self._forward_shared_in_combine(hidden_states, router_logits, rows)
         if rows is None:
@@ -262,7 +288,7 @@ class MiniMaxM3MoE(nn.Module):
         as one block). This is the hook where the whole MoE sees the pieces:
         an op that wants them separately can take ``pieces`` here."""
         rows_bf16 = [_dequant(p) for p in pieces]
-        router_logits = torch.cat([self.gate(x)[0] for x in rows_bf16])
+        router_logits = torch.cat([self.router_logits(x) for x in rows_bf16])
         hidden_states = torch.cat(rows_bf16)
         rows = None
         if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED and isinstance(pieces[0], tuple):
@@ -291,7 +317,7 @@ class MiniMaxM3MoE(nn.Module):
         ):
             return None
         x = (q8.float() * row_scale).to(torch.bfloat16)
-        router_logits, _ = self.gate(x)
+        router_logits = self.router_logits(x)
         if not self._shared_in_combine(num_tokens):
             return None
         gate_up = self.shared_experts.e4m3_gate_up()

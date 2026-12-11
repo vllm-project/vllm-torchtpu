@@ -963,9 +963,18 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Model-level post-load hook (vLLM calls it after the per-layer
-        quant finalize): TPU_MINIMAX_M3_NORM_WEIGHT_HOIST."""
+        quant finalize): TPU_MINIMAX_M3_NORM_WEIGHT_HOIST,
+        TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16."""
         if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
             norm_hoist.hoist(self.model)
+        # Kernel A (`mega_moe`) reads the f32 router weight.
+        if (
+            envs.TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16
+            and not envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS
+        ):
+            for module in self.model.modules():
+                if isinstance(module, MiniMaxM3MoE):
+                    module.store_router_weight_bf16()
 
     def compute_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_logits`` (pad columns
