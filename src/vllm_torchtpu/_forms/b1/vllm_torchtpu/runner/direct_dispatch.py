@@ -18,8 +18,11 @@ dynamo keeps them, so the steady state checks one entry's guards a call.
 
 Only the labels in ``ALLOWED`` (audited decode-step helpers) can be decorated.
 A site whose entries call more than one graph or resume after a graph break
-stays on torch.compile; entries register, and calls go direct, only under
-no_grad or inference mode.
+stays on torch.compile. Grad mode needs no check of its own: each entry's
+guard manager holds dynamo's global-state guard (grad mode among it) and the
+requires_grad of every tensor input, so a call reaches only an entry compiled
+for its grad state (execute_model's helpers run under no_grad, sample_tokens'
+with grad enabled).
 The ``check`` modes run every call through torch.compile and compare entries
 (see ``site``).
 """
@@ -37,10 +40,12 @@ logger = init_logger(__name__)
 # Label -> [direct calls, dynamo calls, check-mode calls where several entries'
 # guards passed, check-mode calls compared, check-mode calls whose entry
 # differed from the one dynamo ran, check-mode calls where the planted control
-# (the most recent entry, no guard check) differed from it].
+# (the most recent entry, no guard check) differed from it, check-mode calls
+# whose chosen entry's guards were run again with grad mode flipped, and those
+# where the flipped check passed (has to stay 0)].
 STATS: dict[str, list[int]] = {}
 # The decode step's audited call sites: graph-break-free torch.compile'd helpers
-# called on the step thread under no_grad (``site`` refuses any other label).
+# called on the step thread (``site`` refuses any other label).
 ALLOWED = frozenset(
     {
         "staged_walk_products",
@@ -78,7 +83,8 @@ def site(label: str, *, mode: str | None = None):
     (dynamo moves the entry it runs to the front of its cache list); on the
     same calls the planted control, the most recently run entry taken with no
     guard check, is compared too and has to differ whenever the step mix
-    switches entries."""
+    switches entries; and the chosen entry's guards run again with grad mode
+    flipped, which they have to refuse."""
 
     def deco(compiled):
         m = _mode() if mode is None else mode
@@ -109,8 +115,9 @@ def site(label: str, *, mode: str | None = None):
         # cache entry, most recently run first (dynamo's order).
         entries: list[tuple[Any, types.FunctionType, types.CodeType]] = []
         refused: list[str] = []
-        grad_logged: list[bool] = []
-        stats = STATS.setdefault(label, [0, 0, 0, 0, 0, 0])
+        # Grad modes this site has registered entries under (logged once each).
+        registered: set[bool] = set()
+        stats = STATS.setdefault(label, [0] * 8)
 
         def refresh() -> None:
             ents = _debug_get_cache_entry_list(code)
@@ -122,16 +129,16 @@ def site(label: str, *, mode: str | None = None):
                 entries.clear()
                 logger.warning("q38 DIRECT DISPATCH site=%s refused: %s", label, refused[0])
                 return
-            if torch.is_grad_enabled() and not torch.is_inference_mode_enabled():
-                # Registers on a later call made under no_grad / inference mode.
-                if not grad_logged:
-                    grad_logged.append(True)
-                    logger.warning(
-                        "q38 DIRECT DISPATCH site=%s: call with grad enabled, not registered",
-                        label,
-                    )
-                entries.clear()
-                return
+            if ents and torch.is_grad_enabled() not in registered:
+                registered.add(torch.is_grad_enabled())
+                logger.info(
+                    "q38 DIRECT DISPATCH site=%s registered entries=%d grad_enabled=%s "
+                    "inference_mode=%s",
+                    label,
+                    len(ents),
+                    torch.is_grad_enabled(),
+                    torch.is_inference_mode_enabled(),
+                )
             entries[:] = [
                 (
                     e.guard_manager,
@@ -186,14 +193,11 @@ def site(label: str, *, mode: str | None = None):
 
         grad_on = torch.is_grad_enabled
         inference = torch.is_inference_mode_enabled
+        set_grad = torch.set_grad_enabled
 
         @functools.wraps(compiled)
         def call(*args, **kwargs):
-            frame = (
-                bind(args, kwargs)
-                if entries and (not grad_on() or inference())
-                else None
-            )
+            frame = bind(args, kwargs) if entries else None
             if frame is not None:
                 k = choose(frame)
                 if checking:
@@ -201,6 +205,14 @@ def site(label: str, *, mode: str | None = None):
                     planted = entries[0][2]
                     if k >= 0 and any(e[0].check(frame) for e in entries[k + 1 :]):
                         stats[2] += 1
+                    if k >= 0 and not inference():
+                        # Planted grad-mode fault: the entry's guards, run under
+                        # the opposite grad mode, have to refuse it.
+                        with set_grad(not grad_on()):
+                            flipped = entries[k][0].check(frame)
+                        stats[6] += 1
+                        if flipped:
+                            stats[7] += 1
                     out = compiled(*args, **kwargs)
                     ran = _debug_get_cache_entry_list(code)
                     stats[3] += 1
@@ -238,13 +250,9 @@ def site(label: str, *, mode: str | None = None):
 def _log(label: str, stats: list[int], n_entries: int) -> None:
     logger.info(
         "q38 DIRECT DISPATCH site=%s direct=%d dynamo=%d several_passed=%d "
-        "checked=%d mismatched=%d planted_mismatched=%d entries=%d",
+        "checked=%d mismatched=%d planted_mismatched=%d grad_flipped=%d "
+        "grad_flip_passed=%d entries=%d",
         label,
-        stats[0],
-        stats[1],
-        stats[2],
-        stats[3],
-        stats[4],
-        stats[5],
+        *stats,
         n_entries,
     )

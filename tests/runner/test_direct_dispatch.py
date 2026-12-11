@@ -80,7 +80,7 @@ def test_dtype_change_at_same_shape_goes_through_dynamo():
     direct(x)
     direct(x)
     y = direct(torch.arange(8, dtype=torch.int64))
-    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0, 0]
+    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0, 0, 0, 0]
     assert y.dtype == torch.int64 and torch.equal(y, torch.arange(8) * SCALE)
 
 
@@ -103,7 +103,7 @@ def test_guarded_global_change_is_refused(monkeypatch):
     assert torch.equal(direct(x), x * 2)
     monkeypatch.setattr(__import__(__name__), "SCALE", 5)
     assert torch.equal(direct(x), x * 5)
-    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0, 0]
+    assert direct_dispatch.STATS["glue_pre"] == [1, 2, 0, 0, 0, 0, 0, 0]
 
 
 def test_planted_unguarded_dispatch_runs_the_stale_graph(monkeypatch):
@@ -208,19 +208,75 @@ def test_unlisted_site_is_rejected():
         direct_dispatch.site("prefill_forward", mode="1")(_compiled(_scaled))
 
 
-def test_grad_enabled_calls_stay_on_dynamo():
-    direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
+def _registered_under_grad(label, mode):
+    """A site registered under enable_grad on a requires_grad=False input, with
+    one direct hit when the mode checks guards."""
+    direct = direct_dispatch.site(label, mode=mode)(_compiled(_scaled))
     x = torch.ones(8)
     with torch.enable_grad():
         direct(x)
-        direct(x)
-    assert direct_dispatch.STATS["glue_pre"][:2] == [0, 2]
+        y = direct(x)
+    assert direct_dispatch.STATS[label][:2] == [1, 1]
+    assert y.grad_fn is None
+    return direct, x
+
+
+def test_planted_grad_mode_flip_is_refused():
+    direct, x = _registered_under_grad("verify_candidates", "1")
     direct(x)
+    assert direct_dispatch.STATS["verify_candidates"][:2] == [1, 2]
     direct(x)
-    assert direct_dispatch.STATS["glue_pre"][:2] == [1, 3]
+    assert direct_dispatch.STATS["verify_candidates"][:2] == [2, 2]
+
+
+def test_planted_requires_grad_input_is_refused():
+    direct, _ = _registered_under_grad("draft_propose_token", "1")
+    w = torch.ones(8, requires_grad=True)
     with torch.enable_grad():
+        y = direct(w)
+        assert direct_dispatch.STATS["draft_propose_token"][:2] == [1, 2]
+        assert y.grad_fn is not None
+        y.sum().backward()
+    assert torch.equal(w.grad, torch.full((8,), float(SCALE)))
+
+
+def test_fault_mode_misdispatches_both_planted_cases():
+    """With the guard check dropped, the grad-enabled entry runs under no_grad
+    and on a requires_grad=True input, which loses its autograd graph."""
+    direct, x = _registered_under_grad("async_seed_inputs", "fault")
+    direct(x)
+    assert direct_dispatch.STATS["async_seed_inputs"][:2] == [2, 1]
+    w = torch.ones(8, requires_grad=True)
+    with torch.enable_grad():
+        y = direct(w)
+    assert direct_dispatch.STATS["async_seed_inputs"][:2] == [3, 1]
+    assert y.grad_fn is None
+
+
+def test_grad_enabled_and_no_grad_entries_both_dispatch_direct():
+    direct = direct_dispatch.site("glue_pre", mode="1")(_compiled(_scaled))
+    x = torch.ones(8)
+    for _ in range(3):
+        with torch.enable_grad():
+            direct(x)
         direct(x)
-    assert direct_dispatch.STATS["glue_pre"][:2] == [1, 4]
+    assert direct_dispatch.STATS["glue_pre"][:2] == [4, 2]
+
+
+def test_check_mode_grad_flip_control_is_refused():
+    """Calls alternate grad modes: dynamo's entry and the chosen one agree, and
+    the chosen entry's guards refuse it under the opposite grad mode on every
+    checked call that chose an entry."""
+    direct = direct_dispatch.site("draft_propose_token", mode="check")(_compiled(_step))
+    buf = torch.zeros(4, 8)
+    counter = torch.zeros(1, dtype=torch.int64)
+    for k in range(12):
+        with torch.set_grad_enabled(k % 2 == 0):
+            direct(torch.full((4, 8), float(k)), buf, counter)
+    stats = direct_dispatch.STATS["draft_propose_token"]
+    assert stats[3] == 11 and stats[4] == 0
+    assert stats[6] == 10 and stats[7] == 0
+    assert stats[5] == 11
 
 
 def test_off_returns_the_compiled_callable(monkeypatch):

@@ -3438,8 +3438,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_AOT_TIMING": env_bool("VLLM_TPU_AOT_TIMING", default=False),
     # "1": steady-state calls of the step's torch.compile'd helpers check each
     # dynamo cache entry's guards themselves and run its compiled bytecode
-    # directly, skipping dynamo's frame entry; "check" also counts calls where
-    # more than one entry's guards pass (runner/direct_dispatch.py).
+    # directly, skipping dynamo's frame entry; "check" runs every call through
+    # torch.compile and compares the entry the direct path would have run with
+    # the one dynamo ran, with planted controls (runner/direct_dispatch.py).
     "VLLM_TPU_DIRECT_DISPATCH": env_str("VLLM_TPU_DIRECT_DISPATCH", ""),
     # Each knob's value is read once when the worker finishes its warm-up (and
     # when the engine core finishes __init__) and kept as a module attribute, so
