@@ -1685,6 +1685,39 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
     ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
 
 
+def test_register_tpu_weight_transfer_engines_is_idempotent():
+    """Verify _register_tpu_weight_transfer_engines registers 'raiden' safely."""
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _register_tpu_weight_transfer_engines,
+    )
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
+
+    _register_tpu_weight_transfer_engines()
+    _register_tpu_weight_transfer_engines()
+
+    assert "raiden" in WeightTransferEngineFactory._registry
+    assert WeightTransferEngineFactory._registry["raiden"]() is (
+        RaidenWeightTransferEngine
+    )
+
+
+def test_check_and_update_config_rejects_invalid_raiden_sync_config():
+    """Bad tpu_raiden_rl_* values fail fast at startup before workers spawn."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RAIDEN_RL_PARALLELISM_KEY,
+    )
+
+    vllm_config = MagicMock()
+    vllm_config.additional_config = {RAIDEN_RL_PARALLELISM_KEY: 0}
+    with pytest.raises(ValueError, match=RAIDEN_RL_PARALLELISM_KEY):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
