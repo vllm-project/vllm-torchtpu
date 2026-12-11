@@ -427,12 +427,12 @@ def _matmul_pair_kernel(
     q,  # [T, k] fp8: this core's quantized rows
     xs,  # [T, 1] f32: their row scales
     w,  # HBM [k, n] fp8
-    s,  # HBM [1, n] f32
+    s,  # HBM [n] f32
     out,  # HBM [T, n] bf16: this core's rows
     qb,  # [2T, k] fp8: half h's rows at rows h * T
     xsb,  # [2T, 1] f32
     wb,  # [depth, k, width] fp8
-    sb,  # [1, n / 2] f32: this half's column scales
+    sb,  # [n / 2] f32: this half's column scales
     ob,  # [windows, 2T, width] bf16
     rsem,  # DMA [2]: local row copies
     ssem,  # DMA
@@ -446,7 +446,7 @@ def _matmul_pair_kernel(
     k_split,
 ):
     tokens = q.shape[0]
-    half_n = sb.shape[1]
+    half_n = sb.shape[0]
     depth, width = wb.shape[0], wb.shape[2]
     windows = half_n // width
     mate, half = ids[0], ids[1]
@@ -485,7 +485,7 @@ def _matmul_pair_kernel(
         )
         for r, (src, dst) in enumerate(rows)
     )
-    s_copy = pltpu.make_async_copy(s.at[:, pl.ds(col0, half_n)], sb, ssem)
+    s_copy = pltpu.make_async_copy(s.at[pl.ds(col0, half_n)], sb, ssem)
 
     def out_cols(i):
         return out.at[:, pl.ds(col0 + i * width, width)]
@@ -529,7 +529,7 @@ def _matmul_pair_kernel(
             if i + depth < windows:
                 start(i + depth)
             # xla_quantized_matmul's epilogue: row scale, then column scale.
-            z = (z * xsb[...]) * sb[:, pl.ds(i * width, width)]
+            z = (z * xsb[...]) * sb[pl.ds(i * width, width)][None, :]
             ob[i] = z.astype(out.dtype)
             out_copy(i).start()
             out_send(i).start()
@@ -555,7 +555,7 @@ def _quantized_matmul_pair(x, w, s, ids):
     windows = half_n // width
     x_q, x_scale = quantize_tensor(x, w.dtype)
     hbm = pltpu.HBM
-    w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s.reshape(1, n)))
+    w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s))
     dma = pltpu.SemaphoreType.DMA
     return pl.pallas_call(
         functools.partial(
@@ -575,7 +575,7 @@ def _quantized_matmul_pair(x, w, s, ids):
                 pltpu.VMEM((rows, k), w.dtype),  # qb
                 pltpu.VMEM((rows, 1), jnp.float32),  # xsb
                 pltpu.VMEM((depth, k, width), w.dtype),  # wb
-                pltpu.VMEM((1, half_n), jnp.float32),  # sb
+                pltpu.VMEM((half_n,), jnp.float32),  # sb
                 pltpu.VMEM((windows, rows, width), x.dtype),  # ob
                 dma((2,)),
                 dma,
