@@ -195,8 +195,8 @@ class WriteBackScheduler:
         self.block_pool: Any = None
         self.blocks: OrderedDict[str, set[int]] = OrderedDict()
         self.owners: dict[int, set[str]] = {}
-        # ``late_store``: each held block's pool `block_hash` when it was
-        # registered (see `_reallocated`).
+        # Request granularity and ``late_store``: each held block's pool
+        # `block_hash` when it was registered (see `_reallocated`).
         self.registered_hashes: dict[int, Any] = {}
         self.counters: Counter[str] = Counter()
         # Per-block, from `scheduler_output` to `build` of the same step.
@@ -302,8 +302,9 @@ class WriteBackScheduler:
         # finish, abort mid-prefill) is reused first and would drop or flush
         # the holder at once. Block granularity still holds every keyed
         # chunk (the base store skips such a chunk anyway).
-        # TODO(DRZDONG): bound block granularity too, with an A/B on the
-        # served config (follow-up in the PR description).
+        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4169):
+        # bound block granularity too (RFC item 3 of the #3180 / #3139
+        # follow-ups), with an A/B on the served config.
         storable = (
             self._storable_chunks(req_status)
             if self._storable_chunks is not None and not self.policy.per_block
@@ -324,11 +325,20 @@ class WriteBackScheduler:
         self.blocks[req_id] = blocks
         for bid in blocks:
             self.owners.setdefault(bid, set()).add(req_id)
-        if self.policy.late_store and self.block_pool is not None:
+        if self._compares_hashes and self.block_pool is not None:
             pool_blocks = self.block_pool.blocks
             for bid in blocks:
                 self.registered_hashes[bid] = pool_blocks[bid].block_hash
         return True
+
+    @property
+    def _compares_hashes(self) -> bool:
+        """Whether `_register` records the held blocks' hashes: request
+        granularity drops a holder only for a reallocated block, and
+        ``late_store`` stores only a reallocated block late. Block
+        granularity without ``late_store`` stops holding a block that left
+        the free queue either way, so it records none."""
+        return self.policy.late_store or not self.policy.per_block
 
     def _reallocated(self, bids: Set[int]) -> set[int]:
         """The held blocks among `bids` (blocks that left the free queue this
@@ -395,9 +405,26 @@ class WriteBackScheduler:
         finished = set(scheduler_output.finished_req_ids or ())
         passed = {r for r in finished if not self._register(r)}
         # After registering: a request that finished last step may already
-        # have a block reused by this step's allocation.
+        # have a block reallocated by this step's allocation. Its base store
+        # would read the new contents, so the holder is finished without a
+        # store. A prefix hit keeps the block's contents and hash: the holder
+        # keeps the block, and its later store reads the same bytes. A block
+        # that left the free queue counts as reallocated without a block
+        # pool, as a copy destination, without a recorded hash, or when its
+        # holder was registered this step (the hash was recorded after this
+        # step's allocation, so it cannot tell).
         reused = allocated & self.owners.keys()
-        for req_id in {r for bid in reused for r in self.owners.get(bid, ())}:
+        if self.block_pool is None:
+            reallocated = reused
+        else:
+            registered_now = set().union(*(self.blocks[r] for r in finished - passed))
+            reallocated = (
+                self._reallocated(reused)
+                | (reused - self.registered_hashes.keys())
+                | (reused & copy_destinations(scheduler_output))
+                | (reused & registered_now)
+            )
+        for req_id in {r for bid in reallocated for r in self.owners.get(bid, ())}:
             self._finish(req_id, "dropped_requests")
         flush = self._near_eviction()
         for req_id in flush:
