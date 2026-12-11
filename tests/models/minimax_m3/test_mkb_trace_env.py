@@ -64,3 +64,26 @@ def test_no_override_is_identity():
         return 3
 
     assert mb._scoped(f, {}) is f
+
+
+def test_applies_token_window(monkeypatch):
+    """TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS..MAX_TOKENS: decode steps outside the window stay served."""
+    import types
+
+    import torch
+    from vllm import forward_context
+
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
+
+    attn = types.SimpleNamespace(kv_cache=types.SimpleNamespace(prefix="l0", kv_cache=torch.ones(1)), decode_rows=8)
+    plan = types.SimpleNamespace(mode="attn", sites=[types.SimpleNamespace(layer=types.SimpleNamespace(self_attn=attn))])
+    model = types.SimpleNamespace()
+    model.__dict__[mb.PLAN_ATTR] = plan
+    md = {"l0": types.SimpleNamespace(seq_lens=torch.zeros(8))}
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: types.SimpleNamespace(attn_metadata=md))
+    monkeypatch.setattr(msa_indexer, "is_prefill_step", lambda t, s, r: False)
+    monkeypatch.setattr(mb, "MAX_TOKENS", 64)
+    monkeypatch.setattr(mb, "MIN_TOKENS", 48)
+    assert [t for t in (8, 16, 32, 40, 48, 56, 64, 72, 96) if mb.applies(model, t)] == [48, 56, 64]
+    monkeypatch.setattr(mb, "MIN_TOKENS", 0)
+    assert [t for t in (0, 8, 64, 72) if mb.applies(model, t)] == [8, 64]

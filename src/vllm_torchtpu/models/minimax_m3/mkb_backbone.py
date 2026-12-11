@@ -51,6 +51,8 @@ logger = init_logger(__name__)
 
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
 MAX_TOKENS = int(envs.TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS)
+# Smaller decode steps stay served (c32: the MKB attention wins at T48 / T64 only).
+MIN_TOKENS = int(envs.TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS)
 MODES = ("full", "attn", "layout")
 PLAN_ATTR = "_mkb_plan"
 SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
@@ -225,14 +227,14 @@ def plan_of(model: Any) -> Plan | None:
 
 def applies(model: Any, num_tokens: int) -> bool:
     """Whether this step runs the MKB backbone (a shape guard in the trace): a decode step of whole 8-row tiles
-    of at most MAX_TOKENS rows, with the caches bound."""
+    of MIN_TOKENS..MAX_TOKENS rows, with the caches bound."""
     from vllm.forward_context import get_forward_context
 
     from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
 
     plan = plan_of(model)
     # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
-    if plan is None or plan.mode == "layout" or not 0 < num_tokens <= MAX_TOKENS:
+    if plan is None or plan.mode == "layout" or not max(MIN_TOKENS, 1) <= num_tokens <= MAX_TOKENS:
         return False
     attn = plan.sites[0].layer.self_attn
     md = get_forward_context().attn_metadata
