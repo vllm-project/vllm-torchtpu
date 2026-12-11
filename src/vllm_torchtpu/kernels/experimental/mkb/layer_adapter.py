@@ -169,11 +169,27 @@ def _served_dbg_fn(cfg, o):
             "iq": iq, "ik": ik, "qrows": qrows, "scores": scores[:, 0], "attn": att, "xa": xa}
 
 
+def _valid_scores(o, out):
+    """Scores masked to each row's scored columns (col < this rank's local pages of the row's sequence); the rest
+    of the [T, P] rows is never written by the indexer (uninitialized in both paths) and never read."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    t = out["scores"].shape[0]
+    meta = prologue.StepMeta(seq_lens=o["seq_lens"], block_tables=o["block_tables"], query_start_loc=o["cu_q_lens"],
+                             request_distribution=o["distribution"], positions=jnp.zeros((t,), I32),
+                             dcp_rank=cases._dcp_rank(), cos_sin_cache=o["cos_sin"])
+    plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=out["kv_00"], index_cache=out["idx_00"]))
+    n = jnp.where(plan.valid, plan.seq_pages[plan.seq_id], 0)
+    keep = lax.broadcasted_iota(I32, out["scores"].shape, 1) < n[:, None]
+    out["scores_valid"] = jnp.where(keep, out["scores"], 0.0)
+    out["scores_ncols"] = n
+    return out
+
+
 def _dbg_case(t, cfg, name, fn):
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     base = cases.served_layer(t, cfg, layers=1)
-    base.name, base.fn = name, fn
-    base.compare = tuple(base.compare) + ly.DEBUG_OUTPUTS
+    base.name, base.fn = name, lambda o: _valid_scores(o, fn(o))
+    base.compare = tuple(base.compare) + ly.DEBUG_OUTPUTS + ("scores_valid", "scores_ncols")
     return base
 
 
