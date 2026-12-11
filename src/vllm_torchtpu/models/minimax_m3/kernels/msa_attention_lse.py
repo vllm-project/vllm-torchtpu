@@ -155,10 +155,13 @@ elif PREFILL_STEP_WIDTHS != _STEP_WIDTHS:
 # One step per group paid a per-step cost worth ~2-3% of the call (pool48
 # selections, 1-2 groups a tile; bench j-caec1354).
 TILES_PER_STEP = 4
-# `pair` decode calls (`_chunked_call`): up to 24 tiles a grid step (one KV
-# head of a 192-token bucket), fewer grid steps (bench: -1.3..-2.7% at 32..512
-# tokens).
-DECODE_TILES_PER_STEP = 24
+# `pair` decode calls (`_chunked_call`): up to 48 tiles a grid step (one KV
+# head of a 384-token bucket), fewer grid steps (bench: -1.3..-2.7% at 32..512
+# tokens for 24 a step against 4). 48 changes only buckets of more than 24
+# tiles a head (from 200 tokens): steps of 36 / 56-tile heads no longer split
+# into 18 / 14 tiles (sets of 4 and a tail of 2). Kernel bench, DCP 8 one-call
+# region: 288 tokens -5.0%, 384 -1.9%, 448 -7.2%; up to 192 tokens unchanged.
+DECODE_TILES_PER_STEP = 48
 _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
