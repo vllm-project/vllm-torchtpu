@@ -168,8 +168,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     debug (bitwise localization only): also output the last layer's stage intermediates, DEBUG_OUTPUTS.
     moe (EP segment, layers 31-59): an ep_layer.EpMoe; step 7 runs its Kernel A parts with the EP routed experts
     (ka_parts is unused) and the operand groups are operand_groups(moe).
-    stack_offset: static row map per stacked group, {name: off or (mul, add)}: layer i of the call reads row
-    l0 + i + off (or mul * (l0 + i) + add: the norm_hoist stack's two rows per layer). The
+    stack_offset: static row map per stacked group, {name: off or (mul, add[, div])}: layer i of the call reads
+    row l0 + i + off (or (mul * (l0 + i) + add) // div: the norm_hoist stack's two rows per layer, the KV scale
+    stack's one page row per `share` layers). The
     stacks live in different row spaces (the o_proj / shared stacks over every decoder layer, the KA / EP copies
     over their segment, the EP experts over the MoE layers); l0 is the segment's own row, the offsets map it."""
     off = dict(stack_offset or {})
@@ -204,8 +205,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         for li in range(nl):  # stacked per-layer groups: this layer's row of the stack
             for n in stack:
                 o = off.get(n, 0)
-                mul, add = o if isinstance(o, tuple) else (1, o)
+                mul, add, div = (tuple(o) + (1,))[:3] if isinstance(o, tuple) else (1, o, 1)
                 row = mul * (l0_s[0] + li) + add
+                if div != 1:  # e.g. the KV scale stack: one page row per `share` layers
+                    row = row // div
                 # [L, X] vector stacks (o_s / s1 / s2 as the layout stores them) keep the [1, X] row shape
                 # the per-layer operand has; [L, 1, X] / weight stacks drop the leading dim.
                 per[li][n] = stk[n].at[pl.ds(row, 1)] if len(stk[n].shape) == 2 else stk[n].at[row]
