@@ -72,23 +72,21 @@ def _meta(t):
                 kv0=((NB, 16, 4, 256), U8), idx0=((NB, 17, 4, 128), U8))
 
 
-def _cfg(kind, stack=(), offsets=()):
+def _cfg(kind, stack=(), offsets=(), unstack=False):
     moe_kind = {"ka": None, "ep": "ep", "attn": ly.ATTN}[kind]
-    if moe_kind == ly.ATTN:
-        per, stk = ly.operand_groups(ly.ATTN, tuple(stack))
-    elif moe_kind == "ep":
-        per = tuple(x for x in ly.EP_PER_LAYER if x not in stack)
-        stk = ly.EP_STACKED + tuple(stack)
-    else:
-        per, stk = ly.operand_groups(None, tuple(stack))
+    un = () if not unstack else (ly.STACKED if moe_kind is None else ly.EP_STACKED)
+    per, stk = ly.operand_groups(moe_kind, tuple(stack), un)
     return mb.SiteCfg(kind=kind, moe_kind=moe_kind, row0=6, axis="x", n=N, hq=8, d=128, dcp=2, sm_scale=128 ** -0.5,
                       topk=16, from_scores=tuple(sorted(dict(init_blocks=0, local_blocks=1, depth=6).items())),
                       stack=tuple(stack), per_names=per, stk_names=stk, offsets=tuple(offsets), qkvn_eps=1e-6,
                       opts=OPTS, topk_e=4, routed_scale=2.0, eps=1e-6, plus_one=False, plus_one2=False,
-                      moe_offset=23)
+                      moe_offset=0 if unstack else 23, unstack=tuple(un))
 
 
-PER_SHAPES = dict(qk_tab=((11, 128), F32), kv=((NB, 16, 4, 256), U8), idx=((NB, 17, 4, 128), U8),
+PER_SHAPES = dict(tw=((128, 9216, 768), FP4), ts=((128, 72, 768), F32), ep_gate=((128, H), F32),
+                  ep_bias=((128,), F32), ep_w13=((18, H, H), FP4), ep_s13=((18, 48, 1, H), F32),
+                  ep_w2=((18, 3072, H), FP4), ep_s2=((18, 24, 1, H), F32), ep_rx_moves=((32,), I32),
+                  qk_tab=((11, 128), F32), kv=((NB, 16, 4, 256), U8), idx=((NB, 17, 4, 128), U8),
                   sc=((NB, 8, 128), F32), o_w=((1024, H), E4M3), o_s=((H,), BF16), norm_w=((H,), F32),
                   bias=((128,), F32), s1=((768,), BF16), s2=((H,), BF16), w1=((H, 768), E4M3), w2=((384, H), E4M3),
                   nw2=((H,), F32), wq=((H, 1536), E4M3), sq=((1536,), BF16), gate_w=((128, H), BF16))
@@ -252,4 +250,17 @@ def test_group_body_lists_trace():
     fn = jax.jit(jax.shard_map(mb.group_body(c), mesh=_mesh(), in_specs=mb.group_specs(c),
                                out_specs=(P("x"), P("x")), check_vma=False))
     a, r = jax.eval_shape(fn, *fixed, list(pers), list(stks))
+    assert a.shape == (t * N, 1536) and r.shape == (t * N, H)
+
+
+@pytest.mark.parametrize("kind", ["ka", "ep"])
+def test_unstacked_nl4_bodies_trace(kind):
+    """TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=0: nl = 4 groups on the served per-layer tensors (layers_call unstack=)."""
+    import dataclasses
+
+    t = 16
+    c = dataclasses.replace(_cfg(kind, unstack=True), row0s=(0, 2, 4, 6), qkvn=True)
+    assert not set(c.stk_names) & {"tw", "ts"} and not any(x.startswith("ep_") for x in c.stk_names)
+    args = _body_args(c, t)
+    a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
     assert a.shape == (t * N, 1536) and r.shape == (t * N, H)

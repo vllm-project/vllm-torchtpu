@@ -184,7 +184,7 @@ def arm(model: Any) -> int:
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
-    from vllm_torchtpu.layers.adapter import mkb_layout, moe_tp_dense
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_redundant, moe_tp_dense
     from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
     from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3Model
 
@@ -208,7 +208,8 @@ def arm(model: Any) -> int:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn")
     first = ka[0]
     stats = mkb_layout.stats()
-    moe_offset = int(stats.get("ep_moe_offset") or 0)
+    restacked = _restacked()
+    moe_offset = int(stats.get("ep_moe_offset") or 0) if restacked else 0
     stack = tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
     for n in stack:
         if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
@@ -225,14 +226,17 @@ def arm(model: Any) -> int:
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs the int4 KV caches with DCP 2")
         routed = ly.block_sparse_moe.experts.routed_experts
         ep_row = mkb_layout.ep_row(routed)
-        if ep_row is None:
+        if restacked and ep_row is None:
             raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: layer {i} experts are not restacked")
+        # RESTACK=0: the stacked groups go per layer (unstack); l0 only indexes the XLA / norm stacks
         if mega_moe.OP_ATTR in ly.__dict__:
-            kind, l0 = "ka", int(mkb_layout.ka_row(routed))
+            kind, l0 = "ka", (int(mkb_layout.ka_row(routed)) if restacked else i - first)
             if not moe_tp_dense.active(routed):
                 raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: Kernel A layer {i} has no TP-dense copy")
         else:
-            kind, l0 = "ep", int(ep_row) - moe_offset
+            kind, l0 = "ep", (int(ep_row) - moe_offset) if restacked else i - first
+            if not restacked and moe_redundant.served_table(routed) is None:
+                raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: EP layer {i} has no replica moves table")
         if sites and sites[-1].kind == "ep" and kind == "ka":
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a Kernel A layer after an EP layer")
         offs = []
@@ -531,12 +535,17 @@ def _layer_names(plan: Plan, s: LayerSite):
     moe = ly.ATTN if plan.mode == "attn" else (None if s.kind == "ka" else "ep")
     stack = tuple(n for n, _ in s.offsets) if plan.mode == "full" else tuple(
         n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab"))
-    if moe == "ep":
-        per = tuple(x for x in ly.EP_PER_LAYER if x not in stack)
-        stk = ly.EP_STACKED + stack
-    else:
-        per, stk = ly.operand_groups(moe, stack)
+    unstack = () if moe == ly.ATTN or _restacked() else (ly.STACKED if moe is None else ly.EP_STACKED)
+    per, stk = ly.operand_groups(moe, stack, unstack)
     return moe, stack, per, stk
+
+
+def _restacked() -> bool:
+    """The restacked layout exists (mkb_layout armed); TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=0: the served per-layer
+    layout, each layer's own expert / TP-dense / router tensors go per layer (layers_call unstack=)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    return mkb_layout.has(mkb_layout.EP_GROUPS[0])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -568,6 +577,7 @@ class SiteCfg:
     moe_offset: int
     interpret: bool = False
     row0s: tuple = ()  # one static scale row0 per layer of the call (nl = len); () = (row0,)
+    unstack: tuple = ()  # STACKED / EP_STACKED names passed per layer (RESTACK=0)
     qkvn: bool = True  # False: the call returns (MoE output, residual) for a served front / the final norm
 
 
@@ -596,7 +606,8 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
         eps=float(s.layer.post_attention_layernorm.variance_epsilon),
         plus_one=bool(statics[0]) if statics else False,
         plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None,
-        moe_offset=int(moe_offset))
+        moe_offset=int(moe_offset),
+        unstack=tuple(x for x in per_names if x in ("tw", "ts") or x.startswith("ep_")))
 
 
 LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
@@ -669,6 +680,11 @@ def layer_body(c: SiteCfg):
             stk["ep_bias"] = stk["ep_bias"].astype(F32).reshape(stk["ep_bias"].shape[0], 1, -1)
         for per in pers:
             _cast_small(per, h, c)
+            if "ep_bias" in per:  # unstacked: the layer's bias as the (1, E) f32 row the kernel DMAs
+                per["ep_bias"] = per["ep_bias"].reshape(1, -1).astype(F32)
+            for nm in ("tw", "ep_w13", "ep_w2"):
+                if nm in per:
+                    per[nm] = stacked_ops.as_fp4(per[nm])
         per = pers[0]
         for nm in ("tw", "ep_w13", "ep_w2"):  # fp4 stacks arrive as uint8 bytes (mkb_layout)
             if nm in stk:
@@ -688,19 +704,22 @@ def layer_body(c: SiteCfg):
         idx = per["idx"]
         isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
         w1 = per["w1"] if "w1" in per else stk.get("w1")
+
+        def grp(nm):  # a STACKED / EP_STACKED group's one-layer view (stacked: drop the leading L)
+            return per[nm] if nm in per else stk[nm][0]
         moe, kp = None, None
         if c.moe_kind == ly.ATTN:
             moe = ly.ATTN
         elif c.moe_kind == "ep":
-            e = int(stk["ep_gate"].shape[1])
-            moe = ep_layer.ep_stage(n=c.n, t=t, h=h, f=int(stk["ep_w2"].shape[-2]), e=e, is2=int(w1.shape[-1]),
-                                    num_experts=e, local=e // c.n, groups=int(stk["ep_w13"].shape[1]),
-                                    num_moves=stk["ep_rx_moves"].shape[-1] // 2, rank_axis=c.axis, nq=nq_out,
+            e = int(grp("ep_gate").shape[0])
+            moe = ep_layer.ep_stage(n=c.n, t=t, h=h, f=int(grp("ep_w2").shape[-2]), e=e, is2=int(w1.shape[-1]),
+                                    num_experts=e, local=e // c.n, groups=int(grp("ep_w13").shape[0]),
+                                    num_moves=grp("ep_rx_moves").shape[-1] // 2, rank_axis=c.axis, nq=nq_out,
                                     qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps,
-                                    gate_dtype=stk["ep_gate"].dtype, moe_offset=c.moe_offset,
+                                    gate_dtype=grp("ep_gate").dtype, moe_offset=c.moe_offset,
                                     interpret=c.interpret)
         else:
-            kp = _ka_parts(n=c.n, t=t, h=h, gate_w=per["gate_w"], w1=w1, tw=stk["tw"], ts=stk["ts"], nq=nq_out,
+            kp = _ka_parts(n=c.n, t=t, h=h, gate_w=per["gate_w"], w1=w1, tw=grp("tw"), ts=grp("ts"), nq=nq_out,
                            qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps, opts=c.opts,
                            axis=c.axis, interpret=c.interpret)
         geom = ly.LayerGeom(t=t, h=h, nq_heads=c.hq, d=c.d, rotary=cos_sin.shape[1], nq=nq, q_pad=q_pad.shape[0],
@@ -709,7 +728,7 @@ def layer_body(c: SiteCfg):
         me = jax.lax.axis_index(c.axis).reshape(1).astype(I32) if c.interpret else None
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=c.interpret, me=me, moe=moe, stack=c.stack,
-                              stack_offset={nm: offsets[nm] for nm in c.stack}, qkvn=c.qkvn)
+                              stack_offset={nm: offsets[nm] for nm in c.stack}, qkvn=c.qkvn, unstack=c.unstack)
         partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(c.d, cos_sin.shape[1]))
         shared = dict(qkv=qkv, res=res, cos_sin=cos_sin, partner=partner, factors=factors, table=table,
                       words=words, pos=pos, mask=mask, s_table=_s_table(c.interpret))
@@ -754,6 +773,8 @@ def _build_layer_op(plan: Plan, s: LayerSite, key: tuple, moe_offset: int):
 def mk_e(per, stk) -> int:
     if "gate_w" in per:
         return int(per["gate_w"].shape[0])
+    if "ep_gate" in per:
+        return int(per["ep_gate"].shape[0])
     if "ep_gate" in stk:
         return int(stk["ep_gate"].shape[1])
     return 0
@@ -806,6 +827,15 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
         nw2=lambda: norm_hoist._stacked(nn2, norm_hoist._WEIGHT) if getattr(nn2, norm_hoist._WEIGHT, None)
         is not None else nn2.weight,
         wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(moe))
+    if not _restacked():  # RESTACK=0: the layer's own stacked-group tensors, per layer
+        from vllm_torchtpu.layers.adapter import moe_redundant, moe_tp_dense
+
+        routed = moe.experts.routed_experts
+        src.update(ep_gate=lambda: moe.gate.weight, ep_bias=lambda: moe.e_score_correction_bias,
+                   ep_w13=lambda: routed.w13_weight, ep_s13=lambda: routed.w13_weight_scale,
+                   ep_w2=lambda: routed.w2_weight, ep_s2=lambda: routed.w2_weight_scale,
+                   ep_rx_moves=lambda: moe_redundant.served_table(routed),
+                   tw=lambda: moe_tp_dense.operands(routed)[0], ts=lambda: moe_tp_dense.operands(routed)[1])
     per = {nm: src[nm]() for nm in per_names}
     stk = {}
     for nm in stk_names:
