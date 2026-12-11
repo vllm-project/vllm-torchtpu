@@ -574,6 +574,7 @@ def write_fp4_runs(
     *,
     max_runs: int,
     interpret: bool = False,
+    parts: bool = False,
 ) -> list[jax.Array]:
     """`write_runs` of `msa.write_fp4`'s targets (``Rows(kv_cache, K/V
     nibbles)``, ``Rows(index_cache, index nibbles, 4, index scales)``,
@@ -623,6 +624,11 @@ def write_fp4_runs(
     num_runs, *run_tables = token_runs(pages, slots, num_pages, max_runs)
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     first_cache = 5 + len(inputs)
+    if parts:
+        # For a parent kernel (kernels/experimental/mkb): the body takes (5 SMEM run tables, k, v, index_k,
+        # the 3 caches in, the 3 caches out, *scratch); in and out may be the same HBM refs (aliased).
+        return dict(kern=kernel, scalars=(num_runs[None], *run_tables), inputs=tuple(inputs),
+                    scratch=tuple(scratch), vmem_bytes=vmem_bytes)
     return tight_vmem.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(

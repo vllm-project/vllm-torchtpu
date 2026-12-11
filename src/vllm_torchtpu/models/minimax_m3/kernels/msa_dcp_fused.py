@@ -48,6 +48,7 @@ Every arithmetic step is the unfused path's, so the output is bitwise equal
 merge repeats `merge_partials`' f32 ops element by element).
 """
 
+import dataclasses
 import functools
 import itertools
 
@@ -384,6 +385,10 @@ def _merge_parts(c_ref, topk, merge_ref):
 def _device(axis, device, interpret):
     # The CPU interpreter's discharge of a remote DMA takes a bare index on a
     # 1-D mesh (its dict form gathers a tuple); TPU takes the named axis.
+    # A callable axis maps the DCP index to the device id itself (the decode
+    # megakernel runs this body under the 1-D TP mesh, kernels/experimental/mkb).
+    if callable(axis):
+        return axis(device, interpret)
     return device if interpret else {axis: device}
 
 
@@ -638,7 +643,7 @@ def _body(
         pl.semaphore_signal(
             barrier,
             inc=1,
-            device_id={axis: other},
+            device_id=axis(other, False) if callable(axis) else {axis: other},
             device_id_type=pl.DeviceIdType.MESH,
         )
         if cand_fill is not None:  # local work under the barrier's latency
@@ -1075,6 +1080,20 @@ def _final_waits(
             _wait(part_lse.at[:, pl.ds(t0, t1 - t0)], send_sem.at[lse_sem])
 
 
+@dataclasses.dataclass(frozen=True)
+class FusedParts:
+    """fused_attend_and_merge(parts=True): the body, its operands (the first num_sp are the scalar-prefetch ones)
+    with their memory spaces, and its scratch, for running it inside another kernel (kernels/experimental/mkb)."""
+    kern: object
+    num_sp: int
+    operands: tuple
+    in_specs: tuple
+    out_shape: object
+    scratch: tuple
+    vmem_limit: int
+    collective_id: int
+
+
 def fused_attend_and_merge(
     rank: jax.Array,
     q: jax.Array,
@@ -1093,6 +1112,7 @@ def fused_attend_and_merge(
     interpret: bool = False,
     selection: str = "candidates",
     from_scores: dict | None = None,
+    parts: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`from_scores` (``init_blocks``, ``local_blocks``, ``depth``; with
     OPT "pk"): `candidates` is this rank's block scores ``[T, 1, P]``; the
@@ -1320,8 +1340,7 @@ def fused_attend_and_merge(
         cand_in = candidates.astype(jnp.float32)
         if from_scores is not None:
             cand_in = cand_in.reshape(num_tokens, candidates.shape[-1])
-    res = tight_vmem.pallas_call(
-        functools.partial(
+    kern = functools.partial(
             _kernel_packed if packed else _kernel,
             **({"rows_ahead": rows_ahead} if rows_ahead else {}),
             **({"async_inputs": True} if async_inputs else {}),
@@ -1352,19 +1371,8 @@ def fused_attend_and_merge(
             topk=topk,
             interpret=interpret,
             **({"scale_row0": scale_row0} if scale_row0 else {}),
-        ),
-        grid_spec=grid_spec,
-        out_shape=out_shape,
-        compiler_params=pltpu.CompilerParams(
-            collective_id=(
-                None if {"empty", "nobar"} & probes else _COLLECTIVE_ID
-            ),
-            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
-            disable_bounds_checks=True,
-        ),
-        interpret=_INTERPRET if interpret else False,
-        name="minimax_m3_msa_dcp_fused_decode",
-    )(*(
+        )
+    operands = (
         (
             jnp.concatenate(
                 [rank, jnp.zeros((3,), jnp.int32)]
@@ -1402,7 +1410,25 @@ def fused_attend_and_merge(
             kv_cache,
             *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
         )
-    ))
+    )
+    if parts:
+        return FusedParts(kern=kern, num_sp=num_sp, operands=operands, in_specs=tuple(in_specs),
+                          out_shape=out_shape, scratch=tuple(grid_spec.scratch_shapes),
+                          vmem_limit=_VMEM_LIMIT_BYTES, collective_id=_COLLECTIVE_ID)
+    res = tight_vmem.pallas_call(
+        kern,
+        grid_spec=grid_spec,
+        out_shape=out_shape,
+        compiler_params=pltpu.CompilerParams(
+            collective_id=(
+                None if {"empty", "nobar"} & probes else _COLLECTIVE_ID
+            ),
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+            disable_bounds_checks=True,
+        ),
+        interpret=_INTERPRET if interpret else False,
+        name="minimax_m3_msa_dcp_fused_decode",
+    )(*operands)
     if selection == "return":
         out, sel = res
         return out, sel[:, None, :]

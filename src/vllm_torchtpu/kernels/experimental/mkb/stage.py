@@ -25,12 +25,20 @@ def _vmem_like(ref):
     return pltpu.VMEM(tuple(ref.shape), ref.dtype)
 
 
-def run(kern, operands, outputs, scratch, *, lead=()):
-    """kern(*lead, *operands, *outputs, *scratch). lead: leading refs passed as is (scalar refs, rank, ...)."""
+def shapes(operands, outputs, scratch):
+    """The buffers run() allocates for these operands / outputs / scratch, in its order."""
+    ins = [o for o in operands if isinstance(o, ToVmem)]
+    outs = [o for o in outputs if isinstance(o, ToVmem)]
+    return ([_vmem_like(o.ref) for o in ins] + [_vmem_like(o.ref) for o in outs]
+            + [pltpu.SemaphoreType.DMA((max(len(ins) + len(outs), 1),))] + list(scratch))
+
+
+def run(kern, operands, outputs, scratch, *, lead=(), bufs=None):
+    """kern(*lead, *operands, *outputs, *scratch). lead: leading refs passed as is (scalar refs, rank, ...).
+    bufs: the parent's own refs for shapes(...) instead of pl.run_scoped (the CPU interpreter loses the grid
+    context inside run_scoped, so a body calling pl.program_id needs parent-level scratch there)."""
     ins = [i for i, o in enumerate(operands) if isinstance(o, ToVmem)]
     outs = [i for i, o in enumerate(outputs) if isinstance(o, ToVmem)]
-    shapes = ([_vmem_like(operands[i].ref) for i in ins] + [_vmem_like(outputs[i].ref) for i in outs]
-              + [pltpu.SemaphoreType.DMA((max(len(ins) + len(outs), 1),))] + list(scratch))
 
     def body(*bufs):
         in_v, out_v = bufs[:len(ins)], bufs[len(ins):len(ins) + len(outs)]
@@ -52,4 +60,7 @@ def run(kern, operands, outputs, scratch, *, lead=()):
         for c in cps:
             c.wait()
 
-    pl.run_scoped(body, *shapes)
+    if bufs is not None:
+        body(*bufs)
+    else:
+        pl.run_scoped(body, *shapes(operands, outputs, scratch))
