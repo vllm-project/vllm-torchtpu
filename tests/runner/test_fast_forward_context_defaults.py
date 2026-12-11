@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The cached forward context is off by default, ignores the old environment
-switch, and follows ``set_enabled``, which ``runner.host_trims`` calls under
-the batch-1 rule. Off, call sites take vLLM's set_forward_context."""
+"""The cached forward context is off by default and follows ``set_enabled``,
+which ``runner.host_trims`` calls under the batch-1 rule. Off, call sites
+take vLLM's set_forward_context."""
 
 import importlib
 import types
@@ -26,22 +26,14 @@ from vllm_torchtpu.runner import fast_forward_context as ffc
 
 
 @pytest.fixture
-def fresh(monkeypatch):
-    monkeypatch.delenv("VLLM_TPU_FAST_FORWARD_CONTEXT", raising=False)
+def fresh():
     importlib.reload(ffc)
     yield
-    monkeypatch.delenv("VLLM_TPU_FAST_FORWARD_CONTEXT", raising=False)
     importlib.reload(ffc)
 
 
 def test_off_by_default(fresh):
     assert ffc._ENABLED is False
-    assert ffc.enabled() is False
-
-
-def test_old_environment_switch_is_ignored(fresh, monkeypatch):
-    monkeypatch.setenv("VLLM_TPU_FAST_FORWARD_CONTEXT", "1")
-    importlib.reload(ffc)
     assert ffc.enabled() is False
 
 

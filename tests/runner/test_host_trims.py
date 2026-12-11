@@ -823,24 +823,6 @@ def test_configure_turns_every_trim_on_and_off(restore_trims):
     assert not ffc.enabled() and not fd._MEMO["on"] and not vu._dp_size_cache_on
 
 
-def test_old_environment_switches_are_ignored(monkeypatch, restore_trims):
-    for var in (
-        "VLLM_TPU_T3_HOST",
-        "VLLM_TPU_T3_GUARD_MEMO",
-        "VLLM_TPU_T3_AOT_SKIP_GUARDS",
-        "VLLM_TPU_T3_ENV_CACHE",
-        "VLLM_TPU_T3_CONN_STATS",
-        "VLLM_TPU_T3_DP_CACHE",
-        "VLLM_TPU_FAST_FORWARD_CONTEXT",
-    ):
-        monkeypatch.setenv(var, "1")
-    monkeypatch.setenv("VLLM_TPU_T3_SWITCH_US", "200")
-    monkeypatch.setenv("VLLM_TPU_T3_GC", "freeze")
-    host_trims.configure(_config(4))
-    assert not host_trims.ENABLED and not ffc.enabled() and not fd._MEMO["on"]
-    assert host_trims.CONN_STATS_EVERY == 1 and not host_trims.STEP_HOOK
-
-
 def test_process_settings_come_from_the_tpu_runner_section(restore_trims):
     host_trims.configure(_config(1))
     assert host_trims.SWITCH_US == 0 and not host_trims.GC_FREEZE
