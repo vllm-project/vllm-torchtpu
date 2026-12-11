@@ -655,7 +655,7 @@ _ROPE_ORDERS = {
 }
 
 
-def _mode2_fingerprint(layers, *, sal, order=(False, False), versions=None):
+def _pp8_dcp_fingerprint(layers, *, sal, order=(False, False), versions=None):
     return rlf.measured_glm_layout_fingerprint(
         _stage_manifest(layers, sal=sal),
         page_tokens=PAGE,
@@ -670,24 +670,27 @@ def _mode2_fingerprint(layers, *, sal, order=(False, False), versions=None):
 
 @pytest.mark.parametrize("sal", [True, False])
 @pytest.mark.parametrize("order", sorted(_ROPE_ORDERS))
-def test_mode2_half_split_fingerprint_matches_the_cross_tree_golden(sal, order):
+def test_pp8_dcp_half_split_fingerprint_matches_the_cross_tree_golden(sal, order):
     # Every stage, a short stage holding no indexer layer, and the decode's
     # full layer set hash alike, to the literal the decode tree asserts too.
     for layers in (STAGE_LAYERS[0], STAGE_LAYERS[7], range(3, 6), range(79)):
-        fingerprint, _ = _mode2_fingerprint(layers, sal=sal, order=_ROPE_ORDERS[order])
+        fingerprint, _ = _pp8_dcp_fingerprint(
+            layers, sal=sal, order=_ROPE_ORDERS[order]
+        )
         assert fingerprint == _HALF_SPLIT_GOLDEN[(sal, order)]
 
 
 @pytest.mark.parametrize("sal", [True, False])
-def test_mode2_mixed_rope_orders_never_pair(sal):
+def test_pp8_dcp_mixed_rope_orders_never_pair(sal):
     # A stage and the decode pair only on the same declared order: the four
     # orders (none, MLA, indexer, both) hash to four different values.
     stage = {
-        order: _mode2_fingerprint(STAGE_LAYERS[7], sal=sal, order=order)[0]
+        order: _pp8_dcp_fingerprint(STAGE_LAYERS[7], sal=sal, order=order)[0]
         for order in [(False, False), *_ROPE_ORDERS.values()]
     }
     decode = {
-        order: _mode2_fingerprint(range(79), sal=sal, order=order)[0] for order in stage
+        order: _pp8_dcp_fingerprint(range(79), sal=sal, order=order)[0]
+        for order in stage
     }
     assert len(set(stage.values())) == 4
     for producer_order, producer in stage.items():
@@ -695,25 +698,25 @@ def test_mode2_mixed_rope_orders_never_pair(sal):
             assert (producer == decode_fp) == (producer_order == decode_order)
 
 
-def test_mode2_boot_fingerprints_with_the_run_wheels():
-    # The fingerprint the mode-2 run's legs log at boot (SEQ_ALONG_LANE,
-    # torch_tpu / libtpu as installed there): 668dd54c... with the interleaved
-    # order on both legs, d8eedc4f... once both legs permute both kinds. The
-    # decode tree asserts the same two values.
+def test_pp8_dcp_boot_fingerprints_with_the_run_wheels():
+    # The fingerprint the run's PP8 prefill and DCP decode legs log at boot
+    # (SEQ_ALONG_LANE, torch_tpu / libtpu as installed there): 668dd54c... with
+    # the interleaved order on both legs, d8eedc4f... once both legs permute
+    # both kinds. The decode tree asserts the same two values.
     def run_wheels(package):
         return {
             "torch_tpu": "0.1.1+release.2026.9.22.20261003154636",
             "libtpu": "0.0.47",
         }[package]
 
-    interleaved, payload = _mode2_fingerprint(
+    interleaved, payload = _pp8_dcp_fingerprint(
         STAGE_LAYERS[7], sal=True, versions=run_wheels
     )
     assert payload["indexer_layout"] == "seq_along_lane"
     assert interleaved == (
         "668dd54c7291fe15856408760d4ba18e0dcf8949bdbfe0367c03dbd6fa1e9736"
     )
-    half_split, payload = _mode2_fingerprint(
+    half_split, payload = _pp8_dcp_fingerprint(
         STAGE_LAYERS[7], sal=True, order=(True, True), versions=run_wheels
     )
     assert payload["mla_rope_order"] == payload["indexer_rope_order"] == "half_split"

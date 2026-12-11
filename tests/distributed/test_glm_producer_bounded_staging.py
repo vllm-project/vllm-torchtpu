@@ -21,7 +21,7 @@ pipeline stage hints every GLM pool ceil(max_model_len / block_size) pages
 refuses to boot unless tpu-sync reports every storage bounded at
 leases x 4,096 pages of its own stride. The manifests are the GLM-5.2 PP8
 stage manifests of test_glm_pool_tags_per_stage.py (22 and 23 pools, one
-per storage), at the pool size of a mode-2 PP8 stage (15,863 pages). No TPU
+per storage), at the pool size of a GLM-5.2 PP8 stage (15,863 pages). No TPU
 runtime or transport is involved.
 """
 
@@ -68,12 +68,12 @@ MAX_MODEL_LEN = 1_048_576
 HINT = 4096
 LEASES = 2
 SLOTS = LEASES * HINT
-# The KV pool of each GLM storage on a mode-2 PP8 producer stage, in pages.
+# The KV pool of each GLM storage on a GLM-5.2 PP8 producer stage, in pages.
 POOL_PAGES = 15_863
-# Host bytes per GLM page of each stage kind (the mode-2 caches: nope 131,072,
+# Host bytes per GLM page of each stage kind (the PP8 caches: nope 131,072,
 # rope 16,384 and the SEQ_ALONG_LANE indexer page 33,792 bytes per page).
 PAGE_BYTES = {0: 1_462_272, 1: 1_575_936, 2: 1_542_144}
-# The bounded arena per shard at leases=2, as the r3 producer's stages would
+# The bounded arena per shard at leases=2, as the PP8 producer's stages would
 # report it: s0, the 10 + 3 stages (s1, s3, s5, s7), the 10 + 2 stages.
 ARENA_BYTES = {0: 11_978_932_224, 1: 12_910_067_712, 2: 12_633_243_648}
 SCOPE = (
@@ -81,7 +81,7 @@ SCOPE = (
     "that are TP1 / PCP1 / DCP1 pipeline stages only"
 )
 
-# The PD recipe's run gate for a flagged PP8 producer at leases=2. Counted
+# The run's log check for a flagged PP8 producer at leases=2. Counted
 # lines: each pattern must appear on exactly that many lines of the eight
 # stage logs (grep -cF). Must-lines: at least once. Must-nots and live
 # patterns: never (the live ones on both legs, at any time).
@@ -140,7 +140,7 @@ def _worker(
     kv_role=None,
     max_model_len=MAX_MODEL_LEN,
 ):
-    """A worker of one pipeline stage (or another engine shape) at the mode-2
+    """A worker of one pipeline stage (or another engine shape) at the GLM-5.2 PP8
     geometry: 256-token pages, max_model_len 1,048,576."""
     cfg = _make_vllm_config(
         is_producer=is_producer,
@@ -167,7 +167,7 @@ def _worker(
 
 
 def _pool_caches(layers, pages):
-    """The mode-2 caches of ``layers`` (test_glm_pool_tags_per_stage's) with
+    """The PP8 caches of ``layers`` (test_glm_pool_tags_per_stage's) with
     ``pages`` pages per pool."""
 
     def resized(tensor):
@@ -1103,7 +1103,7 @@ def test_the_boot_check_refuses_a_storage_holding_two_pools():
 
 
 @pytest.mark.parametrize("stage", [0, 1, 2])
-def test_the_boot_check_passes_the_r3_geometry(stage):
+def test_the_boot_check_passes_the_pp8_stage_geometry(stage):
     manifest = _stage_manifest(stage)
     staging = _summary(manifest)
     assert staging["bounded_storage_bytes_per_shard"] == ARENA_BYTES[stage]
@@ -1133,11 +1133,11 @@ def test_the_boot_check_accepts_read_only_mapping_entries():
 
 
 # ---------------------------------------------------------------------------
-# The recipe's log contract.
+# The run's log contract.
 # ---------------------------------------------------------------------------
 
 
-def test_eight_flagged_stages_log_what_the_recipe_gate_counts():
+def test_eight_flagged_stages_log_what_the_log_check_counts():
     # One worker per stage, each logging its own lines; the gate greps the
     # rendered text, so render it.
     lines = []
