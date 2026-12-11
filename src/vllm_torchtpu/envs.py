@@ -266,6 +266,8 @@ if TYPE_CHECKING:
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_SPEC_FUSED_POST_BACKBONE: bool = False
+    TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -2178,6 +2180,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
     ),
+    # Async DSpark/DFlash decode step with one verify chunk: the verify head,
+    # the bonus/target row gather, the keyed verify, the draft context-KV
+    # write, the folded draft step and the substitution glue run as ONE
+    # compiled program instead of six; the host prep runs before it and the
+    # host bookkeeping after it. Steps it does not cover keep today's path.
+    # Same ops and the same RNG counter advance: same tokens.
+    "TPU_SPEC_FUSED_POST_BACKBONE": env_bool(
+        "TPU_SPEC_FUSED_POST_BACKBONE", default=False
+    ),
+    # Barrier-semaphore collective id of the draft pair LSE-merge kernels
+    # (kernels/collectives/pair_lse_merge.py). 0 shares the id of the TP
+    # all-reduce / all-gather / Markov kernels, whose barrier waits for every
+    # rank while the pair barrier waits for one peer; another id (6 is free)
+    # gives the pair kernels their own semaphore. Same data.
+    "TPU_DRAFT_PAIR_COLLECTIVE_ID": env_int("TPU_DRAFT_PAIR_COLLECTIVE_ID", 0),
     # DSpark draft MLP: store each draft layer's bf16 gate_up / down weight
     # as this many column blocks ([n, n_in, n_out / n], contiguous) and
     # contract them one block at a time, so XLA can prefetch each block into
