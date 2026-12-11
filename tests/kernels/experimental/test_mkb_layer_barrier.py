@@ -54,3 +54,31 @@ def test_without_override_the_call_barrier_shows_up(monkeypatch):
     import contextlib
     monkeypatch.setattr(ly, "barrier", lambda module, sem: contextlib.nullcontext())
     assert "get_barrier_semaphore" in _jaxpr_text()
+
+
+def test_layer_caches_pinned_hbm():
+    """The c16 layer writes its kv / idx / scale caches through (no input_output_aliases): they must reach the call
+    HBM-constrained, or XLA may prefetch a small one into VMEM and the writes land in that copy (see
+    test_mkb_c32_split.test_c32_split_layer_caches_pinned_hbm)."""
+    from jax._src import core as jcore
+    from jax.experimental.pallas import tpu as pltpu
+
+    def calls(jaxpr):
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "pallas_call":
+                yield eqn
+            for sub in jcore.jaxprs_in_params(eqn.params):
+                yield from calls(sub)
+
+    T = 16
+    shp, max_tiles, mr = b.shapes(T, NB=64)
+    names = list(shp)
+    mesh = Mesh(np.array(jax.devices()[:b.N]), ("x",))
+    f = jax.shard_map(b.body_fn(T, names, max_tiles, mr), mesh=mesh, in_specs=(P("x"),) * len(names),
+                      out_specs=(P("x"), P("x")), check_vma=False)
+    args = [jax.ShapeDtypeStruct((b.N,) + s, d) for s, d in shp.values()]
+    jx = jax.make_jaxpr(f)(*args)
+    (eqn,) = [e for e in calls(jx.jaxpr) if e.params["name"].startswith("mkb_layers_")]
+    hbm = [v.aval.shape for v in eqn.invars if getattr(v.aval, "memory_space", None) == pltpu.HBM]
+    want = [shp[n][0] for n in ("kv", "idx", "sc")]
+    assert hbm == want, (hbm, want)

@@ -206,3 +206,41 @@ def test_c32_split_layer_structure():
     assert "get_barrier_semaphore" not in txt
     assert tar.BARRIER_OVERRIDE[0] is None
     assert c32_layer.msa_dcp_fused.BARRIER_OVERRIDE[0] is None
+
+
+def _pallas_calls(jaxpr):
+    from jax._src import core as jcore
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "pallas_call":
+            yield eqn
+        for sub in jcore.jaxprs_in_params(eqn.params):
+            yield from _pallas_calls(sub)
+
+
+def _cache_spaces(case, mesh, name):
+    """Memory spaces of the kv / idx / scale cache operands (the 4-D u8 and [pages, 8, 128] f32 ones) of the
+    traced pallas_call `name`."""
+    one, *_ = harness.programs(case, mesh)
+    jx = jax.make_jaxpr(one)(*harness.abstract_args(case, mesh))
+    (eqn,) = [e for e in _pallas_calls(jx.jaxpr) if e.params["name"] == name]
+    caches = [v.aval for v in eqn.invars
+              if (v.aval.dtype == jnp.uint8 and v.aval.ndim == 4) or (v.aval.dtype == jnp.float32 and v.aval.ndim == 3
+                                                                     and v.aval.shape[1:] == (8, 128))]
+    assert len(caches) == 3, caches
+    return [getattr(a, "memory_space", None) for a in caches]
+
+
+def test_c32_split_layer_caches_pinned_hbm(monkeypatch):
+    """Write-through caches must reach the call as HBM-constrained operands. An unaliased operand is read-only to
+    XLA, whose memory-space assignment then may prefetch a small one into VMEM (copy-start / copy-done before the
+    call) and hand the kernel that copy: the in-kernel writes are lost (TPU j-ba91450c: the [pages, 8, 128] scale
+    cache at T16 / T32, 2 / 4 MiB per rank; kv / idx were too big to prefetch). The CPU interpreter cannot show it
+    (it aliases the caches), so the check is on the traced operands. Negative control: unpinned when aliased."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    cfg = C.served(layers=1, ctx=CTX)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    case = M.mkb_c32_split(16, cfg)
+    assert _cache_spaces(case, mesh, "mkb_c32_split-t16") == [pltpu.HBM] * 3
+    monkeypatch.setattr(c32_layer, "hbm_caches", lambda caches, alias: list(caches))  # the pre-fix operands
+    assert pltpu.HBM not in _cache_spaces(case, mesh, "mkb_c32_split-t16")

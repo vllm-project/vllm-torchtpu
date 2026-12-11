@@ -26,6 +26,9 @@ are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
 Each stage with a barrier round has its own REGULAR semaphore (gather, all-to-all, fused; layer.barrier), so the
 call has no collective id. Caches: write-through (plain ANY inputs written in kernel, no input_output_aliases next
 to remote DMA); `alias_caches` (the CPU interpreter, whose input refs do not carry writes out) aliases them instead.
+Write-through caches are pinned to HBM (`hbm_caches`): XLA sees a read-only operand, and its memory-space assignment
+may prefetch a small one into VMEM (copy-start / copy-done before the call), so the kernel's writes land in that
+temporary copy and never reach the cache (the scale pages at T16 / T32, 2 / 4 MiB per rank, j-ba91450c).
 """
 
 import dataclasses
@@ -83,6 +86,16 @@ def _bytes(shapes):
     return total
 
 
+def hbm_caches(caches, alias):
+    """The write-through caches as pallas_call operands: constrained to HBM (identity on values) unless aliased.
+    An unaliased operand is read-only to XLA, which may place it in VMEM (memory-space assignment prefetch) and
+    hand the kernel that copy: the in-kernel writes are then lost. Not a kill-switched pin (hbm_pin.pin_hbm):
+    without it the result is wrong, not slower."""
+    if alias:
+        return list(caches)
+    return [pltpu.with_memory_space_constraint(c, pltpu.HBM) for c in caches]
+
+
 def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
                     interpret=False, alias_caches=None, debug=False):
     """One c32 attention layer + o_proj per rank: (plan: c32_prologue.C32Plan, meta: (seq_lens, block_tables,
@@ -135,7 +148,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
     staged = [qkv, cos_sin, partner, factors, qk_tab.astype(F32), plan.fold_src, plan.cand_pos, plan.local_page,
               plan.local_limit, plan.base, plan.hadamard]
-    any_ops = [*staged, plan.itable, plan.atable, kv, idx, sc, o_w, o_s.reshape(1, -1).astype(F32), s_table]
+    any_ops = [*staged, plan.itable, plan.atable, *hbm_caches((kv, idx, sc), alias), o_w,
+               o_s.reshape(1, -1).astype(F32), s_table]
     n_sp, n_staged = len(smem_ops), len(staged)
     cache_at = n_sp + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
 
