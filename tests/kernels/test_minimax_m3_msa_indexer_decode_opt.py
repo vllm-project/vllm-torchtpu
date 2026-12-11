@@ -1,7 +1,7 @@
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes / ds / spread / pages<N> / even / oneclass / vout: the decode (token-major,
-transposed) block_scores tiles give the same bits as the default kernel on a
-folded 4-bit index cache (Pallas interpret mode)."""
+defer / lanes / ds / spread / pages<N> / even / oneclass / vout: the decode
+(token-major, transposed) block_scores tiles give the same bits as the default
+kernel on a folded 4-bit index cache (Pallas interpret mode)."""
 
 import functools
 
@@ -15,7 +15,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_fp4, msa_indexer
 S, D = 128, 128
 
 
-def _case(seed, ctx, max_num_seqs, pages_per_seq):
+def _case(seed, ctx, max_num_seqs, pages_per_seq, q_lens=None):
     rng = np.random.default_rng(seed)
     num = len(ctx)
     pool = max_num_seqs * pages_per_seq + 8
@@ -23,7 +23,8 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq):
     seq_lens = np.zeros(max_num_seqs, np.int32)
     seq_lens[:num] = ctx
     cu = np.zeros(max_num_seqs + 1, np.int32)
-    cu[1 : num + 1] = np.cumsum([8] * num)
+    q_lens = [8] * num if q_lens is None else q_lens
+    cu[1 : num + 1] = np.cumsum(q_lens)
     cu[num + 1 :] = cu[num]
     key = jax.random.PRNGKey(seed)
     nib = jax.random.randint(key, (pool, S, D), 0, 16, jnp.int32).astype(jnp.uint8)
@@ -31,7 +32,9 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq):
         jax.random.fold_in(key, 1), (pool, D), jnp.float32, 0.01, 0.03
     )
     cache = msa_fp4.pack_rows(nib, scl)
-    q = jax.random.normal(jax.random.fold_in(key, 2), (8 * num, 1, D), jnp.float32)
+    q = jax.random.normal(
+        jax.random.fold_in(key, 2), (int(cu[num]), 1, D), jnp.float32
+    )
     args = (
         q.astype(jnp.bfloat16),
         cache,
@@ -120,6 +123,20 @@ def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
     assert _run(monkeypatch, spec, args, lower=True) != _run(
         monkeypatch, "noclamp,defer,lanes", args, lower=True
     )
+
+
+def test_decode_opt_oneclass_long_request_same_bits(monkeypatch):
+    # A 40-row request on a decode-sized step: the large class by default,
+    # several decode tiles with "oneclass" (unrounded queries in both).
+    q_lens = [8, 40, 8, 8, 8]
+    args, cu = _case(5, CTX, 6, 512, q_lens)
+    assert not msa_indexer.is_prefill_step(int(cu[-1]), 6)
+    spec = "noclamp,defer,lanes,ds,spread,pages256,even"
+    base = _valid(_run(monkeypatch, spec, args), cu, CTX)
+    got = _valid(_run(monkeypatch, spec + ",oneclass", args), cu, CTX)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
 
 
 def test_decode_opt_pages_keep_score_width(monkeypatch):
