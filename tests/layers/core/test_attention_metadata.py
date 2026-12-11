@@ -59,7 +59,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
         runner._h2d_reuse = {}
-        runner._stage_products_cache = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
+        runner._stage_products_cache = {}
         runner._staged_block_table_views = {}
         runner._dp_lockstep_enabled = lambda: False
         runner.attn_groups = []
@@ -1255,7 +1255,6 @@ class TestBlockTableUploadSkip:
         )
         key = attention_metadata._stage_products_key(
             ctx,
-            torch.zeros(48, dtype=torch.int32),
             4,
             [(0, 4, 6), (24, 4, 6)],
             [(0, None, 6), (1, None, 6)],
@@ -1367,12 +1366,26 @@ class TestBlockTableUploadSkip:
         stage_with_offsets([0, 16, 0])
         assert len(programs) == 4
 
+        # Entries live per upload slot, at most STAGED_PRODUCTS_CACHE_SIZE of
+        # them: steps 1 and the zero-offset step stored one each (step 3 and
+        # the nonzero offsets had no key). A changed table re-uploads, which
+        # drops the slot's entries (all derived from the old upload); only the
+        # new step's entry stays.
+        slot_products = runner._stage_products_cache["staged_block_tables"]
+        assert isinstance(slot_products, BoundedCache)
+        assert slot_products.capacity == STAGED_PRODUCTS_CACHE_SIZE
+        assert len(slot_products) == 2
+        runner.input_batch.block_table[1].get_cpu_tensor.return_value[0, 0] += 1
+        stage_step([8, 23, 39], max_rejected=3)
+        assert len(programs) == 5
+        assert len(runner._stage_products_cache["staged_block_tables"]) == 1
+
         # Under DP lockstep the walk program runs on every step, even where
         # the products key above hit.
         runner._dp_lockstep_enabled = lambda: True
         stage_step([8, 23, 39], max_rejected=3)
         stage_step([8, 23, 39], max_rejected=3)
-        assert len(programs) == 6
+        assert len(programs) == 7
 
 
 def test_upload_unless_unchanged_reuses_only_identical_values():

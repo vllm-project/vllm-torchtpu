@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -362,8 +363,8 @@ def _staged_walk_products_compiled(
 # `attention_metadata`.
 _DEFAULT_MAX_H2D_BUFFERS = 64
 
-# Entries of the runner's staged-products cache (`stage_block_table_uploads`);
-# the oldest is evicted first. Not a tuned value.
+# Staged-products entries per upload slot (`stage_block_table_uploads`); the
+# oldest is evicted first. Not a tuned value.
 STAGED_PRODUCTS_CACHE_SIZE = 8
 
 
@@ -768,7 +769,6 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
 
 def _stage_products_key(
     ctx: AttentionMetadataBuilderContext,
-    staged_dev: torch.Tensor,
     num_reqs_padded: int,
     table_geom: list[tuple[int, int, int]],
     entries: list[tuple[int, Any, int]],
@@ -828,7 +828,6 @@ def _stage_products_key(
         seen_t_bs[t_bs] = q_bytes
         per_group_q.append(q_bytes)
     return (
-        id(staged_dev),
         num_reqs_padded,
         n,
         tuple(table_geom),
@@ -950,6 +949,10 @@ def stage_block_table_uploads(
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
+    if uploaded:
+        # The slot's cached walk outputs derive from its previous upload.
+        runner._stage_products_cache.pop(slot, None)
+        runner._staged_block_table_views.pop(slot, None)
     # See `_staged_walk_products_compiled`: no rank-local skip under lockstep.
     may_reuse = not runner._dp_lockstep_enabled()
     bt_views_key = None
@@ -965,18 +968,14 @@ def stage_block_table_uploads(
             return
 
     products_key = (
-        _stage_products_key(
-            ctx, staged_dev, num_reqs_padded, table_geom, entries, mamba_geom
-        )
+        _stage_products_key(ctx, num_reqs_padded, table_geom, entries, mamba_geom)
         if may_reuse
         else None
     )
-    cache_dict = runner._stage_products_cache
+    slot_products = runner._stage_products_cache.get(slot)
     cached = None
-    if products_key is not None:
-        hit = cache_dict.get(products_key)
-        if hit is not None:
-            cached = hit[1]
+    if products_key is not None and slot_products is not None:
+        cached = slot_products.get(products_key)
 
     if cached is not None:
         products = cached
@@ -995,7 +994,10 @@ def stage_block_table_uploads(
             ctx.mamba_prefill_ckpt_offsets,
         )
         if products_key is not None and staged_dev.device.type == "tpu":
-            cache_dict.put(products_key, (staged_dev, products))
+            if slot_products is None:
+                slot_products = BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
+                runner._stage_products_cache[slot] = slot_products
+            slot_products.put(products_key, products)
 
     n_tables = len(entries)
     n_mamba = len(mamba_geom)

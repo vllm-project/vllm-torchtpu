@@ -156,7 +156,6 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     topk_candidate_blocks,
 )
 from vllm_torchtpu.layers.core.attention_metadata import (
-    STAGED_PRODUCTS_CACHE_SIZE,
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
@@ -1485,14 +1484,12 @@ class TPUModelRunner(GPUModelRunner):
         # scheduler, reused while the batch's request order is unchanged.
         self._cached_output_req_ids_key: tuple | None = None
         self._cached_req_id_to_index_snap: dict[str, int] = {}
-        # `attention_metadata.stage_block_table_uploads`: the staged Mamba
-        # products per walk key (at most `STAGED_PRODUCTS_CACHE_SIZE`), and,
-        # per upload slot (a full walk, each targeted walk), the last table
-        # views of a walk without Mamba groups as `(key, upload, views)`: the
-        # upload's id is part of the key, so it must stay alive.
-        self._stage_products_cache: BoundedCache[tuple, tuple[torch.Tensor, tuple]] = (
-            BoundedCache(STAGED_PRODUCTS_CACHE_SIZE)
-        )
+        # `attention_metadata.stage_block_table_uploads`, per upload slot (a
+        # full walk, each targeted walk), both dropped when the slot uploads
+        # a new table: the staged Mamba products per walk key, and the last
+        # table views of a walk without Mamba groups as `(key, upload, views)`
+        # (the upload's id is part of the key, so it must stay alive).
+        self._stage_products_cache: dict[str, BoundedCache[tuple, tuple]] = {}
         self._staged_block_table_views: dict[
             str, tuple[tuple, torch.Tensor, dict[int, torch.Tensor]]
         ] = {}
