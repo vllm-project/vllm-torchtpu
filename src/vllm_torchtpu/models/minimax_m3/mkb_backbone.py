@@ -96,23 +96,24 @@ def mode() -> str:
 
 
 # ------------------------------------------------------------------------------------------------- jax_op helpers
-def _annotated(names: tuple[str, ...], body, nout: int):
-    """A function of `names` (each annotated jax.Array: torch_tpu reads operand types from the annotations)
-    calling body(*args)."""
+def _annotated(names: tuple[str, ...], body, nout: int, list_names: tuple[str, ...] = ()):
+    """A function of `names` (each annotated jax.Array, or list[jax.Array] for `list_names`: one Tensor[] schema
+    argument whatever its length; torch_tpu reads operand types from the annotations) calling body(*args)."""
     ret = "jax.Array" if nout == 1 else f"tuple[{', '.join(['jax.Array'] * nout)}]"
-    src = f"def fn({', '.join(f'{n}: jax.Array' for n in names)}) -> {ret}:\n    return body({', '.join(names)})\n"
+    ann = {n: ("list[jax.Array]" if n in list_names else "jax.Array") for n in names}
+    src = f"def fn({', '.join(f'{n}: {ann[n]}' for n in names)}) -> {ret}:\n    return body({', '.join(names)})\n"
     ns: dict = {"jax": jax, "body": body}
     # dont_inherit: real annotation objects, not this module's postponed (string) annotations
     exec(compile(src, "<mkb_backbone>", "exec", dont_inherit=True), ns)  # noqa: S102 (a generated signature only)
     return ns["fn"]
 
 
-def _jax_op(name: str, mesh, body, names, in_specs, out_specs, fake):
+def _jax_op(name: str, mesh, body, names, in_specs, out_specs, fake, list_names: tuple[str, ...] = ()):
     from torch_tpu._internal import pallas
 
     sharded = jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs, check_vma=False)
     nout = len(out_specs) if isinstance(out_specs, tuple) else 1
-    fn = _annotated(tuple(names), sharded, nout)
+    fn = _annotated(tuple(names), sharded, nout, tuple(list_names))
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(name, fn, mesh=mesh, input_partition_specs=tuple(in_specs), output_partition_specs=out_specs)
     op.register_fake(fake)
@@ -359,16 +360,16 @@ def _build_group_op(plan: Plan, g: tuple, moe_offset: int):
 
     sites, qkvn = g
     c = dataclasses.replace(_site_cfg(plan, sites[0], moe_offset), row0s=tuple(s.row0 for s in sites), qkvn=qkvn)
-    names = layer_arg_names(c)
-    specs = tuple(P() if nm == "l0" else P(c.axis) for nm in names)
     wide = c.moe_kind == ly.ATTN or not qkvn
     iq, ir = LAYER_FIXED.index("qkv"), LAYER_FIXED.index("res")
 
     def fake(*a):
         return (torch.empty_like(a[ir]) if wide else torch.empty_like(a[iq])), torch.empty_like(a[ir])
 
-    return _jax_op(f"pallas::minimax_m3_mkb_{sites[0].kind}{len(sites)}_{len(plan.ops)}", plan.mesh, layer_body(c),
-                   names, specs, (P(c.axis), P(c.axis)), fake)
+    return _jax_op(f"pallas::minimax_m3_mkb_{sites[0].kind}{len(sites)}_{len(plan.ops)}", plan.mesh,
+                   group_body(c), GROUP_ARGS, group_specs(c), (P(c.axis), P(c.axis)), fake, list_names=GROUP_LISTS)
+
+
 
 
 def _site_key(plan: Plan, s: LayerSite, moe_offset: int) -> tuple:
@@ -584,6 +585,27 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
 
 LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
                             "hadamard", "pages", "slots", "q_pad", "max_tiles")
+
+
+# The op's schema: the fixed operands, then the per-layer operands of every layer as ONE Tensor[] argument and the
+# stacks as another (a torch op schema takes at most 64 arguments; nl = 4 has ~100 operands).
+GROUP_LISTS = ("pers", "stks")
+GROUP_ARGS = LAYER_FIXED + GROUP_LISTS
+
+
+def group_specs(c: SiteCfg) -> tuple:
+    return tuple(P() if nm == "l0" else P(c.axis) for nm in LAYER_FIXED) + (P(c.axis), P(c.axis))
+
+
+def group_body(c: SiteCfg):
+    """layer_body(c) taking (fixed..., per-layer list, stack list)."""
+    inner = layer_body(c)
+
+    def body(*args):
+        *fixed, pers, stks = args
+        return inner(*fixed, *pers, *stks)
+
+    return body
 
 
 def layer_arg_names(c: SiteCfg) -> tuple:
@@ -819,7 +841,7 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
         out_a, out_b = op(*[p[nm] for nm in SMEM_NAMES], l0, qkv, res, p["cos_sin"], p["table"], p["words"],
                           p["pos"], p["mask"], md_l.seq_lens, md_l.block_tables, md_l.query_start_loc, attn.dcp_rank,
                           attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"],
-                          *[per[nm] for per in pers for nm in per_names], *[stk[nm] for nm in stk_names])
+                          [per[nm] for per in pers for nm in per_names], [stk[nm] for nm in stk_names])
         if qkvn:
             qkv, res = out_a, out_b
         else:

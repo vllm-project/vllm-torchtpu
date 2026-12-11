@@ -85,3 +85,13 @@ def test_anchor_op_constructs():
     op = mb._jax_op("pallas::gate_mkb_anchor", _mesh(), lambda *a: jnp.zeros((1,), jnp.int32), names,
                     tuple(P("x") for _ in names), P(), lambda *a: torch.zeros((1,), dtype=torch.int32))
     assert op is not None
+
+
+@pytest.mark.parametrize("kind", ["ka", "ep"])
+def test_group_op_with_list_operands_constructs(kind):
+    """nl = 4 groups: the per-layer and stack operands are two Tensor[] schema arguments (<= 64 in all)."""
+    c = _cfg(kind, nl=4)
+    assert len(mb.GROUP_ARGS) <= 64
+    op = mb._jax_op(f"pallas::gate_mkb_{kind}4", _mesh(), mb.group_body(c), mb.GROUP_ARGS, mb.group_specs(c),
+                    (P("x"), P("x")), lambda *a: (torch.empty(1), torch.empty(1)), list_names=mb.GROUP_LISTS)
+    assert op is not None

@@ -235,3 +235,21 @@ def test_groups_c16_layout():
     # an aux hidden state read after layer 30 ends a group there
     g2 = mb._groups(sites, {31}, 4)
     assert (28, 30, True) in [(x[0][0].idx, x[0][-1].idx, x[1]) for x in g2]
+
+
+def test_group_body_lists_trace():
+    """group_body: the same layer body behind (fixed..., per-layer list, stack list)."""
+    import dataclasses
+
+    t = 16
+    c = dataclasses.replace(_cfg("ka"), row0s=(0, 2, 4, 6), qkvn=True)
+    args = _body_args(c, t)
+    nf = len(mb.LAYER_FIXED)
+    npl = mb._nl(c) * len(c.per_names)
+    fixed, pers, stks = list(args[:nf]), args[nf:nf + npl], args[nf + npl:]
+    fixed[mb.LAYER_FIXED.index("l0")] = jax.ShapeDtypeStruct((1,), I32, sharding=jax.sharding.NamedSharding(
+        _mesh(), P()))
+    fn = jax.jit(jax.shard_map(mb.group_body(c), mesh=_mesh(), in_specs=mb.group_specs(c),
+                               out_specs=(P("x"), P("x")), check_vma=False))
+    a, r = jax.eval_shape(fn, *fixed, list(pers), list(stks))
+    assert a.shape == (t * N, 1536) and r.shape == (t * N, H)
