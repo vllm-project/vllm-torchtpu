@@ -15,7 +15,7 @@
 
 Each public function is named after the upstream wrapper it replaces in
 vllm/models/beam/nvidia/ (``layernorm.py``, ``activation.py``,
-``attention_ops.py``; vLLM v0.33.0) and reproduces the kernel's FP32 math and
+``attention_ops.py``; vLLM v0.34.0) and reproduces the kernel's FP32 math and
 activation-dtype rounding points.
 """
 
@@ -146,7 +146,7 @@ def beam_qk_norm_rope(
         k_weight: Per-head K norm weight, ``[head_dim]``.
         eps: Epsilon of both norms.
         positions: ``[T]`` token positions.
-        rotary_emb: The FP32 RoPE of a sliding-window layer, or None for SSMax.
+        rotary_emb: The RoPE of a sliding-window layer, or None for SSMax.
 
     Returns:
         Q and K in their input shapes and dtype.
@@ -155,7 +155,27 @@ def beam_qk_norm_rope(
     q_normed = _head_rms_norm(q, q_weight, eps)
     k_normed = _head_rms_norm(k, k_weight, eps)
     if rotary_emb is not None:
-        q_normed, k_normed = rotary_emb.forward_native(positions, q_normed, k_normed)
+        if getattr(rotary_emb, "_in_graph_spec", None) is not None:
+            # In-graph RoPE (Tier 1 and Tier 2): forward_native dispatches to
+            # in_graph_spec_forward, which never reads or mutates cos_sin_cache
+            # (Tier 2 removes that attribute).
+            q_normed, k_normed = rotary_emb.forward_native(
+                positions, q_normed, k_normed
+            )
+        else:
+            # Call forward_static rather than forward_native: forward_native
+            # mutates a BF16 cos_sin_cache to FP32 in place in eager mode and
+            # casts the full cache under torch.compile; forward_static indexes
+            # first and casts only the selected slice.
+            q_normed, k_normed = rotary_emb.forward_static(
+                positions,
+                q_normed,
+                k_normed,
+                rotary_emb.head_size,
+                rotary_emb.rotary_dim,
+                rotary_emb.cos_sin_cache,
+                rotary_emb.is_neox_style,
+            )
         assert k_normed is not None
     else:
         q_normed = q_normed * _ssmax_scale(positions)[:, None, None]
