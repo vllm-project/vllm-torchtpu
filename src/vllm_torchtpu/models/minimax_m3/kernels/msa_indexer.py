@@ -348,6 +348,11 @@ class DecodeOpt(NamedTuple):
 
     def pages_for(self, num_tokens: int) -> int:
         return dict(self.pages_at).get(num_tokens, self.pages)
+    # Decode-sized steps score every request in the decode tiles: no large
+    # class, so no conditional around it in every indexer layer. A request
+    # of more than `block_q` rows (a prefill chunk) takes several tiles,
+    # scored with the decode tiles' queries rather than the large tiles'.
+    one_class: bool = False
 
 
 _DECODE_OPT_LOGGED = False
@@ -530,6 +535,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(every_count=True)
         elif item == "even":
             opt = opt._replace(even_counts=True)
+        elif item == "oneclass":
+            opt = opt._replace(one_class=True)
         elif item == "defer":
             opt = opt._replace(defer=True)
         elif item == "lanes":
@@ -563,7 +570,8 @@ def decode_opt() -> DecodeOpt:
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
-            "defer=%s lanes=%s ds=%s spread=%s pages=%d (by query rows %s) even=%s.",
+            "defer=%s lanes=%s ds=%s spread=%s pages=%d (by query rows %s) even=%s "
+            "oneclass=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -580,6 +588,7 @@ def decode_opt() -> DecodeOpt:
             opt.pages,
             dict(opt.pages_at),
             opt.even_counts,
+            opt.one_class,
         )
     return opt
 
@@ -2773,8 +2782,11 @@ def class_plan(
     interpret: bool = False,
     fp8_q: bool = False,
     layer: jax.Array | int | None = None,
+    one_class: bool = False,
 ) -> _ClassPlan:
-    """`block_scores`' tile classes, unscored (arguments as `block_scores`)."""
+    """`block_scores`' tile classes, unscored (arguments as `block_scores`).
+    `one_class` (`DecodeOpt.one_class`, a decode-sized step): every request
+    in the small class, ``max_large`` 0."""
     num_tokens, num_heads, _ = index_q.shape
     index_stack = index_cache
     if layer is not None:  # checks on a layer's shape; the classes read the stack
@@ -2802,7 +2814,7 @@ def class_plan(
     seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     active = seq_ids < num_seqs
-    is_large = active & (q_lens > block_q)
+    is_large = jnp.zeros_like(active) if one_class else active & (q_lens > block_q)
     score = functools.partial(
         _class_scores,
         index_q,
@@ -2819,7 +2831,7 @@ def class_plan(
         **({} if layer is None else {"layer": layer}),
     )
     # Large requests have more than block_q tokens each.
-    max_large = min(max_num_seqs, num_tokens // (block_q + 1))
+    max_large = 0 if one_class else min(max_num_seqs, num_tokens // (block_q + 1))
     # Kernel v3 reads 4-bit pages with folded scales only.
     unfolded_fp4 = scale_row is not None
     small_kernel = "v2" if kernel == "v3" and unfolded_fp4 else kernel
@@ -2858,7 +2870,8 @@ def class_plan(
         elif wide:
             _log_pages_fallback(wide, pages_per_seq, small_pages_per_step)
     # Aligned tile starts add up to _ROW_ALIGN - 1 rows per request.
-    tiles_per_request = -(-(block_q + _ROW_ALIGN - 1) // tile)
+    max_rows = num_tokens if one_class else block_q
+    tiles_per_request = -(-(max_rows + _ROW_ALIGN - 1) // tile)
     small_max_tiles = min(
         tiles_per_request * max_num_seqs,
         (num_tokens + (_ROW_ALIGN - 1) * max_num_seqs) // tile + max_num_seqs,
@@ -2965,7 +2978,8 @@ def block_scores(
     Requests of at most `block_q` query tokens (decode, short chunks) are
     scored in `block_q`-row tiles; longer prefill chunks in `large_block_q`-row
     tiles, so a request's index keys are read once per large tile rather than
-    once per `block_q` rows.
+    once per `block_q` rows. A decode-sized step with `DecodeOpt.one_class`
+    scores every request in `block_q`-row tiles.
 
     Args:
       index_q: ``[T, 1, D]`` index queries (one index head per rank).
@@ -3003,6 +3017,9 @@ def block_scores(
     Pages past a token's own page hold scores of keys it must not see, and
     pages past its request's last page are not written; callers mask both.
     """
+    num_tokens = index_q.shape[0]
+    max_num_seqs = seq_lens.shape[0]
+    prefill = is_prefill_step(num_tokens, max_num_seqs)
     plan = class_plan(
         index_q,
         index_cache,
@@ -3022,9 +3039,8 @@ def block_scores(
         interpret=interpret,
         fp8_q=fp8_queries_enabled() if fp8_q is None else fp8_q,
         **({} if layer is None else {"layer": layer}),
+        one_class=not prefill and decode_opt().one_class,
     )
-    num_tokens = index_q.shape[0]
-    max_num_seqs = seq_lens.shape[0]
     max_large, is_large, token_major = plan.max_large, plan.is_large, plan.token_major
     if post is None:
         post = _identity
@@ -3040,7 +3056,6 @@ def block_scores(
     # The classes may pad pages to different group multiples; pad to the wider.
     pages = max(small.shape[1 if token_major else 0], plan.large_pages)
 
-    prefill = is_prefill_step(num_tokens, max_num_seqs)
     small_col_rows = None
     if (
         col_lookup
