@@ -28,6 +28,7 @@ import pytest
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.megablox import gmm_v2 as gmm_v2_module
+from vllm_torchtpu.kernels.megablox import tuned_block_sizes
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     TileSizes,
     apply_act_fn,
@@ -576,7 +577,8 @@ def test_fp8_moe_cases_take_the_paths_they_test(monkeypatch, rhs_stream, tuned, 
         64, _TUNED_TABLE_SIZES, gmm_v2_module.calculate_tiling, rhs_stream, tuned
     )
     tiles = (table.tiles.tile_m, table.tiles.bucket_base)
-    assert (tiles == gmm_v2_module._FP8_MOE_GMM2_TILES[80]) is tuned
+    table_tiles = tuned_block_sizes.get_tuned_fp8_moe_tiles(80, 1024, 4096, None)
+    assert (tiles == table_tiles) is tuned
 
 
 _TPU7X = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
@@ -747,7 +749,8 @@ def test_the_fused_gate_up_case_takes_the_gmm1_table_and_hoist(monkeypatch, tune
         tuned_fp8_moe=tuned,
     )
     tiles = (cfgs.tiles.tile_m, cfgs.tiles.bucket_base)
-    assert (tiles == gmm_v2_module._FP8_MOE_GMM1_TILES[80]) is tuned
+    table_tiles = tuned_block_sizes.get_tuned_fp8_moe_tiles(80, 4096, 2048, "silu")
+    assert (tiles == table_tiles) is tuned
     assert gmm_v2_module.hoist_rhs_scale(cfgs) is tuned
     assert not gmm_v2_module.use_rhs_stream(cfgs)
 

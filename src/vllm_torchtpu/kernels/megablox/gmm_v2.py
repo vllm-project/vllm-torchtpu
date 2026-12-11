@@ -24,6 +24,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox.tuned_block_sizes import get_tuned_fp8_moe_tiles
+
 # Util.
 
 
@@ -1128,56 +1130,6 @@ def kernel_main(
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
 
 
-# Empirically tuned (tile_m, bucket_base) schedule on TPU v7x-8 across the
-# Align-8 token buckets (size_m = T * topk, topk = 10) for Qwen3.5 FP8 MoE
-# (GMM1: K=4096, N=2048, fuse_act="silu"; GMM2: K=1024, N=4096, fuse_act=None)
-# under both 80-slot (64 primary + 16 replicated) and 64-slot local expert layouts.
-# Keys are row counts gmm_v2 passes after padding the bf16 rows to their
-# 16-row sublane tile; the 4-token bucket (40 rows, padded to 48) has no entry
-# and takes the heuristic.
-_FP8_MOE_GMM1_TILES: dict[int, tuple[int, int]] = {
-    80: (64, 16),
-    160: (64, 32),
-    240: (64, 32),
-    320: (64, 32),
-    400: (64, 16),
-    480: (256, 64),
-    560: (256, 128),
-    640: (128, 64),
-    720: (64, 16),
-    800: (128, 64),
-    880: (128, 32),
-    960: (128, 64),
-    1120: (128, 128),
-    1280: (128, 64),
-    2560: (256, 64),
-    5120: (256, 64),
-    10240: (256, 64),
-    20480: (256, 128),
-}
-
-_FP8_MOE_GMM2_TILES: dict[int, tuple[int, int]] = {
-    80: (16, 16),
-    160: (64, 32),
-    240: (128, 32),
-    320: (32, 32),
-    400: (256, 64),
-    480: (256, 64),
-    560: (256, 64),
-    640: (64, 16),
-    720: (32, 32),
-    800: (512, 128),
-    880: (512, 64),
-    960: (128, 64),
-    1120: (128, 32),
-    1280: (128, 64),
-    2560: (256, 64),
-    5120: (256, 64),
-    10240: (512, 64),
-    20480: (512, 128),
-}
-
-
 def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
@@ -1299,11 +1251,9 @@ def calculate_tiling(
         return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
 
     if tuned and dims.size_group >= 16:
-        table_entry = None
-        if fuse_act is not None and (dims.size_k, dims.size_n) == (4096, 2048):
-            table_entry = _FP8_MOE_GMM1_TILES.get(dims.size_m)
-        elif fuse_act is None and (dims.size_k, dims.size_n) == (1024, 4096):
-            table_entry = _FP8_MOE_GMM2_TILES.get(dims.size_m)
+        table_entry = get_tuned_fp8_moe_tiles(
+            dims.size_m, dims.size_k, dims.size_n, fuse_act
+        )
         if table_entry is not None:
             cand_tm, cand_bb = table_entry
             if (
