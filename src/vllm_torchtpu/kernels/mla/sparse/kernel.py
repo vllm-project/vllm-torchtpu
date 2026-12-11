@@ -4343,6 +4343,7 @@ def prepare_outputs(
         "sparsecore_gather_early_dma",
         "sparsecore_gather_ring_buffers",
         "sparsecore_gather_read_ring",
+        "sparsecore_gather_buffers",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4405,6 +4406,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_early_dma: bool = False,
     sparsecore_gather_ring_buffers: int = 0,
     sparsecore_gather_read_ring: int = 0,
+    sparsecore_gather_buffers: int = 2,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4495,6 +4497,10 @@ def sparse_ragged_paged_attention(
         live-group gather (`mixed_live_gather` buckets) without the window
         cache, with 128-word NoPE and `native_sc_gather.read_ring_supported`;
         every other gather keeps its atom pipeline.
+      sparsecore_gather_buffers: Live-group chunks' native SparseCore gather:
+        atoms whose row gathers each subcore keeps in flight
+        (`dsa_gather_native_sc(in_buffers=...)`; 2 = double buffering), a
+        divisor of `sparsecore_atoms_per_batch`. Other gathers keep 2.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -5207,6 +5213,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_early_dma=sparsecore_gather_early_dma,
             sparsecore_gather_ring_buffers=sparsecore_gather_ring_buffers,
             sparsecore_gather_read_ring=sparsecore_gather_read_ring,
+            sparsecore_gather_buffers=sparsecore_gather_buffers,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -5460,6 +5467,7 @@ def sparse_attention_chunk(
     sparsecore_gather_early_dma: bool = False,
     sparsecore_gather_ring_buffers: int = 0,
     sparsecore_gather_read_ring: int = 0,
+    sparsecore_gather_buffers: int = 2,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -6370,6 +6378,7 @@ def sparse_attention_chunk(
                     )
                     else 0
                 ),
+                in_buffers=sparsecore_gather_buffers if group_tab is not None else 2,
                 live_multiple=kernel_batch_size
                 * (GATHER_ATOM_ROWS if group_tab is not None else topk_cap),
                 kv_write=kv_write,
