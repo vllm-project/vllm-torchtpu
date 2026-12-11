@@ -2421,7 +2421,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MIXED-pass call copies only its own schedule rows and the page-table rows
     # of its sequences into SMEM, instead of the whole page table
     # (max_num_seqs * pages_per_seq words) and every chunk's schedule as scalar
-    # prefetch. Same scores bit for bit.
+    # prefetch. Same scores bit for bit. Only for a page table whose length is a
+    # multiple of 128 words (a whole number of 512-byte copies); other passes
+    # keep the scalar prefetch.
     "TPU_STREAMIDX_CHUNK_TABLES": env_bool("TPU_STREAMIDX_CHUNK_TABLES", default=False),
     # Chunked StreamIndex scoring: each (chunk, sequence) segment scores only
     # the KV blocks its last row can see; a chunk before a sequence's last one

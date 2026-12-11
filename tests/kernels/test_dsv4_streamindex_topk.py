@@ -1779,7 +1779,7 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
         pytest.param((4, 4, 120), (8 * 1200 + 3, 9, 8 * 1100), 8, 3, 2, 32, _SAL,
                      id="dcp8_rank3"),
         pytest.param((300, 600, 124), (8300, 4500, 3021), 1, 0, 16, 64,
-                     KVLayout.HEAD_ALONG_SUBLANE, id="causal_cuts_head_along_sublane"),
+                     _HAS, id="causal_cuts_head_along_sublane"),
     ],
 )
 # fmt: on
