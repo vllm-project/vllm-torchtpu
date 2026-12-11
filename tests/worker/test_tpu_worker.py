@@ -1514,6 +1514,7 @@ def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
 
     with (
         patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.gc.collect") as gc_collect,
         patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
         patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
         patch("vllm_torchtpu.worker.tpu_worker._release_free_host_heap") as release,
@@ -1527,6 +1528,7 @@ def test_compile_or_warm_up_skips_deferred_registration_when_inactive(
     ):
         TPUWorker.compile_or_warm_up_model(worker)
 
+    gc_collect.assert_not_called()
     barrier.assert_not_called()
     register_kv_connector_caches.assert_not_called()
     release.assert_called_once_with()
