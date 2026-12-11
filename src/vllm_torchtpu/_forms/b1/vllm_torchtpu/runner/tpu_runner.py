@@ -1522,6 +1522,10 @@ class TPUModelRunner(GPUModelRunner):
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
         host_phases.set_rank(profiler_rank)
+        if envs.VLLM_TPU_AOT_TIMING:
+            from vllm_torchtpu.runner import aot_timing
+
+            aot_timing.install(profiler_rank)
         hostdiet.set_rank(profiler_rank)
         stall_watchdog.start(profiler_rank)
 

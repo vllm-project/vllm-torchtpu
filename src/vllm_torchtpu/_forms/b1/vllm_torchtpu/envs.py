@@ -500,6 +500,7 @@ if TYPE_CHECKING:
     VLLM_TPU_WEIGHT_DIGEST_RANKS: str = ""
     VLLM_TPU_HOST_COPY_CHECK: bool = False
     VLLM_TPU_HOST_PHASES: int = 0
+    VLLM_TPU_AOT_TIMING: bool = False
     VLLM_TPU_ENVS_FREEZE: bool = False
     VLLM_TPU_HOST_LEAN: bool = False
     VLLM_TPU_DECHOST_SPIN_US: int = 0
@@ -3430,6 +3431,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log each rank's per-step host time by runner phase every N steps
     # (0 = off); runner/host_phases.py.
     "VLLM_TPU_HOST_PHASES": env_nonnegative_int("VLLM_TPU_HOST_PHASES", 0),
+    # With VLLM_TPU_HOST_PHASES=N: log each compiled call's host wall time on
+    # the step thread (AOT runtime wrapper and its input-mutation epilogue) by
+    # host phase and call site every N steps (runner/aot_timing.py).
+    "VLLM_TPU_AOT_TIMING": env_bool("VLLM_TPU_AOT_TIMING", default=False),
     # Each knob's value is read once when the worker finishes its warm-up (and
     # when the engine core finishes __init__) and kept as a module attribute, so
     # a read in the serving loop is an attribute lookup instead of an

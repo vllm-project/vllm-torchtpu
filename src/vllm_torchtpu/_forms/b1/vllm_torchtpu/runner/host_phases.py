@@ -28,6 +28,9 @@ _cur: dict[str, int] = {}
 _prev: dict[str, int] = {}
 _steps = 0
 _rank = -1
+# (on_mark(name), on_step(), report(steps, every)) of runner/aot_timing.py
+# under VLLM_TPU_AOT_TIMING, else None.
+_aot = None
 
 
 def set_rank(rank: int) -> None:
@@ -38,6 +41,11 @@ def set_rank(rank: int) -> None:
 def set_hook(hook) -> None:
     global _hook
     _hook = hook
+
+
+def set_aot(on_mark, on_step, report) -> None:
+    global _aot
+    _aot = (on_mark, on_step, report)
 
 
 def span(name: str, start_ns: int, end_ns: int) -> None:
@@ -58,8 +66,12 @@ def begin_step() -> None:
     else:
         _set_last()
     _steps += 1
+    if _aot is not None:
+        _aot[1]()
     if _steps % _EVERY == 0:
         _report()
+        if _aot is not None:
+            _aot[2](_steps, _EVERY)
 
 
 def _set_last() -> None:
@@ -77,6 +89,8 @@ def mark(name: str) -> None:
         _cur[name] = _cur.get(name, 0) + now - _last
         if _hook is not None:
             _hook(name, _last, now)
+        if _aot is not None:
+            _aot[0](name)
     _last = now
 
 
