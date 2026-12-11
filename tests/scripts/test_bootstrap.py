@@ -92,6 +92,22 @@ args = sys.argv[1:]
 if args[:2] == ["meta-data", "set"]:
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"meta": [args[2], args[3]]}) + "\\n")
+elif args[:2] == ["meta-data", "get"]:
+    entries = (
+        [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        if log_path.exists()
+        else []
+    )
+    values = {e["meta"][0]: e["meta"][1] for e in entries if "meta" in e}
+    if args[2] in values:
+        sys.stdout.write(values[args[2]])
+    elif "--default" in args:
+        sys.stdout.write(args[args.index("--default") + 1])
+    else:
+        sys.exit(100)
 elif args[:2] == ["meta-data", "exists"]:
     entries = (
         [
@@ -172,6 +188,8 @@ class _RunRecorder:
         self.mq_marker = mq_marker
         self.fail_git_prefixes = fail_git_prefixes
         self.meta: list[tuple[str, str]] = []
+        # Meta-data an earlier stage of the same build set.
+        self.inherited_meta: list[tuple[str, str]] = []
         self.annotations: list[tuple[str, str, str]] = []
         self.uploads: list[tuple[str, str, dict[str, str]]] = []
         self.git_calls: list[tuple[str, ...]] = []
@@ -212,8 +230,16 @@ class _RunRecorder:
         env_map = env or {}
         if args[:2] == ("meta-data", "set"):
             self.meta.append((args[2], args[3]))
+        elif args[:2] == ("meta-data", "get"):
+            # Meta-data is build-wide: a later stage reads what earlier ones set.
+            values = dict([*self.inherited_meta, *self.meta])
+            default = args[4] if args[3:4] == ("--default",) else None
+            value = values.get(args[2], default)
+            if value is None:
+                return subprocess.CompletedProcess(args, 100, stdout="")
+            return subprocess.CompletedProcess(args, 0, stdout=value)
         elif args[:2] == ("meta-data", "exists"):
-            exists = any(k == args[2] for k, _ in self.meta)
+            exists = any(k == args[2] for k, _ in [*self.inherited_meta, *self.meta])
             return subprocess.CompletedProcess(args, 0 if exists else 100, stdout="")
         elif args[:1] == ("annotate",):
             # args: ("annotate", "--style", <style>, "--context", <ctx>, <note>)
@@ -289,6 +315,7 @@ class TestBootstrapUnits(unittest.TestCase):
         had_bp = "bootstrap" in sys.modules
         had_cap = "cap_pr_tpu_concurrency" in sys.modules
         had_gens = "tpu_generations" in sys.modules
+        had_select = "select_pr_tests" in sys.modules
         with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
             cls.bp = importlib.import_module("bootstrap")
         cls.pinned = cls.bp.parse_pinned_vllm_commit(
@@ -302,6 +329,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 sys.modules.pop("cap_pr_tpu_concurrency", None)
             if not had_gens:
                 sys.modules.pop("tpu_generations", None)
+            if not had_select:
+                sys.modules.pop("select_pr_tests", None)
 
         cls.addClassCleanup(_cleanup_modules)
 
@@ -345,8 +374,18 @@ class TestBootstrapUnits(unittest.TestCase):
         return rec
 
     def _run_next_stage(
-        self, prev: _RunRecorder, *, expected_key: str = "upload_stage_1"
+        self,
+        prev: _RunRecorder,
+        *,
+        expected_key: str = "upload_stage_1",
+        extra_env: Mapping[str, str] | None = None,
     ) -> _RunRecorder:
+        """Run the next stage's uploader as Buildkite would: a new job with
+        the step's env that sees the meta-data the earlier stages set.
+
+        `extra_env` stands for variables set on the build or pipeline, which
+        the uploader job also gets.
+        """
         bp = self.bp
         self.assertEqual(prev.uploads[0][0], "upload_stages")
         uploader = json.loads(prev.uploads[0][1])
@@ -371,6 +410,7 @@ class TestBootstrapUnits(unittest.TestCase):
             raw_args = raw_args[1:]
         stages = tuple(bp._split_labels(arg) for arg in raw_args)
         rec = _RunRecorder(bp)
+        rec.inherited_meta = [*prev.inherited_meta, *prev.meta]
         with (
             mock.patch.object(bp, "_agent", side_effect=rec.agent),
             mock.patch.object(
@@ -382,7 +422,11 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertEqual(
                 bp.upload_stages(
                     stages,
-                    {**step["env"], "BUILDKITE_STEP_KEY": step["key"]},
+                    {
+                        **(extra_env or {}),
+                        **step["env"],
+                        "BUILDKITE_STEP_KEY": step["key"],
+                    },
                     repo_root=_REPO_ROOT,
                     fail_fast=fail_fast,
                 ),
@@ -1021,7 +1065,9 @@ class TestBootstrapUnits(unittest.TestCase):
             [c[3] for c in calls if c[:3] == ("fetch", "origin", "main")],
             ["--depth=20", "--depth=200", "--depth=1000"],
         )
-        self.assertIn(("diff", "--name-only", "origin/main...headsha"), calls)
+        self.assertIn(
+            ("diff", "--name-only", "--no-renames", "origin/main...headsha"), calls
+        )
 
         # No merge-base at any depth: run the full build instead of diffing
         # only the (docs-only) head commit.
@@ -1755,6 +1801,19 @@ class TestBootstrapUnits(unittest.TestCase):
                 ("JOB_PRIORITY", "6"),
                 ("WORKLOAD_PRIORITY", "pre-merge"),
                 ("VLLM_COMMIT_HASH", self.pinned),
+                (
+                    "diff-aware",
+                    json.dumps(
+                        {
+                            "files": 1,
+                            "full_build_file": "src/vllm_torchtpu/envs.py",
+                            "mode": "shadow",
+                            "rules": ["full build"],
+                            "skipped": [],
+                            "would_skip": [],
+                        }
+                    ),
+                ),
                 ("upload-stages:upload_stage_0:build_wheels", "1"),
                 ("upload-stages:upload_stage_0:cpu", "1"),
                 ("upload-stages:upload_stage_0:build", "1"),
@@ -2348,7 +2407,7 @@ class TestBootstrapUnits(unittest.TestCase):
             [
                 ("fetch", "origin", "base111", "--depth=20", "--quiet"),
                 ("fetch", "origin", "deadbeef", "--depth=20", "--quiet"),
-                ("diff", "--name-only", "base111...deadbeef"),
+                ("diff", "--name-only", "--no-renames", "base111...deadbeef"),
             ],
         )
         self.assertIn(("JOB_PRIORITY", "11"), mq_main.meta)
@@ -2402,7 +2461,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     "--quiet",
                 ),
                 ("fetch", "origin", "deadbeef", "--depth=20", "--quiet"),
-                ("diff", "--name-only", "origin/main...deadbeef"),
+                ("diff", "--name-only", "--no-renames", "origin/main...deadbeef"),
             ],
         )
         self.assertTrue(mq_pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
@@ -2540,6 +2599,304 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual(step["key"], "pre_commit")
         self.assertEqual(step["agents"], {"queue": "cpu"})
         self.assertNotIn("depends_on", step)
+
+    def test_diff_aware_skips_read_through_the_real_agent(self) -> None:
+        """`_diff_aware_skips` reads the record through the real `_agent`, which
+        must capture `meta-data get`'s stdout, or every skip is silently lost."""
+        bp = self.bp
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            _install_upload_stubs(bin_dir)
+            log_path = pathlib.Path(tmp) / "agent.log"
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "TEST_UPLOAD_LOG": str(log_path),
+            }
+            # No record yet: nothing is skipped.
+            self.assertEqual(bp._diff_aware_skips(env), {})
+            record = {"mode": "on", "skipped": ["unit_tests_general_pr"]}
+            log_path.write_text(
+                json.dumps({"meta": ["diff-aware", json.dumps(record)]}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                bp._diff_aware_skips(env),
+                {"unit_tests_general_pr": bp.select_pr_tests.SKIP_REASON},
+            )
+
+    def test_orchestration_diff_aware_selection(self) -> None:
+        bp = self.bp
+        script = "scripts/vllm/integration/run_qwen35_apc_correctness.sh"
+        pr_env = {
+            "BUILDKITE_PULL_REQUEST": "42",
+            "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+        }
+
+        def skipped_keys(rec: _RunRecorder) -> dict[str, set[str]]:
+            # Only diff-aware skips, under the key before the generation
+            # prefix; the pipeline's own skips (the Omni steps) are left out.
+            out: dict[str, set[str]] = {}
+            for tag, rendered, _ in rec.uploads:
+                lane = tag.split(":")[0]  # "tests:v7x" -> "tests"
+                if lane not in ("tests", "integration"):
+                    continue
+                keys = {
+                    re.sub(r"^v[0-9]+[a-z]*_", "", s["key"])
+                    for g in json.loads(rendered)["steps"]
+                    if isinstance(g, dict)
+                    for s in g.get("steps", [g])
+                    if isinstance(s, dict)
+                    and str(s.get("skip", "")).startswith("Diff-aware selection")
+                }
+                if keys:
+                    out[lane] = keys
+            return out
+
+        # Shadow (the default): records and annotates, skips nothing.
+        shadow = self._run_bootstrap(pr_env, files=[script])
+        record = json.loads(dict(shadow.meta)["diff-aware"])
+        self.assertEqual(record["mode"], "shadow")
+        self.assertEqual(record["skipped"], [])
+        self.assertNotIn("integration_qwen35_apc_correctness", record["would_skip"])
+        self.assertIn("unit_tests_general_pr", record["would_skip"])
+        self.assertIn(
+            ("info", "diff-aware"), [(a[0], a[1]) for a in shadow.annotations]
+        )
+        uploader = json.loads(shadow.uploads[0][1])["steps"][1]
+        self.assertNotIn("CI_DIFF_AWARE_SKIP", uploader["env"])
+        self.assertEqual(skipped_keys(self._run_next_stage(shadow)), {})
+        # Skips come only from this build's diff-aware record, never from the
+        # environment: not the bootstrap job's, nor a variable set on the build
+        # that the stage-2 uploader (which uploads the tests lane) inherits.
+        leaked = {"CI_DIFF_AWARE_SKIP": '{"unit_tests_general_pr": "r"}'}
+        from_env = self._run_bootstrap({**pr_env, **leaked}, files=[script])
+        stage2 = self._run_next_stage(from_env, extra_env=leaked)
+        self.assertIn("tests:v7x", [u[0] for u in stage2.uploads])
+        for rec in (from_env, stage2):
+            for _, content, _ in rec.uploads:
+                self.assertNotIn('"skip": "r"', content)
+
+        # on: the other selectable steps are skipped in the stage-2
+        # uploads, and the script's step runs.
+        on = self._run_bootstrap({**pr_env, "CI_DIFF_AWARE_MODE": "on"}, files=[script])
+        stage1 = self._run_next_stage(on)
+        skipped = skipped_keys(stage1)
+        self.assertIn("unit_tests_general_pr", skipped["tests"])
+        self.assertNotIn("integration_qwen35_apc_correctness", skipped["integration"])
+        self.assertIn(
+            "integration_k3_pruned75_apc_offload_correctness", skipped["integration"]
+        )
+        # Concurrency capping still applies, including to the steps that run
+        # (the integration lane, where the script's step is not skipped).
+        self.assertIn("tpu-pr/alice@example.com", stage1.uploads[2][1])
+        self.assertEqual(stage1.uploads[1][0], "integration:v7x")
+        self.assertIn("tpu-pr/alice@example.com", stage1.uploads[1][1])
+
+        # A shared source file needs the full build, whatever the mode.
+        full = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "on"},
+            files=[script, "src/vllm_torchtpu/envs.py"],
+        )
+        self.assertEqual(skipped_keys(self._run_next_stage(full)), {})
+        self.assertNotIn("diff-aware", [a[1] for a in full.annotations])
+
+        # Off, and builds outside the plain PR suite, never select.
+        off = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "off"}, files=[script]
+        )
+        self.assertNotIn("diff-aware", dict(off.meta))
+        # A value that is not a mode (a mistyped kill switch) is off, warned.
+        typo = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "false"}, files=[script]
+        )
+        self.assertNotIn("diff-aware", dict(typo.meta))
+        self.assertIn("CI_DIFF_AWARE_MODE='false' is not a mode", typo.stderr)
+        nightly_suite = self._run_bootstrap(
+            {
+                **pr_env,
+                "BUILDKITE_PULL_REQUEST_LABELS": "run-full-ci",
+                "CI_DIFF_AWARE_MODE": "on",
+            },
+            files=[script],
+        )
+        self.assertNotIn("diff-aware", dict(nightly_suite.meta))
+        post_merge = self._run_bootstrap(
+            {
+                "BUILDKITE_BRANCH": "main",
+                "BUILDKITE_SOURCE": "webhook",
+                "CI_DIFF_AWARE_MODE": "on",
+            },
+            files=[script],
+        )
+        self.assertNotIn("diff-aware", dict(post_merge.meta))
+        # Merge-queue builds are the merge gate and never select, on main or a
+        # release branch.
+        for base in ("main", "releases/v0.32.0"):
+            mq = self._run_bootstrap(
+                {
+                    "BUILDKITE_BRANCH": f"gh-readonly-queue/{base}/pr-42-deadbeef",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": base,
+                    "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+                    "CI_DIFF_AWARE_MODE": "on",
+                },
+                files=[script],
+            )
+            self.assertNotIn("diff-aware", dict(mq.meta), base)
+            self.assertEqual(skipped_keys(self._run_next_stage(mq)), {}, base)
+        # Nor does a PR build with NIGHTLY=1 set on it, or one that tests
+        # another vLLM commit or a canary wheel.
+        for extra in (
+            {"NIGHTLY": "1"},
+            {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"},
+            {"TORCHTPU_NIGHTLY": "1"},
+        ):
+            other = self._run_bootstrap(
+                {**pr_env, **extra, "CI_DIFF_AWARE_MODE": "on"}, files=[script]
+            )
+            self.assertNotIn("diff-aware", dict(other.meta), extra)
+
+        # A /ci run build of the PR suite selects too: it diffs its commit
+        # against the PR base for selection only, never for the docs-only skip.
+        ci_run = self._run_bootstrap(
+            {
+                "CI_RUN_TPU": "1",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com",
+                "CI_DIFF_AWARE_MODE": "on",
+            },
+            files=[script],
+        )
+        record = json.loads(dict(ci_run.meta)["diff-aware"])
+        self.assertIn("unit_tests_general_pr", record["skipped"])
+        ci_stage1 = self._run_next_stage(ci_run)
+        self.assertIn("unit_tests_general_pr", skipped_keys(ci_stage1)["tests"])
+        ci_docs = self._run_bootstrap(
+            {"CI_RUN_TPU": "1", "CI_DIFF_AWARE_MODE": "on"}, files=["README.md"]
+        )
+        self.assertIn("upload_stages", [u[0] for u in ci_docs.uploads])
+        # A mistyped mode on a /ci run build is warned about and fetches
+        # nothing to diff.
+        ci_typo = self._run_bootstrap(
+            {"CI_RUN_TPU": "1", "CI_DIFF_AWARE_MODE": "false"}, files=[script]
+        )
+        self.assertIn("CI_DIFF_AWARE_MODE='false' is not a mode", ci_typo.stderr)
+        self.assertNotIn("diff-aware", dict(ci_typo.meta))
+        self.assertFalse([c for c in ci_typo.git_calls if c[:1] == ("fetch",)])
+
+        # A selector failure is annotated and runs every step.
+        with mock.patch.object(
+            bp.select_pr_tests, "load_config", side_effect=OSError("boom")
+        ):
+            broken = self._run_bootstrap(
+                {**pr_env, "CI_DIFF_AWARE_MODE": "on"}, files=[script]
+            )
+        self.assertIn(
+            ("warning", "diff-aware"), [(a[0], a[1]) for a in broken.annotations]
+        )
+        self.assertNotIn("diff-aware", dict(broken.meta))
+        self.assertEqual(skipped_keys(self._run_next_stage(broken)), {})
+
+        # An upload whose --dry-run fails goes up unchanged.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "p.yml").write_text(
+                "steps:\n  - key: unit_tests_general_pr\n    command: x\n",
+                encoding="utf-8",
+            )
+            calls: list[tuple[tuple[str, ...], str | None]] = []
+
+            def agent(
+                *args: str, input_text: str | None = None, **_: Any
+            ) -> subprocess.CompletedProcess[str]:
+                calls.append((args, input_text))
+                return subprocess.CompletedProcess(
+                    args, 1 if "--dry-run" in args else 0
+                )
+
+            with (
+                mock.patch.object(bp, "_agent", side_effect=agent),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                bp.upload_with_priority(
+                    "p.yml",
+                    repo_root=root,
+                    job_priority=6,
+                    nightly=False,
+                    pr_tpu_concurrency_group=None,
+                    env={},
+                    diff_aware_skips={"unit_tests_general_pr": "r"},
+                )
+            self.assertIn("could not apply diff-aware skips", err.getvalue())
+            self.assertNotIn("skip:", calls[-1][1] or "")
+
+        # A malformed diff-aware record, a failed meta-data read, or a
+        # mark_skipped error uploads the file capped and without a diff-aware
+        # skip.
+        def upload_capped(
+            agent_meta: str, skips: dict[str, str] | None = None, get_rc: int = 0
+        ) -> tuple[str, str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "p.yml").write_text(
+                    "steps:\n  - key: unit_tests_general_pr\n    command: x\n"
+                    "    agents:\n      queue: kube\n",
+                    encoding="utf-8",
+                )
+                uploaded: list[str] = []
+
+                def agent(
+                    *args: str, input_text: str | None = None, **_: Any
+                ) -> subprocess.CompletedProcess[str]:
+                    if args[:2] == ("meta-data", "get"):
+                        return subprocess.CompletedProcess(
+                            args, get_rc, stdout=agent_meta
+                        )
+                    if "--dry-run" in args:
+                        doc = yaml.safe_load(input_text or "") or {}
+                        return subprocess.CompletedProcess(
+                            args, 0, stdout=json.dumps(doc)
+                        )
+                    uploaded.append(input_text or "")
+                    return subprocess.CompletedProcess(args, 0)
+
+                with (
+                    mock.patch.object(bp, "_agent", side_effect=agent),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    bp.upload_with_priority(
+                        "p.yml",
+                        repo_root=root,
+                        job_priority=6,
+                        nightly=False,
+                        pr_tpu_concurrency_group="tpu-pr/alice@example.com",
+                        env={},
+                        diff_aware_skips=(
+                            bp._diff_aware_skips({}) if skips is None else skips
+                        ),
+                    )
+                return uploaded[-1], err.getvalue()
+
+        content, err_text = upload_capped("{not json")
+        self.assertIn("ignoring malformed diff-aware meta-data", err_text)
+        self.assertIn("tpu-pr/alice@example.com", content)
+        self.assertNotIn("Diff-aware selection", content)
+        content, err_text = upload_capped(
+            '{"skipped": ["unit_tests_general_pr"]}', get_rc=1
+        )
+        self.assertIn("could not read diff-aware meta-data", err_text)
+        self.assertIn("tpu-pr/alice@example.com", content)
+        self.assertNotIn("Diff-aware selection", content)
+        with mock.patch.object(
+            bp.select_pr_tests, "mark_skipped", side_effect=RuntimeError("bad mark")
+        ):
+            content, err_text = upload_capped("", {"unit_tests_general_pr": "r"})
+        self.assertIn("could not apply diff-aware skips", err_text)
+        self.assertIn("bad mark", err_text)
+        self.assertIn("tpu-pr/alice@example.com", content)
+        self.assertNotIn('"skip"', content)
 
     def test_scope_equivalence_across_channels(self) -> None:
         """All channels for a given scope choose the same Suite and upload the same
