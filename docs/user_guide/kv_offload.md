@@ -9,7 +9,7 @@
 | `"write_through"` (default) | Every computed chunk is stored as soon as it is computed. The host pool mostly mirrors HBM. |
 | `"write_back"` or `{"mode": "write_back", ...}` | A running request stores nothing. A finished request is held, and its chunks are stored only when their blocks come near the head of the scheduler's free queue, that is, just before HBM reuses them. |
 
-Holding a request defers only the connector's finish of it, never its blocks: the blocks go back to the free queue as usual and stay usable for prefix hits. If a held block is handed out again before it is stored, its holder no longer stores it: request granularity finishes the held request without a store, and block granularity stops holding that block. This covers a reallocated block, and also a block that a new request takes as a cached prefix hit, whose contents are still intact (see Limits).
+Holding a request defers only the connector's finish of it, never its blocks: the blocks go back to the free queue as usual and stay usable for prefix hits. If a held block is reallocated before it is stored, its holder no longer stores it: request granularity finishes the held request without a store, and block granularity stops holding that block. Request granularity tells a reallocation from a prefix hit by the block's hash, recorded when the request is held (vLLM resets the hash when it hands the block out again and keeps it on a prefix hit): a held block that a new request takes as a cached prefix hit keeps its contents, so its holder keeps it. Block granularity stops holding a block that a new request takes as a prefix hit too; that request holds it when it finishes.
 
 ```bash
 vllm serve ... --kv-transfer-config '{
@@ -40,5 +40,5 @@ Every 30 seconds the scheduler logs a `KV write-back` line with the steps, the b
 ### Limits
 
 - Write-back raises at startup when an offloaded KV cache group is sliding-window or Mamba.
-- A prefix hit on a held block counts as reuse: request granularity finishes the holder without a store, and block granularity stops holding that block, although the block still holds its contents. Telling a prefix hit from a reallocation by the block hash is a follow-up in RFC [#4169](https://github.com/vllm-project/vllm-torchtpu/issues/4169).
+- Request granularity counts a held block as reallocated, and finishes its holder without a store, when the block also leaves the free queue in the step its holder is held (the hash is recorded after that step's allocation), when it is a KV block copy destination, or when it was held without a hash (a chunk the prefix cache never committed).
 - `late_store` tells a reallocated held block from a prefix hit by the block's hash, recorded when the request is held: vLLM resets the hash when it hands the block out again and keeps it on a prefix hit. A block held without a hash (a chunk the prefix cache never committed) cannot be a prefix hit, so it counts as reallocated when it leaves the free queue.
