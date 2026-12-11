@@ -400,9 +400,10 @@ def _plan_b_up1(x, fill):
 
 
 def _plan_b_exclusive_sums(x):
-    """Sums of ``x [G, 128, 128]`` (layout B, 0..PAIR_BLOCK * 8 each) over the
-    flat indices before each, on the MXU: values to 256 are exact in bf16,
-    so a row's sums (to 2^14) go over the rows in two bytes."""
+    """Sums of ``x [G, 128, 128]`` (layout B, segment block counts: at most
+    256, a 4096-token chunk's page) over the flat indices before each, on the
+    MXU: values to 256 are exact in bf16, so a row's sums (to 2^15) go over
+    the rows in two bytes."""
     r = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _TILE), 0)
     c = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _TILE), 1)
     upto = (r <= c).astype(jnp.bfloat16)  # lanes l' <= l
@@ -1058,7 +1059,8 @@ def _kernel(
                 # the MXU: a one-hot product of bf16 values is exact, so each
                 # f32 result holds its bf16 output in its high half; a head's
                 # even tokens (low halves) and odd tokens pack into its output
-                # rows' words.
+                # rows' words. (A non-finite output would spread over its
+                # group's lanes; the max-free bound keeps them finite.)
                 moved = _dot(
                     to_heads, out[:, part].reshape(128, head_dim), 0, interpret
                 )
@@ -1127,7 +1129,9 @@ def msa_sparse_attention_lse_pairs(
             "page-major MSA prefill attention needs the max-free softmax "
             f"({msa_attention_lse.MAX_FREE_ENV}=1 and a score bound it accepts)"
         )
-    if q.dtype.itemsize != 2:  # a token's queries are H / 2 f32 rows of bits
+    # A token's queries are H / 2 f32 rows of bits, and `_kernel.finish` packs
+    # bf16 outputs from f32 bits.
+    if q.dtype != jnp.bfloat16:
         raise ValueError(f"page-major MSA prefill attention: {q.dtype} queries")
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
     msa_attention.check_cache(kv_cache, scale_cache)
@@ -1245,8 +1249,8 @@ def msa_sparse_attention_lse_pairs(
                 ),
                 jnp.int32,
             ),
-            # Blocks: at most one per PAIR_BLOCK pairs plus one per segment,
-            # the two lists' padding and the words a page writes past its own.
+            # Blocks (`_plan_blocks`): a chunk's list as the plan lays it out
+            # (`list_copy` steps chunks by this size).
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.VMEM((_TURN, head_dim, head_dim), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((2, _RING)),
