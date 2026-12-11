@@ -178,6 +178,47 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(hidden_states), residual
 
+    def forward_ar_norm(
+        self,
+        positions: torch.Tensor,
+        partial: torch.Tensor,
+        residual: torch.Tensor | None,
+        index_reuse: dict | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The layer once `ar_norm.arm` armed it: ``partial`` is the previous
+        layer's FFN output before its TP all-reduce (the embedding, with
+        ``residual`` None, for the first layer), reduced with this layer's
+        residual add + input norm in one op. Returns this layer's FFN
+        partial, the residual, and the reduced residual-stream entry."""
+        op_stats, op_norm = self._ar_norm_ops
+        if residual is None:
+            entry = residual = partial
+            hidden_states = self.input_layernorm(partial)
+        else:
+            # Both branches read their inputs in one order (shape_variants
+            # hands buckets between their traces).
+            weight = norm_hoist.gemma_weight(self.input_layernorm)
+            rank = self._mesh_rank
+            if quant.widen_norm_applies(self.self_attn.qkv_proj, partial.shape[0]):
+                # TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: qkv_proj's kernel normalizes.
+                entry, inv_rms = op_stats(partial, residual, rank)
+                hidden_states = quant.NormedRows(entry, inv_rms, weight)
+            else:
+                hidden_states, entry = op_norm(partial, residual, weight, rank)
+            residual = entry
+        if index_reuse is None:
+            attn = self.self_attn(positions, hidden_states)
+        else:
+            attn = self.self_attn(positions, hidden_states, index_reuse)
+        normed, residual = op_norm(
+            attn,
+            residual,
+            norm_hoist.gemma_weight(self.post_attention_layernorm),
+            self._mesh_rank,
+        )
+        ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
+        return ffn(normed), residual, entry
+
     def forward_residual_ar(
         self,
         positions: torch.Tensor,
@@ -640,6 +681,8 @@ class MiniMaxM3Model(nn.Module):
         )
         # Set by residual_ar.arm: layers fuse their TP all-reduces.
         self.residual_ar_armed = False
+        # Set by ar_norm.arm: layers add + normalize in their TP all-reduces.
+        self.ar_norm_armed = False
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -715,6 +758,22 @@ class MiniMaxM3Model(nn.Module):
             if len(self.layers) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(hidden_states + residual)
             hidden_states, _ = self.norm(hidden_states, residual)
+        elif getattr(self, "ar_norm_armed", False) and not sp_step:
+            # TPU_MINIMAX_M3_AR_NORM_MIN_ROWS / _MAX_ROWS (ar_norm.arm).
+            index_reuse = {} if getattr(self, "index_reuse", False) else None
+            partial, residual = inputs_embeds, None
+            for idx, layer in enumerate(self.layers):
+                partial, residual, entry = layer.forward_ar_norm(
+                    positions, partial, residual, index_reuse
+                )
+                if idx > 0 and idx in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(entry)
+            _, op_norm = self._ar_norm_ops
+            hidden_states, residual = op_norm(
+                partial, residual, norm_hoist.gemma_weight(self.norm), self._mesh_rank
+            )
+            if len(self.layers) in self.aux_hidden_state_layers:
+                aux_hidden_states.append(residual)
         else:
             hidden_states, residual = inputs_embeds, None
             if sp_step:

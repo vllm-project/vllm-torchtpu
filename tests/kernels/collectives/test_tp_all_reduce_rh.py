@@ -118,6 +118,22 @@ def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None):
     return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
 
 
+def _run_rh_epilogue(parts, order, epi, nparts):
+    """r of mode i8's epilogue `epi` over a residual of ones."""
+    tab = rh.layout_table(_devices(order))
+    rows = parts.shape[1]
+    res = jnp.ones((rows, H), jnp.bfloat16)
+    w = jnp.ones((H,), jnp.float32)
+
+    def fn(x, r):
+        if epi == "norm":
+            return rh.all_reduce_add_norm(x, res, w, r, tab, 1e-6, "i8", nparts)[1]
+        return rh.all_reduce_add_stats(x, res, r, tab, 1e-6, "i8", nparts)[0]
+
+    out = _shard(fn, 2)(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
+    return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
+
+
 def _run_flat(parts, direct_rows):
     rows = parts.shape[1]
     f = _shard(lambda x, r: flat.all_reduce(x, r, N, direct_rows), 2)
@@ -354,8 +370,55 @@ def test_rh_add_norm(interpret, rows):
     assert np.all(np.abs(normed - rn) <= ulp)
 
 
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows,nparts", [(64, 2), (160, 2), (128, 1)])
+def test_rh_int8_add_epilogues(interpret, mode, rows, nparts):
+    """The int8 modes' epilogues: r is bitwise res + the all-reduce on every
+    core; the inverse RMS within f32 summation order of the XLA formula;
+    normed within 1 bf16 ulp of it on the same r."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    parts = _random_parts(rows, H, seed=rows + 3)
+    rng = np.random.default_rng(rows)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+
+    def fn(x, r, res_, w_):
+        normed, rr = rh.all_reduce_add_norm(x, res_, w_, r, tab, eps, mode, nparts, qmin)
+        rs, inv = rh.all_reduce_add_stats(x, res_, r, tab, eps, mode, nparts, qmin)
+        y = rh.all_reduce(x, r, tab, mode, nparts, q_group_min_rows=qmin)
+        rn, rr_ref = _add_norm_ref(y, res_, w_, eps)
+        rf = rr_ref.astype(jnp.float32)
+        inv_ref = lax.rsqrt(jnp.mean(rf * rf, -1) + eps)
+        return normed, rr, rs, inv, rn, rr_ref, inv_ref
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=(P("x"), P("x"), P(), P()),
+                              out_specs=(P("x"),) * 7, check_vma=False))
+    x = jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16)
+    normed, rr, rs, inv, rn, rr_ref, inv_ref = (
+        np.asarray(a.astype(jnp.float32)) for a in f(x, _ranks(), res, w))
+    np.testing.assert_array_equal(rr, rr_ref)
+    np.testing.assert_array_equal(rs, rr_ref)
+    np.testing.assert_allclose(inv, inv_ref, rtol=1e-5)
+    ulp = np.maximum(np.abs(rn), 2.0**-100) * 2.0**-7
+    assert np.all(np.abs(normed - rn) <= ulp)
+    # Every core holds the same r (the all-reduce's bits are core-independent).
+    per_core = rr.reshape(N, rows, H)
+    for i in range(1, N):
+        np.testing.assert_array_equal(per_core[i], per_core[0])
+
+
+def test_rh_int8_add_stats_refuses_other_rows():
+    tab = rh.layout_table(_devices(ORDERS[0]))
+    x = jnp.zeros((96, H), jnp.bfloat16)
+    with pytest.raises(ValueError):
+        rh.all_reduce_add_stats(x, x, jnp.zeros((1,), jnp.int32), tab, 1e-6, "i8", 2)
+
+
 @pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16), ("i8", 64),
-                                       ("i8rs", 64)])
+                                       ("i8rs", 64), ("i8_norm", 64), ("i8_stats", 64)])
 def test_no_races(monkeypatch, kind, rows):
     """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
     if len(jax.devices()) < N:
@@ -373,7 +436,12 @@ def test_no_races(monkeypatch, kind, rows):
     flat._call.cache_clear()
     try:
         parts = _random_parts(rows, H, seed=2)
-        out = _run_flat(parts, 0) if kind == "flat" else _run_rh(parts, ORDERS[1], kind, 2)
+        if kind == "flat":
+            out = _run_flat(parts, 0)
+        elif kind.startswith("i8_"):
+            out = _run_rh_epilogue(parts, ORDERS[1], kind[3:], 2)
+        else:
+            out = _run_rh(parts, ORDERS[1], kind, 2)
         assert np.isfinite(out).all()
         assert not ip.races.races_found
     finally:

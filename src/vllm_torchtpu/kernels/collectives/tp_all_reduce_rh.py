@@ -83,6 +83,8 @@ _CHIPS = 4
 _LANES = 128
 MODES = ("f32", "bf16", "i8", "i8rs")
 Q_MODES = ("i8", "i8rs")
+# Residual-add epilogues of the int8 modes (`_call_q`).
+EPILOGUES = ("stats", "norm")
 QSCALE_ROWS = 8  # int8 modes: scale rows per [rows, lanes] chunk part
 QSCALE_GROUP_ROWS = 32  # rows per scale row when rows is not a multiple of 64
 # Rows of the layout table (columns = mesh index).
@@ -365,7 +367,7 @@ def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
     return (qf * s[:, None, :]).reshape(m, n)
 
 
-def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
+def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None) -> int:
     w = h // _N
     total = 2 * m * h * 2  # x, y
     total += 4 * m * w * 2  # stage-1 receive slots
@@ -373,11 +375,16 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
     total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
     total += 2 * qb + m * w * 4  # s3 src/in, s3 keep
     total += (5 * qb) if q_ag else m * w * 2  # red (+ 4 all-gather slots)
+    if epi is not None:
+        total += 2 * m * h * 2 + 2 * m * _LANES * 4  # res, r, row sums, inverse RMS
+        if epi == "norm":
+            total += m * h * 2 + 8 * h * 4  # normed, norm weight
     return total
 
 
 @functools.cache
-def _call_q(m: int, h: int, parts: int, q_ag: bool):
+def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
+            eps: float = 0.0, estimate: bool = False):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + f32 scales per (m / qscale_rows(m)
@@ -386,14 +393,30 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
     is quantized once by its sender, the receiver dequantizes and adds. With
     q_ag the owner quantizes the chunk total once and every core (the owner
     too) dequantizes those bytes, so all 8 cores get the same bits; i8rs
-    rounds the total to bf16 and all-gathers it as mode bf16 does."""
+    rounds the total to bf16 and all-gathers it as mode bf16 does.
+
+    ``epi`` adds the decoder's residual add (`EPILOGUES`): each column chunk
+    of the reduced y, once final on this core, gives r = bf16(res + y) and
+    its rows' f32 sums of squares, so the add runs under the all-gather of
+    the chunks still in flight; "stats" returns (r, inverse RMS [m, 1]),
+    "norm" (normed, r) with normed = bf16(f32(r) * inv * w)."""
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
     S = qscale_rows(m)
+    rb = 32 if m % 32 == 0 else 16  # epilogue row block
+    nb = 16  # norm pass row block (full rows)
 
-    def kernel(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src_q, s2_src_s, s2_keep,
-               s2_in_q, s2_in_s, s3_src_q, s3_src_s, s3_keep, s3_in_q, s3_in_s, *rest):
+    def kernel(rank_ref, tab_ref, x_ref, *refs):
+        res_ref = w_ref = n_out = r_out = inv_out = acc = None
+        if epi == "stats":
+            res_ref, r_out, inv_out, y_ref, acc, *refs = refs
+        elif epi == "norm":
+            res_ref, w_ref, n_out, r_out, y_ref, acc, *refs = refs
+        else:
+            y_ref, *refs = refs
+        (s1_in, s2_src_q, s2_src_s, s2_keep, s2_in_q, s2_in_s, s3_src_q, s3_src_s,
+         s3_keep, s3_in_q, s3_in_s, *rest) = refs
         if q_ag:
             red_q, red_s, agq, ags, *sems = rest
         else:
@@ -435,12 +458,35 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
         def get_q(qref, sref, p):
             return dequantize(part(qref, p)[...], part(sref, p)[...])
 
+        def fin(k, p):
+            """r and the row sums of squares of column part p of chunk k."""
+            c = pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)
+
+            def block(b, carry):
+                rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
+                r = (res_ref[rows, c].astype(F32) + y_ref[rows, c].astype(F32)).astype(BF16)
+                r_out[rows, c] = r
+                sq = jnp.square(r.astype(F32))
+                s = sq[:, :_LANES]
+                for t in range(1, wp // _LANES):
+                    s = s + sq[:, t * _LANES:(t + 1) * _LANES]
+                acc[rows, :] = acc[rows, :] + s
+                return carry
+
+            lax.fori_loop(0, m // rb, block, 0)
+
+        def inv_rows(rows):
+            ms = jnp.sum(acc[rows, :], axis=-1, keepdims=True) / F32(h)
+            return lax.rsqrt(ms + F32(eps))
+
         sends = []
         for i in range(4):
             k = tab_ref[SIBORDER + i, me]
             for p in range(parts):
                 sends.append(remote(col(x_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
                                     s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
+        if epi is not None:
+            acc[...] = jnp.zeros(acc.shape, F32)
         for i in range(4):
             k = tab_ref[ORDER + i, me]
             j = lax.rem(k, 4)
@@ -527,10 +573,33 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
                     got = col(y_ref, k, p)
                     wait(got, ag_recv.at[k, p])
                     sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
+        if epi is not None:
+            # This core's half is final; its add runs while the sibling's
+            # half is still in flight.
+            for i in range(4):
+                k = tab_ref[ORDER + i, me]
+                for p in range(parts):
+                    fin(k, p)
         for i in range(4):  # the sibling's half (bf16)
             k = tab_ref[SIBORDER + i, me]
             for p in range(parts):
                 wait(col(y_ref, k, p), ag_recv.at[k, p])
+                if epi is not None:
+                    fin(k, p)
+        if epi == "stats":
+            for b in range(m // rb):
+                rows = pl.ds(b * rb, rb)
+                inv_out[rows, :] = inv_rows(rows)
+        elif epi == "norm":
+            wv = w_ref[0:1, :]
+
+            def norm_block(b, carry):
+                rows = pl.ds(pl.multiple_of(b * nb, nb), nb)
+                rf = r_out[rows, :].astype(F32)
+                n_out[rows, :] = (rf * inv_rows(rows) * wv).astype(BF16)
+                return carry
+
+            lax.fori_loop(0, m // nb, norm_block, 0)
         for c in sends:
             c.wait_send()
 
@@ -561,20 +630,35 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
         pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
         pltpu.SemaphoreType.DMA((4, 2, parts)),  # agq_recv (int8 slots)
     ]
+    out = jax.ShapeDtypeStruct((m, h), BF16)
+    if epi == "stats":
+        in_specs, out_specs = [vmem, vmem], (vmem, vmem)
+        out_shapes = (out, jax.ShapeDtypeStruct((m, 1), F32))
+    elif epi == "norm":
+        in_specs, out_specs = [vmem, vmem, vmem], (vmem, vmem)
+        out_shapes = (out, out)
+    else:
+        in_specs, out_specs, out_shapes = [vmem], vmem, out
+    if epi is not None:
+        scratch = [pltpu.VMEM((m, h), BF16), pltpu.VMEM((m, _LANES), F32)] + scratch
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((m, h), BF16),
+        out_shape=out_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[vmem],
-            out_specs=vmem,
+            in_specs=in_specs,
+            out_specs=out_specs,
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag) + (4 << 20),
+            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag, epi) + (4 << 20),
         ),
-        name=f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}",
+        cost_estimate=(
+            flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
+        ),
+        name=(f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}{'_' + epi if epi else ''}"
+              f"-m_{m}-h_{h}-p_{parts}"),
     )
 
 
@@ -601,14 +685,40 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
                         tab: np.ndarray, eps: float, mode: str = "f32",
-                        parts: int = 1) -> tuple[jax.Array, jax.Array]:
+                        parts: int = 1, q_group_min_rows: int | None = None,
+                        estimate: bool = False) -> tuple[jax.Array, jax.Array]:
     """(normed, r): r = bf16(res + all_reduce(x)), normed = RMSNorm(r) * w
-    (f32 math, rounded to bf16), in one Pallas call."""
-    if mode not in ("f32", "bf16"):
-        raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in (f32, bf16)")
+    (f32 math, rounded to bf16), in one Pallas call. Modes i8 / i8rs run
+    `_call_q`'s "norm" epilogue where q_supported (else mode bf16), whose
+    call states its duration with ``estimate``."""
+    if mode not in MODES:
+        raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
+    if mode in Q_MODES:
+        if q_supported(rows, q_group_min_rows):
+            return _call_q(rows, hidden, parts, mode == "i8", "norm", float(eps), estimate)(
+                rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
+                w.reshape(1, hidden).astype(F32))
+        mode = "bf16"
     return _call(rows, hidden, mode, parts, True, float(eps))(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32))
+
+
+def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.ndarray,
+                         eps: float, mode: str = "i8", parts: int = 1,
+                         q_group_min_rows: int | None = None,
+                         estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+    """(r, inv_rms): r = bf16(res + all_reduce(x)) and its rows' inverse RMS
+    rsqrt(mean(f32(r)^2) + eps) [rows] (f32), in one Pallas call: what a
+    consumer that normalizes in its own kernel takes. Modes i8 / i8rs on
+    q_supported rows only."""
+    rows, hidden = x.shape
+    if mode not in Q_MODES or not supported(rows, hidden) or not q_supported(
+            rows, q_group_min_rows):
+        raise ValueError(f"tp_all_reduce_rh add_stats: mode {mode!r}, shape {x.shape}")
+    r, inv = _call_q(rows, hidden, parts, mode == "i8", "stats", float(eps), estimate)(
+        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16))
+    return r, inv.reshape(rows)
