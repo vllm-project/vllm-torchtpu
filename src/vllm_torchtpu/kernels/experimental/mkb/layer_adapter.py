@@ -372,3 +372,49 @@ def served_ep_dbg(t, cfg):
 
 def mkb_ep_dbg(t, cfg):
     return _ep_dbg_case(t, cfg, "mkb_ep_dbg", lambda o: mkb_ep_layer(o, cfg, debug=True))
+
+
+def served_ep_ref(ops: dict, cfg):
+    """Drop-in (family ep_layer) truth for the EP MoE: served attention + o_proj, then Kernel A's own steps
+    (mega_moe debug: normed rows, routing table, shared part, AR1 residual), the served EP routed composition per
+    rank (ep_routed.served_reference), bf16(shared + routed), the rank-order f32 all-reduce, and the qkvn residual
+    bf16(out + r1). qkv is not reproduced (zeros): compare 'residual'."""
+    from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+    from vllm_torchtpu.kernels.experimental.mkb import ep_routed as epr
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4 import pack
+    o = dict(ops)
+    meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+    sn = cases._scale_name(cfg, 0)
+    att, o["kv_00"], o["idx_00"], o[sn] = cases.served_attention(
+        o["qkv"], o["cos_sin"], o["qkt_00"], o["kv_00"], o["idx_00"], o[sn], 2 * (cfg.first_layer % 4), meta,
+        o["hadamard"], cfg)
+    xa = cases.o_proj(att, o["wo_00"], o["so_00"])
+    w = {nm: o[f"{nm}_00"] for nm in cases.EP_NAMES}
+    t, h, e = xa.shape[0], cfg.h, cfg.e
+    fs = h // cfg.n // 2
+    tw, ts = pack(jnp.zeros((e, h, 2 * fs), jnp.float4_e2m1fn), jnp.full((e, h // 128, 2 * fs), 0.01, F32),
+                  jnp.zeros((e, fs, h), jnp.float4_e2m1fn), jnp.full((e, fs // 128, h), 0.01, F32))
+    outs = jax.tree.leaves(mk.mega_moe(xa, o["residual"], w["norm_w"], w["gate_w"], w["bias"], w["sh_w1"],
+                                       w["sh_s1"], w["sh_w2"], w["sh_s2"], tw, ts, None, None, n=cfg.n,
+                                       rank_axis="x", router_prec="f32", wdma=True, debug=True,
+                                       interpret=cfg.interpret))
+    _, r1, xn, g, sh, _ = outs
+    lane = lax.broadcasted_iota(I32, g.shape, 1)
+    ids = jnp.sort(jnp.where(g != 0, lane, e), axis=1)[:, :4].astype(I32)
+    wts = jnp.take_along_axis(g, ids, axis=1).astype(BF16)
+    gm = epr.EpGeom(t=t, topk=4, h=h, f=cases.EP_F, num_experts=e, ep=cfg.n, local=cases.EP_LOCAL,
+                    groups=cases.EP_G, num_moves=w["ep_rx_moves"].shape[0] // 2)
+    rank = lax.axis_index("x")
+    routed = epr.served_reference(ids, wts, xn[:t], w["ep_rx_moves"], (rank * cases.EP_G).astype(I32),
+                                  w["ep_w13"], w["ep_s13"], w["ep_w2"], w["ep_s2"], g=gm, interpret=cfg.interpret)
+    part = (sh[:t].astype(F32) + routed.astype(F32)).astype(BF16)
+    allp = lax.all_gather(part, "x")  # [n, T, H], rank order
+    acc = allp[0].astype(F32)
+    for r in range(1, cfg.n):
+        acc = acc + allp[r].astype(F32)
+    out = acc.astype(BF16)
+    res = (out.astype(F32) + r1[:t].astype(F32)).astype(BF16)
+    ret = {"qkv": jnp.zeros_like(o["qkv"]), "residual": res}
+    ret.update({k: o[k] for k in o if k.startswith(("kv_", "idx_", "scale_"))})
+    return ret
