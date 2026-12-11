@@ -43,6 +43,35 @@ def decode_max_tiles(num_rows: int, max_num_seqs: int, block_q: int = BLOCK_Q, b
                (num_rows + (mi._ROW_ALIGN - 1) * max_num_seqs) // block_q + max_num_seqs)
 
 
+def decode_options(index_cache_shape, index_cache_dtype, pages_per_step, *, block_q=BLOCK_Q):
+    """(v3 options, ring slots) of the served decode tiles under the current TPU_MINIMAX_M3_INDEXER_DECODE_OPT, as
+    `msa_indexer._class_scores` passes them for token-major folded 4-bit tiles (fp8_q off, no prefill / K20 levers):
+    c16 noclamp+defer+lanes -> SERVED_V3_OPTIONS; c4 adds ds (dyn_slot), spread (issue_chunks = all chunks) and even
+    (even_counts). `pages_per_step`: the plan's group width (StepPlan.pages_per_step: DecodeOpt pages<N>). All of
+    these are bitwise options of the scores (tests/kernels/test_minimax_m3_msa_indexer_decode_opt.py); honouring
+    them keeps the MKB stage's code and ring the served call's."""
+    dopt = mi.decode_opt()
+    if dopt == mi.DecodeOpt():  # env unset (unit tests): the c16 tiles, as before decode opts were honoured
+        return dict(SERVED_V3_OPTIONS), SLOTS
+    if dopt.quad or dopt.tail or dopt.token_scores or dopt.issue or dopt.full or not dopt.defer:
+        raise NotImplementedError(f"gridless indexer: decode opt {dopt} (needs defer, no quad / tail / tm / issue / "
+                                  "full)")
+    _, chunk = _chunk(index_cache_shape, index_cache_dtype, block_q, pages_per_step)
+    opts = dict(SERVED_V3_OPTIONS, noclamp=dopt.noclamp, lane_maxima=dopt.lanes, every_count=dopt.every_count,
+                even_counts=dopt.even_counts, dyn_slot=dopt.dyn_slot,
+                issue_chunks=pages_per_step // chunk if dopt.spread else mi._DMA_ISSUE_CHUNKS)
+    return opts, dopt.slots
+
+
+def stage_config(index_cache_shape, index_cache_dtype, table_shape, table_dtype, pages_per_step=PAGES_PER_STEP):
+    """(scratch list, LayerGeom.idx_opts) of the in-layer indexer stage under the served decode opt: the ring /
+    deferred-score scratch at the plan's group width and the matching options (sorted items, hashable)."""
+    opts, slots = decode_options(index_cache_shape, index_cache_dtype, pages_per_step)
+    scratch, _ = scratch_shapes(index_cache_shape, index_cache_dtype, table_shape, table_dtype,
+                                pages_per_step=pages_per_step, slots=slots)
+    return scratch, tuple(sorted(opts.items()))
+
+
 def _chunk(index_cache_shape, index_cache_dtype, block_q, pages_per_step):
     page_size = mi._page_tokens(index_cache_shape[1], index_cache_dtype)
     return page_size, mi._v3_chunk(pages_per_step, block_q, page_size, 0)

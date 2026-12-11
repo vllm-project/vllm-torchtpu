@@ -74,11 +74,13 @@ def _layer_jit(cfg, rows, interpret, stack=(), wdma_at=None, prestage=""):
                 interpret=interpret))
         kp = _ka_parts(cfg, t, nq, interpret, wdma_at)
         table = shared["table"]
-        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
+        isc, idx_opts = indexer_loop.stage_config(idx.shape, idx.dtype, table.shape, table.dtype,
+                                                  meta["idx_pps"].shape[0])
         geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
                             q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
                             max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_,
-                            oproj_at=getattr(cfg, "oproj_at", "entry"), ka_prestage=prestage)
+                            oproj_at=getattr(cfg, "oproj_at", "entry"), ka_prestage=prestage,
+                            idx_opts=idx_opts)
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=interpret, me=me, stack=stack, stack_offset={n: 0 for n in stack})
@@ -121,7 +123,8 @@ def mkb_chain_fn(ops, cfg, stack=(), nl=1, wdma_at=None, prestage=""):
                   s_table=ops["s_table"] if "s_table" in ops else _s_table(interpret))
     # Static geometry rides as the shapes of dummy arrays (jit-cache friendly; DCE'd).
     jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=wpl["pages"], slots=wpl["slots"], hadamard=ops["hadamard"],
-                 q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32))
+                 q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32),
+                 idx_pps=jnp.zeros((plan.pages_per_step,), I32))
     stacked = dict(tw=ops["tw"], ts=ops["ts"])
     stacked.update({nm: ops[nm] for nm in stack})
     out = {}

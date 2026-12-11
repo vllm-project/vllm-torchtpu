@@ -79,6 +79,9 @@ class LayerGeom:
     # consumes the chunks in the protocol's landing order). Non-empty: the call takes the SMEM ar_tab operand
     # (tp_all_reduce_hier / tp_all_reduce_rh.layout_table) after l0.
     moe_hier: str = ""
+    # Indexer stage options (indexer_loop.decode_options of the served DECODE_OPT, as sorted (name, value) items;
+    # () = SERVED_V3_OPTIONS, the c16 tiles). The caller's idx_scratch must use the same pages per step / slots.
+    idx_opts: tuple = ()
 
 
 @contextlib.contextmanager
@@ -353,7 +356,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             # 4. indexer + score-row gather
             def idx_region(out_v, *scr, idx_c=w["idx"]):
                 indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_c, table,
-                                                    out_v, *scr)
+                                                    out_v, *scr, **dict(g.idx_opts))
 
                 def row(i, c):
                     scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]

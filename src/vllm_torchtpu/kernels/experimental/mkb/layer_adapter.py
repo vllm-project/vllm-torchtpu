@@ -119,12 +119,13 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0, glue_
         msa_fp4.with_row0(sc, row0), ops["hadamard"], axis=axis, dcp=cases.DCP, sm_scale=cases.D ** -0.5,
         topk=cases.TOPK, from_scores=cases.FROM, parts=True, interpret=interpret)
     kp = _ka_parts(cfg, t, nq, interpret)
-    isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype)[0]
+    isc, idx_opts = indexer_loop.stage_config(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype,
+                                              plan.pages_per_step)
     geom = ly.LayerGeom(t=t, h=h, nq_heads=cases.HQ, d=cases.D, rotary=ops["cos_sin"].shape[1], nq=nq,
                         q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=wpl["max_runs"],
                         iq_round=iq_round, e=cfg.e, is2=2 * cfg.is_,
                         oproj_at=getattr(cfg, "oproj_at", "entry"), oproj_mode=getattr(cfg, "oproj_mode", "value"),
-                        oproj_ntile=getattr(cfg, "oproj_ntile", 1))
+                        oproj_ntile=getattr(cfg, "oproj_ntile", 1), idx_opts=idx_opts)
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
                           interpret=interpret, me=me, debug=debug, probe=_probe(cfg))
@@ -202,11 +203,12 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False, debug=False, st
     moe = ep_layer.ep_stage(n=cfg.n, t=t, h=h, f=cases.EP_F, e=cfg.e, is2=w("sh_w1").shape[1], num_experts=cfg.e,
                             local=cases.EP_LOCAL, groups=cases.EP_G, num_moves=mv.shape[0] // 2, rank_axis="x",
                             nq=nq, gate_dtype=w("gate_w").dtype, sw_dtype=w("sh_w1").dtype, interpret=interpret)
-    isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype)[0]
+    isc, idx_opts = indexer_loop.stage_config(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype,
+                                              plan.pages_per_step)
     geom = ly.LayerGeom(t=t, h=h, nq_heads=cases.HQ, d=cases.D, rotary=ops["cos_sin"].shape[1], nq=nq,
                         q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=wpl["max_runs"],
                         iq_round=iq_round, e=cfg.e, is2=w("sh_w1").shape[1],
-                        oproj_at=getattr(cfg, "oproj_at", "entry"))
+                        oproj_at=getattr(cfg, "oproj_at", "entry"), idx_opts=idx_opts)
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
                           interpret=interpret, me=me, moe=moe, debug=debug, stack=tuple(stack),

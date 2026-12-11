@@ -113,10 +113,12 @@ def _seg_jit(cfg, rows, interpret, qkvn, stack, ep):
         else:
             kp = _ka_parts(cfg, t, nq if qkvn else 0, interpret, hier=hier)
         table = shared["table"]
-        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
+        isc, idx_opts = indexer_loop.stage_config(idx.shape, idx.dtype, table.shape, table.dtype,
+                                                  meta["idx_pps"].shape[0])
         geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
                             q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
-                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_, oproj_at=cfg.oproj_at, moe_hier=hier or "")
+                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_, oproj_at=cfg.oproj_at, moe_hier=hier or "",
+                            idx_opts=idx_opts)
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
         # stacks over all layers (o_proj / shared / norms): row = l0 (the segment's own row) + its first chain row
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
@@ -242,7 +244,8 @@ def mkb_c16_fn(ops, cfg):
     shared = dict(cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table, words=plan.words,
                   pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1), s_table=_s_table(interpret))
     jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=wpl["pages"], slots=wpl["slots"], hadamard=ops["hadamard"],
-                 q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32))
+                 q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32),
+                 idx_pps=jnp.zeros((plan.pages_per_step,), I32))
     allstk = {n: ops["all_norms" if n in ("norm_w", "nw2") else f"all_{n}"] for n in stack}
     ka_stk = dict(tw=ops["tw"], ts=ops["ts"], **allstk)
     ep_stk = {n: ops[n] for n in EP_STK}

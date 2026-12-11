@@ -101,6 +101,7 @@ class StepPlan:
     block_q: int = dataclasses.field(metadata=dict(static=True), default=8)
     q_pad: int = dataclasses.field(metadata=dict(static=True), default=0)
     write_fp4: bool = dataclasses.field(metadata=dict(static=True), default=True)
+    pages_per_step: int = dataclasses.field(metadata=dict(static=True), default=128)  # indexer groups (pages<N>)
 
 
 def write_fp4_step(num_tokens: int, cfg: PrologueCfg) -> bool:
@@ -122,7 +123,9 @@ def _fused_operands(rank, seq_id, pos, valid, block_tables, *, num_tokens, max_n
     local_limit = pos % block_size + 1
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     opt = msa_dcp_fused.effective_opt(num_tokens)
-    if not {"pk", "cs"} <= opt or "ai" in opt:
+    # MKB always hands the fused stage the block scores (from_scores, the served "cs" form; "cs" is a bitwise
+    # option, so a served config without it - c4: a separate candidates call - is matched by the same stage).
+    if "pk" not in opt or "ai" in opt:
         raise NotImplementedError(f"prologue: the fused call's packed from-scores operands, got OPT {sorted(opt)}")
     pages_per_step, _ = msa_dcp_fused._groups(opt)
     tiles, _, _, _ = msa_dcp_fused._layout(num_tokens, cfg.topk, pages_per_step)
@@ -198,7 +201,8 @@ def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
         work=ip.work, tile_info=ip.tile_info, seq_pages=ip.seq_pages, nwork=ip.nwork, col=ip.col, table=ip.table,
         sp=sp, words=words, attn_pos=attn_pos, attn_table=attn_table, ka_valid=ka_valid,
         num_tokens=num_tokens, max_runs=max_runs if fp4w else 0, max_tiles=small["max_tiles"],
-        block_q=small["block_q"], q_pad=plan.small.keywords.get("q_pad", small["block_q"]), write_fp4=fp4w)
+        block_q=small["block_q"], q_pad=plan.small.keywords.get("q_pad", small["block_q"]), write_fp4=fp4w,
+        pages_per_step=small["pages_per_step"])
 
 
 # Task-brief names.
