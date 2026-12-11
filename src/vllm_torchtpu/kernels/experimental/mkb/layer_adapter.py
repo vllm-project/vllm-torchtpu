@@ -57,13 +57,13 @@ def _ka_parts(cfg, t, nq, interpret):
                      parts=True)
 
 
-def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False):
+def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     """Per rank: the served_layer (L = 1) operands -> its outputs, through one mkb.layer call."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     if cfg.layers != 1:
         raise ValueError("mkb_layer: served_layer with layers=1 (--set layers=1)")
     l, lid = 0, cfg.first_layer
-    row0 = 2 * (lid % 4)
+    row0 = (2 * (lid % 4) + row0_shift) % 8
     sn = cases._scale_name(cfg, l)
     w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731
     qkv, res = ops["qkv"], ops["residual"]
@@ -129,6 +129,8 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False):
 
 # iq rows without the bf16 rounding (XLA excess-precision form of the served pad(rotate(index_q).astype(f32))).
 mkb_layer_xp = functools.partial(mkb_layer, iq_round=False)
+# Negative control: the wrong scale row (another layer's) -> scale cache, KV dequant and outputs must differ.
+mkb_layer_negctl = functools.partial(mkb_layer, row0_shift=2)
 
 
 # ---- bitwise localization: served chain vs MKB with the per-stage intermediates (layers_call debug=True) ----
