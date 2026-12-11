@@ -6044,7 +6044,7 @@ class TPUModelRunner(GPUModelRunner):
             return None
         req_ids = self.input_batch.req_ids[cur_start_idx:cur_end_idx]
         return self.drafter.gather_draft_probs(
-            req_ids, md.draft_lengths_cpu, md.segment_ids.shape[0]
+            req_ids, md.draft_lengths_cpu, md.segment_ids, md.group_indices
         )
 
     @torch.no_grad()
@@ -8531,7 +8531,9 @@ class TPUModelRunner(GPUModelRunner):
                     isinstance(self.drafter, DSparkProposer)
                     and self.drafter.probabilistic
                 ):
-                    warm_draft_probs.append(self.drafter.warmup_draft_probs(num_tokens))
+                    warm_draft_probs.append(
+                        self.drafter.warmup_draft_probs(segment_ids, group_indices)
+                    )
                 passes = itertools.product(
                     warm_draft_probs,
                     random_sampler_variants(self._topk_candidate_blocks()),

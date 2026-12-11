@@ -23,6 +23,9 @@ import torch
 
 from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.layers.adapter.custom_ops import draft_probs_update_op
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    SpeculativeDecodingManager,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode import dspark as dspark_module
@@ -164,6 +167,38 @@ def _host_draft_probs_write(monkeypatch):
     monkeypatch.setattr(dspark_module, "write_draft_probs_rows", write)
 
 
+@pytest.fixture(autouse=True)
+def _host_draft_probs_gather(monkeypatch):
+    # The q gather is a compiled TPU program; on the host, run its body.
+    monkeypatch.setattr(
+        dspark_module,
+        "_gather_draft_probs",
+        inspect.unwrap(dspark_module._gather_draft_probs),
+    )
+
+
+def _verify_md(draft_lengths, paddings=(8, 16)):
+    """The verify chunk metadata get_spec_decode_metadata builds for
+    requests with these draft counts."""
+    runner = mock.MagicMock()
+    runner.device = torch.device("cpu")
+    runner.arange_np = np.arange(64, dtype=np.int32)
+    runner.num_tokens_paddings = list(paddings)
+    num_draft_tokens = np.asarray(draft_lengths, dtype=np.int32)
+    cu_num_scheduled = np.cumsum(num_draft_tokens + 1, dtype=np.int32)
+    runner.input_ids_cpu = torch.zeros(int(cu_num_scheduled[-1]), dtype=torch.int32)
+    return SpeculativeDecodingManager(runner).get_spec_decode_metadata(
+        num_draft_tokens, cu_num_scheduled, padded_num_reqs=len(draft_lengths)
+    )
+
+
+def _gather(p, req_ids, draft_lengths):
+    md = _verify_md(draft_lengths)
+    return p.gather_draft_probs(
+        req_ids, md.draft_lengths_cpu, md.segment_ids, md.group_indices
+    )
+
+
 def test_draft_probs_update_writes_the_rows_at_start():
     buffer = np.arange(6 * 2 * 3, dtype=np.float32).reshape(6, 2, 3)
     rows = -np.ones((2, 2, 3), dtype=np.float32)
@@ -293,19 +328,24 @@ def test_draft_forward_samples_and_records_q_per_chunk():
     assert p._draft_probs_rows == {"r0": 0, "r1": 1, "r2": 2}
 
     # Verify-time gather: request-major, the first n steps of each request,
-    # in the verify chunk's order; zero-draft requests take no slots.
-    q = p.gather_draft_probs(["r2", "r0", "r1"], np.array([2, 0, 3]), 8)
+    # in the verify chunk's order; zero-draft requests take no slots. 2 + 0
+    # + 3 drafts and a bonus each make 8 logits, the 8-row bucket.
+    staged_before = len(p.runner._unfenced_h2d_sources)
+    q = _gather(p, ["r2", "r0", "r1"], [2, 0, 3])
     # r2 -> buffer row 2, steps 0-1; r0 -> none; r1 -> row 1, steps 0-2.
     rows, steps = [2, 2, 1, 1, 1], [0, 1, 0, 1, 2]
     assert torch.equal(q[:5], buffer[rows, steps])
     assert q.shape == (8, V)
-    # So do the index uploads, padded with row 0, step 0.
-    rows_host, steps_host = (h for h, _ in p.runner._unfenced_h2d_sources[-2:])
-    assert rows_host.tolist() == rows + [0, 0, 0]
-    assert steps_host.tolist() == steps + [0, 0, 0]
+    # Padding slots read buffer row 0, step 0: finite.
+    assert torch.equal(q[5:], buffer[0, 0].expand(3, V))
+    # The only upload is the per-request row table, by position in the
+    # chunk; the per-token indices come from the verify metadata.
+    ((table, _),) = p.runner._unfenced_h2d_sources[staged_before:]
+    assert table.tolist() == [2, 0, 1] + [0] * 10
     # A request this proposer did not draft disables q for the chunk.
-    assert p.gather_draft_probs(["r9"], np.array([1]), 4) is None
-    assert p.gather_draft_probs(["r0"], np.array([0]), 4) is None
+    assert _gather(p, ["r9"], [1]) is None
+    assert _gather(p, ["r0", "r9"], [1, 1]) is None
+    assert _gather(p, ["r0"], [0]) is None
 
 
 def test_lockstep_greedy_batch_runs_the_sampling_ranks_draft_program():
@@ -345,7 +385,7 @@ def test_draft_forward_stays_greedy_for_greedy_batches():
     assert aux is None
     assert p._dflash_forward_and_sample.call_args.kwargs == {}  # greedy variant
     assert p._draft_probs_rows == {}
-    assert p.gather_draft_probs(["r0"], np.array([1]), 4) is None
+    assert _gather(p, ["r0"], [1]) is None
 
 
 @pytest.mark.parametrize("probabilistic", [True, False])
@@ -403,8 +443,8 @@ def test_requests_past_the_buffer_keep_no_q():
             )
     log.warning_once.assert_called_once()
     assert p._draft_probs_rows == {f"r{i}": i for i in range(9)}
-    assert p.gather_draft_probs(["r9"], np.array([1]), 4) is None
-    assert p.gather_draft_probs(["r8"], np.array([1]), 4) is not None
+    assert _gather(p, ["r9"], [1]) is None
+    assert _gather(p, ["r8"], [1]) is not None
 
 
 @pytest.mark.parametrize(
@@ -478,13 +518,31 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
         warn.assert_called_once_with(mock.ANY, 10, 24, 10)
 
 
-def test_warmup_draft_probs_gathers_at_the_verify_length():
+def test_warmup_draft_probs_runs_the_verify_gather(monkeypatch):
+    # Precompile warms the compiled gather a verify chunk runs, at the
+    # verify length.
     K, V = 3, 5
     p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
-    q = p.warmup_draft_probs(16)
+    gathers = []
+    gather = dspark_module._gather_draft_probs
+
+    def recorded(buffer, request_rows, segment_ids, group_indices):
+        gathers.append(
+            (tuple(buffer.shape), tuple(request_rows.shape), segment_ids.shape[0])
+        )
+        return gather(buffer, request_rows, segment_ids, group_indices)
+
+    monkeypatch.setattr(dspark_module, "_gather_draft_probs", recorded)
+    q = p.warmup_draft_probs(
+        torch.zeros(16, dtype=torch.int64), torch.zeros(16, dtype=torch.int32)
+    )
     assert q.shape == (16, V) and q.dtype == torch.float32
-    rows_host, steps_host = (h for h, _ in p.runner._unfenced_h2d_sources[-2:])
-    assert rows_host.tolist() == steps_host.tolist() == [0] * 16
+    (table, _) = p.runner._unfenced_h2d_sources[-1]
+    assert table.tolist() == [0] * 13
+    p._draft_probs_rows = {"r0": 0}
+    assert _gather(p, ["r0"], [3]) is not None
+    # The same shapes but the verify length: the same compiled program.
+    assert gathers == [((12 + 10, K, V), (13,), 16), ((12 + 10, K, V), (13,), 8)]
 
 
 @pytest.mark.parametrize(
@@ -561,20 +619,29 @@ def _q_buffer_compiles_per_shape_on_tpu():
                 buffer, q.to(tpu), torch.tensor([start], dtype=torch.int32).to(tpu)
             )
 
-    def gather(rows, steps):
-        return buffer[torch.tensor(rows).to(tpu), torch.tensor(steps).to(tpu)]
+    def gather(request_rows, segment_ids, group_indices):
+        return dspark_module._gather_draft_probs(
+            buffer,
+            torch.tensor(request_rows, dtype=torch.int32).to(tpu),
+            torch.tensor(segment_ids, dtype=torch.int64).to(tpu),
+            torch.tensor(group_indices, dtype=torch.int32).to(tpu),
+        )
 
     write(4, 0)
-    gather([0] * 8, [0] * 8).cpu()
+    gather([0] * 11, [0] * 8, [0] * 8).cpu()
     torch.accelerator.synchronize()
     compiles = torch.tpu._get_cache_stats().num_compilations
-    # Another start row, and another verify chunk of the same length.
+    # Another start row, and another verify chunk of the same length:
+    # requests at buffer rows 10 and 1 with 2 and 3 drafts, then padding
+    # slots of segment 2.
     write(4, 10)
-    rows, steps = [10, 10, 1, 1, 1, 0, 0, 0], [0, 1, 0, 1, 2, 0, 0, 0]
-    q = gather(rows, steps)
+    segment_ids = [0, 0, 1, 1, 1, 2, 2, 2]
+    steps = [0, 1, 0, 1, 2, 0, 0, 0]
+    q = gather([10, 1] + [0] * 9, segment_ids, steps)
     torch.accelerator.synchronize()
     assert torch.tpu._get_cache_stats().num_compilations == compiles
     assert torch.equal(buffer.cpu(), host)
+    rows = [10, 10, 1, 1, 1, 0, 0, 0]
     assert torch.equal(q.cpu(), host[rows, steps])
 
 
@@ -623,11 +690,14 @@ def _q_gather_then_write_reads_the_old_rows_on_tpu():
     new = torch.ones((32, K, V)).to(tpu)
     rows = torch.arange(32).repeat_interleave(K)
     steps = torch.arange(K).repeat(32)
-    rows_tpu, steps_tpu = rows.to(tpu), steps.to(tpu)
+    request_rows = torch.arange(33, dtype=torch.int32).to(tpu)
+    segment_ids, group_indices = rows.to(tpu), steps.to(torch.int32).to(tpu)
     torch.accelerator.synchronize()
     # As a serving step does: the verify gathers q, then the next propose
     # writes over the same rows, with no sync between them.
-    q = buffer[rows_tpu, steps_tpu]
+    q = dspark_module._gather_draft_probs(
+        buffer, request_rows, segment_ids, group_indices
+    )
     draft_probs_update_op.write_draft_probs_rows(buffer, new, start)
     assert torch.equal(q.cpu(), old[rows, steps])
     assert torch.equal(buffer[:32].cpu(), torch.ones((32, K, V)))

@@ -77,7 +77,9 @@ def _drafter(probabilistic: bool | None, vocab_size: int = 4):
     # verify length it is warmed at.
     warmed = []
 
-    def warmup_draft_probs(n):
+    def warmup_draft_probs(segment_ids, group_indices):
+        n = segment_ids.shape[0]
+        assert group_indices.shape == (n,)
         warmed.append(n)
         return torch.zeros((n, vocab_size), dtype=torch.float32)
 

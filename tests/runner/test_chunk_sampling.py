@@ -319,8 +319,10 @@ def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
     gathers = []
     q_by_chunk = [q0, q1]
 
-    def gather_draft_probs(req_ids, draft_lengths_cpu, padded_logits_length):
-        gathers.append((req_ids, draft_lengths_cpu.tolist(), padded_logits_length))
+    def gather_draft_probs(req_ids, draft_lengths_cpu, segment_ids, group_indices):
+        gathers.append(
+            (req_ids, draft_lengths_cpu.tolist(), segment_ids, group_indices)
+        )
         return q_by_chunk[len(gathers) - 1]
 
     drafter = object.__new__(DSparkProposer)
@@ -328,10 +330,15 @@ def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
     drafter.gather_draft_probs = gather_draft_probs
     runner.drafter = drafter
 
-    out0 = _verify(runner, logits0, _two_request_verify_md((30, 31)), 0, 2)
-    out1 = _verify(runner, logits1, _verify_md([32]), 2, 3)
+    md0, md1 = _two_request_verify_md((30, 31)), _verify_md([32])
+    out0 = _verify(runner, logits0, md0, 0, 2)
+    out1 = _verify(runner, logits1, md1, 2, 3)
 
-    assert gathers == [(["r0", "r1"], [1, 1], 4), (["r2"], [1], 4)]
+    # Each chunk's own requests, and its metadata's device indices.
+    assert [g[:2] for g in gathers] == [(["r0", "r1"], [1, 1]), (["r2"], [1])]
+    for (*_, segment_ids, group_indices), md in zip(gathers, (md0, md1)):
+        assert segment_ids is md.segment_ids
+        assert group_indices is md.group_indices
     calls = runner.rejection_sampler.call_args_list
     assert len(calls) == 2
     assert calls[0].kwargs["draft_probs"] is q0

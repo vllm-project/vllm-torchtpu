@@ -75,6 +75,19 @@ class DraftConfidences(NamedTuple):
     spans: list[tuple[int, int]]
 
 
+@tpu_compile
+def _gather_draft_probs(
+    buffer: torch.Tensor,
+    request_rows: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+) -> torch.Tensor:
+    # Each draft token's q: its request's buffer row, at its step. The
+    # buffer and the table have fixed shapes, so this compiles once per
+    # verify length.
+    return buffer[request_rows[segment_ids], group_indices]
+
+
 class DSparkProposer(DFlashProposer):
     def __init__(self, runner, vllm_config: VllmConfig):
         speculative_config = vllm_config.speculative_config
@@ -447,51 +460,54 @@ class DSparkProposer(DFlashProposer):
         self,
         req_ids: list[str],
         draft_lengths_cpu: np.ndarray,
-        padded_logits_length: int,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
     ) -> torch.Tensor | None:
-        """q for one verify chunk: `[padded_logits_length, vocab]` rows in
-        the rejection sampler's draft-token order (request-major, the first
-        `draft_lengths_cpu[i]` steps of request i), or None when the drafts
-        were not sampled probabilistically (greedy step, no drafts kept, or
-        a request this proposer did not draft), in which case the sampler
-        verifies them as one-hot.
-        """
-        if not self._draft_probs_rows:
+        """q for one verify chunk, `[padded_logits_length, vocab]` in the
+        rejection sampler's draft-token order (`segment_ids`, `group_indices`
+        from get_spec_decode_metadata); None, so the sampler verifies one-hot,
+        unless every request with drafts has a buffer row."""
+        if not self._draft_probs_rows or not draft_lengths_cpu.any():
             return None
         K = self.speculative_config.num_speculative_tokens
-        rows = np.zeros(padded_logits_length, dtype=np.int64)
-        steps = np.zeros(padded_logits_length, dtype=np.int64)
-        pos = 0
-        for req_id, n in zip(req_ids, draft_lengths_cpu):
-            n = int(n)
+        request_rows = self._empty_request_rows()
+        for i, (req_id, n) in enumerate(zip(req_ids, draft_lengths_cpu)):
             if n == 0:
                 continue
             row = self._draft_probs_rows.get(req_id)
-            if row is None or n > K or pos + n > padded_logits_length:
+            if row is None or n > K:
                 return None
-            rows[pos : pos + n] = row
-            steps[pos : pos + n] = np.arange(n)
-            pos += n
-        if pos == 0:
-            return None
-        return self._gather_draft_probs(rows, steps)
+            request_rows[i] = row
+        return self._gather_by_request(request_rows, segment_ids, group_indices)
 
-    def warmup_draft_probs(self, padded_logits_length: int) -> torch.Tensor:
-        """q as a verify chunk gathers it at `padded_logits_length` (buffer
-        row 0, step 0, repeated). The runner's rejection-sampler warmup
-        verifies with it, which also compiles the gather at that length."""
-        index = np.zeros(padded_logits_length, dtype=np.int64)
-        return self._gather_draft_probs(index, index)
+    def warmup_draft_probs(
+        self, segment_ids: torch.Tensor, group_indices: torch.Tensor
+    ) -> torch.Tensor:
+        """q as a verify chunk of this length gathers it (all from buffer row
+        0). The rejection-sampler warmup verifies with it, which compiles the
+        gather at that length."""
+        return self._gather_by_request(
+            self._empty_request_rows(), segment_ids, group_indices
+        )
 
-    def _gather_draft_probs(self, rows: np.ndarray, steps: np.ndarray) -> torch.Tensor:
-        """`buffer[rows[i], steps[i]]`, `[len(rows), vocab]`. The buffer's
-        shape is fixed, so the eager gather compiles once per length."""
-        buffer = self._draft_probs_buffer()
-        runner = self.runner
-        return buffer[
-            stage_h2d_upload(runner, torch.from_numpy(rows)),
-            stage_h2d_upload(runner, torch.from_numpy(steps)),
-        ]
+    def _empty_request_rows(self) -> np.ndarray:
+        # Indexed by segment id. A verify chunk's padding draft slots take
+        # its request count as their segment id, at most max_num_reqs; their
+        # entry stays 0, so they read finite values from buffer row 0.
+        return np.zeros(self.runner.max_num_reqs + 1, dtype=np.int32)
+
+    def _gather_by_request(
+        self,
+        request_rows: np.ndarray,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        return _gather_draft_probs(
+            self._draft_probs_buffer(),
+            stage_h2d_upload(self.runner, torch.from_numpy(request_rows)),
+            segment_ids,
+            group_indices,
+        )
 
     @tpu_compile
     def _markov_sample_probs(
