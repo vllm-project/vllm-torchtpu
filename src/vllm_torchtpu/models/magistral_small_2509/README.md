@@ -34,6 +34,33 @@ vllm serve mistralai/Magistral-Small-2509 \
   `consolidated.safetensors` is present, so naming the format keeps every
   deployment on the same weights and config path.
 
+## Validation
+
+Measured on one tpu7x 2x2x1 host at `tp8` with the serve command above
+(vllm-torchtpu at this directory's first commit, vLLM 0.34.0).
+
+- **Logits**: on 40 real-text prompts (41 to 4,050 tokens, 240 positions),
+  the served full-vocabulary log-probabilities stay within 3x the distance
+  a bf16 run of an independent float32 JAX implementation shows from its own
+  float32 run (cosine distance at most 0.041 against a 0.105 bound); greedy
+  next tokens agree on 237 of 240 positions, the 3 others being near ties.
+- **Accuracy** (lm-eval, greedy), each against the same requests replayed
+  through the float32 JAX implementation:
+
+  | task | protocol | served | float32 reference |
+  | :--- | :--- | ---: | ---: |
+  | `gsm8k` | chat, 5-shot as multi-turn, 256 tokens; flexible-extract | 0.8241 | 0.8249 |
+  | `mmlu_pro` | chat, 5-shot CoT as multi-turn, 2048 tokens; custom-extract | 0.6628 | 0.6646 |
+  | `longbench2` | log-likelihood over A-D, context left-truncated to 130,000 tokens | 0.3698 | 0.3777 |
+
+  Chat requests must not carry `chat_template_kwargs`: vLLM refuses them for
+  the Mistral tokenizer.
+- **Long context**: a passphrase hidden in 4.6k to 110k tokens of real text
+  is returned, and the answer ends on its own (greedy, EOS honoured).
+- **Throughput** (`vllm bench serve`, random prompts, ISL 4958 / OSL 925,
+  `--ignore-eos`, concurrency 32, mean of two server boots): 1,927 output
+  tokens/s, median TPOT 16.2 ms, P90 TTFT 634 ms.
+
 ## Directory layout
 
 - `model.py`: which vLLM class serves the model, and why no new block is
