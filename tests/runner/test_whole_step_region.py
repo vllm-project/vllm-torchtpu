@@ -161,6 +161,19 @@ def test_gate_split_head_flag_alone_does_not_refuse(env):
     assert _gate(r, kw, chunk) is not None
 
 
+@pytest.mark.parametrize("max_tokens,taken", [(0, True), (16, True), (8, False)])
+def test_gate_max_tokens_keeps_larger_steps_on_todays_path(env, max_tokens, taken):
+    """TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS: only host-bound small steps take
+    the one program (0 = no limit); a refused step is not tallied here."""
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS", str(max_tokens))
+    _, _, md, chunk = F._step_inputs()
+    r = _gate_runner()
+    kw = {**_gate_kw(md, chunk), "num_tokens_padded": 16}
+    prep = _gate(r, kw, chunk)
+    assert (prep is not None) is taken
+    assert getattr(r, "_fused_post_counts", [0, 0]) == ([1, 1] if taken else [0, 0])
+
+
 GATE_REFUSALS = [
     "not_ready",
     "not_draft_model",

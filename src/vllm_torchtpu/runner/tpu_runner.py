@@ -6670,6 +6670,9 @@ class TPUModelRunner(GPUModelRunner):
             return None
         if md.fine_logits_indices is not None or top_tokens or synthetic_verify:
             return None
+        max_tokens = envs.TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS
+        if max_tokens > 0 and num_tokens_padded > max_tokens:
+            return None
         if split_head and self._verify_split_head_applies(
             md, num_tokens_padded, logits_indices.shape[0]
         ):
