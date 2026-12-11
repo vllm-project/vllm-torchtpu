@@ -1991,8 +1991,11 @@ def _build_push_moe_kernel(
             compiler_params=pltpu.CompilerParams(
                 collective_id=COLLECTIVE_ID,
                 vmem_limit_bytes=host.vmem_limit(),
-                # Bounds checks cost time and change no computed value.
+                # Bounds checks cost time and change no computed value; so do
+                # the exit checks of its ~70 DMA semaphores, a serial run of
+                # flag reads after the body on every call.
                 disable_bounds_checks=True,
+                disable_semaphore_checks=True,
             ),
             name=name,
         )
@@ -2611,6 +2614,7 @@ def _build_combine_decode_kernel(
             + (1 + fold) * tile_bytes
             + (2 << 20),
             disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         name=f"moe_combine_decode_t{t_local}_k{topk}" + ("_add" if fold else ""),
     )
