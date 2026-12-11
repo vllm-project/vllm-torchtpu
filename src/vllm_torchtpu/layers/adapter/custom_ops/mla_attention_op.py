@@ -1570,6 +1570,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        chunk_tables = envs.TPU_STREAMIDX_CHUNK_TABLES
         verify_share_cfg = getattr(self, "_verify_share", None)
         qb_overlap_fn = self._qb_overlap_fn() if qb_overlap else None
 
@@ -1692,6 +1693,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                chunk_tables=chunk_tables,
                 **overlap,
             )
             topk_indices, q_out = out if qb_args else (out, None)

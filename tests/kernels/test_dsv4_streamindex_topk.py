@@ -1750,6 +1750,62 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
         err_msg="shared_meta changed scores")
 
 
+# fmt: off
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank,chunk",
+    [
+        # Prefill at the served block sizes: requests cut by chunks, 16-page
+        # KV blocks past a sequence's last page.
+        pytest.param((300, 600, 124), (9001, 7000, 3021), 1, 0, 256, id="prefill"),
+        # Four sequences in every chunk, short and long.
+        pytest.param((16,) * 16, tuple(260 + 613 * i for i in range(16)), 1, 0, 64,
+                     id="many_seqs_per_chunk"),
+        # q_len-1 rows: the DECODE remainder pass is chunked too.
+        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 64,
+                     id="decode_rows"),
+        pytest.param((4, 4, 120), (8 * 1200 + 3, 9, 8 * 1100), 8, 3, 32,
+                     id="dcp8_rank3"),
+    ],
+)
+# fmt: on
+def test_chunk_tables_is_bitwise(T_list, S_list, cp_size, cp_rank, chunk):
+    """TPU_STREAMIDX_CHUNK_TABLES (per-chunk page table and schedule rows
+    copied into SMEM in the kernel) is exact.
+
+    Indices and scores bitwise against the same call with the flag off. The
+    lowered programs must differ, or the comparison is vacuous.
+    """
+    B = len(T_list)
+    page_size, H_I, D = 256, 32, 128
+    pages_per_seq = 40
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
+    )
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, (1, 128, 256), (8, 2, 16), _SAL, chunk,
+        return_scores=True,
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array(kwargs["distribution"], jnp.int32)
+    kwargs.update(skip_empty_decode=True, skip_empty_decode_chunked=True,
+                  decode_pack=True, shared_meta=True)
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    off_hlo = streamindex_topk.lower(**kwargs).as_text()
+    on_hlo = streamindex_topk.lower(**kwargs, chunk_tables=True).as_text()
+    assert on_hlo != off_hlo, "chunk_tables built the same program"
+
+    off_idx, off_scores = streamindex_topk(**kwargs)
+    on_idx, on_scores = streamindex_topk(**kwargs, chunk_tables=True)
+    n_tok = sum(T_list)
+    assert (np.array(off_idx)[:n_tok] >= 0).any(), "vacuous: no index selected"
+    np.testing.assert_array_equal(
+        np.array(on_idx), np.array(off_idx), err_msg="chunk_tables changed indices")
+    np.testing.assert_array_equal(
+        np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
+        err_msg="chunk_tables changed scores")
+
+
 # =====================================================================
 # overlap_fn (TPU_INDEXER_QB_OVERLAP without DCP): the MLA q_b projection
 # under the last chunk's SparseCore top-k, exact.
