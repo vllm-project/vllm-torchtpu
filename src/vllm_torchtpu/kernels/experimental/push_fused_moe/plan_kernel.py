@@ -953,7 +953,9 @@ def _build_exchange_rows_tables_split(
             + ((jax.ShapeDtypeStruct((ep, 2, LANES), jnp.int32),) if pair_rows else ())
             + _moved_out_shapes(replicas),
             input_output_aliases={3: 0, 4: 1},
-            compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+            compiler_params=pltpu.CompilerParams(
+                disable_bounds_checks=True, disable_semaphore_checks=True
+            ),
             name=_exchange_name(
                 ep,
                 width,

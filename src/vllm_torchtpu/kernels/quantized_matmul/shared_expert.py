@@ -600,6 +600,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs):
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
             vmem_limit_bytes=32 * 1024 * 1024,
+            disable_semaphore_checks=True,
         ),
         name="fp8_matmul_pair",
     )(jnp.asarray(rank, jnp.int32).reshape(1), x_q, x_scale, w, s)

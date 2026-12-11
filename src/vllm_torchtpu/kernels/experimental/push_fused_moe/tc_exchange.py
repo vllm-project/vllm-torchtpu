@@ -199,6 +199,7 @@ def _compiler_params():
     return pltpu.CompilerParams(
         collective_id=COLLECTIVE_ID,
         disable_bounds_checks=True,
+        disable_semaphore_checks=True,
     )
 
 
