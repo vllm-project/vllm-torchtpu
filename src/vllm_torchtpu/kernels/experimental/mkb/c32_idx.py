@@ -30,8 +30,14 @@ in place on the fori_loop carry.
       --arms $M:base_write,$M:idx_scores,$M:idx_cands,$M:attn_only,$M:served_ns,$M:split_cands --pairs "" \\
       --reps 8 --iters 20 --prof --set layers=1 --json c32_idx.json
     PYTHONPATH=src python3 -m vllm_torchtpu.kernels.experimental.mkb.c32_idx c32_idx.json   # analyze(): slope, share, e2e
+
+Indexer cut arms (CUT_ARMS, analyze_cuts; idx_cuts.md): idx_cands under a per-arm env (idx_p512, idx_defer12,
+idx_rows8, idx_stack, idx_quad, idx_quad512), the plan glue forced into the chain (idx_chain, glue_chain) and the
+q-side glue (base_chainq, idx_chainq); quad_numerics: candidate overlap / output change of quad (CPU interpret).
 """
 
+import contextlib
+import dataclasses
 import os
 
 from vllm_torchtpu.kernels.experimental.mkb import c32_attn as A  # applies C32_ENV first
@@ -197,6 +203,217 @@ served_ns = A.served_c32_nosplit
 ARMS = ("base_write", "idx_scores", "idx_cands", "attn_only", "served_ns", "split_cands")
 
 
+# ---- indexer cut candidates (idx_cuts.md): idx_cands under a per-arm env, applied while the arm's fn traces -------
+# The served env's decode tiles: noclamp+defer+lanes+ds+spread+pages256+even (c32_attn.C32_ENV).
+DOPT_ENV = "TPU_MINIMAX_M3_INDEXER_DECODE_OPT"
+DOPT = A.C32_ENV[DOPT_ENV]
+
+
+@contextlib.contextmanager
+def arm_env(over):
+    """os.environ with `over` (None unsets) while an arm traces, restored after. Clears the envs module cache and
+    msa_indexer.block_scores' jit cache on entry and exit: block_scores is a jax.jit whose trace reads the env, and
+    the arms of one mb process share it (a cached trace of another arm's env would be reused)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
+
+    def clear():
+        cc = getattr(envs.__getattr__, "cache_clear", None)
+        if cc is not None:
+            cc()
+        msa_indexer.block_scores.clear_cache()
+    saved = {k: os.environ.get(k) for k in over}
+    try:
+        for k, v in over.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        clear()
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        clear()
+
+
+def _dopt(*extra, drop=()):
+    items = [x for x in DOPT.split("+") if x not in drop] + list(extra)
+    return {DOPT_ENV: "+".join(items)}
+
+
+TIGHT = "TPU_MINIMAX_M3_INDEXER_DECODE_TIGHT"  # msa_indexer.DECODE_TIGHT_ENV
+# arm -> env. pages512: 512 pages per decode grid step (pps 4096 divides; bitwise). quad: fp8 queries, 4 pages per
+# MXU row (numerics change; msa_indexer turns defer and lanes off with it). defer12: defer keeps outputs of up to
+# 12 MiB resident (T192-T256: 10.5-11.5 MiB; bitwise). rows8: DECODE_TIGHT rows8 (MTP decode requests have 8 rows:
+# 2 S tiles, no large class / conditional; bitwise while that holds).
+CUT_ENVS = {
+    "idx_p512": _dopt("pages512", drop=("pages256",)),
+    "idx_defer12": {TIGHT: "defer12"},
+    "idx_rows8": {TIGHT: "rows8"},
+    "idx_stack": {**_dopt("pages512", drop=("pages256",)), TIGHT: "rows8"},
+    "idx_quad": _dopt("quad"),
+    "idx_quad512": _dopt("quad", "pages512", drop=("pages256",)),
+}
+
+
+def _cut(name, env):
+    def factory(t, cfg):
+        def fn(o):
+            with arm_env(env):
+                q, iq, kv, idx, sc_v = rope_write(o, cfg)
+                cand = candidates(iq, idx, sc_v, _meta(o), cfg)
+            return _out(o, cfg, _live(_live(o["residual"], q), cand), kv, idx, sc_v)
+        return _case(name, t, cfg, fn)
+    factory.__name__ = name
+    factory.__doc__ = f"idx_cands under {env}"
+    return factory
+
+
+for _n, _e in CUT_ENVS.items():
+    globals()[_n] = _cut(_n, _e)
+
+
+# ---- per-step plan hoist: the indexer's layer-invariant glue, forced into the chain ------------------------------
+# mb's chain is a fori_loop whose carry is (residual, kv, idx, scales): the metadata operands are loop-invariant, so
+# XLA hoists every metadata-only computation (the class plan: tiles, work list, tile_info, col; local lens; token
+# positions; table prefetch) out of the loop (chain HLO of idx_cands: those fusions sit in ENTRY). idx_cands thus
+# times the indexer with a per-STEP plan; idx_chain ties the metadata to the carried residual (an
+# optimization_barrier, no compute) so the plan is recomputed in every call, as a served layer that does not share
+# it does. glue = idx_chain - idx_cands; glue_chain - base_write times the plan alone (not overlapped).
+
+def _tied(o):
+    """(meta, residual) through one optimization_barrier with the carried residual: not loop-invariant."""
+    sl, bt, cu, dist, res = lax.optimization_barrier((*_meta(o), o["residual"]))
+    return (sl, bt, cu, dist), res
+
+
+def idx_chain(t, cfg):
+    def fn(o):
+        meta, res = _tied(o)
+        q, iq, kv, idx, sc_v = rope_write(o, cfg)  # the write's own glue stays per step (as in idx_cands)
+        cand = candidates(iq, idx, sc_v, meta, cfg)
+        return _out(o, cfg, _live(_live(res, q), cand), kv, idx, sc_v)
+    return _case("idx_chain", t, cfg, fn)
+
+
+def plan_glue(iq, idx, meta, cfg):
+    """The layer-invariant half of candidates_dcp's decode branch: local lens, token positions, the small class's
+    IndexerPlan (work, tile_info, seq_pages, nwork, table, col) as block_scores builds it (no scores)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_fp4, msa_indexer
+    sl, bt, cu, dist = meta
+    rank = C._dcp_rank()[0]
+    local = msa_dcp.local_seq_lens(sl, block_size=PAGE, rank=rank, dcp=DCP)
+    _, pos, _ = msa.token_positions(iq.shape[0], sl, cu)
+    plan = msa_indexer.class_plan(jnp.zeros((iq.shape[0], 1, iq.shape[-1]), BF16), idx, local, bt, cu, dist[2],
+                                  **msa.block_score_options(1), scale_cache=None,
+                                  scale_row=msa_fp4.index_scale_row(1), interpret=cfg.interpret,
+                                  fp8_q=msa_indexer.fp8_queries_enabled())
+    ip = plan.small(plan_only=True)
+    return (ip.work, ip.tile_info, ip.seq_pages, ip.nwork, ip.table, ip.col, pos)
+
+
+def glue_chain(t, cfg):
+    def fn(o):
+        meta, res = _tied(o)
+        q, iq, kv, idx, sc_v = rope_write(o, cfg)
+        xa = _live(res, q)
+        for x in plan_glue(iq, idx, meta, cfg):
+            xa = _live(xa, x)
+        return _out(o, cfg, xa, kv, idx, sc_v)
+    return _case("glue_chain", t, cfg, fn)
+
+
+# qkv is not carried either: rope, the index-q rotate and block_scores' padded f32 query copy (per-layer data in
+# the served graph) are hoisted out of every arm's chain above. The q-tied pair recomputes them per call:
+# q-side indexer glue = (idx_chainq - base_chainq) - (idx_chain - base_write).
+
+def _tied_q(o):
+    (sl, bt, cu, dist), res = _tied(o)
+    qkv, res = lax.optimization_barrier((o["qkv"], res))
+    return {**o, "qkv": qkv}, (sl, bt, cu, dist), res
+
+
+def base_chainq(t, cfg):
+    def fn(o):
+        o2, _, res = _tied_q(o)
+        q, _, kv, idx, sc_v = rope_write(o2, cfg)
+        return _out(o, cfg, _live(res, q), kv, idx, sc_v)
+    return _case("base_chainq", t, cfg, fn)
+
+
+def idx_chainq(t, cfg):
+    def fn(o):
+        o2, meta, res = _tied_q(o)
+        q, iq, kv, idx, sc_v = rope_write(o2, cfg)
+        cand = candidates(iq, idx, sc_v, meta, cfg)
+        return _out(o, cfg, _live(_live(res, q), cand), kv, idx, sc_v)
+    return _case("idx_chainq", t, cfg, fn)
+
+
+CUT_ARMS = ("idx_chain", "glue_chain", "base_chainq", "idx_chainq", *CUT_ENVS)
+
+
+# ---- quad numerics (CPU interpret): candidates and attention output with vs without fp8 queries -------------------
+
+def quad_numerics(t, cfg, hot_frac, mesh, quad_env=None):
+    """served candidates (DOPT) vs `quad_env` (default idx_quad's) on the same operands, per rank and row: the
+    fraction of rows whose picked block SET is identical, the mean pick overlap |A & B| / |A|, the fraction of rows
+    with the same top-1, and the attention output (served_nosplit_attend + o_proj on each list) difference."""
+    import jax
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.kernels.experimental.mkb.tools import harness
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
+    quad_env = CUT_ENVS["idx_quad"] if quad_env is None else quad_env
+    case = idx_cands(t, cfg)
+    case.operands = [dataclasses.replace(op, init=C.index_cache_init(hot_frac)) if op.name == "idx_00" else op
+                     for op in case.operands]
+    names = case.names()
+    args = harness.Pool(mesh, seed=cfg.seed).args(case)
+
+    def body(*arrs):
+        o = dict(zip(names, arrs))
+        meta = _meta(o)
+        q, iq, kv, idx, sc_v = rope_write(o, cfg)
+        with arm_env(_dopt()):
+            ca = candidates(iq, idx, sc_v, meta, cfg)
+        with arm_env(quad_env):
+            cb = candidates(iq, idx, sc_v, meta, cfg)
+        sc = msa_fp4.pages_of(sc_v)
+        qr = msa_fp4.rotate_queries(q)
+        xs = [A.served_c32_oproj(A.served_nosplit_attend(C._dcp_rank(), qr, kv, c, sc, A._row0(cfg), meta,
+                                                         o["hadamard"], cfg), o["wo_00"], o["so_00"], cfg)
+              for c in (ca, cb)]
+        return ca[None], cb[None], xs[0][None].astype(F32), xs[1][None].astype(F32)
+
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=tuple(harness.specs(case)), out_specs=(P("x"),) * 4,
+                              check_vma=False))
+    ca, cb, xa, xb = (np.asarray(x) for x in f(*args))
+    k = TOPK
+    same_set, overlap, top1, live_rows = [], [], [], 0
+    for r in range(ca.shape[0]):
+        for i in range(t):
+            a = set(ca[r, i, k:][ca[r, i, k:] >= 0].astype(int))
+            b = set(cb[r, i, k:][cb[r, i, k:] >= 0].astype(int))
+            if not a:
+                continue
+            live_rows += 1
+            same_set.append(a == b)
+            overlap.append(len(a & b) / len(a))
+            top1.append(ca[r, i, k] == cb[r, i, k])
+    # xa: per-rank partial o_proj (the TP sum is the served output); the sum over ranks of the difference.
+    da, db = xa.sum(0), xb.sum(0)
+    rel = float(np.linalg.norm(da - db) / max(np.linalg.norm(da), 1e-30))
+    return dict(t=t, hot_frac=hot_frac, rows=live_rows, same_set=float(np.mean(same_set)),
+                mean_overlap=float(np.mean(overlap)), min_overlap=float(np.min(overlap)),
+                same_top1=float(np.mean(top1)), out_bitwise=bool((xa == xb).all()),
+                out_rel_l2=rel, out_max_abs=float(np.abs(da - db).max()), out_max_ref=float(np.abs(da).max()))
+
+
 # ---- analysis of an mb --json over T ------------------------------------------------------------------------------
 # c32 decode bucket mixes (steps per bucket) and the step model: 60 MSA layers, step ~13.5 ms.
 MIXES = {"rs_ag": {32: 150, 48: 184, 96: 62, 128: 25},
@@ -255,7 +472,47 @@ def analyze(results, cut=(0.1, 0.2, 0.3, 0.5), fit_max_t=160):
     return out
 
 
+def analyze_cuts(results):
+    """Per T (us per layer per rank): indexer = idx_cands - base_write; each cut arm's delta vs idx_cands (negative =
+    faster) and as % of the indexer; glue (idx_chain - idx_cands: plan recomputed per call), glue_alone (glue_chain -
+    base_write), q-side glue ((idx_chainq - base_chainq) - (idx_chain - base_write)); per-mix mean of each delta and
+    its e2e % (LAYERS * mean / STEP_US)."""
+    dev = {}
+    for r in results:
+        if "device_us" in r and "case" in r:
+            dev.setdefault(r["case"], {})[r["t"]] = r["device_us"]
+    rows = {}
+    for t in sorted(set(dev.get("idx_cands", {})) & set(dev.get("base_write", {}))):
+        ref, base = dev["idx_cands"][t], dev["base_write"][t]
+        rec = {"indexer": ref - base}
+        for arm in CUT_ENVS:
+            if t in dev.get(arm, {}):
+                rec[arm] = dev[arm][t] - ref
+                rec[arm + "_pct"] = 100 * rec[arm] / rec["indexer"]
+        g = dev.get
+        if t in g("idx_chain", {}):
+            rec["glue"] = dev["idx_chain"][t] - ref
+        if t in g("glue_chain", {}):
+            rec["glue_alone"] = dev["glue_chain"][t] - base
+        if all(t in g(a, {}) for a in ("idx_chain", "idx_chainq", "base_chainq")):
+            rec["q_glue"] = (dev["idx_chainq"][t] - dev["base_chainq"][t]) - (dev["idx_chain"][t] - base)
+        rows[t] = {k: round(v, 2) for k, v in rec.items()}
+    out = {"per_t": rows}
+    keys = sorted({k for r in rows.values() for k in r if not k.endswith("_pct")})
+    for mix, steps in MIXES.items():
+        n = sum(steps.values())
+        for key in keys:
+            pts = sorted((t, r[key]) for t, r in rows.items() if key in r)
+            if not pts:
+                continue
+            mean = sum(float(np.interp(t, *zip(*pts))) * k for t, k in steps.items()) / n
+            out.setdefault(mix, {})[key] = dict(mean_us=round(mean, 2), e2e_pct=round(100 * LAYERS * mean / STEP_US, 2))
+    return out
+
+
 if __name__ == "__main__":
     import json
     import sys
-    print(json.dumps(analyze(json.load(open(sys.argv[1]))), indent=1, default=float))
+    res = json.load(open(sys.argv[1]))
+    print(json.dumps(analyze(res), indent=1, default=float))
+    print(json.dumps(analyze_cuts(res), indent=1, default=float))

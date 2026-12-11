@@ -542,6 +542,42 @@ _TRANSPOSED_MAX_ROWS = 64
 # DCP4 two-head buckets' 12-13 MB outputs measured slower resident on tpu7x.
 _DEFER_MAX_OUT_BYTES = 10 << 20
 
+# TPU_MINIMAX_M3_INDEXER_DECODE_TIGHT (read from os.environ when traced; empty
+# = off, the served graph unchanged): "+"- or ","-separated items
+#   defer<MiB>  `DecodeOpt.defer` keeps decode outputs of up to this many MiB
+#               resident (instead of `_DEFER_MAX_OUT_BYTES`); the VMEM limit
+#               grows with the output (two outputs + ring + 16 MiB). A max is
+#               order-free: the same scores.
+#   rows<N>     caller guarantee: on a step of at most max_num_seqs * N rows
+#               (`is_prefill_step(T, S, N)` false) every request has at most N
+#               query rows (MTP decode: N = 1 + K). The small class then needs
+#               at most ceil((N + 7) / tile) tiles per request (8-row tiles,
+#               N = 8: 2 S tiles, 512 rows at S = 32, instead of T / 8 + 60:
+#               the T192+ buckets' 10.5-11.5 MiB outputs that drop `defer`),
+#               and has no large request (N <= block_q): no conditional and no
+#               large-class call (its 120 MiB temp at T > 128). The same scores
+#               while the guarantee holds; a step that breaks it is wrong.
+DECODE_TIGHT_ENV = "TPU_MINIMAX_M3_INDEXER_DECODE_TIGHT"
+
+
+class DecodeTight(NamedTuple):
+    defer_bytes: int = _DEFER_MAX_OUT_BYTES
+    rows: int = 0
+
+
+def decode_tight() -> DecodeTight:
+    """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_TIGHT` (os.environ, at trace time)."""
+    spec = os.environ.get(DECODE_TIGHT_ENV, "")
+    out = DecodeTight()
+    for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
+        if item.startswith("defer") and item[5:].isdigit() and int(item[5:]) > 0:
+            out = out._replace(defer_bytes=int(item[5:]) << 20)
+        elif item.startswith("rows") and item[4:].isdigit() and int(item[4:]) > 0:
+            out = out._replace(rows=int(item[4:]))
+        else:
+            raise ValueError(f"{DECODE_TIGHT_ENV}: unknown item {item!r} in {spec!r}")
+    return out
+
 
 def _scores_transposed(block_q: int, rows_per_page: int, dtype) -> bool:
     """Whether `_kernel_v3` scores `block_q`-row tiles of these pages with
@@ -2049,7 +2085,7 @@ def _class_scores(
                 or dopt.quad
                 or dopt.tail
                 or dopt.token_scores
-                or out_shape.shape[0] * out_shape.shape[1] * 4 > _DEFER_MAX_OUT_BYTES
+                or out_shape.shape[0] * out_shape.shape[1] * 4 > decode_tight().defer_bytes
             ):
                 dopt = dopt._replace(defer=False)
         # K20 levers on the unpaired prefill tiles (default DecodeOpt there).
@@ -2575,14 +2611,26 @@ def class_plan(
             _log_pages_fallback(wide, pages_per_seq, small_pages_per_step)
     # Aligned tile starts add up to _ROW_ALIGN - 1 rows per request.
     tiles_per_request = -(-(block_q + _ROW_ALIGN - 1) // tile)
+    small_max_tiles = min(
+        tiles_per_request * max_num_seqs,
+        (num_tokens + (_ROW_ALIGN - 1) * max_num_seqs) // tile + max_num_seqs,
+    )
+    tight_rows = decode_tight().rows
+    if (
+        tight_rows
+        and tight_rows <= block_q
+        and not is_prefill_step(num_tokens, max_num_seqs, tight_rows)
+    ):
+        # DECODE_TIGHT rows<N>: requests of at most N rows, none large.
+        small_max_tiles = min(
+            small_max_tiles, -(-(tight_rows + _ROW_ALIGN - 1) // tile) * max_num_seqs
+        )
+        max_large = 0
     small = functools.partial(
         score,
         active & ~is_large,
         block_q=tile,
-        max_tiles=min(
-            tiles_per_request * max_num_seqs,
-            (num_tokens + (_ROW_ALIGN - 1) * max_num_seqs) // tile + max_num_seqs,
-        ),
+        max_tiles=small_max_tiles,
         pages_per_step=small_pages_per_step,
         kernel=small_kernel,
         token_major=token_major,
