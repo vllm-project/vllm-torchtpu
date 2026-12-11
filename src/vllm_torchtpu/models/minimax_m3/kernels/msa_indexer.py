@@ -761,6 +761,9 @@ def _kernel_v3(
     unpaired=False,
     max_chunk=0,
     dyn_slot=False,
+    step=None,
+    num_steps=None,
+    mode="grid",
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -777,6 +780,12 @@ def _kernel_v3(
 
     A folded 4-bit page (`msa_fp4.scales_in_page`) is ``S / 8`` word rows of
     int4 keys and one row of f32 slot scales (`_chunk_maxima_t`).
+
+    `step` / `num_steps` (traced scalars) replace the grid position for a
+    caller that loops over the work items itself (`mkb.indexer_loop`);
+    `mode` then runs one part of a grid step: ``"prologue"`` the step-0 block
+    alone, ``"step"`` a step without it and without the last step's flush,
+    ``"flush"`` that flush alone. ``"grid"`` (default) is the whole step.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -786,7 +795,8 @@ def _kernel_v3(
     chunk = _v3_chunk(pages_per_step, block_q, page_size, max_chunk)
     num_keys = page_table_lib.num_keys(block_tables_ref)
     pages_per_seq = num_keys // seq_pages_ref.shape[0]
-    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    if step is None:
+        step, num_steps = pl.program_id(0), pl.num_programs(0)
     # The pages as 32-bit words: a dense VMEM layout, so each key vreg is one
     # load (a packed [S / p, p, D] page tiles VMEM in (p, D) tiles).
     words = cache_ref.bitcast(jnp.uint32).reshape(cache_ref.shape[0], rows, head_dim)
@@ -883,8 +893,7 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
-    @pl.when(step == 0)
-    def _():
+    def first_step():
         for k in range(ahead):
             start(*ahead_group(k), range(pages_per_step), k)
         if defer:
@@ -893,6 +902,12 @@ def _kernel_v3(
             defer_refs[1][0] = (entry0 >> _TILE_SHIFT) * block_q
             defer_refs[1][1] = (entry0 & _GROUP_MASK) * pages_per_step
             defer_refs[1][2] = 0
+
+    if mode == "prologue":
+        first_step()
+        return
+    if mode == "grid":
+        pl.when(step == 0)(first_step)
 
     base, live = group(step)
     next_base, next_live = ahead_group(step + ahead)
@@ -1070,6 +1085,10 @@ def _kernel_v3(
         lanes = pl.ds(pl.multiple_of(pend_pos[1] + blk * width, width), width)
         o_ref[rows_, lanes] = jnp.where(hit, m, o_ref[rows_, lanes])
 
+    if mode == "flush":
+        if defer:
+            flush_pending()
+        return
     share = per_pair * (chunk // 2)
     tail_split = (
         0 < tail < chunk
@@ -1167,7 +1186,7 @@ def _kernel_v3(
             pl.when(cond & jnp.logical_not(next_is_full))(
                 functools.partial(body, slot, n)
             )
-    if defer:
+    if defer and mode == "grid":
         pl.when(step == num_steps - 1)(flush_pending)
 
 
@@ -1206,6 +1225,9 @@ def _kernel_v3_table_runs(
     table_ref,  # SMEM, the table's layout: only the runs read are filled
     table_sems,  # DMA [2]: the first `slots` work items' runs, the rest
     *defer_refs,
+    step=None,
+    num_steps=None,
+    mode="grid",
     **kwargs,
 ):
     """`_kernel_v3` with only the block-table runs its work items read
@@ -1214,9 +1236,11 @@ def _kernel_v3_table_runs(
     before the first page copy). A work item's run is the aligned
     `_TABLE_RUN_WORDS` words holding its group's entries (`table_runs_fit`).
     Step 0 starts every work item's run and waits for the ones its own copies
-    read; step 1 waits for the rest."""
+    read; step 1 waits for the rest. `step` / `num_steps` / `mode`: as
+    `_kernel_v3`'s (a caller's own loop over the work items)."""
     slots, pages_per_step = buf.shape[:2]
-    step, num_steps = pl.program_id(0), pl.num_programs(0)
+    if step is None:
+        step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_seq = page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0]
     run = -(-pages_per_step // _TABLE_RUN_WORDS) * _TABLE_RUN_WORDS
     first = jnp.minimum(num_steps, slots)
@@ -1238,8 +1262,7 @@ def _kernel_v3_table_runs(
 
         jax.lax.fori_loop(0, count, body, 0)
 
-    @pl.when(step == 0)
-    def _():
+    def first_step():
         def start(w, carry):
             copy(w, table_sems.at[jnp.where(w < first, 0, 1)]).start()
             return carry
@@ -1247,9 +1270,15 @@ def _kernel_v3_table_runs(
         jax.lax.fori_loop(0, num_steps, start, 0)
         wait(first, table_sems.at[0])
 
-    @pl.when(step == 1)
-    def _():
+    def second_step():
         wait(num_steps - first, table_sems.at[1])
+
+    if mode == "prologue":
+        first_step()
+    elif mode == "grid":
+        pl.when(step == 0)(first_step)
+    if mode in ("grid", "step"):
+        pl.when(step == 1)(second_step)
 
     _kernel_v3(
         work_ref,
@@ -1262,6 +1291,7 @@ def _kernel_v3_table_runs(
         buf,
         sems,
         *defer_refs,
+        **(dict(step=step, num_steps=num_steps, mode=mode) if mode != "grid" else {}),
         **kwargs,
     )
 
@@ -1338,12 +1368,15 @@ def _class_scores(
     scale_row=None,
     q_pad=None,
     fp8_q=False,
+    loop=False,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
     them as ``[tiles * block_q, P]`` instead, so a token's scores are one row.
     The query rows are padded by ``q_pad >= block_q`` rows (default
-    `block_q`): classes sharing it share one padded copy."""
+    `block_q`): classes sharing it share one padded copy. `loop`: score the
+    table-runs decode tiles with the gridless body (`mkb.indexer_loop`, the
+    same bits; tests and the megakernel)."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -1546,11 +1579,23 @@ def _class_scores(
                 pltpu.SemaphoreType.DMA((2,)),
             ]
             operands = (work, tile_info, seq_pages, q_rows, index_cache, table)
+            if loop:
+                from vllm_torchtpu.kernels.experimental.mkb import indexer_loop
+
+                nwork = jnp.maximum(group_ends[-1:], 1).astype(jnp.int32)
+                scores_t = indexer_loop.block_scores_loop_call(
+                    work, tile_info, seq_pages, nwork, q_rows, index_cache, table,
+                    max_tiles=max_tiles, pages_per_seq=pages_per_seq, block_q=block_q,
+                    pages_per_step=pages_per_step, slots=dopt.slots,
+                    interpret=interpret, **v3_options,
+                )
+        elif loop:
+            raise NotImplementedError("loop: table-runs decode tiles only")
         else:
             kernel_fn = functools.partial(_kernel_v3, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
             operands = (work, tile_info, table, seq_pages, q_rows, index_cache)
-        scores_t = pl.pallas_call(
+        scores_t = scores_t if loop else pl.pallas_call(
             kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_prefetch,
