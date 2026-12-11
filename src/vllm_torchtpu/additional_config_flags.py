@@ -33,6 +33,9 @@ DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 
+# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
+ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
 # Defer KV connector cache registration (register_kv_caches,
 # set_host_xfer_buffer_ops, register_runner) until after capture_model() and
 # post-compile heap release so connector host staging buffers do not overlap
