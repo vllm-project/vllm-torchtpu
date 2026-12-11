@@ -50,12 +50,14 @@ class EpMoe:
 
 def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
-             sw_dtype=jnp.float8_e4m3fn, moe_offset=0, interpret=False):
+             sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
+             interpret=False):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn)."""
     mp = mk.padded_rows(t)
     assert mp == t, "EP MoE stage: T a multiple of the row alignment"
     geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
-                      num_moves=num_moves, chunk=chunk, slots=slots)
+                      num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
+                      refine=int(refine), skip_padded=bool(skip_padded))
     sparts = epr.stream_parts(geom, interpret)
     # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.
     fs = h // 2
@@ -122,7 +124,7 @@ def _parent(l0_s, *refs, ep, qkvn):
 
 def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, layer, *,
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
-           chunk=1536, slots=3, qkv_next=None, interpret=False):
+           chunk=1536, slots=3, qkv_next=None, refine=0, skip_padded=False, valid=None, interpret=False):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
@@ -137,8 +139,9 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
                   groups=groups, num_moves=moves.shape[1] // 2, rank_axis=rank_axis, topk=topk,
                   routed_scale=routed_scale, eps=eps, act=act, chunk=chunk, slots=slots,
                   gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1],
-                  interpret=interpret)
-    mask = jnp.ones((t, 1), F32)
+                  scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded, interpret=interpret)
+    # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)
+    mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
            sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, w13, s13, w2, s2,
            moves.astype(I32))

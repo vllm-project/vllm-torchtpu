@@ -53,6 +53,12 @@ class EpGeom:
     num_moves: int    # (logical, physical) pairs in the moves table
     chunk: int = 1536
     slots: int = 3
+    # c32 served deltas (served_ep_moe_map_c32.md): expert scales as bf16 pairs (MOE_REQUANTIZE_SCALE_DTYPE=bfloat16,
+    # [G, K/128, 1, N/2] i32 words), TPU_MOE_REPLICA_MOVES_REFINE rounds, TPU_MOE_SKIP_PADDED_TOKENS (weight-0
+    # routes -> id -1 before the replica moves: no load, no slot).
+    scale_pairs: bool = False
+    refine: int = 0
+    skip_padded: bool = False
 
     @property
     def rows(self):
@@ -67,9 +73,16 @@ def stream_parts(g: EpGeom, interpret=False):
     fp4 = jnp.float4_e2m1fn
     return gds.gmm_decode_stream_mlp(
         sd((m, g.h), BF16), sd((g.groups, g.h, 2 * g.f), fp4), sd((g.groups, g.f, g.h), fp4),
-        sd((g.groups,), I32), sd((g.groups, g.h // 128, 1, 2 * g.f), F32), sd((g.groups, g.f // 128, 1, g.h), F32),
+        sd((g.groups,), I32), scale_shape(g, g.h, 2 * g.f), scale_shape(g, g.f, g.h),
         sd((1,), I32), fuse_act="swigluoai", out_dtype=BF16, chunk_rows=g.chunk, slots=g.slots,
         max_group_size=g.t, row_mask=True, parts=True, interpret=interpret)
+
+
+def scale_shape(g: EpGeom, k, n):
+    """An expert scale operand [G, K/128, 1, N]: f32, or bf16 pairs packed in i32 words (scale_pairs.pack)."""
+    if g.scale_pairs:
+        return jax.ShapeDtypeStruct((g.groups, k // 128, 1, n // 2), I32)
+    return jax.ShapeDtypeStruct((g.groups, k // 128, 1, n), F32)
 
 
 def scratch_shapes(g: EpGeom, sparts):
@@ -94,7 +107,8 @@ def scratch_shapes(g: EpGeom, sparts):
         pltpu.VMEM((m + PAD_ROWS, g.h), BF16),  # stream out (+ rows its slab DMAs may write past m)
         pltpu.VMEM((m, 1), I32),               # row mask
         pltpu.SemaphoreType.DMA((3,)),
-    ]
+    ] + ([pltpu.SMEM((g.num_moves,), I32), pltpu.SMEM((g.ep,), I32), pltpu.SMEM((g.ep,), I32)]  # moves refine
+         if g.refine else [])
 
 
 def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern):
@@ -103,8 +117,10 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     this layer's expert weights (HBM refs, e.g. stack.at[l]); out_v VMEM [T, H] bf16 <- routed rows.
     scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs."""
     (hit_v, hit_s, load_v, load_s, ld_s, phys_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc, x_v, o_v, mask_v,
-     sem) = scr
+     sem), refine_scr = scr[:17], tuple(scr[17:])
     e, rows = g.num_experts, g.rows
+    if g.skip_padded:  # served moe_redundant: torch.where(topk_weights != 0, topk_ids, -1)
+        ids_v[...] = jnp.where(w_v[...] != 0, ids_v[...], -1)
     # 1. hit / load counts (served: one XLA fusion), to SMEM.
     ids = ids_v[...]
     lane_e = lax.broadcasted_iota(I32, (rows, e), 1)
@@ -119,8 +135,8 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     c1 = pltpu.make_async_copy(load_v, load_s, sem.at[1])
     c0.start(); c1.start(); c0.wait(); c1.wait()
     # 2. replica moves (served body).
-    rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, num_experts=e, ep=g.ep,
-                      local=g.local, slots=g.groups, k=g.num_moves, refine=0)
+    rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, *refine_scr, num_experts=e, ep=g.ep,
+                      local=g.local, slots=g.groups, k=g.num_moves, refine=g.refine)
     # 3. route prep (served body).
     mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
     c2 = pltpu.make_async_copy(sz_v, sz_s, sem.at[2])
@@ -208,8 +224,10 @@ def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpG
 def served_reference(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False,
                      debug=False):
     """The served composition (the Pallas calls + XLA glue as fused_moe_gmm runs them at decode)."""
+    if g.skip_padded:
+        ids = jnp.where(weights != 0, ids, -1)
     phys = rxa.replica_moves(ids, moves, num_experts=g.num_experts, ep=g.ep, local=g.local, slots=g.groups,
-                             interpret=interpret)
+                             interpret=interpret, refine=g.refine)
     perm, comb, sizes = mrp.route_prep(phys, weights, experts_start, num_groups=g.groups, interpret=interpret)
     hz = jnp.where(jnp.isfinite(h), h, jnp.zeros_like(h))
     x = jnp.einsum("tm,th->mh", perm, hz)
