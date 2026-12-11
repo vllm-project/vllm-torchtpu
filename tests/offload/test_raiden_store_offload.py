@@ -5568,5 +5568,168 @@ class TestPrepareLoadKeySources(unittest.TestCase):
         )
 
 
+class TestPeerReadHooks(unittest.TestCase):
+    """Per-request peer-read gating hooks on RaidenOffloadingManager."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_global_manager(self.store)
+
+    def test_default_allows_remote_peer(self):
+        seed_global_entries(self.store, _key(1), raiden_id=FakeRaidenId("10.0.0.1"))
+        self.assertEqual(self.manager.lookup(_key(1), _ctx()), LookupResult.HIT)
+
+    def test_allow_peer_read_filters_by_owner(self):
+        peer_a = FakeRaidenId("10.0.0.1")
+        peer_c = FakeRaidenId("10.0.0.3")
+        seed_global_entries(self.store, _key(1), raiden_id=peer_a)
+        seed_global_entries(self.store, _key(2), raiden_id=peer_c)
+        self.manager.set_peer_read_hooks(
+            allow_peer_read=lambda _ctx, owner: owner.job_name == "10.0.0.1",
+        )
+
+        # Denied peer returns MISS and leaves _remote_slices untouched.
+        self.assertEqual(self.manager.lookup(_key(2), _ctx()), LookupResult.MISS)
+        self.assertEqual(self.manager._remote_slices, {})
+
+        # Allowed peer returns HIT and dispatches read_remote for that peer.
+        self.assertEqual(self.manager.lookup(_key(1), _ctx()), LookupResult.HIT)
+        spec = self.manager.prepare_load([_key(1)], _ctx())
+        self.assertTrue(spec.pinned)
+        self.manager.submit_load_job(1, [_key(1)], [4], "req")
+        (read_call,) = self.store.calls_named("read_remote")
+        self.assertEqual(read_call.args[0], sub_hashes(_key(1)))
+        self.assertTrue(all(s.raiden_id == peer_a for s in read_call.args[1]))
+
+    def test_allow_remote_lookup_false_skips_global_registry(self):
+        seed_global_entries(self.store, _key(1), raiden_id=FakeRaidenId("10.0.0.1"))
+        self.manager.set_peer_read_hooks(
+            allow_remote_lookup=lambda _ctx: False,
+        )
+
+        self.assertEqual(self.manager.lookup(_key(1), _ctx()), LookupResult.MISS)
+        (lookup_call,) = self.store.calls_named("lookup")
+        # Tuple is (block_hashes, enable_global, pin_found).
+        self.assertFalse(lookup_call.args[1])
+
+    def test_hooks_gate_per_request_via_req_context(self):
+        seed_global_entries(self.store, _key(1), raiden_id=FakeRaidenId("10.0.0.1"))
+        manager = make_global_manager(
+            self.store,
+            allow_remote_lookup=lambda ctx: ctx.req_id == "req_allow",
+            allow_peer_read=lambda ctx, owner: (
+                ctx.req_id == "req_allow" and owner.job_name == "10.0.0.1"
+            ),
+        )
+
+        self.assertEqual(manager.lookup(_key(1), _ctx("req_deny")), LookupResult.MISS)
+        self.assertEqual(manager.lookup(_key(1), _ctx("req_allow")), LookupResult.HIT)
+        lookup_calls = self.store.calls_named("lookup")
+        self.assertEqual([c.args[1] for c in lookup_calls], [False, True])
+
+    def test_mixed_local_and_denied_remote_key_returns_miss_cleanly(self):
+        key = _key(1)
+        s0, s1, s2, s3 = sub_hashes(key)
+        self.store.entries[s0] = _Entry(status=FakeBlockStatus.HOST)
+        self.store.entries[s1] = _Entry(status=FakeBlockStatus.HOST)
+        denied = FakeRaidenId("10.0.0.3")
+        self.store.global_entries[s2] = FakeRaidenBlockId(
+            raiden_id=denied, host_block_id=2, status=FakeBlockStatus.REMOTE
+        )
+        self.store.global_entries[s3] = FakeRaidenBlockId(
+            raiden_id=denied, host_block_id=3, status=FakeBlockStatus.REMOTE
+        )
+        self.manager.set_peer_read_hooks(
+            allow_peer_read=lambda _ctx, owner: owner.job_name == "10.0.0.1",
+        )
+
+        self.assertEqual(self.manager.lookup(key, _ctx()), LookupResult.MISS)
+        self.assertEqual(self.manager._remote_slices, {})
+
+    def test_denied_remote_does_not_wait_on_inflight_peer_read(self):
+        peer_a = FakeRaidenId("10.0.0.1")
+        key = _key(1)
+        seed_global_entries(self.store, key, raiden_id=peer_a)
+        self.manager.set_peer_read_hooks(
+            allow_peer_read=lambda ctx, owner: (
+                ctx.req_id == "req_allow" and owner == peer_a
+            ),
+        )
+
+        # Start an in-flight read_remote for req_allow.
+        self.assertEqual(self.manager.lookup(key, _ctx("req_allow")), LookupResult.HIT)
+        self.manager.prepare_load([key], _ctx("req_allow"))
+        self.manager.submit_load_job(1, [key], [0], "req_allow")
+
+        # Allowed request waits (HIT_PENDING); denied request gets MISS.
+        self.assertEqual(
+            self.manager.lookup(key, _ctx("req_allow")), LookupResult.HIT_PENDING
+        )
+        self.assertEqual(self.manager.lookup(key, _ctx("req_deny")), LookupResult.MISS)
+
+    def test_hooks_do_not_block_local_host_or_shared_storage(self):
+        seed_host_entries(self.store, _key(1))
+        seed_storage_entries(self.store, _key(2))
+        self.manager.set_peer_read_hooks(
+            allow_remote_lookup=lambda _ctx: False,
+            allow_peer_read=lambda _ctx, _owner: False,
+        )
+
+        self.assertEqual(self.manager.lookup(_key(1), _ctx()), LookupResult.HIT)
+        self.assertEqual(self.manager.lookup(_key(2), _ctx()), LookupResult.HIT)
+
+    def test_set_peer_read_hooks_resets_to_default(self):
+        seed_global_entries(self.store, _key(1), raiden_id=FakeRaidenId("10.0.0.1"))
+        self.manager.set_peer_read_hooks(
+            allow_remote_lookup=lambda _ctx: False,
+            allow_peer_read=lambda _ctx, _owner: False,
+        )
+        self.assertEqual(self.manager.lookup(_key(1), _ctx()), LookupResult.MISS)
+
+        self.manager.set_peer_read_hooks()
+        self.assertEqual(self.manager.lookup(_key(1), _ctx()), LookupResult.HIT)
+
+    def test_connector_set_peer_read_hooks_forwarding_and_worker_noop(self):
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+            TPURaidenOffloadingScheduler,
+        )
+
+        block_size = 16
+        spec, vllm_config, kv_cache_config = _make_scheduler_args(
+            self.manager, block_size=block_size
+        )
+        connector = object.__new__(TPURaidenOffloadingConnector)
+        connector._kv_cache_config = kv_cache_config
+        connector.connector_scheduler = TPURaidenOffloadingScheduler(
+            spec, vllm_config, kv_cache_config
+        )
+
+        req_allow = _make_hashed_request("req_allow", block_size + 1, block_size)
+        req_deny = _make_hashed_request("req_deny", block_size + 1, block_size)
+        remote_key = make_offload_key(req_allow.block_hashes[0], 0)
+        seed_global_entries(self.store, remote_key, raiden_id=FakeRaidenId("10.0.0.1"))
+
+        connector.set_peer_read_hooks(
+            allow_remote_lookup=lambda ctx: ctx.req_id == "req_allow",
+            allow_peer_read=lambda ctx, owner: (
+                ctx.req_id == "req_allow" and owner.job_name == "10.0.0.1"
+            ),
+        )
+
+        connector.on_new_request(req_deny)
+        self.assertEqual(connector.get_num_new_matched_tokens(req_deny, 0), (0, False))
+
+        connector.on_new_request(req_allow)
+        self.assertEqual(
+            connector.get_num_new_matched_tokens(req_allow, 0), (block_size, True)
+        )
+
+        # Worker role has connector_scheduler=None; setting hooks is a no-op.
+        worker_connector = object.__new__(TPURaidenOffloadingConnector)
+        worker_connector.connector_scheduler = None
+        worker_connector.set_peer_read_hooks(allow_peer_read=lambda _c, _o: False)
+
+
 if __name__ == "__main__":
     unittest.main()
