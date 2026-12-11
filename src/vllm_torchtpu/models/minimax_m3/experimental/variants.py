@@ -66,10 +66,6 @@ def _tp_group_is_ep_world(vllm_config: Any) -> bool:
     )
 
 
-def _speculative(vllm_config: Any) -> bool:
-    return vllm_config.speculative_config is not None
-
-
 def _fp8_kv_cache(vllm_config: Any) -> bool:
     """--kv-cache-dtype fp8 (the `msa_cache` int4 slot's rule; nothing reads
     the slot)."""
@@ -88,13 +84,6 @@ VARIANTS: dict[str, dict[str, Variant]] = {
     "tp_all_reduce": {
         "pallas_512k": Variant(524288, eligible=_tp_group_is_ep_world),
         "xla": Variant(0),
-    },
-    # Non-greedy spec verify as one program (spec_verify.FusedSpecVerify,
-    # installed as the model's spec_verify_sampler): exact, verify
-    # 3.76 -> 3.15 ms. None keeps the runner's unfused verify.
-    "spec_verify": {
-        "fused": Variant(f"{_PKG}.spec_verify:FusedSpecVerify", eligible=_speculative),
-        "unfused": Variant(None),
     },
     # Storage of the model-owned MSA caches (K/V, index keys). No model code
     # reads this slot: attention.cache_dtype follows --kv-cache-dtype, and
