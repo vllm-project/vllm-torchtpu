@@ -205,6 +205,13 @@ def pallas_gather_max_tokens() -> int:
     return envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER_MAX_TOKENS
 
 
+def pallas_q_gather_max_tokens() -> int:
+    """TPU_MINIMAX_M3_DCP_PALLAS_Q_GATHER_MAX_TOKENS (read when a program is traced)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_DCP_PALLAS_Q_GATHER_MAX_TOKENS
+
+
 def heads_fold_max_tokens() -> int:
     """TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS (read when a program is traced)."""
     from vllm_torchtpu import envs
@@ -591,14 +598,22 @@ def _dcp_attend(
     q_rotated=False,
     rh_table=None,
     pallas_gather=False,
+    pallas_q_gather=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
-    unrotated unless `q_rotated`. `pallas_gather`: the candidates take
-    `msa_dcp_gather` instead of XLA's all-gather (the same values)."""
+    unrotated unless `q_rotated`. `pallas_gather` / `pallas_q_gather`: the
+    candidates / query heads take `msa_dcp_gather` instead of XLA's
+    all-gather (the same values)."""
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
+    elif pallas_q_gather:
+        # [dcp, R, Hl, D] -> [R, dcp * Hl, D]
+        parts = msa_dcp_gather.all_gather(
+            q, rank, axis=axis, dcp=dcp, interpret=interpret
+        )
+        q_all = parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
     if pallas_gather:
@@ -2170,6 +2185,7 @@ def attend_and_merge(
             q_rotated=q_rotated,
             rh_table=rh_table,
             pallas_gather=0 < num_tokens <= pallas_gather_max_tokens(),
+            pallas_q_gather=0 < num_tokens <= pallas_q_gather_max_tokens(),
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.
