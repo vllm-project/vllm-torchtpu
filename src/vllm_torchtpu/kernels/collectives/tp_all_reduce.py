@@ -48,6 +48,14 @@ COLLECTIVE_ID = 0
 # another group running ahead into a TP-wide kernel cannot complete its count.
 GROUP_COLLECTIVE_ID = 5
 _MESH = pl.DeviceIdType.MESH
+# A parent kernel (kernels/experimental/mkb) that runs parts()' body next to other stages sets BARRIER_OVERRIDE[0] to
+# a REGULAR semaphore of its own scratch (same address on every rank) owned by this all-reduce round alone, while it
+# traces the body (mkb.layer.barrier). None = the call's barrier semaphore (the served call; same jaxpr).
+BARRIER_OVERRIDE = [None]
+
+
+def _barrier_semaphore():
+    return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
 _TILE_ROWS = 16  # bf16 sublane tiling
 _LANES = 128
 # Input, output and the n receive slots live in VMEM: ~3x the view.
@@ -106,7 +114,7 @@ def parts(n: int, m: int, h: int) -> Parts:
 
     def kernel(rank_ref, x_ref, out_ref, recv, red, rs_send, rs_recv, ag_send, ag_recv):
         me = rank_ref[0]
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = _barrier_semaphore()
         for d in range(n):
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
         pl.semaphore_wait(barrier, n)

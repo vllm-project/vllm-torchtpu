@@ -16,6 +16,10 @@ Operand groups (all HBM / ANY unless noted; SMEM = scalar prefetch):
          kv / index / scale caches (written in place), table i32[S*P], words i32[T,3], pos i32[1,128]
   oproj: o_w e4m3 [Hl*D, H], o_s f32 [1, H]
   ka:    norm_w, bias, sh_s1, sh_s2 (VMEM-staged), gate_w, sh_w1, sh_w2, tw, ts (HBM), nw2, wq (HBM), sq
+
+Modes (layers_call moe=): None = Kernel A (layers 3..), an ep_layer.EpMoe = EP, ATTN = Tier A (ends after o_proj),
+DENSE = the dense layers 0-2 (step 7 = served TP all-reduce body -> add + norm -> split-e4m3 MLP -> all-reduce ->
+the next layer's add + norm + split-e4m3 qkv; DENSE_PER_LAYER operands, SMEM ar_tab).
 """
 
 import contextlib
@@ -30,7 +34,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
-from vllm_torchtpu.kernels.experimental.mkb import attn_stage, indexer_loop, oproj_stage, rotate_stage, stage
+from vllm_torchtpu.kernels.experimental.mkb import attn_stage, dense_stage, indexer_loop, oproj_stage, rotate_stage, stage
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
 from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
 
@@ -74,6 +78,27 @@ class LayerGeom:
     # "" = Kernel A DMAs them itself (wdma_at, from its entry); "entry" / "idx" = the parent starts the DMAs at layer
     # entry / after the indexer into its own VMEM and Kernel A only waits them (mega_moe.PRESTAGE). Kernel A only.
     ka_prestage: str = ""
+    # Dense segment (layers_call(moe=DENSE), served layers 0-2): TP ranks / mesh axis of the in-kernel all-reduces,
+    # their protocol (dense_stage.served_ar_mode of T under the dash env: "flat" | "hier_full" | "hier_ag"), the
+    # MLP's per-rank intermediate I (gate_up [H, 2I], down [I, H]), SwiGLU-OAI (limit, alpha, beta), the activation
+    # form (dense_stage.ACTS; dense_xp_act keeps its last product in f32 into the down split), the column tiles of
+    # the gate_up / down / next-qkv split dots (one weight DMA per tile, each waited right before its dot), when the
+    # weight DMAs start ("late" (default): after the fused attention; "idx": after the indexer, under the fused
+    # attention: slower at every T on TPU, HBM contention with the attention's KV reads, j-febcf18c), and where the next
+    # layer's qkv weight lands ("own" VMEM buffer, DMA with the others; "reuse": the gate_up buffer, DMA started once
+    # the gate_up dot is done: 9.4 MB less VMEM).
+    tp: int = 8
+    rank_axis: str = "x"
+    dense_ar: str = "flat"
+    dense_i: int = 1536
+    swiglu: tuple = (7.0, 1.702, 1.0)
+    dense_act: str = "logistic"
+    dense_xp_act: bool = False
+    dense_tn1: int = 512
+    dense_tn2: int = 512
+    dense_tnq: int = 512
+    dense_w_at: str = "late"
+    dense_wq: str = "own"
 
 
 @contextlib.contextmanager
@@ -140,6 +165,15 @@ ATTN = "attn"
 ATTN_PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s")
 
 
+# Dense layers (layers_call(moe=DENSE), served layers 0-2, WS10 D3): step 7 is the served dense post-attention half +
+# the next layer's front, in-kernel: o_proj all-reduce -> residual add + RMSNorm (norm_w = post-attention norm) ->
+# split-e4m3 gate_up (w1 e4m3 [H, 2I], s1 [1, 2I] f32) -> SwiGLU-OAI -> split-e4m3 down (w2 [I, H], s2 [1, H]) ->
+# all-reduce -> add + RMSNorm (nw2 = the next layer's input norm) -> split-e4m3 qkv (wq [H, nq], sq [1, nq]).
+# Extra SMEM operand after l0: ar_tab i32[16, tp] (tp_all_reduce_hier.layout_table; unused by the flat protocol).
+DENSE = "dense"
+DENSE_PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "w1", "s1", "w2", "s2", "nw2", "wq", "sq")
+
+
 def operand_groups(moe=None, stack=(), unstack=()):
     """(PER_LAYER names, STACKED names) of a layers_call segment: Kernel A (moe None), EP (moe an EpMoe) or
     attention-only (moe ATTN), with the `stack` subset of STACKABLE moved from the per-layer operands to the stacked
@@ -151,6 +185,9 @@ def operand_groups(moe=None, stack=(), unstack=()):
         assert set(stack) <= {"o_w", "o_s", "qk_tab"}, stack
         assert not unstack, unstack
         per, stk = ATTN_PER_LAYER, ()
+    elif moe == DENSE:
+        assert not unstack, unstack
+        per, stk = DENSE_PER_LAYER, ()
     else:
         per, stk = (PER_LAYER, STACKED) if moe is None else (EP_PER_LAYER, EP_STACKED)
     assert set(unstack) <= set(stk), (unstack, stk)
@@ -160,6 +197,131 @@ def operand_groups(moe=None, stack=(), unstack=()):
 # layers_call(debug=True) extra outputs: rope q [Hl,T,D], k, v, index q, index k [T,D], indexer q rows f32 [T+pad,D],
 # gathered scores f32 [T,P], fused attention out [T,Hl*D], o_proj partial [T,H].
 DEBUG_OUTPUTS = ("q", "k", "v", "iq", "ik", "qrows", "scores", "attn", "xa")
+# moe=DENSE, debug=True: also the last layer's step-7 intermediates: AR1 out, post-attention normed rows, residual
+# after the attention add, gate_up out, activation, down out (pre-AR), AR2 out (all [T, X]).
+DENSE_DEBUG = ("ar1", "xn", "res1", "y", "h", "m", "ar2")
+
+
+def dense_tiles(g):
+    """Column tiles (one weight DMA each) of the dense gate_up, down and next-qkv split dots."""
+    n1 = 2 * g.dense_i
+    assert n1 % g.dense_tn1 == 0 and g.h % g.dense_tn2 == 0 and g.nq % g.dense_tnq == 0, g
+    return n1 // g.dense_tn1, g.h // g.dense_tn2, g.nq // g.dense_tnq
+
+
+def dense_weight_shapes(g):
+    """The dense layer's scoped weight region: gate_up [H, 2I], down [I, H] (+ next qkv [H, nq] if dense_wq "own")
+    e4m3 and one DMA semaphore per column tile."""
+    k1, k2, kq = dense_tiles(g)
+    sh = [pltpu.VMEM((g.h, 2 * g.dense_i), E4M3), pltpu.VMEM((g.dense_i, g.h), E4M3)]
+    if g.dense_wq == "own":
+        sh.append(pltpu.VMEM((g.h, g.nq), E4M3))
+    return sh + [pltpu.SemaphoreType.DMA((k1 + k2 + kq,))]
+
+
+def _dense_weight_copies(g, w, wb):
+    """Per column tile copies of this layer's w1 / w2 / wq (HBM, possibly stack rows) into the region wb. With
+    dense_wq "reuse" the next-qkv weight lands in columns [0, nq) of the gate_up buffer ("all" leaves its copies
+    out: _dense_tail starts them once the gate_up dot is done)."""
+    k1, k2, kq = dense_tiles(g)
+    if g.dense_wq == "own":
+        w1_v, w2_v, wq_v, sem = wb
+    else:
+        (w1_v, w2_v, sem), wq_v = wb, wb[0]
+
+    def tiles(src, dst, tn, k, s0):
+        return [pltpu.make_async_copy(src.at[:, pl.ds(j * tn, tn)], dst.at[:, pl.ds(j * tn, tn)], sem.at[s0 + j])
+                for j in range(k)]
+    c1 = tiles(w["w1"], w1_v, g.dense_tn1, k1, 0)
+    c2 = tiles(w["w2"], w2_v, g.dense_tn2, k2, k1)
+    cq = tiles(w["wq"], wq_v, g.dense_tnq, kq, k1 + k2)
+    return dict(w1=w1_v, w2=w2_v, wq=wq_v, c1=c1, c2=c2, cq=cq, all=c1 + c2 + (cq if g.dense_wq == "own" else []))
+
+
+def _dense_tail(g, dw, arp, lead, dbar, xa_v, res_v, nw_v, s1_v, s2_v, n2_v, sq_v, x_v, n_v, m_v, y_v, hh_v, qkv_out,
+                tbl=None, snap=None):
+    """Step 7 of a dense layer, on parent VMEM: the served TP all-reduce of the o_proj partial (the served kernel's
+    body, kernels/collectives tp_all_reduce / _hier parts(), on its own REGULAR barrier semaphore), residual add +
+    RMSNorm (post-attention), split-e4m3 gate_up -> SwiGLU-OAI -> split-e4m3 down, all-reduce, add + RMSNorm (the
+    next layer's input norm), split-e4m3 qkv -> qkv_out; the residual stays in res_v. tbl: the served row-scale
+    table (oproj_stage.scale_table, VMEM [1, 768]) for the three splits. snap(name, ref): debug copies."""
+    snap = snap or (lambda name, ref: None)
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat_ar
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
+    mod = flat_ar if g.dense_ar == "flat" else hier_ar
+    lim, alpha, beta = g.swiglu
+    with barrier(mod, dbar.at[0]):
+        stage.run(arp.kern, [xa_v], [x_v], arp.scratch, lead=lead)
+    snap("ar1", x_v)
+    dense_stage.add_norm_body(x_v, res_v, nw_v, n_v, res_v, eps=g.eps)
+    snap("xn", n_v)
+    snap("res1", res_v)
+    dense_stage.split_dot_tiles(n_v[...], dw["w1"], s1_v, y_v, tn=g.dense_tn1, wait=lambda j: dw["c1"][j].wait(),
+                                tbl=tbl)
+    snap("y", y_v)
+    if g.dense_wq == "reuse":  # the gate_up buffer is free: the next qkv weight into it, under down + AR2
+        for c in dw["cq"]:
+            c.start()
+    hh_v[...] = dense_stage.ACTS[g.dense_act](y_v[...], lim, alpha, beta, f32_out=g.dense_xp_act)
+    snap("h", hh_v)
+    dense_stage.split_dot_tiles(hh_v[...], dw["w2"], s2_v, m_v, tn=g.dense_tn2, wait=lambda j: dw["c2"][j].wait(),
+                                tbl=tbl)
+    snap("m", m_v)
+    with barrier(mod, dbar.at[1]):
+        stage.run(arp.kern, [m_v], [x_v], arp.scratch, lead=lead)
+    snap("ar2", x_v)
+    dense_stage.add_norm_body(x_v, res_v, n2_v, n_v, res_v, eps=g.eps)
+    dense_stage.split_dot_tiles(n_v[...], dw["wq"], sq_v, qkv_out, tn=g.dense_tnq,
+                                wait=lambda j: dw["cq"][j].wait(), tbl=tbl)
+
+
+def dense_tail_standalone(g, *, interpret=False):
+    """Step 7 of a dense layer alone in a gridless parent (tests / AOT; the same _dense_tail and weight-region code
+    layers_call(moe=DENSE) runs): f(rank i32[1], tab i32[7, tp], xa [T, H] bf16, res [T, H] bf16, norm_w [1, H],
+    s1 [1, 2I], s2 [1, H], nw2 [1, H], sq [1, nq], s_table [1, 768] (f32), w1, w2, wq (e4m3, HBM))
+    -> (qkv [T, nq], residual)."""
+    t, h, n1 = g.t, g.h, 2 * g.dense_i
+    arp = dense_stage.ar_parts(t, h, g.tp, g.dense_ar)
+    wsh = dense_weight_shapes(g)
+
+    def parent(rank, tab, xa, res, nw, s1, s2, n2, sq, stab, w1, w2, wq, qkv_out, res_out,
+               dbar, x_v, n_v, m_v, y_v, hh_v, xa_v, res_v, nw_v, s1_v, s2_v, n2_v, sq_v, qkv_v, tb_v, sem):
+        ins = list(zip((xa, res, nw, s1, s2, n2, sq, stab), (xa_v, res_v, nw_v, s1_v, s2_v, n2_v, sq_v, tb_v)))
+        cps = [pltpu.make_async_copy(a, b, sem.at[i]) for i, (a, b) in enumerate(ins)]
+        for c in cps:
+            c.start()
+        for c in cps:
+            c.wait()
+
+        def body(*wb):
+            dw = _dense_weight_copies(g, dict(w1=w1, w2=w2, wq=wq), wb)
+            for c in dw["all"]:
+                c.start()
+            _dense_tail(g, dw, arp, (rank, tab) if g.dense_ar != "flat" else (rank,), dbar, xa_v, res_v, nw_v,
+                        s1_v, s2_v, n2_v, sq_v, x_v, n_v, m_v, y_v, hh_v, qkv_v, tbl=tb_v)
+        pl.run_scoped(body, *wsh)
+        cps = [pltpu.make_async_copy(a, b, sem.at[i]) for i, (a, b) in enumerate(((qkv_v, qkv_out), (res_v, res_out)))]
+        for c in cps:
+            c.start()
+        for c in cps:
+            c.wait()
+
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+    scratch = [pltpu.SemaphoreType.REGULAR((2,))] + [pltpu.VMEM((t, h), BF16)] * 3 + [
+        pltpu.VMEM((t, n1), BF16), pltpu.VMEM((t, g.dense_i), F32 if g.dense_xp_act else BF16),
+        pltpu.VMEM((t, h), BF16), pltpu.VMEM((t, h), BF16), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, n1), F32),
+        pltpu.VMEM((1, h), F32), pltpu.VMEM((1, h), F32), pltpu.VMEM((1, g.nq), F32), pltpu.VMEM((t, g.nq), BF16),
+        pltpu.VMEM((1, oproj_stage.TABLE_LEN), F32), pltpu.SemaphoreType.DMA((8,))]
+    wbytes = sum(int(np_prod(x.shape)) for x in wsh[:-1])
+    extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    return pl.pallas_call(
+        parent, **extra,
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=2, grid=(1,), in_specs=[anyspec] * 11,
+                                               out_specs=(anyspec, anyspec), scratch_shapes=scratch),
+        out_shape=(jax.ShapeDtypeStruct((t, g.nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(
+            wbytes + arp.vmem_bytes + (16 << 20), 60 << 20)),
+        name=f"mkb_dense_tail-t{t}-{g.dense_ar}")
 
 
 def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None):
@@ -188,12 +350,14 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     picked statically, so nl > 1 needs no stack for them."""
     off = dict(stack_offset or {})
     attn = moe == ATTN
+    dense = moe == DENSE
+    assert not dense or (qkvn and ka_parts is None), "dense: qkvn (the next layer's front) and no Kernel A"
     assert not attn or nl == 1, "attention-only: one layer per call (the served MoE runs between calls)"
     # qkvn=False (nl = 1, a segment's last layer before an XLA front; ka_parts / moe built with nq = 0): the call
     # returns (MoE out after the second all-reduce [T, H], residual) instead of (next qkv, residual).
     assert qkvn or nl == 1, "qkvn=False: one layer per call"
     per_names, stacked_names = operand_groups(moe, stack, unstack)
-    if moe is not None and not attn:
+    if moe is not None and not attn and not dense:
         from vllm_torchtpu.kernels.experimental.mkb import ep_layer
         ka_parts = moe.ka_parts
     g = geom
@@ -218,6 +382,13 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         ka_scratch = tuple(ksc)
         pre_bytes = sum(int(np_prod(x.shape)) * jnp.dtype(x.dtype).itemsize for x in pre_specs)
 
+    if dense:
+        assert g.dense_ar in ("flat", "hier_full", "hier_ag"), g.dense_ar
+        assert g.dense_w_at in ("idx", "late") and g.dense_wq in ("own", "reuse"), (g.dense_w_at, g.dense_wq)
+        assert g.dense_act in dense_stage.ACTS, g.dense_act
+        arp = dense_stage.ar_parts(t, h, g.tp, g.dense_ar)
+        dense_wshapes = dense_weight_shapes(g)
+
     def parent(*refs):
         it = iter(refs)
         take = lambda n: [next(it) for _ in range(n)]  # noqa: E731
@@ -227,6 +398,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (col_s,) = take(1)
         fsp = take(n_fused_sp)
         (l0_s,) = take(1)
+        ar_tab = next(it) if dense else None
         (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm, s_table) = take(len(SHARED))
         per = [dict(zip(per_names, take(len(per_names)))) for _ in range(nl)]
         stk = dict(zip(stacked_names, take(len(stacked_names))))
@@ -244,7 +416,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 # the per-layer operand has; [L, 1, X] / weight stacks drop the leading dim.
                 per[li][n] = stk[n].at[pl.ds(row, 1)] if len(stk[n].shape) == 2 else stk[n].at[row]
         qkv_out, res_out = take(2)
-        dbg_out = take(len(DEBUG_OUTPUTS)) if debug else []
+        dbg_out = take(len(DEBUG_OUTPUTS) + (len(DENSE_DEBUG) if dense else 0)) if debug else []
         (q_v, k_v, v_v, iq_v, ik_v, qrot_v, qrows_v, scores_v, attn_v, xa_v, res_v, qkv_c, res_n, sem,
          bar, ow_v, os_v, tab_v, psem) = take(19)
         # small operands staged up front (persistent VMEM): step-shared ones once per call, per-layer ones at layer
@@ -255,6 +427,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         if pre:
             kg_v, kw1_v, kw2_v, kwq_v, ksem = take(5)
         mo_v = None if qkvn else next(it)
+        if dense:  # AR barrier semaphores (AR1, AR2), the rank, AR out / normed / MLP out rows, gate_up / act rows
+            dbar, rank_s, x_v, n_v, m_v, y_v, hh_v, s1d_v = take(8)
+            rank_s[0] = me_ref[0] if me_ref is not None else lax.axis_index(g.rank_axis).astype(jnp.int32)
         shared_cp = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(
             ((cos_sin, cs_v), (partner, pa_v), (factors, fa_v), (words, wo_v), (pos, po_v), (mask_hbm, mk_v)))]
         for c in shared_cp:
@@ -268,7 +443,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         for c in carry_in:
             c.start()
         carry_in[1].wait()
-        res_waited = False
+        rs = [False]  # residual carry-in waited
         hmat = _sylvester(d, BF16)
         for li in range(nl):
             w = per[li]
@@ -288,7 +463,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                     for c in kcp:
                         c.start()
             layer_cp = [pltpu.make_async_copy(src, dst, ssem.at[6 + i]) for i, (src, dst) in enumerate(
-                ((w["qk_tab"], qt_v),) if attn else ((w["qk_tab"], qt_v), (w["norm_w"], nw_v),
+                ((w["qk_tab"], qt_v),) if attn else ((w["qk_tab"], qt_v), (w["norm_w"], nw_v), (w["s1"], s1d_v),
+                 (w["s2"], s2_v), (w["nw2"], n2_v), (w["sq"], sq_v)) if dense else ((w["qk_tab"], qt_v), (w["norm_w"], nw_v),
                  (w["bias"] if moe is None else sref("ep_bias", li, l0_s[0] + li), bi_v), (w["s1"], s1_v), (w["s2"], s2_v),
                  (w["nw2"], n2_v), (w["sq"], sq_v)))]
             for c in layer_cp:
@@ -355,81 +531,109 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             if pre == "idx":
                 for c in kcp:
                     c.start()
-            # 5. fused DCP attention
-            with barrier(msa_dcp_fused, bar.at[0]):
-              if "fused" not in probe:
-                if li == 0:
-                    for c in shared_cp[3:5]:  # words, pos
-                        c.wait()
-                stage.run(fp.kern, [qrot_v, scores_v, wo_v, po_v, table, w["kv"],
-                                    w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
-              else:
-                attn_v[...] = jnp.zeros(attn_v.shape, BF16)
+            def tail(wb):  # steps 5-7 (dense: inside the scoped region of the MLP / next-qkv weights, wb)
+                if dense:  # this layer's gate_up / down / next-qkv weights, per column tile, into the region
+                    dw = _dense_weight_copies(g, w, wb)
+                    if g.dense_w_at == "idx":
+                        for c in dw["all"]:
+                            c.start()
+                # 5. fused DCP attention
+                with barrier(msa_dcp_fused, bar.at[0]):
+                  if "fused" not in probe:
+                    if li == 0:
+                        for c in shared_cp[3:5]:  # words, pos
+                            c.wait()
+                    stage.run(fp.kern, [qrot_v, scores_v, wo_v, po_v, table, w["kv"],
+                                        w["sc"]], [attn_v], fp.scratch, lead=tuple(fsp))
+                  else:
+                    attn_v[...] = jnp.zeros(attn_v.shape, BF16)
 
-            # 6. o_proj (weights prefetched at layer entry)
-            if pf_on:
-                if g.oproj_at == "late":
+                # 6. o_proj (weights prefetched at layer entry)
+                if pf_on:
+                    if g.oproj_at == "late":
+                        for c in pf:
+                            c.start()
                     for c in pf:
-                        c.start()
-                for c in pf:
-                    c.wait()
-                if "oproj_dot" not in probe:  # timing arm: keep the weight DMA, drop the matmul
-                    # oproj_zero (timing arm): the matmul on zeros, not on the fused stage's output
-                    x_in = jnp.zeros(attn_v.shape, BF16) if "oproj_zero" in probe else attn_v[...]
-                    if g.oproj_mode == "value":
-                        xa_v[...] = oproj_split(x_in, ow_v[...], os_v[...], tab_v[...], ntile=g.oproj_ntile)
-                    elif g.oproj_mode == "ref":  # each column tile loads only its slice of the weight
-                        xa_v[...] = oproj_split(x_in, ow_v, os_v[...], tab_v[...], ntile=g.oproj_ntile)
-                    else:  # "stage": the standalone stage body (~1 us measured alone)
-                        oproj_stage.oproj_body(attn_v, ow_v, os_v, tab_v, xa_v, ntile=g.oproj_ntile)
-            if not pf_on or "oproj_dot" in probe:
-                xa_v[...] = jnp.zeros(xa_v.shape, BF16)
-            if attn:  # Tier A: the o_proj partial is the output; the served MoE op takes it from here
+                        c.wait()
+                    if "oproj_dot" not in probe:  # timing arm: keep the weight DMA, drop the matmul
+                        # oproj_zero (timing arm): the matmul on zeros, not on the fused stage's output
+                        x_in = jnp.zeros(attn_v.shape, BF16) if "oproj_zero" in probe else attn_v[...]
+                        if g.oproj_mode == "value":
+                            xa_v[...] = oproj_split(x_in, ow_v[...], os_v[...], tab_v[...], ntile=g.oproj_ntile)
+                        elif g.oproj_mode == "ref":  # each column tile loads only its slice of the weight
+                            xa_v[...] = oproj_split(x_in, ow_v, os_v[...], tab_v[...], ntile=g.oproj_ntile)
+                        else:  # "stage": the standalone stage body (~1 us measured alone)
+                            oproj_stage.oproj_body(attn_v, ow_v, os_v, tab_v, xa_v, ntile=g.oproj_ntile)
+                if not pf_on or "oproj_dot" in probe:
+                    xa_v[...] = jnp.zeros(xa_v.shape, BF16)
+                if attn:  # Tier A: the o_proj partial is the output; the served MoE op takes it from here
+                    if li == 0:
+                        shared_cp[5].wait()  # mask (staged with the step-shared group; unused here)
+                    if "fused" in probe and li == 0:
+                        for c in shared_cp[3:5]:
+                            c.wait()
+                    return
+                if dense:  # 7D. dense MLP + the next layer's front -> carry
+                    if not rs[0]:
+                        carry_in[0].wait()
+                        rs[0] = True
+                    if li == 0:
+                        shared_cp[5].wait()  # mask (staged with the step-shared group; unused here)
+                    for c in layer_cp[1:]:
+                        c.wait()
+                    if g.dense_w_at == "late":
+                        for c in dw["all"]:
+                            c.start()
+                    snap = None
+                    if debug and li == nl - 1:
+                        snap = lambda name, ref: cp(ref, dbg_out[len(DEBUG_OUTPUTS) + DENSE_DEBUG.index(name)])  # noqa: E731
+                    _dense_tail(g, dw, arp, (rank_s, ar_tab) if g.dense_ar != "flat" else (rank_s,), dbar,
+                                xa_v, res_v, nw_v, s1d_v, s2_v, n2_v, sq_v, x_v, n_v, m_v, y_v, hh_v, qkv_c,
+                                tbl=tab_v if pf_on else None, snap=snap)
+                    return
+                # 7. Kernel A + qkvn -> carry (EP: Kernel A with the EP routed experts)
+                if not rs[0]:
+                    carry_in[0].wait()
+                    rs[0] = True
                 if li == 0:
-                    shared_cp[5].wait()  # mask (staged with the step-shared group; unused here)
-                if "fused" in probe and li == 0:
+                    shared_cp[5].wait()  # mask
+                for c in layer_cp[1:]:
+                    c.wait()
+                l = l0_s[0] + li
+                kern = ka_parts.kern
+                if moe is None:
+                    gate_op, tw_op, ts_op = w["gate_w"], sref("tw", li, l), sref("ts", li, l)
+                else:
+                    lm = l + moe.moe_offset
+                    hook = ep_layer.routed_hook(moe, *(sref(n, li, lm) for n in ("ep_w13", "ep_s13", "ep_w2", "ep_s2")),
+                                                sref("ep_rx_moves", li, l))
+                    kern = functools.partial(kern, routed=hook)
+                    gate_op, tw_op, ts_op = sref("ep_gate", li, l), None, None
+                ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gate_op, w["w1"], w["w2"],
+                       tw_op, ts_op, n2_v, w["wq"], sq_v]
+                if not qkvn:
+                    ops = ops[:12]
+                if pre:
+                    mk.PRESTAGE[0] = {"w": ((kg_v, kw1_v, kw2_v), kcp[:3]), "wq": (kwq_v, kcp[3])}
+                try:
+                  with barrier(mk, bar.at[1]):
+                    if "ka" not in probe:
+                      stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_scratch, lead=(None, None))
+                    else:
+                      res_n[...] = res_v[...]
+                      for c in (kcp if pre else ()):
+                          c.wait()
+                finally:
+                    mk.PRESTAGE[0] = None
+                res_v[...] = res_n[...]
+                if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
                     for c in shared_cp[3:5]:
                         c.wait()
-                continue
-            # 7. Kernel A + qkvn -> carry (EP: Kernel A with the EP routed experts)
-            if not res_waited:
-                carry_in[0].wait()
-                res_waited = True
-            if li == 0:
-                shared_cp[5].wait()  # mask
-            for c in layer_cp[1:]:
-                c.wait()
-            l = l0_s[0] + li
-            kern = ka_parts.kern
-            if moe is None:
-                gate_op, tw_op, ts_op = w["gate_w"], sref("tw", li, l), sref("ts", li, l)
+            if dense:
+                pl.run_scoped(lambda *b: tail(b), *dense_wshapes)
             else:
-                lm = l + moe.moe_offset
-                hook = ep_layer.routed_hook(moe, *(sref(n, li, lm) for n in ("ep_w13", "ep_s13", "ep_w2", "ep_s2")),
-                                            sref("ep_rx_moves", li, l))
-                kern = functools.partial(kern, routed=hook)
-                gate_op, tw_op, ts_op = sref("ep_gate", li, l), None, None
-            ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gate_op, w["w1"], w["w2"],
-                   tw_op, ts_op, n2_v, w["wq"], sq_v]
-            if not qkvn:
-                ops = ops[:12]
-            if pre:
-                mk.PRESTAGE[0] = {"w": ((kg_v, kw1_v, kw2_v), kcp[:3]), "wq": (kwq_v, kcp[3])}
-            try:
-              with barrier(mk, bar.at[1]):
-                if "ka" not in probe:
-                  stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_scratch, lead=(None, None))
-                else:
-                  res_n[...] = res_v[...]
-                  for c in (kcp if pre else ()):
-                      c.wait()
-            finally:
-                mk.PRESTAGE[0] = None
-            res_v[...] = res_n[...]
-            if "fused" in probe and li == 0:  # timing arm: drain the staged copies its consumer would wait
-                for c in shared_cp[3:5]:
-                    c.wait()
-        if not res_waited:
+                tail(None)
+        if not rs[0]:
             carry_in[0].wait()
         # carry out: both copies in flight together
         outs_cp = [pltpu.make_async_copy(xa_v if attn else (qkv_c if qkvn else mo_v), qkv_out, sem.at[0]),
@@ -441,7 +645,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
             cp(src, dst)
 
-    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1
+    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1 + dense
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     n_any = len(SHARED) + nl * len(per_names) + len(stacked_names)
     scratch = [pltpu.VMEM((hl, t, d), BF16)] + [pltpu.VMEM((t, d), BF16)] * 4 + [
@@ -462,14 +666,28 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         pltpu.VMEM((1, g.nq), F32), pltpu.SemaphoreType.DMA((13,))] + (
         [pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []) + (
         [*pre_specs, pltpu.SemaphoreType.DMA((4,))] if pre else []) + ([] if qkvn else [pltpu.VMEM((t, h), BF16)])
-    ka_vmem = 0 if attn else ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0)
+    if dense:
+        n1 = 2 * g.dense_i
+        scratch += [pltpu.SemaphoreType.REGULAR((2,)), pltpu.SMEM((1,), jnp.int32)] + [pltpu.VMEM((t, h), BF16)] * 3 + [
+            pltpu.VMEM((t, n1), BF16), pltpu.VMEM((t, g.dense_i), F32 if g.dense_xp_act else BF16),
+            pltpu.VMEM((1, n1), F32)]
+    ka_vmem = 0 if (attn or dense) else ka_parts.vmem_used + (moe.sparts["vmem_bytes"] if moe is not None else 0)
     vmem = max(ka_vmem - pre_bytes, fused_parts[0].vmem_limit) + (24 << 20) + pre_bytes
+    if dense:  # the scoped weight region holds through the fused stage
+        vmem += sum(int(np_prod(x.shape)) for x in dense_wshapes[:-1]) + arp.vmem_bytes
+    # (dense: no CPU interpreter runs the whole call: the old one lacks the all-reduce barriers' remote signals,
+    # the TPU one the attention stages' ref bitcasts; step 7 alone: dense_tail_standalone.)
     extra = {"interpret": True} if interpret else {}
     dbg_shapes = []
     if debug:
         dbg_shapes = [jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
             ((hl, t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16), ((t, d), BF16),
             ((t + g.q_pad, d), F32), ((t, g.pages_per_seq), F32), ((t, hl * d), BF16), ((t, h), BF16))]
+        if dense:
+            n1 = 2 * g.dense_i
+            dbg_shapes += [jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
+                ((t, h), BF16), ((t, h), BF16), ((t, h), BF16), ((t, n1), BF16),
+                ((t, g.dense_i), F32 if g.dense_xp_act else BF16), ((t, h), BF16), ((t, h), BF16))]
     call = pl.pallas_call(
         parent, **extra,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -481,7 +699,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
                                              disable_bounds_checks=True),
-        name=f"mkb_layers_{'attn' if attn else 'ka' if moe is None else 'ep'}-l{nl}-t{t}",
+        name=f"mkb_layers_{'attn' if attn else 'dense' if dense else 'ka' if moe is None else 'ep'}-l{nl}-t{t}",
     )
     if interpret:
         return call
