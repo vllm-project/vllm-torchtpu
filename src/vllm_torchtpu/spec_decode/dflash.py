@@ -707,15 +707,12 @@ class DFlashProposer:
                 "hidden states for the configured target_layer_ids."
             )
 
-    def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
-        """
-        Projects the target model's hidden states into the draft model's KV cache.
-
-        This allows the draft model to maintain context without needing to run a full
-        forward pass on the tokens that were just verified by the target model.
-        It applies RoPE to the target's hidden states and scatters the tokens directly
-        into the draft KV cache.
-        """
+    def fused_context_kv_args(
+        self, chunk: DraftChunkInputs
+    ) -> tuple[list[torch.Tensor], torch.Tensor, tuple[AttentionMetadata, ...]]:
+        """The inputs of a chunk's context-KV program
+        (`_tpu_precompute_and_update_kv_cache`): the target's aux hidden
+        states, their positions and the draft layers' metadata. Host only."""
         self._require_aux_hidden_states(chunk)
 
         target_hidden = chunk.aux_hidden_states
@@ -727,6 +724,18 @@ class DFlashProposer:
             positions = positions[0]
         positions = positions[:num_tokens]
         draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
+        return target_hidden, positions, draft_md_tuple
+
+    def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
+        """
+        Projects the target model's hidden states into the draft model's KV cache.
+
+        This allows the draft model to maintain context without needing to run a full
+        forward pass on the tokens that were just verified by the target model.
+        It applies RoPE to the target's hidden states and scatters the tokens directly
+        into the draft KV cache.
+        """
+        target_hidden, positions, draft_md_tuple = self.fused_context_kv_args(chunk)
 
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
@@ -1669,27 +1678,11 @@ class DFlashProposer:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One chunk's draft through `_dflash_folded_forward_and_sample`,
         under the same contexts as the unfolded path in `propose`."""
-        self._fold_step_body = self._draft_step_body()
-        runner = self.runner
-        padded_len = self._get_padded_len(chunk.num_reqs * block_size)
-        seq_lens_buffer = self._fold_seq_lens_buffer(padded_len // block_size)
-        draft_attn_metadata = self._build_draft_attn_metadata(
-            chunk, padded_len, seq_lens_buffer
+        padded_len, seq_lens_buffer, draft_attn_metadata = (
+            self.fused_draft_host_prep(chunk, block_size)
         )
-        token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
         ctx = chunk.attn_ctx
-        with (
-            set_forward_context(
-                draft_attn_metadata,
-                self.vllm_config,
-                num_tokens=padded_len,
-                num_tokens_across_dp=runner._dp_num_tokens_across_dp(padded_len),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=self.vllm_config
-            ),
-            _without_layerwise_kv_connector(),
-        ):
+        with self.fold_contexts(draft_attn_metadata, padded_len):
             return self._dflash_folded_forward_and_sample(
                 next_tokens_device,
                 ctx.query_start_loc,
@@ -1702,6 +1695,53 @@ class DFlashProposer:
                 self.mask_token_id,
                 INVALID_TOKEN_ID,
             )
+
+    def fused_draft_host_prep(
+        self, chunk: DraftChunkInputs, block_size: int
+    ) -> tuple[int, torch.Tensor, dict]:
+        """The host work of `_folded_draft_step` before its program, in its
+        order: ``(padded_len, seq_lens_buffer, draft attention metadata)``.
+        The metadata holds the buffer object, whose values the program
+        writes; nothing here waits on device values."""
+        self._fold_step_body = self._draft_step_body()
+        padded_len = self._get_padded_len(chunk.num_reqs * block_size)
+        seq_lens_buffer = self._fold_seq_lens_buffer(padded_len // block_size)
+        draft_attn_metadata = self._build_draft_attn_metadata(
+            chunk, padded_len, seq_lens_buffer
+        )
+        token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
+        return padded_len, seq_lens_buffer, draft_attn_metadata
+
+    @contextlib.contextmanager
+    def fold_contexts(self, draft_attn_metadata: dict, padded_len: int):
+        """The contexts the folded draft program runs under (draft forward
+        context, wrapper context, no layerwise KV connector)."""
+        with (
+            set_forward_context(
+                draft_attn_metadata,
+                self.vllm_config,
+                num_tokens=padded_len,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(
+                    padded_len
+                ),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+            _without_layerwise_kv_connector(),
+        ):
+            yield
+
+    def fused_post_bodies(self) -> tuple:
+        """The uncompiled bodies of the context-KV program and the folded
+        draft program, traced inline by the runner's fused post-backbone
+        program (TPU_SPEC_FUSED_POST_BACKBONE)."""
+        kv = type(self)._tpu_precompute_and_update_kv_cache
+        fold = type(self)._dflash_folded_forward_and_sample
+        return (
+            getattr(kv, "_torchdynamo_orig_callable", kv),
+            getattr(fold, "_torchdynamo_orig_callable", fold),
+        )
 
     def _fold_pairs(self) -> list[tuple[int, int]]:
         """(draft bucket, request bucket) of every chunk size: the shapes the
@@ -1730,16 +1770,50 @@ class DFlashProposer:
         self._fold_step_body = self._draft_step_body()
         runner = self.runner
         block_size = self.block_size
+        next_tokens = torch.full(
+            (rows, self.speculative_config.num_speculative_tokens + 1),
+            INVALID_TOKEN_ID,
+            dtype=torch.int32,
+        ).to(runner.device)
+        (
+            qsl,
+            target_seq_lens,
+            draft_lengths,
+            distribution,
+            seq_lens_buffer,
+            per_layer_attn_metadata,
+        ) = self.dummy_fold_inputs(num_tokens, rows, use_max_model_len)
+        with self.fold_contexts(per_layer_attn_metadata, num_tokens):
+            draft_tokens_chunk, _ = self._dflash_folded_forward_and_sample(
+                next_tokens,
+                qsl,
+                target_seq_lens,
+                draft_lengths,
+                distribution,
+                seq_lens_buffer,
+                block_size,
+                num_tokens,
+                self.mask_token_id,
+                INVALID_TOKEN_ID,
+            )
+            synchronize_tensors(draft_tokens_chunk, wait=sync)
+
+    def dummy_fold_inputs(
+        self, num_tokens: int, rows: int, use_max_model_len: bool
+    ) -> tuple:
+        """Constant inputs of the folded draft program at a draft bucket
+        ``num_tokens`` and ``rows`` request rows of the target step: (query
+        start locs, target seq_lens, draft lengths, request distribution,
+        seq_lens buffer, draft attention metadata). Marks every row as
+        padding. Shared by `_dummy_folded_draft_forward` and the runner's
+        fused post-backbone warm-up."""
+        runner = self.runner
+        block_size = self.block_size
         if use_max_model_len:
             target_rows = runner.num_reqs_max_model_len
         else:
             target_rows = runner.num_reqs_most_model_len
         device = runner.device
-        next_tokens = torch.full(
-            (rows, self.speculative_config.num_speculative_tokens + 1),
-            INVALID_TOKEN_ID,
-            dtype=torch.int32,
-        ).to(device)
         qsl = torch.zeros(target_rows + 1, dtype=torch.int32).to(device)
         target_seq_lens = torch.zeros(target_rows, dtype=runner.seq_lens_cpu.dtype).to(
             device
@@ -1767,28 +1841,11 @@ class DFlashProposer:
             padded_num_reqs=actual_num_reqs,
         )
         token_padding.mark_padding(0, num_tokens)
-        with (
-            set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=self.vllm_config
-            ),
-            _without_layerwise_kv_connector(),
-        ):
-            draft_tokens_chunk, _ = self._dflash_folded_forward_and_sample(
-                next_tokens,
-                qsl,
-                target_seq_lens,
-                draft_lengths,
-                distribution,
-                seq_lens_buffer,
-                block_size,
-                num_tokens,
-                self.mask_token_id,
-                INVALID_TOKEN_ID,
-            )
-            synchronize_tensors(draft_tokens_chunk, wait=sync)
+        return (
+            qsl,
+            target_seq_lens,
+            draft_lengths,
+            distribution,
+            seq_lens_buffer,
+            per_layer_attn_metadata,
+        )

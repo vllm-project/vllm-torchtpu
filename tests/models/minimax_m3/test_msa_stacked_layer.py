@@ -83,3 +83,23 @@ def test_attention_stacked_rejects_non_f32_scales():
             jnp.zeros((T, H, D), jnp.bfloat16), kv, sel, sel[:, 0],
             jnp.ones((T,), jnp.int32), jnp.arange(P, dtype=jnp.int32),
             sm_scale=D**-0.5, scale_cache=sc, head_major=True, interpret=True, layer=0)
+
+
+def test_attention_stacked_scale_share():
+    """scale_share=2: the scale stack has one row per 2 layers (KV_STACK scale pages); layer l reads row l // 2."""
+    rng = np.random.default_rng(5)
+    q = jnp.asarray(rng.standard_normal((T, H, D)) * 0.5, jnp.bfloat16)
+    sel = np.full((T, 16), -1, np.int32)
+    for t in range(T):
+        sel[t, :12] = np.sort(rng.choice(P, 12, replace=False))[::-1]
+    rest = (jnp.asarray(sel), jnp.asarray(sel[:, 0]), jnp.full((T,), 70, jnp.int32),
+            jnp.asarray(rng.permutation(P).astype(np.int32)))
+    layers = _layers(3)
+    kv = jnp.stack([x[0] for x in layers])
+    sc = jnp.stack([layers[0][1], layers[2][1]])  # rows for layers {0, 1} and {2}
+    kw = dict(sm_scale=D**-0.5, head=0, head_major=True, interpret=True, block_q=8, pages_per_step=16)
+    f = msa_attention_lse.msa_sparse_attention_lse
+    for l in range(L):
+        ref = f(q, layers[l][0], *rest, scale_cache=sc[l // 2], **kw)
+        got = f(q, kv, *rest, scale_cache=sc, layer=l, scale_share=2, **kw)
+        assert all(_same(a, b) for a, b in zip(got, ref))

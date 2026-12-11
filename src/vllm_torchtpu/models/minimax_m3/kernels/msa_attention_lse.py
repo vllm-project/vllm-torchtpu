@@ -2287,6 +2287,7 @@ def _attention_call(
     carry_full_width=False,
     pair_rows=False,
     layer=None,
+    scale_share=1,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2502,7 +2503,7 @@ def _attention_call(
         # local_limit, [table], kv, [scales], [out, lse]
         kv_at = 4 + table_rows
         kernel_fn = stacked_ops.layer_kernel(
-            kernel_fn, 3 if table_rows else 4, (kv_at, kv_at + 1) if fp4 else (kv_at,)
+            kernel_fn, 3 if table_rows else 4, (kv_at, (kv_at + 1, scale_share)) if fp4 else (kv_at,)
         )
     return tight_vmem.pallas_call(
         kernel_fn,
@@ -3525,6 +3526,7 @@ def _chunked_call(
     prefill_precision=None,
     _no_k27=False,
     layer=None,
+    scale_share=1,
 ):
     """`_attention_call` per KV head and chunk of at most
     `MAX_TOKENS_PER_CALL` tokens (the work list lives in SMEM).
@@ -3551,7 +3553,7 @@ def _chunked_call(
             page_cache_slots=page_cache_slots, page_cache_bf16=page_cache_bf16,
             row_split=row_split, page_cache_tile_pages=page_cache_tile_pages,
             q_head_major=q_head_major, prefill_precision=prefill_precision,
-            layer=layer,
+            layer=layer, scale_share=scale_share,
         )
         if routed is not None:
             return routed
@@ -3575,6 +3577,7 @@ def _chunked_call(
         step_widths=step_widths,
         row_split=row_split,
         layer=layer,
+        scale_share=scale_share,
     )
     cache_size = page_cache_slots if scale_cache is not None else 0
     if cache_size:
@@ -3801,7 +3804,7 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
         q_tok, kv_cache, kw["scale_cache"], sel, lp, ll, page_table,
         head=first_head, k_row=scale_rows[0], v_row=scale_rows[1],
         sm_scale=kw["sm_scale"], cache_size=cache_size, lv=lv, fallback=fallback,
-        interpret=kw["interpret"], layer=kw.get("layer"),
+        interpret=kw["interpret"], layer=kw.get("layer"), scale_share=kw.get("scale_share", 1),
     )
     if res is None:
         _proof(f"{k27.ENV}:skip unsupported {shape}", "tile kernel kept (k27.supported)")
@@ -3936,6 +3939,7 @@ def _check_rows(kv_cache, head_dim, head=None):
         "page_cache_tile_pages",
         "q_head_major",
         "prefill_precision",
+        "scale_share",
     ),
 )
 def msa_sparse_attention_lse(
@@ -3963,6 +3967,7 @@ def msa_sparse_attention_lse(
     q_head_major: bool = False,
     prefill_precision: str | None = None,
     layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention.msa_sparse_attention` (kernel v2, page keys translated
     by `page_table`) returning ``(out [T, H, D], lse [T, H] f32)``.
@@ -4009,6 +4014,7 @@ def msa_sparse_attention_lse(
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
         layer=layer,
+        scale_share=scale_share,
     )
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]
@@ -4030,6 +4036,7 @@ def msa_sparse_attention_lse(
         "page_cache_tile_pages",
         "q_head_major",
         "prefill_precision",
+        "scale_share",
     ),
 )
 def msa_sparse_attention_lse_heads(
@@ -4054,6 +4061,7 @@ def msa_sparse_attention_lse_heads(
     q_head_major: bool = False,
     prefill_precision: str | None = None,
     layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_sparse_attention_lse` for every KV head of the cache rows at once.
 
@@ -4109,6 +4117,7 @@ def msa_sparse_attention_lse_heads(
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
         layer=layer,
+        scale_share=scale_share,
     )
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]

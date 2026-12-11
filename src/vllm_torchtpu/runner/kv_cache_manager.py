@@ -2029,6 +2029,15 @@ class KVCacheManager:
                             cast(AttentionLayer, attn_layer),
                         )
 
+        # TPU_MINIMAX_M3_MK_BACKBONE: the anchor op takes the bound caches as
+        # operands; build it before any traced forward (mkb_backbone.anchor).
+        if envs.TPU_MINIMAX_M3_MK_BACKBONE:
+            from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+            for mod in self.runner.model.modules():
+                if mkb_backbone.plan_of(mod) is not None:
+                    mkb_backbone.prebuild_anchor(mod)
+
         # No-op unless DCP fine-grained prefix hits can emit CoW copies on
         # these per-layer caches (same gate as the runtime path); compile
         # before any forward runs.

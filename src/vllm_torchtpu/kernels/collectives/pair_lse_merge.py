@@ -36,7 +36,19 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 F32 = jnp.float32
+# Default barrier-semaphore id of the pair kernels (shared with the TP
+# all-reduce, all-gather and Markov kernels). TPU_DRAFT_PAIR_COLLECTIVE_ID
+# moves the pair kernels, whose barrier waits for one peer, off the id of the
+# all-rank kernels; only the barrier changes, not the data.
 COLLECTIVE_ID = 0
+
+
+def collective_id() -> int:
+    """The pair kernels' collective id (TPU_DRAFT_PAIR_COLLECTIVE_ID; 0, the
+    default, is `COLLECTIVE_ID`)."""
+    from vllm_torchtpu import envs
+
+    return int(envs.TPU_DRAFT_PAIR_COLLECTIVE_ID)
 _MESH = pl.DeviceIdType.MESH
 # Partial bytes the kernel takes: draft decode blocks (64 rows at 16 heads of
 # 128). VMEM holds ~24x this: the partials, the f32 LSEs whose 1-wide lane
@@ -73,7 +85,12 @@ def supported(out_shape, dtype) -> bool:
 
 
 @functools.cache
-def _call(shape: tuple[int, int, int], dtype, interpret: Any = False):
+def _call(
+    shape: tuple[int, int, int],
+    dtype,
+    interpret: Any = False,
+    collective: int = COLLECTIVE_ID,
+):
     t, two_h, d = shape
     heads = two_h // 2
 
@@ -129,7 +146,7 @@ def _call(shape: tuple[int, int, int], dtype, interpret: Any = False):
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID,
+            collective_id=collective,
             vmem_limit_bytes=32 * MAX_BYTES + (4 << 20),
         ),
         interpret=interpret,
@@ -207,6 +224,7 @@ def _call_block(
     v_scale: float | None,
     cache_dtype,
     interpret: Any = False,
+    collective: int = COLLECTIVE_ID,
 ):
     t, two_h, d = shape
     heads = two_h // 2
@@ -299,7 +317,7 @@ def _call_block(
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID,
+            collective_id=collective,
             vmem_limit_bytes=48 * MAX_BYTES + (4 << 20),
         ),
         interpret=interpret,
@@ -346,6 +364,7 @@ def exchange_block(
         v_scale,
         cache_dtype,
         interpret,
+        collective_id(),
     )
     return call(
         meta.reshape(2).astype(jnp.int32),
@@ -363,7 +382,7 @@ def exchange(out: jax.Array, lse: jax.Array, meta: jax.Array, interpret: Any = F
     0 / 1). Returns ``([T, H, D]`` in out's dtype, f32 ``[T, H])``.
     ``interpret``: `pl.pallas_call`'s (tests: ``pltpu.InterpretParams()``)."""
     t, two_h, _ = out.shape
-    o, ol = _call(out.shape, out.dtype, interpret)(
+    o, ol = _call(out.shape, out.dtype, interpret, collective_id())(
         meta.reshape(2).astype(jnp.int32), out, lse.astype(F32).reshape(t, two_h, 1)
     )
     return o, ol.reshape(t, two_h // 2)

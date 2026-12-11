@@ -34,6 +34,7 @@ normalizes in one pass instead of merging bf16 partials.
 """
 
 import functools
+import inspect
 import os
 import re
 
@@ -42,6 +43,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_lib
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -53,6 +55,18 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_fp4,
     msa_prefill_pairs,
 )
+
+
+def _stk(layer, scale_share: int) -> dict:
+    """The stacked-cache kwargs (`layer`, `scale_share`) for a callee, only
+    with stacked caches: per-layer calls pass nothing new."""
+    return {} if layer is None else dict(layer=layer, scale_share=scale_share)
+
+
+def _view(cache, layer):
+    """A cache's per-layer shape for shape reads: with `layer` the caches
+    are ``[L, ...]`` layer stacks (scale pages ``[L / scale_share, ...]``)."""
+    return cache if layer is None or cache is None else stacked_lib.layer_view(cache)
 
 # Steps of at least this many tokens attend their prefill requests
 # head-parallel. Each round moves a static page buffer (~35 MB per rank at
@@ -405,11 +419,13 @@ def _dcp_attend(
     q_gathered=False,
     merge_a2a=False,
     fold=False,
+    layer=None,
+    scale_share=1,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
-    unrotated."""
+    unrotated. With `layer`, stacked caches (`msa_dcp.msa_write_dcp`)."""
     if q_gathered:
         q_all = msa_fp4.rotate_queries(q)
     else:
@@ -428,6 +444,7 @@ def _dcp_attend(
         dcp=dcp,
         scale_cache=scale_cache,
         interpret=interpret,
+        **_stk(layer, scale_share),
     )
     return merge_partials(
         out,
@@ -476,6 +493,8 @@ def exchange_head_pages(
     direct: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row0: int = 0,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Inside a ``shard_map`` over `axis`: every rank's pages of the KV head
     this rank (``rank``, ``int32[1]``) owns, ``[replicas, dcp, L / replicas,
@@ -502,8 +521,13 @@ def exchange_head_pages(
     destination's head into rows 0 / 1 of a second output ``[replicas, dcp,
     L / replicas, SCALE_ROWS, lanes]`` (same slots, same live pages; its
     other rows and slots are left unset). Returns ``(pages, scales)``
-    then."""
-    _, rows, packing, _ = kv_cache.shape
+    then.
+
+    `layer` (int or traced int32): `kv_cache` is the ``[L, ...]`` layer
+    stack and `scale_cache` the ``[L / scale_share, ...]`` scale stack; the
+    pages are read in place at row `layer` (scales ``layer // scale_share``),
+    the layer the last scalar prefetch (`stacked.layer_kernel`)."""
+    _, rows, packing, _ = _view(kv_cache, layer).shape
     with_scales = scale_cache is not None
     num_pages = pages.shape[0]
     part = num_pages // replicas
@@ -630,11 +654,14 @@ def exchange_head_pages(
         (replicas, dcp, part, rows, packing, head_width), kv_cache.dtype
     )
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    kernel, prefetch, num_prefetch = _layer_kernel(
+        kernel, (pages, live, rank), layer, scale_share, with_scales
+    )
     if not with_scales:
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=3,
+                num_scalar_prefetch=num_prefetch,
                 grid=(1,),
                 in_specs=[any_spec],
                 out_specs=any_spec,
@@ -644,18 +671,19 @@ def exchange_head_pages(
             compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
             interpret=pltpu.InterpretParams() if interpret else False,
             name="minimax_m3_msa_dcp_exchange_head_pages",
-        )(pages, live, rank, kv_cache)
-    if scale_cache.dtype != jnp.float32 or scale_cache.shape[1] < scale_row0 + 2 * (
+        )(*prefetch, kv_cache)
+    sc_view = _view(scale_cache, layer)
+    if sc_view.dtype != jnp.float32 or sc_view.shape[1] < scale_row0 + 2 * (
         dcp // replicas
     ):
-        raise ValueError(f"scale pages {scale_cache.shape} miss K/V rows")
+        raise ValueError(f"scale pages {sc_view.shape} miss K/V rows")
     sc_shape = jax.ShapeDtypeStruct(
-        (replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32
+        (replicas, dcp, part, *sc_view.shape[1:]), jnp.float32
     )
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=num_prefetch,
             grid=(1,),
             in_specs=[any_spec, any_spec],
             out_specs=(any_spec, any_spec),
@@ -665,7 +693,21 @@ def exchange_head_pages(
         compiler_params=pltpu.CompilerParams(collective_id=_EXCHANGE_COLLECTIVE_ID),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_exchange_head_pages_scales",
-    )(pages, live, rank, kv_cache, scale_cache)
+    )(*prefetch, kv_cache, scale_cache)
+
+
+def _layer_kernel(kernel, prefetch, layer, scale_share, with_scales):
+    """``(kernel, prefetch, num_prefetch)`` of an exchange kernel whose refs
+    after the scalar prefetch start with the cache (and the scale pages):
+    as they are per layer; with `layer`, the stacks read at `layer` (the
+    scale stack at ``layer // scale_share``), the layer one more (last)
+    scalar prefetch."""
+    if layer is None:
+        return kernel, prefetch, len(prefetch)
+    rows = (0, (1, scale_share)) if with_scales else (0,)
+    kernel = stacked_lib.layer_kernel(kernel, len(prefetch), rows)
+    prefetch = (*prefetch, stacked_lib.layer_index(layer))
+    return kernel, prefetch, len(prefetch)
 
 
 EXCHANGE_ASYNC_ENV = "TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC"
@@ -802,6 +844,8 @@ def exchange_head_pages_start(
     interpret: bool = False,
     scale_cache: jax.Array | None = None,
     scale_row0: int = 0,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ):
     """`exchange_head_pages` as a start / `exchange_head_pages_wait` pair:
     starts every page copy of this rank (`direct`: every part to every
@@ -814,8 +858,9 @@ def exchange_head_pages_start(
     `scale_cache` / `scale_row0`: as `exchange_head_pages`, each page's two
     scale rows ride along on their own semaphores; the future is then
     ``(out, sc_out, send_sem, recv_sem, fwd_sem, sc_send_sem, sc_recv_sem,
-    sc_fwd_sem)``."""
-    _, rows, packing, _ = kv_cache.shape
+    sc_fwd_sem)``. `layer` / `scale_share`: stacked caches read in place,
+    as `exchange_head_pages` (the wait keeps the stacks alive)."""
+    _, rows, packing, _ = _view(kv_cache, layer).shape
     num_pages = pages.shape[0]
     part = num_pages // replicas
     with_scales = scale_cache is not None
@@ -880,12 +925,13 @@ def exchange_head_pages_start(
         (replicas, dcp, part, rows, packing, head_width), kv_cache.dtype
     )
     if with_scales:
-        if scale_cache.dtype != jnp.float32 or scale_cache.shape[
+        sc_view = _view(scale_cache, layer)
+        if sc_view.dtype != jnp.float32 or sc_view.shape[
             1
         ] < scale_row0 + 2 * (dcp // replicas):
-            raise ValueError(f"scale pages {scale_cache.shape} miss K/V rows")
+            raise ValueError(f"scale pages {sc_view.shape} miss K/V rows")
         sc_shape = jax.ShapeDtypeStruct(
-            (replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32
+            (replicas, dcp, part, *sc_view.shape[1:]), jnp.float32
         )
         in_specs, operands = [hbm, hbm], (kv_cache, scale_cache)
         out_specs = (hbm, hbm) + (sem,) * 6
@@ -894,10 +940,13 @@ def exchange_head_pages_start(
         in_specs, operands = [hbm], (kv_cache,)
         out_specs = (hbm,) + (sem,) * 3
         out_shapes = (out_shape,) + (dma,) * 3
+    kernel, prefetch, num_prefetch = _layer_kernel(
+        kernel, (pages, live, rank), layer, scale_share, with_scales
+    )
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
+            num_scalar_prefetch=num_prefetch,
             grid=(1,),
             in_specs=in_specs,
             out_specs=out_specs,
@@ -914,7 +963,7 @@ def exchange_head_pages_start(
             if with_scales
             else "minimax_m3_msa_dcp_exchange_start"
         ),
-    )(pages, live, rank, *operands)
+    )(*prefetch, *operands)
 
 
 def exchange_head_pages_wait(
@@ -1076,6 +1125,8 @@ def _exchange_pages(
     interpret,
     future=None,
     deps=(),
+    layer=None,
+    scale_share=1,
 ):
     """Every rank's ``pages [L]`` of the KV head each rank owns:
     ``(kv [L * dcp, S / 8, 4, 2 * D], scales [L * dcp, SCALE_ROWS, 128])``,
@@ -1090,14 +1141,18 @@ def _exchange_pages(
 
     `future`: the pages' copies were started by `exchange_head_pages_start`
     (direct = `exchange_direct()`); they are retired here, after `deps`
-    (an optimization barrier orders the wait after them)."""
+    (an optimization barrier orders the wait after them).
+
+    `layer` / `scale_share`: stacked caches (`exchange_head_pages`); the
+    XLA scale gather indexes the stack with the layer in the gather itself."""
     num_pages = pages.shape[0]
     part = num_pages // replicas
-    _, rows, packing, _ = kv_cache.shape
+    kv_view = _view(kv_cache, layer)
+    _, rows, packing, _ = kv_view.shape
     heads = dcp // replicas
-    if kv_cache.shape[3] != heads * head_width:
+    if kv_view.shape[3] != heads * head_width:
         raise ValueError(
-            f"cache rows {kv_cache.shape} do not hold {heads} KV heads of "
+            f"cache rows {kv_view.shape} do not hold {heads} KV heads of "
             f"{head_width} columns"
         )
     from vllm_torchtpu import envs
@@ -1155,6 +1210,7 @@ def _exchange_pages(
             direct=direct,
             scale_cache=pages_of,
             scale_row0=row0,
+            **_stk(layer, scale_share),
         )
         recv = recv.reshape(num_pages * dcp, rows, packing, head_width)
         return recv, recv_sc.reshape(num_pages * dcp, *recv_sc.shape[3:])
@@ -1171,10 +1227,15 @@ def _exchange_pages(
             interpret=interpret,
             in_flight=in_flight,
             direct=direct,
+            **_stk(layer, scale_share),
         )
     # Destination rank d = h * replicas + j gets part j of head h.
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
-    sc = scale_cache[pages][:, row0 : row0 + 2 * heads]  # K/V rows of every head
+    if layer is None:
+        sc = scale_cache[pages][:, row0 : row0 + 2 * heads]  # K/V rows of every head
+    else:
+        # One gather from the stack (no per-layer slice of it first).
+        sc = scale_cache[layer // scale_share, pages, row0 : row0 + 2 * heads]
     sc = sc.reshape(replicas, part, heads, 2, sc.shape[-1])
     # [dcp, part * 2, lanes]: a [.., 2, lanes] block pads its (8, 128) tiles
     # four times over.
@@ -1453,6 +1514,8 @@ def _head_parallel_attend(
     interpret,
     between=None,
     indexer=None,
+    layer=None,
+    scale_share=1,
 ):
     """Head-major ``[Hl, T, D]`` attention (rotated basis) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
@@ -1469,9 +1532,10 @@ def _head_parallel_attend(
     Requests are attended in rounds of at most ``pages_per_seq`` logical
     blocks (one max-length request): each round exchanges the live pages
     of one page buffer and attends the round's rows in windows of one
-    kernel call."""
+    kernel call. `layer` / `scale_share`: stacked caches (`exchange_head_pages`);
+    only the page exchange reads them."""
     num_tokens, num_q_heads, head_dim = q.shape
-    block_size = msa.page_size(kv_cache)
+    block_size = msa.page_size(_view(kv_cache, layer))
     max_num_seqs = seq_lens.shape[0]
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     width = block_tables_2d.shape[1]  # a max-length request's blocks
@@ -1546,6 +1610,8 @@ def _head_parallel_attend(
             interpret=interpret,
             future=future,
             deps=(keys, local, *deps),
+            layer=layer,
+            scale_share=scale_share,
         )
         lo = cu[jnp.min(jnp.where(in_round, seq_idx, max_num_seqs - 1))]
         hi = cu[jnp.max(jnp.where(in_round, seq_idx + 1, 0))]
@@ -1709,6 +1775,7 @@ def _head_parallel_attend(
             scale_row0=row0,
             num_cores=sc_cores,
             **table_kw,
+            **_stk(layer, scale_share),
         )
         if indexer is not None:
             candidates = indexer[0](*indexer[1])
@@ -1735,6 +1802,7 @@ def _head_parallel_attend(
             direct=exchange_direct(replicas),
             interpret=interpret,
             **sc_kw,
+            **_stk(layer, scale_share),
         ) + keep
         # The overlapped work starts after the copies.
         if indexer is not None:
@@ -1794,6 +1862,8 @@ def attend_and_merge(
     q_gathered: bool = False,
     q_dec: jax.Array | None = None,
     indexer=None,
+    layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -1807,13 +1877,18 @@ def attend_and_merge(
 
     `indexer` (``(fn, args)``, `attend_and_merge_indexed`): ``candidates``
     is None and is ``fn(*args)``; on a head-parallel step it runs under the
-    page exchange."""
+    page exchange.
+
+    `layer` (int or traced int32): the caches are ``[L, ...]`` layer stacks
+    read at row `layer`, the scale pages ``[L / scale_share, ...]`` at
+    ``layer // scale_share`` (`msa_dcp.msa_write_dcp`)."""
     num_tokens = q.shape[0]
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
     # partition-id that `lax.axis_index` lowers to.
     rank = msa_dcp.rank_array(rank)[0]
     common = dict(
-        axis=axis, rank=rank, dcp=dcp, sm_scale=sm_scale, topk=topk, interpret=interpret
+        axis=axis, rank=rank, dcp=dcp, sm_scale=sm_scale, topk=topk, interpret=interpret,
+        **_stk(layer, scale_share),
     )
     max_num_seqs = seq_lens.shape[0]
     rows = max_num_seqs * decode_rows
@@ -1835,6 +1910,12 @@ def attend_and_merge(
         and dcp == msa_dcp_fused4.DCP
         and msa_dcp_fused4.eligible(num_tokens, _fused4_max_tokens(), dcp=dcp)
     ):
+        if layer is not None and "layer" not in inspect.signature(
+            msa_dcp_fused4.fused_attend_and_merge
+        ).parameters:
+            raise NotImplementedError(
+                "msa_dcp_fused4.fused_attend_and_merge reads no stacked caches yet"
+            )
         return msa_dcp_fused4.fused_attend_and_merge(
             rank,
             q,
@@ -1850,6 +1931,7 @@ def attend_and_merge(
             topk=topk,
             q_gathered=q_gathered,
             interpret=interpret,
+            **_stk(layer, scale_share),
         )
     if small:
         for lever in ("unrot2d", "rs8"):
@@ -1997,7 +2079,9 @@ def attend_and_merge_indexed(
     (`msa_dcp.candidates_dcp` over ``index_q [T, G, D]``, unrotated, and
     the caches already written; OVERLAP_INDEXER_ENV): the same candidates,
     so the same output bits, with the head-parallel page exchange in flight
-    under the indexer."""
+    under the indexer. A `layer` / `scale_share` in `kwargs` (stacked
+    caches) reaches the indexer too."""
+    stk = _stk(kwargs.get("layer"), kwargs.get("scale_share", 1))
 
     def fn(index_q, index_cache):
         return msa_dcp.candidates_dcp(
@@ -2007,7 +2091,7 @@ def attend_and_merge_indexed(
             block_tables,
             cu_q_lens,
             distribution,
-            block_size=msa.page_size(kv_cache),
+            block_size=msa.page_size(_view(kv_cache, kwargs.get("layer"))),
             topk=kwargs["topk"],
             init_blocks=init_blocks,
             local_blocks=local_blocks,
@@ -2016,6 +2100,7 @@ def attend_and_merge_indexed(
             scale_cache=scale_cache,
             interpret=kwargs.get("interpret", False),
             decode_rows=kwargs["decode_rows"],
+            **stk,
         )
 
     return attend_and_merge(

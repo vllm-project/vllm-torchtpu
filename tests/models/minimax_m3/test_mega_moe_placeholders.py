@@ -136,13 +136,30 @@ def _set_mode(monkeypatch, mode):
     monkeypatch.setattr(moe_redundant, "MOVES", mode == "moves")
 
 
-def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked=False):
+def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked=False,
+           norm_stack=False, served_reads_buffer=False, shared_stacked=False):
     import vllm.distributed
 
     from vllm_torchtpu.distributed import pallas_all_reduce
     from vllm_torchtpu.layers.adapter import mkb_layout, moe_tp_dense
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
     layer = _fake_layer()
+    def post_norm_w():
+        return layer.post_attention_layernorm.weight
+
+    if norm_stack:
+        # TPU_MINIMAX_M3_NORM_STACK: the hoisted post-attention weight is a row
+        # of a stack shared with another layer's norm; both paths read the row.
+        root = torch.nn.Module()
+        root.a, root.b = layer.post_attention_layernorm, torch.nn.Module()
+        for m in (root.a, root.b):
+            m.register_buffer(norm_hoist._WEIGHT, torch.full((H,), 2.0), persistent=False)
+        assert norm_hoist.stack(root) == 2
+        def post_norm_w():
+            if served_reads_buffer:  # negative control: the pre-stack read
+                return getattr(root.a, norm_hoist._WEIGHT)
+            return norm_hoist.hoisted_weight(root.a)
     moe = layer.block_sparse_moe
     shared, routed = moe.shared_experts, moe.experts.routed_experts
     if stacked:
@@ -150,6 +167,11 @@ def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked
         # (nvfp4 apply / moe_tp_dense stacked op) reads the stacks, experts_start, the layer row, then tw / ts.
         mkb_layout.restack_ep([routed])
         mkb_layout.restack_ka([routed])
+    if shared_stacked:
+        # XLA_STACKS=shared: the served shared expert reads the static slice S[row] (a node on the stack); Kernel A
+        # takes the whole stacks, so each stack is still first read at the same place.
+        mkb_layout.restack_linears("sh_gu", [shared.gate_up_proj])
+        mkb_layout.restack_linears("sh_dn", [shared.down_proj])
     if gate_bf16:
         # TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16 at arm time: the served router
         # (MiniMaxM3MoE._router_logits) reads the registered bf16 copy.
@@ -164,18 +186,22 @@ def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked
         # the experts. Each operand's first read is a node, in that order.
         partial = layer.self_attn(positions, x)
         rank = pallas_all_reduce.armed_rank(vllm.distributed.get_tp_group().ranks)
+        # The norm row (NORM_STACK: a slice node of the stack) is read up front, as Kernel A's wrapper reads it
+        # before the op that first uses the residual; the rest lazily, in order (XLA_STACKS=shared: a property
+        # slice of the stack is a node, and Kernel A takes those stacks as op operands after the residual).
+        pnw = post_norm_w()
         first_reads = [
-            residual,
-            rank,
-            layer.post_attention_layernorm.weight,
-            served_gate,
-            shared.gate_up_proj.weight,
-            shared.gate_up_proj.weight_scale,
-            shared.down_proj.weight,
-            shared.down_proj.weight_scale,
-            moe.e_score_correction_bias,
+            lambda: residual,
+            lambda: rank,
+            lambda: pnw,
+            lambda: served_gate,
+            lambda: shared.gate_up_proj.weight,
+            lambda: shared.gate_up_proj.weight_scale,
+            lambda: shared.down_proj.weight,
+            lambda: shared.down_proj.weight_scale,
+            lambda: moe.e_score_correction_bias,
         ]
-        touched = [t * 1 for t in first_reads]
+        touched = [read() * 1 for read in first_reads]
         mask = token_padding._padding_state.get_local_padding_mask(partial.shape[0])
         start = torch.zeros((), dtype=torch.int32, device=partial.device)
         out, res = OP(
@@ -222,6 +248,20 @@ def test_stacked_layout_subgraph_inputs_match_the_served_path(padded_step, monke
         mkb_layout.reset()
 
 
+@pytest.mark.parametrize("mode", ["plain", "moves"])
+def test_shared_stacked_subgraph_inputs_match_the_served_path(padded_step, monkeypatch, mode):
+    """TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: the shared-expert weight + scale stacks keep the served
+    path's input order (Kernel A takes them whole, the served linears read a static slice)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    mkb_layout.reset()
+    try:
+        _set_mode(monkeypatch, mode)
+        _check(padded_step, mode, stacked=True, shared_stacked=True)
+    finally:
+        mkb_layout.reset()
+
+
 @pytest.mark.parametrize("mode", ["plain", "fast", "moves"])
 def test_kernel_a_subgraph_inputs_match_the_served_path(padded_step, monkeypatch, mode):
     _set_mode(monkeypatch, mode)
@@ -243,6 +283,26 @@ def test_flat_table_under_moves_is_caught(padded_step, monkeypatch):
     monkeypatch.setattr(moe_redundant, "served_table", pre_fix)
     with pytest.raises(AssertionError, match="placeholder lists differ"):
         _check(padded_step, "moves")
+
+
+@pytest.fixture
+def stacks(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    monkeypatch.setattr(norm_hoist, "_STACKS", {})
+
+
+def test_norm_stack_subgraph_inputs_match_the_served_path(padded_step, monkeypatch, stacks):
+    """TPU_MINIMAX_M3_NORM_STACK: Kernel A and the served path read the same stacked norm row."""
+    _set_mode(monkeypatch, "moves")
+    _check(padded_step, "moves", gate_bf16=True, norm_stack=True)
+
+
+def test_norm_stack_served_on_buffer_is_caught(padded_step, monkeypatch, stacks):
+    """Negative control: Kernel A on the stack while the served path keeps the per-module buffer."""
+    _set_mode(monkeypatch, "moves")
+    with pytest.raises(AssertionError, match="placeholder lists differ"):
+        _check(padded_step, "moves", gate_bf16=True, norm_stack=True, served_reads_buffer=True)
 
 
 def test_gate_bf16_subgraph_inputs_match_the_served_path(padded_step, monkeypatch):

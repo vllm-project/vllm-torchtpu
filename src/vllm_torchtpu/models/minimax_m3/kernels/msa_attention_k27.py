@@ -936,7 +936,8 @@ def _kernel(
 
 
 def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
-         *, head, k_row, v_row, sm_scale, cache_size, lv, fallback, interpret=False, layer=None):
+         *, head, k_row, v_row, sm_scale, cache_size, lv, fallback, interpret=False, layer=None,
+         scale_share=1):
     """K27 attention of one KV head: ``q_tok [T, Hg, D]`` token-major (T a
     multiple of the chunk step), ``sel [T, K]`` page keys, ``local_page`` /
     ``local_limit [T]``. Returns ``(out [T, Hg, D], lse [T, Hg])`` (h1:
@@ -1061,7 +1062,7 @@ def call(q_tok, kv_cache, scale_cache, sel, local_page, local_limit, page_table,
         )
         if stacked:
             # inputs after the scalar prefetch: q_rows, kv, scales[, out, lse]
-            kernel = stacked_ops.layer_kernel(kernel, 6 + R + TBL, (1, 2))
+            kernel = stacked_ops.layer_kernel(kernel, 6 + R + TBL, (1, (2, scale_share)))
         return tight_vmem.pallas_call(
             kernel,
             grid_spec=grid_spec,

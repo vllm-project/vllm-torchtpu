@@ -875,8 +875,14 @@ def gmm_decode_stream_mlp(
 
 
 def _stream_scale(scale: jax.Array) -> jax.Array:
-    """f32, or bf16 pairs as stored (the kernel widens them in VMEM)."""
-    return scale if scale_pairs.is_packed(scale) else scale.astype(jnp.float32)
+    """f32, or bf16 pairs as stored (the kernel widens them in VMEM). A
+    ShapeDtypeStruct (``parts=True`` builders, mkb ep_routed.stream_parts)
+    stays abstract."""
+    if scale_pairs.is_packed(scale):
+        return scale
+    if isinstance(scale, jax.ShapeDtypeStruct):
+        return jax.ShapeDtypeStruct(scale.shape, jnp.float32)
+    return scale.astype(jnp.float32)
 
 
 def fold_vmem_bytes(

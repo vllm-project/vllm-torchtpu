@@ -266,6 +266,10 @@ if TYPE_CHECKING:
     TPU_HOST_DFLASH_CACHES: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
+    TPU_HOST_AOT_LEAN_EPILOGUE: int = 0
+    TPU_HOST_SPLIT_DIRECT_CALL: bool = False
+    TPU_HOST_PARAMS_AS_GRAPH_ATTRS: bool = False
+    TPU_HOST_PREP_REUSE_VERSION: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
@@ -277,6 +281,8 @@ if TYPE_CHECKING:
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_SPEC_FUSED_POST_BACKBONE: bool = False
+    TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -433,6 +439,13 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
+    TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
+    TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
+    TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
+    TPU_MINIMAX_M3_NORM_STACK: bool = False
+    TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2211,9 +2224,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_STAGE_TIMING_HOST_ONLY": env_bool(
         "TPU_HOST_STAGE_TIMING_HOST_ONLY", default=False
     ),
-    # Skip the token-padding mask upload (a host alloc plus a synchronous
-    # H2D copy, twice per spec-decode cycle: target forward and drafter)
-    # when the mask already holds the same (valid, padded) rows.
+    # Keep the device token-padding masks of the last few (valid, padded)
+    # splits and switch between them, instead of a host alloc plus a
+    # synchronous H2D write whenever the split changes (twice per spec-decode
+    # cycle: target forward and drafter).
     "TPU_HOST_TOKEN_PADDING_REUSE": env_bool(
         "TPU_HOST_TOKEN_PADDING_REUSE", default=False
     ),
@@ -2261,6 +2275,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_KEEP_INPUT_MUTATIONS": env_nonnegative_int(
         "TPU_HOST_KEEP_INPUT_MUTATIONS", 0
     ),
+    # Write AOTAutograd's mutated inputs (kv / index caches) back with one
+    # torch._foreach_copy_ (1) or a copy_ loop (2) instead of torch's per-input
+    # epilogue, after each graph's first call (runner/aot_fast_path.py). Same
+    # copies on the same tensors. 0 = off.
+    "TPU_HOST_AOT_LEAN_EPILOGUE": env_nonnegative_int("TPU_HOST_AOT_LEAN_EPILOGUE", 0),
+    # Call a one-partition torch_tpu split executable without its FX forward
+    # (runner/aot_fast_path.py).
+    "TPU_HOST_SPLIT_DIRECT_CALL": env_bool("TPU_HOST_SPLIT_DIRECT_CALL", default=False),
+    # Dynamo installs module parameters and buffers as graph attributes, lifted
+    # once by AOTAutograd, instead of re-reading them as graph inputs on every
+    # call (runner/aot_fast_path.py). Reorders graph inputs; changes the
+    # compile cache key.
+    "TPU_HOST_PARAMS_AS_GRAPH_ATTRS": env_bool("TPU_HOST_PARAMS_AS_GRAPH_ATTRS", default=False),
     # Pin each worker's host threads near its chip after warmup: "numa" (the
     # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
     # physical core of that node). See worker/cpu_pinning.py.
@@ -2325,6 +2352,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
     ),
+    # Async DSpark/DFlash decode step with one verify chunk: the verify head,
+    # the bonus/target row gather, the keyed verify, the draft context-KV
+    # write, the folded draft step and the substitution glue run as ONE
+    # compiled program instead of six; the host prep runs before it and the
+    # host bookkeeping after it. Steps it does not cover keep today's path.
+    # Same ops and the same RNG counter advance: same tokens.
+    "TPU_SPEC_FUSED_POST_BACKBONE": env_bool(
+        "TPU_SPEC_FUSED_POST_BACKBONE", default=False
+    ),
+    # Barrier-semaphore collective id of the draft pair LSE-merge kernels
+    # (kernels/collectives/pair_lse_merge.py). 0 shares the id of the TP
+    # all-reduce / all-gather / Markov kernels, whose barrier waits for every
+    # rank while the pair barrier waits for one peer; another id (6 is free)
+    # gives the pair kernels their own semaphore. Same data.
+    "TPU_DRAFT_PAIR_COLLECTIVE_ID": env_int("TPU_DRAFT_PAIR_COLLECTIVE_ID", 0),
     # DSpark draft MLP: store each draft layer's bf16 gate_up / down weight
     # as this many column blocks ([n, n_in, n_out / n], contiguous) and
     # contract them one block at a time, so XLA can prefetch each block into
@@ -3162,6 +3204,51 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MK_BACKBONE": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE", default=False
     ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: also restack these XLA-consumed linear
+    # groups (comma list of "oproj", "shared": o_proj / shared-expert e4m3
+    # weight + scale) into [L, ...] stacks; every reader gets the static slice
+    # S[row] (copy-free, WS8). Off by default: stack slices lose XLA's weight
+    # prefetch (prefill dots 0-14% slower), pending a served A/B.
+    "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", ""
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: what the decode megakernel runs on
+    # decode steps of <= 32 rows (models/minimax_m3/mkb_backbone.py). "full":
+    # one MKB call per MoE layer from the first Kernel A layer (attention +
+    # MoE); "attn": attention-only MKB calls, the served MoE after each;
+    # "layout": the stacked layout only (no MKB call site).
+    "TPU_MINIMAX_M3_MK_BACKBONE_MODE": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full"
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: the largest decode step (rows, a
+    # multiple of 8) the MKB call site takes; larger steps stay served.
+    "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32")
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE: restack the all-Pallas weight groups at
+    # load (mkb_layout). 0: keep the served per-layer layout; each MKB call
+    # takes its layers' own tensors per layer (layers_call unstack=).
+    "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", default=True
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): layers per MKB call, groups
+    # aligned to layer id % NL (one compiled variant per segment).
+    "TPU_MINIMAX_M3_MK_BACKBONE_NL": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_NL", "4")
+    ),
+    # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
+    # weights and q/k tables are stacked into one tensor per shape, read by row
+    # (`norm_hoist.stack`): one graph input instead of one per layer. Same values.
+    "TPU_MINIMAX_M3_NORM_STACK": env_bool("TPU_MINIMAX_M3_NORM_STACK", default=False),
+    # _prepare_inputs on steady spec decode: the staged block tables are reused
+    # by a key on the live rows (before the padded buffer is built), and the
+    # request distribution upload is reused while its values repeat. Same
+    # device values.
+    "TPU_HOST_PREP_REUSE": env_bool("TPU_HOST_PREP_REUSE", default=False),
+    # With TPU_HOST_PREP_REUSE: key the staged block-table reuse on a per-table
+    # version that every BlockTable row mutator bumps, instead of the live rows'
+    # bytes (runner/kernel_block_table.py).
+    "TPU_HOST_PREP_REUSE_VERSION": env_bool("TPU_HOST_PREP_REUSE_VERSION", default=False),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
     # dense XLA ranking (`msa_dcp.merge_head_candidates`). 32 moves DCP 2

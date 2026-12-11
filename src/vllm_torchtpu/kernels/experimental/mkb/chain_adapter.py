@@ -46,45 +46,55 @@ def served_chain(t, cfg):
 
 
 @functools.lru_cache(maxsize=None)
-def _layer_jit(cfg, row0, interpret, stack=()):
-    """jit(one MKB layer at static scale row0): (smem, shared, per, stacked, meta) pytrees -> (qkv, residual)."""
+def _layer_jit(cfg, rows, interpret, stack=(), wdma_at=None, prestage=""):
+    """jit(len(rows) MKB layers in one layers_call, layer i at static scale row0 rows[i]): (smem, shared, pers,
+    stacked, meta) pytrees -> (qkv, residual); pers = one per-layer dict per layer. An int rows = (rows,)."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    rows = (rows,) if isinstance(rows, int) else tuple(rows)
+    nl = len(rows)
 
-    def f(smem, shared, per, stacked, meta):
-        kv, idx, sc = per["kv"], per["idx"], per["sc"]
+    def f(smem, shared, pers, stacked, meta):
+        if isinstance(pers, dict):
+            pers = [pers]
+        idx = pers[0]["idx"]
         t, nq = shared["qkv"].shape
         sl, bt, cu, dr = meta["sl"], meta["bt"], meta["cu"], meta["dr"]
         pps = bt.shape[0] // sl.shape[0]
         max_runs = smem["run_page"].shape[0]
         k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
-        wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], meta["pages"], meta["slots"],
-                                      max_runs=max_runs, parts=True)
-        fp = msa_dcp_fused.fused_attend_and_merge(
-            dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
-            msa_fp4.with_row0(sc, row0), meta["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
-            sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True, interpret=interpret)
-        kp = _ka_parts(cfg, t, nq, interpret)
+        wps, fps = [], []
+        for row0, per in zip(rows, pers):
+            kv, sc = per["kv"], per["sc"]
+            wps.append(msa_write.write_fp4_runs(kv, per["idx"], sc, row0, k0, k0, k0[:, 0], meta["pages"],
+                                                meta["slots"], max_runs=max_runs, parts=True))
+            fps.append(msa_dcp_fused.fused_attend_and_merge(
+                dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+                msa_fp4.with_row0(sc, row0), meta["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
+                sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True,
+                interpret=interpret))
+        kp = _ka_parts(cfg, t, nq, interpret, wdma_at)
         table = shared["table"]
         isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
         geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
                             q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
                             max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_,
-                            oproj_at=getattr(cfg, "oproj_at", "entry"))
+                            oproj_at=getattr(cfg, "oproj_at", "entry"), ka_prestage=prestage)
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
-        call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
+        call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=interpret, me=me, stack=stack, stack_offset={n: 0 for n in stack})
         per_n, stk_n = ly.operand_groups(None, stack)
         q2, r2 = call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
-                      *[per[n] for n in per_n], *[stacked[n] for n in stk_n])
+                      *[per[n] for per in pers for n in per_n], *[stacked[n] for n in stk_n])
         return q2, r2
 
     return jax.jit(f)
 
 
-def mkb_chain_fn(ops, cfg, stack=()):
-    """Per rank: the served_layer (L = cfg.layers) operands with stacked gate_w / tw / ts -> its outputs."""
+def mkb_chain_fn(ops, cfg, stack=(), nl=1, wdma_at=None, prestage=""):
+    """Per rank: the served_layer (L = cfg.layers) operands with stacked gate_w / tw / ts -> its outputs.
+    nl: layers per layers_call (consecutive layers grouped; the last call takes the remainder). wdma_at: Kernel A's
+    weight-DMA start (None = KA_SERVED's); prestage: LayerGeom.ka_prestage."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
-    nl = cfg.layers
     qkv, res = ops["qkv"], ops["residual"]
     t, nq = qkv.shape
     h = cfg.h
@@ -115,7 +125,8 @@ def mkb_chain_fn(ops, cfg, stack=()):
     stacked = dict(tw=ops["tw"], ts=ops["ts"])
     stacked.update({nm: ops[nm] for nm in stack})
     out = {}
-    for l in range(nl):
+    pers, rows = [], []
+    for l in range(cfg.layers):
         lid = cfg.first_layer + l
         sn = cases._scale_name(cfg, l)
         w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731,B023
@@ -131,9 +142,14 @@ def mkb_chain_fn(ops, cfg, stack=()):
                        s2=w("sh_s2").reshape(1, h).astype(F32), w1=w("sh_w1"), w2=w("sh_w2"),
                        nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"), sq=w("sq").reshape(1, -1).astype(F32),
                        gate_w=w("gate_w"))
-        sm = dict(smem, l0=jnp.full((1,), l, I32))
-        qkv, res = _layer_jit(cfg, 2 * (lid % 4), bool(interpret), stack)(sm, dict(shared, qkv=qkv, res=res), per,
-                                                                          stacked, jmeta)
+        pers.append(per)
+        rows.append(2 * (lid % 4))
+        if len(pers) < nl and l + 1 < cfg.layers:
+            continue
+        sm = dict(smem, l0=jnp.full((1,), l + 1 - len(pers), I32))
+        fn = _layer_jit(cfg, tuple(rows), bool(interpret), stack, wdma_at, prestage)
+        qkv, res = fn(sm, dict(shared, qkv=qkv, res=res), pers, stacked, jmeta)
+        pers, rows = [], []
     caches = {k: ops[k] for k in ops if k.startswith(("kv_", "idx_", "scale_"))}
     qkv, res, caches = lax.optimization_barrier((qkv, res, caches))
     out.update(caches)
@@ -205,13 +221,36 @@ def precast_operands(base, cfg, stack=()):
     return [o for o in base.operands if o.name not in drop] + add
 
 
-def mkb_chain_pc(t, cfg, stack=()):
-    """mkb_chain with the load-time operands (precast_operands); `stack` as layers_call(stack=)."""
+def mkb_chain_pc(t, cfg, stack=(), nl=1, wdma_at=None, prestage="", oproj_at=None):
+    """mkb_chain with the load-time operands (precast_operands); `stack` as layers_call(stack=); nl layers per
+    call; wdma_at / prestage: Kernel A weight-DMA start (mkb_chain_fn); oproj_at overrides cfg.oproj_at."""
+    import dataclasses
+    if oproj_at:
+        cfg = dataclasses.replace(cfg, oproj_at=oproj_at)
     base = mkb_chain(t, cfg)
     base.operands = precast_operands(base, cfg, stack)
-    base.name = "mkb_chain_pc" + ("_stk" if stack else "")
-    base.fn = functools.partial(mkb_chain_fn, cfg=cfg, stack=tuple(stack))
+    base.name = ("mkb_chain_pc" + ("_stk" if stack else "") + (f"_nl{nl}" if nl != 1 else "")
+                 + (f"_w{wdma_at}" if wdma_at else "") + (f"_o{oproj_at}" if oproj_at else "") + ("_pre" + ("" if prestage == "entry" else prestage) if prestage else ""))
+    base.fn = functools.partial(mkb_chain_fn, cfg=cfg, stack=tuple(stack), nl=nl, wdma_at=wdma_at, prestage=prestage)
     return base
 
 
-mkb_chain_pc_stk = functools.partial(mkb_chain_pc, stack=("o_w", "o_s", "w1", "w2", "s1", "s2"))
+_STK = ("o_w", "o_s", "w1", "w2", "s1", "s2")
+mkb_chain_pc_stk = functools.partial(mkb_chain_pc, stack=_STK)
+# overlap arms (mkb_overlap.md): 2 layers per call; Kernel A weight DMAs from its barrier / AR1 instead of its entry;
+# Kernel A weights prestaged by the parent at layer entry / after the indexer.
+mkb_chain_pc_nl2 = functools.partial(mkb_chain_pc, nl=2)
+mkb_chain_pc_stk_nl2 = functools.partial(mkb_chain_pc, stack=_STK, nl=2)
+mkb_chain_pc_stk_wbar = functools.partial(mkb_chain_pc, stack=_STK, wdma_at="bar")
+mkb_chain_pc_stk_war1 = functools.partial(mkb_chain_pc, stack=_STK, wdma_at="ar1")
+mkb_chain_pc_stk_pre = functools.partial(mkb_chain_pc, stack=_STK, prestage="entry")
+mkb_chain_pc_stk_preidx = functools.partial(mkb_chain_pc, stack=_STK, prestage="idx")
+mkb_chain_pc_stk_nl2_pre = functools.partial(mkb_chain_pc, stack=_STK, nl=2, prestage="entry")
+# 4 layers per call: the 4 scale rows of a call are one cycle (row0 0, 2, 4, 6), so one compiled kernel for L = 28
+mkb_chain_pc_stk_nl4 = functools.partial(mkb_chain_pc, stack=_STK, nl=4)
+# o_proj weight / scale / table DMA start: after the indexer / at use (default: layer entry)
+mkb_chain_pc_stk_oidx = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="idx")
+mkb_chain_pc_stk_olate = functools.partial(mkb_chain_pc, stack=_STK, oproj_at="late")
+# stacked overlap wins: fewer calls + o_proj DMA after the indexer
+mkb_chain_pc_stk_nl2_oidx = functools.partial(mkb_chain_pc, stack=_STK, nl=2, oproj_at="idx")
+mkb_chain_pc_stk_nl4_oidx = functools.partial(mkb_chain_pc, stack=_STK, nl=4, oproj_at="idx")

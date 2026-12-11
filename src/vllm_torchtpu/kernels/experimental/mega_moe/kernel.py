@@ -60,6 +60,12 @@ from jax.experimental.pallas import tpu as pltpu
 # stage: barrier counts are fungible, so stages sharing the call's one barrier semaphore could consume each other's
 # signals. None = the call's barrier semaphore (the standalone served call).
 BARRIER_OVERRIDE = [None]
+# PRESTAGE[0] (opt-in, set by a parent kernel while it traces this body; wdma only): the router / shared-expert weights
+# (and, with qkvn, the next layer's qkv weight) are already in flight into the PARENT's VMEM, started earlier than
+# this body's entry (MKB: at layer entry, under the attention stages). {"w": ((gate_v, w1s_v, w2s_v), copies),
+# "wq": (wq_v, copy)}: the body uses those refs and only waits the copies (same wait points); its own weight scratch
+# is unused (the parent passes small stand-ins). None = the body issues the DMAs itself (wdma_at).
+PRESTAGE = [None]
 
 
 def _barrier_semaphore():
@@ -241,8 +247,12 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         gate_hbm, w1s_hbm, w2s_hbm = gate_v, w1s_v, w2s_v
         gate_v, w1s_v, w2s_v, *rest = rest
         (ar1_sems, ar2_sems, hsem, esem, wsem) = rest
-        wcp = [pltpu.make_async_copy(src, dst, wsem.at[i])
-               for i, (src, dst) in enumerate(((gate_hbm, gate_v), (w1s_hbm, w1s_v), (w2s_hbm, w2s_v)))]
+        if PRESTAGE[0] is not None:  # started by the parent: wait only
+            (gate_v, w1s_v, w2s_v), wcp = PRESTAGE[0]["w"]
+            wdma_at = "pre"
+        else:
+            wcp = [pltpu.make_async_copy(src, dst, wsem.at[i])
+                   for i, (src, dst) in enumerate(((gate_hbm, gate_v), (w1s_hbm, w1s_v), (w2s_hbm, w2s_v)))]
         # wdma_at: where the three DMAs start. "entry" ahead of the barrier; "bar" once the barrier round is done;
         # "ar1" once the first all-reduce's first-round sends are in flight (its ICI DMAs queue first). Each is
         # waited right before its first use (router / shared expert), so the bytes ride the HBM-idle barrier + AR1.
@@ -255,8 +265,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         # The next layer's qkv weight (HBM-pinned operand) into VMEM scratch, under the barrier, the first
         # all-reduce and the router: the expert stream has not started, so the HBM is otherwise idle there.
         nw2_ref, wq_hbm, sq_ref, qkv_out, wq_v, wqsem = qkvn
-        wq_cp = pltpu.make_async_copy(wq_hbm, wq_v, wqsem.at[0])
-        wq_cp.start()
+        if PRESTAGE[0] is not None and "wq" in PRESTAGE[0]:
+            wq_v, wq_cp = PRESTAGE[0]["wq"]
+        else:
+            wq_cp = pltpu.make_async_copy(wq_hbm, wq_v, wqsem.at[0])
+            wq_cp.start()
     # rank_axis: this rank's mesh index from the device id (lax.axis_index), no scalar-prefetch operand.
     me = rank_ref[0] if rank_axis is None else lax.axis_index(rank_axis)
     mp, h = xa_ref.shape

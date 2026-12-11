@@ -26,6 +26,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_ops
 from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer as mi
 
 # v3 options of the c16 served decode tiles (TPU_MINIMAX_M3_INDEXER_DECODE_OPT=noclamp+defer+lanes, token-major).
@@ -113,9 +114,13 @@ def vmem_bytes(index_cache_shape, index_cache_dtype, table_shape, table_dtype, *
 
 def block_scores_loop_call(work, tile_info, seq_pages, nwork, q_rows, index_cache, table, *, max_tiles,
                            pages_per_seq, block_q=BLOCK_Q, pages_per_step=PAGES_PER_STEP, slots=SLOTS,
-                           interpret=False, **v3_options):
+                           interpret=False, layer=None, **v3_options):
     """Standalone grid=(1,) pallas_call around `block_scores_loop_body` (tests, AOT): the served call's operands
-    (`nwork` i32[1]) -> its f32[max_tiles * Bq, padded pages] scores."""
+    (`nwork` i32[1]) -> its f32[max_tiles * Bq, padded pages] scores. `layer` (`kernels.stacked`): `index_cache`
+    is an [L, ...] stack read at row `layer` in place; the layer is one more SMEM operand after nwork."""
+    index_stack = index_cache
+    if layer is not None:
+        index_cache = stacked_ops.layer_view(index_cache)
     scratch, _ = scratch_shapes(index_cache.shape, index_cache.dtype, table.shape, table.dtype, block_q=block_q,
                                 pages_per_step=pages_per_step, slots=slots)
     out = out_shape(max_tiles, pages_per_seq, block_q=block_q, pages_per_step=pages_per_step)
@@ -125,10 +130,15 @@ def block_scores_loop_call(work, tile_info, seq_pages, nwork, q_rows, index_cach
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
+    body = functools.partial(block_scores_loop_body, block_q=block_q, **v3_options)
+    smem_in = (work, tile_info, seq_pages, nwork)
+    if layer is not None:  # refs after the SMEM scalars: q rows, index cache, table
+        body = stacked_ops.layer_kernel(body, 4, (1,))
+        smem_in += (stacked_ops.layer_index(layer),)
     return pl.pallas_call(
-        functools.partial(block_scores_loop_body, block_q=block_q, **v3_options),
+        body,
         grid=(1,),
-        in_specs=[smem, smem, smem, smem, vmem_spec, hbm, hbm],
+        in_specs=[smem] * len(smem_in) + [vmem_spec, hbm, hbm],
         out_specs=vmem_spec,
         out_shape=out,
         scratch_shapes=scratch,
@@ -136,4 +146,4 @@ def block_scores_loop_call(work, tile_info, seq_pages, nwork, q_rows, index_cach
             dimension_semantics=("arbitrary",), disable_bounds_checks=True, vmem_limit_bytes=vmem + (16 << 20)),
         interpret=interpret,
         name="mkb_indexer_loop",
-    )(work, tile_info, seq_pages, nwork, q_rows, index_cache, table)
+    )(*smem_in, q_rows, index_stack, table)

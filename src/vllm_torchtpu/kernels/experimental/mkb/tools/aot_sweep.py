@@ -157,7 +157,7 @@ def compile_one(spec, t, overrides, copy_min_mib, dump):
                    stacked_copies=len(scop), big_copies=len(big), copies=(wcop + [b for b in big if b not in wcop])[:12],
                    custom_calls=hlo.count("custom-call("), kernels=kernels[:16])
     except Exception as e:  # noqa: BLE001
-        res.update(ok=False, err=repr(e)[:2000])
+        msg = repr(e); res.update(ok=False, err=msg if len(msg) < 3000 else msg[:800] + " ... " + msg[-2200:])
     res["secs"] = round(time.time() - t0, 1)
     return res
 
@@ -194,7 +194,7 @@ def main(argv=None):
                       f"{r['weight_copies']} stacked_copies {r['stacked_copies']} big_copies {r['big_copies']} "
                       f"{r['copies'][:4]}", flush=True)
             else:
-                print(f"AOT {tag}{r['case']} T{r['t']} FAIL {r['secs']}s {r['err'][:1500]}", flush=True)
+                print(f"AOT {tag}{r['case']} T{r['t']} FAIL {r['secs']}s {r["err"][:600]} ... {r["err"][-1500:]}", flush=True)
     bad = []
     for t in tokens:
         r = results[(a.case, t)]

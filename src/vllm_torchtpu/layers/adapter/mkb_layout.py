@@ -45,6 +45,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import jax
 import torch
 
 from vllm_torchtpu.logger import init_logger
@@ -90,13 +91,40 @@ def stats() -> dict[str, Any]:
 
 # ------------------------------------------------------------------ restack
 _PUT_OP = None
+_INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+# fp4 x2 only: its JAX consumers bitcast (kernels/stacked.as_fp4); fp8 stacks stay typed (no packing mismatch)
+_RETYPE = tuple(getattr(torch, n) for n in ("float4_e2m1fn_x2",) if hasattr(torch, n))
+
+
+def _retype(base: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``base`` (an integer buffer) as ``dtype`` without a copy and without a view chain (``_base`` None): a new
+    tensor over the same storage, so graph inputs see one plain tensor."""
+    try:
+        t = torch.empty((0,), dtype=dtype, device=base.device)
+        t.set_(base.untyped_storage(), 0, base.shape, base.stride())
+        return t
+    except (RuntimeError, TypeError) as e:
+        logger.warning("[mkb-layout] retype via set_ refused (%s): a dtype view", e)
+        return base.view(dtype)
 _PUT_COMPILED = None
 
 
-def _put_jax(stack_, piece, idx):
-    import jax
-
+def _put_jax(stack_: jax.Array, piece: jax.Array, idx: jax.Array) -> jax.Array:
+    # torch_tpu reads the operand types from these annotations (evaluated in this module's globals: jax must be a
+    # module-level import here, the module postpones annotations)
     return jax.lax.dynamic_update_index_in_dim(stack_, piece, idx[0], 0)
+
+
+def put_op():
+    """The restack put jax_op (built once; also the load-time gate test's entry: the construction resolves the
+    annotations in this module's globals, as on TPU)."""
+    global _PUT_OP
+    if _PUT_OP is None:
+        from torch_tpu._internal import pallas
+
+        _PUT_OP = pallas.jax_op("pallas::mkb_restack_put", _put_jax, donate_argnums=(0,))
+        _PUT_OP.register_fake(lambda s, p, i: torch.empty_like(s))
+    return _PUT_OP
 
 
 def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
@@ -104,20 +132,21 @@ def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
     written back with ``copy_`` inside one compiled program (aliased in place
     by XLA, as in mamba_state_copy_op). The row is a runtime operand, so one
     program per (stack, piece) geometry."""
-    global _PUT_OP, _PUT_COMPILED
-    if _PUT_OP is None:
-        from torch_tpu._internal import pallas
-
-        _PUT_OP = pallas.jax_op("pallas::mkb_restack_put", _put_jax, donate_argnums=(0,))
-        _PUT_OP.register_fake(lambda s, p, i: torch.empty_like(s))
+    global _PUT_COMPILED
+    if _PUT_COMPILED is None:
+        op = put_op()
 
         @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
         def _compiled(s: torch.Tensor, p: torch.Tensor, i: torch.Tensor) -> None:
-            s.copy_(_PUT_OP(s, p, i))
+            s.copy_(op(s, p, i))
 
         _PUT_COMPILED = _compiled
     idx = torch.tensor([r], dtype=torch.int32, device=stack_.device)
-    _PUT_COMPILED(stack_, piece, idx)
+    # A bitwise copy through a same-width integer view: torch_tpu maps packed sub-byte dtypes (float4_e2m1fn_x2,
+    # one byte = 2 values) to JAX's unpacked float4 (2x the elements), so the put's output would not fit the
+    # stack's storage (IndexError in copy_ at arm on TPU).
+    # the stack is a plain (integer) buffer here: written in place, never through a view (see restack)
+    _PUT_COMPILED(stack_, piece.view(stack_.dtype) if piece.dtype != stack_.dtype else piece, idx)
     return stack_
 
 
@@ -177,7 +206,11 @@ def restack(
     if put is None:
         put = _tpu_put if dev.type == "tpu" else _cpu_put
     t0 = time.monotonic()
-    out = torch.empty((len(holders),) + shape, dtype=dt, device=dev)
+    # Packed / fp8 dtypes are stacked into a same-width integer buffer, retyped once at the end (_retype):
+    # torch_tpu maps float4_e2m1fn_x2 to 2x JAX elements, and a typed stack written through an integer view
+    # makes the compiled write-back copy the whole stack (as_strided_inverse, 18 GiB temp on the EP w13 stack).
+    base_dt = _INT_VIEW[first.element_size()] if (put is _tpu_put and dt in _RETYPE) else dt
+    out = torch.empty((len(holders),) + shape, dtype=base_dt, device=dev)
     del first
     for r, (m, a) in enumerate(holders):
         out = put(out, getattr(m, a), r)
@@ -195,6 +228,9 @@ def restack(
             # next one: the transient never holds two pending originals.
             _release_device_memory(dev, out)
     _release_device_memory(dev)
+    # fp4 / fp8 stacks stay as their integer bytes: a retyped (set_ / view) stack used as a compiled graph input
+    # copies the whole stack (exos j-9bce2597; the 134 GB profile_run OOM); the JAX consumers bitcast
+    # (kernels/stacked.as_fp4)
     secs = time.monotonic() - t0
     _STACKS[group] = out
     nbytes = out.numel() * out.element_size()
@@ -285,7 +321,92 @@ def copy_ep(ep_decoder_layers: Sequence[Any], moe_offset: int) -> None:
     _STATS["ep_layers"] = len(ep_decoder_layers)
 
 
+# ------------------------------------------------------ XLA-consumed linears
+# TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS (WS8): o_proj / shared-expert e4m3 weight + scale as [L, ...] stacks. The
+# restacked buffer keeps the per-layer tiling, so an XLA reader of the static slice S[row] (python int) is
+# copy-free, and MKB reads (stack, l). Readers are many (quant apply forms, sp_o_proj, Kernel A, ...): the module's
+# class gets ``weight`` / ``weight_scale`` properties returning the slices, so every reader is unchanged.
+LINEAR_ATTRS = ("weight", "weight_scale")
+_VIEW_CLASSES: dict[tuple[type, str], type] = {}
+
+
+def _view_class(cls: type, group: str) -> type:
+    sub = _VIEW_CLASSES.get((cls, group))
+    if sub is None:
+        gw, gs = group + "_w", group + "_s"
+        sub = type(cls.__name__, (cls,), {
+            "__module__": cls.__module__,
+            "weight": property(lambda self: _STACKS[gw][self.__dict__[ROWS_ATTR][gw]]),
+            "weight_scale": property(lambda self: _STACKS[gs][self.__dict__[ROWS_ATTR][gs]]),
+            "_mkb_stacked_linear": group,
+        })
+        _VIEW_CLASSES[(cls, group)] = sub
+    return sub
+
+
+def restack_linears(group: str, linears: Sequence[Any]) -> None:
+    """Restacks weight / weight_scale of ``linears`` (layer order) into ``<group>_w`` / ``<group>_s`` and gives each
+    module static-slice properties in their place."""
+    restack(group + "_w", [(m, "weight") for m in linears])
+    restack(group + "_s", [(m, "weight_scale") for m in linears])
+    for m in linears:
+        m.__class__ = _view_class(type(m), group)
+
+
+XLA_GROUPS = ("oproj", "shared")
+
+
+def shared_stacked() -> bool:
+    return "sh_gu_w" in _STACKS
+
+
+def shared_down_operands(dn: Any) -> tuple:
+    """The shared down_proj (weight, scale) for the SHARED_IN_COMBINE TensorCore combine: the whole [L, ...] stacks
+    under XLA_STACKS=shared (tc_combine_shared reads the EP layer row in place: a slice ahead of a Pallas op would
+    copy the stack), else the layer's tensors."""
+    if dn.__dict__.get(ROWS_ATTR, {}).get("sh_dn_w") is None:
+        return dn.weight, dn.weight_scale
+    return _STACKS["sh_dn_w"], _STACKS["sh_dn_s"]
+
+
+def shared_operands(gu: Any, dn: Any) -> tuple:
+    """Kernel A's shared-expert operands (gate_up weight, scale, down weight, scale): the whole [L, ...] stacks
+    under XLA_STACKS=shared (read at the layer row in-kernel), else the layer's tensors."""
+    if gu.__dict__.get(ROWS_ATTR, {}).get("sh_gu_w") is None:
+        return gu.weight, gu.weight_scale, dn.weight, dn.weight_scale
+    return _STACKS["sh_gu_w"], _STACKS["sh_gu_s"], _STACKS["sh_dn_w"], _STACKS["sh_dn_s"]
+
+
+def _xla_linear_groups(decoder_layers: Sequence[Any], names: Sequence[str]) -> dict[str, list[Any]]:
+    out: dict[str, list[Any]] = {}
+    for name in names:
+        if name == "oproj":
+            out["oproj"] = [ly.self_attn.o_proj for ly in decoder_layers]
+        elif name == "shared":
+            # Rows = MoE-layer index, the EP / Kernel A TP-dense row (arm checks): Kernel A takes the whole stacks
+            # and that row (mega_moe shared_stacked), so no slice lands ahead of its op (the compile-range
+            # input-list invariant); XLA readers see the static slice.
+            moe = [ly for ly in decoder_layers if getattr(ly, "is_moe_layer", False)]
+            out["sh_gu"] = [ly.block_sparse_moe.shared_experts.gate_up_proj for ly in moe]
+            out["sh_dn"] = [ly.block_sparse_moe.shared_experts.down_proj for ly in moe]
+        else:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: unknown group {name!r} (one of {XLA_GROUPS})")
+    for g, mods in out.items():
+        for m in mods:
+            for a in LINEAR_ATTRS:
+                if not isinstance(getattr(m, a, None), torch.Tensor):
+                    raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: {g} has no {a}")
+    return out
+
+
 # --------------------------------------------------------------------- arm
+def _decoder_layers(model: Any) -> list[Any]:
+    """Every target decoder layer, in layer order."""
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
+
+    return [mod for mod in model.modules() if isinstance(mod, MiniMaxM3DecoderLayer)]
+
+
 def _moe_decoder_layers(model: Any) -> list[Any]:
     """Every target MoE decoder layer, in layer order (the drafter's layers are not MiniMaxM3DecoderLayer)."""
     from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
@@ -353,6 +474,8 @@ def arm(model: Any) -> None:
     target model. After every load-time weight transform, before Kernel A is
     armed (its op keys on the stacked operands) and before the profile run
     (the KV pool is sized from the HBM freed here)."""
+    from vllm_torchtpu import envs
+
     moe_layers = _moe_decoder_layers(model)
     routed_layers = [ly.block_sparse_moe.experts.routed_experts for ly in moe_layers]
     if not routed_layers:
@@ -377,6 +500,22 @@ def arm(model: Any) -> None:
     ep_layers = [ly for ly, m in zip(moe_layers, routed_layers) if not moe_tp_dense.active(m)]
     if ep_layers:
         copy_ep(ep_layers, moe_offset=len(routed_layers) - len(ep_layers))
+    xla = [n.strip() for n in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.split(",") if n.strip()]
+    if xla:
+        groups = _xla_linear_groups(_decoder_layers(model), xla)
+        for g in ("sh_gu", "sh_dn"):
+            # Kernel A reads the stacked scales in place: an astype would copy the stack.
+            if g in groups and any(m.weight_scale.dtype != torch.float32 for m in groups[g]):
+                raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: {g} scales are not f32")
+        for g, mods in groups.items():
+            restack_linears(g, mods)
+        if "sh_gu" in groups:
+            for ly, routed in zip(moe_layers, routed_layers):
+                sh = ly.block_sparse_moe.shared_experts
+                rows = {row(sh.gate_up_proj, "sh_gu_w"), row(sh.down_proj, "sh_dn_w")}
+                if rows != {ep_row(routed)}:
+                    raise RuntimeError(f"mkb_layout: shared rows {rows} != EP row {ep_row(routed)} "
+                                       "(Kernel A reads both at one layer row)")
     _prebuild_ep_ops(routed_layers)
     moved = sum(g["bytes"] for g in _STATS["groups"].values() if not g["copy"])
     copied = sum(g["bytes"] for g in _STATS["groups"].values() if g["copy"])

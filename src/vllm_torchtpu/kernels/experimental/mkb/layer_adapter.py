@@ -42,10 +42,11 @@ def _s_table(interpret):
     return jnp.asarray(_TABLES[key])
 
 
-def _ka_parts(cfg, t, nq, interpret):
-    """mega_moe._build(parts=True) with the served wrapper's arguments (cases.ka_served: KA_SERVED opts + qkvn)."""
+def _ka_parts(cfg, t, nq, interpret, wdma_at=None):
+    """mega_moe._build(parts=True) with the served wrapper's arguments (cases.ka_served: KA_SERVED opts + qkvn);
+    wdma_at overrides KA_SERVED's (entry | bar | ar1: where Kernel A starts its router / shared weight DMAs)."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
-    o = cases.KA_SERVED
+    o = dict(cases.KA_SERVED, **({"wdma_at": wdma_at} if wdma_at else {}))
     mp = mk.padded_rows(t)
     assert mp == t, (t, mp)
     bd2_ok = (cfg.h // mk.QB) % 2 == 0 and cfg.fs // mk.QB >= 2
@@ -137,7 +138,9 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0, glue_
                   s_table=_s_table(interpret))
     def small(nm, src):  # the load-time [1, X] f32 operand when the case provides it (precast), else cast here
         key = f"{nm}_{l:02d}"
-        return ops[key] if key in ops else w(src).reshape(1, -1).astype(F32)
+        if key in ops and ops[key].ndim == 2 and ops[key].dtype == F32:  # precast [1, X] f32 (load time)
+            return ops[key]
+        return w(src).reshape(1, -1).astype(F32)  # raw per-layer operand (same key in the plain case)
     per = dict(qk_tab=w("qkt").astype(F32), kv=kv, idx=idx, sc=sc, o_w=w("wo"), o_s=small("o_s", "so"),
                norm_w=small("norm_w", "norm_w"), bias=small("bias", "bias"), s1=small("s1", "sh_s1"),
                s2=small("s2", "sh_s2"), w1=w("sh_w1"), w2=w("sh_w2"), nw2=small("nw2", "nw2"), wq=w("wq"),

@@ -106,3 +106,41 @@ def install_kernel_block_tables(
             continue
         if kernel_block_size != table.block_size:
             tables[gid] = KernelBlockTable.from_block_table(table, kernel_block_size)
+
+
+# --- TPU_HOST_PREP_REUSE_VERSION ---------------------------------------------
+
+_ROW_MUTATORS = ("append_row", "add_row", "clear_row", "move_row", "swap_row", "clear")
+
+
+def block_table_version(table: BlockTable) -> int | None:
+    """The table's row version (bumped by every row mutator once
+    `install_block_table_versions` ran), or None when versions are off."""
+    if not getattr(BlockTable, "_tpu_rows_versioned", False):
+        return None
+    return table.__dict__.get("_tpu_rows_version", 0)
+
+
+def install_block_table_versions(enabled: bool | None = None) -> None:
+    """TPU_HOST_PREP_REUSE_VERSION: every BlockTable row mutator bumps a per-table
+    counter, so the staged-upload reuse key is (table, version) instead of the
+    rows' bytes. Rows written around the mutators are not seen (nothing in the
+    runner does that; vLLM's InputBatch uses the mutators)."""
+    if enabled is None:
+        from vllm_torchtpu import envs
+
+        enabled = bool(envs.TPU_HOST_PREP_REUSE_VERSION)
+    if not enabled or getattr(BlockTable, "_tpu_rows_versioned", False):
+        return
+
+    def versioned(fn):
+        def wrapper(self, *args, **kwargs):
+            self.__dict__["_tpu_rows_version"] = self.__dict__.get("_tpu_rows_version", 0) + 1
+            return fn(self, *args, **kwargs)
+
+        wrapper.__wrapped__ = fn
+        return wrapper
+
+    for name in _ROW_MUTATORS:
+        setattr(BlockTable, name, versioned(getattr(BlockTable, name)))
+    BlockTable._tpu_rows_versioned = True

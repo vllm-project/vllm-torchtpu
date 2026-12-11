@@ -39,6 +39,10 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
 )
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.kernel_block_table import block_table_version
+
+logger = init_logger(__name__)
 
 
 def attention_block_table_width(
@@ -320,6 +324,46 @@ def _stage_unless_unchanged(
     dev = stage_h2d_upload(runner, host)
     reuse[walk] = (key, dev)
     return dev
+
+
+def _fast_reuse_lookup(
+    runner: Any, ctx: Any, entries: list, num_reqs_padded: int
+) -> torch.Tensor | tuple | None:
+    """TPU_HOST_PREP_REUSE (with TPU_REUSE_UNCHANGED_BLOCK_TABLES): the walk's
+    previous upload when its staged buffer would repeat, decided before the
+    buffer is built. The padded buffer is a function of the layout
+    (num_reqs_padded, each group's width), the live row count and the live
+    rows of each group's CPU table (padding rows stay zero; a dummy run is all
+    zeros), so those make the key: a hit skips zeroing, packing and the full
+    `tobytes` of `_stage_unless_unchanged`, and returns the same device tensor
+    that path would. Returns the cached tensor on a hit, ("miss", key) on a
+    miss (the caller uploads and records it), None when off."""
+    if not (envs.TPU_HOST_PREP_REUSE and envs.TPU_REUSE_UNCHANGED_BLOCK_TABLES):
+        return None
+    dummy = ctx.position_ids_override is not None
+    parts: list = [num_reqs_padded, -1 if dummy else ctx.num_reqs]
+    for gid, block_table_obj, target_num_blocks in entries:
+        parts.append((gid, target_num_blocks))
+        if not dummy:
+            version = block_table_version(block_table_obj) if envs.TPU_HOST_PREP_REUSE_VERSION else None
+            if version is not None:
+                # TPU_HOST_PREP_REUSE_VERSION: the rows changed iff a mutator ran.
+                parts.append((id(block_table_obj), version, ctx.start_index))
+                continue
+            source = block_table_obj.get_cpu_tensor()
+            live = source[ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks]
+            parts.append((source.dtype, live.numpy().tobytes()))
+    key = tuple(parts)
+    cache = getattr(runner, "_staged_block_tables_fast", None)
+    if cache is None:
+        cache = runner._staged_block_tables_fast = {}
+    prev = cache.get(tuple(e[0] for e in entries))
+    if prev is not None and prev[0] == key:
+        logger.warning_once(
+            "TPU_HOST_PREP_REUSE=1 on: staged block-table upload reused by the live-row key."
+        )
+        return prev[1]
+    return ("miss", key)
 
 
 def zeros_h2d_source(
@@ -624,26 +668,36 @@ def stage_block_table_uploads(
     if not entries:
         return
 
-    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
-    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
-    # drains, so a later chunk or draft walk must not refill a shared scratch
-    # (see `stage_h2d_upload`).
-    flat = zeros_h2d_source(runner, total)
+    staged_dev = _fast_reuse_lookup(runner, ctx, entries, num_reqs_padded)
+    fast_key = None
+    if isinstance(staged_dev, tuple):
+        fast_key, staged_dev = staged_dev[1], None
+    if staged_dev is None:
+        total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
+        # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
+        # drains, so a later chunk or draft walk must not refill a shared scratch
+        # (see `stage_h2d_upload`).
+        flat = zeros_h2d_source(runner, total)
 
-    if ctx.position_ids_override is None:
-        offset = 0
-        for _, block_table_obj, target_num_blocks in entries:
-            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
-                num_reqs_padded, target_num_blocks
-            )
-            source = block_table_obj.get_cpu_tensor()
-            rows[: ctx.num_reqs] = source[
-                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-            ]
-            offset += num_reqs_padded * target_num_blocks
-    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
+        if ctx.position_ids_override is None:
+            offset = 0
+            for _, block_table_obj, target_num_blocks in entries:
+                rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
+                    num_reqs_padded, target_num_blocks
+                )
+                source = block_table_obj.get_cpu_tensor()
+                rows[: ctx.num_reqs] = source[
+                    ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+                ]
+                offset += num_reqs_padded * target_num_blocks
+        # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = _stage_unless_unchanged(runner, tuple(e[0] for e in entries), flat)
+        walk = tuple(e[0] for e in entries)
+        if fast_key is not None:
+            staged_dev = stage_h2d_upload(runner, flat)
+            runner._staged_block_tables_fast[walk] = (fast_key, staged_dev)
+        else:
+            staged_dev = _stage_unless_unchanged(runner, walk, flat)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

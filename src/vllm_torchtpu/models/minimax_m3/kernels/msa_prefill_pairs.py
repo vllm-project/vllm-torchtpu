@@ -762,6 +762,7 @@ def _join_heads(q, q_peer, rank, q_head_major: bool):
         "v_scale_row",
         "q_head_major",
         "interpret",
+        "scale_share",
     ),
 )
 def msa_sparse_attention_lse_pairs(
@@ -782,6 +783,7 @@ def msa_sparse_attention_lse_pairs(
     q_peer: jax.Array | None = None,
     rank: jax.Array | None = None,
     layer: jax.Array | int | None = None,
+    scale_share: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse` of a 4-bit cache with
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
@@ -848,6 +850,7 @@ def msa_sparse_attention_lse_pairs(
             q_head_major=q_head_major,
             interpret=interpret,
             layer=layer,
+            scale_share=scale_share,
         )
         return out[:num_heads], lse[:num_heads]
     topk = selected.shape[1]
@@ -980,9 +983,11 @@ def msa_sparse_attention_lse_pairs(
     )
     if layer is not None:
         # inputs after the scalar prefetch: q, [q_peer,] info, starts,
-        # page_keys, limits, kv, scales
+        # page_keys, limits, kv, scales (scale stack row = layer // scale_share)
         kernel = stacked_ops.layer_kernel(
-            kernel, num_prefetch, (6, 7) if split else (5, 6)
+            kernel,
+            num_prefetch,
+            (6, (7, scale_share)) if split else (5, (6, scale_share)),
         )
     out, lse = pl.pallas_call(
         kernel,

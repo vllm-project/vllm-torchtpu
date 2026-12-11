@@ -3303,6 +3303,33 @@ def test_upload_unless_unchanged_reuses_only_identical_values(device):
     assert z22 is not zf and tuple(z22.shape) == (2, 2)
 
 
+@pytest.mark.parametrize("prep", [False, True])
+def test_request_distribution_upload_reuse(monkeypatch, prep):
+    """TPU_HOST_PREP_REUSE: the request distribution upload is reused while
+    the persistent host buffer's values repeat, and refreshed when they change
+    in place; with the flag off every step uploads (negative control)."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_HOST_PREP_REUSE", prep, raising=False)
+    runner = SimpleNamespace(
+        # meta: every .to() is a new tensor (a CPU .to(cpu) would return the source itself)
+        device=torch.device("meta"), _h2d_reuse={}, _request_distribution_cpu=torch.tensor([2, 2, 2], dtype=torch.int32)
+    )
+    runner._upload_unless_unchanged = lambda slot, host: TPUModelRunner._upload_unless_unchanged(runner, slot, host)
+
+    def up():
+        return TPUModelRunner._upload_request_distribution(runner)
+
+    a = up()
+    b = up()
+    assert (b is a) == prep
+    runner._request_distribution_cpu[1] = 1  # mutated in place, as _prepare_inputs does
+    c = up()
+    assert c is not a and c is not b
+    assert c.device.type == "meta" and c.dtype == torch.int32 and tuple(c.shape) == (3,)
+    assert (up() is c) == prep
+
+
 def test_relayout_tables_reaches_the_draft_model(monkeypatch):
     """The draft shares the target's cached Pallas ops, which are traced
     against the target's relayouted tables; the draft's own tables must get

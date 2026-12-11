@@ -13,10 +13,15 @@
 # limitations under the License.
 
 import contextlib
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 import torch
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 _padding_state: "TokenPaddingState | _RowSubsetPadding | None" = None
 _SPARE_ROWS = 128
@@ -27,10 +32,18 @@ class TokenPaddingState:
     """Track token padding."""
 
     local_padding_mask: torch.Tensor
-    # TPU_HOST_TOKEN_PADDING_REUSE: skip an update that would rewrite the
-    # mask with the rows it already holds. Only `update` writes the mask.
+    # TPU_HOST_TOKEN_PADDING_REUSE: keep the device masks of the last
+    # `REUSED_MASKS` (valid, padded) row splits and point `local_padding_mask`
+    # at the one a step needs, instead of a synchronous host-to-device write
+    # per change (a spec-decode step alternates the target's and the
+    # drafter's split); the buffer `create` allocates then only serves the
+    # forwards before the first update. Only `update` changes the mask.
     reuse: bool = False
-    _written: tuple[int, int] | None = field(default=None, repr=False)
+    _masks: "OrderedDict[tuple[int, int], torch.Tensor]" = field(
+        default_factory=OrderedDict, repr=False
+    )
+
+    REUSED_MASKS = 8
 
     @classmethod
     def create(cls, max_local_tokens: int, device) -> "TokenPaddingState":
@@ -44,21 +57,31 @@ class TokenPaddingState:
         local_padding_mask = torch.zeros(
             max_local_tokens + _SPARE_ROWS, dtype=torch.bool, device=device
         )
-        return cls(
-            local_padding_mask=local_padding_mask,
-            reuse=bool(envs.TPU_HOST_TOKEN_PADDING_REUSE),
-        )
+        reuse = bool(envs.TPU_HOST_TOKEN_PADDING_REUSE)
+        if reuse:
+            logger.info_once(
+                "TPU_HOST_TOKEN_PADDING_REUSE=1: keeping the device token-padding "
+                "masks of the last %d (valid, padded) splits", cls.REUSED_MASKS)
+        return cls(local_padding_mask=local_padding_mask, reuse=reuse)
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask."""
         key = (local_valid_tokens, local_padded_tokens)
-        if self.reuse and key == self._written:
-            return
-        host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
-        host[local_valid_tokens:local_padded_tokens] = True
-        # Synchronous copy since the host tensor is temporary.
-        self.local_padding_mask.copy_(host)
-        self._written = key
+        mask = self._masks.pop(key, None) if self.reuse else None
+        if mask is None:
+            host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+            host[local_valid_tokens:local_padded_tokens] = True
+            if not self.reuse:
+                # Synchronous copy since the host tensor is temporary.
+                self.local_padding_mask.copy_(host)
+                return
+            # A new tensor rather than a write into one a queued forward may
+            # still read.
+            mask = host.to(self.local_padding_mask.device)
+            if len(self._masks) >= self.REUSED_MASKS:
+                self._masks.popitem(last=False)
+        self._masks[key] = mask
+        self.local_padding_mask = mask
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]
