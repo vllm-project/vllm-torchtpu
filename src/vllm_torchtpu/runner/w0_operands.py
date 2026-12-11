@@ -350,3 +350,98 @@ def check_fills(program: Any) -> None:
             f"({', '.join(o.name for o in host)}) and no host builder the engine "
             "can call"
         )
+
+
+def bind(
+    program: Any,
+    model: Any,
+    device: Any,
+    pool: torch.Tensor,
+    sink: torch.Tensor,
+    *,
+    rank: int = 0,
+    tensors: Any = None,
+    constants: tuple | None = None,
+    unattached_sink: bool = False,
+) -> Operands:
+    """Binds the engine's pool to every pool operand and the outputs by role,
+    checks every per-step operand's filler, packs the non-expert weights
+    (``tensors``: the engine's tensors by checkpoint name, runner/
+    w0_weights.py), collects the experts in place, makes the rank's static
+    tables, uploads the bind operands made from ``constants`` (the QSA layers'
+    KV scale pair and rotary rows, runner/w0_tables.py ``qsa_constants``) and
+    allocates the scratch, the plants and the zero. ``unattached_sink``: see
+    ``check_outputs``."""
+    spec = program.spec
+    unknown = sorted({o.role for o in spec.operands} - set(ROLES))
+    if unknown:
+        raise W0BindError(f"W0 operand roles {unknown} have no binding")
+    by_role = {r: [o for o in spec.operands if o.role == r] for r in ROLES}
+    if len(by_role["streams"]) != 1:
+        raise W0BindError(
+            "W0 needs one streams operand, the program declares "
+            f"{len(by_role['streams'])}"
+        )
+    pools = bind_pools(by_role["pool"], pool)
+    check_outputs(spec, sink, unattached_sink)
+    check_fills(program)
+    weights = dict(program.pack_weights(model, tensors))
+    experts = dict(program.expert_tensors(model))
+    static = dict(program.static_tables(device, rank))
+    _check_declared("weights", weights, by_role["weight"])
+    # In the program's call order on every rank: the packer's order varies by
+    # rank, and the step model takes the weights as parameters in this order,
+    # so another order is another graph on that rank (resource gate B
+    # j-314980ff: two weights swapped between ranks 0 and 1).
+    weights = {o.name: weights[o.name] for o in by_role["weight"]}
+    _check_declared("experts", experts, by_role["expert"])
+    _check_declared("static tables", static, by_role["static"])
+    unpacked = [n for n, t in static.items() if t.dtype != torch.int32 or t.ndim != 1]
+    if unpacked:
+        raise W0BindError(
+            f"W0 static operands {unpacked} are not packed int32 words "
+            "(the program unpacks its static tables inside its entry)"
+        )
+    check_in_place(experts, list(model.parameters()))
+    for name, w in weights.items():
+        if not _is_whole_base(w):
+            raise W0BindError(
+                f"W0 packed weight {name} is a view; pack it as a fresh tensor"
+            )
+    bound = {}
+    if by_role["bind"]:
+        if constants is None:
+            raise W0BindError(
+                f"W0 bind operands {[o.name for o in by_role['bind']]} and no QSA "
+                "constants to make them from"
+            )
+        scales, rope = constants
+        arrays = program.bind_arrays(rope, scales)
+        bound = {
+            n: torch.from_numpy(np.ascontiguousarray(a)) for n, a in arrays.items()
+        }
+        _check_declared("bind operands", bound, by_role["bind"])
+        bound = {o.name: bound[o.name].to(device) for o in by_role["bind"]}
+    scratch = {
+        o.name: torch.zeros(o.shape, dtype=o.dtype, device=device)
+        for o in by_role["scratch"]
+    }
+    fixed = {
+        o.name: torch.zeros(o.shape, dtype=o.dtype, device=device)
+        for o in by_role["plant"] + by_role["zero"]
+    }
+    host_pack = 1 if spec.filled(FILL_HOST) else 0
+    ops = Operands(
+        weights=weights,
+        experts=experts,
+        static=static,
+        scratch=scratch,
+        pools=pools,
+        fixed=fixed,
+        n_operands=len(spec.operands),
+        uploaded=len(static) + host_pack + len(bound) + int(program.packer_uploads),
+        n_outputs=len(spec.outputs),
+        bound=bound,
+    )
+    check_limits(ops)
+    return ops

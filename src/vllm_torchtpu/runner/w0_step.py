@@ -751,33 +751,29 @@ def _ple_held_off(layer):
         layer.ple = saved
 
 
-def require_split_keys(layers) -> None:
-    """Refuses a target whose QSA layers keep whole compressed keys on every
-    rank: the programs write each rank's owned compressed-key units only
-    (w0_tables.KeySource), so the other ranks' copies would go stale."""
-    whole = [
-        layer.self_attn.prefix
-        for layer in layers
-        if getattr(layer, "layer_type", None) == "full_attention"
-        and not getattr(layer.self_attn, "_compressed_dcp", False)
-    ]
-    if whole:
-        raise RuntimeError(
-            f"{ENV}: {len(whole)} QSA layers keep whole compressed keys ({whole[0]} "
-            "first); the programs need VLLM_TPU_QSA_COMPRESSED_DCP"
-        )
-
-
-def entry_flags(fin: torch.Tensor, lane: int) -> torch.Tensor:
-    """A program from the token ids: its ex.fin entry lane as the entry
-    streams' stand-in, f32 [rows, 1], NaN on each row the program flags
-    (its layer-1 entry streams non-finite), 0 elsewhere."""
-    flag = fin.reshape(fin.shape[0], -1)[:, lane : lane + 1]
-    return torch.where(
-        flag != 0,
-        torch.full(flag.shape, float("nan"), dtype=torch.float32, device=fin.device),
-        torch.zeros(flag.shape, dtype=torch.float32, device=fin.device),
+def program_part(module, w0, x, tables, plant, sink, host_pack, update_rows_):
+    """The step past the front and the fill: the planted tables, the entry
+    rows, the program call over the operands by role, the sink's rows into
+    ``sink`` (a program without a sink output, bound beside an unattached
+    sink only, writes none and returns the buffer's rows). Returns (mixed,
+    streams, sink rows, *other outputs)."""
+    tables = w0_tables.plant_tables(tables, plant, w0.k + 1)
+    args = program_args(
+        w0.program.spec,
+        streams=w0_tables.entry_rows(x, tables["live"], w0.k + 1, plant),
+        tables=tables,
+        host={} if host_pack is None else w0.host_pack.unpack(host_pack),
+        weights={n: getattr(module, a) for n, a in module.w0_names.items()},
+        ops=w0.ops,
     )
+    check_operands(w0.program, args)
+    got = outputs_by_role(w0.program.spec, w0.program_op(args))
+    if "sink" in got:
+        rows = got["sink"][: x.shape[0]]
+        update_rows_(sink, rows)
+    else:
+        rows = sink[: x.shape[0]]
+    return (got["out_mixed"], got["out_streams"], rows, *got["others"])
 
 
 def serve_summary(
@@ -1444,6 +1440,10 @@ class W0:
     capacity_sent: bool = False
     # The fewest live requests of a step W0 takes (``VLLM_TPU_W0_MIN_LIVE``).
     min_live: int = _MAX_REQS // 2 + 1
+    # No MTP draft reads the program's sink rows (no target layer holds a
+    # ``_selection_sink``): they go to a discard buffer, and shadow steps
+    # compare no sink.
+    unattached_sink: bool = False
 
     @property
     def reports(self) -> bool:
@@ -1691,12 +1691,7 @@ class W0:
             ]
             if not qsa_attns:
                 raise RuntimeError(f"{ENV}: model has no full_attention layer")
-            if self.mode == "shadow":
-                raise RuntimeError(
-                    f"{ENV}: shadow mode compares qsa.sink against the target's "
-                    "_selection_sink, which is absent when "
-                    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION is off"
-                )
+            self.unattached_sink = True
             self.sink_owner = qsa_attns[-1]
             sink_width = (
                 int(self.sink_owner.token_topk)
@@ -1829,6 +1824,7 @@ class W0:
             rank=int(tp.rank_in_group),
             tensors=tensors,
             constants=(self.kv_scales, self.rope_rows),
+            unattached_sink=self.unattached_sink,
         )
         free_after = hbm_free(device)
         if free_before is not None and free_after is not None:
@@ -3401,7 +3397,10 @@ class W0:
             mixed=mixed,
             streams=streams,
             top1=(t_w.cpu().numpy(), t_s.cpu().numpy()),
-            sink=(_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
+            # An unattached sink: the stock step writes no selection to compare.
+            sink=None
+            if self.unattached_sink
+            else (_host(sink_w, int(sink_w.shape[0])), _host(sink_s, live_rows)),
             written=[
                 (
                     "gdn",
@@ -3967,15 +3966,563 @@ def warmup_batches(runner: Any, counts) -> None:
     prefill and its short decode), with the KV transfer group suspended."""
     from vllm_torchtpu.runner import tpu_runner as tr
 
-    kw = tr._warmup_sampling_kwargs(runner._shard_head_owner is not None)[-1]
-    with (
-        tr._suspend_kv_transfer_group(),
-        runner._precompile_timed("W0"),
-        _spec_warmup_steps(runner),
-    ):
-        small = int(runner.num_tokens_paddings[0])
-        for r in counts:
-            runner._warmup_spec_batch(r, small, short=True, **kw)
+    def _log_shadow(self, d: Pending, verdict, planted: str | None, inputs) -> None:
+        """A judged shadow step's verdict with gate 3's columns (Flash Ruling
+        213 L985): its requests judged and equal or judged and different (the
+        verdict places them all), left out for invalid inputs, left out as
+        both non-finite."""
+        if d.phase == "serving":
+            self.verdicts.append((self.shadows, verdict.passed, planted))
+        if self.late is not None and not verdict.passed and not planted:
+            self.late.append(("verdict", "; ".join(verdict.reasons)))
+        counts = w0_check.gate3_counts(inputs, verdict.passed)
+        if not planted:
+            self.watch.count_gate3(d.phase, counts)
+        if self.tp is not None and int(self.tp.rank_in_group) != 0:
+            return
+        if planted:
+            caught = "CAUGHT" if not verdict.passed else "MISSED"
+            state = f"PLANT {caught} ({planted})"
+        else:
+            state = "PASS" if verdict.passed else "FAIL"
+        logger.info(
+            "q38 W0 SHADOW %s (%s, shadow %d, %d requests): gate 3 %s%s; %s; "
+            "metrics %s",
+            state,
+            d.phase,
+            self.shadows,
+            d.num_reqs,
+            w0_check.gate3_text(counts),
+            f"; fill {d.fill}" if d.fill else "",
+            "; ".join(verdict.reasons) or "all within bounds",
+            verdict.metrics,
+        )
+        sk = verdict.metrics["sink"]
+        if sk is None:
+            return
+        low = sk["lowest"]
+        logger.info(
+            "q38 W0 SHADOW SINK (%s, shadow %d): rows equal %.4f; %d rows with at "
+            "most %d groups, %d unlike stock's set; %d overlap rows, mean %.4f, "
+            "lowest %s; mean by ctx %s",
+            d.phase,
+            self.shadows,
+            sk["rows_equal"],
+            sk["exact_rows"],
+            w0_check.SINK_EXACT_GROUPS,
+            sk["exact_unequal"],
+            sk["overlap_rows"],
+            sk["mean_overlap"],
+            "-"
+            if low is None
+            else f"{low['overlap']:.4f} (row {low['row']}, ctx {low['ctx']})",
+            sk["mean_by_ctx"],
+        )
+
+    def _readback_before(self, kw):
+        from vllm.forward_context import get_forward_context
+
+        md = get_forward_context().attn_metadata
+        table = md[self.main_cache_name].block_tables
+        pages = self.sample_program(table, kw["context_lens"], kw["valid_tokens"])
+        return pages, self.checksum_program(self.pool, pages)
+
+    def _readback_after(self, pages, before, d: Pending, where: str = ""):
+        """Gate 4's verdict on the sampled pages; returns (passed, metrics,
+        the sampled pages). Page 0 (the null block) changed by the W0 step is
+        a refusal (Flash Ruling 208 L961): this rank's watch holds it for its
+        next drain, which the ranks agree on (a shadow step's own drain, or
+        the next entry's agreement), so every rank refuses together."""
+        after = self.checksum_program(self.pool, pages)
+        sampled = pages.cpu().numpy().tolist()
+        ok, m = w0_check.readback_verdict(
+            before.cpu().numpy(), after.cpu().numpy(), sampled
+        )
+        if d.phase == "serving":
+            self.readbacks[ok] += 1
+        if 0 in m["changed_pages"]:
+            at = where or f"served step {self.served}"
+            self.watch.hold(
+                f"page 0 changed at {d.phase} {at}",
+                w0_check.PAGE0_CHANGED,
+                f"PAGE0 CHANGED {d.phase} {at}: gate 4 reads page 0, the null "
+                "block, changed by the W0 step (no step writes it, Flash Ruling "
+                "208 L961); the program is disarmed for the rest of the run",
+            )
+        if self.tp is None or int(self.tp.rank_in_group) == 0:
+            logger.info(
+                "q38 W0 READBACK %s (%s, %s): %s",
+                "PASS" if ok else "FAIL",
+                d.phase,
+                where or f"served step {self.served}",
+                m,
+            )
+        return ok, m, sampled
+
+    def _log_page0(self, d: Pending, sp: ShadowPrep, readback) -> None:
+        """One line a rank on every shadow step (Flash Ruling 208 L963): gate
+        4's result on page 0, the null block every request's masked lanes
+        read (its checksum after the swap back against before the dry run),
+        and the bytes the dry run changed on page 0, by the pool role whose
+        write set names the rows: the GDN pool (a span is a whole page), the
+        QSA paired KV pool (one row a span), the packed key pool (key blocks
+        and rings), and outside every span. A changed page 0 refuses
+        (``_readback_after``)."""
+        _, m, sampled = readback
+        if 0 not in sampled:
+            gate4 = "not sampled"
+        else:
+            gate4 = "FAIL (changed)" if 0 in m["changed_pages"] else "PASS (unchanged)"
+        before, after = (b.cpu().numpy() for b in self.page0_bufs)
+        rows = int(before.shape[1])
+        diff = before.reshape(rows, -1).view(np.uint8) != after.reshape(rows, -1).view(
+            np.uint8
+        )
+        changed = diff.sum(axis=1)
+        named = {
+            r: np.zeros(rows, bool) for r in ("gdn_pool", "qsa_pool", "qsai_cpool")
+        }
+        spans = dict.fromkeys(named, 0)
+        gdn = int((sp.gdn_pages == 0).sum())
+        named["gdn_pool"][:] = gdn > 0
+        spans["gdn_pool"] = gdn
+        at = sp.kv_pages == 0
+        named["qsa_pool"][sp.kv_rows[at]] = True
+        spans["qsa_pool"] = int(at.sum())
+        for part, pages, first, _ in sp.key_spans:
+            at = pages == 0
+            for r in first[at].tolist():
+                named["qsai_cpool"][r : r + part.span_rows] = True
+            spans["qsai_cpool"] += int(at.sum())
+        anywhere = np.any(np.stack(list(named.values())), axis=0)
+        hit = np.nonzero(changed)[0].tolist()
+        runs: list[list[int]] = []
+        for r in hit:
+            if runs and runs[-1][1] == r - 1:
+                runs[-1][1] = r
+            else:
+                runs.append([r, r])
+        text = ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in runs[:8])
+        logger.info(
+            "q38 W0 PAGE0 (%s, shadow %d, program step %d, rank %d, live %d): gate 4 "
+            "page 0 %s; the dry run changed %d bytes in %d rows of page 0 (rows "
+            "%s); by pool role, bytes changed in the rows its write set names on "
+            "page 0 (its spans there): gdn_pool %d (%d), qsa_pool %d (%d), "
+            "qsai_cpool %d (%d); outside every span %d",
+            d.phase,
+            self.shadows,
+            self.program_steps,
+            0 if self.tp is None else int(self.tp.rank_in_group),
+            d.num_reqs,
+            gate4,
+            int(changed.sum()),
+            len(hit),
+            (text + (", ..." if len(runs) > 8 else "")) or "none",
+            int(changed[named["gdn_pool"]].sum()),
+            spans["gdn_pool"],
+            int(changed[named["qsa_pool"]].sum()),
+            spans["qsa_pool"],
+            int(changed[named["qsai_cpool"]].sum()),
+            spans["qsai_cpool"],
+            int(changed[~anywhere].sum()),
+        )
+
+    def _log_finite(
+        self, d: Pending, sp: ShadowPrep, x, mixed, streams, outs, stats, rows
+    ) -> tuple[str, dict[str, np.ndarray]]:
+        """One line a rank on every shadow step: the live rows holding a
+        non-finite value in the entry streams both sides take (the stock
+        front's), in stock's mixed rows and streams, in the program's, and the
+        rows the program's ex.fin flags, with the side they sit on
+        (``w0_check.finite_reading``); the GDN layers whose written state is
+        non-finite on the program's side and on stock's alone (``stats``, the
+        GDN compare's, ``w0_check.gdn_layers_nonfinite``), the first of them
+        bounding the layer where the rows first went non-finite; then two
+        inputs of the step as they stood before the dry run: page 0's e4m3fn
+        NaN codes (the null block every masked lane reads) and the non-finite
+        f32 words by region of the first GDN span (the program's first GDN
+        layer, request 0). ``x`` is the entry streams' live rows on the host.
+        Returns the line's counts with its reading, and the rows by side
+        (``w0_check.finite_rows``)."""
+        fin = dict(zip(self.other_roles, outs[4:])).get("rowfinite")
+        flagged = (
+            None if fin is None else w0_check.flagged_rows(fin.cpu().numpy(), rows)
+        )
+        bad = w0_check.finite_rows(
+            [
+                ("entry streams", x),
+                ("stock mixed", mixed[1]),
+                ("stock streams", streams[1]),
+                ("program mixed", mixed[0]),
+                ("program streams", streams[0]),
+            ],
+            flagged,
+            rows,
+        )
+        text, reading = w0_check.finite_text(bad, rows)
+        n_layers = len(self.gdn_prefixes)
+        program, stock = w0_check.gdn_layers_nonfinite(
+            stats.cpu().numpy(),
+            n_layers,
+            int(self.save_buf.shape[0]) // n_layers,
+            d.num_reqs,
+            len(self.gdn_class.regions),
+        )
+
+        def layers(found: list[int]) -> str:
+            first = f" (first {self.gdn_prefixes[found[0]]})" if found else ""
+            return f"{len(found)} of {n_layers}{first}"
+
+        page0 = self.page0_bufs[0].cpu().numpy()
+        gdn0 = ", ".join(
+            f"{name} {n}" for (name, _, _), n in zip(self.gdn_class.regions, sp.gdn0)
+        )
+        logger.info(
+            "q38 W0 FINITE (%s, shadow %d, program step %d, rank %d, live %d): %s; "
+            "reading: %s; GDN layers whose written state is non-finite: on the "
+            "program's side %s, on stock's alone %s; before the dry run, page 0 "
+            "holds %d e4m3fn NaN codes (0x7F/0xFF) in %d bytes, the first GDN span "
+            "(the program's first GDN layer, request 0) non-finite f32 words by "
+            "region: %s",
+            d.phase,
+            self.shadows,
+            self.program_steps,
+            0 if self.tp is None else int(self.tp.rank_in_group),
+            d.num_reqs,
+            text,
+            reading,
+            layers(program),
+            layers(stock),
+            w0_check.e4m3_nan_codes(page0),
+            int(page0.nbytes),
+            gdn0 or "not read",
+        )
+        return f"{text}; reading: {reading}", bad
+
+    # Warm-up --------------------------------------------------------------------
+
+    def warmup(self, runner: Any) -> None:
+        """After the spec-decode warm-up: W0 on, E batches at every count from
+        33 to 64 requests (a step model call and a shadow step at 256 rows,
+        and the read-back), then the executable hash."""
+        if self.not_loaded is not None:
+            return
+        from vllm_torchtpu.runner import tpu_runner as tr
+
+        kw = tr._warmup_sampling_kwargs(runner._shard_head_owner is not None)[-1]
+        self.active = True
+        with (
+            tr._suspend_kv_transfer_group(),
+            runner._precompile_timed("W0"),
+            _spec_warmup_steps(runner),
+        ):
+            reqs = int(runner.max_num_reqs)
+            small = int(runner.num_tokens_paddings[0])
+            for r in range(reqs // 2 + 1, reqs + 1):
+                runner._warmup_spec_batch(r, small, short=True, **kw)
+        counts = dict(sorted(self.counts["warmup"].items()))
+        logger.info("q38 W0 warm-up steps %s", counts)
+        if _rank(self.tp) <= 0:
+            logger.info("q38 W0 INPUTS (after warm-up): %s", self.watch.inputs_line())
+        if self.strict_error is not None:
+            raise RuntimeError(self.strict_error)
+        if self.not_loaded is not None:
+            # The program did not compile (``_compile_failed``; the ranks that
+            # waited for its artifact read the compiling rank's published
+            # failure and took the same path): no program step ran, so there
+            # is nothing to drain, check or hash.
+            return
+        # A served program step's words wait for the next program step; the
+        # warm-up's last one is read here.
+        try:
+            self._drain()
+        except Exception as e:
+            self._step_failed("warmup", e)
+        self.check_timeouts("after warm-up")
+        self.check_reset_flags("after warm-up")
+        # A warm-up whose eligible steps all went to stock (a W0 call that
+        # raised disarms W0 for the process) compiled nothing to serve.
+        none = not any(not k.startswith("stock:") for k in counts)
+        if self._any_rank(none):
+            self._refuse(
+                "warmup_no_step",
+                f"{ENV}: the warm-up ran no W0 program step ({counts}); the W0 "
+                "shadow lines and spec-decode warm-up errors above say why"
+                if none
+                else f"{ENV}: the warm-up ran no W0 program step on another rank "
+                f"(this rank's steps {counts})",
+            )
+        self.log_hash()
+        info = hbm_info(runner.device)
+        if info is not None:
+            used, limit = info
+            logger.info(
+                "q38 W0 HBM after warm-up (rank %d, every bucket and W0's programs "
+                "compiled): used %.2f GiB of %.2f GiB, free %.2f GiB",
+                0 if self.tp is None else int(self.tp.rank_in_group),
+                used / 2**30,
+                limit / 2**30,
+                (limit - used) / 2**30,
+            )
+
+    def _refuse(self, cls: str, why: str) -> None:
+        """A refusal at or after arm (Flash Ruling 193 L902: a W0 refusal never
+        stops the server), counted by class: under the ``strict`` option it
+        raises, so a validation leg fails loudly; otherwise W0 is disarmed
+        for the process with ``why`` and stock serves every step."""
+        self.refusals[cls] = self.refusals.get(cls, 0) + 1
+        before = self.watch.disarmed
+        self.watch.disarm_for(why)
+        if self.late is not None:
+            # Held for the agreement at the end of the serving shadow step.
+            self.late.append((cls, why))
+            return
+        if self.schedule.strict:
+            # The runner's spec warm-up logs a failed batch and goes on, so the
+            # warm-up raises the first one again at its end.
+            msg = f"{ENV} strict, refusal {cls}: {why}"
+            self.strict_error = self.strict_error or msg
+            raise RuntimeError(msg)
+        logger.error(
+            "q38 W0 REFUSED (%s, rank %d): %s; %s; stock serves every step",
+            cls,
+            0 if self.tp is None else int(self.tp.rank_in_group),
+            why,
+            "W0 disarmed for the process"
+            if before is None or before == why
+            else f"already disarmed: {before}",
+        )
+
+    def check_timeouts(self, when: str) -> None:
+        """Refuses to arm when a warm-up program step read timed-out hand-off
+        polls (Flash Ruling 190 L887). The warm-up's calls are clean (no plant,
+        no cut lane), so a count there is a real timeout, never a baseline. The
+        lane is sticky from bind, so the last step read holds every TensorCore
+        timeout since then. Read before the reset flags, whose scan of the
+        ready buffer also meets its count word."""
+        lane = self.watch.timeout_lane
+        if lane is None:
+            return
+        steps, last = self.watch.timeout_steps, self.watch.last_timeout
+        if self._any_rank(steps > 0):
+            self._refuse(
+                "timeout_after_warmup",
+                f"{ENV}: timed-out hand-off polls {when}: {steps} program steps on "
+                f"this rank read meta[{lane}] non-zero (last {last}, counted since "
+                "bind; 0 steps here: another rank read them). The warm-up's calls "
+                "are clean, so W0 is not armed (Flash Ruling 190 L887)",
+            )
+            return
+        if self.tp is None or int(self.tp.rank_in_group) == 0:
+            logger.info(
+                "q38 W0 timed-out polls since bind %s: meta[%d] reads %s",
+                when,
+                lane,
+                "no program step's meta" if last is None else last,
+            )
+
+    def check_reset_flags(self, when: str) -> None:
+        """Refuses to arm while a protocol-reset flag holds its bad start value
+        (Flash Ruling 167 L798: a 1 at a step's start halts a core): the flag's
+        polled words where the sidecar names them, else any word. The flags
+        are zeros at bind; this reads them where the program is armed for
+        serving, never a call. Words at the bad value are named (the first
+        eight, their count, the flag's values by count); outside named polled
+        words they are logged, not refused."""
+        flags = self.program.reset_flags
+        rank = 0 if self.tp is None else int(self.tp.rank_in_group)
+        bad, stray = [], []
+        for name, value, words in flags:
+            t = self.ops.scratch.get(name)
+            if t is None:
+                self._refuse(
+                    "reset_flag",
+                    f"{ENV}: the program's reset flag {name} is not a scratch operand",
+                )
+                return
+            flat = t.reshape(-1).cpu()
+            if words is not None and max(words) >= flat.numel():
+                self._refuse(
+                    "reset_flag",
+                    f"{ENV}: the program's reset flag {name} has {flat.numel()} "
+                    f"words, its polled words are {list(words)}",
+                )
+                return
+            at = torch.nonzero(flat == value).reshape(-1)
+            if not at.numel():
+                continue
+            vals, n = torch.unique(flat, return_counts=True)
+            what = (
+                f"{name}: {at.numel()} words at {value} (words {at[:8].tolist()}; "
+                f"values by count {dict(zip(vals.tolist()[:16], n.tolist()[:16]))})"
+            )
+            if words is None:
+                bad.append(what)
+                continue
+            held = [int(flat[w]) for w in words]
+            if value in held:
+                bad.append(f"{what}, its polled words {list(words)} at {held}")
+            else:
+                stray.append(f"{what}, its polled words {list(words)} at {held}")
+        if stray:
+            logger.warning(
+                "q38 W0 reset flags %s (rank %d): %s; outside the polled words, not "
+                "refused",
+                when,
+                rank,
+                "; ".join(stray),
+            )
+        # Every rank reads its own flags; the ranks refuse together.
+        if self._any_rank(bool(bad)):
+            self._refuse(
+                "reset_flag",
+                f"{ENV}: reset flags {when}: "
+                + ("; ".join(bad) or "a polled word at its bad value on another rank"),
+            )
+            return
+        if flags and rank == 0:
+            logger.info(
+                "q38 W0 reset flags %s: %s clear (at the polled words where the "
+                "sidecar names them)",
+                when,
+                [f[0] for f in flags],
+            )
+
+    def log_hash(self) -> None:
+        import vllm.envs as venvs
+
+        root = f"{venvs.VLLM_CACHE_ROOT}/torch_compile_cache"
+        rank = int(self.tp.rank_in_group)
+        state, value, hashes, files = w0_check.executable_hash(
+            root,
+            rank,
+            TAG,
+            functools.partial(
+                w0_check.gather_strings,
+                group=self.tp.cpu_group,
+                world=int(self.tp.world_size),
+            ),
+        )
+        self.hash_state = state
+        spec = self.program.spec
+        if rank == 0:
+            logger.info(
+                "q38 W0 EXECUTABLE HASH %s: %s; snap REV %s, walked snap %s (%s), "
+                "package %s, export key %s, EP mesh order %s (program's %s) (per "
+                "rank %s; %d artifact files on rank 0)",
+                state.upper(),
+                value,
+                spec.rev,
+                spec.walk_snap,
+                "walked" if spec.walked() else "NOT WALKED",
+                spec.package,
+                spec.export_key,
+                self.mesh_order,
+                self.program.rank_order,
+                hashes,
+                files,
+            )
+        # Flash L870, on every pod (Ruling 193 L897): the ranks past the first
+        # replay rank 0's artifact (a hard link to its file), so the step model
+        # compiles once on the host; a rank holding its own compile declines W0
+        # on every rank (D8).
+        import json
+
+        inodes = w0_check.gather_strings(
+            json.dumps(w0_check.artifact_inodes(root, rank, TAG)),
+            group=self.tp.cpu_group,
+            world=int(self.tp.world_size),
+        )
+        per_rank = [json.loads(v) for v in inodes]
+        artifacts, extra = w0_check.replay_count(per_rank)
+        own = w0_check.own_compile_ranks(per_rank)
+        if rank == 0:
+            logger.info(
+                "q38 W0 ARTIFACT REPLAY: %d %s artifacts over %d ranks; %d compiles "
+                "past the first (0: every rank links one compiled file); ranks with "
+                "their own compile %s",
+                artifacts,
+                TAG,
+                len(inodes),
+                extra,
+                own,
+            )
+        declines = []
+        if state == "differ":
+            declines.append("the ranks hold different step-model executables")
+        if own:
+            declines.append(
+                f"ranks {own} hold their own compile of the step model ({extra} "
+                "compiles past the first; gate 5 reads 0 on every rank past the "
+                "first)"
+            )
+        if state == "unverified" and self.mode == "serve":
+            declines.append("W0=serve and no compiled artifact to hash")
+        if declines:
+            self.hash_state = "differ"
+            self._refuse("gate5", "gate 5: " + "; ".join(declines) + "; W0 declined")
+
+    # Counters -----------------------------------------------------------------------
+
+    def log_counts(self, when: str) -> None:
+        if _rank(self.tp) > 0:
+            return
+        bad = [v for v in self.verdicts if not v[1] and not v[2]]
+        missed = [v for v in self.verdicts if v[1] and v[2]]
+        logger.info(
+            "q38 W0 %s: mode %s; serving steps %s; served %d; shadow steps %d "
+            "(fail %d, plant missed %d; the serving ones, the first of them the "
+            "first compare that counts; warm-up shadow steps %d apart, their "
+            "compare not read); read-backs %d passed, %d failed; hash %s; steps "
+            "dropping rows at a cap %d "
+            "(%s); list1 tile overflow on %d of %d program steps (meta lane 2, "
+            "refuses nothing); timed-out polls on %d; dry runs over the %s ms "
+            "bound %d (wall ms p50 / p99 / max %s over %d); all rows non-finite on "
+            "%d; meta not live on %d; ex.fin not live on %d of %d "
+            "checked (%s); rowfinite steps %d (%d rows, diagnostic); the leg's "
+            "largest expert-list entries %d, sorted rows %d (rank 0); refusals by "
+            "class %s (strict %d); not loaded %s; disarmed %s; entry agreements "
+            "%d (host us p50 / p99 / max %s over the last %d), refused for the "
+            "process %s",
+            when,
+            self.mode,
+            dict(sorted(self.counts["serving"].items())),
+            self.served,
+            self.shadows,
+            len(bad),
+            len(missed),
+            self.counts["warmup"].get("shadow", 0),
+            self.readbacks[True],
+            self.readbacks[False],
+            self.hash_state,
+            self.watch.overcap_steps,
+            self.watch.refusal or "no cap form stated: lanes logged only",
+            self.watch.overflow_steps,
+            self.watch.meta_steps,
+            self.watch.timeout_steps,
+            self.watch.dry_bound_ms,
+            self.watch.dry_over_steps,
+            w0_check.percentiles(self.watch.dry_ms),
+            len(self.watch.dry_ms),
+            self.watch.nonfinite_steps,
+            self.watch.meta_dead_steps,
+            self.watch.fin_dead_steps,
+            self.watch.fin_steps,
+            self.watch.fin_live or "no ex.fin",
+            self.watch.rowfinite_steps,
+            self.watch.rowfinite_rows,
+            self.watch.max_entries,
+            self.watch.max_sorted,
+            dict(sorted(self.refusals.items())),
+            self.schedule.strict,
+            self.not_loaded,
+            self.watch.disarmed,
+            self.entry_agreements,
+            w0_check.percentiles([ns / 1e3 for ns in self.entry_ns]),
+            len(self.entry_ns),
+            self.entry_off,
+        )
+        logger.info("q38 W0 INPUTS (%s): %s", when, self.watch.inputs_line())
 
 
 def _host(t: torch.Tensor, rows: int) -> np.ndarray:
