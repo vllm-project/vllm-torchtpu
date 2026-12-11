@@ -353,6 +353,10 @@ class DecodeOpt(NamedTuple):
     # of more than `block_q` rows (a prefill chunk) takes several tiles,
     # scored with the decode tiles' queries rather than the large tiles'.
     one_class: bool = False
+    # With `defer`: the output in VMEM memory space, written in place, rather
+    # than a resident pipelined block (two buffers and a copy-out at the
+    # end), so `defer` holds at every decode output size.
+    vmem_out: bool = False
 
 
 _DECODE_OPT_LOGGED = False
@@ -537,6 +541,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(even_counts=True)
         elif item == "oneclass":
             opt = opt._replace(one_class=True)
+        elif item == "vout":
+            opt = opt._replace(vmem_out=True)
         elif item == "defer":
             opt = opt._replace(defer=True)
         elif item == "lanes":
@@ -571,7 +577,7 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d (by query rows %s) even=%s "
-            "oneclass=%s.",
+            "oneclass=%s vout=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -589,6 +595,7 @@ def decode_opt() -> DecodeOpt:
             dict(opt.pages_at),
             opt.even_counts,
             opt.one_class,
+            opt.vmem_out,
         )
     return opt
 
@@ -2314,7 +2321,10 @@ def _class_scores(
                 or dopt.quad
                 or dopt.tail
                 or dopt.token_scores
-                or out_shape.shape[0] * out_shape.shape[1] * 4 > decode_tight().defer_bytes
+                or (
+                    not dopt.vmem_out
+                    and out_shape.shape[0] * out_shape.shape[1] * 4 > decode_tight().defer_bytes
+                )
             ):
                 dopt = dopt._replace(defer=False)
         # K20 levers on the unpaired prefill tiles (default DecodeOpt there).
@@ -2335,19 +2345,23 @@ def _class_scores(
             )
         defer_scratch = []
         if dopt.defer:
-            out_specs = pl.BlockSpec(out_shape.shape, lambda w, *_: (0, 0))
             defer_scratch = [
                 pltpu.VMEM((2 * block_q, chunk // 2 * page_size), jnp.float32),
                 pltpu.SMEM((3,), jnp.int32),
             ]
-            # Two output buffers, the page ring, the pending scores, margin.
             ring = dopt.slots * pages_per_step * rows_per_page * head_dim * 4
+            if dopt.vmem_out:
+                out_specs = pl.BlockSpec(memory_space=pltpu.VMEM)
+                resident = 0
+            else:
+                out_specs = pl.BlockSpec(out_shape.shape, lambda w, *_: (0, 0))
+                # Two output buffers.
+                resident = 2 * out_shape.shape[0] * out_shape.shape[1] * 4
+            # The page ring, the pending scores, margin.
             params = pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),
                 disable_bounds_checks=True,
-                vmem_limit_bytes=2 * out_shape.shape[0] * out_shape.shape[1] * 4
-                + ring
-                + (16 << 20),
+                vmem_limit_bytes=resident + ring + (16 << 20),
             )
         v3_options = dict(
             transposed=token_major,
