@@ -144,6 +144,12 @@ def mkb_ep_block(t, cfg):
     from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
     g = S.geom(cfg)
     ops = S.operands(t, cfg, g)
+    # Kernel A's AR in the served form where that is the two-level one (c32 T32 / T48: hier full); MKB_C32B_AR=flat
+    # keeps the flat protocol everywhere.
+    form = S.served_ar_form(t, g.h, g.ep)
+    tab = None
+    if os.environ.get("MKB_C32B_AR", "served") == "served" and form.startswith("hier_") and not cfg.interpret:
+        tab = S._ar_args(g.ep, g.h)[5]
 
     def fn(o):
         w = {nm: o[f"{nm}_00"] for nm in S.W_NAMES}
@@ -151,8 +157,10 @@ def mkb_ep_block(t, cfg):
                                   w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None],
                                   w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x",
                                   num_experts=g.e, local=g.local, groups=g.groups, refine=1, skip_padded=True,
-                                  slots=SLOTS.get(t, 3), interpret=cfg.interpret)
+                                  slots=SLOTS.get(t, 3), hier_tab=tab, hier_mode=form[5:] if tab is not None else "full",
+                                  interpret=cfg.interpret)
         return {"moe_out": mo, "residual": res}
 
     return C.Case("mkb_ep_block", t, cfg, ops, fn, ("moe_out", "residual"), {"moe_out": "xa", "residual": "residual"},
-                  compare=("moe_out", "residual"), family="c32b_ep", meta=dict(layers=1))
+                  compare=("moe_out", "residual"), family="c32b_ep",
+                  meta=dict(layers=1, ar="flat" if tab is None else form))
