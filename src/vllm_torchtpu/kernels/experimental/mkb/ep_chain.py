@@ -184,7 +184,6 @@ def served_c16(t, cfg):
                       compare=tuple(donated), family="ep_chain", meta=dict(base.meta, layers=nl))
 
 
-@functools.lru_cache(maxsize=None)
 def _per_layer(ops, cfg, l):
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     h = cfg.h
