@@ -25,7 +25,9 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.mla.project_uv import (
     _choose_token_block,
     can_use_fused_project_uv,
+    can_use_fused_project_uv_vmem,
     fused_project_uv,
+    fused_project_uv_vmem,
 )
 
 
@@ -191,3 +193,79 @@ def test_fused_project_uv_lowers_on_tpu7x(tokens, monkeypatch):
     ).lower(p_sh, w_sh, s_sh)
     compiled = lowered.compile()
     assert compiled.memory_analysis().temp_size_in_bytes == 0
+
+
+def test_can_use_fused_project_uv_vmem_predicates():
+    assert can_use_fused_project_uv_vmem(96, 64, 512, 256)
+    assert can_use_fused_project_uv_vmem(128, 64, 512, 256)
+    assert can_use_fused_project_uv_vmem(48, 32, 512, 256)
+    assert not can_use_fused_project_uv_vmem(256, 64, 512, 256)
+    assert not can_use_fused_project_uv_vmem(96, 8, 512, 256)
+    assert not can_use_fused_project_uv_vmem(4, 64, 512, 256)
+
+
+@pytest.mark.parametrize("tokens", [16, 48, 96, 128])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_fused_project_uv_vmem_matches_gridded_kernel(tokens, scaled):
+    """Three head blocks, so both W_UV buffers are reused; every row equals the
+    gridded kernel's tiled reference bit for bit."""
+    rng = np.random.default_rng(300 + tokens)
+    heads, latent_dim, v_head_dim = 48, 512, 256
+    partial = jnp.array(
+        rng.standard_normal((tokens, heads, latent_dim)) * 0.5, dtype=jnp.bfloat16
+    )
+    if scaled:
+        w_bits = rng.integers(
+            0, 120, size=(heads, latent_dim, v_head_dim), dtype=np.uint8
+        )
+        w_uv = jnp.array(w_bits).view(jnp.float8_e4m3fn)
+        w_scale = jnp.array(
+            np.abs(rng.standard_normal((heads, 1, v_head_dim))) * 0.03 + 1e-3,
+            dtype=jnp.bfloat16,
+        )
+    else:
+        w_uv = jnp.array(
+            rng.standard_normal((heads, latent_dim, v_head_dim)) * 0.1,
+            dtype=jnp.bfloat16,
+        )
+        w_scale = None
+
+    ref_tiled = _reference_project_uv_tiled(partial, w_uv, w_scale, jnp.bfloat16)
+    actual = fused_project_uv_vmem(
+        partial,
+        w_uv,
+        w_scale,
+        out_dtype=jnp.bfloat16,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    assert actual.shape == (tokens, heads, v_head_dim)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(ref_tiled))
+    _assert_close_to_f64_bf16(actual, _reference_project_uv_f64(partial, w_uv, w_scale))
+    # Positive control: W_UV blocks swapped between heads is caught.
+    swapped = fused_project_uv_vmem(
+        partial,
+        jnp.roll(w_uv, 16, axis=0),
+        w_scale,
+        out_dtype=jnp.bfloat16,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    assert not np.array_equal(np.asarray(swapped), np.asarray(ref_tiled))
+
+
+@pytest.mark.parametrize("tokens", [48, 96, 128])
+def test_fused_project_uv_vmem_lowers_on_tpu7x(tokens, monkeypatch):
+    from jax._src import tpu_custom_call
+
+    monkeypatch.setattr(tpu_custom_call, "ir_version_override", lambda: 16)
+    topo = topologies.get_topology_desc(
+        platform="tpu",
+        topology_name="tpu7x:2x2x1",
+        chip_config_name="megachip",
+        num_slices=1,
+    )
+    p_sh = jax.ShapeDtypeStruct((tokens, 64, 512), jnp.bfloat16)
+    w_sh = jax.ShapeDtypeStruct((64, 512, 256), jnp.bfloat16)
+    jax.jit(
+        lambda p, w: fused_project_uv_vmem(p, w, None, out_dtype=jnp.bfloat16),
+        device=topo.devices[0],
+    ).lower(p_sh, w_sh).compile()

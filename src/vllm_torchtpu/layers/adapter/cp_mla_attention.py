@@ -47,7 +47,9 @@ from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
 from vllm_torchtpu.kernels.mla.project_uv import (
     can_use_fused_project_uv,
+    can_use_fused_project_uv_vmem,
     fused_project_uv,
+    fused_project_uv_vmem,
 )
 from vllm_torchtpu.layers.core.quantization import quantize_tensor
 from vllm_torchtpu.logger import init_logger
@@ -95,17 +97,18 @@ def all_gather_q_nope_pe_heads(
     )
 
 
-_PROJECT_UV_OPS: dict[tuple[torch.dtype, bool], Any] = {}
+_PROJECT_UV_OPS: dict[tuple[torch.dtype, bool, bool], Any] = {}
 
 
-def _register_project_uv_op(out_name: str, scaled: bool) -> None:
+def _register_project_uv_op(out_name: str, scaled: bool, vmem: bool) -> None:
     j_dtype = jnp.dtype(out_name)
     t_dtype = getattr(torch, out_name)
+    kernel = fused_project_uv_vmem if vmem else fused_project_uv
 
     if scaled:
 
         def fn(partial: jax.Array, w_uv: jax.Array, w_uv_scale: jax.Array) -> jax.Array:
-            return fused_project_uv(partial, w_uv, w_uv_scale, out_dtype=j_dtype)
+            return kernel(partial, w_uv, w_uv_scale, out_dtype=j_dtype)
 
         def fake(
             partial: torch.Tensor, w_uv: torch.Tensor, w_uv_scale: torch.Tensor
@@ -119,7 +122,7 @@ def _register_project_uv_op(out_name: str, scaled: bool) -> None:
     else:
 
         def fn(partial: jax.Array, w_uv: jax.Array) -> jax.Array:
-            return fused_project_uv(partial, w_uv, None, out_dtype=j_dtype)
+            return kernel(partial, w_uv, None, out_dtype=j_dtype)
 
         def fake(partial: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
             t, h, _ = partial.shape
@@ -127,15 +130,20 @@ def _register_project_uv_op(out_name: str, scaled: bool) -> None:
                 (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
             )
 
-    op_name = f"pallas::mla_project_uv_{out_name}" + ("_scaled" if scaled else "")
+    op_name = (
+        f"pallas::mla_project_uv_{out_name}"
+        + ("_scaled" if scaled else "")
+        + ("_vmem" if vmem else "")
+    )
     op = pallas.jax_op(op_name, fn)
     op.register_fake(fake)
-    _PROJECT_UV_OPS[(t_dtype, scaled)] = op
+    _PROJECT_UV_OPS[(t_dtype, scaled, vmem)] = op
 
 
 for _uv_out_name in ("bfloat16", "float32"):
     for _uv_scaled in (False, True):
-        _register_project_uv_op(_uv_out_name, _uv_scaled)
+        for _uv_vmem in (False, True):
+            _register_project_uv_op(_uv_out_name, _uv_scaled, _uv_vmem)
 
 
 def project_uv_heads(
@@ -165,7 +173,11 @@ def project_uv_heads(
             w_uv.shape[2],
         )
     ):
-        op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None)]
+        # Decode buckets keep the partial and the projection in VMEM.
+        vmem = can_use_fused_project_uv_vmem(
+            partial.shape[0], partial.shape[1], partial.shape[2], w_uv.shape[2]
+        )
+        op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None, vmem)]
         p_c = partial if partial.is_contiguous() else partial.contiguous()
         w_c = w_uv if w_uv.is_contiguous() else w_uv.contiguous()
         if w_uv_scale is None:
