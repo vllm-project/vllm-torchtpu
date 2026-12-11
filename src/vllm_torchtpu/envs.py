@@ -421,6 +421,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MODE: str = "full"
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
+    TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -3001,6 +3002,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # multiple of 8) the MKB call site takes; larger steps stay served.
     "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32")
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): layers per MKB call, groups
+    # aligned to layer id % NL (one compiled variant per segment).
+    "TPU_MINIMAX_M3_MK_BACKBONE_NL": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_NL", "4")
     ),
     # MiniMax M3, with TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: the hoisted norm
     # weights and q/k tables are stacked into one tensor per shape, read by row

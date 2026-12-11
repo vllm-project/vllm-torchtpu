@@ -197,3 +197,41 @@ def test_annotated_signature():
     assert all(p.annotation is jax.Array for p in sig.parameters.values())
     assert fn(1, 2, 3) == (1, 2, 3)
     assert cases.PAGE == 128
+
+
+def _body_args(c, t):
+    meta = _meta(t)
+    ins = [_sds(*meta[nm]) for nm in mb.META_IN]
+    p = dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), _mesh(), len(ins),
+                                                    len(mb.PLAN_OUT)), *ins)))
+    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16), sl=ins[0], bt=ins[1],
+                 cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
+    fixed.update(p)
+    return ([fixed[nm] for nm in mb.LAYER_FIXED]
+            + [_sds(*PER_SHAPES[nm]) for _ in range(mb._nl(c)) for nm in c.per_names]
+            + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
+
+
+@pytest.mark.parametrize("kind,row0s,qkvn", [("ka", (0, 2, 4, 6), True), ("ka", (2,), False),
+                                             ("ep", (0, 2, 4, 6), True), ("ep", (4, 6), True)])
+def test_group_bodies_trace(kind, row0s, qkvn):
+    import dataclasses
+
+    t = 16
+    c = dataclasses.replace(_cfg(kind), row0s=row0s, qkvn=qkvn)
+    args = _body_args(c, t)
+    assert len(args) == len(mb.layer_arg_names(c))
+    a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
+    assert a.shape == ((t * N, 1536) if qkvn else (t * N, H)) and r.shape == (t * N, H)
+
+
+def test_groups_c16_layout():
+    S_ = mb.LayerSite
+    sites = [S_(i, None, "ka" if i < 26 else "ep", 2 * (i % 4), i - 3, None, ()) for i in range(3, 60)]
+    g = mb._groups(sites, set(), 4)
+    spans = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in g]
+    assert spans == ([(3, 3, True)] + [(i, i + 3, True) for i in range(4, 24, 4)] + [(24, 24, True), (25, 25, False),
+                     (26, 27, True)] + [(i, i + 3, True) for i in range(28, 60, 4)])
+    # an aux hidden state read after layer 30 ends a group there
+    g2 = mb._groups(sites, {31}, 4)
+    assert (28, 30, True) in [(x[0][0].idx, x[0][-1].idx, x[1]) for x in g2]

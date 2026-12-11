@@ -45,6 +45,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import jax
 import torch
 
 from vllm_torchtpu.logger import init_logger
@@ -93,6 +94,12 @@ _PUT_OP = None
 _PUT_COMPILED = None
 
 
+def _put_jax(stack_: jax.Array, piece: jax.Array, idx: jax.Array) -> jax.Array:
+    # torch_tpu reads the operand types from these annotations (evaluated in this module's globals: jax must be a
+    # module-level import here, the module postpones annotations)
+    return jax.lax.dynamic_update_index_in_dim(stack_, piece, idx[0], 0)
+
+
 def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
     """``stack_[r] = piece`` in place on TPU: a donated dynamic_update_slice,
     written back with ``copy_`` inside one compiled program (aliased in place
@@ -100,12 +107,7 @@ def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
     program per (stack, piece) geometry."""
     global _PUT_OP, _PUT_COMPILED
     if _PUT_OP is None:
-        import jax
         from torch_tpu._internal import pallas
-
-        # torch_tpu reads the operand types from these annotations.
-        def _put_jax(stack_: jax.Array, piece: jax.Array, idx: jax.Array) -> jax.Array:
-            return jax.lax.dynamic_update_index_in_dim(stack_, piece, idx[0], 0)
 
         _PUT_OP = pallas.jax_op("pallas::mkb_restack_put", _put_jax, donate_argnums=(0,))
         _PUT_OP.register_fake(lambda s, p, i: torch.empty_like(s))
