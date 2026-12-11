@@ -1,0 +1,793 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_MINIMAX_M3_MK_BACKBONE: the decode megakernel (MKB) call site in the served model.
+
+On a decode step of T <= MAX_TOKENS rows (T % 8 == 0), the MoE decoder layers from the first Kernel A layer to the
+last layer run as one MKB call each (kernels/experimental/mkb/layer.layers_call, nl = 1), in place of the served
+attention + Kernel A / EP MoE chain:
+  - the WS2 step prologue (mkb/prologue.py) runs ONCE per step in its own op and feeds every layer;
+  - Kernel A layers (TP-dense copy, mega_moe armed) take layers_call(moe=None); EP layers layers_call(moe=EpMoe);
+  - every layer's call also runs the next layer's input norm + qkv projection (qkvn); the last layer runs it on a
+    stand-in (its own next-layer operands) and the model's final norm reads the residual stream;
+  - the KV / index / scale caches are written in place (write-through, plain inputs, never outputs).
+TPU_MINIMAX_M3_MK_BACKBONE_MODE: "full" (attention + MoE, above) or "attn" (Tier A: the call ends after o_proj and
+the served MoE path consumes the o_proj partial).
+
+Compile-range invariant: every trace of the compiled model (the T <= MAX_TOKENS MKB buckets and the served larger
+buckets) must take the same graph inputs in the same order. With the flag on, an ANCHOR op at the start of every
+forward consumes every module tensor of the MKB layers (and the layout stacks, caches and step buffers they read)
+in one canonical order, so each is first used there in every trace, whatever path reads it later.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import time
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import torch
+from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
+MAX_TOKENS = int(envs.TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS)
+MODES = ("full", "attn", "layout")
+PLAN_ATTR = "_mkb_plan"
+SMEM_NAMES = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
+              "col", "sp")
+# Prologue op outputs, in order: the SMEM plan, then the step-shared arrays, then the static-geometry dummies.
+PLAN_OUT = SMEM_NAMES + ("cos_sin", "table", "words", "pos", "mask", "pages", "slots", "q_pad", "max_tiles")
+META_IN = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "positions", "dcp_rank",
+           "cos_sin_cache", "is_padding", "kv0", "idx0")
+# mkb operand name -> mkb_layout stack name (XLA_STACKS groups, and the EP stacks / MKB-only copies)
+_XLA_STACK = dict(o_w="oproj_w", o_s="oproj_s", w1="sh_gu_w", s1="sh_gu_s", w2="sh_dn_w", s2="sh_dn_s")
+_EP_STACK = dict(ep_gate="ep_gate", ep_bias="ep_bias", ep_w13="ep_w13", ep_s13="ep_w13s", ep_w2="ep_w2",
+                 ep_s2="ep_w2s", ep_rx_moves="ep_rx_moves")
+# mkb operand names read from the TPU_MINIMAX_M3_NORM_STACK stacks (norm_hoist._STACKS; f32, Gemma +1 folded), with
+# the row multiplier per MKB row (the 6144 norms: two rows per decoder layer, input then post-attention)
+_NORM_STACK_MUL = dict(qk_tab=1, norm_w=2, nw2=2)
+
+
+def _norm_rows(site_layer: Any, nxt: Any, l0: int, mode: str):
+    """(((mkb name, (mul, add)), ...), {mkb name: norm_hoist stack key}) of one site's rows into the norm stacks,
+    or ((), {}) when TPU_MINIMAX_M3_NORM_STACK is off / a buffer is not stacked."""
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    if not getattr(envs, "TPU_MINIMAX_M3_NORM_STACK", False):
+        return (), {}
+    src = dict(qk_tab=(site_layer.self_attn, norm_hoist.QK_TABLE),
+               norm_w=(site_layer.post_attention_layernorm, norm_hoist._WEIGHT),
+               nw2=(nxt.input_layernorm, norm_hoist._WEIGHT))
+    names = ("qk_tab",) if mode == "attn" else ("qk_tab", "norm_w", "nw2")
+    offs, keys = [], {}
+    for nm in names:
+        mod, buf = src[nm]
+        kr = mod.__dict__.get(norm_hoist._ROW, {}).get(buf)
+        if kr is None:
+            return (), {}
+        mul = _NORM_STACK_MUL[nm]
+        keys[nm] = kr[0]
+        offs.append((nm, (mul, int(kr[1]) - mul * l0)))
+    return tuple(offs), keys
+
+
+def mode() -> str:
+    m = envs.TPU_MINIMAX_M3_MK_BACKBONE_MODE
+    if m not in MODES:
+        raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE={m!r}, one of {MODES}")
+    return m
+
+
+# ------------------------------------------------------------------------------------------------- jax_op helpers
+def _annotated(names: tuple[str, ...], body, nout: int):
+    """A function of `names` (each annotated jax.Array: torch_tpu reads operand types from the annotations)
+    calling body(*args)."""
+    ret = "jax.Array" if nout == 1 else f"tuple[{', '.join(['jax.Array'] * nout)}]"
+    src = f"def fn({', '.join(f'{n}: jax.Array' for n in names)}) -> {ret}:\n    return body({', '.join(names)})\n"
+    ns: dict = {"jax": jax, "body": body}
+    # dont_inherit: real annotation objects, not this module's postponed (string) annotations
+    exec(compile(src, "<mkb_backbone>", "exec", dont_inherit=True), ns)  # noqa: S102 (a generated signature only)
+    return ns["fn"]
+
+
+def _jax_op(name: str, mesh, body, names, in_specs, out_specs, fake):
+    from torch_tpu._internal import pallas
+
+    sharded = jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs, check_vma=False)
+    nout = len(out_specs) if isinstance(out_specs, tuple) else 1
+    fn = _annotated(tuple(names), sharded, nout)
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(name, fn, mesh=mesh, input_partition_specs=tuple(in_specs), output_partition_specs=out_specs)
+    op.register_fake(fake)
+    return op
+
+
+def _spec(axis, t: torch.Tensor):
+    return P() if t.dim() == 0 else P(axis)
+
+
+# ------------------------------------------------------------------------------------------------------ the plan
+@dataclasses.dataclass
+class LayerSite:
+    """One MKB layer: its decoder layer, segment kind, static scale row0 and the rows into the stacks."""
+
+    idx: int  # decoder id
+    layer: Any
+    kind: str  # "ka" or "ep"
+    row0: int
+    l0: int  # the segment's own row (KA: TP-dense row; EP: EP-copy row)
+    nxt: Any  # the layer whose input norm + qkv this call runs (the last layer: itself, a stand-in)
+    offsets: tuple  # ((mkb name, static stack offset), ...) for the XLA stack groups
+
+
+@dataclasses.dataclass
+class Plan:
+    first: int
+    sites: list
+    mesh: Any
+    axis: str
+    n: int
+    mode: str
+    stack: tuple  # mkb STACKABLE names read from the XLA stacks
+    prologue_op: Any = None
+    ops: dict = dataclasses.field(default_factory=dict)
+    aux: tuple = ()
+    by_layer: dict = dataclasses.field(default_factory=dict)  # attn mode: attention layer_id -> site
+    norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
+
+
+def plan_of(model: Any) -> Plan | None:
+    return model.__dict__.get(PLAN_ATTR)
+
+
+def applies(model: Any, num_tokens: int) -> bool:
+    """Whether this step runs the MKB backbone (a shape guard in the trace): a decode step of whole 8-row tiles
+    of at most MAX_TOKENS rows, with the caches bound."""
+    from vllm.forward_context import get_forward_context
+
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
+
+    plan = plan_of(model)
+    if plan is None or plan.mode == "layout" or not 0 < num_tokens <= MAX_TOKENS or num_tokens % 8:
+        return False
+    attn = plan.sites[0].layer.self_attn
+    md = get_forward_context().attn_metadata
+    if not isinstance(md, dict) or attn.kv_cache.kv_cache.numel() == 0:
+        return False
+    num_seqs = md[attn.kv_cache.prefix].seq_lens.shape[0]
+    return not msa_indexer.is_prefill_step(num_tokens, num_seqs, attn.decode_rows)
+
+
+# ------------------------------------------------------------------------------------------------------- arming
+def arm(model: Any) -> int:
+    """After mkb_layout.arm and mega_moe.arm (Kernel A statics, qkvn links, the bf16 router copies). Builds the
+    plan and every op (Dynamo cannot build a jax_op inside a traced forward). Returns the MKB layer count."""
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_tp_dense
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3Model
+
+    if mode() == "layout":
+        return 0
+    t0 = time.perf_counter()
+    inner = next((m for m in model.modules() if isinstance(m, MiniMaxM3Model)), None)
+    if inner is None:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMaxM3Model")
+    tp = get_tp_group()
+    armed = pallas_all_reduce.armed_for(tp.ranks)
+    if armed is None or not armed.rank_ordered:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs the Pallas TP all-reduce armed on a rank-ordered mesh")
+    layers = list(inner.layers)
+    if mode() == "attn":
+        return _arm_attn(inner, layers, armed, tp.world_size, t0)
+    ka = [i for i, ly in enumerate(layers) if mega_moe.OP_ATTR in ly.__dict__]
+    if not ka:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no Kernel A layer (TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS)")
+    if "qkvn" not in mega_moe.options():
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn")
+    first = ka[0]
+    stats = mkb_layout.stats()
+    moe_offset = int(stats.get("ep_moe_offset") or 0)
+    stack = tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
+    for n in stack:
+        if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: stack {_XLA_STACK[n]} is not f32")
+    sites, norm_keys = [], {}
+    for i in range(first, len(layers)):
+        ly = layers[i]
+        attn = ly.self_attn
+        if not getattr(ly, "is_moe_layer", False):
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: layer {i} after the first Kernel A layer is dense")
+        if getattr(attn, norm_hoist.QK_TABLE, None) is None:
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST (the q/k table)")
+        if attn.scale_cache is None or attn.dcp_size != 2:
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: needs the int4 KV caches with DCP 2")
+        routed = ly.block_sparse_moe.experts.routed_experts
+        ep_row = mkb_layout.ep_row(routed)
+        if ep_row is None:
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: layer {i} experts are not restacked")
+        if mega_moe.OP_ATTR in ly.__dict__:
+            kind, l0 = "ka", int(mkb_layout.ka_row(routed))
+            if not moe_tp_dense.active(routed):
+                raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: Kernel A layer {i} has no TP-dense copy")
+        else:
+            kind, l0 = "ep", int(ep_row) - moe_offset
+        if sites and sites[-1].kind == "ep" and kind == "ka":
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a Kernel A layer after an EP layer")
+        offs = []
+        for n in stack:
+            mod = attn.o_proj if n in ("o_w", "o_s") else (
+                ly.block_sparse_moe.shared_experts.gate_up_proj if n in ("w1", "s1")
+                else ly.block_sparse_moe.shared_experts.down_proj)
+            offs.append((n, int(mkb_layout.row(mod, _XLA_STACK[n])) - l0))
+        nxt = layers[i + 1] if i + 1 < len(layers) else ly
+        noffs, nkeys = _norm_rows(ly, nxt, l0, "full")
+        if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a norm group spans two norm_hoist stacks")
+        sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs))
+    plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
+                mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
+                norm_keys=norm_keys)
+    plan.prologue_op = _build_prologue_op(plan)
+    for s in sites:
+        key = _site_key(plan, s, moe_offset)
+        if key not in plan.ops:
+            plan.ops[key] = _build_layer_op(plan, s, key, moe_offset)
+    inner.__dict__[PLAN_ATTR] = plan
+    logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode %s: layers %d..%d (%d Kernel A, %d EP), %d layer ops, "
+                   "stacks %s, decode T <= %d (T %% 8 == 0); armed in %.1f s", plan.mode, first, len(layers) - 1,
+                   sum(s.kind == "ka" for s in sites), sum(s.kind == "ep" for s in sites), len(plan.ops),
+                   list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
+    return len(sites)
+
+
+def _attn_refusal(attn: Any) -> str | None:
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    if getattr(attn, norm_hoist.QK_TABLE, None) is None:
+        return "no q/k norm table (TPU_MINIMAX_M3_NORM_WEIGHT_HOIST)"
+    if attn.scale_cache is None or attn.dcp_size != 2:
+        return "not the int4 KV caches with DCP 2"
+    if getattr(attn, "index_shards", 1) > 1:
+        return "sharded index cache"
+    return None
+
+
+def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
+    """TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn (Tier A): every qualifying attention layer runs its attention chain
+    (q/k norm + rope -> fp4 write -> indexer -> fused DCP attention -> o_proj) as one MKB call; everything else
+    (input norms, qkv projections, Kernel A / the served MoE, the residual stream) stays served."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    reasons = {}
+    sites, norm_keys = [], {}
+    stack = tuple(nm for nm in ("o_w", "o_s") if mkb_layout.has(_XLA_STACK[nm]))
+    if "o_s" in stack and mkb_layout.stack("oproj_s").dtype != torch.float32:
+        stack = ()
+    for i, ly in enumerate(layers):
+        why = _attn_refusal(ly.self_attn)
+        if why is not None:
+            reasons[why] = reasons.get(why, 0) + 1
+            continue
+        attn = ly.self_attn
+        offs = tuple((nm, int(mkb_layout.row(attn.o_proj, _XLA_STACK[nm])) - i) for nm in stack)
+        noffs, nkeys = _norm_rows(ly, ly, i, "attn")
+        if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
+            raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: q/k tables span two norm_hoist stacks")
+        sites.append(LayerSite(i, ly, "attn", int(attn.scale_row0), i, ly, offs + noffs))
+    if not sites or reasons:
+        # one path per step: a partly armed backbone would mix the served and MKB attention in one trace
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: layers not armable: {reasons}")
+    plan = Plan(first=sites[0].idx, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=n, mode="attn",
+                stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()), norm_keys=norm_keys)
+    plan.prologue_op = _build_prologue_op(plan)
+    for s in sites:
+        key = _site_key(plan, s, 0)
+        if key not in plan.ops:
+            plan.ops[key] = _build_layer_op(plan, s, key, 0)
+    plan.by_layer = {s.layer.self_attn.layer_id: s for s in sites}
+    inner.__dict__[PLAN_ATTR] = plan
+    logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode attn: attention of layers %d..%d as MKB calls (%d layer "
+                   "ops, stacks %s), decode T <= %d (T %% 8 == 0); armed in %.1f s", sites[0].idx, sites[-1].idx,
+                   len(plan.ops), list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
+    return len(sites)
+
+
+def _site_key(plan: Plan, s: LayerSite, moe_offset: int) -> tuple:
+    from vllm_torchtpu.models.minimax_m3 import mega_moe
+
+    if s.kind == "attn":
+        return ("attn", s.row0, s.offsets)
+    nxt_norm = s.nxt.input_layernorm
+    statics = s.layer.__dict__.get("_mega_moe_statics")
+    return (s.kind, plan.mode, s.row0, s.offsets, s.layer is s.nxt, float(nxt_norm.variance_epsilon),
+            statics if s.kind == "ka" else None, moe_offset if s.kind == "ep" else 0,
+            tuple(mega_moe.options()))
+
+
+# --------------------------------------------------------------------------------------------- the anchor op
+def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
+    """Every tensor an MKB layer or its served counterpart reads from module state, once, in one canonical order:
+    per MKB layer its parameters, buffers and caches; then the layout stacks; then the step buffers."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    seen, out = set(), []
+
+    def add(t):
+        if isinstance(t, torch.Tensor) and id(t) not in seen:
+            seen.add(id(t))
+            out.append(t)
+
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    # buffers moved into a norm_hoist stack are no longer read (the stack is, below)
+    stacked = {id(m._buffers[n]) for s in plan.sites for m in s.layer.modules()
+               for n in m.__dict__.get(norm_hoist._ROW, {}) if m._buffers.get(n) is not None}
+    for s in plan.sites:
+        ly, attn = s.layer, s.layer.self_attn
+        for _, t in ly.named_parameters():
+            add(t)
+        for _, t in ly.named_buffers():
+            if id(t) not in stacked:
+                add(t)
+        add(attn.kv_cache.kv_cache)
+        add(attn.index_cache.kv_cache)
+        add(attn.scale_cache.kv_cache)
+    for g in sorted(mkb_layout._STACKS):
+        add(mkb_layout._STACKS[g])
+    for k in sorted(set(plan.norm_keys.values())):
+        add(norm_hoist._STACKS[k])
+    # step buffers the served Kernel A / MoE path reads and the MKB path may not (or reads elsewhere)
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    add(pallas_all_reduce.armed_rank(get_tp_group().ranks))
+    state = token_padding._padding_state
+    if isinstance(state, token_padding.TokenPaddingState):
+        add(state.local_padding_mask)
+    return out
+
+
+def prebuild_anchor(inner: Any) -> None:
+    """Build the anchor jax_op for the current operand list (after the KV caches are bound: the caches are
+    operands). Called from the runner after KV init."""
+    plan = plan_of(inner)
+    if plan is None:
+        return
+    ts = _anchor_operands(inner, plan)
+    key = ("anchor", tuple(t.dim() == 0 for t in ts))
+    if key in plan.ops:
+        return
+    names = tuple(f"a{i}" for i in range(len(ts)))
+    specs = tuple(_spec(plan.axis, t) for t in ts)
+
+    def body(*args):
+        del args
+        return jnp.zeros((1,), I32)
+
+    plan.ops[key] = _jax_op(f"pallas::minimax_m3_mkb_anchor_{len(plan.ops)}", plan.mesh, body, names, specs, P(),
+                            lambda *a: torch.zeros((1,), dtype=torch.int32, device=a[0].device))
+
+
+def anchor(inner: Any, positions: torch.Tensor) -> torch.Tensor:
+    """positions, after every anchored tensor's first use (values unchanged). Before the KV caches are bound (the
+    profile run) there is no anchor op yet: positions unchanged."""
+    plan = plan_of(inner)
+    ts = _anchor_operands(inner, plan)
+    op = plan.ops.get(("anchor", tuple(t.dim() == 0 for t in ts)))
+    if op is None:
+        return positions
+    return positions + op(*ts).to(positions.dtype)[0] * 0
+
+
+# ------------------------------------------------------------------------------------------- the prologue op
+def _prologue_fn(dcp: int, topk: int, decode_rows: int):
+    from vllm_torchtpu.kernels.experimental.mkb import prologue
+    from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import write_plan
+
+    def fn(seq_lens, block_tables, query_start_loc, request_distribution, positions, dcp_rank, cos_sin_cache,
+           is_padding, kv0, idx0):
+        t = positions.shape[0]
+        meta = prologue.StepMeta(seq_lens=seq_lens, block_tables=block_tables, query_start_loc=query_start_loc,
+                                 request_distribution=request_distribution, positions=positions.astype(I32),
+                                 dcp_rank=dcp_rank, cos_sin_cache=cos_sin_cache, is_padding=is_padding)
+        plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv0, index_cache=idx0, dcp=dcp,
+                                                                      topk=topk, decode_rows=decode_rows))
+        if plan.attn_table.shape != plan.table.shape:
+            raise NotImplementedError("mkb: one table for the indexer and the fused call")
+        wpl = write_plan(plan, kv0.shape[0], seq_lens.shape[0])
+        smem = (*wpl["tables"], plan.work, plan.tile_info, plan.seq_pages, plan.nwork, plan.col, plan.sp)
+        return (*smem, plan.cos_sin, plan.table, plan.words, plan.attn_pos,
+                plan.ka_valid.astype(F32).reshape(t, 1), wpl["pages"], wpl["slots"],
+                jnp.zeros((plan.q_pad,), I32), jnp.zeros((plan.max_tiles,), I32))
+
+    return fn
+
+
+def _build_prologue_op(plan: Plan):
+    a0 = plan.sites[0].layer.self_attn
+    _, topk, _, _ = a0.msa_config
+    fn = _prologue_fn(int(a0.dcp_size), int(topk), int(a0.decode_rows))
+    specs = tuple(P(plan.axis) for _ in META_IN)
+    out = tuple(P(plan.axis) for _ in PLAN_OUT)
+
+    def fake(*args):
+        shapes = [jax.ShapeDtypeStruct(tuple(a.shape), _jdt(a.dtype)) for a in args]
+        res = jax.eval_shape(fn, *shapes)
+        return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
+
+    return _jax_op("pallas::minimax_m3_mkb_prologue", plan.mesh, fn, META_IN, specs, out, fake)
+
+
+def _jdt(dt: torch.dtype):
+    return jnp.dtype(str(dt).replace("torch.", ""))
+
+
+def _tdt(dt) -> torch.dtype:
+    return getattr(torch, jnp.dtype(dt).name)
+
+
+# ---------------------------------------------------------------------------------------------- the layer op
+def _layer_names(plan: Plan, s: LayerSite):
+    from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+
+    moe = ly.ATTN if plan.mode == "attn" else (None if s.kind == "ka" else "ep")
+    stack = tuple(n for n, _ in s.offsets) if plan.mode == "full" else tuple(
+        n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab"))
+    if moe == "ep":
+        per = tuple(x for x in ly.EP_PER_LAYER if x not in stack)
+        stk = ly.EP_STACKED + stack
+    else:
+        per, stk = ly.operand_groups(moe, stack)
+    return moe, stack, per, stk
+
+
+@dataclasses.dataclass(frozen=True)
+class SiteCfg:
+    """The statics of one layer op (everything else comes from the operands' shapes)."""
+
+    kind: str  # "ka" / "ep"
+    moe_kind: Any  # None (Kernel A), "ep", layer.ATTN
+    row0: int
+    axis: str
+    n: int
+    hq: int
+    d: int
+    dcp: int
+    sm_scale: float
+    topk: int
+    from_scores: tuple  # sorted items of the fused call's from_scores dict
+    stack: tuple
+    per_names: tuple
+    stk_names: tuple
+    offsets: tuple
+    qkvn_eps: float
+    opts: frozenset
+    topk_e: int
+    routed_scale: float
+    eps: float
+    plus_one: bool
+    plus_one2: bool
+    moe_offset: int
+    interpret: bool = False
+
+
+def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
+    attn = s.layer.self_attn
+    sm_scale, topk, init_blocks, local_blocks = attn.msa_config
+    from_scores = dict(init_blocks=int(init_blocks), local_blocks=int(local_blocks),
+                       depth=int(envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS))
+    moe_kind, stack, per_names, stk_names = _layer_names(plan, s)
+    statics = s.layer.__dict__.get("_mega_moe_statics")
+    moe = getattr(s.layer, "block_sparse_moe", None)
+    routed = moe.experts.routed_experts if moe is not None else dataclasses.make_dataclass(
+        "_NoMoe", [("top_k", int, 0), ("routed_scaling_factor", float, 1.0)])()
+    return SiteCfg(
+        kind=s.kind, moe_kind=moe_kind, row0=s.row0, axis=plan.axis, n=plan.n, hq=int(attn.num_heads),
+        d=int(attn.head_dim), dcp=int(attn.dcp_size), sm_scale=float(sm_scale), topk=int(topk),
+        from_scores=tuple(sorted(from_scores.items())), stack=stack, per_names=per_names, stk_names=stk_names,
+        offsets=s.offsets, qkvn_eps=float(s.nxt.input_layernorm.variance_epsilon),
+        opts=frozenset(statics[-1]) if statics else frozenset(),
+        topk_e=int(routed.top_k if hasattr(routed, "top_k") else 4),
+        routed_scale=float(routed.routed_scaling_factor),
+        eps=float(s.layer.post_attention_layernorm.variance_epsilon),
+        plus_one=bool(statics[0]) if statics else False,
+        plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None,
+        moe_offset=int(moe_offset))
+
+
+LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
+                            "hadamard", "pages", "slots", "q_pad", "max_tiles")
+
+
+def layer_arg_names(c: SiteCfg) -> tuple:
+    return LAYER_FIXED + tuple(f"p_{x}" for x in c.per_names) + tuple(f"s_{x}" for x in c.stk_names)
+
+
+def layer_body(c: SiteCfg):
+    """The per-rank JAX body of one layer op: layer_arg_names(c) operands -> (next qkv, residual) (Tier A:
+    (o_proj partial, residual))."""
+    from vllm_torchtpu.kernels.experimental.mkb import (
+        attn_stage,
+        ep_layer,
+        indexer_loop,
+    )
+    from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+    from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
+    from vllm_torchtpu.models.minimax_m3.kernels import (
+        msa_dcp_fused,
+        msa_fp4,
+        msa_write,
+    )
+    from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as qnr
+
+    offsets = dict(c.offsets)
+
+    def body(*args):
+        it = iter(args)
+        smem = {nm: next(it) for nm in SMEM_NAMES}
+        l0 = next(it)
+        qkv, res, cos_sin, table, words, pos, mask = (next(it) for _ in range(7))
+        sl, bt, cu, dr, hadamard, pages, slots, q_pad, max_tiles = (next(it) for _ in range(9))
+        per = {nm: next(it) for nm in c.per_names}
+        stk = {nm: next(it) for nm in c.stk_names}
+        t, nq = qkv.shape
+        h = res.shape[1]
+        # in-op casts of the small per-layer operands (load-time precast is a later step)
+        if "qk_tab" in per:
+            per["qk_tab"] = per["qk_tab"].astype(F32)
+        # norm stacks (TPU_MINIMAX_M3_NORM_STACK): already f32 with the Gemma +1 folded; no in-op cast (a cast of a
+        # stack would copy it)
+        assert not ("norm_w" in stk and c.plus_one) and not ("nw2" in stk and c.plus_one2), "norm stack needs hoist"
+        for nm in ("o_s", "s1", "s2", "sq"):
+            if nm in per:
+                per[nm] = per[nm].reshape(1, -1).astype(F32)
+        if "norm_w" in per:
+            per["norm_w"] = per["norm_w"].reshape(1, h).astype(F32) + (1.0 if c.plus_one else 0.0)
+        if "nw2" in per:
+            per["nw2"] = per["nw2"].reshape(1, h).astype(F32) + (1.0 if c.plus_one2 else 0.0)
+        if "bias" in per:
+            per["bias"] = per["bias"].reshape(1, -1).astype(F32)
+        if "ep_bias" in stk:
+            stk["ep_bias"] = stk["ep_bias"].astype(F32).reshape(stk["ep_bias"].shape[0], 1, -1)
+        kv, idx, sc = per["kv"], per["idx"], per["sc"]
+        pps = bt.shape[0] // sl.shape[0]
+        max_runs = smem["run_page"].shape[0]
+        k0 = jnp.zeros((ly.write_rows(t), 1, c.d), BF16)
+        wp = msa_write.write_fp4_runs(kv, idx, sc, c.row0, k0, k0, k0[:, 0], pages, slots, max_runs=max_runs,
+                                      parts=True)
+        fp = msa_dcp_fused.fused_attend_and_merge(
+            dr, jnp.zeros((c.hq, t, c.d), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+            msa_fp4.with_row0(sc, c.row0), hadamard, axis=attn_stage.dcp_partner(c.axis), dcp=c.dcp,
+            sm_scale=c.sm_scale, topk=c.topk, from_scores=dict(c.from_scores), parts=True, interpret=c.interpret)
+        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
+        w1 = per["w1"] if "w1" in per else stk.get("w1")
+        moe, kp = None, None
+        if c.moe_kind == ly.ATTN:
+            moe = ly.ATTN
+        elif c.moe_kind == "ep":
+            e = int(stk["ep_gate"].shape[1])
+            moe = ep_layer.ep_stage(n=c.n, t=t, h=h, f=int(stk["ep_w2"].shape[-2]), e=e, is2=int(w1.shape[-1]),
+                                    num_experts=e, local=e // c.n, groups=int(stk["ep_w13"].shape[1]),
+                                    num_moves=stk["ep_rx_moves"].shape[-1] // 2, rank_axis=c.axis, nq=nq,
+                                    qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps,
+                                    gate_dtype=stk["ep_gate"].dtype, moe_offset=c.moe_offset,
+                                    interpret=c.interpret)
+        else:
+            kp = _ka_parts(n=c.n, t=t, h=h, gate_w=per["gate_w"], w1=w1, tw=stk["tw"], ts=stk["ts"], nq=nq,
+                           qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps, opts=c.opts,
+                           axis=c.axis, interpret=c.interpret)
+        geom = ly.LayerGeom(t=t, h=h, nq_heads=c.hq, d=c.d, rotary=cos_sin.shape[1], nq=nq, q_pad=q_pad.shape[0],
+                            max_tiles=max_tiles.shape[0], pages_per_seq=pps, max_runs=max_runs, e=mk_e(per, stk),
+                            is2=int(w1.shape[-1]) if w1 is not None else 0)
+        me = jax.lax.axis_index(c.axis).reshape(1).astype(I32) if c.interpret else None
+        call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
+                              interpret=c.interpret, me=me, moe=moe, stack=c.stack,
+                              stack_offset={nm: offsets[nm] for nm in c.stack})
+        partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(c.d, cos_sin.shape[1]))
+        shared = dict(qkv=qkv, res=res, cos_sin=cos_sin, partner=partner, factors=factors, table=table,
+                      words=words, pos=pos, mask=mask, s_table=_s_table(c.interpret))
+        q2, r2 = call(*[smem[nm] for nm in SMEM_NAMES], l0, *[shared[nm] for nm in ly.SHARED],
+                      *[per[nm] for nm in c.per_names], *[stk[nm] for nm in c.stk_names])
+        return q2, r2
+
+    return body
+
+
+def _build_layer_op(plan: Plan, s: LayerSite, key: tuple, moe_offset: int):
+    from vllm_torchtpu.kernels.experimental.mkb import layer as ly
+
+    c = _site_cfg(plan, s, moe_offset)
+    names = layer_arg_names(c)
+    specs = tuple(P() if nm == "l0" else P(c.axis) for nm in names)
+    attn_mode = c.moe_kind == ly.ATTN
+    iq, ir = LAYER_FIXED.index("qkv"), LAYER_FIXED.index("res")
+
+    def fake(*a):
+        return (torch.empty_like(a[ir]) if attn_mode else torch.empty_like(a[iq])), torch.empty_like(a[ir])
+
+    return _jax_op(f"pallas::minimax_m3_mkb_{s.kind}_{len(plan.ops)}", plan.mesh, layer_body(c), names, specs,
+                   (P(c.axis), P(c.axis)), fake)
+
+
+def mk_e(per, stk) -> int:
+    if "gate_w" in per:
+        return int(per["gate_w"].shape[0])
+    if "ep_gate" in stk:
+        return int(stk["ep_gate"].shape[1])
+    return 0
+
+
+def _ka_parts(*, n, t, h, gate_w, w1, tw, ts, nq, qkvn_eps, topk, routed_scale, eps, opts, axis, interpret=False):
+    """mega_moe._build(parts=True) with the served op's arguments (models/minimax_m3/mega_moe._jax_body ->
+    kernels/experimental/mega_moe/kernel.mega_moe), derived from the operands' shapes."""
+    from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+
+    mp = mk.padded_rows(t)
+    assert mp == t, (t, mp)
+    e = int(gate_w.shape[0])
+    _, rows, f2 = tw.shape[-3:]
+    bd2_ok = (h // mk.QB) % 2 == 0 and f2 // 2 // mk.QB >= 2
+    bd2 = bool(mp >= mk.AUTO_BD2_MIN_ROWS and mp % mk.ROW_PACK != 0) and bd2_ok
+    wdma = bool({"wdma", "wdma_bar", "wdma_ar1"} & opts)
+    wdma_at = "ar1" if "wdma_ar1" in opts else "bar" if "wdma_bar" in opts else "entry"
+    ar_shot = (1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0)
+    copts = frozenset(o for o in ("sdb", "dsc", "dbc") if o in opts)
+    return mk._build(n, mp, h, e, topk, int(w1.shape[-1]), int(rows), int(ts.shape[-2]), int(f2), 3, float(eps),
+                     float(routed_scale), True, "bf16", bd2, False, None, "swigluoai", jnp.dtype(gate_w.dtype),
+                     jnp.dtype(tw.dtype), jnp.dtype(w1.dtype), bool(interpret), None, None, 1, wdma, ar_shot,
+                     bool("gate_pre" in opts), None, 1, axis if "norank" in opts else None, copts, False,
+                     wdma_at if wdma else "entry", int(nq), float(qkvn_eps), parts=True)
+
+
+# ------------------------------------------------------------------------------------------------ the forward
+def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dict]:
+    """(per-layer, stacked) torch operands of a site, by mkb name."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
+
+    _, _, per_names, stk_names = _layer_names(plan, s)
+    ly_, attn = s.layer, s.layer.self_attn
+    moe = ly_.block_sparse_moe
+    shared = moe.shared_experts
+    norm = ly_.post_attention_layernorm
+    nn2 = s.nxt.input_layernorm
+    nlin = s.nxt.self_attn.qkv_proj
+    src = dict(
+        qk_tab=lambda: getattr(attn, norm_hoist.QK_TABLE), kv=lambda: attn.kv_cache.kv_cache,
+        idx=lambda: attn.index_cache.kv_cache, sc=lambda: attn.scale_cache.kv_cache,
+        o_w=lambda: attn.o_proj.weight, o_s=lambda: attn.o_proj.weight_scale,
+        norm_w=lambda: getattr(norm, norm_hoist._WEIGHT, None) if getattr(norm, norm_hoist._WEIGHT, None)
+        is not None else norm.weight,
+        bias=lambda: moe.e_score_correction_bias,
+        s1=lambda: shared.gate_up_proj.weight_scale, s2=lambda: shared.down_proj.weight_scale,
+        w1=lambda: shared.gate_up_proj.weight, w2=lambda: shared.down_proj.weight,
+        nw2=lambda: getattr(nn2, norm_hoist._WEIGHT, None) if getattr(nn2, norm_hoist._WEIGHT, None)
+        is not None else nn2.weight,
+        wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(moe))
+    per = {nm: src[nm]() for nm in per_names}
+    stk = {}
+    for nm in stk_names:
+        if nm in ("tw", "ts"):
+            stk[nm] = mkb_layout.stack("ka_" + nm)
+        elif nm in _EP_STACK:
+            stk[nm] = mkb_layout.stack(_EP_STACK[nm])
+        elif nm in _NORM_STACK_MUL:
+            stk[nm] = norm_hoist._STACKS[plan.norm_keys[nm]]
+        else:
+            stk[nm] = mkb_layout.stack(_XLA_STACK[nm])
+    return per, stk
+
+
+def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor | None,
+            aux_hidden_states: list) -> torch.Tensor:
+    """Layers plan.first.. of a decode step. `hidden_states` / `residual`: the served stream entering layer
+    plan.first (its input norm not yet applied). Returns the model's final normed hidden states."""
+    from vllm.forward_context import get_forward_context
+
+    from vllm_torchtpu.layers.adapter import mkb_layout
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, quant
+
+    plan = plan_of(inner)
+    s0 = plan.sites[0]
+    first = s0.layer
+    attn0 = first.self_attn
+    t = hidden_states.shape[0]
+    # The served front of the first MKB layer (MiniMaxM3DecoderLayer.forward): input norm (+ residual add) and
+    # qkv projection.
+    if residual is None:
+        residual = hidden_states
+        hidden_states = first.input_layernorm(hidden_states)
+    elif envs.TPU_MINIMAX_M3_FP8_CAST_NORM and quant.fp8_norm_applies(attn0.qkv_proj, t):
+        hidden_states, residual = quant.fused_add_rms_norm_e4m3(
+            hidden_states, residual, first.input_layernorm.weight, first.input_layernorm.variance_epsilon)
+    else:
+        hidden_states, residual = first.input_layernorm(hidden_states, residual)
+    qkv = attn0._qkv(hidden_states)
+    md = get_forward_context().attn_metadata[attn0.kv_cache.prefix]
+    pad = mega_moe._padding(t, positions.device)
+    po = plan.prologue_op(md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions,
+                          attn0.dcp_rank, attn0.rotary_emb._match_cos_sin_cache_dtype(qkv), pad,
+                          attn0.kv_cache.kv_cache, attn0.index_cache.kv_cache)
+    p = dict(zip(PLAN_OUT, po))
+    moe_offset = int(mkb_layout.stats().get("ep_moe_offset") or 0)
+    res = residual
+    for s in plan.sites:
+        attn = s.layer.self_attn
+        md_l = get_forward_context().attn_metadata[attn.kv_cache.prefix]
+        per, stk = _site_operands(plan, s, moe_offset)
+        _, _, per_names, stk_names = _layer_names(plan, s)
+        l0 = torch.full((1,), s.l0, dtype=torch.int32, device=qkv.device)
+        op = plan.ops[_site_key(plan, s, moe_offset)]
+        out_a, out_b = op(*[p[nm] for nm in SMEM_NAMES], l0, qkv, res, p["cos_sin"], p["table"], p["words"],
+                          p["pos"], p["mask"], md_l.seq_lens, md_l.block_tables, md_l.query_start_loc, attn.dcp_rank,
+                          attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"],
+                          *[per[nm] for nm in per_names], *[stk[nm] for nm in stk_names])
+        qkv, res = out_a, out_b
+        if s.idx + 1 in plan.aux:
+            aux_hidden_states.append(res)
+    # The last call's qkv is a stand-in; the stream is the residual (the served final norm adds nothing).
+    return inner.norm(res)
+
+
+def begin_step(inner: Any, positions: torch.Tensor, like: torch.Tensor) -> dict:
+    """Tier A (mode attn): the step's prologue, once, for every layer's attention call. `like`: a tensor in the
+    activation dtype (the rotary cache is read in it, as the served norm_rope_heads does)."""
+    from vllm.forward_context import get_forward_context
+
+    from vllm_torchtpu.models.minimax_m3 import mega_moe
+
+    plan = plan_of(inner)
+    attn0 = plan.sites[0].layer.self_attn
+    t = positions.shape[0]
+    md = get_forward_context().attn_metadata[attn0.kv_cache.prefix]
+    po = plan.prologue_op(md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions,
+                          attn0.dcp_rank, attn0.rotary_emb._match_cos_sin_cache_dtype(like),
+                          mega_moe._padding(t, positions.device), attn0.kv_cache.kv_cache,
+                          attn0.index_cache.kv_cache)
+    # the call reads (and returns) a residual it does not change in attention-only mode: any [T, H] rows
+    res0 = torch.zeros((t, like.shape[-1]), dtype=like.dtype, device=like.device)
+    return {"plan": plan, "p": dict(zip(PLAN_OUT, po)), "res0": res0}
+
+
+def attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
+    """Tier A: one layer's attention chain as an MKB call -> o_proj output (all-reduced when the o_proj reduces,
+    as the served RowParallelLinear does; the partial under Kernel A's _o_proj_partial)."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.forward_context import get_forward_context
+
+    plan, p = step["plan"], step["p"]
+    s = plan.by_layer[attn.layer_id]
+    md = get_forward_context().attn_metadata[attn.kv_cache.prefix]
+    per, stk = _site_operands(plan, s, 0)
+    _, _, per_names, stk_names = _layer_names(plan, s)
+    l0 = torch.full((1,), s.l0, dtype=torch.int32, device=qkv.device)
+    op = plan.ops[_site_key(plan, s, 0)]
+    partial, _ = op(*[p[nm] for nm in SMEM_NAMES], l0, qkv, step["res0"], p["cos_sin"], p["table"], p["words"],
+                    p["pos"], p["mask"], md.seq_lens, md.block_tables, md.query_start_loc, attn.dcp_rank,
+                    attn.hadamard, p["pages"], p["slots"], p["q_pad"], p["max_tiles"],
+                    *[per[nm] for nm in per_names], *[stk[nm] for nm in stk_names])
+    if attn.o_proj.reduce_results:
+        partial = tensor_model_parallel_all_reduce(partial)
+    return partial

@@ -1068,7 +1068,7 @@ def moe_gmm(
                         *common, topk=topk, fallback=False
                     )
                 else:
-                    act, ws, wscale, routed_scale = shared
+                    act, ws, wscale, routed_scale, *row = shared
                     routed = tc_combine_mod.tc_combine_shared(
                         *common,
                         act[i * per : (i + 1) * per],
@@ -1077,6 +1077,7 @@ def moe_gmm(
                         topk=topk,
                         routed_scale=routed_scale,
                         fallback=False,
+                        layer=row[0] if row else None,
                     )
                 out.append(routed.astype(x.dtype))
             return out[0] if pieces == 1 else jnp.concatenate(out)
@@ -1301,7 +1302,15 @@ def fused_moe_func(
 
     num_tokens, hidden_size = hidden_states.shape
     shared = None
-    if shared_act is not None:
+    if shared_act is not None and shared_w.ndim == 3:
+        # TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: shared_w [L, Ks, H] / shared_scale [L, H] f32 are the
+        # stacks, read at row `layer` (the EP row = the MoE-layer row) in place; an astype here would copy them.
+        if layer is None:
+            raise ValueError("stacked shared_w needs layer")
+        if shared_scale.dtype != jnp.float32:
+            raise ValueError(f"stacked shared_scale must be float32, got {shared_scale.dtype}")
+        shared = (shared_act.astype(jnp.bfloat16), shared_w, shared_scale, float(shared_routed_scale), layer)
+    elif shared_act is not None:
         shared = (
             shared_act.astype(jnp.bfloat16),
             # Cast where it is consumed: the TensorCore combine converts an
@@ -1792,4 +1801,10 @@ def _stream_fold_moe(
 def _with_shared(routed: jax.Array, shared: tuple | None) -> jax.Array:
     if shared is None:
         return routed
+    if len(shared) == 5:  # stacked (XLA_STACKS=shared): this layer's rows, an XLA dynamic slice of one row
+        act, w, scale, routed_scale, layer = shared
+        layer = jnp.asarray(layer, jnp.int32).reshape(-1)[0]
+        w = jax.lax.dynamic_index_in_dim(w, layer, keepdims=False)
+        scale = jax.lax.dynamic_index_in_dim(scale, layer, keepdims=True).astype(jnp.bfloat16)
+        shared = (act, w, scale, routed_scale)
     return tc_combine_mod._shared_epilogue(routed, shared)

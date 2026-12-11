@@ -136,7 +136,7 @@ def _set_mode(monkeypatch, mode):
     monkeypatch.setattr(moe_redundant, "MOVES", mode == "moves")
 
 
-def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked=False):
+def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked=False, shared_stacked=False):
     import vllm.distributed
 
     from vllm_torchtpu.distributed import pallas_all_reduce
@@ -150,6 +150,11 @@ def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked
         # (nvfp4 apply / moe_tp_dense stacked op) reads the stacks, experts_start, the layer row, then tw / ts.
         mkb_layout.restack_ep([routed])
         mkb_layout.restack_ka([routed])
+    if shared_stacked:
+        # XLA_STACKS=shared: the served shared expert reads the static slice S[row] (a node on the stack); Kernel A
+        # takes the whole stacks, so each stack is still first read at the same place.
+        mkb_layout.restack_linears("sh_gu", [shared.gate_up_proj])
+        mkb_layout.restack_linears("sh_dn", [shared.down_proj])
     if gate_bf16:
         # TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16 at arm time: the served router
         # (MiniMaxM3MoE._router_logits) reads the registered bf16 copy.
@@ -164,18 +169,19 @@ def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked
         # the experts. Each operand's first read is a node, in that order.
         partial = layer.self_attn(positions, x)
         rank = pallas_all_reduce.armed_rank(vllm.distributed.get_tp_group().ranks)
+        # Lazily: a read is a node (XLA_STACKS=shared: a slice of the stack), and must land in this order.
         first_reads = [
-            residual,
-            rank,
-            layer.post_attention_layernorm.weight,
-            served_gate,
-            shared.gate_up_proj.weight,
-            shared.gate_up_proj.weight_scale,
-            shared.down_proj.weight,
-            shared.down_proj.weight_scale,
-            moe.e_score_correction_bias,
+            lambda: residual,
+            lambda: rank,
+            lambda: layer.post_attention_layernorm.weight,
+            lambda: served_gate,
+            lambda: shared.gate_up_proj.weight,
+            lambda: shared.gate_up_proj.weight_scale,
+            lambda: shared.down_proj.weight,
+            lambda: shared.down_proj.weight_scale,
+            lambda: moe.e_score_correction_bias,
         ]
-        touched = [t * 1 for t in first_reads]
+        touched = [read() * 1 for read in first_reads]
         mask = token_padding._padding_state.get_local_padding_mask(partial.shape[0])
         start = torch.zeros((), dtype=torch.int32, device=partial.device)
         out, res = OP(
@@ -218,6 +224,20 @@ def test_stacked_layout_subgraph_inputs_match_the_served_path(padded_step, monke
     try:
         _set_mode(monkeypatch, mode)
         _check(padded_step, mode, stacked=True)
+    finally:
+        mkb_layout.reset()
+
+
+@pytest.mark.parametrize("mode", ["plain", "moves"])
+def test_shared_stacked_subgraph_inputs_match_the_served_path(padded_step, monkeypatch, mode):
+    """TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared: the shared-expert weight + scale stacks keep the served
+    path's input order (Kernel A takes them whole, the served linears read a static slice)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    mkb_layout.reset()
+    try:
+        _set_mode(monkeypatch, mode)
+        _check(padded_step, mode, stacked=True, shared_stacked=True)
     finally:
         mkb_layout.reset()
 
