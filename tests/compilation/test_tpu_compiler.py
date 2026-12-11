@@ -195,6 +195,9 @@ class TestTpuCompilerCache:
         @dataclasses.dataclass(frozen=True)
         class Features(model_features.SharedFeatures):
             graph_feature: bool = False
+            neutral_feature: bool = dataclasses.field(
+                default=False, metadata=model_features.GRAPH_NEUTRAL
+            )
 
         hashed = []
         real_dumps = tpu_compiler_module.json.dumps
@@ -217,12 +220,27 @@ class TestTpuCompilerCache:
                 model_features, "_current", Features(graph_feature=True)
             )
             turned_on = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                model_features, "_current", Features(neutral_feature=True)
+            )
+            neutral_on = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                model_features,
+                "_current",
+                Features(graph_feature=True, neutral_feature=True),
+            )
+            both_on = compute_tpu_compilation_hash(self._config())
 
-        default_factors, turned_on_factors = hashed
+        default_factors, turned_on_factors, neutral_factors, both_factors = hashed
         # All features at their defaults: no key at all, as on main.
         assert "model_features" not in default_factors
         assert turned_on_factors["model_features"] == {"graph_feature": True}
         assert turned_on != default
+        # A graph-neutral feature never enters the key.
+        assert "model_features" not in neutral_factors
+        assert neutral_on == default
+        assert both_factors["model_features"] == {"graph_feature": True}
+        assert both_on == turned_on
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
