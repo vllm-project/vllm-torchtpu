@@ -351,9 +351,11 @@ def test_should_keep_runner_imports_acyclic_and_base_layer_abstract() -> None:
             "-c",
             (
                 "import sys; "
-                "import vllm_torchtpu.runner.kv_cache_dsv41; "
                 "import vllm_torchtpu.runner.kv_cache_manager; "
                 "import vllm_torchtpu.runner.tpu_runner; "
+                "assert not any('deepseek_v41' in m for m in sys.modules), "
+                "[m for m in sys.modules if 'deepseek_v41' in m]; "
+                "import vllm_torchtpu.runner.kv_cache_dsv41; "
                 "assert not any("
                 "m.startswith('vllm_torchtpu.models.vllm.deepseek_v41') "
                 "for m in sys.modules)"

@@ -21,14 +21,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
-    ROPE_WORDS,
-    ROW_WORDS,
-)
-
 type RawCachePool = Tensor
-
-ROPE_COMPANION_DIVISOR: int = ROW_WORDS // ROPE_WORDS
 
 
 class DsV41CacheLayer(nn.Module):
@@ -43,3 +36,7 @@ class DsV41CacheLayer(nn.Module):
         rope_pool: RawCachePool | None = None,
     ) -> None:
         raise NotImplementedError
+
+
+def is_cache_for_ds_v41(module: object) -> bool:
+    return isinstance(module, DsV41CacheLayer)

@@ -37,13 +37,16 @@ from vllm_torchtpu.core.zeroing_circular_buffer import (
     to_zeroing_circular_buffer_spec,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.cache import (
+    ROPE_COMPANION_DIVISOR,
     ROW_BYTES,
     ROW_WORDS,
 )
 from vllm_torchtpu.layers.adapter.dsv41_kv_cache import (
-    ROPE_COMPANION_DIVISOR,
     DsV41CacheLayer,
     RawCachePool,
+)
+from vllm_torchtpu.layers.adapter.dsv41_kv_cache import (
+    is_cache_for_ds_v41 as is_cache_for_ds_v41,
 )
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
@@ -72,10 +75,6 @@ class _PendingLayerBinding:
     raw_pool: RawCachePool
     layout: tuple[tuple[int, ...], torch.dtype, int, int]
     rope_pool: RawCachePool | None = None
-
-
-def is_cache_for_ds_v41(module: object) -> bool:
-    return isinstance(module, DsV41CacheLayer)
 
 
 def _mla_nope_rows(spec: MLAAttentionSpec, block_size: int | None = None) -> int:
