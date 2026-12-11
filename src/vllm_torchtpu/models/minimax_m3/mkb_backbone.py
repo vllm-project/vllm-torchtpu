@@ -156,7 +156,7 @@ class Plan:
     by_layer: dict = dataclasses.field(default_factory=dict)  # attn mode: attention layer_id -> site
     groups: list = dataclasses.field(default_factory=list)  # full mode: (sites, qkvn) per MKB call
     norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
-    last: int = -1  # debug bisect (TPU_MINIMAX_M3_MK_BACKBONE_LAST): MKB stops after this layer, the rest served
+    last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -215,6 +215,8 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
         return out
     if not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (the q/k table)")
+    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS", "all").strip().lower() not in SEGMENTS:
+        out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS must be one of {SEGMENTS}")
     if num("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES") <= 0:
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0 (the Pallas TP "
                    "all-reduce armed on a rank-ordered mesh)")
@@ -321,13 +323,11 @@ def arm(model: Any) -> int:
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a norm group spans two norm_hoist stacks")
         sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs))
-    last = int(os.environ.get("TPU_MINIMAX_M3_MK_BACKBONE_LAST", "-1"))  # debug bisect only
-    if 0 <= last < sites[-1].idx:
+    last = _segment_last(sites, envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS)
+    if last >= 0:
         sites = [s for s in sites if s.idx <= last]
-        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_LAST=%d: MKB layers %d..%d, the rest served", last,
-                       sites[0].idx, sites[-1].idx)
-    else:
-        last = -1
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=%s: MKB layers %d..%d, the rest served",
+                       envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS, sites[0].idx, sites[-1].idx)
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
                 norm_keys=norm_keys, last=last)
@@ -396,6 +396,23 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
                    "ops, stacks %s), decode T <= %d (T %% 8 == 0); armed in %.1f s", sites[0].idx, sites[-1].idx,
                    len(plan.ops), list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
     return len(sites)
+
+
+SEGMENTS = ("all", "ka")
+
+
+def _segment_last(sites: list, segments: str) -> int:
+    """TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: "all" (-1, every site) or "ka" (the last Kernel A site: the EP segment
+    stays served, so MKB is bitwise to served; the served EP path is also faster than the MKB EP body)."""
+    segments = (segments or "all").strip().lower()
+    if segments not in SEGMENTS:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS={segments!r}: one of {SEGMENTS}")
+    if segments == "all":
+        return -1
+    ka = [s.idx for s in sites if s.kind == "ka"]
+    if not ka:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: no Kernel A layers")
+    return -1 if ka[-1] == sites[-1].idx else ka[-1]
 
 
 def _groups(sites: list, aux: set, nl_max: int) -> list:
@@ -1030,8 +1047,8 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
         front = not qkvn
         if sites[-1].idx + 1 in plan.aux:
             aux_hidden_states.append(res if qkvn else hidden + res)
-    if plan.last >= 0:  # debug bisect: hand (hidden, residual) back to the served layers after plan.last
-        assert front, "TPU_MINIMAX_M3_MK_BACKBONE_LAST: the last MKB call must be qkvn=False"
+    if plan.last >= 0:  # SEGMENTS=ka: hand (hidden, residual) back to the served layers after plan.last
+        assert front, "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: the last MKB call must be qkvn=False"
         return hidden, res
     if front:
         return inner.norm(hidden, res)[0]

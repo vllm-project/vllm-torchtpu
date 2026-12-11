@@ -423,6 +423,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
+    TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: str = "all"
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -3009,6 +3010,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # takes its layers' own tensors per layer (layers_call unstack=).
     "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", default=True
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): "all" = every layer from the
+    # first Kernel A layer; "ka" = the Kernel A segment only, the EP layers stay
+    # served (bitwise to served; the served EP path is faster than the MKB EP body).
+    "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS", "all"
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): layers per MKB call, groups
     # aligned to layer id % NL (one compiled variant per segment).

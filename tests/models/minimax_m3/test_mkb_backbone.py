@@ -283,3 +283,17 @@ def test_replicated_oproj_per_layer_traces():
             i += 1
     a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
     assert a.shape == (t * N, 1536)
+
+
+def test_segment_last_ka_only():
+    """TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: "ka" stops MKB after the last Kernel A layer (EP served)."""
+    from types import SimpleNamespace as S
+
+    sites = [S(idx=i, kind="ka") for i in range(3, 26)] + [S(idx=i, kind="ep") for i in range(26, 60)]
+    assert mb._segment_last(sites, "all") == -1
+    assert mb._segment_last(sites, "ka") == 25
+    assert mb._segment_last(sites[:23], "ka") == -1  # nothing after the KA segment: the full plan
+    with pytest.raises(RuntimeError, match="one of"):
+        mb._segment_last(sites, "ep")
+    groups = mb._groups([s for s in sites if s.idx <= 25], set(), 4)
+    assert groups[-1] == ((sites[22],), False)  # layer 25 alone, qkvn=False: (hidden, residual) to the served 26

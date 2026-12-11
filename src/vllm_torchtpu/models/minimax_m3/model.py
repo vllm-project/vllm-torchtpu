@@ -660,7 +660,7 @@ class MiniMaxM3Model(nn.Module):
                     if not isinstance(out, tuple):
                         hidden_states = out
                         break
-                    # debug bisect (TPU_MINIMAX_M3_MK_BACKBONE_LAST): served from mkb.last + 1
+                    # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: served from mkb.last + 1
                     hidden_states, residual = out
                     skip_to, qkv_in = mkb.last, False
                     continue
