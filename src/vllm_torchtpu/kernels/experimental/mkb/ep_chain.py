@@ -42,6 +42,67 @@ def _attn_ops(cfg, l, pages):
             + cases._cache_operands(cfg, pages, l))
 
 
+def xla_front_fn(moe_out, res, nw, wq, sq, eps=1e-6):
+    """The served front of the first EP layer (layer 26 at the c16 split): ir_ops fused_add_rms_norm of (MoE out,
+    residual) with its input-norm weight, then the split-e4m3 qkv projection (quant.py -> fp8_split)."""
+    from vllm_torchtpu.kernels.experimental.mkb import dense_stage
+    from vllm_torchtpu.models.minimax_m3 import fp8_split
+    xn, r = dense_stage.ref_add_norm(moe_out, res, nw.reshape(1, -1), eps)
+    return fp8_split.split_e4m3_matmul(xn, wq, sq), r
+
+
+def _stack_offsets(stack, seg0):
+    """Row map of each stacked group for a segment starting at chain layer seg0 (l0 = the segment's own row): the
+    o_proj / shared / qk stacks have one row per chain layer, the norm stack two (norm_hoist: 2 l + 1 = the
+    post-attention norm, 2 l + 2 = the next layer's input norm)."""
+    off = {}
+    for n in stack:
+        if n == "norm_w":
+            off[n] = (2, 2 * seg0 + 1)
+        elif n == "nw2":
+            off[n] = (2, 2 * seg0 + 2)
+        else:
+            off[n] = seg0
+    return off
+
+
+@functools.lru_cache(maxsize=None)
+def _ka_jit(cfg, row0, interpret, qkvn, stack):
+    """jit(one MKB KA layer, with or without qkvn, the given STACKABLE groups from stacks)."""
+    from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _ka_parts
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+
+    def f(smem, shared, per, stacked, meta):
+        kv, idx, sc = per["kv"], per["idx"], per["sc"]
+        t, nq = shared["qkv"].shape
+        sl, bt, cu, dr = meta["sl"], meta["bt"], meta["cu"], meta["dr"]
+        pps = bt.shape[0] // sl.shape[0]
+        max_runs = smem["run_page"].shape[0]
+        k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
+        wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], meta["pages"], meta["slots"],
+                                      max_runs=max_runs, parts=True)
+        fp = msa_dcp_fused.fused_attend_and_merge(
+            dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+            msa_fp4.with_row0(sc, row0), meta["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
+            sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True, interpret=interpret)
+        kp = _ka_parts(cfg, t, nq if qkvn else 0, interpret)
+        table = shared["table"]
+        isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
+        geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
+                            q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
+                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_,
+                            oproj_at=getattr(cfg, "oproj_at", "entry"))
+        me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
+        call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=kp, idx_scratch=isc,
+                              interpret=interpret, me=me, qkvn=qkvn, stack=stack,
+                              stack_offset=_stack_offsets(stack, 0))
+        per_n, stk_n = ly.operand_groups(None, stack)
+        return call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
+                    *[per[n] for n in per_n], *[stacked[n] for n in stk_n])
+
+    return jax.jit(f)
+
+
 def served_c16(t, cfg):
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     nka, nep = cfg.layers, cfg.ep_layers
@@ -58,6 +119,8 @@ def served_c16(t, cfg):
             ops.append(cases.Operand(sn, (pages, msa_fp4.SCALE_ROWS, cases.PAGE), F32, True,
                                      cases.uniform(0.02, 0.1), donate=True))
 
+    xla_front = getattr(cfg, "front", "") == "xla"
+
     def fn(o):
         o = dict(o)
         meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
@@ -69,7 +132,10 @@ def served_c16(t, cfg):
                 2 * ((cfg.first_layer + l) % 4), meta, o["hadamard"], cfg)
             xa = cases.o_proj(att, o[f"wo_{l:02d}"], o[f"so_{l:02d}"])
             nxt = (o[f"nw2_{l:02d}"], o[f"wq_{l:02d}"], o[f"sq_{l:02d}"])
-            if l < nka:
+            if l == nka - 1 and xla_front:  # served: last KA layer without qkvn, then the XLA front of layer nka
+                out, res = cases.ka_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.KA_NAMES}, None, cfg)
+                qkv, res = xla_front_fn(out, res, *nxt)
+            elif l < nka:
                 qkv, res = cases.ka_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.KA_NAMES}, nxt, cfg)
             else:
                 qkv, res = cases.ep_served(xa, res, {nm: o[f"{nm}_{l:02d}"] for nm in cases.EP_NAMES}, nxt, cfg)
@@ -115,7 +181,7 @@ def _ep_layer_jit(cfg, row0, interpret, stack):
         # stacks over all layers (o_proj / shared): row = the call's l0 (EP row) + the EP segment's first row
         call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
                               interpret=interpret, me=me, moe=moe, stack=stack,
-                              stack_offset={n: cfg.layers for n in stack})
+                              stack_offset=_stack_offsets(stack, cfg.layers))
         per_n, stk_n = ly.operand_groups(moe, stack)
         q2, r2 = call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
                       *[per[n] for n in per_n], *[stacked[n] for n in stk_n])
@@ -158,19 +224,26 @@ def mkb_c16_fn(ops, cfg):
                   pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1), s_table=_s_table(interpret))
     jmeta = dict(sl=sl, bt=bt, cu=cu, dr=dr, pages=wpl["pages"], slots=wpl["slots"], hadamard=ops["hadamard"],
                  q_pad=jnp.zeros((plan.q_pad,), I32), max_tiles=jnp.zeros((plan.max_tiles,), I32))
-    ka_stk = dict(tw=ops["tw"], ts=ops["ts"])
+    allstk = {n: ops["all_norms" if n in ("norm_w", "nw2") else f"all_{n}"] for n in stack}
+    ka_stk = dict(tw=ops["tw"], ts=ops["ts"], **allstk)
     ep_stk = {n: ops[n] for n in EP_STK}
-    ep_stk.update({n: ops[f"all_{n}"] for n in stack})
+    ep_stk.update(allstk)
     for l in range(nka + nep):
         lid = cfg.first_layer + l
         per = _per_layer(ops, cfg, l)
+        for n in stack:
+            per.pop(n)
         if l < nka:
+            last_xla = l == nka - 1 and getattr(cfg, "front", "") == "xla"
             sm = dict(smem, l0=jnp.full((1,), l, I32))
-            qkv, res = _layer_jit(cfg, 2 * (lid % 4), bool(interpret))(sm, dict(shared, qkv=qkv, res=res), per,
-                                                                       ka_stk, jmeta)
+            a, res = _ka_jit(cfg, 2 * (lid % 4), bool(interpret), not last_xla, stack)(
+                sm, dict(shared, qkv=qkv, res=res), per, ka_stk, jmeta)
+            if last_xla:
+                w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731,B023
+                qkv, res = xla_front_fn(a, res, w("nw2"), w("wq"), w("sq"))
+            else:
+                qkv = a
         else:
-            for n in stack:
-                per.pop(n)
             sm = dict(smem, l0=jnp.full((1,), l - nka, I32))
             qkv, res = _ep_layer_jit(cfg, 2 * (lid % 4), bool(interpret), stack)(
                 sm, dict(shared, qkv=qkv, res=res), per, ep_stk, jmeta)
@@ -183,7 +256,8 @@ def mkb_c16_fn(ops, cfg):
 
 # the per-layer operand name feeding each stacked group
 _SRC = dict(ep_gate="gate_w", ep_bias="bias", ep_w13="ep_w13", ep_s13="ep_s13", ep_w2="ep_w2", ep_s2="ep_s2",
-            ep_rx_moves="ep_rx_moves", o_w="wo", o_s="so", w1="sh_w1", w2="sh_w2", s1="sh_s1", s2="sh_s2")
+            ep_rx_moves="ep_rx_moves", o_w="wo", o_s="so", w1="sh_w1", w2="sh_w2", s1="sh_s1", s2="sh_s2",
+            qk_tab="qkt")
 
 
 def mkb_c16(t, cfg):
@@ -204,8 +278,17 @@ def mkb_c16(t, cfg):
         ops.append(stack_of(nm, nm, range(nka)))
     for nm in EP_STK:
         ops.append(stack_of(nm, _SRC[nm], range(nka, nka + nep)))
-    for nm in (x for x in cfg.stack.split("+") if x):
+    names = [x for x in cfg.stack.split("+") if x]
+    for nm in names:
+        if nm in ("norm_w", "nw2"):
+            continue
         ops.append(stack_of(f"all_{nm}", _SRC[nm], range(nka + nep)))
+    if "norm_w" in names or "nw2" in names:  # the norm_hoist layout: row 2 l + 1 = norm_w(l), 2 l + 2 = nw2(l)
+        rows = [by["nw2_00"]]
+        for l in range(nka + nep):
+            rows += [by[f"norm_w_{l:02d}"], by[f"nw2_{l:02d}"]]
+        ops.append(cases.Operand("all_norms", (len(rows), *rows[0].shape), F32, False, None, stacked=True,
+                                 stack=tuple(rows)))
     base.operands, base.name = ops, "mkb_c16"
     base.fn = functools.partial(_mkb_c16_cast, cfg=cfg)
     return base
@@ -216,7 +299,7 @@ def _mkb_c16_cast(ops, cfg):
     layer calls: fine for the bench; the WS6 layout stores them so)."""
     ops = dict(ops)
     ops["ep_bias"] = ops["ep_bias"].astype(F32)[:, None, :]
-    for nm in ("all_s1", "all_s2", "all_o_s"):
+    for nm in ("all_s1", "all_s2", "all_o_s", "all_qk_tab", "all_norms"):
         if nm in ops:
             ops[nm] = ops[nm].astype(F32)
     return mkb_c16_fn(ops, cfg)
