@@ -1,5 +1,5 @@
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes / ds / spread / pages<N> / even / oneclass: the decode (token-major,
+defer / lanes / ds / spread / pages<N> / even / oneclass / vout: the decode (token-major,
 transposed) block_scores tiles give the same bits as the default kernel on a
 folded 4-bit index cache (Pallas interpret mode)."""
 
@@ -106,6 +106,7 @@ def test_decode_opt_same_bits(monkeypatch, spec):
         "noclamp,lanes,ds,spread,pages256",
         "noclamp,defer,lanes,ds,spread,pages256,even",
         "noclamp,defer,lanes,ds,spread,pages256,even,oneclass",
+        "noclamp,defer,lanes,ds,spread,pages256,even,vout",
     ],
 )
 def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
