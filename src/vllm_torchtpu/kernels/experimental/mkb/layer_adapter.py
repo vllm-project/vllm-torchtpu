@@ -81,7 +81,7 @@ def write_plan(plan, num_pages, max_num_seqs):
     return dict(tables=tables, pages=pages_p, slots=slots_p, max_runs=max_runs)
 
 
-def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
+def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0, glue_only=False):
     """Per rank: the served_layer (L = 1) operands -> its outputs, through one mkb.layer call."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     if cfg.layers != 1:
@@ -143,6 +143,14 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     stacked = dict(tw=w("tw")[None], ts=w("ts")[None])
     names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
              "col", "sp", "l0")
+    if glue_only:  # timing: the XLA side of the call only (prologue + operand casts), every operand kept live
+        args = [*[smem[n] for n in names], *[shared[n] for n in ly.SHARED], *[per[n] for n in ly.PER_LAYER],
+                *[stacked[n] for n in ly.STACKED]]
+        big = {id(x) for x in (*[per[n] for n in ("kv", "idx", "sc", "o_w", "w1", "w2", "wq", "gate_w")],
+                               *stacked.values(), qkv, res)}
+        live = sum(a.reshape(-1)[0].astype(F32) for a in args if a.size and id(a) not in big)  # computed by XLA
+        return {"qkv": qkv, "residual": res + (live * 0).astype(BF16), f"kv_{l:02d}": kv, f"idx_{l:02d}": idx,
+                sn: sc}
     q2, r2, *dbg = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED],
                         *[per[n] for n in ly.PER_LAYER], *[stacked[n] for n in ly.STACKED])
     # Write-through caches: read them only after the call (barrier ties them to its outputs).
@@ -427,3 +435,12 @@ def served_ep_ref(ops: dict, cfg):
     ret = {"qkv": jnp.zeros_like(o["qkv"]), "residual": res}
     ret.update({k: o[k] for k in o if k.startswith(("kv_", "idx_", "scale_"))})
     return ret
+
+
+def mkb_glue(t, cfg):
+    """Case factory: the XLA side of mkb_layer only (WS2 prologue + operand reshapes / casts), no kernel."""
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    base = cases.served_layer(t, cfg, layers=1)
+    base.name, base.fn = "mkb_glue", lambda o: mkb_layer(o, cfg, glue_only=True)
+    base.compare = ("qkv", "residual")
+    return base
