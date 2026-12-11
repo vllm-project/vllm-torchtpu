@@ -69,6 +69,7 @@ def _build_real_scheduler(
     pipeline_parallel_size: int = 1,
     speculative_config: SpeculativeConfig | None = None,
     async_scheduling: bool = True,
+    policy: str = "fcfs",
 ):
     cache_kwargs = dict(
         block_size=BLOCK_SIZE,
@@ -88,7 +89,7 @@ def _build_real_scheduler(
             is_encoder_decoder=False,
             watermark=0.0,
             async_scheduling=async_scheduling,
-            policy="fcfs",
+            policy=policy,
         ),
         model_config=model_config,
         cache_config=CacheConfig(**cache_kwargs),
@@ -441,9 +442,9 @@ def test_straggler_unlock_with_zero_admissible_does_not_relock(shared_model_conf
 
 
 @pytest.mark.parametrize(
-    ("pipeline_parallel_size", "speculative_config"),
+    ("pipeline_parallel_size", "speculative_config", "policy"),
     [
-        pytest.param(2, None, id="pp_enabled"),
+        pytest.param(2, None, "fcfs", id="pp_enabled"),
         pytest.param(
             1,
             SpeculativeConfig(
@@ -451,17 +452,20 @@ def test_straggler_unlock_with_zero_admissible_does_not_relock(shared_model_conf
                 num_speculative_tokens=2,
                 prompt_lookup_max=4,
             ),
+            "fcfs",
             id="speculative_enabled",
         ),
+        pytest.param(1, None, "priority", id="priority_policy"),
     ],
 )
-def test_falls_back_when_pp_or_speculative_enabled(
+def test_falls_back_when_prerequisites_unmet(
     shared_model_config,
     monkeypatch,
     pipeline_parallel_size,
     speculative_config,
+    policy,
 ):
-    """PrefillWaveScheduler disables wave mode when PP or speculative decoding is on."""
+    """PrefillWaveScheduler disables wave mode when PP, spec decode, or non-FCFS."""
     warnings: list[tuple] = []
     monkeypatch.setattr(
         prefill_wave_mod.logger,
@@ -476,14 +480,15 @@ def test_falls_back_when_pp_or_speculative_enabled(
         pipeline_parallel_size=pipeline_parallel_size,
         speculative_config=speculative_config,
         async_scheduling=False,
+        policy=policy,
     )
     assert scheduler._prefill_wave_enabled is False
     assert len(warnings) == 1
     assert "PrefillWaveScheduler disabled" in warnings[0][0]
 
-    # 7 free blocks; each request has 16 prompt + 32 max_tokens (3 wave blocks).
-    # Wave mode would cap step 1 to 2 requests (6 <= 7, 9 > 7); fallback
-    # AsyncScheduler admits all 3 prompts (3 ISL blocks <= 7, 48 <= 64 tokens).
+    # 7 free blocks; each request has 16 prompt + 32 max_tokens (3-4 wave blocks).
+    # Wave mode would cap step 1 to at most 2 requests; fallback AsyncScheduler
+    # admits all 3 prompts (3 ISL blocks <= 7, 48 <= 64 tokens).
     for i in range(3):
         scheduler.add_request(
             _make_real_request(f"r{i}", 16, hasher, max_tokens=32, seed=i + 1)
