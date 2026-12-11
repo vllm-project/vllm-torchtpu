@@ -85,7 +85,7 @@ def test_decode_options_match_served(idx_env, monkeypatch):
     rest = {k: v for k, v in seen.items() if k not in opts and k not in (
         "max_tiles", "pages_per_seq", "block_q", "pages_per_step", "slots", "interpret")}
     assert rest == dict(fp8_q=False, fast_issue=False, quad=False, full_bodies=False, tail=0, token_scores=0,
-                        unpaired=False, max_chunk=0), rest
+                        unpaired=False, max_chunk=0, layer=None), rest
 
 
 def test_decode_options_env_unset_is_c16(idx_env):

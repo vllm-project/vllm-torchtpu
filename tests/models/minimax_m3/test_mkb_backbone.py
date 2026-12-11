@@ -474,8 +474,8 @@ def test_c16_env_keeps_the_128_page_indexer_groups():
 
 def test_groups_c4_layout():
     """c4: Kernel A on layers 3-59 (no TP_DENSE_FP4_LAYERS), no EP segment: layer 3 alone, then 4-layer groups
-    aligned to layer % 4, every call with qkvn (the last one feeds the final norm's stand-in)."""
+    aligned to layer % 4 with qkvn; the model's last layer runs alone with qkvn=False (the served final norm)."""
     S_ = mb.LayerSite
     sites = [S_(i, None, "ka", 2 * (i % 4), i - 3, None, ()) for i in range(3, 60)]
     spans = [(x[0][0].idx, x[0][-1].idx, x[1]) for x in mb._groups(sites, set(), 4)]
-    assert spans == [(3, 3, True)] + [(i, i + 3, True) for i in range(4, 60, 4)]
+    assert spans == [(3, 3, True)] + [(i, i + 3, True) for i in range(4, 56, 4)] + [(56, 58, True), (59, 59, False)]
