@@ -23,6 +23,13 @@ from typing import Any, cast
 import ray
 import vllm.envs as envs
 from ray.actor import ActorHandle
+from ray.util.accelerators import (
+    GOOGLE_TPU_V4,
+    GOOGLE_TPU_V5LITEPOD,
+    GOOGLE_TPU_V5P,
+    GOOGLE_TPU_V6E,
+    GOOGLE_TPU_V7X,
+)
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
     PlacementGroupSchedulingStrategy,
@@ -107,11 +114,16 @@ _TPU_WORKER_SPECIFIC_ENV_VARS: frozenset[str] = frozenset(
 # first use; the cap still bounds a stuck raylet.
 _RAY_NODE_PROBE_TIMEOUT_S = 120.0
 _TPU_SLICE_NAME_LABEL = "ray.io/tpu-slice-name"
-_SLICE_TOPOLOGY_MAPS = (
-    TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
-    TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
-    TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP,
-)
+_TPU_WORKER_ID_LABEL = "ray.io/tpu-worker-id"
+_TPU_TOPOLOGY_LABEL = "ray.io/tpu-topology"
+_ACCELERATOR_TYPE_LABEL = "ray.io/accelerator-type"
+_RAY_ACCEL_TO_TOPOLOGY_MAP: dict[str, dict[int, str]] = {
+    GOOGLE_TPU_V5LITEPOD: TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
+    GOOGLE_TPU_V6E: TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
+    GOOGLE_TPU_V4: TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
+    GOOGLE_TPU_V5P: TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
+    GOOGLE_TPU_V7X: TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP,
+}
 
 
 @dataclass(frozen=True)
@@ -122,59 +134,40 @@ class _SliceHostLayout:
     topology: str | None
 
 
+def _node_labels(node: dict[str, Any]) -> dict[str, Any]:
+    return node.get("Labels") or node.get("labels") or {}
+
+
 def _slice_scope(name: str | None) -> str:
     return f"TPU slice {name!r}" if name is not None else "the cluster"
 
 
-# TODO(ray>2.60.1): remove _derive_slice_topology and _all_slice_hosts_alive once
-# Ray unpins past 2.60.1 and Step 7 uses ray.util.tpu.get_torchtpu_env_vars.
+# TODO(ray>2.60.1): remove _derive_slice_topology once Ray unpins past 2.60.1
+# and Step 7 uses ray.util.tpu.get_torchtpu_env_vars.
 def _derive_slice_topology(
     nodes: list[dict[str, Any]], slice_devices: int
 ) -> str | None:
-    """Derive TORCH_TPU_TOPOLOGY string from Ray TPU slice labels and maps."""
+    """Derive TORCH_TPU_TOPOLOGY from Ray TPU slice labels and topology maps."""
     raw_topo = next(
-        (t for n in nodes if (t := (n.get("Labels") or {}).get("ray.io/tpu-topology"))),
+        (t for n in nodes if (t := _node_labels(n).get(_TPU_TOPOLOGY_LABEL))),
         None,
     )
-    if not raw_topo:
+    accel_type = next(
+        (a for n in nodes if (a := _node_labels(n).get(_ACCELERATOR_TYPE_LABEL))),
+        None,
+    )
+    topo_map = _RAY_ACCEL_TO_TOPOLOGY_MAP.get(accel_type) if accel_type else None
+    if not raw_topo or topo_map is None:
         return None
+    topo = topo_map.get(slice_devices)
     prefix = raw_topo.replace("x", ",")
-    prefix_commas = prefix.count(",")
-    matches = {
-        topo
-        for topo_map in _SLICE_TOPOLOGY_MAPS
-        if (topo := topo_map.get(slice_devices)) is not None
-        and topo.startswith(f"{prefix},")
-        and topo.count(",") == prefix_commas + 1
-    }
-    return next(iter(matches)) if len(matches) == 1 else None
-
-
-def _all_slice_hosts_alive(
-    nodes: list[dict[str, Any]],
-    slice_nodes: list[dict[str, Any]],
-    slice_name: str,
-    device_str: str,
-) -> bool:
-    """True if every host of `slice_name` has `device_str` or a live replacement.
-
-    Drained hosts without `device_str` fail; dead or drained entries whose
-    `ray.io/tpu-worker-id` matches an alive node are ignored.
-    """
-    wid_key = "ray.io/tpu-worker-id"
-    alive_wids = {
-        w
-        for n in slice_nodes
-        if (w := (n.get("Labels") or {}).get(wid_key)) is not None
-    }
-    for n in nodes:
-        if get_tpu_slice_name_from_node(n) != slice_name:
-            continue
-        if n.get("Alive", True) and device_str in n.get("Resources", {}):
-            continue
-        if (n.get("Labels") or {}).get(wid_key) not in alive_wids:
-            return False
-    return True
+    if (
+        topo is None
+        or not topo.startswith(f"{prefix},")
+        or topo.count(",") != prefix.count(",") + 1
+    ):
+        return None
+    return topo
 
 
 def _resolve_target_slice_name(
@@ -183,10 +176,14 @@ def _resolve_target_slice_name(
 ) -> str | None:
     """Resolve the single TPU slice name across placed PG bundles."""
     nodes_by_id = {n["NodeID"]: n for n in ray_nodes if n.get("NodeID")}
-    slice_names = {
-        get_tpu_slice_name_from_node(nodes_by_id[a["node_id"]])
-        for a in bundle_assignments
-    }
+    slice_names: set[str | None] = set()
+    for assignment in bundle_assignments:
+        node_id = assignment["node_id"]
+        if node_id not in nodes_by_id:
+            raise RuntimeError(
+                f"Placement group bundle node {node_id!r} was not found in ray.nodes()."
+            )
+        slice_names.add(get_tpu_slice_name_from_node(nodes_by_id[node_id]))
     labeled = sorted(s for s in slice_names if s is not None)
     if len(labeled) > 1:
         raise RuntimeError(
@@ -334,8 +331,15 @@ class RayDistributedExecutorV2(RayExecutorV2):
         self,
         device_str: str,
         target_slice_name: str | None = None,
+        *,
+        nodes: list[dict[str, Any]] | None = None,
     ) -> _SliceHostLayout:
-        """Resolve and cache slice host order, device counts, and slicebuilder hosts."""
+        """Resolve and cache slice host order, device counts, and slicebuilder hosts.
+
+        Each DP engine owns a placement group covering only its own chips, so
+        the slice-wide view comes from `ray.nodes()` ordered by worker-id label,
+        LWS pod DNS, or node IP address so every engine derives the same layout.
+        """
         cache: dict[tuple[str, str | None], _SliceHostLayout] | None = getattr(
             self, "_slice_host_layout_cache", None
         )
@@ -346,11 +350,11 @@ class RayDistributedExecutorV2(RayExecutorV2):
         if cache_key in cache:
             return cache[cache_key]
 
-        nodes = ray.nodes()
+        all_nodes = ray.nodes() if nodes is None else nodes
         candidate_nodes = (
-            get_tpu_nodes_for_slice(target_slice_name, nodes=nodes)
+            get_tpu_nodes_for_slice(target_slice_name, nodes=all_nodes)
             if target_slice_name is not None
-            else nodes
+            else all_nodes
         )
 
         hosts: list[tuple[int, str, int, str]] = []
@@ -382,8 +386,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 )
 
             node_id = str(node.get("NodeID") or "")
-            labels = node.get("labels") or node.get("Labels") or {}
-            raw_worker_id = labels.get("ray.io/tpu-worker-id")
+            raw_worker_id = _node_labels(node).get(_TPU_WORKER_ID_LABEL)
             if raw_worker_id is not None:
                 try:
                     w_id = int(raw_worker_id)
@@ -444,7 +447,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 )
                 hosts.sort(key=lambda x: x[1])
             else:
-                ordered_by = "ray.io/tpu-worker-id"
+                ordered_by = _TPU_WORKER_ID_LABEL
         else:
             lws_ordered = False
             if needs_lws_order and probed is not None:
@@ -463,10 +466,11 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 if len(hosts) > 1:
                     logger.warning(
                         "RayDistributedExecutorV2 | Multi-host TPU detected (%d "
-                        "hosts) but 'ray.io/tpu-worker-id' label is missing on "
+                        "hosts) but '%s' label is missing on "
                         "one or more nodes. Falling back to IP sorting, which may "
                         "mismatch ICI hardware topology.",
                         len(hosts),
+                        _TPU_WORKER_ID_LABEL,
                     )
                 hosts.sort(key=lambda x: x[1])
 
@@ -479,12 +483,11 @@ class RayDistributedExecutorV2(RayExecutorV2):
             sb_host_by_ip = {ip: ip for ip in host_order}
 
         chips_per_host = {ip: count for _, ip, count, _ in hosts}
-        # Sees only GCS-registered hosts; assumes all slice hosts joined at launch.
-        topology = None
-        if target_slice_name is not None and _all_slice_hosts_alive(
-            nodes, slice_nodes, target_slice_name, device_str
-        ):
-            topology = _derive_slice_topology(slice_nodes, sum(chips_per_host.values()))
+        topology = (
+            _derive_slice_topology(slice_nodes, sum(chips_per_host.values()))
+            if target_slice_name is not None
+            else None
+        )
         logger.info(
             "RayDistributedExecutorV2 | Resolved %d TPU slice hosts "
             "(slice=%s, ordered by %s, topology=%s): %s",
@@ -511,6 +514,62 @@ class RayDistributedExecutorV2(RayExecutorV2):
         """
         device_key = current_platform.ray_device_key
         return {"num_gpus": 0, "resources": {device_key: 1.0}}
+
+    def _validate_slice_placement(
+        self,
+        bundle_assignments: list[dict[str, Any]],
+        dp_size: int,
+        slice_world_size: int,
+    ) -> tuple[list[dict[str, Any]], str | None, _SliceHostLayout]:
+        """Validate placed bundles against one TPU slice before spawning actors."""
+        ray_nodes = ray.nodes()
+        target_slice_name = _resolve_target_slice_name(ray_nodes, bundle_assignments)
+        # Verify an externally supplied DP PG shares the DP master's TPU slice.
+        if (
+            dp_size > 1
+            and target_slice_name is not None
+            and (master_ip := self.parallel_config.data_parallel_master_ip)
+        ):
+            master_slice = next(
+                (
+                    s
+                    for node in ray_nodes
+                    if node.get("Alive", True)
+                    and node.get("NodeManagerAddress") == master_ip
+                    and (s := get_tpu_slice_name_from_node(node)) is not None
+                ),
+                None,
+            )
+            if master_slice is not None and master_slice != target_slice_name:
+                raise RuntimeError(
+                    f"DP engine placed on TPU slice {target_slice_name!r}, "
+                    f"while data_parallel_master_ip ({master_ip}) belongs to "
+                    f"slice {master_slice!r}; all DP engines must run on "
+                    "the same TPU slice."
+                )
+
+        slice_layout = self._resolve_slice_host_layout(
+            current_platform.ray_device_key,
+            target_slice_name,
+            nodes=ray_nodes,
+        )
+        host_order = slice_layout.host_order
+        slice_chips = sum(slice_layout.chips_per_host.values())
+        # Multi-host slicebuilder/NNODES span every host in host_order; a
+        # single-host engine may still use a subset of its host's chips.
+        if (dp_size > 1 or len(host_order) > 1) and slice_chips != slice_world_size:
+            hint = (
+                "; pin placement group to a matching slice via "
+                "bundle_label_selector or SlicePlacementGroup"
+                if target_slice_name is not None
+                else ""
+            )
+            raise ValueError(
+                f"Expected {slice_world_size} chips (world_size={self.world_size}, "
+                f"dp_size={dp_size}), but {_slice_scope(target_slice_name)} reports "
+                f"{slice_chips} across {len(host_order)} hosts{hint}."
+            )
+        return ray_nodes, target_slice_name, slice_layout
 
     def _init_executor(self) -> None:
         """Initialize the RayDistributedExecutorV2 executor.
@@ -553,6 +612,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 "multihost data parallelism."
             )
 
+        created_pg = self.parallel_config.placement_group is None
         self._initialize_ray_cluster()
         placement_group = self.parallel_config.placement_group
         # _initialize_ray_cluster sets the placement group or raises.
@@ -565,62 +625,31 @@ class RayDistributedExecutorV2(RayExecutorV2):
         # placement group holds only this engine's bundles, so these ranks are
         # per-engine; the slice-global view is resolved immediately below
         # (before Step 4/5) and exported to workers in Step 7.
-        bundle_to_node_id = None
-        if envs.VLLM_RAY_BUNDLE_INDICES:
-            indices = [int(x) for x in envs.VLLM_RAY_BUNDLE_INDICES.split(",")]
-            if len(indices) == self.world_size:
-                bundle_to_node_id = get_tpu_bundles_for_indices(
-                    placement_group, indices
-                )
-        if bundle_to_node_id is None:
-            bundle_to_node_id = get_bundles_sorted_by_node(placement_group)
-
-        bundle_assignments = self._get_bundle_assignments(
-            placement_group, bundle_to_node_id
-        )
-        ray_nodes = ray.nodes()
-        target_slice_name = _resolve_target_slice_name(ray_nodes, bundle_assignments)
-        # Verify an externally supplied DP PG shares the DP master's TPU slice.
-        if (
-            dp_size > 1
-            and target_slice_name is not None
-            and (master_ip := self.parallel_config.data_parallel_master_ip)
-        ):
-            for node in ray_nodes:
-                if (
-                    node.get("Alive", True)
-                    and node.get("NodeManagerAddress") == master_ip
-                    and (master_slice := get_tpu_slice_name_from_node(node)) is not None
-                    and master_slice != target_slice_name
-                ):
-                    raise RuntimeError(
-                        f"DP engine placed on TPU slice {target_slice_name!r}, "
-                        f"while data_parallel_master_ip ({master_ip}) belongs to "
-                        f"slice {master_slice!r}; all DP engines must run on "
-                        "the same TPU slice."
+        try:
+            bundle_to_node_id = None
+            if envs.VLLM_RAY_BUNDLE_INDICES:
+                indices = [int(x) for x in envs.VLLM_RAY_BUNDLE_INDICES.split(",")]
+                if len(indices) == self.world_size:
+                    bundle_to_node_id = get_tpu_bundles_for_indices(
+                        placement_group, indices
                     )
+            if bundle_to_node_id is None:
+                bundle_to_node_id = get_bundles_sorted_by_node(placement_group)
 
-        # Validate slice layout and chip count before opening sockets or actors.
-        slice_layout = self._resolve_slice_host_layout(
-            current_platform.ray_device_key, target_slice_name
-        )
+            bundle_assignments = self._get_bundle_assignments(
+                placement_group, bundle_to_node_id
+            )
+            ray_nodes, target_slice_name, slice_layout = self._validate_slice_placement(
+                bundle_assignments, dp_size, slice_world_size
+            )
+        except BaseException:
+            if created_pg:
+                ray.util.remove_placement_group(placement_group)
+                self.parallel_config.placement_group = None
+            raise
         host_order = slice_layout.host_order
         chips_per_host = slice_layout.chips_per_host
         slice_chips = sum(chips_per_host.values())
-        # Multi-host slicebuilder/NNODES span every host in host_order; a
-        # single-host engine may still use a subset of its host's chips.
-        if (dp_size > 1 or len(host_order) > 1) and slice_chips != slice_world_size:
-            hint = (
-                "; pin placement group to a matching slice via "
-                "bundle_label_selector or SlicePlacementGroup"
-                if target_slice_name is not None
-                else ""
-            )
-            raise ValueError(
-                f"Expected {slice_world_size} chips (world_size={self.world_size}, "
-                f"dp_size={dp_size}), but {_slice_scope(target_slice_name)} reports "
-                f"{slice_chips} across {len(host_order)} hosts{hint}."
-            )
         driver_node = ray.get_runtime_context().get_node_id()
 
         # Step 4: Create broadcast MessageQueue.
@@ -764,19 +793,23 @@ class RayDistributedExecutorV2(RayExecutorV2):
         else:
             master_port = str(get_open_port())
 
-        # Use slice-label topology only on full-slice runs so partial-slice
-        # runs (e.g. TP=4 on 2x4) still use get_tpu_multihost_topology.
-        if slice_layout.topology is not None and slice_chips == slice_world_size:
+        driver_info = next((n for n in ray_nodes if n.get("NodeID") == driver_node), {})
+        off_slice_driver = (
+            target_slice_name is not None
+            and get_tpu_slice_name_from_node(driver_info) != target_slice_name
+        )
+        # Derive topology from slice labels only for off-slice full-slice runs
+        # so on-slice drivers keep their GKE/user TORCH_TPU_TOPOLOGY and partial
+        # single-host runs (e.g. TP=4 on 2x4) keep get_tpu_multihost_topology.
+        if (
+            off_slice_driver
+            and slice_layout.topology is not None
+            and slice_chips == slice_world_size
+        ):
             topology = slice_layout.topology
         else:
             topology = get_tpu_multihost_topology(slice_world_size)
-            driver_info = next(
-                (n for n in ray_nodes if n.get("NodeID") == driver_node), {}
-            )
-            if (
-                target_slice_name is not None
-                and get_tpu_slice_name_from_node(driver_info) != target_slice_name
-            ):
+            if off_slice_driver:
                 logger.warning(
                     "RayDistributedExecutorV2 | Off-slice driver falling back to "
                     "TORCH_TPU_TOPOLOGY=%s for %s (world_size=%d).",
@@ -1025,7 +1058,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
         dp_size, dp_rank, _ = self._get_dp_geometry()
         # Resolve slice layout before PG creation to scope or fail early.
         dp_layout = (
-            self._resolve_slice_host_layout(device_str, target_slice_name)
+            self._resolve_slice_host_layout(
+                device_str, target_slice_name, nodes=ray_nodes
+            )
             if dp_size > 1
             else None
         )

@@ -1595,6 +1595,7 @@ def _node(
     worker_id: str | None = None,
     *,
     tpu_topology: str | None = None,
+    accelerator_type: str | None = None,
     alive: bool = True,
 ) -> dict:
     labels = {
@@ -1603,6 +1604,7 @@ def _node(
             ("ray.io/tpu-slice-name", slice_name),
             ("ray.io/tpu-worker-id", worker_id),
             ("ray.io/tpu-topology", tpu_topology),
+            ("ray.io/accelerator-type", accelerator_type),
         )
         if v is not None
     }
@@ -1797,39 +1799,72 @@ def test_multislice_isolates_heterogeneous_and_homogeneous_slices(
 
 
 @pytest.mark.parametrize(
-    ("driver_env", "ws", "hosts", "chips", "label_topo", "dev_name", "expected"),
+    (
+        "driver_env",
+        "ws",
+        "hosts",
+        "chips",
+        "label_topo",
+        "accel_type",
+        "driver_id",
+        "dev_name",
+        "expected",
+    ),
     [
-        ("2,2,1,2", 16, 2, 8, "2x2x2", None, "2,2,2,2"),
-        ("9,9,9,9", 8, 1, 8, "2x4", None, "2,4,1"),
-        ("9,9,9,9", 8, 1, 8, "2x2x1", None, "2,2,1,2"),
-        ("2,2,1,2", 4, 1, 4, "2x2x1", None, "2,2,1,2"),
-        ("9,9,9,9", 128, 16, 8, "4x8x4", None, "9,9,9,9"),
-        ("9,9,9,9", 256, 32, 8, "4x8x8", None, "4,8,8,2"),
-        ("9,9,9,9", 32, 4, 8, "2x2x8", None, "9,9,9,9"),
-        (None, 4, 1, 8, "2x4", "TPU v6e", "2,2,1"),
-        ("9,9,9,9", 8, 1, 8, None, None, "9,9,9,9"),
+        ("2,2,1,2", 16, 2, 8, "2x2x2", "TPU-V7X", "s0", None, "2,2,2,2"),
+        ("9,9,9,9", 8, 1, 8, "2x4", "TPU-V6E", "s0", None, "2,4,1"),
+        ("9,9,9,9", 8, 1, 8, "2x4", "TPU-V5LITEPOD", "s0", None, "2,4,1"),
+        ("9,9,9,9", 8, 1, 8, "2x2x1", "TPU-V7X", "s0", None, "2,2,1,2"),
+        ("9,9,9,9", 4, 1, 4, "2x2x1", "TPU-V5P", "s0", None, "9,9,9,9"),
+        ("9,9,9,9", 8, 2, 4, "2x2x2", "TPU-V5P", "s0", None, "2,2,2,2"),
+        ("2,2,2", 8, 2, 4, "2x2x2", "TPU-V5P", "s1_0", None, "2,2,2"),
+        ("9,9,9,9", 32, 4, 8, "2x2x8", "TPU-V7X", "s0", None, "9,9,9,9"),
+        (None, 4, 1, 8, "2x4", "TPU-V6E", "s0", "TPU v6e", "2,2,1"),
+        ("9,9,9,9", 16, 2, 8, "2x2x2", None, "s0", None, "9,9,9,9"),
+        ("9,9,9,9", 8, 1, 8, None, "TPU-V7X", "s0", None, "9,9,9,9"),
     ],
     ids=[
-        "2x2x2_full_slice_overrides_driver",
+        "2x2x2_v7x_off_slice_overrides_driver",
         "2x4_v6e_full_slice",
+        "2x4_v5e_full_slice",
         "2x2x1_v7x_full_slice",
         "v5p_2x2x1_4chip_falls_back",
-        "4x8x4_v5p_falls_back",
-        "4x8x8_v5p_full_slice",
+        "v5p_2x2x2_off_slice_full_slice",
+        "v5p_2x2x2_on_slice_preserves_driver_env",
         "2x2x8_unmatched_falls_back",
         "2x4_v6e_partial_slice_falls_back",
+        "missing_accel_type_falls_back",
         "fallback_without_label",
     ],
 )
 def test_multislice_topology_from_slice_labels(
-    monkeypatch, driver_env, ws, hosts, chips, label_topo, dev_name, expected
+    monkeypatch,
+    driver_env,
+    ws,
+    hosts,
+    chips,
+    label_topo,
+    accel_type,
+    driver_id,
+    dev_name,
+    expected,
 ):
     _clear_tpu_env(monkeypatch)
     if driver_env is not None:
         monkeypatch.setenv("TORCH_TPU_TOPOLOGY", driver_env)
     if dev_name is not None:
         monkeypatch.setattr(TpuPlatform, "get_device_name", lambda: dev_name)
-    nodes = [_node("s0", "10.0.0.10", 8, "slice-0", "0", tpu_topology="2x2x1")] + [
+    nodes = [
+        _node(
+            "s0",
+            "10.0.0.10",
+            8,
+            "slice-0",
+            "0",
+            tpu_topology="2x2x1",
+            accelerator_type="TPU-V7X",
+        )
+    ] + [
         _node(
             f"s1_{i}",
             f"10.0.0.{20 + i}",
@@ -1837,6 +1872,7 @@ def test_multislice_topology_from_slice_labels(
             "slice-1",
             str(i),
             tpu_topology=label_topo,
+            accelerator_type=accel_type,
         )
         for i in range(hosts)
     ]
@@ -1847,8 +1883,8 @@ def test_multislice_topology_from_slice_labels(
         nodes=nodes,
         bundles=bundles,
         worker_tpu_ids=[(f"s1_{idx // chips}", [idx % chips]) for idx in range(ws)],
-        current_node_id="s0",
-        current_ip="10.0.0.10",
+        current_node_id=driver_id,
+        current_ip="10.0.0.10" if driver_id == "s0" else "10.0.0.20",
         topology=None,
     )
     assert actors
@@ -1873,8 +1909,24 @@ def test_multislice_warns_on_off_slice_topology_fallback(
     monkeypatch.setattr(TpuPlatform, "get_device_name", lambda: "")
     nodes = [
         _node("cpu_head", "10.0.0.10", None),
-        _node("s1_0", "10.0.0.20", 8, "slice-1", "0", tpu_topology="2x8"),
-        _node("s1_1", "10.0.0.21", 8, "slice-1", "1", tpu_topology="2x8"),
+        _node(
+            "s1_0",
+            "10.0.0.20",
+            8,
+            "slice-1",
+            "0",
+            tpu_topology="2x8",
+            accelerator_type="TPU-V6E",
+        ),
+        _node(
+            "s1_1",
+            "10.0.0.21",
+            8,
+            "slice-1",
+            "1",
+            tpu_topology="2x8",
+            accelerator_type="TPU-V6E",
+        ),
     ]
     worker_ids = [("s1_0", [c]) for c in range(8)] + [("s1_1", [c]) for c in range(8)]
     with patch.object(rde2.logger, "warning") as mock_warn:
@@ -2047,14 +2099,20 @@ def test_multislice_standalone_pg_scoping(
             r"spans multiple TPU slices.*bundle_label_selector",
         ),
         (_node("n_b", "10.0.0.2", 8), r"mixes labeled TPU slice.*unlabeled nodes"),
+        (
+            None,
+            r"Placement group bundle node 'n_b' was not found in ray\.nodes\(\)\.",
+        ),
     ],
-    ids=["cross_slice", "mixed_labeled_unlabeled"],
+    ids=["cross_slice", "mixed_labeled_unlabeled", "missing_bundle_node"],
 )
 def test_multislice_rejects_invalid_placement_group(
     monkeypatch, second_node, error_regex
 ):
     _clear_tpu_env(monkeypatch)
-    nodes = [_node("n_a", "10.0.0.1", 8, "slice-0", "0"), second_node]
+    nodes = [_node("n_a", "10.0.0.1", 8, "slice-0", "0")]
+    if second_node is not None:
+        nodes.append(second_node)
     with pytest.raises(RuntimeError, match=error_regex):
         _run_init_executor_mocked(
             monkeypatch,
@@ -2110,6 +2168,56 @@ def test_multislice_rejects_partial_slice_on_multihost(
         )
     rde2.MessageQueue.assert_not_called()
     rde2.ray.remote.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "external_pg",
+    [False, True],
+    ids=["standalone_pg_removed", "external_pg_preserved"],
+)
+def test_multislice_pg_cleanup_on_pre_spawn_validation_error(monkeypatch, external_pg):
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node(
+            "w0",
+            "10.0.0.1",
+            8,
+            "tpu-2x2x2-0",
+            "0",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+        _node(
+            "w1",
+            "10.0.0.2",
+            8,
+            "tpu-2x2x2-0",
+            "1",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+    ]
+    provided_pg = MagicMock(name="external_pg") if external_pg else None
+    executor = _make_executor(world_size=8, tp_size=8, placement_group=provided_pg)
+    with pytest.raises(ValueError, match="Expected 8 chips"):
+        _run_init_executor_mocked(
+            monkeypatch,
+            executor=executor,
+            nodes=nodes,
+            bundles=[(i, "w0", "10.0.0.1") for i in range(8)],
+            worker_tpu_ids=[("w0", [c]) for c in range(8)],
+            current_node_id="w0",
+            current_ip="10.0.0.1",
+            topology=None,
+        )
+    if external_pg:
+        rde2.ray.util.remove_placement_group.assert_not_called()
+        assert executor.parallel_config.placement_group is provided_pg
+    else:
+        rde2.ray.util.remove_placement_group.assert_called_once_with(
+            rde2.ray.util.placement_group.return_value
+        )
+        assert executor.parallel_config.placement_group is None
 
 
 @pytest.mark.parametrize(
@@ -2206,9 +2314,33 @@ def test_unlabeled_lws_orders_hosts_by_worker_index(monkeypatch):
 
 def test_resolve_slice_host_layout_isolates_cache_per_slice(monkeypatch):
     _clear_tpu_env(monkeypatch)
-    s0 = _node("s0", "10.0.1.1", 8, "slice-0", "0", tpu_topology="2x2x1")
-    s1_w0 = _node("s1_0", "10.0.2.1", 8, "slice-1", "0", tpu_topology="2x2x2")
-    s1_w1 = _node("s1_1", "10.0.2.2", 8, "slice-1", "1", tpu_topology="2x2x2")
+    s0 = _node(
+        "s0",
+        "10.0.1.1",
+        8,
+        "slice-0",
+        "0",
+        tpu_topology="2x2x1",
+        accelerator_type="TPU-V7X",
+    )
+    s1_w0 = _node(
+        "s1_0",
+        "10.0.2.1",
+        8,
+        "slice-1",
+        "0",
+        tpu_topology="2x2x2",
+        accelerator_type="TPU-V7X",
+    )
+    s1_w1 = _node(
+        "s1_1",
+        "10.0.2.2",
+        8,
+        "slice-1",
+        "1",
+        tpu_topology="2x2x2",
+        accelerator_type="TPU-V7X",
+    )
     mock_ray = _setup_mock_ray_common(monkeypatch, nodes=[s0])
     executor = _make_executor(world_size=8, tp_size=8)
 
@@ -2237,70 +2369,118 @@ def test_resolve_slice_host_layout_isolates_cache_per_slice(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("chips", "alive"),
-    [(8, False), (None, True)],
-    ids=["dead_host", "drained_host"],
+    ("extra_nodes", "ws", "bundles", "expected_hosts", "expected_topo"),
+    [
+        (
+            [
+                _node(
+                    "s0_1",
+                    "10.0.0.2",
+                    8,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=False,
+                ),
+            ],
+            8,
+            [(0, "s0_0", "10.0.0.1")],
+            ["10.0.0.1"],
+            "2,2,1,2",
+        ),
+        (
+            [
+                _node(
+                    "s0_1",
+                    "10.0.0.2",
+                    None,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=True,
+                ),
+            ],
+            8,
+            [(0, "s0_0", "10.0.0.1")],
+            ["10.0.0.1"],
+            "2,2,1,2",
+        ),
+        (
+            [],
+            8,
+            [(0, "s0_0", "10.0.0.1")],
+            ["10.0.0.1"],
+            "2,2,1,2",
+        ),
+        (
+            [
+                _node(
+                    "s0_1_old",
+                    "10.0.0.99",
+                    8,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=False,
+                ),
+                _node(
+                    "s0_1_new",
+                    "10.0.0.2",
+                    8,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=True,
+                ),
+            ],
+            16,
+            [(0, "s0_0", "10.0.0.1"), (1, "s0_1_new", "10.0.0.2")],
+            ["10.0.0.1", "10.0.0.2"],
+            "2,2,2,2",
+        ),
+    ],
+    ids=["dead_host", "drained_host", "unregistered_host", "restarted_host"],
 )
-def test_multislice_incomplete_slice_falls_back_topology(monkeypatch, chips, alive):
+def test_multislice_host_lifecycle_topology(
+    monkeypatch, extra_nodes, ws, bundles, expected_hosts, expected_topo
+):
     _clear_tpu_env(monkeypatch)
     monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2,2,1,2")
     nodes = [
         _node("s1_alive", "10.0.0.99", 8, "slice-1", "0", alive=True),
         _node("s1_dead", "10.0.0.98", 8, "slice-1", "1", alive=False),
-        _node("s0_0", "10.0.0.1", 8, "slice-0", "0", tpu_topology="2x2x2"),
         _node(
-            "s0_1", "10.0.0.2", chips, "slice-0", "1", tpu_topology="2x2x2", alive=alive
-        ),
-    ]
-    actors = _run_init_executor_mocked(
-        monkeypatch,
-        executor=_make_executor(world_size=8, tp_size=8, placement_group=MagicMock()),
-        nodes=nodes,
-        bundles=[(0, "s0_0", "10.0.0.1")],
-        worker_tpu_ids=[("s0_0", [c]) for c in range(8)],
-        topology=None,
-    )
-    assert actors
-    expected_sb = ",".join(f"10.0.0.1:{8070 + c}" for c in range(8))
-    for a in actors:
-        env = a.initialize_worker.remote.call_args[0][1]
-        assert env["NNODES"] == "1"
-        assert env["MASTER_ADDR"] == "10.0.0.1"
-        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
-        assert env["TORCH_TPU_TOPOLOGY"] == "2,2,1,2"
-
-
-def test_multislice_restarted_host_recovers_topology(monkeypatch):
-    _clear_tpu_env(monkeypatch)
-    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2,2,1,2")
-    nodes = [
-        _node("s0_0", "10.0.0.1", 8, "slice-0", "0", tpu_topology="2x2x2"),
-        _node(
-            "s0_1_old",
-            "10.0.0.99",
+            "s0_0",
+            "10.0.0.1",
             8,
             "slice-0",
-            "1",
+            "0",
             tpu_topology="2x2x2",
-            alive=False,
+            accelerator_type="TPU-V7X",
         ),
-        _node("s0_1_new", "10.0.0.2", 8, "slice-0", "1", tpu_topology="2x2x2"),
+        *extra_nodes,
     ]
+    worker_tpu_ids = [(node_id, [c]) for _, node_id, _ in bundles for c in range(8)]
     actors = _run_init_executor_mocked(
         monkeypatch,
-        executor=_make_executor(world_size=16, tp_size=16, placement_group=MagicMock()),
+        executor=_make_executor(world_size=ws, tp_size=ws, placement_group=MagicMock()),
         nodes=nodes,
-        bundles=[(0, "s0_0", "10.0.0.1"), (1, "s0_1_new", "10.0.0.2")],
-        worker_tpu_ids=[("s0_0", [c]) for c in range(8)]
-        + [("s0_1_new", [c]) for c in range(8)],
+        bundles=bundles,
+        worker_tpu_ids=worker_tpu_ids,
         topology=None,
     )
     assert actors
+    expected_sb = ",".join(f"{h}:{8070 + c}" for h in expected_hosts for c in range(8))
     for a in actors:
-        assert (
-            a.initialize_worker.remote.call_args[0][1]["TORCH_TPU_TOPOLOGY"]
-            == "2,2,2,2"
-        )
+        env = a.initialize_worker.remote.call_args[0][1]
+        assert env["NNODES"] == str(len(expected_hosts))
+        assert env["MASTER_ADDR"] == expected_hosts[0]
+        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
+        assert env["TORCH_TPU_TOPOLOGY"] == expected_topo
 
 
 def test_resolve_slice_host_layout_empty_hosts_fails_without_caching(monkeypatch):
