@@ -118,7 +118,7 @@ def picked_generations(
     return tuple(gen for gen in generations if gen in wanted)
 
 
-def _own_steps(steps: Sequence[Any]) -> list[dict[str, Any]]:
+def own_steps(steps: Sequence[Any]) -> list[dict[str, Any]]:
     """The step objects of `steps`, with each group followed by its steps."""
     found: list[dict[str, Any]] = []
     for step in steps:
@@ -126,7 +126,7 @@ def _own_steps(steps: Sequence[Any]) -> list[dict[str, Any]]:
             continue
         found.append(step)
         if isinstance(step.get("steps"), list):
-            found.extend(_own_steps(step["steps"]))
+            found.extend(own_steps(step["steps"]))
     return found
 
 
@@ -143,7 +143,7 @@ def stamp_tpu_generation(steps: Sequence[Any], generation: TpuGeneration) -> Non
     form read here, since a step passed over would go up under another
     generation's name.
     """
-    own = _own_steps(steps)
+    own = own_steps(steps)
     for step in own:
         for field in ("key", "label", "group"):
             if field in step and not isinstance(step[field], str):

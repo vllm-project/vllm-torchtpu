@@ -45,7 +45,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
-from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
     build_kimi_dispatched_kda_op,
     build_kimi_pooled_kda_op,
@@ -164,9 +163,6 @@ class KdaAttention(nn.Module, MambaBase):
         gate_lower_bound: Floor of the per-token log-decay, or ``None`` for
             the unbounded gate.
         beta_scale: Beta is ``beta_scale * sigmoid(b)``.
-
-    The unified KV pool supports only ``beta_scale=1`` and equal head sizes;
-    other configurations are rejected at construction when it is enabled.
     """
 
     supports_dcp = False
@@ -189,25 +185,6 @@ class KdaAttention(nn.Module, MambaBase):
         beta_scale: float = 1.0,
     ) -> None:
         super().__init__()
-        supports_pooled = beta_scale == 1.0 and head_v_dim == head_k_dim
-        # TODO(#3956): Support beta_scale != 1 and head_v_dim != head_k_dim in the
-        # pooled KDA op (build_kimi_pooled_kda_op) and its unified-pool state
-        # layout, which handle only beta = sigmoid(b) and value heads as wide
-        # as key heads. Until then such models must run without the unified
-        # KV pool and therefore without prefix caching, which needs the pool
-        # on hybrid models.
-        if not supports_pooled:
-            model_config = vllm_config.model_config
-            architecture = (
-                model_config.architecture if model_config is not None else None
-            )
-            if unified_kv_layout_enabled_for_architecture(architecture):
-                raise NotImplementedError(
-                    "The unified KV pool supports KDA only with beta_scale=1 and "
-                    "equal key and value head sizes; run with "
-                    "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 and "
-                    "--no-enable-prefix-caching"
-                )
         self.prefix = prefix
         self.vllm_config = vllm_config
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -332,16 +309,13 @@ class KdaAttention(nn.Module, MambaBase):
         # block-size derivation for the pool runs after model construction
         # (hybrid layers are built before the adjusted value exists), so the
         # op reads cache_config.block_size per call, not here.
-        self.pooled_kda_op = (
-            build_kimi_pooled_kda_op(
-                prefix,
-                lower_bound=gate_lower_bound,
-                eps=norm_eps,
-                vllm_config=vllm_config,
-                num_spec_tokens=self.num_spec_tokens,
-            )
-            if supports_pooled
-            else None
+        self.pooled_kda_op = build_kimi_pooled_kda_op(
+            prefix,
+            lower_bound=gate_lower_bound,
+            eps=norm_eps,
+            vllm_config=vllm_config,
+            num_spec_tokens=self.num_spec_tokens,
+            beta_scale=beta_scale,
         )
 
         context = vllm_config.compilation_config.static_forward_context
@@ -514,8 +488,6 @@ class KdaAttention(nn.Module, MambaBase):
             raise NotImplementedError(
                 "KDA does not support PCP streaming prefill with the unified KV pool"
             )
-        # `__init__` rejects the unified pool when it cannot build this op.
-        assert self.pooled_kda_op is not None
         state_indices = metadata.mamba_state_indices
         if state_indices is None:
             raise RuntimeError(
