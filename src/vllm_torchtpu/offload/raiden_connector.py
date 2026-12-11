@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -388,6 +389,38 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
         if self._write_back is not None:
             self._write_back.bind_block_pool(gpu_block_pool)
+
+    # TODO(https://github.com/vllm-project/vllm/pull/67486): delete this
+    # override and `flush_real_reuse` once the vLLM pin has that fix.
+    def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
+        """`flush_real_reuse`: local prefix-hit blocks hold no new writes, so
+        they do not flush pending stores."""
+        super()._update_req_states(scheduler_output)
+        if self._host_store.flush_real_reuse:
+            self._current_batch_allocated_block_ids -= self._local_hit_block_ids(
+                scheduler_output
+            )
+
+    def _local_hit_block_ids(self, scheduler_output: SchedulerOutput) -> set[int]:
+        """The local prefix-cache hit blocks of the step's new and resumed
+        requests, by vllm-project/vllm#67486's rule."""
+        hits: set[int] = set()
+        for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
+            req_status = self._req_status.get(req_id)
+            if not is_full_table or not block_id_groups or req_status is None:
+                continue
+            # The scheduler can shorten the hit after the connector's lookup.
+            hit_tokens = min(
+                req_status.num_locally_computed_tokens,
+                req_status.req.num_computed_tokens,
+            )
+            for group_config in self.config.kv_group_configs:
+                if isinstance(group_config.kv_cache_spec, MambaSpec):
+                    continue
+                num_blocks = hit_tokens // group_config.tokens_per_block
+                group_blocks = block_id_groups[group_config.group_idx][:num_blocks]
+                hits.update(bid for bid in group_blocks if bid != 0)
+        return hits
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""

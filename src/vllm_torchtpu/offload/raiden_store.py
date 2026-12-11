@@ -219,6 +219,7 @@ class HostStoreTuning:
     - touch_on_finish: the same refresh as lru_refresh 2, timed by the store
       policy: at the request's finish (write-through) or at its write-back
       flush.
+    - flush_real_reuse: local prefix-hit blocks do not flush pending stores.
     """
 
     host_order_dma: bool = False
@@ -228,6 +229,7 @@ class HostStoreTuning:
     max_inflight_load_runs: int = 0
     lru_refresh: int = 0
     touch_on_finish: bool = False
+    flush_real_reuse: bool = False
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:
