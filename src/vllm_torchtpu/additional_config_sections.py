@@ -58,6 +58,14 @@ MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 # (HC prefill tiles, the QSA prefill bound, engram CPU offload): read by
 # models/qwen4_exp/experimental/attention.py, model.py, mtp.py and plan.py.
 QWEN4_EXP_KEY = "qwen4_exp"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_AUTO_H2D_KEY = "tpu_raiden_rl_auto_h2d"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_BIND_IP_KEY = "tpu_raiden_rl_bind_ip"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
 # moe_reference_parity.py
 SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # layers/adapter/attention.py
@@ -89,6 +97,10 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         DENSE_SEQUENCE_PARALLEL_KEY,
         MOE_REMOTE_SCATTER_KEY,
         QWEN4_EXP_KEY,
+        RAIDEN_RL_AUTO_H2D_KEY,
+        RAIDEN_RL_BIND_IP_KEY,
+        RAIDEN_RL_PARALLELISM_KEY,
+        RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         SILU_BF16_KEY,
         SPARSE_MLA_SC_GATHER_RING_KEY,
         TOPK_WEIGHTS_FLOAT32_KEY,

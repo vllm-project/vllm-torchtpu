@@ -1714,7 +1714,10 @@ def test_check_and_update_config_rejects_invalid_raiden_sync_config():
 
     vllm_config = MagicMock()
     vllm_config.additional_config = {RAIDEN_RL_PARALLELISM_KEY: 0}
-    with pytest.raises(ValueError, match=RAIDEN_RL_PARALLELISM_KEY):
+    # The reader's error, which a section the platform refuses never reaches.
+    with pytest.raises(
+        ValueError, match=rf"\[{RAIDEN_RL_PARALLELISM_KEY!r}\] must be an int >= 1"
+    ):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
