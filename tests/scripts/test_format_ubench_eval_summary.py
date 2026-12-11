@@ -126,13 +126,43 @@ def test_golden_positive_cases(
     assert f"`{payload['generated_at']}`" in written
 
     if case_name == "pass_verdict_only":
-        expected_url = payload["public_links"][0]["url"]
-        assert f"- [Commit]({expected_url})" in written
+        assert "### Links" not in written
+        assert "| Hardware Family | `tpu7x` |" in written
         assert "| Error Code |" not in written
     elif case_name == "error_fail_closed":
         assert "| Commit | n/a |" in written
         assert "| Image Digest | n/a |" in written
+        assert "| Hardware Family | `redacted` |" in written
         assert "| Error Code | `VALIDATION_ERROR` |" in written
+
+
+def test_render_markdown_renders_allowlisted_public_links(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = copy.deepcopy(_load_golden()["golden_cases"]["pass_verdict_only"])
+    expected_url = (
+        "https://github.com/vllm-project/vllm-torchtpu/commit/"
+        "61fafa7d90ce8383854f16c5b4ca84f61395b160"
+    )
+    payload["public_links"] = [{"label": "Commit", "url": expected_url}]
+    summary_file = _write_json(tmp_path / "with_links.json", payload)
+    step_summary = tmp_path / "step_summary.md"
+
+    rc = formatter.main(
+        [
+            "--summary-json",
+            str(summary_file),
+            "--step-summary",
+            str(step_summary),
+        ]
+    )
+
+    written = step_summary.read_text(encoding="utf-8")
+    assert rc == 0
+    assert capsys.readouterr().out == written
+    assert "### Links" in written
+    assert f"- [Commit]({expected_url})" in written
 
 
 def test_negative_case_unknown_schema_version_fails_closed(
