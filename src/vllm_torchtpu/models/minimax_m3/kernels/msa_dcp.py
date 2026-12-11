@@ -2420,6 +2420,13 @@ def _attend_selected(
         common=common,
         num_heads=num_heads,
         prefill=num_tokens >= _MIN_CANDIDATE_TOKENS,
+        # Decode: each token's request row, so the work list can carry the
+        # pages (`msa_attention_lse._one_call_heads`).
+        token_rows=(
+            (seq_id * pages_per_seq, pages_per_seq)
+            if small and msa_attention_lse.decode_packed_ids()
+            else None
+        ),
     )
     threshold = msa_prefill_pairs.threshold()
     if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
@@ -2478,10 +2485,12 @@ def _attend_pairs(
 
 
 def _attend_tiles(
-    q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill
+    q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill,
+    token_rows=None,
 ):
     """`_attend_selected` by query tiles over their pages' unions
-    (`msa_attention_lse`)."""
+    (`msa_attention_lse`); `token_rows` as
+    `msa_attention_lse.msa_sparse_attention_lse_heads`'."""
     tiers = (
         msa_attention_lse.adaptive_tiers()
         if scale_cache is not None
@@ -2571,9 +2580,14 @@ def _attend_tiles(
                 **common,
                 **msa._fp4_attention_kwargs(scale_cache),
             )
-        # KV head h's K / V scales are scale-page rows 2h / 2h + 1.
+        # KV head h's K / V scales are scale-page rows 2h / 2h + 1. Only this
+        # (served, 4-bit) call takes the work list's page ids.
+        rows = {}
+        if token_rows is not None:
+            rows = dict(token_base=token_rows[0], row_words=token_rows[1])
         return msa_attention_lse.msa_sparse_attention_lse_heads(
-            q, kv_cache, keys, *args, head_major=True, **common, scale_cache=scale_cache
+            q, kv_cache, keys, *args, head_major=True, **common, scale_cache=scale_cache,
+            **rows,
         )
     if num_heads == 1:
         return msa_attention_lse.msa_sparse_attention_lse(
