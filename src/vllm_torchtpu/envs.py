@@ -93,7 +93,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
     TPU_MINIMAX_M3_AR_NORM_MIN_ROWS: int = 128
     TPU_MINIMAX_M3_AR_NORM_MAX_ROWS: int = 512
-    TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE: bool = False
+    TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE: bool = True
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = "qkv_proj@97-448;o_proj@97-448"
@@ -1066,9 +1066,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_AR_NORM_MAX_ROWS": env_int("TPU_MINIMAX_M3_AR_NORM_MAX_ROWS", 512),
     # Those epilogue calls state their duration to XLA
     # (`tp_all_reduce.cost_estimate`), so it can schedule weight prefetches
-    # under them.
+    # under them (0: they look free to XLA, as the target op's calls do).
     "TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE": env_bool(
-        "TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE", default=False
+        "TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE", default=True
     ),
     # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
     # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
