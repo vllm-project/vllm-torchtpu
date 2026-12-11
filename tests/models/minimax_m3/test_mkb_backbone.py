@@ -102,12 +102,13 @@ STK_SHAPES = dict(tw=((23, 128, 9216, 384), U8), ts=((23, 128, 72, 768), F32),  
 def test_prologue_and_layer_body_trace_at_served_shapes(t, kind):
     mesh = _mesh()
     meta = _meta(t)
-    pro = mb._prologue_fn(2, 16, 8)
+    pro = mb.prologue_padded(mb._prologue_fn(2, 16, 8))  # the served op's form: outputs padded to T_max
     ins = [_sds(*meta[nm]) for nm in mb.META_IN]
     outs = jax.eval_shape(_local(pro, mesh, len(ins), len(mb.PLAN_OUT)), *ins)
     assert len(outs) == len(mb.PLAN_OUT)
     p = dict(zip(mb.PLAN_OUT, outs))
-    assert p["cos_sin"].shape == (t * N, 64) and p["mask"].shape == (t * N, 1)
+    tm = mb.MAX_TOKENS
+    assert p["cos_sin"].shape == (tm * N, 64) and p["mask"].shape == (tm * N, 1)
     c = _cfg(kind)
     fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
                  sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))

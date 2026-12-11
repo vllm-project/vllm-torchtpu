@@ -167,7 +167,8 @@ def applies(model: Any, num_tokens: int) -> bool:
     from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
 
     plan = plan_of(model)
-    if plan is None or plan.mode == "layout" or not 0 < num_tokens <= MAX_TOKENS or num_tokens % 8:
+    # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
+    if plan is None or plan.mode == "layout" or not 0 < num_tokens <= MAX_TOKENS:
         return False
     attn = plan.sites[0].layer.self_attn
     md = get_forward_context().attn_metadata
@@ -508,16 +509,39 @@ def _prologue_fn(dcp: int, topk: int, decode_rows: int):
     return fn
 
 
+def _at_tmax(shapes):
+    """The step shapes with T = MAX_TOKENS (every prologue output's size is monotone in T)."""
+    shapes = list(shapes)
+    i = META_IN.index("positions")
+    shapes[i] = jax.ShapeDtypeStruct((MAX_TOKENS,), shapes[i].dtype)
+    return shapes
+
+
+def prologue_padded(raw):
+    """The prologue with every output padded on dim 0 to its size at T = MAX_TOKENS: static shapes, so the op's
+    fake never reads the symbolic T (a T-dependent fake specializes the compile range's trace). The layer op
+    slices back to this step's sizes."""
+    def fn(*args):
+        res = raw(*args)
+        mx = jax.eval_shape(raw, *_at_tmax(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args))
+        return tuple(jnp.pad(r, ((0, m.shape[0] - r.shape[0]),) + ((0, 0),) * (r.ndim - 1)) for r, m in zip(res, mx))
+    return fn
+
+
 def _build_prologue_op(plan: Plan):
     a0 = plan.sites[0].layer.self_attn
     _, topk, _, _ = a0.msa_config
-    fn = _prologue_fn(int(a0.dcp_size), int(topk), int(a0.decode_rows))
+    raw = _prologue_fn(int(a0.dcp_size), int(topk), int(a0.decode_rows))
+    fn = prologue_padded(raw)
     specs = tuple(P(plan.axis) for _ in META_IN)
     out = tuple(P(plan.axis) for _ in PLAN_OUT)
+    ipos, ipad = META_IN.index("positions"), META_IN.index("is_padding")
 
     def fake(*args):
-        shapes = [jax.ShapeDtypeStruct(tuple(a.shape), _jdt(a.dtype)) for a in args]
-        res = jax.eval_shape(fn, *shapes)
+        # positions / is_padding may be T-sized (symbolic): never read their sizes (only T <= MAX_TOKENS matters)
+        shapes = [jax.ShapeDtypeStruct((MAX_TOKENS,) if i in (ipos, ipad) else tuple(int(d) for d in a.shape),
+                                       _jdt(a.dtype)) for i, a in enumerate(args)]
+        res = jax.eval_shape(raw, *_at_tmax(shapes))
         return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
 
     return _jax_op("pallas::minimax_m3_mkb_prologue", plan.mesh, fn, META_IN, specs, out, fake)
@@ -579,6 +603,7 @@ class SiteCfg:
     plus_one2: bool
     moe_offset: int
     interpret: bool = False
+    decode_rows: int = 8  # 1 + speculative tokens (the prologue's decode-step check)
     row0s: tuple = ()  # one static scale row0 per layer of the call (nl = len); () = (row0,)
     unstack: tuple = ()  # STACKED / EP_STACKED names passed per layer (RESTACK=0)
     qkvn: bool = True  # False: the call returns (MoE output, residual) for a served front / the final norm
@@ -609,7 +634,7 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
         eps=float(s.layer.post_attention_layernorm.variance_epsilon),
         plus_one=bool(statics[0]) if statics else False,
         plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None,
-        moe_offset=int(moe_offset),
+        moe_offset=int(moe_offset), decode_rows=int(attn.decode_rows),
         unstack=tuple(x for x in per_names if x in ("tw", "ts") or x.startswith("ep_")))
 
 
@@ -674,6 +699,19 @@ def layer_body(c: SiteCfg):
         pers = [{nm: next(it) for nm in c.per_names} for _ in range(nl)]
         stk = {nm: next(it) for nm in c.stk_names}
         t, nq = qkv.shape
+        # the prologue op pads its outputs to T = MAX_TOKENS sizes: back to this step's
+        kv0, idx0 = pers[0]["kv"], pers[0]["idx"]
+        real = dict(zip(PLAN_OUT, jax.eval_shape(_prologue_fn(c.dcp, c.topk, c.decode_rows), *(
+            jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
+                (sl.shape, sl.dtype), (bt.shape, bt.dtype), (cu.shape, cu.dtype), ((3,), I32), ((t,), I32),
+                (dr.shape, dr.dtype), ((1, cos_sin.shape[1]), cos_sin.dtype), ((t,), jnp.bool_),
+                (kv0.shape, kv0.dtype), (idx0.shape, idx0.dtype))))))
+        cut = lambda nm, x: x[:real[nm].shape[0]]  # noqa: E731
+        smem = {nm: cut(nm, v) for nm, v in smem.items()}
+        cos_sin, table, words, pos, mask = (cut(nm, v) for nm, v in (
+            ("cos_sin", cos_sin), ("table", table), ("words", words), ("pos", pos), ("mask", mask)))
+        pages, slots, q_pad, max_tiles = (cut(nm, v) for nm, v in (
+            ("pages", pages), ("slots", slots), ("q_pad", q_pad), ("max_tiles", max_tiles)))
         h = res.shape[1]
         nq_out = nq if c.qkvn else 0
         # norm stacks (TPU_MINIMAX_M3_NORM_STACK): already f32 with the Gemma +1 folded; no in-op cast (a cast of a
