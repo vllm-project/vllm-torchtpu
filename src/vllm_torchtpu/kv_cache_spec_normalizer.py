@@ -204,6 +204,9 @@ def _subpage_packing_blocker(
         return "speculative decoding"
     if vllm_config.kv_transfer_config is not None:
         return "KV transfer"
+    # vLLM builds kv_transfer_config from this only after the platform asks.
+    if vllm_config.cache_config.kv_offloading_size is not None:
+        return "--kv-offloading-size"
     if (
         parallel_config.prefill_context_parallel_size > 1
         or parallel_config.decode_context_parallel_size > 1

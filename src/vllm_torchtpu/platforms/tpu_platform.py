@@ -956,12 +956,15 @@ def _seq_along_lane_reason(vllm_config: VllmConfig) -> str | None:
     parallel = vllm_config.parallel_config
     # PCP streaming under HND needs an FP8 KV cache, DCP's draft kernels are
     # unmeasured on HND, and both legs of a KV connector must agree on the
-    # layout; leave those to the user.
+    # layout; leave those to the user. vLLM builds the offloading connector's
+    # kv_transfer_config from kv_offloading_size only after this runs.
     if parallel.prefill_context_parallel_size > 1:
         return None
     if parallel.decode_context_parallel_size > 1:
         return None
     if vllm_config.kv_transfer_config is not None:
+        return None
+    if vllm_config.cache_config.kv_offloading_size is not None:
         return None
     # SEQ_ALONG_LANE pages need page_size % 128 == 0. The platform sizes a
     # dense model's blocks and the unified hybrid pool's in multiples of 128.

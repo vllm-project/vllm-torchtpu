@@ -1062,6 +1062,7 @@ class TestTpuPlatform:
             pcp=1,
             dcp=1,
             kv_transfer_config=None,
+            kv_offloading_size=None,
             use_mla=False,
             head_sizes=(256, 256),
             draft_head_sizes=(256, 256),
@@ -1109,6 +1110,7 @@ class TestTpuPlatform:
                 user_specified_block_size=fields["user_block_size"] is not None,
                 block_size=fields["user_block_size"],
                 cache_dtype=fields["cache_dtype"],
+                kv_offloading_size=fields["kv_offloading_size"],
             ),
         )
 
@@ -1207,6 +1209,8 @@ class TestTpuPlatform:
             ({"pcp": 2}, "tpu7x-8", None),
             ({"dcp": 2}, "tpu7x-8", None),
             ({"kv_transfer_config": object()}, "tpu7x-8", None),
+            # vLLM builds kv_transfer_config from this after the platform hook.
+            ({"kv_offloading_size": 4.0}, "tpu7x-8", None),
             ({"user_block_size": 64}, "tpu7x-8", None),
             ({"use_mla": True}, "tpu7x-8", None),
             (
@@ -1229,6 +1233,39 @@ class TestTpuPlatform:
         fields = {"cache_dtype": "fp8", "kv_heads_per_rank": 1, **overrides}
         config = self._spec_layout_config(no_spec=True, **fields)
         assert tpu_platform._seq_along_lane_reason(config) == expected
+
+    def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):
+        """--kv-offloading-size has no kv_transfer_config yet when the
+        platform asks, and the runner will not pack under it."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+        from vllm_torchtpu.kv_cache_spec_normalizer import _subpage_packing_blocker
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.setattr(
+            PallasBatchedRPAAttentionBackend,
+            "supports_subpage_packing",
+            classmethod(lambda cls: True),
+        )
+        config = self._spec_layout_config(
+            no_spec=True,
+            cache_dtype="fp8",
+            head_sizes=(256, 512),
+            layer_kv_heads=(1, 1),
+            kv_offloading_size=4.0,
+        )
+        assert config.kv_transfer_config is None
+        assert (
+            _subpage_packing_blocker(
+                config, PallasBatchedRPAAttentionBackend, layout=VllmKVCacheLayout.LBNHC
+            )
+            == "--kv-offloading-size"
+        )
+        assert tpu_platform._subpage_packing_would_serve(config) is False
 
     @pytest.mark.parametrize("subpage_packing", [True, False])
     @pytest.mark.parametrize("gate", ["open", "hma_disabled", "unified_pool"])
