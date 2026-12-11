@@ -3489,7 +3489,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
     def _seed_token_paddings(self) -> list[int]:
         runner = self.runner
-        pcp_manager = getattr(runner, "pcp_manager", None)
+        pcp_manager = runner.pcp_manager
         if pcp_manager is not None:
             pcp_size = pcp_manager.sharding_plan.pcp_size
             return [t * pcp_size for t in runner.num_tokens_paddings]

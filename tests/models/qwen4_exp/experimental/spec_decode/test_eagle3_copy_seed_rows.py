@@ -14,6 +14,7 @@
 """Fused async draft seed extras (draft rows, padded rejected counts) and the
 loop-width bootstrap scatter on the model-owned EAGLE/MTP proposer."""
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -108,9 +109,22 @@ def test_seed_extras_rows_follows_draft_rows_and_layout(
     assert proposer._seed_extras_rows(chunk) == expected
 
 
-def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch):
-    import contextlib
-
+@pytest.mark.parametrize(
+    "pcp_size,expected",
+    [
+        (
+            None,
+            [(16, 8), (16, 16), (32, 8), (32, 16), (32, 32)],
+        ),
+        (
+            2,
+            [(32, 8), (32, 16), (32, 32), (64, 8), (64, 16), (64, 32)],
+        ),
+    ],
+)
+def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
+    pcp_size: int | None, expected: list[tuple[int, int]], monkeypatch
+):
     monkeypatch.setattr(
         "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3.synchronize_tensors",
         lambda *_args: None,
@@ -122,7 +136,11 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch
         num_tokens_paddings=[16, 32],
         num_reqs_paddings=[8, 16, 32],
         max_num_reqs=32,
-        pcp_manager=SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=2)),
+        pcp_manager=(
+            SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=pcp_size))
+            if pcp_size is not None
+            else None
+        ),
         _precompile_timed=lambda _name: contextlib.nullcontext(),
     )
     seen: list[tuple[int, int]] = []
@@ -135,11 +153,4 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch
     proposer._draft_seed_input_ids = record_seed
     proposer._precompile_draft_seed()
 
-    assert seen == [
-        (32, 8),
-        (32, 16),
-        (32, 32),
-        (64, 8),
-        (64, 16),
-        (64, 32),
-    ]
+    assert seen == expected

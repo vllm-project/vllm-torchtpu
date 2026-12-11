@@ -2308,7 +2308,7 @@ class Eagle3Proposer:
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
-        pcp_manager = getattr(runner, "pcp_manager", None)
+        pcp_manager = runner.pcp_manager
         seed_token_paddings = (
             [t * pcp_manager.sharding_plan.pcp_size for t in runner.num_tokens_paddings]
             if pcp_manager is not None
