@@ -13,8 +13,10 @@
 # limitations under the License.
 """Tests for TPUWorker"""
 
+import gc
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -667,9 +669,6 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
 def test_warmup_applies_the_tpu_runner_settings_after_the_heap_freeze():
     """The gen-0 GC threshold and the GIL switch interval of the tpu_runner
     section are set once warm-up is done, after vLLM's freeze_gc_heap()."""
-    import gc
-    import sys
-
     seen = {}
 
     def freeze():

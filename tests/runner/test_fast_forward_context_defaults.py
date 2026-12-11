@@ -44,7 +44,6 @@ def test_off_takes_the_stock_forward_context(fresh, monkeypatch):
         lambda *a, **k: {},
         raising=False,
     )
-    ffc._CACHE.clear()
     pc = types.SimpleNamespace(
         data_parallel_size=1,
         use_sequence_parallel_moe=True,
@@ -58,13 +57,15 @@ def test_off_takes_the_stock_forward_context(fresh, monkeypatch):
     )
     cfg = types.SimpleNamespace(parallel_config=pc, compilation_config=cc)
     for _ in range(2):
+        attn_metadata = {}
         with ffc.fast_set_forward_context(
-            {},
+            attn_metadata,
             cfg,
             num_tokens=4,
             num_tokens_across_dp=torch.tensor([4], dtype=torch.int32),
         ):
-            pass
+            # vLLM's set_forward_context installed a context for this call.
+            assert fc.get_forward_context().attn_metadata is attn_metadata
     assert len(ffc._CACHE) == 0
 
 

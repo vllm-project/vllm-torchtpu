@@ -33,6 +33,22 @@ from vllm_torchtpu.runner import fast_forward_context as ffc
 from vllm_torchtpu.runner import host_trims, runner_options
 
 
+def _config(max_num_seqs, kv_role=None, runner=None):
+    """What the rule and the process settings read of an engine config."""
+    kv = None
+    if kv_role is not None:
+        kv = types.SimpleNamespace(
+            is_kv_producer=kv_role in ("kv_producer", "kv_both"),
+            is_kv_consumer=kv_role in ("kv_consumer", "kv_both"),
+        )
+    additional = {} if runner is None else {"tpu_runner": runner}
+    return types.SimpleNamespace(
+        scheduler_config=types.SimpleNamespace(max_num_seqs=max_num_seqs),
+        kv_transfer_config=kv,
+        additional_config=additional,
+    )
+
+
 @pytest.fixture
 def restore_envs_cache(monkeypatch):
     """Put back vllm_torchtpu.envs' uncached __getattr__ after the test."""
@@ -40,6 +56,22 @@ def restore_envs_cache(monkeypatch):
 
     monkeypatch.setattr(envs, "__getattr__", envs.__getattr__)
     yield
+
+
+@pytest.fixture
+def restore_process_settings():
+    """Put back the switch interval and the GC thresholds after the test."""
+    interval, threshold = sys.getswitchinterval(), gc.get_threshold()
+    yield
+    sys.setswitchinterval(interval)
+    gc.set_threshold(*threshold)
+
+
+@pytest.fixture
+def restore_trims():
+    """Leave the rule off after the test, as for an engine of 256 sequences."""
+    yield
+    host_trims.configure(_config(256))
 
 
 @pytest.mark.parametrize("rule_on", [False, True], ids=["off", "rule"])
@@ -169,14 +201,6 @@ def test_conn_stats_polled_on_a_step_that_finishes_something(monkeypatch, what):
 # --- process-wide tpu_runner settings ------------------------------------------
 
 
-@pytest.fixture
-def restore_process_settings():
-    interval, threshold = sys.getswitchinterval(), gc.get_threshold()
-    yield
-    sys.setswitchinterval(interval)
-    gc.set_threshold(*threshold)
-
-
 def test_process_settings_default_to_pythons(restore_process_settings):
     interval, threshold = sys.getswitchinterval(), gc.get_threshold()
     host_trims.apply_process_settings(_config(1))
@@ -206,27 +230,6 @@ def test_after_warm_up_applies_the_process_settings(
 
 
 # --- the batch-1 rule ------------------------------------------------------------
-
-
-def _config(max_num_seqs, kv_role=None, runner=None):
-    kv = None
-    if kv_role is not None:
-        kv = types.SimpleNamespace(
-            is_kv_producer=kv_role in ("kv_producer", "kv_both"),
-            is_kv_consumer=kv_role in ("kv_consumer", "kv_both"),
-        )
-    additional = {} if runner is None else {"tpu_runner": runner}
-    return types.SimpleNamespace(
-        scheduler_config=types.SimpleNamespace(max_num_seqs=max_num_seqs),
-        kv_transfer_config=kv,
-        additional_config=additional,
-    )
-
-
-@pytest.fixture
-def restore_trims():
-    yield
-    host_trims.configure(_config(256))
 
 
 @pytest.mark.parametrize(
@@ -420,13 +423,7 @@ def _drafter_calls(monkeypatch, rule_on, fused):
         eagle3, "set_vllm_model_wrapper_context", lambda **_: contextlib.nullcontext()
     )
     monkeypatch.setattr(eagle3, "set_model_tag", lambda _tag: contextlib.nullcontext())
-    # A draft config that does not evaluate guards: the case in which vLLM
-    # skips an AOT function's guard check when it loads it from its cache.
-    draft_config = types.SimpleNamespace(
-        compilation_config=types.SimpleNamespace(
-            dynamic_shapes_config=types.SimpleNamespace(evaluate_guards=False)
-        )
-    )
+    draft_config = types.SimpleNamespace()
     seq_lens = torch.zeros(2, dtype=torch.int32)
     proposer = types.SimpleNamespace(
         draft_vllm_config=draft_config,
