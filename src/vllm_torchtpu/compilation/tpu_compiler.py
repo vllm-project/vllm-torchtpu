@@ -198,6 +198,11 @@ def _deserialize_entry(entry: Any) -> Callable[..., Any]:
 _TPU_COMPILE_ENV_IGNORED = {
     # Startup, diagnostics, and orchestration only; these do not affect the
     # compiled model or custom-kernel lowering.
+    # Host-only scheduler / KV-transfer knobs (their docstrings promise an
+    # unchanged compile-cache key).
+    "XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD",
+    "XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S",
+    "XCLIMB_SCHED_KV_PREFETCH_WAITING",
     "DP_SCHED_ENABLED",
     "PYTHON_TRACER_LEVEL",
     "RAY_USAGE_STATS_ENABLED",
@@ -238,7 +243,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
+    # Stage-3 load submit after the forward dispatch (same submits).
+    "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
+    # New-request prompt arrays (core/prompt_token_array.py).
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
+    # Garbage collections at waits (runner/gc_at_waits.py).
+    "VLLM_TPU_GC_AT_WAITS",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
     "TPU_RAIDEN_TRANSFER_NUM_SLOTS",
@@ -273,6 +284,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TORCH_TPU_MP_RENDEZVOUS_PORT",
     "TPU_LOCAL_RANK_OFFSET",
     "TPU_SHARDED_LOAD_SYNC_EVERY",
+    # A host memory log line every N seconds from a side thread.
+    "TPU_HOST_MEMORY_LOG_S",
     "VLLM_TORCHTPU_IPC_KEY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
@@ -283,6 +296,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_MOE_EARLY_REQUANT",
     # Offloading tier entries and hit length only.
     "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
+    # Order of the scheduler's waiting queue only.
+    "TPU_PREFIX_AWARE_RANK_WITH_TIER",
+    # Offloading tier LRU order only.
+    "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
@@ -341,6 +358,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # prefill token split's rotated collectives and fused projection ops.
     "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
     "vllm_torchtpu/layers/adapter/prefill_token_split.py",
+    # The torch ops over the vocab-parallel speculative-verify kernels.
+    "vllm_torchtpu/layers/adapter/sample/vp_spec_verify_op.py",
     # Still listed: on this base `pp_shift.py` is a second caller, so the
     # module stays even though the fused EP op no longer needs it.
     "vllm_torchtpu/distributed/sharded_jax_op.py",

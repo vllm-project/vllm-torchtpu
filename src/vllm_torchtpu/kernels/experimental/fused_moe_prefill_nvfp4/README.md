@@ -1,20 +1,27 @@
-# FP4-block512 Fused MoE Prefill Kernel (W4A16 / W4A8; for NVFP4 Checkpoints)
+# FP4-block512 Fused MoE Prefill Kernel (W4A16 / W4A8)
 
-The routed experts arrive as NVFP4 (FP4 e2m1, block-16 scales) and are
-requantized once at load to FP4 with one `f32` scale per 512 elements
-(`MOE_REQUANTIZE_BLOCK_SIZE=512`, clamped per matrix). The kernel
-(`fused_moe_prefill_nvfp4`) computes in that FP4-block512 format, the same as it
-would for an offline-converted or directly quantized block-512 checkpoint;
-block 16 is not used (block-16 scales do not fit 4-chip HBM).
+The routed experts are requantized once at load to FP4 with one `f32` scale per
+512 elements, from either checkpoint format:
+
+- **NVFP4 checkpoints** (FP4 e2m1, block-16 scales), with
+  `MOE_REQUANTIZE_BLOCK_SIZE=512` (clamped per matrix); block 16 is not used
+  (block-16 scales do not fit 4-chip HBM).
+- **FP8 checkpoints**, with `MOE_REQUANTIZE_WEIGHT_DTYPE=fp4` (block 512 by
+  default for FP8 weights). The MTP drafter's experts stay FP8 and are not
+  served by this kernel.
+
+The kernel (`fused_moe_prefill_nvfp4`) computes in that FP4-block512 format, the
+same as it would for an offline-converted or directly quantized block-512
+checkpoint.
 
 FP4-block512 counterpart of `fused_moe_prefill_kernel_v2` (Stage A) for prefill and
 mixed-step MoE blocks whose routed weights are K-major `float4_e2m1fn` with
 block `float32` scales and whose shared expert weights are per-channel
 `float8_e4m3fn`.
 
-Designed for **`EP2 x TP4` (`expert_start` primary)** and **`TP8`
-(`expert_start=None` secondary)** on TPU v7x (`64 MiB` VMEM), sharing the exact
-weight buffers of `moe_tp_decode_nvfp4` with zero weight duplication.
+Designed for **`EP x TP` (`expert_start`; `EP2 x TP4` primary)** and **`TP8`
+(`expert_start=None`)** on TPU v7x (`64 MiB` VMEM), sharing the exact weight
+buffers of `moe_tp_decode_nvfp4` with zero weight duplication.
 
 ## API
 
@@ -41,6 +48,14 @@ out = fused_moe_prefill_nvfp4(
     tall_rung_rows=None,      # default 4 rungs; e.g. 32 overrides at 256-row tiles
 )  # -> [T, H] bf16, all-reduced, identical on every rank
 ```
+
+With `act_mode="w4a8"`, pre-quantized activations can be passed as `x_q`
+(`[T, H // 128, 128]` FP8) and `x_scale` (`[T]` f32) in place of the kernel's
+own `_quantize_rows` (`x` may then be `None` unless a shared gate is given);
+`"w4a16"` refuses them, since it gathers BF16 rows. In either mode,
+`scatter=True` drops the trailing all-gather and returns each rank's own rows
+(`TPU_PREFILL_SEQ_PARALLEL`), and `core_major` / `rank` / `rs_table` /
+`cs_table` select the rotated reduce-scatter and combine-scatter paths.
 
 ## Activation Modes
 
@@ -89,13 +104,17 @@ out = fused_moe_prefill_nvfp4(
   routed experts).
 - **Adapter integration (`FUSED_MOE_PREFILL_NVFP4_KERNEL`, default off)**: When
   enabled alongside `USE_MOE_TP_DECODE_NVFP4_KERNEL=1`,
-  `layers/adapter/moe_tp_decode_nvfp4.py` dispatches `n > 64` buckets above the
-  mode cutoff (`n >= 2048` for `"w4a16"`, `n >= 512` for `"w4a8"`; smaller
-  `n > 64` buckets keep `_tp_chain` GMM) to `fused_moe_prefill_nvfp4_stage_a`
-  inside the same `jax_op`, and logs once per layer shape if prefill admission
-  is refused. `FUSED_MOE_PREFILL_NVFP4_ACT_MODE` selects the activation path:
-  `"w4a16"` (default, BF16 activations) or `"w4a8"` (per-row FP8 activations and
-  `FP8 x FP8` MXU dots).
+  `layers/adapter/moe_tp_decode_nvfp4.py` dispatches buckets above the decode
+  row buckets and the mode cutoff (`n >= 2048` for `"w4a16"`, `n >= 512` for
+  `"w4a8"`; smaller buckets keep `_tp_chain` GMM) to
+  `fused_moe_prefill_nvfp4_stage_a` inside the same `jax_op`, and logs once per
+  layer shape if prefill admission is refused. `FUSED_MOE_PREFILL_NVFP4_ACT_MODE`
+  selects the activation path: `"w4a16"` (default, BF16 activations) or `"w4a8"`
+  (per-row FP8 activations and `FP8 x FP8` MXU dots). Only `"w4a8"` arms the
+  `TPU_PREFILL_SEQ_PARALLEL` split op (each core quantizes its own rows to FP8,
+  then all-gathers them with the routes) and the
+  `TPU_FUSED_ADD_RMSNORM_QUANT_MOE` pre-quantized op; under `"w4a16"` both log
+  once and keep the unsplit op.
 
 ## Per-layer latency
 

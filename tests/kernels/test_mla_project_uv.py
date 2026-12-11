@@ -1,0 +1,193 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for the token-major Pallas ``fused_project_uv`` kernel."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.experimental import topologies
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.mla.project_uv import (
+    _choose_token_block,
+    can_use_fused_project_uv,
+    fused_project_uv,
+)
+
+
+def _reference_project_uv_f64(
+    partial: jax.Array,
+    w_uv: jax.Array,
+    w_uv_scale: jax.Array | None,
+) -> np.ndarray:
+    """IEEE ``float64`` oracle for ``(partial @ w_uv) * w_uv_scale``."""
+    p_f64 = np.asarray(partial.astype(jnp.float32), dtype=np.float64)
+    w_f64 = np.asarray(w_uv.astype(jnp.float32), dtype=np.float64)
+    out = np.einsum("thc,hcv->thv", p_f64, w_f64)
+    if w_uv_scale is not None:
+        s_f64 = np.asarray(w_uv_scale.astype(jnp.float32), dtype=np.float64).reshape(
+            1, partial.shape[1], -1
+        )
+        out = out * s_f64
+    return out
+
+
+def _assert_close_to_f64_bf16(actual_bf16: jax.Array, ref_f64: np.ndarray):
+    """Every ``bfloat16`` element matches ``bfloat16(ref_f64)`` within 1 bf16 ULP
+    plus the ``f32`` K=512 cancellation floor (``5e-4``)."""
+    ref_f32 = ref_f64.astype(np.float32)
+    ref_bf16_f32 = np.asarray(jnp.array(ref_f32, dtype=jnp.bfloat16), dtype=np.float32)
+    got_f32 = np.asarray(actual_bf16, dtype=np.float32)
+    exp = np.floor(np.log2(np.maximum(np.abs(ref_bf16_f32), 2.0**-126))).astype(
+        np.int32
+    )
+    one_bf16_ulp = np.ldexp(np.ones_like(ref_bf16_f32), exp - 7)
+    diff = np.abs(got_f32 - ref_bf16_f32)
+    assert bool(np.all(diff <= one_bf16_ulp + 5e-4)), (
+        f"max diff = {float(np.max(diff))}"
+    )
+
+
+def _reference_project_uv_tiled(
+    partial: jax.Array,
+    w_uv: jax.Array,
+    w_uv_scale: jax.Array | None,
+    out_dtype: jnp.dtype,
+    block_t: int | None = None,
+) -> jax.Array:
+    """Exact bit-for-bit reference matching the kernel's ``jnp.dot`` tile shape."""
+    tokens, heads, _ = partial.shape
+    step = _choose_token_block(tokens) if block_t is None else min(tokens, block_t)
+    row_blocks = []
+    for t0 in range(0, tokens, step):
+        p_tile = partial[t0 : t0 + step].astype(jnp.bfloat16)
+        cols = []
+        for h in range(heads):
+            acc = jnp.dot(p_tile[:, h, :], w_uv[h], preferred_element_type=jnp.float32)
+            if w_uv_scale is not None:
+                sc = w_uv_scale.astype(jnp.float32).reshape(heads, -1)[h : h + 1]
+                acc = acc * sc
+            cols.append(acc.astype(out_dtype)[:, None, :])
+        row_blocks.append(jnp.concatenate(cols, axis=1))
+    return jnp.concatenate(row_blocks, axis=0)
+
+
+def test_can_use_fused_project_uv_predicates():
+    assert can_use_fused_project_uv(64, 64, 512, 256)
+    assert can_use_fused_project_uv(72, 64, 512, 256)
+    assert can_use_fused_project_uv(80, 64, 512, 256)
+    assert can_use_fused_project_uv(96, 64, 512, 256)
+    assert can_use_fused_project_uv(160, 64, 512, 256)
+    assert can_use_fused_project_uv(192, 64, 512, 256)
+    assert can_use_fused_project_uv(224, 64, 512, 256)
+    assert can_use_fused_project_uv(256, 64, 512, 256)
+    assert can_use_fused_project_uv(384, 64, 512, 256)
+    assert can_use_fused_project_uv(512, 64, 512, 256)
+    assert _choose_token_block(72) == 72
+    assert _choose_token_block(80) == 80
+    assert _choose_token_block(192) == 192
+    assert _choose_token_block(256) == 256
+    assert _choose_token_block(384) == 192
+    assert _choose_token_block(512) == 256
+    assert not can_use_fused_project_uv(4, 64, 512, 256)
+    assert not can_use_fused_project_uv(12, 64, 512, 256)
+    assert not can_use_fused_project_uv(64, 4, 512, 256)
+    assert not can_use_fused_project_uv(64, 64, 192, 256)
+    assert not can_use_fused_project_uv(64, 64, 512, 64)
+
+
+@pytest.mark.parametrize("tokens", [8, 16, 64, 72, 80, 96, 160, 192, 384, 512])
+@pytest.mark.parametrize("out_dtype", [jnp.bfloat16, jnp.float32])
+def test_fused_project_uv_fp8_scaled_race_checked(tokens, out_dtype):
+    rng = np.random.default_rng(100 + tokens)
+    heads, latent_dim, v_head_dim = 16, 512, 256
+    partial = jnp.array(
+        rng.standard_normal((tokens, heads, latent_dim)), dtype=jnp.bfloat16
+    )
+    w_bits = rng.integers(0, 120, size=(heads, latent_dim, v_head_dim), dtype=np.uint8)
+    w_uv = jnp.array(w_bits).view(jnp.float8_e4m3fn)
+    w_scale = jnp.array(
+        np.abs(rng.standard_normal((heads, 1, v_head_dim))) * 0.03 + 1e-3,
+        dtype=jnp.bfloat16,
+    )
+
+    ref_f64 = _reference_project_uv_f64(partial, w_uv, w_scale)
+    ref_tiled = _reference_project_uv_tiled(partial, w_uv, w_scale, out_dtype)
+    actual = fused_project_uv(
+        partial,
+        w_uv,
+        w_scale,
+        out_dtype=out_dtype,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    assert actual.shape == (tokens, heads, v_head_dim)
+    assert actual.dtype == out_dtype
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(ref_tiled))
+    if out_dtype == jnp.float32:
+        np.testing.assert_allclose(
+            np.asarray(actual), ref_f64.astype(np.float32), rtol=2e-5, atol=5e-4
+        )
+    else:
+        _assert_close_to_f64_bf16(actual, ref_f64)
+
+
+@pytest.mark.parametrize("tokens", [16, 80, 96, 192])
+def test_fused_project_uv_bf16_unscaled_race_checked(tokens):
+    rng = np.random.default_rng(200 + tokens)
+    heads, latent_dim, v_head_dim = 16, 512, 256
+    partial = jnp.array(
+        rng.standard_normal((tokens, heads, latent_dim)) * 0.5,
+        dtype=jnp.bfloat16,
+    )
+    w_uv = jnp.array(
+        rng.standard_normal((heads, latent_dim, v_head_dim)) * 0.1,
+        dtype=jnp.bfloat16,
+    )
+
+    ref_f64 = _reference_project_uv_f64(partial, w_uv, None)
+    ref_tiled = _reference_project_uv_tiled(partial, w_uv, None, jnp.bfloat16)
+    actual = fused_project_uv(
+        partial,
+        w_uv,
+        None,
+        out_dtype=jnp.bfloat16,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(ref_tiled))
+    _assert_close_to_f64_bf16(actual, ref_f64)
+
+
+@pytest.mark.parametrize("tokens", [64, 72, 80, 96, 160, 192, 224, 256, 384, 512])
+def test_fused_project_uv_lowers_on_tpu7x(tokens, monkeypatch):
+    from jax._src import tpu_custom_call
+
+    monkeypatch.setattr(tpu_custom_call, "ir_version_override", lambda: 16)
+    topo = topologies.get_topology_desc(
+        platform="tpu",
+        topology_name="tpu7x:2x2x1",
+        chip_config_name="megachip",
+        num_slices=1,
+    )
+    p_sh = jax.ShapeDtypeStruct((tokens, 64, 512), jnp.bfloat16)
+    w_sh = jax.ShapeDtypeStruct((64, 512, 256), jnp.float8_e4m3fn)
+    s_sh = jax.ShapeDtypeStruct((64, 1, 256), jnp.bfloat16)
+    lowered = jax.jit(
+        lambda p, w, s: fused_project_uv(p, w, s, out_dtype=jnp.bfloat16),
+        device=topo.devices[0],
+    ).lower(p_sh, w_sh, s_sh)
+    compiled = lowered.compile()
+    assert compiled.memory_analysis().temp_size_in_bytes == 0

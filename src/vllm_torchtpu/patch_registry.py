@@ -98,6 +98,12 @@ PATCHES = (
         _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
+    # Host admission costs (inert unless their flags are on).
+    Patch(
+        "vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array",
+        ("engine_core",),
+    ),
+    Patch("vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits", _ENGINE),
     # Process setup and runner selection.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_force_v1_runner_tpu", _ACTIVE),
@@ -135,7 +141,9 @@ PATCHES = (
     ),
     # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
-    # API-server detokenizer priming (VLLM_TPU_DETOK_PRIME_TOKENS).
+    # API-server detokenizer priming: VLLM_TPU_DETOK_SUFFIX_PRIME when set,
+    # else VLLM_TPU_DETOK_PRIME_TOKENS.
+    Patch("vllm_torchtpu.detokenizer_suffix:patch_detokenizer_suffix_prime", _ACTIVE),
     Patch("vllm_torchtpu.detok_prime:patch_detokenizer_prime_tail", _ACTIVE),
     # Engine-core prompt block hashing (VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS).
     Patch("vllm_torchtpu.core.block_hash_reuse:patch_block_hash_reuse", _ENGINE),

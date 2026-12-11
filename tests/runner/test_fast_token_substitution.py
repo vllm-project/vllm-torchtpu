@@ -3,6 +3,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
+import functools
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -38,6 +39,12 @@ def test_substitution_disabled_by_default():
         _pre_async_results=SimpleNamespace(
             next_tokens_tpu=torch.tensor([101, 102, 103, 104], dtype=torch.int64)
         ),
+        # The TPU_H2D_REUSE_STEADY path uploads its index tensors through the
+        # runner's H2D reuse cache.
+        _h2d_reuse={},
+    )
+    runner._upload_unless_unchanged = functools.partial(
+        TPUModelRunner._upload_unless_unchanged, runner
     )
     input_ids = torch.tensor([-1, -1, -1, -1], dtype=torch.int32)
     cur_indices = np.array([0, 1, 2, 3], dtype=np.int32)

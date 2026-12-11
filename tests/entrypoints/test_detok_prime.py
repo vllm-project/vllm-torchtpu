@@ -339,6 +339,18 @@ def test_unlisted_decoder_primes_with_the_whole_prompt(monkeypatch):
     assert seen == [len(prompt)]
 
 
+def test_suffix_prime_flag_keeps_the_tail_patch_off(monkeypatch):
+    """VLLM_TPU_DETOK_SUFFIX_PRIME takes the detokenizer; the tail patch must
+    not also wrap it."""
+    cls = _unpatched(monkeypatch)
+    before = cls.__init__
+    monkeypatch.setenv("VLLM_TPU_DETOK_PRIME_TOKENS", "8")
+    monkeypatch.setenv("VLLM_TPU_DETOK_SUFFIX_PRIME", "1")
+    patch_detokenizer_prime_tail()
+    assert cls.__init__ is before
+    assert cls._tpu_detok_prime_tokens is None
+
+
 def test_negative_prime_tokens_is_refused(monkeypatch):
     _unpatched(monkeypatch)
     monkeypatch.setenv("VLLM_TPU_DETOK_PRIME_TOKENS", "-1")

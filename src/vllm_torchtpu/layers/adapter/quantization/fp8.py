@@ -211,6 +211,15 @@ def _mtp_moe_keeps_fp8(prefix: str, num_hidden_layers: int | None = None) -> boo
     )
 
 
+def _nvfp4_moe_kernels_enabled() -> bool:
+    """Whether the FP4-block512 TP decode or fused prefill MoE kernels read the
+    routed experts: they take unpacked ``float4_e2m1fn`` K-major weights, so
+    requantization leaves them unpacked."""
+    return bool(
+        envs.USE_MOE_TP_DECODE_NVFP4_KERNEL or envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
+    )
+
+
 def _build_concat_fp4_fn(arity: int) -> Callable:
     """`jnp.concatenate` over `arity` expert chunks along axis 0.
 
@@ -544,6 +553,17 @@ def _quantize_and_format_single_moe_weight(
     )
     if is_fp4 and block_size is None:
         block_size = 512
+    if (
+        is_fp4
+        and block_size is not None
+        and w.shape[-1] < block_size
+        and block_size % w.shape[-1] == 0
+        and w.shape[-1] % 128 == 0
+    ):
+        # Under MoE tensor parallelism (e.g. w2 with I = 2048 / 16 = 128 < 512),
+        # each TP rank holds a single lane-aligned sub-block of the contracting
+        # dimension; quantize over that rank's full contracting slice.
+        block_size = w.shape[-1]
 
     if block_size is not None and w.shape[-1] % block_size != 0:
         raise ValueError(
@@ -556,7 +576,8 @@ def _quantize_and_format_single_moe_weight(
         assert block_size is not None
         if pack_for_gmm is None:
             pack_for_gmm = not (
-                envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8
+                (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
+                or _nvfp4_moe_kernels_enabled()
             )
         w_kmajor = fresh_buffer(w.transpose(1, 2).contiguous())
         del w
@@ -617,7 +638,8 @@ def _requantize_expert_chunks(
     pack_for_gmm = format_kwargs.get("pack_for_gmm")
     if pack_for_gmm is None:
         pack_for_gmm = not (
-            envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8
+            (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
+            or _nvfp4_moe_kernels_enabled()
         )
     unpacked_fp4_target = is_fp4_target and not pack_for_gmm
     chunk_budget = (
@@ -1270,9 +1292,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 self.prefix,
             )
         pack_for_gmm = not (
-            envs.USE_MOE_FUSED_EP_KERNEL
-            and envs.MOE_FUSED_EP_ENABLE_W4A8
-            and layer.moe_config.moe_parallel_config.use_ep
+            (
+                envs.USE_MOE_FUSED_EP_KERNEL
+                and envs.MOE_FUSED_EP_ENABLE_W4A8
+                and layer.moe_config.moe_parallel_config.use_ep
+            )
+            or _nvfp4_moe_kernels_enabled()
         )
         is_fp8_serialized = self.quant_config.is_checkpoint_fp8_serialized
         if is_fp8_serialized:
@@ -1427,7 +1452,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             rhs_qb=requant_block_size if is_fp4_weight else None,
             weights=ep_weights,
         )
-        if is_fp4_weight and _ep_op is None:
+        # Under the FP4-block512 TP decode / fused prefill kernels
+        # (USE_MOE_TP_DECODE_NVFP4_KERNEL, FUSED_MOE_PREFILL_NVFP4_KERNEL) the
+        # unpacked FP4 layout is theirs, and they serve a layer fused EP
+        # refuses, so the refusal is not an error there.
+        if is_fp4_weight and _ep_op is None and not _nvfp4_moe_kernels_enabled():
             raise ValueError(
                 f"MoE layer {self.prefix!r} was requantized to unpacked FP4 "
                 "(float4_e2m1fn_x2) for USE_MOE_FUSED_EP_KERNEL=1 + "
@@ -1522,6 +1551,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
+        if envs.USE_MOE_TP_DECODE_NVFP4_KERNEL:
+            from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+                moe_tp_decode_nvfp4_forward,
+                moe_tp_decode_nvfp4_supported,
+            )
+
+            if moe_tp_decode_nvfp4_supported(self):
+                return moe_tp_decode_nvfp4_forward(self, layer, x, router_logits)
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE

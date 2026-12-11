@@ -1051,10 +1051,12 @@ def dcp_mla_topk_cap(dcp_size: int) -> int:
 def merge_pieces_min_tokens(num_tokens: int) -> int:
     """TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS, lowered to the W_UV-before-merge
     gate on buckets that take the V-space merge (`vspace_fused_applies`): a
-    sliced chunk is a slow T(16,128) copy."""
+    sliced chunk is a slow T(16,128) copy. TPU_DCP_MLA_MERGE_PIECES_VSPACE=0
+    keeps the latent gate on every bucket."""
     min_tokens = envs.TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS
     if (
-        envs.TPU_DCP_MERGE_VSPACE_FUSED
+        envs.TPU_DCP_MLA_MERGE_PIECES_VSPACE
+        and envs.TPU_DCP_MERGE_VSPACE_FUSED
         and envs.TPU_DCP_MLA_UV_BEFORE_MERGE
         and envs.TPU_DCP_MERGE_RS_BF16 != 2
         and not (
@@ -1082,6 +1084,85 @@ def dcp_small_chunk_gather_atoms(num_tokens: int) -> int:
             )
         return int(atoms)
     return 1
+
+
+def dcp_mixed_gather_atoms(num_tokens: int) -> int:
+    """TPU_DCP_MLA_MIXED_GATHER_ATOMS: atoms per batch of the native SparseCore
+    gather on mixed / prefill buckets (`num_tokens > FUSED_PREP_MAX_TOKENS`),
+    setting the 32-subcore owner-round granularity (`32 * atoms * 64` tokens).
+
+    Accepts a single positive integer (e.g. ``"4"`` or ``"8"``) applied to all
+    mixed buckets, per-bucket ``"T=<atoms>,..."`` entries (e.g.
+    ``"64=4,80=4,96=4,112=4,128=4"``), or a bare fallback integer combined with
+    per-bucket overrides. Empty / unset keeps the kernel default (16). Decode
+    buckets (`<= FUSED_PREP_MAX_TOKENS`) keep 16 here and use
+    `TPU_DCP_MLA_SMALL_CHUNK_GATHER_ATOMS`.
+    """
+    spec = envs.TPU_DCP_MLA_MIXED_GATHER_ATOMS.strip()
+    if not spec:
+        return 16
+    default_atoms: int | None = None
+    bucket_atoms: dict[int, int] = {}
+    for entry in filter(None, (e.strip() for e in spec.split(","))):
+        if "=" in entry:
+            tokens_s, _, atoms_s = entry.partition("=")
+            try:
+                tokens = int(tokens_s.strip())
+                atoms = int(atoms_s.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: invalid entry {entry!r}"
+                ) from exc
+            if tokens < 1 or atoms < 1:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: {entry!r} needs positive "
+                    "tokens and atoms"
+                )
+            if tokens in bucket_atoms:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: duplicate bucket {tokens}"
+                )
+            if tokens % atoms:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: {entry!r} needs atoms "
+                    f"dividing the {tokens}-token bucket"
+                )
+            bucket_atoms[tokens] = atoms
+        else:
+            try:
+                atoms = int(entry)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: invalid entry {entry!r}"
+                ) from exc
+            if atoms < 1:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: atoms must be >= 1, got {atoms}"
+                )
+            if default_atoms is not None:
+                raise ValueError(
+                    f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: duplicate default {entry!r}"
+                )
+            default_atoms = atoms
+    if num_tokens <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS:
+        return 16
+    if num_tokens in bucket_atoms:
+        return bucket_atoms[num_tokens]
+    if default_atoms is not None:
+        return default_atoms
+    return 16
+
+
+def dcp_gather_early_dma(num_tokens: int) -> bool:
+    """Whether TPU_MLA_GATHER_EARLY_DMA applies to a DCP bucket of `num_tokens`
+    tokens (up to TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS, default 32 = fused-prep
+    decode buckets)."""
+    max_tokens = envs.TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS
+    if max_tokens < 0:
+        raise ValueError(
+            f"TPU_MLA_GATHER_EARLY_DMA_MAX_TOKENS must be >= 0, got {max_tokens}"
+        )
+    return bool(envs.TPU_MLA_GATHER_EARLY_DMA and 0 < num_tokens <= max_tokens)
 
 
 def _mixed_body_levers(value: str, kernel_v2: bool = False) -> tuple[str, ...]:
@@ -1157,7 +1238,7 @@ def kv_write_in_gather_supported(
     token one 32-word SparseCore row (16 words under packed rope), and the
     step at most TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS tokens (32 by default:
     the fused-prep decode buckets, two subcore rounds) and never more than
-    `native_sc_gather.MAX_WRITE_TOKENS` (four rounds). Whether one gather
+    `native_sc_gather.MAX_WRITE_TOKENS` (sixteen rounds). Whether one gather
     serves the call is `one_capped_gather`.
     """
     topk_cap = envs.TPU_DCP_MLA_TOPK_CAP
@@ -1281,7 +1362,8 @@ def sparse_mla_attention_dcp(
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
     Args:
-      ql_nope, q_pe: replicated queries, `[num_tokens, num_heads, *]`.
+      ql_nope, q_pe: replicated queries, `[num_tokens, num_heads, *]` or flat
+        2D `[num_tokens, num_heads * *]` when `q_rope_table` is supplied.
       kv_c_normed, k_pe: this step's latents, replicated and identical on every
         rank; the write mask, not the data, is what differs per rank.
       kv_cache_nope, kv_cache_rope: this rank's position shards.
@@ -1294,7 +1376,8 @@ def sparse_mla_attention_dcp(
         ordinals, resolved per rank exactly as on the indexer side.
       dcp_size, interleave_size: the shard layout.
       q_rope_table: TPU_MLA_DECODE_PROLOGUE. `q_pe` is then the raw, un-roped
-        q head view `[num_tokens, num_heads, 256]` and this the per-token f32
+        q head view (`[num_tokens, num_heads, 256|128]` or flat 2D
+        `[num_tokens, num_heads * (256|128)]`) and this the per-token f32
         `[num_tokens, 2, 128]` rope table (`sparse_ragged_paged_attention`):
         the kernel ropes q_pe in VMEM, and on decode buckets also owns the lse
         sentinel. Requires TPU_MLA_SPARSE_SPLIT_Q.
@@ -1393,10 +1476,9 @@ def sparse_mla_attention_dcp(
         f"{rope_dim}"
     )
 
-    replicated_3d = P(None, None, None)
     in_specs = (
-        replicated_3d,  # ql_nope
-        replicated_3d,  # q_pe
+        P(),  # ql_nope: replicated 3D [T, H, 512] or flat 2D [T, H * 512]
+        P(),  # q_pe: replicated 3D [T, H, *] or flat 2D [T, H * (128|256)]
         P(None, None),  # kv_c_normed
         P(None, None),  # k_pe
         P(dcp_axis_name),  # kv_cache_nope
@@ -1515,8 +1597,11 @@ def sparse_mla_attention_dcp(
             and topk_idx.shape[-1] > topk_cap
         ):
             topk_cap = None
+        # Under the lane split the write takes every token and the attention
+        # one lane's block: the write stays a kernel of its own.
         kv_in_gather = (
-            envs.TPU_MLA_KV_WRITE_IN_GATHER
+            not lane_split
+            and envs.TPU_MLA_KV_WRITE_IN_GATHER
             and kv_write_in_gather_supported(
                 nope_spec, rope_spec, kv_c_normed.shape[0], topk_idx.shape[-1]
             )
@@ -1692,8 +1777,9 @@ def sparse_mla_attention_dcp(
             # Largest chunk (tokens) that takes the small-chunk path (16 =
             # kernel default).
             small_chunk_tokens=small_chunk_tokens,
+            sparsecore_atoms_per_batch=dcp_mixed_gather_atoms(topk_idx.shape[0]),
             small_chunk_gather_atoms=dcp_small_chunk_gather_atoms(topk_idx.shape[0]),
-            sparsecore_gather_early_dma=envs.TPU_MLA_GATHER_EARLY_DMA and decode_bucket,
+            sparsecore_gather_early_dma=dcp_gather_early_dma(topk_idx.shape[0]),
             lse_mask_empty=mask_in_kernel,
             fused_window_prep=fused_prep,
             mixed_live_gather=envs.TPU_DCP_MLA_MIXED_LIVE,
@@ -1705,6 +1791,10 @@ def sparse_mla_attention_dcp(
             ),
             mixed_body_small_levers=_mixed_body_small_levers(
                 envs.TPU_DCP_MLA_MIXED_BODY_SMALL
+            ),
+            mixed_body_small_max_tokens=(
+                envs.TPU_DCP_MLA_MIXED_BODY_SMALL_MAX_TOKENS
+                or sparse_mla_kernel.MIXED_BODY_MAX_SKIP_TOKENS
             ),
             kv_write=kv_write,
             kv_write_fault=None if kv_write_fault == "wrong_owner" else kv_write_fault,
@@ -1721,6 +1811,10 @@ def sparse_mla_attention_dcp(
                 envs.TPU_DCP_MLA_OUT_VMEM_MIB * 1024 * 1024
                 if topk_idx.shape[0] <= envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS
                 else 0
+            ),
+            q_vmem=bool(
+                envs.TPU_DCP_MLA_Q_VMEM_MAX_TOKENS > 0
+                and topk_idx.shape[0] <= envs.TPU_DCP_MLA_Q_VMEM_MAX_TOKENS
             ),
             **chunk_kwargs,
             **split_kwargs,
@@ -1747,9 +1841,14 @@ def sparse_mla_attention_dcp(
         if fused_exchange:
             from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp
 
-            per = ql_nope.shape[1] // dcp_size
-            block = sparse_mla_kernel.SEND_PAD_ROWS + num_tokens * per
-            rows = 1 + query_start_loc_[-1:].astype(jnp.int32) * per
+            ql_heads = (
+                ql_nope.shape[1] // lkv_dim if ql_nope.ndim == 2 else ql_nope.shape[1]
+            )
+            per = ql_heads // dcp_size
+            tl_rows = num_tokens * per
+            extra_rows = 1 if 2 * tl_rows <= lkv_dim else 2
+            block = sparse_mla_kernel.SEND_PAD_ROWS + tl_rows
+            rows = extra_rows + query_start_loc_[-1:].astype(jnp.int32) * per
             if merge_here:
                 # The kernel merged: its second output is the merged rows' words.
                 merged = jax.lax.bitcast_convert_type(lse, jnp.bfloat16)
@@ -1801,7 +1900,7 @@ def sparse_mla_attention_dcp(
             assert owns is not None
             lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
-        return (kv_cache_nope, kv_cache_rope, output[..., : ql_nope.shape[-1]], lse)
+        return (kv_cache_nope, kv_cache_rope, output[..., :lkv_dim], lse)
 
     rank_args = () if dcp_rank_ids is None else (dcp_rank_ids,)
     if rank_args:

@@ -978,14 +978,18 @@ _LANE_SPLIT_LAYOUTS = {
 
 
 @pytest.mark.multichip
-@pytest.mark.parametrize("merge", ["a2a", "hist"])
+@pytest.mark.parametrize("merge", ["a2a", "a2a_small_coll", "a2a_bitmask", "hist"])
 @pytest.mark.parametrize("layout", sorted(_LANE_SPLIT_LAYOUTS))
-def test_lane_split_matches_the_unsplit_result_on_a_lane_mesh(merge, layout):
+def test_lane_split_matches_the_unsplit_result_on_a_lane_mesh(
+    merge, layout, monkeypatch
+):
     """(2 lanes, DCP4): each lane scores its half of the tokens and the lane
     all-gather must give back the unsplit answer exactly, including a request
-    the lane boundary cuts."""
+    the lane boundary cuts. The all-to-all merge's small-collective and bitmask
+    variants run at the lane's token count."""
     _need_devices(8)
     _require_sparsecore()
+    monkeypatch.setenv("TPU_DCP_INDEXER_BITMASK_A2A", str(int(merge == "a2a_bitmask")))
     dcp = 4
     _, args, kwargs = _dcp_case(dcp, 61)
     mesh = jax.sharding.Mesh(
@@ -1008,7 +1012,11 @@ def test_lane_split_matches_the_unsplit_result_on_a_lane_mesh(merge, layout):
     )
     assert vpages * n == lane_args[4].shape[0]
     lane_kwargs = dict(
-        kwargs, mesh=mesh, a2a_merge=merge == "a2a", hist_merge=merge == "hist"
+        kwargs,
+        mesh=mesh,
+        a2a_merge=merge.startswith("a2a"),
+        hist_merge=merge == "hist",
+        a2a_small_coll=merge == "a2a_small_coll",
     )
 
     def run(lane_ids, lane_split):

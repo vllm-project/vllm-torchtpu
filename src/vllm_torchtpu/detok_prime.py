@@ -13,7 +13,10 @@
 # limitations under the License.
 """Prime vLLM's fast incremental detokenizer with a prompt tail, not the prompt.
 
-Controlled by ``VLLM_TPU_DETOK_PRIME_TOKENS`` (0 = upstream behaviour).
+Controlled by ``VLLM_TPU_DETOK_PRIME_TOKENS`` (0 = upstream behaviour). With
+``VLLM_TPU_DETOK_SUFFIX_PRIME=1`` this patch stays off: both replace
+``FastIncrementalDetokenizer.__init__``, and the opt-in 4-24 token suffix
+(detokenizer_suffix.py) is used instead.
 
 Why: ``FastIncrementalDetokenizer`` builds ``DecodeStream(ids=prompt_token_ids)``.
 The stream's first ``step()`` decodes the whole prompt twice (once to set its
@@ -119,6 +122,13 @@ def patch_detokenizer_prime_tail() -> None:
             f"VLLM_TPU_DETOK_PRIME_TOKENS must be >= 0 (0 disables), got {num_tokens}"
         )
     if num_tokens == 0:
+        return
+    if envs.VLLM_TPU_DETOK_SUFFIX_PRIME:
+        logger.info(
+            "VLLM_TPU_DETOK_SUFFIX_PRIME is set: it primes the detokenizer "
+            "instead of VLLM_TPU_DETOK_PRIME_TOKENS=%d",
+            num_tokens,
+        )
         return
     from vllm.v1.engine import detokenizer as detok_mod
 

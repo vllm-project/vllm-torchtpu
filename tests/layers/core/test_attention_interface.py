@@ -347,6 +347,12 @@ class MergePiecesMinTokensTest(parameterized.TestCase):
         )
         self.assertEqual(edge, 0)
 
+    def test_vspace_pieces_off_keeps_the_latent_gate(self):
+        edge = self._edge(
+            TPU_DCP_MLA_MERGE_PIECES_VSPACE="0", TPU_DCP_MERGE_VSPACE_FUSED="1"
+        )
+        self.assertEqual(edge, envs.bucket_gate_edge(2048))
+
 
 class DcpMlaTopkCapTest(parameterized.TestCase):
     """The capped sparse-MLA defaults #1510 shipped for GLM-5.2 AgentX: a

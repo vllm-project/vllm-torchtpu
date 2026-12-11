@@ -1,15 +1,22 @@
-# FP4-block512 W4A8 Fused TP Decode MoE Kernel (for NVFP4 Checkpoints)
+# FP4-block512 W4A8 Fused TP Decode MoE Kernel (NVFP4 and FP8->FP4 Checkpoints)
 
-The routed experts arrive as NVFP4 (FP4 e2m1, block-16 scales) and are
-requantized once at load to FP4 with one `f32` scale per 512 elements
-(`MOE_REQUANTIZE_BLOCK_SIZE=512`, clamped per matrix). The kernel computes in
-that FP4-block512 format, the same as it would for an offline-converted or
-directly quantized block-512 checkpoint; block 16 is not used (it would force
-W4A16 and does not fit 4-chip HBM).
+The routed experts are requantized once at load to unpacked K-major FP4 (e2m1)
+with one `f32` scale per 512 elements (clamped per matrix), from either
+checkpoint format:
+
+- **NVFP4 checkpoints** (FP4 e2m1, block-16 scales), with
+  `MOE_REQUANTIZE_BLOCK_SIZE=512` (`nvfp4._prepare_moe_weights`); block 16 is
+  not used (it would force W4A16 and does not fit 4-chip HBM).
+- **FP8 checkpoints**, with `MOE_REQUANTIZE_WEIGHT_DTYPE=fp4` (block 512 by
+  default for FP8 weights; `quantization/fp8.py`).
+
+The kernel computes in that FP4-block512 format, the same as it would for an
+offline-converted or directly quantized block-512 checkpoint.
 
 One Pallas call per rank that runs a MoE layer's router top-k, its
 online-FP8 shared expert, its W4A8 block-scaled routed experts, and the
-in-kernel cross-rank all-reduce for decode batches (`n <= 64`). Opt-in with
+in-kernel cross-rank all-reduce for decode batches (`n <= 96`, or `n <= 128`
+with `TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64=1`). Opt-in with
 `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` (default `0`) and
 `TPU_MOE_SKIP_PADDED_TOKENS=1`.
 
@@ -17,6 +24,7 @@ in-kernel cross-rank all-reduce for decode batches (`n <= 64`). Opt-in with
 
 ```python
 from vllm_torchtpu.kernels.experimental.moe_tp_decode_nvfp4 import (
+    EXTENDED_ROW_BUCKETS,
     ROW_BUCKETS,
     can_use_moe_tp_decode_nvfp4,
     exact_in_bf16,
@@ -27,7 +35,7 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode_nvfp4 import (
 
 # Signature (call inside jax.shard_map over an n_ranks-device 1D mesh):
 def moe_tp_decode_nvfp4(
-    x,                        # [m, H] bf16, m in ROW_BUCKETS = (16, 32, 64), replicated
+    x,                        # [m, H] bf16, m in ROW_BUCKETS, replicated
     scores,                   # [m, E] f32 post-sigmoid router scores, replicated
     bias,                     # [E] f32 router e_score_correction_bias, replicated
     n_valid,                  # int32[], valid token count in [0, m]
@@ -49,9 +57,15 @@ def moe_tp_decode_nvfp4(
     hbm_operands: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = 2048,
+    **schedule,               # all-reduce, compact and TPU_MOE_TP_DECODE_NVFP4_OPT
+                              # options (see the docstring)
 ):  # -> [m, H] bf16, all-reduced across n_ranks, rows >= n_valid are +0.0
     ...
 ```
+
+`ROW_BUCKETS = (16, 32, 48, 64, 80, 96)`; `EXTENDED_ROW_BUCKETS` adds `112` and
+`128` (`TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64=1`, on layers whose VMEM plan
+fits).
 
 - Call `moe_tp_decode_nvfp4` inside `jax.shard_map` over an `n_ranks`-device
   1D mesh, one call per rank.
@@ -71,19 +85,28 @@ def moe_tp_decode_nvfp4(
 ## When it runs and flags
 
 `layers/adapter/moe_tp_decode_nvfp4.py` arms eligible `VllmNvfp4MoEMethod`
-layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
+layers and `VllmFp8MoEMethodTPU` layers requantized to `float4_e2m1fn_x2`
+after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
 `TPU_MOE_SKIP_PADDED_TOKENS=1`:
 
-- **Decode (`n <= 64`):** `n in (16, 32, 64)` calls `moe_tp_decode_nvfp4`
-  directly; `n < 16` pads `x` and `scores` to `m = 16`, runs the `m = 16`
-  bucket, and slices `[:n]`.
-- **Mixed / prefill (`n > 64`):** calls `moe_tp_decode._tp_chain`
-  (`fused_moe_func` -> `gmm_v2` W4A16 + online-FP8 shared expert + `lax.psum`)
-  inside the same custom op on the same K-major FP4 weights and 4D block scales,
-  with zero weight duplication.
-- **Drafter / non-NVFP4 layers:** layers that do not use `VllmNvfp4MoEMethod`
-  (such as GLM-5.2's BF16 MTP drafter layer 78) are refused by `_admit` and
-  keep their existing execution path. When `USE_MOE_TP_DECODE_NVFP4_KERNEL=0`
+- **Decode (`n <= 96`):** `n in ROW_BUCKETS` calls `moe_tp_decode_nvfp4`
+  directly; `n < 16` (and, with `TPU_MOE_TP_DECODE_PAD_ROWS=1`, any count
+  between buckets) pads `x` and `scores` to the next bucket, runs it, and
+  slices `[:n]`.
+- **Mixed / prefill (`n > 96`):** calls `fused_moe_prefill_nvfp4_stage_a` when
+  `FUSED_MOE_PREFILL_NVFP4_KERNEL=1` admits the layer and `n` meets the
+  `FUSED_MOE_PREFILL_NVFP4_ACT_MODE` cutoff (see
+  [`fused_moe_prefill_nvfp4`](../fused_moe_prefill_nvfp4/README.md)), else
+  `moe_tp_decode._tp_chain` (`fused_moe_func` -> `gmm_v2` W4A16 + online-FP8
+  shared expert + `lax.psum`), inside the same custom op on the same K-major
+  FP4 weights and 4D block scales, with zero weight duplication.
+- **Drafter / non-FP4 layers:** layers that neither use `VllmNvfp4MoEMethod`
+  nor hold FP4-requantized `VllmFp8MoEMethodTPU` weights are refused by
+  `_admit` and keep their existing execution path. This includes GLM-5.2's
+  MTP drafter layer 78, which `quantization/fp8.py` keeps FP8
+  (`_mtp_moe_keeps_fp8`, unless `VLLM_TPU_MOE_REQUANT_MTP=1`): it runs
+  `moe_tp_decode` when `USE_MOE_TP_DECODE_KERNEL=1` admits it, else its
+  other FP8 paths (`fused_moe_decode` or `fused_moe_gmm`). When `USE_MOE_TP_DECODE_NVFP4_KERNEL=0`
   (the default), weight loading, custom-op dispatch, and HLO renders are
   unchanged. Although this kernel quantizes routed-expert decode activations to
   FP8 (W4A8) where `_tp_chain` (`gmm_v2`) keeps BF16 activations (W4A16), 5-shot
@@ -108,7 +131,7 @@ quantization method (`VllmNvfp4MoEMethod` for NVFP4 layers,
 `VllmFp8MoEMethodTPU` for FP8 layers, `VllmUnquantizedFusedMoEMethod` for BF16
 layers):
 
-| Co-enabled flag(s) | NVFP4 layers (`n <= 64`) | NVFP4 layers (`n > 64`) | FP8 layers (`n <= 64`) | FP8 layers (`n > 64`) | BF16 layers (all `n`) |
+| Co-enabled flag(s) | NVFP4 layers (`n <= 96`) | NVFP4 layers (`n > 96`) | FP8 layers (`n <= 64`) | FP8 layers (`n > 64`) | BF16 layers (all `n`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | *(none)* | `moe_tp_decode_nvfp4` | `_tp_chain` (`gmm_v2` W4A16 + `psum`) | Unarmed (`fused_moe_gmm`) | Unarmed (`fused_moe_gmm`) | Unarmed (`fused_moe_gmm`) |
 | `USE_MOE_TP_DECODE_KERNEL=1` | `moe_tp_decode_nvfp4` | `_tp_chain` (`gmm_v2` W4A16 + `psum`) | `moe_tp_decode` | `_tp_chain` (`n <= 256` or EP); `fused_moe_prefill` (`n > 256`, TP, prefill on) | Unarmed (`fused_moe_gmm`) |
@@ -117,6 +140,12 @@ layers):
 | `USE_MOE_FUSED_EP_KERNEL=1` *(pure EP admitted; `+ MOE_FUSED_EP_ENABLE_W4A8=1` or `adaptive` on NVFP4)* | `fused_moe_ep` / `adaptive_fused_moe` | `fused_moe_ep` / `adaptive_fused_moe` | `fused_moe_ep` / `adaptive_fused_moe` | `fused_moe_ep` / `adaptive_fused_moe` | Unarmed (`fused_moe_gmm`) |
 | `USE_MOE_FUSED_EP_KERNEL=1` *(`TP` or `EP x TP` with `tp > 1`)* | `moe_tp_decode_nvfp4` | `_tp_chain` (`gmm_v2` W4A16 + `psum`) | `moe_tp_decode` if `USE_MOE_TP_DECODE_KERNEL=1`, else unarmed | `_tp_chain` / `fused_moe_prefill` if `USE_MOE_TP_DECODE_KERNEL=1`, else unarmed | Unarmed (`fused_moe_gmm`) |
 
+- **FP8 checkpoints requantized to FP4:** their routed-expert layers
+  (`VllmFp8MoEMethodTPU` holding `float4_e2m1fn_x2` weights) follow the NVFP4
+  columns; the FP8 columns cover layers that stay FP8, such as the MTP drafter.
+- **NVFP4 prefill buckets:** `_tp_chain` in the NVFP4 `n > 96` column becomes
+  `fused_moe_prefill_nvfp4` above its cutoff when
+  `FUSED_MOE_PREFILL_NVFP4_KERNEL=1`.
 - **No cross-dtype stand-down:** FP8-only flags (`USE_MOE_TP_DECODE_KERNEL`,
   `FUSED_MOE_DECODE_KERNEL`, `FUSED_MOE_PREFILL_KERNEL`,
   `TPU_MOE_FP8_ALL_GATHER`) neither arm nor disable NVFP4 layers; `256` above
@@ -126,16 +155,18 @@ layers):
   (`USE_MOE_FUSED_EP_KERNEL=1` with `MOE_FUSED_EP_ENABLE_W4A8=1`, or
   `MOE_FUSED_EP_KERNEL_IMPL=adaptive`) or collective chunking
   (`TPU_MOE_COLLECTION_CHUNK_SIZE > 0`).
-- **Sub-bucket decode counts (`n <= 64`):** on armed NVFP4 layers, `n in (16,
-  32, 64)` invokes `moe_tp_decode_nvfp4` directly, `n < 16` pads to `16` and
-  slices `[:n]`, and any non-bucket `16 < n < 64` falls back to `_tp_chain`.
+- **Sub-bucket decode counts (`n <= 96`):** on armed NVFP4 layers, `n in
+  ROW_BUCKETS` invokes `moe_tp_decode_nvfp4` directly, `n < 16` pads to `16`
+  and slices `[:n]`, and any non-bucket `16 < n < 96` falls back to `_tp_chain`
+  unless `TPU_MOE_TP_DECODE_PAD_ROWS=1` pads it to the next bucket.
 
 ## Supported layouts (`TP8` and `EP2xTP4`)
 
-When `USE_MOE_TP_DECODE_NVFP4_KERNEL=1`, `nvfp4._prepare_moe_weights` clamps
-the requantization block size per matrix (`b13 = min(block, H)` and
-`b2 = min(block, I_rank)`) and uses `requant_load_kmajor_fp4` without padding
-`I_rank` up to `512`. For GLM-5.2 (`H = 6144, E = 256, I_tp8 = 256,
+When `USE_MOE_TP_DECODE_NVFP4_KERNEL=1`, the load-time requantization
+(`nvfp4._prepare_moe_weights` with `requant_load_kmajor_fp4` for NVFP4
+checkpoints, `quantization/fp8.py` for FP8 checkpoints) clamps the block size
+per matrix (`b13 = min(block, H)` and `b2 = min(block, I_rank)`) without
+padding `I_rank` up to `512`. For GLM-5.2 (`H = 6144, E = 256, I_tp8 = 256,
 I_shared_tp8 = 256`, 8 TPU7x ranks):
 
 | Layout | Sharding | Per-rank experts (`E_local`) | `I_rank` | Requant blocks (`b13 / b2`) | Group `g` | Ring slot (4-slot ring) | VMEM need (`m = 16 / 32 / 64`) | VMEM limit (`m = 16 / 32 / 64`) |

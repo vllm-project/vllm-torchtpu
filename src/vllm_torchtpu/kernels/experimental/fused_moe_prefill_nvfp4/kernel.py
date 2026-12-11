@@ -1056,20 +1056,63 @@ def fused_moe_prefill_nvfp4(
     flat: bool = True,
     tall_rung_rows: int | None = None,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
+    x_q=None,
+    x_scale=None,
+    scatter: bool = False,
+    core_major: bool = False,
+    rank=None,
+    rs_table=None,
+    cs_table=None,
 ):
-    """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR).
+    """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR/RS).
 
     Call inside ``jax.shard_map(..., mesh=mesh)`` over ``axis_name``. Under
     ``EP2 x TP4``, pass ``expert_start = ep_rank * E_local``: non-local routes
     are filtered out on each rank, every rank computes its ``1 / N_ranks`` TP
     slice of ``shared_experts`` once, ``routed_scale`` scales only routed
     experts, and one ``reduce-scatter + all-gather`` sums everything across
-    ``axis_name``.
+    ``axis_name`` (or drops the trailing ``all-gather`` when ``scatter=True``
+    for ``TPU_PREFILL_SEQ_PARALLEL``).
+
+    ``x_q`` / ``x_scale`` pass ``act_mode="w4a8"`` rows already quantized to
+    ``FP8`` (``[T, H // 128, 128]`` and ``[T]``); ``x`` may then be ``None``
+    unless ``shared_gate_weight`` is given.
     """
+    if core_major and not scatter:
+        raise ValueError(
+            "core-major rows are only reduce-scattered back to their cores"
+        )
+    if rs_table is not None and (not core_major or rank is None):
+        raise ValueError("the rotated reduce-scatter needs core-major rows and a rank")
     if act_mode not in ("w4a16", "w4a8"):
         raise ValueError(f"Unsupported act_mode={act_mode!r}; expected w4a16 or w4a8")
-    if x.dtype != BF16:
-        raise ValueError(f"Expected bfloat16 activations, got {x.dtype}")
+    if (x_q is None) != (x_scale is None):
+        raise ValueError("x_q and x_scale must be provided together")
+    if x_q is not None and act_mode != "w4a8":
+        raise ValueError("x_q and x_scale are only supported for act_mode='w4a8'")
+    if x_q is None:
+        if x is None:
+            raise ValueError("x is required when x_q is not provided")
+        if x.dtype != BF16:
+            raise ValueError(f"Expected bfloat16 activations, got {x.dtype}")
+        tokens, h = x.shape
+    else:
+        assert x_scale is not None
+        if x_q.dtype != FP8 or x_q.ndim != 3 or x_q.shape[2] != _LANES:
+            raise ValueError(
+                f"Expected x_q [T, H // {_LANES}, {_LANES}] float8_e4m3fn, "
+                f"got {x_q.shape} {x_q.dtype}"
+            )
+        tokens, h = x_q.shape[0], x_q.shape[1] * x_q.shape[2]
+        if x_scale.shape != (tokens,) or x_scale.dtype != F32:
+            raise ValueError(
+                f"Expected x_scale ({tokens},) float32, "
+                f"got {x_scale.shape} {x_scale.dtype}"
+            )
+        if shared_gate_weight is not None and x is None:
+            raise ValueError("x is required when shared_gate_weight is provided")
+        if x is not None and x.dtype != BF16:
+            raise ValueError(f"Expected bfloat16 activations, got {x.dtype}")
     if w1.dtype != FP4 or w2.dtype != FP4:
         raise ValueError(
             f"Expected float4_e2m1fn routed weights, got {w1.dtype}, {w2.dtype}"
@@ -1082,7 +1125,6 @@ def fused_moe_prefill_nvfp4(
             f"{shared_w1.dtype}, {shared_w2.dtype}"
         )
 
-    tokens, h = x.shape
     experts, _, two_i = w1.shape
     i = two_i // 2
     i_s = shared_w2.shape[0]
@@ -1120,6 +1162,7 @@ def fused_moe_prefill_nvfp4(
         # would survive as NaN * 0: zero it. A real row keeps its NaN / inf, as
         # moe_tp_decode's _tp_chain does, so a NaN canary still surfaces (in
         # "w4a8" the FP8 row quantization zeroes non-finite rows).
+        assert x is not None
         padded = jnp.all(topk_weights == 0, axis=-1, keepdims=True)
         row_finite = jnp.all(jnp.isfinite(x), axis=-1, keepdims=True)
         x_clean = jnp.where(~padded | row_finite, x, jnp.zeros_like(x))
@@ -1132,7 +1175,10 @@ def fused_moe_prefill_nvfp4(
         topk_ids = jnp.where(local, topk_ids, 0)
 
     if act_mode == "w4a8":
-        x_q, x_scale = _quantize_rows(x, FP8)
+        if x_q is None:
+            assert x is not None
+            x_q, x_scale = _quantize_rows(x, FP8)
+        assert x_scale is not None
         (
             row_token,
             slab_row,
@@ -1212,12 +1258,22 @@ def fused_moe_prefill_nvfp4(
         )
     shared_row = routes + jnp.arange(tokens, dtype=jnp.int32)[:, None]
     slab_row = jnp.where(route_valid, slab_row, shared_row)
+    slab_row = jnp.concatenate([slab_row, shared_row], 1)
+    coeff = jnp.concatenate([coeff, gate], 1)
+    if core_major:
+        ranks = lax.axis_size(axis_name)
+        slab_row = prefill_v2.in_token_order(slab_row, ranks)
+        coeff = prefill_v2.in_token_order(coeff, ranks)
     return prefill_v2.combine(
         slab,
-        jnp.concatenate([slab_row, shared_row], 1),
-        jnp.concatenate([coeff, gate], 1),
+        slab_row,
+        coeff,
         axis_name,
         flat=flat,
+        scatter=scatter,
+        rank=rank,
+        rs_table=rs_table,
+        cs_table=cs_table,
     )
 
 

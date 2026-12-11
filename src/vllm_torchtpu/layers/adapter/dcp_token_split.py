@@ -137,12 +137,18 @@ def merge_scatter_heads(
     """This lane's `[T / L, L * dcp * h, C]` partial -> `[T, h, V]`: the W_UV
     DCP merge the head-split backbone runs (V-space chunked where it applies),
     then the lane all-to-all."""
-    if _cp.vspace_fused_applies(partial.shape[0], True):
+    narrow = envs.TPU_DCP_RS_OUT_PRECISION
+    if _cp.vspace_fused_applies(
+        partial.shape[0],
+        True,
+        num_heads=partial.shape[1],
+        vdim=w_uv.shape[-1],
+        combine_dtype=wire_dtype if narrow else torch.float32,
+    ):
         merged = _cp.merge_lse_partials_scatter_heads_vspace(
             partial, lse, w_uv, w_uv_scale, wire_dtype=wire_dtype
         )
     else:
-        narrow = envs.TPU_DCP_RS_OUT_PRECISION
         projected = _cp.project_uv_heads(
             partial,
             w_uv,
