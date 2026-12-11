@@ -444,6 +444,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND: str = "c16"
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
     TPU_MINIMAX_M3_NORM_STACK: bool = False
@@ -3238,6 +3239,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on the served path (the MKB takes MIN_TOKENS..MAX_TOKENS).
     "TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS", "0")
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: which MKB attention layer.
+    # "c16": the c16 composition (mkb.layer, TRACE_ENV options); "c32split":
+    # the bitwise c32 split layer (mkb.c32_layer) under the served c32 env.
+    "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16"
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE: restack the all-Pallas weight groups at
     # load (mkb_layout). 0: keep the served per-layer layout; each MKB call

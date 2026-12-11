@@ -95,3 +95,18 @@ def test_group_op_with_list_operands_constructs(kind):
     op = mb._jax_op(f"pallas::gate_mkb_{kind}4", _mesh(), mb.group_body(c), mb.GROUP_ARGS, mb.group_specs(c),
                     (P("x"), P("x")), lambda *a: (torch.empty(1), torch.empty(1)), list_names=mb.GROUP_LISTS)
     assert op is not None
+
+
+def test_c32split_prologue_op_constructs():
+    """ATTN_KIND=c32split: the c32 step prologue op through its builder (its own C32_META_IN / C32_PLAN_OUT)."""
+    assert len(mb.C32_META_IN) <= 64 and len(mb.C32_PLAN_OUT) <= 64
+    op = mb.build_c32_prologue_op(_mesh(), "x", lanes=4, dcp=2, topk=16, decode_rows=8, q_heads=8)
+    assert op is not None
+
+
+def test_c32split_layer_op_constructs():
+    """ATTN_KIND=c32split: one layer op through its builder, <= 64 schema operands."""
+    assert len(mb.C32_LAYER_ARGS) <= 64
+    c = mb.C32Cfg(axis="x", n=8, dcp=2, hq=8, d=128, topk=16, decode_rows=8, eps=1e-6, row0=2)
+    op = mb.build_c32_layer_op(_mesh(), c, "pallas::gate_mkb_c32")
+    assert op is not None
