@@ -46,7 +46,9 @@ weight-streaming `o_proj` runs in the MLP's call too, each rank's column
 chunk of it sent to that rank as soon as it is done, so the all-reduce's
 first round runs under the `o_proj` weight stream. The down projection's
 column chunks go to their ranks the same way, so the next layer's call
-starts from the all-reduce's second round.
+starts from the all-reduce's second round; that second round, the next
+layer's input norm and its `qkv_proj` then run in the MLP's call too, whose
+`qkv_proj` weight streams right after the down weight.
 
 `_attention_output` is adapted from upstream vLLM
 `vllm/model_executor/models/mistral.py` (`MistralAttention.forward` at
@@ -349,6 +351,31 @@ def _mlp_output_in_parts(layer: MistralDecoderLayer) -> bool:
     )
 
 
+def _mlp_runs_next_qkv(layer: MistralDecoderLayer) -> bool:
+    """Whether a layer's MLP call (all but the last layer's) also finishes
+    its all-reduce and runs the next layer's input norm and `qkv_proj`, so
+    the next layer starts from its `qkv_proj` output. Every layer decides
+    alike: it reads only what all layers of a model share."""
+    if not _mlp_output_in_parts(layer):
+        return False
+    attn, mlp = layer.self_attn, layer.mlp
+    norm = layer.post_attention_layernorm
+    kx = attn.o_proj.weight.shape[0] if _folds_o_proj(layer) else None
+    return (
+        layer.input_layernorm.variance_epsilon == norm.variance_epsilon
+        and small_all_reduce.norm_linear_supported(
+            tuple(int(r) for r in get_tp_group().ranks),
+            norm.variance_epsilon,
+            norm.weight.shape[0],
+            mlp.gate_up_proj.weight.shape[1],
+            mlp.down_proj.weight.shape[1],
+            kx,
+            parts=True,
+            n3=attn.qkv_proj.weight.shape[1],
+        )
+    )
+
+
 def _norm_linear_forward(
     layer: MistralDecoderLayer,
     positions: torch.Tensor,
@@ -359,13 +386,18 @@ def _norm_linear_forward(
     linear after it in one call. `hidden_states` is the previous layer's MLP
     output before its all-reduce (as its first round, given
     `_mlp_output_in_parts`), except the first layer's embedding; every layer
-    but the last returns its own that way."""
+    but the last returns its own that way. Given `_mlp_runs_next_qkv`, it is
+    instead this layer's `qkv_proj` output, and every layer but the last
+    returns the next one's."""
     attn, mlp = layer.self_attn, layer.mlp
     norm = layer.input_layernorm
     parts = _mlp_output_in_parts(layer)
+    runs_next_qkv = _mlp_runs_next_qkv(layer)
     if residual is None:
         residual = hidden_states
         qkv = attn.qkv_proj(norm(hidden_states))[0]
+    elif runs_next_qkv:
+        qkv = hidden_states
     else:
         qkv, residual = small_all_reduce.all_reduce_norm_linear(
             hidden_states,
@@ -387,17 +419,28 @@ def _norm_linear_forward(
     norm = layer.post_attention_layernorm
     gate_up, down = mlp.gate_up_proj, mlp.down_proj
     last = cast("Any", layer)._tpu_sp_last
-    out, residual = small_all_reduce.all_reduce_norm_linear(
-        attn_out,
-        residual,
+    # Read in the order the unfused layers read them (every trace of a model
+    # must lift its parameters in one order): the next layer's last.
+    mlp_args = (
         norm.weight,
         norm.variance_epsilon,
         gate_up.weight,
         gate_up.weight_scale,
         down.weight,
         down.weight_scale,
+    )
+    tail = None
+    if runs_next_qkv and not last:
+        nxt = cast("Any", layer)._tpu_sp_next
+        qkv_proj = nxt.self_attn.qkv_proj
+        tail = (nxt.input_layernorm.weight, qkv_proj.weight, qkv_proj.weight_scale)
+    out, residual = small_all_reduce.all_reduce_norm_linear(
+        attn_out,
+        residual,
+        *mlp_args,
         *front,
         parts=parts and not last,
+        tail=tail,
     )
     if last:
         out = tensor_model_parallel_all_reduce(out)
@@ -503,20 +546,25 @@ class _ModelSequenceParallel:
         self.norm_linear = True
 
 
-# The model whose layers are being built, and the index of its last layer
-# built: vLLM builds a model's layers (one pipeline stage's) in layer order.
-# Read only while layers are constructed; each layer keeps its model's object.
+# The model whose layers are being built, and its last layer built: vLLM
+# builds a model's layers (one pipeline stage's) in layer order. Read only
+# while layers are constructed; each layer keeps its model's object.
 _building: _ModelSequenceParallel | None = None
-_building_last_layer = -1
+_building_last_layer: MistralDecoderLayer | None = None
 
 
 def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) -> None:
     global _building, _building_last_layer
     _orig_layer_init(self, *args, **kwargs)
     layer = cast("Any", self)
-    if _building is None or self.layer_idx <= _building_last_layer:
+    prev = _building_last_layer
+    if _building is None or prev is None or self.layer_idx <= prev.layer_idx:
         _building = _ModelSequenceParallel()
-    _building_last_layer = self.layer_idx
+    elif self.layer_idx == prev.layer_idx + 1:
+        # Read by `_norm_linear_forward` for the next layer's weights; kept
+        # out of the module tree (the previous layer does not own this one).
+        prev.__dict__["_tpu_sp_next"] = self
+    _building_last_layer = self
     if self.layer_idx == 0:
         # A per-rank buffer, not a Python int, so every rank traces one graph.
         self.register_buffer(

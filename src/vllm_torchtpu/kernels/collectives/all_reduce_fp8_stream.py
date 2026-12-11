@@ -87,12 +87,14 @@ def _part_rows(k: int, w: int, rows: int) -> int:
     return piece
 
 
-def _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False) -> list:
+def _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False, n3=None) -> list:
     """The call's scratch, in the order `_kernel` takes it, with `slots1`
-    slots for the first weight's prefix and ring."""
+    slots for the first weight's prefix and ring; given n3 (a tail linear),
+    without them: `_scoped` holds them."""
     w = h // n
-    nout = w if out_parts else n1 if n2 is None else n2
+    nout = n3 if n3 is not None else w if out_parts else n1 if n2 is None else n2
     rows1 = fp8_stream._tile_rows(h, n1)
+    w1buf = [] if n3 is not None else [pltpu.VMEM((slots1, rows1, n1), FP8)]
     scratch = [
         *sar.scratch_shapes(n, m, w),
         pltpu.VMEM((m, h), BF16),  # all-reduced sum
@@ -103,7 +105,7 @@ def _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False) -> list:
         pltpu.SemaphoreType.DMA((6,)),
         pltpu.VMEM((m, h), FP8),  # quantized normed rows
         pltpu.VMEM((m, 1), F32),
-        pltpu.VMEM((slots1, rows1, n1), FP8),  # first weight's prefix + ring
+        *w1buf,  # first weight's prefix + ring
         pltpu.SemaphoreType.DMA((slots1,)),
         pltpu.VMEM((m, n1), F32),
     ]
@@ -144,7 +146,25 @@ def _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False) -> list:
             pltpu.VMEM((n - 1, m, w), BF16),  # chunks in flight to their owners
             pltpu.SemaphoreType.DMA((n + 1,)),
         ]
+    if n3 is not None:
+        scratch += [
+            pltpu.VMEM((h,), norm_dtype),  # tail norm weight
+            pltpu.VMEM((n3,), F32),  # tail weight's scale
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((h // fp8_stream._tile_rows(h, n3),)),
+        ]
     return scratch
+
+
+def _scoped(m, h, n1, n3, slots1) -> tuple[list, list]:
+    """A tail call's VMEM of its two phases, which `pl.run_scoped` lays over
+    each other: the first weight's prefix + ring, then the tail weight (held
+    whole) and its accumulator."""
+    rows1, rows3 = fp8_stream._tile_rows(h, n1), fp8_stream._tile_rows(h, n3)
+    return [pltpu.VMEM((slots1, rows1, n1), FP8)], [
+        pltpu.VMEM((h // rows3, rows3, n3), FP8),
+        pltpu.VMEM((m, n3), F32),
+    ]
 
 
 def _vmem_bytes(scratch) -> int:
@@ -175,6 +195,7 @@ def _plan(
     kx: int | None = None,
     n: int = 8,
     out_parts: bool = False,
+    n3: int | None = None,
 ):
     """(rows1, tiles1, rows2, tiles2, prefix, vmem_bytes) of one call; with
     out_parts, tiles2 counts the down weight's column-chunk copies.
@@ -182,13 +203,14 @@ def _plan(
     A plain matmul (n2 None) holds its whole weight; a gated MLP holds as
     many gate|up tiles as fit `_MAX_VMEM_BYTES` beside the rest of its
     scratch and `_vmem_headroom`, and leaves `_NBUF` gate|up tiles to
-    stream after the prefix.
+    stream after the prefix. A tail linear (n3) holds its whole weight in
+    the VMEM the gate|up tiles leave.
     """
     rows1 = fp8_stream._tile_rows(h, n1)
     tiles1 = h // rows1
     tile1 = _vmem_bytes([pltpu.VMEM((1, rows1, n1), FP8)])
     # The norm weight's dtype is the caller's: count it as F32.
-    scratch = _scratch(n, m, h, n1, n2, kx, 0, F32, out_parts)
+    scratch = _scratch(n, m, h, n1, n2, kx, 0, F32, out_parts, n3)
     fixed = _vmem_bytes(scratch) + _vmem_headroom(m, h)
     if n2 is None:
         return rows1, tiles1, 0, 0, tiles1, fixed + tiles1 * tile1
@@ -202,7 +224,10 @@ def _plan(
     tiles2 = inter // rows2
     if out_parts:
         tiles2 = n * (inter // _part_rows(inter, h // n, rows2))
-    return rows1, tiles1, rows2, tiles2, prefix, fixed + slots * tile1
+    phases = [slots * tile1]
+    if n3 is not None:
+        phases.append(_vmem_bytes(_scoped(m, h, n1, n3, 0)[1]))
+    return rows1, tiles1, rows2, tiles2, prefix, fixed + max(phases)
 
 
 def _front_supported(n: int, h: int, kx: int) -> bool:
@@ -224,11 +249,13 @@ def supports(
     n2: int | None = None,
     kx: int | None = None,
     out_parts: bool = False,
+    n3: int | None = None,
 ) -> bool:
     """Whether one call takes m rows of hidden size h over n ranks, into an
     FP8 [h, n1] matmul or, given n2, a gated MLP with a [h, n1] gate|up and a
     [n1 / 2, n2] down weight (given out_parts, n2 = h), after (given kx) a
-    front [kx, h] FP8 linear: the all-reduce's geometry at m padded to whole
+    front [kx, h] FP8 linear and followed (given n3, with out_parts) by a
+    tail [h, n3] FP8 linear: the all-reduce's geometry at m padded to whole
     bf16 row tiles, at most fp8_stream.MAX_ROWS rows, lane-aligned weights
     and a VMEM plan under _MAX_VMEM_BYTES."""
     mp = -(-m // sar.tile_rows()) * sar.tile_rows()
@@ -246,11 +273,13 @@ def supports(
         return False
     if kx is not None and not (kx % lanes == 0 and _front_supported(n, h, kx)):
         return False
-    plan = _plan(mp, h, n1, n2, kx=kx, n=n, out_parts=out_parts)
+    if n3 is not None and not (out_parts and n3 % lanes == 0):
+        return False
+    plan = _plan(mp, h, n1, n2, kx=kx, n=n, out_parts=out_parts, n3=n3)
     return plan[-1] <= _MAX_VMEM_BYTES
 
 
-def _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts) -> bool:
+def _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail) -> bool:
     m = x.shape[0]
     h = norm_w.shape[0]
     n1 = w1.shape[1]
@@ -260,13 +289,20 @@ def _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts) -> bool
     if wx is not None:
         kx = x.shape[1]
         weights.append((kx, wx, sx))
+    n3 = None
+    if tail is not None:
+        norm_w3, w3, s3 = tail
+        n3 = w3.shape[1]
+        weights.append((h, w3, s3))
+        if norm_w3.shape != (h,) or norm_w3.dtype != norm_w.dtype or w2 is None:
+            return False
     return (
         x.dtype == BF16
         and norm_w.shape == (h,)
         and (wx is None or wx.shape[1] == h)
         and (wx is not None or x.shape[1] == h)
         and all(fp8_stream._weight_supported(k, w, s) for k, w, s in weights)
-        and supports(n, m, h, n1, n2, kx, out_parts)
+        and supports(n, m, h, n1, n2, kx, out_parts, n3)
     )
 
 
@@ -393,6 +429,17 @@ def _start_from_parts(me, x_ref, ar, then, *, n, w):
     return own, []
 
 
+def _add_norm_quant(total_v, res_v, nw_v, xq_v, xs_v, eps):
+    """residual += the all-reduced sum (rounded to bf16, in res_v), then the
+    RMSNorm of it, quantized per row into xq_v / xs_v."""
+    r = (total_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
+    res_v[...] = r
+    y = r.astype(F32)
+    y = y * jax.lax.rsqrt(jnp.mean(y * y, axis=1, keepdims=True) + eps)
+    y = (y * _row(nw_v).astype(F32)).astype(BF16)
+    xq_v[...], xs_v[...] = fp8_stream._quantize_rows(y)
+
+
 def _kernel(
     rank_ref,
     *refs,
@@ -408,27 +455,54 @@ def _kernel(
     rows_x,
     out_parts,
     x_parts,
+    slots1,
+    rows3,
+    tiles3,
+    scoped,
 ):
     gated = tiles2 > 0
-    n_in = (7 if gated else 5) + (2 if kx else 0)
+    tail = tiles3 > 0
     x_hbm, res_hbm, nw_hbm, s1_hbm, w1_hbm = refs[:5]
-    s2_hbm, w2_hbm = refs[5:7] if gated else (None, None)
+    n_in = 5
+    if gated:
+        s2_hbm, w2_hbm = refs[5:7]
+        n_in = 7
+    if kx:
+        sx_hbm, wx_hbm = refs[n_in : n_in + 2]
+        n_in += 2
+    if tail:
+        nw3_hbm, s3_hbm, w3_hbm = refs[n_in : n_in + 3]
+        n_in += 3
     out_hbm, res_out_hbm = refs[n_in : n_in + 2]
     scratch = refs[n_in + 2 :]
     ar, scratch = scratch[:7], scratch[7:]
-    total_v, res_v, nw_v, s1_v, o_v, io_sem, xq_v, xs_v, w1buf, sem1, acc1 = scratch[
-        :11
-    ]
-    scratch = scratch[11:]
+    total_v, res_v, nw_v, s1_v, o_v, io_sem, xq_v, xs_v = scratch[:8]
+    scratch = scratch[8:]
+    # The weight buffers: a tail call lays the first weight's and the tail
+    # weight's over each other (`_scoped`), so each is set in its phase.
+    bufs = {}
+    if not tail:
+        bufs["w1"], scratch = scratch[0], scratch[1:]
+    sem1, acc1 = scratch[:2]
+    scratch = scratch[2:]
     if gated:
         (s2_v, hq_v, hs_v, w2buf, sem2, acc2), scratch = scratch[:6], scratch[6:]
     if out_parts:
         (send2, send2_sem, recv2_sem, s2_sem), scratch = scratch[:4], scratch[4:]
-    me = rank_ref[0]
-    slots1 = w1buf.shape[0]
-    tiles = tiles1 + tiles2
-    # The down weight's rank column chunks, the next rank's first, the own last.
-    owners = [lax.rem(me + 1 + i, n) for i in range(n)]
+    if kx:
+        front_scratch, scratch = scratch[:9], scratch[9:]
+    if tail:
+        nw3_v, s3_v, tail_sem, sem3 = scratch[:4]
+    tiles = tiles1 + tiles2 + tiles3
+    # This rank and the owners of the down weight's rank column chunks, the
+    # next rank's first, the own last; read again in each `pl.run_scoped`
+    # phase, whose body may not close over values of the kernel's.
+    ids = {}
+
+    def read_ids():
+        ids["me"] = rank_ref[0]
+        ids["owners"] = [lax.rem(ids["me"] + 1 + i, n) for i in range(n)]
+
     piece2 = w2buf.shape[1] if out_parts else rows2
     pieces2 = tiles2 // n
 
@@ -436,19 +510,22 @@ def _kernel(
         if g < tiles1:
             src, buf, sem, slot = (
                 w1_hbm.at[pl.ds(g * rows1, rows1), :],
-                w1buf,
+                bufs["w1"],
                 sem1,
                 g % slots1,
             )
-        else:
+        elif g < tiles1 + tiles2:
             j = g - tiles1
             if out_parts:
                 i, p = divmod(j, pieces2)
-                cols = pl.ds(pl.multiple_of(owners[i] * w, w), w)
+                cols = pl.ds(pl.multiple_of(ids["owners"][i] * w, w), w)
                 src = w2_hbm.at[pl.ds(p * piece2, piece2), cols]
             else:
                 src = w2_hbm.at[pl.ds(j * rows2, rows2), :]
             buf, sem, slot = w2buf, sem2, j % _NBUF
+        else:
+            slot = g - tiles1 - tiles2
+            src, buf, sem = w3_hbm.at[pl.ds(slot * rows3, rows3), :], bufs["w3"], sem3
         return pltpu.make_async_copy(src, buf.at[slot], sem.at[slot])
 
     small = [(res_hbm, res_v), (nw_hbm, nw_v), (s1_hbm, s1_v)]
@@ -457,65 +534,24 @@ def _kernel(
     small = [
         pltpu.make_async_copy(s, d, io_sem.at[i]) for i, (s, d) in enumerate(small)
     ]
+
+    def s2_chunk(i):
+        cols = pl.ds(pl.multiple_of(ids["owners"][i] * w, w), w)
+        return pltpu.make_async_copy(s2_hbm.at[cols], s2_v.at[i], s2_sem.at[i])
+
+    read_ids()
     if out_parts:
-        s2_chunks = [
-            pltpu.make_async_copy(
-                s2_hbm.at[pl.ds(pl.multiple_of(owners[i] * w, w), w)],
-                s2_v.at[i],
-                s2_sem.at[i],
-            )
-            for i in range(n)
+        small += [s2_chunk(i) for i in range(n)]
+    if tail:
+        tail_small = [
+            pltpu.make_async_copy(nw3_hbm, nw3_v, tail_sem.at[0]),
+            pltpu.make_async_copy(s3_hbm, s3_v, tail_sem.at[1]),
         ]
-        small += s2_chunks
+        small += tail_small
     for c in small:
         c.start()
+
     started = prefix
-    if kx:
-        # The front weight streams first; the prefix copies start as its ring
-        # drains, the rest once it has landed, under the all-reduce's second
-        # round.
-        sx_hbm, wx_hbm = refs[n_in - 2 : n_in]
-        drained = min(_NBUF, started)
-        started_ar = _front(
-            me,
-            (x_hbm, sx_hbm, wx_hbm, *scratch),
-            ar[0],
-            ar,
-            n=n,
-            w=w,
-            kx=kx,
-            rows_x=rows_x,
-            drain=[weight_copy(g) for g in range(drained)],
-        )
-        for g in range(drained, started):
-            weight_copy(g).start()
-    else:
-
-        def start_prefix():
-            for g in range(started):
-                weight_copy(g).start()
-
-        if x_parts:
-            started_ar = _start_from_parts(me, x_hbm, ar, start_prefix, n=n, w=w)
-        else:
-            start_prefix()
-            started_ar = sar.start(me, x_hbm, ar, n=n, w=w)
-    sends = list(sar.finish(me, total_v, ar, started_ar, n=n, w=w))
-    small[0].wait()
-    small[1].wait()
-    r = (total_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
-    res_v[...] = r
-    res_copy = pltpu.make_async_copy(res_v, res_out_hbm, io_sem.at[4])
-    res_copy.start()
-    y = r.astype(F32)
-    y = y * jax.lax.rsqrt(jnp.mean(y * y, axis=1, keepdims=True) + eps)
-    y = (y * _row(nw_v).astype(F32)).astype(BF16)
-    xq_v[...], xs_v[...] = fp8_stream._quantize_rows(y)
-
-    for g in range(started, min(_NBUF, tiles)):
-        weight_copy(g).start()
-    started = max(started, min(_NBUF, tiles))
-
     waited = set()
     free_reads = 0
 
@@ -528,7 +564,9 @@ def _kernel(
         """Whether tile t's slot is free once tile g is read."""
         if t < tiles1:
             return t < slots1 or t - slots1 <= g
-        return t - tiles1 < _NBUF or t - _NBUF <= g
+        if t < tiles1 + tiles2:
+            return t - tiles1 < _NBUF or t - _NBUF <= g
+        return "w3" in bufs
 
     def refill(g):
         """Start the copies due once tile g is read: past the prefix and past
@@ -575,19 +613,84 @@ def _kernel(
             if free:
                 read_ahead(g)
 
-    stream(0, tiles1, rows1, xq_v, w1buf, acc1)
-    small[2].wait()
-    h = (acc1[...] * xs_v[...] * _row(s1_v)).astype(BF16)
-    if gated:
-        inter = h.shape[1] // 2
-        hq_v[...], hs_v[...] = fp8_stream._quantize_rows(
-            silu_and_mul_bf16(h[:, :inter], h[:, inter:])
-        )
-    if out_parts:
-        # Each rank column chunk of the down projection goes to its owner as
-        # soon as it is done, into column chunk `me` of the owner's output:
-        # the next call's all-reduce starts from those (`x_parts`). Each
-        # chunk accumulates the K tiles of the whole-width stream in order.
+    # What the phases leave to wait before the kernel exits.
+    sends, res_copy, out_copy = [], None, None
+
+    def head(w1buf):
+        """The all-reduce, the residual add and RMSNorm, and the first weight's
+        stream (with a gated MLP, up to its quantized activation). Leaves the
+        all-reduce's sends and, without a tail, the residual's copy out."""
+        nonlocal started, res_copy
+        bufs["w1"] = w1buf
+        read_ids()
+        me = ids["me"]
+        if kx:
+            # The front weight streams first; the prefix copies start as its
+            # ring drains, the rest once it has landed, under the all-reduce's
+            # second round.
+            drained = min(_NBUF, started)
+            started_ar = _front(
+                me,
+                (x_hbm, sx_hbm, wx_hbm, *front_scratch),
+                ar[0],
+                ar,
+                n=n,
+                w=w,
+                kx=kx,
+                rows_x=rows_x,
+                drain=[weight_copy(g) for g in range(drained)],
+            )
+            for g in range(drained, started):
+                weight_copy(g).start()
+        else:
+
+            def start_prefix():
+                for g in range(started):
+                    weight_copy(g).start()
+
+            if x_parts:
+                started_ar = _start_from_parts(me, x_hbm, ar, start_prefix, n=n, w=w)
+            else:
+                start_prefix()
+                started_ar = sar.start(me, x_hbm, ar, n=n, w=w)
+        sends.extend(sar.finish(me, total_v, ar, started_ar, n=n, w=w))
+        small[0].wait()
+        small[1].wait()
+        _add_norm_quant(total_v, res_v, nw_v, xq_v, xs_v, eps)
+        if not tail:
+            res_copy = pltpu.make_async_copy(res_v, res_out_hbm, io_sem.at[4])
+            res_copy.start()
+
+        for g in range(started, min(_NBUF, tiles)):
+            weight_copy(g).start()
+        started = max(started, min(_NBUF, tiles))
+        stream(0, tiles1, rows1, xq_v, w1buf, acc1)
+        small[2].wait()
+        h = (acc1[...] * xs_v[...] * _row(s1_v)).astype(BF16)
+        if gated:
+            inter = h.shape[1] // 2
+            hq_v[...], hs_v[...] = fp8_stream._quantize_rows(
+                silu_and_mul_bf16(h[:, :inter], h[:, inter:])
+            )
+        elif not tail:
+            o_v[...] = h
+        if tail:
+            # The tail's all-reduce reuses this one's buffers: its sends must
+            # have left them (and are waited in the phase that made them).
+            for c in sends:
+                c.wait_send()
+            sends.clear()
+
+    def down_parts(sends, to_recv):
+        """Each rank column chunk of the down projection goes to its owner as
+        soon as it is done: into column chunk `me` of the owner's output (the
+        next call's all-reduce starts from those, `x_parts`), or, given
+        to_recv, into receive slot `me` of the owner's all-reduce. Each chunk
+        accumulates the K tiles of the whole-width stream in order. Returns
+        the copy of the own chunk out, if any."""
+        recv, _, _, rs_recv, _, _, _ = ar
+        me, owners = ids["me"], ids["owners"]
+        out_copy = None
         for i in range(n):
             for p in range(pieces2):
                 q = i * pieces2 + p
@@ -605,45 +708,102 @@ def _kernel(
                     else:
                         acc2[...] += y
                 refill(tiles1 + q)
-            s2_chunks[i].wait()
+            s2_chunk(i).wait()
             part = (acc2[...] * hs_v[...] * s2_v[pl.ds(i, 1), :]).astype(BF16)
             if i == n - 1:
-                o_v[...] = part
-                out_copy = pltpu.make_async_copy(
-                    o_v, _cols(out_hbm, me, w), io_sem.at[5]
-                )
-                out_copy.start()
+                if to_recv:
+                    recv[me] = part
+                else:
+                    o_v[...] = part
+                    out_copy = pltpu.make_async_copy(
+                        o_v, _cols(out_hbm, me, w), io_sem.at[5]
+                    )
+                    out_copy.start()
                 continue
             send2[i] = part
+            dst, dst_sem = (
+                (recv.at[me], rs_recv.at[me])
+                if to_recv
+                else (_cols(out_hbm, me, w), recv2_sem.at[me])
+            )
             copy = pltpu.make_async_remote_copy(
                 send2.at[i],
-                _cols(out_hbm, me, w),
+                dst,
                 send2_sem.at[i],
-                recv2_sem.at[me],
+                dst_sem,
                 device_id=(owners[i],),
                 device_id_type=_MESH,
             )
             copy.start()
             sends.append(copy)
-        for s in range(n):
+        if not to_recv:
+            for s in range(n):
 
-            @pl.when(s != me)
-            def _received():
-                dst = _cols(out_hbm, s, w)
-                pltpu.make_async_copy(dst, dst, recv2_sem.at[s]).wait_recv()
+                @pl.when(s != me)
+                def _received():
+                    dst = _cols(out_hbm, s, w)
+                    pltpu.make_async_copy(dst, dst, recv2_sem.at[s]).wait_recv()
 
-    else:
-        if gated:
-            stream(tiles1, tiles2, rows2, hq_v, w2buf, acc2)
-            small[3].wait()
-            h = (acc2[...] * hs_v[...] * _row(s2_v)).astype(BF16)
-        o_v[...] = h
+        return out_copy
+
+    def tail_linear(w3buf, acc3):
+        """The next all-reduce from the down chunks the ranks sent here, its
+        residual add and RMSNorm (the tail norm weight), then the tail
+        linear from its weight, whose copies the ring starts as the down
+        weight's run out. Leaves its own sends in place of the first
+        all-reduce's, the residual's copy out and the output's."""
+        nonlocal started, res_copy, out_copy
+        bufs["w3"] = w3buf
+        read_ids()
+        down_parts(sends, to_recv=True)
+        while started < tiles:
+            weight_copy(started).start()
+            started += 1
+        sends.extend(sar.finish(ids["me"], total_v, ar, (_Local(), []), n=n, w=w))
+        tail_small[0].wait()
+        _add_norm_quant(total_v, res_v, nw3_v, xq_v, xs_v, eps)
+        res_copy = pltpu.make_async_copy(res_v, res_out_hbm, io_sem.at[4])
+        res_copy.start()
+        first = tiles1 + tiles2
+        for j in range(tiles3):
+            wait(first + j)
+            y = jax.lax.dot_general(
+                xq_v[:, pl.ds(j * rows3, rows3)],
+                w3buf[j],
+                fp8_stream._NN,
+                preferred_element_type=F32,
+            )
+            if j == 0:
+                acc3[...] = y
+            else:
+                acc3[...] += y
+        tail_small[1].wait()
+        o_v[...] = (acc3[...] * xs_v[...] * _row(s3_v)).astype(BF16)
         out_copy = pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])
         out_copy.start()
-    for c in sends:
-        c.wait_send()
-    res_copy.wait()
-    out_copy.wait()
+        finish()
+
+    def finish():
+        for c in sends:
+            c.wait_send()
+        res_copy.wait()
+        out_copy.wait()
+
+    if tail:
+        pl.run_scoped(head, *scoped[0])
+        pl.run_scoped(tail_linear, *scoped[1])
+    else:
+        head(bufs["w1"])
+        if out_parts:
+            out_copy = down_parts(sends, to_recv=False)
+        else:
+            if gated:
+                stream(tiles1, tiles2, rows2, hq_v, w2buf, acc2)
+                small[3].wait()
+                o_v[...] = (acc2[...] * hs_v[...] * _row(s2_v)).astype(BF16)
+            out_copy = pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])
+            out_copy.start()
+        finish()
 
 
 @functools.cache
@@ -659,15 +819,19 @@ def _build(
     max_prefix=None,
     out_parts=False,
     x_parts=False,
+    n3=None,
 ):
     rows1, tiles1, rows2, tiles2, prefix, vmem = _plan(
-        m, h, n1, n2, max_prefix, kx, n, out_parts
+        m, h, n1, n2, max_prefix, kx, n, out_parts, n3
     )
     w = h // n
     gated = n2 is not None
-    nout = n2 if gated else n1
+    nout = n3 if n3 is not None else n2 if gated else n1
+    # Peers write their chunks of out_parts' output: kept in HBM.
+    parts_out = out_parts and n3 is None
     slots1 = tiles1 if not gated else max(prefix, _NBUF)
-    scratch = _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts)
+    scratch = _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts, n3)
+    rows3 = 0 if n3 is None else fp8_stream._tile_rows(h, n3)
     rows_x = None if kx is None else fp8_stream._tile_rows(kx, h)
     any_space = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
@@ -676,8 +840,10 @@ def _build(
     in_specs = [hbm if x_parts else any_space, hbm, hbm, hbm, hbm]
     in_specs += [hbm, hbm] if gated else []
     in_specs += [hbm, hbm] if kx is not None else []
+    in_specs += [hbm, hbm, hbm] if n3 is not None else []
     kind = f"gated_mlp_i{n1 // 2}_n{n2}_p{prefix}" if gated else f"matmul_n{n1}"
     kind += "_scatter" if out_parts else ""
+    kind += "" if n3 is None else f"_all_reduce_matmul_n{n3}"
     front = "" if kx is None else f"matmul_k{kx}_"
     front += "parts_" if x_parts else ""
     return pl.pallas_call(
@@ -695,18 +861,21 @@ def _build(
             rows_x=rows_x,
             out_parts=out_parts,
             x_parts=x_parts,
+            slots1=slots1,
+            rows3=rows3,
+            tiles3=0 if n3 is None else h // rows3,
+            scoped=None if n3 is None else _scoped(m, h, n1, n3, slots1),
         ),
         out_shape=(
-            # Peers write their chunks of out_parts' output: kept in HBM.
             pltpu.MemorySpace.HBM((m, nout), BF16)
-            if out_parts
+            if parts_out
             else jax.ShapeDtypeStruct((m, nout), BF16),
             pltpu.MemorySpace.HBM((m, h), BF16),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=in_specs,
-            out_specs=(hbm if out_parts else any_space, hbm),
+            out_specs=(hbm if parts_out else any_space, hbm),
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -733,6 +902,7 @@ def all_reduce_norm_linear(
     max_prefix=None,
     out_parts=False,
     x_parts=False,
+    tail=None,
 ):
     """Per-rank body (inside shard_map over the n ranks of the all-reduce):
     with t the sum over the ranks of x or, given the front weight wx [kx, h],
@@ -746,10 +916,16 @@ def all_reduce_norm_linear(
     out_parts it is returned as the all-reduce's first round: column chunk s
     holds rank s's partial of this rank's columns, sent while the rest of the
     down weight streams. The call taking it passes x_parts (x [m, h]); every
-    rank's calls must agree."""
+    rank's calls must agree.
+
+    Given tail = (norm_w3 [h], w3 [h, n3], s3) with out_parts, the call
+    finishes that all-reduce itself and returns (linear3(rms_norm(r + u)),
+    r + u), with r the residual above, u the all-reduced MLP output and
+    linear3 the per-channel FP8 matmul by w3: the next layer's first call,
+    whose weight streams once the down weight has."""
     if x_parts and wx is not None:
         raise ValueError("x_parts takes no front weight")
-    if not _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts):
+    if not _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail):
         raise ValueError(
             f"all_reduce_fp8_stream does not take x {x.shape} {x.dtype}, "
             f"norm_w {norm_w.shape}, w1 {w1.shape} {w1.dtype}, "
@@ -778,6 +954,11 @@ def all_reduce_norm_linear(
     if wx is not None:
         kx = x.shape[1]
         weights += [pin(sx.astype(F32)), pin(wx)]
+    n3 = None
+    if tail is not None:
+        norm_w3, w3, s3 = tail
+        n3 = w3.shape[1]
+        weights += [pin(norm_w3), pin(s3.astype(F32)), pin(w3)]
     call = _build(
         n,
         mp,
@@ -790,6 +971,7 @@ def all_reduce_norm_linear(
         max_prefix,
         out_parts,
         x_parts,
+        n3,
     )
     out, res = call(
         rank.reshape((1,)).astype(jnp.int32),
