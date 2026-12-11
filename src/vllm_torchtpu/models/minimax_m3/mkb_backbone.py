@@ -238,9 +238,6 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
         opts = {o.strip() for o in re.split(r"[,+]", env.get("TPU_MINIMAX_M3_MEGA_MOE_OPTS", "")) if o.strip()}
         if "qkvn" not in opts:
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs qkvn in TPU_MINIMAX_M3_MEGA_MOE_OPTS")
-        if not (_on(env, "TPU_MOE_NVFP4_SKIP_PADDED") and _on(env, "TPU_MOE_SKIP_PADDED_TOKENS")):
-            out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MOE_NVFP4_SKIP_PADDED=1 and TPU_MOE_SKIP_PADDED_TOKENS=1 "
-                       "(else mega_moe._padding adds a zeros((T,)) SymInt input only the MKB trace has)")
         if not RESTACK_OK and env.get("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", "1").strip().lower() not in (
                 "0", "false", "no", "off"):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=0 (RESTACK=1, the default, "
