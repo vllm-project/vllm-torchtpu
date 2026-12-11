@@ -31,13 +31,6 @@ REDUCE_SCATTER_COLLECTIVE_ID = 7
 MOE_LOWTOK_FUSED_COLLECTIVE_ID = 9
 
 
-def devices_per_chip() -> int:
-    """JAX devices on one TPU chip: the chip's TensorCores over the cores one
-    device drives (TPU7x devices are single cores, so 2; one under megacore)."""
-    info = pltpu.get_tpu_info()
-    return info.chip_version.num_physical_tensor_cores_per_chip // info.num_cores
-
-
 def peer(j, axis, dict_ids):
     """The device id of core ``j`` on ``axis``. A dict id names only that axis:
     JAX fills each other axis of the mesh with this core's own index, in the

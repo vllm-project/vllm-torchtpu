@@ -19,12 +19,14 @@ from collections.abc import Collection, Sequence
 from typing import Any
 
 import jax
+import numpy as np
 import torch
 import torch.distributed as dist
 from jax.sharding import PartitionSpec
 
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import collectives_options
+from vllm_torchtpu.distributed.chip_topology import get_chip_topology
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     TP_AXIS_NAME,
@@ -39,7 +41,6 @@ from vllm_torchtpu.kernels.experimental.small_collectives import (
     all_reduce,
     reduce_scatter,
 )
-from vllm_torchtpu.kernels.experimental.small_collectives import common as sc_common
 from vllm_torchtpu.kernels.experimental.small_collectives.common import LANES
 from vllm_torchtpu.logger import init_logger
 
@@ -67,13 +68,13 @@ _AR_TP_OP = None
 _TP_RANK = None
 _TP_RANKS: tuple[int, ...] = ()
 # The TP-pair all-reduce serves a TP group of one chip's cores
-# (sc_common.devices_per_chip) inside a larger mesh (so DP > 1), the only layout
+# (tp_blocks_are_chips) inside a larger mesh (so DP > 1), the only layout
 # it was measured on (DP4 x TP2 decode). Its form: every such decode leg ran
 # "oneshot". It runs over the (dp, tp) view of the EP mesh (ep_mesh.dp_tp_view).
 TP_PAIR_FORM = "oneshot"
-# The TP size of those measured layouts. Arming reads the device info; this
-# only decides when a TP group the device info does not call one chip is
-# worth a warning (tp_group_is_one_chip).
+# The TP size of those measured layouts. Arming reads the chip topology; this
+# only decides when a TP group that is not one chip is worth a warning
+# (tp_blocks_are_chips).
 _MEASURED_TP = 2
 # This core's mesh index as an int32 [1] device tensor: the kernels take it as
 # data (see small_collectives/common.py).
@@ -166,21 +167,25 @@ def _build_tp_all_reduce(mesh, tp: int):
     )
 
 
-def tp_group_is_one_chip(tp: int, what: str) -> bool:
-    """Whether a TP group of ``tp`` devices is one chip's devices, by the device
-    info (``sc_common.devices_per_chip``). When it is not and ``tp`` is the
-    measured TP pair, ``what`` stays off on a layout it was measured on, so
-    that is logged once with the reported value."""
-    chip_devices = sc_common.devices_per_chip()
-    if tp == chip_devices:
+def tp_blocks_are_chips(mesh: Any, tp: int, what: str) -> bool:
+    """Whether each block of ``tp`` consecutive cores of the EP ``mesh`` is one
+    chip's devices, by the chips ``get_chip_topology`` groups the devices into
+    (their coords); with ``groups_match_mesh`` every TP group is then one chip.
+    When not and ``tp`` is the measured TP pair, ``what`` stays off on a layout
+    it was measured on, so that is logged once."""
+    topology = get_chip_topology()
+    chip_of = {} if topology is None else {d: c for c in topology.chips for d in c}
+    ids = [int(d.id) for d in np.asarray(mesh.devices).reshape(-1)]
+    blocks = [ids[i : i + tp] for i in range(0, len(ids), tp)]
+    if all(chip_of.get(block[0]) == sorted(block) for block in blocks):
         return True
     if tp == _MEASURED_TP:
         logger.warning_once(
-            "%s not armed: pltpu.get_tpu_info() reports %d device(s) per chip, "
-            "so a TP group of %d is not one chip's cores; the DP x TP%d layout "
-            "keeps the XLA collectives",
+            "%s not armed: by the chip topology (%s), the EP mesh's blocks of %d "
+            "cores are not one chip each; the DP x TP%d layout keeps the XLA "
+            "collectives",
             what,
-            chip_devices,
+            "unknown" if topology is None else topology.describe(),
             tp,
             tp,
         )
@@ -312,7 +317,7 @@ def prebuild(vllm_config: Any) -> None:
         not tp_all_reduce
         and 1 < tp < _CORES
         and _CORES % tp == 0
-        and tp_group_is_one_chip(tp, "The TP-pair small all-reduce")
+        and tp_blocks_are_chips(mesh, tp, "The TP-pair small all-reduce")
         and groups_match_mesh(index, tp)
     ):
         _TP_RANKS = tuple(int(r) for r in get_tp_group().ranks)

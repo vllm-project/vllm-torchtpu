@@ -21,20 +21,33 @@ two sides of the row fork in tests/compilation/test_shape_variants.py.
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
-from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.small_collectives import common as sc_common
+from vllm_torchtpu.distributed.chip_topology import ChipTopology
 from vllm_torchtpu.layers.adapter import small_all_reduce_op as op
 
 pytestmark = pytest.mark.cpu_test
 
-# The device-info reader itself, before prebuild_layout replaces it.
-DEVICES_PER_CHIP = sc_common.devices_per_chip
-
 CORES = 8
 MESH = tuple(range(CORES))
+# One TPU7x host: four chips of two single-core devices.
+TPU7X_CHIPS = [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+
+def _topology(chips):
+    return ChipTopology(chips, sorted(d for chip in chips for d in chip))
+
+
+def _mesh(device_ids=MESH):
+    """An EP mesh stand-in whose cores, in mesh order, are these devices."""
+    return SimpleNamespace(
+        shape={op.EP_AXIS_NAME: len(device_ids)},
+        devices=np.asarray([SimpleNamespace(id=d) for d in device_ids]),
+    )
+
+
 HIDDEN = 4096
 
 
@@ -383,7 +396,7 @@ def prebuild_layout(monkeypatch):
         tp=Mock(name="_build_tp_all_reduce"),
         pairs=Mock(name="groups_match_mesh", return_value=True),
     )
-    mesh = SimpleNamespace(shape={op.EP_AXIS_NAME: CORES})
+    mesh = _mesh()
     monkeypatch.setattr(op, "build_ep_mesh", lambda: mesh)
     monkeypatch.setattr(op, "get_ep_group", lambda: SimpleNamespace(ranks=MESH))
     monkeypatch.setattr(op, "ep_mesh_index", lambda: MESH_INDEX)
@@ -392,7 +405,7 @@ def prebuild_layout(monkeypatch):
     monkeypatch.setattr(op, "_build_tp_all_reduce", builders.tp)
     monkeypatch.setattr(op, "groups_match_mesh", builders.pairs)
     # TPU7x: each device is one of a chip's two cores.
-    monkeypatch.setattr(sc_common, "devices_per_chip", lambda: 2)
+    monkeypatch.setattr(op, "get_chip_topology", lambda: _topology(TPU7X_CHIPS))
     for name, value in (
         ("_AR_OP", None),
         ("_RS_OP", None),
@@ -466,11 +479,11 @@ def test_prebuild_refuses_tp_pairs_that_are_not_mesh_blocks(prebuild_layout):
 def test_prebuild_builds_no_tp_pair_for_single_core_tp_groups(
     prebuild_layout, monkeypatch
 ):
-    """DP8 x TP1 on a chip that reports one device: a TP group of one core is
-    one chip's devices, but no TP all-reduce runs over it, so nothing is built
-    and the pairs collective does not run."""
+    """DP8 x TP1 on chips of one device: a TP group of one core is one chip's
+    devices, but no TP all-reduce runs over it, so nothing is built and the
+    pairs collective does not run."""
     builders, _ = prebuild_layout((3,))
-    monkeypatch.setattr(sc_common, "devices_per_chip", lambda: 1)
+    monkeypatch.setattr(op, "get_chip_topology", lambda: _topology([[d] for d in MESH]))
     op.prebuild(ON)
     assert op._AR_TP_OP is None
     builders.tp.assert_not_called()
@@ -484,41 +497,50 @@ def test_prebuild_without_the_setting_builds_no_tp_pair(prebuild_layout):
     builders.pairs.assert_not_called()
 
 
-def _device_info(monkeypatch, chip, cores_per_device=1):
-    """The real devices_per_chip over a faked pltpu.get_tpu_info, and the
-    module logger as a mock."""
-    info = pltpu.get_tpu_info_for_chip(chip, cores_per_device)
-    monkeypatch.setattr(sc_common, "devices_per_chip", DEVICES_PER_CHIP)
-    monkeypatch.setattr(sc_common.pltpu, "get_tpu_info", lambda: info)
+def _chips(monkeypatch, topology):
+    """The chip topology prebuild reads, and the module logger as a mock."""
+    monkeypatch.setattr(op, "get_chip_topology", lambda: topology)
     logger = Mock(name="logger")
     monkeypatch.setattr(op, "logger", logger)
     return logger
 
 
+@pytest.mark.parametrize(
+    "topology,device_order",
+    [
+        (_topology([[d] for d in MESH]), MESH),
+        (_topology(TPU7X_CHIPS), (0, 2, 1, 3, 4, 6, 5, 7)),
+        (None, MESH),
+    ],
+    ids=["one_device_per_chip", "pairs_across_chips_on_the_mesh", "no_topology"],
+)
 def test_prebuild_builds_no_tp_pair_across_chips_and_says_so(
-    prebuild_layout, monkeypatch
+    prebuild_layout, monkeypatch, topology, device_order
 ):
-    """A TP2 group is one chip's cores only where a chip holds two devices.
-    With one device per chip (the device info's report) the measured DP x TP2
-    layout keeps XLA's all-reduce, runs no collective, and warns once with the
-    reported value."""
+    """A TP2 group is one chip's cores only where each block of two mesh cores
+    holds the two devices of one chip: not with one device per chip, not when
+    the mesh pairs devices of two chips, and not without a topology. The
+    measured DP x TP2 layout then keeps XLA's all-reduce, runs no collective,
+    and warns once with the topology."""
     builders, _ = prebuild_layout((2, 3))
-    logger = _device_info(monkeypatch, pltpu.ChipVersion.TPU_V6E)
+    monkeypatch.setattr(op, "build_ep_mesh", lambda: _mesh(device_order))
+    logger = _chips(monkeypatch, topology)
     op.prebuild(ON)
     assert op._AR_TP_OP is None
     builders.tp.assert_not_called()
     builders.pairs.assert_not_called()
     logger.warning_once.assert_called_once()
-    message, what, reported, tp, _ = logger.warning_once.call_args.args
-    assert "device(s) per chip" in message
-    assert (what, reported, tp) == ("The TP-pair small all-reduce", 1, 2)
+    message, what, described, tp, _ = logger.warning_once.call_args.args
+    assert "chip topology" in message
+    assert (what, tp) == ("The TP-pair small all-reduce", 2)
+    assert described == ("unknown" if topology is None else topology.describe())
 
 
-def test_prebuild_arms_the_tp_pair_on_tpu7x_device_info_without_a_warning(
+def test_prebuild_arms_the_tp_pair_on_tpu7x_chips_without_a_warning(
     prebuild_layout, monkeypatch
 ):
     builders, mesh = prebuild_layout((2, 3))
-    logger = _device_info(monkeypatch, pltpu.ChipVersion.TPU_7X)
+    logger = _chips(monkeypatch, _topology(TPU7X_CHIPS))
     op.prebuild(ON)
     assert op._AR_TP_OP is builders.tp.return_value
     builders.tp.assert_called_once_with(mesh, 2)
@@ -528,31 +550,13 @@ def test_prebuild_arms_the_tp_pair_on_tpu7x_device_info_without_a_warning(
 def test_an_unmeasured_tp_size_off_the_chip_is_not_warned_about(
     prebuild_layout, monkeypatch
 ):
-    """TP4 was never served by the TP-pair kernel, so a chip that does not
-    hold four devices is no news."""
+    """TP4 was never served by the TP-pair kernel, so a block of four cores
+    that is not one chip is no news."""
     builders, _ = prebuild_layout((0, 1, 2, 3))
-    logger = _device_info(monkeypatch, pltpu.ChipVersion.TPU_7X)
+    logger = _chips(monkeypatch, _topology(TPU7X_CHIPS))
     op.prebuild(ON)
     assert op._AR_TP_OP is None
     logger.warning_once.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "chip,cores_per_device,want",
-    [
-        (pltpu.ChipVersion.TPU_7X, 1, 2),
-        (pltpu.ChipVersion.TPU_V6E, 1, 1),
-        (pltpu.ChipVersion.TPU_V5P, 1, 2),
-        (pltpu.ChipVersion.TPU_V5P, 2, 1),
-    ],
-    ids=["tpu7x", "v6e", "v5p_split", "v5p_megacore"],
-)
-def test_devices_per_chip_comes_from_the_device_info(
-    monkeypatch, chip, cores_per_device, want
-):
-    info = pltpu.get_tpu_info_for_chip(chip, cores_per_device)
-    monkeypatch.setattr(sc_common.pltpu, "get_tpu_info", lambda: info)
-    assert sc_common.devices_per_chip() == want
 
 
 # The layout predicate behind groups_match_mesh, on an 8-core mesh whose mesh

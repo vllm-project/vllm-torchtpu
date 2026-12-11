@@ -27,12 +27,11 @@ import numpy as np
 import pytest
 import torch
 import vllm.distributed.parallel_state as ps
-from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.chip_topology import ChipTopology
 from vllm_torchtpu.distributed.ep_mesh import DP_AXIS_NAME, EP_AXIS_NAME, TP_AXIS_NAME
-from vllm_torchtpu.kernels.experimental.small_collectives import common as sc_common
 from vllm_torchtpu.layers.adapter import (
     fused_moe_ep,
     fused_moe_ep_v3,
@@ -76,6 +75,12 @@ def fresh(monkeypatch):
     return build
 
 
+def _chip_topology(cores, chip_devices):
+    """The visible devices 0..cores-1 grouped into chips of ``chip_devices``."""
+    chips = [list(range(c, c + chip_devices)) for c in range(0, cores, chip_devices)]
+    return ChipTopology(chips, list(range(cores)))
+
+
 def _layout(
     monkeypatch,
     *,
@@ -87,16 +92,19 @@ def _layout(
     index=5,
     chip_devices=2,
 ):
-    """The model-parallel groups, EP mesh and devices per chip prebuild reads
-    (TPU7x: two); the groups check (a collective over the EP group) as a
-    mock."""
-    monkeypatch.setattr(sc_common, "devices_per_chip", lambda: chip_devices)
-
+    """The model-parallel groups, the EP mesh (devices 0..cores-1 in mesh
+    order) and the chip topology prebuild reads (TPU7x: chips of two
+    devices); the groups check (a collective over the EP group) as a mock."""
     monkeypatch.setattr(
-        op,
-        "build_ep_mesh",
-        lambda: SimpleNamespace(shape={EP_AXIS_NAME: cores}) if mesh else None,
+        small_all_reduce_op,
+        "get_chip_topology",
+        lambda: _chip_topology(cores, chip_devices),
     )
+    ep_mesh = SimpleNamespace(
+        shape={EP_AXIS_NAME: cores},
+        devices=np.asarray([SimpleNamespace(id=d) for d in range(cores)]),
+    )
+    monkeypatch.setattr(op, "build_ep_mesh", lambda: ep_mesh if mesh else None)
     monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
     monkeypatch.setattr(ps, "get_dp_group", lambda: SimpleNamespace(world_size=dp))
     monkeypatch.setattr(op, "ep_mesh_index", lambda: index)
@@ -152,24 +160,15 @@ def test_other_layouts_leave_it_unarmed_without_the_groups_collective(
 
 
 @pytest.mark.parametrize(
-    "chip,cores_per_device,armed",
-    [
-        (pltpu.ChipVersion.TPU_7X, 1, True),
-        (pltpu.ChipVersion.TPU_V5P, 2, False),
-    ],
-    ids=["tpu7x", "v5p_megacore"],
+    "chip_devices,armed", [(2, True), (1, False)], ids=["tpu7x", "one_device_chips"]
 )
-def test_the_device_info_decides_and_a_disarmed_tp_pair_is_logged(
-    monkeypatch, fresh, chip, cores_per_device, armed
+def test_the_chip_topology_decides_and_a_disarmed_tp_pair_is_logged(
+    monkeypatch, fresh, chip_devices, armed
 ):
-    """The DP4 x TP2 layout arms on TPU7x's device info (two devices per chip)
-    without a warning; where the device info reports one device per chip the
-    op stays off and says so once, with the reported value."""
-    devices_per_chip = sc_common.devices_per_chip
-    _layout(monkeypatch, dp=4, tp=2)
-    info = pltpu.get_tpu_info_for_chip(chip, cores_per_device)
-    monkeypatch.setattr(sc_common, "devices_per_chip", devices_per_chip)
-    monkeypatch.setattr(sc_common.pltpu, "get_tpu_info", lambda: info)
+    """The DP4 x TP2 layout arms where each TP pair of the mesh is one chip's
+    two devices (TPU7x) without a warning; where chips hold one device the op
+    stays off and says so once, with the topology."""
+    _layout(monkeypatch, dp=4, tp=2, chip_devices=chip_devices)
     logger = Mock(name="logger")
     monkeypatch.setattr(small_all_reduce_op, "logger", logger)
     op.prebuild()
@@ -178,8 +177,9 @@ def test_the_device_info_decides_and_a_disarmed_tp_pair_is_logged(
         logger.warning_once.assert_not_called()
     else:
         logger.warning_once.assert_called_once()
-        _, what, reported, tp, _ = logger.warning_once.call_args.args
-        assert (what, reported, tp) == ("The moe_lowtok fused collectives", 1, 2)
+        _, what, described, tp, _ = logger.warning_once.call_args.args
+        assert (what, tp) == ("The moe_lowtok fused collectives", 2)
+        assert described == _chip_topology(8, 1).describe()
 
 
 def test_tp_groups_off_the_mesh_blocks_leave_it_unarmed(monkeypatch, fresh):

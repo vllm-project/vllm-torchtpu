@@ -155,8 +155,8 @@ def prebuild() -> None:
         )
         return
     # Each check below logs once when it keeps the op off a DP x TP2 layout.
-    if not small_all_reduce_op.tp_group_is_one_chip(
-        tp, "The moe_lowtok fused collectives"
+    if not small_all_reduce_op.tp_blocks_are_chips(
+        mesh, tp, "The moe_lowtok fused collectives"
     ):
         return
     if not small_all_reduce_op.groups_match_mesh(index, tp, dp):
