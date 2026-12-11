@@ -16,12 +16,20 @@ from vllm.engine.arg_utils import EngineArgs
 
 import vllm_torchtpu  # noqa: F401  (applies the import-stage patches)
 from vllm_torchtpu import envs
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 CONFIG = os.path.join(os.path.dirname(__file__), "data", "glm52_fp8_config.json")
 
 
 @pytest.fixture
 def model_dir(tmp_path, monkeypatch):
+    # Off a TPU, PyTorch has no "tpu" device and no chips are found: leave
+    # DeviceConfig.device unset instead of building torch.device("tpu"), and
+    # skip the single-host TPU bootstrap, as test_tpu_platform.py does.
+    monkeypatch.setattr(TpuPlatform, "uses_host_device_handling", lambda self: True)
+    monkeypatch.setattr(
+        TpuPlatform, "_prepare_singlehost_tpu_env", lambda world_size: None
+    )
     shutil.copy(CONFIG, tmp_path / "config.json")
     # Stage 1 must start on a layer with its own indexer (the served split).
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "42,36")
