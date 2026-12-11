@@ -22,7 +22,6 @@ producer) and its ``max_num_seqs`` is 1 (:func:`rule`). The worker applies it
 with :func:`configure` when the runner is built:
 
 * the cached forward context (``runner.fast_forward_context``);
-* the AOT guard skip of the MTP draft programs (:func:`maybe_skip_aot_guards`);
 * the KV connector's stats polled every :data:`CONN_STATS_EVERY_ON` steps
   instead of every step;
 * cached answers for process-constant predicates: the KV connector's transport
@@ -54,14 +53,11 @@ from __future__ import annotations
 import gc
 import os
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from vllm_torchtpu import utils
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import fast_forward_context, runner_options
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
@@ -74,7 +70,6 @@ GC_FREEZE_GEN0_THRESHOLD = 50000
 # Set by configure(); all off until a runner applies the rule.
 ENABLED = False
 """Whether the batch-1 rule holds for this process's engine."""
-AOT_SKIP_GUARDS = False
 CONN_STATS_EVERY = 1
 SWITCH_US = 0
 GC_FREEZE = False
@@ -96,12 +91,11 @@ def rule(vllm_config: Any) -> bool:
 def configure(vllm_config: Any) -> None:
     """Apply the batch-1 rule and the process-wide ``tpu_runner`` settings to
     this process. Called when the runner is built, before any step runs."""
-    global ENABLED, AOT_SKIP_GUARDS, CONN_STATS_EVERY, SWITCH_US, GC_FREEZE
+    global ENABLED, CONN_STATS_EVERY, SWITCH_US, GC_FREEZE
     global STEP_HOOK, _configured
     enabled = rule(vllm_config)
     options = runner_options.get(vllm_config)
     ENABLED = enabled
-    AOT_SKIP_GUARDS = enabled
     CONN_STATS_EVERY = CONN_STATS_EVERY_ON if enabled else 1
     fast_forward_context.set_enabled(enabled)
     utils.cache_dp_size(enabled)
@@ -131,50 +125,6 @@ def on_scheduler_step(vllm_config: Any) -> None:
         configure(vllm_config)
     if STEP_HOOK:
         on_step()
-
-
-_done: set[int] = set()
-
-
-def maybe_skip_aot_guards(module: Any, vllm_config: VllmConfig) -> bool:
-    """After a successful call of ``module`` (the MTP draft step and fused-loop
-    programs, built from ``vllm_config``): once its freshly AOT-compiled
-    function has run, skip that function's per-call Dynamo guard evaluation,
-    exactly as vLLM already does for an AOT function it loads from cache when
-    ``compilation_config.dynamic_shapes_config.evaluate_guards`` is False
-    (``vllm/compilation/decorators.py``). The compiled callable that runs is
-    the same object either way. Returns True when this call disabled it.
-    Cheap after the first call per module."""
-    if not AOT_SKIP_GUARDS:
-        return False
-    key = id(module)
-    if key in _done:
-        return False
-    # vLLM sets aot_compiled_fn once the module has compiled; its own
-    # __call__ reads it the same way.
-    fn = getattr(module, "aot_compiled_fn", None)
-    if fn is None:
-        return False
-    _done.add(key)
-    if not fn._guard_check_enabled:
-        return False
-    if vllm_config.compilation_config.dynamic_shapes_config.evaluate_guards:
-        logger.info(
-            "Batch-1 host trims: %s keeps its AOT guards (evaluate_guards=True)",
-            type(module).__name__,
-        )
-        return False
-    fn.disable_guard_check()
-    logger.info(
-        "Batch-1 host trims: per-call guard check off for %s "
-        "(as vLLM's AOT cache-load path does with evaluate_guards=False)",
-        type(module).__name__,
-    )
-    return True
-
-
-def _reset_for_tests() -> None:
-    _done.clear()
 
 
 _DEFAULT_GC_THRESH = gc.get_threshold()

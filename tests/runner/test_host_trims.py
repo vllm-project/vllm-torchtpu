@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The batch-1 host trims (``runner.host_trims``): the rule that turns them
-on, the AOT guard skip for draft programs, the connector predicate cache,
-the connector stats cadence, the DP-size cache and the process-wide
-``tpu_runner`` settings. CPU only: compiled functions use the eager backend.
+on, the connector predicate cache, the connector stats cadence, the DP-size
+cache, the process-wide ``tpu_runner`` settings and the drafter's cached
+forward context. CPU only: compiled functions use the eager backend.
 """
 
 from __future__ import annotations
@@ -32,76 +32,6 @@ from vllm_torchtpu.compilation import fast_dispatch as fd
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
 from vllm_torchtpu.runner import fast_forward_context as ffc
 from vllm_torchtpu.runner import host_trims, runner_options
-
-
-class _AOTFn:
-    def __init__(self):
-        self._guard_check_enabled = True
-
-    def disable_guard_check(self):
-        self._guard_check_enabled = False
-
-
-def _draft_config(evaluate_guards):
-    # Built through vLLM's own constructors, so a renamed field fails here:
-    # they refuse an unknown keyword, while assigning an unknown attribute to
-    # an instance would just add it.
-    from vllm.config.compilation import CompilationConfig, DynamicShapesConfig
-
-    cc = CompilationConfig(
-        dynamic_shapes_config=DynamicShapesConfig(evaluate_guards=evaluate_guards)
-    )
-    return types.SimpleNamespace(compilation_config=cc)
-
-
-def _compiled_module():
-    return types.SimpleNamespace(aot_compiled_fn=_AOTFn())
-
-
-def test_aot_skip_guards_matches_vllm_load_policy(monkeypatch):
-    host_trims._reset_for_tests()
-    monkeypatch.setattr(host_trims, "AOT_SKIP_GUARDS", True)
-    m = _compiled_module()
-    assert host_trims.maybe_skip_aot_guards(m, _draft_config(False)) is True
-    assert m.aot_compiled_fn._guard_check_enabled is False
-    # Once per module.
-    assert host_trims.maybe_skip_aot_guards(m, _draft_config(False)) is False
-    keep = _compiled_module()
-    assert host_trims.maybe_skip_aot_guards(keep, _draft_config(True)) is False
-    assert keep.aot_compiled_fn._guard_check_enabled is True
-
-
-def test_aot_skip_guards_fails_on_a_config_without_evaluate_guards(monkeypatch):
-    # A renamed evaluate_guards must fail, not read as "keep the guards".
-    host_trims._reset_for_tests()
-    monkeypatch.setattr(host_trims, "AOT_SKIP_GUARDS", True)
-    renamed = types.SimpleNamespace(
-        compilation_config=types.SimpleNamespace(
-            dynamic_shapes_config=types.SimpleNamespace()
-        )
-    )
-    m = _compiled_module()
-    with pytest.raises(AttributeError, match="evaluate_guards"):
-        host_trims.maybe_skip_aot_guards(m, renamed)
-    assert m.aot_compiled_fn._guard_check_enabled is True
-
-
-def test_aot_skip_guards_off_by_default(monkeypatch):
-    host_trims._reset_for_tests()
-    monkeypatch.setattr(host_trims, "AOT_SKIP_GUARDS", False)
-    m = _compiled_module()
-    assert host_trims.maybe_skip_aot_guards(m, _draft_config(False)) is False
-    assert m.aot_compiled_fn._guard_check_enabled is True
-
-
-def test_aot_skip_guards_waits_for_compiled_fn(monkeypatch):
-    host_trims._reset_for_tests()
-    monkeypatch.setattr(host_trims, "AOT_SKIP_GUARDS", True)
-    m = types.SimpleNamespace()
-    cfg = _draft_config(False)
-    assert host_trims.maybe_skip_aot_guards(m, cfg) is False  # not compiled yet
-    m.aot_compiled_fn = _AOTFn()
-    assert host_trims.maybe_skip_aot_guards(m, cfg) is True
 
 
 def test_connector_env_cache(monkeypatch):
@@ -310,11 +240,11 @@ def test_rule_fails_on_a_config_without_its_fields():
 
 def test_configure_turns_every_trim_on_and_off(restore_trims):
     host_trims.configure(_config(1, "kv_consumer"))
-    assert host_trims.ENABLED and host_trims.AOT_SKIP_GUARDS
+    assert host_trims.ENABLED
     assert host_trims.CONN_STATS_EVERY == host_trims.CONN_STATS_EVERY_ON == 16
     assert ffc.enabled() and vu._dp_size_cache_on
     host_trims.configure(_config(2, "kv_consumer"))
-    assert not host_trims.ENABLED and not host_trims.AOT_SKIP_GUARDS
+    assert not host_trims.ENABLED
     assert host_trims.CONN_STATS_EVERY == 1
     assert not ffc.enabled() and not vu._dp_size_cache_on
 
@@ -425,11 +355,26 @@ def test_the_runner_applies_the_rule_when_it_is_built():
 # --- The MTP drafter's calls under the rule -----------------------------------
 
 
-class _Program:
-    """A draft program stand-in that records its calls into `events`."""
+class _AOTFn:
+    """vLLM's AOT-compiled function of a draft program, as far as its guard
+    switch goes; records a disable_guard_check() call into `events`."""
 
     def __init__(self, name, events):
         self.name, self.events = name, events
+        self._guard_check_enabled = True
+
+    def disable_guard_check(self):
+        self._guard_check_enabled = False
+        self.events.append(("disable_guard_check", self.name))
+
+
+class _Program:
+    """A draft program stand-in that records its calls into `events`; its
+    AOT-compiled function exists from the first call, as vLLM's does."""
+
+    def __init__(self, name, events):
+        self.name, self.events = name, events
+        self.aot_compiled_fn = _AOTFn(name, events)
 
     def __call__(self, *args, **kwargs):
         self.events.append(("run", self.name))
@@ -452,20 +397,22 @@ def _drafter_calls(monkeypatch, rule_on, fused):
 
     monkeypatch.setattr(eagle3, "set_forward_context", recording("stock"))
     monkeypatch.setattr(ffc, "fast_set_forward_context", recording("cached"))
+    # The rule as the runner applies it, with the context switch then pinned
+    # to the rule (configure() would turn the real cached context on).
+    host_trims.configure(_config(1 if rule_on else 2))
+    assert host_trims.ENABLED is rule_on
     monkeypatch.setattr(ffc, "enabled", lambda: rule_on)
-    monkeypatch.setattr(host_trims, "AOT_SKIP_GUARDS", rule_on)
-    monkeypatch.setattr(
-        host_trims,
-        "maybe_skip_aot_guards",
-        lambda module, vllm_config: events.append(
-            ("skip_guards", module.name, vllm_config)
-        ),
-    )
     monkeypatch.setattr(
         eagle3, "set_vllm_model_wrapper_context", lambda **_: contextlib.nullcontext()
     )
     monkeypatch.setattr(eagle3, "set_model_tag", lambda _tag: contextlib.nullcontext())
-    draft_config = object()
+    # A draft config that does not evaluate guards: the case in which vLLM
+    # skips an AOT function's guard check when it loads it from its cache.
+    draft_config = types.SimpleNamespace(
+        compilation_config=types.SimpleNamespace(
+            dynamic_shapes_config=types.SimpleNamespace(evaluate_guards=False)
+        )
+    )
     seq_lens = torch.zeros(2, dtype=torch.int32)
     proposer = types.SimpleNamespace(
         draft_vllm_config=draft_config,
@@ -510,24 +457,24 @@ def _drafter_calls(monkeypatch, rule_on, fused):
 
 
 @pytest.mark.parametrize("fused", [False, True], ids=["draft_step", "fused_loop"])
-def test_the_drafter_takes_the_cached_context_and_skips_guards_after_the_run(
-    monkeypatch, fused
+def test_the_drafter_takes_the_cached_context_and_leaves_guards_alone(
+    monkeypatch, restore_trims, fused
 ):
     events, draft_config = _drafter_calls(monkeypatch, rule_on=True, fused=fused)
     name = "fused_loop" if fused else "loop_step"
-    # The first call traces and compiles, the repeat runs compiled; the guard
-    # skip comes only after both, on the program that ran.
+    # The first call traces and compiles, the repeat runs compiled. Under the
+    # rule the drafter takes the cached context and never turns off the
+    # program's AOT guard check itself.
     assert events == [
         ("cached", draft_config, 3, ("across_dp", 3)),
         ("run", name),
         ("run", name),
-        ("skip_guards", name, draft_config),
     ]
 
 
 @pytest.mark.parametrize("fused", [False, True], ids=["draft_step", "fused_loop"])
 def test_without_the_rule_the_drafter_keeps_vllms_context_and_guards(
-    monkeypatch, fused
+    monkeypatch, restore_trims, fused
 ):
     events, draft_config = _drafter_calls(monkeypatch, rule_on=False, fused=fused)
     name = "fused_loop" if fused else "loop_step"
