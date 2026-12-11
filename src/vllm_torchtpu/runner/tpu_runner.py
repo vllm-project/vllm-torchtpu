@@ -5378,7 +5378,7 @@ class TPUModelRunner(GPUModelRunner):
                     else extract_draft_token_ids
                 )
                 spec_decode_metadata.draft_token_ids = extract_fn(
-                    _draft_extract_input_ids(input_ids, spec_decode_metadata),
+                    input_ids,
                     spec_decode_metadata.final_logits_indices,
                     spec_decode_metadata.target_logits_indices,
                 )
@@ -8353,9 +8353,8 @@ class TPUModelRunner(GPUModelRunner):
         step that also schedules prefill tokens), so the fused substitute and
         extract above does not apply. Its logits and target indices have the
         padded logits length L, at most the bucket of `max_num_reqs * (K + 1)`
-        rows; its input is cut to L when every draft lies below L
-        (`_draft_extract_input_ids`), and is otherwise the step's N > L padded
-        tokens. Called under no_grad.
+        rows, and its input the step's N >= L padded tokens. Called under
+        no_grad.
         """
         from vllm_torchtpu.runner.tpu_runner_async_output import (
             _compiled_extract_draft_token_ids,
@@ -10649,22 +10648,6 @@ def _get_req_paddings(min_req_size: int, max_req_size: int) -> list[int]:
 def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int) -> int:
     res = MIN_NUM_SEQS if x <= MIN_NUM_SEQS else 1 << (x - 1).bit_length()
     return min(res, upper_limit)
-
-
-def _draft_extract_input_ids(
-    input_ids: torch.Tensor, spec_decode_metadata: SpecDecodeMetadata
-) -> torch.Tensor:
-    """`input_ids` cut to the logits length when every index the draft
-    extract reads lies below it, so the extract's input does not grow with a
-    step padded past this chunk's tokens. The cut is a copy: on TPU a prefix
-    view costs three as_strided programs before the extract."""
-    length = spec_decode_metadata.final_logits_indices.shape[0]
-    if (
-        input_ids.shape[0] > length
-        and spec_decode_metadata.max_draft_input_index < length
-    ):
-        return input_ids[:length].clone()
-    return input_ids
 
 
 def _get_padded_token_len(paddings: list[int], x: int) -> int:
