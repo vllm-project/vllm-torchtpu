@@ -505,6 +505,26 @@ class TestTpuPlatform:
         with pytest.raises(NotImplementedError, match="PCP runner path"):
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_a_raiden_option_the_engine_ignores_is_refused_before_the_model_loads(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        """check_and_update_config runs the Raiden connector's start-up check:
+        async_register on a decode engine stops the engine while its config is
+        built, not when the connector worker is built after the weights load."""
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="TPURaidenConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"async_register": True},
+        )
+        with pytest.raises(
+            ValueError, match=r"\['async_register'\] applies to a KV producer"
+        ):
+            TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize(
         "tp,pcp,dcp,kv_heads,use_mla,refused",
         [
