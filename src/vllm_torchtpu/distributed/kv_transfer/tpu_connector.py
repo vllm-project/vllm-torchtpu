@@ -3230,10 +3230,13 @@ class TPURaidenConnectorWorker:
         self._raiden_work_unit = unit
         self._raiden_layout_fingerprint = fingerprint
         self._raiden_layout_fingerprint_payload = dict(fingerprint_payload)
+        # The payload too: after a refused transfer, the two legs' lines show
+        # which field differs, not only two different hashes.
         logger.info(
             "Raiden work unit registered controller=%s unit=%s "
             "data=%s listener=%s page_tokens=%d transfer_rank=%d/%d "
-            "interleave_tokens=%d layout_fingerprint=%s",
+            "interleave_tokens=%d layout_fingerprint=%s "
+            "layout_fingerprint_payload=%s",
             controller_address,
             unit,
             data_address,
@@ -3243,6 +3246,11 @@ class TPURaidenConnectorWorker:
             transfer_parallelism,
             interleave_tokens,
             fingerprint,
+            json.dumps(
+                self._raiden_layout_fingerprint_payload,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
         )
         return {
             "controller_address": controller_address,
@@ -5402,8 +5410,8 @@ class TPURaidenConnectorWorker:
                 )
                 hint = (
                     " (prefill and decode registered different KV layouts; "
-                    "compare layout_fingerprint in each side's 'Raiden work "
-                    "unit registered' log line)"
+                    "compare layout_fingerprint_payload in each side's 'Raiden "
+                    "work unit registered' log line)"
                     if layout_mismatch
                     else ""
                 )
