@@ -11,27 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Small-batch MoE with the router in the kernel, for the FP8 MoE method.
+"""The few-token MoE kernel's entries for the FP8 MoE method.
 
-On the expert-parallel MoE layers a model's rule arms it for (a row cap per
-expert-parallel size, fused_moe_gmm.set_lowtok_row_caps), a layer whose
-routing is a plain softmax top-k with renormalized weights hands its router
-scores to `pallas::moe_lowtok_scores_k{k}` (suffixed `_p{n}` when a
-`TPU_EXPERT_PLACEMENT` table with copy slots bounds the layer's grouped
-fallback to `n` local slots), or to
-`pallas::moe_lowtok_scores_copies_k{k}_r{r}_o{o}` when that table places the
-layer. Either name ends in `_gmm{s}{t}` when the op is built under a grouped
-matmul schedule other than the default (`set_gmm_fp8_moe_schedule`; `s` for the
-rhs stream and `t` for the tuned FP8 MoE tiles, each 0 or 1), which the grouped
-fallback above the cap passes to `fused_moe_func`. Inside the JAX op, shapes at
-or below the expert-parallel size's row cap (`max_tokens`) dispatch to
-`moe_lowtok` (which selects
-experts in-kernel and, for copy-enabled layers, greedily picks the less-loaded
-holder per hit copied expert), while shapes above the cap run top-k +
-renormalization in JAX and dispatch to `fused_moe_func`. Keeping the row-count
-fork inside the JAX op avoids a PyTorch-side shape guard, so every eligible MoE
-layer (both `backbone` and `eagle_head`) arms the `scores` entry without
-requiring Dynamo shape-variant retraces.
+Where a model's rule set a row cap for the layer's expert-parallel size
+(docs/user_guide/parallelism.md), a layer whose routing is a plain softmax
+top-k hands its router scores to one JAX op: at or below the cap it runs
+`moe_lowtok` with the router in the kernel, above it top-k in JAX and
+`fused_moe_func`. The row-count fork is inside the op, so the torch trace has
+no shape guard. The ops are `pallas::moe_lowtok_scores_k{k}[_p{n}]` and, for a
+layer a placement table gives copy slots,
+`pallas::moe_lowtok_scores_copies_k{k}_r{r}_o{o}`, suffixed `_gmm{s}{t}` under
+a grouped matmul schedule other than the default.
 """
 
 from __future__ import annotations

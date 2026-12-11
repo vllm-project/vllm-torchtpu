@@ -1163,16 +1163,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
 
     def served_before_fused_decode(self, layer: RoutedExperts) -> str | None:
-        """The path `apply_monolithic` serves this layer by before it reaches
-        the fused MoE decode kernel's check, or None.
-
-        In `apply_monolithic`'s order: adaptive fused MoE, fused EP v2, the TP
-        decode MoE kernel, fused EP v3, the few-token scores entry, and the
-        grouped path that issues its own collectives. `fused_moe_decode`
-        arms only a layer this returns None for: arming makes the runner skip
-        the shared expert and the all-reduce, which the other paths' outputs
-        still need.
-        """
+        """The path `apply_monolithic` serves this layer by before the fused
+        MoE decode kernel's check, or None. `fused_moe_decode` arms only a
+        layer this returns None for: arming drops the runner's shared expert
+        and all-reduce, which the other paths' outputs still need."""
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
         from vllm_torchtpu.layers.adapter.fused_moe_ep_v3 import (
             fused_moe_ep_supported as fused_moe_ep_v3_supported,
@@ -1950,16 +1944,11 @@ def _retain_copy_tables(layer: TpuRoutedExperts, tensor: torch.Tensor) -> torch.
 
 
 def _fused_kernel_takes(rows: int, gate: int) -> bool:
-    """Whether this step's MoE runs through the fused EP kernel.
-
-    Under tensor parallelism only a sequence-parallel step qualifies, and when
-    the SP threshold already puts every SP step's rows per rank at or above
-    the gate, that settles it without reading ``rows``. Comparing the traced
-    row count against the gate would put a lower bound on the token symbol;
-    a trace whose only bucket sits on that bound (the small all-reduce fork
-    bounds the same symbol from above at 128 rows) then specializes the
-    symbol, which vLLM's dynamic-shape trace rejects.
-    """
+    """Whether this step's MoE runs through the fused EP kernel. Under TP
+    only a sequence-parallel step qualifies; when the threshold gives every
+    such step the gate's rows per rank, ``rows`` is not read, since a traced
+    comparison would bound the token symbol from below and, with the small
+    all-reduce's bound from above, could specialize it."""
     from vllm_torchtpu.layers.adapter.fused_moe_ep_v3 import (
         sequence_parallel_rows_per_rank,
         tensor_parallel_size,
