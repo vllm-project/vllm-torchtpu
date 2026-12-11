@@ -15,7 +15,7 @@
 
 Holds completed prefills in the current wave via ``next_decode_eligible_step``
 until the KV-bounded wave fills, so chunked-prefill steps stay pure prefill and
-all requests in the wave enter full-concurrency decode together without KV
+all requests in the wave enter full-concurrency decode together to avoid KV
 preemption. Once the locked decode wave shrinks to at most
 1/``_WAVE_TAIL_RELEASE_DIVISOR`` of its peak size, the lock releases to admit
 the next wave while letting remaining prior-wave stragglers continue decoding
@@ -23,8 +23,9 @@ so they finish and free KV blocks. A request whose worst-case KV footprint
 exceeds the empty-pool wave budget is admitted individually when idle.
 
 Prerequisites:
-  - Requires ``speculative_config=None`` and ``pipeline_parallel_size=1``
-    (otherwise logs a warning once and falls back to ``AsyncScheduler.schedule``).
+  - Requires ``speculative_config=None``, ``pipeline_parallel_size=1``, and
+    ``policy=SchedulingPolicy.FCFS`` (otherwise logs a warning once and falls
+    back to ``AsyncScheduler.schedule``).
   - Does not use ``throttle_prefills`` and does not require ``DP_SCHED_ENABLED``.
 
 Wave KV sizing rule:
@@ -48,7 +49,7 @@ from itertools import chain
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import RequestQueue
+from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.core.tpu_scheduler import blocks_to_allocate, prefix_hit
@@ -67,15 +68,19 @@ class PrefillWaveScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._prefill_wave_enabled = bool(
-            self.vllm_config.speculative_config is None and not self.use_pp
+            self.vllm_config.speculative_config is None
+            and not self.use_pp
+            and self.policy == SchedulingPolicy.FCFS
         )
         if not self._prefill_wave_enabled:
             logger.warning_once(
-                "PrefillWaveScheduler disabled: requires speculative_config=None "
-                "and pipeline_parallel_size=1 (got speculative_config=%s, "
-                "use_pp=%s); falling back to AsyncScheduler.",
+                "PrefillWaveScheduler disabled: requires speculative_config=None, "
+                "pipeline_parallel_size=1, and FCFS scheduling policy (got "
+                "speculative_config=%s, use_pp=%s, policy=%s); falling back to "
+                "AsyncScheduler.",
                 self.vllm_config.speculative_config is not None,
                 self.use_pp,
+                self.policy,
             )
         self._decode_wave_locked = False
         self._wave_peak_running = 0
