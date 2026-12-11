@@ -698,6 +698,22 @@ def test_hbm_reserve_bytes_is_what_the_program_reports(
     assert dd.hbm_reserve_bytes(runner) == 0
 
 
+def test_hbm_reserve_is_zero_when_bind_will_decline(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program whose bind-time `requires["block_size"]` no longer matches
+    the server's (final before `determine_available_memory`) reserves no HBM:
+    `bind_and_warmup` will decline, so the KV budget keeps those bytes."""
+    _require_block_size_256(toy)
+    _no_group(monkeypatch)
+    runner = _runner(block_size=256)
+    drv = _created(runner)
+    drv.program.hbm_reserve_bytes = lambda view: 5 << 20
+    assert drv.hbm_reserve_bytes(runner) == 5 << 20
+    runner.vllm_config.cache_config.block_size = 16
+    assert drv.hbm_reserve_bytes(runner) == 0
+
+
 def test_numerics_is_logged_and_fingerprinted(
     toy: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

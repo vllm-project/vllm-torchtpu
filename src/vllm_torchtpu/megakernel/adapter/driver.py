@@ -553,9 +553,11 @@ class ProgramDriver(StepRouting):
     def hbm_reserve_bytes(self, runner: Any) -> int:
         """HBM the program's compiled steps and `bind` buffers take (its
         optional `hbm_reserve_bytes(view)`, else 0). The runner sizes the KV
-        cache before `bind`, so the KV budget sets these bytes aside."""
+        cache before `bind`, so the KV budget sets these bytes aside. 0 when
+        a bind-time requirement (e.g. `block_size`, final by now) already
+        fails, since `bind_and_warmup` will decline."""
         fn = getattr(self.program, "hbm_reserve_bytes", None)
-        if not callable(fn):
+        if not callable(fn) or check_requires(runner, self._bind_requires) is not None:
             return 0
         n = int(fn(RunnerView(runner, tp_rank=self.tp_rank)))
         if n < 0:

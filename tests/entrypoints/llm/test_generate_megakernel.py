@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from tpu_release import wait_for_tpu_release
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
@@ -62,8 +63,12 @@ def _generate(**extra: Any) -> tuple[list[list[int]], tuple[str, int]]:
         outputs = llm.generate(PROMPTS, SamplingParams(temperature=0.0, max_tokens=16))
         state = llm.collective_rpc(_megakernel_state)[0]
     finally:
+        # Wait for the engine process to let go of the TPU before the next
+        # `LLM` (this test builds two in a row).
+        llm.llm_engine.engine_core.shutdown()
         del llm
         cleanup_dist_env_and_memory()
+        wait_for_tpu_release()
     return [list(o.outputs[0].token_ids) for o in outputs], state
 
 
