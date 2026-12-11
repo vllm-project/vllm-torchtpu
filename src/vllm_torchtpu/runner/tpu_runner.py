@@ -6702,7 +6702,7 @@ class TPUModelRunner(GPUModelRunner):
             and envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0
         ):
             # After the Pallas all-reduce and residual_ar: it runs the armed
-            # op's int8 RH kernel and refuses a layer residual_ar armed.
+            # op's int8-mode RH kernel and refuses a layer residual_ar armed.
             from vllm_torchtpu.models.minimax_m3 import ar_norm
 
             ar_norm.arm(

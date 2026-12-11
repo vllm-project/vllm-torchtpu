@@ -13,7 +13,7 @@
 # limitations under the License.
 """MiniMax-M3 decoder layers whose TP all-reduces also run the residual add
 + RMSNorm that follows them (TPU_MINIMAX_M3_AR_NORM_MIN_ROWS / _MAX_ROWS),
-in the int8 recursive-halving kernel's epilogue
+in the recursive-halving kernel's epilogue
 (kernels/collectives/tp_all_reduce_rh.py `all_reduce_add_norm`,
 `all_reduce_add_stats`).
 
@@ -27,8 +27,8 @@ layer two torch ops over the armed all-reduce's mesh:
       the final norm).
 
 x is a TP partial sum. Each op decides on its static row count: the kernel
-epilogue where the armed op reduces those rows with the int8 RH kernel and
-they are within the armed rows, else the armed op's own reduction and the
+epilogue where the armed op reduces those rows with the RH kernel and they
+are within the armed rows (`kernel_args`), else the armed op's own reduction and the
 same math in XLA, so every bucket traces the same graph. Armed layers stop
 reducing o_proj and the FFN (the model owns those reductions, as in a
 sequence-parallel trace), so on every other step, of any size, the FFN
@@ -70,16 +70,27 @@ A = jax.Array
 BF16, F32 = jnp.bfloat16, jnp.float32
 
 
-def kernel_args(armed, rows: int, hidden: int, lo: int, hi: int) -> dict | None:
-    """The epilogue kernel's arguments for [rows, hidden], or None for the
-    XLA math: rows within [lo, hi], reduced by the armed op's int8 RH
-    kernel, and the "norm" call (the larger) within the RH VMEM cap."""
+def kernel_args(
+    armed, rows: int, hidden: int, lo: int, hi: int, op: str
+) -> dict | None:
+    """The epilogue kernel's arguments for op ("stats" / "norm") on [rows,
+    hidden], or None for the XLA math: rows within [lo, hi] that the armed op
+    reduces with an int8-mode RH kernel, within its VMEM cap. "stats" needs
+    rows the int8 mode takes (`rh.q_supported`); "norm" also takes the rows
+    that mode runs in bf16 (its bf16 epilogue). f32 / bf16 RH modes keep the
+    XLA math."""
     if not lo <= rows <= hi:
         return None
-    args = pallas_all_reduce.rh_int8_args(armed, rows, hidden)
-    if args is None:
+    args = pallas_all_reduce.rh_args(armed, rows, hidden)
+    if args is None or args["mode"] not in rh.Q_MODES:
         return None
-    vmem = rh.q_vmem_bytes(rows, hidden, args["mode"] == "i8", "norm")
+    mode = args["mode"]
+    if rh.q_supported(rows, args["q_group_min_rows"]):
+        vmem = rh.q_vmem_bytes(rows, hidden, mode == "i8", op)
+    elif op == "stats":
+        return None
+    else:
+        vmem = rh.vmem_bytes(rows, hidden, "bf16", True)
     if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
         return None
     return args
@@ -97,7 +108,7 @@ def _op_bodies(armed, hidden: int, eps: float, lo: int, hi: int):
         return lax.rsqrt(jnp.mean(rf * rf, axis=-1) + eps)
 
     def body_stats(x, residual, rank):
-        args = kernel_args(armed, x.shape[0], hidden, lo, hi)
+        args = kernel_args(armed, x.shape[0], hidden, lo, hi, "stats")
         if args is not None:
             return rh.all_reduce_add_stats(
                 x, residual, rank, eps=eps, estimate=estimate, **args
@@ -106,7 +117,7 @@ def _op_bodies(armed, hidden: int, eps: float, lo: int, hi: int):
         return r, inv_rms(r)
 
     def body_norm(x, residual, weight, rank):
-        args = kernel_args(armed, x.shape[0], hidden, lo, hi)
+        args = kernel_args(armed, x.shape[0], hidden, lo, hi, "norm")
         if args is not None:
             return rh.all_reduce_add_norm(
                 x, residual, weight, rank, eps=eps, estimate=estimate, **args
@@ -254,10 +265,12 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         layers = [m for m in models[0].layers if isinstance(m, MiniMaxM3DecoderLayer)]
         hidden = models[0].config.hidden_size
         rows_list = [
-            r for r in range(lo, hi + 1, 32) if kernel_args(armed, r, hidden, lo, hi)
+            r
+            for r in range(lo, hi + 1, 32)
+            if kernel_args(armed, r, hidden, lo, hi, "norm")
         ]
         if not rows_list:
-            refusal = f"no rows in [{lo}, {hi}] take the int8 RH all-reduce"
+            refusal = f"no rows in [{lo}, {hi}] take the int8-mode RH all-reduce"
     eps = set()
     for i, layer in enumerate(layers):
         norms = (layer.input_layernorm, layer.post_attention_layernorm)
@@ -287,8 +300,16 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         return 0
     (eps,) = eps
     ops = _make_ops(armed, hidden, float(eps), lo, hi)
-    # The kernel's rows at both ends, and one row count below them (XLA math).
-    test_rows = sorted({rows_list[0], rows_list[-1], max(8, lo - 32)})
+    # The kernel's rows at both ends, the first of each epilogue kind (the
+    # stats op's, and the norm op's in mode bf16), one row count below them.
+    stats_rows = [
+        r for r in rows_list if kernel_args(armed, r, hidden, lo, hi, "stats")
+    ]
+    bf16_rows = [r for r in rows_list if r not in stats_rows]
+    test_rows = sorted(
+        {rows_list[0], rows_list[-1], max(8, lo - 32)}
+        | set(stats_rows[:1] + bf16_rows[:1])
+    )
     ok = _selftest(ops, armed.rank, hidden, float(eps), test_rows)
     torch.distributed.all_gather_object(seen, ok, group=tp.cpu_group)
     if not all(seen):
@@ -304,7 +325,7 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
     models[0].register_buffer("_mesh_rank", armed.rank, persistent=False)
     models[0].ar_norm_armed = True
     logger.info(
-        "MiniMax-M3: %d decoder layers run the residual add + RMSNorm in the int8 RH"
+        "MiniMax-M3: %d decoder layers run the residual add + RMSNorm in the RH"
         " all-reduce kernel at %s rows (TPU_MINIMAX_M3_AR_NORM_MIN_ROWS..MAX_ROWS"
         " = %d..%d); self-test passed",
         len(layers),

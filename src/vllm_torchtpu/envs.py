@@ -91,7 +91,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
-    TPU_MINIMAX_M3_AR_NORM_MIN_ROWS: int = 128
+    TPU_MINIMAX_M3_AR_NORM_MIN_ROWS: int = 64
     TPU_MINIMAX_M3_AR_NORM_MAX_ROWS: int = 512
     TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE: bool = True
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
@@ -1055,15 +1055,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD", default=False
     ),
     # Decode steps of MIN..MAX rows (MAX 0: off) whose TP all-reduces run the
-    # int8 recursive-halving kernel (TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8|i8rs)
-    # run each decoder layer's residual add + RMSNorm in that kernel's
-    # epilogue (models/minimax_m3/ar_norm.py): the add runs per column chunk
-    # under the all-gather. Other steps keep the same math in XLA after the
-    # same all-reduce. Not armed with TPU_MINIMAX_M3_FUSED_RESIDUAL_AR,
+    # recursive-halving kernel (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS) run each
+    # decoder layer's residual add + RMSNorm in that kernel's epilogue
+    # (models/minimax_m3/ar_norm.py): in the int8 modes the add runs per
+    # column chunk under the all-gather; rows an int8 mode runs in bf16 (96)
+    # take the norm epilogue only. Other steps keep the same math in XLA
+    # after the same all-reduce. Not armed with TPU_MINIMAX_M3_FUSED_RESIDUAL_AR,
     # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS, TPU_MINIMAX_M3_FP8_CAST_NORM, or a
     # decode MoE kernel that reduces its own output (fused_moe_decode,
     # moe_tp_decode).
-    "TPU_MINIMAX_M3_AR_NORM_MIN_ROWS": env_int("TPU_MINIMAX_M3_AR_NORM_MIN_ROWS", 128),
+    "TPU_MINIMAX_M3_AR_NORM_MIN_ROWS": env_int("TPU_MINIMAX_M3_AR_NORM_MIN_ROWS", 64),
     "TPU_MINIMAX_M3_AR_NORM_MAX_ROWS": env_int("TPU_MINIMAX_M3_AR_NORM_MAX_ROWS", 512),
     # Those epilogue calls state their duration to XLA
     # (`tp_all_reduce.cost_estimate`), so it can schedule weight prefetches

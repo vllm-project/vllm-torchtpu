@@ -702,7 +702,7 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
                 rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
                 w.reshape(1, hidden).astype(F32))
         mode = "bf16"
-    return _call(rows, hidden, mode, parts, True, float(eps))(
+    return _call(rows, hidden, mode, parts, True, float(eps), estimate)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32))
 

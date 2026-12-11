@@ -1204,22 +1204,22 @@ def reduce_body(armed: _Armed):
     return _op_body(*armed.op_args)
 
 
-def rh_int8_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
-    """The int8 RH kernel's arguments (tab, mode, parts, q_group_min_rows)
-    when the armed op's body reduces [rows, hidden] with it (`_body`'s routing:
-    not qar, not qdq), else None: for kernels that run that same all-reduce
-    with an epilogue (models/minimax_m3/ar_norm.py)."""
+def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
+    """The RH kernel's arguments (tab, mode, parts, q_group_min_rows) when the
+    armed op's body reduces [rows, hidden] with it (`_body`'s routing: not
+    qar, not qdq), else None: for kernels that run that same all-reduce with
+    an epilogue (models/minimax_m3/ar_norm.py). The int8 modes take only
+    `rh_ar.q_supported` rows; other rows run mode bf16 (`rh_ar.all_reduce`)."""
     mesh, _max_bytes, _direct, qdq_min_rows, qar_min_rows, _hier, rh_tab = armed.op_args
     mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
-    if rh_tab is None or mode not in rh_ar.Q_MODES or 0 < qdq_min_rows <= rows:
+    if rh_tab is None or 0 < qdq_min_rows <= rows:
         return None
     n = int(mesh.size)
     rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0)
     rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
     if 0 < qar_min_rows <= rows and not rh_extended(rows, hidden, n, rh_min, rh_max, mode):
         return None
-    if not (rh_applies(rows, hidden, n, rh_min, rh_max, mode)
-            and rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)):
+    if not rh_applies(rows, hidden, n, rh_min, rh_max, mode):
         return None
     return {"tab": rh_tab, "mode": mode,
             "parts": max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
