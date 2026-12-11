@@ -410,6 +410,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
@@ -2921,6 +2922,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same values.
     "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST": env_bool(
         "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST", default=False
+    ),
+    # MiniMax M3 decode megakernel backbone (MKB) layout: after loading, the
+    # per-layer weight groups whose every consumer is a Pallas kernel are
+    # re-stacked into one [L, ...] tensor per group (originals freed), and
+    # those consumers take (stack, layer). Off: the served per-layer layout.
+    "TPU_MINIMAX_M3_MK_BACKBONE": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE", default=False
     ),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the

@@ -162,7 +162,9 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     native_experts: int | None = None,
     with_dual: bool = False,
+    stacked: bool = False,
 ):
+    assert not (with_dual and stacked), "the dual layout has no stacked (MKB) variant"
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
 
@@ -180,7 +182,12 @@ def _build_fused_moe_custom_op(
     wrapped_fn = functools.partial(
         # TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: the op also takes the TP-sliced
         # experts (dense_fp4_dual), four tensors after the routed operands.
-        _fused_moe_dual_func if with_dual else _fused_moe_plain_func,
+        # TPU_MINIMAX_M3_MK_BACKBONE: [L, ...] expert stacks + the layer row.
+        _fused_moe_dual_func
+        if with_dual
+        else _fused_moe_stacked_func
+        if stacked
+        else _fused_moe_plain_func,
         topk=topk,
         activation=activation,
         use_ep=use_ep,
@@ -207,7 +214,7 @@ def _build_fused_moe_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         native_experts,
-    ) + ((True,) if with_dual else ())
+    ) + ((True,) if with_dual else ()) + (("stacked",) if stacked else ())
     _fused_moe_kernel_cache[cache_key] = fused_moe_kernel_impl
     return fused_moe_kernel_impl
 
@@ -221,6 +228,7 @@ def _get_fused_moe_custom_op(
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
     with_dual: bool = False,
+    stacked: bool = False,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -231,7 +239,7 @@ def _get_fused_moe_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         native_experts,
-    ) + ((True,) if with_dual else ())
+    ) + ((True,) if with_dual else ()) + (("stacked",) if stacked else ())
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is not None:
         return kernel
@@ -243,6 +251,7 @@ def _get_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
         with_dual=with_dual,
+        stacked=stacked,
     )
 
 
@@ -255,6 +264,7 @@ def prebuild_fused_moe_kernel(
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
     with_dual: bool = False,
+    stacked: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing."""
     _get_fused_moe_custom_op(
@@ -265,6 +275,7 @@ def prebuild_fused_moe_kernel(
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
         with_dual=with_dual,
+        stacked=stacked,
     )
 
 
@@ -285,8 +296,13 @@ def fused_moe_gmm(
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
     tp_experts: tuple[torch.Tensor, ...] | None = None,
+    layer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
+
+    ``layer`` (TPU_MINIMAX_M3_MK_BACKBONE): w1/w2 and their scales are the
+    ``[L, ...]`` expert stacks (layers/adapter/mkb_layout.py) and ``layer`` is
+    this layer's int32[1] row; the kernels read the row in place.
 
     ``tp_experts`` holds the dual layout's TP-sliced experts in
     TpSlicedExperts' order (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS, fused_moe_func);
@@ -311,6 +327,7 @@ def fused_moe_gmm(
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
         with_dual=tp_experts is not None,
+        stacked=layer is not None,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -329,6 +346,7 @@ def fused_moe_gmm(
         topk_ids,
         experts_start,
         *(tp_experts or ()),
+        *(() if layer is None else (layer,)),
     )
 
 
@@ -347,6 +365,7 @@ def _get_fused_moe_shared_custom_op(
     skip_padded_tokens: bool | None = None,
     tp_dense: bool = False,
     native_experts: int | None = None,
+    stacked: bool = False,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -358,13 +377,17 @@ def _get_fused_moe_shared_custom_op(
         skip_padded_tokens,
         tp_dense,
         native_experts,
-    )
+    ) + (("stacked",) if stacked else ())
     op = _fused_moe_shared_kernel_cache.get(cache_key)
     if op is not None:
         return op
     kernel_instance_id = _allocate_kernel_instance_id()
+    if stacked:
+        fn = _fused_moe_shared_tp_dense_stacked_func if tp_dense else _fused_moe_shared_stacked_func
+    else:
+        fn = _fused_moe_shared_tp_dense_func if tp_dense else _fused_moe_shared_func
     wrapped_fn = functools.partial(
-        _fused_moe_shared_tp_dense_func if tp_dense else _fused_moe_shared_func,
+        fn,
         topk=topk,
         activation=activation,
         use_ep=use_ep,
@@ -426,6 +449,52 @@ def _fused_moe_plain_func(
         rhs_quant_dtype=rhs_quant_dtype,
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
+    )
+
+
+def _fused_moe_stacked_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    layer: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_plain_func` over [L, ...] expert stacks plus the layer row
+    (TPU_MINIMAX_M3_MK_BACKBONE)."""
+    return fused_moe_func(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+        layer=layer,
     )
 
 
@@ -501,6 +570,22 @@ def _fused_moe_shared_func(
 ) -> jax.Array:
     """The shared-in-combine op's function (annotated: jax_op builds the op
     schema from these annotations)."""
+    return _fused_moe_shared_impl(
+        hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+        experts_start, shared_act, shared_w, shared_scale, topk=topk,
+        activation=activation, use_ep=use_ep, use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype, skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+    )
+
+
+def _fused_moe_shared_impl(
+    hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+    experts_start, shared_act, shared_w, shared_scale, *, topk, activation,
+    use_ep, use_sparse_core, onehot_moe_permute_threshold, rhs_quant_dtype,
+    skip_padded_tokens, native_experts, layer=None,
+):
     return fused_moe_func(
         hidden_states,
         w1,
@@ -522,6 +607,78 @@ def _fused_moe_shared_func(
         shared_act=shared_act,
         shared_w=shared_w,
         shared_scale=shared_scale,
+        native_experts=native_experts,
+        layer=layer,
+    )
+
+
+def _fused_moe_shared_stacked_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    shared_act: jax.Array,
+    shared_w: jax.Array,
+    shared_scale: jax.Array,
+    layer: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_shared_func` over [L, ...] expert stacks plus the layer row
+    (TPU_MINIMAX_M3_MK_BACKBONE)."""
+    return _fused_moe_shared_impl(
+        hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+        experts_start, shared_act, shared_w, shared_scale, topk=topk,
+        activation=activation, use_ep=use_ep, use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype, skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts, layer=layer,
+    )
+
+
+def _fused_moe_shared_tp_dense_stacked_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    shared_act: jax.Array,
+    shared_w: jax.Array,
+    shared_scale: jax.Array,
+    tp_dense_w: jax.Array,
+    tp_dense_s: jax.Array,
+    layer: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_shared_tp_dense_func` over [L, ...] expert stacks plus the
+    layer row (TPU_MINIMAX_M3_MK_BACKBONE); the TP-dense copy is unread."""
+    del tp_dense_w, tp_dense_s
+    return _fused_moe_shared_stacked_func(
+        hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+        experts_start, shared_act, shared_w, shared_scale, layer, topk=topk,
+        activation=activation, use_ep=use_ep, use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype, skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
     )
 
@@ -603,6 +760,7 @@ def fused_moe_gmm_shared(
     skip_padded_tokens: bool | None = None,
     tp_dense: tuple[torch.Tensor, torch.Tensor] | None = None,
     native_experts: int | None = None,
+    layer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` (no biases) plus the shared expert's down projection
     ``bf16(shared_act @ bf16(shared_w)) * shared_scale``, added with the
@@ -619,6 +777,7 @@ def fused_moe_gmm_shared(
         skip_padded_tokens=skip_padded_tokens,
         tp_dense=tp_dense is not None,
         native_experts=native_experts,
+        stacked=layer is not None,
     )
     if experts_start is None:
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
@@ -635,4 +794,5 @@ def fused_moe_gmm_shared(
         shared_w,
         shared_scale,
         *(tp_dense or ()),
+        *(() if layer is None else (layer,)),
     )

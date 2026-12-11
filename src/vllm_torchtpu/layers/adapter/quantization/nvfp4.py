@@ -75,6 +75,7 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
 from vllm_torchtpu.layers.adapter import (
+    mkb_layout,
     moe_permute,
     moe_redundant,
     moe_route_trace,
@@ -595,6 +596,18 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         topk_weights, topk_ids, logical_ids = self._gmm_route_ids(
             layer, x, router_logits
         )
+        mkb_row = mkb_layout.ep_row(layer)
+        if mkb_row is not None:
+            # TPU_MINIMAX_M3_MK_BACKBONE: [L, ...] expert stacks + this row,
+            # read in the order of the per-layer operands (Kernel A takes the
+            # same tensors in the same order).
+            w13, w2, s13, s2 = mkb_layout.ep_operands(layer)
+            experts_start = layer._experts_start
+            mkb_layer = mkb_layout.layer_operand(layer)
+            return self._apply_stacked(
+                layer, x, w13, w2, s13, s2, topk_weights, topk_ids, logical_ids,
+                experts_start, mkb_layer, activation_str,
+            )
         kwargs = {
             "hidden_states": x,
             "w1": layer.w13_weight,
@@ -622,6 +635,31 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if tp_experts is None:
             return fused_moe_gmm(**kwargs, native_experts=native)
         return fused_moe_gmm(**kwargs, native_experts=native, tp_experts=tp_experts)
+
+    def _apply_stacked(
+        self, layer, x, w13, w2, s13, s2, topk_weights, topk_ids, logical_ids,
+        experts_start, mkb_layer, activation_str,
+    ) -> torch.Tensor:
+        """apply_monolithic's GMM path over the [L, ...] expert stacks
+        (TPU_MINIMAX_M3_MK_BACKBONE; mkb_layout.arm refuses the other paths)."""
+        kwargs = {
+            "hidden_states": x,
+            "w1": w13,
+            "w2": w2,
+            "w1_scale": s13,
+            "w2_scale": s2,
+            "w1_bias": None,
+            "w2_bias": None,
+            "topk_weights": topk_weights,
+            "topk_ids": topk_ids,
+            "experts_start": experts_start,
+            "topk": layer.moe_config.experts_per_token,
+            "activation": activation_str,
+        }
+        if moe_tp_dense.active(layer):
+            return moe_tp_dense.fused_moe(layer, kwargs, logical_ids, mkb_layer=mkb_layer)
+        native = moe_redundant.native_experts(layer)
+        return fused_moe_gmm(**kwargs, native_experts=native, layer=mkb_layer)
 
     def _gmm_route(
         self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
@@ -691,6 +729,32 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         activation_str = self._tpu_activation_str
         assert activation_str is not None
         topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        mkb_row = mkb_layout.ep_row(layer)
+        if mkb_row is not None:
+            # TPU_MINIMAX_M3_MK_BACKBONE: same operand order as apply_monolithic.
+            w13, w2, s13, s2 = mkb_layout.ep_operands(layer)
+            experts_start = layer._experts_start
+            mkb_layer = mkb_layout.layer_operand(layer)
+            return fused_moe_gmm_shared(
+                hidden_states=x,
+                w1=w13,
+                w2=w2,
+                w1_scale=s13,
+                w2_scale=s2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                experts_start=experts_start,
+                shared_act=shared_act,
+                shared_w=shared_w,
+                shared_scale=shared_scale,
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                tp_dense=(
+                    moe_tp_dense.operands(layer) if moe_tp_dense.active(layer) else None
+                ),
+                native_experts=moe_redundant.native_experts(layer),
+                layer=mkb_layer,
+            )
         return fused_moe_gmm_shared(
             hidden_states=x,
             w1=layer.w13_weight,
@@ -707,7 +771,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             activation=activation_str,
             # Same subgraph inputs as apply_monolithic's TP-dense op.
             tp_dense=(
-                (layer._tpd_w, layer._tpd_s) if moe_tp_dense.active(layer) else None
+                moe_tp_dense.operands(layer) if moe_tp_dense.active(layer) else None
             ),
             native_experts=moe_redundant.native_experts(layer),
         )

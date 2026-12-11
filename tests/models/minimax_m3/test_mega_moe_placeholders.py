@@ -136,14 +136,20 @@ def _set_mode(monkeypatch, mode):
     monkeypatch.setattr(moe_redundant, "MOVES", mode == "moves")
 
 
-def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False):
+def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False, stacked=False):
     import vllm.distributed
 
     from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.layers.adapter import mkb_layout, moe_tp_dense
 
     layer = _fake_layer()
     moe = layer.block_sparse_moe
     shared, routed = moe.shared_experts, moe.experts.routed_experts
+    if stacked:
+        # TPU_MINIMAX_M3_MK_BACKBONE: the EP and TP-dense tensors become rows of [L, ...] stacks; the served path
+        # (nvfp4 apply / moe_tp_dense stacked op) reads the stacks, experts_start, the layer row, then tw / ts.
+        mkb_layout.restack_ep([routed])
+        mkb_layout.restack_ka([routed])
     if gate_bf16:
         # TPU_MINIMAX_M3_MEGA_MOE_OPTS=gate_bf16 at arm time: the served router
         # (MiniMaxM3MoE._router_logits) reads the registered bf16 copy.
@@ -179,13 +185,13 @@ def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False):
                 *touched[1:],
                 mask,
                 getattr(routed, _SERVED_TABLE[mode]),
-                routed.w13_weight,
-                routed.w2_weight,
-                routed.w13_weight_scale,
-                routed.w2_weight_scale,
-                start,
-                routed._tpd_w,
-                routed._tpd_s,
+                *(
+                    (*mkb_layout.ep_operands(routed), start, mkb_layout.layer_operand(routed))
+                    if stacked
+                    else (routed.w13_weight, routed.w2_weight, routed.w13_weight_scale, routed.w2_weight_scale,
+                          start)
+                ),
+                *moe_tp_dense.operands(routed),
             ],
         )
         return out, res
@@ -200,6 +206,20 @@ def _check(token_padding, mode, gate_bf16=False, kernel_reads_f32=False):
         {"served": served, "kernel_a": kernel_a}, make_args, num_tokens=(4, 8, 24, 40, 48)
     )
     assert layer.self_attn.o_proj.reduce_results is True
+
+
+@pytest.mark.parametrize("mode", ["plain", "moves"])
+def test_stacked_layout_subgraph_inputs_match_the_served_path(padded_step, monkeypatch, mode):
+    """TPU_MINIMAX_M3_MK_BACKBONE: with the EP and TP-dense groups restacked, Kernel A still takes the served path's
+    inputs in its order (stacks, experts_start, layer row, TP-dense stacks)."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    mkb_layout.reset()
+    try:
+        _set_mode(monkeypatch, mode)
+        _check(padded_step, mode, stacked=True)
+    finally:
+        mkb_layout.reset()
 
 
 @pytest.mark.parametrize("mode", ["plain", "fast", "moves"])

@@ -130,3 +130,38 @@ def test_fused_prologue_detects_a_dropped_route(weights):
     out = _run(weights, x, tw2, ids, True, False, "swigluoai")
     with pytest.raises(AssertionError):
         _assert_same(out, ref)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_stacked_layer_matches_per_layer(weights, fused):
+    """layer=l on [L, ...] stacks of the packed records (TPU_MINIMAX_M3_MK_BACKBONE) gives the per-layer call's
+    bits on stack[l], for a static and a traced layer; the layers really differ."""
+    w0, s0 = weights
+    rng = np.random.default_rng(3)
+    L = 3
+    perm = [rng.permutation(E) for _ in range(L)]
+    W = jnp.stack([w0[p] for p in perm])
+    S = jnp.stack([s0[p] for p in perm])
+    t = 16
+    ids, tw = _routing(t, 5)
+    x = jnp.asarray(rng.normal(size=(t, K)), jnp.bfloat16)
+    kw = dict(fs=FS, act="swigluoai", bd2=False, fused_prologue=fused, interpret=not _on_tpu())
+    f = kernel.routed_experts
+    traced = jax.jit(lambda l: f(x, jnp.asarray(tw), jnp.asarray(ids), W, S, layer=l, **kw))
+    outs = []
+    for li in range(L):
+        ref = np.asarray(f(x, jnp.asarray(tw), jnp.asarray(ids), W[li], S[li], **kw))
+        for got in (f(x, jnp.asarray(tw), jnp.asarray(ids), W, S, layer=li, **kw), traced(jnp.int32(li))):
+            got = np.asarray(got)
+            assert np.array_equal(got.view(np.uint16), ref.view(np.uint16))
+        outs.append(ref)
+    assert not np.array_equal(outs[0], outs[1])
+
+
+def test_stacked_layer_rejects_non_f32_scales(weights):
+    w0, s0 = weights
+    W, S = jnp.stack([w0, w0]), jnp.stack([s0, s0]).astype(jnp.bfloat16)
+    ids, tw = _routing(8, 1)
+    with pytest.raises(ValueError, match="float32"):
+        kernel.routed_experts(jnp.zeros((8, K), jnp.bfloat16), jnp.asarray(tw), jnp.asarray(ids), W, S, fs=FS,
+                              interpret=True, layer=0)

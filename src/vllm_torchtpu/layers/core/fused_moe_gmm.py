@@ -755,8 +755,12 @@ def moe_gmm(
     valid_count: jax.Array | None = None,
     combine_experts: int | None = None,
     combine_matrix: jax.Array | None = None,
+    layer: jax.Array | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    ``layer`` (TPU_MINIMAX_M3_MK_BACKBONE): w1/w2 and scales are [L, ...]
+    stacks read at this row (fp4 gmm_v2_mlp path only).
 
     ``combine_matrix`` (bf16 [T, M], TPU_MOE_ROUTE_PREP): the dense one-hot
     combine's matrix, already built (`moe_route_prep`); the revert indices,
@@ -795,7 +799,15 @@ def moe_gmm(
         and w1_bias is None
         and w2_bias is None
     ):
-        stream = decode_stream_applies(x, w1, w2, w1_scale, w2_scale, activation)
+        if layer is None:
+            stream = decode_stream_applies(x, w1, w2, w1_scale, w2_scale, activation)
+        else:
+            from vllm_torchtpu.kernels.stacked import layer_view
+
+            stream = decode_stream_applies(
+                x, layer_view(w1), layer_view(w2), layer_view(w1_scale),
+                layer_view(w2_scale), activation,
+            )
         zero_tail = envs.TPU_MOE_DECODE_STREAM_ZERO_TAIL and stream
         want_mask = envs.TPU_MOE_DECODE_STREAM_ROW_MASK and stream and not zero_tail
         # One kernel for both gmms (gmm_v2_mlp): down's first weight block
@@ -815,10 +827,13 @@ def moe_gmm(
             max_group_size=num_tokens,
             zero_tail=zero_tail,
             row_mask=want_mask,
+            layer=layer,
         )
         if want_mask:
             gmm2_res, row_mask = gmm2_res
     else:
+        if layer is not None:
+            raise NotImplementedError("stacked experts: fp4 gmm_v2_mlp path only")
         gmm1_res = gmm_wrapper(
             x,
             w1,
@@ -1211,8 +1226,15 @@ def fused_moe_func(
     shared_routed_scale: float = 1.0,
     native_experts: int | None = None,
     tp_experts: "TpSlicedExperts | None" = None,
+    layer: jax.Array | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
+
+    ``layer`` (int32 [1], TPU_MINIMAX_M3_MK_BACKBONE): w1, w2 and their scales
+    are ``[L, ...]`` stacks (layers/adapter/mkb_layout.py) read in place at
+    this row by the routed GMM kernels; shape checks use the per-layer view.
+    Only the routed-GMM paths take stacks (no dense-expert, fold or dual
+    layout kernels), and the scales must already be 4-D per layer.
 
     ``tp_experts`` is the dual layout of EP weights (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS,
     layers/adapter/dense_fp4_dual.py): this rank's TP slice of every routed
@@ -1254,6 +1276,22 @@ def fused_moe_func(
     (K-axis) in LSB-first order.
     """
 
+    stacked = layer is not None
+    if stacked:
+        from vllm_torchtpu.kernels.stacked import layer_view
+
+        for name, t in (("w1_scale", w1_scale), ("w2_scale", w2_scale)):
+            if t is not None and t.ndim != 5:
+                # An expand_dims on a stack would relayout (copy) all of it.
+                raise ValueError(f"stacked {name} must be [L, E, blocks, 1, N], got {t.shape}")
+        if tp_experts is not None or w1_bias is not None or w2_bias is not None:
+            raise NotImplementedError("stacked experts: no dual layout, no bias")
+        # Shape/dtype checks below read the per-layer views.
+        w1v, w2v = layer_view(w1), layer_view(w2)
+        w1sv, w2sv = layer_view(w1_scale), layer_view(w2_scale)
+    else:
+        w1v, w2v, w1sv, w2sv = w1, w2, w1_scale, w2_scale
+
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
     # expected by gmm_v2.
     if w1_scale is not None and w1_scale.ndim == 3:
@@ -1276,8 +1314,8 @@ def fused_moe_func(
     # NVFP4 weights arrive as native float4_e2m1fn in gmm_v2's K-major layout
     # (unpacked once at load; see fused_moe.load_kmajor_fp4). gmm_v2 picks the
     # regime from the block size: block-16 -> W4A16, block >= MXU -> W4A8.
-    _, padded_hidden_size, _ = w1.shape
-    packing_factor = get_packing_factor(w1.dtype, rhs_quant_dtype)
+    _, padded_hidden_size, _ = w1v.shape
+    packing_factor = get_packing_factor(w1v.dtype, rhs_quant_dtype)
     padded_hidden_size *= packing_factor
 
     assert topk_weights.shape == (num_tokens, topk)
@@ -1324,7 +1362,7 @@ def fused_moe_func(
     raw_ids, raw_weights = topk_ids, topk_weights
     if use_ep and experts_start is not None:
         local_ids = topk_ids - experts_start
-        valid = (local_ids >= 0) & (local_ids < w1.shape[0])
+        valid = (local_ids >= 0) & (local_ids < w1v.shape[0])
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
         topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
 
@@ -1333,7 +1371,7 @@ def fused_moe_func(
 
     # Decode services also compile large prefill buckets. Apply the token
     # threshold before kernel admission so those buckets retain routed GMM.
-    if 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD and can_use_dense_expert(
+    if not stacked and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD and can_use_dense_expert(
         hidden_states,
         w1,
         w2,
@@ -1361,8 +1399,12 @@ def fused_moe_func(
     # sparse one, the kernel evaluates each expert on its own routes' rows
     # only (16-row tiles).
     sparse_rows = num_tokens > _DENSE_FP4_MAX_TOKENS
+    if stacked and 0 < num_tokens <= max(_DENSE_FP4_MAX_TOKENS, _DENSE_FP4_SPARSE_MAX_TOKENS):
+        # No stacked dense-expert fp4 kernel: the routed GMM takes these steps.
+        logger.info_once("stacked experts (MKB): dense-expert fp4 MoE skipped, routed GMM instead")
     if (
-        (use_ep or _DENSE_FP4_TP_MOE)
+        not stacked
+        and (use_ep or _DENSE_FP4_TP_MOE)
         and 0 < num_tokens <= max(_DENSE_FP4_MAX_TOKENS, _DENSE_FP4_SPARSE_MAX_TOKENS)
         and rhs_quant_dtype is None
         and w1_bias is None
@@ -1422,17 +1464,17 @@ def fused_moe_func(
             padded_hidden_size=padded_hidden_size,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
             tc_shared=shared is not None and _tc_shared_applies(
-                num_tokens, padded_hidden_size, topk, w1.shape[0],
+                num_tokens, padded_hidden_size, topk, w1v.shape[0],
                 hidden_states.dtype, shared[0].shape[1], use_ep=use_ep,
                 use_sparse_core=use_sparse_core,
                 onehot_moe_permute_threshold=onehot_moe_permute_threshold,
             ),
         )
-        if onehot_permute and w1_bias is None and w2_bias is None
+        if onehot_permute and w1_bias is None and w2_bias is None and not stacked
         else None
     )
     if fold is None and _route_prep_applies(
-        hidden_states, w1, w2, w1_bias, w2_bias, raw_weights, experts_start,
+        hidden_states, w1v, w2v, w1_bias, w2_bias, raw_weights, experts_start,
         topk=topk, onehot_permute=onehot_permute,
         skip_padded_tokens=skip_padded_tokens, rhs_quant_dtype=rhs_quant_dtype,
         padded_hidden_size=padded_hidden_size, shared=shared, use_ep=use_ep,
@@ -1442,7 +1484,7 @@ def fused_moe_func(
         # TPU_MOE_ROUTE_PREP: remap, counting sort, group sizes and both
         # one-hot matrices in one kernel (same values as the path below).
         perm, comb, group_sizes = moe_route_prep.route_prep(
-            raw_ids, raw_weights, experts_start, num_groups=w1.shape[0]
+            raw_ids, raw_weights, experts_start, num_groups=w1v.shape[0]
         )
         x = jnp.einsum("tm,th->mh", perm, _zero_non_finite(hidden_states))
         x = moe_gmm(
@@ -1451,7 +1493,7 @@ def fused_moe_func(
             activation=activation, num_tokens=num_tokens, topk=topk,
             use_ep=use_ep, use_sparse_core=use_sparse_core,
             onehot_moe_permute_threshold=onehot_moe_permute_threshold,
-            rhs_quant_dtype=rhs_quant_dtype, combine_matrix=comb,
+            rhs_quant_dtype=rhs_quant_dtype, combine_matrix=comb, layer=layer,
         )
         return _with_shared(x[:num_tokens, :hidden_size], shared)
     (
@@ -1466,7 +1508,7 @@ def fused_moe_func(
         hidden_states,
         topk_ids,
         topk_weights,
-        local_num_experts=w1.shape[0],
+        local_num_experts=w1v.shape[0],
         topk=topk,
         use_ep=use_ep,
         use_sparse_core=use_sparse_core,
@@ -1505,7 +1547,7 @@ def fused_moe_func(
         num_tokens,
         padded_hidden_size,
         topk,
-        combine_experts or w1.shape[0],
+        combine_experts or w1v.shape[0],
         x.dtype,
         shared[0].shape[1],
         shared[1].dtype,
@@ -1536,6 +1578,7 @@ def fused_moe_func(
         shared=shared if tc_shared else None,
         valid_count=sorted_valid_count[0] if sorted_valid_count else None,
         combine_experts=combine_experts,
+        layer=layer,
     )
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)

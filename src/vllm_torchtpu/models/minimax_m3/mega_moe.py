@@ -134,7 +134,7 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
     return None
 
 
-def _jax_body(n, statics, hier=None, axis=None, qkvn=None):
+def _jax_body(n, statics, hier=None, axis=None, qkvn=None, stacked=False):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
     plus_one, gate_ek, topk, routed_scale, eps, bd2, opts = statics
@@ -146,8 +146,10 @@ def _jax_body(n, statics, hier=None, axis=None, qkvn=None):
               copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts))
 
     def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
-             rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s, *nxt):
+             rx_table, w13, w2, w13s, w2s, start, *rest):
         del rx_table, w13, w2, w13s, w2s, start  # the served path's EP operands (graph input order)
+        # TPU_MINIMAX_M3_MK_BACKBONE: the layer row, then tw / ts as [L, ...] stacks read at that row.
+        layer, (tpd_w, tpd_s, *nxt) = (rest[0].reshape(-1)[0], rest[1:]) if stacked else (None, rest)
         nw = norm_w.astype(jnp.float32) + (1.0 if plus_one else 0.0)
         # is_padding is the step's whole mask buffer (`_padding`): its rows here.
         valid = jnp.logical_not(is_padding.reshape(-1)[:x_attn.shape[0]])
@@ -163,15 +165,22 @@ def _jax_body(n, statics, hier=None, axis=None, qkvn=None):
         # (kernel.mega_moe auto_bd2), both bodies giving the same bits.
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
                         valid, n=n, topk=topk, routed_scale=routed_scale,
-                        eps=eps, bd2=bd2, gate_ek=gate_ek, hier=hier, qkv_next=qkv_next, **kw)
+                        eps=eps, bd2=bd2, gate_ek=gate_ek, hier=hier, qkv_next=qkv_next, layer=layer, **kw)
 
     return body
 
 
 def _build_op(mesh, n: int, statics: tuple, hier=None, qkvn=None):
     """qkvn = (next norm weight needs + 1, next norm eps) or None: the op takes the next layer's input-norm weight,
-    qkv weight and qkv scale after the served operands and returns (next qkv, next residual)."""
-    key = (id(mesh), n, statics, None if hier is None else (hier[0].tobytes(), *hier[1:]), qkvn)
+    qkv weight and qkv scale after the served operands and returns (next qkv, next residual).
+
+    TPU_MINIMAX_M3_MK_BACKBONE (EP experts restacked, mkb_layout): the EP operands are the [L, ...] stacks and the
+    op also takes the layer row right after experts_start, the order the served path reads them; both unread."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    stacked = mkb_layout.has(mkb_layout.EP_GROUPS[0])
+    key = (id(mesh), n, statics, None if hier is None else (hier[0].tobytes(), *hier[1:]), qkvn) + (
+        ("stacked",) if stacked else ())
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -182,8 +191,13 @@ def _build_op(mesh, n: int, statics: tuple, hier=None, qkvn=None):
     # Every operand is this rank's tensor (sharded on axis 0) except the EP
     # start, a 0-d per-rank value the kernel never reads.
     specs = tuple(P() if i == _START else spec for i in range(_N_IN + 1 + (3 if qkvn else 0)))
-    body = _jax_body(n, statics, hier, axis, qkvn)
+    if stacked:
+        # The layer row after experts_start, replicated like it.
+        specs = specs[:_START + 1] + (P(),) + specs[_START + 1:]
+    body = _jax_body(n, statics, hier, axis, qkvn, stacked)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(spec, spec), check_vma=False)
+    if stacked:
+        return _build_stacked_op(mesh, key, sharded, specs, spec, qkvn is not None)
     if qkvn is not None:
         return _build_qkvn_op(mesh, key, sharded, specs, spec)
 
@@ -199,6 +213,43 @@ def _build_op(mesh, n: int, statics: tuple, hier=None, qkvn=None):
     op = pallas.jax_op(f"pallas::minimax_m3_mega_moe_{len(_OPS)}", fn, mesh=mesh,
                        input_partition_specs=specs, output_partition_specs=(spec, spec))
     op.register_fake(lambda x, r, *a: (torch.empty_like(x), torch.empty_like(r)))
+    _OPS[key] = op
+    return op
+
+
+def _build_stacked_op(mesh, key, sharded, specs, spec, qkvn: bool):
+    """The op over the stacked operands: one more input, the int32[1] layer row, after experts_start (replicated;
+    mkb_layout.layer_id). The kernel reads tw / ts at that row; the EP stacks stay unread."""
+    from torch_tpu._internal import pallas
+
+    op_specs = specs
+    if qkvn:
+        # torch_tpu reads the operand types from these annotations.
+        def fn(x_attn: jax.Array, residual: jax.Array, rank: jax.Array, norm_w: jax.Array, gate_w: jax.Array,
+               gu_w: jax.Array, gu_s: jax.Array, dn_w: jax.Array, dn_s: jax.Array, bias: jax.Array,
+               is_padding: jax.Array, rx_table: jax.Array, w13: jax.Array, w2: jax.Array, w13s: jax.Array,
+               w2s: jax.Array, start: jax.Array, layer: jax.Array, tpd_w: jax.Array, tpd_s: jax.Array,
+               nw2: jax.Array, wq: jax.Array, sq: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return sharded(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
+                           rx_table, w13, w2, w13s, w2s, start, layer, tpd_w, tpd_s, nw2, wq, sq)
+
+        name = f"pallas::minimax_m3_mega_moe_qkvn_stacked_{len(_OPS)}"
+        fake = lambda x, r, *a: (x.new_empty((x.shape[0], a[-2].shape[1])), torch.empty_like(r))  # noqa: E731
+    else:
+        def fn(x_attn: jax.Array, residual: jax.Array, rank: jax.Array, norm_w: jax.Array, gate_w: jax.Array,
+               gu_w: jax.Array, gu_s: jax.Array, dn_w: jax.Array, dn_s: jax.Array, bias: jax.Array,
+               is_padding: jax.Array, rx_table: jax.Array, w13: jax.Array, w2: jax.Array, w13s: jax.Array,
+               w2s: jax.Array, start: jax.Array, layer: jax.Array, tpd_w: jax.Array,
+               tpd_s: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return sharded(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
+                           rx_table, w13, w2, w13s, w2s, start, layer, tpd_w, tpd_s)
+
+        name = f"pallas::minimax_m3_mega_moe_stacked_{len(_OPS)}"
+        fake = lambda x, r, *a: (torch.empty_like(x), torch.empty_like(r))  # noqa: E731
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(name, fn, mesh=mesh, input_partition_specs=op_specs, output_partition_specs=(spec, spec))
+    op.register_fake(fake)
     _OPS[key] = op
     return op
 
@@ -426,7 +477,7 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
-    from vllm_torchtpu.layers.adapter import moe_redundant
+    from vllm_torchtpu.layers.adapter import moe_redundant, moe_tp_dense
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
     _note_use(hidden_states if qkv is None else qkv)
@@ -464,5 +515,17 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor | N
         nxt_ops = (nn2.weight if nw2 is None else nw2, lin.weight, lin.weight_scale)
     return layer.__dict__[OP_ATTR](
         partial, residual, rank, norm_w, router_weight(moe), gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
-        moe.e_score_correction_bias, is_padding, rx, routed.w13_weight, routed.w2_weight,
-        routed.w13_weight_scale, routed.w2_weight_scale, start, routed._tpd_w, routed._tpd_s, *nxt_ops)
+        moe.e_score_correction_bias, is_padding, rx, *_ep_operands(routed, start), *moe_tp_dense.operands(routed),
+        *nxt_ops)
+
+
+def _ep_operands(routed: Any, start: torch.Tensor) -> tuple:
+    """The served path's EP operands (Kernel A ignores them), read at the op call: (w13, w2, w13 scale, w2 scale,
+    experts_start), or under TPU_MINIMAX_M3_MK_BACKBONE the [L, ...] stacks, experts_start and the layer row
+    (mkb_layout), in the order apply_monolithic reads them."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    mkb_row = mkb_layout.ep_row(routed)
+    if mkb_row is None:
+        return (routed.w13_weight, routed.w2_weight, routed.w13_weight_scale, routed.w2_weight_scale, start)
+    return (*mkb_layout.ep_operands(routed), start, mkb_layout.layer_operand(routed))
