@@ -142,19 +142,21 @@ def _ulps_bf16(w, g):
     return np.abs(key(w) - key(g))
 
 
-def _compare(want, got):
+def _compare(want, got, keys=("cand", "attn", "xa", "kv_00", "idx_00", "sc"), xa_frac=XA_MAX_FRAC,
+             xa_ulp=XA_MAX_ULP):
     bad = []
-    for k in ("cand", "attn", "xa", "kv_00", "idx_00", "sc"):
+    for k in keys:
         w, g = _bits(want[k]).reshape(-1), _bits(got[k]).reshape(-1)
         assert w.shape == g.shape, (k, w.shape, g.shape)
         n = int(np.sum(w != g))
         if k == "xa" and n:
             ulp = int(_ulps_bf16(w, g).max())
-            if ulp <= XA_MAX_ULP and n <= XA_MAX_FRAC * w.size:
+            if ulp <= xa_ulp and n <= xa_frac * w.size:
                 print(f"xa: {n} of {w.size} differ by <= {ulp} ulp (CPU interpreter dot order, see XA_MAX_ULP)")
                 continue
         if n:
-            bad.append(f"{k}: {n} of {w.size} differ")
+            extra = f" (max {int(_ulps_bf16(w, g).max())} ulp)" if k == "xa" else ""
+            bad.append(f"{k}: {n} of {w.size} differ{extra}")
     return bad
 
 
@@ -244,3 +246,137 @@ def test_c32_split_layer_caches_pinned_hbm(monkeypatch):
     assert _cache_spaces(case, mesh, "mkb_c32_split-t16") == [pltpu.HBM] * 3
     monkeypatch.setattr(c32_layer, "hbm_caches", lambda caches, alias: list(caches))  # the pre-fix operands
     assert pltpu.HBM not in _cache_spaces(case, mesh, "mkb_c32_split-t16")
+
+
+# ---- the indexer's large class: the c32split layer op body's in-op fallback (mkb_backbone.c32_layer_core) ----------
+
+BIG = 40  # query rows of the mixed step's prefill-tail request: 4 * 40 = 160 folded rows > 128 (the large class)
+
+
+def _mixed_meta(t, cfg, seed, big=BIG):
+    """A mixed decode step of T rows: (T - big) / 8 verify requests of 8 rows, then one request's big-row prefill
+    tail (vLLM's order: decode, verify, mixed). Same layout rules as cases.step_meta."""
+    rng = np.random.default_rng(seed + 1000 * t)
+    ndec = (t - big) // C.ROWS
+    assert ndec * C.ROWS + big == t
+    rows = np.array([C.ROWS] * ndec + [big])
+    reqs = len(rows)
+    lo, hi = cfg.ctx
+    seq = rng.integers(lo, hi + 1, reqs) + rows
+    logical = -(-seq // (C.DCP * C.PAGE))
+    max_seqs = max(cfg.max_seqs, reqs)
+    pps = max(cfg.pages_per_seq, int(logical.max()))
+    pages = int(logical.sum()) + 2
+    tables = np.zeros((max_seqs, pps), np.int32)
+    perm = rng.permutation(np.arange(1, pages))
+    at = 0
+    for j in range(reqs):
+        tables[j, :logical[j]] = perm[at:at + logical[j]]
+        at += logical[j]
+    sl = np.zeros(max_seqs, np.int32)
+    sl[:reqs] = seq
+    cu = np.full(max_seqs + 1, t, np.int32)
+    cu[:reqs + 1] = np.concatenate([[0], np.cumsum(rows)])
+    dist = np.array([0, ndec, reqs], np.int32)
+    return (sl, tables.reshape(-1), cu, dist), pages
+
+
+def _op_body(cfg, mesh, case, ops, max_tokens):
+    """The c32split layer op body (padded c32 prologue op body -> c32_layer_core) per rank on the case operands ->
+    (outputs dict, small_ok per rank)."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    sn = C._scale_name(cfg, 0)
+    names = case.names()
+    t = ops["qkv"].shape[0] // N
+    st = dict(lanes=N // C.DCP, dcp=C.DCP, topk=C.TOPK, decode_rows=C.ROWS, q_heads=C.HQ)
+    c = mb.C32Cfg(axis="x", n=N, dcp=C.DCP, hq=C.HQ, d=C.D, topk=C.TOPK, decode_rows=C.ROWS, eps=1e-6,
+                  row0=M._row0(cfg), interpret=True, debug=True)
+    old = mb.MAX_TOKENS
+    mb.MAX_TOKENS = max_tokens  # the padded prologue's static sizes (padding exercised when > T)
+    try:
+        pro = mb.c32_prologue_padded(mb._c32_prologue_fn(**st))
+        core = mb.c32_layer_core(c)
+
+        def body(*arrs):
+            o = dict(zip(names, arrs))
+            me = jax.lax.axis_index("x").astype(jnp.int32).reshape(1)
+            meta = dict(seq_lens=o["seq_lens"], block_tables=o["block_tables"], query_start_loc=o["cu_q_lens"],
+                        request_distribution=o["distribution"], positions=jnp.arange(t, dtype=jnp.int32),
+                        dcp_rank=me % C.DCP, dcp_lane=me // C.DCP, cos_sin_cache=o["cos_sin"],
+                        hadamard=o["hadamard"], kv0=o["kv_00"], idx0=o["idx_00"], sc0=o[sn])
+            p = dict(zip(mb.C32_PLAN_OUT, pro(*[meta[nm] for nm in mb.C32_META_IN])))
+            la = dict(p, qkv=o["qkv"], sl=o["seq_lens"], bt=o["block_tables"], cu=o["cu_q_lens"],
+                      dist=o["distribution"], qk_tab=o["qkt_00"], kv=o["kv_00"], idx=o["idx_00"], sc=o[sn],
+                      o_w=o["wo_00"], o_s=o["so_00"])
+            xa, kv, idx, sc, attn = core(*[la[nm] for nm in mb.C32_LAYER_ARGS])
+            return xa, kv, idx, sc, attn[None], p["small_ok"]
+
+        f = jax.shard_map(body, mesh=mesh, in_specs=tuple(harness.specs(case)), out_specs=(P("x"),) * 6,
+                          check_vma=False)
+        xa, kv, idx, sc, attn, ok = jax.jit(f)(*[ops[n] for n in names])
+    finally:
+        mb.MAX_TOKENS = old
+    return dict(xa=xa.reshape(N, -1, xa.shape[-1]), kv_00=kv, idx_00=idx, sc=sc, attn=attn), np.asarray(ok)
+
+
+# The fallback's o_proj is the served XLA split_e4m3_matmul traced inside the layer op's shard_map + cond, the
+# reference's the same function jitted alone per rank: XLA:CPU may order the fp8 dot's f32 accumulation differently
+# in the two programs (CPU: T64 mixed 36 of 3.1M elements at 1 ulp, T96 46 of 4.7M at <= 2 ulp; the MKB branch's
+# in-kernel dot on the T32 mixed step 14 of 1.6M at <= 3 ulp, a few ulp where a row's output is small next to its
+# terms). The attention output is compared bitwise, so any xa difference is the o_proj dot alone; its TPU bits
+# come from TPU (oproj_stage is TPU-bitwise).
+XA_MIXED_MAX_ULP, XA_MIXED_MAX_FRAC = 4, 3e-5
+
+
+def _compare_xa_caches(want, got):
+    return _compare(want, got, keys=("attn", "xa", "kv_00", "idx_00", "sc"), xa_frac=XA_MIXED_MAX_FRAC,
+                    xa_ulp=XA_MIXED_MAX_ULP)
+
+
+@pytest.mark.parametrize("t", [64, 96])
+def test_c32_layer_op_mixed_step_falls_back_to_served(served_interp, monkeypatch, t):
+    """A mixed step with a BIG-row request (the indexer's large class): small_ok is 0 on every rank and the layer op
+    body (lax.cond -> the served composition, write-through write) gives the served composition's xa and caches."""
+    monkeypatch.setattr(C, "step_meta", _mixed_meta)
+    cfg, mesh, case, ops = _setup(t)
+    cu = np.asarray(ops["cu_q_lens"])
+    assert (np.diff(cu) * (N // C.DCP) > 128).any()  # a request in the large class
+    want = _served(cfg, mesh, case, ops)
+    got, ok = _op_body(cfg, mesh, case, ops, max_tokens=t + 32)
+    assert (ok == 0).all(), ok
+    assert np.abs(np.asarray(want["xa"], np.float32)).max() > 0
+    bad = _compare_xa_caches(want, got)
+    assert not bad, bad
+    # negative control: the MKB layer alone (small class only) is not the served result on this step
+    mkb = _mkb(cfg, mesh, case, ops)
+    assert np.any(_bits(mkb["cand"]) != _bits(want["cand"]))
+
+
+def test_c32_layer_op_decode_step_unchanged(served_interp):
+    """A pure decode step: small_ok is 1 on every rank and the layer op body equals the MKB layer call bit for bit
+    (xa and caches: the same c32_split_layer call)."""
+    t = 64
+    cfg, mesh, case, ops = _setup(t)
+    want = _mkb(cfg, mesh, case, ops)
+    got, ok = _op_body(cfg, mesh, case, ops, max_tokens=t + 32)
+    assert (ok == 1).all(), ok
+    for k in ("xa", "kv_00", "idx_00", "sc", "attn"):
+        assert np.array_equal(_bits(want[k]), _bits(got[k])), k
+
+
+@pytest.mark.parametrize("t,big", [(32, 24)])
+def test_c32_layer_op_mixed_small_request_takes_mkb(served_interp, monkeypatch, t, big):
+    """A mixed step whose prefill-tail request has big <= 32 rows (4 * big <= 128 folded rows: the small class):
+    small_ok is 1 and the MKB branch (c32_split_layer) gives the served composition's xa and caches, i.e. the MKB
+    layer handles non-decode requests of up to 32 rows, not only 8-row decodes."""
+    monkeypatch.setattr(C, "step_meta", functools.partial(_mixed_meta, big=big))
+    cfg, mesh, case, ops = _setup(t)
+    cu = np.asarray(ops["cu_q_lens"])
+    assert np.diff(cu).max() == big and big * (N // C.DCP) <= 128
+    want = _served(cfg, mesh, case, ops)
+    got, ok = _op_body(cfg, mesh, case, ops, max_tokens=t + 32)
+    assert (ok == 1).all(), ok
+    assert np.abs(np.asarray(want["xa"], np.float32)).max() > 0
+    bad = _compare_xa_caches(want, got)
+    assert not bad, bad

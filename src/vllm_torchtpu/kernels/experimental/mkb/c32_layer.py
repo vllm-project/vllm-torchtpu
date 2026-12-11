@@ -301,3 +301,205 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     caches = rest[:3] if alias else [kv, idx, sc]
     dbg = rest[3:] if alias else rest
     return (xa, *caches, *dbg)
+
+
+# ---- the indexer's large class: in-op fallback to the served composition ---------------------------------------
+# c32_split_layer scores the indexer's small class only (requests of <= 128 folded rows = 32 query rows at 4 index
+# heads). A mixed decode step of T 48..224 can carry a request with more rows (a short prompt's prefill tail next
+# to decodes); the served split path then takes msa_indexer.block_scores' large branch (its lax.cond on
+# any(is_large); is_large depends on cu_q_lens and distribution[2] only, so it is the same on every rank). The
+# served attention path itself is the same for such a step: every condition of ops/msa.py's split branch and of
+# parts_to_fused (eligible / takes_parts / is_prefill_step / _packed_step) is static in T and S.
+#
+# c32_split_or_fallback branches in the op on the prologue's small_ok: the MKB layer, or the served composition:
+#   rope (qk_norm_rope) -> write (c32_write_call: write_fp4_runs(parts) body, write-through, HBM-pinned caches)
+#   -> group gather of index q -> msa_dcp.split_candidates (loop=False: its own large-class cond) -> group
+#   all-to-all -> rotate_queries -> fused DCP attention (c32_fused_call: the fused body, OPT ...+ip, in a parent of
+#   its own: the CPU interpreter cannot run the standalone fused call on the 8-rank mesh, and it is the MKB layer's
+#   stage 12 as is) -> o_proj (fp8_split.split_e4m3_matmul, the op oproj_stage.oproj_split mirrors).
+# The served msa_write_dcp cannot be used here: its input_output_aliases result would land in an XLA copy of a
+# cache that is a plain (never returned) operand of this op, and the write would be lost.
+
+
+def c32_write_call(plan, k, v, ik, iq, kv, idx, sc, *, row0, interpret=False, alias_caches=None):
+    """The c32 fp4 KV / index / scale write alone (c32_split_layer's stage 3, msa_write.write_fp4_runs(parts)
+    body on the prologue's run tables) as a parent call with write-through, HBM-pinned caches. k, v, ik, iq bf16
+    [T, D]; iq passes through (a copy) as the call's data output. Returns (iq, kv, idx, sc): the caches are the
+    inputs unless aliased (the CPU interpreter). With write-through caches XLA sees no write: take every later
+    reader's cache operand from optimization_barrier((iq, kv, idx, sc)) with the returned iq used downstream (a
+    token output nobody reads lets JAX / XLA drop the whole call), and keep those operands HBM-pinned (a VMEM
+    prefetch of a cache parameter may be scheduled ahead of the write)."""
+    t, d = k.shape
+    alias = interpret if alias_caches is None else alias_caches
+    zt = jnp.zeros((t,), I32)
+    k0 = jnp.zeros((t, 1, d), BF16)
+    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs, parts=True)
+    smem_ops = list(plan.runs)
+    staged = [k, v, ik, iq]
+    any_ops = [*staged, *hbm_caches((kv, idx, sc), alias)]
+    n_sp = len(smem_ops)
+
+    def parent(*refs):
+        it = iter(refs)
+        take = lambda n: [next(it) for _ in range(n)]  # noqa: E731
+        runs_s = take(n_sp)
+        k_h, v_h, ik_h, iq_h, kv_in, idx_in, sc_in = take(7)
+        (iq_out,) = take(1)
+        kv_r, idx_r, sc_r = take(3) if alias else (kv_in, idx_in, sc_in)
+        k_v, v_v, ik_v, sem = take(4)
+        cps = [pltpu.make_async_copy(s, dd, sem.at[i]) for i, (s, dd) in enumerate(((k_h, k_v), (v_h, v_v),
+                                                                                      (ik_h, ik_v), (iq_h, iq_out)))]
+        for c in cps:
+            c.start()
+        for c in cps:
+            c.wait()
+        stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
+                  lead=tuple(runs_s))
+
+    scratch = [pltpu.VMEM((t, d), BF16)] * 3 + [pltpu.SemaphoreType.DMA((4,))]
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+    t_out = [jax.ShapeDtypeStruct((t, d), BF16)]
+    o_specs = [anyspec]
+    if alias:
+        t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
+        o_specs += [anyspec] * 3
+    cache_at = n_sp + len(staged)
+    call = pl.pallas_call(
+        parent,
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=n_sp, grid=(1,),
+                                               in_specs=[anyspec] * len(any_ops), out_specs=o_specs,
+                                               scratch_shapes=scratch),
+        out_shape=t_out,
+        input_output_aliases={cache_at + i: 1 + i for i in range(3)} if alias else {},
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=min(_bytes(staged) + (16 << 20), 60 << 20),
+                                             disable_bounds_checks=True),
+        interpret=True if interpret else False,
+        name=f"mkb_c32_write-t{t}",
+    )
+    res = call(*smem_ops, *any_ops)
+    return (res[0], *(res[1:] if alias else (kv, idx, sc)))
+
+
+def c32_fused_call(plan, meta, qr, cand, kv, sc, me, *, row0, geom, interpret=False):
+    """The c32 fused DCP attention alone (c32_split_layer's stage 12: msa_dcp_fused.fused_attend_and_merge(parts)
+    body, OPT ...+ip, the lanes' lists merged in the body) as a parent call: rotated q bf16 [Hl, T, D], the
+    exchanged parts cand f32 [lanes, T, 2 topk] -> attention out bf16 [T, Hl D]. Reads kv / sc (HBM-pinned)."""
+    g = geom
+    t, d, hl, lanes, topk = g.t, g.d, g.nq_heads, g.lanes, g.topk
+    sl, bt, cu = meta[:3]
+    axis = attn_stage.dcp_partner("x")
+    fp = msa_dcp_fused.fused_attend_and_merge(
+        plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
+        msa_fp4.with_row0(sc, row0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
+        interpret=interpret, parts=True)
+    assert fp.num_sp == 3 and len(fp.operands) == 12, (fp.num_sp, len(fp.operands))
+    fused_bufs = stage.shapes([], [], fp.scratch) if interpret else []
+    smem_ops = [me.reshape(1).astype(I32), *plan.fsp]
+    staged = [qr, cand, plan.local_page, plan.local_limit, plan.base, plan.hadamard]
+    any_ops = [*staged, plan.atable, *hbm_caches((kv, sc), interpret)]
+    n_sp, n_st = len(smem_ops), len(staged)
+
+    def parent(*refs):
+        it = iter(refs)
+        take = lambda n: [next(it) for _ in range(n)]  # noqa: E731
+        me_s, *fsp = take(n_sp)
+        st_h = take(n_st)
+        atab, kv_r, sc_r = take(3)
+        (out_h,) = take(1)
+        st_v = take(n_st)
+        attn_v, sem, osem, bar = take(4)
+        fbufs = take(len(fused_bufs)) if interpret else None
+        cps = [pltpu.make_async_copy(s, dd, sem.at[i]) for i, (s, dd) in enumerate(zip(st_h, st_v))]
+        for c in cps:
+            c.start()
+        for c in cps:
+            c.wait()
+        axis.me_ref = me_s
+        qr_v, cand_v, lp_v, ll_v, base_v, had_v = st_v
+        with barrier(msa_dcp_fused, bar.at[0]):
+            stage.run(fp.kern, [qr_v, cand_v, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
+                      fp.scratch, lead=tuple(fsp), bufs=fbufs)
+        c = pltpu.make_async_copy(attn_v, out_h, osem.at[0])
+        c.start()
+        c.wait()
+
+    scratch = ([pltpu.VMEM(tuple(x.shape), x.dtype) for x in staged]
+               + [pltpu.VMEM((t, hl * d), BF16), pltpu.SemaphoreType.DMA((n_st,)), pltpu.SemaphoreType.DMA((1,)),
+                  pltpu.SemaphoreType.REGULAR((1,))] + list(fused_bufs))
+    vmem = _bytes(staged) + t * hl * d * 2 + fp.vmem_limit + (8 << 20)
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+    call = pl.pallas_call(
+        parent,
+        grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=n_sp, grid=(1,),
+                                               in_specs=[anyspec] * len(any_ops), out_specs=[anyspec],
+                                               scratch_shapes=scratch),
+        out_shape=[jax.ShapeDtypeStruct((t, hl * d), BF16)],
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
+                                             disable_bounds_checks=True),
+        interpret=True if interpret else False,
+        name=f"mkb_c32_fused-t{t}",
+    )
+    return call(*smem_ops, *any_ops)[0]
+
+
+def c32_fallback_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, *, row0, geom,
+                       interpret=False, alias_caches=None, debug=False):
+    """The served c32 composition (mkb.c32_attn.served_attention_c32 + o_proj) with the write as c32_write_call:
+    the large-class fallback of c32_split_or_fallback. meta: (seq_lens, block_tables, cu_q_lens, distribution).
+    o_s: the o_proj weight scale ([H] or [1, H]). Returns (xa bf16 [T, H], kv, idx, sc[, attn bf16 [T, Hl D] if
+    debug])."""
+    from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
+
+    g = geom
+    t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
+    sl, bt, cu, dist = meta
+    q, k, v, iq, ik = qnr.qk_norm_rope(qkv, cos_sin, qk_tab, num_heads=hl, num_kv_heads=1, head_dim=d, eps=g.eps,
+                                       q_head_major=True, interpret=interpret)
+    alias = interpret if alias_caches is None else alias_caches
+    iq, kv, idx, sc = c32_write_call(plan, k, v, ik, iq, kv, idx, sc, row0=row0, interpret=interpret,
+                                     alias_caches=alias)
+    # every later reader of the caches after the write (write-through: XLA does not see it; see c32_write_call),
+    # reading them in HBM
+    iq, kv, idx, sc = lax.optimization_barrier((iq, kv, idx, sc))
+    kv, idx, sc = hbm_caches((kv, idx, sc), alias)
+    vrank = plan.vrank.reshape(-1)[0]
+    dr, lane = vrank % g.dcp, vrank // g.dcp
+    heads = tar.group_exchange(iq[:, None], me, g.n, g.dcp, True).reshape(lanes, t, 1, d)
+    index_q = jnp.transpose(heads[:, :, 0], (1, 0, 2))  # [T, lanes, D]
+    parts = msa_dcp.split_candidates(index_q, idx, sl, bt, cu, dist, topk=g.topk, init_blocks=0, local_blocks=1,
+                                     rank=dr, part=lane, parts=lanes, dcp=g.dcp, cache_heads=1,
+                                     scale_cache=msa_fp4.with_row0(sc, row0), interpret=interpret)  # [lanes, T, 2K]
+    cand = tar.group_exchange(parts.reshape(lanes, 1, t, -1), me, g.n, g.dcp, False)[:, 0]
+    qr = msa_fp4.rotate_queries(q)
+    att = c32_fused_call(plan, meta, qr, cand, kv, sc, me, row0=row0, geom=g, interpret=interpret)
+    xa = split_e4m3_matmul(att, o_w, o_s.reshape(-1))
+    return (xa, kv, idx, sc, att) if debug else (xa, kv, idx, sc)
+
+
+def c32_split_or_fallback(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, *, row0, geom,
+                          interpret=False, alias_caches=None, debug=False):
+    """lax.cond(plan.small_ok, c32_split_layer, c32_fallback_layer): the in-op large-class decision (small_ok is
+    the same on every rank: it derives from cu_q_lens / distribution only, so every rank takes the same branch and
+    the branches' collectives pair up). meta: (seq_lens, block_tables, cu_q_lens, distribution). Returns
+    (xa, kv, idx, sc) as c32_split_layer (debug, interpreter only: + the attention output bf16 [T, Hl D])."""
+    alias = interpret if alias_caches is None else alias_caches
+    assert alias or not debug
+    o_s2 = o_s.reshape(1, -1).astype(F32)
+
+    def mkb(ops):
+        q_, kv_, idx_, sc_ = ops
+        xa, *rest = c32_split_layer(plan, meta[:3], q_, cos_sin, qk_tab, kv_, idx_, sc_, o_w, o_s2, s_table, me,
+                                    row0=row0, geom=geom, interpret=interpret, alias_caches=alias, debug=debug)
+        if debug:
+            return (xa, *rest[:3], rest[3 + DEBUG_OUTPUTS.index("attn")])
+        return (xa, *rest) if alias else xa
+
+    def fallback(ops):
+        q_, kv_, idx_, sc_ = ops
+        xa, *rest = c32_fallback_layer(plan, meta, q_, cos_sin, qk_tab, kv_, idx_, sc_, o_w, o_s, me, row0=row0,
+                                       geom=geom, interpret=interpret, alias_caches=alias, debug=debug)
+        return (xa, *rest) if alias else xa
+
+    small_ok = jnp.asarray(plan.small_ok).reshape(-1)[0]
+    res = lax.cond(small_ok, mkb, fallback, (qkv, kv, idx, sc))
+    return tuple(res) if alias else (res, kv, idx, sc)

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND=c32split (models/minimax_m3/mkb_backbone.py, mode attn) on CPU: the padded
 c32 step prologue op body and the c32 split layer op body trace at the c32 per-rank shapes (8 ranks, DCP 2, 4
-lanes, fp4 caches) at the c32 MKB decode buckets T48..T224 under the c32 served env; arming refuses with a reason
-outside its contract; applies() takes MIN_TOKENS..MAX_TOKENS = 48..224.
+lanes, fp4 caches) at the c32 MKB decode buckets T16..T224 under the c32 served env; arming refuses with a reason
+outside its contract; applies() takes MIN_TOKENS..MAX_TOKENS = 0..224.
 
 Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
 
@@ -36,7 +36,7 @@ def _c32(monkeypatch):
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV", raising=False)
     monkeypatch.setattr(mb, "MAX_TOKENS", 224)
-    monkeypatch.setattr(mb, "MIN_TOKENS", 48)
+    monkeypatch.setattr(mb, "MIN_TOKENS", 0)
     cc = getattr(mb.envs.__getattr__, "cache_clear", None)
     if cc is not None:
         cc()
@@ -85,14 +85,15 @@ def _cfg(row0=6):
     return mb.C32Cfg(axis="x", n=N, dcp=2, hq=8, d=128, topk=16, decode_rows=8, eps=1e-6, row0=row0)
 
 
-@pytest.mark.parametrize("t", [48, 64, 96, 128, 160, 192, 224])
+@pytest.mark.parametrize("t", [16, 32, 48, 64, 96, 128, 160, 192, 224])
 def test_c32_prologue_and_layer_body_trace(t):
     ins, p = _prologue(t)
     _, p_max = _prologue(mb.MAX_TOKENS)
     # static from MAX_TOKENS: the padded outputs do not depend on this step's T
     assert {k: (v.shape, v.dtype) for k, v in p.items()} == {k: (v.shape, v.dtype) for k, v in p_max.items()}
     assert p["cos_sin"].shape == (mb.MAX_TOKENS * N, 64)
-    fixed = dict(p, qkv=_sds((t, 1536), BF16), sl=ins[0], bt=ins[1], cu=ins[2])
+    assert p["small_ok"].shape == (N,) and p["small_ok"].dtype == I32
+    fixed = dict(p, qkv=_sds((t, 1536), BF16), sl=ins[0], bt=ins[1], cu=ins[2], dist=ins[3])
     args = [fixed[nm] for nm in mb.C32_LAYER_ARGS[:-len(mb.C32_PER)]] + [_sds(*PER[nm]) for nm in mb.C32_PER]
     assert len(args) == len(mb.C32_LAYER_ARGS) <= 64
     xa = jax.eval_shape(_local(mb.c32_layer_body(_cfg()), len(args), P("x")), *args)
@@ -100,7 +101,7 @@ def test_c32_prologue_and_layer_body_trace(t):
 
 
 def test_c32_prologue_leaves_match_plan_out():
-    """C32_PLAN_OUT names the C32Plan data leaves in tree order (cos_sin first, small_ok dropped)."""
+    """C32_PLAN_OUT names the C32Plan data leaves in tree order (cos_sin first, small_ok last)."""
     import dataclasses
 
     from vllm_torchtpu.kernels.experimental.mkb import c32_prologue
@@ -108,7 +109,8 @@ def test_c32_prologue_leaves_match_plan_out():
     data = [f.name for f in dataclasses.fields(c32_prologue.C32Plan) if not f.metadata.get("static")]
     assert data[-1] == "small_ok"
     sizes = dict(runs=5, fsp=3)
-    assert sum(sizes.get(nm, 1) for nm in data[:-1]) == len(mb.C32_PLAN_OUT) - 1
+    assert sum(sizes.get(nm, 1) for nm in data) == len(mb.C32_PLAN_OUT) - 1
+    assert mb.C32_PLAN_OUT[-1] == "small_ok"
 
 
 def _attn(**kw):
@@ -140,9 +142,12 @@ def test_c32_step_refusals(monkeypatch):
 
     monkeypatch.setattr(mkb_layout, "has", lambda g: False)
     assert mb._c32_step_refusals(N) == []
-    monkeypatch.setattr(mb, "MIN_TOKENS", 32)
-    assert any("C32_MIN_TOKENS_FLOOR" in r for r in mb._c32_step_refusals(N))
-    monkeypatch.setattr(mb, "MIN_TOKENS", 48)
+    for lo in (16, 32, 48):  # no floor: the T <= 32 scale bug is fixed (HBM-pinned write-through caches)
+        monkeypatch.setattr(mb, "MIN_TOKENS", lo)
+        assert mb._c32_step_refusals(N) == []
+    monkeypatch.setattr(mb, "MIN_TOKENS", 300)
+    assert any("empty window" in r for r in mb._c32_step_refusals(N))
+    monkeypatch.setattr(mb, "MIN_TOKENS", 0)
     monkeypatch.setenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "96")
     assert any("index split" in r for r in mb._c32_step_refusals(N))
     monkeypatch.setenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "0")
@@ -167,15 +172,16 @@ def test_c32_arm_raises_with_reasons(monkeypatch):
     armed = types.SimpleNamespace(mesh=types.SimpleNamespace(axis_names=("x",)))
     with pytest.raises(RuntimeError, match="c32split: layers not armable: .*dcp_lane"):
         mb._arm_attn(types.SimpleNamespace(), layers, armed, N, 0.0)
-    monkeypatch.setattr(mb, "MIN_TOKENS", 16)
-    with pytest.raises(RuntimeError, match="C32_MIN_TOKENS_FLOOR"):
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV", "TPU_MINIMAX_M3_INDEX_FOLD_OPT=")
+    with pytest.raises(RuntimeError, match="TRACE_ENV"):
         mb._arm_attn(types.SimpleNamespace(), layers, armed, N, 0.0)
+    monkeypatch.delenv("TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV")
     monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c99")
     with pytest.raises(ValueError, match="ATTN_KIND"):
         mb._arm_attn(types.SimpleNamespace(), layers, armed, N, 0.0)
 
 
-def test_applies_window_48_224(monkeypatch):
+def test_applies_window_0_224(monkeypatch):
     from vllm import forward_context
 
     from vllm_torchtpu.models.minimax_m3.kernels import msa_indexer
@@ -188,4 +194,4 @@ def test_applies_window_48_224(monkeypatch):
     md = {"l0": types.SimpleNamespace(seq_lens=torch.zeros(32))}
     monkeypatch.setattr(forward_context, "get_forward_context", lambda: types.SimpleNamespace(attn_metadata=md))
     monkeypatch.setattr(msa_indexer, "is_prefill_step", lambda t, s, r: False)
-    assert [t for t in (16, 32, 40, 48, 64, 128, 224, 240, 256) if mb.applies(model, t)] == [48, 64, 128, 224]
+    assert [t for t in (16, 32, 40, 48, 64, 128, 224, 240, 256) if mb.applies(model, t)] == [16, 32, 40, 48, 64, 128, 224]
