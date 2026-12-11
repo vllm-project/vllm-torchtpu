@@ -80,14 +80,16 @@ _RMW_GROUP = 8
 _RING = 2 * _UNIT
 # A sort key: (page key << `_token_bits` | token) << 7 | (visible slots - 1),
 # an unsigned 32-bit word held as int32 with its sign bit flipped (`_SIGN`), so
-# signed order is unsigned order and no pair is `_NO_PAIR`, the unsigned
-# maximum. 7 bits hold visible slots 1..128, leaving 25 bits for (page key,
-# token) (`_PAIR_FIELDS`): 16,384 keys (1M-context DCP4 round-factor-2 buffers)
-# fit a 1,024-token window.
+# signed order is unsigned order and no pair, `_NO_PAIR` (the unsigned
+# maximum), sorts last. A window's valid pairs are its first ones in that
+# order, counted before the sort, so a pair whose every field is full may equal
+# `_NO_PAIR`. 7 bits hold visible slots 1..128, leaving 25 bits for (page key,
+# token) (`_PAIR_FIELDS` values): 16,384 keys (1M-context DCP4 round-factor-2
+# buffers) fit a 2,048-token window.
 _NO_PAIR = jnp.iinfo(jnp.int32).max
 _SIGN = jnp.iinfo(jnp.int32).min
 _LIMIT_BITS = 7
-_PAIR_FIELDS = (2**32 - 1) >> _LIMIT_BITS
+_PAIR_FIELDS = 1 << (32 - _LIMIT_BITS)
 # A pair word: its token | its visible slots << 16.
 _TOKEN_BITS = 16
 # A block word: its page key | its pairs << 24.
@@ -425,12 +427,12 @@ def _token_bits(window):
     return max(window - 1, 1).bit_length()
 
 
-def _work_kernel(x_ref, blocks_ref, words_ref, stats_ref, *, token_bits):
+def _work_kernel(num_ref, x_ref, blocks_ref, words_ref, stats_ref, *, token_bits):
     """One window's pair keys (``(key << token_bits | token) << _LIMIT_BITS |
     visible slots - 1``, sign-flipped, `_NO_PAIR` none), n = R * 128 of them,
-    sorted and turned into `_work`'s block and pair words, plus its blocks of
-    each width (lanes ``0 .. len(_WIDTHS) - 1`` of ``stats_ref``) and its valid
-    pairs (lane 127).
+    of which the first ``num_ref`` in sorted order are valid, sorted and turned
+    into `_work`'s block and pair words, plus its blocks of each width (lanes
+    ``0 .. len(_WIDTHS) - 1`` of ``stats_ref``) and its valid pairs (lane 127).
 
     Pair i is held at row i % R (tile i % R // 8, sublane i % 8), lane i // R:
     the bitonic sort's most frequent partner distances (the low bits of i) are
@@ -499,7 +501,7 @@ def _work_kernel(x_ref, blocks_ref, words_ref, stats_ref, *, token_bits):
         k *= 2
 
     idx = [v * _SUBLANES + sub + rows * lane for v in range(num)]
-    valid = [x != _NO_PAIR for x in tiles]
+    valid = [i < num_ref[pl.program_id(0)] for i in idx]
     key_shift = token_bits + _LIMIT_BITS
     key = [
         jnp.where(ok, jax.lax.shift_right_logical(x ^ _SIGN, key_shift), 0)
@@ -636,10 +638,14 @@ def _work(keys, local_key, local_limit, window, page_size, interpret=False):
         constant_values=_NO_PAIR,
     )
     r = size // _LANES
+    num_valid = jnp.sum(ok_pair.reshape(windows, length), axis=1, dtype=jnp.int32)
     blocks, words, stats = pl.pallas_call(
         functools.partial(_work_kernel, token_bits=token_bits),
         grid=(windows,),
-        in_specs=[pl.BlockSpec((None, r, _LANES), lambda w: (w, 0, 0))],
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec((None, r, _LANES), lambda w: (w, 0, 0)),
+        ],
         out_specs=[
             pl.BlockSpec((None, _LANES, r), lambda w: (w, 0, 0)),
             pl.BlockSpec((None, _LANES, r), lambda w: (w, 0, 0)),
@@ -652,7 +658,7 @@ def _work(keys, local_key, local_limit, window, page_size, interpret=False):
         ],
         interpret=interpret,
         name="minimax_m3_msa_pairs_work",
-    )(pair.reshape(windows, r, _LANES))
+    )(num_valid, pair.reshape(windows, r, _LANES))
     # Room past the last pair for the widest block and for a block's 128 words
     # in VMEM (`_kernel`'s limits), in whole 1,024-word SMEM blocks.
     pad = ((0, 0), (0, -(length + _LANES) % 1024 + _LANES))
@@ -780,12 +786,12 @@ def msa_sparse_attention_pairs(
     num_keys = page_table.shape[0]
     num_pages = scale_cache.shape[0]
     align = 128 if return_lse else 8
-    window = min(
-        _max_window(
-            num_heads, head_dim, page_size, num_keys, window, num_pages, return_lse
-        ),
-        -(-num_tokens // align) * align,
+    window = _max_window(
+        num_heads, head_dim, page_size, num_keys, window, num_pages, return_lse
     )
+    # As few windows as fit, of balanced sizes: the last one is not left short.
+    windows = -(-num_tokens // max(window, align))
+    window = min(window, -(-num_tokens // (windows * align)) * align)
     if not supports(
         num_heads, head_dim, page_size, num_keys, window, num_pages, return_lse
     ):

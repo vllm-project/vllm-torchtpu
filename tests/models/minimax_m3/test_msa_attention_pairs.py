@@ -92,13 +92,12 @@ def _case(seed, num_tokens, num_keys, used_keys, num_pages):
 
 
 def test_window_fits_16k_keys():
-    window = msa_attention_pairs._max_window(
-        16, D, S, 16384, num_pages=16384, return_lse=True
-    )
-    assert window == 1024
-    assert msa_attention_pairs.supports(
-        16, D, S, 16384, window=1024, num_pages=16384, return_lse=True
-    )
+    # 16,384 keys x 2,048 tokens fill the sort key's 25 (page key, token)
+    # bits.
+    for num_keys, window in ((16384, 2048), (16385, 1024)):
+        assert window == msa_attention_pairs._max_window(
+            16, D, S, num_keys, num_pages=128, return_lse=True
+        )
 
 
 @pytest.mark.parametrize(
@@ -108,12 +107,19 @@ def test_window_fits_16k_keys():
         # 20,000 keys at a 1,024-token window: keys past 16,383 set the sort
         # key's top bit.
         (1024, 20000, 24, 32, 1024),
+        # 16,384 keys at a 2,048-token window: the last token's pair with the
+        # last key, seen whole, is the all-ones sort key (`_NO_PAIR`).
+        (2048, 16384, 24, 32, 2048),
     ],
 )
 def test_matches_reference(num_tokens, num_keys, used_keys, num_pages, window):
     q, kv, keys, local, limit, table, sc = _case(
         0, num_tokens, num_keys, used_keys, num_pages
     )
+    last = num_tokens - 1
+    keys[last] = np.where(keys[last] == num_keys - 1, -1, keys[last])
+    keys[last, 1] = num_keys - 1
+    local[last] = -1
     out, lse = msa_attention_pairs.msa_sparse_attention_pairs(
         jnp.asarray(q, jnp.bfloat16),
         jnp.asarray(kv),
