@@ -91,26 +91,28 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm):
     return hook
 
 
-def _parent(l0_s, *refs, ep):
-    (xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, w13, s13, w2, s2e, mv, out, resout) = refs
+def _parent(l0_s, *refs, ep, qkvn):
+    (xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, w13, s13, w2, s2e, mv), refs = refs[:15], refs[15:]
+    nxt, (out, resout) = (refs[:3], refs[3:]) if qkvn else ((), refs)
     parts = ep.ka_parts
     hbm_kind = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in parts.in_specs]
     l0 = l0_s[0]
     hook = routed_hook(ep, w13.at[l0], s13.at[l0], w2.at[l0], s2e.at[l0], mv.at[l0])
     kern = functools.partial(parts.kern, routed=hook)
-    ops = [xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, None, None]
+    ops = [xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, None, None, *nxt]
     ops = [o if (o is None or hbm_kind[i]) else stage.ToVmem(o) for i, o in enumerate(ops)]
     stage.run(kern, ops, [stage.ToVmem(out), stage.ToVmem(resout)], parts.scratch, lead=(None, None))
 
 
 def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, layer, *,
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
-           chunk=1536, slots=3, interpret=False):
+           chunk=1536, slots=3, qkv_next=None, interpret=False):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
     w2 [L, G, F, H] fp4, s2 [L, G, F/128, 1, H] f32; moves [L, 2 * num_moves] i32 (or [2 * num_moves]: one layer);
-    layer i32 (traced ok). Returns (all-reduced bf16(shared + routed) [T, H], new residual [T, H])."""
+    layer i32 (traced ok). Returns (all-reduced bf16(shared + routed) [T, H], new residual [T, H]); with
+    qkv_next = (nw2 [H], wq [H, Nq] e4m3, sq [Nq]) Kernel A's qkvn: (next layer's qkv [T, Nq], next residual)."""
     t, h = xa.shape
     e = gate_w.shape[0]
     if moves.ndim == 1:
@@ -118,17 +120,23 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
     ep = ep_stage(n=n, t=t, h=h, f=w2.shape[2], e=e, is2=sh_w1.shape[1], num_experts=num_experts, local=local,
                   groups=groups, num_moves=moves.shape[1] // 2, rank_axis=rank_axis, topk=topk,
                   routed_scale=routed_scale, eps=eps, act=act, chunk=chunk, slots=slots,
-                  gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, interpret=interpret)
+                  gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1],
+                  interpret=interpret)
     mask = jnp.ones((t, 1), F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
            sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, w13, s13, w2, s2,
            moves.astype(I32))
+    nq = h
+    if qkv_next is not None:
+        nw2, wq, sq = qkv_next
+        nq = wq.shape[1]
+        ops += (nw2.reshape(1, h).astype(F32), wq, sq.reshape(1, nq).astype(F32))
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     vmem = ep.ka_parts.vmem_used + ep.sparts["vmem_bytes"] + (16 << 20)
     return pl.pallas_call(
-        functools.partial(_parent, ep=ep), **extra,
-        out_shape=(jax.ShapeDtypeStruct((t, h), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
+        functools.partial(_parent, ep=ep, qkvn=qkv_next is not None), **extra,
+        out_shape=(jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1, grid=(1,), in_specs=[anyspec] * len(ops), out_specs=(anyspec, anyspec)),
         compiler_params=pltpu.CompilerParams(collective_id=ep.ka_parts.collective_id,

@@ -152,6 +152,74 @@ def mkb_layer(ops: dict, cfg, *, iq_round=True, debug=False, row0_shift=0):
     return out
 
 
+def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False):
+    """Per rank: the served_ep_layer operands -> its outputs through one mkb.layer call with moe=EpMoe (WS5).
+    negctl: the EP expert slots rolled by one in the stack (another expert's weights) -> outputs must differ."""
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    from vllm_torchtpu.kernels.experimental.mkb.tools import cases
+    l, lid = 0, cfg.first_layer
+    row0 = 2 * (lid % 4)
+    sn = cases._scale_name(cfg, l)
+    w = lambda nm: ops[f"{nm}_{l:02d}"]  # noqa: E731
+    qkv, res = ops["qkv"], ops["residual"]
+    t, nq = qkv.shape
+    h = cfg.h
+    kv, idx, sc = w("kv"), w("idx"), ops[sn]
+    interpret = cfg.interpret
+    dr = cases._dcp_rank()
+    sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
+    meta = prologue.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                             positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=ops["cos_sin"])
+    plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=cases.DCP,
+                                                                  topk=cases.TOPK, decode_rows=cases.ROWS))
+    if not plan.write_fp4:
+        raise NotImplementedError(f"mkb_ep_layer: T % 16 == 0 only (fp4 run-table write), got T={t}")
+    pps = bt.shape[0] // sl.shape[0]
+    k0 = jnp.zeros((t, 1, cases.D), BF16)
+    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], plan.pages, plan.slots,
+                                  max_runs=plan.max_runs, parts=True)
+    fp = msa_dcp_fused.fused_attend_and_merge(
+        dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+        msa_fp4.with_row0(sc, row0), ops["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
+        sm_scale=cases.D ** -0.5, topk=cases.TOPK, from_scores=cases.FROM, parts=True, interpret=interpret)
+    mv = w("ep_rx_moves")
+    moe = ep_layer.ep_stage(n=cfg.n, t=t, h=h, f=cases.EP_F, e=cfg.e, is2=w("sh_w1").shape[1], num_experts=cfg.e,
+                            local=cases.EP_LOCAL, groups=cases.EP_G, num_moves=mv.shape[0] // 2, rank_axis="x",
+                            nq=nq, gate_dtype=w("gate_w").dtype, sw_dtype=w("sh_w1").dtype, interpret=interpret)
+    isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype)[0]
+    geom = ly.LayerGeom(t=t, h=h, nq_heads=cases.HQ, d=cases.D, rotary=ops["cos_sin"].shape[1], nq=nq,
+                        q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=plan.max_runs,
+                        iq_round=iq_round)
+    me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
+    call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
+                          interpret=interpret, me=me, moe=moe)
+    partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
+    smem = dict(num_runs=plan.num_runs, run_page=plan.run_page, run_lo=plan.run_lo, run_hi=plan.run_hi,
+                run_tok0=plan.run_tok0, work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
+                nwork=plan.nwork, col=plan.col, sp=plan.sp, l0=jnp.zeros((1,), I32))
+    shared = dict(qkv=qkv, res=res, cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table,
+                  words=plan.words, pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1),
+                  s_table=_s_table(interpret))
+    per = dict(qk_tab=w("qkt").astype(F32), kv=kv, idx=idx, sc=sc, o_w=w("wo"), o_s=w("so").reshape(1, h).astype(F32),
+               norm_w=w("norm_w").reshape(1, h).astype(F32), s1=w("sh_s1").reshape(1, -1).astype(F32),
+               s2=w("sh_s2").reshape(1, h).astype(F32), w1=w("sh_w1"), w2=w("sh_w2"),
+               nw2=w("nw2").reshape(1, h).astype(F32), wq=w("wq"), sq=w("sq").reshape(1, -1).astype(F32))
+    w13 = jnp.roll(w("ep_w13"), 1, axis=0) if negctl else w("ep_w13")
+    stacked = dict(ep_gate=w("gate_w")[None], ep_bias=w("bias").reshape(1, 1, -1).astype(F32),
+                   ep_w13=w13[None], ep_s13=w("ep_s13")[None], ep_w2=w("ep_w2")[None],
+                   ep_s2=w("ep_s2")[None], ep_rx_moves=mv[None])
+    per_n, stk_n = ly.operand_groups(moe)
+    names = ("num_runs", "run_page", "run_lo", "run_hi", "run_tok0", "work", "tile_info", "seq_pages", "nwork",
+             "col", "sp", "l0")
+    q2, r2 = call(*[smem[n] for n in names], *[shared[n] for n in ly.SHARED], *[per[n] for n in per_n],
+                  *[stacked[n] for n in stk_n])
+    q2, r2, kv, idx, sc = lax.optimization_barrier((q2, r2, kv, idx, sc))
+    return {"qkv": q2, "residual": r2, f"kv_{l:02d}": kv, f"idx_{l:02d}": idx, sn: sc}
+
+
+mkb_ep_layer_negctl = functools.partial(mkb_ep_layer, negctl=True)
+
+
 # iq rows without the bf16 rounding (XLA excess-precision form of the served pad(rotate(index_q).astype(f32))).
 mkb_layer_xp = functools.partial(mkb_layer, iq_round=False)
 # Negative control: the wrong scale row (another layer's) -> scale cache, KV dequant and outputs must differ.

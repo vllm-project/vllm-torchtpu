@@ -350,6 +350,73 @@ def served_layer(t, cfg, layers=None):
                 compare=cmp, family="layer", meta=dict(layers=nl, pages=pages))
 
 
+# ---- EP layers (WS5): attention + o_proj + the EP MoE block (mkb.ep_layer.ep_moe, Kernel A body + EP routed) ----
+EP_F, EP_LOCAL, EP_G = 3072, 16, 18   # served c16: expert intermediate, 128 logical / 8 ranks, + 2 rx2 slots
+EP_NAMES = ("norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "ep_w13", "ep_s13", "ep_w2", "ep_s2",
+            "ep_rx_moves")
+
+
+def ep_moves(n):
+    """A replica-moves table: redundant slot j of rank r holds an expert of rank (r + 3 + j) % n."""
+    from vllm_torchtpu.kernels import moe_replica_assign as rxa
+    red = EP_G - EP_LOCAL
+    rep_l = [((r + 3 + j) % n) * EP_LOCAL + (r + j) % EP_LOCAL for j in range(red) for r in range(n)]
+    rep_p = [r * EP_G + EP_LOCAL + j for j in range(red) for r in range(n)]
+    order = [(j, r) for j in range(red) for r in range(n)]
+    lg = [0] * (n * red); ph = [0] * (n * red)
+    for i, (j, r) in enumerate(order):
+        lg[r * red + j], ph[r * red + j] = rep_l[i], rep_p[i]
+    return np.asarray(rxa.moves_table(lg, ph, n, red), np.int32)
+
+
+def ep_operands(cfg, l):
+    h, e, f, g = cfg.h, cfg.e, EP_F, EP_G
+    ops = [o for o in ka_operands(cfg, l, gate_dtype=F32) if not o.name.startswith(("tw_", "ts_"))]
+    ops += [Operand(f"ep_w13_{l:02d}", (g, h, 2 * f), FP4, True, normal(2.0), weight=True),
+            Operand(f"ep_s13_{l:02d}", (g, h // 128, 1, 2 * f), F32, True, uniform(0.002, 0.008), weight=True),
+            Operand(f"ep_w2_{l:02d}", (g, f, h), FP4, True, normal(2.0), weight=True),
+            Operand(f"ep_s2_{l:02d}", (g, f // 128, 1, h), F32, True, uniform(0.002, 0.008), weight=True),
+            Operand(f"ep_rx_moves_{l:02d}", (2 * cfg.n * (g - EP_LOCAL),), I32, False, ep_moves(cfg.n))]
+    return ops
+
+
+def ep_served(xa, res, w, nxt, cfg):
+    """The EP MoE block (mkb.ep_layer.ep_moe) with qkvn = (nw2, wq, sq) or None."""
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    a, r = ep_layer.ep_moe(xa, res, w["norm_w"], w["gate_w"], w["bias"], w["sh_w1"], w["sh_s1"], w["sh_w2"],
+                           w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None], w["ep_s2"][None],
+                           w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x", num_experts=cfg.e,
+                           local=EP_LOCAL, groups=EP_G, qkv_next=nxt, interpret=cfg.interpret)
+    return a, r
+
+
+def served_ep_layer(t, cfg, layers=1):
+    """One EP layer as MKB composes it from standalone stages: served attention chain -> o_proj split-e4m3 ->
+    ep_moe with qkvn. The reference for mkb_ep_layer (layer_adapter; layers_call(moe=EpMoe)): bitwise."""
+    assert layers == 1, "served_ep_layer: L = 1"
+    base = served_layer(t, cfg, layers=1)
+    ops = [o for o in base.operands if not o.name.startswith(tuple(f"{nm}_" for nm in KA_NAMES))]
+    ops += ep_operands(cfg, 0)
+
+    def fn(o):
+        o = dict(o)
+        meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
+        sn = _scale_name(cfg, 0)
+        att, o["kv_00"], o["idx_00"], o[sn] = served_attention(
+            o["qkv"], o["cos_sin"], o["qkt_00"], o["kv_00"], o["idx_00"], o[sn], 2 * (cfg.first_layer % 4), meta,
+            o["hadamard"], cfg)
+        xa = o_proj(att, o["wo_00"], o["so_00"])
+        w = {nm: o[f"{nm}_00"] for nm in EP_NAMES}
+        qkv, res = ep_served(xa, o["residual"], w, (o["nw2_00"], o["wq_00"], o["sq_00"]), cfg)
+        out = {"qkv": qkv, "residual": res}
+        out.update({k: o[k] for k in o if k.startswith(("kv_", "idx_", "scale_"))})
+        return out
+
+    donated = [x.name for x in ops if x.donate]
+    return Case("served_ep_layer_L1", t, cfg, ops, fn, tuple(donated), {k: k for k in donated},
+                compare=tuple(donated), family="ep_layer", meta=dict(base.meta))
+
+
 def _ka_common(t, cfg):
     return [Operand("xa", (cfg.layers, t, cfg.h), BF16, True, normal(0.3)),
             Operand("residual", (t, cfg.h), BF16, True, normal(1.0))]
@@ -455,8 +522,9 @@ def attn_stage(t, cfg, standalone=None):
 
 
 CASES = {"served_layer": served_layer, "served_layer1": functools.partial(served_layer, layers=1),
-         "ka_seq": ka_seq, "ka_loop": ka_loop, "attn_served": attn_served, "attn_stage": attn_stage}
-FAMILY_SERVED = {"layer": served_layer, "ka": ka_loop, "attn": attn_served}
+         "ka_seq": ka_seq, "ka_loop": ka_loop, "attn_served": attn_served, "attn_stage": attn_stage,
+         "served_ep_layer1": served_ep_layer}
+FAMILY_SERVED = {"layer": served_layer, "ka": ka_loop, "attn": attn_served, "ep_layer": served_ep_layer}
 STAGE_FAMILIES = {"attn": attn_stage}
 
 
