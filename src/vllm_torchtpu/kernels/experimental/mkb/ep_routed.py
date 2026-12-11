@@ -152,7 +152,8 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
 
         def body(b, acc):  # 16-row aligned slabs, rows in ascending order inside each slab
             r0 = pl.multiple_of(b * 16, 16)
-            blk = o_v[pl.ds(r0, 16), :].astype(F32) * (mask_v[pl.ds(r0, 16), :] != 0).astype(F32)
+            blk = o_v[pl.ds(r0, 16), :].astype(F32)
+            blk = jnp.where(mask_v[pl.ds(r0, 16), :] != 0, blk, 0.0)  # rows past the prefix may hold NaN
             for r in range(16):
                 cm = jnp.sum(jnp.where(lane_m == r0 + r, comb, 0.0), axis=1, keepdims=True)  # [T, 1], exact
                 acc = acc + cm * blk[r:r + 1, :]
