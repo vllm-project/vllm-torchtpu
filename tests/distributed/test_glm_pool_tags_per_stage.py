@@ -111,8 +111,9 @@ GLM_PP8_TAG_LAYERS = {
     "dsa.idx.s7": (70, 74, 78),
 }
 
-# The mode-2 boot fingerprints (test_glm_pp_dcp_sal.py), with the wheels the
-# run's legs report: interleaved rope, and both rope kinds half-split.
+# The boot fingerprints of the PP8 x TP1 prefill with a DCP decode
+# (test_glm_pp_dcp_sal.py), with the wheels the run's legs report: interleaved
+# rope, and both rope kinds half-split.
 RUN_WHEELS = {
     "torch_tpu": "0.1.1+release.2026.9.22.20261003154636",
     "libtpu": "0.0.47",
@@ -166,10 +167,10 @@ _has_indexer = _indexer_rule()
 
 
 def _caches(layers, *, sal=True, spell=str, indexer=_has_indexer, rope_dtype=None):
-    """The mode-2 recipe's caches: SparseCore word-row MLA latents (nope one
-    512-byte row per token, rope eight 64-byte tokens per row) and the
-    indexer page. ``spell`` writes the layer index into the layer name;
-    ``rope_dtype`` maps a layer to its rope cache dtype."""
+    """The caches of the PP8 x TP1 prefill with a DCP decode: SparseCore
+    word-row MLA latents (nope one 512-byte row per token, rope eight 64-byte
+    tokens per row) and the indexer page. ``spell`` writes the layer index
+    into the layer name; ``rope_dtype`` maps a layer to its rope cache dtype."""
     named = {}
     for layer in layers:
         prefix = f"model.layers.{spell(layer)}.self_attn"

@@ -26,7 +26,8 @@ admits the layout only when launched at interleave == block size, a packed-row
 (HEAD_ALONG_SUBLANE) peer is refused by the layout fingerprint and by the
 transfer parameters, and the fingerprint payload matches a literal the
 producer tree's test is to assert as well. The MLA caches use the SparseCore
-word-row layouts of the mode-2 recipe. No TPU runtime or transport is involved.
+word-row layouts of the PP8 x TP1 prefill with a DCP decode. No TPU runtime or
+transport is involved.
 """
 
 import math
@@ -85,8 +86,8 @@ ROPE_ROWS = PAGE // 8
 STAGE_LAYERS = {0: range(0, 9), 7: range(69, 79)}
 TOKEN_COUNTS = [1, 255, 256, 257, 2047, 2048, 2049, 9192, 3 * 2048 + 300]
 
-# The layout fingerprint both legs of mode 2 compute for the caches below,
-# with the test stand-in versions. The producer tree must emit
+# The layout fingerprint both legs (PP8 x TP1 prefill, DCP decode) compute for
+# the caches below, with the test stand-in versions. The producer tree must emit
 # the same payload for the same caches; its test is to assert this literal
 # too, so drift in either tree's GLM fingerprint code shows up. Computed once
 # with plain Python: sha256 over
@@ -555,7 +556,7 @@ def _fingerprint(layers, *, sal):
     )
 
 
-def test_mode2_fingerprint_matches_the_cross_tree_golden():
+def test_pp8_dcp_fingerprint_matches_the_cross_tree_golden():
     # Every stage, a short stage holding no indexer layer, and the decode's
     # full layer set hash alike, to the literal the producer tree shares.
     for layers in (STAGE_LAYERS[0], STAGE_LAYERS[7], range(3, 6), range(79)):
