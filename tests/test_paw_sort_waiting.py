@@ -456,3 +456,8 @@ def test_the_host_time_benchmark_runs_every_configuration():
     # The sort and the promotion ran on the step.
     assert entries["sort_steps"] == 1
     assert entries["promotions"] == 1
+    # Only divergent's connector offers the host-tier estimate, and the sort,
+    # the promotion and the pending-work estimate ask it on every step.
+    assert results["divergent"]["estimates_per_step"] > 0
+    for name in ("main", "quadratic", "entries"):
+        assert results[name]["estimates_per_step"] == 0, name

@@ -591,6 +591,7 @@ def main() -> None:
                 f"pending p50 {r['pending']['p50_ms']:6.2f} | "
                 f"lookup of {r['examined']} p50 {r['lookup']['p50_ms']:7.2f} "
                 f"p90 {r['lookup']['p90_ms']:7.2f} ms, "
+                f"{r['estimates_per_step']:.1f} estimates, "
                 f"{r['resolved_per_step']:.1f} resolved, "
                 f"{r['store_lookups_per_step']:.0f} store lookups | "
                 f"memo hits {r['memo_hits']} computes {r['memo_computes']} | "
