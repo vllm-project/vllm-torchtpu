@@ -172,12 +172,11 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False):
                              positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=ops["cos_sin"])
     plan = prologue.prologue(meta, T=t, cfg=prologue.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=cases.DCP,
                                                                   topk=cases.TOPK, decode_rows=cases.ROWS))
-    if not plan.write_fp4:
-        raise NotImplementedError(f"mkb_ep_layer: T % 16 == 0 only (fp4 run-table write), got T={t}")
+    wpl = write_plan(plan, kv.shape[0], sl.shape[0])
     pps = bt.shape[0] // sl.shape[0]
-    k0 = jnp.zeros((t, 1, cases.D), BF16)
-    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], plan.pages, plan.slots,
-                                  max_runs=plan.max_runs, parts=True)
+    k0 = jnp.zeros((ly.write_rows(t), 1, cases.D), BF16)
+    wp = msa_write.write_fp4_runs(kv, idx, sc, row0, k0, k0, k0[:, 0], wpl["pages"], wpl["slots"],
+                                  max_runs=wpl["max_runs"], parts=True)
     fp = msa_dcp_fused.fused_attend_and_merge(
         dr, jnp.zeros((cases.HQ, t, cases.D), BF16), kv, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
         msa_fp4.with_row0(sc, row0), ops["hadamard"], axis=attn_stage.dcp_partner("x"), dcp=cases.DCP,
@@ -188,14 +187,15 @@ def mkb_ep_layer(ops: dict, cfg, *, iq_round=True, negctl=False):
                             nq=nq, gate_dtype=w("gate_w").dtype, sw_dtype=w("sh_w1").dtype, interpret=interpret)
     isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, plan.table.shape, plan.table.dtype)[0]
     geom = ly.LayerGeom(t=t, h=h, nq_heads=cases.HQ, d=cases.D, rotary=ops["cos_sin"].shape[1], nq=nq,
-                        q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=plan.max_runs,
-                        iq_round=iq_round)
+                        q_pad=plan.q_pad, max_tiles=plan.max_tiles, pages_per_seq=pps, max_runs=wpl["max_runs"],
+                        iq_round=iq_round, e=cfg.e, is2=w("sh_w1").shape[1],
+                        oproj_at=getattr(cfg, "oproj_at", "entry"))
     me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
     call = ly.layers_call(geom, 1, write_parts=[wp], fused_parts=[fp], ka_parts=None, idx_scratch=isc,
                           interpret=interpret, me=me, moe=moe)
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(cases.D, ops["cos_sin"].shape[1]))
-    smem = dict(num_runs=plan.num_runs, run_page=plan.run_page, run_lo=plan.run_lo, run_hi=plan.run_hi,
-                run_tok0=plan.run_tok0, work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
+    smem = dict(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"), wpl["tables"]),
+                work=plan.work, tile_info=plan.tile_info, seq_pages=plan.seq_pages,
                 nwork=plan.nwork, col=plan.col, sp=plan.sp, l0=jnp.zeros((1,), I32))
     shared = dict(qkv=qkv, res=res, cos_sin=ops["cos_sin"], partner=partner, factors=factors, table=plan.table,
                   words=plan.words, pos=plan.attn_pos, mask=plan.ka_valid.astype(F32).reshape(t, 1),
