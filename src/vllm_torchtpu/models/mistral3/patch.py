@@ -41,7 +41,10 @@ add, RMSNorm and linear after it as one call
 (`small_all_reduce.all_reduce_norm_linear`), whose weight copies start under
 the all-reduce: `o_proj`'s with the post-attention norm and the fused MLP, and
 the MLP's with the next layer's input norm and `qkv_proj`. Every layer but
-the last therefore returns its MLP output before the all-reduce.
+the last therefore returns its MLP output before the all-reduce. A
+weight-streaming `o_proj` runs in the MLP's call too, each rank's column
+chunk of it sent to that rank as soon as it is done, so the all-reduce's
+first round runs under the `o_proj` weight stream.
 
 `_attention_output` is adapted from upstream vLLM
 `vllm/model_executor/models/mistral.py` (`MistralAttention.forward` at
@@ -293,6 +296,30 @@ def _uses_norm_linear(layer: MistralDecoderLayer, num_tokens: int) -> bool:
     )
 
 
+def _folds_o_proj(layer: MistralDecoderLayer) -> bool:
+    """Whether `_norm_linear_forward` runs `o_proj` inside the MLP's call: a
+    weight-streaming FP8 site (as `quantized_matmul` would stream it at
+    these rows) with per-channel scales that the call takes."""
+    o_proj = layer.self_attn.o_proj
+    if not (
+        _fp8_bf16_linear(o_proj)
+        and getattr(o_proj.quant_method, "stream_max_rows", 0) >= fp8_stream.MAX_ROWS
+        and o_proj.weight.dtype == torch.float8_e4m3fn
+        and o_proj.weight_scale.dim() == 1
+    ):
+        return False
+    mlp = layer.mlp
+    norm = layer.post_attention_layernorm
+    return small_all_reduce.norm_linear_supported(
+        tuple(int(r) for r in get_tp_group().ranks),
+        norm.variance_epsilon,
+        norm.weight.shape[0],
+        mlp.gate_up_proj.weight.shape[1],
+        mlp.down_proj.weight.shape[1],
+        o_proj.weight.shape[0],
+    )
+
+
 def _norm_linear_forward(
     layer: MistralDecoderLayer,
     positions: torch.Tensor,
@@ -318,12 +345,17 @@ def _norm_linear_forward(
             attn.qkv_proj.weight_scale,
         )
     attn_out = _attention_output(attn, positions, qkv)
-    assert attn.o_proj.quant_method is not None
-    partial = attn.o_proj.quant_method.apply(attn.o_proj, attn_out, None)
+    o_proj = attn.o_proj
+    front: tuple[torch.Tensor, torch.Tensor] | tuple[()] = ()
+    if _folds_o_proj(layer):
+        front = (o_proj.weight, o_proj.weight_scale)
+    else:
+        assert o_proj.quant_method is not None
+        attn_out = o_proj.quant_method.apply(o_proj, attn_out, None)
     norm = layer.post_attention_layernorm
     gate_up, down = mlp.gate_up_proj, mlp.down_proj
     out, residual = small_all_reduce.all_reduce_norm_linear(
-        partial,
+        attn_out,
         residual,
         norm.weight,
         norm.variance_epsilon,
@@ -331,6 +363,7 @@ def _norm_linear_forward(
         gate_up.weight_scale,
         down.weight,
         down.weight_scale,
+        *front,
     )
     if cast("Any", layer)._tpu_sp_last:
         out = tensor_model_parallel_all_reduce(out)

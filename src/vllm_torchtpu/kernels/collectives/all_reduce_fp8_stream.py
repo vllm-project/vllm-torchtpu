@@ -35,12 +35,22 @@ all-reduce, and the rest stream through a 4-deep ring as in `fp8_stream`:
 The all-reduce's arithmetic is small_all_reduce's (an f32 sum in rank order
 rounded to bf16 once), so the residual matches the unfused ops bit for bit;
 the linear's matches `fp8_stream`.
+
+Given a front weight, the call also runs the row-parallel FP8 linear whose
+output is all-reduced (an attention block's o_proj): its weight streams in
+rank-sized column chunks, the chunk owned by the next rank first and this
+rank's own last, and each finished chunk goes straight to its owner's
+receive slot. The all-reduce's first round so runs under the front weight's
+stream, and the prefix copies start once that stream has landed. Each chunk
+is `fp8_stream_matmul`'s arithmetic for its columns (the same K tiles, in
+the same order), so the sum is the unfused ops' bit for bit.
 """
 
 import functools
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -50,28 +60,48 @@ from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
 
 BF16, F32, FP8 = jnp.bfloat16, jnp.float32, fp8_stream.FP8
 _NBUF = fp8_stream._NBUF
+# Row pieces each rank-sized column chunk of a front linear's weight streams in.
+_FRONT_PIECES = 2
+_MESH = pl.DeviceIdType.MESH
 # VMEM one call may plan: the weight prefix is sized to fill it.
 _MAX_VMEM_BYTES = 48 * 1024 * 1024
 
 
-def _plan(m: int, h: int, n1: int, n2: int | None, max_prefix: int | None = None):
+def _plan(
+    m: int,
+    h: int,
+    n1: int,
+    n2: int | None,
+    max_prefix: int | None = None,
+    kx: int | None = None,
+    n: int = 8,
+):
     """(rows1, tiles1, rows2, tiles2, prefix, vmem_bytes) of one call.
 
     A plain matmul (n2 None) holds its whole weight; a gated MLP holds as
-    many gate|up tiles as fit `_MAX_VMEM_BYTES` beside the down ring, and
-    leaves `_NBUF` gate|up tiles to stream after the prefix.
+    many gate|up tiles as fit `_MAX_VMEM_BYTES` beside the down ring (and,
+    given kx, the front linear's ring and buffers over n ranks), and leaves
+    `_NBUF` gate|up tiles to stream after the prefix.
     """
     pm = -(-m // 32) * 32
     rows1 = fp8_stream._tile_rows(h, n1)
     tiles1 = h // rows1
-    n = n1 if n2 is None else n2
+    nout = n1 if n2 is None else n2
     fixed = (
         sar.vmem_limit_bytes(8, pm, h) // 2  # all-reduce scratch, 8 ranks at most
         + pm * h * (2 + 2 + 2 + 1 + 8)  # sum, residual, normed, FP8 rows, f32 temps
-        + pm * (n1 * 4 + n * 6)  # accumulator, output
-        + 8 * (h + n1 + n) * 4
+        + pm * (n1 * 4 + nout * 6)  # accumulator, output
+        + 8 * (h + n1 + nout) * 4
         + (4 << 20)
     )
+    if kx is not None:
+        w = h // n
+        fixed += (
+            _NBUF * (kx // _FRONT_PIECES) * w  # front weight ring
+            + pm * kx * 3  # input rows, FP8 rows
+            + n * pm * w * (2 + 4)  # send slots, chunk accumulator
+            + n * w * 4  # front scale chunks
+        )
     tile1 = rows1 * n1
     if n2 is None:
         return rows1, tiles1, 0, 0, tiles1, fixed + tiles1 * tile1
@@ -86,12 +116,26 @@ def _plan(m: int, h: int, n1: int, n2: int | None, max_prefix: int | None = None
     return rows1, tiles1, rows2, inter // rows2, prefix, fixed + slots * tile1
 
 
-def supports(n: int, m: int, h: int, n1: int, n2: int | None = None) -> bool:
+def _front_supported(n: int, h: int, kx: int) -> bool:
+    """A front linear [kx, h] whose rank-sized column chunks split into
+    `_FRONT_PIECES` row pieces of whole `fp8_stream` K tiles."""
+    piece = kx // _FRONT_PIECES
+    return (
+        kx % _FRONT_PIECES == 0
+        and piece % fp8_stream._tile_rows(kx, h) == 0
+        and (h // n) % fp8_stream._LANES == 0
+    )
+
+
+def supports(
+    n: int, m: int, h: int, n1: int, n2: int | None = None, kx: int | None = None
+) -> bool:
     """Whether one call takes m rows of hidden size h over n ranks, into an
     FP8 [h, n1] matmul or, given n2, a gated MLP with a [h, n1] gate|up and a
-    [n1 / 2, n2] down weight: the all-reduce's geometry at m padded to whole
-    bf16 row tiles, at most fp8_stream.MAX_ROWS rows, lane-aligned weights
-    and a VMEM plan under _MAX_VMEM_BYTES."""
+    [n1 / 2, n2] down weight, after (given kx) a front [kx, h] FP8 linear:
+    the all-reduce's geometry at m padded to whole bf16 row tiles, at most
+    fp8_stream.MAX_ROWS rows, lane-aligned weights and a VMEM plan under
+    _MAX_VMEM_BYTES."""
     mp = -(-m // sar.tile_rows()) * sar.tile_rows()
     lanes = fp8_stream._LANES
     if not (
@@ -103,19 +147,28 @@ def supports(n: int, m: int, h: int, n1: int, n2: int | None = None) -> bool:
         return False
     if n2 is not None and ((n1 // 2) % lanes or n2 % lanes):
         return False
-    return _plan(mp, h, n1, n2)[-1] <= _MAX_VMEM_BYTES
+    if kx is not None and not (kx % lanes == 0 and _front_supported(n, h, kx)):
+        return False
+    return _plan(mp, h, n1, n2, kx=kx, n=n)[-1] <= _MAX_VMEM_BYTES
 
 
-def _operands_supported(n, x, norm_w, w1, s1, w2, s2) -> bool:
-    m, h = x.shape
+def _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx) -> bool:
+    m = x.shape[0]
+    h = norm_w.shape[0]
     n1 = w1.shape[1]
     n2 = None if w2 is None else w2.shape[1]
     weights = [(h, w1, s1)] + ([] if w2 is None else [(n1 // 2, w2, s2)])
+    kx = None
+    if wx is not None:
+        kx = x.shape[1]
+        weights.append((kx, wx, sx))
     return (
         x.dtype == BF16
         and norm_w.shape == (h,)
+        and (wx is None or wx.shape[1] == h)
+        and (wx is not None or x.shape[1] == h)
         and all(fp8_stream._weight_supported(k, w, s) for k, w, s in weights)
-        and supports(n, m, h, n1, n2)
+        and supports(n, m, h, n1, n2, kx)
     )
 
 
@@ -124,19 +177,106 @@ def _row(ref):
     return ref[...].reshape(1, ref.shape[0])
 
 
-def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
+class _Local:
+    """The own chunk of a front linear, stored straight into its receive slot."""
+
+    def wait(self):
+        pass
+
+
+def _front(me, refs, recv, ar, *, n, w, kx, rows_x):
+    """The all-reduce's first round for a row-parallel front linear: every
+    column chunk of x @ wx is computed in the order its owner rank comes
+    after this one (the own chunk last) and sent to the owner as soon as it
+    is done, while the next chunks' weight streams. Returns what
+    `sar.finish` takes."""
+    x_hbm, sx_hbm, wx_hbm, x_v, xq_v, xs_v, sx_v, xbuf, xsem, acc_x, send_v, fsem = refs
+    _, _, rs_send, rs_recv, _, _, _ = ar
+    piece = kx // _FRONT_PIECES
+    owners = [lax.rem(me + 1 + i, n) for i in range(n)]  # the own chunk last
+
+    def chunk_cols(i):
+        return pl.ds(pl.multiple_of(owners[i] * w, w), w)
+
+    def weight_copy(q):
+        i, p = divmod(q, _FRONT_PIECES)
+        return pltpu.make_async_copy(
+            wx_hbm.at[pl.ds(p * piece, piece), chunk_cols(i)],
+            xbuf.at[q % _NBUF],
+            xsem.at[q % _NBUF],
+        )
+
+    pieces = n * _FRONT_PIECES
+    small = [pltpu.make_async_copy(x_hbm, x_v, fsem.at[0])] + [
+        pltpu.make_async_copy(sx_hbm.at[chunk_cols(i)], sx_v.at[i], fsem.at[1 + i])
+        for i in range(n)
+    ]
+    for c in small:
+        c.start()
+    for q in range(min(_NBUF, pieces)):
+        weight_copy(q).start()
+    barrier = pltpu.get_barrier_semaphore()
+    for d in range(n):
+        pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+    small[0].wait()
+    xq_v[...], xs_v[...] = fp8_stream._quantize_rows(x_v[...])
+
+    scatter = []
+    for i in range(n):
+        for p in range(_FRONT_PIECES):
+            q = i * _FRONT_PIECES + p
+            weight_copy(q).wait()
+            for j in range(piece // rows_x):
+                k = p * piece + j * rows_x
+                y = jax.lax.dot_general(
+                    xq_v[:, pl.ds(k, rows_x)],
+                    xbuf[q % _NBUF, pl.ds(j * rows_x, rows_x), :],
+                    fp8_stream._NN,
+                    preferred_element_type=F32,
+                )
+                if k == 0:
+                    acc_x[...] = y
+                else:
+                    acc_x[...] += y
+            if q + _NBUF < pieces:
+                weight_copy(q + _NBUF).start()
+        small[1 + i].wait()
+        part = (acc_x[...] * xs_v[...] * sx_v[pl.ds(i, 1), :]).astype(BF16)
+        if i == n - 1:
+            recv[me] = part
+            continue
+        send_v[i] = part
+        if i == 0:
+            pl.semaphore_wait(barrier, n)
+        copy = pltpu.make_async_remote_copy(
+            send_v.at[i],
+            recv.at[me],
+            rs_send.at[i + 1],
+            rs_recv.at[me],
+            device_id=(owners[i],),
+            device_id_type=_MESH,
+        )
+        copy.start()
+        scatter.append(copy)
+    return _Local(), scatter
+
+
+def _kernel(
+    rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix, kx, rows_x
+):
     gated = tiles2 > 0
-    n_in, n_ar = (7 if gated else 5), 7
+    n_in = (7 if gated else 5) + (2 if kx else 0)
     x_hbm, res_hbm, nw_hbm, s1_hbm, w1_hbm = refs[:5]
     s2_hbm, w2_hbm = refs[5:7] if gated else (None, None)
     out_hbm, res_out_hbm = refs[n_in : n_in + 2]
     scratch = refs[n_in + 2 :]
-    ar, scratch = scratch[:n_ar], scratch[n_ar:]
+    ar, scratch = scratch[:7], scratch[7:]
     total_v, res_v, nw_v, s1_v, o_v, io_sem, xq_v, xs_v, w1buf, sem1, acc1 = scratch[
         :11
     ]
+    scratch = scratch[11:]
     if gated:
-        s2_v, hq_v, hs_v, w2buf, sem2, acc2 = scratch[11:]
+        (s2_v, hq_v, hs_v, w2buf, sem2, acc2), scratch = scratch[:6], scratch[6:]
     me = rank_ref[0]
     slots1 = w1buf.shape[0]
     tiles = tiles1 + tiles2
@@ -168,9 +308,27 @@ def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
     for c in small:
         c.start()
     started = prefix
-    for g in range(started):
-        weight_copy(g).start()
-    sends = sar.finish(me, total_v, ar, sar.start(me, x_hbm, ar, n=n, w=w), n=n, w=w)
+    if kx:
+        # The front weight streams first; the prefix copies start once it has
+        # landed, under the all-reduce's second round.
+        sx_hbm, wx_hbm = refs[n_in - 2 : n_in]
+        started_ar = _front(
+            me,
+            (x_hbm, sx_hbm, wx_hbm, *scratch),
+            ar[0],
+            ar,
+            n=n,
+            w=w,
+            kx=kx,
+            rows_x=rows_x,
+        )
+        for g in range(started):
+            weight_copy(g).start()
+    else:
+        for g in range(started):
+            weight_copy(g).start()
+        started_ar = sar.start(me, x_hbm, ar, n=n, w=w)
+    sends = sar.finish(me, total_v, ar, started_ar, n=n, w=w)
     small[0].wait()
     small[1].wait()
     r = (total_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
@@ -229,8 +387,8 @@ def _kernel(rank_ref, *refs, n, w, eps, rows1, tiles1, rows2, tiles2, prefix):
 
 
 @functools.cache
-def _build(n, m, h, n1, n2, eps, norm_dtype, max_prefix=None):
-    rows1, tiles1, rows2, tiles2, prefix, vmem = _plan(m, h, n1, n2, max_prefix)
+def _build(n, m, h, n1, n2, eps, norm_dtype, kx=None, max_prefix=None):
+    rows1, tiles1, rows2, tiles2, prefix, vmem = _plan(m, h, n1, n2, max_prefix, kx, n)
     w = h // n
     gated = n2 is not None
     nout = n2 if gated else n1
@@ -259,11 +417,28 @@ def _build(n, m, h, n1, n2, eps, norm_dtype, max_prefix=None):
             pltpu.SemaphoreType.DMA((_NBUF,)),
             pltpu.VMEM((m, n2), F32),
         ]
+    rows_x = None
+    if kx is not None:
+        rows_x = fp8_stream._tile_rows(kx, h)
+        scratch += [
+            pltpu.VMEM((m, kx), BF16),  # front input rows
+            pltpu.VMEM((m, kx), FP8),
+            pltpu.VMEM((m, 1), F32),
+            pltpu.VMEM((n, w), F32),  # front scale, one chunk per step
+            pltpu.VMEM((_NBUF, kx // _FRONT_PIECES, w), FP8),  # front weight ring
+            pltpu.SemaphoreType.DMA((_NBUF,)),
+            pltpu.VMEM((m, w), F32),  # chunk accumulator
+            pltpu.VMEM((n - 1, m, w), BF16),  # chunks in flight to their owners
+            pltpu.SemaphoreType.DMA((n + 1,)),
+        ]
     any_space = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The residual crosses attention: kept in HBM, XLA adds no copy around it.
-    in_specs = [any_space] + [hbm] * (6 if gated else 4)
+    in_specs = [any_space, hbm, hbm, hbm, hbm]
+    in_specs += [hbm, hbm] if gated else []
+    in_specs += [hbm, hbm] if kx is not None else []
     kind = f"gated_mlp_i{n1 // 2}_n{n2}_p{prefix}" if gated else f"matmul_n{n1}"
+    front = "" if kx is None else f"matmul_k{kx}_"
     return pl.pallas_call(
         functools.partial(
             _kernel,
@@ -275,6 +450,8 @@ def _build(n, m, h, n1, n2, eps, norm_dtype, max_prefix=None):
             rows2=rows2,
             tiles2=tiles2,
             prefix=prefix,
+            kx=kx,
+            rows_x=rows_x,
         ),
         out_shape=(
             jax.ShapeDtypeStruct((m, nout), BF16),
@@ -289,25 +466,42 @@ def _build(n, m, h, n1, n2, eps, norm_dtype, max_prefix=None):
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem, collective_id=sar.COLLECTIVE_ID
         ),
-        name=f"all_reduce_fp8_stream_{kind}-m_{m}-h_{h}-n_{n}",
+        name=f"{front}all_reduce_fp8_stream_{kind}-m_{m}-h_{h}-n_{n}",
     )
 
 
 def all_reduce_norm_linear(
-    x, residual, norm_w, rank, w1, s1, w2=None, s2=None, *, n, eps, max_prefix=None
+    x,
+    residual,
+    norm_w,
+    rank,
+    w1,
+    s1,
+    w2=None,
+    s2=None,
+    wx=None,
+    sx=None,
+    *,
+    n,
+    eps,
+    max_prefix=None,
 ):
     """Per-rank body (inside shard_map over the n ranks of the all-reduce):
-    with t = x summed over the ranks, returns (linear(rms_norm(residual + t)),
-    residual + t), with the RMSNorm weight norm_w [h] and linear the
-    per-channel FP8 matmul by w1 [h, n1] or, given w2, down(SiluAndMul(gate_up))
-    with w1 the merged gate|up weight and w2 [n1 / 2, n2] the down weight.
-    Operands must pass `supports`."""
-    if not _operands_supported(n, x, norm_w, w1, s1, w2, s2):
+    with t the sum over the ranks of x or, given the front weight wx [kx, h],
+    of the per-channel FP8 matmul x @ wx (x [m, kx], scale sx), returns
+    (linear(rms_norm(residual + t)), residual + t), with the RMSNorm weight
+    norm_w [h] and linear the per-channel FP8 matmul by w1 [h, n1] or, given
+    w2, down(SiluAndMul(gate_up)) with w1 the merged gate|up weight and w2
+    [n1 / 2, n2] the down weight. Operands must pass `supports`."""
+    if not _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx):
         raise ValueError(
             f"all_reduce_fp8_stream does not take x {x.shape} {x.dtype}, "
-            f"w1 {w1.shape} {w1.dtype}, w2 {None if w2 is None else w2.shape}"
+            f"norm_w {norm_w.shape}, w1 {w1.shape} {w1.dtype}, "
+            f"w2 {None if w2 is None else w2.shape}, "
+            f"wx {None if wx is None else wx.shape}"
         )
-    m, h = x.shape
+    m = x.shape[0]
+    h = norm_w.shape[0]
     tr = sar.tile_rows()
     mp = -(-m // tr) * tr
     if mp != m:
@@ -324,7 +518,11 @@ def all_reduce_norm_linear(
     if w2 is not None:
         n2 = w2.shape[1]
         weights += [pin(s2.astype(F32)), pin(w2)]
-    call = _build(n, mp, h, w1.shape[1], n2, float(eps), norm_w.dtype, max_prefix)
+    kx = None
+    if wx is not None:
+        kx = x.shape[1]
+        weights += [pin(sx.astype(F32)), pin(wx)]
+    call = _build(n, mp, h, w1.shape[1], n2, float(eps), norm_w.dtype, kx, max_prefix)
     out, res = call(
         rank.reshape((1,)).astype(jnp.int32),
         x,
