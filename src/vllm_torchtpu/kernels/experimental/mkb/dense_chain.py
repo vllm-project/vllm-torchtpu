@@ -317,3 +317,17 @@ def mkb_dense_reuse(t, cfg):
 def mkb_dense_late(t, cfg):
     """dense_w_at "late": the MLP / qkv weight DMAs start after the fused attention (timing arm)."""
     return _mkb_case(t, cfg, "mkb_dense_late", dense_w_at="late")
+
+
+# In-kernel activation forms (dense_stage.ACTS) against the served case's activation (TPU: which one is bitwise).
+def mkb_dense_act_bf16(t, cfg):
+    return _mkb_case(t, cfg, "mkb_dense_act_bf16", dense_act="bf16")
+
+
+def mkb_dense_act_native(t, cfg):
+    return _mkb_case(t, cfg, "mkb_dense_act_native", dense_act="native")
+
+
+def mkb_dense_xp_act(t, cfg):
+    """The activation's last product kept in f32 into the down split (XLA excess-precision form)."""
+    return _mkb_case(t, cfg, "mkb_dense_xp_act", dense_xp_act=True)
