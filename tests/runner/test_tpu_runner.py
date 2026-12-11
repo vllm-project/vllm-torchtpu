@@ -4573,6 +4573,98 @@ def test_stage_timing_disabled_skips_thread_and_events():
     assert timing.take_samples() == ([], [])
 
 
+@pytest.mark.parametrize(
+    "torch_tpu_dp_size, expert_parallel, dp_size, lockstep",
+    [
+        (None, False, 1, False),
+        (None, True, 1, False),
+        ("4", False, 4, False),
+        ("4", True, 4, True),
+    ],
+)
+def test_settle_dp_reads_the_dp_size_once(
+    monkeypatch, torch_tpu_dp_size, expert_parallel, dp_size, lockstep
+):
+    """_settle_dp reads the DP size (TORCH_TPU_DP_SIZE, else the config's) and
+    whether EP couples the DP engines; the per-step DP checks then answer from
+    those two values and never ask utils again."""
+    monkeypatch.delenv("VLLM_DP_SIZE", raising=False)
+    if torch_tpu_dp_size is None:
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("TORCH_TPU_DP_SIZE", torch_tpu_dp_size)
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.parallel_config = ParallelConfig(enable_expert_parallel=expert_parallel)
+    assert runner.parallel_config.data_parallel_size == 1
+    runner._settle_dp()
+    assert (runner._dp_size, runner._dp_lockstep) == (dp_size, lockstep)
+
+    def refuse(_parallel_config):
+        raise AssertionError("utils asked for the DP size after _settle_dp")
+
+    monkeypatch.setattr(tpu_runner.utils, "get_dp_size", refuse)
+    monkeypatch.setattr(tpu_runner.utils, "dp_engines_in_lockstep", refuse)
+    runner._dp_tokens_cpu_cache = {}
+    assert runner._dp_lockstep_enabled() is lockstep
+    across = runner._dp_num_tokens_across_dp(8)
+    if lockstep:
+        assert across is not None and across.tolist() == [8] * dp_size
+    else:
+        # One engine, or DP engines that EP does not couple: no DP counts.
+        assert across is None
+
+
+def test_init_settles_the_dp_size_right_after_vllms_init(monkeypatch):
+    """TPUModelRunner.__init__ calls _settle_dp right after vLLM's
+    GPUModelRunner.__init__, which sets parallel_config, and before the libtpu
+    check. The real __init__ runs, with stand-ins for vLLM's __init__ (it sets
+    the config attributes), for _settle_dp and for the libtpu check; either of
+    the last two ends the run, so the order of the calls is what is checked.
+    The batch-1 rule in between runs for real and stays off (max_num_seqs 4)."""
+
+    class _Stop(Exception):
+        pass
+
+    parallel_config = ParallelConfig()
+    calls = []
+
+    def vllm_init(self, vllm_config, device):
+        calls.append("GPUModelRunner.__init__")
+        self.vllm_config = vllm_config
+        self.parallel_config = vllm_config.parallel_config
+
+    def settle_dp(self):
+        calls.append(("_settle_dp", getattr(self, "parallel_config", None)))
+        raise _Stop
+
+    def validate_libtpu_version():
+        calls.append("_validate_libtpu_version")
+        raise _Stop
+
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    monkeypatch.setattr(GPUModelRunner, "__init__", vllm_init)
+    monkeypatch.setattr(TPUModelRunner, "_settle_dp", settle_dp)
+    monkeypatch.setattr(tpu_runner, "_validate_libtpu_version", validate_libtpu_version)
+    monkeypatch.setattr(tpu_runner, "_torch_tpu_wrapper", contextlib.nullcontext)
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config,
+        scheduler_config=SimpleNamespace(async_scheduling=False, max_num_seqs=4),
+        kv_transfer_config=None,
+        speculative_config=None,
+        compilation_config=SimpleNamespace(),
+    )
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    with pytest.raises(_Stop):
+        TPUModelRunner.__init__(
+            runner,
+            vllm_config,
+            torch.device("cpu"),
+            profiler_rank=0,
+            profiler_world_size=1,
+        )
+    assert calls == ["GPUModelRunner.__init__", ("_settle_dp", parallel_config)]
+
+
 def test_dp_num_tokens_across_dp_caches_cpu_tensors():
     runner = TPUModelRunner.__new__(TPUModelRunner)
     runner._dp_tokens_cpu_cache = {}

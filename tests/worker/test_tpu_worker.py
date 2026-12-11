@@ -13,8 +13,10 @@
 # limitations under the License.
 """Tests for TPUWorker"""
 
+import gc
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -607,6 +609,17 @@ def test_load_model_patches_loads_then_releases_free_host_heap(monkeypatch):
     assert events == [("model_load", {"model_config": config}), "load", "release"]
 
 
+def _warm_up_config(tpu_runner=None):
+    """What compile_or_warm_up_model reads of the engine config: the tpu_runner
+    section and the batch-1 rule's fields (max_num_seqs 8, so the rule is off)."""
+    additional = {} if tpu_runner is None else {"tpu_runner": tpu_runner}
+    return SimpleNamespace(
+        additional_config=additional,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=None,
+    )
+
+
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])
 @pytest.mark.parametrize("speculative", [False, True])
 def test_warmup_restores_runtime_threads_without_overriding_user_choice(
@@ -629,6 +642,7 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         model_runner=SimpleNamespace(capture_model=capture_model),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=object() if speculative else None,
+        vllm_config=_warm_up_config(),
     )
     previous_threads = torch.get_num_threads()
     try:
@@ -650,6 +664,39 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         assert result.encoder == 0.0
     finally:
         torch.set_num_threads(previous_threads)
+
+
+def test_warmup_applies_the_tpu_runner_settings_after_the_heap_freeze():
+    """The gen-0 GC threshold and the GIL switch interval of the tpu_runner
+    section are set once warm-up is done, after vLLM's freeze_gc_heap()."""
+    seen = {}
+
+    def freeze():
+        seen["at_freeze"] = (gc.get_threshold()[0], sys.getswitchinterval())
+
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=lambda: None),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        speculative_config=None,
+        vllm_config=_warm_up_config(
+            {"gc_gen0_threshold": 34567, "switch_interval_us": 300}
+        ),
+    )
+    threshold, interval = gc.get_threshold(), sys.getswitchinterval()
+    threads = torch.get_num_threads()
+    try:
+        with (
+            patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap", freeze),
+            patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        ):
+            TPUWorker.compile_or_warm_up_model(worker)
+        assert seen["at_freeze"] == (threshold[0], interval)
+        assert gc.get_threshold() == (34567, threshold[1], threshold[2])
+        assert abs(sys.getswitchinterval() - 300e-6) < 1e-9
+    finally:
+        gc.set_threshold(*threshold)
+        sys.setswitchinterval(interval)
+        torch.set_num_threads(threads)
 
 
 def test_real_patch_entrypoints_in_spawned_processes():
