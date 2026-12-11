@@ -265,7 +265,7 @@ class ModelAdapter(ModelHooks, abc.ABC):
         block ids to it, as the builders do: the runner reads the list after
         the forward for the read-offset update.
 
-        TODO(DRZDONG): remove this hook once each piece of the Qwen3.8
+        TODO: remove this hook once each piece of the Qwen3.8
         adapter's metadata logic (#3567) is ported into
         `layers/core/attention_metadata.py` / `_build_attention_metadata` as a
         default-off `SharedFeatures` field (one PR per piece, each with an
