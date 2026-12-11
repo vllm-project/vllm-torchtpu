@@ -35,6 +35,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    model_features,
     patch_registry,
     rope_in_graph_flag,
 )
@@ -1220,10 +1221,14 @@ class TpuPlatform(Platform):
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+            additional_config_flags.ATTN_BATCHED_RPA_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
+        # Before the activation patches: some install only for the features
+        # the served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
@@ -1451,6 +1456,7 @@ class TpuPlatform(Platform):
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
+        _validate_attn_batched_rpa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -2166,15 +2172,8 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
 
 
-# Text model types whose MoE block reads `tpu_moe_remote_scatter`.
-_MOE_REMOTE_SCATTER_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
-
-
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
-    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it.
-
-    Routing MoE layers (TPU_USE_ROUTING_MOE) read it for any model.
-    """
+    """Warns when `tpu_moe_remote_scatter` is set without `TPU_USE_ROUTING_MOE`."""
     if not additional_config_flags.additional_config_bool(
         vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
     ):
@@ -2182,10 +2181,30 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
-    if model_type not in _MOE_REMOTE_SCATTER_MODEL_TYPES:
+    logger.warning_once(
+        "tpu_moe_remote_scatter has no effect on model_type=%s "
+        "without TPU_USE_ROUTING_MOE=1.",
+        model_type,
+    )
+
+
+# Text model types whose Qwen4Exp attention layer reads `tpu_attn_batched_rpa`.
+_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+
+
+def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_attn_batched_rpa` is set on a model that ignores it."""
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.ATTN_BATCHED_RPA_KEY
+    ):
+        return
+    if vllm_config.model_config is None:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
         logger.warning_once(
-            "tpu_moe_remote_scatter has no effect on model_type=%s "
-            "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
+            "tpu_attn_batched_rpa has no effect on model_type=%s "
+            "(only Qwen4Exp is supported).",
             model_type,
         )
 

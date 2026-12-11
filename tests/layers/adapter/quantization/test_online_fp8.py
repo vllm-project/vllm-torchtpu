@@ -33,6 +33,7 @@ from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4Config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
     OnlineFp8Policy,
     attach_online_fp8,
+    quantize_online_fp8,
     validate_online_fp8,
 )
 
@@ -233,6 +234,24 @@ def test_bf16_required():
     layer = linear(make_config(), dtype=torch.float32)
     with pytest.raises(ValueError, match="requires BF16"):
         layer.quant_method.process_weights_after_loading(layer)
+
+
+@pytest.mark.parametrize("scheme", ["per_channel", "per_tensor"])
+def test_zero_and_subnormal_scale_rows_stay_finite(scheme):
+    # Row 1's absmax / 448 is a float32 subnormal; per-tensor, the whole
+    # weight's is, since row 2 is tiny as well.
+    weight = torch.zeros(3, 32, dtype=torch.bfloat16)
+    weight[1, 0] = 1e-38
+    weight[2, :2] = 3e-38
+    policy = OnlineFp8Policy(["proj"], [], scheme)
+
+    quantized, scale, _ = quantize_online_fp8(weight, policy)
+
+    assert torch.isfinite(quantized.float()).all()
+    assert torch.isfinite(scale).all()
+    assert torch.equal(quantized[:, 2:].float(), torch.zeros(3, 30))
+    if scheme == "per_channel":
+        assert scale[0].item() == 0.0  # all-zero rows keep an exact zero scale
 
 
 def test_online_ignores_checkpoint_requant_environment(monkeypatch):

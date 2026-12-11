@@ -14,11 +14,13 @@
 """Generic runner hook points (`ModelHooks`): no-op defaults leave the
 runner's path unchanged; each registered hook runs at its call site."""
 
+from collections import defaultdict
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu.runner import model_adapters, tpu_runner
 from vllm_torchtpu.runner.model_adapters import (
@@ -79,6 +81,9 @@ def test_defaults_are_no_ops():
     assert hooks.sample_verify_chunk(runner, MagicMock()) is None
     assert hooks.verify_logits(runner, None, torch.zeros(1), torch.zeros(1)) is None
     assert hooks.precompile(runner) is None
+    exc = RuntimeError()
+    assert hooks.warmup_failure_is_fatal(runner, exc) is False
+    assert hooks.warmup_failure_is_fatal(runner, exc, will_retry=True) is False
 
 
 def test_model_hooks_falls_back_for_partial_runners():
@@ -162,6 +167,54 @@ def test_bare_hooks_leave_the_runner_inputs_alone(monkeypatch):
     runner = _select(_Recorder, monkeypatch)
     assert runner.model_adapter is None
     assert isinstance(runner.model_hooks, _Recorder)
+
+
+class _FatalWarmup(ModelHooks):
+    """Fatal for one exception type only; records what it was asked."""
+
+    def __init__(self, runner=None):
+        self.seen = []
+
+    def warmup_failure_is_fatal(self, runner, exc, *, will_retry=False):
+        self.seen.append((type(exc), will_retry))
+        return isinstance(exc, ValueError)
+
+
+@pytest.mark.parametrize(("error", "fatal"), [(ValueError, True), (KeyError, False)])
+def test_registered_warmup_failure_hook_runs_at_its_call_site(
+    monkeypatch, error, fatal
+):
+    """An override registered through `register_model_adapter` and selected
+    by `load_model` decides whether `_warmup_one_spec_request` re-raises."""
+    hooks = _select(_FatalWarmup, monkeypatch).model_hooks
+    assert isinstance(hooks, _FatalWarmup)
+    cleaned = []
+
+    def execute_model(so):
+        raise error("warmup step failed")
+
+    spec = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    runner = NS(
+        max_model_len=40960,
+        speculative_config=NS(num_speculative_tokens=3),
+        kv_cache_config=NS(num_blocks=4096, kv_cache_groups=[NS(kv_cache_spec=spec)]),
+        vllm_config=NS(parallel_config=NS(decode_context_parallel_size=1)),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
+        model_hooks=hooks,
+        requests=defaultdict(lambda: NS(output_token_ids=[])),
+    )
+    if fatal:
+        with pytest.raises(error):
+            TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+    else:
+        assert not TPUModelRunner._warmup_one_spec_request(runner, 256, idx=0)
+    assert hooks.seen == [(error, False)]
+    assert len(cleaned) == 1  # torn down either way
 
 
 def _forward_runner(hooks):
@@ -337,6 +390,13 @@ class _VerifyLogitsRecorder(ModelHooks):
         self.owned = owned
 
     def verify_logits(self, runner, scheduler_output, hidden_states, indices, **kw):
+        # The base hook takes every keyword `execute_model` passes.
+        assert (
+            super().verify_logits(
+                runner, scheduler_output, hidden_states, indices, **kw
+            )
+            is None
+        )
         self.calls.append((scheduler_output, hidden_states.shape[0], indices, kw))
         return self.owned if len(self.calls) == 2 else None
 
@@ -413,7 +473,12 @@ def _verify_step(
 def test_execute_model_asks_verify_logits_for_each_verify_chunk():
     owned = object()
     hooks = _VerifyLogitsRecorder(owned)
-    runner, scheduler_output, _mds = _verify_step(hooks)
+    runner, scheduler_output, mds = _verify_step(hooks)
+    # Each chunk's spec-decode metadata and input-batch rows.
+    assert [kw for _, _, _, kw in hooks.calls] == [
+        dict(md=mds[0], cur_start_idx=0, cur_end_idx=1),
+        dict(md=mds[1], cur_start_idx=1, cur_end_idx=2),
+    ]
     assert [(so, n) for so, n, _, _ in hooks.calls] == [
         (scheduler_output, 4),
         (scheduler_output, 4),

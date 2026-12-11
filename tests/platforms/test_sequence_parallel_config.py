@@ -326,13 +326,13 @@ def validate_moe_remote_scatter(configure_sp_moe):
 @pytest.mark.parametrize(
     ("enabled", "model_type", "warns"),
     [
-        (True, "qwen4_exp_text", False),
-        (True, "qwen4_moe_text", False),
+        (True, "qwen4_exp_text", True),
+        (True, "qwen4_moe_text", True),
         (True, "qwen3_5_text", True),
         (False, "qwen3_5_text", False),
     ],
 )
-def test_moe_remote_scatter_warns_once_on_models_that_ignore_it(
+def test_moe_remote_scatter_warns_once_without_routing_moe(
     monkeypatch: pytest.MonkeyPatch,
     validate_moe_remote_scatter,
     enabled: bool,
@@ -381,5 +381,55 @@ def test_moe_remote_scatter_validation_skips_model_less_config(
     validate_moe_remote_scatter(
         SimpleNamespace(
             additional_config={"tpu_moe_remote_scatter": True}, model_config=None
+        )
+    )
+
+
+@pytest.fixture(scope="module")
+def validate_attn_batched_rpa(configure_sp_moe):
+    """Yields `_validate_attn_batched_rpa` with platform stubs active."""
+    del configure_sp_moe
+    from vllm_torchtpu.platforms.tpu_platform import _validate_attn_batched_rpa
+
+    return _validate_attn_batched_rpa
+
+
+@pytest.mark.parametrize(
+    ("enabled", "model_type", "warns"),
+    [
+        (True, "qwen4_exp_text", False),
+        (True, "qwen4_moe_text", False),
+        (True, "qwen3_5_text", True),
+        (False, "qwen3_5_text", False),
+    ],
+)
+def test_attn_batched_rpa_warns_once_on_models_that_ignore_it(
+    monkeypatch: pytest.MonkeyPatch,
+    validate_attn_batched_rpa,
+    enabled: bool,
+    model_type: str,
+    warns: bool,
+) -> None:
+    from vllm_torchtpu.platforms import tpu_platform
+
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    validate_attn_batched_rpa(
+        SimpleNamespace(
+            additional_config={"tpu_attn_batched_rpa": True} if enabled else {},
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            ),
+        )
+    )
+    assert warn.called is warns
+
+
+def test_attn_batched_rpa_validation_skips_model_less_config(
+    validate_attn_batched_rpa,
+) -> None:
+    validate_attn_batched_rpa(
+        SimpleNamespace(
+            additional_config={"tpu_attn_batched_rpa": True}, model_config=None
         )
     )
