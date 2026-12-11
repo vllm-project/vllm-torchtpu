@@ -1417,6 +1417,15 @@ def _c32_site_refusal(attn: Any, n: int) -> str | None:
     hl = int(attn.num_heads) * int(attn.head_dim)
     if w.dim() != 2 or int(w.shape[0]) != hl or w.dtype != torch.float8_e4m3fn:
         return f"o_proj weight {tuple(w.shape)} {w.dtype} (not 2-D e4m3 [{hl}, H])"
+    # the layer mirrors the served o_proj form of every bucket (oproj_stage.served_oproj_form); some are not mirrored
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+    for t in range(16, MAX_TOKENS + 1, 16):
+        if t < MIN_TOKENS:
+            continue
+        try:
+            oproj_stage.served_oproj_form(t, hl, int(w.shape[1]), getattr(attn.o_proj, "prefix", "o_proj") or "o_proj")
+        except NotImplementedError as e:
+            return str(e)
     if (n // int(attn.dcp_size)) * int(attn.decode_rows) > c32_prologue.SMALL_ROWS:
         return f"decode rows {attn.decode_rows} x {n // int(attn.dcp_size)} lanes > {c32_prologue.SMALL_ROWS}"
     return None

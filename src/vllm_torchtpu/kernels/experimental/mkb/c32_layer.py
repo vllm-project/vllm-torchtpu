@@ -22,7 +22,11 @@ are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
  10 rotate q             rotate_rows per query head (under the all-to-all)
  11 a2a.finish
  12 fused                msa_dcp_fused.fused_attend_and_merge(parts) body, cand [4, T, 32] merged in the body
- 13 o_proj               oproj_stage.oproj_split (weights prefetched from after the indexer)
+ 13 o_proj               oproj_stage.oproj_split (weights prefetched from after the indexer), with the served row
+                         scale of the bucket's served form (oproj_stage.served_oproj_form, the env at trace time:
+                         FP8_SPLIT_BF16 -> exact pow2, else the XLA exp2 table); above TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
+                         the served o_proj is x @ bf16(w) * w_scale ("widen"): the parent then returns the attention
+                         output and the o_proj runs after the call as that XLA op (oproj_stage.served_oproj_at)
 Each stage with a barrier round has its own REGULAR semaphore (gather, all-to-all, fused; layer.barrier), so the
 call has no collective id. Caches: write-through (plain ANY inputs written in kernel, no input_output_aliases next
 to remote DMA); `alias_caches` (the CPU interpreter, whose input refs do not carry writes out) aliases them instead.
@@ -142,6 +146,10 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     v3 = plan.v3_kwargs()
     oproj_at = g.oproj_at
     assert oproj_at in ("entry", "idx", "late"), oproj_at
+    # the served o_proj form of this bucket: in the parent (a split form, its served row scale) or after it
+    oform = oproj_stage.served_oproj_form(t, hl * d, g.h)
+    oscale = oproj_stage.kernel_scale(oform)
+    in_kernel = oscale is not None
 
     smem_ops = [me.reshape(1).astype(I32), plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages,
                 plan.nwork, plan.col_rows, *plan.fsp]
@@ -179,7 +187,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             c.start()
         (w_qkv, w_cs, w_pa, w_fa, w_qt, w_src, w_cpos, w_lp, w_ll, w_base, w_had) = st
         pf = [pltpu.make_async_copy(src, dst, psem.at[i]) for i, (src, dst) in
-              enumerate(((ow_h, ow_v), (os_h, os_v), (tab_h, tab_v)))]
+              enumerate(((ow_h, ow_v), (os_h, os_v), (tab_h, tab_v)))] if in_kernel else []
         if oproj_at == "entry":
             for c in pf:
                 c.start()
@@ -244,8 +252,12 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                 c.start()
         for c in pf:
             c.wait()
-        xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...])
-        outs = [(xa_v, xa_out)] + list(zip((qrows_v, a2a_out, attn_v), dbg_out))
+        if in_kernel:
+            xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...], scale=oscale)
+            outs = [(xa_v, xa_out)]
+        else:  # the o_proj runs after the call (served "widen"): the data output is the attention output
+            outs = [(attn_v, xa_out)]
+        outs += list(zip((qrows_v, a2a_out, attn_v), dbg_out))
         cps = [pltpu.make_async_copy(src, dst, osem.at[i]) for i, (src, dst) in enumerate(outs)]
         for c in cps:
             c.start()
@@ -264,9 +276,12 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all out (the fused call's cand)
         pltpu.VMEM((hl, t, d), BF16),                      # rotated q
         pltpu.VMEM((t, hl * d), BF16),                     # attention out
-        pltpu.VMEM((t, g.h), BF16),                        # o_proj out
-        pltpu.VMEM(tuple(o_w.shape), o_w.dtype), pltpu.VMEM((1, g.h), F32),
-        pltpu.VMEM(tuple(s_table.shape), s_table.dtype), pltpu.SemaphoreType.DMA((3,)),
+        # o_proj out, weight, scale, row-scale table (placeholders when the o_proj runs after the call)
+        *([pltpu.VMEM((t, g.h), BF16), pltpu.VMEM(tuple(o_w.shape), o_w.dtype), pltpu.VMEM((1, g.h), F32),
+           pltpu.VMEM(tuple(s_table.shape), s_table.dtype)] if in_kernel else
+          [pltpu.VMEM((8, 128), BF16), pltpu.VMEM((8, 128), o_w.dtype), pltpu.VMEM((8, 128), F32),
+           pltpu.VMEM((8, 128), F32)]),
+        pltpu.SemaphoreType.DMA((3,)),
         *gpart.scratch, *apart.scratch,
         pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: gather, all-to-all, fused
         pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
@@ -277,7 +292,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"]) + (8 << 20)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
-    t_out = [jax.ShapeDtypeStruct((t, g.h), BF16)]
+    t_out = [jax.ShapeDtypeStruct((t, g.h) if in_kernel else (t, hl * d), BF16)]
     if alias:
         t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
     if debug:
@@ -298,6 +313,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     )
     res = call(*smem_ops, *any_ops)
     xa, rest = res[0], list(res[1:])
+    if not in_kernel:  # served "widen" o_proj (x @ bf16(w) * w_scale) as the served XLA op
+        xa = oproj_stage.served_oproj_at(xa, o_w, o_s, form=oform, interpret=interpret)
     caches = rest[:3] if alias else [kv, idx, sc]
     dbg = rest[3:] if alias else rest
     return (xa, *caches, *dbg)
@@ -316,7 +333,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
 #   -> group gather of index q -> msa_dcp.split_candidates (loop=False: its own large-class cond) -> group
 #   all-to-all -> rotate_queries -> fused DCP attention (c32_fused_call: the fused body, OPT ...+ip, in a parent of
 #   its own: the CPU interpreter cannot run the standalone fused call on the 8-rank mesh, and it is the MKB layer's
-#   stage 12 as is) -> o_proj (fp8_split.split_e4m3_matmul, the op oproj_stage.oproj_split mirrors).
+#   stage 12 as is) -> o_proj (oproj_stage.served_oproj_at: the bucket's served form, quant.apply's choice).
 # The served msa_write_dcp cannot be used here: its input_output_aliases result would land in an XLA copy of a
 # cache that is a plain (never returned) operand of this op, and the write would be lost.
 
@@ -448,8 +465,6 @@ def c32_fallback_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
     the large-class fallback of c32_split_or_fallback. meta: (seq_lens, block_tables, cu_q_lens, distribution).
     o_s: the o_proj weight scale ([H] or [1, H]). Returns (xa bf16 [T, H], kv, idx, sc[, attn bf16 [T, Hl D] if
     debug])."""
-    from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
-
     g = geom
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
     sl, bt, cu, dist = meta
@@ -472,7 +487,7 @@ def c32_fallback_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
     cand = tar.group_exchange(parts.reshape(lanes, 1, t, -1), me, g.n, g.dcp, False)[:, 0]
     qr = msa_fp4.rotate_queries(q)
     att = c32_fused_call(plan, meta, qr, cand, kv, sc, me, row0=row0, geom=g, interpret=interpret)
-    xa = split_e4m3_matmul(att, o_w, o_s.reshape(-1))
+    xa = oproj_stage.served_oproj_at(att, o_w, o_s.reshape(-1), interpret=interpret)
     return (xa, kv, idx, sc, att) if debug else (xa, kv, idx, sc)
 
 

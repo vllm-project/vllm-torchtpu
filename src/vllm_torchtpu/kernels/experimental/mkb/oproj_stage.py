@@ -187,3 +187,96 @@ def served_oproj(x, w, w_scale):
     """The served decode op (quant.py:431 -> fp8_split.split_e4m3_matmul), for tests."""
     from vllm_torchtpu.models.minimax_m3 import fp8_split
     return fp8_split.split_e4m3_matmul(x, w, w_scale)
+
+
+# ---- the served o_proj per token bucket (models/minimax_m3/quant.py MiniMaxM3Mxfp8LinearMethod.apply) -------------
+# apply() picks one path per bucket from the env (rows are static at trace time), for an e4m3 [K, N] weight (the
+# SP_A2A_OPROJ=gather / off o_proj: 2-D, sp_o_proj.local_weight is the weight itself) and bf16 rows:
+#   W8A8 window                -> quantized_matmul                       (not mirrored: refused)
+#   FP8_SPLIT MIN..MAX window  -> the VMEM_LINEARS plan's bucket (and the call fits e4m3_dot.MAX_VMEM_LIMIT):
+#                                 fp8_split.split_e4m3_dot_matmul(e4m3_dot.split_dot)            "split_vmem"
+#                                 (QKV_VMEM: qkv_proj only, not o_proj)
+#                                 else FP8_SPLIT_BF16 ? split_e4m3_matmul(bf16=True)              "split_bf16"
+#                                                     : split_e4m3_matmul                         "split"
+#   FP8_CAST_MIN_ROWS (o_proj not skipped)  -> e4m3 cast linear           (not mirrored: refused)
+#   FP8_WIDEN_LINEARS plan's bucket         -> e4m3_dot.widen_matmul       (not mirrored: refused)
+#   else                       -> torch.matmul(x, bf16(w)) * w_scale (the e4m3 -> bf16 convert in the dot fusion;
+#                                 >= 4096 rows on a materialized bf16 copy, same values)          "widen"
+# Bits: "split_bf16" has the exact power-of-two row scale (fp8_split._pow2_scale), i.e. oproj_split(scale="pow2")
+# for bf16 rows; "split" and "split_vmem" the XLA _row_scale (exp2, inexact on TPU for some exponents: scale="table");
+# "split_vmem" forms the same e4m3 terms in its kernel (e4m3_dot._kernel, the body oproj_split follows) and
+# contracts them with one fp8 Mosaic dot, the combine in XLA.
+OPROJ_PREFIX = "model.layers.0.self_attn.o_proj"  # what quant._kernel_plan matches the env's suffixes against
+_UPCAST_MIN_ROWS = 4096  # quant._UPCAST_MIN_ROWS
+
+
+def _linear_ranges(spec):
+    """quant._linear_ranges (kept JAX-only here): (suffix, lo, hi) per ``name[@lo-hi]`` entry."""
+    out = []
+    for entry in spec.replace(";", ",").split(","):
+        name, _, rows = entry.strip().partition("@")
+        if not name:
+            continue
+        lo, _, hi = rows.partition("-")
+        out.append((name, int(lo) if lo else 0, int(hi) if hi else 1 << 30))
+    return out
+
+
+def _listed(spec, rows, prefix):
+    return any(prefix.endswith(nm) and lo <= rows <= hi for nm, lo, hi in _linear_ranges(spec))
+
+
+def served_oproj_form(rows, k, n, prefix=OPROJ_PREFIX):
+    """The served o_proj path at a bucket of `rows` bf16 rows, x [rows, k] @ e4m3 w [k, n], under the current env
+    (read at call / trace time, as quant.apply): "split" | "split_bf16" | "split_vmem" | "widen". Raises
+    NotImplementedError for the paths not mirrored here (W8A8, FP8 cast, the widening kernel)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
+    if max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS) <= rows <= envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS:
+        raise NotImplementedError(f"served o_proj at {rows} rows is W8A8 (TPU_MINIMAX_M3_FP8_W8A8_*)")
+    if max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS) <= rows <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS:
+        if (_listed(envs.TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS, rows, prefix)
+                and e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT):
+            return "split_vmem"
+        return "split_bf16" if envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16 else "split"
+    cast_min = envs.TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS
+    if cast_min and rows >= cast_min and not any(
+            prefix.endswith(s) for s in envs.TPU_MINIMAX_M3_FP8_CAST_SKIP.split(",") if s):
+        raise NotImplementedError(f"served o_proj at {rows} rows is the e4m3 cast linear (FP8_CAST_MIN_ROWS)")
+    if (rows < _UPCAST_MIN_ROWS and _listed(envs.TPU_MINIMAX_M3_FP8_WIDEN_LINEARS, rows, prefix)
+            and e4m3_dot.widen_matmul_applies(rows, k, n)):
+        raise NotImplementedError(f"served o_proj at {rows} rows is e4m3_dot.widen_matmul (FP8_WIDEN_LINEARS)")
+    return "widen"
+
+
+def _split_dot_interpret(x, s, w):
+    """e4m3_dot.split_dot in the CPU interpreter (the same kernel body)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
+    rows = x.shape[0]
+    return pl.pallas_call(e4m3_dot._kernel, out_shape=jax.ShapeDtypeStruct((2 * rows, w.shape[1]), F32),
+                          interpret=True, name="minimax_m3_split_e4m3_dot")(x, s.reshape(rows), w)
+
+
+def served_oproj_at(x, w, w_scale, *, form=None, interpret=False):
+    """The served o_proj of bf16 x [T, K] (e4m3 w [K, N], power-of-two w_scale [N] / [1, N], any float dtype)
+    as XLA ops (+ split_dot for "split_vmem"): `form` default served_oproj_form(T, K, N) under the current env."""
+    from vllm_torchtpu.models.minimax_m3 import fp8_split
+    from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
+    rows, k = x.shape
+    form = form or served_oproj_form(rows, k, w.shape[1])
+    ws = w_scale.reshape(-1)
+    if form == "split":
+        return fp8_split.split_e4m3_matmul(x, w, ws)
+    if form == "split_bf16":
+        return fp8_split.split_e4m3_matmul(x, w, ws, bf16=True)
+    if form == "split_vmem":
+        return fp8_split.split_e4m3_dot_matmul(x, w, ws, _split_dot_interpret if interpret else e4m3_dot.split_dot)
+    assert form == "widen", form
+    # quant.apply's bf16 path (as quant._widen_planned_matmul's XLA form): the scale rounds nothing (power of two).
+    return jnp.dot(x, w.astype(x.dtype)) * ws.astype(x.dtype)
+
+
+def kernel_scale(form):
+    """oproj_split's `scale` mode giving the served row scale of an in-kernel split `form` (None: "widen", not
+    in-kernel)."""
+    return {"split": "table", "split_vmem": "table", "split_bf16": "pow2"}.get(form)

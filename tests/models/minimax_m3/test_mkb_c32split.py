@@ -137,6 +137,20 @@ def test_c32_site_refusals():
     assert "msa_config" in mb._c32_site_refusal(_attn(msa_config=(128 ** -0.5, 16, 1, 1)), N)
 
 
+def test_c32_site_refuses_unmirrored_oproj(monkeypatch):
+    """The layer mirrors the served o_proj form per bucket (oproj_stage.served_oproj_form): a bucket in the window
+    whose served o_proj is not mirrored (W8A8 here) refuses the site; outside the window it does not matter."""
+    monkeypatch.setattr(mb, "MIN_TOKENS", 16)
+    monkeypatch.setattr(mb, "MAX_TOKENS", 224)
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", "96")
+    assert mb._c32_site_refusal(_attn(), N) is None
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS", "200")
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS", "256")
+    assert "W8A8" in mb._c32_site_refusal(_attn(), N)
+    monkeypatch.setattr(mb, "MAX_TOKENS", 192)
+    assert mb._c32_site_refusal(_attn(), N) is None
+
+
 def test_c32_step_refusals(monkeypatch):
     from vllm_torchtpu.layers.adapter import mkb_layout
 

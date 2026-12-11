@@ -8,7 +8,9 @@ The c32 served decode attention is NOT the c16 composition the MKB stages were b
 (ops/msa.py split branch; INDEX_SPLIT_MIN_TOKENS=1, MAX=224: every decode bucket T32..T128.)
 
 Cases (WS4 harness factories, `--arms vllm_torchtpu.kernels.experimental.mkb.c32_attn:<name>`):
-  served_c32  the served composition above, per rank: (qkv, residual) -> (xa = o_proj partial, residual, caches).
+  served_c32  the served composition above, per rank: (qkv, residual) -> (xa = o_proj partial, residual, caches);
+              o_proj is the served form of the bucket (served_c32_oproj: split / bf16 split / VMEM split dot at
+              T <= TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS, x @ bf16(w) * w_scale above it).
   mkb_c32_ns  MKB Tier A layers_call(moe=ATTN) with the in-kernel NON-split indexer and the fused stage taking the
               block scores ("pk", from_scores) under the c32 fused opts (ip off: no parts): the same selection as the
               split + ip path if the split is lossless (both claim bitwise to the unsplit op), so a bitwise pair
@@ -52,6 +54,15 @@ C32_ENV = {
     "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": "1",
     "TPU_TIGHT_VMEM": "1",
 }
+# The dash env's o_proj flags (served o_proj per bucket: oproj_stage.served_oproj_form): T16/32/64/96 the bf16 split
+# (exact pow2 row scale), T48 the VMEM split dot (XLA exp2 row scale), T > 96 x @ bf16(w) * w_scale. Applied with
+# C32_ENV but not unset in C32_MKB_TRACE_ENV (the c16-style trace arm keeps its own o_proj).
+C32_OPROJ_ENV = {
+    "TPU_MINIMAX_M3_FP8_SPLIT_BF16": "1",
+    "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": ("qkv_proj@16-96;o_proj@48-48;gate_up_proj@48-48;down_proj@48-48;"
+                                              "shared_experts.gate_up_proj@32-32;shared_experts.gate_up_proj@64-96;"
+                                              "shared_experts.down_proj@64-96"),
+}
 # C32A_MODE=cs: keep the c16 attention env (cases.SERVED_ENV: non-split indexer, fused rows+mt+pk+rp+et+cs) for the
 # quick Tier A arm `mkb_c32_ns` on c32 shapes (a numerics change vs c32 served: flag + GSM; time it against
 # served_c32 run in its own process under the c32 env).
@@ -65,7 +76,7 @@ C32_MKB_TRACE_ENV = ";".join(
     [f"{k}=" for k in C32_ENV if k not in _KEEP and k != "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"]
     + ["TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT=rows+mt+pk+rp+et+cs"])
 if not CS_MODE:
-    for _k, _v in C32_ENV.items():
+    for _k, _v in {**C32_ENV, **C32_OPROJ_ENV}.items():
         os.environ[_k] = _v
 MKB_FUSED_OPT = "rows+mt+pk+rp+et+cs" if CS_MODE else "pair+rows+mt+rls+one+pv1+g32+pk"
 
@@ -195,6 +206,12 @@ def served_attention_c32(qkv, cos_sin, qkt, kv, idx, sc, row0, meta, had, cfg):
     return o, kv, idx, sc
 
 
+def served_c32_oproj(att, wo, so, cfg):
+    """The served o_proj of the attention output att [T, Hl D] at this bucket (oproj_stage.served_oproj_at)."""
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+    return oproj_stage.served_oproj_at(att, wo, so, interpret=cfg.interpret)
+
+
 def served_c32(t, cfg):
     _, pages = _operands(t, cfg)
     sn = C._scale_name(cfg, 0)
@@ -203,7 +220,8 @@ def served_c32(t, cfg):
         meta = (o["seq_lens"], o["block_tables"], o["cu_q_lens"], o["distribution"])
         att, kv, idx, sc = served_attention_c32(o["qkv"], o["cos_sin"], o["qkt_00"], o["kv_00"], o["idx_00"],
                                                 o[sn], _row0(cfg), meta, o["hadamard"], cfg)
-        xa = C.o_proj(att, o["wo_00"], o["so_00"])
+        # the served o_proj of this bucket (quant.apply's choice under the env; not cases.o_proj's split at every T)
+        xa = served_c32_oproj(att, o["wo_00"], o["so_00"], cfg)
         return {"xa": xa, "residual": o["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
     return _case("served_c32", t, cfg, fn, pages)
 

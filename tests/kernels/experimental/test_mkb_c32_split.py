@@ -107,8 +107,9 @@ def _served(cfg, mesh, case, ops):
         att.append(g(np.arange(2, dtype=np.int32), qr[2 * p:2 * p + 2], pair(kv), cand[2 * p:2 * p + 2], pair(sc),
                      rep["seq_lens"], rep["block_tables"], rep["cu_q_lens"], rep["hadamard"]))
     att = np.concatenate([np.asarray(a) for a in att])  # [N, T, Hl D]
-    xa = np.stack([np.asarray(jax.jit(C.o_proj)(att[r], blk(rep["wo_00"], r), blk(rep["so_00"], r)))
-                   for r in range(N)])
+    # served_c32's o_proj: the bucket's served form (not cases.o_proj's split at every T)
+    oproj = jax.jit(functools.partial(M.served_c32_oproj, cfg=cfg))
+    xa = np.stack([np.asarray(oproj(att[r], blk(rep["wo_00"], r), blk(rep["so_00"], r))) for r in range(N)])
     return dict(xa=xa, kv_00=kv, idx_00=idx, sc=sc, cand=cand, attn=att)
 
 
@@ -160,7 +161,7 @@ def _compare(want, got, keys=("cand", "attn", "xa", "kv_00", "idx_00", "sc"), xa
     return bad
 
 
-@pytest.mark.parametrize("t", [32, 64])
+@pytest.mark.parametrize("t", [32, 48, 64, 128])
 def test_c32_split_layer_bitwise(served_interp, t):
     cfg, mesh, case, ops = _setup(t)
     want = _served(cfg, mesh, case, ops)
@@ -169,8 +170,97 @@ def test_c32_split_layer_bitwise(served_interp, t):
     # live candidates on every rank (the selection is exercised)
     s = np.asarray(want["cand"])[..., :C.TOPK]
     assert np.isfinite(s).any(axis=-1).all()
-    bad = _compare(want, got)
+    # T48's served o_proj is the VMEM split dot (e4m3_dot.split_dot, its own interpreted kernel here): the same
+    # terms and row scale as the in-kernel stage, the f32 dot order of two interpreted kernels may differ (CPU: 8 of
+    # 2.36M at <= 4 ulp), the bound of the mixed-step tests; its TPU bits come from TPU.
+    bad = _compare(want, got, **(dict(xa_frac=XA_MIXED_MAX_FRAC, xa_ulp=XA_MIXED_MAX_ULP) if t == 48 else {}))
     assert not bad, bad
+
+
+# ---- o_proj: the served form per bucket (oproj_stage.served_oproj_form) ----------------------------------------------
+
+C32_BUCKETS = (16, 32, 48, 64, 96, 128, 160, 192, 224)
+# the c32 dash env (c32_attn.C32_ENV + C32_OPROJ_ENV): SPLIT_MAX_ROWS 96, SPLIT_BF16, VMEM_LINEARS o_proj@48-48
+DASH_FORMS = {16: "split_bf16", 32: "split_bf16", 48: "split_vmem", 64: "split_bf16", 96: "split_bf16",
+              128: "widen", 160: "widen", 192: "widen", 224: "widen"}
+
+
+def test_served_oproj_form_c32_dash_env():
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+    assert {t: oproj_stage.served_oproj_form(t, C.HQ * C.D, 6144) for t in C32_BUCKETS} == DASH_FORMS
+    assert {t: oproj_stage.kernel_scale(f) for t, f in DASH_FORMS.items()} == {
+        t: {"split_bf16": "pow2", "split_vmem": "table"}.get(f) for t, f in DASH_FORMS.items()}
+
+
+def test_served_oproj_form_env_variants(monkeypatch):
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+    form = lambda t: oproj_stage.served_oproj_form(t, C.HQ * C.D, 6144)  # noqa: E731
+    monkeypatch.delenv("TPU_MINIMAX_M3_FP8_SPLIT_BF16")
+    assert [form(t) for t in (32, 48, 96, 112)] == ["split", "split_vmem", "split", "widen"]
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", "qkv_proj@16-96;down_proj@48-48")
+    assert form(48) == "split"
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS", "64")
+    assert [form(32), form(64)] == ["widen", "split"]
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", "0")
+    assert form(16) == "widen"
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS", "64")
+    with pytest.raises(NotImplementedError):
+        form(32)
+    assert form(128) == "widen"
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_WIDEN_LINEARS", "o_proj@128-256")
+    with pytest.raises(NotImplementedError):
+        form(128)
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_WIDEN_LINEARS", "qkv_proj")
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS", "128")
+    with pytest.raises(NotImplementedError):
+        form(128)
+    monkeypatch.setenv("TPU_MINIMAX_M3_FP8_CAST_SKIP", "o_proj")
+    assert form(128) == "widen"
+
+
+@pytest.mark.parametrize("t", C32_BUCKETS)
+def test_served_oproj_at_matches_quant(monkeypatch, t):
+    """oproj_stage.served_oproj_at (the bench's / fallback's o_proj) is quant.py's served jax op of the bucket, bit
+    for bit: the planned split (VMEM split dot at the plan's buckets, else the bf16 split) at T <= 96, apply's bf16
+    path (x @ bf16(w) * w_scale, as quant._widen_planned_matmul's XLA form) above."""
+    quant = pytest.importorskip("vllm_torchtpu.models.minimax_m3.quant")
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+    from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
+    monkeypatch.setattr(e4m3_dot, "split_dot", oproj_stage._split_dot_interpret)  # CPU
+    k, n = C.HQ * C.D, 6144
+    kx, kw = jax.random.split(jax.random.key(t))
+    x = (jax.random.normal(kx, (t, k), jnp.float32) * jnp.exp2(jnp.arange(t, dtype=jnp.float32)[:, None] % 9 - 4)
+         ).astype(jnp.bfloat16)
+    w = (jax.random.normal(kw, (k, n), jnp.float32) * 64).astype(jnp.float8_e4m3fn)
+    ws = jnp.full((n,), 2.0 ** -12, jnp.bfloat16)
+    got = jax.jit(lambda *a: oproj_stage.served_oproj_at(*a, interpret=True))(x, w, ws)
+    if t <= 96:
+        class _L:
+            prefix = "model.layers.3.self_attn.o_proj"
+        plan = quant._kernel_plan(_L())
+        assert plan == "48-48", plan
+        want = jax.jit(lambda *a: quant._planned_split_matmul(*a, plan, True))(x, w, ws)
+    else:
+        want = jax.jit(lambda *a: quant._widen_planned_matmul(*a, "0-0"))(x, w, ws)  # no widen bucket: XLA form
+    assert np.array_equal(_bits(got), _bits(want))
+    if DASH_FORMS[t] == "split_bf16":  # the exact pow2 split is the MKB stage's scale="pow2"
+        mkb = jax.jit(lambda *a: oproj_stage.oproj_split(*a, scale="pow2"))(x, w, ws.astype(jnp.float32)[None])
+        assert np.array_equal(_bits(got), _bits(mkb))
+
+
+def test_c32_split_layer_widen_oproj_after_call():
+    """T > FP8_SPLIT_MAX_ROWS (served o_proj x @ bf16(w) * w_scale): the parent call returns the attention output
+    [T, Hl D] and the o_proj is one XLA dot after it; T <= 96 keeps the o_proj in the parent ([T, H] out)."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    cfg = C.served(layers=1, ctx=CTX)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    for t, width in ((96, 6144), (128, C.HQ * C.D)):
+        case = M.mkb_c32_split(t, cfg)
+        one, *_ = harness.programs(case, mesh)
+        jx = jax.make_jaxpr(one)(*harness.abstract_args(case, mesh))
+        (eqn,) = [e for e in _pallas_calls(jx.jaxpr) if e.params["name"] == f"mkb_c32_split-t{t}"]
+        assert eqn.outvars[0].aval.shape == (t, width), (t, eqn.outvars[0].aval)
 
 
 def test_c32_split_layer_negctl(served_interp):
