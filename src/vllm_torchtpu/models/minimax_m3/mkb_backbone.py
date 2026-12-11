@@ -782,6 +782,7 @@ def layer_body(c: SiteCfg):
                                     num_moves=grp("ep_rx_moves").shape[-1] // 2, rank_axis=c.axis, nq=nq_out,
                                     qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps,
                                     gate_dtype=grp("ep_gate").dtype, moe_offset=c.moe_offset,
+                                    scale_pairs=grp("ep_s13").dtype == jnp.int32,  # MOE_REQUANTIZE_SCALE_DTYPE=bfloat16
                                     interpret=c.interpret)
         else:
             kp = _ka_parts(n=c.n, t=t, h=h, gate_w=per["gate_w"], w1=w1, tw=grp("tw"), ts=grp("ts"), nq=nq_out,

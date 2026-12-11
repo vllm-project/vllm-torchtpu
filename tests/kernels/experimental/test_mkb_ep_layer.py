@@ -63,7 +63,7 @@ def _moves():
     return jnp.asarray(rxa.moves_table(rep_l, rep_p, N, RED), jnp.int32)
 
 
-def _run(t, layer, seed=0, ref_layer=None):
+def _run(t, layer, seed=0, ref_layer=None, overlap=""):
     ref_layer = layer if ref_layer is None else ref_layer
     rng = np.random.default_rng(seed)
     common, ep, tw, ts = _weights(rng)
@@ -78,13 +78,13 @@ def _run(t, layer, seed=0, ref_layer=None):
         c = {k: (v if k in REP else v[0]) for k, v in zip(cn, cw)}
         o, r = epl.ep_moe(xa[0], res[0], c["norm_w"], c["gate_w"], c["bias"], c["sh_w1"], c["sh_s1"], c["sh_w2"],
                           c["sh_s2"], w13[0], s13[0], w2[0], s2[0], moves, jnp.int32(layer), n=N, rank_axis="x",
-                          num_experts=E, local=LOCAL, groups=G, chunk=256, interpret=True)
+                          num_experts=E, local=LOCAL, groups=G, chunk=256, interpret=True, overlap=overlap)
         return o[None], r[None]
 
     def ka_body(xa, res, tw, ts, *cw):
         c = {k: (v if k in REP else v[0]) for k, v in zip(cn, cw)}
         outs = mk.mega_moe(xa[0], res[0], c["norm_w"], c["gate_w"], c["bias"], c["sh_w1"], c["sh_s1"], c["sh_w2"],
-                           c["sh_s2"], tw[0], ts[0], None, None, n=N, rank_axis="x", router_prec="f32", wdma=True,
+                           c["sh_s2"], tw[0], ts[0], None, None, n=N, rank_axis="x", router_prec="bf16", wdma=True,
                            debug=True, interpret=True)
         return tuple(o[None] for o in jax.tree.leaves(outs))
 
@@ -117,6 +117,16 @@ def _run(t, layer, seed=0, ref_layer=None):
 @pytest.mark.parametrize("t,layer", [(8, 1), (16, 2)])
 def test_ep_moe_bitwise(t, layer):
     (out, resout), want, ka_res = _run(t, layer, seed=t)
+    for r in range(N):
+        assert np.array_equal(out[r].view(np.uint16), want.view(np.uint16)), r
+        assert np.array_equal(resout[r].view(np.uint16), ka_res[r].view(np.uint16)), r
+
+
+@pytest.mark.parametrize("overlap", ["a", "b", "b2,d", "a,b,d", "a,b2,d"])
+def test_ep_moe_overlap_bitwise(overlap):
+    """MKB_EP_OVERLAP schedules (shared expert under the routed weight stream, early weight DMAs, no mask pass):
+    the same bits."""
+    (out, resout), want, ka_res = _run(8, 1, seed=8, overlap=overlap)
     for r in range(N):
         assert np.array_equal(out[r].view(np.uint16), want.view(np.uint16)), r
         assert np.array_equal(resout[r].view(np.uint16), ka_res[r].view(np.uint16)), r
