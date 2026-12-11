@@ -244,8 +244,11 @@ def merge_partials(
     `merge_rh_wire` takes merge by `msa_dcp_merge_rh`."""
     wire = None if (fold or a2a or rh_table is None) else merge_rh_wire(out)
     if wire is not None:
+        from vllm_torchtpu import envs
+
         return msa_dcp_merge_rh.merge(
-            out, lse, rank, rh_table, axis, wire=wire, interpret=interpret
+            out, lse, rank, rh_table, axis, wire=wire, interpret=interpret,
+            estimate=envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE,
         )
     if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)

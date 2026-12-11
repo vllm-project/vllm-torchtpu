@@ -49,6 +49,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import tp_all_reduce
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
 
 BF16, F32, I8 = jnp.bfloat16, jnp.float32, jnp.int8
@@ -65,6 +66,11 @@ _TAB_ROWS = OWNER + DCP
 # Rows of a wire chunk's f32 side rows: the LSE of each of its heads, then
 # each head's dequantization scale (unused by wire "bf16").
 _LSE, _SCALE = 0, 1
+# A call's duration as XLA should see it (`merge(estimate=True)`), fitted on a
+# served tpu7x decode capture of 64 heads x 128 dims, wire i8: 13.8 us at 128
+# rows, 16.8 us at 192 (median of each). A scheduling hint, not a model.
+EST_FIXED_US = 7.7
+EST_US_PER_MIB = 3.0
 
 
 def layout_table(devices) -> np.ndarray:
@@ -134,9 +140,23 @@ def _quantize(o):
     return q, amax * (1.0 / 127.0)
 
 
+def cost_estimate(num_heads: int, num_tokens: int, head_dim: int) -> pl.CostEstimate:
+    """A call's expected duration, stated as flops (XLA times a custom call
+    by its flops alone; `tp_all_reduce.cost_estimate`). Without it the call
+    looks free, and memory-space assignment cannot place a weight prefetch
+    under it. Scaled by the bf16 partials' bytes."""
+    partial_bytes = num_heads * num_tokens * head_dim * 2
+    us = EST_FIXED_US + EST_US_PER_MIB * partial_bytes / (1 << 20)
+    return pl.CostEstimate(
+        flops=int(us * tp_all_reduce.PEAK_FLOPS_PER_US),
+        transcendentals=0,
+        bytes_accessed=2 * partial_bytes,
+    )
+
+
 @functools.cache
 def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
-          interpret: bool):
+          interpret: bool, estimate: bool = False):
     local = num_heads // DCP
     T, D = num_tokens, head_dim
     tp = _padded(T)
@@ -332,13 +352,14 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=vmem_bytes(num_heads, T, D, wire) + (4 << 20),
         ),
+        cost_estimate=cost_estimate(num_heads, T, D) if estimate else None,
         interpret=pltpu.InterpretParams() if interpret else False,
         name=f"minimax_m3_msa_dcp_merge_rh_{wire}",
     )
 
 
 def merge(out: jax.Array, lse: jax.Array, rank: jax.Array, table: np.ndarray, axis: str,
-          *, wire: str, interpret: bool = False) -> jax.Array:
+          *, wire: str, interpret: bool = False, estimate: bool = False) -> jax.Array:
     """Inside a ``shard_map`` over the DCP axis `axis` (mesh order
     `layout_table` ``table``; ``rank``: this rank's index on it): this
     rank's heads of the LSE merge of every rank's head-major partials ``out
@@ -350,7 +371,7 @@ def merge(out: jax.Array, lse: jax.Array, rank: jax.Array, table: np.ndarray, ax
     from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim).T, BF16)
-    y = _call(num_heads, num_tokens, head_dim, wire, axis, interpret)(
+    y = _call(num_heads, num_tokens, head_dim, wire, axis, interpret, estimate)(
         jnp.asarray(rank, jnp.int32).reshape(1), jnp.asarray(table, jnp.int32),
         out.astype(BF16), lse.astype(F32), hadamard)
     return y.reshape(num_tokens, num_heads // DCP, head_dim)

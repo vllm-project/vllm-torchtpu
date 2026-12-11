@@ -415,6 +415,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=1-512,shared=1-512,cand=1-512,q=1-48"
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
+    TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -3021,6 +3022,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # against ~0.17%); fewer rows send bf16. 0 = always bf16.
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS", 64
+    ),
+    # Those merge calls state their duration to XLA
+    # (`msa_dcp_merge_rh.cost_estimate`), so it can schedule weight prefetches
+    # (the o_proj weight that follows) under them (0: they look free to XLA).
+    "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE": env_bool(
+        "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE", default=True
     ),
     # MiniMax M3 decode-only steps of at most this many rows at DCP 4 (several
     # KV heads per group, `msa_dcp_heads`, 4-bit caches) run the DCP attention
