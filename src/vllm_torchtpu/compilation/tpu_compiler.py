@@ -287,6 +287,9 @@ _NATIVE_TPU_COMPILE_ENV_VARS = (
 _VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
 
 _RUNTIME_CACHE_KEY_PATHS = (
+    # The while_loop_op lowering runs outside Dynamo's traced-file checks, so
+    # edits here must invalidate cached TPU executables.
+    "vllm_torchtpu/compilation/while_loop",
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
     "vllm_torchtpu/kernels",
