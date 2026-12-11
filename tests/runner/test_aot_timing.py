@@ -91,6 +91,20 @@ def test_calls_charged_to_phase_and_site(timing, caplog):
     assert "muts=2 [" in text and ":same" in text
 
 
+def test_whole_call_timer(timing, caplog):
+    import time
+
+    assert aot_timing.CALLS_ON
+    with caplog.at_level(logging.INFO):
+        host_phases.begin_step()
+        aot_timing.call_done("w0_step_model_8-slot", time.perf_counter_ns() - 5000)
+        host_phases.begin_step()
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "(whole call=calls a step/us a call) w0_step_model_8-slot=0.50/" in text
+    aot_timing.uninstall_for_test()
+    assert not aot_timing.CALLS_ON
+
+
 def test_planted_mutation_drop_is_seen(timing):
     """Control: a wrapper that skipped the epilogue would leave the buffers
     unwritten; the timed one writes them on every call."""

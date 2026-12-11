@@ -34,6 +34,9 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _installed = False
+# True once installed: call sites outside compiled code time themselves
+# (``call_done``).
+CALLS_ON = False
 _orig = None
 _rank = -1
 # Thread ident of the step thread (set at each begin_step); calls on other
@@ -52,6 +55,9 @@ _seg: dict[str, list[int]] = {}
 _sites: list[list] = []
 # Mutation info of the epilogue built last, taken by the next runtime wrapper.
 _last_info: list | None = None
+# Label -> [calls, ns] of whole calls timed by their call sites since the last
+# report (``call_done``).
+_calls: dict[str, list[int]] = {}
 
 _SITE = [0, 0, 0, None, 0, None, 0, 0, 0, False]
 
@@ -121,7 +127,7 @@ def _mutated_indices(source: str) -> list[int]:
 def install(rank: int) -> None:
     """Wraps the AOT runtime wrappers and mutation epilogues torch generates
     from here on, in this process."""
-    global _installed, _orig, _rank
+    global _installed, _orig, _rank, CALLS_ON
     if _installed:
         return
     from vllm_torchtpu import envs
@@ -178,7 +184,19 @@ def install(rank: int) -> None:
     _rank = rank
     _main[0] = threading.get_ident()
     _installed = True
+    CALLS_ON = True
     logger.info("q38 AOT TIMING installed (rank %d, pid %d)", rank, os.getpid())
+
+
+def call_done(label: str, start_ns: int) -> None:
+    """Adds one whole call that began at ``start_ns`` (perf_counter_ns) to
+    ``label``: the call site's view of a compiled module's call, dynamo and
+    the module wrapper included."""
+    e = _calls.get(label)
+    if e is None:
+        e = _calls[label] = [0, 0]
+    e[0] += 1
+    e[1] += time.perf_counter_ns() - start_ns
 
 
 def on_step() -> None:
@@ -271,10 +289,14 @@ def report(steps: int, every: int) -> None:
         f"{lab}={e[0] / every:.2f}/{e[1] / 1e3 / e[0]:.1f}/{e[2] / 1e3 / e[0]:.1f}/m{e[3]}"
         for lab, e in sorted(by_label.items(), key=lambda kv: -kv[1][1])
     )
+    calls = " ".join(
+        f"{k}={v[0] / every:.2f}/{v[1] / 1e3 / v[0]:.1f}" for k, v in _calls.items() if v[0]
+    )
     logger.info(
         "AOTTIME rank=%d steps=%d per-step calls=%.2f rw_us=%.0f epilogue_us=%.0f "
         "(phase=calls/rw_us/epilogue_us a step) %s || (site=calls a step/rw_us a "
-        "call/epilogue_us a call/mutated inputs) %s",
+        "call/epilogue_us a call/mutated inputs) %s || (whole call=calls a step/us "
+        "a call) %s",
         _rank,
         steps,
         tot[0] / every,
@@ -282,14 +304,16 @@ def report(steps: int, every: int) -> None:
         tot[2] / 1e3 / every,
         segs,
         sites,
+        calls or "none",
     )
     _seg.clear()
+    _calls.clear()
 
 
 def uninstall_for_test() -> None:
     """Restores torch's code generator and drops every recorded call and site
     (tests); wrappers built while installed keep timing."""
-    global _installed, _orig, _last_info
+    global _installed, _orig, _last_info, CALLS_ON
     from torch._functorch._aot_autograd import subclass_codegen
 
     from vllm_torchtpu.runner import host_phases
@@ -299,7 +323,9 @@ def uninstall_for_test() -> None:
     _orig = None
     host_phases._aot = None
     _installed = False
+    CALLS_ON = False
     _last_info = None
+    _calls.clear()
     _stack.clear()
     _pend.clear()
     _seg.clear()
