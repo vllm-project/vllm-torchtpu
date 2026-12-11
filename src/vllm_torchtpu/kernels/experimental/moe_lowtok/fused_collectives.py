@@ -50,7 +50,9 @@ from vllm_torchtpu.kernels.experimental.moe_lowtok.kernel import (
     dot_f32,
     quantize_rows,
     select_topk,
+    stream_experts,
     weight_layout,
+    weight_ring_scratch,
 )
 from vllm_torchtpu.kernels.experimental.small_collectives.common import (
     MESH,
@@ -72,8 +74,6 @@ _PIECES = 3
 # Barrier semaphore group, kept apart from the others in
 # small_collectives/common.py.
 COLLECTIVE_ID = MOE_LOWTOK_FUSED_COLLECTIVE_ID
-# Experts in the weight ring.
-_RING_DEPTH = 1
 DP_AXIS = "dp"
 TP_AXIS = "tp"
 # Cores in a TP pair: the dispatch and combine split each row block into two
@@ -143,7 +143,6 @@ def _stream_ring(
     s2_buf,
     w13_sem,
     w2_sem,
-    _h_acc,
     *,
     n_experts,
     inter,
@@ -152,153 +151,53 @@ def _stream_ring(
     gather,
     xs_all=None,
 ):
-    """moe_lowtok's expert loop over a ring of `_RING_DEPTH` experts' weight
-    units, each expert applied only to the rows routed to it.
-
-    The ring holds `_RING_DEPTH` groups of the two w13 units and as many w2
-    units; a unit is prefetched `_RING_DEPTH * 3 - 1` units ahead of its use.
-    `before_compute()` runs once the ring is primed and before the first matmul.
-
-    `gather` is the scratch of `_gather_scratch`: a one-hot matmul gathers an
-    expert's rows into blocks of GATHER_ROWS rows (several passes for an expert
-    with more rows), the matmuls run on the block, and a second one-hot matmul
-    scatters the f32 contributions back into the accumulator, carried as three
-    bf16 pieces so the sum is exact. The row positions come from one prefix-sum
-    matmul over the routing mask per call. The gather matmul reduces over every
-    row, so `_gather_prologue` zeroes the rows no expert of the block takes in
-    its operand. `xs_all` holds the per-row scales when the rows arrive
-    quantized. `_h_acc` is ring scratch the loop does not use; it stays
-    allocated so the kernel's VMEM plan is the one measured.
-    """
-    if w13_parts != 2:
-        raise NotImplementedError("the gather formulation needs two w13 units")
-    depth = _RING_DEPTH
+    """moe_lowtok's expert loop (`stream_experts`), each expert applied only
+    to the rows routed to it, through the gather of `_gather_scratch`."""
     rows = wtab_ref.shape[0]
-    units = w13_parts + 1
 
-    def collect(e, n):
-        h = hits_s[0, gid_s[0, e]]
+    def setup():
+        before_compute()
+        acc[...] = jnp.zeros_like(acc)
+        _gather_prologue(gid_s, wtab_ref, x_all, xs_all, gather, rows)
 
-        @pl.when(h == 1)
-        def _():
-            ids[n] = e
-
-        return n + h
-
-    n_hit = lax.fori_loop(0, n_experts, collect, jnp.int32(0))
-    n_units = n_hit * units
-
-    def unit_copies(e_idx, part, ring):
-        expert = ids[e_idx]
-        slot = ring * w13_parts + jnp.minimum(part, w13_parts - 1)
-        col = pl.multiple_of(jnp.minimum(part, 1) * inter, inter)
-        w13_copies = (
-            pltpu.make_async_copy(
-                w13_hbm.at[expert, :, pl.ds(col, inter)],
-                w13_buf.at[slot],
-                w13_sem.at[slot],
-            ),
-            pltpu.make_async_copy(
-                s13_hbm.at[expert, :, pl.ds(col, inter)],
-                s13_buf.at[slot],
-                w13_sem.at[slot],
-            ),
-        )
-        w2_copies = (
-            pltpu.make_async_copy(w2_hbm.at[expert], w2_buf.at[ring], w2_sem.at[ring]),
-            pltpu.make_async_copy(s2_hbm.at[expert], s2_buf.at[ring], w2_sem.at[ring]),
-        )
-        return w13_copies, w2_copies
-
-    def step(e_idx, part, ring):
-        """The next unit."""
-        p = part + 1
-        wrap = p >= units
-        ring = jnp.where(wrap, ring + 1, ring)
-        return (
-            jnp.where(wrap, e_idx + 1, e_idx),
-            jnp.where(wrap, 0, p),
-            jnp.where(ring >= depth, ring - depth, ring),
-        )
-
-    def ahead(e_idx, part, ring):
-        """The unit `depth * units - 1` units ahead, without a division."""
-        wrap = jnp.where(part >= 1, 1, 0)
-        e2 = e_idx + (depth - 1) + wrap
-        part2 = jnp.where(part >= 1, part - 1, units - 1)
-        r2 = ring + (depth - 1) + wrap
-        return e2, part2, jnp.where(r2 >= depth, r2 - depth, r2)
-
-    def start(e_idx, part, ring):
-        w13_copies, w2_copies = unit_copies(e_idx, part, ring)
-
-        @pl.when(part < w13_parts)
-        def _():
-            for c in w13_copies:
-                c.start()
-
-        @pl.when(part == w13_parts)
-        def _():
-            for c in w2_copies:
-                c.start()
-
-    def wait(e_idx, part, ring):
-        w13_copies, w2_copies = unit_copies(e_idx, part, ring)
-
-        @pl.when(part < w13_parts)
-        def _():
-            for c in w13_copies:
-                c.wait()
-
-        @pl.when(part == w13_parts)
-        def _():
-            for c in w2_copies:
-                c.wait()
-
-    for u in range(depth * units - 1):
-
-        @pl.when(u < n_units)
-        def _prime(u=u):
-            start(
-                jnp.int32(u // units),
-                jnp.int32(u % units),
-                jnp.int32((u // units) % depth),
-            )
-
-    before_compute()
-    acc[...] = jnp.zeros_like(acc)
-    _gather_prologue(gid_s, wtab_ref, x_all, xs_all, gather, rows)
-
-    def body(u, carry):
-        e_idx, part, ring = carry
-        expert = ids[e_idx]
-
-        @pl.when(u + depth * units - 1 < n_units)
-        def _prefetch():
-            start(*ahead(e_idx, part, ring))
-
-        wait(e_idx, part, ring)
-        for r in range(depth):
+        def compute(expert, part):
             _gather_expert(
                 gid_s,
                 gather,
                 expert,
                 part,
-                ring == r,
-                w13_buf.at[2 * r],
-                w13_buf.at[2 * r + 1],
-                s13_buf.at[2 * r],
-                s13_buf.at[2 * r + 1],
-                w2_buf.at[r],
-                s2_buf.at[r],
+                w13_buf.at[0],
+                w13_buf.at[1],
+                s13_buf.at[0],
+                s13_buf.at[1],
+                w2_buf.at[0],
+                s2_buf.at[0],
                 acc,
                 rows=rows,
                 fp8_rows=xs_all is not None,
             )
 
-        return step(e_idx, part, ring)
+        return compute
 
-    lax.fori_loop(0, n_units, body, (jnp.int32(0), jnp.int32(0), jnp.int32(0)))
+    stream_experts(
+        hits_s,
+        ids,
+        s13_hbm,
+        s2_hbm,
+        w13_hbm,
+        w2_hbm,
+        w13_buf,
+        w2_buf,
+        s13_buf,
+        s2_buf,
+        w13_sem,
+        w2_sem,
+        n_collect=n_experts,
+        inter=inter,
+        w13_parts=w13_parts,
+        gid_of=lambda e: gid_s[0, e],
+        setup=setup,
+    )
 
 
 def _gather_rows_of(rows):
@@ -398,7 +297,6 @@ def _gather_expert(
     g,
     expert,
     part,
-    slot_ok,
     w_gate,
     w_up,
     s_gate,
@@ -410,7 +308,9 @@ def _gather_expert(
     rows,
     fp8_rows,
 ):
-    """One expert's unit on its routed rows: gather, matmul, scatter back."""
+    """One expert's unit on its routed rows: a one-hot matmul gathers them in
+    blocks of GATHER_ROWS, the matmuls run on each block, and a second one
+    scatters the f32 results back as three bf16 pieces, so the sum is exact."""
     (
         x_g,
         w_blk,
@@ -447,7 +347,7 @@ def _gather_expert(
         base = (k * GATHER_ROWS).astype(jnp.float32)
         return jnp.where((w_row != 0) & (pos_row - base == p_i), 1.0, 0.0)
 
-    @pl.when((part == 0) & slot_ok)
+    @pl.when(part == 0)
     def _gate():
         pos_row, w_row = row_tables()
 
@@ -474,7 +374,7 @@ def _gather_expert(
 
         lax.fori_loop(0, n_pass, pass_k, 0)
 
-    @pl.when((part == 1) & slot_ok)
+    @pl.when(part == 1)
     def _up():
         def pass_k(k, carry):
             h = dot_f32(xq_buf[k], w_up[...])
@@ -484,7 +384,7 @@ def _gather_expert(
 
         lax.fori_loop(0, n_pass, pass_k, 0)
 
-    @pl.when((part == 2) & slot_ok)
+    @pl.when(part == 2)
     def _down():
         pos_col = jnp.sum(
             jnp.where(lane_i == lane, pos[...], 0.0), axis=1, keepdims=True
@@ -588,7 +488,7 @@ def _kernel_body(
     if dispatch_fp8:
         xs_all = take(1)[0]
     ids, hits_v, hits_s, hsem, wtab = take(5)
-    ring = take(7)
+    ring = take(6)
     acc = take(1)[0]
     c_send, c_recv1, c_half, c_recv2, csem = take(5)
     gscratch = tuple(take(gather_entries))
@@ -780,20 +680,14 @@ class _Scratch:
         self.shapes.append(pltpu.VMEM(tuple(shape), dtype))
 
     def add(self, *shapes):
+        """Append scratch entries, counting the VMEM ones' bytes."""
+        for entry in shapes:
+            if entry.memory_space == pltpu.VMEM:
+                n = 1
+                for dim in entry.shape:
+                    n *= int(dim)
+                self.vmem_bytes += n * jnp.dtype(entry.dtype).itemsize
         self.shapes.extend(shapes)
-
-    def ring(self, hidden, inter, w13_parts, depth, rows):
-        half = inter // w13_parts
-        h_acc_cols = inter if w13_parts == 2 else 2 * inter
-        self.vmem((depth * w13_parts, hidden, 2 * half), FP8_DTYPE)
-        self.vmem((depth, inter, hidden), FP8_DTYPE)
-        self.vmem((depth * w13_parts, 1, 2 * half), jnp.float32)
-        self.vmem((depth, 1, hidden), jnp.float32)
-        self.add(
-            pltpu.SemaphoreType.DMA((depth * w13_parts,)),
-            pltpu.SemaphoreType.DMA((depth,)),
-        )
-        self.vmem((rows, h_acc_cols), jnp.float32)
 
 
 def vmem_budget(scratch_bytes, operand_bytes):
@@ -902,7 +796,7 @@ def moe_lowtok_fused(
     sc.vmem((1, lanes), jnp.int32)
     sc.add(pltpu.SMEM((1, lanes), jnp.int32), pltpu.SemaphoreType.DMA((1,)))
     sc.vmem((rows, lanes), jnp.float32)
-    sc.ring(hidden, inter, w13_parts, _RING_DEPTH, rows)
+    sc.add(*weight_ring_scratch(hidden, inter, w13_parts))
     sc.vmem((rows, hidden), jnp.float32)
     sc.vmem((rows, hidden), jnp.bfloat16)
     sc.vmem((rows, half), jnp.bfloat16)
@@ -921,8 +815,8 @@ def moe_lowtok_fused(
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     # The forms in the name: hierarchical dispatch (q: FP8 rows) and combine,
-    # the ring depth and the routed-row gather.
-    name = f"moe_lowtok_fused_dih{'q' if dispatch_fp8 else ''}_cih_r{_RING_DEPTH}_g"
+    # a weight ring of one expert and the routed-row gather.
+    name = f"moe_lowtok_fused_dih{'q' if dispatch_fp8 else ''}_cih_r1_g"
     prefetch = (gid, jnp.asarray(rank, jnp.int32).reshape(2))
     out = pl.pallas_call(
         functools.partial(

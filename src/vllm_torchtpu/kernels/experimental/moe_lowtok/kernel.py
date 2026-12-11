@@ -134,46 +134,36 @@ def quantize_rows(v):
     return (v / scale).astype(FP8_DTYPE), scale
 
 
-def _stream(
-    gid_s,
+def stream_experts(
     hits_s,
-    wtab_ref,
-    x_ref,
+    ids,
     s13_hbm,
     s2_hbm,
     w13_hbm,
     w2_hbm,
-    out_ref,
-    ids,
     w13_buf,
     w2_buf,
     s13_buf,
     s2_buf,
     w13_sem,
     w2_sem,
-    h_acc,
-    acc,
     *,
-    n_experts,
+    n_collect,
     inter,
     w13_parts,
-    owned=None,
+    gid_of,
+    setup,
     choice=None,
-    gid_of=None,
 ):
-    """Stream the hit experts of this shard and accumulate their outputs.
+    """Stream the weights of every expert some row routes to through the
+    slots of `weight_ring_scratch`, one unit ahead of the compute.
 
-    gid_s [1, E] (SMEM) is the table lane of each local expert (or `gid_of`
-    maps local slot `e` to its global lane); hits_s [1, lanes] (SMEM) is 1 on
-    lanes some row routes to; wtab_ref [rows, lanes] holds the routing weights.
-    Each expert is `w13_parts` gate|up units then one down unit; the ring has
-    one slot per w13 unit plus a dedicated w2 slot.
+    `setup()` runs once the ring is primed and returns `compute(expert,
+    part)`, which runs on each unit in turn: the `w13_parts` gate|up units
+    of an expert, then its down unit. `choice(n_hit)` adds experts to
+    `ids` after the collection and returns their new count.
     """
-    if gid_of is None:
-        gid_of = lambda e: gid_s[0, e]  # noqa: E731
-    rows = wtab_ref.shape[0]
     units = w13_parts + 1
-    lane_128 = jax.lax.broadcasted_iota(jnp.int32, (rows, LANE), 1)
 
     def collect(e, n):
         h = hits_s[0, gid_of(e)]
@@ -184,7 +174,6 @@ def _stream(
 
         return n + h
 
-    n_collect = owned if (choice is not None and owned is not None) else n_experts
     n_hit = jax.lax.fori_loop(0, n_collect, collect, jnp.int32(0))
     n_units = n_hit * units
 
@@ -258,8 +247,7 @@ def _stream(
             def _prime_late(ahead=ahead):
                 start(jnp.int32(0), jnp.int32(ahead))
 
-    acc[...] = jnp.zeros_like(acc)
-    x_q, x_s = quantize_rows(x_ref[...].astype(jnp.float32))
+    compute = setup()
 
     def body(u, carry):
         e_idx, part = carry
@@ -270,40 +258,107 @@ def _stream(
             start(*advance(e_idx, part, units - 1))
 
         wait(e_idx, part)
-
-        @pl.when(part == 0)
-        def _gate_half():
-            h = dot_f32(x_q, w13_buf[0])
-            gate = h * x_s * s13_buf[0]
-            h_acc[...] = gate * jax.nn.sigmoid(gate)
-
-        @pl.when(part == 1)
-        def _up_half():
-            h = dot_f32(x_q, w13_buf[1])
-            up = h * x_s * s13_buf[1]
-            h_acc[...] = h_acc[...] * up
-
-        @pl.when(part == 2)
-        def _down():
-            a = h_acc[...]
-            a_q, a_s = quantize_rows(a)
-            g = gid_of(expert)
-            blk = pl.multiple_of((g >> 7) << 7, LANE)
-            w_slice = wtab_ref[:, pl.ds(blk, LANE)]
-            w = jnp.sum(
-                jnp.where(lane_128 + blk == g, w_slice, 0.0),
-                axis=1,
-                keepdims=True,
-            )
-            row_scale = a_s * w
-            o = dot_f32(a_q, w2_buf[0])
-            # A row that does not route to this expert takes nothing from it,
-            # not even a non-finite output: NaN * 0 is NaN.
-            acc[...] += jnp.where(w != 0, (o * s2_buf[0]) * row_scale, 0.0)
-
+        compute(expert, part)
         return advance(e_idx, part, 1)
 
     jax.lax.fori_loop(0, n_units, body, (jnp.int32(0), jnp.int32(0)))
+
+
+def _stream(
+    gid_s,
+    hits_s,
+    wtab_ref,
+    x_ref,
+    s13_hbm,
+    s2_hbm,
+    w13_hbm,
+    w2_hbm,
+    out_ref,
+    ids,
+    w13_buf,
+    w2_buf,
+    s13_buf,
+    s2_buf,
+    w13_sem,
+    w2_sem,
+    h_acc,
+    acc,
+    *,
+    n_experts,
+    inter,
+    w13_parts,
+    owned=None,
+    choice=None,
+    gid_of=None,
+):
+    """Stream the hit experts of this shard and accumulate their outputs.
+
+    gid_s [1, E] (SMEM) is the table lane of each local expert (or `gid_of`
+    maps local slot `e` to its global lane); hits_s [1, lanes] (SMEM) is 1 on
+    lanes some row routes to; wtab_ref [rows, lanes] holds the routing weights.
+    """
+    if gid_of is None:
+        gid_of = lambda e: gid_s[0, e]  # noqa: E731
+    rows = wtab_ref.shape[0]
+    lane_128 = jax.lax.broadcasted_iota(jnp.int32, (rows, LANE), 1)
+
+    def setup():
+        acc[...] = jnp.zeros_like(acc)
+        x_q, x_s = quantize_rows(x_ref[...].astype(jnp.float32))
+
+        def compute(expert, part):
+            @pl.when(part == 0)
+            def _gate_half():
+                h = dot_f32(x_q, w13_buf[0])
+                gate = h * x_s * s13_buf[0]
+                h_acc[...] = gate * jax.nn.sigmoid(gate)
+
+            @pl.when(part == 1)
+            def _up_half():
+                h = dot_f32(x_q, w13_buf[1])
+                up = h * x_s * s13_buf[1]
+                h_acc[...] = h_acc[...] * up
+
+            @pl.when(part == 2)
+            def _down():
+                a = h_acc[...]
+                a_q, a_s = quantize_rows(a)
+                g = gid_of(expert)
+                blk = pl.multiple_of((g >> 7) << 7, LANE)
+                w_slice = wtab_ref[:, pl.ds(blk, LANE)]
+                w = jnp.sum(
+                    jnp.where(lane_128 + blk == g, w_slice, 0.0),
+                    axis=1,
+                    keepdims=True,
+                )
+                row_scale = a_s * w
+                o = dot_f32(a_q, w2_buf[0])
+                # A row that does not route to this expert takes nothing from
+                # it, not even a non-finite output: NaN * 0 is NaN.
+                acc[...] += jnp.where(w != 0, (o * s2_buf[0]) * row_scale, 0.0)
+
+        return compute
+
+    stream_experts(
+        hits_s,
+        ids,
+        s13_hbm,
+        s2_hbm,
+        w13_hbm,
+        w2_hbm,
+        w13_buf,
+        w2_buf,
+        s13_buf,
+        s2_buf,
+        w13_sem,
+        w2_sem,
+        n_collect=owned if (choice is not None and owned is not None) else n_experts,
+        inter=inter,
+        w13_parts=w13_parts,
+        gid_of=gid_of,
+        setup=setup,
+        choice=choice,
+    )
     out_ref[...] = acc[...].astype(out_ref.dtype)
 
 
@@ -543,7 +598,9 @@ def weight_layout(x, w13):
     return n_experts, inter, w13_parts, rows
 
 
-def _stream_scratch(rows, hidden, inter, w13_parts):
+def weight_ring_scratch(hidden, inter, w13_parts):
+    """`stream_experts`' weight slots, in its argument order: one slot per
+    gate|up unit and one for the down unit, their scales and semaphores."""
     half = inter // w13_parts
     return (
         pltpu.VMEM((w13_parts, hidden, 2 * half), FP8_DTYPE),
@@ -552,6 +609,11 @@ def _stream_scratch(rows, hidden, inter, w13_parts):
         pltpu.VMEM((1, 1, hidden), jnp.float32),
         pltpu.SemaphoreType.DMA((w13_parts,)),
         pltpu.SemaphoreType.DMA((1,)),
+    )
+
+
+def _stream_scratch(rows, hidden, inter, w13_parts):
+    return weight_ring_scratch(hidden, inter, w13_parts) + (
         pltpu.VMEM((rows, inter), jnp.float32),
         pltpu.VMEM((rows, hidden), jnp.float32),
     )
