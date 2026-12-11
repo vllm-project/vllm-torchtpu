@@ -362,7 +362,7 @@ def served_ep_c32(t, cfg, valid=None, routed_impl=None):
     meta = dict(layers=1, geom=dataclasses.asdict(g), valid=t if valid is None else valid,
                 ar=served_ar_form(t, g.h, g.ep), shared=shared_forms(t, g), routed=impl)
     name = "served_ep_c32" + ("_fused" if impl == "fused" else "")
-    return C.Case(f"{name}_T{t}", t, cfg, ops, fn, ("moe_out", "residual"),
+    return C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"),
                   {"moe_out": "xa", "residual": "residual"}, compare=("moe_out", "residual"),
                   family="c32b_ep", meta=meta)
 
