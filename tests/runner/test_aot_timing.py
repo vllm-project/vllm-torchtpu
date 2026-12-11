@@ -112,3 +112,53 @@ def test_planted_mutation_drop_is_seen(timing):
     _, buf, counter = _run(fn, 3)
     assert int(counter) == 3
     assert torch.equal(buf, torch.full((4, 8), 6.0))
+
+
+def test_timed_decorator_counts_whole_calls(timing, monkeypatch, caplog):
+    monkeypatch.setenv("VLLM_TPU_AOT_TIMING", "1")
+    compiled = torch.compile(_step_fn, backend=_backend(), fullgraph=True)
+    fn = aot_timing.timed("step_fn")(compiled)
+    assert fn is not compiled and fn.__name__ == compiled.__name__
+    with caplog.at_level(logging.INFO):
+        outs, buf, counter = _run(fn, 4)
+        host_phases.begin_step()
+    assert int(counter) == 4 and torch.equal(buf, torch.full((4, 8), 10.0))
+    assert torch.equal(outs[-1], buf * 2 + 4)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "(whole call=calls a step/us a call) step_fn=1.00/" in text
+
+
+def test_timed_is_identity_without_the_knob(monkeypatch):
+    monkeypatch.delenv("VLLM_TPU_AOT_TIMING", raising=False)
+    compiled = torch.compile(_step_fn, backend=_backend(), fullgraph=True)
+    assert aot_timing.timed("step_fn")(compiled) is compiled
+
+
+def test_other_thread_whole_calls_not_counted(timing):
+    import threading
+    import time
+
+    t = threading.Thread(target=aot_timing.call_done, args=("x", time.perf_counter_ns()))
+    t.start()
+    t.join()
+    assert "x" not in aot_timing._calls
+
+
+def test_cpu_time_by_phase(timing, caplog):
+    def spin(us):
+        import time
+
+        end = time.perf_counter_ns() + us * 1000
+        while time.perf_counter_ns() < end:
+            pass
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(4):
+            host_phases.begin_step()
+            spin(200)
+            host_phases.mark("busy")
+            host_phases.mark("empty")
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("AOTCPU")]
+    assert lines and lines[-1].startswith("AOTCPU rank=0 steps=4 cpu_us=")
+    fields = dict(f.split("=") for f in lines[-1].split(") ")[1].split())
+    assert int(fields["busy"]) >= 150 and int(fields["busy"]) > int(fields["empty"])

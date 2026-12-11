@@ -13,6 +13,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import aot_timing
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -617,8 +618,10 @@ class Qwen4ExpAdapter:
     def _fused_fn(self):
         fn = getattr(self, "_fused", None)
         if fn is None:
-            fn = self._fused = torch.compile(
-                fused_step_inputs, backend="tpu", fullgraph=True, dynamic=False
+            fn = self._fused = aot_timing.timed("fused_step_inputs")(
+                torch.compile(
+                    fused_step_inputs, backend="tpu", fullgraph=True, dynamic=False
+                )
             )
         return fn
 

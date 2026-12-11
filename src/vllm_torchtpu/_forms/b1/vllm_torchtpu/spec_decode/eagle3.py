@@ -5,6 +5,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import time
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -35,7 +36,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.runner import greedy_top_tokens, host_phases
+from vllm_torchtpu.runner import aot_timing, greedy_top_tokens, host_phases
 from vllm_torchtpu.runner import pp_last_async_drafter as _pparf  # q38 PPARF (default off)
 from vllm_torchtpu.runner import w0_ring as _w0_ring
 from vllm_torchtpu.spec_decode.utils import (
@@ -196,9 +197,11 @@ def _async_seed_inputs_impl(
 
 # The chunk's input_ids carry the draft forward's dynamic-dim marks; see
 # _static_shape_args.
-_async_seed_inputs_compiled = _static_shape_args(
-    torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
-        _async_seed_inputs_impl
+_async_seed_inputs_compiled = aot_timing.timed("async_seed_inputs")(
+    _static_shape_args(
+        torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
+            _async_seed_inputs_impl
+        )
     )
 )
 
@@ -1001,7 +1004,11 @@ class Eagle3Proposer:
                     self._check_warm[1] = True
                 else:
                     self._mtp_fused_loop_warm = True
-            return program(input_ids, positions, hidden_states, seq_lens)
+            start = time.perf_counter_ns() if aot_timing.CALLS_ON else 0
+            out = program(input_ids, positions, hidden_states, seq_lens)
+            if start:
+                aot_timing.call_done("mtp_fused_loop", start)
+            return out
 
     def _draft_model_for_step(self, step_idx: int) -> torch.nn.Module:
         """The compiled program draft step `step_idx` runs.
@@ -1456,6 +1463,7 @@ class Eagle3Proposer:
         )
         return owner
 
+    @aot_timing.timed("draft_propose_token")
     @_static_shape_args
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1541,6 +1549,7 @@ class Eagle3Proposer:
             torch.index_select(last_hidden, 0, indices),
         )
 
+    @aot_timing.timed("draft_gather_positions")
     @_static_shape_args
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_gather_positions(
@@ -2924,7 +2933,10 @@ class Eagle3Proposer:
                 self._mtp_loop_model_warm = True
             if step_idx == 0:
                 host_phases.mark("dp_fwd0_ctx")
+            start = time.perf_counter_ns() if aot_timing.CALLS_ON else 0
             out = model(**kwargs)
+            if start:
+                aot_timing.call_done(f"mtp_model_step{min(step_idx, 1)}", start)
 
         return self._unwrap_model_out(out)
 

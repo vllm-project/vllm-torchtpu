@@ -15,6 +15,13 @@ and rank 0 logs one ``AOTSITE`` line a call site with its mutated inputs
 (shape, dtype, bytes, whether a view, and whether the same tensor object comes
 back on the next call).
 
+Call sites wrapped with ``timed`` (or timing themselves with ``call_done``)
+also report each compiled call whole, dynamo's frame and guards and the
+wrappers outside the runtime wrapper included. Each host phase's on-CPU time
+of the step thread (``time.thread_time_ns`` at every mark) goes in an
+``AOTCPU`` line beside the AOTTIME line; the phase's wall time minus it is the
+time the thread spent off CPU (waiting for the GIL, a lock or a device read).
+
 The timing wrappers are generated through torch's own
 ``_compile_and_exec_source``, so their code objects carry a file name under
 torch/_functorch and dynamo skips their frames as it skips the generated
@@ -23,12 +30,14 @@ and they call no Python function of their own: builtins, attribute reads and
 list updates only.
 """
 
+import functools
 import os
 import sys
 import threading
 import time
 from typing import Any
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -58,6 +67,10 @@ _last_info: list | None = None
 # Label -> [calls, ns] of whole calls timed by their call sites since the last
 # report (``call_done``).
 _calls: dict[str, list[int]] = {}
+# The step thread's CPU time at its last host phase mark (0: none yet) and the
+# CPU ns by phase since the last report.
+_cpu_last = [0]
+_cpu: dict[str, int] = {}
 
 _SITE = [0, 0, 0, None, 0, None, 0, 0, 0, False]
 
@@ -130,8 +143,6 @@ def install(rank: int) -> None:
     global _installed, _orig, _rank, CALLS_ON
     if _installed:
         return
-    from vllm_torchtpu import envs
-
     if not envs.VLLM_TPU_HOST_PHASES:
         logger.warning(
             "VLLM_TPU_AOT_TIMING needs VLLM_TPU_HOST_PHASES=N (its report cadence); "
@@ -191,7 +202,9 @@ def install(rank: int) -> None:
 def call_done(label: str, start_ns: int) -> None:
     """Adds one whole call that began at ``start_ns`` (perf_counter_ns) to
     ``label``: the call site's view of a compiled module's call, dynamo and
-    the module wrapper included."""
+    the module wrapper included. Calls on other threads are not counted."""
+    if threading.get_ident() != _main[0]:
+        return
     e = _calls.get(label)
     if e is None:
         e = _calls[label] = [0, 0]
@@ -199,12 +212,45 @@ def call_done(label: str, start_ns: int) -> None:
     e[1] += time.perf_counter_ns() - start_ns
 
 
+def timed(label: str):
+    """Times every call of the decorated compiled callable whole under ``label``
+    (``call_done``); returns the callable itself unless VLLM_TPU_AOT_TIMING is
+    set when the decorator runs (module import)."""
+
+    def deco(fn):
+        if not envs.VLLM_TPU_AOT_TIMING:
+            return fn
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            if not CALLS_ON:
+                return fn(*args, **kwargs)
+            start = time.perf_counter_ns()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                call_done(label, start)
+
+        return wrapper
+
+    return deco
+
+
 def on_step() -> None:
-    _main[0] = threading.get_ident()
+    ident = threading.get_ident()
+    if ident != _main[0]:
+        _main[0] = ident
+        _cpu_last[0] = 0
 
 
 def on_mark(name: str) -> None:
-    """Charges the calls since the previous mark to the phase ``name``."""
+    """Charges the step thread's CPU time and the calls since the previous mark
+    to the phase ``name``."""
+    if threading.get_ident() == _main[0]:
+        now = time.thread_time_ns()
+        if _cpu_last[0]:
+            _cpu[name] = _cpu.get(name, 0) + now - _cpu_last[0]
+        _cpu_last[0] = now
     if not _pend:
         return
     s = _seg.get(name)
@@ -306,8 +352,20 @@ def report(steps: int, every: int) -> None:
         sites,
         calls or "none",
     )
+    if _cpu:
+        logger.info(
+            "AOTCPU rank=%d steps=%d cpu_us=%.0f (phase=step thread CPU us a step) %s",
+            _rank,
+            steps,
+            sum(_cpu.values()) / 1e3 / every,
+            " ".join(
+                f"{k}={v / 1e3 / every:.0f}"
+                for k, v in sorted(_cpu.items(), key=lambda kv: -kv[1])
+            ),
+        )
     _seg.clear()
     _calls.clear()
+    _cpu.clear()
 
 
 def uninstall_for_test() -> None:
@@ -326,6 +384,8 @@ def uninstall_for_test() -> None:
     CALLS_ON = False
     _last_info = None
     _calls.clear()
+    _cpu.clear()
+    _cpu_last[0] = 0
     _stack.clear()
     _pend.clear()
     _seg.clear()
