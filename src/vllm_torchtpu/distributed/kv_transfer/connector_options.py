@@ -14,7 +14,9 @@
 """Opt-in options of the TPU KV connectors in ``kv_connector_extra_config``.
 
 Each connector reads its options with ``read_options`` into one of the frozen
-dataclasses below, whose fields are the option names, types and defaults. A
+dataclasses below, whose fields are the option names, types and defaults. The
+platform's start-up check refuses an option set on a connector that does not
+read it (``refuse_other_options``), on every connector of the config. A
 connector's ``kv_connector_extra_config`` also holds settings that are not
 options (``connectors``, ``cpu_bytes_to_use``, ...); their own readers take
 them. Every field's annotation must be a class, not a string, so this module
@@ -81,6 +83,25 @@ def option_names(options_cls: type) -> frozenset[str]:
     return frozenset(f.name for f in dataclasses.fields(options_cls))
 
 
+def refuse_other_options(
+    connector: str, options_cls: type | None, extra_config: Mapping[str, Any] | None
+) -> None:
+    """Raise ValueError if ``extra_config``, the ``kv_connector_extra_config``
+    of ``connector``, sets an option of another connector: one of
+    ``CONNECTOR_OPTIONS`` that is not a field of ``options_cls``, the options
+    ``connector`` reads (None: it reads none). ``connector`` would ignore it,
+    whatever its value."""
+    own = option_names(options_cls) if options_cls is not None else frozenset()
+    keys = (extra_config or {}).keys()
+    for name, other_cls in CONNECTOR_OPTIONS.items():
+        misplaced = sorted((option_names(other_cls) - own) & keys)
+        if misplaced:
+            raise ValueError(
+                f"{connector}'s kv_connector_extra_config sets {misplaced}: "
+                f"options of {name}, which {connector} does not read"
+            )
+
+
 def read_options[T](options_cls: type[T], extra_config: Mapping[str, Any] | None) -> T:
     """The options of ``options_cls`` in ``extra_config``; defaults for the rest.
 
@@ -90,15 +111,8 @@ def read_options[T](options_cls: type[T], extra_config: Mapping[str, Any] | None
     that are no connector's option are left to their own readers.
     """
     extra_config = extra_config or {}
-    own = option_names(options_cls)
     reader = next(n for n, cls in CONNECTOR_OPTIONS.items() if cls is options_cls)
-    for name, other_cls in CONNECTOR_OPTIONS.items():
-        misplaced = sorted((option_names(other_cls) - own) & extra_config.keys())
-        if misplaced:
-            raise ValueError(
-                f"{reader}'s kv_connector_extra_config sets {misplaced}: "
-                f"options of {name}, which {reader} does not read"
-            )
+    refuse_other_options(reader, options_cls, extra_config)
     values = config_section.typed_fields(
         options_cls,
         extra_config,
