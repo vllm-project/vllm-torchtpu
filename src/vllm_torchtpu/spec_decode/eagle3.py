@@ -304,6 +304,25 @@ class Eagle3Proposer:
         """
         return not self._draft_kv_shared
 
+    @property
+    def _draft_uses_mrope(self) -> bool:
+        """Whether the draft model expects 2-D ``[3, N]`` M-RoPE positions.
+
+        Standalone EAGLE-3 checkpoints can declare plain 1-D RoPE even when
+        the target model uses M-RoPE. Checking ``draft_model_config.uses_mrope``
+        matches upstream vLLM's ``EagleProposer._set_positions``; falls back to
+        ``self.runner.uses_mrope`` when ``draft_model_config`` or its
+        ``uses_mrope`` attribute is unset (e.g. in unit tests with stub
+        configs).
+        """
+        draft_model_config = getattr(
+            self.speculative_config, "draft_model_config", None
+        )
+        uses_mrope = getattr(draft_model_config, "uses_mrope", None)
+        if uses_mrope is not None:
+            return bool(uses_mrope)
+        return bool(getattr(self.runner, "uses_mrope", False))
+
     def load_model(self, target_model) -> None:
         """Load the draft model and share embeddings/lm_head with target.
 
@@ -1422,7 +1441,7 @@ class Eagle3Proposer:
             ]
             loop_positions = [
                 _maybe_pad_dim1(pos, p)
-                if (runner.uses_mrope and pos.ndim == 2)
+                if (self._draft_uses_mrope and pos.ndim == 2)
                 else _maybe_pad_dim0(pos, p)
                 for pos, p in zip(positions_carry_per_chunk, padded_nr_per_chunk)
             ]
@@ -1772,7 +1791,13 @@ class Eagle3Proposer:
             )
         )
 
-        return (draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out)
+        positions = chunk.position_ids
+        if positions.ndim == 2 and not self._draft_uses_mrope:
+            # Target uses M-RoPE [3, N] while this draft uses plain 1-D RoPE.
+            # Slice row 0 (temporal/text positions), mirroring upstream vLLM's
+            # EagleProposer._set_positions.
+            positions = positions[0]
+        return (draft_input_ids, positions, gather_indices, num_rejected_out)
 
     def _target_draft_attn_metadata(
         self, chunk: DraftChunkInputs
@@ -2379,16 +2404,15 @@ class Eagle3Proposer:
         num_reqs = runner.num_reqs_max_model_len
         input_ids = torch.zeros(bucket, dtype=torch.int32, device=runner.device)
         # Two consumers, two ranks. The draft forward takes mrope-shaped
-        # positions [3, N] on models that use them, and its compiled graph
-        # is specialized on that rank (dynamic_arg_dims marks positions
-        # dim -1), so a 1-D dummy trips the guard with
-        # `IndexError: Dimension out of range`. The attn-metadata build
-        # always wants the 1-D token positions, matching
-        # runner.position_ids.
+        # positions [3, N] only when the draft model itself uses M-RoPE, and
+        # its compiled graph is specialized on that rank (dynamic_arg_dims
+        # marks positions dim -1), so a mismatched rank trips the guard with
+        # `IndexError: Dimension out of range`. The attn-metadata build always
+        # wants the 1-D token positions, matching runner.position_ids.
         token_positions = torch.zeros(bucket, dtype=torch.int32, device=runner.device)
         positions = (
             torch.zeros((3, bucket), dtype=torch.int32, device=runner.device)
-            if runner.uses_mrope
+            if self._draft_uses_mrope
             else token_positions
         )
         target_hidden_states = torch.zeros(
@@ -2463,9 +2487,9 @@ class Eagle3Proposer:
             ),
             loop_input_ids=torch.zeros(p, dtype=torch.int32, device=runner.device),
             # Mirrors the real loop carry, which stays mrope-shaped across steps
-            # (propose() pads it with _maybe_pad_dim1 when pos.ndim == 2).
+            # only when the draft model uses M-RoPE.
             loop_positions=torch.zeros(
-                (3, p) if runner.uses_mrope else (p,),
+                (3, p) if self._draft_uses_mrope else (p,),
                 dtype=torch.int32,
                 device=runner.device,
             ),
