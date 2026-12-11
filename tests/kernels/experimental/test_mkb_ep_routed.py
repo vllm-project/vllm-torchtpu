@@ -62,3 +62,37 @@ def test_ep_routed_c32_matches_served(t, rank, skew):
     assert np.array_equal(got.view(np.uint16), ref.view(np.uint16))
     assert np.abs(ref.astype(np.float32)).sum() > 0
     assert not np.any(ref[t - 3:].astype(np.float32))  # padded rows: routed output 0
+
+
+@pytest.mark.parametrize("ovl", ["a", "d", "a,d"])
+@pytest.mark.parametrize("t,rank,skew,c32", [(16, 0, True, False), (32, 3, True, True)])
+def test_ep_routed_overlap_knobs_bitwise(ovl, t, rank, skew, c32):
+    """MKB_EP_OVERLAP schedules (weight DMAs ahead of the gather, no row-mask pass) keep the served bits."""
+    g, args = _case(t, rank, seed=200 + t + rank, skew=skew, c32=c32)
+    ref = np.asarray(epr.served_reference(*args, g=g, interpret=True))
+    got = np.asarray(epr.routed_call(*args, g=g, interpret=True, ovl=ovl))
+    assert np.array_equal(got.view(np.uint16), ref.view(np.uint16))
+    assert np.abs(ref.astype(np.float32)).sum() > 0
+
+
+@pytest.mark.parametrize("ovl", ["a", "d", "a,d"])
+def test_ep_routed_overlap_no_local_route(ovl):
+    """A rank no route lands on: the stream skips its prologue (knob a's gather / zeroing); routed output 0."""
+    g, args = _case(16, 2, seed=7)
+    ids = np.asarray(args[0]).copy()
+    ids[(ids // LOCAL) == 2] = 0  # nothing on rank 2's native experts
+    ids[ids == ((2 + 3) % EP) * LOCAL + (2 % LOCAL)] = 0  # nor on its replica
+    args = (jnp.asarray(ids),) + args[1:]
+    ref = np.asarray(epr.served_reference(*args, g=g, interpret=True))
+    got = np.asarray(epr.routed_call(*args, g=g, interpret=True, ovl=ovl))
+    assert np.array_equal(got.view(np.uint16), ref.view(np.uint16))
+    assert not np.any(ref.astype(np.float32))
+
+
+def test_overlap_knobs_parse():
+    assert epr.overlap_knobs("a+b2,d") == {"a", "b2", "d"}
+    assert epr.overlap_knobs("") == frozenset()
+    with pytest.raises(AssertionError):
+        epr.overlap_knobs("b,b2")
+    with pytest.raises(AssertionError):
+        epr.overlap_knobs("x")

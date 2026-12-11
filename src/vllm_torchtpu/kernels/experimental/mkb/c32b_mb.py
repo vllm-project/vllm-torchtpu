@@ -136,10 +136,12 @@ def mkb_c32_ep_seq(t, cfg):
 
 # ---- the EP MoE block alone: MKB (ep_layer.ep_moe, Kernel A body + EP routed) on served_ep_c32's operands ----------
 
-def mkb_ep_block(t, cfg):
+def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
     """ep_layer.ep_moe on tools.c32b_cases.served_ep_c32's operands / outputs (xa, residual) -> (moe_out, residual):
     the per-layer EP block cost next to the served one (pair them for timing; bits differ: Kernel A's norm / router /
-    shared / AR forms)."""
+    shared / AR forms). overlap: ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP); slots: the stream's weight
+    slots (None = SLOTS / MKB_C32B_SLOTS)."""
+    slots = SLOTS.get(t, 3) if slots is None else slots
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer
     from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
     g = S.geom(cfg)
@@ -157,10 +159,28 @@ def mkb_ep_block(t, cfg):
                                   w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None],
                                   w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x",
                                   num_experts=g.e, local=g.local, groups=g.groups, refine=1, skip_padded=True,
-                                  slots=SLOTS.get(t, 3), hier_tab=tab, hier_mode=form[5:] if tab is not None else "full",
-                                  interpret=cfg.interpret)
+                                  slots=slots, hier_tab=tab, hier_mode=form[5:] if tab is not None else "full",
+                                  interpret=cfg.interpret, overlap=overlap)
         return {"moe_out": mo, "residual": res}
 
-    return C.Case("mkb_ep_block", t, cfg, ops, fn, ("moe_out", "residual"), {"moe_out": "xa", "residual": "residual"},
+    return C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), {"moe_out": "xa", "residual": "residual"},
                   compare=("moe_out", "residual"), family="c32b_ep",
                   meta=dict(layers=1, ar="flat" if tab is None else form))
+
+
+# A/B arms of the routed region's overlap knobs in one mb job (same bits as mkb_ep_block; ep_routed.overlap_knobs):
+#   mkb_ep_block_ovl_<knobs joined by _>[_s<slots>], e.g. mkb_ep_block_ovl_a_b, mkb_ep_block_ovl_a_b2_d_s3,
+#   mkb_ep_block_ovl_none_s3 (no knob, 3 weight slots at every T).
+_OVL_PREFIX = "mkb_ep_block_ovl_"
+
+
+def __getattr__(attr):
+    if not attr.startswith(_OVL_PREFIX):
+        raise AttributeError(attr)
+    parts = attr[len(_OVL_PREFIX):].split("_")
+    slots = None
+    if parts and parts[-1][:1] == "s" and parts[-1][1:].isdigit():
+        slots = int(parts.pop()[1:])
+    from vllm_torchtpu.kernels.experimental.mkb import ep_routed
+    knobs = ep_routed.overlap_knobs(",".join(p for p in parts if p != "none"))
+    return functools.partial(mkb_ep_block, overlap=knobs, slots=slots, name=attr)
