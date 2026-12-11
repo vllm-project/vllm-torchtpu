@@ -600,3 +600,16 @@ def test_lazy_push_is_off_in_setups_it_does_not_cover(monkeypatch):
     assert blocker(core, _config()) == (
         "stages that hand off without draining the slice"
     )
+
+
+def test_lazy_push_stays_off_under_the_buffered_handoff(monkeypatch):
+    from vllm.v1.engine import core as engine_core
+
+    class FakeCore:
+        pass
+
+    monkeypatch.setattr(engine_core, "EngineCore", FakeCore)
+    monkeypatch.setattr(pp_lazy_step.envs, "TPU_PP_LAZY_PUSH", True)
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
+    pp_lazy_step.patch_engine_core_for_lazy_push(_config(4))
+    assert not hasattr(FakeCore, "_tpu_pp_lazy_patch")

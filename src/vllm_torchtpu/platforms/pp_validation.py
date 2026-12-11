@@ -191,10 +191,40 @@ def patch_engine_core_for_pp_mtp_prefill_kv(vllm_config: Any) -> None:
     EngineCore._tpu_pp_mtp_kv_patch = True
 
 
+def _check_buffered_handoff_depth(vllm_config: Any) -> None:
+    """Raise ValueError for a buffered hand-off depth the hand-off cannot
+    run (TPU_PP_HANDOFF=buffered only)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.distributed.pp_engine import buffered_handoff
+
+    if not buffered_handoff():
+        return
+    if envs.TPU_PP_HANDOFF_DEPTH < 1:
+        # A stage queues at most this many forwards for the next one; with
+        # none it could hand nothing on.
+        raise ValueError(
+            f"TPU_PP_HANDOFF_DEPTH must be at least 1, got {envs.TPU_PP_HANDOFF_DEPTH}."
+        )
+    # Counts the activations and, for a model whose layers share a top-k
+    # index table, that table; the hand-off checks again with the
+    # tensors the model hands on.
+    from vllm_torchtpu.distributed.pp_buffered import check_buffered_receives
+
+    hf_config = vllm_config.model_config.hf_text_config
+    carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
+    check_buffered_receives(
+        vllm_config.parallel_config.pipeline_parallel_size,
+        envs.TPU_PP_HANDOFF_DEPTH,
+        carried,
+    )
+
+
 def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     """Reject configurations the TPU pipeline-parallel path does not serve.
 
-    Raises NotImplementedError naming the unsupported feature.
+    Raises NotImplementedError naming the unsupported feature, and
+    ValueError for a buffered hand-off depth below one or deeper than a
+    device's receive flags allow.
     """
     parallel_config = vllm_config.parallel_config
     if parallel_config.pipeline_parallel_size <= 1:
@@ -294,6 +324,7 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         raise NotImplementedError(
             f"Pipeline parallelism on TPU does not support {unsupported} yet.{remedy}"
         )
+    _check_buffered_handoff_depth(vllm_config)
     transfer = vllm_config.kv_transfer_config
     if (
         pp_mtp_prefill_kv_only(vllm_config)

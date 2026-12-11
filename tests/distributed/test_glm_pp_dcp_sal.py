@@ -11,21 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A TP/DCP decode taking SEQ_ALONG_LANE indexer pages from a pipeline prefill.
+"""GLM pipeline prefill -> TP/DCP decode with the SEQ_ALONG_LANE indexer cache.
 
-The producer is a pipeline TP1 prefill on another tree; this tree is its
-decode. At interleave == block size every indexer page belongs to one decode
-rank and ships whole. The pages are written by the indexer cache writer's XLA
-golden, lowered by the worker span registration (the PP -> DCP path shared
-with the producer tree), replayed through test_glm_dcp_spans's planner
-emulation, and compared byte for byte with the pages the same golden writes at
-this decode's own DCP (page, slot) addressing (`get_dcp_page_and_slot`, the
-address map of `coalesced_kv_append_dcp`); the reader's `cp_local_to_global`
-must find every token's record where the transfer left it. Also: the decode
-admits the layout only when launched at interleave == block size, a packed-row
+A pipeline TP1 prefill feeds a TP/DCP decode. At interleave == block size
+every indexer page belongs to one decode rank and ships whole. The pages are
+written by the indexer cache writer's XLA golden, lowered by the pipeline
+stage worker's span registration, replayed through test_glm_dcp_spans's
+planner emulation, and compared byte for byte with the pages the same golden
+writes at the decode's own DCP (page, slot) addressing
+(`get_dcp_page_and_slot`, the address map of `coalesced_kv_append_dcp`); the
+reader's `cp_local_to_global` must find every token's record where the
+transfer left it. Also: the decode admits the layout only when launched at
+interleave == block size, the producer only as a pipeline TP1 stage whose
+DCP destination interleave is the block size, a packed-row
 (HEAD_ALONG_SUBLANE) peer is refused by the layout fingerprint and by the
 transfer parameters, and the fingerprint payload matches a literal the
-producer tree's test is to assert as well. The MLA caches use the SparseCore
+decode tree's test asserts as well. The MLA caches use the SparseCore
 word-row layouts of the PP8 x TP1 prefill with a DCP decode. No TPU runtime or
 transport is involved.
 """
@@ -37,6 +38,7 @@ from unittest.mock import MagicMock, patch
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import layout_fingerprint as rlf
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
@@ -148,11 +150,11 @@ def _stage_manifest(layers, *, sal=True):
     )
 
 
-def _pp_producer():
+def _pp_producer(*, dst_dcp=DCP, dst_interleave=PAGE):
     worker = _make_raiden_worker(tp_rank=0, tp_size=1, pp_size=PP, block_size=PAGE)
     worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
-        "destination_decode_context_parallel_size": DCP,
-        "destination_cp_kv_cache_interleave_size": PAGE,
+        "destination_decode_context_parallel_size": dst_dcp,
+        "destination_cp_kv_cache_interleave_size": dst_interleave,
     }
     return worker
 
@@ -440,7 +442,8 @@ def test_sal_page_never_splits_below_a_whole_page_interleave(interleave):
 
 
 # ---------------------------------------------------------------------------
-# Admission: a DCP decode only, launched at interleave == block size.
+# Admission: a DCP decode launched at interleave == block size, and the
+# pipeline TP1 producer feeding it whole pages.
 # ---------------------------------------------------------------------------
 
 
@@ -456,10 +459,13 @@ class _ManifestBuilt(Exception):
         # worker does not judge it; the scheduler checks the launch value.
         ("dcp_decode_interleave_4", None),
         ("tp1_decode", "only on a DCP engine, got topology dp1_decode"),
-        ("pp_producer", "only on a DCP engine, got topology tp1_prefill"),
+        # Its DCP destination keeps every page on one rank.
+        ("pp_producer", None),
     ],
 )
-def test_glm_worker_admits_sal_only_on_a_dcp_decode(engine, message):
+def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
+    engine, message
+):
     worker = {
         "dcp_decode": lambda: _dcp_decode(),
         "dcp_decode_interleave_4": lambda: _dcp_decode(interleave=4),
@@ -500,6 +506,52 @@ def test_sal_decode_check_refuses_a_producer():
     worker = _pp_producer()
     with pytest.raises(ValueError, match="only on a DCP decode, got topology tp1_"):
         worker._validate_glm_seq_along_lane_decode("tp1_prefill")
+
+
+@pytest.mark.parametrize(
+    ("dst_dcp", "dst_interleave", "message"),
+    [
+        (DCP, PAGE, None),
+        (DCP, 128, "to the block size 256, got 128"),
+        (DCP, 8, "to the block size 256, got 8"),
+        (1, PAGE, "only on a DCP engine, got topology tp1_prefill"),
+    ],
+)
+def test_pipeline_producer_admits_sal_only_as_whole_pages(
+    dst_dcp, dst_interleave, message
+):
+    worker = _pp_producer(dst_dcp=dst_dcp, dst_interleave=dst_interleave)
+    worker.named_kv_caches = _stage_caches(STAGE_LAYERS[0])
+    with (
+        patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+        patch.object(worker, "_maybe_host_reshard_store"),
+        patch(f"{_MOD}._resolved_reshard_controller_address", return_value="c:1"),
+        patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=True),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=DCP),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
+        patch.object(
+            rpm, "verify_storage_binding", side_effect=_ManifestBuilt
+        ) as verify,
+        pytest.raises(_ManifestBuilt if message is None else ValueError) as error,
+    ):
+        worker._admit_raiden_glm_kv_cache(MagicMock(kv_cache_raw_tensors=()))
+    if message is not None:
+        assert message in str(error.value)
+        verify.assert_not_called()
+        return
+    manifest = verify.call_args.kwargs["manifest"]
+    pools = manifest.pools_of_class(rpm.TAG_DSA_IDX)
+    assert [pool.tag for pool in pools] == [f"dsa.idx.l{i}" for i in (0, 1, 2, 6)]
+    for pool in pools:
+        assert [(r.unit_bytes, r.num_units) for r in pool.regions] == [
+            (SAL_PAGE_BYTES, 1)
+        ]
+
+
+def test_sal_producer_check_refuses_a_decode_without_dcp():
+    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+    with pytest.raises(ValueError, match="only on a DCP engine, got topology dp1_"):
+        worker._validate_glm_seq_along_lane_producer("dp1_decode")
 
 
 @pytest.mark.parametrize(
@@ -572,6 +624,107 @@ def test_pp8_dcp_fingerprint_matches_the_cross_tree_golden():
     assert GOLDEN_SAL_FINGERPRINT != GOLDEN_HAS_FINGERPRINT
 
 
+# The same caches with the rope NeoX permute on one or both legs
+# (TPU_MLA_ROPE_NEOX_PERMUTE / TPU_INDEXER_ROPE_NEOX_PERMUTE): the payload
+# declares mla_rope_order / indexer_rope_order = "half_split". The decode
+# tree's test asserts the same literals (and the two boot values below), so a
+# leg pair that permutes alike hashes to one of these on both sides, and any
+# one-sided order does not pair. Computed with plain Python, as above.
+_HALF_SPLIT_GOLDEN = {
+    (True, "mla+indexer"): (
+        "31e254c270b30d00b1e0546fbdc55cf5d947e3254e1b30b067f86f7019585496"
+    ),
+    (True, "mla"): "0fc0bb13593b02ea9c44e8e96d4466744746d558619d125e5056c3c6d918e3d1",
+    (True, "indexer"): (
+        "291f35ee37edfdf241998dea3a5cfa19f98b6e26762a886b00eb5a134466acbe"
+    ),
+    (False, "mla+indexer"): (
+        "f216258c135d067ff3668e8566092a78061f8b0416c1ddb3b7288184b5a6b22e"
+    ),
+    (False, "mla"): (
+        "99d23c033766770b9c3d909656ac9d95f14d7e1adf1844e32d2b8f4a97ba8cfe"
+    ),
+    (False, "indexer"): (
+        "8e1c7bedfb788c9049538326ebb9fe4a0bcbf37b42810a86f75679b1c3a921b3"
+    ),
+}
+_ROPE_ORDERS = {
+    "mla+indexer": (True, True),
+    "mla": (True, False),
+    "indexer": (False, True),
+}
+
+
+def _pp8_dcp_fingerprint(layers, *, sal, order=(False, False), versions=None):
+    return rlf.measured_glm_layout_fingerprint(
+        _stage_manifest(layers, sal=sal),
+        page_tokens=PAGE,
+        layout_getter=_glm_layout_getter,
+        package_version=versions or _glm_versions,
+        hash_indexer=False,
+        indexer_seq_along_lane=sal,
+        mla_rope_half_split=order[0],
+        indexer_rope_half_split=order[1],
+    )
+
+
+@pytest.mark.parametrize("sal", [True, False])
+@pytest.mark.parametrize("order", sorted(_ROPE_ORDERS))
+def test_pp8_dcp_half_split_fingerprint_matches_the_cross_tree_golden(sal, order):
+    # Every stage, a short stage holding no indexer layer, and the decode's
+    # full layer set hash alike, to the literal the decode tree asserts too.
+    for layers in (STAGE_LAYERS[0], STAGE_LAYERS[7], range(3, 6), range(79)):
+        fingerprint, _ = _pp8_dcp_fingerprint(
+            layers, sal=sal, order=_ROPE_ORDERS[order]
+        )
+        assert fingerprint == _HALF_SPLIT_GOLDEN[(sal, order)]
+
+
+@pytest.mark.parametrize("sal", [True, False])
+def test_pp8_dcp_mixed_rope_orders_never_pair(sal):
+    # A stage and the decode pair only on the same declared order: the four
+    # orders (none, MLA, indexer, both) hash to four different values.
+    stage = {
+        order: _pp8_dcp_fingerprint(STAGE_LAYERS[7], sal=sal, order=order)[0]
+        for order in [(False, False), *_ROPE_ORDERS.values()]
+    }
+    decode = {
+        order: _pp8_dcp_fingerprint(range(79), sal=sal, order=order)[0]
+        for order in stage
+    }
+    assert len(set(stage.values())) == 4
+    for producer_order, producer in stage.items():
+        for decode_order, decode_fp in decode.items():
+            assert (producer == decode_fp) == (producer_order == decode_order)
+
+
+def test_pp8_dcp_boot_fingerprints_with_the_run_wheels():
+    # The fingerprint the run's PP8 prefill and DCP decode legs log at boot
+    # (SEQ_ALONG_LANE, torch_tpu / libtpu as installed there): 668dd54c... with
+    # the interleaved order on both legs, d8eedc4f... once both legs permute
+    # both kinds. The decode tree asserts the same two values.
+    def run_wheels(package):
+        return {
+            "torch_tpu": "0.1.1+release.2026.9.22.20261003154636",
+            "libtpu": "0.0.47",
+        }[package]
+
+    interleaved, payload = _pp8_dcp_fingerprint(
+        STAGE_LAYERS[7], sal=True, versions=run_wheels
+    )
+    assert payload["indexer_layout"] == "seq_along_lane"
+    assert interleaved == (
+        "668dd54c7291fe15856408760d4ba18e0dcf8949bdbfe0367c03dbd6fa1e9736"
+    )
+    half_split, payload = _pp8_dcp_fingerprint(
+        STAGE_LAYERS[7], sal=True, order=(True, True), versions=run_wheels
+    )
+    assert payload["mla_rope_order"] == payload["indexer_rope_order"] == "half_split"
+    assert half_split == (
+        "d8eedc4fda28c23fd370508b0a732837af9524a50e6cefd6a6e8aeea7aa87304"
+    )
+
+
 @pytest.mark.parametrize("per_layer_tags", [True, False])
 @pytest.mark.parametrize("sal", [True, False])
 def test_connector_hashes_the_measured_indexer_page_by_the_tag_policy(
@@ -581,6 +734,12 @@ def test_connector_hashes_the_measured_indexer_page_by_the_tag_policy(
         patch(
             f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER",
             per_layer_tags,
+            create=True,
+        ),
+        # No stand-in wheel versions: the installed ones are hashed.
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS",
+            "",
             create=True,
         ),
         patch.object(
@@ -593,6 +752,7 @@ def test_connector_hashes_the_measured_indexer_page_by_the_tag_policy(
     measured.assert_called_once_with(
         "manifest",
         page_tokens=PAGE,
+        package_version=None,
         hash_indexer=not per_layer_tags,
         indexer_seq_along_lane=sal,
         # No rope order passed: the interleaved order, which declares nothing.
@@ -647,3 +807,44 @@ def test_decode_refuses_a_producer_with_the_other_indexer_layout(
     else:
         assert "indexer K cache layouts differ" in reason
         assert "VLLM_TPU_INDEXER_KV_CACHE_MODE" in reason
+
+
+@pytest.mark.parametrize(
+    ("sal", "identity"), [(True, False), (False, False), (True, True)]
+)
+def test_producer_names_only_a_sal_indexer_in_its_transfer_params(sal, identity):
+    # A DCP identity pair compares the indexer page in its fingerprint, so its
+    # params stay as they were.
+    producer = _make_raiden_scheduler(is_producer=True, block_size=PAGE, pp_size=PP)
+    producer.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": DCP,
+        "destination_cp_kv_cache_interleave_size": PAGE,
+    }
+    req = SimpleNamespace(
+        request_id="pipeline",
+        num_prompt_tokens=5000,
+        num_computed_tokens=5000,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params=None,
+    )
+    with (
+        patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
+        patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=identity),
+        patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=sal),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", PP),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_MAX_TRANSFER_TOKENS", None),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=DCP),
+    ):
+        # 4999 transfer tokens over 256-token pages: 20 pages.
+        delay, params = producer.request_finished(req, list(range(100, 120)))
+
+    assert delay
+    assert params["num_tokens"] == 4999
+    assert params["dst_interleave_size"] == PAGE
+    if sal and not identity:
+        assert params["src_indexer_layout"] == "seq_along_lane"
+    else:
+        assert "src_indexer_layout" not in params

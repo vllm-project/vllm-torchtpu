@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_POOL_TAGS_PER_LAYER: bool = False
     TPU_RAIDEN_POOL_TAGS_PER_STAGE: bool = False
     TPU_RAIDEN_PRODUCER_STAGE_LAYERS: str = ""
+    TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS: str = ""
     TPU_RAIDEN_MAX_TRANSFER_TOKENS: int | None = None
     TPU_RAIDEN_RESHARD_IMPL: str = "controller"
     TPU_RAIDEN_ADVERTISE_HOST: str = ""
@@ -205,6 +206,10 @@ if TYPE_CHECKING:
     TPU_PP_DYNAMIC_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_LAZY_PUSH: bool = False
+    TPU_PP_HANDOFF: str = "wave"
+    TPU_PP_HANDOFF_DEPTH: int = 2
+    TPU_PP_EARLY_LOAD_COMPLETION: bool = False
+    TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = True
     TPU_MLA_ROPE_NEOX_PERMUTE: bool = True
@@ -293,6 +298,7 @@ if TYPE_CHECKING:
     TPU_USE_RAIDEN_CONNECTOR: bool = False
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
+    TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING: bool = False
     TPU_SCHED_KV_PREFETCH_WAITING: int = 0
     TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
@@ -300,6 +306,7 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
     TPU_RAIDEN_INLINE_LOAD: bool = False
+    TPU_RAIDEN_SCHEDULER_COMPLETION: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
     KDA_MANUAL_STATE_DMA: bool | None = None
     KDA_MANUAL_H0_DMA: bool | None = None
@@ -394,6 +401,7 @@ if TYPE_CHECKING:
     TPU_MTP_ONEHOT_AR: bool = True
     TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: int = 0
     TPU_PP_MTP_PREFILL_KV: bool = False
+    TPU_PP_MTP_PASS1_ONLY: bool = True
     TPU_SAMPLER_BSEARCH_RADIX_BITS: int = 0
     TPU_SAMPLER_FAST_TOP_P: bool = True
     TPU_SAMPLER_FUSED_CHAIN: bool = True
@@ -1441,6 +1449,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # from its own layer split and refuses a different value here.
     "TPU_RAIDEN_PRODUCER_STAGE_LAYERS": env_str("TPU_RAIDEN_PRODUCER_STAGE_LAYERS", ""),
     "TPU_RAIDEN_GLM_ADMISSION": env_bool("TPU_RAIDEN_GLM_ADMISSION"),
+    # Stand-in torch_tpu / libtpu versions for the GLM layout fingerprint, as
+    # "torch_tpu=<version>;libtpu=<version>", for pairing peers that run
+    # different wheels. Give the peer's exact strings: torch_tpu's full local
+    # version (e.g. 0.1.1+release.2026.9.22.20261003154636) and the libtpu
+    # value its fingerprint uses (the pip version on trees without
+    # libtpu_key). Only those two entries change; the measured page geometry
+    # is still compared. Empty: the installed versions.
+    "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS": env_str(
+        "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS", ""
+    ),
     # GLM Stage-3 from a TP/DCP producer to a TP/DCP decode with the same TP =
     # DCP size, interleave and block size: each producer rank ships its whole
     # pages to the decode rank with the same index. Both peers must set it.
@@ -2018,6 +2036,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the pipeline only when stage 0 would otherwise idle and drops empty
     # steps, so requests share the pipeline (core/pp_lazy_step.py).
     "TPU_PP_LAZY_PUSH": env_bool("TPU_PP_LAZY_PUSH", default=False),
+    # How pipeline stages hand activations on: "wave" runs one collective
+    # launch on every stage per forward (distributed/pp_wave.py); "buffered"
+    # sends each forward's output point to point once it is done, and the
+    # engine keeps more steps in flight than stages (distributed/pp_buffered.py,
+    # distributed/pp_engine.py).
+    "TPU_PP_HANDOFF": env_with_choices("TPU_PP_HANDOFF", "wave", ["wave", "buffered"]),
+    # With TPU_PP_HANDOFF=buffered: the forwards a stage may queue for sending
+    # to the next stage before end_forward waits for room.
+    "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
+    # Pipeline parallelism with TPU_PP_HANDOFF=buffered: the engine drops
+    # steps without tokens that carry nothing for the workers and, after one,
+    # schedules again instead of waiting for its oldest step, so a finished
+    # async KV load is noticed within a loop iteration
+    # (core/pp_early_load_completion.py).
+    "TPU_PP_EARLY_LOAD_COMPLETION": env_bool(
+        "TPU_PP_EARLY_LOAD_COMPLETION", default=False
+    ),
+    # Seconds; 0 (default) disables. A pipeline engine with a KV connector
+    # logs, once per interval, the finished requests whose KV blocks wait on
+    # the connector's finished_sending (core/pp_early_load_completion.py).
+    "TPU_STAGE_TIMING_LOG_INTERVAL": env_float("TPU_STAGE_TIMING_LOG_INTERVAL", 0.0),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
@@ -2116,9 +2155,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE layout
     #     (falls back to "has" when block_size < 128 or when Raiden GLM admission
     #     is active with the default mode; without TPU_RAIDEN_GLM_DCP_IDENTITY,
-    #     Raiden GLM admission accepts an explicit "sal" only on a DCP decode
-    #     whose interleave is the block size, fed whole pages by a pipeline
-    #     prefill).
+    #     Raiden GLM admission accepts an explicit "sal" only for whole-page
+    #     transfers: on a DCP decode whose interleave is the block size, and on
+    #     the pipeline TP1 prefill feeding it whole pages).
     #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout.
     #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout.
     "VLLM_TPU_INDEXER_KV_CACHE_MODE": lambda: (
@@ -2369,6 +2408,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_POOL_STAGING_LEASES": env_nonnegative_int(
         "TPU_RAIDEN_POOL_STAGING_LEASES", 8
     ),
+    # Bounded host staging for the GLM pools of a Raiden GLM producer that is
+    # a TP1 / PCP1 / DCP1 pipeline stage: each GLM storage gets an arena of
+    # TPU_RAIDEN_POOL_STAGING_LEASES x ceil(max_model_len / block_size) pages
+    # instead of the full host mirror of its device pool; that many pages
+    # must stay below the pool's (the default 8 leases are too many at 1M
+    # context). Any other Raiden connector worker with it set refuses to
+    # start, and a stage whose arena tpu_sync does not bound on every storage
+    # refuses to boot.
+    "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING": env_bool(
+        "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING"
+    ),
     # Decode KV prefetch past a full running set (core/kv_prefetch_scheduler.py):
     # up to this many waiting requests start their remote KV pull while every
     # slot is taken, so a freed slot is refilled on the next step. 0 = off.
@@ -2412,6 +2462,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Load remote KV before the first forward, not in a no-forward step.
     "TPU_RAIDEN_INLINE_LOAD": env_bool("TPU_RAIDEN_INLINE_LOAD", default=False),
+    # Complete finished Raiden offload loads on the scheduler at the start of
+    # each schedule() instead of through the worker echo
+    # (core/raiden_scheduler_completion.py).
+    "TPU_RAIDEN_SCHEDULER_COMPLETION": env_bool(
+        "TPU_RAIDEN_SCHEDULER_COMPLETION", default=False
+    ),
     # Comma-separated dot-bounded module prefix names to quantize to FP8 on load.
     # Examples: QUANTIZE_ON_LOAD_PREFIXES="self_attn,shared_experts,layers.0.mlp"
     "QUANTIZE_ON_LOAD_PREFIXES": lambda: [
@@ -2757,6 +2813,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without speculation and the consumer receives the drafter KV with the
     # target's (platforms/pp_validation.py).
     "TPU_PP_MTP_PREFILL_KV": env_bool("TPU_PP_MTP_PREFILL_KV"),
+    # Under TPU_PP_MTP_PREFILL_KV on a pure KV producer (kv_producer, not
+    # kv_both) with num_speculative_tokens 1, no async scheduling and no EP-DP
+    # lockstep, no draft token is ever read on the last stage. There draft
+    # step 0 runs only the MTP layer's KV-only pass (spec_decode/mtp_kv_only.py)
+    # over every row, which writes the same draft KV and indexer-K entries,
+    # and the MTP layer's MLP is freed at load (spec_decode/mtp_mlp_release.py).
+    # A draft the KV-only pass cannot serve keeps the full layer, with a
+    # warning. Read only where TPU_PP_MTP_PREFILL_KV applies. 0 keeps the full
+    # draft step 0 and its MLP (for A/B runs and rollback); the draft's compile
+    # sizes follow the pipeline-chunk buckets either way.
+    "TPU_PP_MTP_PASS1_ONLY": env_bool("TPU_PP_MTP_PASS1_ONLY", default=True),
     # Bits of the float32 threshold bisection resolved per vocab pass in
     # top-k/top-p masking (2**bits - 1 candidate thresholds per pass, same
     # result as 1 bit/pass since the predicate is monotonic). 0 = 1. Measured

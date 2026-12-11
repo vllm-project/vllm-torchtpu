@@ -85,6 +85,8 @@ from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
+from vllm_torchtpu.distributed.pp_buffered import PPBuffered, hbm_reserve_bytes
+from vllm_torchtpu.distributed.pp_engine import buffered_handoff
 from vllm_torchtpu.distributed.pp_wave import PPWave, pp_rank_flags
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
@@ -178,7 +180,7 @@ from vllm_torchtpu.tracing.utils import (
     extract_kv_lens_for_tracing,
     extract_request_ids_for_tracing,
 )
-from vllm_torchtpu.utils import synchronize_device, synchronize_tensors
+from vllm_torchtpu.utils import fresh_buffer, synchronize_device, synchronize_tensors
 from vllm_torchtpu.worker.cpu_pin import WorkerCpuPinner
 
 if TYPE_CHECKING:
@@ -668,6 +670,8 @@ class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
+    # Default for a runner built without __init__.
+    _pp_handoff: PPWave | PPBuffered | None = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -1131,9 +1135,10 @@ class TPUModelRunner(GPUModelRunner):
         # Stages before the last hand their hidden states to the next stage
         # instead of sampling; stages after the first take them as input.
         self._pp_is_first, self._pp_is_last = pp_rank_flags(self.parallel_config)
-        # Hand-off wave over ICI; built in capture_model, where every stage
-        # reaches the same point.
-        self._pp_wave: PPWave | None = None
+        # Hand-off between stages, built in capture_model, where every stage
+        # reaches the same point: the lockstep wave over ICI (pp_wave), or
+        # with TPU_PP_HANDOFF=buffered point-to-point sends (pp_buffered).
+        self._pp_handoff = None
         # A sparse model's shared top-k index table, when this stage's layers
         # cannot all recompute it; set at load time under a pipeline.
         self._pp_topk_buffer: torch.Tensor | None = None
@@ -4234,6 +4239,37 @@ class TPUModelRunner(GPUModelRunner):
             num_chunks += 1
         return num_chunks, max_chunk_reqs
 
+    def _pp_forward_rows(self, scheduler_output: "SchedulerOutput") -> list[int]:
+        """The padded token count of each forward this step runs, in order,
+        as _prepare_inputs sizes them, without staging any tensors."""
+        planner = self.sequence_layout_planner
+        assert planner is not None
+        num_reqs = self.input_batch.num_reqs
+        rows: list[int] = []
+        all_counts = [
+            scheduler_output.num_scheduled_tokens[self.input_batch.req_ids[i]]
+            for i in range(num_reqs)
+        ]
+        start_index = 0
+        while start_index < num_reqs:
+            counts = all_counts[start_index:]
+            if self.most_model_len is None or max(counts) > self.most_model_len:
+                chunk_reqs = self.num_reqs_max_model_len
+            else:
+                assert self.num_reqs_most_model_len is not None
+                chunk_reqs = self.num_reqs_most_model_len
+            counts = counts[:chunk_reqs]
+            rows.append(
+                planner.padded_num_tokens(
+                    runner=self,
+                    scheduler_output=scheduler_output,
+                    start_index=start_index,
+                    num_scheduled_tokens_per_req=np.array(counts, dtype=np.int32),
+                )
+            )
+            start_index += len(counts)
+        return rows
+
     def _dp_coordinated_step(
         self,
         local_num_tokens: int,
@@ -4417,6 +4453,10 @@ class TPUModelRunner(GPUModelRunner):
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
         )
         self._dp_step_num_chunks = target_num_chunks
+        if isinstance(self._pp_handoff, PPBuffered) and not self._pp_is_first:
+            # Post this step's receives first, so the previous stage can send
+            # while this one prepares its inputs.
+            self._pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
 
         # Run the multimodal (vision) encoder. vLLM's base
         # GPUModelRunner.execute_model does this; our override must do it
@@ -4620,8 +4660,8 @@ class TPUModelRunner(GPUModelRunner):
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
             intermediate_tensors = None
-            if self._pp_wave is not None:
-                intermediate_tensors = self._pp_wave.start_forward(num_tokens_padded)
+            if self._pp_handoff is not None:
+                intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
                 self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
 
             trace_kwargs: dict[str, Any] = {}
@@ -4691,16 +4731,16 @@ class TPUModelRunner(GPUModelRunner):
             if not self._pp_is_last:
                 # The next stage continues this chunk; logits and sampling
                 # happen on the last stage.
-                assert self._pp_wave is not None
-                self._pp_wave.end_forward(
+                assert self._pp_handoff is not None
+                self._pp_handoff.end_forward(
                     self._pp_outgoing_tensors(hidden_states.tensors, num_tokens_padded),
                     num_tokens_padded,
                 )
                 start_index = end_index
                 chunk_index += 1
                 continue
-            if self._pp_wave is not None:
-                self._pp_wave.end_forward(None, num_tokens_padded)
+            if self._pp_handoff is not None:
+                self._pp_handoff.end_forward(None, num_tokens_padded)
 
             sequence_layout_planner = _get_sequence_layout_planner_for_runner(self)
             layout_plan = self._last_sequence_layout_plan
@@ -6339,6 +6379,33 @@ class TPUModelRunner(GPUModelRunner):
 
             prefill_token_split.arm(self.model, self.num_tokens_paddings)
 
+        # Last: after every hook above that reads the draft's MoE (the drafter
+        # load, the fused MoE decode, moe_tp_decode and its nvfp4 arming, the
+        # prequant pairing and the prefill split), and before the KV cache is
+        # sized, so the HBM it frees goes to KV blocks.
+        self._release_pass1_only_mtp_mlp()
+
+    def _release_pass1_only_mtp_mlp(self) -> None:
+        """Free the MTP layer's MLP where the drafter runs pass 1 alone
+        (TPU_PP_MTP_PASS1_ONLY on a pipeline's last stage): nothing there
+        calls it. The drafter's own flag decides, so a drafter that fell back
+        to the full layer keeps it; EPLB keeps it too. The target goes in so
+        that buffers the MoE arming shares between its layers and the draft's
+        count as kept, not as survivors (spec_decode/mtp_mlp_release.py)."""
+        if not (getattr(self, "_pp_mtp_kv_only", False) and envs.TPU_PP_MTP_PASS1_ONLY):
+            return
+        from vllm_torchtpu.spec_decode.mtp_mlp_release import (
+            release_pass1_only_mtp_mlp,
+        )
+
+        release_pass1_only_mtp_mlp(
+            self.drafter,
+            self.vllm_config,
+            self.parallel_config,
+            self.device,
+            target_model=self.model,
+        )
+
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
         self._initialize_quantization_kernels()
@@ -6655,8 +6722,8 @@ class TPUModelRunner(GPUModelRunner):
             padding_state.update(num_tokens if profiling else 0, num_tokens)
         intermediate_tensors = None
         if through_handoff:
-            assert self._pp_wave is not None and not profiling
-            intermediate_tensors = self._pp_wave.start_forward(num_tokens)
+            assert self._pp_handoff is not None and not profiling
+            intermediate_tensors = self._pp_handoff.start_forward(num_tokens)
             self._pp_take_topk_indices(intermediate_tensors, num_tokens)
         elif not self._pp_is_first:
             intermediate_tensors = self._pp_intermediate_tensors(
@@ -6702,8 +6769,8 @@ class TPUModelRunner(GPUModelRunner):
                 if through_handoff:
                     # The output leaves padded to the hand-off buffer; it is
                     # submitted without waiting, as between serving steps.
-                    assert self._pp_wave is not None
-                    self._pp_wave.end_forward(
+                    assert self._pp_handoff is not None
+                    self._pp_handoff.end_forward(
                         self._pp_outgoing_tensors(out.tensors, num_tokens), num_tokens
                     )
                     synchronize_tensors(None, wait=False)
@@ -6713,8 +6780,8 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(list(out.tensors.values()))
                 return (time.perf_counter() - started) * 1000.0 if profiling else None
             if through_handoff:
-                assert self._pp_wave is not None
-                self._pp_wave.end_forward(None, num_tokens)
+                assert self._pp_handoff is not None
+                self._pp_handoff.end_forward(None, num_tokens)
             if dp_lockstep:
                 # Idle DP engines must issue the same TP logits collective as
                 # busy engines before the next DP synchronization.
@@ -6909,6 +6976,15 @@ class TPUModelRunner(GPUModelRunner):
             self.vllm_config.compilation_config.compile_sizes = list(
                 self.num_tokens_paddings
             )
+            # The draft compiles under its own copy of the compilation config,
+            # taken when it was loaded, and pass 1 under the draft's. The last
+            # stage drafts from hidden states padded to these buckets, so both
+            # need a graph for every one of them, whichever of the two runs.
+            drafter = getattr(self, "drafter", None)
+            if getattr(self, "_pp_mtp_kv_only", False) and isinstance(
+                drafter, Eagle3Proposer
+            ):
+                drafter.set_draft_compile_sizes(self.num_tokens_paddings)
         logger.info(
             "Pipeline chunks: granularity %d tokens (KV block %d, block "
             "aligned %s), buckets added %s",
@@ -7991,10 +8067,40 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(static_pool(dummy_hidden, inputs, spec))
                 logger.info("  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs)
 
+    def pp_handoff_hbm_reserve_bytes(self) -> int:
+        """Device memory the buffered hand-off's buffers can take beyond
+        the model and the KV cache, allocated after profile_run
+        (``pp_buffered.hbm_reserve_bytes``); 0 without a pipeline or with the
+        lockstep hand-off."""
+        if self.parallel_config.pipeline_parallel_size <= 1 or not buffered_handoff():
+            return 0
+        from vllm_torchtpu.core.pp_chunk_scheduler import uses_dynamic_chunks
+        from vllm_torchtpu.core.pp_chunks import chunk_buckets, chunk_granularity
+
+        if self._pp_intermediate_template is None:
+            self._pp_intermediate_tensors(1, zeros=True)
+        assert self._pp_intermediate_template is not None
+        # The buffered hand-off keeps a zero residual per token bucket a
+        # forward is padded to. The chunk buckets join the paddings once the
+        # KV block size is final (_add_pipeline_chunk_buckets); counted at the
+        # finest granule here, they bound that sum from above.
+        rows = set(self.num_tokens_paddings)
+        if uses_dynamic_chunks(self.vllm_config):
+            granularity = chunk_granularity(
+                self.cache_config.block_size, self.max_num_tokens, False
+            )
+            rows |= set(chunk_buckets(self.max_num_tokens, granularity))
+        return hbm_reserve_bytes(
+            self.max_num_tokens,
+            self._pp_intermediate_template,
+            envs.TPU_PP_HANDOFF_DEPTH,
+            sum(rows),
+        )
+
     def capture_model(self) -> None:
         """Precompile every torch.compile subgraph across all input buckets."""
         self._add_pipeline_chunk_buckets()
-        if self.parallel_config.pipeline_parallel_size > 1 and self._pp_wave is None:
+        if self.parallel_config.pipeline_parallel_size > 1 and self._pp_handoff is None:
             self._pp_intermediate_tensors(1, zeros=True)
             assert self._pp_intermediate_template is not None
             if (
@@ -8006,10 +8112,18 @@ class TPUModelRunner(GPUModelRunner):
                     f"{self._pp_topk_buffer.shape[0]} rows, fewer than the "
                     f"{self.max_num_tokens} tokens a hand-off carries"
                 )
-            self._pp_wave = PPWave(
-                self.device, self.max_num_tokens, self._pp_intermediate_template
-            )
-            self._pp_wave.warmup()
+            if buffered_handoff():
+                self._pp_handoff = PPBuffered(
+                    self.device,
+                    self.max_num_tokens,
+                    self._pp_intermediate_template,
+                    depth=envs.TPU_PP_HANDOFF_DEPTH,
+                )
+            else:
+                self._pp_handoff = PPWave(
+                    self.device, self.max_num_tokens, self._pp_intermediate_template
+                )
+            self._pp_handoff.warmup()
         if self.enforce_eager:
             return
         with self.maybe_setup_dummy_loras(self.lora_config):
@@ -8033,13 +8147,11 @@ class TPUModelRunner(GPUModelRunner):
             if self._is_async_drafter:
                 self._async_drafter.precompile()
                 if self._pp_mtp_kv_only:
-                    # The real-path warmups run the target forward on this
-                    # stage alone, which would wait on a hand-off no other
-                    # stage sends; and no step verifies drafts here. The
-                    # draft forward compiles on the first prefill.
+                    # No step verifies drafts under a pipeline; the prefill
+                    # warmup below runs instead, on every stage.
                     logger.info(
-                        "Skipping rejection and spec-decode warmups for MTP "
-                        "prefill KV under pipeline parallelism"
+                        "Skipping rejection replay and decode/verify warmup "
+                        "for MTP prefill KV under pipeline parallelism"
                     )
                 elif self._pcp_enabled and self._mtp_enabled:
                     logger.info(
@@ -8057,6 +8169,186 @@ class TPUModelRunner(GPUModelRunner):
                     # request would otherwise compile new graphs. Warm those
                     # through the real two-phase spec-decode path.
                     self._warmup_spec_decode()
+            if self._pp_mtp_kv_only:
+                # Outside the drafter guard above: only the last stage holds
+                # a drafter, but its forward takes its input from the
+                # hand-off, so every stage runs the same synthetic prefills.
+                self._warmup_pp_mtp_prefill()
+                # After the warmup, not before: a stage that raised first
+                # would leave the others waiting at the warmup's hand-off. A
+                # no-op on a stage without a drafter.
+                self._check_draft_buckets()
+
+    def _check_draft_buckets(self) -> None:
+        """Refuse to start a stage whose MTP draft lacks a target token bucket.
+
+        The draft runs on the target's padded hidden states, so a step can
+        reach it at any bucket in num_tokens_paddings. It compiles one graph
+        per size in its own copy of the compilation config (which pass 1
+        shares), and a size without one compiles while serving, with every
+        other stage waiting, or fails there.
+        """
+        drafter = getattr(self, "drafter", None)
+        if not isinstance(drafter, Eagle3Proposer):
+            return
+        compile_sizes = drafter.draft_vllm_config.compilation_config.compile_sizes
+        draft_sizes = sorted(int(size) for size in compile_sizes or ())
+        missing = sorted(set(self.num_tokens_paddings) - set(draft_sizes))
+        if missing:
+            raise RuntimeError(
+                f"the MTP draft has no compiled graph for token buckets {missing}: "
+                f"target buckets {self.num_tokens_paddings}, draft compile "
+                f"sizes {draft_sizes}"
+            )
+
+    def _warmup_pp_mtp_prefill(self) -> None:
+        """Warm MTP prefill KV under a pipeline: synthetic prefills, one per
+        token bucket, through the hand-off on every stage.
+
+        Only the last stage holds the drafter, but its forward takes its input
+        from the hand-off, so every stage runs the same steps in the same
+        order, as for a served prefill, and each stage sends what the next
+        one receives. The steps fill every token bucket a served step can
+        reach (`_pp_mtp_warmup_prompts`), so the draft's programs (pass 1
+        alone under TPU_PP_MTP_PASS1_ONLY) compile here rather than on a live
+        prefill with every other stage waiting, and a compile archive written
+        by this start holds them all. No retry: a stage retrying alone would
+        leave the others waiting. No decode or verify step: under a pipeline
+        nothing verifies a draft.
+        """
+        if not envs.SPEC_WARMUP:
+            return
+        steps = self._pp_mtp_warmup_prompts()
+        drafter = getattr(self, "drafter", None)
+        pass1_drafter = (
+            drafter
+            if isinstance(drafter, Eagle3Proposer) and drafter._pass1_only
+            else None
+        )
+        n0 = self.num_xla_graphs
+        if pass1_drafter is not None:
+            # The pass-1-only evidence line marks a live step: the warmup's
+            # proposes stay quiet, and the flag is reset below.
+            pass1_drafter._pass1_only_logged = True
+        try:
+            with (
+                _suspend_kv_transfer_group(),
+                self._precompile_timed("MTP real prefill warmup"),
+            ):
+                for prompt_lens in steps:
+                    if not self._warmup_one_pp_mtp_prefill(prompt_lens):
+                        raise RuntimeError(
+                            f"MTP prefill warmup failed at P={sum(prompt_lens)}; "
+                            "refusing to start a producer whose first live "
+                            "proposal would hit the same failure"
+                        )
+        finally:
+            if pass1_drafter is not None:
+                pass1_drafter._pass1_only_logged = False
+        logger.info(
+            "MTP prefill warmup at P=%s compiled %d graphs",
+            [sum(prompt_lens) for prompt_lens in steps],
+            self.num_xla_graphs - n0,
+        )
+
+    def _pp_mtp_warmup_prompts(self) -> list[list[int]]:
+        """The prompt lengths of each MTP prefill warmup step under a pipeline.
+
+        One step per token bucket a served step can reach. A bucket counts
+        this rank's rows, and under prefill context parallelism a step of
+        that many rows per rank is pcp times as long; the scheduler's step
+        caps it, so the smallest bucket that holds the cap takes the capped
+        step. A step longer than one prompt can be (the scheduler computes at
+        most max_model_len - 1 tokens of a request) is split into several
+        requests, as profile_run splits a bucket. The list follows the config
+        alone, so every stage runs the same steps.
+        """
+        pcp = max(1, int(self.parallel_config.prefill_context_parallel_size))
+        longest = int(self.max_model_len) - 1
+        budget = min(
+            int(self.scheduler_config.max_num_batched_tokens),
+            int(self.scheduler_config.max_num_seqs) * longest,
+        )
+        totals = sorted(
+            {min(int(bucket) * pcp, budget) for bucket in self.num_tokens_paddings}
+        )
+        steps = []
+        for total in totals:
+            full, rest = divmod(total, longest)
+            steps.append([longest] * full + ([rest] if rest else []))
+        return steps
+
+    def _warmup_one_pp_mtp_prefill(self, prompt_lens: list[int]) -> bool:
+        """Run one synthetic prefill step through target sampling and the K1
+        propose, then close the pipeline hand-off's burst."""
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+
+        rids = [f"__pp_mtp_prefill_warmup_{i}__" for i in range(len(prompt_lens))]
+        assert self.kv_cache_config is not None
+        top = int(self.kv_cache_config.num_blocks)
+        group_block_sizes = [
+            int(group.kv_cache_spec.block_size)
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        # Each request takes its own blocks, from the top of the pool down.
+        next_free = [top] * len(group_block_sizes)
+        block_ids: list[tuple[list[int], ...]] = []
+        for P in prompt_lens:
+            max_pos = min(self.max_model_len, P + 1)
+            per_group = []
+            for gi, group_block_size in enumerate(group_block_sizes):
+                num_blocks = min(
+                    cdiv(max_pos, group_block_size),
+                    cdiv(self.max_model_len, group_block_size),
+                )
+                per_group.append(list(range(next_free[gi] - num_blocks, next_free[gi])))
+                next_free[gi] -= num_blocks
+            block_ids.append(tuple(per_group))
+        needed = top - min(next_free, default=top)
+        if top <= needed + 1:
+            raise RuntimeError(
+                "MTP prefill warmup has not enough KV blocks for its "
+                f"synthetic requests: num_blocks={top}, required>{needed + 1}"
+            )
+
+        attempt_succeeded = True
+        try:
+            scheduler_output = SchedulerOutput.make_empty()
+            scheduler_output.scheduled_new_reqs = [
+                NewRequestData(
+                    req_id=rid,
+                    prompt_token_ids=[0] * P,
+                    mm_features=[],
+                    sampling_params=SamplingParams(temperature=0.0),
+                    pooling_params=None,
+                    block_ids=blocks,
+                    num_computed_tokens=0,
+                    lora_request=None,
+                )
+                for rid, P, blocks in zip(rids, prompt_lens, block_ids)
+            ]
+            scheduler_output.num_scheduled_tokens = dict(zip(rids, prompt_lens))
+            scheduler_output.total_num_scheduled_tokens = sum(prompt_lens)
+            self.execute_model(scheduler_output)
+            self.sample_tokens(None)
+            # Carry the step to the last stage and close the burst, as the
+            # engine does before it waits for its newest step (a no-op
+            # without the lockstep wave).
+            self.pp_settle()
+            self.take_draft_token_ids()
+        except Exception:
+            attempt_succeeded = False
+            logger.exception("MTP prefill warmup P=%d failed", sum(prompt_lens))
+        finally:
+            cleanup_succeeded = self._warmup_spec_decode_cleanup(rids)
+
+        if not cleanup_succeeded:
+            raise RuntimeError(
+                "MTP prefill warmup cleanup failed; refusing to start with "
+                "residual synthetic request state"
+            )
+        return attempt_succeeded
 
     def _warmup_pcp_mtp_prefill(self) -> None:
         """Warm the real PCP MTP K1 prefill proposal and nothing else.
@@ -8201,7 +8493,7 @@ class TPUModelRunner(GPUModelRunner):
         if trace_first:
             for num_tokens in self.num_tokens_paddings:
                 self._backbone_dummy_runs(num_tokens)
-        if self._pp_wave is not None:
+        if self._pp_handoff is not None:
             self._warmup_handoff_forwards()
 
     def _backbone_dummy_runs(self, num_tokens: int) -> None:
@@ -8233,7 +8525,7 @@ class TPUModelRunner(GPUModelRunner):
         the standalone pass, where each stage compiles its backbone on its
         own.
         """
-        assert self._pp_wave is not None
+        assert self._pp_handoff is not None
         started = time.perf_counter()
         for num_tokens in self.num_tokens_paddings:
             self._dummy_run(
@@ -8253,7 +8545,8 @@ class TPUModelRunner(GPUModelRunner):
                     use_max_model_len=False,
                     through_handoff=True,
                 )
-        self._pp_wave.settle()
+        if isinstance(self._pp_handoff, PPWave):
+            self._pp_handoff.settle()
         synchronize_device()
         logger.info(
             "Pipeline hand-off warmup: %d buckets in %.1f s",
@@ -8995,19 +9288,29 @@ class TPUModelRunner(GPUModelRunner):
         """
         if self._pp_topk_buffer is None:
             return tensors
-        return {**tensors, _TOPK_INDICES: self._pp_topk_buffer[:rows].clone()}
+        if not isinstance(self._pp_handoff, PPBuffered):
+            # The wave pads it into its own send buffer before the next
+            # forward runs.
+            return {**tensors, _TOPK_INDICES: self._pp_topk_buffer[:rows].clone()}
+        # Not .clone(): for a full-table step this is a same-shape view, which
+        # torch_tpu may satisfy by aliasing the table's buffer (see
+        # fresh_buffer). The next forward donates that buffer while this
+        # transfer can still be queued for sending, and the send then fails
+        # with "called on deleted or donated buffer".
+        return {**tensors, _TOPK_INDICES: fresh_buffer(self._pp_topk_buffer[:rows])}
 
     def pp_push(self) -> None:
         """A pipeline hand-off that carries nothing, so the forwards in
-        flight move one stage further; a no-op without a pipeline."""
-        if self._pp_wave is not None:
-            self._pp_wave.push()
+        flight move one stage further; a no-op without a pipeline or under
+        the buffered hand-off, where nothing waits on a push."""
+        if isinstance(self._pp_handoff, PPWave):
+            self._pp_handoff.push()
 
     def pp_settle(self) -> None:
         """Close the pipeline hand-off burst once nothing is in flight; a
-        no-op without a pipeline."""
-        if self._pp_wave is not None:
-            self._pp_wave.settle()
+        no-op without a pipeline or under the buffered hand-off."""
+        if isinstance(self._pp_handoff, PPWave):
+            self._pp_handoff.settle()
 
     def _sample_tokens_pp_intermediate_stage(self) -> ModelRunnerOutput:
         """Sampling runs on the last stage only; earlier stages report just

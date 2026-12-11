@@ -131,9 +131,9 @@ class TPUWorker(WorkerBase):
 
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
-        from vllm_torchtpu.distributed.pp_push import widen_message_rings
+        from vllm_torchtpu.distributed.pp_engine import widen_handoff_message_rings
 
-        widen_message_rings(vllm_config)
+        widen_handoff_message_rings(vllm_config)
 
         super().__init__(
             vllm_config=vllm_config,
@@ -561,14 +561,19 @@ class TPUWorker(WorkerBase):
         kv_connector_hbm_reserve = utils.estimate_kv_connector_hbm_reserve(
             self.vllm_config
         )
+        # The buffered pipeline hand-off allocates its buffers after
+        # profile_run too (0 without one).
+        pp_handoff_hbm_reserve = self.model_runner.pp_handoff_hbm_reserve_bytes()
         available = utils.min_across_ep_dp(
-            self.parallel_config, budget.available - kv_connector_hbm_reserve
+            self.parallel_config,
+            budget.available - kv_connector_hbm_reserve - pp_handoff_hbm_reserve,
         )
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
         total_hbm_used_gb = round(budget.total_used / utils.GBYTES, 2)
         kv_connector_hbm_reserve_gb = round(kv_connector_hbm_reserve / utils.GBYTES, 2)
+        pp_handoff_hbm_reserve_gb = round(pp_handoff_hbm_reserve / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -576,17 +581,21 @@ class TPUWorker(WorkerBase):
             "total_hbm_limit_cap_gb=%rGiB | "
             "total_hbm_used_gb=%rGiB | "
             "kv_connector_hbm_reserve_gb=%rGiB | "
+            "pp_handoff_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB",
             total_hbm_limit_gb,
             total_hbm_limit_cap_gb,
             total_hbm_used_gb,
             kv_connector_hbm_reserve_gb,
+            pp_handoff_hbm_reserve_gb,
             total_hbm_avail_gb,
         )
 
         if available <= 0:
             raise ValueError(
-                f"{total_hbm_used_gb=}GiB exceeds "
+                f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
+                f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
+                f"{pp_handoff_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider "
                 f"increasing --gpu-memory-utilization from "
@@ -652,8 +661,8 @@ class TPUWorker(WorkerBase):
     def pp_drains_before_handoff(self) -> bool:
         """Whether this worker's stage drains the slice before each hand-off
         launch."""
-        wave = self.model_runner._pp_wave
-        return bool(getattr(wave, "drain_before_handoff", False))
+        handoff = self.model_runner._pp_handoff
+        return bool(getattr(handoff, "drain_before_handoff", False))
 
     def profile_pipeline_chunks(self) -> dict:
         return self.model_runner.profile_pipeline_chunks()

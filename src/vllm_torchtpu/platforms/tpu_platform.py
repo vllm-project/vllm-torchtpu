@@ -744,13 +744,22 @@ class TpuPlatform(Platform):
                 "represented as a JAX mesh axis."
             )
         validate_pipeline_parallel_config(vllm_config)
+        # Engines built in this process get the schedule-start load completion
+        # here; engine-core processes install it again on their side.
+        from vllm_torchtpu.core.raiden_scheduler_completion import (
+            patch_engine_core_for_scheduler_completion,
+        )
+
+        patch_engine_core_for_scheduler_completion(vllm_config)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             # Engines built in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0)
-            # get the hand-off push here; engine-core processes install it
-            # again on their side.
-            from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+            # get the hand-off's engine side here; engine-core processes
+            # install it again on their side.
+            from vllm_torchtpu.distributed.pp_engine import (
+                patch_executor_for_pp_handoff,
+            )
 
-            patch_executor_for_pp_wave(vllm_config)
+            patch_executor_for_pp_handoff(vllm_config)
             _configure_pipeline_chunks(vllm_config)
             from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
 
@@ -760,6 +769,11 @@ class TpuPlatform(Platform):
             )
 
             patch_engine_core_for_pp_mtp_prefill_kv(vllm_config)
+            from vllm_torchtpu.core.pp_early_load_completion import (
+                patch_engine_core_for_early_load_completion,
+            )
+
+            patch_engine_core_for_early_load_completion(vllm_config)
 
         from vllm.config import CompilationMode
 

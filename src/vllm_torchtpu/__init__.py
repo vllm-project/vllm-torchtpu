@@ -672,21 +672,55 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     logger.info("Applied TPU patch: MultiprocExecutor worker binding env.")
 
 
+def _refuse_engine_side_flags_without_config() -> None:
+    """Raise when flags ask for an engine side that the engine-core entry
+    point cannot install, because it got no ``vllm_config`` keyword."""
+    asked = [
+        name
+        for name, on in (
+            ("TPU_PP_HANDOFF=buffered", envs.TPU_PP_HANDOFF == "buffered"),
+            ("TPU_PP_LAZY_PUSH", envs.TPU_PP_LAZY_PUSH),
+            ("TPU_PP_MTP_PREFILL_KV", envs.TPU_PP_MTP_PREFILL_KV),
+            ("TPU_PP_EARLY_LOAD_COMPLETION", envs.TPU_PP_EARLY_LOAD_COMPLETION),
+            ("TPU_RAIDEN_SCHEDULER_COMPLETION", envs.TPU_RAIDEN_SCHEDULER_COMPLETION),
+        )
+        if on
+    ]
+    if asked:
+        raise NotImplementedError(
+            "The engine core was launched without a vllm_config keyword "
+            f"argument, so the engine side of {', '.join(asked)} cannot be "
+            "installed. Launch it through vLLM's CoreEngineProcManager, or "
+            "unset these flags."
+        )
+
+
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu import patch_registry
 
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
+    from vllm_torchtpu.core.pp_early_load_completion import (
+        patch_engine_core_for_early_load_completion,
+    )
     from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
-    from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+    from vllm_torchtpu.core.raiden_scheduler_completion import (
+        patch_engine_core_for_scheduler_completion,
+    )
+    from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_handoff
     from vllm_torchtpu.platforms.pp_validation import (
         patch_engine_core_for_pp_mtp_prefill_kv,
     )
 
-    patch_executor_for_pp_wave(kwargs.get("vllm_config"))
-    patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
-    patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
-    patch_engine_core_for_pp_mtp_prefill_kv(kwargs.get("vllm_config"))
+    vllm_config = kwargs.get("vllm_config")
+    if vllm_config is None:
+        _refuse_engine_side_flags_without_config()
+    patch_executor_for_pp_handoff(vllm_config)
+    patch_engine_core_for_pp_chunks(vllm_config)
+    patch_engine_core_for_lazy_push(vllm_config)
+    patch_engine_core_for_pp_mtp_prefill_kv(vllm_config)
+    patch_engine_core_for_early_load_completion(vllm_config)
+    patch_engine_core_for_scheduler_completion(vllm_config)
 
     from vllm.v1.engine.core import EngineCoreProc
 

@@ -218,6 +218,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # pools in the KV-transfer manifest.
     "TPU_RAIDEN_POOL_TAGS_PER_STAGE",
     "TPU_RAIDEN_PRODUCER_STAGE_LAYERS",
+    # Stand-in wheel versions for the GLM layout fingerprint payload only.
+    "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS",
     "TPU_WORKER_ID",
     "VLLM_USE_RAY_COMPILED_DAG_CHANNEL_TYPE",
     "VLLM_XLA_CHECK_RECOMPILATION",
@@ -246,6 +248,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_P2P_WAIT_PULL_TIMEOUT",
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
+    # Sizes the GLM producer's host staging arena; host memory only.
+    "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING",
+    # Where the engine core completes finished offload loads.
+    "TPU_RAIDEN_SCHEDULER_COMPLETION",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
     # Stage-3 load submit after the forward dispatch (same submits).
     "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",
@@ -268,6 +274,21 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Engine-side timing of the pipeline pushes; the workers' programs are
     # the same either way.
     "TPU_PP_LAZY_PUSH",
+    # The hand-off between pipeline stages and its depth: it runs outside the
+    # compiled forwards, which take the same inputs either way.
+    "TPU_PP_HANDOFF",
+    "TPU_PP_HANDOFF_DEPTH",
+    # Which steps the engine core sends to a pipeline's workers and when it
+    # reads their results, and an engine-side log interval; the forwards
+    # are the same.
+    "TPU_PP_EARLY_LOAD_COMPLETION",
+    "TPU_STAGE_TIMING_LOG_INTERVAL",
+    # Which draft program the last stage runs under TPU_PP_MTP_PREFILL_KV: a
+    # host-side choice. The KV-only pass it selects compiles under its own
+    # prefix (mtp_pass1_only), so no artifact of another draft program can be
+    # loaded for it; the target's programs do not change; and the HBM the MLP
+    # release frees reaches the key through num_gpu_blocks.
+    "TPU_PP_MTP_PASS1_ONLY",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, the raiden offload storage tier, offload retry and drain
     # limits, a weight-load sync cadence, a debug log switch, and the

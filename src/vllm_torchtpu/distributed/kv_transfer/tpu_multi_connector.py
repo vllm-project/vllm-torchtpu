@@ -1,5 +1,7 @@
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
+from typing import Any
+
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 
@@ -14,6 +16,35 @@ class TPUMultiConnector(MultiConnector):
     the connector is instantiated, so children injected at init time would
     be invisible to them.
     """
+
+    @property
+    def completes_loads_on_scheduler(self) -> bool:
+        """Whether a child completes finished loads on the scheduler, so that
+        poll_and_complete_transfers does anything."""
+        return any(
+            getattr(c, "poll_and_complete_transfers", None) is not None
+            for c in self._connectors
+        )
+
+    def poll_and_complete_transfers(self, scheduler: Any) -> int:
+        """Forward the schedule-start completion poll to every child that has
+        one (the Raiden offloading connector); returns the requests released.
+        Transfers between engines keep their per-rank worker reports."""
+        released = 0
+        for c in self._connectors:
+            poll = getattr(c, "poll_and_complete_transfers", None)
+            if poll is not None:
+                released += poll(scheduler)
+        return released
+
+    @property
+    def pp_empty_steps_droppable(self) -> bool:
+        """Whether a pipeline engine may drop a step without tokens whose
+        metadata is empty for every child: only when every child allows it
+        (core/pp_early_load_completion.py checks each child's metadata)."""
+        return bool(self._connectors) and all(
+            getattr(c, "pp_empty_steps_droppable", False) for c in self._connectors
+        )
 
     def register_runner(self, runner) -> None:
         # torchtpu extension unknown to upstream MultiConnector: forward it to

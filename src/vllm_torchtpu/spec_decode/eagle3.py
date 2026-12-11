@@ -265,6 +265,12 @@ class Eagle3Proposer:
         # The gate it runs under: the flag, raised above the largest loop
         # bucket (see _build_mtp_kv_only_model). 0 while not built.
         self._mtp_kv_only_min_tokens = 0
+        # TPU_PP_MTP_PASS1_ONLY: this worker never reads a draft, so draft
+        # step 0 is pass 1 alone (`_pass1_only_requested`,
+        # `_propose_pass1_only`). Set in load_model.
+        self._pass1_only = False
+        # Whether a pass-1-only propose has logged its evidence line yet.
+        self._pass1_only_logged = False
         self._int32_scalar_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         self._loop_attn_inputs_cache: dict[
             tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
@@ -954,13 +960,20 @@ class Eagle3Proposer:
         indices per rank, which pass 2's row selection does not model. A draft
         that does not qualify, or a program that cannot be built, keeps the
         single full pass.
+
+        On a worker that never reads a draft (`_pass1_only_requested`), pass 1
+        is all of draft step 0: it is built whatever
+        `TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS` says, with the same refusals,
+        and neither the two-pass gate nor pass 2's program applies.
         """
         self._mtp_kv_only_model = None
         self._mtp_kv_only_warm = False
         self._mtp_pass2_model = None
         self._mtp_pass2_model_warm = False
         self._mtp_kv_only_min_tokens = 0
-        if envs.TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS <= 0:
+        self._pass1_only = False
+        pass1_only = self._pass1_only_requested()
+        if envs.TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS <= 0 and not pass1_only:
             return
         reason = None
         if self.speculative_config.method != "mtp":
@@ -995,7 +1008,13 @@ class Eagle3Proposer:
                 ):
                     self._mtp_kv_only_model = MtpKvOnlyModel(
                         vllm_config=self.draft_vllm_config,
-                        prefix="mtp_prefill_kv_only",
+                        # Pass 1 alone always traces the variant that returns
+                        # k_pe, while the two-pass one may return eh_proj's
+                        # output (`_return_hidden`). Its own compile prefix
+                        # keeps either from loading the other's artifacts.
+                        prefix=(
+                            "mtp_pass1_only" if pass1_only else "mtp_prefill_kv_only"
+                        ),
                         mtp=self.draft_model,
                         mesh=self.runner.mesh,
                     )
@@ -1010,12 +1029,28 @@ class Eagle3Proposer:
             if missing:
                 reason = f"{sorted(missing)} are not draft attention layers"
                 self._mtp_kv_only_model = None
+        if reason is not None and pass1_only:
+            logger.warning(
+                "Pipeline-parallel prefill-only producer: the MTP draft cannot "
+                "run its KV-only pass alone (%s), so the full draft layer runs "
+                "and keeps its weights and programs in HBM.",
+                reason,
+            )
+            return
         if reason is not None:
             logger.warning(
                 "TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS=%d is set, but %s; draft "
                 "step 0 keeps the single full pass.",
                 envs.TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS,
                 reason,
+            )
+            return
+        if pass1_only:
+            # Every token bucket of the draft's config, no gate.
+            self._pass1_only = True
+            logger.info(
+                "MTP draft step 0 runs only its KV-only pass: no draft token is "
+                "read on this worker, so the full draft layer never runs."
             )
             return
         min_tokens = envs.TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS
@@ -1107,6 +1142,52 @@ class Eagle3Proposer:
 
         runner = self.runner
         return _get_padded_token_len(runner.num_tokens_paddings, runner.max_num_reqs)
+
+    def _pass1_only_requested(self) -> bool:
+        """Whether this worker's drafter only has to write the MTP layer's
+        caches (TPU_PP_MTP_PASS1_ONLY): a pipeline's last stage under
+        TPU_PP_MTP_PREFILL_KV on a pure KV producer.
+
+        There the runner hands the scheduler no draft, so no step verifies
+        one, and the KV transfer carries the draft layer's KV and indexer-K
+        entries for every prompt position, which is what pass 1 writes. The
+        conditions pp_validation already enforces under PP (K = 1, a KV
+        producer) are checked here too, so a later relaxation there cannot
+        hand placeholders to a worker that reads drafts. kv_both is left out:
+        it may decode a request itself. So are async scheduling and EP-DP
+        lockstep, whose idle ranks replay the full layer.
+        """
+        # A bool on a real runner (`TPUModelRunner._pp_mtp_kv_only`).
+        if getattr(self.runner, "_pp_mtp_kv_only", False) is not True:
+            return False
+        if not envs.TPU_PP_MTP_PASS1_ONLY:
+            return False
+        transfer = self.vllm_config.kv_transfer_config
+        if not (
+            self.speculative_config.num_speculative_tokens == 1
+            and transfer is not None
+            and transfer.is_kv_producer
+            and not transfer.is_kv_consumer
+            and not self.vllm_config.scheduler_config.async_scheduling
+        ):
+            return False
+        if self.runner._dp_lockstep_enabled():
+            logger.warning(
+                "Pipeline-parallel prefill-only producer under EP-DP lockstep: "
+                "the MTP draft keeps its full layer (idle ranks replay it)."
+            )
+            return False
+        return True
+
+    def set_draft_compile_sizes(self, sizes: list[int]) -> None:
+        """Set the token buckets the draft's programs compile for.
+
+        The runner adds pipeline-chunk buckets after the draft is loaded, but
+        the draft compiles under its own copy of the compilation config, taken
+        at load. Pass 1 is built on that same config, so it follows; pass 2's
+        program keeps its own copy at the loop buckets.
+        """
+        self.draft_vllm_config.compilation_config.compile_sizes = list(sizes)
 
     def _use_kv_only_two_pass(
         self, chunk: DraftChunkInputs, num_tokens: int, num_rows: int
@@ -2338,6 +2419,17 @@ class Eagle3Proposer:
                 "in eagle3, or no hidden_states were captured). "
                 "Ensure target verify step correctly recorded state."
             )
+        if getattr(self, "_pass1_only", False):
+            return self._propose_pass1_only(
+                chunks,
+                sampled_token_ids,
+                discard_sampled_tokens_req_indices,
+                num_rejected_tokens_np,
+                scheduler_output,
+                next_tokens_per_chunk,
+                device_seed,
+                return_device,
+            )
         # First pass, per chunk — mirrors the target's chunked verify forward.
         # _prepare_draft_inputs returns last_token_indices padded to the chunk's
         # loop bucket p, so the per-request gathers/carries below are
@@ -2822,6 +2914,94 @@ class Eagle3Proposer:
         for s, c in zip(per_chunk_stacked, chunks):
             result.extend(s.cpu().tolist()[: c.num_reqs])
         return result
+
+    def _propose_pass1_only(
+        self,
+        chunks: list[DraftChunkInputs],
+        sampled_token_ids: list[list[int]] | None,
+        discard_sampled_tokens_req_indices: list[int],
+        num_rejected_tokens_np: np.ndarray | None,
+        scheduler_output,
+        next_tokens_per_chunk: list[torch.Tensor] | None,
+        device_seed: torch.Tensor | None,
+        return_device: bool,
+    ) -> list[list[int]] | torch.Tensor:
+        """Draft step 0 as pass 1 alone (`_pass1_only`): write the MTP KV and
+        indexer-K entries of every row of every chunk, as the single full pass
+        writes them, and return placeholder drafts, which nothing reads."""
+        kv_only = self._mtp_kv_only_model
+        assert kv_only is not None
+        runner = self.runner
+        padded_tokens = 0
+        for ci, chunk in enumerate(chunks):
+            assert chunk.hidden_states is not None, (
+                "pass 1 reads the target's plain hidden states, but none were "
+                "captured for this chunk."
+            )
+            input_ids, positions, _, num_rejected = self._prepare_draft_inputs(
+                chunk,
+                sampled_token_ids,
+                discard_sampled_tokens_req_indices,
+                num_rejected_tokens_np,
+                scheduler_output,
+                next_tokens_device=(
+                    None if next_tokens_per_chunk is None else next_tokens_per_chunk[ci]
+                ),
+                device_seed=device_seed,
+            )
+            num_tokens = input_ids.shape[0]
+            # The single pass's own step-0 metadata: the target's entries for
+            # the draft layers, or a rebuild for a chunk without them.
+            step0_md = self._build_draft_attn_metadata(
+                chunk=chunk,
+                step_idx=0,
+                seq_lens_delta=0,
+                num_rejected_np=(
+                    None if isinstance(num_rejected, torch.Tensor) else num_rejected
+                ),
+                num_tokens_padded=num_tokens,
+            )
+            with (
+                set_model_tag("eagle_head"),
+                set_forward_context(
+                    step0_md,
+                    self.draft_vllm_config,
+                    num_tokens=num_tokens,
+                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+                ),
+                set_vllm_model_wrapper_context(
+                    mesh=runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+            ):
+                # One call: its output is never read, so the repeat the draft
+                # and the two-pass path make after a first, compiling call
+                # (whose output can carry symbolic sizes) is not needed.
+                kv_only(input_ids, positions, chunk.hidden_states)
+            padded_tokens += num_tokens
+        # The writes are side effects of a deferred graph, and no draft read
+        # roots it: the runner enqueues only the drafts it gets back, which
+        # here are placeholders. Materialize them before the runner's KV
+        # connector saves these caches.
+        synchronize_tensors()
+        if not getattr(self, "_pass1_only_logged", False):
+            # Serving evidence that this path runs. The load line comes from
+            # load_model, not from a step, so it does not show that.
+            self._pass1_only_logged = True
+            logger.info(
+                "MTP pass-1-only draft step 0 ran: %d chunk(s), %d padded tokens.",
+                len(chunks),
+                padded_tokens,
+            )
+        self._last_padded_drafts_per_chunk = None
+        self._last_returned_drafts = None
+        num_reqs = runner.input_batch.num_reqs
+        K = self.speculative_config.num_speculative_tokens
+        if return_device:
+            # Built on the host and uploaded, like the other per-step host
+            # inputs: a device-side fill could compile one small program per
+            # request count.
+            return torch.zeros((num_reqs, K), dtype=torch.int32).to(runner.device)
+        return [[0] * K for _ in range(num_reqs)]
 
     def _prepare_draft_inputs(
         self,
@@ -3485,6 +3665,10 @@ class Eagle3Proposer:
             return
         self._precompile_combine_hidden_states()
         self._precompile_draft_seed()
+        if getattr(self, "_pass1_only", False):
+            # Pass 1 alone: neither the draft LM head nor the carry and
+            # pass-2 gathers run on this worker.
+            return
         self._precompile_compute_logits()
         self._precompile_topk_restore()
         self._precompile_draft_gather_rows()

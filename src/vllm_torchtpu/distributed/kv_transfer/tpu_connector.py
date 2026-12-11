@@ -19,13 +19,14 @@ either via the dedicated ``TPUConnectorHMA`` connector class or via
 
 import dataclasses
 import importlib
+import inspect
 import json
 import logging
 import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -544,6 +545,20 @@ def _as_int(value: Any) -> int | None:
     return None
 
 
+def _register_pools_takes_staging(register_pools: Any) -> bool:
+    """False only when ``register_pools``'s signature is readable and has no
+    bounded host staging keywords (a tpu_sync that predates them); True when
+    it takes them, takes ``**kwargs``, or cannot be inspected."""
+    try:
+        params = list(inspect.signature(register_pools).parameters.values())
+    except (TypeError, ValueError):
+        return True
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params):
+        return True
+    names = {param.name for param in params}
+    return {"staging_leases", "staging_blocks_per_pool"} <= names
+
+
 def _as_str(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -868,6 +883,25 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             and not self._kv_transfer_config.is_kv_producer
             and _use_raiden_stage3_transport()
             and _prefix_aware_load_enabled()
+        )
+
+    @property
+    def pp_empty_steps_droppable(self) -> bool:
+        """Whether a pipeline engine may drop a step without tokens whose
+        metadata from this connector is empty (core/pp_early_load_completion.py).
+
+        Only for a Raiden Stage-3 producer. Its workers act on metadata
+        alone: process_send_load registers reqs_to_send and retires
+        reqs_to_release. The rest of their per-step work (the send-completion
+        poll, the registration probe, TTL expiry and tombstone release) runs
+        in get_finished on whichever step a rank runs next. A consumer
+        re-drives deferred Stage-3 submits once per step, so it needs every
+        step, and the other transports are not covered.
+        """
+        return (
+            self.use_raiden
+            and _use_raiden_stage3_transport()
+            and self._kv_transfer_config.is_kv_producer
         )
 
     def __init__(
@@ -2724,6 +2758,12 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             params["src_interleave_size"] = int(
                 parallel_config.cp_kv_cache_interleave_size
             )
+        elif _use_raiden_glm_admission() and _glm_indexer_seq_along_lane(
+            self.vllm_config
+        ):
+            # The decode compares it with its own indexer layout; a DCP
+            # identity pair compares the indexer page in its fingerprint.
+            params[_GLM_INDEXER_LAYOUT_PARAM] = _GLM_INDEXER_LAYOUT_SAL
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,
@@ -2781,6 +2821,10 @@ class TPURaidenConnectorWorker:
         self.node_id = dist_utils.get_node_id()
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
+        # One engine shape only: refuse the flag on any other, on every model
+        # path, before anything is built.
+        self._glm_producer_off_scope_logged = False
+        self._check_glm_producer_bounded_staging_scope()
         self.dp_rank: int = (
             vllm_config.parallel_config.data_parallel_rank
             if vllm_config.parallel_config
@@ -3360,20 +3404,17 @@ class TPURaidenConnectorWorker:
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
         # A SEQ_ALONG_LANE page holds no packed rows, so it only ships whole:
-        # between DCP identity peers, or from a pipeline prefill to this DCP
-        # decode.
+        # between DCP identity peers, or from a pipeline TP1 prefill to a DCP
+        # decode that keeps every page on one rank.
         indexer_seq_along_lane = _glm_indexer_seq_along_lane(self.vllm_config)
         if indexer_seq_along_lane and not _raiden_glm_dcp_identity():
             dcp_size = int(
                 self.vllm_config.parallel_config.decode_context_parallel_size
             )
             if dcp_size == 1:
-                raise ValueError(
-                    "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
-                    f"only on a DCP engine, got topology {topology}; set "
-                    "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
-                )
-            self._validate_glm_seq_along_lane_decode(topology)
+                self._validate_glm_seq_along_lane_producer(topology)
+            else:
+                self._validate_glm_seq_along_lane_decode(topology)
         # Per-stage tags: the stage partition. Off, the manifest call is
         # exactly the per-layer one.
         stages = self._raiden_pool_tag_stages()
@@ -3468,20 +3509,53 @@ class TPURaidenConnectorWorker:
             )
 
     def _validate_glm_seq_along_lane_decode(self, topology: str) -> None:
-        """Admits a SEQ_ALONG_LANE indexer cache outside DCP identity only on a
-        DCP decode.
+        """Admits a SEQ_ALONG_LANE indexer cache on a DCP engine outside DCP
+        identity only as a decode.
 
-        Its producer is a pipeline TP1 prefill on another tree; this tree has
-        no producer half for that transfer. The decode's interleave is checked
-        by the scheduler (`_validate_glm_seq_along_lane_interleave`): by now
-        vLLM has set this worker's copy to the block size, after the kernels
-        captured theirs.
+        Its producer is a pipeline TP1 prefill
+        (`_validate_glm_seq_along_lane_producer`). The decode's interleave is
+        checked by the scheduler (`_validate_glm_seq_along_lane_interleave`):
+        by now vLLM has set this worker's copy to the block size, after the
+        kernels captured theirs.
         """
         if self.is_producer:
             raise ValueError(
                 "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
                 f"only on a DCP decode, got topology {topology}; set "
                 "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
+            )
+
+    def _validate_glm_seq_along_lane_producer(self, topology: str) -> None:
+        """Admits a SEQ_ALONG_LANE indexer cache on an engine without DCP.
+
+        Only a pipeline TP1 producer feeding a DCP decode qualifies, and only
+        when the destination interleave is the block size: then every page
+        belongs to one decode rank and ships whole (one unit per page in the
+        manifest, one span per page in lower_glm_dcp_row_spans). A finer
+        interleave would cut each page into strided lane ranges.
+        """
+        if (
+            not self.is_producer
+            or not _engine_is_pipeline(self.vllm_config)
+            or self.tp_size != 1
+            or _raiden_dst_dcp_size(self.vllm_config) == 1
+        ):
+            raise ValueError(
+                "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
+                f"only on a DCP engine, got topology {topology}; a pipeline TP1 "
+                "producer feeding a DCP decode also qualifies. Otherwise set "
+                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
+            )
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        if interleave != page_tokens:
+            raise ValueError(
+                "A pipeline producer ships a SEQ_ALONG_LANE indexer cache to a "
+                "DCP decode only as whole pages, which needs every page on one "
+                "decode rank: set destination_cp_kv_cache_interleave_size (and "
+                "the decode's cp_kv_cache_interleave_size) to the block size "
+                f"{page_tokens}, got {interleave}; or set "
+                "VLLM_TPU_INDEXER_KV_CACHE_MODE=has on both legs"
             )
 
     def _raiden_glm_admission_topology(self) -> str:
@@ -3824,8 +3898,19 @@ class TPURaidenConnectorWorker:
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
+            peer_package_versions,
         )
 
+        package_version = peer_package_versions(
+            tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS
+        )
+        if package_version is not None:
+            logger.warning(
+                "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS=%r: the GLM layout "
+                "fingerprint reports these torch_tpu / libtpu versions instead "
+                "of the installed ones; the page geometry is still compared.",
+                tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS,
+            )
         # Pipeline stage may hold no indexer layer, so under per-layer tags the
         # measured indexer class stays out of the fingerprint on both sides; a
         # SEQ_ALONG_LANE indexer is then declared instead, so a packed-row peer
@@ -3836,15 +3921,24 @@ class TPURaidenConnectorWorker:
         stage_tags: dict[str, Any] = {}
         if pool_tag_layers is not None:
             stage_tags["pool_tag_layers"] = pool_tag_layers
-        return measured_glm_layout_fingerprint(
+        fingerprint, payload = measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
+            package_version=package_version,
             hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
             indexer_seq_along_lane=indexer_seq_along_lane,
             mla_rope_half_split=rope_half_split[0],
             indexer_rope_half_split=rope_half_split[1],
             **stage_tags,
         )
+        if package_version is not None:
+            # A mismatch reply carries no payloads; log ours to compare.
+            logger.info(
+                "GLM layout fingerprint %s payload: %s",
+                fingerprint,
+                json.dumps(payload, sort_keys=True),
+            )
+        return fingerprint, payload
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
         """Layout identity and page geometry of the admitted model."""
@@ -7497,6 +7591,96 @@ class TPURaidenConnectorWorker:
         max_model_len = self.vllm_config.model_config.max_model_len
         return max(1, (max_model_len + block_size - 1) // block_size)
 
+    def _glm_producer_bounded_staging_scope_errors(self) -> list[str]:
+        """Why this engine is outside TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING's
+        scope; empty inside it.
+
+        The scope is a Raiden GLM kv_producer that is a pipeline stage with
+        TP, PCP and DCP all 1 within the stage: each stage then holds whole
+        pages of its own layers and ships them through the row-span reshard.
+        A stage split by TP or context parallelism would need per-rank hints
+        and checks that do not exist yet, and a kv_both engine would also
+        receive into storages whose arena is sized for its sends only.
+        """
+        parallel = self.vllm_config.parallel_config
+        errors: list[str] = []
+        if not self.is_producer:
+            errors.append("the engine is a kv_consumer")
+        elif getattr(self.config, "kv_role", None) == "kv_both":
+            errors.append(
+                "the engine is kv_both (it would also receive KV into the "
+                "arena sized for its sends)"
+            )
+        if not _engine_is_pipeline(self.vllm_config):
+            errors.append(
+                "the engine is not a pipeline stage (pipeline_parallel_size=1)"
+            )
+        if not _use_raiden_glm_admission():
+            errors.append(
+                "Raiden GLM admission is off (needs "
+                "TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and TPU_RAIDEN_GLM_ADMISSION=1)"
+            )
+        for name, size in (
+            ("tensor_parallel_size", self.tp_size),
+            (
+                "prefill_context_parallel_size",
+                getattr(parallel, "prefill_context_parallel_size", 1),
+            ),
+            (
+                "decode_context_parallel_size",
+                getattr(parallel, "decode_context_parallel_size", 1),
+            ),
+        ):
+            if int(size or 1) > 1:
+                errors.append(f"{name}={int(size)} within the stage")
+        return errors
+
+    def _check_glm_producer_bounded_staging_scope(self) -> None:
+        """Refuses TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING on any Raiden
+        connector worker outside its scope, on every model path (Qwen, Kimi
+        and DSv4 included), so the flag never silently leaves a full host
+        mirror. Engines without the Raiden connector never read the flag (they
+        have no Raiden host staging). Does nothing with the flag off."""
+        if not tpu_envs.TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING:
+            return
+        errors = self._glm_producer_bounded_staging_scope_errors()
+        if errors:
+            raise ValueError(
+                "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1 covers Raiden GLM "
+                "producers that are TP1 / PCP1 / DCP1 pipeline stages only "
+                "(see docs/reference/env_vars.md), but here "
+                + "; ".join(errors)
+                + ". Unset it on this engine."
+            )
+
+    def _glm_producer_staging_pages(self) -> int:
+        """Pages one transfer touches in each GLM pool of a pipeline producer
+        stage under TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING, or 0.
+
+        A TP1 / PCP1 / DCP1 stage holds whole pages, and a registration never
+        carries more than ceil(max_model_len / block_size) of them (the block
+        table is trimmed to the request's tokens), so one lease of that many
+        pages holds any single transfer, and leases transfers in flight take
+        leases x that many pages of each GLM storage. Without the flag, and on
+        any engine outside its scope (refused at worker init, so only a
+        partly built worker gets here), GLM pools keep the full host mirror;
+        the latter says so once.
+        """
+        if not tpu_envs.TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING:
+            return 0
+        errors = self._glm_producer_bounded_staging_scope_errors()
+        if errors:
+            if not getattr(self, "_glm_producer_off_scope_logged", False):
+                self._glm_producer_off_scope_logged = True
+                logger.info(
+                    "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1 has no effect "
+                    "on this worker, outside its scope (%s): its GLM pools "
+                    "hint 0 pages and keep the full host mirror",
+                    "; ".join(errors),
+                )
+            return 0
+        return self._max_request_blocks()
+
     def _raiden_staging_blocks_per_pool(
         self, manifest: Any, kv_cache_groups: Any
     ) -> list[int]:
@@ -7514,10 +7698,13 @@ class TPURaidenConnectorWorker:
         address the same block). Under the GLM DCP identity transfer
         (lower_glm_dcp_identity_spans) a request ships one page per scheduler
         block of block_size * dcp tokens from every GLM pool, so those pools
-        report the pages of a max-length request at that block size. A storage
-        holding a pool of unknown kind, or a GLM pool under any other GLM
-        transfer, reports 0, which keeps it on the full host mirror (see
-        RESHARD_BOUNDED_STAGING_DESIGN.md).
+        report the pages of a max-length request at that block size. Under
+        TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING a GLM pool (mla.nope /
+        mla.rope / dsa.idx, with any stage or layer suffix) on a pipeline
+        producer stage reports the pages of a max-length request
+        (`_glm_producer_staging_pages`). A storage holding a pool of unknown
+        kind, or a GLM pool under any other GLM transfer, reports 0, which
+        keeps it on the full host mirror (see RESHARD_BOUNDED_STAGING_DESIGN.md).
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
@@ -7526,8 +7713,8 @@ class TPURaidenConnectorWorker:
             for layer_name in getattr(group, "layer_names", ()):
                 group_of_layer[str(layer_name)] = index
         fa_pages = int(self._max_request_blocks())
-        glm_pages = 0
-        if _raiden_glm_dcp_identity():
+        glm_pages = self._glm_producer_staging_pages()
+        if not glm_pages and _raiden_glm_dcp_identity():
             dcp_size = int(
                 self.vllm_config.parallel_config.decode_context_parallel_size
             )
@@ -7577,9 +7764,19 @@ class TPURaidenConnectorWorker:
         premapped (pinned) pool once the pool is auto-sized, which silently
         routes every D2H/H2D through the staged-copy slow path; bounded
         staging leases N transfers' worth of pages instead.
+
+        Under TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING the GLM producer stage
+        never falls back to the full mirror: before registering it refuses
+        zero leases, leases x hint at or over a pool's pages (tpu_sync would
+        mirror that storage) and a register_pools without the staging
+        keywords, and after it refuses to boot unless tpu_sync bounds every
+        storage (`_check_producer_bounded_staging`).
         """
         pool_dicts = manifest.pool_dicts()
         leases = int(dist_utils.get_raiden_pool_staging_leases())
+        glm_pages = self._glm_producer_staging_pages()
+        if glm_pages:
+            self._check_producer_staging_request(engine, manifest, leases, glm_pages)
         summary: dict
         if leases > 0:
             hints = self._raiden_staging_blocks_per_pool(manifest, kv_cache_groups)
@@ -7590,6 +7787,11 @@ class TPURaidenConnectorWorker:
                     )
                 )
             except TypeError as exc:
+                if glm_pages:
+                    # No fallback under the flag, and no rewording: an old
+                    # tpu_sync is refused above by its signature, so this is
+                    # register_pools' own TypeError and keeps its message.
+                    raise
                 # Older tpu_sync wheels predate bounded staging.
                 logger.warning(
                     "Raiden bounded host staging unavailable in the installed "
@@ -7601,6 +7803,10 @@ class TPURaidenConnectorWorker:
         else:
             summary = dict(engine.register_pools(pool_dicts))
         staging = summary.get("host_staging")
+        if glm_pages:
+            # Before the line below reads the summary: a summary of another
+            # shape refuses here with its shape named, not as a TypeError.
+            self._check_producer_bounded_staging(staging, manifest, leases, glm_pages)
         if isinstance(staging, dict):
             logger.info(
                 "Raiden host staging mode=%s leases=%s "
@@ -7615,6 +7821,178 @@ class TPURaidenConnectorWorker:
         else:
             logger.info("Raiden host staging mode=full (legacy tpu_sync)")
         return summary
+
+    @staticmethod
+    def _check_producer_staging_request(
+        engine: Any, manifest: Any, leases: int, hint: int
+    ) -> None:
+        """Refuses, before anything is registered, a GLM producer stage whose
+        bounded arena tpu_sync would not build: zero leases; leases x hint at
+        or over a pool's pages, which keeps that storage on the full mirror
+        (at max_model_len 1,048,576 / 256-token pages the default 8 leases
+        ask for 32,768 pages per storage); or a register_pools without the
+        staging keywords (a tpu_sync that predates bounded staging)."""
+        flag = "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1"
+        if leases <= 0:
+            raise ValueError(
+                f"{flag} needs TPU_RAIDEN_POOL_STAGING_LEASES >= 1 (0 keeps the "
+                "full host mirror)"
+            )
+        pages = min((int(pool.num_blocks) for pool in manifest.pools), default=0)
+        if leases * hint >= pages:
+            fit = (pages - 1) // hint
+            raise ValueError(
+                f"{flag}: TPU_RAIDEN_POOL_STAGING_LEASES={leases} x {hint} pages "
+                f"(ceil(max_model_len / block_size)) = {leases * hint} pages per "
+                f"storage, at or over the KV pool's {pages} pages, so tpu_sync "
+                "would keep the full host mirror; "
+                + (
+                    f"use at most {fit} lease(s)"
+                    if fit >= 1
+                    else "not even one lease fits: lower max_model_len or give "
+                    "the KV pool more pages"
+                )
+            )
+        if not _register_pools_takes_staging(engine.register_pools):
+            raise ValueError(
+                f"{flag} needs a tpu_sync with bounded host staging; the "
+                "installed one's register_pools takes no staging_leases / "
+                "staging_blocks_per_pool"
+            )
+
+    @staticmethod
+    def _check_producer_bounded_staging(
+        staging: Any, manifest: Any, leases: int, hint: int
+    ) -> None:
+        """Refuses to boot a GLM producer stage whose host staging is not
+        bounded at ``leases`` x ``hint`` pages on every storage.
+
+        tpu-sync picks the full mirror or a bounded arena per storage (a pool
+        hinted 0, or leases x hint at or over the pool's pages, keeps its
+        storage mirrored), and the summary's single ``mode`` cannot show a
+        partly bounded manager. So, storage by storage, it must hold one pool
+        and report itself bounded at ``hint`` pages per lease, with
+        leases x hint free slots and host bytes of exactly that many pages of
+        its own pool's stride; overall the summary must report the requested
+        leases, no full-mirror bytes, and a bounded total equal to the
+        per-storage sum. The storage entries carry no index, so entry i is
+        read as manifest storage i: another order refuses too, with the
+        table printed (fail-safe). A summary of another shape (``storages``
+        not a list, an entry not a mapping) refuses with the shape named.
+        """
+        flag = "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1"
+        if not isinstance(staging, dict):
+            raise ValueError(
+                f"{flag}: the installed tpu_sync reported no host staging "
+                f"summary (got {type(staging).__name__}), so the producer's "
+                "host arena cannot be checked; refusing to boot"
+            )
+        slots = int(leases) * int(hint)
+        pools_by_storage: dict[int, list[Any]] = {}
+        for pool in manifest.pools:
+            pools_by_storage.setdefault(int(pool.storage_index), []).append(pool)
+        num_storages = len(manifest.storages)
+        problems: list[str] = []
+        listed = staging.get("storages")
+        entries: list[Any] = []
+        if isinstance(listed, (list, tuple)):
+            entries = list(listed)
+        elif listed is not None:
+            problems.append(
+                f"storages is of type {type(listed).__name__}, not a list of "
+                "per-storage entries"
+            )
+        if staging.get("mode") != "bounded":
+            problems.append(f"mode={staging.get('mode')}, not bounded")
+        if _as_int(staging.get("leases")) != int(leases):
+            problems.append(f"leases={staging.get('leases')}, requested {leases}")
+        if _as_int(staging.get("full_storage_bytes_per_shard")) != 0:
+            problems.append(
+                "full_storage_bytes_per_shard="
+                f"{staging.get('full_storage_bytes_per_shard')}, not 0"
+            )
+        if len(entries) != num_storages:
+            problems.append(
+                f"{len(entries)} storage entries for the manifest's "
+                f"{num_storages} storages"
+            )
+        rows: list[str] = []
+        host_bytes: list[int] = []
+        wrong_storages = 0
+        for index in range(max(num_storages, len(entries))):
+            pools = pools_by_storage.get(index, [])
+            entry = entries[index] if index < len(entries) else None
+            fields = entry if isinstance(entry, Mapping) else {}
+            stride = int(pools[0].block_stride_bytes) if len(pools) == 1 else None
+            want_bytes = None if stride is None else slots * stride
+            bounded = fields.get("bounded")
+            per_lease = _as_int(fields.get("blocks_per_lease"))
+            free_slots = _as_int(fields.get("free_slots"))
+            nbytes = _as_int(fields.get("host_bytes_per_shard"))
+            wrong: list[str] = []
+            if index >= num_storages:
+                wrong.append("no such storage in the manifest")
+            elif len(pools) != 1:
+                wrong.append(f"{len(pools)} pools, the flag needs one per storage")
+            if entry is None:
+                wrong.append("no summary entry")
+            elif not isinstance(entry, Mapping):
+                wrong.append(
+                    f"the entry is of type {type(entry).__name__}, not a mapping"
+                )
+            else:
+                if bounded not in (True, 1):
+                    wrong.append("not bounded")
+                if per_lease != int(hint):
+                    wrong.append(f"blocks_per_lease != {hint}")
+                if free_slots != slots:
+                    wrong.append(f"free_slots != {slots}")
+                if want_bytes is None or nbytes != want_bytes:
+                    wrong.append("host bytes != leases x hint x stride")
+            if nbytes is not None:
+                host_bytes.append(nbytes)
+            if wrong:
+                wrong_storages += 1
+            tags = ",".join(str(pool.tag) for pool in pools) or "-"
+            rows.append(
+                f"  storage {index} [{tags}] stride={stride} bounded={bounded} "
+                f"blocks_per_lease={fields.get('blocks_per_lease')} "
+                f"free_slots={fields.get('free_slots')} "
+                f"host_bytes_per_shard={fields.get('host_bytes_per_shard')} "
+                f"want={want_bytes}" + (f"  <- {'; '.join(wrong)}" if wrong else "")
+            )
+        if wrong_storages:
+            problems.append(f"{wrong_storages} storage(s) differ (marked below)")
+        bounded_total = _as_int(staging.get("bounded_storage_bytes_per_shard"))
+        if len(host_bytes) != len(entries) or sum(host_bytes) != bounded_total:
+            problems.append(
+                f"per-storage host bytes sum to {sum(host_bytes)}, but "
+                "bounded_storage_bytes_per_shard="
+                f"{staging.get('bounded_storage_bytes_per_shard')}"
+            )
+        if not entries:
+            problems.append("no storage entries")
+        if problems:
+            raise ValueError(
+                f"{flag}: the producer's host staging is not bounded at "
+                f"leases x hint = {leases} x {hint} = {slots} pages on every "
+                "storage; refusing to boot: "
+                + "; ".join(problems)
+                + ". Per storage (summary entry i read as manifest storage i):\n"
+                + "\n".join(rows)
+            )
+        logger.info(
+            "Raiden producer host staging arena: all %d storages bounded at %d "
+            "pages per storage (leases=%d x hint %d), host bytes per storage "
+            "min=%d max=%d total=%d",
+            len(entries),
+            slots,
+            leases,
+            hint,
+            min(host_bytes),
+            max(host_bytes),
+            sum(host_bytes),
+        )
 
     def _num_raiden_slots(self, max_blocks: int) -> int:
         override = dist_utils.get_raiden_transfer_num_slots()
