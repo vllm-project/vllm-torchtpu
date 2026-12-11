@@ -16,6 +16,7 @@ norm and shared-expert weights are this layer's own (XLA-consumed elsewhere, so 
 
 import dataclasses
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -73,7 +74,12 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm):
     own = epr.scratch_shapes(g, ep.sparts)
     n_own = len(own)
 
+    probe = os.environ.get("MKB_EP_PROBE", "")  # localization only: "routed_off" skips the routed experts
+
     def hook(ids_col, w_col, xn_v, part):
+        if probe == "routed_off":
+            return
+
         def region(ids_v, w_v, start_s, mv_s, msem, rout_v, *scr):
             c = pltpu.make_async_copy(mv_hbm, mv_s, msem.at[0])
             c.start()
