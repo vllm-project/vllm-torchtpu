@@ -174,8 +174,13 @@ def project_uv_heads(
         )
     ):
         # Decode buckets keep the partial and the projection in VMEM.
-        vmem = can_use_fused_project_uv_vmem(
-            partial.shape[0], partial.shape[1], partial.shape[2], w_uv.shape[2]
+        vmem = envs.TPU_FUSED_PROJECT_UV_VMEM and can_use_fused_project_uv_vmem(
+            partial.shape[0],
+            partial.shape[1],
+            partial.shape[2],
+            w_uv.shape[2],
+            out_dtype.itemsize,
+            w_uv.dtype.itemsize,
         )
         op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None, vmem)]
         p_c = partial if partial.is_contiguous() else partial.contiguous()
@@ -2223,7 +2228,7 @@ def prebuild_sized_merge(world: int) -> None:
     _SIZED_MERGE_OPS[world] = merge
 
 
-_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int, bool], Any] = {}
+_ONLINE_COMBINE_OPS: dict[tuple, Any] = {}
 _DCP_CHIP_PAIRS_CACHE: dict[tuple, bool] = {}
 
 
@@ -2318,7 +2323,14 @@ def online_uv_combine_applies(
     to a bf16 wire, an unscaled W_UV. Fixed at trace time."""
     narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
     return (
-        narrow
+        envs.TPU_DCP_ONLINE_LSE_COMBINE_UV
+        and narrow
+        # The shapes the combine cannot fuse project first with the fused
+        # projection kernel, as `project_uv_heads` would.
+        and envs.TPU_FUSED_PROJECT_UV
+        and can_use_fused_project_uv(
+            num_tokens, num_heads, w_uv.shape[1], w_uv.shape[2]
+        )
         and wire_dtype == torch.bfloat16
         and partial_dtype == torch.bfloat16
         and w_uv_scale is None
@@ -2498,7 +2510,8 @@ def _ensure_online_lse_combine_op(
                 )
             project = (
                 fused_project_uv_vmem
-                if can_use_fused_project_uv_vmem(tokens, heads, latent, w.shape[2])
+                if envs.TPU_FUSED_PROJECT_UV_VMEM
+                and can_use_fused_project_uv_vmem(tokens, heads, latent, w.shape[2])
                 else fused_project_uv
             )
             o = project(o, w, None, out_dtype=jnp.bfloat16)

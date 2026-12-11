@@ -202,6 +202,8 @@ def test_can_use_fused_project_uv_vmem_predicates():
     assert not can_use_fused_project_uv_vmem(256, 64, 512, 256)
     assert not can_use_fused_project_uv_vmem(96, 8, 512, 256)
     assert not can_use_fused_project_uv_vmem(4, 64, 512, 256)
+    # Footprint cap: a 128-head group at 128 tokens with f32 output (40 MiB).
+    assert not can_use_fused_project_uv_vmem(128, 128, 512, 256, out_itemsize=4)
 
 
 @pytest.mark.parametrize("tokens", [16, 48, 96, 128])
