@@ -32,6 +32,9 @@ that needs it:
   engine start, so unknown keys and wrongly typed values fail there; other
   models do not read the section. A setting is added by the change that
   implements it (see [Settings](#settings)).
+- `retention.py`: Qwen3.5's value for hybrid-state retention
+  (`core/hybrid_retention.py`): how many trailing prompt tokens its
+  reasoning chat template rewrites on the next turn of a conversation.
 - `hooks.py`: this model's implementation of the shared-core hooks. Its config
   hook is registered in vLLM's `MODELS_CONFIG_MAP`: it keeps vLLM's own
   Qwen3.5 checks and validates the settings. It sets no serving default; a

@@ -56,6 +56,7 @@ from vllm.v1.request import Request
 
 from vllm_torchtpu.core import prefix_change_log
 from vllm_torchtpu.core.packed_ids import pack_new_request_prompt_ids
+from vllm_torchtpu.core.scheduler_utils import format_counts, is_waiting_status
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -86,20 +87,6 @@ def _hit_signature(result) -> tuple:
     except TypeError:
         ids = None
     return (result[1], result[2] if len(result) > 2 else None, ids)
-
-
-_WAITING_STATUS_NAMES = frozenset(("WAITING", "PREEMPTED"))
-
-
-def is_waiting_status(request: Request) -> bool:
-    """Returns whether ``request`` sits in the waiting queue (WAITING or PREEMPTED)."""
-    status = getattr(request, "status", None)
-    return getattr(status, "name", None) in _WAITING_STATUS_NAMES
-
-
-def format_counts(counts: dict[str, int]) -> str:
-    """Formats a reason -> count map as ``a:1,b:2`` for a telemetry field."""
-    return ",".join(f"{k}:{v}" for k, v in counts.items()) or "-"
 
 
 class PrefixAwareScheduler(AsyncScheduler):

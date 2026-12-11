@@ -1799,6 +1799,14 @@ class TpuPlatform(Platform):
         )
 
         register_runner_slot_mamba_spec()
+        # Unconditional too: only a scheduler that builds hybrid-state
+        # retention gives its Mamba groups this spec
+        # (core/hybrid_retention.py, retention_kv_cache_config).
+        from vllm_torchtpu.core.hybrid_retention import (
+            register_hybrid_retention_mamba_spec,
+        )
+
+        register_hybrid_retention_mamba_spec()
 
 
 def _get_exponential_token_paddings(
