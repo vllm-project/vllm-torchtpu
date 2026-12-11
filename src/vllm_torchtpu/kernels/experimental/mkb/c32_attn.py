@@ -415,3 +415,38 @@ def mkb_c32_split(t, cfg):
     bitwise pair with it."""
     _, pages = _operands(t, cfg)
     return _case("mkb_c32_split", t, cfg, functools.partial(mkb_attn_split, cfg=cfg), pages)
+
+
+# ---- MKB non-split: the served non-split composition as one parent call (mkb.c32_ns) ----------------------------
+
+def mkb_attn_nsx(ops, cfg, *, debug=False):
+    """Per rank: the _operands dict -> served_c32_nosplit's outputs through c32_ns.ns_prologue + one c32_ns_layer
+    call (served env, served fused opt; candidates handed to the fused body 2-D as the served call gets them)."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_layer, c32_ns, layer_adapter as la
+    sn = C._scale_name(cfg, 0)
+    qkv = ops["qkv"]
+    t = qkv.shape[0]
+    kv, idx, sc = ops["kv_00"], ops["idx_00"], ops[sn]
+    sl, bt, cu, dist = ops["seq_lens"], ops["block_tables"], ops["cu_q_lens"], ops["distribution"]
+    me = lax.axis_index("x").astype(I32).reshape(1)
+    plan = c32_ns.ns_prologue(sl, bt, cu, dist, ops["hadamard"], num_tokens=t, dcp_rank=C._dcp_rank(), kv_cache=kv,
+                              index_cache=idx, scale_cache=sc, dcp=DCP, topk=TOPK, decode_rows=C.ROWS, q_heads=HQ)
+    s_table = ops["s_table"] if "s_table" in ops else la._s_table(cfg.interpret)
+    geom = c32_layer.C32Geom(t=t, h=cfg.h, nq_heads=HQ, d=D, rotary=ops["cos_sin"].shape[1], nq=qkv.shape[1],
+                             n=cfg.n, dcp=DCP, topk=TOPK, oproj_at=cfg.oproj_at)
+    alias = cfg.interpret
+    xa, kv, idx, sc, *dbg = c32_ns.c32_ns_layer(
+        plan, (sl, bt, cu), qkv, ops["cos_sin"], ops["qkt_00"], kv, idx, sc, ops["wo_00"],
+        ops["so_00"].reshape(1, -1).astype(jnp.float32), s_table, me, row0=_row0(cfg), geom=geom,
+        interpret=cfg.interpret, alias_caches=alias, debug=debug)
+    if not alias:
+        xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))
+    out = {"xa": xa, "residual": ops["residual"], "kv_00": kv, "idx_00": idx, sn: sc}
+    out.update(zip(c32_ns.DEBUG_OUTPUTS, dbg))
+    return out
+
+
+def mkb_c32_nsx(t, cfg):
+    """MKB non-split c32 layer: same operands / outputs / carry as served_c32_nosplit (bitwise pair with it)."""
+    _, pages = _operands(t, cfg)
+    return _case("mkb_c32_nsx", t, cfg, functools.partial(mkb_attn_nsx, cfg=cfg), pages)
