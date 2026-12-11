@@ -151,16 +151,41 @@ def _build_call_form_and_avals(
 ) -> tuple[list[dict[str, Any]], list[Any]]:
     import jax
     import jax.numpy as jnp
+    import numpy as np
 
+    inputs_map = {
+        name: (tuple(int(d) for d in raw_shape), raw_dtype)
+        for name, raw_shape, raw_dtype in serve.inputs
+    }
+    light_tabs: dict[str, Any] | None = None
+    float_tabs: set[str] | None = None
+    emit_mod: Any = None
     call_form: list[dict[str, Any]] = []
     avals: list[Any] = []
     for arg, role, names in form:
         if arg == ss.STATIC_PACK:
             shape = (static_len,)
             dtype = jnp.dtype(jnp.int32)
+        elif role == "table":
+            if light_tabs is None or float_tabs is None or emit_mod is None:
+                light_tabs = ss.light_tables(serve.db, 0)
+                float_tabs = serve.float_tables()
+                emit_mod = importlib.import_module("bottomup.core.emit")
+            size = int(np.asarray(light_tabs[arg]).size) if arg in light_tabs else 0
+            cap = max(int(b.table_caps.get(arg) or 0) for b in serve.builts)
+            shape = (int(emit_mod.table_len(max(size, cap))),)
+            dtype = jnp.dtype(jnp.float32 if arg in float_tabs else jnp.int32)
+        elif role == "zero":
+            shape = (1,)
+            dtype = jnp.dtype(jnp.uint32)
         else:
-            shape = tuple(int(d) for d in serve.engine_shape(names[0]))
-            dtype = jnp.dtype(serve.part_ops[names[0]][1])
+            name = names[0]
+            if name in serve.part_ops:
+                shape = tuple(int(d) for d in serve.engine_shape(name))
+                dtype = jnp.dtype(serve.part_ops[name][1])
+            else:
+                shape, raw_dtype = inputs_map[name]
+                dtype = jnp.dtype(raw_dtype)
         call_form.append(
             {
                 "arg": arg,
@@ -241,6 +266,7 @@ def _export(args: argparse.Namespace) -> Path:
     import jax
     import jax.numpy as jnp
     import numpy as np
+    from jax.experimental import topologies
 
     from vllm_torchtpu.runner import w0_program
 
@@ -309,7 +335,16 @@ def _export(args: argparse.Namespace) -> Path:
         flush=True,
     )
 
-    mesh = jax.sharding.AbstractMesh((ranks,), (_AXIS,))
+    topo_desc = topologies.get_topology_desc(
+        platform="tpu", topology_name=args.topology
+    )
+    topo_devices = list(topo_desc.devices)
+    if len(topo_devices) != ranks:
+        raise RuntimeError(
+            f"topology {args.topology!r} exposes {len(topo_devices)} devices, "
+            f"expected {ranks}"
+        )
+    mesh = jax.sharding.Mesh(np.array(topo_devices), (_AXIS,))
     sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(_AXIS))
     _fn, step_order, _outs = serve.step_fn(mesh, _AXIS)
     form = serve.call_order(serve.module_order(step_order))
@@ -547,6 +582,11 @@ def _parse_args() -> argparse.Namespace:
             "Override plan mesh_order as comma-separated TP ranks "
             "(e.g. 0,1,6,7,2,3,4,5)."
         ),
+    )
+    parser.add_argument(
+        "--topology",
+        default="tpu7x:2x2x1",
+        help="Deviceless JAX TPU topology name for mesh creation.",
     )
     parser.add_argument(
         "--no-verify",
