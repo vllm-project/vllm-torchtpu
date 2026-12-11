@@ -253,15 +253,19 @@ def pack_tokens(values: jax.Array, token_bytes: int) -> jax.Array:
 
     Each word takes one byte from each of WORD_BYTES equal bands of the token,
     the same interleave `ref.bitcast(jnp.int32)` produces from uint8 rows.
+    The bands are lane slices of the rows, so XLA fuses the pack into one
+    elementwise pass; a `[num_tokens, WORD_BYTES, band]` reshape instead
+    materializes a relayout copy of the whole step's rows.
     """
     assert token_bytes % WORD_BYTES == 0, (
         f"token_bytes ({token_bytes}) must be a multiple of {WORD_BYTES}"
     )
     u8 = as_token_bytes(values, token_bytes)
-    bands = u8.reshape(u8.shape[0], WORD_BYTES, token_bytes // WORD_BYTES).astype(
-        jnp.uint32
-    )
-    return bands[:, 0] | (bands[:, 1] << 8) | (bands[:, 2] << 16) | (bands[:, 3] << 24)
+    band = token_bytes // WORD_BYTES
+    words = u8[:, :band].astype(jnp.uint32)
+    for b in range(1, WORD_BYTES):
+        words = words | (u8[:, b * band : (b + 1) * band].astype(jnp.uint32) << (8 * b))
+    return words
 
 
 def _row_positions(
