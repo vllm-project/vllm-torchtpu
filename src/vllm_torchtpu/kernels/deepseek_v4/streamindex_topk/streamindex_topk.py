@@ -1439,6 +1439,7 @@ def _effective_row_lengths(
         "shared_meta",
         "dcp_axis_name",
         "overlap_fn",
+        "scheduling_group_base",
     ),
 )
 def streamindex_topk(
@@ -1478,6 +1479,7 @@ def streamindex_topk(
     dcp_axis_name: str | None = None,
     overlap_fn=None,
     overlap_args: tuple = (),
+    scheduling_group_base: int | None = None,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied | overlap_out])
     """StreamIndex Top-K retrieval.
 
@@ -1596,6 +1598,9 @@ def streamindex_topk(
         `enable_early_exit`: the barrier sits inside the branch, and the
         short-sequence branch runs `overlap_fn` unpinned.
       overlap_args: tuple of arrays `overlap_fn` takes.
+      scheduling_group_base: first scheduling group id of this call site's
+        chunked pipeline (`config.chunk_scheduling_group_base`); None draws ids
+        from the counter, which repeats them when `jax.jit` reuses a trace.
 
     Returns:
       Top-K indices (rank-local when `cp_size > 1`, global compressed positions
@@ -2063,15 +2068,17 @@ def streamindex_topk(
             interleave_c=interleave_c,
         )
 
-        if chunk_tokens is None or max_num_tokens % chunk_tokens:
-            num_chunks, chunk_len = 1, max_num_tokens
-        else:
-            num_chunks, chunk_len = max_num_tokens // chunk_tokens, chunk_tokens
+        num_chunks = config.num_chunks(max_num_tokens, chunk_tokens)
+        chunk_len = max_num_tokens // num_chunks
 
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
-        if num_chunks > 1:
+        if num_chunks > 1 and scheduling_group_base is not None:
+            if num_chunks - 1 > config.CHUNK_GROUP_STRIDE:
+                raise ValueError(f"{num_chunks} chunks exceed one layer's group ids")
+            group_base = scheduling_group_base
+        elif num_chunks > 1:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
         chunk_starts = (
@@ -2302,6 +2309,7 @@ SMALL_AG_MAX_TOKENS = 8
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "scheduling_group_base",
     ),
 )
 def streamindex_topk_dcp(
@@ -2350,6 +2358,7 @@ def streamindex_topk_dcp(
     lane_split: bool = False,
     lane_local: bool = False,
     chunk_gather: bool = False,
+    scheduling_group_base: int | None = None,
 ) -> jax.Array | tuple[jax.Array, Any]:
     """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
 
@@ -2422,6 +2431,7 @@ def streamindex_topk_dcp(
         pass; see there for the semantics. Chunking cuts the replicated
         query-token axis, which is orthogonal to the KV axis DCP shards, so the
         two compose.
+      scheduling_group_base: forwarded to `streamindex_topk`.
       dcp_axis_name: name of the DCP mesh axis.
       a2a_merge: merge over the token axis with an `all_to_all` instead of over
         the candidate axis with an `all_gather`; see above. Same result.
@@ -2690,6 +2700,7 @@ def streamindex_topk_dcp(
             shared_meta=shared_meta,
             dcp_axis_name=dcp_axis_name if hist_merge else None,
             lane_gather_axis=lane_axis if chunk_gather else None,
+            scheduling_group_base=scheduling_group_base,
         )
         scores = None
         if pin:

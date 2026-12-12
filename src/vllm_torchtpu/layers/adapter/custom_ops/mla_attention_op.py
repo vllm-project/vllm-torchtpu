@@ -70,6 +70,8 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     streamindex_topk_dcp,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
+    chunk_scheduling_group_base_for,
+    chunked_scheduling_group_base,
     register_indexer_layer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
@@ -1394,6 +1396,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._shared_meta = _streamidx_shared_meta_for(self.k_cache.prefix)
+        # Per-layer chunked-pipeline group ids; a shared jit trace would repeat them.
+        self._chunk_group_base = chunk_scheduling_group_base_for(self.k_cache.prefix)
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
         self.topk_op = self._build_streamidx_op()
@@ -1594,6 +1598,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=chunked_scheduling_group_base(
+                    self._chunk_group_base, q.shape[0], chunk_tokens
+                ),
                 **overlap,
             )
             topk_indices, q_out = out if qb_args else (out, None)
@@ -1892,6 +1899,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=chunked_scheduling_group_base(
+                    self._chunk_group_base, q.shape[0], chunk_tokens
+                ),
                 lane_split=lane_split,
                 lane_local=lane_local,
                 chunk_gather=chunk_gather,
@@ -2348,6 +2358,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                scheduling_group_base=chunked_scheduling_group_base(
+                    self._chunk_group_base, q.shape[0], chunk_tokens
+                ),
                 overlap_fn=qb_fn,
                 overlap_args=ov_args,
                 merge_overlap_fn=_absorb_fn,

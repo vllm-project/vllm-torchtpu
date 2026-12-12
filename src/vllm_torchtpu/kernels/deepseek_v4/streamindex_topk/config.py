@@ -135,6 +135,53 @@ def reset_scheduling_group_ids() -> None:
 # two layers share a group.
 INDEXER_LAYER_GROUP_BASE = 1 << 16
 
+# Chunked-pipeline ids of model layer L: [2**20 + L * 2**12, +2**12). The
+# counter cannot serve a model: jax.jit caches one trace for every layer with
+# the same static arguments, so each layer replays the first layer's ids, and
+# libtpu >= 0.0.50 rejects a group that recurs after other work ("annotation
+# groups with gaps"). Clear of the counter and of G2, distinct per layer.
+CHUNK_GROUP_BASE = 1 << 20
+CHUNK_GROUP_STRIDE = 1 << 12
+# Slots for prefixes without a layer index, past any real layer index.
+_CHUNK_FALLBACK_SLOT_BASE = 1 << 12
+_chunk_fallback_slots: dict[str, int] = {}
+_chunk_fallback_slots_lock = threading.Lock()
+
+
+def chunk_scheduling_group_base(slot: int) -> int:
+    """First chunked-pipeline scheduling group id of call site `slot`."""
+    if slot < 0:
+        raise ValueError(f"slot ({slot}) must be non-negative.")
+    return CHUNK_GROUP_BASE + slot * CHUNK_GROUP_STRIDE
+
+
+def chunk_scheduling_group_base_for(prefix: str) -> int:
+    """`chunk_scheduling_group_base` of the layer `prefix` names; a prefix
+    without a layer index gets a fallback slot in first-seen order."""
+    layer = layer_index_of(prefix)
+    if layer is not None and layer < _CHUNK_FALLBACK_SLOT_BASE:
+        return chunk_scheduling_group_base(layer)
+    with _chunk_fallback_slots_lock:
+        slot = _chunk_fallback_slots.setdefault(
+            prefix, _CHUNK_FALLBACK_SLOT_BASE + len(_chunk_fallback_slots)
+        )
+    return chunk_scheduling_group_base(slot)
+
+
+def num_chunks(num_tokens: int, chunk_tokens: int | None) -> int:
+    """Chunks a `num_tokens` streamindex_topk call pipelines over (1: none)."""
+    if chunk_tokens is None or num_tokens % chunk_tokens:
+        return 1
+    return num_tokens // chunk_tokens
+
+
+def chunked_scheduling_group_base(
+    base: int, num_tokens: int, chunk_tokens: int | None
+) -> int | None:
+    """`base` for a pipelined call, else None so layers share one jit trace."""
+    return base if num_chunks(num_tokens, chunk_tokens) > 1 else None
+
+
 _LAYER_INDEX = re.compile(r"(?:^|[._])layers[._](\d+)(?=[._]|$)")
 _indexer_layers: set[int] = set()
 _indexer_layers_lock = threading.Lock()

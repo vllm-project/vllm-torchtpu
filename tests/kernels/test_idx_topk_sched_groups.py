@@ -285,3 +285,29 @@ def test_grouped_op_is_its_own_op_and_the_shared_op_is_unchanged():
     g2, g2b = (linear_common.get_fp8_linear_pallas_op(False, _group(n)) for n in LAYERS)
     assert len({id(shared), id(g2), id(g2b)}) == 3
     assert linear_common.get_fp8_linear_pallas_op(False, _group(LAYERS[0])) is g2
+
+
+def test_chunk_group_base_only_for_pipelined_calls():
+    base = config.chunk_scheduling_group_base(7)
+    for num_tokens, chunk_tokens, want in (
+        (4096, 256, 16),
+        (512, 256, 2),
+        (256, 256, 1),
+        (96, 256, 1),
+        (384, 256, 1),
+        (4096, None, 1),
+    ):
+        assert config.num_chunks(num_tokens, chunk_tokens) == want
+        got = config.chunked_scheduling_group_base(base, num_tokens, chunk_tokens)
+        assert got == (base if want > 1 else None)
+
+
+def test_chunk_group_base_for_prefix_falls_back_to_a_fixed_slot():
+    layer = "model.layers.14.self_attn.indexer.k_cache"
+    assert config.chunk_scheduling_group_base_for(
+        layer
+    ) == config.chunk_scheduling_group_base(14)
+    first = config.chunk_scheduling_group_base_for("model.norm")
+    assert first == config.chunk_scheduling_group_base_for("model.norm")
+    assert first > config.chunk_scheduling_group_base(4095)
+    assert config.chunk_scheduling_group_base_for("model.other") != first

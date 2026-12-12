@@ -446,6 +446,65 @@ def test_dcp_chunking_does_not_change_the_result(chunk_tokens, dcp_size, hist_me
     np.testing.assert_array_equal(chunked, unchunked)
 
 
+def _two_chunked_layers(dcp_size, bases):
+    """Two chunked DCP top-k calls in one program, the second fed by the first."""
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
+
+    _, args, kwargs = _dcp_case(dcp_size, 11)
+
+    def _layers(q, *rest):
+        outs = []
+        for base in bases:
+            kw = dict(kwargs, chunk_tokens=64)
+            if base is not None:
+                kw["scheduling_group_base"] = config.chunk_scheduling_group_base(base)
+            out = streamindex_topk_dcp(q, *rest, **kw)
+            outs.append(out)
+            q = q + (out[0, 0] * 0).astype(q.dtype)
+        return outs
+
+    lowered = jax.jit(_layers).lower(*args)
+    return args, kwargs, _layers, lowered
+
+
+def _group_ids(hlo):
+    return re.findall(r"_scheduling_group_id\W+(\d+)", hlo)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("dcp_size", [2, 8])
+def test_dcp_chunked_layers_get_disjoint_scheduling_groups(dcp_size):
+    """Two layers' chunked pipelines must not share a scheduling group: one
+    jax.jit trace serves both, and libtpu >= 0.0.50 refuses a group that recurs
+    after other work ("annotation groups with gaps")."""
+    _need_devices(dcp_size)
+    args, kwargs, _layers, lowered = _two_chunked_layers(dcp_size, (3, 7))
+    hlo = lowered.as_text()
+    ids = _group_ids(hlo)
+    assert ids, "no scheduling group annotation: the pipeline was not chunked"
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
+
+    lo3 = config.chunk_scheduling_group_base(3)
+    lo7 = config.chunk_scheduling_group_base(7)
+    first = {i for i in map(int, ids) if lo3 <= i < lo3 + config.CHUNK_GROUP_STRIDE}
+    second = {i for i in map(int, ids) if lo7 <= i < lo7 + config.CHUNK_GROUP_STRIDE}
+    assert first and second and not first & second
+    lowered.compile()
+    got = [np.asarray(o) for o in jax.jit(_layers)(*args)]
+    want = np.asarray(streamindex_topk_dcp(*args, **kwargs))
+    np.testing.assert_array_equal(got[0], want)
+
+
+@pytest.mark.multichip
+def test_dcp_chunked_layers_shared_trace_repeats_groups():
+    """Positive control: without per-layer bases both calls replay one trace,
+    so the second layer repeats the first layer's group ids."""
+    _need_devices(2)
+    _, _, _, lowered = _two_chunked_layers(2, (None, None))
+    ids = _group_ids(lowered.as_text())
+    assert ids and len(set(ids)) < len(ids)
+
+
 @pytest.mark.multichip
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
 def test_dcp_append_and_topk_match_across_xla_has_and_sal(dcp_size):
