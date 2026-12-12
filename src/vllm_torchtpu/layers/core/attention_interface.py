@@ -1268,24 +1268,24 @@ def _mixed_body_small_levers(value: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in value.split(",") if v.strip())
 
 
-def _decode_body_levers(value: str) -> tuple[str, ...]:
-    """TPU_MLA_DECODE_BODY_LEVERS -> the decode body's lever tuple ("1" =
-    `DECODE_BODY_DEFAULT`, else a comma list; empty / "0" = off)."""
+def _body_levers(value: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """A body-lever env value -> its lever tuple ("1" = `default`, else a comma
+    list; empty / "0" = off)."""
     if not value or value == "0":
         return ()
     if value == "1":
-        return sparse_mla_kernel.DECODE_BODY_DEFAULT
+        return default
     return tuple(v.strip() for v in value.split(",") if v.strip())
+
+
+def _decode_body_levers(value: str) -> tuple[str, ...]:
+    """TPU_MLA_DECODE_BODY_LEVERS -> the decode body's lever tuple."""
+    return _body_levers(value, sparse_mla_kernel.DECODE_BODY_DEFAULT)
 
 
 def _dcp_body_levers(value: str) -> tuple[str, ...]:
-    """TPU_DCP_MLA_UNCAPPED_BODY -> the uncapped DCP body's lever tuple ("1" =
-    `DCP_UNCAPPED_BODY_DEFAULT`, else a comma list; empty / "0" = off)."""
-    if not value or value == "0":
-        return ()
-    if value == "1":
-        return sparse_mla_kernel.DCP_UNCAPPED_BODY_DEFAULT
-    return tuple(v.strip() for v in value.split(",") if v.strip())
+    """TPU_DCP_MLA_UNCAPPED_BODY -> the uncapped DCP body's lever tuple."""
+    return _body_levers(value, sparse_mla_kernel.DCP_UNCAPPED_BODY_DEFAULT)
 
 
 def _pack_lane_dense(values: jax.Array, token_bytes: int) -> jax.Array:

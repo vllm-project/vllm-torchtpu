@@ -4481,8 +4481,10 @@ def sparse_ragged_paged_attention(
         native gather keeps this many 64-slot atoms of row reads in flight per
         subcore (`dsa_gather_native_sc(ring_buffers=)`) and skips every atom
         past a row's live entries, instead of the double-buffered pipeline
-        that gathers each live 1024-slot window whole. 0 = that pipeline.
-        Same rows on every live slot.
+        that gathers each live 1024-slot window whole. 0 = that pipeline,
+        which also serves calls with `sparsecore_gather_pipelined` off or
+        whose gather batches are not whole ring rounds. Same rows on every
+        live slot.
       gather_window_cache: TPU_PREFILL_GATHER_WINDOW_CACHE. On live-group
         chunks with the fused prep (`mixed_fused_prep`) and no `kv_write`,
         each chunk's gather copies the request's newest
@@ -4740,6 +4742,14 @@ def sparse_ragged_paged_attention(
         )
     if "zu" in dcp_body_levers and "pv512" not in dcp_body_levers:
         raise ValueError("dcp_body_levers: 'zu' needs 'pv512'")
+    if dcp_gather_ring_buffers and (
+        dcp_gather_ring_buffers < 2
+        or dcp_gather_ring_buffers & (dcp_gather_ring_buffers - 1)
+    ):
+        raise ValueError(
+            f"dcp_gather_ring_buffers must be 0 or a power of two >= 2, got "
+            f"{dcp_gather_ring_buffers}"
+        )
     if q_rope_table is None:
         # "q128" narrows the in-kernel q rope's raw-head DMA; without it
         # there is nothing to narrow.
@@ -5122,7 +5132,14 @@ def sparse_ragged_paged_attention(
             send_recv_in=send_recv_in,
             packed_rope=packed_rope,
             packed_gather=packed_gather
-            and (group_tab is not None or (uncapped_dcp and sparsecore_layout)),
+            and (
+                group_tab is not None
+                or (
+                    uncapped_dcp
+                    and sparsecore_layout
+                    and uniform_chunk > small_chunk_tokens
+                )
+            ),
             gather_ring_buffers=(
                 dcp_gather_ring_buffers
                 if uncapped_dcp
@@ -6086,6 +6103,12 @@ def sparse_attention_chunk(
         dcp_gather_atoms = _largest_divisor(
             topk // gather_step, sparsecore_atoms_per_batch
         )
+        if not native_sc_gather.ring_gather_supported(
+            dcp_gather_atoms, gather_ring_buffers
+        ):
+            # A batch of this many atoms is not whole ring rounds: the
+            # pipelined gather serves it.
+            gather_ring_buffers = 0
         gather_window_size = (
             # The ring gather skips dead atoms one by one.
             gather_step

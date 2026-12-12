@@ -80,7 +80,9 @@ def packed_rope_rows(rope_words: np.ndarray) -> np.ndarray:
     """Padded gathered rope rows [tokens, topk / 4, 128] as the gather's
     `packed_out` writes them: [tokens, topk / 8, 128]."""
     rows = native_sc_gather.PACKED_OUT_ROWS
-    quads = rope_words.reshape(-1, 2, rows, 128)[..., : native_sc_gather.QUAD_ROPE_WORDS]
+    quads = rope_words.reshape(-1, 2, rows, 128)[
+        ..., : native_sc_gather.QUAD_ROPE_WORDS
+    ]
     packed = np.concatenate([quads[:, 0], quads[:, 1]], axis=-1)
     return packed.reshape(rope_words.shape[0], -1, 128)
 
@@ -188,3 +190,94 @@ def test_swapped_packed_quads_change_the_output(interpret_on_cpu):
     swapped = packed.reshape(-1, 2, 64)[:, ::-1].reshape(packed.shape)
     out1, _ = attend(chunk, LEVER_SETS["default"], packed=True, rope=swapped)
     assert not np.array_equal(out0, out1)
+
+
+GATHER_PAGES, GATHER_PAGE = 64, 512
+
+
+def _gathered_both_ways(kv_lens, *, packed, seed):
+    """One chunk's uncapped DCP gather, pipelined vs ring (dead atoms
+    skipped), from a random packed-rope pool; rope rows expanded."""
+    rng = np.random.default_rng(seed)
+    tokens = kv_lens.shape[0]
+    words = (GATHER_PAGES, GATHER_PAGE, 128)
+    nope = jnp.asarray(rng.integers(0, 2**32, words, dtype=np.uint64).astype(np.uint32))
+    rope_shape = (GATHER_PAGES, GATHER_PAGE // 8, 128)
+    rope = jnp.asarray(
+        rng.integers(0, 2**32, rope_shape, dtype=np.uint64).astype(np.uint32)
+    )
+    pos = rng.integers(0, GATHER_PAGES * GATHER_PAGE, (tokens, TOPK), dtype=np.int32)
+    topk = np.where(np.arange(TOPK)[None, :] < kv_lens[:, None], pos, -1)
+    pages = jnp.asarray(rng.permutation(GATHER_PAGES).astype(np.int32))
+    cu = jnp.array([0, tokens], jnp.int32)
+    q = jnp.zeros((tokens, HEADS, NOPE), jnp.bfloat16)
+    q_pe = jnp.zeros((tokens, HEADS, sparse_mla.Q_ROPE_DIM), jnp.bfloat16)
+
+    @jax.jit
+    def run(topk):
+        kv, phys = sparse_mla.prepare_gather_indices(
+            topk,
+            pages,
+            cu,
+            page_size=GATHER_PAGE,
+            total_num_pages=GATHER_PAGES,
+            is_dcp_mode=True,
+            num_valid_tokens=jnp.int32(tokens),
+        )
+        kw = dict(
+            start_pos=0,
+            end_pos=tokens,
+            token_end=jnp.int32(tokens),
+            sm_scale=1.0,
+            k_scale=1.0,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            is_dcp_mode=True,
+            topk_override=TOPK,
+            q_pe=q_pe,
+            lse_lane_dense=True,
+            lse_mask_empty=True,
+            live_gather_all_chunks=True,
+            packed_rope=True,
+            gather_only=True,
+        )
+        a = sparse_mla.sparse_attention_chunk(q, nope, rope, kv, phys, None, **kw)
+        b = sparse_mla.sparse_attention_chunk(
+            q,
+            nope,
+            rope,
+            kv,
+            phys,
+            None,
+            gather_ring_buffers=4,
+            packed_gather=packed,
+            **kw,
+        )
+        b_rope = b[1]
+        if packed:
+            b_rope = native_sc_gather.expand_packed_rope(b_rope.reshape(-1, 128))
+        return a[0], a[1], b[0], b_rope.reshape(a[1].shape)
+
+    return [np.asarray(x) for x in run(jnp.asarray(topk))]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_ring_gather_matches_the_pipelined_gather_on_live_slots(packed):
+    if jax.devices()[0].platform != "tpu":
+        pytest.skip("the SparseCore gather needs a TPU")
+    rng = np.random.default_rng(5)
+    kv_lens = np.concatenate(
+        [
+            np.full(32, TOPK),
+            rng.binomial(TOPK, 0.5, 64),
+            32 * rng.binomial(TOPK // 32, 0.6, 64),
+            np.r_[0, 1, 63, 64, 65, 1023, 1024, 1025, np.zeros(88, np.int64)],
+        ]
+    ).astype(np.int32)
+    a_nope, a_rope, b_nope, b_rope = _gathered_both_ways(kv_lens, packed=packed, seed=9)
+    live = np.arange(TOPK)[None, :] < kv_lens[:, None]
+    np.testing.assert_array_equal(b_nope[live], a_nope[live])
+    quad_live = np.arange(TOPK // 4)[None, :] * 4 + 3 < kv_lens[:, None]
+    words = native_sc_gather.QUAD_ROPE_WORDS
+    np.testing.assert_array_equal(
+        b_rope[quad_live][:, :words], a_rope[quad_live][:, :words]
+    )

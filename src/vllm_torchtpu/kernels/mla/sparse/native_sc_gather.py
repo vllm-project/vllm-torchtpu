@@ -827,8 +827,8 @@ def _window_kernel(
 
                 if skip_dead_atoms:
                     first = atom_first(atom)
-                    atom_live_vmem_ref[pl.ds(slot * NUM_LANES, NUM_LANES)] = (
-                        jnp.full((NUM_LANES,), first, jnp.int32)
+                    atom_live_vmem_ref[pl.ds(slot * NUM_LANES, NUM_LANES)] = jnp.full(
+                        (NUM_LANES,), first, jnp.int32
                     )
                     pl.when(first >= 0)(serve_atom)
                 else:
