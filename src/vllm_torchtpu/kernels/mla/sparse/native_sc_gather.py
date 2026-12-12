@@ -74,6 +74,10 @@ WINDOW_PIECE_ROWS = OCCURRENCES_PER_ATOM
 WINDOW_PIECES = WINDOW_ROWS // WINDOW_PIECE_ROWS
 WINDOW_SPMEM = 1 << 30
 WINDOW_SKIP = -1
+# With `window_nope_skip`: a window stream entry with this bit set moves only
+# its rope rows; its nope rows are neither read nor written (the attention
+# kernel takes them from its own window copy, `kernel.window_run_descriptors`).
+WINDOW_NOPE_SKIP = 1 << 29
 # Rows the window prep appends past the index list: lanes
 # [0, WINDOW_PIECES) of the first hold each window piece's first cache row.
 WINDOW_META_ROWS = 8
@@ -526,6 +530,7 @@ def _window_kernel(
     spmem_sem_ref: Any = None,
     nope_out_vmem_ref: Any = None,
     live_vmem_ref: Any = None,
+    skip_vmem_ref: Any = None,
     core_axis_name: str,
     subcore_axis_name: str,
     num_owners: int,
@@ -539,6 +544,7 @@ def _window_kernel(
     nope_words: int = 128,
     window: bool = True,
     buffers: int = WINDOW_BUFFERS,
+    nope_skip: bool = False,
 ):
     """The gather with the window cache: same rows on every live slot.
 
@@ -557,7 +563,13 @@ def _window_kernel(
     on one semaphore fault or hang the SparseCore. A skipped stream's slots
     keep finite rows (zeroed at entry, then earlier atoms' rows), which the
     attention masks as past kv_len.
+
+    With `nope_skip`, a window stream whose first entry carries
+    `WINDOW_NOPE_SKIP` moves only its rope rows; an atom whose first stream
+    does skips its nope write. `skip_vmem_ref` remembers that per buffer slot
+    for the drain, by which time the atom's index rows may be overwritten.
     """
+    assert not nope_skip or (window and nope_words == 128)
     subcore = lax.axis_index(subcore_axis_name)
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     streams = OCCURRENCES_PER_ATOM // NUM_LANES
@@ -628,12 +640,21 @@ def _window_kernel(
                     act(cp)
 
             @pl.when(first >= WINDOW_SPMEM)
-            def _spmem(rows=rows, stream=stream):
-                offsets = rows & (WINDOW_SPMEM - 1)
-                for cp in row_copies(
-                    offsets, slot, stream, spmem_nope_ref, spmem_rope_ref, spmem_sem_ref
-                ):
-                    act(cp)
+            def _spmem(rows=rows, stream=stream, first=first):
+                mask = (WINDOW_NOPE_SKIP if nope_skip else WINDOW_SPMEM) - 1
+                nope_cp, rope_cp = row_copies(
+                    rows & mask,
+                    slot,
+                    stream,
+                    spmem_nope_ref,
+                    spmem_rope_ref,
+                    spmem_sem_ref,
+                )
+                if nope_skip:
+                    pl.when((first & WINDOW_NOPE_SKIP) == 0)(lambda: act(nope_cp))
+                else:
+                    act(nope_cp)
+                act(rope_cp)
 
     def start_atom(atom, slot):
         each_read(atom, slot, lambda cp: cp.start())
@@ -659,9 +680,28 @@ def _window_kernel(
             ),
         )
 
+    def remembered_skip(slot):
+        return skip_vmem_ref[pl.ds(slot * NUM_LANES, NUM_LANES)][0] != 0
+
+    def start_writes(atom, slot):
+        nope_cp, rope_cp = writes(atom, slot)
+        if nope_skip:
+            skip = (stream_rows(atom, 0)[0] & WINDOW_NOPE_SKIP) != 0
+            skip_vmem_ref[pl.ds(slot * NUM_LANES, NUM_LANES)] = jnp.full(
+                (NUM_LANES,), skip.astype(jnp.int32), jnp.int32
+            )
+            pl.when(jnp.logical_not(skip))(nope_cp.start)
+        else:
+            nope_cp.start()
+        rope_cp.start()
+
     def drain(atom, slot):
-        for cp in writes(atom, slot):
-            cp.wait()
+        nope_cp, rope_cp = writes(atom, slot)
+        if nope_skip:
+            pl.when(jnp.logical_not(remembered_skip(slot)))(nope_cp.wait)
+        else:
+            nope_cp.wait()
+        rope_cp.wait()
 
     def pack_nope(slot):
         low_16 = jnp.uint32(0x0000FFFF)
@@ -806,8 +846,7 @@ def _window_kernel(
                 if narrow_nope:
                     pack_nope(slot)
                 pack_rope(slot)
-                for cp in writes(atom, slot):
-                    cp.start()
+                start_writes(atom, slot)
             return carry
 
         lax.fori_loop(0, own_batches * (atoms_per_batch // buffers), step, 0)
@@ -838,6 +877,7 @@ def _window_gather(
     nope_words: int = 128,
     ring_buffers: int = 0,
     separate_pieces: bool = False,
+    nope_skip: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`dsa_gather_native_sc(window_cache=True)`'s kernel call; `operands` are
     the cache views, the flat index list with the window pieces past
@@ -885,6 +925,8 @@ def _window_gather(
         )
     if live:
         scratch_types["live_vmem_ref"] = vmem((2 * NUM_LANES,), jnp.int32)
+    if nope_skip:
+        scratch_types["skip_vmem_ref"] = vmem((buffers * NUM_LANES,), jnp.int32)
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,
         num_subcores=num_subcores,
@@ -906,6 +948,7 @@ def _window_gather(
         nope_words=nope_words,
         window=window,
         buffers=buffers,
+        nope_skip=nope_skip,
     )
 
     def body(*refs, **scr):
@@ -941,6 +984,7 @@ def _window_gather(
             f"{'_live' if live else ''}"
             f"{'_packedrope' if rope_words == PACKED_ROPE_WORDS else ''}"
             f"{'_packedout' if packed_out else ''}"
+            f"{'_nopeskip' if nope_skip else ''}"
         ),
     )(*operands)
 
@@ -1210,6 +1254,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
         "window_cache",
         "nope_words",
         "ring_buffers",
+        "window_nope_skip",
     ),
 )
 def dsa_gather_native_sc(
@@ -1237,6 +1282,7 @@ def dsa_gather_native_sc(
     nope_words: int = 128,
     ring_buffers: int = 0,
     window_pieces: jax.Array | None = None,
+    window_nope_skip: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -1326,6 +1372,11 @@ def dsa_gather_native_sc(
     ``window_pieces`` (i32[128], with ``window_cache``) carries the meta row
     as its own operand instead (`kernel.prepare_physical_window_rows`), and
     ``indices`` then holds exactly ``out_size`` entries.
+
+    ``window_nope_skip`` (with ``window_cache``): window streams whose entries
+    carry `WINDOW_NOPE_SKIP` move only their rope rows, and an atom whose
+    first stream does writes no nope rows; those output rows are left as they
+    were (the attention kernel fills them from its own window copy).
 
     ``ring_buffers`` (> 0) gathers the same rows into the same outputs with
     that many atoms' row reads in flight per subcore (a manual ring) instead
@@ -1522,6 +1573,7 @@ def dsa_gather_native_sc(
             live=live,
             nope_words=nope_words,
             separate_pieces=window_pieces is not None,
+            nope_skip=window_nope_skip,
         )
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,

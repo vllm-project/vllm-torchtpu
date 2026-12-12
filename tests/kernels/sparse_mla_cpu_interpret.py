@@ -48,6 +48,7 @@ def dsa_gather_cpu_interpret(
     nope_words=128,
     window_cache=False,
     window_pieces=None,
+    window_nope_skip=False,
     **_unused,
 ):
     """CPU stand-in for `native_sc_gather.dsa_gather_native_sc`.
@@ -58,7 +59,9 @@ def dsa_gather_cpu_interpret(
     delta-swapped pairs). It re-derives the live bound and occupancy math of
     the SparseCore gather. With `window_cache` it decodes the window list:
     window streams read the window's rows, skipped streams the pool's last
-    row (the SparseCore leaves other finite rows there).
+    row (the SparseCore leaves other finite rows there). With
+    `window_nope_skip` the nope rows of streams flagged `WINDOW_NOPE_SKIP`
+    are poisoned (the SparseCore writes nothing there).
     """
     if out_size is None:
         out_size = indices.size
@@ -121,6 +124,14 @@ def dsa_gather_cpu_interpret(
         )
     poison = np.uint32(0x7F7F7F7F)
     flat_idx = indices.reshape(-1)[:out_size]
+    nope_skipped = None
+    if window_nope_skip:
+        first = flat_idx.reshape(-1, native_sc_gather.NUM_LANES)[:, :1]
+        nope_skipped = jnp.broadcast_to(
+            (first >= native_sc_gather.WINDOW_SPMEM)
+            & ((first & native_sc_gather.WINDOW_NOPE_SKIP) != 0),
+            (first.shape[0], native_sc_gather.NUM_LANES),
+        ).reshape(-1, 1)
     if window_cache:
         flat_idx = _decode_window_list(
             flat_idx,
@@ -145,6 +156,8 @@ def dsa_gather_cpu_interpret(
             nope_flat[safe],
             poison,
         )
+        if nope_skipped is not None:
+            nope_out = jnp.where(nope_skipped, poison, nope_out)
     quads = rope_flat[safe].reshape(
         out_size // native_sc_gather.ROPE_PACKING,
         native_sc_gather.ROPE_PACKING,
@@ -202,7 +215,7 @@ def _decode_window_list(flat_idx, pieces, num_rows):
     streams = flat_idx.reshape(-1, native_sc_gather.NUM_LANES)
     first = streams[:, :1]
     offsets = jnp.clip(
-        streams & (native_sc_gather.WINDOW_SPMEM - 1), 0, window_rows.shape[0] - 1
+        streams & (native_sc_gather.WINDOW_NOPE_SKIP - 1), 0, window_rows.shape[0] - 1
     )
     rows = jnp.where(
         first >= native_sc_gather.WINDOW_SPMEM,

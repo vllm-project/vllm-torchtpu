@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """`prepare_physical_window_rows` (the window cache on the uncapped non-DCP
-SparseCore path): every live slot's decoded row is its physical row, and the
-sparse MLA call attends bit-identically with the window cache on.
+SparseCore path): every live slot's decoded row is its physical row, every
+window run (`window_run_descriptors`) maps to its slots' rows, and the sparse
+MLA call attends bit-identically with the window cache and window direct on.
 
 Runs on TPU, or on CPU in the Pallas TPU interpreter (with the CPU stand-in
 for the SparseCore gather, which decodes the window list).
@@ -151,6 +152,129 @@ def test_window_rows_catch_a_shifted_window():
     got = _decode(rows, [p + 1 for p in pieces], total * page)
     live = topk_idx.reshape(-1) != -1
     assert (got[live] != want[live]).sum() > 0
+
+
+@pytest.mark.parametrize("case", ["served", "mixed"])
+def test_window_runs_map_to_their_slots_rows(case):
+    """Each token's run `[r, topk)` holds consecutive positions whose rows are
+    the window copy's rows `[w, w + topk - r)`; runs exist where tokens pick
+    their newest positions."""
+    (num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad, chunk) = (
+        CASES[case]
+    )
+    rng = np.random.default_rng(5)
+    topk_idx, pages, cu = _recent_inputs(
+        rng, num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad
+    )
+    # Dense recency: the newest `recent` share of each row is every newest position.
+    for t in range(used):
+        ctx = int(topk_idx[t].max()) + 1
+        n = int(topk * recent)
+        if (topk_idx[t] != -1).all() and ctx > topk:
+            topk_idx[t, -n:] = np.arange(ctx - n, ctx)
+            topk_idx[t] = np.sort(topk_idx[t])
+    with cpu_interpret.cpu_interpret_context():
+        _, pieces, runs = sparse_mla.prepare_physical_window_rows(
+            jnp.asarray(topk_idx),
+            jnp.sum(jnp.asarray(topk_idx) != -1, axis=-1),
+            jnp.asarray(pages),
+            jnp.asarray(cu),
+            jnp.int32(used),
+            chunk_tokens=chunk,
+            page_size=page,
+            total_num_pages=total,
+            window_runs=True,
+        )
+    runs = np.asarray(runs)
+    want = _reference(topk_idx, pages, cu, page, total)
+    unit = sparse_mla.WINDOW_RUN_UNIT
+    start = (runs & ((1 << sparse_mla.WINDOW_RUN_SHIFT) - 1)) * unit
+    row = runs >> sparse_mla.WINDOW_RUN_SHIFT
+    assert (start % unit == 0).all() and (start <= topk).all()
+    assert (start[used:] == topk).all()
+    piece_rows = native_sc_gather.WINDOW_PIECE_ROWS
+    for t in np.nonzero(start < topk)[0]:
+        r, n = start[t], topk - start[t]
+        assert (topk_idx[t, r:] == topk_idx[t, r] + np.arange(n)).all()
+        window_row = row[t] + np.arange(n)
+        assert window_row[-1] < native_sc_gather.WINDOW_ROWS
+        meta = np.asarray(pieces[t // chunk])
+        rows = meta[window_row // piece_rows] + window_row % piece_rows
+        np.testing.assert_array_equal(rows, want[t, r:])
+    if pad == 0:  # a dead slot rules a token out
+        assert (start < topk).mean() > 0.3, (start < topk).mean()
+
+
+def _window_attention_inputs(
+    num_tokens, used, heads, nope, rope, topk, page_size, pps, total, recent=0.5
+):
+    rng = np.random.default_rng(1)
+    topk_idx, pages, cu = _recent_inputs(
+        rng, num_tokens, topk, 3, pps, 5000, total, page_size, used, recent, 0.05
+    )
+    q = jnp.asarray(rng.standard_normal((num_tokens, heads, nope)) * 0.25, jnp.bfloat16)
+    q_pe = jnp.asarray(
+        rng.standard_normal((num_tokens, heads, rope)) * 0.25, jnp.bfloat16
+    )
+    cache_nope = jnp.asarray(_finite_words(rng, (total, page_size, 128)))
+    cache_rope = jnp.asarray(_finite_words(rng, (total, page_size // 8, 128)))
+    return topk_idx, pages, cu, q, q_pe, cache_nope, cache_rope
+
+
+@pytest.mark.parametrize("num_tokens,used", [(256, 256), (256, 201)])
+def test_sparse_attention_with_window_direct_is_bitwise(num_tokens, used):
+    """`gather_window_direct` (run slots from the kernel's VMEM window copy;
+    the gather skips their nope rows, poisoned by the CPU stand-in) attends
+    exactly as the window cache gather alone; a window shifted by one row
+    (positive control) does not."""
+    heads, nope, rope, topk, page_size, pps, total = 16, 512, 64, 512, 64, 128, 400
+    topk_idx, pages, cu, q, q_pe, cache_nope, cache_rope = _window_attention_inputs(
+        num_tokens, used, heads, nope, rope, topk, page_size, pps, total
+    )
+    # Dense recency, so the newest quarter of each live row is one run.
+    for t in range(used):
+        if (topk_idx[t] != -1).all():
+            ctx = int(topk_idx[t].max()) + 1
+            topk_idx[t, -topk // 4 :] = np.arange(ctx - topk // 4, ctx)
+            topk_idx[t] = np.sort(topk_idx[t])
+    descriptors = sparse_mla.window_run_descriptors
+
+    def run(direct, shift=0):
+        jax.clear_caches()
+
+        def shifted(*args):
+            return descriptors(*args) + (shift << sparse_mla.WINDOW_RUN_SHIFT)
+
+        with (
+            mock.patch.object(sparse_mla, "window_run_descriptors", shifted),
+            cpu_interpret.cpu_interpret_context(),
+        ):
+            out = sparse_mla.sparse_ragged_paged_attention(
+                q,
+                cache_nope,
+                cache_rope,
+                jnp.asarray(topk_idx),
+                jnp.asarray(pages),
+                jnp.asarray(cu),
+                jnp.array([0, 3, 3], jnp.int32),
+                sm_scale=(nope + rope) ** -0.5,
+                k_scale=1.0,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                gather_and_attention_chunk_size=64,
+                sparsecore_gather_ring_buffers=4,
+                plain_body_levers=sparse_mla.PLAIN_BODY_DEFAULT,
+                q_pe=q_pe,
+                packed_rope=True,
+                packed_gather=True,
+                gather_window_cache=True,
+                gather_window_direct=direct,
+            )
+            return np.asarray(jax.lax.bitcast_convert_type(out, jnp.uint16))
+
+    rows = cu[-1]
+    want = run(False)[:rows]
+    np.testing.assert_array_equal(run(True)[:rows], want)
+    assert (run(True, shift=1)[:rows] != want).any()
 
 
 @pytest.mark.parametrize("num_tokens,used", [(256, 256), (256, 201)])
