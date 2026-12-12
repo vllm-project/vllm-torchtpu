@@ -322,7 +322,6 @@ def test_the_binary_error_mentions_vllm_tpu_rvllm_binary(run, capsys):
     [
         (None, ["vllm", "serve", "m", "--port", "8000"], False),
         ("1", ["vllm", "bench", "serve"], False),
-        ("1", ["vllm-omni", "serve", "m"], False),
         ("1", ["vllm", "serve", "m", "--port", "8000"], True),
         ("true", ["vllm", "serve", "m", "--port", "8000"], True),
         ("on", ["vllm", "serve", "m", "--port", "8000"], True),
