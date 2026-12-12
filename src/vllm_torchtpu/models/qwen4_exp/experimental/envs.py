@@ -353,6 +353,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
     ),
     "TPU_MOE_NONEP_COMBINE_PACKED": env_bool("TPU_MOE_NONEP_COMBINE_PACKED"),
+    # Share of the packed non-EP combine's tokens reduced on the TensorCore while
+    # the SparseCore reduces the rest; 0 = all on the SparseCore. Same output bits.
+    "TPU_MOE_NONEP_COMBINE_TC_SHARE": env_float("TPU_MOE_NONEP_COMBINE_TC_SHARE", 0.0),
     "TPU_MOE_NONEP_COMBINE_PRESORTED": env_bool("TPU_MOE_NONEP_COMBINE_PRESORTED"),
     "TPU_MOE_NONEP_DISPATCH_CHUNKS": env_with_choices(
         "TPU_MOE_NONEP_DISPATCH_CHUNKS", "1", ["1", "2", "4"], case_sensitive=False

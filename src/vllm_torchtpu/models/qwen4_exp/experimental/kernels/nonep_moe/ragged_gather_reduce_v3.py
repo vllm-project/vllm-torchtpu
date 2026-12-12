@@ -184,6 +184,7 @@ def _main_kernel(
     topk: int,
     dense_mode: str = "",
     x_packed: bool = False,
+    out_row_offset: int = 0,
 ) -> None:
     sc_info = pltpu.get_tpu_info().sparse_core
     assert sc_info is not None
@@ -507,7 +508,9 @@ def _main_kernel(
                 plsc.parallel_loop(0, col_size, step=_TOKEN_SUBCHUNK)(cast_column)
 
                 output_row = (
-                    global_block_id * _TOKEN_BLOCK + token_subchunk * _TOKEN_SUBCHUNK
+                    out_row_offset
+                    + global_block_id * _TOKEN_BLOCK
+                    + token_subchunk * _TOKEN_SUBCHUNK
                 )
                 output_row_packed = pl.multiple_of(
                     output_row // 2, _TOKEN_SUBCHUNK // 2
@@ -667,7 +670,13 @@ def build_route_metadata(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("reduce_group_size", "x_packed", "dense_mode", "presorted"),
+    static_argnames=(
+        "reduce_group_size",
+        "x_packed",
+        "dense_mode",
+        "presorted",
+        "out_row_offset",
+    ),
 )
 def ragged_gather_reduce(
     x: jax.Array,
@@ -678,6 +687,7 @@ def ragged_gather_reduce(
     x_packed: bool = False,
     dense_mode: str = "",
     presorted: str = "",
+    out_row_offset: int = 0,
 ) -> jax.Array:
     """Destination-major prototype for MoE output combine.
 
@@ -686,7 +696,13 @@ def ragged_gather_reduce(
 
     presorted: skip the per-block stable partition sort when every destination
     block's valid routes already form a prefix ("check" verifies at runtime via
-    lax.cond; "static" assumes it; "" always sorts)."""
+    lax.cond; "static" assumes it; "" always sorts).
+
+    out_row_offset (packed only): the result has out_row_offset more leading
+    rows, left unwritten, for the caller to fill in place
+    (TPU_MOE_NONEP_COMBINE_TC_SHARE). A multiple of the 16-row output tile."""
+    assert x_packed or not out_row_offset, "out_row_offset needs x_packed"
+    assert out_row_offset % _TOKEN_SUBCHUNK == 0, out_row_offset
     dense_mode = normalize_dense_mode(dense_mode)
     if presorted not in ("", "check", "static"):
         raise ValueError(f"presorted={presorted!r}: expected '', 'static', or 'check'")
@@ -710,13 +726,14 @@ def ragged_gather_reduce(
                 or vmem_bytes < tpu_info.vmem_capacity_bytes * 0.6
             )
     if use_fallback:
-        return _fallback_implementation(
+        out = _fallback_implementation(
             unpack_halves(x) if x_packed else x,
             indices,
             topk_weights,
             valid_rows_mask,
             reduce_group_size,
         )
+        return jnp.pad(out, ((out_row_offset, 0), (0, 0)))
 
     input_size = indices.size
     if input_size % reduce_group_size != 0:
@@ -764,8 +781,11 @@ def ragged_gather_reduce(
             topk=reduce_group_size,
             dense_mode=dense_mode,
             x_packed=x_packed,
+            out_row_offset=out_row_offset,
         ),
-        out_type=jax.ShapeDtypeStruct((padded_num_tokens, hidden_size), jnp.bfloat16),
+        out_type=jax.ShapeDtypeStruct(
+            (out_row_offset + padded_num_tokens, hidden_size), jnp.bfloat16
+        ),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
@@ -781,4 +801,4 @@ def ragged_gather_reduce(
         + (f"_dense_{dense_mode}" if dense_mode else "")
         + ("_packed" if x_packed else ""),
     )(x, route_metadata, route_weights, route_counts)
-    return out[:num_tokens]
+    return out[: out_row_offset + num_tokens]

@@ -52,6 +52,7 @@ class NonepMoEConfig:
     fused_mlp: bool = False
     combine_packed: bool = False
     combine_presorted: bool = False
+    combine_tc_share: float = 0.0
     sc_combine_dense: str = ""
     use_sparse_core: bool = True
     onehot_permute_threshold: int | None = None
@@ -80,6 +81,10 @@ class NonepMoEConfig:
         if self.gmm_experts_per_visit not in (1, 2):
             raise ValueError(
                 f"gmm_experts_per_visit={self.gmm_experts_per_visit}: expected 1 or 2"
+            )
+        if not 0.0 <= self.combine_tc_share < 1.0:
+            raise ValueError(
+                f"combine_tc_share={self.combine_tc_share}: expected [0, 1)"
             )
         if self.dense_expert_threshold < 0:
             raise ValueError(
@@ -164,6 +169,7 @@ def _build_fused_moe_custom_op(
         combine_presorted=config.combine_presorted,
         sc_combine_dense=config.sc_combine_dense,
         dense_expert_threshold=config.dense_expert_threshold,
+        nonep_combine_tc_share=config.combine_tc_share,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)

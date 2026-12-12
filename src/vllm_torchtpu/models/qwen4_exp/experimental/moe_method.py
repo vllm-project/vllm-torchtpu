@@ -74,6 +74,7 @@ def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
         gmm_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT),
         fused_mlp=envs.TPU_MOE_NONEP_FUSED_MLP,
         combine_packed=envs.TPU_MOE_NONEP_COMBINE_PACKED,
+        combine_tc_share=float(envs.TPU_MOE_NONEP_COMBINE_TC_SHARE),
         sc_combine_dense=envs.TPU_SC_COMBINE_DENSE,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,

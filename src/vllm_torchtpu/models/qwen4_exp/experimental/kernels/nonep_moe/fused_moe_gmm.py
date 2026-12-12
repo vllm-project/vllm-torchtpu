@@ -42,6 +42,7 @@ from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 
 from ... import envs
+from . import tc_gather_reduce as tc_combine
 from .gmm_v2 import (
     LHS_QUANT_BLOCK,
     Dimensions,
@@ -895,6 +896,41 @@ def _local_ragged_combine_eligible(
     return num_tokens >= alignment and padded_tokens * 2 <= num_tokens * 3
 
 
+def tc_share_tokens(num_tokens: int, hidden: int, topk: int, share: float) -> int:
+    """Tokens [0, n) of a packed non-EP combine that TPU_MOE_NONEP_COMBINE_TC_SHARE
+    gives the TensorCore; 0 = all on the SparseCore. The SparseCore keeps the rest
+    rounded up to its token block alignment, so its output needs no trim."""
+    align = token_block_alignment(hidden, pltpu.get_tpu_info(), packed=True)
+    sc_tokens = int(num_tokens * (1.0 - share))
+    n = num_tokens - -(-sc_tokens // align) * align
+    if n <= 0 or n % tc_combine.TOKEN_BLOCK or n * topk > tc_combine.MAX_ROUTES:
+        return 0
+    return n
+
+
+def tc_split_packed_combine(
+    x, indices, weights, valid, *, topk, tc_tokens, combine_extra_kw
+):
+    """TPU_MOE_NONEP_COMBINE_TC_SHARE: the packed combine with tokens [0, tc_tokens)
+    on the TensorCore (tc_gather_reduce) while the SparseCore kernel reduces the
+    rest into rows [tc_tokens, T) of its output; the TensorCore rows are then
+    written in place. Both kernels add a token's valid routes in the same order
+    from +0.0 in f32: same bits."""
+    k = tc_tokens * topk
+    sc = ragged_gather_reduce_v3(
+        x,
+        indices[k:],
+        weights[k:],
+        valid[k:],
+        reduce_group_size=topk,
+        x_packed=True,
+        out_row_offset=tc_tokens,
+        **combine_extra_kw,
+    )
+    tc = tc_combine.tc_gather_reduce(x, indices[:k], weights[:k], valid[:k], topk=topk)
+    return jax.lax.dynamic_update_slice(sc, tc, (0, 0))
+
+
 def moe_gmm(
     x: jax.Array | None,
     w1: jax.Array,
@@ -926,6 +962,7 @@ def moe_gmm(
     chunk_copy_mode: str = "vector",
     combine_presorted: bool = False,
     sc_combine_dense: str = "",
+    nonep_combine_tc_share: float = 0.0,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -1100,6 +1137,28 @@ def moe_gmm(
             pack_out=packed,
             bucket=bucket,
         )
+    tc_tokens = (
+        tc_share_tokens(
+            argsort_revert_indices.size // topk, size_n, topk, nonep_combine_tc_share
+        )
+        if packed and nonep_combine_tc_share
+        else 0
+    )
+    if tc_tokens:
+        logger.info_once(
+            "Packed MoE combine: %d of %d tokens on the TensorCore.",
+            tc_tokens,
+            argsort_revert_indices.size // topk,
+        )
+        return tc_split_packed_combine(
+            gmm2_res,
+            argsort_revert_indices,
+            topk_weights_flat,
+            valid_mask_flat,
+            topk=topk,
+            tc_tokens=tc_tokens,
+            combine_extra_kw=combine_extra_kw,
+        ).astype(act_dtype)
     if packed:
         return ragged_gather_reduce_v3(
             gmm2_res,
@@ -1242,6 +1301,7 @@ def moe_gmm_rows(
         "combine_presorted",
         "sc_combine_dense",
         "dense_expert_threshold",
+        "nonep_combine_tc_share",
     ),
 )
 def fused_moe_func(
@@ -1275,6 +1335,7 @@ def fused_moe_func(
     combine_presorted: bool = False,
     sc_combine_dense: str = "",
     dense_expert_threshold: int | None = None,
+    nonep_combine_tc_share: float = 0.0,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -1492,5 +1553,6 @@ def fused_moe_func(
         chunk_copy_mode=chunk_copy_mode,
         combine_presorted=combine_presorted,
         sc_combine_dense=sc_combine_dense,
+        nonep_combine_tc_share=nonep_combine_tc_share,
     )
     return x[:num_tokens, :hidden_size]
