@@ -750,14 +750,16 @@ class StreamIndexLoweringTest(parameterized.TestCase):
         page_size,
         bkv_p,
         bq_sz,
+        num_heads=32,
+        q_dtype=jnp.bfloat16,
         uniform_q_len=None,
         cp_size=1,
     ):
-        T, H, D, B, pps = 16, 32, 128, 4, max(bkv_p)
+        T, D, B, pps = 16, 128, 4, max(bkv_p)
         cache_shape = get_kv_cache_shape(B * pps, page_size, D, kv_layout)
         args = (
-            jax.ShapeDtypeStruct((T, H, D), jnp.bfloat16),
-            jax.ShapeDtypeStruct((T, H), jnp.float32),
+            jax.ShapeDtypeStruct((T, num_heads, D), q_dtype),
+            jax.ShapeDtypeStruct((T, num_heads), jnp.float32),
             jax.ShapeDtypeStruct(cache_shape, jnp.uint8),
             jax.ShapeDtypeStruct((B,), jnp.int32),
             jax.ShapeDtypeStruct((B * pps,), jnp.int32),
@@ -827,6 +829,52 @@ class StreamIndexLoweringTest(parameterized.TestCase):
             page_size=page_size,
             bkv_p=bkv_p,
             bq_sz=bq_sz,
+        )
+
+    @parameterized.named_parameters(
+        (
+            "dsv4_verify_q7_h64_fp8_sal",
+            "seq_along_lane",
+            128,
+            64,
+            (2, 64, 2),
+            (1, 7, 128),
+            7,
+            jnp.float8_e4m3fn,
+        ),
+        (
+            "glm52_bq4_bkvp8_p1024_h32_sal",
+            "seq_along_lane",
+            1024,
+            32,
+            (2, 8, 2),
+            (1, 4, 128),
+            4,
+            jnp.bfloat16,
+        ),
+        (
+            "dsv4_verify_q7_p256_h64_has",
+            "head_along_sublane",
+            256,
+            64,
+            (32, 32, 32),
+            (1, 7, 128),
+            7,
+            jnp.bfloat16,
+        ),
+    )
+    def test_omit_tail_compute_lowers_on_tpu7x(
+        self, kv_layout, page_size, num_heads, bkv_p, bq_sz, uniform_q_len, q_dtype
+    ):
+        """Work-gated tail-compute omission configs lower for TPU7x without a device."""
+        self._assert_lowers_on_tpu7x(
+            kv_layout=kv_layout,
+            page_size=page_size,
+            num_heads=num_heads,
+            bkv_p=bkv_p,
+            bq_sz=bq_sz,
+            uniform_q_len=uniform_q_len,
+            q_dtype=q_dtype,
         )
 
 
