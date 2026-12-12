@@ -30,6 +30,7 @@ _DECODE_ROWS = 8
     [
         ([8, 8, 8, 8, 8], [5000, 9000, 700, 3000, 140000], 0),  # 2 chunks
         ([8, 8, 3, 8], [5000, 9000, 700, 3000], 5),  # unaligned rows, padding
+        ([8, 8, 8, 8], [5000, 9000, 700, 3000], 8),  # aligned rows, padding
         ([8, 1, 8, 8, 8], [70000, 300, 20000, 3000, 9000], 3),
         ([40, 8, 8, 8], [5000, 9000, 700, 3000], 0),  # a large request
     ],
@@ -147,3 +148,17 @@ def test_live_tail_matches_full(live_rows, pair):
     np.testing.assert_array_equal(
         live[:live_rows].view(np.uint32), full[:live_rows].view(np.uint32)
     )
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+def test_token_rows_match_gather(ordered):
+    rng = np.random.default_rng(int(ordered))
+    picks = jnp.asarray(rng.standard_normal((96, 32)), jnp.float32)
+    pad_row = 70
+    at = np.arange(64, dtype=np.int32)
+    at[56:] = pad_row  # padding tokens
+    if not ordered:
+        at[8:40] += 3  # a request's rows starting mid-tile
+    at = jnp.asarray(at)
+    got = msa_dcp._token_rows(picks, at, jnp.int32(pad_row))
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(picks[at]))

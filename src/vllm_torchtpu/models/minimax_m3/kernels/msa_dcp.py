@@ -614,6 +614,24 @@ def _row_gather(x: jax.Array, idx: jax.Array) -> jax.Array:
     return parts[0] if len(parts) == 1 else jnp.concatenate(parts)
 
 
+def _token_rows(picks: jax.Array, at: jax.Array, pad_row: jax.Array) -> jax.Array:
+    """``picks[at]`` for `_tile_candidates`' one-class rows ``at [T * G]``,
+    each a real token's own (token, head) row or `pad_row`. When every
+    request's rows start a tile (each request's rows a multiple of the
+    tile's, e.g. 8-token decode requests at 4 heads: 32 rows), each real
+    token's row is its own index and the picks are already in token order:
+    a slice and a select of the pad row. Otherwise the row gather."""
+    rows = at.shape[0]
+    own = jnp.arange(rows, dtype=at.dtype)
+    in_order = jnp.all((at == own) | (at == pad_row))
+
+    def ordered():
+        pad = jax.lax.dynamic_slice_in_dim(picks, pad_row, 1)
+        return jnp.where((at == own)[:, None], picks[:rows], pad)
+
+    return jax.lax.cond(in_order, ordered, lambda: _row_gather(picks, at))
+
+
 def _block_row(b):
     """First row of row block `b` (static or traced)."""
     if isinstance(b, int):
@@ -2190,8 +2208,11 @@ def _tile_candidates(
     at = (lookup(small.first_tile, seq_of_token) * bq)[None] + (
         rows - lookup(small.tile_start, seq_of_token)[None]
     )
-    at = jnp.where(small_tok[None], at, pad_row)  # [G, T]
-    packed = _row_gather(picks, at.T.reshape(-1)).reshape(num_tokens, -1)
+    at = jnp.where(small_tok[None], at, pad_row).T.reshape(-1)  # [T * G]
+    if one_class:
+        packed = _token_rows(picks, at, pad_row).reshape(num_tokens, -1)
+    else:
+        packed = _row_gather(picks, at).reshape(num_tokens, -1)
     if plan.max_large == 0:
         return packed
 
