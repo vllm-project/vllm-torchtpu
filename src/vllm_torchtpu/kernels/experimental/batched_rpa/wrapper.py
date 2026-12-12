@@ -576,8 +576,10 @@ def ragged_paged_attention(
 
     Args:
         queries: [max_num_tokens, num_q_heads, head_dim]. Output of q projection.
-        keys: [max_num_tokens, num_kv_heads, head_dim]. Output of k projection.
-        values: [max_num_tokens, num_kv_heads, head_dim]. Output of v projection.
+        keys: [max_num_tokens, num_kv_heads, head_dim]. Output of k projection,
+            in kv_cache's dtype (quantized by the caller for a quantized cache).
+        values: [max_num_tokens, num_kv_heads, head_dim]. Output of v projection,
+            in kv_cache's dtype.
         kv_cache: [num_pages, page_size, cdiv(num_kv_heads * 2, kv_packing),
             kv_packing, head_dim]. Stores existing kv cache data where k & vs are
             concatenated along num kv heads dim.

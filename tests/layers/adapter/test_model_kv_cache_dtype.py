@@ -13,19 +13,29 @@
 # limitations under the License.
 """A model directory registers a --kv-cache-dtype for its architectures."""
 
+import functools
 import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax
+import jax.numpy as jnp
 import pytest
 import torch
 import vllm.config.cache as vllm_cache
+from jax.experimental.pallas import tpu as pltpu
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
 from vllm_torchtpu import dtype_utils, kv_cache_dtypes
+from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_wrapper
+from vllm_torchtpu.kernels.experimental.batched_rpa.configs import KVLayout
 from vllm_torchtpu.layers.adapter import attention
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    set_vllm_model_wrapper_context,
+)
 from vllm_torchtpu.platforms import tpu_block_size_utils
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -169,6 +179,117 @@ def test_layer_with_registered_name_quantizes_kv():
             kv_cache_dtype="int4_x",
         )
     assert layer.kv_cache_quantized_dtype is torch.float8_e4m3fn
+
+
+def _batched_kernel_dtypes(name):
+    """Runs the batched RPA layer's forward for ``--kv-cache-dtype name`` on
+    bf16 K/V (a bf16 model) and returns the jax dtypes of the keys, values
+    and cache its kernel receives."""
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    config.cache_config.kv_cache_layout = "LBNHC"
+    tokens, head_size = 4, 128
+    seen = []
+
+    def fake_kernel(kv_cache, query, key, value, *_args):
+        seen.extend((key.dtype, value.dtype, kv_cache.dtype))
+        return torch.zeros_like(query)
+
+    with set_current_vllm_config(config):
+        impl = attention.PallasBatchedRPAAttentionBackendImpl(
+            num_heads=4,
+            head_size=head_size,
+            scale=1.0,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype=name,
+        )
+        kv_cache = torch.zeros(
+            attention.PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+                2, 128, 1, head_size, name
+            ),
+            dtype=attention._resolve_kv_cache_dtype(name),
+        )
+        metadata = AttentionMetadata(
+            input_positions=torch.arange(tokens, dtype=torch.int32),
+            block_tables=torch.zeros(2, dtype=torch.int32),
+            seq_lens=torch.tensor([tokens], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+            request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        )
+        kv = torch.ones(tokens, head_size, dtype=torch.bfloat16)
+        with (
+            patch.object(impl, "_build_rpa_kernel", return_value=fake_kernel),
+            patch.object(attention, "synchronize_tensors", lambda *a, **k: None),
+            set_vllm_model_wrapper_context(mesh=SimpleNamespace()),
+        ):
+            impl.forward(
+                layer=SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0),
+                query=torch.ones(tokens, 4 * head_size, dtype=torch.bfloat16),
+                key=kv,
+                value=kv.clone(),
+                kv_cache=kv_cache,
+                attn_metadata=metadata,
+            )
+    to_jax = attention.pallas_impl.TORCH_TO_JAX_DTYPE_MAP
+    return tuple(jnp.dtype(to_jax[dtype]) for dtype in seen)
+
+
+def _trace_batched_kernel(k_dtype, v_dtype, cache_dtype):
+    """Traces the batched RPA kernel's wrapper on a TPU7x's lane counts;
+    `jax.make_jaxpr` lowers and compiles nothing."""
+    layout = KVLayout.HEAD_ALONG_SUBLANE
+    cache_shape = rpa_wrapper.get_kv_cache_shape(
+        16, 128, 2, 128, cache_dtype, kv_layout=layout
+    )
+    args = [
+        jax.ShapeDtypeStruct(shape, dtype)
+        for shape, dtype in (
+            ((16, 8, 128), jnp.bfloat16),
+            ((16, 2, 128), k_dtype),
+            ((16, 2, 128), v_dtype),
+            (cache_shape, cache_dtype),
+            ((8,), jnp.int32),
+            ((16,), jnp.int32),
+            ((9,), jnp.int32),
+            ((3,), jnp.int32),
+        )
+    ]
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    with patch.object(pltpu, "get_tpu_info", return_value=info):
+        jax.make_jaxpr(
+            functools.partial(rpa_wrapper.ragged_paged_attention, kv_layout=layout)
+        )(*args)
+
+
+@pytest.mark.parametrize(
+    "name", ["bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2", "registered_fp8"]
+)
+def test_batched_kernel_accepts_the_kv_the_layer_writes(name):
+    """The layer quantizes K/V to an fp8 cache's dtype, a registered fp8
+    storage dtype included, and writes bf16 K/V to a bf16 cache: the
+    kernel's K/V dtype check accepts each."""
+    register("registered_fp8", "float8_e5m2", "ArchA")
+    k_dtype, v_dtype, cache_dtype = _batched_kernel_dtypes(name)
+    assert k_dtype == v_dtype == cache_dtype
+    _trace_batched_kernel(k_dtype, v_dtype, cache_dtype)
+
+
+def test_batched_kernel_refuses_unquantized_kv_for_a_registered_dtype():
+    """The layer quantizes only to an fp8 storage dtype, so with another one
+    that is not the model dtype its K/V reach the kernel unconverted. The
+    kernel refuses them when traced, naming both dtypes, instead of failing
+    in the TPU compiler."""
+    register("int8_x", "int8", "ArchA")
+    dtypes = _batched_kernel_dtypes("int8_x")
+    assert [dtype.name for dtype in dtypes] == ["bfloat16", "bfloat16", "int8"]
+    with pytest.raises(
+        ValueError,
+        match=r"keys \(bfloat16\) and values \(bfloat16\) must have the KV "
+        r"cache's dtype \(int8\)",
+    ):
+        _trace_batched_kernel(*dtypes)
 
 
 def test_block_sizing_resolves_registered_name():

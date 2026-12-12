@@ -14,12 +14,16 @@
 """Tests for batched RPA config and block size calculations across TPU generations."""
 
 import dataclasses
+import functools
+import itertools
 from unittest.mock import MagicMock, patch
 
+import jax
 import jax.numpy as jnp
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
 
 
 def _create_mock_tpu_info(
@@ -246,3 +250,92 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+_TPU_7X_INFO = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+# The caches the attention layer allocates for this kernel: bf16, and fp8 for
+# --kv-cache-dtype fp8 / fp8_e4m3 (e4m3) and fp8_e5m2.
+_CACHE_DTYPES = [jnp.bfloat16, jnp.float8_e4m3fn, jnp.float8_e5m2]
+
+
+def _dtype_id(dtype) -> str:
+    return jnp.dtype(dtype).name
+
+
+@pytest.fixture
+def kernel_calls():
+    """Counts the wrapper's kernel calls, traced on a TPU7x's lane counts."""
+    with (
+        patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO),
+        patch.object(kernel, "rpa_kernel", wraps=kernel.rpa_kernel) as calls,
+    ):
+        yield calls
+
+
+def _trace(k_dtype, v_dtype, cache_dtype, kv_layout):
+    """Traces the wrapper with new K/V and a cache of the given dtypes.
+
+    `jax.make_jaxpr` only traces: nothing is lowered or compiled, so an error
+    raised here is raised before any compile.
+    """
+    tokens, kv_heads, head_dim, seqs = 16, 2, 128, 8
+    cache_shape = wrapper.get_kv_cache_shape(
+        16, 128, kv_heads, head_dim, cache_dtype, kv_layout=kv_layout
+    )
+    args = [
+        jax.ShapeDtypeStruct(shape, dtype)
+        for shape, dtype in (
+            ((tokens, 8, head_dim), jnp.bfloat16),
+            ((tokens, kv_heads, head_dim), k_dtype),
+            ((tokens, kv_heads, head_dim), v_dtype),
+            (cache_shape, cache_dtype),
+            ((seqs,), jnp.int32),
+            ((2 * seqs,), jnp.int32),
+            ((seqs + 1,), jnp.int32),
+            ((3,), jnp.int32),
+        )
+    ]
+    jax.make_jaxpr(
+        functools.partial(wrapper.ragged_paged_attention, kv_layout=kv_layout)
+    )(*args)
+
+
+@pytest.mark.parametrize("dtype", _CACHE_DTYPES, ids=_dtype_id)
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_kv_in_the_cache_dtype_traces(kv_layout, dtype, kernel_calls):
+    _trace(dtype, dtype, dtype, kv_layout)
+    assert kernel_calls.call_count == 2  # The DECODE and the MIXED kernel.
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,cache_dtype",
+    list(itertools.permutations(_CACHE_DTYPES, 2)),
+    ids=_dtype_id,
+)
+@pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
+def test_kv_not_in_the_cache_dtype_is_refused_before_the_kernel(
+    kv_layout, kv_dtype, cache_dtype, kernel_calls
+):
+    """The kernel copies new K/V into the cache without a cast; Mosaic would
+    refuse the copy only when lowering for the TPU, with a DMA error."""
+    with pytest.raises(ValueError) as error:
+        _trace(kv_dtype, kv_dtype, cache_dtype, kv_layout)
+    assert kernel_calls.call_count == 0
+    kv, cache = _dtype_id(kv_dtype), _dtype_id(cache_dtype)
+    message = str(error.value)
+    assert message.startswith("Batched RPA decode kernel:"), message
+    assert f"keys ({kv}) and values ({kv})" in message, message
+    assert f"the KV cache's dtype ({cache})" in message, message
+
+
+@pytest.mark.parametrize("mismatched", ["keys", "values"])
+def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
+    mismatched, kernel_calls
+):
+    # JAX itself refuses to concatenate fp8 with bf16 (8-bit floats do not
+    # promote implicitly), so pair bf16 with float32, which promotes.
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    k_dtype, v_dtype = (f32, bf16) if mismatched == "keys" else (bf16, f32)
+    with pytest.raises(ValueError, match=rf"{mismatched} \(float32\)"):
+        _trace(k_dtype, v_dtype, bf16, configs.KVLayout.SEQ_ALONG_LANE)
+    assert kernel_calls.call_count == 0
