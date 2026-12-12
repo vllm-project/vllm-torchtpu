@@ -289,7 +289,7 @@ const BAND = () => H.runs[0].metrics.band;
 function cue(v, b, higherBetter = false) {
   if (!isNum(v) || !isNum(b)) return null;
   const a = higherBetter ? 1 - v : v, c = higherBetter ? 1 - b : b;
-  if (c <= 1e-12) return a <= 1e-12 ? { cls: "good", text: "= baseline" } : { cls: "bad", text: "baseline is 0" };
+  if (c <= 1e-12) return a <= 1e-12 ? { cls: "good", text: "= baseline" } : { cls: "bad", text: "baseline: 0" };
   const f = a / c;
   return { cls: f <= 1.25 ? "good" : f <= 2 ? "warn" : "bad", f, text: `${fmtF(f)} baseline` };
 }
@@ -343,7 +343,10 @@ function barChart(cv, o) {
   if (!vals.length) { ctx.fillStyle = css("--muted"); ctx.textAlign = "center"; ctx.fillText("no data", P.w / 2, P.h / 2); return; }
   let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
   if (hi === lo) hi = lo + 1;
-  const ticks = niceTicks(lo, hi, 5); lo = Math.min(lo, ticks[0]); hi = Math.max(hi, ticks[ticks.length - 1]);
+  const ticks = niceTicks(lo, hi, 5), step = ticks.length > 1 ? ticks[1] - ticks[0] : 1;
+  if (ticks[ticks.length - 1] < hi - 1e-12) ticks.push(+(ticks[ticks.length - 1] + step).toPrecision(12));
+  if (ticks[0] > lo + 1e-12) ticks.unshift(+(ticks[0] - step).toPrecision(12));
+  lo = Math.min(lo, ticks[0]); hi = Math.max(hi, ticks[ticks.length - 1]);
   const Y = v => P.b - (v - lo) / (hi - lo) * (P.b - P.t);
   gridY(ctx, P, ticks, Y, f);
   const nc = o.cats.length, gw = (P.r - P.l) / nc, ns = o.series.length, bw = Math.min(30, gw * 0.74 / ns);
@@ -602,7 +605,7 @@ function drawStrip(cv) {
   const L = sl(-vmax), R = sl(vmax), X = v => P.l + (sl(v) - L) / (R - L) * (P.r - P.l);
   ctx.fillStyle = css("--band"); ctx.fillRect(X(lo), P.t, X(hi) - X(lo), P.b - P.t);
   const ticks = [0];
-  for (let e = Math.floor(Math.log10(c)); 10 ** e <= vmax; e++) for (const m of [1, 2, 5]) { const v = m * 10 ** e; if (v <= vmax && v > c * 1.5) ticks.push(v, -v); }
+  for (let e = Math.floor(Math.log10(c)); 10 ** e <= vmax; e++) for (const m of [1, 2, 5]) { const v = m * 10 ** e; if (v <= vmax && v > c * 1.2) ticks.push(v, -v); }
   const tks = ticks.length > 14 ? ticks.filter(v => v === 0 || Math.abs(Math.log10(Math.abs(v)) % 1) < 1e-9) : ticks;
   gridX(ctx, P, tks, X, v => fmt(v, 2));
   ctx.strokeStyle = css("--good"); ctx.setLineDash([3, 3]);

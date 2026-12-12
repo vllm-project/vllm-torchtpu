@@ -54,6 +54,13 @@ python -m tools.rl_parity.report --dataset ds.jsonl \
   --run runs/fp8_moe --run runs/fp8_moe_bf16_shared --out report.html
 ```
 
+The report opens on an overview with one card per run (share of sequences
+seq-mask-TIS rejects, |delta| tail, top-1 flips, router agreement) compared
+to the bf16 baseline. The toolbar switches every tab between the top-k and
+full-softmax distributions and between OUTPUT and prompt/env tokens. Other
+tabs: per-token error breakdowns, per-sequence ratios, routing per layer, a
+token explorer, the worst tokens, every metric, and a glossary.
+
 ## Recipes
 
 A recipe is a YAML file with a `backend` key. Everything else goes to that
