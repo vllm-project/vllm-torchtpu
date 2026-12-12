@@ -2084,7 +2084,10 @@ def _sc_topk_direct(
     # out_type pytree here.
     slots, keys = cast(tuple[jax.Array, jax.Array | None], out)
     if rows_2d:
-        return (slots, keys) if return_scores else slots
+        if return_scores:
+            assert keys is not None
+            return slots, keys
+        return slots
     slots_2d = slots.reshape(padded_b, k)[:b]
     if return_scores:
         assert keys is not None
