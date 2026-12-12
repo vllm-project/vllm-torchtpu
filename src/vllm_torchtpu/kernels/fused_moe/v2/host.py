@@ -1046,8 +1046,9 @@ def local_slab_rows(routing, me, *, shard_stride):
 # TensorCore almost nothing. Every alternative is TensorCore work there: a
 # scatter-set (about 3x the add's wall), the scale-slab lookup kernel and the
 # token-gather sort (+0.36 ms a layer between them at 16k tokens, measured on
-# v7x, EP8). TPU8i's SparseCore is 1 x 4 and XLA offloads neither scatter form,
-# so both run on the TensorCore one element at a time (0.95 ms each at 16k);
+# v7x, EP8). On chips with small SparseCores (at most 4 total subcores,
+# versus 32-64 on the full-SparseCore chips above) where XLA offloads
+# neither scatter form, both run on the TensorCore one element at a time;
 # there the token-gather table is a sort, the scale slab a lookup through it,
 # and any scatter left (past the sort's or the lookup's limits) a set, which
 # skips the add's read-back. A chip without a SparseCore keeps the adds too:
@@ -1144,7 +1145,7 @@ def shard_token_gather_sorted(expert_ids, routing, me, *, e_total, ep, shard_str
 
     The scatter writes every routed pair of every shard to find the few
     that land here: where XLA runs it on the TensorCore one element at a
-    time (TPU8i), that is most of the time between the routing exchange and
+    time, that is most of the time between the routing exchange and
     the kernel. The slab is a sorted order, though. This shard's experts sit
     back to back; inside an expert, the runs of the sources follow in source
     order, each padded to a whole ROWBLK; inside a run, the pairs keep their
@@ -1265,8 +1266,7 @@ def slab_run_copy_fits(t_local, topk, ep, shard_stride, info=None):
     The kernel holds both gathered streams and both output tables in VMEM at
     once (one grid step): 2 x (source + destination) lane rows of int32. Past
     the budget the layer keeps the sort and the lookup rather than failing to
-    compile; for top-10 routing on TPU8i that is about 1.2 million tokens a
-    step.
+    compile.
     """
     src_rows, out_rows = slab_run_copy_rows(t_local, topk, ep, shard_stride)
     return 2 * (src_rows + out_rows) * HIDDEN_LANE_BLOCK * 4 <= vmem_limit(info)
@@ -1934,21 +1934,19 @@ TILE_M = 128
 # for. What decides it is how full the experts are: a step takes the taller
 # tile from PREFILL_TILE_MIN_ROWS_PER_EXPERT routed rows per expert on
 # average (tokens * topk / experts, the tokens counted after the replica
-# split). Measured on TPU8i with Qwen3.8 (topk 10 of 512 experts): at 320
-# rows per expert (its 16384-token step) the taller tile takes the step from
-# 249.5 to 242.6 ms; at 160 (its 8192-token step) it makes it slower, 151.8
-# to 164.7 ms, with the MoE kernel itself +29%. So the cutoff is the measured
-# win; between the two is unmeasured. The rule is per step, not per phase: a
+# split). Cutoff calibrated at 160 vs. 320 routed rows per expert on a
+# single top-10-of-512 MoE shape; values between 160 and 320 and other
+# shapes have not been evaluated. The rule is per step, not per phase: a
 # decode step whose experts are as full takes the taller tile too. A
 # full-batch decode step holds a few dozen rows per expert and is bound by
-# streaming the weights, so it stays at TILE_M. A step stays at TILE_M too
-# off the chips and weight formats below, or where its taller build would
-# lose weight slots or not fit VMEM (taller_tile_applies).
+# streaming the weights, so it stays at TILE_M. A step stays at TILE_M too off
+# the chips and weight formats below, or where its taller build would lose
+# weight slots or not fit VMEM (taller_tile_applies).
 PREFILL_TILE_M = 256
 PREFILL_TILE_MIN_ROWS_PER_EXPERT = 320
-# Where the taller tile is validated: its speed is measured on TPU8i (Qwen3.8's
-# FP8 expert), and the kernel's 256-row tests use FP8 weights. Other chips and
-# formats keep TILE_M until it is measured there; enabling one is an entry here.
+# Chips and weight formats where the taller tile is validated; the kernel's
+# 256-row tests use FP8 weights. Other chips and formats keep TILE_M until
+# measured; enabling one is an entry here.
 # TODO(#4225): measure the taller tile on v7x and on FP4 weights, and enable
 # them here where it pays.
 PREFILL_TILE_CHIPS = frozenset({pltpu.ChipVersion.TPU_8I})
@@ -1993,10 +1991,10 @@ def taller_tile_applies(
     per-tile buffers grow with its height, and where they push the build past
     VMEM, or force fewer weight slots (a shallower prefetch, or none), the
     taller tile costs the weight streaming more than it saves in per-tile
-    overhead. On TPU8i (192 MiB) Qwen3.8's FP8 expert fits at both heights
-    with the same three slots. Both builds are sized as the kernel builds
-    them, expert-bias tables included. A format outside the table is refused
-    before it is parsed, so any string gets an answer.
+    overhead. When the chip's VMEM fits both heights with the same weight-slot
+    count, the taller tile is selected. Both builds are sized as the kernel
+    builds them, expert-bias tables included. A format outside the table is
+    refused before it is parsed, so any string gets an answer.
     """
     if weight_format not in PREFILL_TILE_FORMATS:
         return False
