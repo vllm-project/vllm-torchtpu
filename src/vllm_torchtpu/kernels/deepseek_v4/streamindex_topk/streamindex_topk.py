@@ -30,13 +30,17 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     BITS_NEG_INF,
+    KEY_NEG_INF,
     bitmask_a2a_fits,
     rank_major_merge_fits,
     sparsecore_topk,
     sparsecore_topk_dcp_bitmask,
     sparsecore_topk_dcp_merge,
 )
-from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk_dcp import sparsecore_topk_dcp
+from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk_dcp import (
+    score_keys,
+    sparsecore_topk_dcp,
+)
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     bref_override,
     config,
@@ -232,10 +236,20 @@ def kernel(
     decode_pack: bool = False,
     decode_page_major: bool = False,
     decode_ring: int = 0,
+    keys_out: bool = False,
 ):
-    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K."""
+    """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
+
+    Scores are written as their f32 bits, or with `keys_out` as `score_keys`
+    of them, the keys `sparsecore_topk_dcp(keys_in=True)` compares directly.
+    """
     scores_hbm_ref = score_refs[-1]
     buffer_cnt = buffer_count
+
+    def score_words(vals):
+        words = pltpu.bitcast(vals, jnp.int32)
+        return score_keys(words) if keys_out else words
+
     seq_along_lane = kv_layout == KVLayout.SEQ_ALONG_LANE
 
     _, num_q_heads, head_dim = q_hbm_ref.shape
@@ -659,7 +673,7 @@ def kernel(
             q_is_head_major=q_hm_ref is not None,
             cp_rank=cp_rank,
         )
-        scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
+        scores_vmem[...] = score_words(scores)
 
     def packed_decode_step(
         q_vmem,
@@ -765,8 +779,8 @@ def kernel(
         def store(vals):
             # Row 2t + s of lane tile j -> score row (2t + s) * tiles_half + j.
             for jj in range(tiles_half):
-                scores_rows[pl.ds(jj, rows8, stride=tiles_half)] = pltpu.bitcast(
-                    vals[:, jj * 128 : (jj + 1) * 128], jnp.int32
+                scores_rows[pl.ds(jj, rows8, stride=tiles_half)] = score_words(
+                    vals[:, jj * 128 : (jj + 1) * 128]
                 )
 
         def masked():
@@ -963,14 +977,14 @@ def kernel(
                             tok_blk,
                             stride=score_pitch,
                         )
-                    ] = pltpu.bitcast(acc[:, jj * 128 : (jj + 1) * 128], jnp.int32)
+                    ] = score_words(acc[:, jj * 128 : (jj + 1) * 128])
             if scores_rows is None:
                 chunk_scores.append(jnp.concatenate(tb_scores, axis=0))
 
         if scores_rows is None:
             s_summed = jnp.concatenate(chunk_scores, axis=1)
-            scores_vmem[...] = pltpu.bitcast(
-                s_summed.reshape(bq_sz, num_sublanes_bkv, 128), jnp.int32
+            scores_vmem[...] = score_words(
+                s_summed.reshape(bq_sz, num_sublanes_bkv, 128)
             )
 
     def run_decode_ring(q_hm_ref, q2w_ref, q2_ref, w2_ref):
@@ -1818,6 +1832,7 @@ def streamindex_topk(
         scheduling_group_id=None,
         chunk_idx=0,
         start_end=None,
+        keys_out=False,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
         # Only support batching for decode sequences.
@@ -1899,6 +1914,7 @@ def streamindex_topk(
                     decode_pack=pack,
                     decode_page_major=pack_page_major,
                     decode_ring=ring,
+                    keys_out=keys_out,
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -2010,6 +2026,7 @@ def streamindex_topk(
         chunk_tokens,
         out_dtype,
         scheduling_group_id,
+        keys_out,
     ):
         """Scores for one window of the flat token axis, in a private buffer."""
         # `scores=None`: no -inf pre-fill. It would write all of HBM scores, and
@@ -2036,15 +2053,21 @@ def streamindex_topk(
                 chunk_tokens=chunk_tokens,
                 out_dtype=out_dtype,
                 scheduling_group_id=scheduling_group_id,
+                keys_out=keys_out,
                 **spec,
             )
         assert scores is not None
         return scores
 
     def _common_path(_):
-        # Raw f32 bits, not f32. The SparseCore top-k compares bits, and this is
-        # the dtype it wants to read, so nothing has to reformat HBM scores.
+        # Raw f32 bits (or their `score_keys` with `keys_out`), not f32: the
+        # SparseCore top-k reads int32, so nothing has to reformat HBM scores.
         out_dtype = jnp.int32
+        # The DCP top-k reads keys the scoring kernel wrote, rather than turning
+        # every streamed row part into keys again at each pass.
+        from vllm_torchtpu import envs as _envs
+
+        keys_out = dcp_axis_name is not None and _envs.TPU_SC_TOPK_KEYS_FROM_SCORES
         max_num_tokens = q.shape[0]
 
         # TODO: we shall sort the sequences by length, so that multiple decode
@@ -2147,6 +2170,7 @@ def streamindex_topk(
                 chunk_tokens=chunk_len,
                 out_dtype=out_dtype,
                 scheduling_group_id=tc_group,
+                keys_out=keys_out,
             )
             mixed_only = tuple(p for p in chunk_passes if p[0]["case"] == MlaCase.MIXED)
             if (
@@ -2175,7 +2199,7 @@ def streamindex_topk(
                 scores = jnp.pad(
                     scores,
                     ((0, 0), (0, k - scores.shape[1])),
-                    constant_values=BITS_NEG_INF,
+                    constant_values=KEY_NEG_INF if keys_out else BITS_NEG_INF,
                 )
             if final_sc_tie and m == num_chunks - 1:
                 _, tied = lax.optimization_barrier(
@@ -2193,6 +2217,7 @@ def streamindex_topk(
                     axis_name=dcp_axis_name,
                     scheduling_group_id=sc_group,
                     after=topk_idxs[-1] if topk_idxs else None,
+                    keys_in=keys_out,
                 )
             elif return_scores:
                 chunk_topk_idxs, chunk_topk_scores = sparsecore_topk(
