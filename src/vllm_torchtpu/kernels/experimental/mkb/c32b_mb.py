@@ -100,18 +100,21 @@ def mkb_ep_fn(ops, cfg, *, seq=False):
             ops["so_00"].reshape(1, -1).astype(F32), s_table, me)
     (nw, bias, s1, s2, gate, w1s, w2s, w13, s13, w2, s2e, mv) = _ep_args(ops)
     valid = ops.get("valid")
+    ar, tab = ka_form(ops["qkv"].shape[0], cfg) if os.environ.get("MKB_C32B_TIERB_FORM", "1") == "1" else ("flat", None)
     if seq:
         xa, kv, idx, sc = c32_layer.c32_split_layer(*attn, row0=M._row0(cfg), geom=geom, interpret=cfg.interpret,
                                                     alias_caches=alias)
         mo, res = ep_layer.ep_moe(xa, ops["residual"], nw, gate, bias, w1s, s1, w2s, s2, w13[None], s13[None],
                                   w2[None], s2e[None], mv, jnp.zeros((), I32), n=cfg.n, rank_axis="x",
                                   num_experts=E32, local=LOCAL32, groups=G32, refine=1, skip_padded=True,
-                                  valid=valid, interpret=cfg.interpret)
+                                  slots=SLOTS.get(ops["qkv"].shape[0], 3), valid=valid, ar=ar, ar_tab=tab,
+                                  interpret=cfg.interpret)
     else:
         mo, res, kv, idx, sc = c32_ep_layer.c32_split_ep_layer(
             *attn, ops["residual"], nw, bias, s1, s2, gate, w1s, w2s, w13, s13, w2, s2e, mv, row0=M._row0(cfg),
             geom=geom, num_experts=E32, local=LOCAL32, groups=G32, refine=1, skip_padded=True, valid=valid,
-            prestage=PRESTAGE or "entry", slots=SLOTS.get(ops["qkv"].shape[0], 3), interpret=cfg.interpret, alias_caches=alias)
+            prestage=PRESTAGE or "entry", slots=SLOTS.get(ops["qkv"].shape[0], 3), interpret=cfg.interpret, alias_caches=alias,
+            ar=ar, ar_tab=tab)
     if not alias:
         mo, res, kv, idx, sc = lax.optimization_barrier((mo, res, kv, idx, sc))
     return {"moe_out": mo, "residual": res, "kv_00": kv, "idx_00": idx, sn: sc}
@@ -154,23 +157,15 @@ def _canonical_tab(form, n):
     return (rh_ar if form.startswith("rh_") else hier_ar).layout_table(devs)
 
 
-def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
-    """ep_layer.ep_moe on tools.c32b_cases.served_ep_c32's operands / outputs (xa, residual) -> (moe_out, residual):
-    the per-layer EP block cost next to the served one (pair them for timing; bits differ: Kernel A's norm / router /
-    shared / AR forms). overlap: ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP); slots: the stream's weight
-    slots (None = SLOTS / MKB_C32B_SLOTS)."""
-    slots = SLOTS.get(t, 3) if slots is None else slots
-    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+def ka_form(t, cfg):
+    """Kernel A's AR form + layout table at T: the served form per T (hier full c32 T32 / T48, RH i8 T64, RH bf16
+    T96); MKB_C32B_FORM=<T>:<form>[,...] overrides per T (e.g. 48:hier_ag, 64:rh_i8@4; MKB only); MKB_C32B_AR=flat
+    keeps the flat protocol everywhere. Interpret (CPU): flat (the bench mesh's layout tables need TPU coords)."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
     g = S.geom(cfg)
-    ops = S.operands(t, cfg, g)
-    # Kernel A's AR in the served form per T: hier full (c32 T32 / T48), RH i8 2-part (T64), RH bf16 (T96; i8 falls
-    # back at 96 % 64 != 0); MKB_C32B_AR=flat keeps the flat protocol everywhere. Interpret (CPU): flat (the bench
-    # mesh's layout tables need TPU device coords).
     form = S.served_ar_form(t, g.h, g.ep)
     ar, tab = "flat", None
     if os.environ.get("MKB_C32B_AR", "served") == "served" and not cfg.interpret:
-        # MKB_C32B_FORM=<T>:<form>[,...] overrides Kernel A's form per T (e.g. 48:hier_ag, 64:rh_i8@4; MKB only)
         over = dict(kv.split(":", 1) for kv in os.environ.get("MKB_C32B_FORM", "").split(",") if kv)
         if str(t) in over:
             form = over[str(t)]
@@ -183,6 +178,20 @@ def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
         if form.startswith(("hier_", "rh_")) and tab is None:
             # deviceless AOT (no TPU device coords): the canonical tpu7x 2x2x1 layout table (same shapes / code)
             tab = _canonical_tab(form.split("@")[0], g.ep)
+    return ar, tab
+
+
+def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
+    """ep_layer.ep_moe on tools.c32b_cases.served_ep_c32's operands / outputs (xa, residual) -> (moe_out, residual):
+    the per-layer EP block cost next to the served one (pair them for timing; bits differ: Kernel A's norm / router /
+    shared / AR forms). overlap: ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP); slots: the stream's weight
+    slots (None = SLOTS / MKB_C32B_SLOTS)."""
+    slots = SLOTS.get(t, 3) if slots is None else slots
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
+    g = S.geom(cfg)
+    ops = S.operands(t, cfg, g)
+    ar, tab = ka_form(t, cfg)
 
     def fn(o):
         w = {nm: o[f"{nm}_00"] for nm in S.W_NAMES}
