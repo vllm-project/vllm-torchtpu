@@ -1473,9 +1473,12 @@ def patch_moe_expert_write_staging() -> None:
     ):
         # Experts of other ranks and parameters already written early take
         # the direct path, which skips or writes them as before.
+        # A whole-tensor write (expert_id None, e.g. gpt_oss MXFP4) has no
+        # local expert to look up and takes the direct path too.
         if (
             param.data.device.type != "tpu"
             or not stager.staging(param)
+            or expert_id is None
             or self._map_global_expert_id_to_local_expert_id(expert_id) == -1
         ):
             return orig_weight_loader(
