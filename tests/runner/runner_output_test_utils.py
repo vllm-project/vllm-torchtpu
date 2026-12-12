@@ -121,6 +121,8 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
     for name in (
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "gather_logprobs",
+        "gather_sampled_logprobs",
         "gather_logprobs_for_token_ids",
         "gather_logprobs_with_token_ids",
         "maybe_wait_for_kv_save",
@@ -369,6 +371,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         "_readmit_trimmed_drafts",
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "gather_logprobs",
+        "gather_sampled_logprobs",
         "gather_logprobs_for_token_ids",
         "gather_logprobs_with_token_ids",
         "maybe_wait_for_kv_save",

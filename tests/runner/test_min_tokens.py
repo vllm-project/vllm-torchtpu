@@ -743,7 +743,7 @@ def test_plain_step_logprobs_come_from_the_unmasked_logits():
             tokens.view(-1, 1), torch.zeros(1, 1), torch.zeros(1, dtype=torch.int64)
         )
 
-    runner.gather_logprobs = gather_logprobs
+    runner.gather_sampled_logprobs = gather_logprobs
 
     with (
         patch(
@@ -884,7 +884,7 @@ def test_spec_step_draft_less_chunk_logprobs_come_from_the_unmasked_logits():
             tokens.view(-1, 1), torch.zeros(n, 1), torch.zeros(n, dtype=torch.int64)
         )
 
-    runner.gather_logprobs = gather_logprobs
+    runner.gather_sampled_logprobs = gather_logprobs
     output = run_sample_tokens(runner)
     assert output.sampled_token_ids[1] == [5]  # r1 sampled from the masked logits
     assert seen[-1][0, 3] == 4.0  # its logprobs from the raw ones

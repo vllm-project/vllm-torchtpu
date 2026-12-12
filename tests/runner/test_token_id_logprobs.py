@@ -446,6 +446,7 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
 
+    seen_sampled: list[int] = []
     seen_for_ids: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = []
     seen_with_ids: list[
         tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]
@@ -465,6 +466,9 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
             (_args[-1].shape[0], 1), dtype=torch.int64
         ),
         gather_logprobs=lambda logits, _toks: SimpleNamespace(logprobs=logits),
+        gather_sampled_logprobs=lambda logits, _toks: (
+            seen_sampled.append(logits.shape[0]) or SimpleNamespace(logprobs=logits)
+        ),
         gather_logprobs_for_token_ids=lambda logits, _toks, ids, mask: (
             seen_for_ids.append((logits.shape[0], tuple(ids.shape), tuple(mask.shape)))
             or SimpleNamespace(logprobs=logits)
@@ -489,9 +493,11 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
         if max_lp > 0
         else []
     )
+    assert seen_sampled == ([8, 16] if max_lp > 0 else [])
     assert seen_for_ids == expected_plain_for
     assert seen_with_ids == expected_plain_with
 
+    seen_sampled.clear()
     seen_for_ids.clear()
     seen_with_ids.clear()
     TPUModelRunner._precompile_spec_logprobs(runner)
@@ -509,8 +515,118 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
         if max_lp > 0
         else []
     )
+    assert seen_sampled == ([16, 32, 64] if max_lp > 0 else [])
     assert seen_for_ids == expected_spec_for
     assert seen_with_ids == expected_spec_with
+
+
+@pytest.mark.parametrize(
+    ("model_max_lp", "batch_max_lp", "expect_sampled_only", "expected_cols"),
+    [(65, 0, True, 1), (6, 2, False, 7), (0, 0, False, 1), (-1, 0, False, 1)],
+)
+def test_sample_tokens_dispatches_sampled_only_or_topk_graph(
+    model_max_lp, batch_max_lp, expect_sampled_only, expected_cols
+):
+    torch.manual_seed(31)
+    logits = torch.randn((4, 64), dtype=torch.bfloat16)
+    # Pick non-argmax tokens (4th highest logit per row) so ranks > 1 are checked.
+    sampled = torch.topk(logits, 4, dim=-1).indices[:, 3:4]
+    called: list[str] = []
+    runner = _sample_tokens_runner(
+        [logits],
+        [2],
+        model_config=SimpleNamespace(max_logprobs=model_max_lp),
+        _greedy_sample=lambda _x: sampled.squeeze(1),
+    )
+    orig_sampled = runner.gather_sampled_logprobs
+    orig_topk = runner.gather_logprobs
+    runner.gather_sampled_logprobs = lambda *a, **kw: (
+        called.append("sampled") or orig_sampled(*a, **kw)
+    )
+    runner.gather_logprobs = lambda *a, **kw: (
+        called.append("topk") or orig_topk(*a, **kw)
+    )
+    runner.input_batch.max_num_logprobs = batch_max_lp
+    runner.input_batch.num_logprobs = {"r0": 0, "r1": batch_max_lp}
+
+    out = run_sample_tokens(runner)
+    assert called == (["sampled"] if expect_sampled_only else ["topk"])
+    assert out.logprobs is not None
+    assert out.logprobs.logprob_token_ids.shape == (2, expected_cols)
+    assert out.logprobs.logprobs.shape == (2, expected_cols)
+
+    ref = F.log_softmax(logits[:2].to(torch.float32), dim=-1)
+    expected_ranks = (logits[:2] >= logits[:2].gather(-1, sampled[:2])).sum(
+        dim=-1, dtype=torch.int32
+    )
+    assert out.logprobs.logprob_token_ids[:, 0].tolist() == sampled[:2, 0].tolist()
+    np.testing.assert_allclose(
+        out.logprobs.logprobs[:, 0],
+        ref.gather(-1, sampled[:2]).squeeze(1).numpy(),
+        atol=1e-5,
+    )
+    assert out.logprobs.sampled_token_ranks.tolist() == expected_ranks.tolist()
+
+
+def test_sample_tokens_spec_verify_logprobs_zero_skips_topk_graph():
+    torch.manual_seed(43)
+    verify_logits = torch.randn((4, 64), dtype=torch.bfloat16)
+    plain_logits = torch.randn((2, 64), dtype=torch.bfloat16)
+    md = SimpleNamespace(
+        draft_lengths_cpu=np.array([2], dtype=np.int32),
+        draft_lengths=torch.tensor([2], dtype=torch.int32),
+        bonus_logits_indices=torch.tensor([2], dtype=torch.int32),
+        final_logits_indices=torch.arange(4, dtype=torch.int32),
+    )
+    called: list[int] = []
+    runner = _sample_tokens_runner(
+        [verify_logits, plain_logits],
+        [1, 1],
+        model_config=SimpleNamespace(max_logprobs=8),
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=2),
+        _sample_spec_verify_chunk=lambda *_a, **_kw: torch.tensor(
+            [[10, 11, -1]], dtype=torch.int32
+        ),
+        spec_logprob_row_tokens=TPUModelRunner.spec_logprob_row_tokens.__get__(
+            SimpleNamespace()
+        ),
+    )
+    orig_sampled = runner.gather_sampled_logprobs
+    runner.gather_sampled_logprobs = lambda logits, *a, **kw: (
+        called.append(logits.shape[0]) or orig_sampled(logits, *a, **kw)
+    )
+    runner.gather_logprobs = lambda *a, **kw: pytest.fail(
+        "gather_logprobs must not run when max_num_logprobs == 0"
+    )
+    runner.execute_model_state.spec_decode_metadata_list = [md, None]
+    runner.execute_model_state.scheduler_output.scheduled_spec_decode_tokens = {
+        "r0": [10, 11]
+    }
+    runner.execute_model_state.scheduler_output.num_scheduled_tokens = {
+        "r0": 3,
+        "r1": 1,
+    }
+    runner.requests["r0"].num_tokens = 3
+    runner.requests["r1"].num_tokens = 1
+    runner.input_batch.max_num_logprobs = 0
+    runner.input_batch.num_logprobs = {"r0": 0, "r1": 0}
+
+    out = run_sample_tokens(runner)
+    assert called == [4, 2]
+    assert out.logprobs is not None
+    assert out.logprobs.cu_num_generated_tokens == [0, 2, 3]
+    assert out.logprobs.logprob_token_ids.shape == (3, 1)
+    ref_verify = F.log_softmax(verify_logits.to(torch.float32), dim=-1)
+    ref_plain = F.log_softmax(plain_logits.to(torch.float32), dim=-1)
+    np.testing.assert_allclose(
+        out.logprobs.logprobs[:2, 0],
+        [ref_verify[0, 10].item(), ref_verify[1, 11].item()],
+        atol=1e-5,
+    )
+    plain_tok = int(out.logprobs.logprob_token_ids[2, 0])
+    np.testing.assert_allclose(
+        out.logprobs.logprobs[2, 0], ref_plain[0, plain_tok].item(), atol=1e-5
+    )
 
 
 @pytest.mark.parametrize("include_topk", [False, True])
