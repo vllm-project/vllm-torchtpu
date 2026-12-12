@@ -14,7 +14,7 @@
 """Tests for Deepseek V4 StreamIndex Top-K kernel."""
 
 import functools
-from typing import NamedTuple
+from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -64,6 +64,7 @@ pytestmark = [
 ]
 
 
+@overload
 def streamindex_topk_ref(
     q,
     weights,
@@ -76,10 +77,47 @@ def streamindex_topk_ref(
     comp_ratio,
     H_I,
     H_KV,
+    return_scores: Literal[False] = False,
+) -> np.ndarray: ...
+
+
+@overload
+def streamindex_topk_ref(
+    q,
+    weights,
+    kv,
+    block_table,
+    T_list,
+    S_list,
+    cu_q_lens,
+    k,
+    comp_ratio,
+    H_I,
+    H_KV,
+    return_scores: Literal[True],
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def streamindex_topk_ref(
+    q,
+    weights,
+    kv,
+    block_table,
+    T_list,
+    S_list,
+    cu_q_lens,
+    k,
+    comp_ratio,
+    H_I,
+    H_KV,
+    return_scores: bool = False,
 ):
     """Naive NumPy reference implementation for StreamIndex Top-K."""
     num_tokens = q.shape[0]
     expected_topk = np.full((num_tokens, k), -1, dtype=np.int32)
+    expected_scores = (
+        np.full((num_tokens, k), -np.inf, dtype=np.float32) if return_scores else None
+    )
     B = len(T_list)
 
     for b in range(B):
@@ -119,11 +157,16 @@ def streamindex_topk_ref(
         for t_idx in range(T_seq):
             for i in range(k):
                 idx = seq_expected[t_idx, i]
-                if naive_scores[t_idx, idx] == -np.inf:
+                score = naive_scores[t_idx, idx]
+                if score == -np.inf:
                     expected_topk[q_start + t_idx, i] = -1
                 else:
                     expected_topk[q_start + t_idx, i] = idx
+                    if expected_scores is not None:
+                        expected_scores[q_start + t_idx, i] = score
 
+    if expected_scores is not None:
+        return expected_topk, expected_scores
     return expected_topk
 
 
@@ -1554,7 +1597,7 @@ def test_static_verify_segment_matches_mixed_pass(
         )
     )
 
-    expected = streamindex_topk_ref(
+    expected, expected_scores = streamindex_topk_ref(
         q=inputs.q,
         weights=inputs.weights,
         kv=inputs.dequantized_kv,
@@ -1566,6 +1609,7 @@ def test_static_verify_segment_matches_mixed_pass(
         comp_ratio=comp_ratio,
         H_I=H_I,
         H_KV=1,
+        return_scores=True,
     )
     _verify_padding_at_end(static_idx)
     np.testing.assert_array_equal(
@@ -1575,7 +1619,9 @@ def test_static_verify_segment_matches_mixed_pass(
     )
 
     # Same positions with bit-identical scores as the mixed pass, row by row,
-    # and rows outside the segment untouched by the split.
+    # rows outside the segment untouched by the split, and per-position scores
+    # matching the naive NumPy reference (so a key-tile lookup bug shared by
+    # both passes fails even when k == S selects every visible column).
     def by_position(idx, scores):
         rows = []
         for i, s in zip(idx, scores):
@@ -1584,10 +1630,25 @@ def test_static_verify_segment_matches_mixed_pass(
             rows.append((i[valid][order], s[valid][order]))
         return rows
 
-    for row, (mi, ms), (si, ss) in zip(
+    assert static_scores.dtype == np.int32
+    for row, (mi, ms), (si, ss), (ri, rs) in zip(
         range(len(mixed_idx)),
         by_position(mixed_idx, mixed_scores),
         by_position(static_idx, static_scores),
+        by_position(expected, expected_scores),
     ):
         np.testing.assert_array_equal(si, mi, err_msg=f"row {row}: positions differ")
         np.testing.assert_array_equal(ss, ms, err_msg=f"row {row}: scores differ")
+        np.testing.assert_array_equal(
+            si, ri, err_msg=f"row {row}: ref positions differ"
+        )
+        # `return_scores` packs f32 scores as i32 bits. Default TPU matmul
+        # precision rounds f32 queries to bf16 before f32 accumulation
+        # (measured max |diff| ~0.15 here vs scores up to ~90).
+        np.testing.assert_allclose(
+            ss.view(np.float32),
+            rs,
+            rtol=1e-2,
+            atol=0.3,
+            err_msg=f"row {row}: scores differ from naive reference",
+        )
