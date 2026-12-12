@@ -941,74 +941,76 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     ):
         if not hasattr(layer, "has_bias") and hasattr(layer, "moe_config"):
             layer.has_bias = layer.moe_config.has_bias
-        if self.quant_config.is_checkpoint_fp8_serialized:
-            Fp8MoEMethod.create_weights(
-                self,
-                layer,
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition,
-                params_dtype,
-                **extra_weight_attrs,
-            )
-            if (
-                getattr(self.quant_config, "is_channel_quant", False)
-                and not self.block_quant
-            ):
-                # register_parameter() safely replaces the base class's
-                # differently-shaped w13_weight_scale/w2_weight_scale below;
-                # no need to delete them first.
-                w13_scale_data = torch.ones(
-                    num_experts,
-                    2 * intermediate_size_per_partition,
-                    1,
-                    dtype=torch.float32,
-                )
-                w2_scale_data = torch.ones(
+        with torch.device("meta") if self.uses_meta_device else nullcontext():
+            if self.quant_config.is_checkpoint_fp8_serialized:
+                Fp8MoEMethod.create_weights(
+                    self,
+                    layer,
                     num_experts,
                     hidden_size,
-                    1,
-                    dtype=torch.float32,
+                    intermediate_size_per_partition,
+                    params_dtype,
+                    **extra_weight_attrs,
                 )
-                w13_weight_scale = torch.nn.Parameter(
-                    w13_scale_data, requires_grad=False
-                )
-                w2_weight_scale = torch.nn.Parameter(w2_scale_data, requires_grad=False)
-                layer.register_parameter(
-                    f"w13_{self.weight_scale_name}", w13_weight_scale
-                )
-                layer.register_parameter(
-                    f"w2_{self.weight_scale_name}", w2_weight_scale
-                )
-                from vllm.model_executor.layers.fused_moe import (
-                    FusedMoeWeightScaleSupported,
-                )
-
-                attrs = dict(extra_weight_attrs)
-                attrs["quant_method"] = FusedMoeWeightScaleSupported.CHANNEL.value
-                set_weight_attrs(w13_weight_scale, attrs)
-                set_weight_attrs(w2_weight_scale, attrs)
-
-            for param in [
-                getattr(layer, "w13_weight", None),
-                getattr(layer, "w2_weight", None),
-                getattr(layer, "w13_weight_scale", None),
-                getattr(layer, "w2_weight_scale", None),
-                getattr(layer, "w13_weight_scale_inv", None),
-                getattr(layer, "w2_weight_scale_inv", None),
-            ]:
                 if (
-                    param is not None
-                    and getattr(param, "weight_loader", None) is None
-                    and hasattr(layer, "weight_loader")
+                    getattr(self.quant_config, "is_channel_quant", False)
+                    and not self.block_quant
                 ):
-                    param.weight_loader = layer.weight_loader
-        else:
-            from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                VllmUnquantizedFusedMoEMethod,
-            )
+                    # register_parameter() safely replaces the base class's
+                    # differently-shaped w13_weight_scale/w2_weight_scale below;
+                    # no need to delete them first.
+                    w13_scale_data = torch.ones(
+                        num_experts,
+                        2 * intermediate_size_per_partition,
+                        1,
+                        dtype=torch.float32,
+                    )
+                    w2_scale_data = torch.ones(
+                        num_experts,
+                        hidden_size,
+                        1,
+                        dtype=torch.float32,
+                    )
+                    w13_weight_scale = torch.nn.Parameter(
+                        w13_scale_data, requires_grad=False
+                    )
+                    w2_weight_scale = torch.nn.Parameter(
+                        w2_scale_data, requires_grad=False
+                    )
+                    layer.register_parameter(
+                        f"w13_{self.weight_scale_name}", w13_weight_scale
+                    )
+                    layer.register_parameter(
+                        f"w2_{self.weight_scale_name}", w2_weight_scale
+                    )
+                    from vllm.model_executor.layers.fused_moe import (
+                        FusedMoeWeightScaleSupported,
+                    )
 
-            with torch.device("meta") if self.uses_meta_device else nullcontext():
+                    attrs = dict(extra_weight_attrs)
+                    attrs["quant_method"] = FusedMoeWeightScaleSupported.CHANNEL.value
+                    set_weight_attrs(w13_weight_scale, attrs)
+                    set_weight_attrs(w2_weight_scale, attrs)
+
+                for param in [
+                    getattr(layer, "w13_weight", None),
+                    getattr(layer, "w2_weight", None),
+                    getattr(layer, "w13_weight_scale", None),
+                    getattr(layer, "w2_weight_scale", None),
+                    getattr(layer, "w13_weight_scale_inv", None),
+                    getattr(layer, "w2_weight_scale_inv", None),
+                ]:
+                    if (
+                        param is not None
+                        and getattr(param, "weight_loader", None) is None
+                        and hasattr(layer, "weight_loader")
+                    ):
+                        param.weight_loader = layer.weight_loader
+            else:
+                from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+                    VllmUnquantizedFusedMoEMethod,
+                )
+
                 VllmUnquantizedFusedMoEMethod.create_weights(
                     self,
                     layer,
@@ -1018,16 +1020,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     params_dtype,
                     **extra_weight_attrs,
                 )
-            if self.uses_meta_device:
-                initialize_online_processing(layer)
+        if self.uses_meta_device:
+            initialize_online_processing(layer)
 
     @property
     def uses_meta_device(self) -> bool:  # pyrefly: ignore[bad-override]
-        return (
-            not self.quant_config.is_checkpoint_fp8_serialized
-            and getattr(self, "_dummy_load", False)
-            and not envs.TPU_EXPERT_PLACEMENT
-        )
+        return getattr(self, "_dummy_load", False) and not envs.TPU_EXPERT_PLACEMENT
 
     @property
     def is_monolithic(self) -> bool:
