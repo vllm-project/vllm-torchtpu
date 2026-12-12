@@ -164,10 +164,9 @@ def _position_metadata(true, aligned, starts, rows, rank, local, hist, *, shard_
     )
     pos = host._lookup_per_pair(pos_table, local, bins) + within
     mirror = host._lookup_per_pair(mirror_table, local, bins) + within
-    # The kernel reads its transport tables as [expert, destination] SMEM
-    # arrays; emitting that orientation here removes one XLA transpose copy
-    # per table after the call.
-    transport = tuple(tables[i].T for i in (3, 4, 5, 8, 10))
+    # The kernel reads its transport tables as [destination, expert] SMEM
+    # arrays (see push_fused_moe/kernel.py), the orientation built here.
+    transport = tuple(tables[i] for i in (3, 4, 5, 8, 10))
     return pos, mirror, *transport, *(tables[i] for i in (13, 14, 15))
 
 
@@ -226,7 +225,7 @@ def prepare_routing(
             routing.pos,
             routing.mirror_pos,
             slab_row,
-            (*blocks[:3], blocks[5], row_tables[0]),
+            tuple(t.T for t in (*blocks[:3], blocks[5], row_tables[0])),
             expert_rows,
             base,
             counts,
