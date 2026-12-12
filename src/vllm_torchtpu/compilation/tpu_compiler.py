@@ -256,6 +256,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_P2P_WAIT_PULL_TIMEOUT",
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
+    # Which storages keep the full host mirror; host staging layout only.
+    "TPU_RAIDEN_FULL_MIRROR_TAGS",
     # Sizes the GLM producer's host staging arena; host memory only.
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING",
     # Where the engine core completes finished offload loads.

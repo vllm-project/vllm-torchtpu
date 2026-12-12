@@ -10,6 +10,7 @@ TPU.
 """
 
 import contextlib
+import os
 import sys
 import threading
 import time
@@ -2887,6 +2888,75 @@ class TestTPURaidenConnectorWorker:
             with patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=False):
                 hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
             assert hints == [0] * 8
+
+    @staticmethod
+    def _full_mirror_hints(manifest_tags, mirror_tags, *, dcp_identity=True):
+        """Hints and log calls of a GLM decode worker (1M context, 256-token
+        pages, DCP 16) for pools (tag, storage index) on layers.0."""
+        groups = (SimpleNamespace(layer_names=("layers.0",)),)
+        manifest = SimpleNamespace(
+            pools=[
+                SimpleNamespace(tag=tag, layer_name="layers.0", storage_index=index)
+                for tag, index in manifest_tags
+            ]
+        )
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+        worker.vllm_config.cache_config.block_size = 256
+        worker.vllm_config.parallel_config.decode_context_parallel_size = 16
+        worker.vllm_config.model_config.max_model_len = 1_048_576
+        with (
+            patch.dict(os.environ, {"TPU_RAIDEN_FULL_MIRROR_TAGS": mirror_tags}),
+            patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=dcp_identity),
+            patch(f"{_MOD}.logger") as log,
+        ):
+            hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+        infos = [c.args[0] % c.args[1:] for c in log.info.call_args_list]
+        warnings = [c.args[0] % c.args[1:] for c in log.warning.call_args_list]
+        return hints, infos, warnings
+
+    # Pool class tags as the manifest writes them: bare, per layer
+    # (TPU_RAIDEN_POOL_TAGS_PER_LAYER) and per pipeline stage.
+    @pytest.mark.parametrize("suffix", ["", ".l0", ".s0"])
+    def test_raiden_staging_hints_keep_named_tags_on_full_mirror(self, suffix):
+        pools = [
+            (f"{c}{suffix}", i)
+            for i, c in enumerate(("mla.nope", "mla.rope", "dsa.idx"))
+        ]
+        hints, infos, warnings = self._full_mirror_hints(pools, "mla.rope, dsa.idx")
+        assert hints == [256, 0, 0]
+        assert warnings == []
+        assert infos == [
+            "TPU_RAIDEN_FULL_MIRROR_TAGS=['dsa.idx', 'mla.rope'] moves 2 of 3 "
+            "storages from bounded staging to the full host mirror (0 more are "
+            "on it for other reasons)"
+        ]
+
+    def test_raiden_staging_full_mirror_tags_count_only_storages_they_move(self):
+        # Without the DCP identity transfer every GLM storage is already on the
+        # full mirror: the tags move none, and the log says so.
+        pools = [("mla.nope", 0), ("mla.rope", 1), ("dsa.idx", 2)]
+        hints, infos, _ = self._full_mirror_hints(pools, "mla.rope", dcp_identity=False)
+        assert hints == [0, 0, 0]
+        assert infos == [
+            "TPU_RAIDEN_FULL_MIRROR_TAGS=['mla.rope'] moves 0 of 3 storages from "
+            "bounded staging to the full host mirror (3 more are on it for other "
+            "reasons)"
+        ]
+
+    def test_raiden_staging_full_mirror_tags_warn_on_unknown_and_shared_storages(
+        self,
+    ):
+        # mla.rope shares storage 1 with dsa.idx, which goes onto the full
+        # mirror with it; "mla.rpoe" names no class.
+        pools = [("mla.nope", 0), ("mla.rope", 1), ("dsa.idx", 1)]
+        hints, _, warnings = self._full_mirror_hints(pools, "mla.rope,mla.rpoe")
+        assert hints == [256, 0, 0]
+        assert warnings == [
+            "TPU_RAIDEN_FULL_MIRROR_TAGS names no pool class of this manifest: "
+            "['mla.rpoe'] (classes: ['dsa.idx', 'mla.nope', 'mla.rope'])",
+            "TPU_RAIDEN_FULL_MIRROR_TAGS also puts ['dsa.idx'] on the full host "
+            "mirror: storage 1 holds them next to ['mla.rope']",
+        ]
 
     def test_v2_stage3_startup_registration_payload_golden(self):
         cases = (

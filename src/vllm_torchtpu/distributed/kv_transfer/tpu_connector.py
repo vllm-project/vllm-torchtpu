@@ -7709,8 +7709,11 @@ class TPURaidenConnectorWorker:
         (`_glm_producer_staging_pages`). A storage holding a pool of unknown
         kind, or a GLM pool under any other GLM transfer, reports 0, which
         keeps it on the full host mirror (see RESHARD_BOUNDED_STAGING_DESIGN.md).
+        So does a storage holding a pool whose class tag
+        TPU_RAIDEN_FULL_MIRROR_TAGS names.
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import class_tag
 
         group_of_layer: dict[str, int] = {}
         for index, group in enumerate(kv_cache_groups or ()):
@@ -7731,9 +7734,19 @@ class TPURaidenConnectorWorker:
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
         full_mirror: set[int] = set()
+        mirror_tags = dist_utils.get_raiden_full_mirror_tags()
+        # Storages TPU_RAIDEN_FULL_MIRROR_TAGS names, and the classes of every
+        # storage, for its log lines.
+        tag_mirror: set[int] = set()
+        classes_by_storage: dict[int, set[str]] = {}
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
+            classes_by_storage.setdefault(storage, set()).add(class_tag(tag))
+            # A named pool still goes through the cases below, so the log can
+            # tell the storages the tags move from those already mirrored.
+            if class_tag(tag) in mirror_tags:
+                tag_mirror.add(storage)
             if tag.startswith(rpm.TAG_FA):
                 blocks = fa_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
@@ -7749,6 +7762,40 @@ class TPURaidenConnectorWorker:
             table = group_of_layer.get(layer_name, layer_name)
             tables = tables_by_storage.setdefault(storage, {})
             tables[table] = max(tables.get(table, 0), blocks)
+        if mirror_tags:
+            classes = set().union(*classes_by_storage.values())
+            unknown = sorted(mirror_tags - classes)
+            if unknown:
+                logger.warning(
+                    "TPU_RAIDEN_FULL_MIRROR_TAGS names no pool class of this "
+                    "manifest: %s (classes: %s)",
+                    unknown,
+                    sorted(classes),
+                )
+            # A storage is mirrored whole: the classes it holds besides the
+            # named ones go onto the full mirror with them.
+            for storage in sorted(tag_mirror - full_mirror):
+                others = sorted(classes_by_storage[storage] - mirror_tags)
+                if others:
+                    logger.warning(
+                        "TPU_RAIDEN_FULL_MIRROR_TAGS also puts %s on the full "
+                        "host mirror: storage %d holds them next to %s",
+                        others,
+                        storage,
+                        sorted(classes_by_storage[storage] & mirror_tags),
+                    )
+            # Count only the storages the tags take off bounded staging; the
+            # others on the full mirror would be there without them.
+            logger.info(
+                "TPU_RAIDEN_FULL_MIRROR_TAGS=%s moves %d of %d storages from "
+                "bounded staging to the full host mirror (%d more are on it "
+                "for other reasons)",
+                sorted(mirror_tags),
+                len(tag_mirror - full_mirror),
+                len(classes_by_storage),
+                len(full_mirror),
+            )
+        full_mirror |= tag_mirror
         hints: list[int] = []
         for pool in manifest.pools:
             storage = int(pool.storage_index)
@@ -7835,8 +7882,17 @@ class TPURaidenConnectorWorker:
         or over a pool's pages, which keeps that storage on the full mirror
         (at max_model_len 1,048,576 / 256-token pages the default 8 leases
         ask for 32,768 pages per storage); or a register_pools without the
-        staging keywords (a tpu_sync that predates bounded staging)."""
+        staging keywords (a tpu_sync that predates bounded staging); or
+        TPU_RAIDEN_FULL_MIRROR_TAGS, which keeps named storages on the full
+        mirror that this flag refuses."""
         flag = "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1"
+        mirror_tags = dist_utils.get_raiden_full_mirror_tags()
+        if mirror_tags:
+            raise ValueError(
+                f"{flag} bounds every GLM storage, but TPU_RAIDEN_FULL_MIRROR_TAGS="
+                f"{','.join(sorted(mirror_tags))} asks for storages on the full "
+                "host mirror; set at most one of them"
+            )
         if leases <= 0:
             raise ValueError(
                 f"{flag} needs TPU_RAIDEN_POOL_STAGING_LEASES >= 1 (0 keeps the "
