@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict, Unpack
 
 from .collectives import (
     Collective,
@@ -48,6 +48,7 @@ from .constants import (
     VECTOR_MAX_ELEMENTS_PER_WORD,
     VECTOR_TO_BF16_RATIO_BRACKET,
 )
+from .geometry import balanced_pp_stage_ranges, slice_geometry_layers
 from .modules import (
     Dtypes,
     ModuleCost,
@@ -64,9 +65,11 @@ from .modules import (
 from .occupancy import ExpertActivationModel
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .chips import ChipSpec, SliceTopology
     from .collectives import Kind
-    from .geometry import ModelGeometry
+    from .geometry import HostTableResidency, ModelGeometry
 
 type _CollKey = tuple[str, str, float, int, float, float, int]
 type _SigItem = tuple[str, Kind, int, int, float, int]
@@ -110,6 +113,7 @@ class SpecShape:
     context: int = 0
     spec_k: int = 0
     shared_prefix_tokens: int = 0
+    host_table_residency: HostTableResidency = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,15 +136,17 @@ class StepFloor:
     latency_assumed_s: float = 0.0
     envelope_floor_s: float = 0.0
     link_load: LinkCutLoad = field(default_factory=LinkCutLoad)
+    pcie_s: float = 0.0
 
     @property
     def resource_bound_s(self) -> float:
-        """Maximum time across HBM, matmul, vector, and collective cut bounds."""
+        """Maximum time across HBM, matmul, vector, collective, and PCIe bounds."""
         return max(
             self.hbm_bound_s,
             self.matmul_bound_s,
             self.vector_bound_s,
             self.coll_bound_s,
+            self.pcie_s,
         )
 
 
@@ -891,8 +897,8 @@ def module_serial_s(
     *,
     matmul_scale: float = 1.0,
 ) -> float:
-    """Return single-module serial time across HBM, matmul, and vector units."""
-    return max(
+    """Return single-module serial time across HBM, matmul, vector, and PCIe H2D."""
+    return module.pcie_h2d_s + max(
         module.hbm_bytes / chip.hbm_bw,
         _precision_time_raw_s(
             module.fp8_flops,
@@ -1076,7 +1082,10 @@ def combine_modules(
     )
     chain_s = analytic_chain_s + user_chain_lat_s
 
-    hard_floor_s = max(hbm_bound_s, matmul_bound_s, vector_bound_s, coll_bound_s)
+    tot_pcie_s = sum(module.pcie_h2d_s for module in modules)
+    hard_floor_s = max(
+        hbm_bound_s, matmul_bound_s, vector_bound_s, coll_bound_s, tot_pcie_s
+    )
     serial_estimate_s = mod_serial_s + chain_s
     memory_envelope_s, matmul_envelope_s = _sum_envelope_resources(modules, chip)
     envelope_floor_s = max(
@@ -1084,6 +1093,7 @@ def combine_modules(
         matmul_envelope_s,
         vector_bound_s,
         coll_bound_s,
+        tot_pcie_s,
     )
     if hard_floor_s == hbm_bound_s:
         binding = "hbm"
@@ -1091,6 +1101,8 @@ def combine_modules(
         binding = "matmul"
     elif hard_floor_s == vector_bound_s:
         binding = "vector"
+    elif tot_pcie_s > 0.0 and hard_floor_s == tot_pcie_s:
+        binding = "pcie"
     elif use_torus:
         binding = "chain"
     else:
@@ -1112,6 +1124,7 @@ def combine_modules(
         latency_assumed_s=hop_lat_s + user_chain_lat_s,
         envelope_floor_s=envelope_floor_s,
         link_load=total_link_load,
+        pcie_s=tot_pcie_s,
     )
 
 
@@ -1161,6 +1174,7 @@ def _scale_draft_module(module: ModuleCost, spec_k: int) -> ModuleCost:
         int8_flops_envelope=_scale_opt(module.int8_flops_envelope, spec_k),
         int4_flops_envelope=_scale_opt(module.int4_flops_envelope, spec_k),
         strict_collectives=scaled_strict,
+        pcie_h2d_s=module.pcie_h2d_s * spec_k,
     )
 
 
@@ -1262,8 +1276,8 @@ def _eval_unpadded_modules(
     parallel: Parallel,
     shape: StepShape,
     opts: UnpaddedFloorOptions,
-) -> tuple[list[ModuleCost], dict[str, ModuleCost]]:
-    """Build unpadded step/draft module list and optional zero-weight baseline map."""
+) -> tuple[list[ModuleCost], dict[str, ModuleCost], ModelGeometry, Parallel]:
+    """Build unpadded modules, zero-weight map, and target stage geometry/parallel."""
     fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
 
     def _run(
@@ -1291,7 +1305,6 @@ def _eval_unpadded_modules(
             chip=chip,
         )
 
-    mods = list(_run(geometry, parallel, shape, opts.dtypes))
     has_draft = opts.spec_k > 0 and shape.batch > 0 and shape.prefill_tokens == 0
     draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
     draft_geom = _draft_geom_for_spec(geometry) if has_draft else geometry
@@ -1300,6 +1313,7 @@ def _eval_unpadded_modules(
         if has_draft
         else replace(parallel, pp=1)
     )
+    decode_draft_mods: list[ModuleCost] = []
     if has_draft:
         draft_shape = StepShape(
             batch=shape.batch,
@@ -1307,8 +1321,9 @@ def _eval_unpadded_modules(
             context=shape.context,
             state_writes=1,
             shared_prefix_tokens=shape.shared_prefix_tokens,
+            host_table_residency=shape.host_table_residency,
         )
-        mods.extend(
+        decode_draft_mods.extend(
             _scale_draft_module(module, opts.spec_k)
             for module in _run(
                 draft_geom,
@@ -1319,19 +1334,73 @@ def _eval_unpadded_modules(
                 include_lm_head=True,
             )
         )
-        mods.append(
+        decode_draft_mods.append(
             _draft_fc_module(
                 geometry, parallel, (shape.batch, opts.spec_k), draft_dtypes, chip=chip
             )
         )
+    zero_target_geom = geometry
+    zero_target_parallel = parallel
+    zero_keep_embed = opts.include_embed
+    zero_keep_lm_head = opts.include_lm_head
+    attach_last_stage_draft = True
+    if parallel.pp > 1 and geometry.num_layers > 0:
+        stages_info = _eval_balanced_pp_stages(
+            geometry,
+            chip,
+            parallel,
+            shape,
+            FloorOptions(dtypes=opts.dtypes, topology=opts.topology),
+            unpadded_linear=True,
+            run_fn=lambda sg, p1, st, inc_emb, inc_lm: _run(
+                sg,
+                p1,
+                st,
+                opts.dtypes,
+                include_embed=inc_emb,
+                include_lm_head=inc_lm,
+            ),
+            extra_last_stage=tuple(decode_draft_mods),
+            include_embed=opts.include_embed,
+            include_lm_head=opts.include_lm_head,
+        )
+        best_stage_geom, best_stage_idx, best_mods, _ = max(
+            stages_info,
+            key=lambda item: (item[3].hard_floor_s, item[3].serial_estimate_s),
+        )
+        mods = list(best_mods)
+        zero_target_geom = best_stage_geom
+        zero_target_parallel = replace(parallel, pp=1)
+        zero_keep_embed = opts.include_embed and best_stage_idx == 0
+        zero_keep_lm_head = opts.include_lm_head and (
+            best_stage_idx == len(stages_info) - 1
+        )
+        attach_last_stage_draft = best_stage_idx == len(stages_info) - 1
+    else:
+        mods = list(_run(geometry, parallel, shape, opts.dtypes))
+        if decode_draft_mods:
+            mods.extend(decode_draft_mods)
     zero_map: dict[str, ModuleCost] = {}
     if opts.zero_weights:
-        zero_shape = StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0)
+        zero_shape = StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            prefill_tokens=0,
+            host_table_residency=shape.host_table_residency,
+        )
         zero_map = {
             module.name: module
-            for module in _run(geometry, parallel, zero_shape, opts.dtypes)
+            for module in _run(
+                zero_target_geom,
+                zero_target_parallel,
+                zero_shape,
+                opts.dtypes,
+                include_embed=zero_keep_embed,
+                include_lm_head=zero_keep_lm_head,
+            )
         }
-        if has_draft:
+        if attach_last_stage_draft and has_draft:
             zero_map.update(
                 {
                     scaled.name: scaled
@@ -1350,20 +1419,22 @@ def _eval_unpadded_modules(
                 geometry, parallel, (0, opts.spec_k), draft_dtypes, chip=chip
             )
             zero_map[zero_draft_fc.name] = zero_draft_fc
-    return mods, zero_map
+    return mods, zero_map, zero_target_geom, zero_target_parallel
 
 
 @lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
-def unpadded_strict_resource_buckets(
+def unpadded_strict_resource_buckets_with_pcie(
     geometry: ModelGeometry,
     chip: ChipSpec,
     parallel: Parallel,
     shape: StepShape,
     options: UnpaddedFloorOptions | None = None,
-) -> tuple[float, float, float, LinkCutLoad]:
-    """Return unpadded-linear (hbm_s, matmul_s, vector_s, LinkCutLoad) buckets."""
+) -> tuple[float, float, float, LinkCutLoad, float]:
+    """Return unpadded-linear (hbm_s, matmul_s, vector_s, LinkCutLoad, pcie_s)."""
     opts = options or UnpaddedFloorOptions()
-    mods, zero_map = _eval_unpadded_modules(geometry, chip, parallel, shape, opts)
+    mods, zero_map, stage_geometry, stage_parallel = _eval_unpadded_modules(
+        geometry, chip, parallel, shape, opts
+    )
     tot_hbm_min_b = 0.0
     min_fp8 = 0.0
     min_bf16 = 0.0
@@ -1377,7 +1448,14 @@ def unpadded_strict_resource_buckets(
             hbm_m, vector_m = _zero_weight_strict_hbm_vector(
                 module,
                 zero_map,
-                (geometry, parallel, opts.dtypes, chip, opts.spec_k, active_rows),
+                (
+                    stage_geometry,
+                    stage_parallel,
+                    opts.dtypes,
+                    chip,
+                    opts.spec_k,
+                    active_rows,
+                ),
             )
         else:
             hbm_m = module.strict_hbm_bytes
@@ -1412,6 +1490,198 @@ def unpadded_strict_resource_buckets(
             precision="vector",
         ),
         combined_floor.link_load,
+        combined_floor.pcie_s,
+    )
+
+
+@lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
+def unpadded_strict_resource_buckets(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    options: UnpaddedFloorOptions | None = None,
+) -> tuple[float, float, float, LinkCutLoad]:
+    """Return unpadded-linear (hbm_s, matmul_s, vector_s, LinkCutLoad) buckets."""
+    hbm_s, mm_s, vec_s, load, _pcie_s = unpadded_strict_resource_buckets_with_pcie(
+        geometry, chip, parallel, shape, options
+    )
+    return (hbm_s, mm_s, vec_s, load)
+
+
+class _ChipPassOptions(TypedDict, total=False):
+    """Optional embedding and LM-head boundary flags for ``_chip_pass_costs``."""
+
+    include_embed: bool
+    include_lm_head: bool
+
+
+def _chip_pass_costs(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    options: FloorOptions,
+    **pass_opts: Unpack[_ChipPassOptions],
+) -> tuple[ModuleCost, ...]:
+    """Evaluate pass_costs with chip tiling, LHS row, and FP8 ratio settings."""
+    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
+    return pass_costs(
+        geometry,
+        parallel,
+        shape,
+        options.dtypes,
+        mxu_m_tile=chip.mxu_m_tile,
+        mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
+        mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
+        activation_model=options.activation_model,
+        fp8_to_bf16_ratio=fp8_ratio,
+        chip=chip,
+        include_embed=pass_opts.get("include_embed", True),
+        include_lm_head=pass_opts.get("include_lm_head", True),
+    )
+
+
+class _BalancedStageOptions(TypedDict, total=False):
+    """Optional stage overrides for ``_eval_balanced_pp_stages``."""
+
+    unpadded_linear: bool
+    run_fn: (
+        Callable[
+            [ModelGeometry, Parallel, StepShape, bool, bool], tuple[ModuleCost, ...]
+        ]
+        | None
+    )
+    extra_last_stage: tuple[ModuleCost, ...]
+    include_embed: bool
+    include_lm_head: bool
+
+
+def _eval_balanced_pp_stages(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    opts: FloorOptions,
+    **stage_opts: Unpack[_BalancedStageOptions],
+) -> list[tuple[ModelGeometry, int, tuple[ModuleCost, ...], StepFloor]]:
+    """Build per-stage modules and StepFloors across balanced PP stage ranges."""
+    unpadded_linear = stage_opts.get("unpadded_linear", False)
+    run_fn = stage_opts.get("run_fn")
+    extra_last_stage = stage_opts.get("extra_last_stage", ())
+    include_embed = stage_opts.get("include_embed", True)
+    include_lm_head = stage_opts.get("include_lm_head", True)
+    stages = balanced_pp_stage_ranges(geometry.num_layers, parallel.pp)
+    par1 = replace(parallel, pp=1)
+    eff_ranks = (
+        parallel.ranks_per_chip
+        if parallel.ranks_per_chip is not None
+        else chip.cores_per_chip
+    )
+    eff_par = (
+        parallel
+        if parallel.ranks_per_chip is not None
+        else replace(parallel, ranks_per_chip=eff_ranks)
+    )
+    n_stages = len(stages)
+    results: list[tuple[ModelGeometry, int, tuple[ModuleCost, ...], StepFloor]] = []
+    for stage_idx, (start_layer, end_layer) in enumerate(stages):
+        stage_geom = slice_geometry_layers(geometry, start_layer, end_layer)
+        is_first = stage_idx == 0
+        is_last = stage_idx == n_stages - 1
+        keep_embed = include_embed and is_first
+        keep_lm_head = include_lm_head and is_last
+        if run_fn is not None:
+            raw_mods = run_fn(stage_geom, par1, shape, keep_embed, keep_lm_head)
+        else:
+            raw_mods = _chip_pass_costs(
+                stage_geom,
+                chip,
+                par1,
+                shape,
+                opts,
+                include_embed=keep_embed,
+                include_lm_head=keep_lm_head,
+            )
+        filtered = tuple(
+            m
+            for m in raw_mods
+            if (m.name != "embed" or keep_embed)
+            and (m.name != "lm_head" or keep_lm_head)
+        )
+        if is_last and extra_last_stage:
+            filtered = (*filtered, *extra_last_stage)
+        if stage_idx < n_stages - 1:
+            decode_rows = shape.batch * shape.rows_per_seq
+            raw_uncached = (
+                shape.prefill_tokens
+                * max(0.0, 1.0 - shape.prefix_hit_rate)
+                / max(1, eff_par.pcp)
+            )
+            eff_prefill = (
+                (raw_uncached if unpadded_linear else max(1, math.ceil(raw_uncached)))
+                if shape.prefill_tokens > 0
+                else 0
+            )
+            handoff_rows = decode_rows + eff_prefill
+            p2p_bytes = float(
+                handoff_rows * geometry.hidden * geometry.hc_mult
+            ) * activation_wire_bytes("a16")
+            p2p_coll = make(
+                "pp_p2p",
+                "p2p",
+                p2p_bytes,
+                eff_par.pp,
+                CollectiveConfig(eff_par.ar_algo, eff_ranks),
+            )
+            filtered = (
+                *filtered,
+                ModuleCost(
+                    name="pp_p2p",
+                    hbm_bytes=0.0,
+                    fp8_flops=0.0,
+                    bf16_flops=0.0,
+                    collectives=(p2p_coll,),
+                    unique_collectives=((p2p_coll, 1),),
+                ),
+            )
+        stage_fl = combine_modules(
+            filtered,
+            chip,
+            collective_latency_s=opts.collective_latency_s,
+            topology=opts.topology,
+            parallel=parallel,
+        )
+        results.append((stage_geom, stage_idx, filtered, stage_fl))
+    return results
+
+
+def _merge_balanced_pp_stage_floors(stage_floors: list[StepFloor]) -> StepFloor:
+    """Reduce balanced PP stage StepFloors to pipeline bottleneck metrics."""
+    peak = max(stage_floors, key=lambda fl: (fl.serial_estimate_s, fl.hard_floor_s))
+    peak_floor = max(
+        stage_floors, key=lambda fl: (fl.hard_floor_s, fl.serial_estimate_s)
+    )
+    peak_coll = max(
+        stage_floors, key=lambda fl: (fl.coll_bound_s, fl.ici_s, fl.chain_s)
+    )
+    return replace(
+        peak,
+        binding=peak_floor.binding,
+        hbm_s=max(peak.hbm_s, peak_floor.hbm_s),
+        matmul_s=max(peak.matmul_s, peak_floor.matmul_s),
+        vector_s=max(peak.vector_s, peak_floor.vector_s),
+        ici_s=max(fl.ici_s for fl in stage_floors),
+        chain_s=max(fl.chain_s for fl in stage_floors),
+        latency_assumed_s=max(fl.latency_assumed_s for fl in stage_floors),
+        hbm_bound_s=peak_floor.hbm_bound_s,
+        matmul_bound_s=peak_floor.matmul_bound_s,
+        vector_bound_s=peak_floor.vector_bound_s,
+        coll_bound_s=peak_coll.coll_bound_s,
+        hard_floor_s=peak_floor.hard_floor_s,
+        envelope_floor_s=max(fl.envelope_floor_s for fl in stage_floors),
+        link_load=peak_coll.link_load,
+        pcie_s=max(fl.pcie_s for fl in stage_floors),
     )
 
 
@@ -1425,20 +1695,11 @@ def step_floor(
 ) -> StepFloor:
     """Compute the floor for one decode, prefill, or mixed forward pass."""
     opts = options or FloorOptions()
-    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
+    if parallel.pp > 1 and geometry.num_layers > 0:
+        stages_info = _eval_balanced_pp_stages(geometry, chip, parallel, shape, opts)
+        return _merge_balanced_pp_stage_floors([item[3] for item in stages_info])
     return combine_modules(
-        pass_costs(
-            geometry,
-            parallel,
-            shape,
-            opts.dtypes,
-            mxu_m_tile=chip.mxu_m_tile,
-            mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
-            mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
-            activation_model=opts.activation_model,
-            fp8_to_bf16_ratio=fp8_ratio,
-            chip=chip,
-        ),
+        _chip_pass_costs(geometry, chip, parallel, shape, opts),
         chip,
         collective_latency_s=opts.collective_latency_s,
         topology=opts.topology,
@@ -1483,6 +1744,7 @@ def _draft_geom_for_spec(geometry: ModelGeometry) -> ModelGeometry:
         mtp_layers=0,
         ple_dim=0,
         ple_layer_ids=(),
+        host_tables=(),
         sparse_attn=None,
     )
 
@@ -1508,7 +1770,6 @@ def build_spec_draft_modules(
     if spec.spec_k <= 0:
         return ()
     opts = options or FloorOptions()
-    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
     draft_geom = _draft_geom_for_spec(geometry)
     draft_shape = StepShape(
         batch=spec.batch,
@@ -1516,20 +1777,16 @@ def build_spec_draft_modules(
         context=spec.context,
         state_writes=1,
         shared_prefix_tokens=spec.shared_prefix_tokens,
+        host_table_residency=spec.host_table_residency,
     )
     draft_parallel = _draft_parallel_for_spec(draft_geom, parallel)
     draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
-    one_draft = pass_costs(
+    one_draft = _chip_pass_costs(
         draft_geom,
+        chip,
         draft_parallel,
         draft_shape,
-        draft_dtypes,
-        mxu_m_tile=chip.mxu_m_tile,
-        mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
-        mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
-        activation_model=opts.activation_model,
-        fp8_to_bf16_ratio=fp8_ratio,
-        chip=chip,
+        replace(opts, dtypes=draft_dtypes),
     )
     draft_mods = [_scale_draft_module(module, spec.spec_k) for module in one_draft]
     draft_mods.append(
@@ -1550,40 +1807,32 @@ def spec_cycle_floor(
 ) -> StepFloor:
     """Compute the floor for one speculative cycle (verify + k draft passes)."""
     opts = options or FloorOptions()
-    fp8_ratio = chip.fp8_flops / chip.bf16_flops if chip.fp8_flops > 0.0 else 0.0
     verify_shape = StepShape(
         batch=spec.batch,
         rows_per_seq=spec.spec_k + 1,
         context=spec.context,
         state_writes=1,
         shared_prefix_tokens=spec.shared_prefix_tokens,
+        host_table_residency=spec.host_table_residency,
     )
-    verify_mods = list(
-        pass_costs(
+    draft_mods = (
+        build_spec_draft_modules(geometry, chip, parallel, spec, opts)
+        if spec.spec_k > 0
+        else ()
+    )
+    if parallel.pp > 1 and geometry.num_layers > 0:
+        stages_info = _eval_balanced_pp_stages(
             geometry,
+            chip,
             parallel,
             verify_shape,
-            opts.dtypes,
-            mxu_m_tile=chip.mxu_m_tile,
-            mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
-            mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
-            activation_model=opts.activation_model,
-            fp8_to_bf16_ratio=fp8_ratio,
-            chip=chip,
+            opts,
+            extra_last_stage=draft_mods,
         )
-    )
-    if spec.spec_k <= 0:
-        return combine_modules(
-            tuple(verify_mods),
-            chip,
-            collective_latency_s=opts.collective_latency_s,
-            topology=opts.topology,
-            parallel=parallel,
-        )
-
-    verify_mods.extend(build_spec_draft_modules(geometry, chip, parallel, spec, opts))
+        return _merge_balanced_pp_stage_floors([item[3] for item in stages_info])
+    verify_mods = _chip_pass_costs(geometry, chip, parallel, verify_shape, opts)
     return combine_modules(
-        tuple(verify_mods),
+        (*verify_mods, *draft_mods),
         chip,
         collective_latency_s=opts.collective_latency_s,
         topology=opts.topology,

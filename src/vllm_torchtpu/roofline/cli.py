@@ -72,6 +72,7 @@ from .families import (
     reference_layout_report,
 )
 from .geometry import (
+    HOST_TABLE_RESIDENCY_MODES,
     UnsupportedArchitectureError,
     config_has_routed_experts,
     from_hf_config,
@@ -129,6 +130,14 @@ _DTYPE_BYTES_TOL: Final[float] = 1e-12
 _EXIT_EMPTY_FRONTIER: Final[int] = 1
 EXIT_ERROR: Final[int] = 2
 _ASSUMPTIONS_MIN_DESC_WIDTH: Final[int] = 36
+
+__all__ = [
+    "EXIT_ERROR",
+    "build_parser",
+    "main",
+    "resolve_dtypes_from_args",
+    "validate_cli_geometry_flags",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +530,19 @@ def _add_scenario_budget_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_host_table_residency_arg(parser: argparse.ArgumentParser) -> None:
+    """Attach host-table weight residency policy flag to a subcommand parser."""
+    parser.add_argument(
+        "--host-table-residency",
+        choices=HOST_TABLE_RESIDENCY_MODES,
+        default="auto",
+        help=(
+            "Host-table weight placement policy: auto, hbm, host, or first "
+            "(unit: enum, scope: core)."
+        ),
+    )
+
+
 def _add_scenario_workload_args(parser: argparse.ArgumentParser) -> None:
     """Attach sequence length, prefix caching, offload, and acceptance flags."""
     parser.add_argument(
@@ -596,6 +618,7 @@ def _add_scenario_workload_args(parser: argparse.ArgumentParser) -> None:
             "(unit: tokens, scope: step)."
         ),
     )
+    _add_host_table_residency_arg(parser)
 
 
 def _add_hbm_and_activation_args(
@@ -762,6 +785,7 @@ def _add_plan_explain_inspect_subparsers(
         ),
     )
     _add_common_args(plan_parser)
+    _add_host_table_residency_arg(plan_parser)
     plan_parser.add_argument(
         "--concurrency",
         type=str,
@@ -804,6 +828,7 @@ def _add_plan_explain_inspect_subparsers(
         ),
     )
     _add_common_args(explain_parser)
+    _add_host_table_residency_arg(explain_parser)
     explain_parser.add_argument(
         "--batch",
         type=int,
@@ -846,6 +871,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Compute physical lower bounds and uncalibrated serial-phase "
             "layout rankings across TPU parallel configurations."
         ),
+    )
+    parser.set_defaults(
+        host_table_residency="auto",
+        model=None,
+        config=None,
     )
     _add_shared_chip_flags(parser, is_root=True)
     subparsers = parser.add_subparsers(dest="cmd", required=False)
@@ -1102,6 +1132,7 @@ def _build_cli_scenario(
                 ttft_slo_ms=args.ttft_slo_ms,
                 tpot_slo_ms=args.tpot_slo_ms,
                 kv_offload_gb=args.kv_offload_gb,
+                host_table_residency=args.host_table_residency,
             ),
         )
     if (
@@ -1131,6 +1162,7 @@ def _build_cli_scenario(
         ttft_slo_ms=args.ttft_slo_ms,
         tpot_slo_ms=args.tpot_slo_ms,
         kv_offload_gb=args.kv_offload_gb if args.kv_offload_gb is not None else 0.0,
+        host_table_residency=args.host_table_residency,
     )
 
 
@@ -2257,6 +2289,7 @@ def _dispatch_plan_cmd(
             spec_window=args.spec_window,
             acceptance_length=args.accept_len,
             collective_latency_us=args.collective_latency_us,
+            host_table_residency=args.host_table_residency,
         ),
         topologies=model_ctx.topologies,
     )
@@ -2310,7 +2343,12 @@ def _dispatch_explain_cmd(
             model_ctx.geometry,
             model_ctx.chip,
             parallel,
-            SpecShape(batch=args.batch, context=args.context, spec_k=args.spec_window),
+            SpecShape(
+                batch=args.batch,
+                context=args.context,
+                spec_k=args.spec_window,
+                host_table_residency=args.host_table_residency,
+            ),
             opts,
         )
         if args.spec_window > 0
@@ -2322,6 +2360,7 @@ def _dispatch_explain_cmd(
                 batch=args.batch,
                 rows_per_seq=args.rows_per_seq,
                 context=args.context,
+                host_table_residency=args.host_table_residency,
             ),
             options=opts,
         )
@@ -2436,6 +2475,8 @@ def _dispatch_inspect_cmd(
     resolved_dtypes: Dtypes | None = audit.dtypes
     if audit.dtypes is not None:
         try:
+            if audit.geometry is not None:
+                validate_cli_geometry_flags(args, audit.geometry)
             resolved_dtypes = resolve_dtypes_from_args(args, config, chip=chip)
         except (ValueError, TypeError) as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
@@ -2482,6 +2523,22 @@ def _dispatch_inspect_cmd(
     else:
         _write_inspect_text(payload, geometry=audit.geometry, dtypes=resolved_dtypes)
     return 0 if audit.onboarding_tier == "tier0_ready" else EXIT_ERROR
+
+
+def _geometry_flags_set(args: argparse.Namespace) -> bool:
+    """Return True when any CLI flag requires inspecting model geometry."""
+    return bool(args.host_table_residency != "auto")
+
+
+def validate_cli_geometry_flags(
+    args: argparse.Namespace,
+    geometry: ModelGeometry,
+) -> ModelGeometry:
+    """Validate host-table CLI flags against loaded model geometry."""
+    if args.host_table_residency != "auto" and not geometry.host_tables:
+        msg = "--host-table-residency requires a model with host_tables"
+        raise ValueError(msg)
+    return geometry
 
 
 def _load_cli_geometry(
@@ -2577,7 +2634,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.assumptions:
         try:
             _validate_solver_override_flags(args)
-        except (ValueError, TypeError) as exc:
+            assump_src = _resolve_model_source(args)
+            if assump_src and _geometry_flags_set(args):
+                overrides = _parse_hf_overrides(args.hf_overrides)
+                _, assump_geom, _ = _load_cli_geometry(
+                    assump_src,
+                    hf_overrides=overrides,
+                )
+                validate_cli_geometry_flags(args, assump_geom)
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+        ) as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
             return EXIT_ERROR
         return _render_assumptions_view(chip, as_json=args.json, args=args)
@@ -2593,6 +2663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             source,
             hf_overrides=overrides,
         )
+        geometry = validate_cli_geometry_flags(args, geometry)
         model_ctx = _CliModelContext(
             source=source,
             config=config,
@@ -2602,7 +2673,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return _dispatch_loaded_subcommand(args, parser, model_ctx)
     except (
-        UnsupportedArchitectureError,
         OSError,
         ValueError,
         TypeError,

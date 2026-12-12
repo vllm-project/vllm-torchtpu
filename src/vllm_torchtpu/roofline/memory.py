@@ -20,10 +20,20 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, TypedDict, Unpack
 
-from .constants import STEP_FLOOR_CACHE_MAXSIZE
+from .constants import (
+    DEFAULT_CHIPS_PER_HOST,
+    DEFAULT_CORES_PER_CHIP,
+    STEP_FLOOR_CACHE_MAXSIZE,
+)
 from .geometry import (
+    HOST_TABLE_RESIDENCY_MODES,
+    HostTableResidency,
     LayerCounts,
+    _slice_host_tables,
+    balanced_pp_stage_ranges,
     count_layer_types,
+    host_table_hbm_fraction,
+    host_table_resident_scale,
 )
 from .modules import (
     Dtypes,
@@ -32,8 +42,10 @@ from .modules import (
     csa2_layer_weight_elems,
     dsa_indexer_layer_weight_elems,
     ffn_dense_weight_bytes,
+    host_table_elem_bytes,
     kv_bytes_per_token_per_layer,
     resolve_mtp_dtypes,
+    role_dtype_bytes,
     sparse_gqa_index_layer_weight_elems,
 )
 
@@ -60,6 +72,7 @@ class ParamBreakdown:
     hc: float
     total_params: float
     active_params_per_token: float
+    host_tables: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +93,17 @@ class SeqKvLayout:
     context: int = 0
     physical_kv_layout: bool = False
     include_mtp_kv: bool = False
+    host_table_residency: HostTableResidency = "auto"
+
+    def __post_init__(self) -> None:
+        """Validate host_table_residency against supported residency modes."""
+        if self.host_table_residency not in HOST_TABLE_RESIDENCY_MODES:
+            msg = (
+                "Invalid SeqKvLayout.host_table_residency: "
+                f"{self.host_table_residency!r}; expected one of "
+                f"{HOST_TABLE_RESIDENCY_MODES}"
+            )
+            raise ValueError(msg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +121,7 @@ class KvFitInput:
     fixed_kv_per_seq_bytes: float = 0.0
     state_per_seq_bytes: float | None = None
     stage_memory_parts: tuple[tuple[float, float, float, float], ...] | None = None
+    host_table_residency: HostTableResidency = "auto"
 
 
 def pp_stage_layer_scale(num_layers: int, pp: int) -> float:
@@ -421,6 +446,9 @@ def _compute_mtp_ffn_bytes(
                 ffn_kinds=("moe",),
                 n_moe_layers=None,
                 n_dense_layers=None,
+                ple_layer_ids=(),
+                host_tables=(),
+                sparse_attn=None,
             )
             mtp_ffn, _ = compute_w_ffn(
                 draft_moe_geom, mtp_dtypes, replace(parallel, pp=1)
@@ -460,6 +488,8 @@ def _compute_w_mtp(
             if (draft_layer_type == "dsa" and geometry.index_share_for_mtp_iteration)
             else ()
         ),
+        ple_layer_ids=(),
+        host_tables=(),
         sparse_attn=None,
     )
     draft_counts = count_layer_types(draft_attn_geom)
@@ -495,6 +525,65 @@ def _fixed_state_ring_bytes_per_core(geometry: ModelGeometry, tp: int) -> float:
     idx_h = max(1, sparse.indexer_kv_heads)
     head_scale = float(max(1, idx_h // max(1, tp))) / float(idx_h)
     return sparse.fixed_state_page_bytes * head_scale
+
+
+def _compute_w_host_tables(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
+    residency: HostTableResidency,
+    chip: ChipSpec | None = None,
+) -> float:
+    """Compute per-core HBM weight bytes for host-table storage and projections."""
+    if not geometry.host_tables:
+        return 0.0
+    tp, pp = max(1, parallel.tp), max(1, parallel.pp)
+    if pp > 1 and geometry.num_layers > 0:
+        par1 = replace(parallel, pp=1)
+        peak = 0.0
+        for start_layer, end_layer in balanced_pp_stage_ranges(geometry.num_layers, pp):
+            stage_tables = _slice_host_tables(
+                geometry.host_tables, start_layer, end_layer, geometry.num_layers
+            )
+            if not stage_tables:
+                continue
+            stage_geom = replace(
+                geometry, num_layers=end_layer - start_layer, host_tables=stage_tables
+            )
+            peak = max(
+                peak,
+                _compute_w_host_tables(stage_geom, dtypes, par1, residency, chip),
+            )
+        return peak
+    cores_per_host = (
+        chip.chips_per_host * chip.cores_per_chip
+        if chip is not None
+        else DEFAULT_CHIPS_PER_HOST * DEFAULT_CORES_PER_CHIP
+    )
+    pool_cores = max(1, tp * max(1, parallel.dp) * max(1, parallel.pcp), parallel.ep)
+    dp_divisor = float(min(pool_cores, max(1, cores_per_host)))
+    base_stage_scale = pp_stage_layer_scale(geometry.num_layers, pp)
+    total = 0.0
+    for idx, spec in enumerate(geometry.host_tables):
+        stage_scale = base_stage_scale
+        shard_divisor = dp_divisor if spec.shard_axis == "dp_local" else float(tp)
+        hbm_fraction = host_table_hbm_fraction(
+            spec, idx, residency, num_layers=geometry.num_layers
+        )
+        table_bytes = (
+            float(spec.elem_count)
+            * host_table_elem_bytes(spec, dtypes)
+            * hbm_fraction
+            / shard_divisor
+        )
+        proj_bytes = (
+            float(spec.dense_proj_params)
+            * role_dtype_bytes(dtypes, spec.dense_proj_dtype_role)
+            / float(tp)
+        )
+        table_scale = host_table_resident_scale(spec, idx, residency, stage_scale)
+        total += table_bytes * table_scale + proj_bytes * stage_scale
+    return total
 
 
 def _compute_kv_and_state(
@@ -561,6 +650,31 @@ def _compute_kv_and_state(
             * _fixed_state_ring_bytes_per_core(geometry, tp)
             * stage_scale
         )
+    if geometry.host_tables:
+        if pp > 1 and geometry.num_layers > 0:
+            peak_table_state = 0.0
+            for start_layer, end_layer in balanced_pp_stage_ranges(
+                geometry.num_layers, pp
+            ):
+                stage_tables = _slice_host_tables(
+                    geometry.host_tables, start_layer, end_layer, geometry.num_layers
+                )
+                stage_state = sum(
+                    float(layout.seqs_per_dp) * spec.state_bytes_per_req
+                    for spec in stage_tables
+                    if spec.state_bytes_per_req > 0.0
+                )
+                peak_table_state = max(peak_table_state, stage_state)
+            st_bytes += peak_table_state
+        else:
+            for spec in geometry.host_tables:
+                if spec.state_bytes_per_req > 0.0:
+                    table_scale = stage_scale
+                    st_bytes += (
+                        float(layout.seqs_per_dp)
+                        * spec.state_bytes_per_req
+                        * table_scale
+                    )
     return kv_bytes, st_bytes
 
 
@@ -669,6 +783,7 @@ def param_counts(geometry: ModelGeometry) -> ParamBreakdown:
     )
     embedding, lm_head = _compute_w_head(geometry, _UNIT_DTYPES, tp=1)
     hc = _compute_w_hc(geometry, _UNIT_DTYPES, tp=1, pp=1)
+    host_tables = _compute_w_host_tables(geometry, _UNIT_DTYPES, _UNIT_PARALLEL, "hbm")
     total_params = (
         attention
         + linear_attention
@@ -680,8 +795,9 @@ def param_counts(geometry: ModelGeometry) -> ParamBreakdown:
         + lm_head
         + mtp
         + hc
+        + host_tables
     )
-    inactive_routed = 0.0
+    inactive_routed = sum(float(spec.elem_count) for spec in geometry.host_tables)
     if geometry.num_experts > 0:
         expert_hidden = (
             geometry.routed_expert_hidden
@@ -693,7 +809,7 @@ def param_counts(geometry: ModelGeometry) -> ParamBreakdown:
             geometry.mtp_layers if _mtp_uses_moe_ffn(geometry, n_moe_ffn) else 0
         )
         inactive_experts = max(0, geometry.num_experts - geometry.top_k)
-        inactive_routed = float(
+        inactive_routed += float(
             (n_moe_ffn + mtp_moe_layers)
             * inactive_experts
             * geometry.ffn_num_matrices
@@ -713,6 +829,7 @@ def param_counts(geometry: ModelGeometry) -> ParamBreakdown:
         hc=hc,
         total_params=total_params,
         active_params_per_token=max(0.0, total_params - inactive_routed),
+        host_tables=host_tables,
     )
 
 
@@ -747,7 +864,10 @@ def hbm_breakdown_per_core_bytes(
         else max(w_emb, last_stage_head + w_mtp + w_hc_mixer)
     )
     w_hc = _compute_w_hc(geometry, dtypes, tp, pp, include_mixer=False)
-    weights = w_attn + w_rec + w_ffn + w_head_mtp + w_hc
+    w_host_tables = _compute_w_host_tables(
+        geometry, dtypes, parallel, layout.host_table_residency, chip=chip
+    )
+    weights = w_attn + w_rec + w_ffn + w_head_mtp + w_hc + w_host_tables
     kv, state = _compute_kv_and_state(geometry, dtypes, parallel, layout, chip=chip)
     return HbmBreakdown(
         weights=weights,
@@ -990,7 +1110,15 @@ def kv_capacity_and_hit_rate(
         )
     else:
         state_bytes = hbm_breakdown_per_core_bytes(
-            geometry, dtypes, parallel, SeqKvLayout(resident_batch, 0), chip=chip
+            geometry,
+            dtypes,
+            parallel,
+            SeqKvLayout(
+                resident_batch,
+                0,
+                host_table_residency=kv_fit.host_table_residency,
+            ),
+            chip=chip,
         ).state
     fixed_seq_bytes = max(
         0.0,

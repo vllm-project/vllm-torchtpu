@@ -91,6 +91,8 @@ from .families import (
     strict_rank,
 )
 from .geometry import (
+    HostTableResidency,
+    HostTableSpec,
     KeyTracker,
     LayerCounts,
     ModelGeometry,
@@ -99,6 +101,7 @@ from .geometry import (
     UnsupportedArchitectureError,
     count_layer_types,
     from_hf_config,
+    host_table_hbm_fraction,
     layer_ffn_kinds,
     resolve_model_identity,
     slice_geometry_layers,
@@ -240,6 +243,8 @@ __all__ = [
     "HbmBreakdown",
     "HfConfigDiff",
     "HfConfigDiffPayload",
+    "HostTableResidency",
+    "HostTableSpec",
     "KeyTracker",
     "KvFitInput",
     "LayerCounts",
@@ -308,6 +313,7 @@ __all__ = [
     "get_solver_assumptions",
     "hbm_breakdown_per_core_bytes",
     "hbm_footprint_per_core_bytes",
+    "host_table_hbm_fraction",
     "is_valid_expert_parallel",
     "is_valid_gdn_degree",
     "is_valid_head_tp",
