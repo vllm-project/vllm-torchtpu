@@ -363,32 +363,36 @@ def _ragged_paged_attention_kernel(*args, **kwargs):
             **kwargs,
         )
 
-    if kwargs.get("dense_out", False):
+    if kwargs.get("dense_out", False) and not kwargs.get("debug_mode", False):
         o_hbm_ref = args[_O_REF_IDX]
         bo_x2_ref, sems = args[_BO_X2_REF_IDX], args[_SEMS_REF_IDX]
-        _zero_dense_out_rows(end_seq_idx, o_hbm_ref, bo_x2_ref, sems)
+
+        @pl.when(end_seq_idx == start_seq_idx)
+        def _():  # No DECODE rows, so no ring clears the output.
+            _clear_dense_out_rows(0, o_hbm_ref, bo_x2_ref.at[0], sems, wait=False)
+            _clear_dense_out_rows(0, o_hbm_ref, bo_x2_ref.at[0], sems, wait=True)
 
 
-def _zero_dense_out_rows(num_rows, o_hbm_ref, bo_x2_ref, sems):
-    """Zeroes the rows of a dense DECODE output past the first `num_rows` (the
-    other cases' and the padding tokens'), so that no row is left uninitialized:
-    the output does not alias q. Runs after the ring has sent all its rows."""
-    zeros = bo_x2_ref.at[0]
-    zeros_u32 = zeros.bitcast(jnp.uint32)
-    zeros_u32[...] = jnp.zeros(zeros_u32.shape, jnp.uint32)
+def _clear_dense_out_rows(first_pair, o_hbm_ref, zeros, sems, *, wait):
+    """Starts (zeroing `zeros`, one step's [2, num_q_heads * head_dim] output
+    buffer, first) or waits for the 2-row DMAs that zero a dense DECODE output
+    from row pair `first_pair` on: the rows of the other cases and the padding
+    tokens, which the ring does not send and which the output, not aliasing q,
+    would otherwise leave uninitialized. Their semaphore is a column of bo's row
+    that the ring's two bo buffers do not use."""
+    if not wait:
+        zeros_u32 = zeros.bitcast(jnp.uint32)
+        zeros_u32[...] = jnp.zeros(zeros_u32.shape, jnp.uint32)
 
-    def copy(pair_idx, *, wait):
+    @pl.loop(first_pair, o_hbm_ref.shape[0] // 2)
+    def _(pair_idx):
         cp = pltpu.make_async_copy(
-            zeros, o_hbm_ref.at[pl.ds(pair_idx * 2, 2)], sems.at[2, 0]
+            zeros, o_hbm_ref.at[pl.ds(pair_idx * 2, 2)], sems.at[2, 2]
         )
         if wait:
             cp.wait()
         else:
             cp.start()
-
-    first_pair, num_pairs = cdiv(num_rows, 2), o_hbm_ref.shape[0] // 2
-    pl.loop(first_pair, num_pairs)(functools.partial(copy, wait=False))
-    pl.loop(first_pair, num_pairs)(functools.partial(copy, wait=True))
 
 
 def _ragged_paged_attention_kernel_loop(
@@ -433,9 +437,6 @@ def _ragged_paged_attention_kernel_loop(
     l_ref,  # [actual_num_kv_heads, bq_rows * num_q_heads_per_kv_head, 128],
     m_ref,  # [actual_num_kv_heads, bq_rows * num_q_heads_per_kv_head, 128],
     acc_ref,  # [actual_num_kv_heads, bq_rows * num_q_heads_per_kv_head, head_dim],
-    # dense_out only: [actual_num_kv_heads * 2 * num_q_heads_per_kv_head, head_dim]
-    # f32, where a step's two output rows are interleaved head by head.
-    interleave_ref=None,
     *,
     use_causal_mask: bool = True,
     skip_kv_mask: bool = False,
@@ -521,6 +522,8 @@ def _ragged_paged_attention_kernel_loop(
     assert decode_ring or seqs_per_step == 1
     # A step's rows are one packed bf16 sublane: two sequences, two rows a word.
     assert not dense_out or (decode_ring and seqs_per_step == 2 and q_packing == 2)
+    # store_dense_bo packs the bf16 output's bits as they are.
+    assert not dense_out or (q_hbm_ref.dtype == acc_ref.dtype == jnp.bfloat16)
     start_seq_idx, end_seq_idx = case.get_range(distribution_ref)
     num_seqs = end_seq_idx - start_seq_idx
 
@@ -1318,24 +1321,32 @@ def _ragged_paged_attention_kernel_loop(
                 )
 
     def store_dense_bo(out, num_rows, bo_sem_idx):
-        """Stores a step's rows, `out` [num_kv_heads, 2 * nq, head_dim] (row
+        """Stores a step's rows, `out` [num_kv_heads, 2 * nq, head_dim] bf16 (row
         r * nq + h for sequence r, q head h), as one packed sublane per head:
-        sequence 0 then 1 in each pair of bf16 rows. The second row of a step
-        with one sequence is zero."""
+        sequence 0 in the low and 1 in the high half of each 32-bit word, as bf16
+        packs a pair of rows. The second row of a step with one sequence is zero."""
         nq = num_q_heads_per_kv_head
-        rows = lax.broadcasted_iota(jnp.int32, out.shape, 1)
-        out = jnp.where(rows < num_rows * nq, out.astype(jnp.float32), 0.0)
-        for kv_head_idx in range(actual_num_kv_heads):
-            for r in range(2):
-                interleave_ref[pl.ds(2 * kv_head_idx * nq + r, nq, stride=2)] = out[
-                    kv_head_idx, r * nq : (r + 1) * nq
-                ]
-        rows_packed = pltpu.bitcast(interleave_ref[...].astype(q_dtype), jnp.uint32)
+        # A bf16 value's bits are the high half of its (exact) f32 widening.
+        bits = pltpu.bitcast(out.astype(jnp.float32), jnp.uint32)
         bo_ref = bo_x2_ref.at[bo_sem_idx].bitcast(jnp.uint32)
-        for head_idx in range(rows_packed.shape[0]):
-            bo_ref[:, pl.ds(head_idx * head_dim, head_dim)] = rows_packed[
-                head_idx : head_idx + 1
-            ]
+        for kv_head_idx in range(actual_num_kv_heads):
+            low = bits[kv_head_idx, :nq] >> 16
+            high = bits[kv_head_idx, nq:] & jnp.uint32(0xFFFF0000)
+            rows_packed = low | jnp.where(num_rows > 1, high, jnp.uint32(0))
+            for h in range(nq):
+                bo_ref[:, pl.ds((kv_head_idx * nq + h) * head_dim, head_dim)] = (
+                    rows_packed[h : h + 1]
+                )
+
+    def wait_clear_dense_out():
+        if dense_out and not debug_mode:
+            _clear_dense_out_rows(
+                cdiv(num_seqs, seqs_per_step),
+                o_hbm_ref,
+                bo_x2_ref.at[1],
+                sems,
+                wait=True,
+            )
 
     def process_decode_ring():
         """One step of the DECODE ring: the next `seqs_per_step` sequences, each one
@@ -1441,6 +1452,9 @@ def _ragged_paged_attention_kernel_loop(
         bo_sem_idx = step_idx % 2
         wait_send_rows_bo(bo_sem_idx)
         if dense_out:
+            # The second step's output buffer is the source of the zeros the
+            # prologue sent.
+            pl.when(step_idx == 1)(wait_clear_dense_out)
             store_dense_bo(out, num_rows, bo_sem_idx)
             bo_ids_ref[bo_sem_idx] = row_start
             _copy_dense_bo(row_start, bo_sem_idx)
@@ -1479,10 +1493,22 @@ def _ragged_paged_attention_kernel_loop(
                         seq_idx=start_seq_idx + slot, bkv_idx=0, bkv_sem_idx=slot
                     )
 
+            if dense_out and not debug_mode:
+                # Under the wait for the first step's KV; disjoint from the
+                # ring's rows.
+                _clear_dense_out_rows(
+                    cdiv(num_seqs, seqs_per_step),
+                    o_hbm_ref,
+                    bo_x2_ref.at[1],
+                    sems,
+                    wait=False,
+                )
+
         process_decode_ring()
 
         @pl.when(seq_idx + seqs_per_step >= end_seq_idx)
         def decode_ring_epilogue():
+            pl.when(num_seqs <= seqs_per_step)(wait_clear_dense_out)
             for i in range(2):
                 wait_send_rows_bo(bo_sem_idx=i)
             for i in range(num_bkv_slots):
@@ -2240,7 +2266,7 @@ def ragged_paged_attention(
         small_call
         and tpu_version >= 7
         and chunk_prefill_size is None
-        and q_packing == 2
+        and q.dtype == out_dtype == jnp.bfloat16
         and max_num_tokens % 2 == 0
         and num_q_heads_per_kv_head == actual_num_q_heads_per_kv_head
         and head_dim == actual_head_dim
@@ -2320,13 +2346,6 @@ def ragged_paged_attention(
             m_scratch,
             acc_scratch,
         ]
-        if call_dense_out:
-            scratch_shapes.append(
-                pltpu.VMEM(
-                    (actual_num_kv_heads * bq_rows * num_q_heads_per_kv_head, head_dim),
-                    jnp.float32,
-                )
-            )
 
         # The limit passed in sizes the DECODE ring above; a small call reserves
         # only what it uses (RPA_SMALL_CALL_MAX_BYTES).
