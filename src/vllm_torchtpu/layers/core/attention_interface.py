@@ -201,7 +201,7 @@ def sharded_paged_attention(
     )
 
 
-# TODO(xiangxu): merge this with sharded_paged_attention
+# TODO: merge this with sharded_paged_attention
 @functools.partial(jax.jit, static_argnums=[0])
 def paged_attention_with_guarded_smem(
     paged_attention_kernel: Callable,
@@ -294,7 +294,7 @@ def update_cache(
             start_index = jax.lax.max(0, prefill_seq_len - sliding_window)
             operand = jax.lax.dynamic_slice_in_dim(
                 operand, start_index, sliding_window, axis=2
-            )  # TODO: @pooyam Perf check this.
+            )  # TODO: Perf check this.
             T = sliding_window
 
         I = B * T // S
@@ -724,7 +724,7 @@ def attention(
     # L: num_blocks
     # S: block_size
 
-    # TODO(jevinjiang, cuiq): transpose q weight offline.
+    # TODO: transpose q weight offline.
     # q: (T, N, H)
     # k,v: (T, K, H)
 
@@ -1667,7 +1667,7 @@ def sparse_mla_attention_pcp_prefill(
                 return buf_nope, buf_rope
 
             num_chunks = (ws_used_pages_[0] + chunk_pages - 1) // chunk_pages
-            # TODO(weiyulin): This line zero entire workspace, we should benchmark
+            # TODO: This line zero entire workspace, we should benchmark
             # if this time-consuming.
             init = (
                 jnp.zeros((ws_rows, *nope.shape[1:]), nope.dtype),

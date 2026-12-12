@@ -56,6 +56,10 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     HyperConnectionConfig,
 )
 
+from vllm_torchtpu.additional_config_flags import (
+    ATTN_BATCHED_RPA_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -136,6 +140,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.sequence_parallel,
+                attn_batched_rpa=additional_config_bool(
+                    vllm_config, ATTN_BATCHED_RPA_KEY
+                ),
             )
         else:
             raise ValueError(f"Unsupported Qwen4Exp layer type {self.layer_type!r}")
@@ -195,6 +202,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = positions.shape[-1]
 
@@ -242,7 +250,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # Step 3.1: HC for MLP layer.
         block_input, residuals = self.mlp_hyper_connection.mix(hidden_states)
         # Step 3.2: MLP layer.
-        block_output = self.mlp(block_input)
+        block_output = self.mlp(block_input, num_valid_tokens=num_valid_tokens)
         # Step 3.3: HC and MLP combine layer.
         return self.mlp_hyper_connection.combine(block_output, residuals)
 
@@ -278,7 +286,7 @@ class Qwen4ExpModel(nn.Module):
             config.hidden_size,
             prefix=f"{prefix}.embed_tokens",
         )
-        self.layers = nn.ModuleList(
+        layers = [
             Qwen4ExpDecoderLayer(
                 vllm_config,
                 prefix=f"{prefix}.layers.{idx}",
@@ -286,6 +294,17 @@ class Qwen4ExpModel(nn.Module):
                 and (idx > 0 or self.shard_input_embeds),
             )
             for idx in range(config.num_hidden_layers)
+        ]
+        self.layers = nn.ModuleList(layers)
+        # Every indexed_attention layer sees the step's query_start_loc, so
+        # the first one supplies the real token count.
+        self._count_layer_idx = next(
+            (
+                idx
+                for idx, layer in enumerate(layers)
+                if layer.layer_type == "indexed_attention"
+            ),
+            None,
         )
         # Reduces the hc_count streams to the single stream fed to lm_head.
         # It only mixes, so it has no block_inject_weight.
@@ -295,6 +314,12 @@ class Qwen4ExpModel(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _num_valid_tokens(self) -> torch.Tensor | None:
+        if self._count_layer_idx is None:
+            return None
+        layer = cast("Qwen4ExpDecoderLayer", self.layers[self._count_layer_idx])
+        return layer.self_attn.num_valid_tokens()
 
     def forward(
         self,
@@ -316,8 +341,9 @@ class Qwen4ExpModel(nn.Module):
             assert self.tp_rank is not None
             inputs_embeds = sp_shard(inputs_embeds, tp_rank=self.tp_rank)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
+        num_valid_tokens = self._num_valid_tokens()
         for layer in self.layers:
-            hidden_states = layer(positions, hidden_states, input_ids)
+            hidden_states = layer(positions, hidden_states, input_ids, num_valid_tokens)
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
         if self.sequence_parallel:
             hidden_states = sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
@@ -393,6 +419,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
+        spec_config = vllm_config.speculative_config
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             vllm_config.parallel_config.tensor_parallel_size,
             config.linear_num_key_heads,
@@ -400,6 +427,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             config.linear_key_head_dim,
             config.linear_value_head_dim,
             config.linear_conv_kernel_dim,
+            num_spec=spec_config.num_speculative_tokens if spec_config else 0,
         )
 
     @classmethod

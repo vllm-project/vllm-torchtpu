@@ -30,13 +30,13 @@ from vllm.model_executor.models.qwen3_next import (
     Qwen3NextSparseMoeBlock,
 )
 
-from vllm_torchtpu.additional_config_flags import (
-    MOE_REMOTE_SCATTER_KEY,
-    additional_config_bool,
-)
 from vllm_torchtpu.models.qwen4_exp.adapter.moe import build_moe
 from vllm_torchtpu.models.qwen4_exp.adapter.router import softmax_topk
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
+from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
+    tp_rank_buffer,
+)
+from vllm_torchtpu.models.qwen4_exp.ops.token_padding import zero_padded_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -122,23 +122,17 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         )
         self.ep_shard_idx: torch.Tensor | None
         self.register_buffer("ep_shard_idx", ep_shard_idx, persistent=False)
+        # Under sequence parallelism the rows are this TP rank's token shard.
+        self.tp_rank: torch.Tensor | None
+        self.register_buffer(
+            "tp_rank", tp_rank_buffer() if sequence_parallel else None, persistent=False
+        )
 
         mesh = build_mesh(axis_name)
         if mesh.size != expected_size:
             raise NotImplementedError(
                 f"qwen4_exp.moe: a {axis_name.upper()} group of {expected_size} "
                 f"ranks in a job of {mesh.size} ranks"
-            )
-        remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
-        if remote_scatter and (
-            ep_axis is None or tp_axis is not None or not sequence_parallel
-        ):
-            raise NotImplementedError(
-                f"qwen4_exp.moe: additional_config[{MOE_REMOTE_SCATTER_KEY!r}] "
-                "requires pure EP with sequence parallelism (--tensor-parallel-size "
-                "> 1 with --enable-expert-parallel and --enable-hc-sp); got "
-                f"ep_axis={ep_axis!r}, tp_axis={tp_axis!r}, "
-                f"sequence_parallel={sequence_parallel}"
             )
         # Want to avoid build pattern but because the kernel relies on mesh and
         # mesh is built during model loading time, the kernel cannot be
@@ -150,7 +144,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             activation=config.hidden_act,
             sequence_parallel=sequence_parallel,
             scale_ndim=self._scale_ndim,
-            remote_scatter=remote_scatter,
+            moe_plan=None,
         )
 
     def _unsupported(self, hidden_size: int) -> str:
@@ -205,7 +199,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         hidden_states: torch.Tensor,
         # Upstream Qwen3NextSparseMoeBlock.forward takes this positionally.
         already_sequence_parallel: bool = False,  # noqa: FBT001, FBT002
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Runs the routed and shared experts on `hidden_states`."""
         if already_sequence_parallel:
             raise NotImplementedError(
                 "qwen4_exp.moe: upstream already_sequence_parallel is not "
@@ -222,6 +219,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             k=experts.moe_config.experts_per_token,
             renormalize=experts.renormalize,
         )
+        if num_valid_tokens is not None:
+            topk_weights = zero_padded_rows(
+                topk_weights, num_valid_tokens, shard_index=self.tp_rank
+            )
         if (capture_fn := self.experts_capture_fn) is not None:
             capture_fn(topk_ids)
 

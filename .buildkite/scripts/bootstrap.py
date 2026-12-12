@@ -16,7 +16,8 @@
 
 CLI entry points (compatible with Python 3.10+ stdlib on `queue=cpu`):
 - `bootstrap.py`: main CI pipeline bootstrap (invoked by `bootstrap.sh`).
-- `bootstrap.py upload-stages <stage> [<stage> ...]`: upload `<stage>` and chain rest.
+- `bootstrap.py upload-stages [--fail-fast] <stage> [<stage> ...]`: upload `<stage>`
+  and chain rest; `--fail-fast` makes their steps stop once the build fails.
 - `bootstrap.py dev`: experimental dev pipeline bootstrap (`bootstrap_dev.sh`).
 - `bootstrap.py vllm-pin`: print the pinned upstream vLLM ref from `pyproject.toml`.
 - `bootstrap.py verified-key-prefix`: print the key prefix of the TPU generation whose
@@ -38,11 +39,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 import cap_pr_tpu_concurrency
+import select_pr_tests
 import tpu_generations
 
 _SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -62,6 +64,9 @@ _MQ_EXTRAS_ATTEMPTS = 3
 _MQ_EXTRAS_RETRY_SECONDS = 10
 # History depths tried, in order, until a PR's merge-base with its base is found.
 _PR_FETCH_DEPTHS = (20, 200, 1000)
+# Build meta-data key holding the diff-aware selection record (the skipped
+# steps among it), which `run_bootstrap` writes and every stage's upload reads.
+_DIFF_AWARE_META = "diff-aware"
 _LABEL_EXTRAS = {"run-perf-eval": "perf-eval", "run-full-ci": "nightly-suite"}
 _PR_SUITE_LABELS = ("skip-tpu-ci", *_LABEL_EXTRAS)
 # The TPU generation extras are not merge extras: their v6e steps are expected
@@ -662,13 +667,9 @@ def build_kind(ctx: BuildContext) -> str:
     return "other"
 
 
-# Commit-message, changed-file, and vLLM-pin patterns (.pyrefly-baseline-full.json stays
-# out of _DOCS_ONLY_RE because the Buildkite typecheck step reads it).
+# Commit-message, merged-PR, release, and vLLM-pin patterns. Which files count
+# as docs is select_pr_tests.DOCS_RE, which diff-aware selection also reads.
 _SKIP_CI_RE = re.compile(r"\[(skip\sci|ci\sskip)\]")
-_DOCS_ONLY_RE = re.compile(
-    r"(\.md$|\.ico$|\.png$|^README$|^docs/|^\.github/CODEOWNERS$"
-    r"|^LICENSE$|^\.git-blame-ignore-revs$|^\.pyrefly-baseline\.json$)"
-)
 _MERGED_PR_RE = re.compile(r"\(#([0-9]+)\)$")
 # Keep in sync with .buildkite/pipeline_verify.yml and
 # .buildkite/scripts/nightly_report.sh.
@@ -693,7 +694,7 @@ def has_skip_ci_marker(message: str) -> bool:
 
 def only_docs_changed(files: Sequence[str]) -> bool:
     """Return True when `files` is non-empty and every path is non-code/docs."""
-    return bool(files) and all(bool(_DOCS_ONLY_RE.search(path)) for path in files)
+    return bool(files) and all(select_pr_tests.is_docs_file(path) for path in files)
 
 
 def parse_merged_pr_number(message: str) -> str | None:
@@ -786,7 +787,11 @@ def _agent(
         cwd=cwd,
         env=env,
         input=input_text,
-        stdout=subprocess.PIPE if "--dry-run" in args else None,
+        stdout=(
+            subprocess.PIPE
+            if "--dry-run" in args or args[:2] == ("meta-data", "get")
+            else None
+        ),
         text=True,
         check=check,
     )
@@ -812,12 +817,60 @@ def _git(
 
 def _diff_names(*diff_specs: Sequence[str], env: Mapping[str, str]) -> list[str]:
     for args in diff_specs:
-        diff = _git("diff", "--name-only", *args, env=env)
+        # --no-renames lists a moved file's old path too, so moving a file out
+        # of shared code still counts as a change to shared code.
+        diff = _git("diff", "--name-only", "--no-renames", *args, env=env)
         if diff.returncode == 0 and (
             files := [line for line in diff.stdout.splitlines() if line]
         ):
             return files
     return []
+
+
+def _pr_changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
+    """Files the build's commit changes since it left its PR base branch.
+
+    For a PR build, and for a `/ci run` build's diff-aware selection.
+    """
+    base_ref = f"origin/{ctx.pr_base_branch}"
+    # A shallow fetch misses the merge-base of a PR that is many commits
+    # behind its base, and `base...commit` then fails. Fetch deeper until
+    # git finds it. Without a merge-base, run everything: diffing only the
+    # head commit would treat a multi-commit PR whose last commit is
+    # docs-only as a docs-only change.
+    for depth in _PR_FETCH_DEPTHS:
+        if (
+            _git(
+                "fetch",
+                "origin",
+                ctx.pr_base_branch,
+                f"--depth={depth}",
+                "--quiet",
+                env=env,
+            ).returncode
+            != 0
+        ):
+            print("Base fetch failed")
+        _git("fetch", "origin", ctx.commit, f"--depth={depth}", "--quiet", env=env)
+        if _git("merge-base", base_ref, ctx.commit, env=env).returncode == 0:
+            break
+        print(f"No merge-base with {base_ref} at depth {depth}")
+    else:
+        print(f"No merge-base with {base_ref}; running the full build")
+        return []
+    if files := _diff_names([f"{base_ref}...{ctx.commit}"], env=env):
+        return files
+    tree = _git(
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-m",
+        ctx.commit,
+        check=True,
+        env=env,
+    )
+    return [line for line in tree.stdout.splitlines() if line]
 
 
 def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
@@ -859,45 +912,7 @@ def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
         return []
     if ctx.is_pr:
         print(f"PR detected. Target branch: {ctx.pr_base_branch}")
-        base_ref = f"origin/{ctx.pr_base_branch}"
-        # A shallow fetch misses the merge-base of a PR that is many commits
-        # behind its base, and `base...commit` then fails. Fetch deeper until
-        # git finds it. Without a merge-base, run everything: diffing only the
-        # head commit would treat a multi-commit PR whose last commit is
-        # docs-only as a docs-only change.
-        for depth in _PR_FETCH_DEPTHS:
-            if (
-                _git(
-                    "fetch",
-                    "origin",
-                    ctx.pr_base_branch,
-                    f"--depth={depth}",
-                    "--quiet",
-                    env=env,
-                ).returncode
-                != 0
-            ):
-                print("Base fetch failed")
-            _git("fetch", "origin", ctx.commit, f"--depth={depth}", "--quiet", env=env)
-            if _git("merge-base", base_ref, ctx.commit, env=env).returncode == 0:
-                break
-            print(f"No merge-base with {base_ref} at depth {depth}")
-        else:
-            print(f"No merge-base with {base_ref}; running the full build")
-            return []
-        if files := _diff_names([f"{base_ref}...{ctx.commit}"], env=env):
-            return files
-        tree = _git(
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            "-m",
-            ctx.commit,
-            check=True,
-            env=env,
-        )
-        return [line for line in tree.stdout.splitlines() if line]
+        return _pr_changed_files(ctx, env=env)
 
     if ctx.source != "schedule" and not (
         ctx.nightly_env or ctx.is_torchtpu_canary or ctx.is_vllm_canary
@@ -1046,6 +1061,91 @@ def _merge_queue_pr_extras(
     return latest_extras, latest_actor, None
 
 
+# The `tests` plugin (`tests#v1.0.0` in a step file) as `pipeline upload
+# --dry-run --format json` names it: by its full source, before the `#`.
+_TESTS_PLUGIN_SOURCE = "github.com/buildkite-plugins/tests-buildkite-plugin"
+
+
+def _add_fail_fast(steps: Sequence[Any]) -> None:
+    """Make a parsed pipeline's steps stop once the build fails.
+
+    `steps` is the `steps` of `pipeline upload --dry-run --format json`, edited
+    in place. Every command step gets `cancel_on_build_failing`, and the pytest
+    command of each `tests` plugin gets `-x`, so a shard stops at its first
+    failing test.
+    """
+    for step in tpu_generations.own_steps(steps):
+        # The agent treats a step with any of these keys as a command step.
+        if not {"command", "commands", "plugins"} & step.keys():
+            continue
+        # This step runs after a failure on purpose, so it is left to run.
+        if step.get("allow_dependency_failure"):
+            continue
+        step["cancel_on_build_failing"] = True
+        for plugin in step.get("plugins") or []:
+            for name, config in plugin.items() if isinstance(plugin, dict) else ():
+                if name.partition("#")[0] != _TESTS_PLUGIN_SOURCE:
+                    continue
+                cmd = config.get("test-cmd", "") if isinstance(config, dict) else ""
+                if cmd.startswith("pytest "):
+                    config["test-cmd"] = "pytest -x " + cmd.removeprefix("pytest ")
+
+
+def _diff_aware_skips(env: Mapping[str, str]) -> dict[str, str]:
+    """Step key -> skip reason, from this build's `diff-aware` meta-data.
+
+    `run_bootstrap` writes the record before any TPU lane goes up, and every
+    later stage's uploader reads the same build's meta-data, so no value can
+    come from another build or the environment. A missing or unreadable
+    record skips nothing.
+    """
+    got = _agent(
+        "meta-data", "get", _DIFF_AWARE_META, "--default", "", check=False, env=env
+    )
+    if got.returncode != 0:
+        print(
+            f"WARNING: could not read {_DIFF_AWARE_META} meta-data "
+            f"(buildkite-agent exited {got.returncode}); skipping nothing",
+            file=sys.stderr,
+        )
+        return {}
+    raw = (got.stdout or "").strip()
+    if not raw:
+        return {}
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        record = None
+    skipped = record.get("skipped") if isinstance(record, dict) else None
+    if not isinstance(skipped, list) or not all(isinstance(k, str) for k in skipped):
+        print(
+            f"WARNING: ignoring malformed {_DIFF_AWARE_META} meta-data; "
+            "skipping nothing",
+            file=sys.stderr,
+        )
+        return {}
+    return {key: select_pr_tests.SKIP_REASON for key in skipped}
+
+
+def _edited_copy(
+    pipeline: dict[str, Any] | None, edit: Callable[[list[Any]], Any]
+) -> tuple[dict[str, Any] | None, Any, str]:
+    """`(copy, result, error)`: `edit` applied to a copy of `pipeline`'s steps.
+
+    On a copy, so an edit that fails part-way leaves `pipeline` as it was. The
+    copy is None when there is no pipeline to edit or `edit` raised (`error`
+    then says why).
+    """
+    if pipeline is None:
+        return None, None, ""
+    candidate = json.loads(json.dumps(pipeline))
+    try:
+        result = edit(candidate.get("steps") or [])
+    except Exception as exc:
+        return None, None, str(exc)
+    return candidate, result, ""
+
+
 def upload_with_priority(
     yaml_file: str,
     *,
@@ -1056,14 +1156,20 @@ def upload_with_priority(
     pr_tpu_jobs_per_author: int = PR_TPU_JOBS_PER_AUTHOR,
     env: Mapping[str, str],
     tpu_generation: tpu_generations.TpuGeneration | None = None,
+    fail_fast: bool = False,
+    diff_aware_skips: Mapping[str, str] | None = None,
 ) -> None:
-    """Upload one pipeline YAML file with priority and optional PR TPU capping.
+    """Upload one pipeline YAML file with priority, diff-aware skips, and
+    optional PR TPU capping.
 
     `tpu_generation` is the upload's TPU generation, for a file that goes up
     once per generation: the file reads its variables, and its key and label
     prefixes are stamped on the steps (tpu_generations.stamp_tpu_generation).
     That upload fails with BootstrapError rather than go up unstamped: its
     steps would take the keys and labels of every other generation's.
+
+    `fail_fast` makes the steps stop once the build fails (_add_fail_fast).
+    `diff_aware_skips` (step key -> reason) marks those steps `skip:`.
     """
     upload = yaml_file
     if tpu_generation is not None:
@@ -1072,8 +1178,14 @@ def upload_with_priority(
     print(f"--- :pipeline: Uploading {upload} with priority {job_priority}")
     raw_yaml = (repo_root / yaml_file).read_text(encoding="utf-8")
     payload = prepare_upload_yaml(raw_yaml, job_priority=job_priority, nightly=nightly)
+    skips = {} if nightly else dict(diff_aware_skips or {})
 
-    if tpu_generation is None and not pr_tpu_concurrency_group:
+    if (
+        tpu_generation is None
+        and not pr_tpu_concurrency_group
+        and not fail_fast
+        and not skips
+    ):
         _agent("pipeline", "upload", input_text=payload, env=env)
         return
 
@@ -1106,6 +1218,26 @@ def upload_with_priority(
                     f"expected JSON object from --dry-run, got {type(parsed).__name__}"
                 )
 
+    # Steps diff-aware selection does not need are marked `skip:`, before a TPU
+    # generation stamps its prefixes on the keys the skips name. If that fails
+    # the file goes up without the skips rather than failing the build.
+    if skips:
+        marked_copy, marked, error = _edited_copy(
+            pipeline, lambda steps: select_pr_tests.mark_skipped(steps, skips)
+        )
+        if marked_copy is not None:
+            pipeline = marked_copy
+            if marked:
+                print(f"Diff-aware selection skipped {marked} step(s) of {upload}")
+        elif tpu_generation is None or pipeline is not None:
+            # A per-generation file that could not be read is not uploaded
+            # at all (below), so only warn about the skips when it will be.
+            print(
+                f"WARNING: could not apply diff-aware skips to {upload} "
+                f"({error or problem}); uploading it without them",
+                file=sys.stderr,
+            )
+
     if tpu_generation is not None:
         if pipeline is None:
             raise BootstrapError(
@@ -1119,30 +1251,31 @@ def upload_with_priority(
         except ValueError as exc:
             raise BootstrapError(f"ERROR: {exc}") from exc
 
+    # Without the parsed file, the steps go up as they are and run every test.
+    if fail_fast:
+        if pipeline is None:
+            print(
+                f"WARNING: could not make {upload} fail fast: {problem}",
+                file=sys.stderr,
+            )
+        else:
+            _add_fail_fast(pipeline.get("steps") or [])
+
     # A pull-request build's TPU steps go in its author's concurrency group. If
     # that fails the file goes up uncapped rather than failing the build.
     if pr_tpu_concurrency_group:
-        capped = None
-        if pipeline is not None:
-            # On a copy: a cap that fails part-way leaves `pipeline` as it was.
-            candidate = json.loads(json.dumps(pipeline))
-            try:
-                cap_pr_tpu_concurrency.cap(
-                    candidate.get("steps") or [],
-                    pr_tpu_concurrency_group,
-                    pr_tpu_jobs_per_author,
-                )
-            except Exception as exc:
-                print(
-                    f"WARNING: failed to cap TPU concurrency for {upload}: {exc}",
-                    file=sys.stderr,
-                )
-            else:
-                capped = candidate
+        group = pr_tpu_concurrency_group
+        capped, _, error = _edited_copy(
+            pipeline,
+            lambda steps: cap_pr_tpu_concurrency.cap(
+                steps, group, pr_tpu_jobs_per_author
+            ),
+        )
         if capped is None:
-            if problem:
+            if error or problem:
                 print(
-                    f"WARNING: failed to cap TPU concurrency for {upload}: {problem}",
+                    f"WARNING: failed to cap TPU concurrency for {upload}: "
+                    f"{error or problem}",
                     file=sys.stderr,
                 )
             print(
@@ -1188,6 +1321,7 @@ def upload_stages(
     *,
     repo_root: pathlib.Path = _REPO_ROOT,
     stage_index: int = 0,
+    fail_fast: bool = False,
 ) -> int:
     """Upload `stages[0]`'s lane files and, if more stages remain, `wait` + uploader.
 
@@ -1196,7 +1330,8 @@ def upload_stages(
     `pipeline_cpu.yml` checks and the test wheels of `pipeline_build_wheels.yml`);
     a retried uploader skips lanes it already uploaded.
     A file in TPU_GENERATION_FILES goes up once per generation the build's
-    CI_EXTRAS picks (see upload_generations).
+    CI_EXTRAS picks (see upload_generations). With `fail_fast` every stage's
+    steps stop once the build fails (_add_fail_fast).
     """
     for stage in stages:
         for lane in stage:
@@ -1216,6 +1351,8 @@ def upload_stages(
     # stage's uploader in its step env below. Checked again here, before
     # anything goes up, for an uploader run by hand.
     extras = _parse_ci_extras(child_env.get("CI_EXTRAS", ""))
+    # Read once for the whole stage, from this build's meta-data.
+    diff_aware_skips = {} if nightly else _diff_aware_skips(child_env)
 
     # Buildkite inserts each `pipeline upload` right after the currently running
     # step (LIFO), so upload `wait` + the next-stage uploader first and then
@@ -1252,6 +1389,8 @@ def upload_stages(
             if child_env.get(k)
         }
         stage_args = " ".join(",".join(s) for s in rest)
+        if fail_fast:
+            stage_args = f"--fail-fast {stage_args}"
         uploader = {
             "priority": job_priority,
             "steps": [
@@ -1304,6 +1443,8 @@ def upload_stages(
                 pr_tpu_concurrency_group=concurrency_group,
                 env=child_env,
                 tpu_generation=generation,
+                fail_fast=fail_fast,
+                diff_aware_skips=diff_aware_skips,
             )
             _agent("meta-data", "set", meta_key, "1", env=child_env)
     return 0
@@ -1312,6 +1453,96 @@ def upload_stages(
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
+
+
+def _may_select(ctx: BuildContext) -> bool:
+    """Whether diff-aware selection may run on this build at all.
+
+    A PR build or a `/ci run` build (`is_pr` already excludes the merge
+    queue), and not one that runs the nightly suite or tests another vLLM
+    commit or a canary wheel.
+    """
+    return (
+        (ctx.is_pr or ctx.ci_run_tpu)
+        and not ctx.nightly_env
+        and not ctx.vllm_commit_override
+        and not ctx.is_torchtpu_canary
+    )
+
+
+def _diff_aware_selection(
+    ctx: BuildContext,
+    suite: Suite,
+    changed_files: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    repo_root: pathlib.Path,
+) -> select_pr_tests.Selection | None:
+    """Run diff-aware test selection for a plain PR build.
+
+    Records the result (meta-data `diff-aware`, plus an annotation when
+    anything would be skipped) and returns it; returns None when the build is
+    not eligible, the mode is off, or selection fails (every step then runs).
+    A PR build and a `/ci run` build of the plain PR suite select. Merge-queue
+    builds never do (the queue is the merge gate), and neither does a build
+    that tests another vLLM commit or a canary wheel. A `/ci run` build gets no
+    changed files from `_changed_files` (so it never takes the docs-only
+    skip); it diffs here, once it is known to select.
+    """
+    if suite is not _PR_SUITES["pr"] or not _may_select(ctx):
+        return None
+    raw_mode = env.get("CI_DIFF_AWARE_MODE", "")
+    mode = select_pr_tests.parse_mode(raw_mode)
+    if raw_mode.strip() and raw_mode.strip().lower() != mode:
+        print(
+            f"WARNING: CI_DIFF_AWARE_MODE={raw_mode!r} is not a mode "
+            f"(off, shadow, on); using {mode}",
+            file=sys.stderr,
+        )
+    if mode == "off":
+        return None
+    if ctx.ci_run_tpu:
+        changed_files = _pr_changed_files(ctx, env=env)
+    if not changed_files:
+        return None
+    print("--- :mag: Diff-aware test selection")
+    try:
+        config = select_pr_tests.load_config(repo_root)
+        selection = select_pr_tests.select(
+            changed_files, config, mode=mode, repo_root=repo_root
+        )
+    except Exception as exc:  # never fail or narrow a build on a selector bug
+        note = f"Diff-aware test selection failed; running every step: {exc}"
+        print(f"WARNING: {note}", file=sys.stderr)
+        _agent(
+            "annotate",
+            "--style",
+            "warning",
+            "--context",
+            _DIFF_AWARE_META,
+            note,
+            env=env,
+        )
+        return None
+    print(selection.summary())
+    _agent(
+        "meta-data",
+        "set",
+        _DIFF_AWARE_META,
+        json.dumps(selection.record(), sort_keys=True),
+        env=env,
+    )
+    if selection.would_skip:
+        _agent(
+            "annotate",
+            "--style",
+            "info",
+            "--context",
+            _DIFF_AWARE_META,
+            selection.summary(),
+            env=env,
+        )
+    return selection
 
 
 def run_bootstrap(
@@ -1504,8 +1735,10 @@ def run_bootstrap(
             env=child_env,
         )
 
-    # 5. Env exports (NIGHTLY, BUILD_RUNS_TPU, CI_EXTRAS,
-    # PR_TPU_CONCURRENCY_GROUP).
+    # 5. Diff-aware test selection (its record, read by every stage's upload,
+    # is the build's `diff-aware` meta-data), then env exports (NIGHTLY,
+    # BUILD_RUNS_TPU, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    _diff_aware_selection(ctx, suite, changed_files, env=child_env, repo_root=repo_root)
     if nightly:
         child_env["NIGHTLY"] = "1"
     # Read by the `if` of pipeline_build_wheels.yml's smoke test, the one step
@@ -1519,6 +1752,14 @@ def run_bootstrap(
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.
     child_env["CI_EXTRAS"] = ",".join(sorted(ctx.extras & _VALID_CI_EXTRAS))
+    # Only a PR build (a push, `/ci run` or `/ci precheck`) fails fast.
+    # Merge-queue, post-merge, canary and nightly-suite builds need every
+    # failure, as does a TPU generation extra (v6e steps may fail).
+    fail_fast = (
+        (ctx.is_pr or ctx.is_ci_command)
+        and not nightly
+        and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
+    )
     # Key the concurrency group on the commit author's email: every webhook
     # build carries it, whereas BUILDKITE_BUILD_CREATOR_EMAIL is missing when
     # the GitHub account is not linked to a Buildkite user.
@@ -1535,7 +1776,7 @@ def run_bootstrap(
     stages = suite.stages
     if ctx.runs_precommit:
         stages = (("precommit", *stages[0]), *stages[1:])
-    upload_stages(stages, child_env, repo_root=repo_root)
+    upload_stages(stages, child_env, repo_root=repo_root, fail_fast=fail_fast)
     print("--- Buildkite Bootstrap Finished")
     return 0
 
@@ -1601,7 +1842,7 @@ def run_bootstrap_dev(
 
 _USAGE = (
     "Usage: bootstrap.py [dev | vllm-pin | verified-key-prefix | "
-    "tpu-shapes <generation> | upload-stages <stage> [<stage> ...]]"
+    "tpu-shapes <generation> | upload-stages [--fail-fast] <stage> [<stage> ...]]"
 )
 
 
@@ -1634,10 +1875,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(gen.shape_single, gen.shape_multi)
             rc = 0
         elif args[:1] == ["upload-stages"]:
-            stages = tuple(_split_labels(arg) for arg in args[1:])
-            if not stages or not all(stages):
+            stage_args = args[1:]
+            fail_fast = stage_args[:1] == ["--fail-fast"]
+            if fail_fast:
+                stage_args = stage_args[1:]
+            stages = tuple(_split_labels(arg) for arg in stage_args)
+            if (
+                not stages
+                or not all(stages)
+                or any(a.startswith("-") for a in stage_args)
+            ):
                 raise BootstrapError(_USAGE)
-            rc = upload_stages(stages, stage_index=1)
+            rc = upload_stages(stages, stage_index=1, fail_fast=fail_fast)
         else:
             raise BootstrapError(_USAGE)
     except BootstrapError as exc:

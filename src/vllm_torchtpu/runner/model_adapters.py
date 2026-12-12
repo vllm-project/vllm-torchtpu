@@ -19,10 +19,11 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
 and named for where it runs, never for a model: `on_load`, `before_capture`,
-`after_warmup`, `try_forward`, `on_kv_cache_config`, `sample_verify_chunk`,
-`verify_logits` and `precompile`. A factory may return a bare `ModelHooks`
-(the runner keeps its own inputs and cache; only the hooks apply) or a
-`ModelAdapter`, which subclasses it. `runner.model_hooks` is
+`after_warmup`, `try_forward`, `on_kv_cache_config`,
+`warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
+`skip_verify_precompile` and `precompile`. A factory may
+return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
+the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
 A registration's ``setup(vllm_config)`` runs first thing in the runner's
 ``__init__``, for what the model needs registered before the runner builds
@@ -145,16 +146,46 @@ class ModelHooks:
         scheduler_output: Any,
         hidden_states: torch.Tensor,
         logits_indices: torch.Tensor,
+        md: Any = None,
+        cur_start_idx: int = 0,
+        cur_end_idx: int = 0,
     ) -> Any | None:
         """A spec-verify chunk's logits (any object `sample_verify_chunk`
         understands) when the model computes them, else None (the stock
-        `compute_logits`). Not called for top-tokens or distributed-sampling
-        chunks, nor in a step where a request asks for logprobs
-        (`gather_logprobs` reads the stock logits). Under data-parallel
-        lockstep an idle engine's `_dummy_run` issues
-        `compute_selected_logits`, so the result must come from the same TP
-        collective."""
+        `compute_logits`). ``md`` is the chunk's spec-decode metadata and
+        [cur_start_idx, cur_end_idx) its input-batch rows. Not called for
+        top-tokens or distributed-sampling chunks, nor in a step where a
+        request asks for logprobs (`gather_logprobs` reads the stock
+        logits). Under data-parallel lockstep an idle engine's `_dummy_run`
+        issues `compute_selected_logits`, so the result must come from the
+        same TP collective."""
         return None
+
+    def skip_verify_precompile(self, runner: Any) -> bool:
+        """`capture_model` with an async drafter, before the stock
+        rejection-sampler verify warm-up: True skips that warm-up, False (the
+        default) runs it. Only a predicate: a model that returns True warms
+        the verify programs its steps run in `precompile`. The top-tokens
+        verify warm-up runs whenever `_greedy_head_owner` is set, whatever
+        this returns."""
+        return False
+
+    def warmup_failure_is_fatal(
+        self, runner: Any, exc: Exception, *, will_retry: bool = False
+    ) -> bool:
+        """Whether a synthetic spec-decode warmup failure (one request, or a
+        batched decode/mixed step) is re-raised, after its synthetic
+        requests are torn down, instead of logged and skipped. False: every
+        failure is skipped, as before.
+
+        ``will_retry`` is True on a one-request warmup's first attempt,
+        which `_warmup_spec_decode` retries once (the retry absorbs a
+        cold-compile failure), so a model can wait for the last attempt.
+        Called only when the spec warmup runs: not with `SPEC_WARMUP=0`,
+        `enforce_eager`, no async drafter or a non-empty batch, nor for a
+        request size the KV cache has too few blocks for (skipped, not
+        failed)."""
+        return False
 
     def precompile(self, runner: Any) -> None:
         """`capture_model`, after the stock spec-decode precompiles: warm the
@@ -234,7 +265,7 @@ class ModelAdapter(ModelHooks, abc.ABC):
         block ids to it, as the builders do: the runner reads the list after
         the forward for the read-offset update.
 
-        TODO(DRZDONG): remove this hook once each piece of the Qwen3.8
+        TODO: remove this hook once each piece of the Qwen3.8
         adapter's metadata logic (#3567) is ported into
         `layers/core/attention_metadata.py` / `_build_attention_metadata` as a
         default-off `SharedFeatures` field (one PR per piece, each with an

@@ -165,7 +165,6 @@ class TestSetupDockerEnv(unittest.TestCase):
     def test_non_canary_reuses_registry_image_without_building(self) -> None:
         for target, expected_key, expected_tag in (
             ("dev", "CI_IMAGE_TAG", f"{_IMAGE_REPO}:deadbeef-vllmsha123"),
-            ("omni", "CI_IMAGE_TAG-omni", f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni"),
             ("prod", "CI_IMAGE_TAG-prod", f"{_IMAGE_REPO}:deadbeef-vllmsha123-prod"),
         ):
             with self.subTest(target=target):
@@ -256,37 +255,6 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "pushes": [f"{_IMAGE_REPO}:deadbeef-vllmsha123-torch-tpu_0.2.0.dev9"],
                 "meta_key": "CI_IMAGE_TAG",
                 "ver_key": "TORCH_TPU_VERSION",
-            },
-            # Omni target publishes CI_IMAGE_TAG-omni without overwriting
-            # CI_IMAGE_TAG for both legs.
-            {
-                "name": "omni_torch_tpu",
-                "target": "omni",
-                "meta_leg": "torch-tpu",
-                "env": {"TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1"},
-                "pkg": "torch-tpu",
-                "ver": "0.2.0.dev1",
-                "curl_suffix": None,
-                "pushes": [
-                    f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni-torch-tpu_0.2.0.dev1"
-                ],
-                "meta_key": "CI_IMAGE_TAG-omni",
-                "ver_key": "TORCH_TPU_VERSION",
-            },
-            {
-                "name": "omni_tpu_sync",
-                "target": "omni",
-                "meta_leg": "tpu-sync",
-                "env": {"TPU_SYNC_TORCH_VERSION_OVERRIDE": "0.0.1.dev2"},
-                "pkg": "tpu-sync-torch",
-                "ver": "0.0.1.dev2",
-                "curl_suffix": None,
-                "pushes": [
-                    f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni-tpu-sync_0.0.1.dev2",
-                    f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni-tpu-sync-torch_0.0.1.dev2",
-                ],
-                "meta_key": "CI_IMAGE_TAG-omni",
-                "ver_key": "TPU_SYNC_TORCH_VERSION",
             },
             # Prod target publishes CI_IMAGE_TAG-prod without overwriting
             # CI_IMAGE_TAG for both legs.
@@ -401,13 +369,16 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(_meta_sets(calls), [])
 
     def test_unsupported_target_fails_fast(self) -> None:
-        proc, calls = self._run(target="ci", meta_leg="", manifest_rc=0)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn(
-            "Unsupported target 'ci'; expected dev, omni, or prod.", proc.stderr
-        )
-        self.assertEqual(_docker_calls(calls, "build"), [])
-        self.assertEqual(_meta_sets(calls), [])
+        for target in ("ci", "omni"):
+            with self.subTest(target=target):
+                proc, calls = self._run(target=target, meta_leg="", manifest_rc=0)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(
+                    f"Unsupported target '{target}'; expected dev or prod.",
+                    proc.stderr,
+                )
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_meta_sets(calls), [])
 
 
 if __name__ == "__main__":
