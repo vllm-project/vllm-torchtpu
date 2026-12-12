@@ -33,10 +33,11 @@ class CollectivesOptions:
     small_all_reduce: bool = False
     """Arm the Pallas ICI small collectives over the expert-parallel mesh: the
     TP all-reduce of a small bf16 block (at most
-    ``small_all_reduce_op.MAX_ROWS`` rows) and the DP MoE combine of a small
-    block (at most ``small_all_reduce_op.COMBINE_MAX_ROWS`` rows per engine).
-    Larger blocks keep XLA's collectives. Needs an expert-parallel group.
-    Off by default."""
+    ``small_all_reduce_op.MAX_ROWS`` rows) when the TP group is the mesh, or,
+    on a DP x TP layout, when the TP groups are one chip's cores (the TP-pair
+    all-reduce); and the DP MoE combine of a small block (at most
+    ``small_all_reduce_op.COMBINE_MAX_ROWS`` rows per engine). Larger blocks
+    keep XLA's collectives. Needs an expert-parallel group. Off by default."""
 
 
 def parse(raw: Any) -> CollectivesOptions:

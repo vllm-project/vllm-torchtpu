@@ -13,8 +13,9 @@
 # limitations under the License.
 """The Qwen3.5 rule for kernel numerics and code paths: the quantize
 helpers' reciprocal scale, the grouped matmul's hand-streamed whole-expert
-slabs and its tuned FP8 MoE tiling and rhs-scale hoist for Qwen3.5, main's
-arithmetic and code for every other model."""
+slabs and its tuned FP8 MoE tiling and rhs-scale hoist, and the non-EP MoE's
+two-sort routing metadata for Qwen3.5, main's arithmetic and code for every
+other model."""
 
 from types import SimpleNamespace
 
@@ -34,6 +35,7 @@ TARGET = "vllm_torchtpu.models.qwen3_5.hooks:apply_kernel_numerics"
 @pytest.fixture(autouse=True)
 def _mains_default(monkeypatch):
     monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
+    monkeypatch.setattr(fused_moe_gmm, "NONEP_PERMUTE", "sorts")
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
@@ -55,6 +57,7 @@ def _tpu7x(monkeypatch):
 def test_qwen3_5_takes_the_reciprocal_scale_and_streamed_slabs():
     assert hooks.apply_kernel_numerics(_model(QWEN35)) is True
     assert util.RECIPROCAL_SCALE is True
+    assert fused_moe_gmm.NONEP_PERMUTE == "two_sorts"
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (True, True)
     assert fused_moe_gmm.lowtok_row_cap(8) == 448
 
@@ -65,6 +68,7 @@ def test_other_models_keep_mains_arithmetic_and_code(arch):
     target, not by model."""
     assert hooks.apply_kernel_numerics(_model(arch)) is False
     assert util.RECIPROCAL_SCALE is False
+    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
     assert fused_moe_gmm.lowtok_row_cap(8) == 0
 
@@ -84,6 +88,7 @@ def test_a_config_without_architectures_keeps_mains_arithmetic_and_code():
     )
     assert hooks.apply_kernel_numerics(stand_in) is False
     assert util.RECIPROCAL_SCALE is False
+    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
     assert fused_moe_gmm.lowtok_row_cap(8) == 0
 
@@ -91,6 +96,7 @@ def test_a_config_without_architectures_keeps_mains_arithmetic_and_code():
 def test_waits_for_a_model_config():
     assert hooks.apply_kernel_numerics(None) is False
     assert util.RECIPROCAL_SCALE is False
+    assert fused_moe_gmm.NONEP_PERMUTE == "sorts"
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
     assert fused_moe_gmm.lowtok_row_cap(8) == 0
 

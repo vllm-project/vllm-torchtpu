@@ -59,7 +59,7 @@ def interpret(monkeypatch):
     kernel.moe_lowtok.clear_cache()
 
 
-def _quantize_rows(v):
+def _reference_quantize_rows(v):
     amax = jnp.max(jnp.abs(v), axis=1, keepdims=True)
     scale = jnp.maximum(amax, 1e-12) / 448.0
     return (v / scale).astype(FP8), scale
@@ -69,7 +69,7 @@ def _reference(x, ids, weights, w13, s13, w2, s2):
     """Plain JAX with the kernel's arithmetic: per-row FP8 activations."""
     e, _, two_inter = w13.shape
     inter = two_inter // 2
-    x_q, x_s = _quantize_rows(x.astype(jnp.float32))
+    x_q, x_s = _reference_quantize_rows(x.astype(jnp.float32))
     s13 = s13.reshape(e, two_inter)
     s2 = s2.reshape(e, -1)
     out = jnp.zeros((x.shape[0], x.shape[1]), jnp.float32)
@@ -78,7 +78,7 @@ def _reference(x, ids, weights, w13, s13, w2, s2):
         h = jnp.dot(x_q, w13[expert], preferred_element_type=jnp.float32)
         h = h * x_s * s13[expert][None, :]
         a = jax.nn.silu(h[:, :inter]) * h[:, inter:]
-        a_q, a_s = _quantize_rows(a)
+        a_q, a_s = _reference_quantize_rows(a)
         o = jnp.dot(a_q, w2[expert], preferred_element_type=jnp.float32)
         out = out + w[:, None] * (o * a_s * s2[expert][None, :])
     return out.astype(x.dtype)
@@ -393,7 +393,7 @@ def _select_topk_call(x, from_logits, interpret, topk_weights_dtype=jnp.bfloat16
     rows = x.shape[0]
 
     def body(s_ref, o_ref):
-        o_ref[...] = kernel._select_topk(
+        o_ref[...] = kernel.select_topk(
             s_ref[...],
             ROUTER_TOPK,
             from_logits=from_logits,
@@ -467,13 +467,13 @@ def test_the_router_entries_pass_the_top_k_weight_dtype_to_the_router(
     """Each entry that routes in the kernel hands its static
     topk_weights_dtype to the router; the routed-ids entry has no router."""
     seen = []
-    select_topk = kernel._select_topk
+    select_topk = kernel.select_topk
 
     def recording(*args, **kwargs):
         seen.append(kwargs["topk_weights_dtype"])
         return select_topk(*args, **kwargs)
 
-    monkeypatch.setattr(kernel, "_select_topk", recording)
+    monkeypatch.setattr(kernel, "select_topk", recording)
     if entry == "copies":
         args = _copies_args()
         call = functools.partial(

@@ -28,6 +28,7 @@ from torch_tpu._internal import pallas
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter import expert_placement
+from vllm_torchtpu.layers.core import fused_moe_gmm as moe_gmm_core
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     GmmFp8MoeSchedule,
     armed_lowtok_max_tokens,
@@ -41,7 +42,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, int, int | None, GmmFp8MoeSchedule], Callable
+    tuple[int, str, bool, Any, bool, int, int | None, str, GmmFp8MoeSchedule], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -170,6 +171,7 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     lowtok_max_tokens: int = 0,
     num_primary_experts: int | None = None,
+    nonep_permute: str,
     gmm_schedule: GmmFp8MoeSchedule,
 ):
     kernel_instance_id = _allocate_kernel_instance_id()
@@ -197,6 +199,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         lowtok_max_tokens=lowtok_max_tokens,
         num_primary_experts=num_primary_experts,
+        nonep_permute=nonep_permute,
         gmm_rhs_stream=gmm_schedule.rhs_stream,
         gmm_tuned_fp8_moe=gmm_schedule.tuned_fp8_moe,
     )
@@ -218,6 +221,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens,
         lowtok_max_tokens,
         num_primary_experts,
+        nonep_permute,
         gmm_schedule,
     )
     _fused_moe_kernel_cache[cache_key] = fused_moe_kernel_impl
@@ -239,6 +243,9 @@ def _get_fused_moe_custom_op(
     # the op's program, so they are part of the key: an op built before a
     # model rule armed the kernel or set the schedule is not reused.
     lowtok_max_tokens = armed_lowtok_max_tokens()
+    # Process-wide, set by a model rule before its kernels are built; read
+    # once, so the key and the program cannot disagree.
+    nonep_permute = moe_gmm_core.NONEP_PERMUTE
     gmm_schedule = gmm_fp8_moe_schedule()
     cache_key = (
         topk,
@@ -248,6 +255,7 @@ def _get_fused_moe_custom_op(
         skip_padded_tokens,
         lowtok_max_tokens,
         num_primary_experts,
+        nonep_permute,
         gmm_schedule,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
@@ -270,6 +278,7 @@ def _get_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         lowtok_max_tokens=lowtok_max_tokens,
         num_primary_experts=num_primary_experts,
+        nonep_permute=nonep_permute,
         gmm_schedule=gmm_schedule,
     )
 

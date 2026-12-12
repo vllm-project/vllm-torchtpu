@@ -149,6 +149,7 @@ def _layer(sequence_parallel_flag):
         w2_weight_scale_inv=torch.ones(2, 1, 1, 8),
         _experts_start=torch.zeros((), dtype=torch.int32),
         _lowtok_has_copies=False,
+        _lowtok_fused_op=None,
         moe_config=SimpleNamespace(
             is_sequence_parallel=sequence_parallel_flag, experts_per_token=2
         ),
@@ -229,7 +230,8 @@ def dp4_tp2_leg(monkeypatch):
         ("_TP_SIZE", 2),
         ("_EP_SIZE", 8),
         ("_SKIP_PADDED_TOKENS", True),
-        ("_RANK_BUFFER", torch.tensor([5], dtype=torch.int32)),
+        # prebuild_fused_moe_ep's shape: [[mesh index]].
+        ("_RANK_BUFFER", torch.tensor([[5]], dtype=torch.int32)),
         ("_EXPERT_ORDER", torch.tensor([1, 0, 3, 2, 5, 4, 7, 6])),
     ):
         monkeypatch.setattr(fused_moe_ep_v3, name, value)
@@ -341,6 +343,86 @@ def test_dp4_tp2_warmup_buckets_hand_over_with_the_small_collectives_armed(
     assert session.get(None, "piece", graphs[1]) is not None
     session.put(None, "piece", graphs[1], graphs[1].forward)
     assert session.get(None, "piece", graphs[0]) is not None
+
+
+def _read_every_operand(*operands):
+    """A kernel or op stand-in that reads every tensor it is given."""
+    out = operands[0] * 1
+    for operand in operands[1:]:
+        out = _read(operand, out)
+    return out
+
+
+def test_dp4_tp2_warmup_hands_over_across_the_fused_few_token_branch(
+    monkeypatch, dp4_tp2_leg
+):
+    """With the fused few-token op armed too and a scores op on the layer, the
+    v3 forward at DP4 x TP2 has three paths: a replicated step (one below a
+    sequence-parallel row threshold) takes the fused few-token op, a sliced
+    step below the gate takes vLLM's dispatch, the scores op and the combine,
+    and a larger sliced step takes fused EP v3. The warmup traces each path
+    once and hands buckets between all three only if each reads the same
+    buffers: the fused few-token op takes fused EP v3's rank buffer, which
+    every branch reads, and its branch retains the small collectives'."""
+    import torch._dynamo
+
+    from vllm_torchtpu.compilation import shape_variants
+    from vllm_torchtpu.layers.adapter import moe_lowtok_fused_op
+
+    method, layer, step = dp4_tp2_leg
+    for name, value in (
+        ("_ARMED", True),
+        ("_DP", 4),
+        ("_TP", 2),
+    ):
+        monkeypatch.setattr(moe_lowtok_fused_op, name, value)
+    # The op maybe_prebuild keeps on the layer, which the forward calls.
+    layer._lowtok_fused_op = _read_every_operand
+    method._moe_lowtok_scores_op = _read_every_operand
+    graphs = []
+
+    def capture(graph, example_inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(step, backend=capture, fullgraph=True)
+        with shape_variants.warmup():
+            for rows in (4, 8, 12, 16, 24, 32, 48, 64):
+                # Replicated below 16 rows, sliced from there.
+                sequence_parallel._ACTIVE = rows >= 16
+                h = torch.zeros(rows, 8, dtype=torch.bfloat16)
+                x = torch.zeros(rows, 8, dtype=torch.bfloat16)
+                logits = torch.zeros(rows, 8)
+                for t in (h, x, logits):
+                    torch._dynamo.maybe_mark_dynamic(t, 0)
+                compiled(h, x, logits)
+    finally:
+        torch._dynamo.reset()
+
+    def ops(graph):
+        return {
+            getattr(node.target, "__name__", str(node.target))
+            for node in graph.graph.nodes
+            if node.op in ("call_function", "call_method")
+        }
+
+    # The fused few-token op neither gathers the rows nor reorders the
+    # experts' logits; the dispatch side gathers; fused EP v3 reorders.
+    assert len(graphs) == 3, [sorted(ops(g)) for g in graphs]
+    assert [("cat" in ops(g), "index_select" in ops(g)) for g in graphs] == [
+        (False, False),
+        (True, False),
+        (False, True),
+    ]
+    for stored in graphs:
+        for current in graphs:
+            if current is stored:
+                continue
+            session = shape_variants.BucketExecutables()
+            session.put(None, "piece", stored, stored.forward)
+            assert session.get(None, "piece", current) is not None
 
 
 def test_the_fused_kernel_graph_keeps_the_copy_tables(monkeypatch, v3):

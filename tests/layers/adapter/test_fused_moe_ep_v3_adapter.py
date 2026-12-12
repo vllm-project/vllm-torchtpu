@@ -864,6 +864,7 @@ def qwen3_5_397b_v3_sp(armed, groups, monkeypatch):
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
     monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
+    monkeypatch.setattr(fused_moe_gmm, "NONEP_PERMUTE", "sorts")
     model_config = SimpleNamespace(
         architectures=["Qwen3_5MoeForConditionalGeneration"],
         hf_text_config=SimpleNamespace(**hooks._CALIBRATED_SHAPE),

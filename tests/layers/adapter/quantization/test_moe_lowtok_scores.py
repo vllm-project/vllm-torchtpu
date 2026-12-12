@@ -448,7 +448,7 @@ def test_in_op_row_cap_dispatches_lowtok_or_fused_moe_func(
     s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
     s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
     start = jnp.int32(0)
-    out = scores._moe_scores_fn(
+    out = scores.moe_scores_fn(
         x,
         s,
         w13,
@@ -500,7 +500,7 @@ def test_the_kernel_gets_the_top_k_weight_dtype_fused_moe_func_uses(
         else ()
     )
     assert (
-        scores._moe_scores_fn(
+        scores.moe_scores_fn(
             x,
             s,
             w13,
@@ -537,7 +537,7 @@ def test_grouped_fallback_leaves_the_weight_dtype_to_fused_moe_func(monkeypatch)
     w2 = jnp.zeros((4, 8, 8), dtype=jnp.float8_e4m3fn)
     s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
     s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
-    scores._moe_scores_fn(
+    scores.moe_scores_fn(
         x, logits, w13, w2, s13, s2, jnp.int32(0), topk=2, **_statics()
     )
     weights = scores.fused_moe_func.call_args.args[7]
@@ -558,7 +558,7 @@ def test_grouped_fallback_runs_the_gmm_schedule_it_is_given(monkeypatch):
     s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
     seen = []
     for schedule in ({}, {"gmm_rhs_stream": True}, {"gmm_tuned_fp8_moe": True}):
-        scores._moe_scores_fn(
+        scores.moe_scores_fn(
             x, logits, w13, w2, s13, s2, jnp.int32(0), topk=2, **_statics(**schedule)
         )
         kwargs = scores.fused_moe_func.call_args.kwargs
@@ -595,7 +595,7 @@ def test_grouped_fallback_routes_by_the_option_and_zeroes_padded_rows(
     w2 = jnp.zeros((4, 8, 8), dtype=jnp.float8_e4m3fn)
     s13 = jnp.ones((4, 1, 1, 16), dtype=jnp.float32)
     s2 = jnp.ones((4, 1, 1, 8), dtype=jnp.float32)
-    out = scores._moe_scores_fn(
+    out = scores.moe_scores_fn(
         x,
         logits,
         w13,
@@ -636,7 +636,7 @@ def test_the_scores_ops_take_the_gmm_schedule_set_when_built(
     calls = []
     monkeypatch.setattr(scores, "jax_op", jax_op)
     monkeypatch.setattr(scores, "_OPS", {})
-    monkeypatch.setattr(scores, "_moe_scores_fn", lambda *args, **kw: calls.append(kw))
+    monkeypatch.setattr(scores, "moe_scores_fn", lambda *args, **kw: calls.append(kw))
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
@@ -803,7 +803,7 @@ def test_the_scores_ops_bind_their_statics_when_built(monkeypatch, copies):
     calls = []
     monkeypatch.setattr(scores, "jax_op", jax_op)
     monkeypatch.setattr(scores, "_OPS", {})
-    monkeypatch.setattr(scores, "_moe_scores_fn", lambda *args, **kw: calls.append(kw))
+    monkeypatch.setattr(scores, "moe_scores_fn", lambda *args, **kw: calls.append(kw))
 
     def options(cap, router, sparse_core, skip_padded, onehot):
         monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", cap)
@@ -1069,7 +1069,7 @@ def test_in_op_row_cap_dispatches_copy_aware_lowtok_or_fused_moe_func(
     prim = jnp.zeros((512,), dtype=jnp.int32)
     copy = jnp.full((512,), -1, dtype=jnp.int32)
     hot1h = jnp.zeros((512, 128), dtype=jnp.bfloat16)
-    out = scores._moe_scores_fn(
+    out = scores.moe_scores_fn(
         x,
         s,
         w13,
