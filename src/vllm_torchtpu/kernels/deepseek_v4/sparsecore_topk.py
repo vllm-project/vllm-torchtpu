@@ -561,9 +561,17 @@ def _topk_body(
                 )
                 return woff + plsc.all_reduce_population_count(surv)[0]
 
-            n_surv = plsc.parallel_loop(
-                0, jnp.where(use_rows, walk_chunks, 0), unroll=4, carry=jnp.int32(0)
-            )(compact_body)  # pytype: disable=bad-argument-type
+            # The stubs pick parallel_loop's carry-less overload (returning
+            # None); the loop returns the final carry.
+            n_surv = cast(
+                jax.Array,
+                plsc.parallel_loop(
+                    0,
+                    jnp.where(use_rows, walk_chunks, 0),
+                    unroll=4,
+                    carry=jnp.int32(0),
+                )(compact_body),  # pytype: disable=bad-argument-type
+            )
             pl.when(use_rows)(prefetch)
             # Past FILTER_CAP the part is poisoned below and selected whole; the
             # walks stay inside the survivor buffer meanwhile.
@@ -594,7 +602,8 @@ def _topk_body(
             total, _ = reduce_scan(NUM_BUCKETS // LANES)
         else:
             sync_and_reduce_hist(0, active)
-            total = scan_glob(NUM_BUCKETS // LANES)
+            # scan_glob returns parallel_loop's carry (typed None, as above).
+            total = cast(jax.Array, scan_glob(NUM_BUCKETS // LANES))
 
         if use_filter:
             fallback = use_rows & ((total < k) | (total >= FILTER_POISON))
@@ -609,7 +618,9 @@ def _topk_body(
                 0, jnp.where(fallback, walk_chunks, 0), unroll=SCAN_UNROLL
             )(hist0_on(scores_vmem))
             sync_and_reduce_hist(2, fallback)
-            total_fb = scan_glob(jnp.where(fallback, NUM_BUCKETS // LANES, 0))
+            total_fb = cast(
+                jax.Array, scan_glob(jnp.where(fallback, NUM_BUCKETS // LANES, 0))
+            )
             total = jnp.where(fallback, total_fb, total)
             filtered = use_rows & ~fallback
             # pyrefly: ignore[unbound-name]
