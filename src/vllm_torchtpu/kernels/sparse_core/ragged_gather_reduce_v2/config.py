@@ -99,7 +99,7 @@ class Config:
             return True
         vmem_capacity_threshold = self.tpu_info.vmem_capacity_bytes * 0.6
         source_size = self.source_rows * self.hidden_size * self.in_dtype_bytes
-        # TODO(kyuyeunk): Improve fallback calculation logic.
+        # TODO: Improve fallback calculation logic.
         return source_size * 2 < vmem_capacity_threshold
 
     @property

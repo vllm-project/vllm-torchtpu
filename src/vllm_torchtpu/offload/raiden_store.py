@@ -159,7 +159,7 @@ def _store_server_ip(store_server_ip: str) -> str:
     workers. Bracketing (`[::1]`) makes it bind `[::1]:27800`. Local-only runs
     default to 127.0.0.1 to satisfy the C++ non-empty check.
 
-    TODO(DRZDONG): `ComposeControllerAddress` in google/tpu-sync
+    TODO: `ComposeControllerAddress` in google/tpu-sync
     `kv_cache_store.cc` joins `store_server_ip`, ":" and the port with
     `StrCat`. Once it brackets IPv6 hosts itself, drop the brackets here;
     the same fix covers the bare host that `ReshardStore`
