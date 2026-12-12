@@ -602,7 +602,7 @@ def test_pass_verdict_requires_consistent_sub_statuses(
         ),
         (
             "deep_nesting_recursion_error",
-            ("[" * 2000) + ("]" * 2000),
+            ("[" * 100000) + ("]" * 100000),
             "MALFORMED_JSON",
         ),
         (
