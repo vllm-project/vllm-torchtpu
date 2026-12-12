@@ -843,6 +843,16 @@ def q_gather_fp8(num_tokens: int) -> bool:
     )
 
 
+def queries_arrive_e4m3(num_tokens: int, dcp: int) -> bool:
+    """Whether a DCP group of `dcp` ranks can take a step's pre-rotated query
+    heads already cast to e4m3: the step gathers them as e4m3
+    (`q_gather_fp8`), and the fused DCP-4 call, which writes its output in
+    the queries' dtype, does not take it."""
+    return q_gather_fp8(num_tokens) and not msa_dcp_fused4.eligible(
+        num_tokens, _fused4_max_tokens(), dcp=dcp
+    )
+
+
 Q_AFTER_KV_ENV = "TPU_MINIMAX_M3_DCP_Q_AFTER_KV"
 
 

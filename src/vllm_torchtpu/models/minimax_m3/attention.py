@@ -532,10 +532,15 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.q_head_major,
             self.queries_prerotated,
         )
-        self.norm_rope_op = get_qk_norm_rope_op(*rope_config)
+        # Pre-rotated queries leave the rope as e4m3 where the DCP group takes
+        # them so (`ops.qk_norm_rope._e4m3_queries`).
+        e4m3_dcp = self.dcp_size if self.queries_prerotated else 0
+        self.norm_rope_op = get_qk_norm_rope_op(*rope_config, e4m3_dcp=e4m3_dcp)
         # `_kv_first_heads`: the KV and the query columns on their own.
         self.norm_rope_kv_op = get_qk_norm_rope_op(*rope_config, part="kv")
-        self.norm_rope_q_op = get_qk_norm_rope_op(*rope_config, part="q")
+        self.norm_rope_q_op = get_qk_norm_rope_op(
+            *rope_config, part="q", e4m3_dcp=e4m3_dcp
+        )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -689,9 +694,12 @@ class MiniMaxM3SparseAttention(nn.Module):
         metadata = get_forward_context().attn_metadata
         kv_cache = self.kv_cache.kv_cache
         if not isinstance(metadata, dict) or kv_cache.numel() == 0:
-            # Memory profiling runs before the caches are bound.
-            attn_output = (q.transpose(0, 1) if self.q_head_major else q).reshape(
-                num_tokens, self.q_size
+            # Memory profiling runs before the caches are bound (q may be
+            # e4m3, `get_qk_norm_rope_op`).
+            attn_output = (
+                (q.transpose(0, 1) if self.q_head_major else q)
+                .reshape(num_tokens, self.q_size)
+                .to(k.dtype)
             )
         else:
             layer_metadata = metadata[self.kv_cache.prefix]
