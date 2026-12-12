@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for skipping dead VMEM init and schedule flush on empty batched RPA steps."""
+"""Tests for the batched RPA kernel's per-call VMEM init and schedule flush.
+
+Both are skipped on an empty step. The init zeroes the KV buffer only when V is
+not masked on load (`mask_invalid_v`).
+"""
 
 import functools
 from unittest import mock
@@ -129,6 +133,90 @@ def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout
         false_branch, true_branch = conds[0].params["branches"]
         assert not any(e.primitive.name == "swap" for e in false_branch.jaxpr.eqns)
         assert any(e.primitive.name == "swap" for e in true_branch.jaxpr.eqns)
+
+
+def _init_branch_stores(rpa_eqn):
+    """The kernel's VMEM allocations (the `run_scoped` jaxpr's invars) and, for
+    each allocation the per-call init branch stores to, the equation that makes
+    the stored value."""
+    inner = rpa_eqn.params["jaxpr"]
+    (scoped,) = [e for e in inner.eqns if e.primitive.name == "run_scoped"]
+    scoped_jaxpr = scoped.params["jaxpr"]
+    init = [e for e in scoped_jaxpr.eqns if e.primitive.name == "cond"][0]
+    _, true_branch = init.params["branches"]
+    # The branch's invars are the cond's operands after its predicate.
+    allocation = dict(zip(true_branch.jaxpr.invars, init.invars[1:], strict=True))
+    producer = {e.outvars[0]: e for e in true_branch.jaxpr.eqns if len(e.outvars) == 1}
+    stores = {
+        allocation[e.invars[0]]: producer.get(e.invars[1])
+        for e in true_branch.jaxpr.eqns
+        if e.primitive.name == "swap"
+    }
+    return scoped_jaxpr.invars, stores
+
+
+def _stores_zeros(eqn):
+    return (
+        eqn is not None
+        and eqn.primitive.name == "broadcast_in_dim"
+        and isinstance(eqn.invars[0], jax_core.Literal)
+        and eqn.invars[0].val == 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("kv_layout", "mask_invalid_v", "zeroed"),
+    [
+        (configs.KVLayout.HEAD_ALONG_SUBLANE, None, True),  # default: V not masked
+        (configs.KVLayout.HEAD_ALONG_SUBLANE, True, False),
+        (configs.KVLayout.SEQ_ALONG_LANE, None, False),  # default: V masked on load
+        (configs.KVLayout.SEQ_ALONG_LANE, False, True),
+    ],
+)
+def test_rpa_kernel_zeroes_the_kv_buffer_iff_v_is_not_masked(
+    kv_layout: configs.KVLayout, mask_invalid_v: bool | None, zeroed: bool
+):
+    """P @ V multiplies masked scores' zero weights by every V row of a block,
+    and 0 * NaN = NaN. With `mask_invalid_v` every step zeroes the V rows past
+    each lane's KV end as it loads them, so the init leaves the KV buffer as it
+    is; without it the init zeroes the whole buffer, so a row a step does not
+    fetch never holds NaN. The init sets m to -inf and zeroes l, the
+    accumulator and the Q buffer either way."""
+    inputs = _make_dummy_inputs(kv_layout=kv_layout)
+    with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
+        closed = jax.make_jaxpr(
+            functools.partial(
+                wrapper.ragged_paged_attention,
+                kv_layout=kv_layout,
+                mask_invalid_v=mask_invalid_v,
+            )
+        )(*inputs)
+
+    rpa_eqns = [
+        eqn
+        for eqn in _find_pallas_eqns(closed.jaxpr)
+        if eqn.params.get("name", "").startswith(("RPAd-", "RPAm-"))
+    ]
+    assert len(rpa_eqns) == 2
+    for eqn in rpa_eqns:
+        name = eqn.params["name"]
+        allocations, stores = _init_branch_stores(eqn)
+        # The triple-buffered KV window is the kernel's only 6-D allocation
+        # (the Q window has 7 dimensions, the scratches 3).
+        (kv_window,) = [v for v in allocations if len(v.aval.shape) == 6]
+        assert (kv_window in stores) == zeroed, name
+        assert len(stores) == 4 + zeroed, name
+        assert sum(_stores_zeros(p) for p in stores.values()) == 3 + zeroed, name
+        if zeroed:
+            value = stores[kv_window]
+            assert _stores_zeros(value), name
+            # The zeros cover the whole window, seen as uint32 rows.
+            window = kv_window.aval
+            stored = value.outvars[0].aval
+            assert stored.dtype == jnp.uint32, name
+            assert np.prod(stored.shape) * 4 == np.prod(window.shape) * (
+                window.dtype.itemsize
+            ), name
 
 
 @pytest.mark.parametrize("kv_layout", list(configs.KVLayout))

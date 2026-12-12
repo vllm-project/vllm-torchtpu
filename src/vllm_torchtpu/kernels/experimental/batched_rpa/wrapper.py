@@ -636,8 +636,12 @@ def ragged_paged_attention(
             output. Defaults to False.
         mask_invalid_v: If True, zero out invalid V token slices before the pv
             matmul so NaNs in unused VMEM or shared new-KV pages cannot propagate via
-            0.0 * NaN. Defaults to None (True for SEQ_ALONG_LANE, False for
-            HEAD_ALONG_SUBLANE).
+            0.0 * NaN. It also decides whether the kernel zeroes its KV VMEM
+            buffers at the start of each call: if True it does not, since every
+            step zeroes the V rows past each lane's KV end as it loads them; if
+            False it does, so a row a step does not fetch holds zeros or an
+            earlier step's KV, never NaN. Defaults to None (True for
+            SEQ_ALONG_LANE, False for HEAD_ALONG_SUBLANE).
         prepared_inputs: (q_hbm, new_kv_hbm), exactly as prepare_inputs returns
             them for the same arguments. If set, queries/keys/values are used
             only for their shapes and dtypes, and dynamic_k_scale /
