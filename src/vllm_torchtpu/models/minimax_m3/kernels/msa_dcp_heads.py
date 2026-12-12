@@ -689,16 +689,15 @@ def _exchange_merge_call(
 ):
     """One call of `exchange_selection`'s collectives and merge: ``words
     [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
-    ``[dcp, topk, lanes]`` int32 (rank ``s``'s merged selection at ``s``),
-    and the received words (an HBM landing buffer, as every remote copy in
-    the tree targets HBM)."""
+    ``[dcp, topk, lanes]`` int32 (rank ``s``'s merged selection at ``s``).
+    The words land in VMEM scratch, where the merge reads them."""
 
     def device(d):
         # The CPU interpreter's discharge of a remote DMA takes a bare index
         # on a 1-D mesh; TPU takes the named axis.
         return d if interpret else {axis: d}
 
-    def kernel(rank_ref, words_ref, out_ref, landed, own, mine, sems, local):
+    def kernel(rank_ref, words_ref, out_ref, landed, mine, sems, local):
         me = rank_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(dcp):
@@ -740,10 +739,7 @@ def _exchange_merge_call(
         sent = stage(
             lambda d: words_ref.at[d], landed, sems.at[0], sems.at[1], local.at[0]
         )
-        load = pltpu.make_async_copy(landed, own, local.at[2])
-        load.start()
-        load.wait()
-        mine[...] = msa_dcp.merge_words_t(own, topk)
+        mine[...] = msa_dcp.merge_words_t(landed, topk)
         # Stage 2: the merged selection to every rank.
         sent += stage(lambda d: mine, out_ref, sems.at[2], sems.at[3], local.at[1])
         for copy in sent:
@@ -754,18 +750,15 @@ def _exchange_merge_call(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
-            out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * 2,
+            out_specs=[pl.BlockSpec(memory_space=pl.ANY)],
             scratch_shapes=[
                 pltpu.VMEM((dcp, width, lanes), jnp.int32),
                 pltpu.VMEM((topk, lanes), jnp.int32),
                 pltpu.SemaphoreType.DMA((4, dcp)),
-                pltpu.SemaphoreType.DMA((3,)),
+                pltpu.SemaphoreType.DMA((2,)),
             ],
         ),
-        out_shape=[
-            jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32),
-            jax.ShapeDtypeStruct((dcp, width, lanes), jnp.int32),
-        ],
+        out_shape=[jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32)],
         compiler_params=pltpu.CompilerParams(
             collective_id=msa_dcp_gather.COLLECTIVE_ID
         ),
