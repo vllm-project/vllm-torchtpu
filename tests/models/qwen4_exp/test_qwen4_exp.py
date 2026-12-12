@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 from vllm.config import CompilationMode, ModelConfig
+from vllm.forward_context import create_forward_context, override_forward_context
 from vllm.model_executor import parameter as vllm_parameter
 from vllm.model_executor.layers import linear as vllm_linear
 from vllm.model_executor.layers import vocab_parallel_embedding as vpe
@@ -49,6 +50,9 @@ from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 from vllm_torchtpu.models.qwen4_exp.distributed import (
     sequence_parallel as qwen4_sp,
 )
+from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
+    read_num_valid_tokens,
+)
 from vllm_torchtpu.models.qwen4_exp.layers.ple import (
     PLEInputs,
     Qwen4ExpNGramEmbedding,
@@ -56,6 +60,7 @@ from vllm_torchtpu.models.qwen4_exp.layers.ple import (
     Qwen4ExpPLETable,
 )
 from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
+from vllm_torchtpu.models.qwen4_exp.ops import token_padding as qwen4_padding
 from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     head_vocab_sizes,
     layer_multipliers,
@@ -355,6 +360,10 @@ class _FakeSublayer(nn.Module):
         self.proj = nn.Linear(HIDDEN, HIDDEN, bias=False)
         self.calls: list[dict[str, torch.Tensor]] = []
         self.indexer = None
+        self.attn = SimpleNamespace(layer_name=f"{kwargs.get('prefix', '')}.attn")
+
+    def num_valid_tokens(self) -> torch.Tensor | None:
+        return read_num_valid_tokens(self.attn.layer_name)
 
     def forward(self, *args: torch.Tensor, **kwargs: torch.Tensor) -> torch.Tensor:
         self.calls.append(kwargs)
@@ -520,6 +529,47 @@ def test_layer_types_select_gdn_or_qsa_attention() -> None:
         model(torch.tensor([1, 2, 3]), positions)
     assert attn_layer.self_attn.calls[0]["positions"] is positions
     assert "positions" not in gdn_layer.linear_attn.calls[0]
+
+
+@pytest.mark.usefixtures("fake_sublayers")
+@pytest.mark.parametrize(
+    ("metadata_key", "want"),
+    [
+        # The runner pads request slots with the last real entry, so 5 rows
+        # with query_start_loc [0, 2, 3, 3] hold 3 real tokens.
+        pytest.param("model.layers.1.self_attn.attn", [3], id="metadata"),
+        pytest.param("other.attn", None, id="no_entry"),
+        pytest.param(None, None, id="no_context"),
+    ],
+)
+def test_model_passes_num_valid_tokens_to_mlp(
+    metadata_key: str | None, want: list[int] | None
+) -> None:
+    model = qwen4_model.Qwen4ExpModel(
+        vllm_config=_model_vllm_config(_text_config()), prefix="model"
+    )
+    input_ids = torch.tensor([1, 2, 3, 0, 0])
+    positions = torch.arange(input_ids.numel())
+    forward_context = None
+    if metadata_key is not None:
+        metadata = SimpleNamespace(
+            query_start_loc=torch.tensor([0, 2, 3, 3], dtype=torch.int32)
+        )
+        forward_context = create_forward_context(
+            {metadata_key: metadata},
+            SimpleNamespace(  # pyright: ignore[reportArgumentType]
+                compilation_config=SimpleNamespace(
+                    fast_moe_cold_start=False, static_forward_context={}
+                )
+            ),
+        )
+    with torch.no_grad(), override_forward_context(forward_context):
+        model(input_ids, positions)
+
+    for layer in model.layers:
+        (call,) = layer.mlp.calls
+        got = call["num_valid_tokens"]
+        assert (got if got is None else got.tolist()) == want
 
 
 @pytest.mark.usefixtures("fake_sublayers")
@@ -1249,6 +1299,34 @@ def test_ple_table_finalize_weights_chunks_large_table(
 # ---------------------------------------------------------------------------
 # Sequence parallelism helpers and decoder parity
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("rows", "num_valid", "shard", "want_kept"),
+    [
+        pytest.param(4, 4, None, 4, id="all_real"),
+        pytest.param(4, 1, None, 1, id="mostly_padding"),
+        pytest.param(4, 0, None, 0, id="all_padding"),
+        # Shard rank 1 of rows 4 to 7: real rows 4 and 5.
+        pytest.param(4, 6, 1, 2, id="shard_partial"),
+        pytest.param(4, 3, 1, 0, id="shard_all_padding"),
+        # Share padding past the step's rows is padding too.
+        pytest.param(4, 10, 2, 2, id="shard_share_padding"),
+    ],
+)
+def test_zero_padded_rows(
+    rows: int, num_valid: int, shard: int | None, want_kept: int
+) -> None:
+    x = torch.arange(1, rows * HIDDEN + 1, dtype=torch.float32).reshape(rows, HIDDEN)
+    # NaN padding fails a multiply-by-mask version, which leaves NaN behind.
+    x[want_kept:] = torch.nan
+    out = qwen4_padding.zero_padded_rows(
+        x,
+        torch.tensor([num_valid], dtype=torch.int32),
+        shard_index=None if shard is None else torch.tensor([shard], dtype=torch.int32),
+    )
+    torch.testing.assert_close(out[:want_kept], x[:want_kept], rtol=0, atol=0)
+    assert torch.all(out[want_kept:] == 0)
+
+
 @pytest.mark.parametrize("tp_size", [2, 4], ids=["tp2", "tp4"])
 @pytest.mark.parametrize("num_tokens", [1, 3, 4, 5, 7, 8])
 def test_sequence_parallel_helpers_roundtrip(

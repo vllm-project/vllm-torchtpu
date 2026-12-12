@@ -119,9 +119,8 @@ build that sets `KUBE_SHAPE_SINGLE` or `KUBE_SHAPE_MULTI` is rejected: the
 generation brings its shapes.
 
 The v6e steps do not pass yet, and they are not `soft_fail`, so a build that
-runs them is expected to fail. The `tests_omni` tests are not qualified for
-v6e's 32 GB of HBM, so the omni steps run on v7x only. No build has to set
-either extra. Use them on a manual build to see where v6e stands.
+runs them is expected to fail. No build has to set either extra. Use them on a
+manual build to see where v6e stands.
 
 These extras choose the chips for the `tests`, `integration` and `perf` lanes
 only. A build with
@@ -145,9 +144,9 @@ does. A new generation is an entry in `tpu_generations.py` (`TpuGeneration`)
 and no change to a step.
 
 The one thing a new step may need: if it can only run on v7x, give it its
-file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only`; in
-`pipeline_tests.yml`, `*pr_v7x_only` or `*nightly_v7x_only`), so v6e's upload
-leaves it out.
+file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
+`pipeline_integration.yml` and `pipeline_perf.yml`), so v6e's upload leaves it
+out.
 
 The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
 `tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
@@ -176,11 +175,11 @@ pipeline also runs the lane, because its LKG promotion waits on two of its
 steps.
 
 A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane,
-the image build and the test wheels (skipping the `-omni` image and every TPU
-lane), so what runs is the image build, the type check, the CPU unit tests and
-the wheel build and check. The post-merge build of such a PR does the same:
-`bootstrap.py` reads the merged PR's labels from GitHub (ignoring
-`run-perf-eval` and `run-full-ci` post-merge). On a PR,
+the image build and the test wheels (skipping every TPU lane), so what runs is
+the image build, the type check, the CPU unit tests and the wheel build and
+check. The post-merge build of such a PR does the same: `bootstrap.py` reads
+the merged PR's labels from GitHub (ignoring `run-perf-eval` and `run-full-ci`
+post-merge). On a PR,
 the suite labels `skip-tpu-ci`, `run-perf-eval`, and `run-full-ci` are mutually
 exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 `oncall-fix` are orthogonal).

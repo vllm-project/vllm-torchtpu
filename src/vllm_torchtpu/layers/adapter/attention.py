@@ -110,9 +110,6 @@ from vllm_torchtpu.layers.core.attention_interface import (
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.layers.core.quantization import quantize_kv
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
@@ -179,7 +176,10 @@ def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
 
 
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
-    return cache_dtype_str.lower().strip() in frozenset(("fp8", "fp8_e4m3", "fp8_e5m2"))
+    """Whether the name's storage dtype is fp8, so K/V are quantized; this
+    covers a name a model directory registered with an fp8 storage dtype."""
+    dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype_str.lower().strip())
+    return dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
@@ -1676,7 +1676,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 output.copy_(outputs)
             return outputs
 
-        use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+        use_pcp_streaming = attn_metadata.use_pcp_streaming
         pcp_configured = (
             parallel_config is not None
             and parallel_config.prefill_context_parallel_size > 1
@@ -1998,7 +1998,7 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
     Sizes and allocates the 4-D packed `uint8` indexer K cache in either
     `HEAD_ALONG_SUBLANE` (`(num_blocks, block_size // 4, 4, 256)`, 256 B/token)
     or `SEQ_ALONG_LANE` (`(num_blocks, 33, 4, block_size)`, 132 B/token) layout,
-    decided once via `indexer_kv_layout(block_size)`.
+    decided once via `indexer_kv_layout(block_size, pcp_enabled=...)`.
 
     The page size hooks below delegate to `PallasMLAttentionBackend`. They are
     not the indexer's own page size: `cache_config.block_size` is global across
@@ -2019,7 +2019,12 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> tuple[int, ...]:
         del num_kv_heads, cache_dtype_str
-        kv_layout = indexer_kv_layout(block_size)
+        parallel_config = getattr(
+            get_current_vllm_config_or_none(), "parallel_config", None
+        )
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        pcp_enabled = isinstance(pcp_size, int) and pcp_size > 1
+        kv_layout = indexer_kv_layout(block_size, pcp_enabled=pcp_enabled)
         return _get_indexer_kv_cache_shape(
             total_num_pages=num_blocks,
             page_size=block_size,
@@ -2132,7 +2137,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 self.dcp_size,
             )
         pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
-        self.pcp_kv_gather = envs.USE_TPU_PCP_MANAGER and self.dcp_size > 1
+        self.pcp_kv_gather = (
+            isinstance(pcp_size, int) and pcp_size > 1 and self.dcp_size > 1
+        )
         self.pcp_size = pcp_size if self.pcp_kv_gather else 1
         if self.dcp_size > 1:
             if self.dcp_interleave_size % kv_cache_utils.WORD_BYTES:

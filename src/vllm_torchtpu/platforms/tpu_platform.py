@@ -35,6 +35,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    kv_cache_dtypes,
     model_features,
     patch_registry,
     rope_in_graph_flag,
@@ -555,6 +556,23 @@ def _validate_executable_reload_config(vllm_config: "VllmConfig") -> None:
             "serve those reloads from cache instead.",
             tier2,
             tier3,
+        )
+
+
+def _validate_model_kv_cache_dtype(platform, vllm_config: "VllmConfig") -> None:
+    """A --kv-cache-dtype a model directory registered serves only the
+    architectures it was registered for (`vllm_torchtpu.kv_cache_dtypes`)."""
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if not isinstance(cache_dtype, str) or not kv_cache_dtypes.is_registered(
+        cache_dtype
+    ):
+        return
+    model_config = vllm_config.model_config
+    if not platform.is_kv_cache_dtype_supported(cache_dtype, model_config):
+        architectures = None if model_config is None else model_config.architectures
+        raise ValueError(
+            f"--kv-cache-dtype {cache_dtype!r} is not supported for "
+            f"architectures {architectures}"
         )
 
 
@@ -1211,6 +1229,7 @@ class TpuPlatform(Platform):
         )
         from vllm_torchtpu.compilation import helper_cache
 
+        _validate_model_kv_cache_dtype(cls, vllm_config)
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
@@ -1926,7 +1945,11 @@ class TpuPlatform(Platform):
         cls, kv_cache_dtype: str, _model_config: ModelConfig
     ) -> bool:
         supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
-        return kv_cache_dtype in supported
+        if kv_cache_dtype in supported:
+            return True
+        # A format a model directory registered for its architectures.
+        architectures = None if _model_config is None else _model_config.architectures
+        return kv_cache_dtypes.supported(kv_cache_dtype, architectures)
 
     @classmethod
     def use_sync_weight_loader(cls) -> bool:

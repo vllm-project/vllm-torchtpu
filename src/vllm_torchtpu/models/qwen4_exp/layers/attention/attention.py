@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -30,6 +30,10 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
     batched_rpa_attention,
     load_batched_rpa_op,
+)
+from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
+    StepAttnMetadata,
+    read_num_valid_tokens,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
@@ -47,13 +51,6 @@ if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CacheConfig, ModelConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-
-
-class _BatchedRPAAttnMetadata(Protocol):
-    seq_lens: torch.Tensor
-    block_tables: torch.Tensor
-    query_start_loc: torch.Tensor
-    request_distribution: torch.Tensor
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -159,6 +156,10 @@ class Qwen4ExpAttention(nn.Module):
             else None
         )
 
+    def num_valid_tokens(self) -> torch.Tensor | None:
+        """Returns the step's real token count from this layer's metadata."""
+        return read_num_valid_tokens(self.attn.layer_name)
+
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
@@ -216,7 +217,7 @@ class Qwen4ExpAttention(nn.Module):
             return torch.zeros_like(q)
         attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict)
-        metadata = cast("_BatchedRPAAttnMetadata", attn_metadata[self.attn.layer_name])
+        metadata = cast("StepAttnMetadata", attn_metadata[self.attn.layer_name])
         k_scale: float | None = None
         v_scale: float | None = None
         if kv_cache.dtype != k.dtype:

@@ -158,11 +158,6 @@ class SelectPrTestsTest(unittest.TestCase):
                 ),
                 "tests/foo/test_base4.py": "TOL = 1e-3\n",
                 "tests/foo/test_user4.py": "import tests.foo.test_base4 as base\n",
-                # Imported only from tests_omni/.
-                "tests/foo/test_base5.py": "TOL = 1e-3\n",
-                "tests_omni/test_omni_user.py": (
-                    "from tests.foo.test_base5 import TOL\n"
-                ),
                 # A file that does not parse is read word by word instead.
                 "tests/foo/test_base6.py": "TOL = 1e-3\n",
                 "tests/foo/test_broken.py": "def (:\n    test_base6\n",
@@ -271,7 +266,6 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/test_base2.py",
             "tests/foo/test_base3.py",
             "tests/foo/test_base4.py",
-            "tests/foo/test_base5.py",
             "tests/foo/test_base6.py",
             "tests/foo/test_base7.py",
             # Deleted, but another test still runs it by filename.
@@ -582,9 +576,9 @@ class SelectPrTestsTest(unittest.TestCase):
         self,
     ) -> None:
         # classify sends a changed file under tests/ only to the unit-test
-        # steps, so no other selectable step (integration, or a tests-lane
-        # step such as Omni) may run one: not in its commands or test plugin
-        # settings, the manifests they submit, or the scripts they call.
+        # steps, so no other selectable step (integration) may run one: not in
+        # its commands or test plugin settings, the manifests they submit, or
+        # the scripts they call.
         # Scripts are followed by full path (scripts/vllm/integration/...,
         # examples/...) and by name, as helpers in the same directory are
         # called (${script_dir}/<name>, $HERE/<name>). A test file is caught

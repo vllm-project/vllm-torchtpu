@@ -1622,12 +1622,12 @@ def derive_offload_namespace(
     world_size: int,
     num_kv_cache_groups: int,
     num_kv_cache_tensors: int,
+    rope_in_graph: bool,
     cp_geometry: tuple[int, ...] = (),
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
-    rope_in_graph: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.

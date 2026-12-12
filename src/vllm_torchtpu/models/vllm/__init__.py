@@ -11,8 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from vllm.model_executor.models.config import Gemma4Config, VerifyAndUpdateConfig
+from vllm.model_executor.models.config import (
+    DeepseekV4ForCausalLMConfig,
+    Gemma4Config,
+    VerifyAndUpdateConfig,
+)
 
+from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
 from vllm_torchtpu.logger import init_logger
 
@@ -73,6 +78,37 @@ class _TPUGemma4Config(Gemma4Config):
         multimodal_config.mm_encoder_tp_mode = "weights"
 
 
+class _TPUDeepseekV4Config(DeepseekV4ForCausalLMConfig):
+    """Turn `tpu_rope_in_graph` off while DeepSeek-V4's kernels read the table.
+
+    The Raiden layout fingerprint and offload namespace record the setting as
+    the rotary mode of the stored K.
+    """
+
+    @staticmethod
+    def verify_and_update_config(vllm_config) -> None:
+        DeepseekV4ForCausalLMConfig.verify_and_update_config(vllm_config)
+        if not rope_in_graph_flag.in_graph_enabled(vllm_config):
+            return
+        # Lazy: `rope_in_graph` imports vLLM's rotary layers.
+        from vllm.model_executor.layers import rotary_embedding
+
+        from vllm_torchtpu import rope_in_graph
+
+        # TODO(#2747): remove this class once the rotary class has an in-graph
+        # spec.
+        entry = rope_in_graph.rope_class_registry()[
+            rotary_embedding.DeepseekV4ScalingRotaryEmbedding
+        ]
+        if entry.build_spec is not None:
+            return
+        logger.warning_once(
+            "DeepSeek-V4's rotary kernels read the precomputed RoPE table. "
+            "Falling back to `tpu_rope_in_graph=false`."
+        )
+        vllm_config.additional_config[rope_in_graph_flag.KEY] = False
+
+
 def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
@@ -115,6 +151,7 @@ def register_models() -> None:
         MODELS_CONFIG_MAP[architecture] = TPUQwen4ExpConfig
     MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
+    MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = _TPUDeepseekV4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
     MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config
 

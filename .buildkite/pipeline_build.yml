@@ -29,18 +29,6 @@ steps:
             - exit_status: 1
               limit: 1
 
-      - label: ":docker: Build and Push Omni CI Image"
-        key: "build_docker_omni"
-        # The pinned vllm-omni (0.32.0rc1) does not install with the pinned vLLM,
-        # and omni support is moving to vllm-omni-torchtpu, so this image and
-        # the Omni test steps are skipped until the omni code is removed.
-        skip: "Omni not built: pinned vllm-omni does not install with pinned vLLM"
-        agents:
-          queue: cpu_64_core
-        commands:
-          - bash .buildkite/scripts/setup_docker_env.sh omni
-        retry: *image_build_retry
-
       - label: ":docker: Build and Push Prod CI Image"
         key: "build_docker_prod"
         if: 'build.env("NIGHTLY") == "1"'

@@ -202,6 +202,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = positions.shape[-1]
 
@@ -249,7 +250,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # Step 3.1: HC for MLP layer.
         block_input, residuals = self.mlp_hyper_connection.mix(hidden_states)
         # Step 3.2: MLP layer.
-        block_output = self.mlp(block_input)
+        block_output = self.mlp(block_input, num_valid_tokens=num_valid_tokens)
         # Step 3.3: HC and MLP combine layer.
         return self.mlp_hyper_connection.combine(block_output, residuals)
 
@@ -285,7 +286,7 @@ class Qwen4ExpModel(nn.Module):
             config.hidden_size,
             prefix=f"{prefix}.embed_tokens",
         )
-        self.layers = nn.ModuleList(
+        layers = [
             Qwen4ExpDecoderLayer(
                 vllm_config,
                 prefix=f"{prefix}.layers.{idx}",
@@ -293,6 +294,17 @@ class Qwen4ExpModel(nn.Module):
                 and (idx > 0 or self.shard_input_embeds),
             )
             for idx in range(config.num_hidden_layers)
+        ]
+        self.layers = nn.ModuleList(layers)
+        # Every indexed_attention layer sees the step's query_start_loc, so
+        # the first one supplies the real token count.
+        self._count_layer_idx = next(
+            (
+                idx
+                for idx, layer in enumerate(layers)
+                if layer.layer_type == "indexed_attention"
+            ),
+            None,
         )
         # Reduces the hc_count streams to the single stream fed to lm_head.
         # It only mixes, so it has no block_inject_weight.
@@ -302,6 +314,12 @@ class Qwen4ExpModel(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _num_valid_tokens(self) -> torch.Tensor | None:
+        if self._count_layer_idx is None:
+            return None
+        layer = cast("Qwen4ExpDecoderLayer", self.layers[self._count_layer_idx])
+        return layer.self_attn.num_valid_tokens()
 
     def forward(
         self,
@@ -323,8 +341,9 @@ class Qwen4ExpModel(nn.Module):
             assert self.tp_rank is not None
             inputs_embeds = sp_shard(inputs_embeds, tp_rank=self.tp_rank)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
+        num_valid_tokens = self._num_valid_tokens()
         for layer in self.layers:
-            hidden_states = layer(positions, hidden_states, input_ids)
+            hidden_states = layer(positions, hidden_states, input_ids, num_valid_tokens)
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
         if self.sequence_parallel:
             hidden_states = sp_all_gather(hidden_states, num_tokens=positions.shape[-1])

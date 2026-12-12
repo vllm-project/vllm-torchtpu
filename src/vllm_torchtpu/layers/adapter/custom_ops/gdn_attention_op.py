@@ -65,9 +65,6 @@ from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention_pooled,
     run_jax_gdn_attention_pooled_pcp_prefill_projection,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
@@ -93,6 +90,7 @@ if TYPE_CHECKING:
 
         mamba_prefill_ckpt_offsets: torch.Tensor | None
         mamba_prefill_ckpt_indices: torch.Tensor | None
+        use_pcp_streaming: bool
 
 
 logger = init_logger(__name__)
@@ -1072,7 +1070,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self, hidden_states: torch.Tensor, state_pool: torch.Tensor, attn_metadata
     ) -> torch.Tensor:
         """Run the mandatory fused path for an allocated pooled PCP call."""
-        if not is_pcp_streaming_attention_metadata(attn_metadata):
+        if not attn_metadata.use_pcp_streaming:
             raise RuntimeError(
                 "PCP is configured with a unified pool, but attention "
                 "metadata does not use the PCP streaming sequence layout."
@@ -1254,7 +1252,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 slot_read_offsets = getattr(
                     attn_metadata, "mamba_slot_read_offsets", None
                 )
-                use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+                use_pcp_streaming = attn_metadata.use_pcp_streaming
                 if not use_pcp_streaming and self.num_spec > 0:
                     assert slot_read_offsets is not None, (
                         "Speculative decoding with GDN layers requires "

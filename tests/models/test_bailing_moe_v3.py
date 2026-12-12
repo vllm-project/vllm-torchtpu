@@ -30,10 +30,6 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kda_ops
-from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-    SequenceLayoutKind,
-)
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.bailing_moe_v3 import attention as bailing
 from vllm_torchtpu.models.bailing_moe_v3.config import TPUBailingMoeV3Config
@@ -427,8 +423,7 @@ def test_warmup_does_not_invoke_kda(make_layer, metadata, monkeypatch, missing, 
 def test_pooled_forward_rejects_invalid_metadata(make_layer, metadata, streaming):
     layer = make_layer(pooled=True)
     if streaming:
-        metadata.sequence_layout_kind = SequenceLayoutKind.PARTIAL.value
-        metadata.sequence_layout_protocol = PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL
+        metadata.use_pcp_streaming = True
         error, message = NotImplementedError, "PCP streaming"
     else:
         metadata.mamba_state_indices = None

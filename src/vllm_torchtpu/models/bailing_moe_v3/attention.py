@@ -28,9 +28,6 @@ from vllm_torchtpu.layers.adapter.custom_ops.kda_attention_op import (
     build_kimi_pooled_kda_op,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.utils import fresh_buffer
 
 
@@ -180,7 +177,7 @@ class TpuBailingKimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
         metadata: AttentionMetadata,
     ) -> torch.Tensor:
         """Read and write conv/recurrent state in the shared attention pool."""
-        if is_pcp_streaming_attention_metadata(metadata):
+        if metadata.use_pcp_streaming:
             raise NotImplementedError(
                 "Bailing KDA does not support PCP streaming prefill "
                 "with the unified KV pool"

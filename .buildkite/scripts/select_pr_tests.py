@@ -74,7 +74,7 @@ SPEC_DECODE_STEPS = frozenset(
 )
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
 # Where test files live; ImportIndex reads them all for imports of a test module.
-_TEST_DIRS = ("tests", "tests_omni")
+_TEST_DIRS = ("tests",)
 
 
 class ConfigError(ValueError):
@@ -283,10 +283,9 @@ def _imported_names(tree: ast.AST) -> set[str]:
 class ImportIndex:
     """Which test files import a module name.
 
-    Covers every file under `_TEST_DIRS`: tests_omni/ imports from the tests
-    package too. One instance serves a whole selection: it reads the files
-    once, when first asked, and parses only the ones whose text names the
-    module asked about, each at most once.
+    Covers every file under `_TEST_DIRS`. One instance serves a whole
+    selection: it reads the files once, when first asked, and parses only the
+    ones whose text names the module asked about, each at most once.
     """
 
     def __init__(self, repo_root: pathlib.Path = REPO_ROOT) -> None:
