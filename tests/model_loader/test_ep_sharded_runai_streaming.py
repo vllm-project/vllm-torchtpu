@@ -924,17 +924,44 @@ def test_runai_iterator_stacked_edge_cases(tmp_path, monkeypatch):
             )
         )
 
-    monkeypatch.setattr(
-        expert_placement,
-        "fetch_filter_ids",
-        lambda name: frozenset({0, 2}) if name == stacked else None,
-    )
-    with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
-        list(
-            _sharded_runai_weights_iterator(
-                [shard], local_expert_ids={2, 3}, use_tqdm_on_load=False, model=model
+    import json
+
+    from safetensors.torch import save_file
+
+    placed_shard = str(tmp_path / "placed_stacked.safetensors")
+    save_file(
+        {
+            "model.layers.1.feed_forward.up_proj": torch.zeros(
+                (8, 4, 3), dtype=torch.bfloat16
             )
+        },
+        placed_shard,
+    )
+    placement_path = tmp_path / "placement.json"
+    placement_path.write_text(
+        json.dumps(
+            {
+                "experts": 8,
+                "shards": 2,
+                "layers": {"1": [[0, 2, 4, 6], [1, 3, 5, 7]]},
+            }
         )
+    )
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(placement_path))
+    expert_placement.clear_cache()
+    try:
+        with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
+            list(
+                _sharded_runai_weights_iterator(
+                    [placed_shard],
+                    local_expert_ids={2, 3},
+                    use_tqdm_on_load=False,
+                    model=model,
+                )
+            )
+    finally:
+        monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+        expert_placement.clear_cache()
 
 
 def test_runai_iterator_slices_stacked_expert_rows_real_safetensors_pytorch(

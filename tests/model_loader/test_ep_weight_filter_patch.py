@@ -858,19 +858,32 @@ def test_stacked_expert_tensor_is_read_by_local_rows(tmp_path, monkeypatch):
         _local_tensor_ranges(shard, set(), is_stacked=_is_stacked)
 
     # Stacked expert tensors do not support per-layer TPU_EXPERT_PLACEMENT.
-    monkeypatch.setattr(
-        expert_placement,
-        "fetch_filter_ids",
-        lambda name: frozenset({0, 2}) if name == stacked else None,
-    )
-    with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
-        list(
-            weight_utils.safetensors_weights_iterator(
-                [shard], False, "lazy", local_expert_ids={2, 3}
-            )
+    import json
+
+    placement_path = tmp_path / "placement.json"
+    placement_path.write_text(
+        json.dumps(
+            {
+                "experts": 8,
+                "shards": 2,
+                "layers": {"1": [[0, 2, 4, 6], [1, 3, 5, 7]]},
+            }
         )
-    with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
-        _local_tensor_ranges(shard, {2, 3}, is_stacked=_is_stacked)
+    )
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(placement_path))
+    expert_placement.clear_cache()
+    try:
+        with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
+            list(
+                weight_utils.safetensors_weights_iterator(
+                    [shard], False, "lazy", local_expert_ids={2, 3}
+                )
+            )
+        with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
+            _local_tensor_ranges(shard, {2, 3}, is_stacked=_is_stacked)
+    finally:
+        monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+        expert_placement.clear_cache()
 
 
 def test_prefetch_captures_stacked_expert_predicate_by_value(tmp_path, monkeypatch):
