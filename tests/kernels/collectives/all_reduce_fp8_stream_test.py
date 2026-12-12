@@ -173,11 +173,11 @@ def test_matches_unfused_ops(m, h_per_rank, n1, gated):
 def test_plan_holds_a_matmul_weight_and_an_mlp_prefix():
     rows1, tiles1, _, tiles2, prefix, vmem = arf._plan(32, 12288, 1792, None)
     assert (rows1, tiles1, tiles2, prefix) == (1024, 12, 0, 12)
-    assert vmem <= arf._MAX_VMEM_BYTES
+    assert vmem <= arf._max_vmem_bytes(32)
     rows1, tiles1, rows2, tiles2, prefix, vmem = arf._plan(32, 12288, 7168, 12288)
     assert (rows1, tiles1, rows2, tiles2) == (256, 48, 128, 28)
     assert 0 < prefix <= tiles1 - fp8_stream._NBUF
-    assert vmem <= arf._MAX_VMEM_BYTES
+    assert vmem <= arf._max_vmem_bytes(32)
     assert arf._plan(32, 12288, 7168, 12288, max_prefix=0)[4] == 0
 
 
@@ -190,8 +190,8 @@ def test_plan_fills_the_vmem_limit_with_the_built_scratch(m):
     # _plan counts the norm weight as f32, whatever the caller passes.
     scratch = arf._scratch(n, m, h, n1, n2, kx, prefix, jnp.float32)
     assert vmem == arf._vmem_bytes(scratch) + arf._vmem_headroom(m, h)
-    assert vmem <= arf._MAX_VMEM_BYTES
-    assert arf._MAX_VMEM_BYTES - vmem < rows1 * n1  # no further tile fits
+    assert vmem <= arf._max_vmem_bytes(m)
+    assert arf._max_vmem_bytes(m) - vmem < rows1 * n1  # no further tile fits
     assert fp8_stream._NBUF <= prefix <= tiles1 - fp8_stream._NBUF
 
 

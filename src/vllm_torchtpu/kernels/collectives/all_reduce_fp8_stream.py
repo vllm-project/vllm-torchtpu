@@ -67,10 +67,19 @@ _FRONT_PIECES = 2
 # two tiles read from VMEM.
 _FREE_READS_PER_COPY = 2
 _MESH = pl.DeviceIdType.MESH
-# VMEM one call may plan: the weight prefix is sized to fill it.
+# VMEM a call must fit to be taken (`supports`); the weight prefix is sized
+# to fill it. Above 16 rows the first all-reduce outlasts the copies of that
+# prefix, so a wider call sizes its prefix to `_MAX_VMEM_BYTES_WIDE`; at 16
+# rows a bigger prefix measured slower.
 _MAX_VMEM_BYTES = 48 * 1024 * 1024
+_MAX_VMEM_BYTES_WIDE = 60 * 1024 * 1024
 # Mosaic's runtime semaphore and bounds checks; tests turn them on.
 _CHECKS = False
+
+
+def _max_vmem_bytes(m: int) -> int:
+    """VMEM a call of m (padded) rows plans."""
+    return _MAX_VMEM_BYTES if m <= 16 else _MAX_VMEM_BYTES_WIDE
 
 
 def _vmem_headroom(m: int, h: int) -> int:
@@ -198,12 +207,14 @@ def _plan(
     n: int = 8,
     out_parts: bool = False,
     n3: int | None = None,
+    max_vmem: int | None = None,
 ):
-    """(rows1, tiles1, rows2, tiles2, prefix, vmem_bytes) of one call; with
+    """(rows1, tiles1, rows2, tiles2, prefix, vmem_bytes) of one call, its
+    prefix sized to max_vmem (default `_max_vmem_bytes(m)`); with
     out_parts, tiles2 counts the down weight's column-chunk copies.
 
     A plain matmul (n2 None) holds its whole weight; a gated MLP holds as
-    many gate|up tiles as fit `_MAX_VMEM_BYTES` beside the rest of its
+    many gate|up tiles as fit max_vmem beside the rest of its
     scratch and `_vmem_headroom`, and leaves `_NBUF` gate|up tiles to
     stream after the prefix. A tail linear (n3) holds its whole weight in
     the VMEM the gate|up tiles leave.
@@ -218,7 +229,8 @@ def _plan(
         return rows1, tiles1, 0, 0, tiles1, fixed + tiles1 * tile1
     inter = n1 // 2
     rows2 = fp8_stream._tile_rows(inter, n2)
-    prefix = min((_MAX_VMEM_BYTES - fixed) // tile1, tiles1 - _NBUF)
+    max_vmem = _max_vmem_bytes(m) if max_vmem is None else max_vmem
+    prefix = min((max_vmem - fixed) // tile1, tiles1 - _NBUF)
     if max_prefix is not None:
         prefix = min(prefix, max_prefix)
     prefix = max(prefix, 0)
@@ -277,7 +289,9 @@ def supports(
         return False
     if n3 is not None and not (out_parts and n3 % lanes == 0):
         return False
-    plan = _plan(mp, h, n1, n2, kx=kx, n=n, out_parts=out_parts, n3=n3)
+    plan = _plan(
+        mp, h, n1, n2, kx=kx, n=n, out_parts=out_parts, n3=n3, max_vmem=_MAX_VMEM_BYTES
+    )
     return plan[-1] <= _MAX_VMEM_BYTES
 
 
