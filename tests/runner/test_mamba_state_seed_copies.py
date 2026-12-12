@@ -831,6 +831,96 @@ def test_new_and_live_owners_share_checkpoint_selection_path(offset):
     ]
 
 
+def _live_crossing(offset):
+    """`_spec_self`'s live crossing: its window (10, 11, 12) names three
+    blocks, so the group is not uniform. Returns the runner, the step and
+    the destinations."""
+    fake, _ = _spec_self(offset)
+    return fake, _sched({"a": 1}), [11]
+
+
+def _new_and_live_crossings(offset):
+    """A new owner and a live owner crossing in one group (window 4); the
+    live row makes the group not uniform."""
+    offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    offsets[10] = offsets[20] = offset
+    fake, _ = _make_self(
+        ["new", "live"],
+        [384, 384],
+        [[[10, 11, 12, 13, 14], [20, 21, 22, 23, 24]]],
+        state_block_size=384,
+        ckpt_window=4,
+        read_offsets=offsets,
+    )
+    fake._mamba_offset_seeded.remove("new")
+    return fake, _sched({"new": 1, "live": 1}), [11, 21]
+
+
+@pytest.mark.parametrize("offset", [1, 2])
+@pytest.mark.parametrize(
+    "crossings", [_live_crossing, _new_and_live_crossings], ids=["live", "new_live"]
+)
+def test_the_fused_tpu_spec_seed_stages_what_the_cpu_path_stages(
+    monkeypatch, crossings, offset
+):
+    """On TPU, the crossings of one group that is not uniform take one fused
+    program (`_spec_seed_and_rollback`): the gather of the resumed
+    checkpoints and the reset of the destinations' read offsets, with no
+    separate reset. A device that reads as TPU drives that branch here on
+    CPU, with the uploads kept on the host. It must stage the CPU path's
+    (src, dst) copies, padding included (null-block self-copies), reset the
+    same destinations, and leave every read offset as the CPU path does.
+    The destinations start with a stale offset, and the null block 0 with
+    one too, so a pad row that gathered a live block would show."""
+    fused, resets = [], []
+    real_fused = runner_mod._spec_seed_and_rollback
+    real_reset = runner_mod._rollback_offsets_seed
+
+    def spy_fused(read_offsets, state_t, ckpt_t, rollback_dst_t):
+        fused.append(rollback_dst_t.tolist())
+        return real_fused(read_offsets, state_t, ckpt_t, rollback_dst_t)
+
+    def spy_reset(read_offsets, dst_t):
+        resets.append(dst_t.tolist())
+        real_reset(read_offsets, dst_t)
+
+    monkeypatch.setattr(runner_mod, "_spec_seed_and_rollback", spy_fused)
+    monkeypatch.setattr(runner_mod, "_rollback_offsets_seed", spy_reset)
+
+    def run(on_tpu):
+        fake, sched, dsts = crossings(offset)
+        fake.mamba_slot_read_offsets[[0, *dsts]] = 2
+        if on_tpu:
+            fake.device = SimpleNamespace(type="tpu")
+        _collect(fake, sched)
+        return fake, dsts
+
+    cpu, dsts = run(on_tpu=False)
+    assert fused == []
+    cpu_resets = resets[:]
+    padded_dsts = TPUModelRunner._pad_to_bucket(dsts)
+    assert cpu_resets == [padded_dsts]
+    resets.clear()
+
+    monkeypatch.setattr(runner_mod, "stage_h2d_upload", lambda _runner, host: host)
+    tpu, _ = run(on_tpu=True)
+    # rollback_dst_t is built from spec_dsts, the CPU path's reset
+    # destinations, and spec_dsts.clear() skips the separate reset.
+    assert fused == [padded_dsts]
+    assert resets == []
+
+    assert len(tpu._pending_mamba_state_copies) == 1
+    assert len(cpu._pending_mamba_state_copies) == 1
+    _, tpu_src, tpu_dst = tpu._pending_mamba_state_copies[0]
+    _, cpu_src, cpu_dst = cpu._pending_mamba_state_copies[0]
+    assert torch.equal(tpu_src, cpu_src) and torch.equal(tpu_dst, cpu_dst)
+    pairs = list(zip(tpu_src.tolist(), tpu_dst.tolist()))
+    assert len(pairs) == len(padded_dsts)
+    assert pairs[len(dsts) :] == [(0, 0)] * (len(padded_dsts) - len(dsts))
+    assert torch.equal(tpu.mamba_slot_read_offsets, cpu.mamba_slot_read_offsets)
+    assert all(int(tpu.mamba_slot_read_offsets[d]) == 0 for d in dsts)
+
+
 def test_new_owner_without_crossing_leaves_source_selection_to_forward_reset():
     fake, _ = _spec_self(3, window=4, row=(10, 11, 12, 13, 14))
     fake._mamba_offset_seeded.clear()

@@ -449,8 +449,11 @@ _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
 
 def _stack_mamba_groups_compiled(*groups: torch.Tensor) -> torch.Tensor:
     """`_stack_mamba_groups_tuple_compiled` under its earlier name, with the
-    groups as separate arguments. Later PRs in this stack still call it so;
-    remove it once they call the tuple program."""
+    groups as separate arguments.
+
+    TODO: remove once #3481, a later PR of this stack whose read-offset
+    warm-up calls this name with the groups as separate arguments, calls
+    the tuple program instead."""
     return _stack_mamba_groups_tuple_compiled(groups)
 
 
@@ -9342,14 +9345,20 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     )
                 ).to(self.device)
+                # Serving takes the fused substitution and draft extraction
+                # only when a verify step's logits rows cover its tokens, and
+                # a verify step has at least two (a draft and its bonus). So
+                # it never runs at a one-token bucket, where its extract
+                # would read past the one-row logits index.
+                warm_fused = self._is_async_drafter and num_tokens >= 2
                 logits_indices = (
                     torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
-                    if self._is_async_drafter
+                    if warm_fused
                     else None
                 )
                 target_logits_indices = (
                     torch.zeros(num_tokens, dtype=torch.int32, device=self.device)
-                    if self._is_async_drafter
+                    if warm_fused
                     else None
                 )
                 for shape in next_shapes:
@@ -9365,21 +9374,24 @@ class TPUModelRunner(GPUModelRunner):
                         out_i32 = _substitute_placeholder_token(
                             input_ids, substitution_indices, next_tokens_i32
                         )
-                        out_sub_ext = _substitute_and_extract_draft_token_ids(
-                            input_ids,
-                            substitution_indices,
-                            next_tokens_i32,
-                            logits_indices,
-                            target_logits_indices,
-                        )
-                        out_sub_ext_i64 = _substitute_and_extract_draft_token_ids(
-                            input_ids,
-                            substitution_indices,
-                            next_tokens,
-                            logits_indices,
-                            target_logits_indices,
-                        )
-                        synchronize_tensors([out_i32, *out_sub_ext, *out_sub_ext_i64])
+                        warmed = [out_i32]
+                        if warm_fused:
+                            out_sub_ext = _substitute_and_extract_draft_token_ids(
+                                input_ids,
+                                substitution_indices,
+                                next_tokens_i32,
+                                logits_indices,
+                                target_logits_indices,
+                            )
+                            out_sub_ext_i64 = _substitute_and_extract_draft_token_ids(
+                                input_ids,
+                                substitution_indices,
+                                next_tokens,
+                                logits_indices,
+                                target_logits_indices,
+                            )
+                            warmed += [*out_sub_ext, *out_sub_ext_i64]
+                        synchronize_tensors(warmed)
                     logger.info(
                         "  -- num_tokens: %d, next_len: %d", num_tokens, shape[0]
                     )
