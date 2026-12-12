@@ -49,7 +49,11 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 SAMPLING_EPS = 1e-5
 INVALID_TOKEN_ID = -1
 VP_KC = 32
-VP_BLOCK = 160
+# Preselection block: the kc blocks with the largest maxima hold the exact
+# top-kc, so a smaller block shrinks the second top-k (kc * block candidates)
+# at the price of a longer first one (shard / block maxima); 32 keeps both
+# near 1k on a 31,040-wide shard instead of 194 and 5,120 at 160.
+VP_BLOCK = 32
 _F32_MAX = 3.4028234663852886e38  # torch.finfo(torch.float32).max
 
 
@@ -177,14 +181,15 @@ def local_candidates(
         raise ValueError(f"vocab shard {vs} needs >= {kc} whole blocks of {block}")
     num_blocks = vs // block
     blocks = local_logits.reshape(rows, num_blocks, block)
+    block_bits = max(1, (num_blocks - 1).bit_length())
+    cand_bits = max(1, (kc * block - 1).bit_length())
     use_keys = (
         topk_keys
         and local_logits.dtype == torch.bfloat16
-        and num_blocks <= 256
-        and kc * block <= 8192
+        and 16 + max(block_bits, cand_bits) <= 31
     )
     if use_keys:
-        order = _first_kc_desc(blocks.amax(dim=-1), kc, 8)
+        order = _first_kc_desc(blocks.amax(dim=-1), kc, block_bits)
     else:
         order = torch.sort(
             blocks.amax(dim=-1), dim=-1, descending=True, stable=True
@@ -194,7 +199,7 @@ def local_candidates(
         rows, kc * block
     )
     if use_keys:
-        pos = _first_kc_desc(cand, kc, 13)
+        pos = _first_kc_desc(cand, kc, cand_bits)
     else:
         pos = torch.sort(cand, dim=-1, descending=True, stable=True).indices[:, :kc]
     vals = torch.gather(cand, 1, pos)

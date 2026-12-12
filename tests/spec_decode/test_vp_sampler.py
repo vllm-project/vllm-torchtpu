@@ -145,6 +145,20 @@ class TestLocalCandidatesAndTopkCutoff:
         with pytest.raises(ValueError, match="whole blocks"):
             vp_sampler.local_candidates(torch.zeros((2, 24)), 0, kc=4, block=8)
 
+    @pytest.mark.parametrize("topk_keys", [False, True])
+    def test_local_candidates_ext_block_size_invariant(self, topk_keys):
+        torch.manual_seed(7)
+        logits = torch.round(torch.randn((6, 31040), dtype=torch.bfloat16) * 4) / 4
+        logits[1, 100:200] = logits[1].max()
+        ref = vp_sampler.local_candidates_ext(
+            logits, 31040, block=160, topk_keys=topk_keys
+        )
+        got = vp_sampler.local_candidates_ext(
+            logits, 31040, block=vp_sampler.VP_BLOCK, topk_keys=topk_keys
+        )
+        for g, r in zip(got, ref):
+            assert torch.equal(g, r)
+
     def test_local_candidates_ext_matches_kc_plus_one(self):
         torch.manual_seed(1)
         logits = torch.randn((3, 64), dtype=torch.bfloat16)
