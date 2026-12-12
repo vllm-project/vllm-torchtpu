@@ -21,6 +21,15 @@ landing buffer, and once the sender's data is ready the runtime copies it
 there. So a stage waits only for its own input, never for the other stages
 to reach the same point, and a forward moves on as soon as it is done.
 
+A pipeline over several TPU slices (``pp_slices``) has a torch.distributed
+world per slice and no ICI between them, so the hop from the last stage of
+one slice to the first stage of the next goes over TCP instead
+(``pp_dcn_link``): the sender copies its output to host memory and writes
+it to the receiving host, which uploads it to a fresh device tensor. A copy
+to the host completes only after everything the device was given before
+it, so the sender starts it as it stages the forward's outputs, right
+behind the forward and ahead of its fence.
+
 What travels is the sum of hidden states and residual, one tensor in the
 model dtype, plus any side tensor such as a sparse model's top-k table. The
 next stage starts from that sum and a zero residual, one kept per padded
@@ -50,7 +59,12 @@ the receive is published to the store, and the thread that prepares the
 step waits for none of it; a forward waits only until its own receive is
 posted. The posted tensor is bound to a fresh landing buffer. The receiver
 does not wait for the data on the host: the forward reads the tensor, and
-the runtime runs the forward once the data has landed.
+the runtime runs the forward once the data has landed. A receive over TCP
+posts nothing: it holds the posting thread until the data has arrived and
+its upload has started, so a forward that waits for its receive to be
+posted waits for its input; the forward reads the tensor, and the runtime
+runs it once the upload is done. The link takes the host buffer back once
+the forward has completed, as a receive frees its flag.
 
 A device has 8 receive flags, and a receive posted beyond them stalls its
 sender without an error. A receive holds its flag until its data has
@@ -61,7 +75,9 @@ The posting thread posts a transfer only while at most 7 receive calls are
 posted whose forwards have not completed, so a step of many forwards, or a
 large depth, waits in that thread rather than stalling the sender.
 ``check_buffered_receives`` refuses a depth that, with one forward per step,
-could hold more than 7 at once.
+could hold more than 7 at once. Receives over TCP take no flag but keep the
+same bound, which also bounds the device memory their tensors hold and the
+host buffers their uploads read.
 
 Each direction of a hop between two stages goes through a link
 (``HopLink``), which moves a transfer in three steps: the receiving stage
@@ -70,7 +86,10 @@ the forward's outputs to the link's ``stage`` right behind the forward, and
 what ``stage`` returns to the link's ``send`` once the forward has completed.
 ``IciLink`` is the link between two devices of one torch.distributed world:
 its ``receive`` posts ``irecv`` calls, its ``stage`` returns the outputs
-themselves and its ``send`` calls ``isend``.
+themselves and its ``send`` calls ``isend``. ``DcnLink`` is the link of a hop
+between two slices. A helper thread that fails closes both links, so the
+stages across them fail at once instead of waiting for data, and the
+hand-off reports the first failure, not the closed links that follow it.
 
 The sender hands its output on from a helper thread. end_forward submits the
 ops that produce the outgoing tensors, has the link stage them, records a
@@ -80,12 +99,14 @@ tensors alive until then. The last stage queues the fence alone, which the
 helper only waits on.
 ``isend`` returns only once the receiver has posted the matching receive:
 that is the credit, a stage cannot send a forward before the next stage has
-taken up its step. At most ``depth`` forwards wait in a stage's queue, the
-one being sent included; end_forward blocks until there is room, which
-bounds the memory a stage that runs ahead holds for its outputs. The engine
-keeps more steps in flight than the pipeline has stages
-(``pp_engine.buffered_extra_steps``), so stage 0 has its next forward
-queued while the engine core prepares the following step.
+taken up its step. Over TCP the credit is the room left in the
+connections' socket buffers, which the receiver frees as it reads. At most
+``depth`` forwards wait in a stage's queue, the one being sent included;
+end_forward blocks until there is room, which bounds the memory a stage
+that runs ahead holds for its outputs. The engine keeps more steps in
+flight than the pipeline has stages (``pp_engine.buffered_extra_steps``),
+so stage 0 has its next forward queued while the engine core prepares the
+following step.
 
 Nothing here needs the stages to issue matching launches: a stage of
 several chips neither drains its device nor waits at a world barrier before
@@ -102,8 +123,13 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.distributed.pp_dcn_link import DcnLink
 from vllm_torchtpu.distributed.pp_engine import buffered_extra_steps
 from vllm_torchtpu.distributed.pp_link import HopLink
+from vllm_torchtpu.distributed.pp_slices import (
+    SlicedPipelineGroup,
+    in_slice_pipeline_group,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
@@ -228,6 +254,13 @@ def _first_and_last(x: torch.Tensor) -> tuple[float, float]:
     return float(x[0, 0].item()), float(x[-1, -1].item())
 
 
+def _rank_digits(rank: int) -> tuple[float, float]:
+    """The two rows of the warm-up transfer for engine rank ``rank``: its
+    digits in base 256, each plus one so a buffer of zeros never matches.
+    Every dtype the hand-off carries holds 1 to 256 exactly."""
+    return float(rank // 256 + 1), float(rank % 256 + 1)
+
+
 def _hint(link: "HopLink | None") -> str:
     """The self-test hint of ``link``, as a sentence to append."""
     hint = link.self_test_hint if link is not None else ""
@@ -316,7 +349,7 @@ class PPBuffered:
         self.size = int(group.world_size)
         self.last = self.size - 1
         # The pipeline group of a device holds its column of every stage:
-        # the devices that hold the same token rows.
+        # the devices that hold the same token rows, in engine ranks.
         ranks = [int(rank) for rank in group.ranks]
         self.global_rank = ranks[self.rank]
         self.prev = ranks[self.rank - 1] if self.rank > 0 else None
@@ -346,13 +379,39 @@ class PPBuffered:
         self.device = device
         specs = tuple(self.template[key] for key in self.carried)
         # The transport of the hop from the previous stage and of the hop to
-        # the next one.
+        # the next one: over ICI to a stage of this device's torch world, in
+        # its ranks; over TCP to a stage of another slice.
+        in_slice = in_slice_pipeline_group()
+        stage = int(in_slice.rank_in_group)
+        peers = [int(rank) for rank in in_slice.ranks]
+
+        def tcp(src: int, dst: int) -> DcnLink:
+            # Only a sliced pipeline has a hop out of the torch world.
+            assert isinstance(group, SlicedPipelineGroup)
+            return DcnLink(
+                group.store,
+                src,
+                dst,
+                self.global_rank,
+                specs,
+                device,
+                timeout=group.timeout,
+            )
+
         self._inbound: HopLink | None = None
         self._outbound: HopLink | None = None
         if self.prev is not None:
-            self._inbound = IciLink(self.prev, specs, device)
+            self._inbound = (
+                IciLink(peers[stage - 1], specs, device)
+                if stage > 0
+                else tcp(self.prev, self.global_rank)
+            )
         if self.next is not None:
-            self._outbound = IciLink(self.next, specs, device)
+            self._outbound = (
+                IciLink(peers[stage + 1], specs, device)
+                if stage < len(peers) - 1
+                else tcp(self.global_rank, self.next)
+            )
         self.max_rows = int(max_rows)
         self.depth = int(depth)
         # Transfers started: the warmup's, then one per forward.
@@ -374,14 +433,16 @@ class PPBuffered:
         self._cv = threading.Condition()
         self._sends: deque[tuple[int, tuple[torch.Tensor, ...], TpuEvent]] = deque()
         self._closing = False
-        self._error: BaseException | None = None
+        # The first failure of a helper thread: the thread and its error. A
+        # failure closes the links, so the other thread may fail after it on
+        # a closed link; that consequence is not kept.
+        self._failure: tuple[str, BaseException] | None = None
         self._thread: threading.Thread | None = None
         # Receives queued for the posting thread, in transfer order. It
         # shares the send thread's condition and closing flag.
         self._to_post: deque[tuple[int, int, Future[tuple[torch.Tensor, ...]]]] = (
             deque()
         )
-        self._post_error: BaseException | None = None
         self._post_thread: threading.Thread | None = None
         # Zero residuals by padded token count, each allocated whole on first
         # use and handed to every forward of that count: the model only reads
@@ -431,28 +492,32 @@ class PPBuffered:
                 f"the hand-off holds 1 to {self.max_rows}"
             )
 
-    def _raise_send_failure(self) -> None:
-        with self._cv:
-            self._raise_send_failure_locked()
+    def _fail(self, thread: str, error: BaseException) -> bool:
+        """Keeps ``error`` of the ``thread`` thread as the hand-off's failure
+        unless another came first, and says whether it did; called with the
+        lock held."""
+        if self._failure is not None:
+            return False
+        self._failure = (thread, error)
+        return True
 
-    def _raise_send_failure_locked(self) -> None:
-        if self._error is not None:
+    def _raise_failure(self) -> None:
+        with self._cv:
+            self._raise_failure_locked()
+
+    def _raise_failure_locked(self) -> None:
+        if self._failure is not None:
+            thread, error = self._failure
             raise RuntimeError(
-                f"PP buffered rank {self.rank}: the send thread failed"
-            ) from self._error
-
-    def _raise_post_failure(self) -> None:
-        with self._cv:
-            if self._post_error is not None:
-                raise RuntimeError(
-                    f"PP buffered rank {self.rank}: the posting thread failed"
-                ) from self._post_error
+                f"PP buffered rank {self.rank}: the {thread} thread failed"
+            ) from error
 
     def warmup(self) -> None:
         """One small transfer of every carried tensor from each device to
-        the same column of the next stage, carrying the sender's global
-        rank; checks that what arrived came from the same column of the
-        previous stage."""
+        the same column of the next stage, over the hop's link, carrying the
+        sender's global rank, its rank in the engine, as two digits
+        (``_rank_digits``); checks that what arrived came from the same
+        column of the previous stage."""
         assert self.transfers == 0 and not self._posted
         self.transfers = 1
         rows = 2
@@ -460,23 +525,28 @@ class PPBuffered:
         active = self._inbound
         try:
             received: tuple[torch.Tensor, ...] = ()
-            # Every stage posts before it sends, and a send waits only for
-            # the next stage's post.
+            # Every stage posts before it sends. A post over ICI returns at
+            # once and a send waits only for the next stage's post; a post
+            # over TCP returns once the data has arrived, so the first stage
+            # of a slice sends after the slices before it.
             if self.prev is not None:
                 received = self._post(self.transfers, rows)
             if self._outbound is not None:
                 active = self._outbound
+                digits = _rank_digits(self.global_rank)
                 sent = tuple(
-                    torch.full(
-                        (rows, *self.template[key][0]),
-                        self.global_rank + 1,
-                        dtype=self.template[key][1],
-                        device=self.device,
-                    )
+                    torch.tensor(digits, dtype=self.template[key][1])[:, None]
+                    .expand(rows, *self.template[key][0])
+                    .contiguous()
+                    .to(self.device)
                     for key in self.carried
                 )
                 _flush(sent)
                 staged = self._outbound.stage(sent)
+                # The send reads what staging queued on the device, so the
+                # device must be done with it: at warm-up this waits for the
+                # whole device, once.
+                _fence().synchronize()
                 self._outbound.send(self.transfers, staged)
             active = self._inbound
             got = [_first_and_last(x) for x in received]
@@ -491,10 +561,9 @@ class PPBuffered:
         self.landed_through = self.transfers
         assert self._inbound is not None
         self._inbound.landed(self.transfers)
+        want = _rank_digits(self.prev)
         for key, values in zip(self.carried, got):
-            dtype = self.template[key][1]
-            want = float(torch.tensor(self.prev + 1).to(dtype).item())
-            if any(value != want for value in values):
+            if values != want:
                 raise RuntimeError(
                     f"PP buffered rank {self.rank}: hand-off self-test tensor "
                     f"{key!r} received {values}, expected {want} from global "
@@ -506,8 +575,7 @@ class PPBuffered:
         padded token count of each of its forwards; on every stage but the
         first, queues their receives for the posting thread and returns
         without waiting for them to be posted."""
-        self._raise_send_failure()
-        self._raise_post_failure()
+        self._raise_failure()
         if self._posted:
             raise RuntimeError(
                 f"PP buffered rank {self.rank}: {len(self._posted)} receives were "
@@ -541,7 +609,7 @@ class PPBuffered:
     def _post_stops(self) -> bool:
         """Whether the posting thread stops: the hand-off closes, or its send
         thread failed, which also fails what is queued for posting."""
-        return self._closing or self._error is not None
+        return self._closing or self._failure is not None
 
     def _post_loop(self) -> None:
         while True:
@@ -566,18 +634,22 @@ class PPBuffered:
                 with TraceAnnotation("PP:PostReceives"):
                     received = self._post(transfer, rows)
             except BaseException as exc:  # re-raised on the worker thread
-                logger.exception(
-                    "PP buffered rank %d: posting transfer %d failed",
-                    self.rank,
-                    transfer,
-                )
-                # Nothing after it can be posted in order.
                 with self._cv:
-                    self._post_error = exc
+                    closing = self._closing
                     failed = [landing, *(queued[2] for queued in self._to_post)]
                     self._to_post.clear()
+                    # Nothing after it can be posted in order.
+                    first = not closing and self._fail("posting", exc)
+                if closing:
+                    # close() ended the link this receive waited on, and the
+                    # forwards these were queued for will not run.
+                    for future in failed:
+                        future.cancel()
+                    return
+                self._log_failure("posting", transfer, exc, first)
                 for future in failed:
                     future.set_exception(exc)
+                self._close_links()
                 return
             landing.set_result(received)
 
@@ -588,7 +660,7 @@ class PPBuffered:
         and returns the tensors they land in."""
         with TraceAnnotation("PP:WaitPosted"):
             error = landing.exception()
-        self._raise_send_failure()
+        self._raise_failure()
         if error is not None:
             raise RuntimeError(
                 f"PP buffered rank {self.rank}: the posting thread failed"
@@ -598,8 +670,7 @@ class PPBuffered:
     def start_forward(self, rows: int) -> IntermediateTensors | None:
         """Called before each forward with its padded token count. Returns
         the incoming activations (None on the first stage)."""
-        self._raise_send_failure()
-        self._raise_post_failure()
+        self._raise_failure()
         self.transfers += 1
         self.forwards += 1
         self._current = self.transfers
@@ -616,9 +687,10 @@ class PPBuffered:
                 if not self._has_room(transfer):
                     with TraceAnnotation("PP:PostThrottled"):
                         self._cv.wait_for(
-                            lambda: self._error is not None or self._has_room(transfer)
+                            lambda: self._failure is not None
+                            or self._has_room(transfer)
                         )
-                self._raise_send_failure_locked()
+                self._raise_failure_locked()
             received = self._post(transfer, rows)
         if transfer != self.transfers or posted_rows != rows:
             raise RuntimeError(
@@ -641,7 +713,7 @@ class PPBuffered:
     def end_forward(self, tensors: dict[str, torch.Tensor] | None, rows: int) -> None:
         """Called after the forward with its outgoing activations (None on
         the last stage); queues them for the next stage."""
-        self._raise_send_failure()
+        self._raise_failure()
         if self.rank == self.last:
             # The send thread only waits for the forward to complete, which
             # frees the receives it read.
@@ -687,12 +759,13 @@ class PPBuffered:
             self._thread.start()
         with self._cv:
             # A fence alone holds no outputs and waits for no room.
-            if outgoing and len(self._sends) >= self.depth and self._error is None:
+            if outgoing and len(self._sends) >= self.depth and self._failure is None:
                 with TraceAnnotation("PP:SendQueueFull"):
                     self._cv.wait_for(
-                        lambda: len(self._sends) < self.depth or self._error is not None
+                        lambda: len(self._sends) < self.depth
+                        or self._failure is not None
                     )
-            self._raise_send_failure_locked()
+            self._raise_failure_locked()
             self._sends.append((transfer, outgoing, fence))
             self._cv.notify_all()
 
@@ -724,18 +797,14 @@ class PPBuffered:
                 # Stays queued, and counts against the depth, until sent.
                 transfer = self._sends[0][0]
             error: BaseException | None = None
+            first = False
             try:
                 self._send(*self._sends[0])
             except BaseException as exc:  # re-raised on the worker thread
-                logger.exception(
-                    "PP buffered rank %d: sending transfer %d failed",
-                    self.rank,
-                    transfer,
-                )
                 error = exc
             with self._cv:
                 if error is not None:
-                    self._error = error
+                    first = self._fail("send", error)
                     self._sends.clear()
                     # The posting thread stops, so the forwards waiting for
                     # receives it has not posted fail with this error.
@@ -743,12 +812,44 @@ class PPBuffered:
                         landing.set_exception(error)
                     self._to_post.clear()
                     self._cv.notify_all()
-                    return
-                # Releases the tensors: the copies are done.
-                _, outgoing, _ = self._sends.popleft()
-                if outgoing:
-                    self.sent += 1
-                self._cv.notify_all()
+                else:
+                    # Releases the tensors: the copies are done.
+                    _, outgoing, _ = self._sends.popleft()
+                    if outgoing:
+                        self.sent += 1
+                    self._cv.notify_all()
+            if error is not None:
+                self._log_failure("send", transfer, error, first)
+                self._close_links()
+                return
+
+    def _log_failure(
+        self, thread: str, transfer: int, error: BaseException, first: bool
+    ) -> None:
+        if first:
+            logger.error(
+                "PP buffered rank %d: the %s thread failed at transfer %d",
+                self.rank,
+                thread,
+                transfer,
+                exc_info=error,
+            )
+        else:
+            logger.info(
+                "PP buffered rank %d: the %s thread stopped at transfer %d after "
+                "the hand-off failed: %s",
+                self.rank,
+                thread,
+                transfer,
+                error,
+            )
+
+    def _close_links(self) -> None:
+        """Closes both links after a helper thread failed, so the stages
+        across them fail at once instead of waiting for data."""
+        for link in (self._inbound, self._outbound):
+            if link is not None:
+                link.close()
 
     def close(self) -> None:
         """Drops the receives still queued, whose forwards will not run,
@@ -770,5 +871,4 @@ class PPBuffered:
             self._outbound.close()
         self._post_thread = self._thread = None
         self._closing = False
-        self._raise_post_failure()
-        self._raise_send_failure()
+        self._raise_failure()

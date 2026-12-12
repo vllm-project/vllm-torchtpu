@@ -22,14 +22,17 @@ received tensor only once its data has landed. A schedule whose transfers
 do not pair therefore times out instead of passing by accident.
 """
 
+import contextlib
 import random
 import threading
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.distributed import HashStore
 
-from vllm_torchtpu.distributed import pp_buffered
+from vllm_torchtpu.distributed import pp_buffered, pp_dcn_link, pp_slices
 
 HIDDEN = 8
 MAX_ROWS = 64
@@ -61,6 +64,8 @@ class _Transport:
         # every receive posted, in the order it was posted
         self.receives = []
         self.landed = {}
+        # every tensor a receive was posted into, by id
+        self.ici = {}
         self.sends = []
         self.views_sent = 0
         self.fail_send = None
@@ -76,6 +81,7 @@ class _Transport:
         with self.cv:
             assert key not in self.posted, f"receive {key} posted twice"
             self.posted[key] = tensor
+            self.ici[id(tensor)] = tensor
             self.receives.append(key)
             self.cv.notify_all()
         return _Work()
@@ -101,7 +107,10 @@ class _Transport:
         return _Work()
 
     def wait_landed(self, tensor):
-        """What the device does before a program reads ``tensor``."""
+        """What the device does before a program reads ``tensor``. A tensor
+        that came over TCP was on the device when its link returned it."""
+        if self.ici.get(id(tensor)) is not tensor:
+            return
         with self.cv:
             if not self.cv.wait_for(
                 lambda: self.landed.get(id(tensor)) is tensor, timeout=TIMEOUT
@@ -119,18 +128,92 @@ def _template(side):
     return template
 
 
-def _build(monkeypatch, stages, columns=1, side=False, depth=2, transport=None):
+def _unsliced_group(stages, columns):
+    """The pipeline group factory of a pipeline in one torch world."""
+
+    def group(stage, column):
+        return SimpleNamespace(
+            rank_in_group=stage,
+            world_size=stages,
+            ranks=[s * columns + column for s in range(stages)],
+        )
+
+    return group
+
+
+# Under a sliced pipeline each slice is a torch.distributed world of its own,
+# ranked from 0; here slice s's ranks are offset by s * OFFSET, so one fake
+# transport carries the hops inside every slice without mixing them up, and
+# a hop between two worlds shows as a send between offsets.
+OFFSET = 1000
+
+
+def _store():
+    """An in-process rendezvous store whose waits give up after TIMEOUT."""
+    store = HashStore()
+    store.set_timeout(timedelta(seconds=TIMEOUT))
+    return store
+
+
+def _sliced_group(per_slice, columns, store):
+    """The pipeline group factory of a pipeline cut into slices of
+    ``per_slice`` stages each: the real stand-in over a fake group of the
+    device's slice, whose hops between slices meet in ``store``."""
+    # A host a stage, so slices of any number of stages cover whole hosts.
+    layout = pp_slices.PipelineSlices(
+        ranks=tuple(stages * columns for stages in per_slice),
+        stages=sum(per_slice),
+        nnodes=sum(per_slice),
+    )
+
+    def group(stage, column):
+        slice_ = layout.slice_of_rank(stage * columns)
+        first = layout.first_stage_of(slice_)
+        stages = layout.stages_of(slice_)
+        in_slice = SimpleNamespace(
+            rank_in_group=stage - first,
+            world_size=stages,
+            ranks=[slice_ * OFFSET + s * columns + column for s in range(stages)],
+        )
+        return pp_slices.SlicedPipelineGroup(
+            in_slice,
+            layout,
+            stage * columns + column,
+            store,
+            timeout=timedelta(seconds=TIMEOUT),
+        )
+
+    return group
+
+
+def _build(
+    monkeypatch,
+    stages,
+    columns=1,
+    side=False,
+    depth=2,
+    transport=None,
+    group=None,
+    device=None,
+):
     """One PPBuffered per device of ``stages`` stages of ``columns`` devices,
-    sharing one fake transport; keyed by (stage, column)."""
+    keyed by (stage, column). ``group(stage, column)`` makes each device's
+    pipeline group, one torch world by default; the hops inside a world go
+    through one fake transport, those between slices over loopback TCP. On
+    a ``device`` the runtime's own flush and fences run."""
     from vllm.distributed import parallel_state
 
     from vllm_torchtpu.distributed import pcp
 
     transport = transport or _Transport(stride=columns)
+    group = group or _unsliced_group(stages, columns)
     monkeypatch.setattr(torch.distributed, "isend", transport.isend)
     monkeypatch.setattr(torch.distributed, "irecv", transport.irecv)
-    monkeypatch.setattr(pp_buffered, "_flush", lambda tensors: None)
-    monkeypatch.setattr(pp_buffered, "_fence", _Fence)
+    monkeypatch.setattr(pp_dcn_link, "get_ip", lambda: "127.0.0.1")
+    if device is None:
+        device = torch.device("cpu")
+        monkeypatch.setattr(pp_buffered, "_flush", lambda tensors: None)
+        monkeypatch.setattr(pp_buffered, "_fence", _Fence)
     read = pp_buffered._first_and_last
 
     def first_and_last(x):
@@ -142,11 +225,7 @@ def _build(monkeypatch, stages, columns=1, side=False, depth=2, transport=None):
     monkeypatch.setattr(
         parallel_state,
         "get_pp_group",
-        lambda: SimpleNamespace(
-            rank_in_group=current["stage"],
-            world_size=stages,
-            ranks=[stage * columns + current["column"] for stage in range(stages)],
-        ),
+        lambda: group(current["stage"], current["column"]),
     )
     monkeypatch.setattr(
         pcp,
@@ -158,9 +237,32 @@ def _build(monkeypatch, stages, columns=1, side=False, depth=2, transport=None):
         for column in range(columns):
             current.update(stage=stage, column=column)
             handoffs[stage, column] = pp_buffered.PPBuffered(
-                torch.device("cpu"), MAX_ROWS, _template(side), depth=depth
+                device, MAX_ROWS, _template(side), depth=depth
             )
     return transport, handoffs
+
+
+def _warm_up(handoffs):
+    """Warms every hand-off up at once, as the devices do; returns the
+    errors they raised."""
+    errors = []
+
+    def warmup(handoff):
+        try:
+            handoff.warmup()
+        except RuntimeError as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=warmup, args=(handoff,), daemon=True)
+        for handoff in handoffs.values()
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(TIMEOUT)
+        assert not t.is_alive(), "a warmup never finished"
+    return errors
 
 
 def _forward(handoff, transport, received, rows, g, column):
@@ -231,8 +333,9 @@ def _run(handoffs, transport, steps, timeout=60):
         t.start()
     for t in threads:
         t.join(timeout=timeout)
-    assert not any(t.is_alive() for t in threads), "a device never finished"
+    # A device that failed leaves the ones it feeds waiting; its error says why.
     assert not errors, errors
+    assert not any(t.is_alive() for t in threads), "a device never finished"
     return results
 
 
@@ -326,11 +429,7 @@ def _until(predicate, seconds=5.0):
 def test_a_stage_that_runs_ahead_holds_at_most_depth_forwards(monkeypatch, depth):
     transport, handoffs = _build(monkeypatch, stages=2, side=True, depth=depth)
     first, second = handoffs[0, 0], handoffs[1, 0]
-    warmups = [threading.Thread(target=r.warmup, daemon=True) for r in (first, second)]
-    for t in warmups:
-        t.start()
-    for t in warmups:
-        t.join(TIMEOUT)
+    assert not _warm_up(handoffs)
     rows = [16, 8, 32, 16, 8]
     queued = []
 
@@ -376,26 +475,21 @@ def test_the_self_test_catches_data_from_the_wrong_sender(monkeypatch):
             return tensor + 1
 
     transport, handoffs = _build(monkeypatch, stages=2, transport=Misrouting())
-    errors = []
-
-    def warmup(handoff):
-        try:
-            handoff.warmup()
-        except RuntimeError as exc:
-            errors.append(exc)
-
-    threads = [
-        threading.Thread(target=warmup, args=(r,), daemon=True)
-        for r in handoffs.values()
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(TIMEOUT)
-    (error,) = errors
+    (error,) = _warm_up(handoffs)
     assert "self-test tensor 'hidden_states'" in str(error)
-    assert "expected 1.0 from global rank 0" in str(error)
+    assert "received (2.0, 2.0), expected (1.0, 1.0) from global rank 0" in str(error)
     assert "libtpu" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("rank", "digits"), [(0, (1.0, 1.0)), (255, (1.0, 256.0)), (300, (2.0, 45.0))]
+)
+def test_the_self_test_carries_a_rank_that_stays_exact_in_bfloat16(rank, digits):
+    assert pp_buffered._rank_digits(rank) == digits
+    for neighbour in (rank + 1, rank + 256):
+        assert pp_buffered._rank_digits(neighbour) != digits
+    exact = torch.tensor(digits, dtype=torch.bfloat16).float().tolist()
+    assert tuple(exact) == digits
 
 
 def test_a_transport_that_fails_fails_the_self_test_and_names_libtpu(monkeypatch):
@@ -419,7 +513,7 @@ def test_a_send_failure_surfaces_on_the_next_call(monkeypatch):
     transport.fail_send = ValueError("transport down")
     first.start_forward(8)
     first.end_forward(_outgoing(8), 8)
-    assert _until(lambda: first._error is not None)
+    assert _until(lambda: first._failure is not None)
     with pytest.raises(RuntimeError, match="send thread failed") as info:
         first.start_forward(8)
     assert isinstance(info.value.__cause__, ValueError)
@@ -829,7 +923,8 @@ def test_send_hands_on_what_stage_returned_after_the_fence(monkeypatch):
     # before it records its fence.
     worker = staged[0][1]
     order = [kind for kind, thread, _ in events if thread is worker]
-    assert order == ["stage", "send", "stage", "fence", "stage", "fence"]
+    # The warmup waits for its staging before it sends.
+    assert order == ["stage", "fence", "send", "stage", "fence", "stage", "fence"]
 
 
 class _ClosedLink(pp_buffered.IciLink):
@@ -849,3 +944,333 @@ def test_closing_the_hand_off_closes_both_links(monkeypatch):
     middle._outbound = outbound = _ClosedLink(middle._outbound, closed)
     middle.close()
     assert closed == [inbound, outbound]
+
+
+@pytest.fixture
+def sliced(monkeypatch):
+    """Builds the hand-offs of a pipeline cut into slices of ``per_slice``
+    stages each, the hops between slices over loopback TCP links that meet
+    in ``store``; closes them after the test."""
+    built = {}
+
+    def build(per_slice, columns=1, side=False, store=None, device=None):
+        store = _store() if store is None else store
+        transport, handoffs = _build(
+            monkeypatch,
+            sum(per_slice),
+            columns=columns,
+            side=side,
+            group=_sliced_group(per_slice, columns, store),
+            device=device,
+        )
+        built.update(handoffs)
+        return transport, handoffs
+
+    yield build
+    for handoff in built.values():
+        # A hand-off that failed raises its failure again; the test has
+        # checked it.
+        with contextlib.suppress(RuntimeError):
+            handoff.close()
+
+
+def _kind(link):
+    return None if link is None else type(link)
+
+
+def _slice_ends(per_slice):
+    """The first and the last stage of every slice."""
+    firsts, lasts, stage = set(), set(), 0
+    for stages in per_slice:
+        firsts.add(stage)
+        lasts.add(stage + stages - 1)
+        stage += stages
+    return firsts, lasts
+
+
+@pytest.mark.parametrize(
+    ("per_slice", "columns", "side"),
+    [
+        ((2, 2), 1, False),
+        ((2, 2), 1, True),
+        ((2, 2, 2), 2, True),
+        ((1, 1, 1), 1, False),
+        ((4, 2), 1, True),
+    ],
+    ids=[
+        "two_slices",
+        "two_slices_with_side",
+        "three_slices_of_two_columns",
+        "three_slices_of_one_stage",
+        "slices_of_4_and_2",
+    ],
+)
+def test_a_pipeline_over_slices_hands_every_forward_to_the_last_stage(
+    sliced, per_slice, columns, side
+):
+    transport, handoffs = sliced(per_slice, columns=columns, side=side)
+    stages = sum(per_slice)
+    steps = _steps(random.Random(stages + side), 16)
+    results = _run(handoffs, transport, steps)
+    forwards = _check(results, steps, stages - 1, columns=columns, side=side)
+    firsts, lasts = _slice_ends(per_slice)
+    ici, tcp = pp_buffered.IciLink, pp_dcn_link.DcnLink
+    for (stage, _), handoff in handoffs.items():
+        assert _kind(handoff._inbound) == (
+            None if stage == 0 else tcp if stage in firsts else ici
+        )
+        assert _kind(handoff._outbound) == (
+            None if stage == stages - 1 else tcp if stage in lasts else ici
+        )
+        assert handoff.transfers == 1 + len(forwards)
+        assert handoff.sent == (len(forwards) if stage < stages - 1 else 0)
+        assert handoff.posted_through == (1 + len(forwards) if stage > 0 else 0)
+        assert handoff.landed_through == 1 + len(forwards)
+        if isinstance(handoff._inbound, tcp):
+            # Every receive over TCP was read by a forward that completed.
+            assert not handoff._inbound._landing
+    # The fake carries only the hops inside a slice, between its own ranks:
+    # the warmup and every forward, once per carried tensor and column.
+    carried = 2 if side else 1
+    assert all(src // OFFSET == dst // OFFSET for (src, dst, _), _ in transport.sends)
+    hops_inside = sum(stages - 1 for stages in per_slice)
+    assert len(transport.sends) == (1 + len(forwards)) * hops_inside * columns * carried
+    assert transport.posted == {}
+
+
+def test_steps_without_tokens_send_nothing_between_slices(sliced):
+    transport, handoffs = sliced((2, 2))
+    results = _run(handoffs, transport, [([], True)] * 5)
+    assert results == []
+    # the warmup alone, over the hop inside each slice
+    assert len(transport.sends) == 2
+    for handoff in handoffs.values():
+        assert handoff.transfers == 1
+    assert handoffs[2, 0].posted_through == 1
+
+
+def test_the_self_test_catches_a_slice_boundary_wired_to_the_wrong_column(
+    sliced, monkeypatch
+):
+    # One stage a slice, two columns: engine ranks 0 and 1 send to 2 and 3,
+    # and each sending end gets the other column's address, as a wrongly
+    # wired deployment would.
+    init = pp_dcn_link.DcnLink.__init__
+    crossed = {2: 3, 3: 2}
+
+    def crossed_init(link, store, src, dst, rank, *args, **kwargs):
+        init(link, store, src, dst, rank, *args, **kwargs)
+        if rank == src:
+            link._key = pp_dcn_link._ADDRESS_KEY.format(crossed[dst])
+
+    monkeypatch.setattr(pp_dcn_link.DcnLink, "__init__", crossed_init)
+    _, handoffs = sliced((1, 1), columns=2)
+    messages = " | ".join(str(error) for error in _warm_up(handoffs))
+    assert "received (1.0, 2.0), expected (1.0, 1.0) from global rank 0" in messages
+    assert "received (1.0, 1.0), expected (1.0, 2.0) from global rank 1" in messages
+    # A hop over TCP does not depend on the libtpu the ICI hand-off needs.
+    assert "libtpu" not in messages
+
+
+def _entered(handoff):
+    """Sets the returned event once the posting thread calls the inbound
+    link's receive."""
+    entered = threading.Event()
+    receive = handoff._inbound.receive
+
+    def recorded(transfer, rows):
+        entered.set()
+        return receive(transfer, rows)
+
+    handoff._inbound.receive = recorded
+    return entered
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["unconnected", "after_warmup"])
+def test_closing_a_stage_whose_receive_waits_for_another_slice_returns(sliced, warm):
+    _, handoffs = sliced((2, 2))
+    if warm:
+        assert not _warm_up(handoffs)
+    second = handoffs[2, 0]
+    entered = _entered(second)
+    second.begin_step([8])
+    # In the receive: waiting for the previous slice to connect, or, after
+    # the warmup, for data it will not send.
+    assert entered.wait(TIMEOUT)
+    poster = second._post_thread
+    poster.join(0.3)
+    assert poster.is_alive()
+    errors = []
+
+    def close():
+        try:
+            second.close()
+        except BaseException as exc:  # reported by the test thread
+            errors.append(exc)
+
+    closer = threading.Thread(target=close, daemon=True)
+    closer.start()
+    closer.join(TIMEOUT)
+    assert not closer.is_alive() and not errors, errors
+    assert not poster.is_alive()
+    with pytest.raises(RuntimeError, match="was closed|has failed"):
+        second._inbound.receive(2, 8)
+
+
+class _FailingFence:
+    def synchronize(self):
+        raise ValueError("the forward failed on the device")
+
+
+def _fences_of_this_thread(monkeypatch, make):
+    """Fences recorded on the calling thread come from ``make``; the other
+    threads' complete at once."""
+    thread = threading.current_thread()
+
+    def fence():
+        return make() if threading.current_thread() is thread else _Fence()
+
+    monkeypatch.setattr(pp_buffered, "_fence", fence)
+
+
+def _in_thread(target, *args):
+    thread = threading.Thread(target=target, args=args, daemon=True)
+    thread.start()
+    return thread
+
+
+def _forwards(handoff, rows):
+    """The first stage's forwards of ``rows`` rows each."""
+    for n in rows:
+        handoff.start_forward(n)
+        handoff.end_forward(_outgoing(n), n)
+
+
+def test_a_send_that_fails_first_is_the_failure_every_call_raises(sliced, monkeypatch):
+    _, handoffs = sliced((1, 1, 1))
+    assert not _warm_up(handoffs)
+    first, middle = handoffs[0, 0], handoffs[1, 0]
+    middle.begin_step([8, 8])
+    _in_thread(_forwards, first, [8]).join(TIMEOUT)
+    middle.start_forward(8)
+    # Transfer 3's receive waits for data when the send of transfer 2
+    # fails; the closed link then fails that receive too.
+    _fences_of_this_thread(monkeypatch, _FailingFence)
+    middle.end_forward(_outgoing(8), 8)
+    for call in (lambda: middle.start_forward(8), middle.close):
+        with pytest.raises(RuntimeError, match="the send thread failed") as info:
+            call()
+        assert isinstance(info.value.__cause__, ValueError)
+
+
+def test_a_receive_that_fails_first_is_the_failure_every_call_raises(
+    sliced, monkeypatch
+):
+    _, handoffs = sliced((1, 1, 1))
+    assert not _warm_up(handoffs)
+    first, middle = handoffs[0, 0], handoffs[1, 0]
+    fences = []
+
+    def held():
+        fences.append(_HeldFence())
+        return fences[-1]
+
+    _fences_of_this_thread(monkeypatch, held)
+    middle.begin_step([8, 8])
+    _in_thread(_forwards, first, [8]).join(TIMEOUT)
+    middle.start_forward(8)
+    # The send of transfer 2 waits on its forward's fence while transfer 3
+    # arrives with rows its receive does not expect.
+    middle.end_forward(_outgoing(8), 8)
+    _in_thread(_forwards, first, [16])
+    assert _until(lambda: middle._failure is not None, TIMEOUT)
+    # The send then meets the closed outbound link: a consequence.
+    fences[0].done.set()
+    assert _until(lambda: not middle._sends, TIMEOUT)
+    for call in (lambda: middle.start_forward(8), middle.close):
+        with pytest.raises(RuntimeError, match="the posting thread failed") as info:
+            call()
+        assert "tensor 0 of 8 rows" in str(info.value.__cause__)
+
+
+def test_a_receives_buffers_come_back_only_after_its_forwards_fence(
+    sliced, monkeypatch
+):
+    # A received tensor reads its host buffer, as an upload in progress does.
+    monkeypatch.setattr(pp_dcn_link, "_start_to_device", lambda host, device: host)
+    _, handoffs = sliced((1, 1))
+    assert not _warm_up(handoffs)
+    first, last = handoffs[0, 0], handoffs[1, 0]
+    fences = []
+
+    def held():
+        fences.append(_HeldFence())
+        return fences[-1]
+
+    _fences_of_this_thread(monkeypatch, held)
+    sender = _in_thread(_forwards, first, [8] * 4)
+    buffers = []
+
+    def forward(rows_per_step):
+        last.begin_step(rows_per_step)
+        for n in rows_per_step:
+            buffers.append(last.start_forward(n)["hidden_states"].data_ptr())
+            last.end_forward(None, n)
+
+    forward([8, 8])
+    forward([8])
+    # Transfers 2 to 4 each hold a buffer of their own: no forward has
+    # completed.
+    assert len(set(buffers)) == 3
+    fences[0].done.set()
+    assert _until(lambda: last.landed_through == 2, TIMEOUT)
+    # Transfer 2's forward has completed, so transfer 5 takes its buffer.
+    forward([8])
+    assert buffers[3] == buffers[0]
+    for fence in fences:
+        fence.done.set()
+    sender.join(TIMEOUT)
+    assert not sender.is_alive()
+
+
+@pytest.mark.tpu_test
+def test_two_one_stage_slices_hand_off_on_a_device(sliced):
+    import torch_tpu  # noqa: F401
+
+    device = torch.device("tpu")
+    _, handoffs = sliced((1, 1), device=device)
+    first, last = handoffs[0, 0], handoffs[1, 0]
+    rows, count = 16, 6
+    errors, results = [], []
+
+    def run_first():
+        try:
+            first.warmup()
+            for g in range(count):
+                first.start_forward(rows)
+                hidden = torch.full((rows, HIDDEN), float(g), device=device)
+                residual = torch.full((rows, HIDDEN), 0.5, device=device)
+                first.end_forward({"hidden_states": hidden, "residual": residual}, rows)
+            first.close()
+        except BaseException as exc:  # reported by the test thread
+            errors.append(exc)
+
+    def run_last():
+        try:
+            last.warmup()
+            last.begin_step([rows] * count)
+            for _ in range(count):
+                received = last.start_forward(rows)
+                results.append(received["hidden_states"].cpu())
+                last.end_forward(None, rows)
+            last.close()
+        except BaseException as exc:  # reported by the test thread
+            errors.append(exc)
+
+    threads = [_in_thread(run_first), _in_thread(run_last)]
+    for thread in threads:
+        thread.join(60)
+        assert not thread.is_alive()
+    assert not errors, errors
+    for g, hidden in enumerate(results):
+        assert torch.equal(hidden, torch.full((rows, HIDDEN), g + 0.5))
