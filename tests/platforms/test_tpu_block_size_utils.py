@@ -21,6 +21,8 @@ from vllm.config import CacheConfig, ModelConfig, VllmConfig
 
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     _hybrid_mamba_state_layout,
+    _tpu_attention_kv_geometry,
+    _tpu_attention_slot_size_bytes,
     update_tpu_block_size_and_slot_config,
 )
 
@@ -535,3 +537,139 @@ def test_hybrid_gdn_pcp_rejects_non_sharding_shape_calculator(vllm_config):
         update_tpu_block_size_and_slot_config(
             vllm_config, FakeBatchedRPAAttentionBackend
         )
+
+
+class FakeFoldedKVGdnModel(FakeQwenMambaModel):
+    """Hybrid model whose attention layers fold an 8-bit 256-wide KV head into
+    two 128-lane rows, and keep the default geometry for 16-bit KV."""
+
+    @staticmethod
+    def get_attention_kv_cache_geometry_from_config(vllm_config):
+        if not str(vllm_config.cache_config.cache_dtype).startswith("fp8"):
+            return None
+        model_config = vllm_config.model_config
+        num_kv_heads = model_config.get_num_kv_heads(vllm_config.parallel_config)
+        head_size = model_config.get_head_size()
+        return (num_kv_heads * head_size // 128, 128)
+
+
+class FakeDefaultKVGeometryGdnModel(FakeQwenMambaModel):
+    @staticmethod
+    def get_attention_kv_cache_geometry_from_config(_):
+        return None
+
+
+def _pallas_backend_for_fit():
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    class PallasBackendForFit(PallasAttentionBackend):
+        """Real Pallas page geometry with a fixed minimum page size."""
+
+        @staticmethod
+        def get_min_page_size(_vllm_config):
+            return 16
+
+    return PallasBackendForFit
+
+
+def _slot_bytes(vllm_config, backend_cls, model_cls, block_size=1):
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(model_cls, None),
+    ):
+        return _tpu_attention_slot_size_bytes(vllm_config, backend_cls, block_size)
+
+
+@pytest.mark.parametrize(
+    "model_cls", [FakeQwenMambaModel, FakeDefaultKVGeometryGdnModel]
+)
+def test_kv_geometry_defaults_without_a_model_hook(vllm_config, model_cls):
+    _configure_hybrid(vllm_config)
+    backend_cls = _pallas_backend_for_fit()
+
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(model_cls, None),
+    ):
+        assert _tpu_attention_kv_geometry(vllm_config) == (1, 256)
+    assert _slot_bytes(vllm_config, backend_cls, model_cls) == 1024
+
+    _update(vllm_config, backend_cls=backend_cls, model_cls=model_cls)
+    # 1024 B per token: SSM=1024 rows + pooled fp32 conv 48 -> 64 rows.
+    assert vllm_config.cache_config.block_size == 1088
+    assert vllm_config.cache_config.mamba_page_size_padded == 1088 * 1024
+
+
+def test_non_hybrid_models_never_resolve_the_kv_geometry_hook(vllm_config):
+    with patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls") as resolve:
+        assert _tpu_attention_kv_geometry(vllm_config) == (1, 256)
+    resolve.assert_not_called()
+
+
+def test_folded_fp8_kv_geometry_halves_the_slot_and_matches_the_pallas_page(
+    vllm_config,
+):
+    _configure_hybrid(vllm_config)  # fp8 KV, 1 local KV head, head_dim 256.
+    backend_cls = _pallas_backend_for_fit()
+
+    assert _slot_bytes(vllm_config, backend_cls, FakeQwenMambaModel) == 1024
+    assert _slot_bytes(vllm_config, backend_cls, FakeFoldedKVGdnModel) == 512
+
+    _update(vllm_config, backend_cls=backend_cls, model_cls=FakeFoldedKVGdnModel)
+
+    # 512 B per token: SSM=2048 rows + pooled fp32 conv 96 -> 128 rows.
+    block_size = vllm_config.cache_config.block_size
+    assert block_size == 2176
+    assert vllm_config.cache_config.mamba_block_size == block_size
+    fp8 = torch.float8_e4m3fn
+    # The pool slot equals one page of the layer the model registers.
+    assert backend_cls.get_kv_cache_shape(3, block_size, 2, 128, fp8) == (
+        3,
+        block_size,
+        1,
+        4,
+        128,
+    )
+    assert (
+        vllm_config.cache_config.mamba_page_size_padded
+        == backend_cls.get_kv_cache_page_size_bytes(block_size, 2, 128, fp8)
+        == block_size * 512
+    )
+
+
+def test_bf16_kv_keeps_the_default_geometry_with_a_fold_hook(vllm_config):
+    _configure_hybrid(vllm_config)
+    vllm_config.cache_config.cache_dtype = "auto"  # model dtype bf16.
+    backend_cls = _pallas_backend_for_fit()
+
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(FakeFoldedKVGdnModel, None),
+    ):
+        assert _tpu_attention_kv_geometry(vllm_config) == (1, 256)
+    assert _slot_bytes(vllm_config, backend_cls, FakeFoldedKVGdnModel) == 1024
+    assert backend_cls.get_kv_cache_shape(3, 16, 1, 256, torch.bfloat16) == (
+        3,
+        16,
+        1,
+        2,
+        256,
+    )
+
+
+def test_kv_geometry_hook_rejects_non_positive_geometry(vllm_config):
+    _configure_hybrid(vllm_config)
+
+    class BadGeometryModel(FakeQwenMambaModel):
+        @staticmethod
+        def get_attention_kv_cache_geometry_from_config(_):
+            return (0, 128)
+
+    with (
+        patch(
+            "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+            return_value=(BadGeometryModel, None),
+        ),
+        pytest.raises(ValueError, match="must be positive"),
+    ):
+        _tpu_attention_kv_geometry(vllm_config)

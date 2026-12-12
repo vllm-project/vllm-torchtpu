@@ -46,6 +46,14 @@ if TYPE_CHECKING:
             cls, vllm_config: VllmConfig
         ) -> tuple[torch.dtype, ...]: ...
 
+    class _AttentionKVGeometryModel(Protocol):
+        """Typing-only view of the optional attention KV geometry classmethod."""
+
+        @classmethod
+        def get_attention_kv_cache_geometry_from_config(
+            cls, vllm_config: VllmConfig
+        ) -> tuple[int, int] | None: ...
+
 else:
     VllmConfig = None
 
@@ -101,15 +109,64 @@ def _resolve_tpu_cache_dtype(vllm_config: VllmConfig) -> torch.dtype:
     return to_torch_dtype(cache_dtype)
 
 
+def _tpu_attention_kv_geometry(vllm_config: VllmConfig) -> tuple[int, int]:
+    """TP-local ``(num_kv_heads, head_size)`` of one attention KV cache page.
+
+    Defaults to ``ModelConfig.get_num_kv_heads(parallel_config)`` and
+    ``ModelConfig.get_head_size()``. A hybrid model whose attention layers
+    allocate KV in a packed geometry (for example 8-bit KV with a wide head
+    folded into 128-lane rows) overrides it with an optional classmethod::
+
+        @classmethod
+        def get_attention_kv_cache_geometry_from_config(
+            cls, vllm_config: VllmConfig
+        ) -> tuple[int, int] | None: ...
+
+    The hook returns the per-rank ``(num_kv_heads, head_size)`` that its
+    ``Attention`` layers register (the same TP convention as
+    ``get_num_kv_heads(parallel_config)``), or ``None`` to keep the default.
+    Only hybrid models are resolved here: the class is already resolved for
+    their GDN state, and the geometry only changes the unified pool fit.
+    """
+    model_config = vllm_config.model_config
+    default = (
+        model_config.get_num_kv_heads(vllm_config.parallel_config),
+        model_config.get_head_size(),
+    )
+    if not model_config.is_hybrid:
+        return default
+
+    from vllm.model_executor.models import ModelRegistry
+
+    resolved_cls, _ = ModelRegistry.resolve_model_cls(
+        model_config.architecture,
+        model_config=model_config,
+    )
+    hook = getattr(resolved_cls, "get_attention_kv_cache_geometry_from_config", None)
+    if hook is None:
+        return default
+    model_cls = cast("type[_AttentionKVGeometryModel]", resolved_cls)
+    geometry = model_cls.get_attention_kv_cache_geometry_from_config(vllm_config)
+    if geometry is None:
+        return default
+    num_kv_heads, head_size = geometry
+    if num_kv_heads <= 0 or head_size <= 0:
+        raise ValueError(
+            "Attention KV cache geometry must be positive: "
+            f"architecture={model_config.architecture!r}, geometry={geometry}"
+        )
+    return int(num_kv_heads), int(head_size)
+
+
 def _tpu_attention_slot_size_bytes(
     vllm_config: VllmConfig, backend_cls, block_size: int
 ) -> int:
-    model_config = vllm_config.model_config
     cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
+    num_kv_heads, head_size = _tpu_attention_kv_geometry(vllm_config)
     page_size = backend_cls.get_kv_cache_page_size_bytes(
         block_size,
-        model_config.get_num_kv_heads(vllm_config.parallel_config),
-        model_config.get_head_size(),
+        num_kv_heads,
+        head_size,
         cache_dtype,
     )
     if isinstance(page_size, torch.Tensor):
@@ -294,16 +351,11 @@ def _hybrid_mamba_state_layout(
 
 
 def _tpu_attention_raw_payload_bytes_per_token(vllm_config: VllmConfig) -> int:
-    model_config = vllm_config.model_config
     dtype_size = torch.empty(
         (), dtype=_resolve_tpu_cache_dtype(vllm_config)
     ).element_size()
-    return (
-        model_config.get_num_kv_heads(vllm_config.parallel_config)
-        * 2
-        * model_config.get_head_size()
-        * dtype_size
-    )
+    num_kv_heads, head_size = _tpu_attention_kv_geometry(vllm_config)
+    return num_kv_heads * 2 * head_size * dtype_size
 
 
 class _TpuBlockSlotDerivation(TypedDict):
