@@ -2138,6 +2138,20 @@ def _pair_loop(
         for copy in copies(slot, slot, page, kv_head, g=g):
             copy.start(priority=queue)
 
+    def start_head_page(head_rows, slot, page, g, queue):
+        """`start_page` of a known `page` from its KV head's rows."""
+        pltpu.make_async_copy(
+            head_rows.at[pl.ds(page, 1)],
+            buf_ref.at[slot, pl.ds(g, 1), 0],
+            sem_ref.at[slot, 0],
+        ).start(priority=queue)
+        if fp4:
+            pltpu.make_async_copy(
+                scale_hbm_ref.at[pl.ds(page, 1)],
+                scale_buf_ref.at[slot, pl.ds(g, 1), 0],
+                scale_sem_ref.at[slot, 0],
+            ).start(priority=queue)
+
     def start(group_id, kv_head=None):
         slot = group_id % ring
         base = msa_attention._slot(work_meta_ref[group_id], pages_per_step, 0)
@@ -2243,6 +2257,20 @@ def _pair_loop(
                 kv_head = step_head(gid)
                 if kv_head is None:
                     kv_head = group_head(sg)
+                if packed_ids and _DECODE_LEAN_STARTS:
+                    head_rows = kv_hbm_ref.at[
+                        :, :, :, pl.ds(kv_head * row_width, row_width)
+                    ]
+                    for g in range(width):
+                        # Read past the group's pages too (its union row holds
+                        # them): only the copies are predicated.
+                        page = _packed_page(work_page_ref[base + g])
+                        pl.when(g < count)(
+                            functools.partial(
+                                start_head_page, head_rows, slot, page, g, g % 2
+                            )
+                        )
+                    continue
 
                 for g in range(width):
                     pl.when(g < count)(
@@ -3922,6 +3950,11 @@ _DECODE_SORT_SETS = True
 # `pair` decode calls with q in HBM (`_Q_IN_HBM_MIN_TOKENS`) copy their query
 # blocks themselves (`_attention_call` `q_manual`).
 _DECODE_Q_MANUAL = True
+# `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
+# set's width unpredicated and slices each group's KV head rows once, so a
+# page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
+# kernel bench at DCP 8: -1.0..-2.3% a call at 64..448 tokens).
+_DECODE_LEAN_STARTS = True
 # 4-bit max-free decode calls run p @ v one dot a page, added in a chain the
 # MXU accumulates in its result buffer (`k16_levers` "pv1"), instead of
 # popping and adding each page's partial product: kernel bench, the paired

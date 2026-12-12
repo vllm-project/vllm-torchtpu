@@ -226,6 +226,49 @@ def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
     _same(ref, got)
 
 
+@pytest.mark.parametrize("reqs,pool", [(8, 12), (12, 10), (16, 12)])
+def test_pair_ids_lean_starts_same_bits(served, reqs, pool):
+    """Paired calls whose work list carries the pages (`token_base`) copy them
+    with `_DECODE_LEAN_STARTS` (union words read past a group's pages, only
+    the copies predicated): the bits of the call without it and of the
+    unpaired call (64 / 96 / 128 tokens; 96 closes its steps with a set of 4)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 11 + pool), 2, 4, reqs, rows, pool)
+    base = jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32)
+    ids = []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        ids.append(k.get("pair_ids", False))
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_attention_call", spy)
+
+    def run(opt, widths, lean):
+        served.setattr(msa_attention_lse, "_DECODE_LEAN_STARTS", lean)
+        if opt:
+            served.setenv(msa_attention_lse.DECODE_OPT_ENV, opt)
+        else:
+            served.delenv(msa_attention_lse.DECODE_OPT_ENV, raising=False)
+        jax.clear_caches()
+        q, kv, sel, local, limit, table, sc = args
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+            scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+            step_widths=widths, token_base=base, row_words=rows,
+        )  # fmt: skip
+
+    ref = run("", msa_dcp.DECODE_STEP_WIDTHS, False)
+    off = run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE, False)
+    ids.clear()
+    on = run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE, True)
+    assert ids and all(ids), "the paired call must take the work list's pages"
+    _same(ref, on)
+    _same(off, on)
+
+
 def test_pair_tail_unsorted_same_bits(served):
     """Without the work-list kernel (no sorted sets), a step's last 2 tiles
     store their rows as one set after the sets of 4 (18-tile steps)."""
