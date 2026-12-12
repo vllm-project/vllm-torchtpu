@@ -1,5 +1,5 @@
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes / ds / spread / pages<N> / even / oneclass / vout: the decode
+defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half: the decode
 (token-major, transposed) block_scores tiles give the same bits as the default
 kernel on a folded 4-bit index cache (Pallas interpret mode)."""
 
@@ -110,6 +110,9 @@ def test_decode_opt_same_bits(monkeypatch, spec):
         "noclamp,defer,lanes,ds,spread,pages256,even",
         "noclamp,defer,lanes,ds,spread,pages256,even,oneclass",
         "noclamp,defer,lanes,ds,spread,pages256,even,vout",
+        "noclamp,defer,lanes,ds,spread,pages256,even,half",
+        "noclamp,lanes,ds,spread,pages256,even,oneclass,half",
+        "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,half",
     ],
 )
 def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
@@ -139,6 +142,26 @@ def test_decode_opt_oneclass_long_request_same_bits(monkeypatch):
         np.testing.assert_array_equal(g, b)
 
 
+# Requests whose next group's live pages fit in half a 256-page group, or not,
+# after bodies of every chunk count: the half bodies' issue choice and the
+# step-0 half issue (1 to 9 live chunks of 32 pages a group, groups ahead
+# that are empty, half full and full).
+HALF_CTX = [128 * 40, 128 * 256 + 3, 128 * 100, 128 * 300, 128 * 129, 128 * 1]
+
+
+def test_decode_opt_half_same_bits(monkeypatch):
+    spec = "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout"
+    args, cu = _case(6, HALF_CTX, 6, 512)
+    base = _valid(_run(monkeypatch, spec, args), cu, HALF_CTX)
+    got = _valid(_run(monkeypatch, spec + ",half", args), cu, HALF_CTX)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
+    assert _run(monkeypatch, spec + ",half", args, lower=True) != _run(
+        monkeypatch, spec, args, lower=True
+    )
+
+
 def test_decode_opt_pages_keep_score_width(monkeypatch):
     # 471-page rows: no 256-page grid, the default groups stay.
     args, _ = _case(3, CTX, 6, 471)
@@ -155,6 +178,9 @@ def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+spread+pages256+even")
     o = msa_indexer.decode_opt()
     assert (o.dyn_slot, o.spread, o.pages, o.even_counts) == (True, True, 256, True)
+    assert not o.half
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages256+half")
+    assert msa_indexer.decode_opt().half
     monkeypatch.setenv(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages128+pages256@64+pages256@16"
     )

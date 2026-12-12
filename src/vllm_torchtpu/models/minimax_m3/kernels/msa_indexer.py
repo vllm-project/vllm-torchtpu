@@ -359,6 +359,12 @@ class DecodeOpt(NamedTuple):
     # than a resident pipelined block (two buffers and a copy-out at the
     # end), so `defer` holds up to `_VMEM_OUT_MAX_BYTES` of output.
     vmem_out: bool = False
+    # Bodies that score up to half a group specialised on whether the ahead
+    # group's live pages fit in half a group: if so they start only that
+    # half's copies (each copy's scalar work bounds such bodies, whether its
+    # page is live or not). The twins are `ds` bodies; without `ds` only
+    # step 0's copies change.
+    half: bool = False
 
     def pages_for(self, num_tokens: int) -> int:
         return dict(self.pages_at).get(num_tokens, self.pages)
@@ -550,6 +556,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(tile_picks=True)
         elif item == "vout":
             opt = opt._replace(vmem_out=True)
+        elif item == "half":
+            opt = opt._replace(half=True)
         elif item == "defer":
             opt = opt._replace(defer=True)
         elif item == "lanes":
@@ -588,7 +596,7 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d (by query rows %s) even=%s "
-            "oneclass=%s tilepicks=%s vout=%s.",
+            "oneclass=%s tilepicks=%s vout=%s half=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -608,6 +616,7 @@ def decode_opt() -> DecodeOpt:
             opt.one_class,
             opt.tile_picks,
             opt.vmem_out,
+            opt.half,
         )
     return opt
 
@@ -1005,6 +1014,7 @@ def _kernel_v3(
     tile_pages_at=0,
     split_q=False,
     loop_prologue=False,
+    half_issue=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1187,10 +1197,19 @@ def _kernel_v3(
 
     def first_step():
         for k in range(ahead):
+            k_base, k_live = ahead_group(k)
             if loop_prologue and not nowait:
-                start_looped(*ahead_group(k), k)
+                start_looped(k_base, k_live, k)
+            elif not half_issue:
+                start(k_base, k_live, range(pages_per_step), k)
             else:
-                start(*ahead_group(k), range(pages_per_step), k)
+                # Nothing past the grid, and a half group's copies when that
+                # holds its live pages (this issue is not under any matmuls).
+                half = pages_per_step // 2
+                for lo, hi in ((0, half), (half, pages_per_step)):
+                    pl.when(k_live > lo)(
+                        functools.partial(start, k_base, k_live, range(lo, hi), k)
+                    )
         if defer:
             entry0 = work_ref[0]
             defer_refs[0][...] = jnp.zeros(defer_refs[0].shape, jnp.float32)
@@ -1512,10 +1531,11 @@ def _kernel_v3(
         and _scores_transposed(block_q, rows, cache_ref.dtype)
     )
 
-    def body(slot, scored, next_full=False):
+    def body(slot, scored, next_full=False, issued=pages_per_step):
         """Score the group's first `scored` chunks; the rest are past the
         request's last page (their scores are never read) and only issue
-        their share of the ahead group's descriptors."""
+        their share of the ahead group's descriptors (of its first `issued`
+        pages)."""
         _isc.enter("mk_s06w_wait")
         wait_pages(live, slot)
         _isc.close()
@@ -1531,9 +1551,7 @@ def _kernel_v3(
             flush_pending()
         _isc.enter("mk_s06c_chunks")
         for c in range(num_chunks):
-            pages = range(
-                min(c * share, pages_per_step), min((c + 1) * share, pages_per_step)
-            )
+            pages = range(min(c * share, issued), min((c + 1) * share, issued))
             if defer and c == scored - 1 and c > 0:
                 score_chunk(slot, c * chunk, pages, next_full, deferred=True)
             elif c < scored - 1 or (c == scored - 1 and not tail_split):
@@ -1594,9 +1612,19 @@ def _kernel_v3(
         # bodies x counts (x full) grow the kernel's code past the
         # instruction overlays the grid steps can keep resident.
         slot = step % slots
+        next_half = next_live <= pages_per_step // 2
         for i, n in enumerate(counts):
             lo = counts[i - 1] if i else 0
             cond = (live_chunks > lo) & (live_chunks <= n)
+            # Only bodies that score up to half a group: the copies' scalar
+            # work bounds them, the MXU the longer ones.
+            if half_issue and not full_bodies and n * chunk <= pages_per_step // 2:
+                half = functools.partial(body, slot, n, issued=pages_per_step // 2)
+                pl.when(cond & next_half)(half)
+                pl.when(cond & jnp.logical_not(next_half))(
+                    functools.partial(body, slot, n)
+                )
+                continue
             if not full_bodies:
                 pl.when(cond)(functools.partial(body, slot, n))
                 continue
@@ -2384,6 +2412,7 @@ def _class_scores(
             quad=dopt.quad,
             noclamp=dopt.noclamp,
             full_bodies=dopt.full,
+            half_issue=dopt.half,
             tail=dopt.tail,
             every_count=dopt.every_count,
             even_counts=dopt.even_counts,
