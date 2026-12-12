@@ -596,6 +596,7 @@ def test_load_model_ends_with_on_load(monkeypatch):
         parallel_config=NS(pipeline_parallel_size=1),
         is_pooling_model=True,
         _pp_is_last=True,
+        speculative_config=None,
         _is_async_drafter=False,
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
@@ -605,6 +606,10 @@ def test_load_model_ends_with_on_load(monkeypatch):
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
         _update_num_xla_graphs=lambda case: events.append(case),
     )
+    # The real draft-load barrier step: without a speculative config it waits
+    # for nothing.
+    barrier_step = TPUModelRunner._maybe_draft_load_barrier
+    runner._maybe_draft_load_barrier = barrier_step.__get__(runner)
     TPUModelRunner.load_model(runner)
     assert isinstance(runner.model_hooks, _LoadRecorder)
     assert runner.model is model
