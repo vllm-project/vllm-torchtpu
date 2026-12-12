@@ -16,8 +16,9 @@ chip's node and never widens it."""
 
 import ctypes
 import os
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -313,9 +314,6 @@ def test_init_device_binds_before_the_distributed_init(monkeypatch, rank_offset,
     binding's DP rank and size. With TPU_LOCAL_RANK_OFFSET=4 the engine's
     ranks run on other devices than their local rank names, so init_device
     hands the binding's offset to the bind, which leaves placement alone."""
-    from contextlib import nullcontext
-    from unittest.mock import MagicMock
-
     import torch
     from vllm.config import ParallelConfig
 
@@ -368,10 +366,6 @@ def test_init_device_binds_before_the_distributed_init(monkeypatch, rank_offset,
         patch(
             "vllm.platforms.current_platform",
             MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo")),
-        ),
-        patch(
-            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
-            return_value="1,1,1",
         ),
         patch(
             "vllm_torchtpu.worker.tpu_worker.set_current_vllm_config",
