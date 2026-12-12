@@ -122,3 +122,26 @@ def test_table_runs_prefill_tiles(monkeypatch):
     assert msa_indexer.table_runs_fit(args[3], 512, 128)
     for got, want in zip(_scores(args), _reference(args, keys)):
         np.testing.assert_allclose(got, want, rtol=0, atol=1e-2 * np.abs(want).max())
+
+
+def test_first_group_pages():
+    """The first work items' page ids are their groups' slices of their
+    requests' table rows."""
+    pages_per_seq, step = 512, 128
+    bt = np.random.default_rng(0).permutation(8 * pages_per_seq).astype(np.int32)
+    seqs = [5, 0, 7]
+    tile_info = np.array([(8 * i) << 10 | s for i, s in enumerate(seqs)], np.int32)
+    items = [(2, 3), (0, 1), (1, 0)]  # (tile, group)
+    work = np.array([t << 16 | g for t, g in items], np.int32)
+    got = msa_indexer.first_group_pages(
+        jnp.asarray(bt),
+        jnp.asarray(work),
+        jnp.asarray(tile_info),
+        pages_per_seq=pages_per_seq,
+        pages_per_step=step,
+        count=2,
+    )
+    want = np.concatenate(
+        [bt[seqs[t] * pages_per_seq + g * step :][:step] for t, g in items[:2]]
+    )
+    np.testing.assert_array_equal(np.asarray(got), want)
