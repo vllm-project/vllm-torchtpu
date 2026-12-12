@@ -427,7 +427,7 @@ def _matmul_pair_kernel(
     q,  # [T, k] fp8: this core's quantized rows
     xs,  # [T, 1] f32: their row scales
     w,  # HBM [k, n] fp8
-    s,  # HBM [1, n] f32
+    s,  # [1, n] f32, in either memory
     out,  # HBM [T, n] bf16: this core's rows
     qb,  # [2T, k] fp8: half h's rows at rows h * T
     xsb,  # [2T, 1] f32
@@ -555,7 +555,10 @@ def _quantized_matmul_pair(x, w, s, ids):
     windows = half_n // width
     x_q, x_scale = quantize_tensor(x, w.dtype)
     hbm = pltpu.HBM
-    w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s.reshape(1, n)))
+    w = pltpu.with_memory_space_constraint(w, hbm)
+    # The column scales are read with one DMA, which works from either memory:
+    # pinned to HBM, their [1, n] reshape was a 0.6 us HBM write every call.
+    s = s.reshape(1, n)
     dma = pltpu.SemaphoreType.DMA
     return pl.pallas_call(
         functools.partial(
@@ -568,7 +571,7 @@ def _quantized_matmul_pair(x, w, s, ids):
                 pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=hbm),
-                pl.BlockSpec(memory_space=hbm),
+                pl.BlockSpec(memory_space=pl.ANY),
             ],
             out_specs=pl.BlockSpec(memory_space=hbm),
             scratch_shapes=(
