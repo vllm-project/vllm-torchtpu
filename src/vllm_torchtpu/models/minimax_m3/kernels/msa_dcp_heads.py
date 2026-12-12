@@ -759,8 +759,9 @@ def _exchange_merge_call(
             ],
         ),
         out_shape=[jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32)],
+        # Every copy started is waited for: no exit check of the semaphores.
         compiler_params=pltpu.CompilerParams(
-            collective_id=msa_dcp_gather.COLLECTIVE_ID
+            collective_id=msa_dcp_gather.COLLECTIVE_ID, disable_semaphore_checks=True
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_exchange_selection",

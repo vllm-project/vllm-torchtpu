@@ -148,7 +148,10 @@ def _gather_call(
             jax.ShapeDtypeStruct((dcp, *shape), dtype)
             for shape, dtype in zip(shapes, dtypes)
         ],
-        compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
+        # Every copy started is waited for: no exit check of the semaphores.
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID, disable_semaphore_checks=True
+        ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_gather",
     )
