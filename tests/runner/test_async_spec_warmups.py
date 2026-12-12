@@ -179,6 +179,41 @@ def test_fused_substitution_is_warmed_at_every_source_shape(monkeypatch):
     )
 
 
+def test_the_fused_substitution_is_not_warmed_at_a_one_token_bucket(monkeypatch):
+    """With 1 among the token buckets (compile_sizes may hold it), the plain
+    substitution is still warmed there, int64 and int32, but the fused
+    substitution and draft extraction is not: serving takes it only on a
+    verify step whose logits rows cover its tokens, and a verify step has at
+    least two. The real fused body runs at every bucket it is warmed at; at
+    one token its extract would read past the one-row logits index."""
+    fused_body = inspect.unwrap(runner_mod._substitute_and_extract_draft_token_ids)
+    plain, fused = [], []
+
+    def substitute(input_ids, indices, next_tokens):
+        plain.append((input_ids.shape[0], next_tokens.dtype))
+        return input_ids
+
+    def recording_fused(input_ids, *args):
+        fused.append(input_ids.shape[0])
+        return fused_body(input_ids, *args)
+
+    monkeypatch.setattr(runner_mod, "_substitute_placeholder_token", substitute)
+    monkeypatch.setattr(
+        runner_mod, "_substitute_and_extract_draft_token_ids", recording_fused
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_a, **_k: None)
+    runner = _runner()
+    runner.num_tokens_paddings = [1, *NUM_TOKENS_PADDINGS]
+    TPUModelRunner._precompile_substitute_placeholder_token(runner)
+    num_sources = len(NUM_REQS_PADDINGS) + 1
+    assert [p for p in plain if p[0] == 1] == [
+        (1, torch.int64),
+        (1, torch.int32),
+    ] * num_sources
+    assert sorted(set(fused)) == NUM_TOKENS_PADDINGS
+    assert len(fused) == 2 * num_sources * len(NUM_TOKENS_PADDINGS)
+
+
 def test_non_spec_chunk_padding_is_warmed_at_every_request_bucket(monkeypatch):
     calls = []
 
