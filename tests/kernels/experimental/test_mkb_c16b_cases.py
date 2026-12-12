@@ -66,3 +66,28 @@ def test_interpret_reduced_finite(t):
     assert mo.shape == (8, t, 1024) and np.isfinite(mo).all() and np.isfinite(r).all()
     assert np.abs(mo).max() > 0
     assert all(np.array_equal(mo[0], mo[i]) for i in range(8))  # every rank holds the reduced sum
+
+
+def _run_front(case, t):
+    from jax.sharding import Mesh
+    from vllm_torchtpu.kernels.experimental.mkb.tools import harness
+    mesh = Mesh(np.array(jax.devices()[:8]), ("x",))
+    args = harness.Pool(mesh, 0).args(case)
+    one, _, outs, _ = harness.programs(case, mesh, donate=False)
+    res = dict(zip(outs, one(*args)))
+    return np.asarray(res["qkv"], np.float32), np.asarray(res["residual"], np.float32)
+
+
+def test_front_arms_interpret_reduced():
+    """qkvn x hier trade arms: Kernel A qkvn (flat) vs ep_moe + XLA front give the same residual and a close qkv;
+    the served block + front runs."""
+    if len(jax.devices()) < 8:
+        pytest.skip("needs 8 host devices (XLA_FLAGS=--xla_force_host_platform_device_count=8)")
+    cfg = cases.smoke(n=8, h=1024, is_=128)
+    q_k, r_k = _run_front(cc.mkb_ep_c16_flat_qkvn(8, cfg), 8)
+    q_x, r_x = _run_front(cc.mkb_ep_c16_hier_front(8, cfg), 8)
+    q_s, r_s = _run_front(cc.served_ep_c16_front(8, cfg), 8)
+    assert np.array_equal(r_k, r_x)
+    assert np.isfinite(q_k).all() and np.isfinite(q_s).all() and np.abs(q_k).max() > 0
+    rel = np.abs(q_k - q_x).max() / np.abs(q_x).max()
+    assert rel < 0.05, rel

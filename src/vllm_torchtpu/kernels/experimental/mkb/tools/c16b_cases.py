@@ -413,3 +413,74 @@ def mkb_ep_block_c16(t, cfg):
     return C.Case("mkb_ep_block_c16", t, cfg, ops, fn, ("moe_out", "residual"), CARRY,
                   compare=("moe_out", "residual"), family="c16b_ep",
                   meta=dict(layers=1, ar="flat" if tab is None else form))
+
+
+# ---- EP block + the next layer's front (residual add + RMSNorm + qkv projection): the qkvn x hier trade ---------
+# Kernel A's qkvn epilogue (kernel.py) cannot run with the hier / RH all-reduce, so at c16 T24 / T32 the choice is
+# hier AR + the front outside the kernel vs flat AR + qkvn in the kernel. These arms time the whole span.
+
+NQ16 = (8 + 4) * 128  # per-rank qkv width (HQ 8 + q/k/v index heads, D 128), as cases.served_layer
+
+
+def _front_operands(g):
+    return [C.Operand("nw2_00", (g.h,), F32, False, C.normal(0.1, 1.0)),
+            C.Operand("wq_00", (g.h, NQ16), E4M3, True, C.normal(64.0), weight=True),
+            C.Operand("sq_00", (NQ16,), BF16, True, C.const(2.0 ** -10))]
+
+
+def front_xla(out, res, nw2, wq, sq, eps=1e-6):
+    """The served next-layer front outside the kernel: bf16 residual add, Gemma RMSNorm in f32 (nw2 = 1 + w),
+    split-e4m3 qkv_proj. Returns (qkv [T, Nq] bf16, new residual [T, H] bf16)."""
+    from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
+    r = (out.astype(F32) + res.astype(F32)).astype(BF16)
+    rf = r.astype(F32)
+    x = (rf * lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps) * nw2[None, :]).astype(BF16)
+    return split_e4m3_matmul(x, wq, sq), r
+
+
+def _front_case(name, t, cfg, body):
+    g = _geom_check(t, cfg)
+    ops = operands(t, cfg, g) + _front_operands(g)
+
+    def fn(o):
+        qkv, res = body(o, g)
+        return {"qkv": qkv, "residual": res}
+
+    return C.Case(name, t, cfg, ops, fn, ("qkv", "residual"), {"residual": "residual"}, compare=("residual",),
+                  family="c16b_front", meta=dict(layers=1))
+
+
+def _mkb_block(o, g, cfg, t, ar, qkvn):
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    w = {nm: o[f"{nm}_00"] for nm in W_NAMES}
+    kw = {}
+    if ar.startswith("hier_") and not cfg.interpret:
+        kw = dict(hier_tab=_ar_args(g.ep, g.h)[5], hier_mode=ar[5:])
+    nxt = (o["nw2_00"], o["wq_00"], o["sq_00"]) if qkvn else None
+    return ep_layer.ep_moe(o["xa"], o["residual"], w["norm_w"], w["gate_w"], w["bias"], w["sh_w1"], w["sh_s1"],
+                           w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None],
+                           w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x",
+                           num_experts=g.e, local=g.local, groups=g.groups, refine=0, skip_padded=False,
+                           chunk=g.chunk, slots=g.slots, qkv_next=nxt, interpret=cfg.interpret, **kw)
+
+
+def served_ep_c16_front(t, cfg):
+    """Served EP block + served front (the real served span)."""
+    def body(o, g):
+        out, res = served_ep_c16_fn(o["xa"], o["residual"], *[o[f"{nm}_00"] for nm in W_NAMES], t=t, g=g,
+                                    interpret=cfg.interpret)
+        return front_xla(out, res, o["nw2_00"], o["wq_00"], o["sq_00"])
+    return _front_case("served_ep_c16_front", t, cfg, body)
+
+
+def mkb_ep_c16_flat_qkvn(t, cfg):
+    """MKB EP block, flat AR, Kernel A qkvn epilogue (front in the kernel)."""
+    return _front_case("mkb_ep_c16_flat_qkvn", t, cfg, lambda o, g: _mkb_block(o, g, cfg, t, "flat", True))
+
+
+def mkb_ep_c16_hier_front(t, cfg):
+    """MKB EP block, served AR form (hier full at T24 / T32), front outside the kernel (XLA)."""
+    def body(o, g):
+        out, res = _mkb_block(o, g, cfg, t, served_ar_form(t, g.h, g.ep), False)
+        return front_xla(out, res, o["nw2_00"], o["wq_00"], o["sq_00"])
+    return _front_case("mkb_ep_c16_hier_front", t, cfg, body)
