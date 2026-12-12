@@ -152,16 +152,16 @@ def test_vmem_estimate_counts_rhs_buffers():
 
 def test_parse_single_spec_unchanged():
     (s,) = G._parse_prefill_tiles("256:128/256@12288")
-    assert s == G._PrefillTiles(256, (128, 256), 12288, None, None)
+    assert s == G._PrefillTiles(256, (128, 256), 12288, None, None, None)
     (s,) = G._parse_prefill_tiles("256:128,192,256")
-    assert s == G._PrefillTiles(256, (128, 192, 256), None, None, None)
+    assert s == G._PrefillTiles(256, (128, 192, 256), None, None, None, None)
 
 
 def test_parse_multi_spec_and_fields():
     specs = G._parse_prefill_tiles("256:128/256@12288+384:256/320/384:1536:2@65536")
     assert specs == (
-        G._PrefillTiles(256, (128, 256), 12288, None, None),
-        G._PrefillTiles(384, (256, 320, 384), 65536, 1536, 2),
+        G._PrefillTiles(256, (128, 256), 12288, None, None, None),
+        G._PrefillTiles(384, (256, 320, 384), 65536, 1536, 2, 1536),
     )
     assert G._prefill_spec_for(specs, 4096) is specs[0]
     assert G._prefill_spec_for(specs, 12288) is specs[0]
@@ -175,7 +175,7 @@ def test_parse_multi_spec_and_fields():
 
 @pytest.mark.parametrize(
     "raw", ["256:128", "256:128/256:100", "256:128/256:1536:1", "256:128/256:1:2:3",
-            "256:128/256+320:256"]
+            "256:128/256+320:256", "256:128/256:1536/3072/768", "256:128/256:1536/100"]
 )
 def test_parse_bad_specs(raw):
     with pytest.raises(ValueError):
@@ -220,3 +220,17 @@ def test_over_vmem_spec_falls_back(monkeypatch):
     # tile_n 3072 with 3 gate_up buffers is ~71 MiB > the 57.6 MiB limit
     monkeypatch.setenv(G._PREFILL_TILES_ENV, "320:192/256/320:3072:3@65536")
     assert _tiles(65536, True) == G._calculate_tiling(*_args(65536, True))
+
+
+def test_per_op_tile_n(monkeypatch):
+    # the c16 16K-chunk pick (j-c5a7d3d8): tm384, gate_up tn 1536, down tn 3072
+    monkeypatch.setenv(
+        G._PREFILL_TILES_ENV, "256:128/256@12288+384:128/192/256/320/384:1536/3072@65536"
+    )
+    w13, w2 = _tiles(65536, True), _tiles(65536, False)
+    assert (w13.tile_m, w13.tile_n, w13.bucket_sizes) == (384, 1536, (128, 192, 256, 320, 384))
+    assert (w2.tile_m, w2.tile_n, w2.bucket_sizes) == (384, 3072, (128, 192, 256, 320, 384))
+    d13, d2 = (G._calculate_tiling(*_args(65536, g)) for g in (True, False))
+    assert (w13.tile_k, w13.rhs_buffer_count) == (d13.tile_k, d13.rhs_buffer_count)
+    assert (w2.tile_k, w2.rhs_buffer_count) == (d2.tile_k, d2.rhs_buffer_count)
+    assert _tiles(8192, False).tile_m == 256

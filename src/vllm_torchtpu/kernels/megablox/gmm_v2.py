@@ -1701,8 +1701,9 @@ def gmm_vmem_estimate(
 #     "256:128/256") keeps every bucket on the default numerics. An optional
 #     "@<max size_m>" suffix limits it to calls of at most that many rows.
 #     Two optional fields after the buckets, ":<tile_n>[:<rhs buffers>]",
-#     replace tile_n (a divisor of the per-rhs n, a multiple of 128) and the
-#     rhs pipeline depth. Several specs joined by "+" cover size_m ranges:
+#     replace tile_n (a divisor of the per-rhs n, a multiple of 128; or
+#     "<gate_up tn>/<down tn>" for the fused-activation and the plain call)
+#     and the rhs pipeline depth. Several specs joined by "+" cover size_m ranges:
 #     the first spec whose "@" bound admits the call applies (no bound = any
 #     size), e.g. "256:128/256@12288+320:192/256/320@65536" (16K-token
 #     chunks of top-4 routes are m=65536). One spec parses as before.
@@ -1722,6 +1723,9 @@ class _PrefillTiles(NamedTuple):
     max_m: int | None
     tile_n: int | None = None
     rhs_buffer_count: int | None = None
+    # tile_n of the calls without a fused activation (the down projection),
+    # when it differs from the gate_up one ("<gate_up tn>/<down tn>").
+    tile_n_down: int | None = None
 
 
 def _parse_prefill_spec(raw: str, spec_raw: str) -> _PrefillTiles:
@@ -1739,13 +1743,20 @@ def _parse_prefill_spec(raw: str, spec_raw: str) -> _PrefillTiles:
     )
     if not buckets or buckets[-1] != tm:
         raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: buckets must end at tile_m")
-    tile_n = int(fields[2]) if len(fields) > 2 and fields[2] else None
+    tns = fields[2].split("/") if len(fields) > 2 and fields[2] else []
+    if len(tns) > 2:
+        raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: tile_n wants <tn> or <gate_up tn>/<down tn>")
+    tile_n = int(tns[0]) if tns else None
+    tile_n_down = int(tns[1]) if len(tns) > 1 else tile_n
     buffers = int(fields[3]) if len(fields) > 3 and fields[3] else None
-    if tile_n is not None and (tile_n <= 0 or tile_n % 128):
-        raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: tile_n {tile_n} not a multiple of 128")
+    for tn in (tile_n, tile_n_down):
+        if tn is not None and (tn <= 0 or tn % 128):
+            raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: tile_n {tn} not a multiple of 128")
     if buffers is not None and buffers < 2:
         raise ValueError(f"{_PREFILL_TILES_ENV}={raw!r}: rhs buffers {buffers} < 2")
-    return _PrefillTiles(tm, buckets, int(max_m) if max_m else None, tile_n, buffers)
+    return _PrefillTiles(
+        tm, buckets, int(max_m) if max_m else None, tile_n, buffers, tile_n_down
+    )
 
 
 def _parse_prefill_tiles(raw: str) -> tuple[_PrefillTiles, ...]:
@@ -1817,10 +1828,13 @@ def _apply_tile_env(
         spec = _prefill_spec_for(prefill, dims.size_m)
         sublane = _get_lhs_sublane_size(lhs_cfgs.dtype, dims.size_m)
         size_n_per_rhs = dims.size_n // (2 if fuse_act is not None else 1)
+        spec_tn = None
+        if spec is not None:
+            spec_tn = spec.tile_n if fuse_act is not None else spec.tile_n_down
         if (
             spec is not None
             and all(b % sublane == 0 for b in spec.buckets)
-            and (spec.tile_n is None or size_n_per_rhs % spec.tile_n == 0)
+            and (spec_tn is None or size_n_per_rhs % spec_tn == 0)
         ):
             new = dataclasses.replace(
                 tiles,
@@ -1828,8 +1842,8 @@ def _apply_tile_env(
                 bucket_base=spec.buckets[0],
                 buckets=spec.buckets,
             )
-            if spec.tile_n is not None:
-                new = dataclasses.replace(new, tile_n=spec.tile_n)
+            if spec_tn is not None:
+                new = dataclasses.replace(new, tile_n=spec_tn)
             if spec.rhs_buffer_count is not None:
                 new = dataclasses.replace(new, rhs_buffer_count=spec.rhs_buffer_count)
             name = _PREFILL_TILES_ENV
