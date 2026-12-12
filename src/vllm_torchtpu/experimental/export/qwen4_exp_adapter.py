@@ -99,6 +99,9 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "USE_MOE_FUSED_EP_KERNEL": "1",
     "MOE_FUSED_EP_KERNEL_IMPL": "adaptive",
     "MOE_FUSED_EP_KERNEL_MIN_TOKENS": "1024",
+    # Keep adaptive_fused_moe on the rank-ordered EP mesh so _RANK_BUFFER
+    # (0..ep-1) and expert routing match get_pallas_mesh() / device_assignment.
+    "MOE_FUSED_EP_SORTED_GATHER": "1",
     "RAGGED_GATHER_REDUCE_VERSION": "v3",
     "ONEHOT_MOE_PERMUTE_THRESHOLD": "2048",
     "TPU_SAMPLER_TOPK_CANDIDATES": "64",
@@ -396,6 +399,7 @@ class Qwen4ExpExportableLLM:
                 qwen4_plan._features["VLLM_TPU_QSA_COMPRESSED_DCP"] = False
                 qwen4_plan._features["VLLM_TPU_QSA_MTP_KV_DCP"] = False
                 qwen4_plan._features["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] = 0
+                qwen4_plan._features["MOE_FUSED_EP_SORTED_GATHER"] = True
                 qwen4_plan.configure_kernels(import_all=False)
             except Exception:
                 pass

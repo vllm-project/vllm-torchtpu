@@ -673,3 +673,66 @@ def test_qwen4_exp_disables_dcp_and_xreq_prefetch_on_c32_plan() -> None:
         assert qwen4_plan.value("VLLM_TPU_MK_QSA_XREQ_PREFETCH") == 0
         assert mk_options.VLLM_TPU_MK_QSA_XREQ_PREFETCH == 0
         assert qwen38_wholestep_call.xreq_prefetch_for(64) == 0
+
+
+def test_qwen4_exp_enables_sorted_gather_for_rank_ordered_export() -> None:
+    """Export locks MOE_FUSED_EP_SORTED_GATHER=1 for rank-ordered EP mesh."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.experimental.export import api, qwen4_exp_adapter
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen4_plan
+
+    assert qwen4_exp_adapter._DEFAULT_MK_ENV.get("MOE_FUSED_EP_SORTED_GATHER") == "1"
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer_type = "full_attention"
+            self.self_attn = SimpleNamespace(main_kv_dcp=1)
+            self.linear_attn = None
+            self.ple = None
+
+    class Qwen4ExpForCausalLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.hc_count = 4
+            self.model.layers = torch.nn.ModuleList([_FakeLayer()])
+
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="qwen3.8-flash-test",
+        num_partitions=8,
+        hidden_size=8,
+        vocab_size=16,
+        num_layers=1,
+        block_size=128,
+        num_blocks=64,
+        max_num_seqs=32,
+        max_model_len=262144,
+        token_buckets=(4,),
+        req_buckets=(8,),
+    )
+
+    with qwen4_plan.override(MOE_FUSED_EP_SORTED_GATHER=False):
+        qwen4_exp_adapter.Qwen4ExpExportableLLM(
+            Qwen4ExpForCausalLM(), cfg, SimpleNamespace(), enable_megakernel=False
+        )
+        assert qwen4_plan.value("MOE_FUSED_EP_SORTED_GATHER") is True
+
+
+def test_validate_ep_mesh_order_rejects_permuted_ep_rank_order() -> None:
+    """Shared export guard fails fast when EP order diverges from device_assignment."""
+    from vllm_torchtpu.experimental.export import exporter
+
+    # Identity EP order passes even with non-identity TPU7x device_assignment.
+    exporter._validate_ep_mesh_order_for_export(
+        device_assignment=[0, 1, 4, 5, 6, 7, 2, 3],
+        ep_rank_order=(0, 1, 2, 3, 4, 5, 6, 7),
+    )
+
+    # Permuted EP order (MOE_FUSED_EP_SORTED_GATHER=0 on TPU7x) must fail fast.
+    with pytest.raises(RuntimeError, match="MOE_FUSED_EP_SORTED_GATHER"):
+        exporter._validate_ep_mesh_order_for_export(
+            device_assignment=[0, 1, 4, 5, 6, 7, 2, 3],
+            ep_rank_order=(0, 1, 6, 7, 2, 3, 4, 5),
+        )
