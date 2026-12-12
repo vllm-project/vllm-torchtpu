@@ -188,7 +188,7 @@ def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
                                   slots=slots, ar=ar, ar_tab=tab, interpret=cfg.interpret, overlap=overlap)
         return {"moe_out": mo, "residual": res}
 
-    return C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), {"moe_out": "xa", "residual": "residual"},
+    return C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), S.CARRY,
                   compare=("moe_out", "residual"), family="c32b_ep",
                   meta=dict(layers=1, ar=ar))
 

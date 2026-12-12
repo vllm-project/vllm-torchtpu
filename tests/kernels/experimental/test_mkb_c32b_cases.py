@@ -15,7 +15,7 @@ def test_case_builds_served_geometry(t):
     case = cc.served_ep_c32(t, cases.served())
     shp = {o.name: (o.shape, np.dtype(o.dtype).name, o.sharded) for o in case.operands}
     assert shp["xa"] == ((t, 6144), "bfloat16", True)
-    assert shp["residual"] == ((t, 6144), "bfloat16", False)
+    assert shp["residual"] == ((t, 6144), "bfloat16", True)  # sharded: the chain carries outputs as P("x")
     assert shp["gate_w_00"] == ((128, 6144), "float32", False)
     assert shp["bias_00"] == ((128,), "float32", False)
     assert shp["sh_w1_00"][:2] == ((6144, 768), "float8_e4m3fn")

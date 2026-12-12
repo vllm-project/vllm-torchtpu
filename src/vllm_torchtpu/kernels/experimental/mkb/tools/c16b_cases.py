@@ -34,7 +34,6 @@ operands). served_ep_c16_fn is the pure per-rank function.
 import dataclasses
 import functools
 import os
-import sys
 
 C16B_ENV = {
     # Recipe vars (not in the dash env; same harness as c32): GMM requant path, one-hot threshold.
@@ -331,37 +330,13 @@ def served_ep_c16_fn(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh
 
 # ---- operands / case ------------------------------------------------------------------------------------------
 
-# Real routing (MKB_C16B_TRACE=<T>_p<q>): layer-26 expert hit sets of c32 decode steps (arm143 dec.npz trace, step
-# picked at the p50 / p90 busiest-rank-minus-mean load, native placement, median distinct count). Token i routes to
-# S[(4 i + k) % |S|], k < 4 (topk 4, every hit expert used). gate_w = one-hot rows, xa = +8 on the chosen experts'
-# lanes over N(0, 0.3) (0.1 on lanes < 128), residual 0, bias 0; no carry, so every chained call routes the same.
-TRACE26 = {'16_p50': [3, 11, 15, 18, 23, 24, 35, 41, 44, 47, 53, 54, 55, 56, 58, 61, 68, 70, 71, 72, 77, 78, 84, 87, 91, 94, 98, 100, 102, 106, 124, 127], '16_p90': [0, 1, 3, 6, 10, 11, 12, 15, 20, 23, 25, 28, 30, 35, 36, 42, 53, 54, 56, 63, 75, 76, 77, 80, 82, 84, 86, 87, 90, 91, 94, 96, 99, 117, 120, 123], '32_p50': [0, 6, 9, 10, 14, 15, 18, 19, 20, 21, 22, 23, 24, 30, 35, 40, 41, 43, 45, 53, 54, 55, 56, 57, 58, 59, 66, 67, 68, 70, 72, 77, 80, 81, 82, 84, 85, 86, 87, 91, 94, 99, 101, 106, 110, 112, 114, 116, 117, 123, 125, 126, 127], '32_p90': [3, 12, 18, 20, 21, 23, 26, 29, 31, 33, 35, 36, 40, 41, 43, 45, 46, 49, 54, 55, 56, 58, 65, 70, 71, 72, 75, 77, 82, 84, 86, 87, 88, 91, 92, 93, 94, 96, 98, 99, 100, 103, 104, 106, 107, 108, 111, 112, 114, 120, 123, 126]}
-
-
 def _trace_inits(t, g):
+    """MKB_C16B_TRACE=<T>_p<q>: real-routing inputs (tools.trace_route)."""
     key = os.environ.get("MKB_C16B_TRACE")
     if not key or g.h != 6144:
         return None
-    if int(key.split("_")[0]) != t:
-        raise ValueError(f"MKB_C16B_TRACE={key} at T{t}")
-    hit = TRACE26[key]
-
-    def xa_init(k, shape, dtype):  # traced under jit: static numpy mask, jnp noise
-        n_all, hh = shape
-        sel = np.zeros((t, hh), bool)
-        for i in range(t):
-            for j in range(4):
-                sel[i, hit[(4 * i + j) % len(hit)]] = True
-        sc = np.full((1, hh), 0.3, np.float32)
-        sc[0, :128] = 0.1
-        x = jnp.where(jnp.asarray(sel), 8.0, jax.random.normal(k, (t, hh), F32) * jnp.asarray(sc))
-        return jnp.tile(x / 8.0, (n_all // t, 1)).astype(dtype)  # every rank's partial = x / 8: AR sum = x
-
-    def gate_init(k, shape, dtype):
-        e, hh = shape
-        return jnp.zeros(shape, dtype).at[jnp.arange(e), jnp.arange(e)].set(1.0)
-
-    return xa_init, gate_init
+    from vllm_torchtpu.kernels.experimental.mkb.tools import trace_route
+    return trace_route.inits(t, key)
 
 
 def operands(t, cfg, g: Geom, layer=0):
