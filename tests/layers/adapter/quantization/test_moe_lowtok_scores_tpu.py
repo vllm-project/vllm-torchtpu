@@ -120,18 +120,26 @@ def _grouped_path(x, logits, weights):
     )
 
 
+# At 448 rows the kernel quantizes its activations to FP8 per row and the
+# grouped matmul per 512-column block of each row (gmm_v2's quant_block_size),
+# so the two differ by their FP8 roundings: 0.062 to 0.065 relative L2 at 8 to
+# 448 rows in a TPU7x bench at these layer shapes, and 0.063 in this test's
+# first TPU run. The bound leaves room for that and stays far below a
+# misrouted or missing expert, which moves the output by much more.
+KERNEL_REL_L2 = 1e-1
+
+
 @pytest.mark.parametrize(
     "rows, kernel, rel_l2",
-    [(CAP, True, 4e-2), (CAP + 64, False, 1e-2)],
+    [(CAP, True, KERNEL_REL_L2), (CAP + 64, False, 1e-2)],
     ids=["448-few-token-kernel", "512-grouped-fallback"],
 )
 def test_scores_op_matches_select_experts_then_fused_moe_func(
     op_fn, rows, kernel, rel_l2
 ):
-    """At 448 rows the kernel quantizes its activations to FP8 per row, which
-    the grouped matmul also does, so the outputs agree to FP8 rounding; at 512
-    rows the op runs fused_moe_func itself, and only the routing weights'
-    rounding differs. Either bound is far below a wrong or missing expert."""
+    """At 448 rows the kernel's per-row FP8 activations differ from the
+    grouped matmul's per-block ones (KERNEL_REL_L2); at 512 rows the op runs
+    fused_moe_func itself, and only the routing weights' rounding differs."""
     x, logits, weights = _operands(rows)
     w13, w2, s13, s2 = weights
     args = (x, jnp.asarray(logits), w13, w2, s13, s2, jnp.int32(START))
