@@ -10,7 +10,7 @@ Prefill/Decode (P/D) disaggregation separates compute-bound **Prefill** (`kv_pro
 
 A production Raiden P/D deployment consists of four components:
 
-1. **Raiden Controller (`examples/disagg/run_raiden_controller.py`)**: Coordinates KV transfer metadata and pool registration across Prefill and Decode workers.
+1. **Reshard control plane**: Coordinates KV transfer metadata and pool registration across Prefill and Decode workers. With `TPU_RAIDEN_RESHARD_IMPL=store` it runs inside each engine's rank-0 worker, with no extra process to start. With the default `controller` it is an external Raiden controller (`examples/disagg/run_raiden_controller.py`).
 2. **Prefill Engine Pool (`kv_role="kv_producer"`)**: Computes prompt prefill, writes KV blocks into the unified/Raiden block pool, and streams KV blocks to the Decode pool.
 3. **Decode Engine Pool (`kv_role="kv_consumer"`)**: Receives KV blocks into its local HBM KV cache (resharding on the fly if P and D meshes differ) and generates output tokens.
 4. **Disaggregated Proxy Router (`examples/disagg/toy_proxy_server.py`)**: Accepts client OpenAI HTTP requests, routes a `max_tokens=1` prefill request to a Prefill instance, and forwards the request with KV transfer parameters to a Decode instance.
@@ -62,13 +62,19 @@ Prefill/Decode pair on one host with `TPU_USE_RAIDEN_KV_CACHE_MANAGER=1` and
 
 ### Step 1: Start the Raiden Controller
 
-Run the Raiden controller on a reachable host/port (default `50055`):
+Run the Raiden controller on a host both engines can reach. `--port` is its only
+argument and is required; the steps below use `50055`:
 
 ```bash
-python examples/disagg/run_raiden_controller.py \
-  --host 0.0.0.0 \
-  --port 50055
+python examples/disagg/run_raiden_controller.py --port 50055
 ```
+
+This step is for the default `TPU_RAIDEN_RESHARD_IMPL=controller`. Engines started
+with `TPU_RAIDEN_RESHARD_IMPL=store` host the reshard service themselves and do not
+read `TPU_RAIDEN_CONTROLLER_ADDRESS`: skip this step, and set
+`TPU_RAIDEN_ADVERTISE_HOST` on each engine to an address the other engine can reach
+(on Kubernetes, the pod IP). `examples/disagg/launch_qwen35_disagg_multihost.sh`
+starts its engines this way.
 
 ### Step 2: Launch Prefill Instance (`kv_producer`)
 
@@ -175,7 +181,7 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | Script / Manifest | Description |
 | :--- | :--- |
 | `examples/disagg/launch_qwen35_p4d2_v2_baseline.sh` | Single-host Qwen3.5 P/D launcher (Prefill and Decode on one host, `TPURaidenConnector` + offloading via `TPUMultiConnector`). |
-| `examples/disagg/launch_qwen35_disagg_multihost.sh` | Turnkey launcher for Qwen3.5 P/D disaggregation supporting `ROLE=controller\|prefill\|decode\|proxy\|all`. |
+| `examples/disagg/launch_qwen35_disagg_multihost.sh` | Launcher for Qwen3.5 multi-host P/D disaggregation. `ROLE=prefill\|decode\|all` starts the engines with `TPU_RAIDEN_RESHARD_IMPL=store`, so no controller is needed; start the proxy separately (Step 4). |
 | `examples/disagg/launch_dsv4_disagg_multihost.sh` | Turnkey launcher for DeepSeek-V4 multi-host P/D disaggregation. |
 | `examples/disagg/run_qwen35_raiden_pcp8_dp8_live_pair.sh` | Live pair script demonstrating heterogeneous resharding from Prefill (`PCP=8`) to Decode (`DP=8`). |
 | `.buildkite/kubernetes/manifests/workloads/qwen3.5-397b-1p1d.yaml` | GKE JobSet manifest for `Qwen3.5-397B-A17B` 1P1D disaggregated serving. |
@@ -188,9 +194,10 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `TPU_USE_RAIDEN_KV_CACHE_MANAGER` | `0` | Enables the Raiden-compatible KV cache block layout and manager. |
-| `TPU_RAIDEN_CONTROLLER_ADDRESS` | `""` | `host:port` of the Raiden coordinator (`run_raiden_controller.py`). |
+| `TPU_RAIDEN_CONTROLLER_ADDRESS` | `""` | `host:port` of the external Raiden controller (`run_raiden_controller.py`). Required with `TPU_RAIDEN_RESHARD_IMPL=controller`; not read with `store`. |
 | `TPU_RAIDEN_JOB_NAME` | `""` | Logical role identifier (`prefill` or `decode`) registered with the Raiden controller. |
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Unique engine replica ID within the job role. |
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel (source rank transfer parallelism). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
-| `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
+| `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Where the reshard control plane runs: `controller` (an external Raiden controller process) or `store` (inside each engine's rank-0 worker). |
+| `TPU_RAIDEN_ADVERTISE_HOST` | `""` | Address other engines use to reach this engine's in-process reshard service. Required with `TPU_RAIDEN_RESHARD_IMPL=store`; a comma-separated list gives one host per data-parallel rank. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
