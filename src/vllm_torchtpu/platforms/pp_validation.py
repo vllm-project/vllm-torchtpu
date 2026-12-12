@@ -154,13 +154,15 @@ def pp_mtp_prefill_kv_only(vllm_config: Any) -> bool:
     """Whether this config runs the drafter for its KV only."""
     from vllm_torchtpu import envs
 
-    spec = vllm_config.speculative_config
-    return bool(
+    if not (
         envs.TPU_PP_MTP_PREFILL_KV
         and vllm_config.parallel_config.pipeline_parallel_size > 1
-        and spec is not None
-        and spec.method == "mtp"
-    )
+    ):
+        # As in the engine core's other patches, nothing past the pipeline
+        # size is read when the gate is off.
+        return False
+    spec = vllm_config.speculative_config
+    return spec is not None and spec.method == "mtp"
 
 
 def patch_engine_core_for_pp_mtp_prefill_kv(vllm_config: Any) -> None:
