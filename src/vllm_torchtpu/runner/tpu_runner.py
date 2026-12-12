@@ -1206,7 +1206,6 @@ class TPUModelRunner(GPUModelRunner):
         self._repetition_penalty = repetition_penalty_tracker.RepetitionPenaltyTracker(
             self.vocab_size,
             self.max_num_reqs,
-            async_scheduling=bool(self.scheduler_config.async_scheduling),
             speculative_decoding=self.speculative_config is not None,
         )
         # 1 on TP rank 0, else 0; built lazily on first use by
@@ -3180,6 +3179,12 @@ class TPUModelRunner(GPUModelRunner):
             self._apply_dense_kv_cache_block_copies(copies)
         return result
 
+    def _settle_prev_async_results(self) -> None:
+        """Put the tokens of the previous async step in the request outputs.
+        This waits for the D2H copy of that step."""
+        self._modify_prev_results()
+        self._pre_async_results = None
+
     def _modify_prev_results(self):
         if self._pre_async_results is None:
             return
@@ -4636,8 +4641,7 @@ class TPUModelRunner(GPUModelRunner):
                 # num_computed_tokens and num_output_tokens; results still
                 # pending then would subtract them again. No forward overlaps
                 # the wait here.
-                self._modify_prev_results()
-                self._pre_async_results = None
+                self._settle_prev_async_results()
             if not has_kv_transfer_group():
                 return EMPTY_MODEL_RUNNER_OUTPUT
             # Even for a zero-token step and if DP lockstep is enabled, we must
@@ -5678,8 +5682,7 @@ class TPUModelRunner(GPUModelRunner):
                 # Deliberate stall: this waits for the previous step's D2H copy
                 # before any of this step's sampling is enqueued. Bounded to the
                 # few steps per request where min_tokens falls in this window.
-                self._modify_prev_results()
-                self._pre_async_results = None
+                self._settle_prev_async_results()
                 return
 
     def _mask_min_tokens(
@@ -6146,6 +6149,19 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 request_seq_lens.append((i, req_state, seq_len, req_id))
 
+        if (
+            rep_pen
+            and self._pre_async_results is not None
+            and self._repetition_penalty.has_placeholder_in_prev_async_step(
+                self.input_batch, self._pre_async_results.req_id_to_index_copy
+            )
+        ):
+            # Async scheduling: the last output id of a penalized request that
+            # the previous step sampled is still a placeholder. Put that step's
+            # tokens in before the seen-token bitmasks read the outputs. This
+            # waits for the previous step's D2H copy before any of this step's
+            # sampling is enqueued.
+            self._settle_prev_async_results()
         tb_step = None
         if not self.is_pooling_model and state.logits_list and self._thinking_budget:
             if self._pre_async_results is not None:
@@ -6153,8 +6169,7 @@ class TPUModelRunner(GPUModelRunner):
                 if self._thinking_budget.needs_output_reseed(
                     r for r in req_ids if r in in_flight
                 ):
-                    self._modify_prev_results()
-                    self._pre_async_results = None
+                    self._settle_prev_async_results()
             tb_step = self._thinking_budget.step_state(
                 req_ids, self.requests, discard_sampled_tokens_req_ids
             )
