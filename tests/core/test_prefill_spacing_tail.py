@@ -28,6 +28,7 @@ _KEYS = (
     "VLLM_TPU_PREFILL_TAIL_LO",
     "VLLM_TPU_PREFILL_TAIL_HI",
     "VLLM_TPU_PREFILL_TAIL_WAIT_S",
+    "VLLM_TPU_PREFILL_TAIL_WAIT_PER_TOKEN_S",
     "VLLM_TPU_PREFILL_TAIL_SLACK",
     "VLLM_TPU_PREFILL_TAIL_CRIT_LO",
     "VLLM_TPU_PREFILL_TAIL_CRIT_HI",
@@ -38,9 +39,10 @@ _KEYS = (
 
 
 def _tail(model_config, monkeypatch, *, p=2.5, wait=1.0, slack=0.9, bypass=0,
-          own=0, frac=1.0, **kw):
+          own=0, frac=1.0, wait_per_tok=0.0, **kw):
     monkeypatch.setenv("VLLM_TPU_PREFILL_TAIL_TARGET_S", str(p))
     monkeypatch.setenv("VLLM_TPU_PREFILL_TAIL_WAIT_S", str(wait))
+    monkeypatch.setenv("VLLM_TPU_PREFILL_TAIL_WAIT_PER_TOKEN_S", str(wait_per_tok))
     monkeypatch.setenv("VLLM_TPU_PREFILL_TAIL_SLACK", str(slack))
     monkeypatch.setenv("VLLM_TPU_PREFILL_TAIL_BYPASS_MAX_TOKENS", str(bypass))
     monkeypatch.setenv("VLLM_TPU_PREFILL_OWN_CHUNK_MIN_TOKENS", str(own))
@@ -193,3 +195,37 @@ def test_noncrit_cadence_fraction(
         n += 1
         assert n < 10
     assert n == decode_only
+
+
+def test_guard_wait_per_token_caps_short_output(model_config, monkeypatch, clock):
+    """WAIT_PER_TOKEN_S 0.01: a 20-token prompt is held at most 0.2 s (not
+    WAIT_S 1 s); a 200-token decoder keeps it critical meanwhile."""
+    s, h = _with_decoder(model_config, monkeypatch, clock, wait_per_tok=0.01)
+    s.add_request(_req("slack", 16, h, 2, clock.t, max_tokens=20))
+    assert _step(s) == {"dec": 1}
+    clock.t += 0.25  # waited 0.25 s >= 0.01 x 20
+    assert _step(s) == {"dec": 1, "slack": 16}
+    assert s._tail_skips == 1
+
+
+def test_guard_wait_per_token_tiny_never_holds(model_config, monkeypatch, clock):
+    """A per-token budget far below one step: the prompt runs on the first
+    step after it arrived, as with the guard off."""
+    s, h = _with_decoder(model_config, monkeypatch, clock, wait_per_tok=1e-5)
+    clock.t += 0.01
+    s.add_request(_req("slack", 16, h, 2, clock.t - 0.01, max_tokens=20))
+    assert _step(s) == {"dec": 1, "slack": 16}
+    assert s._tail_skips == 0
+
+
+def test_guard_wait_per_token_long_output_keeps_flat_wait(
+    model_config, monkeypatch, clock
+):
+    """The cap never lengthens the hold: 0.01 x 20 = 0.2 s, but with
+    WAIT_S 0.1 s the prompt runs after 0.1 s."""
+    s, h = _with_decoder(model_config, monkeypatch, clock, wait=0.1,
+                         wait_per_tok=0.01)
+    s.add_request(_req("slack", 16, h, 2, clock.t, max_tokens=20))
+    assert _step(s) == {"dec": 1}
+    clock.t += 0.15
+    assert _step(s) == {"dec": 1, "slack": 16}

@@ -323,6 +323,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.tail_lo = envs.VLLM_TPU_PREFILL_TAIL_LO
         self.tail_hi = envs.VLLM_TPU_PREFILL_TAIL_HI
         self.tail_wait_s = envs.VLLM_TPU_PREFILL_TAIL_WAIT_S
+        self.tail_wait_per_tok_s = envs.VLLM_TPU_PREFILL_TAIL_WAIT_PER_TOKEN_S
         self.tail_slack = envs.VLLM_TPU_PREFILL_TAIL_SLACK
         self.tail_crit_lo = envs.VLLM_TPU_PREFILL_TAIL_CRIT_LO
         self.tail_crit_hi = envs.VLLM_TPU_PREFILL_TAIL_CRIT_HI
@@ -531,11 +532,14 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         ):
             return False
         waited = self._tail_now - request.arrival_time
-        if waited >= self.tail_wait_s:
+        wait_s = self.tail_wait_s
+        if self.tail_wait_per_tok_s > 0:
+            wait_s = min(wait_s, self.tail_wait_per_tok_s * request.max_tokens)
+        if waited >= wait_s:
             return False
         own = (
             waited
-            + self.tail_wait_s
+            + wait_s
             + request.max_tokens * self._tail_tok_s
             + _TAIL_GUARD_PREFILL_S
         )

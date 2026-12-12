@@ -458,6 +458,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TAIL_LO: float = 0.75
     VLLM_TPU_PREFILL_TAIL_HI: float = 1.5
     VLLM_TPU_PREFILL_TAIL_WAIT_S: float = 2.0
+    VLLM_TPU_PREFILL_TAIL_WAIT_PER_TOKEN_S: float = 0.0
     VLLM_TPU_PREFILL_TAIL_SLACK: float = 0.9
     VLLM_TPU_PREFILL_TAIL_CRIT_LO: float = 0.6
     VLLM_TPU_PREFILL_TAIL_CRIT_HI: float = 1.6
@@ -3355,6 +3356,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREFILL_TAIL_HI": env_nonnegative_float("VLLM_TPU_PREFILL_TAIL_HI", 1.5),
     "VLLM_TPU_PREFILL_TAIL_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TAIL_WAIT_S", 2.0
+    ),
+    # With VLLM_TPU_PREFILL_TAIL_TARGET_S: the tail guard holds a waiting
+    # prompt at most this many seconds per output token it will produce
+    # (and never longer than VLLM_TPU_PREFILL_TAIL_WAIT_S), so short-output
+    # prompts, whose seconds per output token a wait inflates the most, are
+    # held little or not at all. 0 (default) = the flat WAIT_S for every
+    # prompt.
+    "VLLM_TPU_PREFILL_TAIL_WAIT_PER_TOKEN_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TAIL_WAIT_PER_TOKEN_S", 0.0
     ),
     "VLLM_TPU_PREFILL_TAIL_SLACK": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TAIL_SLACK", 0.9
