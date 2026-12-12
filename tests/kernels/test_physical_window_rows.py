@@ -222,6 +222,49 @@ def test_window_runs_map_to_their_slots_rows(case):
         assert (start < topk).mean() > 0.3, (start < topk).mean()
 
 
+def test_window_run_descriptors_match_their_definition():
+    """Each token's run start is the slot after its last slot that is not
+    both one of the consecutive newest positions and inside its window, rounded
+    up to the run unit; window starts that cut into, cover or miss the suffix,
+    -1 slots, tokens outside any window and past the valid count."""
+    num_tokens, topk, valid = 96, 256, 90
+    unit, shift = sparse_mla.WINDOW_RUN_UNIT, sparse_mla.WINDOW_RUN_SHIFT
+    rng = np.random.default_rng(7)
+    topk_idx = np.zeros((num_tokens, topk), np.int32)
+    lo = np.zeros(num_tokens, np.int32)
+    for t in range(num_tokens):
+        ctx = int(rng.integers(topk + 1, 20000))
+        n = topk if t % 7 == 0 else int(rng.integers(0, topk + 1))
+        older = rng.choice(ctx - n, topk - n, replace=False)
+        topk_idx[t] = np.sort(np.concatenate([older, np.arange(ctx - n, ctx)]))
+        lo[t] = (ctx - 1) - int(rng.integers(topk if t % 7 == 0 else 0, 3 * topk))
+        if t % 11 == 3:
+            topk_idx[t, : int(rng.integers(1, 8))] = -1
+        if t % 13 == 5:
+            lo[t] = native_sc_gather.WINDOW_SPMEM
+    live = (topk_idx != -1).sum(-1)
+    got = np.asarray(
+        sparse_mla.window_run_descriptors(
+            jnp.asarray(topk_idx), jnp.asarray(live), jnp.asarray(lo), jnp.int32(valid)
+        )
+    )
+    slot = np.arange(topk)
+    first = topk_idx[:, -1] - (topk - 1)
+    ok = (topk_idx == first[:, None] + slot) & (topk_idx >= lo[:, None])
+    start = np.where(ok, 0, slot + 1).max(1)
+    start = -(-start // unit) * unit
+    usable = (
+        (live == topk)
+        & (topk_idx[:, -1] - lo < native_sc_gather.WINDOW_ROWS)
+        & (np.arange(num_tokens) < valid)
+    )
+    start = np.where(usable, start, topk)
+    row = np.where(start < topk, first + start - lo, 0)
+    np.testing.assert_array_equal(got, (row << shift) | (start // unit))
+    cut = usable & (lo > first) & (start < topk) & (start > 0)
+    assert cut.any() and (start == topk).any() and (start == 0).any()
+
+
 def _window_attention_inputs(
     num_tokens, used, heads, nope, rope, topk, page_size, pps, total, recent=0.5
 ):
