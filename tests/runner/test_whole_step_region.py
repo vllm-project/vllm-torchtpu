@@ -1169,3 +1169,75 @@ def test_warmup_sampler_variants_off_without_the_whole_step(env, flag, ready):
     r = _variant_runner(ready=ready)
     r._warmup_whole_step_sampler_variants(16)
     assert r.batches == []
+
+
+
+def _padding_mask_frames(monkeypatch, splits, dedupe_mask=False):
+    """The real MKB anchor operand list (`mkb_backbone._anchor_operands`) read
+    in a guarded region trace over steps whose row split points the reused
+    token padding mask at another tensor (the least recent freed).
+    ``dedupe_mask`` (fault control) runs the mask through the id() dedupe as
+    the anchor did."""
+    import gc
+    import types
+
+    import vllm.distributed
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.layers.adapter import token_padding
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+    rank = torch.zeros((1, 1), dtype=torch.int32)
+    monkeypatch.setattr(pallas_all_reduce, "armed_rank", lambda ranks: rank)
+    group = types.SimpleNamespace(ranks=[0])
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: group)
+    plan = types.SimpleNamespace(sites=[], norm_keys={})
+    if dedupe_mask:
+        real = mkb_backbone._anchor_operands
+
+        def operands(inner, plan):
+            out = real(inner, plan)
+            seen = {id(t) for t in out[:-1]}
+            return out[:-1] + [t for t in out[-1:] if id(t) not in seen]
+
+        monkeypatch.setattr(mkb_backbone, "_anchor_operands", operands)
+
+    torch._dynamo.reset()
+    state = token_padding.TokenPaddingState(
+        local_padding_mask=torch.zeros(16, dtype=torch.bool), reuse=True
+    )
+    state.REUSED_MASKS = 2
+    monkeypatch.setattr(token_padding, "_padding_state", state)
+    counter = CompileCounterWithBackend("aot_eager")
+
+    def body(x):
+        ops = mkb_backbone._anchor_operands(None, plan)
+        return x + ops[0][0, 0] * 0 + ops[-1][:8].float()
+
+    fn = torch.compile(
+        body, backend=counter, fullgraph=True,
+        options={"guard_filter_fn": W.guard_filter},
+    )
+    outs = []
+    for valid in splits:
+        state.update(valid, 8)
+        gc.collect()
+        outs.append(fn(torch.zeros(8)))
+    return counter.frame_count, outs
+
+
+def test_anchor_padding_mask_switch_does_not_drop_the_region_program(monkeypatch):
+    splits = [3, 5, 6, 2, 3]
+    frames, outs = _padding_mask_frames(monkeypatch, splits)
+    assert frames == 1
+    # The mask is a graph input: each step reads its own split's mask.
+    for valid, out in zip(splits, outs):
+        want = torch.zeros(8)
+        want[valid:] = 1.0
+        assert torch.equal(out, want), (valid, out)
+
+
+def test_anchor_padding_mask_fault_control_id_dedupe_recompiles(monkeypatch):
+    frames, _ = _padding_mask_frames(monkeypatch, [3, 5, 6, 2, 3], dedupe_mask=True)
+    assert frames > 1
