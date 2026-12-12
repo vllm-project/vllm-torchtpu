@@ -54,7 +54,7 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import envs, model_features, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
@@ -213,6 +213,26 @@ def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
         dp_rank=dp_rank,
         dp_size=dp_size,
         ep_group=ep_group,
+    )
+
+
+def _release_jax_caches() -> None:
+    """Drop JAX's caches after warm-up: ``jax.clear_caches()`` empties the
+    trace and lowering caches and every ``jax.jit`` executable cache.
+
+    Runs when a model directory turns on ``SharedFeatures.release_jax_caches``.
+
+    Every bucket is compiled by now and the Pallas kernels live inside those
+    programs, so the caches are only needed if JAX code runs again outside
+    them: a ``jax.jit`` function called after this traces and compiles again
+    (or loads from the persistent compilation cache) on its next call.
+    """
+    import jax
+
+    jax.clear_caches()
+    logger.info_once(
+        "Dropped JAX trace, lowering and jit executable caches after warm-up "
+        "(release_jax_caches)."
     )
 
 
@@ -1046,6 +1066,8 @@ class TPUWorker(WorkerBase):
         # torch records every compile artifact for save_cache_artifacts(), which
         # vLLM never calls; drop the record so its memory can be freed.
         CacheArtifactManager.clear()
+        if model_features.current().release_jax_caches:
+            _release_jax_caches()
         # Before freeze_gc_heap(), whose collection then frees the graphs.
         _drop_traced_module_refs()
         # The warmed worker holds a large static heap (model, compiled

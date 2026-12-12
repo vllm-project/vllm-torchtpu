@@ -53,6 +53,16 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Worker: drop JAX's caches after warm-up (trace, lowering and jit
+    # executables; every bucket is compiled, and a jax.jit function called
+    # again afterwards traces and compiles again).
+    # Off by default: a jax.jit function first called after warm-up traces and
+    # compiles again, so it is safe only where warm-up covers every bucket.
+    # TODO(DRZDONG): default once a served recompilation check
+    # (VLLM_XLA_CHECK_RECOMPILATION=1) on two models shows 0 post-warmup compiles
+    # with it on; then the field is removed.
+    release_jax_caches: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

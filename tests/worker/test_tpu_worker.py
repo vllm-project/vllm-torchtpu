@@ -632,6 +632,36 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     assert calls == ["drop", "freeze"]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_warmup_releases_jax_caches_only_when_a_model_turns_it_on(monkeypatch, enabled):
+    """A jit executable warm-up compiled is dropped after warm-up, before the
+    heap is frozen, only with ``release_jax_caches`` on."""
+    import jax
+    import jax.numpy as jnp
+    from model_features_test_utils import turn_on
+
+    turn_on(monkeypatch, release_jax_caches=enabled)
+
+    @jax.jit
+    def warmed(x):
+        return x + 1
+
+    sizes_at_freeze = []
+    worker = _build_worker(_make_vllm_config())
+    worker.model_runner = SimpleNamespace(capture_model=lambda: warmed(jnp.ones(4)))
+    with (
+        patch.object(
+            tpu_worker,
+            "freeze_gc_heap",
+            side_effect=lambda: sizes_at_freeze.append(warmed._cache_size()),
+        ),
+        patch.object(tpu_worker, "_drop_traced_module_refs"),
+        patch.object(tpu_worker, "maybe_attach_gc_debug_callback"),
+    ):
+        worker.compile_or_warm_up_model()
+    assert sizes_at_freeze == [0 if enabled else 1]
+
+
 def test_reset_encoder_cache_delegates_to_model_runner():
     worker = TPUWorker.__new__(TPUWorker)
     worker.model_runner = MagicMock()
