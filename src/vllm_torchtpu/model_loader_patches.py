@@ -196,7 +196,7 @@ def _is_stacked_expert_weight(name: str) -> bool:
 def _reject_stacked_expert_placement(name: str) -> None:
     from vllm_torchtpu.layers.adapter import expert_placement
 
-    if expert_placement.fetch_filter_ids(name) is not None:
+    if expert_placement.placed_ranks(name) is not None:
         raise NotImplementedError(
             f"TPU_EXPERT_PLACEMENT is not supported with stacked expert tensor {name!r}"
         )
