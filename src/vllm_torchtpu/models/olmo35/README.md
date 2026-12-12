@@ -24,7 +24,8 @@ Models:
   architecture yet): `Olmo35Config` and `Olmo3MoeConfig`, which reads Ai2's
   release config into the same fields and rejects settings the model does not
   implement; their `AutoConfig` registration; and `TPUOlmo35Config`, the vLLM
-  config hook that turns prefix caching off and rejects the features the
+  config hook that turns prefix caching off unless the unified block pool is
+  on (`TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1`) and rejects the features the
   model does not support.
 - `model.py`: the model and its checkpoint loader, which also renames Ai2's
   release tensor names. The KDA, latent-MoE and

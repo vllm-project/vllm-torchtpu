@@ -11,14 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""OLMo 3.5 end to end with dummy weights and default flags.
+"""OLMo 3.5 end to end with dummy weights.
 
 The unit tests stub vLLM out. This one starts the real engine on a small
 OLMo 3.5 config, so it covers what only a served model exercises: the
 config hook turning prefix caching off under default flags, the KDA state
 allocation on the per-layer layout, prefill and decode through the fused
 KDA kernel with value heads wider than key heads, the NoPE attention layer
-and the latent MoE.
+and the latent MoE. A second test opts in to the unified block pool with
+prefix caching and checks that a prefix-cache hit, which resumes the KDA
+state from a cached block through the pooled KDA op, generates the same
+tokens as a miss.
 
 The config keeps the production layer pattern at four layers: three KDA
 layers then a full-attention one, a dense FFN first and latent MoE after.
@@ -53,6 +56,8 @@ pytestmark = [pytest.mark.tpu_test, pytest.mark.spawns_tpu_workers]
 
 NUM_PROMPTS = 4
 MAX_TOKENS = 8
+# Room for prompts a few state blocks long in the prefix-caching test.
+APC_MAX_MODEL_LEN = 8192
 
 
 # The small model in Ai2's release format (`model_type: olmo3moe`). The
@@ -84,7 +89,7 @@ _AI2_CONFIG = {
     "latent_moe_dim": 256,
     "n_routed_experts": 8,
     "num_experts_per_tok": 2,
-    "max_position_embeddings": 2048,
+    "max_position_embeddings": APC_MAX_MODEL_LEN,
     "rms_norm_eps": 1e-6,
     "embed_scale": math.sqrt(512),
     "embed_norm": True,
@@ -123,7 +128,7 @@ def tiny_olmo35(request, tmp_path_factory: pytest.TempPathFactory) -> str:
         moe_latent_size=256,
         num_experts=8,
         num_experts_per_tok=2,
-        max_position_embeddings=2048,
+        max_position_embeddings=APC_MAX_MODEL_LEN,
         architectures=["Olmo35ForCausalLM"],
     )
     assert config.layer_types == ["linear_attention"] * 3 + ["full_attention"]
@@ -161,14 +166,65 @@ def test_olmo35_generates_with_default_flags(monkeypatch, tiny_olmo35: str):
             ),
         )
     finally:
-        # Wait for the engine process to exit: the next engine in this session
-        # needs the chip, and `del llm` alone does not wait for it.
-        llm.llm_engine.engine_core.shutdown()
-        del llm
-        cleanup_dist_env_and_memory()
+        _shutdown(llm)
 
     assert len(outputs) == NUM_PROMPTS
     for output in outputs:
         token_ids = output.outputs[0].token_ids
         assert len(token_ids) == MAX_TOKENS
         assert all(0 <= t < 1024 for t in token_ids)
+
+
+def _shutdown(llm: LLM) -> None:
+    # Wait for the engine process to exit: the next engine in this session
+    # needs the chip, and `del llm` alone does not wait for it.
+    llm.llm_engine.engine_core.shutdown()
+    del llm
+    cleanup_dist_env_and_memory()
+
+
+@pytest.mark.timeout(1800)
+def test_olmo35_prefix_cache_hit_matches_miss(monkeypatch, tiny_olmo35: str):
+    """With the unified pool and prefix caching on, a request that shares a
+    prefix of a few state blocks with an earlier one resumes from the cached
+    KDA state and must generate the same tokens as when it runs cold."""
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+    llm = LLM(
+        model=tiny_olmo35,
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        max_model_len=APC_MAX_MODEL_LEN,
+        max_num_seqs=NUM_PROMPTS,
+        max_num_batched_tokens=APC_MAX_MODEL_LEN,
+        gpu_memory_utilization=0.5,
+        enable_prefix_caching=True,
+        seed=0,
+    )
+    try:
+        assert llm.llm_engine.vllm_config.cache_config.enable_prefix_caching
+        # Align mode caches the KDA state only at state-block boundaries (a
+        # few hundred tokens for this config), so the shared prefix spans
+        # several blocks.
+        shared = [(11 * j) % 1000 + 10 for j in range(4000)]
+        tail_a = [(13 * j) % 1000 + 10 for j in range(37)]
+        tail_b = [(17 * j) % 1000 + 10 for j in range(53)]
+        assert len(shared) + len(tail_b) + MAX_TOKENS <= APC_MAX_MODEL_LEN
+        params = SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True)
+
+        def generate(token_ids):
+            (output,) = llm.generate(
+                [{"prompt_token_ids": token_ids}], sampling_params=params
+            )
+            return output
+
+        assert generate(shared + tail_a).num_cached_tokens == 0
+        hit = generate(shared + tail_b)
+        assert llm.reset_prefix_cache()
+        miss = generate(shared + tail_b)
+    finally:
+        _shutdown(llm)
+
+    assert hit.num_cached_tokens > 0
+    assert miss.num_cached_tokens == 0
+    assert len(hit.outputs[0].token_ids) == MAX_TOKENS
+    assert list(hit.outputs[0].token_ids) == list(miss.outputs[0].token_ids)
