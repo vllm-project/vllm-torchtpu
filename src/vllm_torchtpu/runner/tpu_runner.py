@@ -326,9 +326,11 @@ class _ChunkSamplingParams:
 # once; the compiled variant is derived from it, and the dispatchers pick
 # eager on CPU (unit tests, pre-init paths) since the tpu backend cannot
 # trace CPU tensors.
-def _stack_mamba_groups_impl(*groups: torch.Tensor) -> torch.Tensor:
+def _stack_mamba_groups_impl(groups: tuple[torch.Tensor, ...]) -> torch.Tensor:
     """Stack multiple mamba state-index group tensors [width] -> [G, width]
-    inside a single compiled program (avoiding an eager aten.stack on TPU)."""
+    inside a single compiled program (avoiding an eager aten.stack on TPU).
+    One tuple argument, not *groups, so the tpu_compile wrapper can dispatch
+    it directly."""
     return torch.stack(groups, dim=0)
 
 
@@ -450,7 +452,7 @@ def _stack_or_single_mamba_groups(groups: list[torch.Tensor]) -> torch.Tensor:
         if groups[0].device.type == "tpu"
         else _stack_mamba_groups_impl
     )
-    return fn(*groups)
+    return fn(tuple(groups))
 
 
 def _spec_seed_and_rollback(
@@ -629,7 +631,7 @@ def _substitute_placeholder_token(
 
 
 @_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("substitute_and_extract_draft_token_ids")
 def _substitute_and_extract_draft_token_ids(
     input_ids: torch.Tensor,
     substitution_indices: torch.Tensor,

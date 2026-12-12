@@ -492,7 +492,7 @@ def compute_num_rejected(
 
 
 @_static_shape_args
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _compiled_pad_non_spec_next_tokens(
     selected: torch.Tensor,
     k: int,
