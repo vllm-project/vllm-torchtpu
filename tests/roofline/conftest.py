@@ -73,12 +73,15 @@ UNIT_DTYPES: Dtypes = Dtypes(
     lm_head=1.0,
 )
 UNIT_PARALLEL: Parallel = Parallel(tp=1, pp=1, ep=1, moe="tp_slice")
-LOCKED_FIXTURE_FILES: tuple[str, ...] = (
-    "qwen3_5_397b_fp8.json",
-    "qwen3_5_397b_nvfp4.json",
-    "glm_5_2_fp8.json",
-    "glm_5_2_nvfp4.json",
-)
+
+
+def _load_locked_fixture_files() -> tuple[str, ...]:
+    """Load locked HuggingFace checkpoint filenames from fixtures/manifest.json."""
+    manifest = json.loads((FIXTURES_DIR / "manifest.json").read_text(encoding="utf-8"))
+    return tuple(str(entry["fixture"]) for entry in manifest["checkpoints"])
+
+
+LOCKED_FIXTURE_FILES: tuple[str, ...] = _load_locked_fixture_files()
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,21 +103,45 @@ def _read_fixture_json(fixture_name: str) -> dict[str, object]:
 def load_locked_config(
     fixture_name: str = "qwen3_5_397b_fp8.json",
 ) -> dict[str, object]:
-    """Return a fresh copy of one of the 4 locked basis HF checkpoint configs."""
+    """Return a fresh copy of a locked HuggingFace checkpoint config."""
     return copy.deepcopy(_read_fixture_json(fixture_name))
+
+
+@lru_cache(maxsize=1)
+def _locked_draft_fixture_map() -> dict[str, str]:
+    """Derive checkpoint fixture -> draft_fixture mapping from manifest.json."""
+    manifest = _read_fixture_json("manifest.json")
+    checkpoints = manifest.get("checkpoints")
+    if not isinstance(checkpoints, list):
+        return {}
+    return {
+        str(entry["fixture"]): str(entry["draft_fixture"])
+        for entry in checkpoints
+        if isinstance(entry, dict)
+        and entry.get("fixture")
+        and entry.get("draft_fixture")
+    }
+
+
+def load_locked_draft_config(fixture_name: str) -> dict[str, object] | None:
+    """Return a fresh copy of a locked fixture's companion draft config if defined."""
+    draft_name = _locked_draft_fixture_map().get(fixture_name)
+    if draft_name is None:
+        return None
+    return copy.deepcopy(_read_fixture_json(draft_name))
 
 
 def load_locked_geometry(
     fixture_name: str = "qwen3_5_397b_fp8.json",
 ) -> ModelGeometry:
-    """Parse one of the 4 locked basis HF checkpoint configs into ModelGeometry."""
+    """Parse a locked HuggingFace checkpoint config into ModelGeometry."""
     return from_hf_config(_read_fixture_json(fixture_name))
 
 
 def load_locked_dtypes(
     fixture_name: str = "qwen3_5_397b_fp8.json",
 ) -> Dtypes:
-    """Derive Dtypes from one of the 4 locked basis HF checkpoint configs."""
+    """Derive Dtypes from a locked HuggingFace checkpoint config."""
     return dtypes_from_hf_config(_read_fixture_json(fixture_name))
 
 
