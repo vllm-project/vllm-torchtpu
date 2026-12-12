@@ -253,7 +253,10 @@ def calculate_block_sizes(
     rules tuned with this kernel:
     - decode VMEM counts the compute tiles once rather than per lane, plus the
       K/V tiles and sub-chunk scores Mosaic spills when q is split, against a
-      cap of 85% of VMEM;
+      cap of 85% of VMEM, for the FULL scope only: a DCP pass (CACHE_ONLY or
+      NEW_TOKENS_ONLY) keeps the default decode tiles, which ran faster on
+      TPU7x at the Qwen3.5 TP8 + DCP4 shapes (the tuned ones took 1.05x the
+      cached-token pass's time and 1.03x the new-token pass's);
     - without LSE, the fp8 compute threshold on a chip with fp8 compute, with
       the fp8/bf16 throughput ratio rounded rather than floored;
     - prefill bq is clamped to the token count aligned to the MXU width;
@@ -509,8 +512,13 @@ def calculate_block_sizes(
         # the tuned tiles, decode compute tiles are not replicated across
         # batch_size, which allows a decode cap of 85% (so bkv_sz reaches 4096,
         # 32 pages, with an fp8 KV cache). Without them, decode VMEM is counted
-        # and capped like prefill.
-        tuned_decode = tuned_tiles and fixed_bq_sz is not None
+        # and capped like prefill. A DCP pass keeps the default decode tiles
+        # (see the docstring).
+        tuned_decode = (
+            tuned_tiles
+            and fixed_bq_sz is not None
+            and serve_cfgs.attention_scope == configs.AttentionScope.FULL
+        )
         capped_vmem_limit_bytes = vmem_limit_bytes * (
             0.85 if tuned_decode else _VMEM_FRACTION
         )
