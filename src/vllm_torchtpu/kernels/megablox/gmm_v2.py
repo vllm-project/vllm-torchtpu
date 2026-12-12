@@ -74,6 +74,27 @@ def situ_and_mul(
     return gate * up
 
 
+def parse_situ_act_fn(act_fn: str) -> tuple[float, float | None] | None:
+    """Parse ``situ:<beta>:<linear_beta|none>`` into ``(beta, linear_beta)``."""
+    if not isinstance(act_fn, str) or not act_fn.startswith("situ:"):
+        return None
+    parts = act_fn.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        beta = float(parts[1])
+        linear_beta = None if parts[2] == "none" else float(parts[2])
+    except ValueError:
+        return None
+    if not math.isfinite(beta) or beta <= 0.0:
+        return None
+    if linear_beta is not None and (
+        not math.isfinite(linear_beta) or linear_beta <= 0.0
+    ):
+        return None
+    return beta, linear_beta
+
+
 def interleave_lane(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
     """Interleaves two arrays along lane dim at zero-cost."""
     assert lhs.shape == rhs.shape
@@ -138,9 +159,12 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
             gate = jnp.minimum(jax.nn.silu(acc_gate), limit)
             return gate * jnp.clip(acc_up, -limit, limit)
         case str() if fuse_act.startswith("situ:"):
-            _, beta, linear_beta = fuse_act.split(":")
-            linear_beta = None if linear_beta == "none" else float(linear_beta)
-            return situ_and_mul(acc_gate, acc_up, float(beta), linear_beta)
+            situ_params = parse_situ_act_fn(fuse_act)
+            if situ_params is None:
+                raise NotImplementedError(
+                    f"Unsupported activation function: {fuse_act}"
+                )
+            return situ_and_mul(acc_gate, acc_up, *situ_params)
         case _:
             raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
 

@@ -202,55 +202,18 @@ def _prepare_moe_weights(layer, w13_scale_f, w2_scale_f, requant_block):
 
 def _prebuild_w4a8(layer, activation, configured_block):
     """Admit the proposed runtime layout while checkpoint weights are intact."""
-    from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_fused_moe_ep
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_w4a8_fused_moe_ep
 
-    if not (
-        envs.USE_MOE_FUSED_EP_KERNEL
-        and envs.MOE_FUSED_EP_ENABLE_W4A8
-        and layer.moe_config.moe_parallel_config.use_ep
-    ):
-        return None, configured_block
-    from vllm_torchtpu.kernels.fused_moe.v2.host import PACK4, U32_SUBLANE_TILE
-
-    block = U32_SUBLANE_TILE * PACK4 if configured_block is None else configured_block
-    hidden = layer.w13_weight.shape[-1] * 2
-    inter = layer.w2_weight.shape[-1] * 2
-    if block <= 0 or hidden % block:
-        logger.info_once(
-            "NVFP4 fused EP not engaged: weight block-%d cannot "
-            "serve hidden=%d; retaining the GMM weight recipe.",
-            block,
-            hidden,
-        )
-        return None, configured_block
-    inter = align_to(inter, block)
-    experts = layer.w13_weight.shape[0]
-    # Admission reads only shapes/dtypes. Meta tensors allocate no weight
-    # storage and describe Torch's packed, K-major FP4 representation.
-    weights = (
-        torch.empty(
-            (experts, hidden, inter), dtype=torch.float4_e2m1fn_x2, device="meta"
-        ),
-        torch.empty(
-            (experts, inter, hidden // 2), dtype=torch.float4_e2m1fn_x2, device="meta"
-        ),
-        torch.empty(
-            (experts, hidden // block, 1, 2 * inter), dtype=torch.float32, device="meta"
-        ),
-        torch.empty(
-            (experts, inter // block, 1, hidden), dtype=torch.float32, device="meta"
-        ),
-    )
-    op = prebuild_fused_moe_ep(
+    return prebuild_w4a8_fused_moe_ep(
         layer,
-        topk=layer.moe_config.experts_per_token,
-        renormalize=layer.renormalize,
-        activation=activation,
-        weight_format="fp4",
-        rhs_qb=block,
-        weights=weights,
+        activation,
+        configured_block,
+        experts=layer.w13_weight.shape[0],
+        hidden=layer.w13_weight.shape[-1] * 2,
+        inter=layer.w2_weight.shape[-1] * 2,
+        pad_inter=True,
+        format_label="NVFP4",
     )
-    return op, block if op is not None else configured_block
 
 
 @register_quantization_config(get_tpu_quant_method(NVFP4))
@@ -428,9 +391,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             FUSED_MOE_EP_OP_ATTR,
-            fused_moe_ep_unsupported_reason,
-            register_fused_scale_buffers,
-            register_score_bias_buffer,
+            arm_w4a8_fused_moe_ep,
+            validate_w4a8_fused_moe_ep_weights,
         )
 
         # Preserve main's explicit requantization recipe for the GMM path.
@@ -448,25 +410,26 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             layer, w13_scale_f, w2_scale_f, requant_block
         )
         if op is not None:
-            validate_prepared = (
-                adaptive_moe.fused_moe_ep_unsupported_reason
-                if self._use_adaptive_fused_moe
-                else fused_moe_ep_unsupported_reason
-            )
-            reason = validate_prepared(
-                layer,
-                weights,
-                activation_str,
-                weight_format="fp4",
-                rhs_qb=requant_block,
-            )
             # Admission already accepted the proposed layout. A mismatch in
             # the actual tensors is a preparation bug, not a fallback case.
-            if self._use_adaptive_fused_moe and reason is not None:
-                raise ValueError(f"adaptive NVFP4 prepared weights: {reason}")
-            assert reason is None, (
-                f"NVFP4 fused EP prepared weights violate the admitted layout: {reason}"
-            )
+            if self._use_adaptive_fused_moe:
+                reason = adaptive_moe.fused_moe_ep_unsupported_reason(
+                    layer,
+                    weights,
+                    activation_str,
+                    weight_format="fp4",
+                    rhs_qb=requant_block,
+                )
+                if reason is not None:
+                    raise ValueError(f"adaptive NVFP4 prepared weights: {reason}")
+            else:
+                validate_w4a8_fused_moe_ep_weights(
+                    layer,
+                    weights,
+                    activation_str,
+                    requant_block,
+                    format_label="NVFP4",
+                )
         w13, w2, w13_scale_4d, w2_scale_4d = weights
 
         for attr in (
@@ -513,15 +476,19 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
             )
 
-        if self._use_adaptive_fused_moe:
-            self._adaptive_fused_moe_op = op
-        else:
-            setattr(self, FUSED_MOE_EP_OP_ATTR, op)
-        if op is not None:
-            register_score_bias_buffer(layer)
-            register_fused_scale_buffers(layer)
-            logger.info_once("NVFP4 fused EP W4A8 enabled: block-%d", requant_block)
-        else:
+        op_attr = (
+            adaptive_moe.FUSED_MOE_EP_OP_ATTR
+            if self._use_adaptive_fused_moe
+            else FUSED_MOE_EP_OP_ATTR
+        )
+        if not arm_w4a8_fused_moe_ep(
+            self,
+            layer,
+            op,
+            requant_block,
+            format_label="NVFP4",
+            op_attr=op_attr,
+        ):
             logger.info_once(
                 "NVFP4 GMM W4A16 enabled: block-%d", requant_block or self.group_size
             )
@@ -549,23 +516,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 router_logits,
             )
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
-            fused_moe_ep,
             fused_moe_ep_supported,
-            score_bias_operand,
+            run_w4a8_fused_moe_ep,
         )
 
         if fused_moe_ep_supported(self):
-            return fused_moe_ep(
-                self,
-                x,
-                layer.w13_weight,
-                layer.w2_weight,
-                layer._tpu_fused_w13_scale,
-                layer._tpu_fused_w2_scale,
-                router_logits,
-                score_bias_operand(layer),
-                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
-            )
+            return run_w4a8_fused_moe_ep(self, layer, x, router_logits)
 
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE

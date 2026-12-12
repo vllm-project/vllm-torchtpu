@@ -70,7 +70,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+from vllm_torchtpu.utils import align_to, fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -572,6 +572,7 @@ def fused_moe_ep(
     hash_ids: torch.Tensor | None = None,
     *,
     is_sequence_parallel: bool = False,
+    skip_padded_tokens: bool | None = None,
 ) -> torch.Tensor:
     """Run one MoE layer through the fused EP kernel.
 
@@ -587,6 +588,10 @@ def fused_moe_ep(
     thing on the layer -- prebuild built the op's signature around that.
     Getting it wrong is a torch arity error at the first call, not a wrong
     answer.
+
+    `skip_padded_tokens` overrides `envs.TPU_MOE_SKIP_PADDED_TOKENS` when not
+    None, so quant methods whose GMM path always drops padded rows can match
+    that behavior on the armed path.
     """
     op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
     if w1.dtype == torch.float4_e2m1fn_x2:
@@ -603,7 +608,12 @@ def fused_moe_ep(
     router_logits, score_bias, hash_ids = _simulated_routing_operands(
         router_logits, score_bias, hash_ids
     )
-    if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+    should_skip_padded = (
+        envs.TPU_MOE_SKIP_PADDED_TOKENS
+        if skip_padded_tokens is None
+        else skip_padded_tokens
+    )
+    if should_skip_padded:
         router_logits = token_padding.mask_router_logits_for_padding(
             router_logits, is_sequence_parallel
         )
@@ -835,6 +845,7 @@ def prebuild_fused_moe_ep(
     rhs_qb=None,
     weights=None,
     supplies_hash_ids=False,
+    device: torch.device | None = None,
 ) -> Any | None:
     """Resolve the mesh and build the fused-EP op for one layer.
 
@@ -858,10 +869,16 @@ def prebuild_fused_moe_ep(
     in (`_scales_expert_second_minor`), so no caller has to predict it.
 
     `weights` optionally supplies (w1, w2, w1_scale, w2_scale) before they are
-    installed on the layer. NVFP4 uses meta tensors describing the proposed
-    requantized layout so admission precedes any lossy weight conversion.
-    The caller must validate the actual prepared tensors before installing
-    them; the built op closes over configuration, never these tensors.
+    installed on the layer. W4A8 FP4 callers pass meta tensors describing the
+    proposed requantized layout so admission precedes any lossy weight
+    conversion. The caller must validate the actual prepared tensors before
+    installing them; the built op closes over configuration, never these
+    tensors.
+
+    `device` optionally specifies where to place `_RANK_BUFFER`. When omitted
+    it falls back to `layer.w13_weight.device`; callers whose checkpoint
+    weights are still stored under packed attributes before conversion pass
+    their target device explicitly.
     """
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         return None
@@ -951,8 +968,9 @@ def prebuild_fused_moe_ep(
     # The kernel's index is this rank's position in the mesh, which is ordered
     # by device id unless PCP or DCP is on, so it is not necessarily the EP rank;
     # `ep_rank_order` has the mapping.
+    rank_device = layer.w13_weight.device if device is None else device
     _RANK_BUFFER = torch.tensor(
-        [[ep_mesh_index()]], dtype=torch.int32, device=layer.w13_weight.device
+        [[ep_mesh_index()]], dtype=torch.int32, device=rank_device
     )
     mesh_expert_order = _mesh_expert_order(ep)
 
@@ -1067,6 +1085,162 @@ def prebuild_fused_moe_ep(
     return op
 
 
+def prebuild_w4a8_fused_moe_ep(
+    layer,
+    activation: str,
+    configured_block: int | None,
+    *,
+    experts: int,
+    hidden: int,
+    inter: int,
+    pad_inter: bool = False,
+    format_label: str = "FP4",
+    device: torch.device | None = None,
+) -> tuple[Any | None, int | None]:
+    """Admit a proposed W4A8 FP4 fused EP layout before requantizing weights.
+
+    Shared by FP4 quant methods (NVFP4 and compressed-tensors MXFP4) so their
+    env/EP gating, default block sizing, meta-tensor admission, and block
+    selection stay in sync. When `pad_inter` is True, `inter` is aligned up to
+    the candidate block; otherwise `inter` must already be divisible by it.
+    """
+    if not (
+        envs.USE_MOE_FUSED_EP_KERNEL
+        and envs.MOE_FUSED_EP_ENABLE_W4A8
+        and layer.moe_config.moe_parallel_config.use_ep
+    ):
+        return None, configured_block
+
+    block = (
+        U32_SUBLANE_TILE * PACK4 if configured_block is None else int(configured_block)
+    )
+    if block <= 0 or hidden % block != 0 or (not pad_inter and inter % block != 0):
+        if pad_inter:
+            logger.info_once(
+                "%s fused EP not engaged: weight block-%d cannot "
+                "serve hidden=%d; retaining the GMM weight recipe.",
+                format_label,
+                block,
+                hidden,
+            )
+        else:
+            logger.info_once(
+                "%s fused EP not engaged: weight block-%d does not divide "
+                "hidden=%d and inter=%d; retaining the GMM weight recipe.",
+                format_label,
+                block,
+                hidden,
+                inter,
+            )
+        return None, configured_block
+    if pad_inter:
+        inter = align_to(inter, block)
+    # Admission reads only shapes/dtypes. Meta tensors allocate no weight
+    # storage and describe Torch's packed, K-major FP4 representation.
+    weights = (
+        torch.empty(
+            (experts, hidden, inter),
+            dtype=torch.float4_e2m1fn_x2,
+            device="meta",
+        ),
+        torch.empty(
+            (experts, inter, hidden // 2),
+            dtype=torch.float4_e2m1fn_x2,
+            device="meta",
+        ),
+        torch.empty(
+            (experts, hidden // block, 1, 2 * inter),
+            dtype=torch.float32,
+            device="meta",
+        ),
+        torch.empty(
+            (experts, inter // block, 1, hidden),
+            dtype=torch.float32,
+            device="meta",
+        ),
+    )
+    op = prebuild_fused_moe_ep(
+        layer,
+        topk=layer.moe_config.experts_per_token,
+        renormalize=layer.renormalize,
+        activation=activation,
+        weight_format="fp4",
+        rhs_qb=block,
+        weights=weights,
+        device=device,
+    )
+    return op, block if op is not None else configured_block
+
+
+def validate_w4a8_fused_moe_ep_weights(
+    layer,
+    weights,
+    activation: str,
+    requant_block: int | None,
+    *,
+    format_label: str = "FP4",
+) -> None:
+    """Assert prepared W4A8 FP4 weights match the layout admitted at prebuild."""
+    assert requant_block is not None
+    reason = fused_moe_ep_unsupported_reason(
+        layer,
+        weights,
+        activation,
+        weight_format="fp4",
+        rhs_qb=requant_block,
+    )
+    assert reason is None, (
+        f"{format_label} fused EP prepared weights violate "
+        f"the admitted layout: {reason}"
+    )
+
+
+def arm_w4a8_fused_moe_ep(
+    owner,
+    layer,
+    op,
+    requant_block: int | None,
+    *,
+    format_label: str = "FP4",
+    op_attr: str = FUSED_MOE_EP_OP_ATTR,
+) -> bool:
+    """Record `op` on `owner` and stage bias/scale buffers when armed."""
+    setattr(owner, op_attr, op)
+    if op is None:
+        return False
+    register_score_bias_buffer(layer)
+    register_fused_scale_buffers(layer)
+    logger.info_once(
+        "%s fused EP W4A8 enabled: block-%d",
+        format_label,
+        requant_block,
+    )
+    return True
+
+
+def run_w4a8_fused_moe_ep(
+    owner,
+    layer,
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    skip_padded_tokens: bool | None = None,
+) -> torch.Tensor:
+    """Dispatch an armed W4A8 FP4 layer to `fused_moe_ep`."""
+    return fused_moe_ep(
+        owner,
+        hidden_states,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer._tpu_fused_w13_scale,
+        layer._tpu_fused_w2_scale,
+        router_logits,
+        score_bias_operand(layer),
+        is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+
+
 def fused_moe_ep_unsupported_reason(
     layer,
     weights,
@@ -1085,11 +1259,15 @@ def fused_moe_ep_unsupported_reason(
     packing = 2 if weight_format == "fp4" else 1
     if w2.shape[1] != inter or w2.shape[2] * packing != hidden:
         return f"w2 {tuple(w2.shape)} is not [E, {inter}, {hidden}]"
-    from vllm_torchtpu.kernels.fused_moe.v2.kernel import ACT_FNS
+    from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
+        ACT_FNS,
+        is_supported_act_fn,
+    )
 
-    if activation not in ACT_FNS:
+    if not is_supported_act_fn(activation):
         return (
-            f"activation {activation!r} is not wired to the kernel's ACT_FNS {ACT_FNS}"
+            f"activation {activation!r} is not wired to the kernel's "
+            f"ACT_FNS {ACT_FNS} or situ:<beta>:<linear_beta|none>"
         )
     if weight_format == "fp4":
         if w1.dtype != torch.float4_e2m1fn_x2 or w2.dtype != w1.dtype:
