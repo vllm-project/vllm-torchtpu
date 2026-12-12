@@ -178,6 +178,6 @@ class IndexerCache(NativeCacheView, upstream.DeepseekV4IndexerCache):
         super().bind_kv_cache(cache, raw_cache=raw_cache, layout=layout)
 
     def get_attn_backend(self):
-        from .attention import AttentionBackend  # pyrefly: ignore[missing-import]
+        from .attention import AttentionBackend
 
         return AttentionBackend
