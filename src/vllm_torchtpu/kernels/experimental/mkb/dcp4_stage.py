@@ -46,7 +46,14 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 DCP = 4
 MAX_TOKENS = 512
-_COLLECTIVE_ID = msa_dcp_fused._COLLECTIVE_ID
+# Its own barrier semaphore. Id 0 is shared by the TP-wide kernels
+# (tp_all_reduce, pair_reduce_scatter, pair_lse_merge, markov_argmax) over all
+# 8 ranks, while this call's barrier spans one DCP group (one lane): a rank of
+# a lane that already left the stage and signals the next id-0 kernel's
+# barrier would count toward the other lane's stage barrier, letting a rank
+# start its remote DMAs before a peer entered the call. (3 qar, 5 tp group,
+# 7 axis_all_gather.)
+_COLLECTIVE_ID = 11
 _Q, _CAND = range(2)
 
 
