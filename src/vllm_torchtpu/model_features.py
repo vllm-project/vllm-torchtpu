@@ -27,9 +27,13 @@ no directory asking, every feature keeps its default (off).
 other process state), and only the fields that every process sees the same (for
 example ``model_config.architectures``), not the ones
 ``TpuPlatform.check_and_update_config`` or a data-parallel rank changes later.
-The fields that differ from their defaults (`non_default`) are part of the TPU
-compile cache key (``compute_tpu_compilation_hash``), so a feature that changes
-a graph never reuses a program compiled without it.
+The fields that differ from their defaults (`compile_key_features`) are part
+of the TPU compile cache key (``compute_tpu_compilation_hash``), so a feature
+that changes a graph never reuses a program compiled without it. A field that
+changes no compiled program (for example one only the API server or the
+engine-core scheduler reads, or a value that only picks between equivalent
+runtime choices) is declared with ``metadata=GRAPH_NEUTRAL`` and stays out of
+the key, so turning it on does not recompile anything.
 """
 
 import dataclasses
@@ -40,6 +44,12 @@ from typing import Any
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Field metadata for a feature that changes no compiled program: it is left
+# out of the TPU compile cache key (`compile_key_features`). Declare the field
+# as ``dataclasses.field(default=..., metadata=GRAPH_NEUTRAL)`` and say in its
+# comment why no traced program reads it.
+GRAPH_NEUTRAL = {"compile_key": False}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,6 +62,17 @@ class SharedFeatures:
     the field is then removed. A value must have the field's type (an ``int``
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
+
+    # Every TorchTPU-compiled graph calls its split GraphModule and compiled
+    # pieces' forward directly when no nn.Module hook could run
+    # (compilation/split_direct_call.py). Host-side call path only.
+    # Off by default: it bypasses torch_tpu's split GraphModule call path, checked
+    # against torch_tpu's current split_compiler only. TODO(DRZDONG): upstream issue
+    # pending (torch_tpu); remove once the pinned torch_tpu calls its split pieces
+    # directly.
+    # Graph-neutral: it changes how the host calls the compiled pieces, not
+    # what is traced or compiled.
+    split_direct_call: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -120,6 +141,13 @@ def configure(vllm_config: Any) -> None:
         logger.info("Model shared features: %s", values)
 
 
+def configured() -> bool:
+    """Whether `configure` has run with a model in this process. A patch that
+    reads `current()` returns ``False`` until then, so the patch registry runs
+    it again at the next lifecycle boundary."""
+    return _configured
+
+
 def current() -> SharedFeatures:
     """This process's shared features (all defaults until `configure`)."""
     return _current
@@ -128,13 +156,25 @@ def current() -> SharedFeatures:
 def non_default() -> dict[str, Any]:
     """This process's features that differ from their defaults, by name
     (``{}`` when no directory turned one on). The TPU compile cache key
-    includes them."""
+    includes the ones that are not graph-neutral (`compile_key_features`)."""
     default = dataclasses.asdict(SharedFeatures())
     return {
         name: value
         for name, value in dataclasses.asdict(_current).items()
         if value != default[name]
     }
+
+
+def compile_key_features() -> dict[str, Any]:
+    """The `non_default` features that can change a compiled program (every
+    field not declared with ``metadata=GRAPH_NEUTRAL``). The TPU compile cache
+    key includes exactly these."""
+    neutral = {
+        field.name
+        for field in dataclasses.fields(SharedFeatures)
+        if not field.metadata.get("compile_key", True)
+    }
+    return {name: value for name, value in non_default().items() if name not in neutral}
 
 
 def reset() -> None:
