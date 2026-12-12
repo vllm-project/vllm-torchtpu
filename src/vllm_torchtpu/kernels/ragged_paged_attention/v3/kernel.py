@@ -44,7 +44,7 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import (
 # so the compute follows the context instead of the block size. Each size traces
 # its own copy of the attention body, so the count is divided among the KV heads to
 # bound code size.
-KV_COMPUTE_LADDER_STEPS = 8
+KV_COMPUTE_LADDER_STEPS = 4
 
 # Ring positions of the DECODE kernel, whose blocks each hold one sequence: each
 # step's fetch is issued this many steps minus one ahead of its compute, so it may
