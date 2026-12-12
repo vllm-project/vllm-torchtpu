@@ -152,7 +152,9 @@ def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
             fallback=False,
             interpret=True,
         )
-        return qrs.reduce_scatter_ref(out, r[0], tab, qar.ppermute_exchange("x", tab))
+        return qrs.reduce_scatter_ref(
+            out, r[0], tab, qar.ppermute_exchange("x", tab), crs.SCALE_ROWS
+        )
 
     def fused(y, pos, w, v, gs, act, ws, sc, r):
         return crs.combine_reduce_scatter(
@@ -176,6 +178,44 @@ def test_fused_matches_chain_bitwise(tpu7x, t, h, parts, routed_scale, crowded):
     got = _run(fused, args)
     assert np.isfinite(want).all()
     np.testing.assert_array_equal(got, want)
+
+
+def test_ring_scale_rows_error(tpu7x):
+    """The ring's SCALE_ROWS-row scales against qar_reduce_scatter's 32-row
+    ones, both against an f64 sum of the ranks' combine outputs."""
+    t, h = 4096, 3072
+    per = [_rank_inputs(r, t, h, t + h, False) for r in range(8)]
+    args = [
+        jnp.asarray(np.concatenate([p[i] for p in per])).astype(d)
+        for i, d in enumerate(_DTYPES)
+    ]
+    tab = qrs.layout_table(_devices())
+
+    def comb(y, pos, w, v, gs, act, ws, sc, r):
+        return K.tc_combine_shared(
+            y, pos, w, v, gs, act, ws, sc, topk=TOPK, fallback=False, interpret=True
+        )
+
+    outs = _run(comb, args)
+    exact = outs.astype(np.float64).reshape(8, t, h).sum(0)
+
+    def rel(rows):
+        def body(x, r):
+            return qrs.reduce_scatter_ref(
+                x, r[0], tab, qar.ppermute_exchange("x", tab), rows
+            )
+
+        mesh = Mesh(np.array(jax.devices()[:8]), ("x",))
+        f = jax.shard_map(
+            body, mesh=mesh, in_specs=(P("x"),) * 2, out_specs=P("x"), check_vma=False
+        )
+        got = np.asarray(f(jnp.asarray(outs), jnp.arange(8, dtype=jnp.int32)))
+        got = got.astype(np.float64)
+        return np.linalg.norm(got - exact) / np.linalg.norm(exact)
+
+    base, wide = rel(qrs.QROWS), rel(crs.SCALE_ROWS)
+    assert wide < 0.01
+    assert wide < 1.2 * base, (wide, base)
 
 
 def test_work_order_covers_every_item_once():

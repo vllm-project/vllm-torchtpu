@@ -33,7 +33,9 @@ int8 and scales), runs its combine item while they land, then dequantizes,
 adds and requantizes its tile and sends it to the ring neighbour straight
 from VMEM. So the ring's copies hide under the combine's MXU work instead of
 blocking the TensorCore between items. Every element's arithmetic is the two
-kernels': same combine roundings, same ring quantization and order.
+kernels' (same combine roundings, same ring order), except that the ring's
+int8 carries one scale per SCALE_ROWS rows instead of qar_reduce_scatter's 32:
+qrs.reduce_scatter_ref(..., scale_rows=SCALE_ROWS) is its exact reference.
 """
 
 import dataclasses
@@ -46,7 +48,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
 from vllm_torchtpu.kernels.megablox import tc_combine as tc
 
@@ -71,6 +72,29 @@ _SEND_BUFS = (8, 4)
 # TensorCore, so wider tiles (fewer per unit) win while VMEM holds them.
 _RING_COLS = 1536
 assert TB == qrs.TILE, "a ring tile is one combine token block"
+# Rows per ring scale. The ring's link time follows its bytes, and 64-row
+# scales are 1/32 of the int8 bytes instead of 1/16: 252.4 -> 246.9 us at
+# T=8192 (H=6144, 8 TensorCores); rel L2 against an f64 sum 0.685% -> 0.755%.
+SCALE_ROWS = 64
+# A tile's bf16 scales, packed two to a u32 word with the lane halves stacked
+# on rows, fill one 8-row u32 tile: [_SCALE_TILE_ROWS, ring_cols / 4].
+_SCALE_TILE_ROWS = 2 * qrs.TILE // SCALE_ROWS
+assert _SCALE_TILE_ROWS == 8
+
+
+def _quant_tile(a: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """f32 [TILE, wb] -> int8 [TILE, wb], u32 [8, wb / 4] packed scales."""
+    q, sc = qrs.quantize(a, SCALE_ROWS)
+    pk = qrs._pack(sc)  # [TILE / SCALE_ROWS, wb / 2]
+    hw = pk.shape[1] // 2
+    return q, jnp.concatenate([pk[:, :hw], pk[:, hw:]], axis=0)
+
+
+def _deq_tile(q: jax.Array, pk: jax.Array) -> jax.Array:
+    g = pk.shape[0] // 2
+    return qrs.dequantize(
+        q, qrs._unpack(jnp.concatenate([pk[:g], pk[g:]], axis=1)), SCALE_ROWS
+    )
 
 
 def ring_cols(w: int) -> int:
@@ -278,8 +302,8 @@ def _fused_call(
     bpp = th // TB
     nt = th // qrs.TILE
     assert nt == bpp
-    sr = qrs.TILE // qrs.QROWS
-    sw = wb // 2
+    sr = _SCALE_TILE_ROWS
+    sw = wb // 4
     nbuf = 3 * 2 * nh
     units, order, _, _ = _items(nh, bpp)
     assert len(order) == 2 * (t // TB)
@@ -405,7 +429,7 @@ def _fused_call(
             m = (g * 2 + d) * 2
             ob = lax.rem(g, nob)
             qrows = pl.ds(pl.multiple_of(j * th + r * qrs.TILE, qrs.TILE), qrs.TILE)
-            srows = pl.ds(pl.multiple_of(j * (th // qrs.QROWS) + r * sr, sr), sr)
+            srows = pl.ds(pl.multiple_of((j * nt + r) * sr, sr), sr)
             return (
                 remote(
                     obuf.at[ob, d],
@@ -446,7 +470,7 @@ def _fused_call(
             for d in range(2):
                 j = jslot(i - 1, d, hf)
                 qrows = pl.ds(pl.multiple_of(j * th + r * qrs.TILE, qrs.TILE), qrs.TILE)
-                srows = pl.ds(pl.multiple_of(j * (th // qrs.QROWS) + r * sr, sr), sr)
+                srows = pl.ds(pl.multiple_of((j * nt + r) * sr, sr), sr)
                 prev += [
                     pltpu.make_async_copy(
                         rq.at[qrows, pl.ds(c * wb, wb)], pq.at[sl, d], pf_sem.at[sl]
@@ -511,7 +535,7 @@ def _fused_call(
                     F32
                 )
                 if with_prev:
-                    a = a + qar._deq_tile(pq[sl, d], qrs._unpack(ps[sl, d]))
+                    a = a + _deq_tile(pq[sl, d], ps[sl, d])
                 return a
 
             @pl.when((g >= nob) & (g - nob < GS))
@@ -525,7 +549,7 @@ def _fused_call(
             def send_body(with_prev):
                 ob = lax.rem(g, nob)
                 for d in range(2):
-                    q, s = qrs._quant_tile(acc_of(d, with_prev))
+                    q, s = _quant_tile(acc_of(d, with_prev))
                     obuf[ob, d] = q
                     osc[ob, d] = s
                 for d in range(2):
@@ -831,7 +855,7 @@ def _fused_call(
         jax.ShapeDtypeStruct((cr, h), BF16),  # out
         jax.ShapeDtypeStruct((4 * cr, h), BF16),  # recv (d2d)
         jax.ShapeDtypeStruct((nbuf * th, w), jnp.int8),  # rq
-        jax.ShapeDtypeStruct((nbuf * th // qrs.QROWS, w // 2), jnp.uint32),  # rs
+        jax.ShapeDtypeStruct((nbuf * nt * sr, w // 4), jnp.uint32),  # rs
     )
     scratch = [
         pltpu.VMEM((2, maxt * _TILE_ROWS, w), BF16),

@@ -104,13 +104,13 @@ _HI = np.uint32(0xFFFF0000)
 _RNE = np.float32(1.5 * 2**23)
 
 
-def quantize(a: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """f32 [T, W] -> int8 [T, W], scales [T / 32, W]: absmax / 127 rounded to
-    the nearest bf16 (kept in f32), so the receiver's dequantize is exact.
+def quantize(a: jax.Array, rows: int = QROWS) -> tuple[jax.Array, jax.Array]:
+    """f32 [T, W] -> int8 [T, W], scales [T / rows, W]: absmax / 127 rounded
+    to the nearest bf16 (kept in f32), so the receiver's dequantize is exact.
     q is round-half-even(clip(a / s)), rounded by one add (_RNE) and taken
     from the int32 bits, not by round, truncate and convert."""
     t, w = a.shape
-    b = a.reshape(t // QROWS, QROWS, w)
+    b = a.reshape(t // rows, rows, w)
     s = jnp.max(jnp.abs(b), axis=1) / 127.0
     s = jnp.where(s == 0, 1.0, s)
     u = lax.bitcast_convert_type(s, U32)
@@ -119,6 +119,11 @@ def quantize(a: jax.Array) -> tuple[jax.Array, jax.Array]:
     y = jnp.clip(b / s[:, None, :], -127.0, 127.0) + _RNE
     q = lax.bitcast_convert_type(y, jnp.int32).astype(I8)
     return q.reshape(t, w), s
+
+
+def dequantize(q: jax.Array, s: jax.Array, rows: int = QROWS) -> jax.Array:
+    t, w = q.shape
+    return (q.reshape(t // rows, rows, w).astype(F32) * s[:, None, :]).reshape(t, w)
 
 
 def _pack(s: jax.Array) -> jax.Array:
@@ -368,9 +373,12 @@ def reduce_scatter(x: jax.Array, me: jax.Array, tab: np.ndarray, interpret=None,
     return out[:cr]
 
 
-def reduce_scatter_ref(x: jax.Array, me: jax.Array, tab: np.ndarray, exchange) -> jax.Array:
+def reduce_scatter_ref(
+    x: jax.Array, me: jax.Array, tab: np.ndarray, exchange, scale_rows: int = QROWS
+) -> jax.Array:
     """The same steps and rounding over `exchange` (qar.ppermute_exchange on
-    CPU): the reference for the fused call."""
+    CPU), with one ring scale per (scale_rows rows, lane): the reference for
+    the fused call (and for combine_reduce_scatter at its SCALE_ROWS)."""
     rows, h = x.shape
     cr = rows // _N
     crp = chunk_rows(rows)
@@ -391,10 +399,10 @@ def reduce_scatter_ref(x: jax.Array, me: jax.Array, tab: np.ndarray, exchange) -
         a_cw = x_cw.astype(F32) + recv[_CW_SLOT[i]][:, :w].astype(F32)
         a_cc = x_cc.astype(F32) + recv[_CC_SLOT[i]][:, w:].astype(F32)
         if prev is not None:
-            a_cw = a_cw + qar.dequantize(prev[0], prev[1])
-            a_cc = a_cc + qar.dequantize(prev[2], prev[3])
+            a_cw = a_cw + dequantize(prev[0], prev[1], scale_rows)
+            a_cc = a_cc + dequantize(prev[2], prev[3], scale_rows)
         if i == 3:
             return jnp.concatenate([a_cw, a_cc], axis=1).astype(BF16)[:cr]
-        q_cw, s_cw = quantize(a_cw)
-        q_cc, s_cc = quantize(a_cc)
+        q_cw, s_cw = quantize(a_cw, scale_rows)
+        q_cc, s_cc = quantize(a_cc, scale_rows)
         prev = exchange([q_cw, s_cw, q_cc, s_cc], [CW_NEXT, CW_NEXT, CW_PREV, CW_PREV])
