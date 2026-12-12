@@ -174,6 +174,7 @@ from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
+from vllm_torchtpu.runner import mkb_head as mkb_head_lib
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner import whole_step as whole_step_lib
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
@@ -6502,13 +6503,17 @@ class TPUModelRunner(GPUModelRunner):
     def _fused_post_body_fns(self) -> tuple:
         """The uncompiled bodies `_fused_post_backbone` traces inline: the
         verify head, the row gather, the draft context-KV write and the
-        folded draft step."""
+        folded draft step. Under TPU_MINIMAX_M3_MK_HEAD the verify head is
+        the MKB head stage at the token counts it takes (`mkb_head`)."""
         if self._fused_post_bodies is None:
             cls = type(self)
             drafter = self._async_drafter
             assert isinstance(drafter, DFlashProposer)
+            head = _uncompiled(cls.compute_selected_logits)
+            if (mkb := mkb_head_lib.build(self.model)) is not None:
+                head = functools.partial(mkb_head_lib.selected_logits, mkb, head)
             self._fused_post_bodies = (
-                _uncompiled(cls.compute_selected_logits),
+                head,
                 _uncompiled(cls.spec_gather_bonus_and_target_logits),
                 *drafter.fused_post_bodies(),
             )
