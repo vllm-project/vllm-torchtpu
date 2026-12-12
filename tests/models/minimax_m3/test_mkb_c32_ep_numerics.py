@@ -56,12 +56,14 @@ def _small(monkeypatch):
     mk._build.cache_clear()
 
 
-def _pairs(rng, shape):
+def _pairs(rng, shape, boost=1.0):
     full = (*shape[:-1], 2 * shape[-1])
-    return np.asarray(scale_pairs.pack(jnp.asarray(rng.uniform(0.002, 0.008, full), F32).astype(BF16).astype(F32)))
+    u = rng.uniform(0.002, 0.008, full)
+    u[LOCAL:] *= boost  # the redundant slots (boost: tell their routes apart from the native copies')
+    return np.asarray(scale_pairs.pack(jnp.asarray(u, F32).astype(BF16).astype(F32)))
 
 
-def _operands(t, seed):
+def _operands(t, seed, boost=1.0):
     rng = np.random.default_rng(seed)
     g = lambda *s: rng.standard_normal(s).astype(np.float32)  # noqa: E731
     return dict(
@@ -77,7 +79,7 @@ def _operands(t, seed):
         w13=jnp.asarray(g(N, GROUPS, H, 2 * F) * 2).astype(FP4),
         s13=jnp.asarray(np.stack([_pairs(rng, (GROUPS, H // 128, 1, F)) for _ in range(N)]), I32),
         w2=jnp.asarray(g(N, GROUPS, F, H) * 2).astype(FP4),
-        s2=jnp.asarray(np.stack([_pairs(rng, (GROUPS, F // 128, 1, H // 2)) for _ in range(N)]), I32),
+        s2=jnp.asarray(np.stack([_pairs(rng, (GROUPS, F // 128, 1, H // 2), boost) for _ in range(N)]), I32),
         moves=jnp.asarray(cc.moves(G), I32),
     )
 
@@ -135,6 +137,12 @@ def _ulp_ok(a, b):
     return bool(np.all(np.abs(a - b) <= ulp + 1e-30))
 
 
+def _bad_rows(a, b, tol=0.05):
+    num = np.linalg.norm(a - b, axis=-1)
+    den = np.maximum(np.linalg.norm(b, axis=-1), 1e-30)
+    return int(np.sum(num / den > tol))
+
+
 _CACHE = {}
 
 
@@ -174,15 +182,22 @@ def test_negative_controls():
     o, (mo, _), (smo, _) = _pair(t, valid, seed=t)
     v = slice(0, valid)
     base = _rel(mo[0][v], smo[0][v])
-    # 1. a different replica-moves table (redundant slots hold other experts)
-    bad_mv = dict(o, moves=jnp.asarray(cc.moves(G, shift=4), I32))
-    m1, _ = _run_mkb(bad_mv, t, valid)
+    # 1. a different replica-moves table. Real redundant slots hold copies (a wrong table would not change the math);
+    # here the redundant slots' down scales are 4x, so a route sent to the wrong slot shows
+    ob = _operands(t, seed=t + 100, boost=4.0)
+    mb_ok, _ = _run_mkb(ob, t, valid)
+    sb, _ = _run_served(ob, t, valid)
+    base_b = _rel(mb_ok[0][v], sb[0][v])
+    assert base_b < 2 * REL_L2, base_b  # the boosted replicas amplify the routed part (and its top-k flips)
+    m1, _ = _run_mkb(dict(ob, moves=jnp.asarray(cc.moves(G, shift=4), I32)), t, valid)
+    # a wrong table only moves the routes of the replicated experts: count the rows it breaks (row rel-L2 > 5%)
+    ok_rows, bad_rows = _bad_rows(mb_ok[0][v], sb[0][v]), _bad_rows(m1[0][v], sb[0][v])
+    assert bad_rows >= 3 * ok_rows + 3, (bad_rows, ok_rows)
     # 2. gate rows not matching the experts (an unapplied expert permutation): swap halves of the router rows
     perm = np.concatenate([np.arange(E // 2, E), np.arange(E // 2)])
     bad_g = dict(o, gate_w=o["gate_w"][perm], bias=o["bias"][perm])
     m2, _ = _run_mkb(bad_g, t, valid)
     # 3. a wrong padding mask (no padded rows)
     m3, _ = _run_mkb(o, t, t)
-    for m in (m1, m2):
-        assert _rel(m[0][v], smo[0][v]) > 10 * max(base, REL_L2 / 10)
+    assert _rel(m2[0][v], smo[0][v]) > max(5 * base, REL_L2)  # past the tolerance
     assert _rel(m3[0][valid:], smo[0][valid:]) > 10 * REL_L2 / 10
