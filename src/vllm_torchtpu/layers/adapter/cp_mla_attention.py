@@ -298,7 +298,12 @@ def merge_lse_partials_scatter_heads(
         return _retain_rank(
             _merge_chunked(output, lse, group, chunks, rs_dtype=rs_dtype)
         )
-    return _retain_rank(cp_lse_ag_out_rs(output, lse, group, rs_dtype=rs_dtype))
+    lses = None
+    if is_backbone and lse_small_ag_applies(output.shape[0], int(group.world_size)):
+        lses = lse_small_ag(lse, int(group.world_size))
+    return _retain_rank(
+        cp_lse_ag_out_rs(output, lse, group, rs_dtype=rs_dtype, lses=lses)
+    )
 
 
 def vspace_fused_applies(
@@ -1432,6 +1437,163 @@ def send_group_rows_fit(block: int, group_rows: int) -> bool:
 _SEND_GROUP_OPS: dict = {}
 _SEND_SMALL_OPS: dict = {}
 _SEND_SMALL_MERGE_OPS: dict = {}
+_LSE_SMALL_AG_OPS: dict = {}
+# Largest step whose reduce-scatter merge gathers the lse with the Pallas small
+# all-gather (TPU_DCP_LSE_SMALL_AG). Measured only at the 48 / 64-token decode
+# buckets, the steps that reach the reduce-scatter below it with the default
+# all-to-all cap (32 tokens). The bound also admits smaller steps that reach the
+# reduce-scatter when that cap is lowered or the all-to-all is off; those were
+# not measured. A bound, not a list: the forward traces with the token dim
+# symbolic, and an equality test would specialize it.
+LSE_SMALL_AG_MAX_TOKENS = 64
+
+
+# Flags TPU_DCP_LSE_SMALL_AG needs: the kernel takes the rank and the lane as
+# data (the rank operand), and the indexer's small all-gather (with the flat
+# top-k merge) lifts the same lane buffer on every bucket, so the warmup's
+# bucket hand-over sees the same lifted buffers on every trace.
+LSE_SMALL_AG_NEEDS = (
+    "TPU_DCP_RANK_OPERAND",
+    "TPU_DCP_INDEXER_SMALL_AG",
+    "TPU_SC_TOPK_DCP_MERGE_FLAT",
+)
+
+
+def _lse_small_ag_missing() -> list[str]:
+    """The flags in `LSE_SMALL_AG_NEEDS` that are off."""
+    return [name for name in LSE_SMALL_AG_NEEDS if not getattr(envs, name)]
+
+
+def lse_small_ag_applies(num_tokens: int, world: int) -> bool:
+    """Whether the backbone's reduce-scatter merge of a `num_tokens` step
+    gathers its lse with the Pallas small all-gather (TPU_DCP_LSE_SMALL_AG).
+    The caller checks `is_backbone` (the token count is fixed at trace time
+    only for the backbone). Needs every flag in `LSE_SMALL_AG_NEEDS`, the same
+    ones `prebuild_lse_small_ag` checks."""
+    return bool(
+        envs.TPU_DCP_LSE_SMALL_AG
+        and not _lse_small_ag_missing()
+        and world >= 2
+        and num_tokens <= LSE_SMALL_AG_MAX_TOKENS
+    )
+
+
+def lse_small_ag(lse: torch.Tensor, world: int) -> torch.Tensor:
+    """The f32 `lse` `[T, H]` gathered over the DCP group as `[world, T, H]`,
+    bit for bit `group.all_gather(lse.unsqueeze(0), dim=0)`: one Pallas round of
+    remote DMAs (TPU_DCP_LSE_SMALL_AG) instead of XLA's all-gather. The op is
+    built at model build (`prebuild_lse_small_ag`); building it here would
+    create device tensors and register an op inside the trace, so a missing
+    op raises instead."""
+    from vllm_torchtpu.distributed.dcp import dcp_lane_operand
+
+    op = _LSE_SMALL_AG_OPS.get(world)
+    if op is None:
+        raise RuntimeError(
+            "TPU_DCP_LSE_SMALL_AG: the lse small all-gather was never built for "
+            f"a DCP group of {world}; prebuild_lse_small_ag runs at model build"
+        )
+    flat = lse.to(torch.float32).reshape(-1).contiguous()
+    gathered = op(flat, _DCP_RANK, dcp_lane_operand())
+    return gathered.reshape(world, *lse.shape)
+
+
+def prebuild_lse_small_ag(world: int) -> None:
+    """Build (register) the lse small all-gather op (TPU_DCP_LSE_SMALL_AG) for
+    a DCP group of `world` ranks, and the rank and lane operands it takes, at
+    model build, not inside a trace. Raises if a flag in `LSE_SMALL_AG_NEEDS`
+    is off: building the operands then would make the warmup's traces lift
+    different buffers, and the merge would never take the gather anyway."""
+    global _DCP_RANK
+    missing = _lse_small_ag_missing()
+    if missing:
+        raise ValueError(
+            f"TPU_DCP_LSE_SMALL_AG=1 needs {', '.join(missing)} set to 1 "
+            "(or turn TPU_DCP_LSE_SMALL_AG off)"
+        )
+    if world not in _LSE_SMALL_AG_OPS:
+        from vllm_torchtpu.distributed.dcp import dcp_lane_operand, dcp_rank_operand
+
+        _DCP_RANK = dcp_rank_operand(torch.device("tpu"))
+        dcp_lane_operand(torch.device("tpu"))
+        _LSE_SMALL_AG_OPS[world] = _build_lse_small_ag(world)
+
+
+def lse_small_ag_local(lse_flat, rank, lane, *, world: int, axis_name: str, lane_axis):
+    """One rank's lse all-gather inside a `shard_map` over the (lane, DCP)
+    mesh: `[L]` f32 -> `[world * L]`, rank-major, bit for bit
+    `lax.all_gather(lse_flat, axis_name, tiled=True)`. The rank and the lane
+    come as data (the export refuses `axis_index`). The kernel moves whole
+    [8, 128] tiles, so a block that is not a multiple of 1024 words is
+    zero-padded to one and each rank's padding is sliced off after the gather
+    (the same bits; an aligned block takes neither step)."""
+    from vllm_torchtpu.kernels.experimental.small_collectives.all_gather import (
+        small_all_gather,
+    )
+    from vllm_torchtpu.kernels.experimental.small_collectives.common import LANES
+
+    size = lse_flat.shape[0]
+    pad = -size % (8 * LANES)
+    out = small_all_gather(
+        jnp.pad(lse_flat, (0, pad)) if pad else lse_flat,
+        num_cores=world,
+        axis=axis_name,
+        rank=jnp.reshape(rank, (1,)),
+        lane_axis=lane_axis,
+        lane=None if lane_axis is None else jnp.reshape(lane, (1,)),
+        hbm_operand=envs.TPU_SMALL_COLL_HBM_OPERAND,
+    )
+    if pad:
+        out = out.reshape(world, size + pad)[:, :size].reshape(world * size)
+    return out
+
+
+def _lse_small_ag_fake(lse_flat, rank, lane):
+    group = get_dcp_group()
+    assert group is not None
+    return lse_flat.new_empty((int(group.world_size) * lse_flat.shape[0],))
+
+
+def _build_lse_small_ag(world: int):
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
+    from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
+
+    mesh = get_or_create_dcp_mesh()
+    assert mesh.shape[DCP_AXIS_NAME] == world, (mesh.shape, world)
+    rank_spec = P(DCP_AXIS_NAME)
+    lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
+    assert len(lane_axes) <= 1, mesh.axis_names
+    lane_axis = lane_axes[0] if lane_axes else None
+
+    def body(lse_flat, rank, lane):
+        return lse_small_ag_local(
+            lse_flat,
+            rank,
+            lane,
+            world=world,
+            axis_name=DCP_AXIS_NAME,
+            lane_axis=lane_axis,
+        )
+
+    def fn(lse_flat: jax.Array, rank: jax.Array, lane: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(rank_spec, rank_spec, rank_spec),
+            out_specs=rank_spec,
+            check_vma=False,
+        )(lse_flat, rank, lane)
+
+    return sharded_jax_op(
+        f"pallas::dcp_lse_small_ag_{world}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=(rank_spec, rank_spec, rank_spec),
+        output_partition_specs=rank_spec,
+        fake=_lse_small_ag_fake,
+    )
 
 
 def send_small_a2a_applies(num_tokens: int) -> bool:
