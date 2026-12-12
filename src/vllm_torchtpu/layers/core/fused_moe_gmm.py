@@ -132,6 +132,13 @@ _ONE_STREAM = envs.TPU_MOE_GMM_ONE_STREAM
 # Above 2,048 routed rows, the inverse-permutation scatter costs more than
 # the two sorts it replaces when `ragged_permute` is off (e.g. non-EP prefill).
 _SINGLE_SORT_MAX_ROWS = 2048
+# The SparseCore dispatch gather runs in this many row chunks, each followed by
+# its own gate.up GEMM, so one chunk's GEMM runs while the next is gathered.
+# Both values were measured on GLM-5.2 only (fp4 weights, bf16 rows, 256
+# experts per core); other weight formats were not measured.
+_DISPATCH_CHUNKS = 4
+# Smallest chunk worth its extra SparseCore call and GEMM pipeline fill.
+_DISPATCH_CHUNK_MIN_ROWS = 4096
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -259,6 +266,9 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    out=None,
+    out_row_offset=0,
+    out_size_m=None,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -279,6 +289,9 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        out=out,
+        out_row_offset=out_row_offset,
+        out_size_m=out_size_m,
     )
 
 
@@ -443,7 +456,15 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     onehot_sortfree: bool | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    dispatch_chunks: int = 1,
+) -> tuple[
+    jax.Array | tuple[jax.Array, ...],
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
     """Prepare the local-only routing layout using already-local expert ids.
 
     For non-EP runs `topk_indices_local` is always non-negative, so the
@@ -456,6 +477,9 @@ def prepare_routed_gmm_inputs(
     ``onehot_sortfree`` (None reads ``TPU_MOE_ONEHOT_SORTFREE``) replaces the
     one-hot permute's comparison sorts with `_sortfree_onehot_routing`; every
     output is bit-identical to the sorted form.
+
+    ``dispatch_chunks`` > 1 returns the SparseCore-gathered rows as that many
+    equal row chunks (see `moe_gmm`); other routing paths ignore it.
     """
     num_tokens_local = hidden_states_local.shape[0]
     topk_indices_flat = topk_indices_local.flatten()
@@ -575,12 +599,17 @@ def prepare_routed_gmm_inputs(
             # expert prefix through SparseCore ragged_gather. Invalid
             # non-local rows are sorted after the valid prefix.
             valid_count = group_sizes_local.sum(dtype=jnp.int32)
-            x = ragged_gather_v2(
-                hidden_states_local,
-                token_indices_sorted,
-                jnp.array([0], dtype=jnp.int32),
-                valid_count[None],
+            rows = token_indices_sorted.shape[0] // dispatch_chunks
+            chunks = tuple(
+                ragged_gather_v2(
+                    hidden_states_local,
+                    token_indices_sorted[c * rows : (c + 1) * rows],
+                    jnp.array([0], dtype=jnp.int32),
+                    jnp.clip(valid_count - c * rows, 0, rows)[None],
+                )
+                for c in range(dispatch_chunks)
             )
+            x = chunks if dispatch_chunks > 1 else chunks[0]
     else:
         x = hidden_states_local[token_indices_sorted]
     return (
@@ -593,8 +622,44 @@ def prepare_routed_gmm_inputs(
     )
 
 
+def _chunked_gate_up(
+    chunks: tuple[jax.Array, ...],
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    group_sizes: jax.Array,
+    group_offset: jax.Array,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> jax.Array:
+    """gate.up of each dispatch row chunk with the group sizes clipped to its
+    rows, each call writing its rows of one shared output: a row's result does
+    not depend on the rows beside it."""
+    rows = chunks[0].shape[0]
+    ends = jnp.cumsum(group_sizes)
+    starts = ends - group_sizes
+    out = None
+    for c, x in enumerate(chunks):
+        lo, hi = c * rows, (c + 1) * rows
+        out = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            jnp.clip(ends, lo, hi) - jnp.clip(starts, lo, hi),
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            out=out,
+            out_row_offset=lo,
+            out_size_m=rows * len(chunks),
+        )
+    return out
+
+
 def moe_gmm(
-    x: jax.Array,
+    x: jax.Array | tuple[jax.Array, ...],
     w1: jax.Array,
     w1_scale: jax.Array | None,
     w1_bias: jax.Array | None,
@@ -620,8 +685,11 @@ def moe_gmm(
     The valid-mask gating below is a no-op for non-EP runs (mask is all
     True) and keeps the single code path uniform for both EP and non-EP.
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
+    ``x`` as a tuple is the dispatch's row chunks (`prepare_routed_gmm_inputs`),
+    whose gate.up GEMMs run one chunk at a time.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
+    x_dtype = (x[0] if isinstance(x, tuple) else x).dtype
 
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
@@ -640,17 +708,29 @@ def moe_gmm(
             fuse_act=activation,
         )
     else:
-        gmm1_res = gmm_wrapper(
-            x,
-            w1,
-            w1_scale,
-            w1_bias,
-            group_sizes,
-            group_offset,
-            zero_initialize=False,
-            fuse_act=activation,
-            rhs_quant_dtype=rhs_quant_dtype,
-        )
+        if isinstance(x, tuple):
+            gmm1_res = _chunked_gate_up(
+                x,
+                w1,
+                w1_scale,
+                w1_bias,
+                group_sizes,
+                group_offset,
+                activation,
+                rhs_quant_dtype,
+            )
+        else:
+            gmm1_res = gmm_wrapper(
+                x,
+                w1,
+                w1_scale,
+                w1_bias,
+                group_sizes,
+                group_offset,
+                zero_initialize=False,
+                fuse_act=activation,
+                rhs_quant_dtype=rhs_quant_dtype,
+            )
         packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
         gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
 
@@ -662,7 +742,7 @@ def moe_gmm(
             group_sizes,
             group_offset,
             zero_initialize=False,
-            preferred_element_type=x.dtype,
+            preferred_element_type=x_dtype,
             rhs_quant_dtype=rhs_quant_dtype,
         )
     # The destination-major kernel packs source indices into 20 bits and
@@ -708,7 +788,7 @@ def moe_gmm(
                     topk_weights_flat,
                     valid_mask_flat,
                     reduce_group_size=topk,
-                ).astype(x.dtype)
+                ).astype(x_dtype)
     if use_ep and use_sparse_core:
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
@@ -746,7 +826,7 @@ def moe_gmm(
                     topk_weights_sorted,
                     valid_count,
                     num_tokens=num_tokens,
-                ).astype(x.dtype)
+                ).astype(x_dtype)
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them
             # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
@@ -761,7 +841,7 @@ def moe_gmm(
                     topk_weights_sorted,
                     valid_count,
                     num_tokens=num_tokens,
-                ).astype(x.dtype)
+                ).astype(x_dtype)
             revert_indices = argsort_revert_indices.reshape(num_tokens, topk)
             onehot = jax.nn.one_hot(
                 revert_indices, argsort_revert_indices.size, dtype=gmm2_res.dtype
@@ -769,7 +849,7 @@ def moe_gmm(
             combine = (onehot * topk_weights[..., None] * valid_mask[..., None]).sum(
                 axis=1
             )
-            return (combine @ gmm2_res).astype(x.dtype)
+            return (combine @ gmm2_res).astype(x_dtype)
         if _use_sc_combine_v5(gmm2_res, argsort_revert_indices, topk):
             combine = (
                 ragged_gather_reduce_v6 if _SC_COMBINE_V6 else ragged_gather_reduce_v5
@@ -780,7 +860,7 @@ def moe_gmm(
                 topk_weights_flat,
                 valid_mask_flat,
                 reduce_group_size=topk,
-            ).astype(x.dtype)
+            ).astype(x_dtype)
         if _use_sc_combine_tiled(gmm2_res, argsort_revert_indices, topk):
             return ragged_gather_reduce_v4(
                 gmm2_res,
@@ -788,21 +868,54 @@ def moe_gmm(
                 topk_weights_flat,
                 valid_mask_flat,
                 reduce_group_size=topk,
-            ).astype(x.dtype)
+            ).astype(x_dtype)
         return ragged_gather_reduce(
             gmm2_res,
             argsort_revert_indices,
             topk_weights_flat,
             valid_mask_flat,
             reduce_group_size=topk,
-        ).astype(x.dtype)
+        ).astype(x_dtype)
 
     token_hidden = gmm2_res[argsort_revert_indices]
     token_topk_hidden = token_hidden.reshape((num_tokens, topk, gmm2_res.shape[-1]))
     token_topk_hidden = token_topk_hidden * jnp.expand_dims(topk_weights, axis=-1)
     token_topk_hidden = jnp.where(valid_mask[:, :, None], token_topk_hidden, 0)
     # FP32 top-k weights can promote BF16 outputs; keep the custom-op dtype.
-    return token_topk_hidden.sum(axis=1).astype(x.dtype)
+    return token_topk_hidden.sum(axis=1).astype(x_dtype)
+
+
+def _dispatch_chunks(
+    rows: int,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> int:
+    """Row chunks for the SparseCore dispatch (`prepare_routed_gmm_inputs`):
+    _DISPATCH_CHUNKS when gate.up runs as its own gmm_v2 call (not the fused
+    one-stream kernel) and the chunks are big enough, else 1."""
+    one_stream = _ONE_STREAM and gmm_fused_moe.supports(
+        w1, w1_scale, w1_bias, w2, w2_scale, w2_bias, activation, rhs_quant_dtype
+    )
+    chunk, rem = divmod(rows, _DISPATCH_CHUNKS)
+    # The chunk calls share one gate.up output, whose width must be lane-aligned
+    # (gmm_v2's `out`), and chunk starts must fall on the sublane tiling of the
+    # rows (32 covers 8-bit rows as well as bf16's 16).
+    gate_up_width = w1.shape[2] * get_packing_factor(w1.dtype, rhs_quant_dtype) // 2
+    if (
+        one_stream
+        or rem
+        or chunk < _DISPATCH_CHUNK_MIN_ROWS
+        or chunk % 32
+        or gate_up_width % 128
+    ):
+        return 1
+    return _DISPATCH_CHUNKS
 
 
 @functools.partial(
@@ -933,8 +1046,21 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         onehot_sortfree=onehot_sortfree,
+        dispatch_chunks=_dispatch_chunks(
+            num_tokens * topk,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            activation,
+            rhs_quant_dtype,
+        ),
     )
-    x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
+    x = jax.tree.map(
+        lambda a: jnp.pad(a, ((0, 0), (0, padded_hidden_size - hidden_size))), x
+    )
     x = moe_gmm(
         x,
         w1,

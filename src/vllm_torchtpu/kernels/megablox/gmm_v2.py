@@ -282,6 +282,8 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    # Output row of lhs row 0: the call writes rows [offset, offset + size_m).
+    out_row_offset: int = 0
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -342,8 +344,9 @@ class IndexMaps:
         last_row_end = pl.cdiv(m_end, self.cfgs.dims.size_lhs_sublane)
         row_end = jnp.where(is_last_gm, last_row_end, capped_row_end)
         row_size = row_end - row_start
+        row_offset = self.cfgs.out_row_offset // self.cfgs.dims.size_lhs_sublane
 
-        return (pl.ds(row_start, row_size), 0, n_id)
+        return (pl.ds(row_start + row_offset, row_size), 0, n_id)
 
 
 def generate_block_specs(
@@ -1301,6 +1304,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "out_row_offset",
+        "out_size_m",
     ]
 )
 def gmm_v2(
@@ -1320,6 +1325,9 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    out: jax.Array | None = None,  # [out_size_m, out_size], updated in place
+    out_row_offset: int = 0,
+    out_size_m: int | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1345,9 +1353,17 @@ def gmm_v2(
         fuse_act: Activation function to fuse with GMM, None if no fusion.
         rhs_quant_dtype: Quantized dtype encoded by a pre-packed RHS carrier.
             Packed along k-axis
+        out: Optional output of shape [out_size_m, out_size] to write the
+            results into (aliased); rows this call does not compute keep their
+            values. Needs zero_initialize=False.
+        out_row_offset: Output row of lhs row 0, a multiple of the lhs sublane
+            tiling; the call writes rows [out_row_offset, out_row_offset + size_m).
+        out_size_m: Rows of the output when `out` is None (default size_m);
+            rows outside this call's range are left unwritten.
 
     Returns:
-        Output of shape [size_m, size_n].
+        Output of shape [size_m, size_n] ([out_size_m, size_n] with out or
+        out_size_m).
     """
 
     del precision
@@ -1386,6 +1402,16 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
     )
+    if out is not None:
+        out_size_m = out.shape[0]
+    if out_size_m is not None or out_row_offset:
+        if zero_initialize:
+            raise ValueError("an offset or shared output needs zero_initialize=False")
+        if out_row_offset % cfgs.dims.size_lhs_sublane:
+            raise ValueError(
+                f"{out_row_offset=} is not a multiple of the sublane tiling"
+            )
+        cfgs = dataclasses.replace(cfgs, out_row_offset=out_row_offset)
     dims = cfgs.dims
     tiles = cfgs.tiles
 
@@ -1440,25 +1466,43 @@ def gmm_v2(
         scratch_shapes += [None, None]
 
     aligned_n = align_to(cfgs.out_size_n, num_lanes)
-    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
+    total_m = dims.size_m if out_size_m is None else out_size_m
+    if out_row_offset + dims.size_m > total_m:
+        raise ValueError(f"rows [{out_row_offset}, +{dims.size_m}) exceed {total_m}")
+    out_init = jax.ShapeDtypeStruct((total_m, aligned_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(weight=rhs, scale=rhs_scale, bias=rhs_bias)
+    in_specs = [
+        pl.BlockSpec(memory_space=pltpu.HBM),
+        WeightsRef(
+            weight=pl.BlockSpec(memory_space=pltpu.HBM),
+            scale=rhs_scale_spec,
+            bias=rhs_bias_spec,
+        ),
+    ]
+    args = [group_sizes, group_offset, lhs, rhs_weights]
+    kernel = functools.partial(kernel_main, cfgs=cfgs)
+    aliases = {}
+    if out is not None:
+        if out.shape != out_init.shape or out.dtype != out_init.dtype:
+            raise ValueError(f"out {out.shape} {out.dtype} is not {out_init}")
+        in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
+        aliases = {len(jax.tree.leaves(args)): 0}
+        args.append(out)
+
+        def kernel(gs_ref, offset_ref, lhs_ref, rhs_ref, _out_in_ref, *refs):
+            # _out_in_ref is out_ref's buffer (aliased).
+            return kernel_main(gs_ref, offset_ref, lhs_ref, rhs_ref, *refs, cfgs=cfgs)
 
     return pl.pallas_call(
-        functools.partial(kernel_main, cfgs=cfgs),
+        kernel,
         out_shape=out_init,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
-            in_specs=[
-                pl.BlockSpec(memory_space=pltpu.HBM),
-                WeightsRef(
-                    weight=pl.BlockSpec(memory_space=pltpu.HBM),
-                    scale=rhs_scale_spec,
-                    bias=rhs_bias_spec,
-                ),
-            ],
+            in_specs=in_specs,
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=scratch_shapes,
         ),
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem_limit_bytes,
             disable_bounds_checks=True,
@@ -1466,4 +1510,4 @@ def gmm_v2(
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(*args)[: total_m if out_size_m is not None else size_m, : cfgs.out_size_n]
