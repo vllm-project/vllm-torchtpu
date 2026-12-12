@@ -598,7 +598,8 @@ def compute_tpu_compilation_hash(
     }
     # Shared features a model directory turned on (model_features) can change
     # a graph without changing the config; with none on the key is unchanged.
-    features = model_features.non_default()
+    # Graph-neutral features (model_features.GRAPH_NEUTRAL) stay out of it.
+    features = model_features.compile_key_features()
     if features:
         factors["model_features"] = features
     if include_kv:
