@@ -342,6 +342,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # K3 custom-op registration, sharding, and Attention Residual bridges.
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
+    # DeepSeek-V4.1's experimental model registers Pallas ops from its model
+    # modules too, not only from its kernels/, ops/ and adapter/ folders.
+    "vllm_torchtpu/models/deepseek_v41/experimental",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
 )
