@@ -154,7 +154,7 @@ steps:
       # The data-parallel MTP tests in the same file need DP*TP chips and
       # self-skip on the one-chip shape above, so this step is the only place
       # they run.
-      - label: "Unit Tests - Speculative Decoding Multichip (Nightly)"
+      - label: "Unit Tests - Spec Decode Multichip (Nightly)"
         key: "unit_tests_spec_decode_multichip_nightly"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") == "1"'
