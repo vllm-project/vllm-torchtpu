@@ -12,7 +12,10 @@ import jax.numpy as jnp
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
+from vllm_torchtpu.kernels.deepseek_v41.indexer import (
+    pipeline_consume,
+    pipeline_score_topk,
+)
 
 from . import block_topk, streaming_topk
 from .fp8.cache import PackedFP8Layout
@@ -104,7 +107,7 @@ def select_topk_indices(
 ):
     """Select token IDs and optional block IDs. Requests ascend; padding trails.
 
-    ``consume`` (see `pipeline_score_topk`) takes the selected token IDs:
+    ``consume`` (see `pipeline_consume`) takes the selected token IDs:
     tile by tile in a pipelined prefill chunk, at once otherwise. The result
     is then the token IDs and the consumer's final state.
     """
@@ -137,7 +140,7 @@ def select_topk_indices(
         published = jnp.where(valid[:, None], published, -1)
         return token_ids, published
 
-    def select_width(width, prefill_chunk_rows=None):
+    def select_width(width, prefill_chunk_rows=None, split_last=False):
         inputs = (q, weights, lengths)
         key_tile = paged_mqa_key_tile(
             width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
@@ -333,13 +336,15 @@ def select_topk_indices(
                 indices == 0, longest, jnp.where(indices == longest, 0, indices)
             )
 
-        def select_tile(tile, scores, group):
-            start = tile * tile_rows
-            row_lengths = jax.lax.dynamic_slice_in_dim(tile_lengths, start, tile_rows)
+        def select_rows(start, rows, scores, group=None):
+            row_lengths = jax.lax.dynamic_slice_in_dim(tile_lengths, start, rows)
             if stream_select:
                 return select(scores, row_lengths, group)
             indices, published = from_scores(scores, row_lengths, start=start)
             return (indices, published) if blocks else indices
+
+        def select_tile(tile, scores, group):
+            return select_rows(tile * tile_rows, tile_rows, scores, group)
 
         output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
         if blocks is not None:
@@ -374,14 +379,13 @@ def select_topk_indices(
                 inner, following = consume(start, selected, inner, following)
                 return (rows, inner), following
 
-            return pipeline_score_topk(
-                num_tiles,
-                tile_rows,
-                lambda start, group: score(start, tile_rows, group),
-                select_tile,
-                (output, None),
-                bounded=True,
-                consume=consume_tile,
+            tiles = [(start, tile_rows) for start in range(0, padded, tile_rows)]
+            half = tile_rows // 2
+            if split_last and half % query_tile == 0:
+                start, _ = tiles.pop()
+                tiles += [(start, half), (start + half, half)]
+            return pipeline_consume(
+                tiles, score, select_rows, consume_tile, (output, None)
             )
         selected = pipeline_score_topk(
             num_tiles,
@@ -431,7 +435,9 @@ def select_topk_indices(
         fits = lengths.max() <= width
         narrow = functools.partial(select_width, width, chunk)
         # A negative padding ID keeps the original full-width prefill tile.
-        branches = [narrow, lambda: select_width(score_width, chunk)]
+        # Past one K tile a chunk's scoring outlasts its selection and gather:
+        # a last tile in halves leaves half as much of them after the last score.
+        branches = [narrow, lambda: select_width(score_width, chunk, split_last=True)]
         branch = jnp.where(~has_padding(requests) & fits, 0, 1)
     if tokens >= _INDEX_SHORT_PREFILL_MIN_TOKENS:
         branches = [short_result, *branches]
