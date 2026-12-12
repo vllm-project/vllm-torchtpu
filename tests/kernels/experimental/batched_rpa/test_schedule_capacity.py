@@ -15,7 +15,9 @@
 kernel never writes past it (rpa_kernel reads it with bounds checks off)."""
 
 import dataclasses
+import inspect
 from types import SimpleNamespace
+from unittest import mock
 
 import jax
 import jax.experimental.pallas.tpu as pltpu
@@ -23,6 +25,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import on_chip
+from vllm_torchtpu.core.pp_chunks import schedule_pairs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     kernel,
@@ -572,6 +576,41 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
         assert "the worst-case batch for this shape needs" in msg
 
 
+def _traced_configs(num_q_heads, num_seqs, pages_per_seq, tokens, **call_kwargs):
+    """The configs of the kernel calls the wrapper traces on TPU7x, in
+    order, for `tokens` bf16 queries of `num_q_heads` heads and an fp8 cache
+    of one KV head of 256 in `num_seqs` slots of `pages_per_seq` pages of
+    128, with `call_kwargs`. It traces the wrapper's own body (not its jit
+    cache), so every call reaches generate_rpa_metadata."""
+    traced = []
+    generate = schedule.generate_rpa_metadata
+
+    def spy(*args, cfgs, **kwargs):
+        traced.append(cfgs)
+        return generate(*args, cfgs=cfgs, **kwargs)
+
+    layout = call_kwargs.get("kv_layout", configs.KVLayout.HEAD_ALONG_SUBLANE)
+    kv_shape = wrapper.get_kv_cache_shape(
+        num_seqs * pages_per_seq, 128, 1, 256, jnp.float8_e4m3fn, kv_layout=layout
+    )
+    spec = jax.ShapeDtypeStruct
+    body = inspect.unwrap(wrapper.ragged_paged_attention)
+    with on_chip(), mock.patch.object(schedule, "generate_rpa_metadata", spy):
+        jax.make_jaxpr(
+            lambda *a: body(*a, sm_scale=1 / 16, k_scale=1.0, **call_kwargs)
+        )(
+            spec((tokens, num_q_heads, 256), jnp.bfloat16),
+            spec((tokens, 1, 256), jnp.bfloat16),
+            spec((tokens, 1, 256), jnp.bfloat16),
+            spec(kv_shape, jnp.float8_e4m3fn),
+            spec((num_seqs,), jnp.int32),
+            spec((num_seqs * pages_per_seq,), jnp.int32),
+            spec((num_seqs + 1,), jnp.int32),
+            spec((3,), jnp.int32),
+        )
+    return traced
+
+
 @pytest.mark.parametrize(
     ("num_seqs", "decode_query_size", "causal"),
     [
@@ -583,7 +622,7 @@ def test_a_worst_case_past_the_cap_warns_at_trace_time(monkeypatch, num_seqs, wa
     ],
 )
 def test_schedule_capacity_is_the_hbm_schedule_where_a_step_can_overflow(
-    monkeypatch, num_seqs, decode_query_size, causal
+    num_seqs, decode_query_size, causal
 ):
     """The runner bounds a step by schedule_capacity's pairs. For 1,024
     sequences of 1M-token block tables, a shape past the cap, they are
@@ -592,67 +631,167 @@ def test_schedule_capacity_is_the_hbm_schedule_where_a_step_can_overflow(
     non-causal call, whose MIXED schedule doubles the serving multiplier
     and is still at the cap. For 8 sequences, whose worst case fits, they
     cover that worst case, so no step that fits is refused."""
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
-    traced = []
-    generate = schedule.generate_rpa_metadata
-
-    def spy(*args, cfgs, **kwargs):
-        traced.append(cfgs)
-        return generate(*args, cfgs=cfgs, **kwargs)
-
-    monkeypatch.setattr(schedule, "generate_rpa_metadata", spy)
-    pages_per_seq, page, tokens = 8192, 128, 1024
-    kv_shape = wrapper.get_kv_cache_shape(
-        num_seqs * pages_per_seq, page, 1, 256, jnp.float8_e4m3fn
-    )
-
-    def spec(shape, dtype):
-        return jax.ShapeDtypeStruct(shape, dtype)
-
-    def call(*args):
-        # A scale of its own, so that jit traces this call afresh.
-        return wrapper.ragged_paged_attention(
-            *args,
-            sm_scale=1 / 8,
-            k_scale=1.0,
-            decode_query_size=decode_query_size,
-            use_causal_mask=causal,
-        )
-
-    jax.make_jaxpr(call)(
-        spec((tokens, 4, 256), jnp.bfloat16),
-        spec((tokens, 1, 256), jnp.bfloat16),
-        spec((tokens, 1, 256), jnp.bfloat16),
-        spec(kv_shape, jnp.float8_e4m3fn),
-        spec((num_seqs,), jnp.int32),
-        spec((num_seqs * pages_per_seq,), jnp.int32),
-        spec((num_seqs + 1,), jnp.int32),
-        spec((3,), jnp.int32),
+    pages_per_seq, page = 8192, 128
+    traced = _traced_configs(
+        4,
+        num_seqs,
+        pages_per_seq,
+        1024,
+        decode_query_size=decode_query_size,
+        use_causal_mask=causal,
     )
     assert [cfgs.mode for cfgs in traced] == [
         configs.RpaCase.DECODE,
         configs.RpaCase.MIXED,
     ]
     for cfgs in traced:
-        pairs, bq, bkv = wrapper.schedule_capacity(
-            mode=cfgs.mode,
-            num_q_heads=4,
-            num_kv_heads=1,
-            head_dim=256,
-            num_seqs=num_seqs,
-            pages_per_seq=pages_per_seq,
-            page_size=page,
-            dtype_q=jnp.bfloat16,
-            dtype_kv=jnp.float8_e4m3fn,
-            decode_query_size=decode_query_size,
-        )
+        with on_chip():
+            pairs, bq, bkv = wrapper.schedule_capacity(
+                mode=cfgs.mode,
+                num_q_heads=4,
+                num_kv_heads=1,
+                head_dim=256,
+                num_seqs=num_seqs,
+                pages_per_seq=pages_per_seq,
+                page_size=page,
+                dtype_q=jnp.bfloat16,
+                dtype_kv=jnp.float8_e4m3fn,
+                decode_query_size=decode_query_size,
+            )
+            lanes = cfgs.max_steps_ub * cfgs.batch_size
+            held = cfgs.max_schedule_size_multiplier * lanes
+            worst = configs.worst_case_schedule_chunks(cfgs) * lanes
         assert (bq, bkv) == (cfgs.bq_sz, cfgs.bkv_sz)
-        lanes = cfgs.max_steps_ub * cfgs.batch_size
-        held = cfgs.max_schedule_size_multiplier * lanes
-        worst = configs.worst_case_schedule_chunks(cfgs) * lanes
         if num_seqs == 1024:
             assert worst > held == configs.MAX_SCHEDULE_CHUNKS * lanes
             assert pairs == held
         else:
             assert worst <= held <= pairs
+
+
+@pytest.mark.parametrize(
+    ("tuned_tiles", "decode_batch_size", "tokens"),
+    [(True, 4, 1024), (True, 8, 512), (False, 4, 1024)],
+    ids=["tuned-4-lanes", "tuned-512-tokens", "4-lanes"],
+)
+def test_schedule_capacity_plans_the_calls_tuned_tiles_and_lanes(
+    tuned_tiles, decode_batch_size, tokens
+):
+    """A layer whose kernel runs with tuned_tiles or another
+    decode_batch_size gets other tiles and lanes than the defaults, so a
+    caller that sizes a check with schedule_capacity must give it the same
+    tile_options.
+    At 1,024 sequences of 1M-token block tables, where the HBM schedule of
+    either mode is at the cap, schedule_capacity given the call's options
+    and token count returns the traced call's tiles and exactly its HBM
+    schedule's pairs, and the defaults' capacity differs."""
+    num_seqs, pages_per_seq, page = 1024, 8192, 128
+    layout = configs.KVLayout.SEQ_ALONG_LANE
+    options = configs.TileOptions(
+        decode_batch_size=decode_batch_size, tuned_tiles=tuned_tiles
+    )
+    traced = _traced_configs(
+        4, num_seqs, pages_per_seq, tokens, kv_layout=layout, tile_options=options
+    )
+    assert [cfgs.mode for cfgs in traced] == [
+        configs.RpaCase.DECODE,
+        configs.RpaCase.MIXED,
+    ]
+    shape = dict(
+        num_q_heads=4,
+        num_kv_heads=1,
+        head_dim=256,
+        num_seqs=num_seqs,
+        pages_per_seq=pages_per_seq,
+        page_size=page,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        kv_layout=layout,
+    )
+    with on_chip():
+        planned = [
+            wrapper.schedule_capacity(
+                mode=cfgs.mode, tile_options=options, total_q_tokens=tokens, **shape
+            )
+            for cfgs in traced
+        ]
+        default = [
+            wrapper.schedule_capacity(mode=cfgs.mode, **shape) for cfgs in traced
+        ]
+        lanes = [cfgs.max_steps_ub * cfgs.batch_size for cfgs in traced]
+        multipliers = [cfgs.max_schedule_size_multiplier for cfgs in traced]
+    assert multipliers == [configs.MAX_SCHEDULE_CHUNKS] * 2
+    for (pairs, bq, bkv), cfgs, held in zip(planned, traced, lanes, strict=True):
+        assert (bq, bkv) == (cfgs.bq_sz, cfgs.bkv_sz)
+        assert pairs == configs.MAX_SCHEDULE_CHUNKS * held
+    assert planned != default
+
+
+def test_a_tuned_plan_holds_for_calls_of_no_more_tokens():
+    """With the tuned tiles, schedule_capacity clamps the MIXED query tile
+    to total_q_tokens, so its count holds for calls of no more tokens. On
+    TPU7x, with 6 q / 1 KV head of 256, bf16 queries and an fp8
+    SEQ_ALONG_LANE cache in pages of 128, traced calls of 512 and 1,024
+    tokens take query tiles of 512 and 768 (KV tile 768). A plan at 1,024
+    tokens counts every row of either call as that call schedules it. A plan
+    at 512 tokens counts 3 pairs for 1,000 tokens behind 1, which the
+    1,024-token call schedules in 4, so it does not hold for that call. A
+    plan at 0 tokens has one MXU width (256), which divides both calls'
+    query tiles, and counts no fewer pairs than either call schedules for
+    any of its rows."""
+    q_heads, num_seqs, pages_per_seq, page = 6, 8, 64, 128
+    layout = configs.KVLayout.SEQ_ALONG_LANE
+    tuned = configs.TileOptions(tuned_tiles=True)
+    tiles = {}
+    for tokens in (512, 1024):
+        traced = _traced_configs(
+            q_heads,
+            num_seqs,
+            pages_per_seq,
+            tokens,
+            kv_layout=layout,
+            tile_options=tuned,
+        )
+        (mixed,) = [c for c in traced if c.mode == configs.RpaCase.MIXED]
+        tiles[tokens] = (mixed.bq_sz, mixed.bkv_sz)
+    assert tiles == {512: (512, 768), 1024: (768, 768)}
+
+    def planned(tokens):
+        with on_chip():
+            _, bq, bkv = wrapper.schedule_capacity(
+                mode=configs.RpaCase.MIXED,
+                num_q_heads=q_heads,
+                num_kv_heads=1,
+                head_dim=256,
+                num_seqs=num_seqs,
+                pages_per_seq=pages_per_seq,
+                page_size=page,
+                dtype_q=jnp.bfloat16,
+                dtype_kv=jnp.float8_e4m3fn,
+                kv_layout=layout,
+                tile_options=tuned,
+                total_q_tokens=tokens,
+            )
+        return bq, bkv
+
+    # (new tokens, KV length) of causal rows, each as long as a call allows.
+    rows = {
+        512: [(512, 512), (500, 501), (300, 2048), (257, 8192)],
+        1024: [(1024, 1024), (1000, 1001), (769, 4096), (600, 8000)],
+    }
+
+    def count(row, bq, bkv):
+        return schedule_pairs([row[0]], [row[1]], bq, bkv)
+
+    t1, t2 = 512, 1024
+    assert planned(t2) == tiles[t2]
+    for tokens in (t1, t2):
+        for row in rows[tokens]:
+            assert count(row, *planned(t2)) == count(row, *tiles[tokens])
+    assert planned(t1) == tiles[t1]
+    assert count((1000, 1001), *planned(t1)) == 3
+    assert count((1000, 1001), *tiles[t2]) == 4
+    assert planned(0) == (256, 768)
+    for tokens in (t1, t2):
+        for row in rows[tokens]:
+            assert count(row, *planned(0)) >= count(row, *tiles[tokens])

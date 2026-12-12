@@ -42,6 +42,36 @@ class BlockSizes:
 
 
 @dataclasses.dataclass(frozen=True)
+class TileOptions:
+    """The options `wrapper.calculate_block_sizes` picks the default tiles with.
+
+    `wrapper.ragged_paged_attention` and `wrapper.schedule_capacity` take the
+    same object, so a check planned with schedule_capacity uses the tiles the
+    kernel runs when it is given the kernel's options.
+
+    Attributes:
+        decode_batch_size: The most sequences one decode step works on
+            concurrently (the decode lanes); 8, the default, was chosen
+            experimentally.
+        tuned_tiles: Apply the tile rules tuned with this kernel (see
+            `wrapper.calculate_block_sizes`). They need an fp8 SEQ_ALONG_LANE
+            KV cache. Off by default.
+    """
+
+    decode_batch_size: int = 8
+    tuned_tiles: bool = False
+
+    def __post_init__(self):
+        if self.decode_batch_size < 1:
+            raise ValueError(
+                f"decode_batch_size must be at least 1, got {self.decode_batch_size}."
+            )
+
+
+DEFAULT_TILE_OPTIONS = TileOptions()
+
+
+@dataclasses.dataclass(frozen=True)
 class ModelConfigs:
     """Model config that will always stay constant.
 

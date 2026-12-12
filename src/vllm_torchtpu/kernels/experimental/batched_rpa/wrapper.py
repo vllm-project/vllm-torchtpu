@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Wrapper for RPA kernel to match expected interface."""
+"""Public dispatch wrapper and metadata builder for Batched Ragged Paged Attention.
+
+Validates tensor shapes, selects tuned block sizes, builds DMA schedule tables,
+and invokes the Pallas Batched RPA kernel.
+"""
 
 from typing import cast
 
@@ -231,12 +235,54 @@ def calculate_block_sizes(
     serve_cfgs: configs.ServingConfigs,
     vmem_limit_bytes: int,
     decode_query_size: int = 1,
+    tile_options: configs.TileOptions = configs.DEFAULT_TILE_OPTIONS,
 ) -> tuple[configs.BlockSizes, configs.BlockSizes]:
-    """Calculate optimal block size for decode and prefill."""
+    """Calculate optimal block size for decode and prefill.
+
+    The decode tiles are for ``tile_options.decode_batch_size`` lanes.
+
+    ``tile_options.tuned_tiles``, which callers opt in to, applies the tile
+    rules tuned with this kernel:
+    - decode VMEM counts the compute tiles once rather than per lane, plus the
+      K/V tiles and sub-chunk scores Mosaic spills when q is split, against a
+      cap of 85% of VMEM, for the FULL scope only: a DCP pass (CACHE_ONLY or
+      NEW_TOKENS_ONLY) keeps the default decode tiles, which ran faster on
+      TPU7x at the Qwen3.5 TP8 + DCP4 shapes (the tuned ones took 1.05x the
+      cached-token pass's time and 1.03x the new-token pass's);
+    - without LSE, the fp8 compute threshold on a chip with fp8 compute, with
+      the fp8/bf16 throughput ratio rounded rather than floored;
+    - prefill bq is clamped to the token count aligned to the MXU width.
+    They need an fp8 SEQ_ALONG_LANE KV cache, the only cache a TPU test runs
+    them on: the decode VMEM model is not checked for any other (with two KV
+    heads in the HEAD_ALONG_SUBLANE layout the tuned decode tiles do not fit
+    TPU7x VMEM), so any other raises NotImplementedError.
+    Off (the default), the tiles are the ones these rules replace, so other
+    models keep their tiles.
+
+    TODO(#4466): make the tuned rules the default and
+    remove ``tuned_tiles`` once a TPU run shows, for each model, chip, KV dtype
+    and layout the default rules serve, kernel times no slower than the
+    default tiles' and eval scores within noise.
+    """
 
     tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
     mxu_column_size = tpu_info.mxu_column_size
+    decode_batch_size = tile_options.decode_batch_size
+    tuned_tiles = tile_options.tuned_tiles
+
+    is_fp8_kv = jnp.dtype(serve_cfgs.dtype_kv) in (
+        jnp.dtype(jnp.float8_e4m3fn),
+        jnp.dtype(jnp.float8_e5m2),
+    )
+    if tuned_tiles and not (
+        is_fp8_kv and serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+    ):
+        raise NotImplementedError(
+            "tuned_tiles needs an fp8 SEQ_ALONG_LANE KV cache, the only cache a "
+            f"TPU test runs its tiles on; got a {jnp.dtype(serve_cfgs.dtype_kv)} "
+            f"{serve_cfgs.kv_layout.name} cache. Leave tuned_tiles off."
+        )
 
     # Calculate aligned model dimensions.
     aligned_head_dim = utils.align_to(model_cfgs.head_dim, num_lanes)
@@ -272,7 +318,12 @@ def calculate_block_sizes(
     else:
         aligned_kv_head_dim_val = utils.align_to(model_cfgs.head_dim, num_lanes)
 
-    def calculate_vmem_usage(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
+    def calculate_vmem_usage(
+        batch_size: int,
+        bq_sz: int,
+        bkv_sz: int,
+        tuned_decode: bool = False,
+    ) -> int:
         """Given tile size, calculate VMEM usage of the kernel."""
 
         # Step 1: Calculate buffer sizes.
@@ -342,10 +393,24 @@ def calculate_block_sizes(
         )
 
         # Step 3: Sum up all memory usage.
-        total_bytes = buffer_bytes + compute_bytes
-
-        # Account for batch size.
-        total_bytes *= batch_size
+        if tuned_decode:
+            # Pipeline buffers are allocated per batch item, whereas active
+            # compute tiles are live for one batch item at a time.
+            total_bytes = buffer_bytes * batch_size + compute_bytes
+            bq_c_sz = pick_bq_c_sz(batch_size, bq_sz, bkv_sz)
+            if bq_c_sz < bq_sz:
+                # Every q sub-chunk's QK and PV matmuls read the K and V tiles
+                # of all lanes, stacked, so Mosaic keeps them in register
+                # allocator spill slots across the sub-chunk loop, with one
+                # sub-chunk's f32 scores and its two softmax weight tiles.
+                stacked_kv_bytes = 2 * loaded_bkv_bytes
+                sub_chunk_bytes = (
+                    bq_c_sz * model_cfgs.num_q_heads * bkv_sz * (4 + 2 * out_bytes)
+                )
+                total_bytes += batch_size * (stacked_kv_bytes + sub_chunk_bytes)
+        else:
+            # Account for batch size.
+            total_bytes = (buffer_bytes + compute_bytes) * batch_size
 
         # Online-softmax scratch (m, l, and the output accumulator)
         lm_array_size = (
@@ -372,6 +437,47 @@ def calculate_block_sizes(
 
         return batch_size * num_muls
 
+    # Threshold value based on hardware generation and precision. With the
+    # tuned tiles (an fp8 KV cache), a chip without fp8 compute
+    # (fp8_ops_per_second == 0) keeps the bf16 threshold: its ratio would round
+    # to 0 and zero the threshold.
+    is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1 or (
+        tuned_tiles and not serve_cfgs.return_lse and tpu_info.fp8_ops_per_second > 0
+    )
+
+    match tpu_info.generation:
+        case 8 if _is_sfs(tpu_info):
+            threshold = 800
+        case 7:
+            threshold = 1500
+        case _:
+            threshold = 1500
+
+    if is_8bit:
+        if tuned_tiles:
+            flops_ratio = round(
+                tpu_info.fp8_ops_per_second / tpu_info.bf16_ops_per_second
+            )
+        else:
+            flops_ratio = tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second
+        threshold *= flops_ratio
+
+    def pick_bq_c_sz(batch_size: int, bq_sz: int, bkv_sz: int) -> int:
+        """Picks the q sub-chunk size the compute threshold allows for a tile."""
+        num_bq_c = 1
+        last_valid_bq_c_sz = bq_c_sz = bq_sz
+        bq_c_rem = 0
+
+        while (
+            calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_sz) > threshold
+            or bq_c_rem != 0
+        ) and num_bq_c < bq_sz:
+            if bq_c_rem == 0:
+                last_valid_bq_c_sz = bq_c_sz
+            num_bq_c += 1
+            bq_c_sz, bq_c_rem = divmod(bq_sz, num_bq_c)
+        return last_valid_bq_c_sz
+
     def find_best_block_sizes(
         max_batch_size: int,
         fixed_bq_sz: int | None = None,
@@ -379,9 +485,19 @@ def calculate_block_sizes(
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
-        # Even if we loose some potential performance, we want to avoid OOM at all
-        # costs. Therefore, we conservatively only use 80% of the VMEM budget.
-        capped_vmem_limit_bytes = vmem_limit_bytes * 0.8
+        # Even if we lose some potential performance, we want to avoid OOM at all
+        # costs, so only part of the VMEM budget is used: 80% by default. With
+        # the tuned tiles, decode compute tiles are not replicated across
+        # batch_size, which allows a decode cap of 85% (so bkv_sz reaches 4096,
+        # 32 pages, with an fp8 KV cache). Without them, decode VMEM is counted
+        # and capped like prefill. A DCP pass keeps the default decode tiles
+        # (see the docstring).
+        tuned_decode = (
+            tuned_tiles
+            and fixed_bq_sz is not None
+            and serve_cfgs.attention_scope == configs.AttentionScope.FULL
+        )
+        capped_vmem_limit_bytes = vmem_limit_bytes * (0.85 if tuned_decode else 0.8)
 
         # To maximize MXU, we want bkv_sz to be at least MXU size, and always a
         # multiple of page_size so k_idx * bkv_sz aligns with k_idx * bkv_p.
@@ -401,7 +517,7 @@ def calculate_block_sizes(
         # fits within VMEM limit.
         while (
             batch_size > 1
-            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
+            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz, tuned_decode)
             > capped_vmem_limit_bytes
         ):
             batch_size -= 1
@@ -415,7 +531,8 @@ def calculate_block_sizes(
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
         while (
-            calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
+            calculate_vmem_usage(batch_size, bq_sz, bkv_sz, tuned_decode)
+            < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
             and bkv_sz <= 4096  # TEMP PATCH
         ):
@@ -443,44 +560,23 @@ def calculate_block_sizes(
         if bkv_sz == 0:
             raise ValueError("Cannot find block sizes that fit within VMEM limit.")
 
+        if tuned_tiles and fixed_bq_sz is None:
+            # Clamp prefill/mixed bq_sz to the aligned total_q_tokens bucket so
+            # small token buckets do not allocate 1024-token Q/O VMEM buffers.
+            max_useful_bq_sz = max(
+                mxu_column_size,
+                utils.align_to(serve_cfgs.total_q_tokens, mxu_column_size),
+            )
+            bq_sz = min(bq_sz, max_useful_bq_sz)
+
         # Step 3: Given current tile size, calculate compute tile size.
-
-        # Threshold value based on hardware generation and precision.
-        is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
-
-        match tpu_info.generation:
-            case 8 if _is_sfs(tpu_info):
-                threshold = 800
-            case 7:
-                threshold = 1500
-            case _:
-                threshold = 1500
-
-        if is_8bit:
-            flops_ratio = tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second
-            threshold *= flops_ratio
-        num_bq_c = 1
-        last_valid_bq_c_sz = bq_c_sz = bq_sz
-        bq_c_rem = 0
-
-        while (
-            calculate_compute_buffer_time(batch_size, bq_c_sz, bkv_sz) > threshold
-            or bq_c_rem != 0
-        ) and num_bq_c < bq_sz:
-            if bq_c_rem == 0:
-                last_valid_bq_c_sz = bq_c_sz
-            num_bq_c += 1
-            bq_c_sz, bq_c_rem = divmod(bq_sz, num_bq_c)
-
         return configs.BlockSizes(
             bq_sz=bq_sz,
-            bq_c_sz=last_valid_bq_c_sz,
+            bq_c_sz=pick_bq_c_sz(batch_size, bq_sz, bkv_sz),
             bkv_sz=bkv_sz,
             batch_size=batch_size,
         )
 
-    # Fixed value based on experimental results.
-    decode_batch_size = 8
     prefill_batch_size = 2
 
     # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
@@ -524,6 +620,7 @@ def calculate_block_sizes(
         "update_kv_cache",
         "kv_layout",
         "decode_query_size",
+        "tile_options",
         "cp_group_size",
         "attention_scope",
         "return_lse",
@@ -567,6 +664,7 @@ def ragged_paged_attention(
     update_kv_cache: bool | None = None,
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     decode_query_size: int = 1,
+    tile_options: configs.TileOptions = configs.DEFAULT_TILE_OPTIONS,
     cp_group_size: int | None = None,
     cp_rank: jax.Array | None = None,
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
@@ -625,6 +723,10 @@ def ragged_paged_attention(
             is the same as skip_kv_update=True). None (default) uses skip_kv_update.
         decode_query_size: Number of query tokens in decode (1 by default, can be
             higher in case of speculative decoding).
+        tile_options: The decode lanes, and whether the default block sizes
+            take the tuned tile rules (`configs.TileOptions`, see
+            `calculate_block_sizes`). Defaults to 8 lanes and the heuristic's
+            tiles. `schedule_capacity` takes the same object.
         cp_group_size: Size of the context parallelism (CP) group. KV cache is
             sharded across devices in this group. Defaults to None.
         cp_rank: Rank of the current device within the CP group, which determine
@@ -799,6 +901,7 @@ def ragged_paged_attention(
         serve_cfgs,
         vmem_limit_bytes,
         decode_query_size=decode_query_size,
+        tile_options=tile_options,
     )
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
@@ -975,15 +1078,36 @@ def schedule_capacity(
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     vmem_limit_bytes: int | None = None,
     decode_query_size: int = 1,
+    tile_options: configs.TileOptions = configs.DEFAULT_TILE_OPTIONS,
+    total_q_tokens: int = 0,
 ) -> tuple[int, int, int]:
     """(pairs, bq, bkv): how many (query block, KV block) pairs one ``mode``
     call over ``num_seqs`` sequences of ``pages_per_seq`` pages can
     schedule without dropping a step, and the query and KV tiles it plans
-    with, as ragged_paged_attention picks them by default (no sliding window)
-    for DECODE queries of up to ``decode_query_size`` tokens, a speculative
+    with, as ragged_paged_attention picks them (no sliding window) for
+    DECODE queries of up to ``decode_query_size`` tokens, a speculative
     verify window. The runner refuses a step that needs more pairs. A
     non-causal call plans the same tiles and, wherever a step can overflow,
     holds the same pairs; it only schedules more of them for a step.
+
+    ``tile_options`` is ragged_paged_attention's argument of that name, and
+    a caller passes the object the layer's kernel runs with: its decode
+    lanes and tuned tiles change the tiles and the lanes, and so the pairs.
+
+    Only the tuned tiles read ``total_q_tokens``: they clamp the MIXED bq
+    to it, aligned to the MXU width. Pass at least the most query tokens
+    of any call the plan is for. A call of no more tokens takes this bq,
+    or a smaller one that holds all of its tokens, so each of its
+    sequences fits one q block at either bq and it schedules the pairs
+    counted with this one. A call of more tokens can take a larger bq that
+    this one does not divide, and a causal sequence of it can then need
+    more pairs than counted: on TPU7x, at 6 q / 1 KV head of 256 with an
+    fp8 SEQ_ALONG_LANE cache, a plan at 512 tokens (bq 512) counts 3 pairs
+    for 1,000 tokens behind 1, which a call of 1,024 tokens (bq 768)
+    schedules in 4.
+    0, the default, plans one MXU width, which divides the bq of every
+    call while the page size is a power of two: it counts no fewer pairs
+    than a call schedules, and more for a call with a larger bq.
 
     The schedule kernel packs one pair per lane of every step, so the HBM
     schedule holds max_schedule_size_multiplier * max_steps_ub * batch_size
@@ -1005,7 +1129,7 @@ def schedule_capacity(
     serve_cfgs = configs.ServingConfigs(
         num_seqs=num_seqs,
         page_size=page_size,
-        total_q_tokens=0,
+        total_q_tokens=total_q_tokens,
         num_page_indices=num_seqs * pages_per_seq,
         dtype_q=jnp.dtype(dtype_q),
         dtype_kv=jnp.dtype(dtype_kv),
@@ -1014,7 +1138,11 @@ def schedule_capacity(
         decode_query_size=decode_query_size,
     )
     decode, mixed = calculate_block_sizes(
-        model_cfgs, serve_cfgs, vmem_limit_bytes, decode_query_size=decode_query_size
+        model_cfgs,
+        serve_cfgs,
+        vmem_limit_bytes,
+        decode_query_size=decode_query_size,
+        tile_options=tile_options,
     )
     block = decode if mode == configs.RpaCase.DECODE else mixed
     cfgs = configs.RpaConfigs(

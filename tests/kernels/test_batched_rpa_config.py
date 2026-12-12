@@ -19,6 +19,9 @@ from unittest.mock import MagicMock, patch
 import jax.numpy as jnp
 import pytest
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
+    rpa_kernels_of_a_16_token_bucket,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 
@@ -112,6 +115,72 @@ def test_prepared_inputs_rejects_dynamic_scales(scale):
                 prepared_inputs=prepared,
                 **{scale: jnp.ones((8, 1), jnp.float32)},
             )
+
+
+@pytest.mark.parametrize("decode_batch_size", [0, -1])
+def test_tile_options_reject_a_decode_batch_below_one(decode_batch_size):
+    with pytest.raises(
+        ValueError, match=f"decode_batch_size .* got {decode_batch_size}"
+    ):
+        configs.TileOptions(decode_batch_size=decode_batch_size)
+
+
+@pytest.mark.parametrize("decode_batch_size", [8, 4, 1])
+def test_calculate_block_sizes_caps_the_decode_batch(decode_batch_size):
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=32, num_kv_heads=8, head_dim=128, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=64,
+        page_size=16,
+        total_q_tokens=64,
+        num_page_indices=1024,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.bfloat16,
+        dtype_out=jnp.bfloat16,
+    )
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x"),
+    ):
+        decode_blocks, prefill_blocks = wrapper.calculate_block_sizes(
+            model_cfg,
+            serve_cfg,
+            32 * 1024 * 1024,
+            tile_options=configs.TileOptions(decode_batch_size=decode_batch_size),
+        )
+        default_prefill = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, 32 * 1024 * 1024
+        )[1]
+    assert decode_blocks.batch_size == decode_batch_size
+    assert prefill_blocks == default_prefill
+
+
+def _rpa_kernel_names(**kwargs):
+    """The names of the RPA kernels (not the schedule kernels) the jitted
+    wrapper traces on TPU7x for a 16-token bucket with one new sequence; a
+    name carries the kernel's batch and tiles."""
+    return [eqn.params["name"] for eqn in rpa_kernels_of_a_16_token_bucket(**kwargs)]
+
+
+@pytest.mark.parametrize("decode_batch_size", [8, 4])
+def test_the_jitted_wrapper_passes_the_decode_batch_size_to_its_decode_kernel(
+    decode_batch_size,
+):
+    """tile_options is a static argument of ragged_paged_attention: the DECODE
+    kernel the wrapper traces works on its decode_batch_size sequences, and
+    the MIXED kernel keeps its batch of 2."""
+    names = _rpa_kernel_names(
+        tile_options=configs.TileOptions(decode_batch_size=decode_batch_size)
+    )
+    decode = f"RPA{configs.RpaCase.DECODE.symbol}-"
+    mixed = f"RPA{configs.RpaCase.MIXED.symbol}-"
+    assert [n for n in names if n.startswith(decode)] == [
+        n for n in names if f"-b{decode_batch_size}-" in n
+    ], names
+    assert len([n for n in names if n.startswith(decode)]) == 1, names
+    assert len([n for n in names if n.startswith(mixed)]) == 1, names
+    assert all("-b2-" in n for n in names if n.startswith(mixed)), names
 
 
 def test_swa_decode_bkv_capped_at_half_window_prefill_uncapped():
