@@ -21,6 +21,7 @@ import pytest
 
 jax = pytest.importorskip("jax")
 
+import jax.numpy as jnp  # noqa: E402
 from jax.experimental import pallas as pl  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
@@ -58,11 +59,13 @@ def _run(xs, stride, gather):
     return np.asarray(jax.jit(f)(xs, ranks))
 
 
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16])
 @pytest.mark.parametrize("stride", [2, 4])
 @pytest.mark.parametrize("shape", [(16, 1), (5, 3), (96, 64)])
-def test_group_gather(interpret, stride, shape):
+def test_group_gather(interpret, stride, shape, dtype):
     g = N // stride
     xs = np.arange(N * np.prod(shape), dtype=np.float32).reshape(N, *shape)
+    xs = np.asarray(jnp.asarray(xs, dtype))
     out = _run(xs.reshape(N * shape[0], *shape[1:]), stride, True)
     out = out.reshape(N, g * shape[0], *shape[1:])
     for r in range(N):

@@ -23,6 +23,7 @@ import torch
 
 jax = pytest.importorskip("jax")
 
+import jax.numpy as jnp  # noqa: E402
 from jax.experimental import pallas as pl  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
@@ -47,10 +48,12 @@ def interpret(monkeypatch):
     kernel._gather_call.cache_clear()
 
 
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16])
 @pytest.mark.parametrize("shape", [(16, 1), (5, 3), (64, 2)])
-def test_all_gather_small_is_exact_in_rank_order(interpret, shape):
+def test_all_gather_small_is_exact_in_rank_order(interpret, shape, dtype):
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     xs = np.arange(N * np.prod(shape), dtype=np.float32).reshape(N * shape[0], *shape[1:])
+    xs = np.asarray(jnp.asarray(xs, dtype))
     ranks = np.arange(N, dtype=np.int32).reshape(N, 1)
     f = jax.shard_map(
         lambda x, r: kernel.all_gather_small(x, r, N),
@@ -67,7 +70,9 @@ def test_all_gather_small_is_exact_in_rank_order(interpret, shape):
 def test_gather_view():
     assert kernel.gather_view(16, 4) == (8, 128)
     assert kernel.gather_view(1025, 4) == (16, 128)
-    assert kernel.gather_view(16, 2) is None
+    assert kernel.gather_view(16, 2) == (16, 128)
+    assert kernel.gather_view(2049, 2) == (32, 128)
+    assert kernel.gather_view(16, 1) is None
 
 
 class _FakeGather:
@@ -102,9 +107,10 @@ def test_all_gather_small_dispatch(armed, monkeypatch):
     ranks = tuple(range(N))
     x = torch.randn(16, 1)
     assert par.all_gather_small(ranks, x).shape == (N * 16, 1)
-    # Other groups, 16-bit tensors, too-large tensors, no op: caller's path.
+    assert par.all_gather_small(ranks, x.bfloat16()).shape == (N * 16, 1)
+    # Other groups, 8-bit tensors, too-large tensors, no op: caller's path.
     assert par.all_gather_small((0, 1), x) is None
-    assert par.all_gather_small(ranks, x.bfloat16()) is None
+    assert par.all_gather_small(ranks, x.to(torch.float8_e4m3fn)) is None
     assert par.all_gather_small(ranks, torch.randn(70000, 1)) is None
     monkeypatch.setattr(par, "_ARMED", par._Armed(**{**rec.__dict__, "gather_op": None}))
     assert par.all_gather_small(ranks, x) is None
@@ -112,12 +118,12 @@ def test_all_gather_small_dispatch(armed, monkeypatch):
         par, "_ARMED", par._Armed(**{**rec.__dict__, "rank_ordered": False})
     )
     assert par.all_gather_small(ranks, x) is None
-    assert op.calls == [(16, 1)]
+    assert op.calls == [(16, 1), (16, 1)]
 
 
 def test_tp_all_gather_matches_concat(armed, monkeypatch):
-    """bf16 pairs travel as int32 words; any dim comes back concatenated in
-    rank order, as vLLM's all-gather returns it."""
+    """bf16 travels as it is; any dim comes back concatenated in rank order,
+    as vLLM's all-gather returns it."""
     par, op, _ = armed
     import vllm.distributed as vd
 
@@ -127,7 +133,7 @@ def test_tp_all_gather_matches_concat(armed, monkeypatch):
         got = par.tp_all_gather(x, dim=dim)
         want = torch.cat([x] * N, dim=dim)
         assert torch.equal(got, want)
-    assert op.calls == [(3, 4), (3, 4)]
+    assert op.calls == [(3, 8), (3, 8)]
 
 
 def test_flag_default_off(monkeypatch):
