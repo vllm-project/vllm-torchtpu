@@ -109,16 +109,10 @@ def fused_project_uv(
             f"w_uv={w_uv.shape}"
         )
 
-    p_in = (
-        partial
-        if partial.dtype == jnp.bfloat16
-        else partial.astype(jnp.bfloat16)
-    )
+    p_in = partial if partial.dtype == jnp.bfloat16 else partial.astype(jnp.bfloat16)
     try:
         vmem_limit = (
-            None
-            if interpret
-            else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+            None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
         )
     except ValueError:
         vmem_limit = None
@@ -146,14 +140,10 @@ def fused_project_uv(
 
         return pl.pallas_call(
             _scaled_kernel,
-            out_shape=jax.ShapeDtypeStruct(
-                (tokens, heads, v_head_dim), out_dtype
-            ),
+            out_shape=jax.ShapeDtypeStruct((tokens, heads, v_head_dim), out_dtype),
             grid=grid,
             in_specs=[
-                pl.BlockSpec(
-                    (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
-                ),
+                pl.BlockSpec((block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)),
                 pl.BlockSpec(
                     (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
                 ),
@@ -187,12 +177,8 @@ def fused_project_uv(
         out_shape=jax.ShapeDtypeStruct((tokens, heads, v_head_dim), out_dtype),
         grid=grid,
         in_specs=[
-            pl.BlockSpec(
-                (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
-            ),
-            pl.BlockSpec(
-                (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
-            ),
+            pl.BlockSpec((block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)),
+            pl.BlockSpec((HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)),
         ],
         out_specs=pl.BlockSpec(
             (block_t, HEAD_BLOCK, v_head_dim), lambda h, t: (t, h, 0)
@@ -206,20 +192,44 @@ def fused_project_uv(
     )(p_in, w_uv)
 
 
-# fused_project_uv_quant: tokens per grid step. The [T, H, C] block, its
-# head-major copy, W_UV, the bf16 rows and the fp8 output fit 56 MiB at 64 heads
-# x 512 x 256 with 128 (256 does not).
+# fused_project_uv_quant: tokens per grid step (the larger where the bucket
+# divides it). Each step pushes all of W_UV through the MXU once, so the larger
+# block amortizes it over more rows: 186.8 -> 172.6 us at 4096 tokens x 64
+# heads x 512 x 256 on tpu7x with 256 instead of 128.
 UV_QUANT_TOKEN_BLOCK = 128
+UV_QUANT_TOKEN_BLOCK_LARGE = 256
+# The [T, H, C] input comes in by hand as [block, UV_QUANT_HEAD_GROUP, C] slices
+# (whole bf16 sublane tiles) through UV_QUANT_SLOTS buffers, two slices ahead:
+# an auto-pipelined [256, 64, 512] block, double-buffered, does not fit VMEM
+# beside W_UV. Two buffers leave the next slice's DMA exposed.
+UV_QUANT_HEAD_GROUP = 16
+UV_QUANT_SLOTS = 3
+
+
+def _uv_quant_blocks(tokens: int, heads: int) -> tuple[int, int]:
+    """(token block, heads per input slice)."""
+    block_t = (
+        UV_QUANT_TOKEN_BLOCK_LARGE
+        if tokens % UV_QUANT_TOKEN_BLOCK_LARGE == 0
+        else UV_QUANT_TOKEN_BLOCK
+    )
+    group = UV_QUANT_HEAD_GROUP if heads % UV_QUANT_HEAD_GROUP == 0 else heads
+    return block_t, group
 
 
 def _uv_quant_vmem_bytes(
-    block_t: int, heads: int, latent_dim: int, v_head_dim: int, itemsize: int
+    block_t: int,
+    group: int,
+    heads: int,
+    latent_dim: int,
+    v_head_dim: int,
+    itemsize: int,
 ) -> int:
-    """Double-buffered input block and its head-major copy, single-buffered
+    """The input slice ring and one slice's head-major copy, single-buffered
     W_UV, the bf16 row scratch and the double-buffered fp8 output."""
     width = heads * v_head_dim
     return (
-        3 * block_t * heads * latent_dim * itemsize
+        (UV_QUANT_SLOTS + 1) * block_t * group * latent_dim * itemsize
         + heads * latent_dim * v_head_dim * itemsize
         + block_t * width * itemsize
         + 2 * block_t * width
@@ -241,18 +251,49 @@ def can_use_fused_project_uv_quant(
     )
 
 
-def _uv_quant_kernel(p_ref, w_ref, q_ref, s_ref, y_ref, *, q_max: float):
+def _uv_quant_kernel(
+    p_hbm, w_ref, q_ref, s_ref, p_buf, sems, y_ref, *, block_t, group, q_max
+):
     heads, _, v_head_dim = w_ref.shape
-    # Head-major in VMEM: the MXU takes one head's [block_t, C] rows at a time.
-    p_htc = pltpu.einshape("thc->htc", p_ref[...])
-    peak = None
-    for h in range(heads):
-        y = jnp.dot(p_htc[h], w_ref[h], preferred_element_type=jnp.float32).astype(
-            y_ref.dtype
+    groups = heads // group
+    slices = pl.num_programs(0) * groups
+    step = pl.program_id(0)
+
+    def fetch(s):
+        """Slice ``s``: heads ``s % groups`` of token block ``s // groups``."""
+        rows = pl.ds((s // groups) * block_t, block_t)
+        cols = pl.ds((s % groups) * group, group)
+        slot = s % UV_QUANT_SLOTS
+        return pltpu.make_async_copy(
+            p_hbm.at[rows, cols], p_buf.at[slot], sems.at[slot]
         )
-        y_ref[:, h * v_head_dim : (h + 1) * v_head_dim] = y
-        y_abs = jnp.abs(y.astype(jnp.float32))
-        peak = y_abs if peak is None else jnp.maximum(peak, y_abs)
+
+    @pl.when(step == 0)
+    def _():
+        for s in range(UV_QUANT_SLOTS - 1):
+
+            @pl.when(s < slices)
+            def _():
+                fetch(s).start()
+
+    peak = None
+    for g in range(groups):
+        s = step * groups + g
+        fetch(s).wait()
+
+        @pl.when(s + UV_QUANT_SLOTS - 1 < slices)
+        def _():
+            fetch(s + UV_QUANT_SLOTS - 1).start()
+
+        # Head-major in VMEM: the MXU takes one head's [block_t, C] rows at a time.
+        p_htc = pltpu.einshape("thc->htc", p_buf[s % UV_QUANT_SLOTS])
+        for i in range(group):
+            h = g * group + i
+            y = jnp.dot(p_htc[i], w_ref[h], preferred_element_type=jnp.float32)
+            y = y.astype(y_ref.dtype)
+            y_ref[:, h * v_head_dim : (h + 1) * v_head_dim] = y
+            y_abs = jnp.abs(y.astype(jnp.float32))
+            peak = y_abs if peak is None else jnp.maximum(peak, y_abs)
     assert peak is not None
     amax = jnp.max(peak, axis=-1, keepdims=True)
     scale = amax / jnp.float32(q_max)
@@ -288,12 +329,12 @@ def fused_project_uv_quant(
             f"Unsupported fused_project_uv_quant shape: partial={partial.shape}, "
             f"w_uv={w_uv.shape}"
         )
-    block_t = UV_QUANT_TOKEN_BLOCK
+    block_t, group = _uv_quant_blocks(tokens, heads)
     width = heads * v_head_dim
     q_max = float(jnp.finfo(q_dtype).max)
     vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
     need = _uv_quant_vmem_bytes(
-        block_t, heads, latent_dim, v_head_dim, partial.dtype.itemsize
+        block_t, group, heads, latent_dim, v_head_dim, partial.dtype.itemsize
     )
     if need > vmem:
         raise ValueError(
@@ -301,10 +342,10 @@ def fused_project_uv_quant(
             f"need {need} bytes of VMEM at {block_t} tokens, over {vmem}"
         )
     return pl.pallas_call(
-        functools.partial(_uv_quant_kernel, q_max=q_max),
+        functools.partial(_uv_quant_kernel, block_t=block_t, group=group, q_max=q_max),
         grid=(tokens // block_t,),
         in_specs=[
-            pl.BlockSpec((block_t, heads, latent_dim), lambda t: (t, 0, 0)),
+            pl.BlockSpec(memory_space=pl.ANY),
             pl.BlockSpec(w_uv.shape, lambda t: (0, 0, 0), pipeline_mode=pl.Buffered(1)),
         ],
         out_specs=[
@@ -315,7 +356,11 @@ def fused_project_uv_quant(
             jax.ShapeDtypeStruct((tokens, width), q_dtype),
             jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
         ],
-        scratch_shapes=[pltpu.VMEM((block_t, width), partial.dtype)],
+        scratch_shapes=[
+            pltpu.VMEM((UV_QUANT_SLOTS, block_t, group, latent_dim), partial.dtype),
+            pltpu.SemaphoreType.DMA((UV_QUANT_SLOTS,)),
+            pltpu.VMEM((block_t, width), partial.dtype),
+        ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem,
