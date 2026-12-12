@@ -138,20 +138,18 @@ _META = 5
 def _plan(
     keys: jax.Array,
     local_page: jax.Array,
-    local_limit: jax.Array,
     key_bound: int,
     heads: int,
     interpret: bool = False,
 ):
     """Each chunk's (page, token) pairs sorted by page, the local pairs (the
     ones some token sees only in part) after all others: ``keys [N, C, K]``
-    (page keys, ``-1`` none), ``local_page`` / ``local_limit [N, C]`` ->
+    (page keys, ``-1`` none), ``local_page [N, C]`` ->
     ``info [N * (C * K + _COPY_WORDS)]`` (each sorted pair's ``token *
     heads``; past the pairs, the dummy token ``C``), ``page_keys`` (each
     page segment's page key, a page's local pairs a segment of their own),
     ``blocks`` (the kernel's block list, `_plan_blocks`) of the same shape,
-    chunk after chunk, ``meta [N * _META]`` and the visible slots by row
-    (`_limit_rows`). One kernel (`_plan_kernel`)."""
+    chunk after chunk, and ``meta [N * _META]``. One kernel (`_plan_kernel`)."""
     n, c, k = keys.shape
     bits = _tok_bits(c)
     key_bits = max(1, (key_bound - 1).bit_length())
@@ -170,8 +168,7 @@ def _plan(
     out_rows = (width + _COPY_WORDS) // _TILE
     out = jax.ShapeDtypeStruct((n, out_rows, _TILE), jnp.int32)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    limit_words, limit_width = _limit_rows(local_limit, heads)
-    info, page_keys, blocks, meta, limits = pl.pallas_call(
+    info, page_keys, blocks, meta = pl.pallas_call(
         functools.partial(
             _plan_kernel,
             chunk=c,
@@ -180,32 +177,24 @@ def _plan(
             heads=heads,
             tiles=tiles,
         ),
-        in_specs=[vmem, vmem, vmem],
-        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM), vmem],
-        out_shape=[
-            out,
-            out,
-            out,
-            jax.ShapeDtypeStruct((_META * n,), jnp.int32),
-            jax.ShapeDtypeStruct((n, limit_width), jnp.int32),
-        ],
+        in_specs=[vmem, vmem],
+        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
+        out_shape=[out, out, out, jax.ShapeDtypeStruct((_META * n,), jnp.int32)],
         scratch_shapes=[pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.int32)],
         interpret=interpret,
         name="minimax_m3_msa_prefill_plan",
-    )(keys, local_page[:, None], limit_words)
+    )(keys, local_page[:, None])
     # [N, rows, 128] in (8, 128) tiles is the flat order: the reshapes are free.
-    return info.reshape(-1), page_keys.reshape(-1), blocks.reshape(-1), meta, limits
+    return info.reshape(-1), page_keys.reshape(-1), blocks.reshape(-1), meta
 
 
 def _plan_kernel(
     keys_ref,  # [N, C, K] page keys (-1 none), K a multiple of 8, C of 128
     local_ref,  # [N, 1, C] each token's own page
-    limit_ref,  # [N, C * heads / 8] visible slots by row, unpadded (`_limit_rows`)
     info_ref,  # [N, C * K / 128 + 8, 128] (`_plan`)
     page_keys_ref,
     blocks_ref,
     meta_ref,  # [N * _META]
-    limits_ref,  # [N, C'] the same, padded with zeros
     scratch,  # [N, G, 128, 128]
     *,
     chunk: int,
@@ -222,8 +211,6 @@ def _plan_kernel(
     n, c, k = keys_ref.shape
     bits = _tok_bits(chunk)
     lanes = jax.lax.broadcasted_iota(jnp.int32, (8, _TILE), 1)
-    limits_ref[...] = jnp.zeros_like(limits_ref)
-    limits_ref[:, : limit_ref.shape[1]] = limit_ref[...]
     # Each 128 tokens' keys transposed here (slots on sublanes, tokens on
     # lanes): an XLA transpose of the token-major keys took 6 us a call.
     keys_t = [
@@ -658,14 +645,11 @@ def _plan_rows_in_order(x, scratch):
 
 
 def _limit_rows(local_limit, heads: int):
-    """``local_limit [N, C]`` -> (each token's visible slots at word ``row >>
-    _ROW_SHIFT`` of a token's first row (``t * heads``, heads a multiple of
-    _HEAD_ALIGN), the padded width: whole copies of _COPY_WORDS, the dummy
-    token's (row ``C * heads``) and the rest 0, `_plan_kernel` pads)."""
-    n, c = local_limit.shape
-    words = jnp.repeat(local_limit, heads // _HEAD_ALIGN, axis=1)
-    width = pl.cdiv((c + 1) * heads // _HEAD_ALIGN, _COPY_WORDS) * _COPY_WORDS
-    return words, width
+    """``local_limit [T]`` -> each token's visible slots at word ``row >>
+    _ROW_SHIFT`` of its first row (``t * heads``, heads a multiple of
+    _HEAD_ALIGN), ``[T * heads / _HEAD_ALIGN]``: the tokens' own values at 8
+    heads (a token's limit word is copied as is)."""
+    return jnp.repeat(local_limit, heads // _HEAD_ALIGN)
 
 
 def _dot(a, b, b_contract: int, interpret: bool, precision=None):
@@ -692,7 +676,7 @@ def _kernel(
     info_hbm,  # [N * (C * K + _COPY_WORDS)] (`_plan`)
     page_keys_hbm,  # [N * (C * K + _COPY_WORDS)]
     blocks_hbm,  # [N * (C * K + _COPY_WORDS)] block words (`_plan_blocks`)
-    limit_hbm,  # [N, C'] each token's visible slots of its own page (`_limit_rows`)
+    limit_hbm,  # [N * C * H / 8] visible slots of its own page by row (`_limit_rows`)
     kv_hbm,  # [pages, S / 8, 4, G * 2D] 4-bit cache
     scale_hbm,  # [pages, R, S] scales
     # Out
@@ -849,12 +833,23 @@ def _kernel(
             (page_keys_hbm, page_keys_smem, pages),
             # block(j) reads word j + 1, the last turn's copies _AHEAD turns on
             (blocks_hbm, blocks_smem, (c_turns + _AHEAD) * _TURN + 1),
-            (limit_hbm, limit_smem, (chunk + 1) * word_heads // _HEAD_ALIGN),
         ):
             out.append((src, dst, (words + _COPY_WORDS - 1) // _COPY_WORDS))
         return out
 
+    limit_words = chunk * word_heads // _HEAD_ALIGN
+
+    def limit_copy(c):
+        """Chunk c's visible slots by row; the dummy token's word past them
+        stays 0."""
+        return pltpu.make_async_copy(
+            limit_hbm.at[pl.ds(c * limit_words, limit_words)],
+            limit_smem.at[pl.ds(0, limit_words)],
+            copy_sems.at[3],
+        )
+
     def start_lists(c):
+        limit_copy(c).start()
         for src, dst, count in list_counts(c):
 
             def start(i, carry, src=src, dst=dst):
@@ -879,6 +874,8 @@ def _kernel(
         return carry
 
     jax.lax.fori_loop(0, sum(n for *_, n in list_counts(chunk_id)), wait_list, 0)
+    limit_copy(chunk_id).wait()
+    limit_smem[limit_words] = 0
 
     row_width = kv_ring.shape[-1]
 
@@ -1325,10 +1322,9 @@ def msa_sparse_attention_lse_pairs(
     selected = jnp.pad(selected, ((0, pad), (0, 0)), constant_values=-1)
     local_page = jnp.pad(local_page, (0, pad), constant_values=-1)
     local_limit = jnp.pad(local_limit, (0, pad))
-    info, page_keys, blocks, meta, limits = _plan(
+    info, page_keys, blocks, meta = _plan(
         selected.reshape(num_chunks, chunk, topk),
         local_page.reshape(num_chunks, chunk),
-        local_limit.astype(jnp.int32).reshape(num_chunks, chunk),
         page_table_lib.num_keys(page_table),
         word_heads,
         interpret=interpret,
@@ -1383,19 +1379,13 @@ def msa_sparse_attention_lse_pairs(
             pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
-            pltpu.SMEM(
-                (
-                    pl.cdiv((chunk + 1) * word_heads // _HEAD_ALIGN, _COPY_WORDS)
-                    * _COPY_WORDS,
-                ),
-                jnp.int32,
-            ),
+            pltpu.SMEM(((chunk + 1) * word_heads // _HEAD_ALIGN,), jnp.int32),
             # Blocks (`_plan_blocks`): a chunk's list as the plan lays it out
             # (`list_copy` steps chunks by this size).
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.VMEM((_TURN, head_dim, head_dim), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((2, _RING)),
-            pltpu.SemaphoreType.DMA((3,)),
+            pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((chunk // 128,)),
         ],
     )
@@ -1432,7 +1422,7 @@ def msa_sparse_attention_lse_pairs(
         info,
         page_keys,
         blocks,
-        limits,
+        _limit_rows(local_limit.astype(jnp.int32), word_heads),
         kv_cache,
         scale_cache,
     )

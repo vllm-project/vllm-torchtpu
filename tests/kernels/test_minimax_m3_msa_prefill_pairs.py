@@ -231,12 +231,9 @@ def test_pair_plan_orders_pages_and_local_pairs():
     keys[0, :3, :3] = [[5, 2, -1], [2, 7, 5], [5, -1, -1]]
     local = np.full((1, 128), -1, np.int32)
     local[0, :3] = [5, 2, 9]
-    limit = np.zeros((1, 128), np.int32)
-    limit[0, :3] = [3, 7, 1]
-    info, page_keys, blocks, meta, limits = msa_prefill_pairs._plan(
+    info, page_keys, blocks, meta = msa_prefill_pairs._plan(
         jnp.asarray(keys),
         jnp.asarray(local),
-        jnp.asarray(limit),
         key_bound=16,
         heads=HG,
         interpret=True,
@@ -258,9 +255,10 @@ def test_pair_plan_orders_pages_and_local_pairs():
     np.testing.assert_array_equal(words[turn : turn + 2], [4 | 3 << 16, 5 | 4 << 16])
     np.testing.assert_array_equal(words[turn + 2 : 3 * turn + 1], 6 | 4 << 16)
     np.testing.assert_array_equal(np.asarray(page_keys[:num_segments]), [2, 5, 7, 2, 5])
-    # A token's visible slots at its first row >> 3; the dummy token's: none.
-    rows = np.array([0, 1, 2, 128]) * HG >> 3
-    np.testing.assert_array_equal(np.asarray(limits[0])[rows], [3, 7, 1, 0])
+    # A token's visible slots at its first row >> 3.
+    limits = msa_prefill_pairs._limit_rows(jnp.asarray([3, 7, 1], jnp.int32), HG)
+    rows = np.array([0, 1, 2]) * HG >> 3
+    np.testing.assert_array_equal(np.asarray(limits)[rows], [3, 7, 1])
 
 
 def test_pairs_need_max_free(prefill_config):
@@ -366,11 +364,9 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
     local = np.where(rng.random((chunks, tokens)) < 0.8, keys[..., 0], -1)
     keys[:, : tokens // 7, topk // 2 :] = -1
     keys[-1, -tokens // 5 :] = -1
-    limit = rng.integers(0, S + 1, size=(chunks, tokens)).astype(np.int32)
-    info, page_keys, blocks, meta, _ = msa_prefill_pairs._plan(
+    info, page_keys, blocks, meta = msa_prefill_pairs._plan(
         jnp.asarray(keys),
         jnp.asarray(local),
-        jnp.asarray(limit),
         key_bound=key_bound,
         heads=HG,
         interpret=True,
