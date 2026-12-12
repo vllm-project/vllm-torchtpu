@@ -22,8 +22,11 @@ The house rule: a value that does not parse raises, because a misspelled flag
 is a launch-script bug and defaulting hides it.
 """
 
+import os
+
 import pytest
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.envs import (
     env_bool,
     env_float,
@@ -31,6 +34,7 @@ from vllm_torchtpu.envs import (
     env_nonnegative_float,
     env_nonnegative_int,
     env_nonnegative_int_or_auto,
+    env_optional_nonnegative_int,
     env_str,
 )
 
@@ -221,24 +225,13 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
 @pytest.mark.parametrize(
     "name,expected",
     [
+        ("TPU_KV_RESHARD_TRANSPORT", "raiden"),
         ("TPU_KV_TRANSFER_PORT", "9100"),
-        ("TPU_SIDE_CHANNEL_PORT", "9600"),
-        ("TPU_NODE_ID", 0),
-        ("TPU_KV_TRANSFER_CHANNEL_NUMBER", 0),
         ("TPU_P2P_WAIT_PULL_TIMEOUT", 120),
         ("TPU_RAIDEN_STAGE3_STATUS_PROBE_S", 1.0),
         ("TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT", True),
         ("TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S", 30.0),
         ("TPU_RAIDEN_TEST_REGISTRATION_DELAY_S", 0.0),
-        ("TPU_KV_STAGE_WAIT_TIMEOUT_SECS", 30.0),
-        ("TPU_KV_SHM_POOL_GB", 128.0),
-        ("TPU_KV_TRANSFER_NAMESPACE", ""),
-        ("TPU_IPC_SOCKET_DIR", "/tmp"),
-        ("TPU_KV_WARMUP_ENABLED", True),
-        ("TPU_KV_LATENCY_LOG_INTERVAL", 30.0),
-        ("TPU_KV_PIN_SHM", False),
-        ("TPU_USE_RAIDEN_CONNECTOR", False),
-        ("TPU_RAIDEN_TRANSFER_NUM_SLOTS", 0),
         ("TPU_RAIDEN_POOL_STAGING_LEASES", 8),
         ("TPU_RAIDEN_INLINE_LOAD", False),
         ("KDA_MANUAL_STATE_DMA", None),
@@ -254,7 +247,6 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("RAIDEN_SHM_KEY", ""),
         ("VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S", 30.0),
         ("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
-        ("VLLM_TORCHTPU_IPC_KEY", ""),
         ("TPU_SHARDED_LOAD_SYNC_EVERY", 512),
         ("VLLM_TPU_DEBUG_PCP_LAYOUT", False),
         ("TPU_LOCAL_RANK_OFFSET", 0),
@@ -263,20 +255,95 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("TORCH_TPU_MP_RENDEZVOUS_PORT", None),
         ("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", ""),
         ("SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES", None),
+        ("TPU_VISIBLE_DEVICE_PATHS", ""),
+        ("LWS_WORKER_INDEX", None),
+        ("LWS_LEADER_ADDRESS", ""),
     ],
 )
 def test_migrated_knob_defaults(monkeypatch, name, expected):
-    from vllm_torchtpu import envs
-
     monkeypatch.delenv(name, raising=False)
     assert envs.environment_variables[name]() == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "raiden"),
+        ("raiden", "raiden"),
+        ("RAIDEN", "RAIDEN"),
+    ],
+)
+def test_tpu_kv_reshard_transport_accepts_only_raiden(monkeypatch, raw, expected):
+    """Unset defaults to 'raiden' and 'raiden' is accepted case-insensitively;
+    the variable is kept only for launch-config compatibility."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.delitem(vars(envs), "TPU_KV_RESHARD_TRANSPORT", raising=False)
+    if raw is None:
+        monkeypatch.delenv("TPU_KV_RESHARD_TRANSPORT", raising=False)
+    else:
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", raw)
+    actual = envs.TPU_KV_RESHARD_TRANSPORT
+    assert actual == expected
+
+
+@pytest.mark.parametrize("raw", ["zmq", "custom", "radien", ""])
+def test_tpu_kv_reshard_transport_rejects_non_raiden(monkeypatch, raw):
+    """The removed 'zmq' transport, custom names, typos, and an explicit empty
+    string fail on first read instead of being passed through."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.delitem(vars(envs), "TPU_KV_RESHARD_TRANSPORT", raising=False)
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", raw)
+    with pytest.raises(ValueError, match=r"Valid options: \['raiden'\]"):
+        _ = envs.TPU_KV_RESHARD_TRANSPORT
+
+
+@pytest.mark.parametrize("raw", ["1", "true", "TRUE", "yes", "on", " On "])
+def test_env_override_premaps_host_buffer_for_raiden_cache_manager(monkeypatch, raw):
+    """Every env_bool truthy spelling of TPU_USE_RAIDEN_KV_CACHE_MANAGER sizes
+    libtpu's premapped host buffer pool to 16 GiB."""
+    from vllm_torchtpu import env_override, envs
+
+    monkeypatch.delitem(vars(envs), "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)
+    monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", raw)
+    monkeypatch.delenv("TPU_PREMAPPED_BUFFER_SIZE", raising=False)
+    env_override._apply_raiden_premapped_buffer_default()
+    assert os.environ["TPU_PREMAPPED_BUFFER_SIZE"] == str(16 << 30)
+
+
+@pytest.mark.parametrize("raw", [None, "0", "false", ""])
+def test_env_override_skips_premapped_buffer_without_raiden_cache_manager(
+    monkeypatch, raw
+):
+    """TPU_KV_RESHARD_TRANSPORT=raiden alone (its default) no longer enables the
+    premapped pool, so single-host engines keep torch_tpu's default."""
+    from vllm_torchtpu import env_override, envs
+
+    monkeypatch.delitem(vars(envs), "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+    if raw is None:
+        monkeypatch.delenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)
+    else:
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", raw)
+    monkeypatch.delenv("TPU_PREMAPPED_BUFFER_SIZE", raising=False)
+    env_override._apply_raiden_premapped_buffer_default()
+    assert "TPU_PREMAPPED_BUFFER_SIZE" not in os.environ
+
+
+def test_env_override_keeps_a_preset_premapped_buffer_size(monkeypatch):
+    from vllm_torchtpu import env_override, envs
+
+    monkeypatch.delitem(vars(envs), "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raising=False)
+    monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+    monkeypatch.setenv("TPU_PREMAPPED_BUFFER_SIZE", "123")
+    env_override._apply_raiden_premapped_buffer_default()
+    assert os.environ["TPU_PREMAPPED_BUFFER_SIZE"] == "123"
 
 
 def test_spec_warmup_off_spellings(monkeypatch):
     """SPEC_WARMUP accepts the usual on/off spellings; anything else raises
     rather than silently leaving warmup on."""
-    from vllm_torchtpu import envs
-
     for value in ("0", "false", "off"):
         monkeypatch.setenv("SPEC_WARMUP", value)
         assert envs.SPEC_WARMUP is False
@@ -285,3 +352,22 @@ def test_spec_warmup_off_spellings(monkeypatch):
     monkeypatch.setenv("SPEC_WARMUP", "nope")
     with pytest.raises(ValueError, match="SPEC_WARMUP"):
         _ = envs.SPEC_WARMUP
+
+
+def test_optional_nonnegative_int_unset_and_empty_read_none(monkeypatch):
+    assert env_optional_nonnegative_int(VAR)() is None
+    monkeypatch.setenv(VAR, "  ")
+    assert env_optional_nonnegative_int(VAR)() is None
+
+
+def test_lws_worker_index_env_parses_optional_nonnegative_int(monkeypatch):
+    monkeypatch.delenv("LWS_WORKER_INDEX", raising=False)
+    assert envs.LWS_WORKER_INDEX is None
+    monkeypatch.setenv("LWS_WORKER_INDEX", "")
+    assert envs.LWS_WORKER_INDEX is None
+    monkeypatch.setenv("LWS_WORKER_INDEX", "0")
+    assert envs.LWS_WORKER_INDEX == 0
+    for bad_value in ("-1", "bad"):
+        monkeypatch.setenv("LWS_WORKER_INDEX", bad_value)
+        with pytest.raises(ValueError, match="LWS_WORKER_INDEX"):
+            _ = envs.LWS_WORKER_INDEX

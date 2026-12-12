@@ -70,7 +70,9 @@ def test_forward_model_leaves_sequence_parallel_off_when_disabled(monkeypatch):
 
 def _padding_runner(tp, max_tokens=1024):
     return SimpleNamespace(
-        _token_padding_state=TokenPaddingState.create(max_tokens, device="cpu"),
+        _token_padding_state=TokenPaddingState.create(
+            max_tokens, device="cpu", track_valid_tokens=True
+        ),
         _last_sequence_layout_plan=None,
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )

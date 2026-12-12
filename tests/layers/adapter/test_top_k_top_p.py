@@ -333,3 +333,10 @@ def test_fused_candidates_synthetic_draws_follow_the_acceptance_schedule():
         )
     assert sampler.synthetic_mode
     assert out.tolist() == [[22, 30], [41, -1], [51, -1]]
+
+
+def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
+    u = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
+    g = sampling.gumbel_noise_from_uniform(u)
+    assert torch.isfinite(g).all()
+    assert float(g[0]) < float(g[1]) < float(g[2])

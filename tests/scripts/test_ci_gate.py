@@ -13,10 +13,14 @@
 # limitations under the License.
 """Unit tests for .buildkite/release/ci_gate.py."""
 
+import importlib
 import importlib.util
 import pathlib
+import sys
 import unittest
+from unittest import mock
 
+_BUILDKITE = pathlib.Path(__file__).resolve().parents[2] / ".buildkite"
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
     / ".buildkite"
@@ -53,8 +57,8 @@ class TestCiGate(unittest.TestCase):
     def test_green_nightly_build_passes(self) -> None:
         statuses = [
             build(10, "success"),
-            step(10, "unit-tests-general-nightly", "success"),
-            step(10, "unit-tests-general-nightly", "pending"),
+            step(10, "v7x-unit-tests-general-nightly", "success"),
+            step(10, "v7x-unit-tests-general-nightly", "pending"),
             step(10, "unit-tests-cpu-pr", "success"),
         ]
         self.assertEqual(ci_gate.check(SHA, statuses), (f"{BUILDS}10", None))
@@ -63,30 +67,32 @@ class TestCiGate(unittest.TestCase):
         statuses = [
             build(11, "success"),
             step(11, "unit-tests-cpu-pr", "success"),
+            step(11, "v7x-unit-tests-general-pr", "success"),
             build(10, "failure"),
             step(10, "perf-nightly-qwen3", "failure"),
-            step(10, "unit-tests-general-nightly", "success"),
+            step(10, "v7x-unit-tests-general-nightly", "success"),
         ]
         url, reason = ci_gate.check(SHA, statuses)
         self.assertIsNone(url)
-        self.assertIn("no nightly step ran", reason)
+        self.assertIn("no nightly v7x step ran", reason)
 
     def test_pr_steps_only_rejected(self) -> None:
         statuses = [
             build(10, "success"),
             step(10, "unit-tests-cpu-pr", "success"),
+            step(10, "v7x-unit-tests-general-pr", "success"),
             step(10, "e2e-pr", "success"),
         ]
         url, reason = ci_gate.check(SHA, statuses)
         self.assertIsNone(url)
-        self.assertIn("no nightly step ran", reason)
+        self.assertIn("no nightly v7x step ran", reason)
 
     def test_newest_build_failed_rejected(self) -> None:
         statuses = [
             build(11, "failure"),
-            step(11, "unit-tests-general-nightly", "success"),
+            step(11, "v7x-unit-tests-general-nightly", "success"),
             build(10, "success"),
-            step(10, "unit-tests-general-nightly", "success"),
+            step(10, "v7x-unit-tests-general-nightly", "success"),
         ]
         url, reason = ci_gate.check(SHA, statuses)
         self.assertIsNone(url)
@@ -95,11 +101,54 @@ class TestCiGate(unittest.TestCase):
     def test_nightly_step_failed_on_retry_rejected(self) -> None:
         statuses = [
             build(10, "success"),
-            step(10, "unit-tests-general-nightly", "failure"),
-            step(10, "unit-tests-general-nightly", "success"),
+            step(10, "v7x-unit-tests-general-nightly", "failure"),
+            step(10, "v7x-unit-tests-general-nightly", "success"),
         ]
         url, _ = ci_gate.check(SHA, statuses)
         self.assertIsNone(url)
+
+    def test_v6e_only_nightly_build_rejected(self) -> None:
+        # A green build whose nightly steps ran on CPU and on v6e alone
+        # (CI_EXTRAS=tpu-v6e): none on v7x.
+        statuses = [
+            build(10, "success"),
+            step(10, "unit-tests-cpu-nightly", "success"),
+            step(10, "v6e-unit-tests-general-nightly", "success"),
+            step(10, "v6e-unit-tests-multichip-nightly", "success"),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn("no nightly v7x step ran", reason)
+
+    def test_v7x_nightly_step_beside_v6e_passes(self) -> None:
+        # CI_EXTRAS=tpu-all: both generations' nightly steps; v7x's count.
+        statuses = [
+            build(10, "success"),
+            step(10, "v6e-unit-tests-general-nightly", "success"),
+            step(10, "v7x-unit-tests-general-nightly", "success"),
+        ]
+        self.assertEqual(ci_gate.check(SHA, statuses), (f"{BUILDS}10", None))
+
+    def test_v7x_later_in_the_step_name_rejected(self) -> None:
+        # A green perf-only nightly build: its step is named after the label
+        # "Perf/Eval: Nightly general suite (TPU v7x-8)", which has "v7x-" in
+        # it but does not start with it.
+        statuses = [
+            build(10, "success"),
+            step(10, "perf-slash-eval-nightly-general-suite-tpu-v7x-8", "success"),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn("no nightly v7x step ran", reason)
+
+    def test_v7x_step_is_the_verified_generation(self) -> None:
+        # The nightly report follows VERIFIED_TPU_GENERATION (bootstrap.py
+        # verified-key-prefix); this gate has to count that generation's steps.
+        if "tpu_generations" not in sys.modules:
+            self.addCleanup(sys.modules.pop, "tpu_generations", None)
+        with mock.patch.object(sys, "path", [str(_BUILDKITE / "scripts"), *sys.path]):
+            gens = importlib.import_module("tpu_generations")
+        self.assertEqual(ci_gate.V7X_STEP, f"{gens.VERIFIED_TPU_GENERATION.name}-")
 
     def test_no_build_rejected(self) -> None:
         url, reason = ci_gate.check(SHA, [])
@@ -110,9 +159,16 @@ class TestCiGate(unittest.TestCase):
         statuses = [
             build(10, "success"),
             {
-                "context": "buildkite/vllm-torchtpu-torchtpu-nightly",
+                "context": (
+                    "buildkite/vllm-torchtpu-canary-torchtpu/unit-tests-general-nightly"
+                ),
                 "state": "success",
                 "target_url": f"{BUILDS}10#x",
+            },
+            {
+                "context": "buildkite/vllm-torchtpu-torchtpu-nightly",
+                "state": "success",
+                "target_url": f"{BUILDS}10#y",
             },
         ]
         url, _ = ci_gate.check(SHA, statuses)

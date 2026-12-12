@@ -51,7 +51,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import VllmConfig
@@ -60,6 +60,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorTransferResults,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+    KVConnectorPromMetrics,
+    KVConnectorStats,
+    PromMetric,
+    PromMetricT,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
     config as offloading_config_module,
@@ -78,7 +84,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -86,19 +92,29 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     OffloadKey,
 )
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload.metrics import (
+    RaidenOffloadingConnectorStats,
+    TPURaidenOffloadingPromMetrics,
+    compute_load_tokens_by_source,
+    split_external_hit,
+)
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
+    check_kv_leaves_registered,
 )
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -217,6 +233,52 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+
+    def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
+        """The source spec of the load job this step created for `req_id`."""
+        (job_id,) = self._req_status[req_id].transfer_jobs
+        src_spec = self._current_batch_load_jobs[job_id].src_spec
+        assert isinstance(src_spec, RaidenLoadStoreSpec)
+        return src_spec
+
+    def get_external_cache_hit_sources(
+        self, request: Request, num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        """Split the request's external prefix-cache hit by source tier.
+
+        vLLM's scheduler records the result in
+        `vllm:prompt_tokens_cached_by_source` when it admits a non-preempted
+        request, right after `update_state_after_alloc` populates the load spec
+        from `prepare_load`. For example, a 1536-token hit with 768 tokens in
+        host DRAM and 768 on disk returns `{HOST: 768, DISK: 768}`.
+        """
+        if num_external_tokens == 0:
+            return {}
+        src_spec = self._load_spec(request.request_id)
+        if not src_spec.pinned:
+            # Evicted before `prepare_load` acquired pins: the load fails, and
+            # the scheduler recomputes or fails the request per
+            # `kv_load_failure_policy`. The scheduler has already counted the
+            # tokens as hits, so report them as unspecified.
+            return split_external_hit({}, num_external_tokens)
+        req_status = self._req_status[request.request_id]
+        start_token = req_status.num_locally_computed_tokens
+        group_configs = self.config.kv_group_configs
+        tokens_by_source = compute_load_tokens_by_source(
+            start_token=start_token,
+            end_token=start_token + num_external_tokens,
+            load_key_ranges=req_status.load_key_ranges,
+            key_sources=src_spec.key_sources,
+            tokens_per_chunk_by_group={
+                group.group_idx: group.tokens_per_chunk for group in group_configs
+            },
+            mamba_group_ids={
+                group.group_idx
+                for group in group_configs
+                if isinstance(group.kv_cache_spec, MambaSpec)
+            },
+        )
+        return split_external_hit(tokens_by_source, num_external_tokens)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -364,6 +426,12 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
         return _prefix_aware_load_enabled()
 
+    # Whether this connector drains the process-wide Raiden C++ sample buffer
+    # in `get_kv_connector_stats`. Every drain resets the buffer, so exactly one
+    # connector per process may drain it; `TPUMultiConnector` clears the flag on
+    # the other children.
+    owns_raiden_telemetry_drain: bool = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -385,6 +453,15 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 "was explicitly set to off. Unset it or set it to '1'."
             )
         os.environ["RAIDEN_DISABLE_SINGLETON_WORKER"] = "1"
+        self._raiden_telemetry_backends = dist_utils.get_raiden_telemetry_backends(
+            vllm_config
+        )
+        dist_utils.configure_raiden_telemetry(backends=self._raiden_telemetry_backends)
+        self._worker_rank: int | None = (
+            dist_utils.get_raiden_worker_telemetry_rank(vllm_config)
+            if role == KVConnectorRole.WORKER
+            else None
+        )
 
         # Call through module to preserve PCP-aware patch on build_offloading_config.
         offloading_config = offloading_config_module.build_offloading_config(
@@ -446,7 +523,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         each as an `int8` byte view.
         """
         assert self.connector_worker is not None
-        num_blocks = self.connector_worker.kv_cache_config.num_blocks
+        kv_cache_config = self.connector_worker.kv_cache_config
+        num_blocks = kv_cache_config.num_blocks
+
+        # Each single-tensor layer's own array page, to check K/V layers by name.
+        layer_page_bytes = {
+            name: layer_kv_cache.untyped_storage().nbytes() // num_blocks
+            for name, layer_kv_cache in kv_caches.items()
+            if isinstance(layer_kv_cache, torch.Tensor)
+        }
+        check_kv_leaves_registered(self._vllm_config, kv_cache_config, layer_page_bytes)
 
         pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
         for layer_kv_cache in kv_caches.values():
@@ -490,9 +576,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 )
                 for idx, pool_tensor in enumerate(pool_tensors)
             ]
-            for _ in offloading_config_module.get_offloading_group_ids(
-                self.connector_worker.kv_cache_config
-            )
+            for _ in offloading_config_module.get_offloading_group_ids(kv_cache_config)
         ]
 
         self.connector_worker._init_worker(
@@ -568,3 +652,50 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         self._completed_jobs = {}
         self._fenced_jobs = {}
         return meta
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        backends = getattr(self, "_raiden_telemetry_backends", None)
+        worker_rank = (
+            getattr(self, "_worker_rank", None)
+            if self.connector_worker is not None
+            else None
+        )
+        samples = (
+            dist_utils.drain_raiden_metric_samples(
+                backends=backends,
+                worker_rank=worker_rank,
+            )
+            if self.owns_raiden_telemetry_drain
+            else {}
+        )
+        if self.connector_scheduler is not None:
+            base_stats = self.connector_scheduler.get_stats()
+            return RaidenOffloadingConnectorStats.from_base_stats(base_stats, samples)
+        if self.connector_worker is not None:
+            return RaidenOffloadingConnectorStats.from_base_stats(None, samples)
+        return None
+
+    @classmethod
+    def build_kv_connector_stats(
+        cls, data: dict[str, Any] | None = None
+    ) -> KVConnectorStats | None:
+        # `data` is inherited from vLLM's KVConnectorStats dataclass, which a
+        # static checker cannot see through vllm's editable install.
+        if data is not None:
+            return RaidenOffloadingConnectorStats(
+                # pyrefly: ignore[unexpected-keyword]
+                data=data,
+            )
+        return RaidenOffloadingConnectorStats()
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> KVConnectorPromMetrics:
+        return TPURaidenOffloadingPromMetrics(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues
+        )

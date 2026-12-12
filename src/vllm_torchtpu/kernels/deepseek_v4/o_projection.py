@@ -47,7 +47,7 @@ def _cos_sin_body(
     *,
     rotary_dim: int,
     inverse: bool,
-    out_dtype: jnp.dtype,
+    out_dtype: jax.typing.DTypeLike,
 ) -> None:
     """Expand a ``(tile_n, rotary_dim)`` block to ``(tile_n, 2 * LANE)``."""
     cos, sin = _cos_sin_lanes(cos_sin_ref[...], rotary_dim=rotary_dim, inverse=inverse)
@@ -67,7 +67,7 @@ def _cos_sin_kernel(
     rotary_dim: int,
     inverse: bool,
     cos_sin_dtype: jnp.dtype,
-    out_dtype: jnp.dtype,
+    out_dtype: jax.typing.DTypeLike,
 ) -> None:
     cos_sin_spec = pl.BlockSpec(
         block_shape=(tile_n, rotary_dim),
@@ -120,7 +120,7 @@ def gather_cos_sin(
     cos_sin_cache: jax.Array,  # [max_position, rotary_dim] float32
     *,
     inverse: bool = False,
-    out_dtype: jnp.dtype = jnp.float32,
+    out_dtype: jax.typing.DTypeLike = jnp.float32,
     name: str = "gather_cos_sin",
 ) -> jax.Array:
     """Builds ``wo_a_projection``'s ``[T, 2 * LANE]`` cos/sin table.

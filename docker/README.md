@@ -21,7 +21,7 @@
 | `nightly` | Most recent nightly from `main` | Development image: repository source checked out and installed in editable mode, plus test and benchmarking dependencies. For trying unreleased features. |
 | `nightly-YYYYMMDD-<commit>-<vllm-ref>` | One nightly build | A pinned nightly. The tag records the build date, `vllm-torchtpu` commit, and vLLM version it was built against. |
 
-Images are `linux/amd64`, based on `python:3.12-slim-bookworm`, and start a shell (`/bin/bash`) by default; you run `vllm` inside the container.
+Images are `linux/amd64`, based on `python:3.12-slim-trixie`, and start a shell (`/bin/bash`) by default; you run `vllm` inside the container.
 
 ## Supported hardware
 
@@ -72,7 +72,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## What's supported
 
-First-class TPU kernel, quantization, and parallelism support for Qwen3 / Qwen3.5, DeepSeek-V3 / R1 / V4, Kimi-K2.5 / K3, GLM-5, Llama 3 / 4, GPT-OSS, Gemma 3 / 4, Mixtral, and the Qwen-VL and Gemma VL families, plus diffusion models via `vllm-omni`.
+First-class TPU kernel, quantization, and parallelism support for Qwen3 / Qwen3.5, DeepSeek-V3 / R1 / V4, Kimi-K2.5 / K3, GLM-5, Llama 3 / 4, GPT-OSS, Gemma 3 / 4, Mixtral, and the Qwen-VL and Gemma VL families.
 
 - **Kernels:** Ragged Paged Attention, dense and sparse MLA, Gated DeltaNet, fused MoE with SparseCore offload, FP8 / INT8 / MXFP4 quantized matmul.
 - **Scale-out:** TP, DP, PP, EP, and prefill/decode context parallelism across single- and multi-host TPU slices, with disaggregated prefill/decode serving.

@@ -209,6 +209,25 @@ class TestCompilePrefixIsolation:
             self._fallback(_Wrapped, 1),
         ]
 
+    def test_only_a_later_unprefixed_instance_warns(self, prefixes, monkeypatch):
+        import vllm_torchtpu
+
+        logged = []
+        monkeypatch.setattr(
+            vllm_torchtpu,
+            "logger",
+            SimpleNamespace(
+                info=lambda msg, *args: logged.append(("info", msg % args)),
+                warning=lambda msg, *args: logged.append(("warning", msg % args)),
+            ),
+        )
+        self._build(_Wrapped(), _Wrapped(prefix="model.layers.3"), _Wrapped())
+        self._build(_OtherWrapped())
+        warnings = [text for level, text in logged if level == "warning"]
+        assert len(warnings) == 1
+        assert self._fallback(_Wrapped, 1) in warnings[0]
+        assert "Set self.prefix on the module for a stable cache name" in warnings[0]
+
     def test_fallback_names_repeat_after_a_restart(self, install):
         runs = []
         for _ in range(2):

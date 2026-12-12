@@ -28,6 +28,40 @@ def blocks(shape, seed):
     return rng.standard_normal(shape, dtype=np.float32).astype(jnp.bfloat16)
 
 
+def cancelling_blocks(shape, seed):
+    """Blocks whose float32 sum depends on the order of the additions: at each
+    element two cores hold +b and -b (b from 2**12 to 2**20), the others small
+    values that are lost when they are added to b before it cancels."""
+    rng = np.random.default_rng(seed)
+    n, rest = shape[0], shape[1:]
+    x = rng.standard_normal(shape, dtype=np.float32)
+    big = np.ldexp(np.float32(1.0), rng.integers(12, 21, size=rest)).astype(np.float32)
+    i = rng.integers(0, n, size=rest)
+    j = (i + rng.integers(1, n, size=rest)) % n
+    np.put_along_axis(x, i[None], big[None], axis=0)
+    np.put_along_axis(x, j[None], -big[None], axis=0)
+    return x.astype(jnp.bfloat16)
+
+
+def xor_order_sums(per_core):
+    """Each core's float32 sum in the order ``me ^ k`` for k = 0..n-1, rounded
+    to bf16: the per-core order a kernel must not use."""
+    n = per_core.shape[0]
+    out = []
+    for me in range(n):
+        acc = per_core[me].astype(np.float32)
+        for k in range(1, n):
+            acc = acc + per_core[me ^ k].astype(np.float32)
+        out.append(acc.astype(jnp.bfloat16))
+    return np.stack(out)
+
+
+def same_bits_on_every_core(got):
+    """Whether every core's result has core 0's bits."""
+    bits = np.asarray(got).view(np.uint16)
+    return all(np.array_equal(bits[c], bits[0]) for c in range(1, bits.shape[0]))
+
+
 def run_sharded(mesh, body, per_core, ranks):
     """``body(x, rank)`` in a shard_map; ``per_core`` is [N, rows, hidden] and
     ``ranks`` the int32 index handed to each core as data."""

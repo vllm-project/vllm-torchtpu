@@ -39,13 +39,13 @@ from vllm.lora.layers import logits_processor as lora_lp_module
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
 from vllm_torchtpu.runner import greedy_top_tokens, min_tokens, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
 
 
 @pytest.fixture(autouse=True)
@@ -89,9 +89,10 @@ def test_importing_the_module_does_not_patch_logits_processor():
 class _HeadShard(torch.nn.Module):
     """One rank's slice of a vocab-parallel LM head (rows [start, start+n))."""
 
-    def __init__(self, weight, start, tp_size, num_pad, org_vocab_size=None):
+    def __init__(self, weight, start, tp_size, num_pad, org_vocab_size=None, bias=None):
         super().__init__()
         self.weight = weight
+        self.bias = bias
         self.tp_size = tp_size
         self.shard_indices = SimpleNamespace(
             org_vocab_start_index=start, num_org_vocab_padding=num_pad
@@ -104,43 +105,64 @@ class _HeadShard(torch.nn.Module):
             else org_vocab_size
         )
         self.quant_method = SimpleNamespace(
-            apply=lambda layer, x, bias=None: x @ layer.weight.T
+            apply=lambda layer, x, bias=None: (
+                x @ layer.weight.T + bias if bias is not None else x @ layer.weight.T
+            )
         )
 
 
 class _Owner(torch.nn.Module):
-    def __init__(self, head):
+    def __init__(self, head, vocab_size=None):
         super().__init__()
         self.lm_head = head
+        # get_top_tokens masks a shard's ids at or past the processor's
+        # vocab_size, so a sharded head needs the full vocabulary here.
+        vocab_size = head.weight.shape[0] if vocab_size is None else vocab_size
         with patch.object(
             lp_module,
             "get_current_vllm_config",
             return_value=SimpleNamespace(model_config=None),
         ):
-            self.logits_processor = LogitsProcessor(head.weight.shape[0])
+            self.logits_processor = LogitsProcessor(vocab_size)
 
 
-def _shards(weight, tp_size):
+def _shards(weight, tp_size, bias=None):
     """Split [vocab, H] into tp_size shards, padding the tail with rows that
     would win the argmax if the padding mask were missing."""
     vocab, hidden = weight.shape
     per_rank = math.ceil(vocab / tp_size)
-    pad_rows = torch.full((per_rank * tp_size - vocab, hidden), 1e4, dtype=weight.dtype)
+    pad_len = per_rank * tp_size - vocab
+    pad_rows = torch.full((pad_len, hidden), 1e4, dtype=weight.dtype)
     padded = torch.cat([weight, pad_rows])
+    padded_bias = (
+        torch.cat([bias, torch.full((pad_len,), 1e4, dtype=bias.dtype)])
+        if bias is not None
+        else None
+    )
     shards = []
     for rank in range(tp_size):
         start = rank * per_rank
         num_pad = max(0, start + per_rank - vocab) if start < vocab else per_rank
+        shard_bias = (
+            padded_bias[start : start + per_rank] if padded_bias is not None else None
+        )
         shards.append(
-            _HeadShard(padded[start : start + per_rank], start, tp_size, num_pad, vocab)
+            _HeadShard(
+                padded[start : start + per_rank],
+                start,
+                tp_size,
+                num_pad,
+                vocab,
+                bias=shard_bias,
+            )
         )
     return shards
 
 
-def _vocab_parallel_top_tokens(weight, hidden_states, tp_size, monkeypatch):
+def _vocab_parallel_top_tokens(weight, hidden_states, tp_size, monkeypatch, bias=None):
     """vLLM's get_top_tokens on every rank, the all-gather played back from
     the pairs each rank contributed."""
-    shards = _shards(weight, tp_size)
+    shards = _shards(weight, tp_size, bias=bias)
     pairs = []
 
     def record(pair, dim):
@@ -148,18 +170,22 @@ def _vocab_parallel_top_tokens(weight, hidden_states, tp_size, monkeypatch):
         return pair.repeat(1, tp_size)
 
     monkeypatch.setattr(lp_module, "tensor_model_parallel_all_gather", record)
+    vocab = weight.shape[0]
     for shard in shards:
-        greedy_top_tokens.top_tokens(_Owner(shard), hidden_states)
+        greedy_top_tokens.top_tokens(_Owner(shard, vocab), hidden_states)
     monkeypatch.setattr(
         lp_module,
         "tensor_model_parallel_all_gather",
         lambda pair, dim: torch.cat(pairs, dim=-1),
     )
-    return greedy_top_tokens.top_tokens(_Owner(shards[0]), hidden_states)
+    return greedy_top_tokens.top_tokens(_Owner(shards[0], vocab), hidden_states)
 
 
-def _full_logits_tokens(weight, hidden_states):
-    return torch.argmax(hidden_states @ weight.T, dim=-1, keepdim=True)
+def _full_logits_tokens(weight, hidden_states, bias=None):
+    logits = hidden_states @ weight.T
+    if bias is not None:
+        logits = logits + bias
+    return torch.argmax(logits, dim=-1, keepdim=True)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -190,14 +216,14 @@ def test_ties_resolve_to_the_lowest_token_id(monkeypatch, tp_size):
     assert torch.equal(got, _full_logits_tokens(weight, hidden_states))
 
 
-def _lora_owner(monkeypatch):
+def _lora_owner(monkeypatch, bias=None):
     """A 64-token head whose logits processor is vLLM's LoRA wrapper, fed by
     PunicaWrapperTPU. Request 0 uses adapter 3, whose delta lifts token 7
     from 9.5 to 10.5, past token 42 at 10.0; request 1 uses no adapter."""
     vocab, hidden = 64, 4
     weight = torch.zeros(vocab, hidden)
     weight[42, 0], weight[7, 0] = 10.0, 9.5
-    owner = _Owner(_HeadShard(weight, 0, 1, 0))
+    owner = _Owner(_HeadShard(weight, 0, 1, 0, bias=bias))
 
     # A single rank, with no process group to gather over.
     monkeypatch.setattr(
@@ -234,6 +260,24 @@ def test_top_tokens_include_the_lm_head_lora_delta(monkeypatch):
     assert tokens.tolist() == [[7], [42]]
 
 
+def test_top_tokens_include_lm_head_lora_delta_and_bias(monkeypatch):
+    """The LoRA branch forwards lm_head.bias; bias flips row 1 from 42 to 3."""
+    bias = torch.zeros(64)
+    bias[3] = 10.2  # beats token 42 (10.0) on row 1, loses to token 7 (10.5) on row 0
+    owner = _lora_owner(monkeypatch, bias=bias)
+    hidden_states = torch.tensor([[1.0, 0, 0, 0]] * 2)
+
+    tokens = greedy_top_tokens.top_tokens(owner, hidden_states)
+    expected = torch.argmax(
+        owner.logits_processor(owner.lm_head, hidden_states, bias),
+        dim=-1,
+        keepdim=True,
+    )
+
+    assert torch.equal(tokens, expected)
+    assert tokens.tolist() == [[7], [3]]
+
+
 def test_head_owner_resolves_through_the_lora_wrapper(monkeypatch):
     owner = _lora_owner(monkeypatch)
 
@@ -257,13 +301,14 @@ def test_resolve_head_owner_refuses_other_logits_processor_wrappers():
         greedy_top_tokens.resolve_head_owner(owner, dp_lockstep=False)
 
 
-def _batch(*params, max_num_logprobs=None):
+def _batch(*params, max_num_logprobs=None, logprob_token_ids=None):
     requests = {
         f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)
     }
     input_batch = SimpleNamespace(
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
+        logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
     )
@@ -277,6 +322,12 @@ def test_step_eligible_for_greedy_batches_only():
         *_batch(greedy, SamplingParams(temperature=0.6))
     )
     assert not greedy_top_tokens.step_eligible(*_batch(greedy, max_num_logprobs=2))
+    assert not greedy_top_tokens.step_eligible(
+        *_batch(greedy, logprob_token_ids={"r0": [1, 2]})
+    )
+    assert greedy_top_tokens.step_eligible(
+        *_batch(greedy, logprob_token_ids={"r0": []})
+    )
 
 
 def test_structured_output_falls_back_to_full_logits():
@@ -305,6 +356,23 @@ def test_resolve_head_owner_finds_the_nested_language_model():
     assert greedy_top_tokens.resolve_head_owner(model, dp_lockstep=False) is owner
 
 
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_top_tokens_forward_head_bias(monkeypatch, tp_size):
+    gen = torch.Generator().manual_seed(10 + tp_size)
+    weight = torch.randn(65, 16, generator=gen)
+    hidden_states = torch.randn(9, 16, generator=gen)
+    # Large per-token bias flips the argmax relative to unbiased logits.
+    bias = torch.randn(65, generator=gen) * 20.0
+
+    got = _vocab_parallel_top_tokens(
+        weight, hidden_states, tp_size, monkeypatch, bias=bias
+    )
+
+    expected = _full_logits_tokens(weight, hidden_states, bias=bias)
+    assert torch.equal(got, expected)
+    assert not torch.equal(got, _full_logits_tokens(weight, hidden_states))
+
+
 def test_resolve_head_owner_refuses_unsupported_models():
     with pytest.raises(NotImplementedError, match="no module with an lm_head"):
         greedy_top_tokens.resolve_head_owner(torch.nn.Linear(2, 2), False)
@@ -313,15 +381,124 @@ def test_resolve_head_owner_refuses_unsupported_models():
             _Owner(_shards(torch.zeros(8, 2), 2)[0]), dp_lockstep=True
         )
 
-    class TpuLogitsModel(_Owner):
+    class CustomLogitsModel(_Owner):
         def compute_logits(self, hidden_states):
             return hidden_states
 
-    TpuLogitsModel.compute_logits.__module__ = "vllm_torchtpu.models.fake"
-    with pytest.raises(NotImplementedError, match="TPU-specific compute_logits"):
-        greedy_top_tokens.resolve_head_owner(
-            TpuLogitsModel(_shards(torch.zeros(8, 2), 1)[0]), False
-        )
+    CustomLogitsModel.compute_logits.__module__ = "vllm_torchtpu.models.fake"
+    custom = CustomLogitsModel(_shards(torch.zeros(8, 2), 1)[0])
+    orig_custom = custom.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(custom, False)
+    assert custom.logits_processor is orig_custom
+
+    class PostProcessedLogitsModel(_Owner):
+        def compute_logits(self, hidden_states):
+            logits = self.logits_processor(self.lm_head, hidden_states)
+            return logits + 1.0
+
+    post = PostProcessedLogitsModel(_shards(torch.zeros(8, 2), 1)[0])
+    orig_post = post.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(post, False)
+    assert post.logits_processor is orig_post
+
+    class PreProcessedHiddenModel(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, object())
+
+    pre = PreProcessedHiddenModel(_shards(torch.zeros(8, 2), 1)[0])
+    orig_pre = pre.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(pre, False)
+    assert pre.logits_processor is orig_pre
+
+    class SwappedHeadModel(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(torch.nn.Linear(2, 8), hidden_states)
+
+    swapped = SwappedHeadModel(_shards(torch.zeros(8, 2), 1)[0])
+    orig_swapped = swapped.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(swapped, False)
+    assert swapped.logits_processor is orig_swapped
+
+    class RaisingLogitsModel(_Owner):
+        def compute_logits(self, hidden_states):
+            raise RuntimeError("expects tensor hidden_states")
+
+    raising = RaisingLogitsModel(_shards(torch.zeros(8, 2), 1)[0])
+    orig_raising = raising.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(raising, False)
+    assert raising.logits_processor is orig_raising
+
+    class DoubleCallLogitsModel(_Owner):
+        def compute_logits(self, hidden_states):
+            self.logits_processor(self.lm_head, object())
+            return self.logits_processor(self.lm_head, hidden_states)
+
+    double_call = DoubleCallLogitsModel(_shards(torch.zeros(8, 2), 1)[0])
+    orig_double = double_call.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(double_call, False)
+    assert double_call.logits_processor is orig_double
+
+    class ReplacedOutputModel(_Owner):
+        def compute_logits(self, hidden_states):
+            self.logits_processor(self.lm_head, hidden_states)
+            return object()
+
+    replaced = ReplacedOutputModel(_shards(torch.zeros(8, 2), 1)[0])
+    orig_replaced = replaced.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(replaced, False)
+    assert replaced.logits_processor is orig_replaced
+
+
+def test_resolve_head_owner_accepts_passthrough_tpu_compute_logits():
+    class PassthroughTpuModel(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, hidden_states)
+
+    PassthroughTpuModel.compute_logits.__module__ = "vllm_torchtpu.models.fake"
+    model = PassthroughTpuModel(_shards(torch.zeros(8, 2), 2)[0])
+    orig_processor = model.logits_processor
+    assert greedy_top_tokens.resolve_head_owner(model, dp_lockstep=False) is model
+    assert model.logits_processor is orig_processor
+
+
+def test_resolve_head_owner_requires_exact_head_bias_match():
+    shard_with_bias = _shards(torch.zeros(8, 2), 2, bias=torch.ones(8))[0]
+
+    class ForwardBiasModel(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, hidden_states, self.lm_head.bias)
+
+    ok_model = ForwardBiasModel(shard_with_bias)
+    orig_ok = ok_model.logits_processor
+    assert greedy_top_tokens.resolve_head_owner(ok_model, dp_lockstep=False) is ok_model
+    assert ok_model.logits_processor is orig_ok
+
+    class DropBiasModel(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, hidden_states)
+
+    drop_model = DropBiasModel(shard_with_bias)
+    orig_drop = drop_model.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(drop_model, dp_lockstep=False)
+    assert drop_model.logits_processor is orig_drop
+
+    class ExtraBiasModel(_Owner):
+        def compute_logits(self, hidden_states):
+            return self.logits_processor(self.lm_head, hidden_states, torch.zeros(4))
+
+    extra_model = ExtraBiasModel(_shards(torch.zeros(8, 2), 2)[0])
+    orig_extra = extra_model.logits_processor
+    with pytest.raises(NotImplementedError, match="custom pre- or post-processing"):
+        greedy_top_tokens.resolve_head_owner(extra_model, dp_lockstep=False)
+    assert extra_model.logits_processor is orig_extra
 
 
 def _runner(weight, speculative_config=None):
@@ -330,8 +507,11 @@ def _runner(weight, speculative_config=None):
     runner.is_pooling_model = False
     runner.model = SimpleNamespace(compute_logits=lambda h: h @ weight.T)
     runner._greedy_head_owner = owner
+    # Main's distributed sampling off, as by default.
+    runner._distributed_sampling_owner = None
     runner.speculative_config = speculative_config
     runner._min_tokens = min_tokens.MinTokensTracker()
+    runner._repetition_penalty = SimpleNamespace(active=lambda _batch: False)
     return runner
 
 
@@ -390,6 +570,17 @@ def test_runner_topk_candidates_step_choice(monkeypatch):
     runner._min_tokens = min_tokens.MinTokensTracker()
     assert runner._topk_candidates_this_step()
 
+    # A request with repetition_penalty needs the full logits to penalize.
+    runner._repetition_penalty = SimpleNamespace(active=lambda _batch: True)
+    assert not runner._topk_candidates_this_step()
+    runner._repetition_penalty = SimpleNamespace(active=lambda _batch: False)
+    assert runner._topk_candidates_this_step()
+
+    # An engine that runs main's distributed sampling samples the step there.
+    runner._distributed_sampling_owner = runner._greedy_head_owner
+    assert not runner._topk_candidates_this_step()
+    runner._distributed_sampling_owner = None
+
     # A LoRA lm_head: the candidates would drop its delta.
     runner._greedy_head_owner = _lora_owner(monkeypatch)
     assert not greedy_top_tokens.topk_candidates_supported(runner._greedy_head_owner)
@@ -402,7 +593,8 @@ def test_runner_topk_candidates_step_choice(monkeypatch):
 def test_candidate_head_warmup_follows_the_serving_gate(monkeypatch):
     """The candidate heads are warmed only where steps can serve from them:
     with the option on and a head that gives candidates, not under an lm_head
-    LoRA and not with the option off."""
+    LoRA, not with the option off, and not where main's distributed sampling
+    samples the steps."""
     from vllm_torchtpu import envs
 
     runner = _runner(torch.zeros(8, 2))
@@ -425,6 +617,11 @@ def test_candidate_head_warmup_follows_the_serving_gate(monkeypatch):
     monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 0)
     TPUModelRunner._precompile_compute_topk_candidates(runner)
     assert len(calls) == 1
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
+    runner._distributed_sampling_owner = runner._greedy_head_owner
+    TPUModelRunner._precompile_compute_topk_candidates(runner)
+    assert len(calls) == 1
+    runner._distributed_sampling_owner = None
     monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
     runner._greedy_head_owner = _lora_owner(monkeypatch)
     TPUModelRunner._precompile_compute_topk_candidates(runner)
@@ -887,6 +1084,8 @@ def _serving_compiles(monkeypatch, pcp, family, drafter):
             ),
             # The top-token warm-up warms the candidates first; not under test.
             _precompile_compute_topk_candidates=lambda: None,
+            # Main's distributed sampling off, as by default.
+            _distributed_sampling_owner=None,
         )
         setattr(runner, selected_name, lambda h, i: selected(runner, h, i))
         setattr(runner, from_hidden_name, lambda h: from_hidden(runner, h))
@@ -1239,6 +1438,7 @@ def test_sample_tokens_samples_plain_chunks_from_packed_candidates(spec_step):
         pooler_output_list=[],
         top_tokens=False,
         topk_candidates_packed=True,
+        distributed_sampling_modes=[],
         kv_save_nan_check=None,
         prompt_logprobs_chunks=[],
     )

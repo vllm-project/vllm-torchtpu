@@ -28,7 +28,6 @@ MMLU-with-prefix-caching parity; this file pins the block-selection logic
 directly and cheaply.
 """
 
-import contextlib
 import inspect
 from types import SimpleNamespace
 
@@ -1160,8 +1159,10 @@ def test_rollback_warmup_compiles_the_fused_spec_seed_program(
         kv_cache_config=None,
         max_num_reqs=10,
         _bucket_len=TPUModelRunner._bucket_len,
-        _precompile_timed=lambda _label: contextlib.nullcontext(),
+        _update_num_xla_graphs=lambda _name: None,
     )
+    # The real pass timer, which runs the warm-up under no_grad, as serving.
+    fake._precompile_timed = TPUModelRunner._precompile_timed.__get__(fake)
 
     TPUModelRunner._precompile_mamba_rollback_helpers(fake)
 
