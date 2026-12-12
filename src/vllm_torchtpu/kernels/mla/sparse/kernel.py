@@ -236,14 +236,18 @@ def scatter_padding_slots(
 
 _PHYS_SUB_TOKENS = 8  # tokens per vreg of top-k slots (int32 sublanes)
 _PHYS_PAD_FLAG = 1 << 16  # `bounds` bit: the sub-block holds a -1 slot
+# Token blocks `_physical_rows` tries, largest first: the kernel translates a
+# whole block in one pass, so a larger block gives each serial step (the
+# table-chunk loop, the window counts) more independent work.
+_PHYS_BLOCK_TOKENS = (32, 16, 8)
 
 
 def _window_stream_sources(
-    idx: jax.Array,  # i32[8, topk] logical top-k positions, -1 = empty
-    phys: jax.Array,  # i32[8, topk] their cache rows
-    lo: jax.Array,  # i32[8, topk] each token's window start (`_plain_windows`)
+    idx: jax.Array,  # i32[n, topk] logical top-k positions, -1 = empty
+    phys: jax.Array,  # i32[n, topk] their cache rows
+    lo: jax.Array,  # i32[n, 128] each token's window start (`_plain_windows`)
 ) -> list[jax.Array]:
-    """`phys` in the window cache's gather-list encoding, one i32[8, 128]
+    """`phys` in the window cache's gather-list encoding, one i32[n, 128]
     tile per 128-slot column.
 
     A slot is in the window when it is live and `0 <= idx - lo <
@@ -255,10 +259,10 @@ def _window_stream_sources(
     each slot contributes 1 (in the window) or 33 (outside), so a stream's
     sum is live + 32 * outside, exact in f32.
     """
-    groups = idx.shape[1] // 128
+    rows, groups = idx.shape[0], idx.shape[1] // 128
     lanes = native_sc_gather.NUM_LANES
     live = idx != -1
-    offset = idx - lo
+    offset = idx - jnp.tile(lo, (1, groups))
     in_window = live & (offset >= 0) & (offset < native_sc_gather.WINDOW_ROWS)
     weight = jnp.where(live, jnp.where(in_window, 1.0, 33.0), 0.0)
     tiles = jnp.concatenate(
@@ -271,7 +275,7 @@ def _window_stream_sources(
     out = []
     for j in range(groups):
         cols = slice(j * 128, (j + 1) * 128)
-        total = sums[j * 8 : (j + 1) * 8]
+        total = sums[j * rows : (j + 1) * rows]
         num_live = total & 31
         outside = lax.shift_right_logical(total, 5)
         out.append(
@@ -310,80 +314,93 @@ def _physical_rows_kernel(
     i32[max_num_seqs * num_chunks, 1, 128] (one 128-word chunk per row, a
     leading index loads it whole); the block's logical top-k positions, VMEM
     i32[block_tokens, topk]; the block's rows, VMEM
-    i32[block_tokens * topk // 128, 128]; and a VMEM i32[8, 128] scratch
-    holding one table chunk per sub-block token.
+    i32[block_tokens * topk // 128, 128]; and a VMEM i32[block_tokens, 128]
+    scratch holding one table chunk per token.
 
-    Per 8-token sub-block: the page lookup walks the 128-word table chunks
-    up to the one holding the sub-block's highest logical page (`bounds`),
-    filling each token's row of `win_ref` straight from its sequence's
-    page-table row. `pack == 2` holds pages `256 c + l` and `256 c + 128 + l`
-    in the low and high 16 bits of chunk c's word l, so a chunk spans 256
-    pages. -1 slots take `scatter_padding_slots`' rows, hashed only in
-    sub-blocks that hold one. Token t's slots [128 j, 128 j + 128) go to row
-    `t * topk // 128 + j`: the native gather's flat index list. With `window`
-    the rows are in the window cache's encoding (`_window_stream_sources`).
+    The page lookup walks the 128-word table chunks up to the one holding the
+    block's highest logical page (`bounds`, per 8 tokens), filling each
+    token's row of `win_ref` from its sequence's page-table row (one row
+    broadcast when the block is one sequence). `pack == 2` holds pages
+    `256 c + l` and `256 c + 128 + l` in the low and high 16 bits of chunk c's
+    word l, so a chunk spans 256 pages. -1 slots take
+    `scatter_padding_slots`' rows, hashed only in blocks that hold one. Token
+    t's slots [128 j, 128 j + 128) go to row `t * topk // 128 + j`: the native
+    gather's flat index list. With `window` the rows are in the window cache's
+    encoding (`_window_stream_sources`).
     """
     lo_ref = refs[0] if window else None
     table_ref, topk_ref, out_ref, win_ref = refs[1:] if window else refs
     b = pl.program_id(0)
     groups = topk // 128
     subs = block_tokens // _PHYS_SUB_TOKENS
-    for sb in range(subs):
-        bound = bounds_ref[b * subs + sb]
-        t = b * block_tokens + sb * _PHYS_SUB_TOKENS  # within the call
-        t0 = first_token + t
-        seqs = [seq_ref[t + i] for i in range(_PHYS_SUB_TOKENS)]
-        idx = topk_ref[pl.ds(sb * _PHYS_SUB_TOKENS, _PHYS_SUB_TOKENS), :]
-        seq_page, offset = _floor_divmod_const(idx, page_size)
-        logical = jnp.clip(seq_page, 0, pages_per_seq - 1)
-        # The table word holding `logical`: chunk * 128 + lane.
-        word = lax.shift_left(lax.shift_right_logical(logical, 6 + pack), 7) | (
-            logical & 127
-        )
+    bounds = [bounds_ref[b * subs + sb] for sb in range(subs)]
+    walk = functools.reduce(
+        jnp.maximum, [bound & (_PHYS_PAD_FLAG - 1) for bound in bounds]
+    )
+    padded = functools.reduce(
+        jnp.logical_or, [bound >= _PHYS_PAD_FLAG for bound in bounds]
+    )
+    t = b * block_tokens  # within the call
+    seqs = [seq_ref[t + i] for i in range(block_tokens)]
+    idx = topk_ref[...]
+    seq_page, offset = _floor_divmod_const(idx, page_size)
+    logical = jnp.clip(seq_page, 0, pages_per_seq - 1)
+    chunk = lax.shift_right_logical(logical, 6 + pack)
+    lane = logical & 127
+    # Every token compared: the alignment-pad tokens are sequence 0.
+    one_sequence = functools.reduce(
+        jnp.logical_and, [seq == seqs[0] for seq in seqs[1:]], jnp.bool_(True)
+    )
 
-        def body(c, acc, word=word, seqs=seqs):
-            for i in range(_PHYS_SUB_TOKENS):
+    def body(c, acc):
+        @pl.when(one_sequence)
+        def _one_sequence():
+            win_ref[...] = jnp.broadcast_to(
+                table_ref[seqs[0] * num_chunks + c], win_ref.shape
+            )
+
+        @pl.when(jnp.logical_not(one_sequence))
+        def _per_token():
+            for i in range(block_tokens):
                 win_ref[pl.ds(i, 1), :] = table_ref[seqs[i] * num_chunks + c]
-            local = word - c * 128
-            gathered = jnp.take_along_axis(
-                win_ref[...], jnp.clip(local, 0, 127), axis=1
-            )
-            return jnp.where((local >= 0) & (local < 128), gathered, acc)
 
-        page = lax.fori_loop(0, bound & (_PHYS_PAD_FLAG - 1), body, jnp.zeros_like(idx))
-        if pack == 2:
-            half = lax.shift_right_logical(logical, 7) & 1
-            page = lax.shift_right_logical(page, half * 16) & 0xFFFF
-        phys = page * page_size + offset
-        rows = sb * _PHYS_SUB_TOKENS * groups
+        gathered = jnp.take_along_axis(win_ref[...], lane, axis=1)
+        return jnp.where(chunk == c, gathered, acc)
 
-        if window:
-            sub = lax.broadcasted_iota(jnp.int32, idx.shape, 0)
-            lo = jnp.zeros_like(idx)
-            for i in range(_PHYS_SUB_TOKENS):
-                lo = jnp.where(sub == i, lo_ref[t + i], lo)
+    page = lax.fori_loop(0, walk, body, jnp.zeros_like(idx))
+    if pack == 2:
+        half = lax.shift_right_logical(logical, 7) & 1
+        page = lax.shift_right_logical(page, half * 16) & 0xFFFF
+    phys = page * page_size + offset
 
-        def store(values, rows=rows, idx=idx, lo=lo if window else None):
-            tiles = (
-                _window_stream_sources(idx, values, lo)
-                if window
-                else [values[:, j * 128 : (j + 1) * 128] for j in range(groups)]
-            )
-            for j in range(groups):
-                out_ref[pl.ds(rows + j, _PHYS_SUB_TOKENS, stride=groups), :] = tiles[j]
+    lo = None
+    if window:
+        sub = lax.broadcasted_iota(jnp.int32, (block_tokens, 128), 0)
+        lo = jnp.zeros((block_tokens, 128), jnp.int32)
+        for i in range(block_tokens):
+            lo = jnp.where(sub == i, lo_ref[t + i], lo)
 
-        @pl.when(bound < _PHYS_PAD_FLAG)
-        def _valid(phys=phys, store=store):
-            store(phys)
+    def store(values):
+        tiles = (
+            _window_stream_sources(idx, values, lo)
+            if window
+            else [values[:, j * 128 : (j + 1) * 128] for j in range(groups)]
+        )
+        for j in range(groups):
+            out_ref[pl.ds(j, block_tokens, stride=groups), :] = tiles[j]
 
-        @pl.when(bound >= _PHYS_PAD_FLAG)
-        def _padded(idx=idx, phys=phys, store=store, t0=t0):
-            row = t0 + lax.broadcasted_iota(jnp.int32, idx.shape, 0)
-            col = lax.broadcasted_iota(jnp.int32, idx.shape, 1)
-            pad_page, pad_offset = scatter_padding_slots(
-                row * topk + col, total_num_pages, page_size
-            )
-            store(jnp.where(idx == -1, pad_page * page_size + pad_offset, phys))
+    @pl.when(jnp.logical_not(padded))
+    def _valid():
+        store(phys)
+
+    @pl.when(padded)
+    def _padded():
+        row = first_token + t + lax.broadcasted_iota(jnp.int32, idx.shape, 0)
+        col = lax.broadcasted_iota(jnp.int32, idx.shape, 1)
+        pad_page, pad_offset = scatter_padding_slots(
+            row * topk + col, total_num_pages, page_size
+        )
+        store(jnp.where(idx == -1, pad_page * page_size + pad_offset, phys))
 
 
 def linear_physical_rows_supported(
@@ -667,7 +684,9 @@ def _physical_rows(
     for start in range(0, num_tokens, chunk_tokens):
         tokens = min(chunk_tokens, num_tokens - start)
         span = align_to(tokens, _PHYS_SUB_TOKENS)
-        block_tokens = next(b for b in (32, 16, 8) if span % b == 0 and start % b == 0)
+        block_tokens = next(
+            b for b in _PHYS_BLOCK_TOKENS if span % b == 0 and start % b == 0
+        )
         out = pl.pallas_call(
             functools.partial(
                 _physical_rows_kernel,
@@ -697,7 +716,7 @@ def _physical_rows(
                 out_specs=pl.BlockSpec(
                     (block_tokens * groups, 128), lambda t, *_: (t, 0)
                 ),
-                scratch_shapes=[pltpu.VMEM((_PHYS_SUB_TOKENS, 128), jnp.int32)],
+                scratch_shapes=[pltpu.VMEM((block_tokens, 128), jnp.int32)],
                 grid=(span // block_tokens,),
             ),
             out_shape=jax.ShapeDtypeStruct((span * groups, 128), jnp.int32),
