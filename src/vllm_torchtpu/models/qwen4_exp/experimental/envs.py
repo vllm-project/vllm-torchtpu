@@ -357,6 +357,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the SparseCore reduces the rest; 0 = all on the SparseCore. Same output bits.
     "TPU_MOE_NONEP_COMBINE_TC_SHARE": env_float("TPU_MOE_NONEP_COMBINE_TC_SHARE", 0.0),
     "TPU_MOE_NONEP_COMBINE_PRESORTED": env_bool("TPU_MOE_NONEP_COMBINE_PRESORTED"),
+    # Experts in the first dispatch chunk (even; 0 = an even split): a smaller
+    # first chunk shortens the exposed first SparseCore gather. Same output bits.
+    "TPU_MOE_NONEP_CHUNK0_EXPERTS": env_nonnegative_int(
+        "TPU_MOE_NONEP_CHUNK0_EXPERTS", 0
+    ),
+    # Count the dispatch chunks' route bounds from the top-k ids, so the chunk
+    # gathers do not wait for the group-size reduce. Same output bits.
+    "TPU_MOE_NONEP_ROUTE_BOUNDS": env_bool("TPU_MOE_NONEP_ROUTE_BOUNDS"),
     "TPU_MOE_NONEP_DISPATCH_CHUNKS": env_with_choices(
         "TPU_MOE_NONEP_DISPATCH_CHUNKS", "1", ["1", "2", "4"], case_sensitive=False
     ),

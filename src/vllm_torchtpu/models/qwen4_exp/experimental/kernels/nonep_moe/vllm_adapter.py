@@ -47,6 +47,8 @@ class NonepMoEConfig:
     permute: str = "sorts"
     gather: str = "xla"
     dispatch_chunks: int = 1
+    chunk0_experts: int = 0
+    route_bounds: bool = False
     gmm_bucket: int = 0
     gmm_experts_per_visit: int = 1
     fused_mlp: bool = False
@@ -76,6 +78,10 @@ class NonepMoEConfig:
             )
         if self.dispatch_chunks < 1:
             raise ValueError(f"dispatch_chunks={self.dispatch_chunks}: must be >= 1")
+        if self.chunk0_experts < 0 or self.chunk0_experts % 2:
+            raise ValueError(
+                f"chunk0_experts={self.chunk0_experts}: must be even and >= 0"
+            )
         if self.gmm_bucket < 0:
             raise ValueError(f"gmm_bucket={self.gmm_bucket}: must be >= 0")
         if self.gmm_experts_per_visit not in (1, 2):
@@ -170,6 +176,8 @@ def _build_fused_moe_custom_op(
         sc_combine_dense=config.sc_combine_dense,
         dense_expert_threshold=config.dense_expert_threshold,
         nonep_combine_tc_share=config.combine_tc_share,
+        nonep_route_bounds=config.route_bounds,
+        nonep_chunk0_experts=config.chunk0_experts,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)

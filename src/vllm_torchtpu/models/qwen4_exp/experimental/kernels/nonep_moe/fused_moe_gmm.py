@@ -388,24 +388,37 @@ def nonep_chunked_mlp(
     chunks: int,
     copy_mode: str,
     mlp_kw: _MlpKwargs,
+    route_bounds: jax.Array | None = None,
+    bounds: tuple[int, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather and run the fused expert MLP in ``chunks`` expert-range chunks so
     SparseCore gathers chunk k+1 while TensorCore runs chunk k's GMMs.
 
-    Chunk k covers experts ``[k * E // chunks, (k + 1) * E // chunks)``. Output
-    rows land at ``R_k = sum_{j < k} align(n_j, sublane)`` inside one aliased
-    output buffer, and ``argsort_revert_indices`` is shifted by ``R_k - start_k``
-    so every route reads the exact same output row.
+    Chunk k covers experts ``[bounds[k], bounds[k + 1])`` (default
+    ``nonep_chunk_bounds(E, chunks)``). Output rows land at
+    ``R_k = sum_{j < k} align(n_j, sublane)`` inside one aliased output buffer,
+    and ``argsort_revert_indices`` is shifted by ``R_k - start_k`` so every
+    route reads the exact same output row.
+
+    route_bounds (optional, int32[chunks]): the valid routes below each chunk's
+    end expert, the values of cumsum(group_sizes) there, counted straight from
+    the routing (nonep_chunk_route_bounds) so the gathers do not wait for the
+    group-size reduce.
     """
     e = group_sizes.shape[0]
     lhs_packed_dtype = mlp_kw.get("lhs_packed_dtype")
     act_dtype = src.dtype if lhs_packed_dtype is None else jnp.dtype(lhs_packed_dtype)
     a = _chunk_row_align(act_dtype)
-    bounds = [k * e // chunks for k in range(chunks + 1)]
-    csum = jnp.cumsum(group_sizes, dtype=jnp.int32)
+    if bounds is None:
+        bounds = nonep_chunk_bounds(e, chunks)
+    assert len(bounds) == chunks + 1 and bounds[0] == 0 and bounds[-1] == e, bounds
+    if route_bounds is None:
+        csum = jnp.cumsum(group_sizes, dtype=jnp.int32)
+        ends = [csum[b - 1] for b in bounds[1:]]
+    else:
+        ends = [route_bounds[k] for k in range(chunks)]
     zero = jnp.zeros((), jnp.int32)
-    starts = [zero] + [csum[b - 1] for b in bounds[1:-1]]
-    ends = starts[1:] + [csum[-1]]
+    starts = [zero] + ends[:-1]
     ns = [ends[k] - starts[k] for k in range(chunks)]
     pads = [(-ns[k]) % a for k in range(chunks - 1)] + [zero]
     offs: list[jax.Array] = []
@@ -468,6 +481,35 @@ def nonep_chunked_mlp(
     return out, (argsort_revert_indices + delta[chunk_of]).astype(
         argsort_revert_indices.dtype
     )
+
+
+def nonep_chunk_bounds(
+    num_experts: int, chunks: int, chunk0_experts: int = 0
+) -> tuple[int, ...]:
+    """Expert bounds of the dispatch chunks: an even split, or chunk 0 holding
+    chunk0_experts (TPU_MOE_NONEP_CHUNK0_EXPERTS) and the rest split evenly. A
+    smaller first chunk shortens the exposed first gather; each later gather
+    still runs under the previous chunk's GMMs."""
+    if not chunk0_experts or chunks < 2:
+        return tuple(k * num_experts // chunks for k in range(chunks + 1))
+    if not 0 < chunk0_experts < num_experts:
+        raise ValueError(f"chunk0_experts={chunk0_experts}: not in (0, {num_experts})")
+    rest = num_experts - chunk0_experts
+    return (0,) + tuple(
+        chunk0_experts + k * rest // (chunks - 1) for k in range(chunks)
+    )
+
+
+def nonep_chunk_route_bounds(
+    topk_ids_flat: jax.Array, valid_mask_flat: jax.Array, bounds: tuple[int, ...]
+) -> jax.Array:
+    """int32[chunks]: the valid routes to experts below each dispatch chunk's end
+    expert, equal to cumsum(group_sizes) there (TPU_MOE_NONEP_ROUTE_BOUNDS). A
+    compare-and-count over the routes: the chunk gathers can start without the
+    group-size reduce, which then overlaps the first gather."""
+    ends = jnp.array(bounds[1:], jnp.int32)
+    below = valid_mask_flat[:, None] & (topk_ids_flat[:, None] < ends[None, :])
+    return jnp.sum(below, axis=0, dtype=jnp.int32)
 
 
 def nonep_fp8_dispatch_ok(
@@ -959,6 +1001,8 @@ def moe_gmm(
     nonep_lhs_packed_dtype: jnp.dtype | None = None,
     nonep_chunks: int = 1,
     chunk_src: jax.Array | None = None,
+    chunk_route_bounds: jax.Array | None = None,
+    chunk_bounds: tuple[int, ...] | None = None,
     chunk_copy_mode: str = "vector",
     combine_presorted: bool = False,
     sc_combine_dense: str = "",
@@ -1059,6 +1103,8 @@ def moe_gmm(
                 w2_scale,
                 chunks=nonep_chunks,
                 copy_mode=chunk_copy_mode,
+                route_bounds=chunk_route_bounds,
+                bounds=chunk_bounds,
                 mlp_kw=dict(
                     fuse_act=activation,
                     rhs_quant_dtype=rhs_quant_dtype,
@@ -1302,6 +1348,8 @@ def moe_gmm_rows(
         "sc_combine_dense",
         "dense_expert_threshold",
         "nonep_combine_tc_share",
+        "nonep_route_bounds",
+        "nonep_chunk0_experts",
     ),
 )
 def fused_moe_func(
@@ -1336,6 +1384,8 @@ def fused_moe_func(
     sc_combine_dense: str = "",
     dense_expert_threshold: int | None = None,
     nonep_combine_tc_share: float = 0.0,
+    nonep_route_bounds: bool = False,
+    nonep_chunk0_experts: int = 0,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -1504,6 +1554,18 @@ def fused_moe_func(
     )
     if lhs_packed_dtype is None and x is not None:
         x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
+    chunk_bounds = None
+    chunk_route_bounds = None
+    if chunks > 1:
+        e = w1.shape[0]
+        c0 = nonep_chunk0_experts
+        if c0 % 2 or not 0 <= c0 < e:
+            c0 = 0  # chunks hold whole 2-expert visits
+        chunk_bounds = nonep_chunk_bounds(e, chunks, c0)
+        if nonep_route_bounds:
+            chunk_route_bounds = nonep_chunk_route_bounds(
+                topk_ids.reshape(-1), valid_mask, chunk_bounds
+            )
     if return_rows:
         assert x is not None
         rows = moe_gmm_rows(
@@ -1550,6 +1612,8 @@ def fused_moe_func(
         nonep_lhs_packed_dtype=lhs_packed_dtype,
         nonep_chunks=chunks,
         chunk_src=chunk_src,
+        chunk_route_bounds=chunk_route_bounds,
+        chunk_bounds=chunk_bounds,
         chunk_copy_mode=chunk_copy_mode,
         combine_presorted=combine_presorted,
         sc_combine_dense=sc_combine_dense,

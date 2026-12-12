@@ -73,6 +73,8 @@ def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
         gmm_bucket=int(envs.TPU_MOE_NONEP_GMM_BUCKET),
         gmm_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT),
         fused_mlp=envs.TPU_MOE_NONEP_FUSED_MLP,
+        route_bounds=envs.TPU_MOE_NONEP_ROUTE_BOUNDS,
+        chunk0_experts=int(envs.TPU_MOE_NONEP_CHUNK0_EXPERTS),
         combine_packed=envs.TPU_MOE_NONEP_COMBINE_PACKED,
         combine_tc_share=float(envs.TPU_MOE_NONEP_COMBINE_TC_SHARE),
         sc_combine_dense=envs.TPU_SC_COMBINE_DENSE,
