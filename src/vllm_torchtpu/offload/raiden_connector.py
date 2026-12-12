@@ -239,12 +239,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def set_peer_read_hooks(
         self,
         *,
-        allow_peer_read: PeerReadHook | None = None,
         allow_remote_lookup: RemoteLookupHook | None = None,
+        allow_peer_read: PeerReadHook | None = None,
     ) -> None:
         self._raiden_manager.set_peer_read_hooks(
-            allow_peer_read=allow_peer_read,
             allow_remote_lookup=allow_remote_lookup,
+            allow_peer_read=allow_peer_read,
         )
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
@@ -527,14 +527,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
     def set_peer_read_hooks(
         self,
         *,
-        allow_peer_read: PeerReadHook | None = None,
         allow_remote_lookup: RemoteLookupHook | None = None,
+        allow_peer_read: PeerReadHook | None = None,
     ) -> None:
         """Register scheduler-side peer-read gating hooks (no-op on workers)."""
         if self.connector_scheduler is not None:
             self.connector_scheduler.set_peer_read_hooks(
-                allow_peer_read=allow_peer_read,
                 allow_remote_lookup=allow_remote_lookup,
+                allow_peer_read=allow_peer_read,
             )
 
     # -- worker-side hooks -------------------------------------------------
