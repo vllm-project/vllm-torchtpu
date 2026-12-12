@@ -101,6 +101,7 @@ def _worker():
             ),
             "races": races,
         }
+    cancelling = oracle.cancelling_blocks((N, 8, HIDDEN), seed=13)
     for form in AR_CASES:
         per_core = oracle.blocks((N, 8, HIDDEN), seed=7)
 
@@ -110,14 +111,12 @@ def _worker():
             )
 
         got, races = interpret(ar_body, per_core)
-        cancelling = oracle.cancelling_blocks((N, 8, HIDDEN), seed=13)
-        same, _ = interpret(ar_body, cancelling)
+        same, same_races = interpret(ar_body, cancelling)
         result[f"ar:{form}"] = {
             "exact": all(exact(got[c], per_core) for c in range(N)),
-            "races": races,
+            "races": races or same_races,
             "same_bits": oracle.same_bits_on_every_core(same),
         }
-    cancelling = oracle.cancelling_blocks((N, 8, HIDDEN), seed=13)
     result["inputs_catch_a_per_core_order"] = not oracle.same_bits_on_every_core(
         oracle.xor_order_sums(cancelling)
     )
@@ -154,8 +153,8 @@ def test_reduce_scatter_on_8_devices(on_8_devices, case):
 
 @pytest.mark.parametrize("form", AR_CASES)
 def test_all_reduce_on_8_devices(on_8_devices, form):
-    """Exact, race-free, and the same bits on every core for blocks whose sum
-    depends on the order of the additions."""
+    """Exact, race-free (on both inputs), and the same bits on every core for
+    blocks whose sum depends on the order of the additions."""
     assert on_8_devices[f"ar:{form}"] == {
         "exact": True,
         "races": False,

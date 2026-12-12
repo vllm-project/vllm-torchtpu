@@ -15,8 +15,9 @@
 
 ``prebuild`` arms the op over the real expert-parallel mesh, and ``all_reduce_or``
 runs it in a compiled trace inside the warmup, with a fallback that raises.
-Every worker's result is compared with the group's all-reduce, with the float32
-sum, and bit for bit with every other worker's. Run on one tpu7x host.
+Every worker's result is compared with the group's all-reduce and with the
+float32 sum, and, on blocks whose sum depends on the order of the additions,
+bit for bit with every other worker's. Run on one tpu7x host.
 """
 
 import argparse
@@ -46,6 +47,21 @@ def _block(rows: int, rank: int):
 
     generator = torch.Generator().manual_seed(1000 * rows + rank)
     return torch.randn((rows, HIDDEN), generator=generator).bfloat16()
+
+
+def _cancelling_block(rows: int, rank: int):
+    """Worker ``rank``'s bf16 [rows, HIDDEN] block of the kernel tests'
+    ``cancelling_blocks``: their float32 sum depends on the order of the
+    additions, so a per-core order gives some worker other bits."""
+    import numpy as np
+    import torch
+
+    from tests.kernels.experimental.small_collectives.oracle import (
+        cancelling_blocks,
+    )
+
+    blocks = cancelling_blocks((WORLD_SIZE, rows, HIDDEN), seed=rows)
+    return torch.from_numpy(np.asarray(blocks[rank], np.float32)).bfloat16()
 
 
 def _not_routed(x):
@@ -92,13 +108,14 @@ def _check(rank: int) -> dict:
             )
             with shape_variants.warmup():
                 got = compiled(_block(rows, rank).to("tpu")).cpu()
+                same = compiled(_cancelling_block(rows, rank).to("tpu")).cpu()
             want = group.all_reduce(_block(rows, rank).to("tpu")).cpu().float()
             exact = sum(_block(rows, r).float() for r in range(WORLD_SIZE))
             out[key] = {
                 "shape": list(got.shape),
                 "vs_f32": float((got.float() - exact).norm() / exact.norm()),
                 "vs_group": float((got.float() - want).norm() / want.norm()),
-                "bits": hashlib.sha256(got.view(torch.int16).numpy()).hexdigest(),
+                "bits": hashlib.sha256(same.view(torch.int16).numpy()).hexdigest(),
             }
         except Exception as exc:  # noqa: BLE001 - reported to the parent
             traceback.print_exc()
