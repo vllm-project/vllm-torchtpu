@@ -114,6 +114,9 @@ CASES = {
     # Chunk 0, three full chunks in one call (its two-slot output buffer
     # reused past two blocks) and a ragged last chunk.
     "multi_chunk_ragged": (200, 256, 3, 300, [300, 2, 100], 1536, 64, 190, 0.05, 48),
+    # The served split: 256-token chunks of two 128-token blocks, three of them
+    # in one call after chunk 0.
+    "served_chunks": (1024, 256, 2, 600, [600, 500], 1536, 256, 1000, 0.01, 256),
 }
 
 

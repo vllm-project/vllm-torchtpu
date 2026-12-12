@@ -223,7 +223,10 @@ _PHYS_PAD_FLAG = 1 << 16  # `bounds` bit: the sub-block holds a -1 slot
 # Token blocks `_physical_rows` tries, largest first: the kernel translates a
 # whole block in one pass, so a larger block gives each serial step (the
 # table-chunk loop, the window counts) more independent work.
-_PHYS_BLOCK_TOKENS = (32, 16, 8)
+_PHYS_BLOCK_TOKENS = (128, 64, 32, 16, 8)
+# Bytes of one [block_tokens, topk] i32 value a block may take: the kernel
+# keeps a dozen such values live beside the double-buffered top-k block.
+_PHYS_BLOCK_BYTES = 1 << 20
 
 
 def _window_stream_sources(
@@ -766,7 +769,11 @@ def _physical_rows(
         tokens = min(chunk_tokens, num_tokens - start)
         span = align_to(tokens, _PHYS_SUB_TOKENS)
         block_tokens = next(
-            b for b in _PHYS_BLOCK_TOKENS if span % b == 0 and start % b == 0
+            b
+            for b in _PHYS_BLOCK_TOKENS
+            if span % b == 0
+            and start % b == 0
+            and (b * topk * 4 <= _PHYS_BLOCK_BYTES or b == _PHYS_SUB_TOKENS)
         )
         out_rows = span * groups
         stop = start + outputs * span
