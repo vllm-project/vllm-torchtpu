@@ -46,6 +46,7 @@ from vllm_torchtpu.roofline import (
     count_layer_types,
     dtypes_from_hf_config,
     from_hf_config,
+    host_table_hbm_fraction,
     param_counts,
     pass_costs,
     pp_stage_layer_scale,
@@ -782,8 +783,38 @@ def test_audit_hf_config_locked_fixtures_tier0_and_param_parity(
     assert audit.layer_counts == count_layer_types(audit.geometry)
     assert isinstance(audit.param_counts, ParamBreakdown)
     assert audit.param_counts == param_counts(audit.geometry)
+    unit_dtypes = Dtypes(
+        w_dense=1.0,
+        w_expert=1.0,
+        w_aux=1.0,
+        kv=1.0,
+        state=1.0,
+        conv=1.0,
+        router=1.0,
+        lm_head=1.0,
+    )
+    empty_kv = SeqKvLayout(seqs_per_dp=0, context=0)
+    hbm_unit = hbm_breakdown_per_core_bytes(
+        audit.geometry,
+        unit_dtypes,
+        Parallel(tp=1, pp=1, ep=1),
+        empty_kv,
+    )
+    offloaded_host_tables = sum(
+        float(spec.elem_count)
+        * (
+            1.0
+            - host_table_hbm_fraction(
+                spec,
+                idx,
+                empty_kv.host_table_residency,
+                num_layers=audit.geometry.num_layers,
+            )
+        )
+        for idx, spec in enumerate(audit.geometry.host_tables)
+    )
     tot = audit.param_counts.total_params
-    assert abs(tot - _unit_hbm_weights(audit.geometry)) <= _UNIT_BYTE_TOL
+    assert abs((tot - offloaded_host_tables) - hbm_unit.weights) <= _UNIT_BYTE_TOL
     assert 0.0 < audit.param_counts.active_params_per_token <= tot
 
 

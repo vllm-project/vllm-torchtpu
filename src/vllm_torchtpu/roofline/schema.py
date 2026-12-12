@@ -32,6 +32,7 @@ from .constants import (
     TOPOLOGY_AXES,
     SloVerdict,
 )
+from .geometry import HOST_TABLE_RESIDENCY_MODES
 from .modules import LayoutAxes, format_layout_label
 from .occupancy import ExpertActivationModel
 
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from .chips import ChipSpec, SliceTopology
-    from .geometry import ModelGeometry
+    from .geometry import HostTableResidency, ModelGeometry
 
 type SortBy = Literal["throughput", "interactivity"]
 
@@ -61,6 +62,7 @@ class TrafficScenario:
     tpot_slo_ms: float | None = None
     spec_tokens: int | None = None
     kv_offload_gb: float = 0.0
+    host_table_residency: HostTableResidency = "auto"
 
     def __post_init__(self) -> None:
         """Validate input sequence lengths, hit rates, and concurrency parameters."""
@@ -118,6 +120,17 @@ class TrafficScenario:
         if len(set(self.concurrencies)) != len(self.concurrencies):
             msg = f"concurrencies must not contain duplicates, got {self.concurrencies}"
             raise ValueError(msg)
+        self._validate_physical_modes()
+
+    def _validate_physical_modes(self) -> None:
+        """Validate optional host-table residency mode."""
+        if self.host_table_residency not in HOST_TABLE_RESIDENCY_MODES:
+            allowed = "/".join(HOST_TABLE_RESIDENCY_MODES)
+            msg = (
+                f"host_table_residency must be one of {allowed}, "
+                f"got {self.host_table_residency!r}"
+            )
+            raise ValueError(msg)
 
     def _validate_spec_tokens(self) -> None:
         """Validate speculative decoding token count against accept_len."""
@@ -149,6 +162,7 @@ class ScenarioOverrides:
     tpot_slo_ms: float | None = None
     kv_working_set_turns: float | None = None
     kv_offload_gb: float | None = None
+    host_table_residency: HostTableResidency | None = None
 
 
 @dataclass(frozen=True, slots=True)
