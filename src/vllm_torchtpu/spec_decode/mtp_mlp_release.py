@@ -222,12 +222,14 @@ def _detach_mlp(
         held = getattr(mtp, attr, None)
         if isinstance(held, list):
             held[:] = [m for m in held if id(m) not in owned]
-    if isinstance(getattr(mtp, "moe_layers", None), list):
+    moe_layers = getattr(mtp, "moe_layers", None)
+    if isinstance(moe_layers, list):
         # Read by EPLB only, which keeps the MLP (the release is skipped
         # under it); kept consistent with the list anyway. Without MoE layers
-        # left, every count is 0.
-        mtp.num_moe_layers = len(mtp.moe_layers)
-        if not mtp.moe_layers:
+        # left, every count is 0. setattr: nn.Module types attribute writes
+        # as modules or tensors, and this count is an int.
+        setattr(mtp, "num_moe_layers", len(moe_layers))  # noqa: B010
+        if not moe_layers:
             for count in _MOE_COUNTS:
                 if hasattr(mtp, count):
                     setattr(mtp, count, 0)
