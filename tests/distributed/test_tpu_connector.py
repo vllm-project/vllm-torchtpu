@@ -5180,6 +5180,91 @@ class TestTPURaidenConnectorWorker:
         assert worker.get_block_ids_with_load_errors() == {51, 53}
 
     @pytest.mark.parametrize(
+        ("second_poll", "expected_errors"),
+        [
+            (([], [], []), {71, 73}),
+            (([], ["stalled-load"], []), set()),
+        ],
+        ids=("timeout", "native_done_same_poll"),
+    )
+    def test_v4_stage3_accepted_load_times_out_on_pull_timeout(
+        self, monkeypatch, second_poll, expected_errors
+    ):
+        scheduler = _make_raiden_scheduler(is_producer=False, block_size=1024)
+        req = MagicMock()
+        req.request_id = "stalled-load"
+        req.num_prompt_tokens = 1537
+        req.kv_transfer_params = {
+            "req_id": "stalled-load",
+            "uuid": 777,
+            "num_tokens": 1536,
+            "src_controller_address": "source-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "source-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 8,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([71, 73],)
+        scheduler.update_state_after_alloc(req, blocks, 1536)
+        meta = scheduler.build_connector_meta()
+
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], [], []), second_poll]
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "dest-controller.test:28000"
+        worker._new_raiden_controller_facade = MagicMock(return_value=facade)
+        worker._raiden_work_unit = SimpleNamespace(job_name="decode")
+        worker._raiden_manifest = SimpleNamespace(
+            tag_counts=lambda: {"fa": 15, "gdn.conv": 45, "gdn.ssm": 45}
+        )
+        worker._new_raiden_id = MagicMock(
+            side_effect=lambda fields: SimpleNamespace(**fields)
+        )
+        worker._raiden_hbm_memory_type = MagicMock(return_value="HBM")
+
+        now = [100.0]
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: now[0])
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10.0),
+        ):
+            worker.process_send_load(meta)
+            # Deadline must start at controller acceptance, not staging.
+            assert "stalled-load" not in worker._stage3_load_deadlines
+            _flush_stage3_submits(worker)
+            now[0] = 125.0
+            assert worker.get_finished() == (set(), set())
+            assert worker._stage3_load_deadlines["stalled-load"] == 135.0
+
+            # Still armed past staging + timeout (110s), before accept + timeout (135s).
+            now[0] = 134.0
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+
+            # Add an inflight and an unaccepted entry with expired deadlines to
+            # confirm the filter ignores both.
+            worker._stage3_load_deadlines["inflight-req"] = 1.0
+            worker._stage3_controller_accepted.add("inflight-req")
+            worker._stage3_inflight_submits.add("inflight-req")
+            worker._stage3_load_deadlines["unaccepted-req"] = 1.0
+
+            now[0] = 135.5
+            assert worker.get_finished() == (set(), {"stalled-load"})
+            assert worker.get_block_ids_with_load_errors() == expected_errors
+            assert "stalled-load" in worker._stage3_terminal_loads
+            assert "stalled-load" not in worker._stage3_load_deadlines
+            assert "inflight-req" in worker._stage3_load_deadlines
+            assert "unaccepted-req" in worker._stage3_load_deadlines
+
+    @pytest.mark.parametrize(
         ("terminal_poll", "expected_errors"),
         [
             (([], ["aborted-load-prefill"], []), set()),
