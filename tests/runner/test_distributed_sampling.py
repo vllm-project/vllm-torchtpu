@@ -17,6 +17,7 @@ import contextlib
 import logging
 import math
 import threading
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -887,6 +888,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    runner._sampling_param_uploads = OrderedDict()
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
