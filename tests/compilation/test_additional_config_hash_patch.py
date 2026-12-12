@@ -26,6 +26,7 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
+from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
@@ -221,6 +222,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
         STORE_KEY,
+        DEFER_KV_CONNECTOR_INIT_KEY,
         cpu_pinning.KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
@@ -253,6 +255,16 @@ def test_cpu_pinning_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     pinned = _StubVllmConfig({cpu_pinning.KEY: True})
     assert patched_compile_factors(pinned) == baseline
+
+
+def test_defer_kv_connector_init_setting_reuses_compile_cache(
+    patched_compile_factors,
+):
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert (
+        patched_compile_factors(_StubVllmConfig({DEFER_KV_CONNECTOR_INIT_KEY: False}))
+        == baseline
+    )
 
 
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):

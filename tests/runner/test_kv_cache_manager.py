@@ -74,6 +74,7 @@ from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
     check_kv_caches_cover_block_ids,
+    copy_kv_blocks,
     sparse_mla_page_size_bytes,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -3850,3 +3851,121 @@ def test_draft_kv_under_dcp_shares_the_target_group_with_its_own_page():
             )
         ), name
         assert caches[name].nbytes == num_blocks * page, name
+
+
+@pytest.mark.parametrize("unified", [False, True], ids=["per-layer", "unified"])
+def test_initialize_kv_cache_defers_connector_registration(unified):
+    """Both per-layer and unified initialize_kv_cache paths stash pending
+    caches when a KV connector is active, deferring registration until
+    register_kv_connector_caches() runs inside set_current_vllm_config."""
+    num_blocks = 4
+    block_size = 16
+    per_layer_shape = (block_size, 4, 1, 128)
+    per_layer_bytes = 16384
+    layer_names = ["attn.0", "attn.1"]
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        page_size_padded=per_layer_bytes,
+    )
+    kv_cache_groups = [
+        KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=attn_spec)
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=per_layer_bytes * num_blocks,
+                layers=[layer_name],
+                layer_stride=per_layer_bytes,
+                block_stride=per_layer_bytes,
+            )
+            for layer_name in layer_names
+        ],
+        kv_cache_groups=kv_cache_groups,
+    )
+
+    runner = _build_mock_cpu_runner(block_size=block_size)
+    runner._unified_kv_layout = unified
+    runner._resolve_tpu_group_backend.return_value = PallasAttentionBackend
+    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[
+            SimpleNamespace(
+                max_num_blocks_per_req=num_blocks,
+                get_cpu_tensor=lambda: runner.block_table_cpu,
+            )
+        ]
+    )
+    runner.register_kv_connector_caches = (
+        TPUModelRunner.register_kv_connector_caches.__get__(runner)
+    )
+
+    calls: list[tuple[str, object, object]] = []
+
+    class FakeConnector:
+        def register_kv_caches(self, caches):
+            calls.append(
+                ("register_kv_caches", caches, get_current_vllm_config_or_none())
+            )
+
+        def set_host_xfer_buffer_ops(self, op):
+            calls.append(
+                ("set_host_xfer_buffer_ops", op, get_current_vllm_config_or_none())
+            )
+
+        def register_runner(self, reg_runner):
+            calls.append(
+                ("register_runner", reg_runner, get_current_vllm_config_or_none())
+            )
+
+    connector = FakeConnector()
+    with (
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+        ),
+        patch.object(
+            PallasAttentionBackend,
+            "get_kv_cache_shape",
+            return_value=(num_blocks,) + per_layer_shape,
+        ),
+        patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        runner.initialize_kv_cache(kv_cache_config)
+        bound_kv_caches = mock_bind.call_args.args[0]
+        assert calls == []
+        assert runner.kv_cache_manager._pending_kv_caches is bound_kv_caches
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is True
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is True
+
+        runner.register_kv_connector_caches()
+        assert runner.kv_cache_manager._pending_kv_caches is None
+        assert runner.kv_cache_manager.has_pending_kv_connector_caches is False
+        assert TPUModelRunner.has_pending_kv_connector_caches.fget(runner) is False
+        # Subsequent calls are no-ops once pending caches have been consumed.
+        runner.register_kv_connector_caches()
+
+    assert [name for name, _, _ in calls] == [
+        "register_kv_caches",
+        "set_host_xfer_buffer_ops",
+        "register_runner",
+    ]
+    assert calls[0][1] is bound_kv_caches
+    assert calls[1][1] is copy_kv_blocks
+    assert calls[2][1] is runner
+    assert all(cfg is runner.vllm_config for _, _, cfg in calls)
+    runner._update_num_xla_graphs.assert_called_once_with(
+        "register_kv_connector_caches"
+    )
