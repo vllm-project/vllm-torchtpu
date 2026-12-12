@@ -116,7 +116,6 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
 }
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
 _POSITIVE_PR_NUM_RE = re.compile(r"\A[1-9][0-9]*\Z")
-_FULL_COMMIT_SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _CANONICAL_CI_PIPELINE_SLUG = "vllm-torchtpu-ci"
 _CANONICAL_GITHUB_REPO = "vllm-project/vllm-torchtpu"
 _UBENCH_EVAL_LABEL = "run-ubench-eval"
@@ -473,8 +472,9 @@ def resolve_image_marker_prefix(ctx: BuildContext) -> str | None:
     """Resolve the immutable CI marker tag prefix (`main`, `pr-<num>`, or `None`).
 
     Published to Buildkite meta-data (`CI_IMAGE_MARKER_PREFIX`) for
-    `setup_docker_env.sh` only on canonical `vllm-torchtpu-ci` builds with a
-    full 40-character lowercase hex commit SHA and no overrides or canaries.
+    `setup_docker_env.sh` only on canonical `vllm-torchtpu-ci` builds with no
+    overrides or canaries. `setup_docker_env.sh` validates the resolved
+    40-character lowercase hex commit SHA in the build job that names the tag.
     """
     if (
         ctx.pipeline_slug != _CANONICAL_CI_PIPELINE_SLUG
@@ -484,7 +484,6 @@ def resolve_image_marker_prefix(ctx: BuildContext) -> str | None:
         or ctx.is_torchtpu_canary
         or ctx.is_vllm_canary
         or ctx.vllm_commit_override
-        or not _FULL_COMMIT_SHA_RE.match(ctx.commit)
     ):
         return None
     if ctx.pull_request is None and not ctx.is_ci_command and ctx.branch == "main":

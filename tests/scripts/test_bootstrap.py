@@ -3632,6 +3632,7 @@ class TestBootstrapUnits(unittest.TestCase):
             ("nightly_main", {"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"}),
             ("perf_schedule_main", {"CI_SUITE": "perf"}),
             ("manual_ui_main", {"BUILDKITE_SOURCE": "ui"}),
+            ("head_commit_main", {"BUILDKITE_COMMIT": "HEAD"}),
             ("post_cutover_main", {"CI_PR_PUSH_CPU_ONLY": "1"}),
         ):
             with self.subTest(case=name):
@@ -3692,8 +3693,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 ctx.check_suite_labels()
                 self.assertEqual(bp.resolve_image_marker_prefix(ctx), "pr-4321")
 
-        # Ineligible main builds: overrides, canaries, merge queue, /ci, non-40
-        # SHAs, tags, non-main branches, and non-canonical pipeline slugs.
+        # Ineligible main builds: overrides, canaries, merge queue, /ci, tags,
+        # non-main branches, and non-canonical pipeline slugs.
         main_skips: tuple[tuple[str, dict[str, str | None]], ...] = (
             ("merge_queue", {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"}),
             ("tag_build", {"BUILDKITE_TAG": "v0.32.0"}),
@@ -3746,13 +3747,6 @@ class TestBootstrapUnits(unittest.TestCase):
             ("empty_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": ""}),
             ("ci_run_tpu_on_main", {"CI_RUN_TPU": "1"}),
             ("ci_precheck_on_main", {"CI_PRECHECK": "1"}),
-            ("head_commit", {"BUILDKITE_COMMIT": "HEAD"}),
-            ("non_hex_commit", {"BUILDKITE_COMMIT": "main"}),
-            ("short_8char_commit", {"BUILDKITE_COMMIT": "deadbeef"}),
-            ("short_39char_commit", {"BUILDKITE_COMMIT": "a" * 39}),
-            ("long_41char_commit", {"BUILDKITE_COMMIT": "a" * 41}),
-            ("uppercase_40char_commit", {"BUILDKITE_COMMIT": "A" * 40}),
-            ("trailing_newline_commit", {"BUILDKITE_COMMIT": f"{full_sha}\n"}),
         )
         for name, overrides in main_skips:
             with self.subTest(case=f"main_skip_{name}"):
@@ -3767,7 +3761,7 @@ class TestBootstrapUnits(unittest.TestCase):
 
         # Ineligible PR builds: CI_PR_PUSH_CPU_ONLY=1, /ci commands, plaintext
         # http://, forks, missing/substring/glob labels, invalid PR numbers,
-        # short SHAs, merge queue, and overrides.
+        # merge queue, and overrides.
         pr_skips: tuple[tuple[str, dict[str, str | None]], ...] = (
             ("ci_pr_push_cpu_only_drops_labels", {"CI_PR_PUSH_CPU_ONLY": "1"}),
             ("ci_run_tpu_drops_labels", {"CI_RUN_TPU": "1"}),
@@ -3853,7 +3847,6 @@ class TestBootstrapUnits(unittest.TestCase):
             ("zero_pr_number", {"BUILDKITE_PULL_REQUEST": "0"}),
             ("leading_zero_pr_number", {"BUILDKITE_PULL_REQUEST": "04321"}),
             ("vllm_commit_override", {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
-            ("short_commit_on_pr", {"BUILDKITE_COMMIT": "deadbeef"}),
             ("unset_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": None}),
             ("dev_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev"}),
         )
