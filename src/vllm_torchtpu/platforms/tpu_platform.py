@@ -736,6 +736,65 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
+    """What the padded-pages log tells the user: a fix that works for this
+    backend and chip, or why SEQ_ALONG_LANE pages were not chosen."""
+    from vllm_torchtpu.layers.adapter.attention import (
+        PallasBatchedRPAAttentionBackend,
+        _is_tpu7x,
+        _seq_along_lane_breaks_unified_pool,
+        _subpage_packing_beats_seq_along_lane,
+    )
+
+    if envs.VLLM_TPU_BLOCK_MAJOR_KV:
+        return (
+            "VLLM_TPU_BLOCK_MAJOR_KV=1 keeps them; its KV bundle allocates "
+            "HEAD_ALONG_SUBLANE pages whatever the layout."
+        )
+    if _seq_along_lane_breaks_unified_pool(vllm_config):
+        return (
+            "The unified hybrid KV pool keeps them; it needs each token's page "
+            "to be a whole number of 512-byte granules, which SEQ_ALONG_LANE "
+            "pages would not be."
+        )
+    if backend is not PallasBatchedRPAAttentionBackend:
+        # Suggest CUSTOM only where CUSTOM would switch.
+        if PallasBatchedRPAAttentionBackend.seq_along_lane_reason(vllm_config):
+            return "Use --attention-backend CUSTOM for unpadded SEQ_ALONG_LANE pages."
+        if not _is_tpu7x():
+            return (
+                "SEQ_ALONG_LANE pages are chosen on their own only with "
+                "--attention-backend CUSTOM on TPU7x."
+            )
+        return (
+            "--attention-backend CUSTOM would not choose SEQ_ALONG_LANE pages "
+            "on its own for this config either; with CUSTOM, "
+            "VLLM_KV_CACHE_LAYOUT=HND selects them where the kernel supports them."
+        )
+    if _subpage_packing_beats_seq_along_lane(vllm_config):
+        return (
+            "They are kept so sub-page packing can pool this model's attention "
+            "page sizes; VLLM_KV_CACHE_LAYOUT=HND trades that for unpadded pages."
+        )
+    return (
+        "SEQ_ALONG_LANE pages were not chosen for this config; "
+        "VLLM_KV_CACHE_LAYOUT=HND selects them where the kernel supports them."
+    )
+
+
+def _move_seq_along_lane_first(layouts: list[str]) -> list[str]:
+    """Stably move SEQ_ALONG_LANE names to the front of `layouts`, adding none
+    the backend did not offer."""
+    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+    from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_layout
+
+    return sorted(
+        layouts,
+        key=lambda name: not is_seq_along_lane_vllm_layout(VllmKVCacheLayout[name]),
+    )
+
+
 def _register_tpu_weight_transfer_engines() -> None:
     """Register TPU weight transfer engines in vLLM's factory registry.
 
@@ -1252,6 +1311,7 @@ class TpuPlatform(Platform):
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
             _has_head_size_64_layer,
+            _padded_kv_heads_costing_capacity,
         )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
@@ -1275,21 +1335,30 @@ class TpuPlatform(Platform):
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
         # An explicit VLLM_KV_CACHE_LAYOUT or a layout already on CacheConfig
-        # decides the layout; the preference only orders an open choice.
-        spec_prefers_seq_along_lane = (
+        # decides the layout; the preference only reorders an open choice.
+        # Captured before resolve_kv_cache_layout, which sets kv_cache_layout
+        # as a side effect.
+        no_explicit_layout = (
             vllm_config.cache_config.kv_cache_layout is None
             and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
-            and backend.prefers_seq_along_lane_for_spec(vllm_config)
+        )
+        seq_along_lane_reason = (
+            backend.seq_along_lane_reason(vllm_config) if no_explicit_layout else None
         )
         if (
             vllm_config.model_config is not None
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
-        elif spec_prefers_seq_along_lane:
-            supported = ["LBHNC", "LBNHC"]
+        elif seq_along_lane_reason is not None:
+            supported = _move_seq_along_lane_first(supported)
         layout = resolve_kv_cache_layout(vllm_config, [supported])
-        if spec_prefers_seq_along_lane and layout is VllmKVCacheLayout.LBHNC:
+        padded_heads = (
+            _padded_kv_heads_costing_capacity(vllm_config)
+            if no_explicit_layout
+            else None
+        )
+        if layout is VllmKVCacheLayout.LBHNC and seq_along_lane_reason == "verify":
             assert vllm_config.speculative_config is not None
             logger.info_once(
                 "Speculative decoding (%s) on %s: using SEQ_ALONG_LANE (LBHNC) "
@@ -1297,6 +1366,32 @@ class TpuPlatform(Platform):
                 "VLLM_KV_CACHE_LAYOUT=NHD to keep HEAD_ALONG_SUBLANE pages.",
                 vllm_config.speculative_config.method,
                 backend.__name__,
+            )
+        elif layout is VllmKVCacheLayout.LBHNC and seq_along_lane_reason == "unpadded":
+            logger.info_once(
+                "KV cache pages (kv_cache_dtype=%s, %d KV heads per rank) would "
+                "be padded on HEAD_ALONG_SUBLANE pages; using SEQ_ALONG_LANE "
+                "(LBHNC) KV cache pages instead. Set VLLM_KV_CACHE_LAYOUT=NHD "
+                "to keep HEAD_ALONG_SUBLANE pages.",
+                vllm_config.cache_config.cache_dtype,
+                padded_heads,
+            )
+        elif (
+            layout is VllmKVCacheLayout.LBNHC
+            and no_explicit_layout
+            and padded_heads is not None
+        ):
+            # No layout was set and the padding costs KV cache. Either the
+            # backend offers no SEQ_ALONG_LANE pages, or seq_along_lane_reason
+            # returned None (a hard blocker, a speculative method not measured
+            # on them such as EAGLE3, or sub-page packing that leaves some
+            # layer's page below the largest SEQ_ALONG_LANE page).
+            logger.info_once(
+                "KV cache pages (kv_cache_dtype=%s, %d KV heads per rank) are "
+                "padded on HEAD_ALONG_SUBLANE (NHD) pages. %s",
+                vllm_config.cache_config.cache_dtype,
+                padded_heads,
+                _padded_pages_remedy(vllm_config, backend),
             )
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         if (
