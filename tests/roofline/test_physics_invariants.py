@@ -161,6 +161,14 @@ _GOLDEN_SAMPLE_CASES: tuple[tuple[str, str, str, int, str, str], ...] = (
         "disagg",
         "chat-8k1k",
     ),
+    (
+        "qwen3_8_flash_next_fp8",
+        "qwen3_8_flash_next_fp8.json",
+        "2x2x4",
+        16,
+        "mixed",
+        "reasoning-1k8k",
+    ),
 )
 _TEST_RESERVE_GB: float = 24.0
 _DEFAULT_MAX_CHIPS: int = 8
@@ -1089,7 +1097,17 @@ def test_physics_invariants_hold_for_every_candidate(
         )
         assert any(record.pool.pcp > 1 for record in disagg_plan.prefill_pools)
 
-    par_ref = Parallel(tp=topology.num_cores, ep=topology.num_cores, moe="ep")
+    tp_ref = max(
+        div
+        for div in range(1, topology.num_cores + 1)
+        if topology.num_cores % div == 0 and is_valid_head_tp(geometry, div)
+    )
+    par_ref = Parallel(
+        tp=tp_ref,
+        dp=topology.num_cores // tp_ref,
+        ep=topology.num_cores,
+        moe="ep",
+    )
     sf_b1 = step_floor(
         geometry,
         chip,
