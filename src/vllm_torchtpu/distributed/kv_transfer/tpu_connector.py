@@ -3233,7 +3233,8 @@ class TPURaidenConnectorWorker:
         logger.info(
             "Raiden work unit registered controller=%s unit=%s "
             "data=%s listener=%s page_tokens=%d transfer_rank=%d/%d "
-            "interleave_tokens=%d layout_fingerprint=%s",
+            "interleave_tokens=%d layout_fingerprint=%s "
+            "layout_fingerprint_payload=%s",
             controller_address,
             unit,
             data_address,
@@ -3243,6 +3244,7 @@ class TPURaidenConnectorWorker:
             transfer_parallelism,
             interleave_tokens,
             fingerprint,
+            json.dumps(fingerprint_payload, sort_keys=True),
         )
         return {
             "controller_address": controller_address,
@@ -5401,9 +5403,10 @@ class TPURaidenConnectorWorker:
                     destination_req_id, pending.local_blocks
                 )
                 hint = (
-                    " (prefill and decode registered different KV layouts; "
-                    "compare layout_fingerprint in each side's 'Raiden work "
-                    "unit registered' log line)"
+                    " (prefill and decode registered different KV layouts or "
+                    "tpu_rope_in_graph settings; compare layout_fingerprint "
+                    "and layout_fingerprint_payload in each side's 'Raiden "
+                    "work unit registered' log line)"
                     if layout_mismatch
                     else ""
                 )
