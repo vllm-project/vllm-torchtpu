@@ -489,6 +489,20 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
         } <= hashed
 
+    def test_runtime_hash_covers_the_batched_rpa_argument_modules(self):
+        """The batched RPA and DCP kernel entries, behind jax_op, pick the
+        kernel's reduced-precision modes from native_fp8_scope, which does not
+        call jax_op itself; an edit to it changes the built kernel, so it must
+        change the cache key."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        source_root = Path(tpu_compiler.__file__).resolve().parents[2]
+        hashed = {
+            path.relative_to(source_root).as_posix()
+            for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
+        }
+        assert "vllm_torchtpu/layers/adapter/native_fp8_scope.py" in hashed
+
     def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
         """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""
         source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
