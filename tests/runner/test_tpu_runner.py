@@ -988,22 +988,6 @@ def _spec(method="mtp", eagle=True):
     return SimpleNamespace(method=method, use_eagle=lambda: eagle)
 
 
-@pytest.mark.parametrize(
-    "pp, pcp, mtp, expected",
-    [
-        (1, False, True, False),
-        (1, True, True, True),
-        (4, False, True, True),
-        (4, False, False, False),
-    ],
-)
-def test_prefill_only_mtp_follows_context_or_pipeline_parallelism(
-    pp, pcp, mtp, expected
-):
-    parallel_config = SimpleNamespace(pipeline_parallel_size=pp)
-    assert TPUModelRunner._prefill_only_mtp(parallel_config, pcp, mtp) is expected
-
-
 def test_only_the_last_pipeline_stage_hosts_a_drafter():
     spec = _spec()
     # A non-DSv4 model: the static verify length stays None either way.
