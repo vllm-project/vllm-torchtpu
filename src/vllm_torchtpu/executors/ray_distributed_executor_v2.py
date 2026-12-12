@@ -109,6 +109,32 @@ class _SliceHostLayout:
     sb_host_by_ip: dict[str, str]
 
 
+def _order_bundles_by_slice(
+    bundle_to_node_id: list[tuple[int, str, str]],
+    host_order: list[str],
+) -> list[tuple[int, str, str]]:
+    """Sort (bundle_idx, node_id, node_ip) into the slice's host order.
+
+    vLLM's get_bundles_sorted_by_node puts the driver's node first and the
+    other nodes in Ray node ID order, which changes on every `ray start`.
+    TORCH_TPU_SLICEBUILDER_ADDRESSES and slice_rank follow host_order, so
+    sorting on it makes worker rank follow slice rank: the TP collectives then
+    run in the slice's own device order rather than a random host permutation
+    of it, which on a 4-host slice can double their time. The sort is stable,
+    so bundles on one host keep their relative order.
+    """
+    host_index = {ip: i for i, ip in enumerate(host_order)}
+    unknown = sorted({ip for _, _, ip in bundle_to_node_id} - host_index.keys())
+    if unknown:
+        raise RuntimeError(
+            f"Placement group bundles are on {unknown}, which are not among "
+            f"the TPU slice hosts {host_order} resolved from ray.nodes(), so "
+            "worker ranks cannot be mapped to slice ranks. Every node in the "
+            "placement group must be alive and advertise the TPU resource."
+        )
+    return sorted(bundle_to_node_id, key=lambda b: host_index[b[2]])
+
+
 def _validate_driver_ray_tpu_device_count(device_str: str) -> None:
     """Fail fast when Ray counts more TPU devices on this node than it has.
 
@@ -432,7 +458,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
         # Step 2: Build bundle assignments for worker rank placement while
         # respecting VLLM_RAY_BUNDLE_INDICES. If it specifies a complete 1:1
         # rank-to-bundle mapping (len == world_size), respect it; otherwise
-        # fall back to all placement group bundles sorted by node. The
+        # fall back to all placement group bundles in slice host order. The
         # placement group holds only this engine's bundles, so these ranks are
         # per-engine; the slice-global view is derived from the cluster in
         # Step 7.
@@ -444,7 +470,12 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     placement_group, indices
                 )
         if bundle_to_node_id is None:
-            bundle_to_node_id = get_bundles_sorted_by_node(placement_group)
+            bundle_to_node_id = _order_bundles_by_slice(
+                get_bundles_sorted_by_node(placement_group),
+                self._resolve_slice_host_layout(
+                    current_platform.ray_device_key
+                ).host_order,
+            )
 
         bundle_assignments = self._get_bundle_assignments(
             placement_group, bundle_to_node_id
@@ -682,6 +713,23 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     "groups. Free the slice and retry so Ray can hand each "
                     "engine a contiguous, aligned set of chips."
                 )
+
+        # Step 2 orders hosts, but the chip each worker gets on a host is
+        # Ray's choice, and VLLM_RAY_BUNDLE_INDICES can override both. Under
+        # DP with EP, TPUWorker joins torch.distributed at its slice rank, so
+        # the worker rank order does not reach the collectives.
+        slice_ranks = [rank for rank, _, _ in slice_placements]
+        if not (
+            dp_size > 1 and self.parallel_config.enable_expert_parallel
+        ) and slice_ranks != sorted(slice_ranks):
+            logger.warning(
+                "RayDistributedExecutorV2 | Worker ranks do not follow slice "
+                "ranks: workers 0..%d hold slice ranks %s. Collectives follow "
+                "worker rank, so they take a permuted path through the slice "
+                "and can be slower on multi-host slices.",
+                len(slice_ranks) - 1,
+                slice_ranks,
+            )
 
         # Let rank 0 reserve its TCPStore on its own host, matching vLLM's
         # two-phase RayWorkerProc startup and avoiding a free-port race.
