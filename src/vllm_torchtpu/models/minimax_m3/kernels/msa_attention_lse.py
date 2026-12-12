@@ -2616,7 +2616,9 @@ def _attention_call(
         ),
         grid_spec=grid_spec,
         out_shape=[
-            jax.ShapeDtypeStruct((num_q_heads, num_tokens, head_dim), q.dtype),
+            jax.ShapeDtypeStruct(
+                (num_q_heads, num_tokens, head_dim), _out_dtype(q.dtype)
+            ),
             jax.ShapeDtypeStruct(
                 (
                     num_q_heads // num_heads,
@@ -3902,6 +3904,21 @@ def decode_fp8_queries() -> bool:
     return 0 < decode_qk8_min_tokens() <= _DECODE_MAX_TOKENS
 
 
+def decode_qk8(num_tokens: int) -> bool:
+    """Whether a 4-bit decode call of `num_tokens` tokens takes its queries
+    into the QK dot in fp8 (`decode_qk8_min_tokens`). Such a call also takes
+    its queries already cast to ``float8_e4m3fn`` (the same cast it applies
+    itself) and still writes bf16 outputs."""
+    qk8_min = decode_qk8_min_tokens()
+    return 0 < qk8_min <= num_tokens <= _DECODE_MAX_TOKENS
+
+
+def _out_dtype(q_dtype):
+    """The output dtype of a call on `q_dtype` queries: fp8 queries
+    (`decode_qk8`) attend into bf16 outputs."""
+    return jnp.bfloat16 if q_dtype == jnp.float8_e4m3fn else q_dtype
+
+
 def _chunked_call(
     q,
     kv_cache,
@@ -3966,6 +3983,7 @@ def _chunked_call(
     num_q_heads, num_tokens, _ = q.shape
     num_heads = selected.shape[1]
     if num_tokens == 0:
+        q = q.astype(_out_dtype(q.dtype))
         if head_major:
             return q, jnp.zeros((num_q_heads, 0), jnp.float32)
         return q.transpose(1, 0, 2), jnp.zeros((0, num_q_heads), jnp.float32)
@@ -4008,8 +4026,15 @@ def _chunked_call(
 
     num_tiles = step // block_q
     # Tiles of a grid step fill whole packed output windows (`_merged_store_rows`).
-    align = _merged_store_rows(block_q, num_q_heads // num_heads, q.dtype)
+    align = _merged_store_rows(block_q, num_q_heads // num_heads, _out_dtype(q.dtype))
     decode = num_chunks == 1 and num_tokens <= _DECODE_MAX_TOKENS and not cache_size
+    if q.dtype == jnp.float8_e4m3fn and not (
+        decode and scale_cache is not None and decode_qk8(num_tokens)
+    ):
+        raise ValueError(
+            f"fp8 queries need a 4-bit qk8 decode call (`decode_qk8`), got "
+            f"{num_tokens} tokens, decode={decode}, 4-bit={scale_cache is not None}"
+        )
     most = DECODE_TILES_PER_STEP if decode and decode_pair() else TILES_PER_STEP
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align, most)
     if decode:
@@ -4018,11 +4043,11 @@ def _chunked_call(
         # (measured faster at 128..512 rows; at 16 / 32 rows the copy is cheap
         # and the VMEM q faster).
         q_in_hbm = num_tokens >= _Q_IN_HBM_MIN_TOKENS
-        qk8_min = decode_qk8_min_tokens()
-        qk8 = frozenset({"qk8"} if 0 < qk8_min <= num_tokens else ())
+        qk8 = frozenset({"qk8"} if decode_qk8(num_tokens) else ())
         if qk8:
             _proof(
-                DECODE_QK8_ENV, f"MSA decode QK dots in fp8 from {qk8_min} tokens"
+                DECODE_QK8_ENV,
+                f"MSA decode QK dots in fp8 from {decode_qk8_min_tokens()} tokens",
             )
         call = functools.partial(
             call,

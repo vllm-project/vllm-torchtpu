@@ -414,6 +414,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=1-512,shared=1-512,cand=1-512,q=1-48"
+    TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "128-512"
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE: bool = True
@@ -3014,6 +3015,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
         "TPU_MINIMAX_M3_DCP_PALLAS_GATHER",
         "rows=1-512,shared=1-512,cand=1-512,q=1-48",
+    ),
+    # MiniMax M3 DCP over several KV heads: DCP-attention steps whose token
+    # count falls in one of these comma-separated `<lo>-<hi>` intervals, and
+    # whose attention takes fp8 queries into the QK dot
+    # (TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS), gather their query heads
+    # already cast to e4m3: the same bits, half the bytes of the query
+    # all-gather. From 128 tokens the e4m3 heads stay at or above 1 MiB, the
+    # SparseCore all-gather offload size of the decode leg. "" = off.
+    "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8": env_str(
+        "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8", "128-512"
     ),
     # MiniMax M3 DCP attention over several KV heads at DCP 8 on a 2x2x1 (4
     # chips x 2 cores): DCP-attention steps of at most this many rows merge the

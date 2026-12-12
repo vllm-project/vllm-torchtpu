@@ -594,7 +594,10 @@ def _dcp_attend(
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
     unrotated unless `q_rotated`. `pallas_gather` / `pallas_q_gather`: the
     candidates / query heads take `msa_dcp_gather` instead of XLA's
-    all-gather (the same values)."""
+    all-gather (the same values). Steps that `q_gather_fp8` gather the query
+    heads cast to e4m3, the cast the attention's fp8 QK dot applies anyway."""
+    if not q_gathered and q_gather_fp8(q.shape[0]):
+        q = q.astype(jnp.float8_e4m3fn)
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
     elif pallas_q_gather:
@@ -635,6 +638,34 @@ def _dcp_attend(
         fold=fold,
         rank=rank,
         rh_table=rh_table,
+    )
+
+
+Q_GATHER_FP8_ENV = "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8"
+
+
+def _token_intervals(name: str, spec: str) -> list[tuple[int, int]]:
+    """Comma-separated ``<lo>-<hi>`` token intervals of env `name`."""
+    spans = []
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        lo, _, hi = (x.strip() for x in item.partition("-"))
+        if not lo.isdigit() or not hi.isdigit() or int(lo) > int(hi):
+            raise ValueError(f"{name}={spec!r}: want <lo>-<hi>[,<lo>-<hi>...] tokens")
+        spans.append((int(lo), int(hi)))
+    return spans
+
+
+def q_gather_fp8(num_tokens: int) -> bool:
+    """Whether a DCP-attention step of `num_tokens` rows gathers its query
+    heads as e4m3 (TPU_MINIMAX_M3_DCP_Q_GATHER_FP8, read at trace time): only
+    where its attention runs the QK dot on e4m3 queries anyway
+    (`msa_attention_lse.decode_qk8`), so the outputs are the same bits and
+    the gather moves half the bytes."""
+    from vllm_torchtpu import envs
+
+    spans = _token_intervals(Q_GATHER_FP8_ENV, envs.TPU_MINIMAX_M3_DCP_Q_GATHER_FP8)
+    return msa_attention_lse.decode_qk8(num_tokens) and any(
+        lo <= num_tokens <= hi for lo, hi in spans
     )
 
 
