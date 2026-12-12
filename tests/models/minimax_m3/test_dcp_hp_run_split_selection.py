@@ -68,16 +68,21 @@ _E2E = textwrap.dedent(
     else:
         seq_lens = np.array([8, nblk * S, nblk * S], np.int32); cu = np.array([0, 8, 56, TREAL], np.int32)
         hp = np.array([False, True, True])
-    def run():
+    def run(exact=None):
         @jax.jit
         @functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("d"),) * 5 + (P(),) * 4,
                            out_specs=P("d"), check_vma=False)
         def f(rank, q, kv, sc, cands, seq_lens, bt, cu, hp):
             tokens = msa.token_positions(T, seq_lens, cu)
+            # `exact`: the candidates come from an indexer whose scores carry
+            # few bits (halves of small integers), sent as keys where exact.
+            keys = None if exact is None else msa_dcp.CandidateKeys(8, jnp.asarray(exact))
+            indexer = None if exact is None else (
+                lambda c, scheduling_group_id: (c, keys), (cands[0],), None)
             out = H._head_parallel_attend(
-                q[0], kv[0], sc[0], cands[0], seq_lens, bt.reshape(-1), cu, hp, tokens, axis="d",
-                rank=rank[0], dcp=dcp, kv_head_replicas=R, sm_scale=D ** -0.5, topk=K,
-                interpret=True)
+                q[0], kv[0], sc[0], None if indexer else cands[0], seq_lens, bt.reshape(-1),
+                cu, hp, tokens, axis="d", rank=rank[0], dcp=dcp, kv_head_replicas=R,
+                sm_scale=D ** -0.5, topk=K, interpret=True, indexer=indexer)
             return out[None]
         return np.asarray(f(put(np.arange(dcp, dtype=np.int32)[:, None]), put(jnp.asarray(q, jnp.bfloat16)),
                             put(kv), put(sc), put(cands), rep(seq_lens), rep(bt), rep(cu),
@@ -87,6 +92,14 @@ _E2E = textwrap.dedent(
     H._run_split_words = lambda *a, **kw: calls.append(1) or words(*a, **kw)
     a = run()
     assert calls, "the row split step did not take the run split words"
+    sends = []
+    send = msa_dcp.send_candidate_words
+    msa_dcp.send_candidate_words = lambda *a, **kw: sends.append(kw.get("key_bits", 0)) or send(*a, **kw)
+    for exact in (True, False):
+        c = run(exact)
+        assert np.array_equal(a, c), (exact, float(np.abs(a - c).max()))
+    assert msa_dcp.candidate_key_bits(8, C * dcp) in sends and 0 in sends, sends
+    msa_dcp.send_candidate_words = send
     H._run_split_words = lambda *a, **kw: None
     b = run()
     assert np.abs(a).sum() > 0

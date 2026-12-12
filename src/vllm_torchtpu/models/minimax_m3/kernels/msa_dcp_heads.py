@@ -1367,15 +1367,44 @@ def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_bloc
     return selected
 
 
-def _run_split_words(candidates, *, replicas, topk, axis, interpret, run):
+def _run_split_words(candidates, *, replicas, topk, axis, interpret, run, key_bits=0):
     """Every rank's candidate words ``[dcp, 3 * topk // 2, T / replicas]`` of
     this rank's KV head for the tokens its row split attends (`replica_rows`
     of runs of ``run``): the candidates all-to-all of `_own_selection`, with
-    the shares dealt in runs. None where the send kernel does not tile."""
-    send = msa_dcp.send_candidate_words(candidates, topk, replicas, interpret, run=run)
+    the shares dealt in runs (`key_bits`: as keys, ``[dcp, topk, T /
+    replicas]``). None where the send kernel does not tile."""
+    send = msa_dcp.send_candidate_words(
+        candidates, topk, replicas, interpret, run=run, key_bits=key_bits
+    )
     if send is None:
         return None
     return jax.lax.all_to_all(send, axis, 0, 0, tiled=True)
+
+
+def _run_split_keys(
+    candidates, exact, *, key_bits, replicas, topk, axis, interpret, run,
+    slot_base, slots,
+):  # fmt: skip
+    """`merge_candidate_words` with slots of `_run_split_words`' exchange,
+    which carries the lists as `msa_dcp.list_keys` where `exact` (a traced
+    bool the same on every rank: 2/3 of the words to move and a one-max
+    pick), else as candidate words: the same keys either way."""
+
+    def exchange(bits):
+        def run_exchange(candidates, slot_base):
+            own = _run_split_words(
+                candidates, replicas=replicas, topk=topk, axis=axis,
+                interpret=interpret, run=run, key_bits=bits,
+            )  # fmt: skip
+            return msa_dcp.merge_candidate_words(
+                own, topk, interpret, slot_base=slot_base, slots=slots, key_bits=bits
+            )
+
+        return run_exchange
+
+    return jax.lax.cond(
+        exact, exchange(key_bits), exchange(0), candidates, slot_base
+    )
 
 
 def _run_split_selection(own, *, dcp, replicas, topk, axis, interpret, run):
@@ -1877,7 +1906,8 @@ def _head_parallel_attend(
     rows are zero. ``tokens`` is `msa.token_positions` of the step.
 
     `indexer` (``(fn, args, group)``, with ``candidates`` None): the
-    candidates are ``fn(*args, scheduling_group_id=...)``, computed here
+    candidates and their `msa_dcp.CandidateKeys` (or None) are
+    ``fn(*args, scheduling_group_id=...)``, computed here
     after the first round's page copies have started (the asynchronous
     exchange) and before they are retired. `group` (an XLA scheduling group
     id, unique in the program, or None): under the SparseCore exchange, the
@@ -1944,8 +1974,9 @@ def _head_parallel_attend(
                      rows_q=None, words=None):
         # `rows_q`: token-major queries for this round in place of `q` (as
         # the step left it, e.g. after the exchange's barrier).
-        # `words` (``(own, run)``, `_run_split_words`, with ``selected``
-        # None): the row split call's keys straight from the merge kernel.
+        # `words` (``(merge, run)``, with ``selected`` None): the row split
+        # call's keys straight from the merge kernel, ``merge(slot_base=,
+        # slots=)`` (`msa_dcp.merge_candidate_words` of `_run_split_words`).
         sent = q_sent and rows_q is None
         q_round = q if rows_q is None else rows_q
         csum, in_round, base, total, _ = plan
@@ -1963,13 +1994,10 @@ def _head_parallel_attend(
                 -1,
             )
         else:
-            own, run = words
+            merge_words, run = words
             j = jnp.reshape(rank, (-1,))[0] % replicas
             slot_base = jnp.where(mine, tok_base, -1)
-            keys = msa_dcp.merge_candidate_words(
-                own,
-                topk,
-                interpret,
+            keys = merge_words(
                 slot_base=msa_dcp.replica_rows(slot_base, j, replicas, run),
                 slots=slots,
             )
@@ -2126,6 +2154,8 @@ def _head_parallel_attend(
 
     plan = plan_round(first)
     future, extra = None, None
+    # The indexer's `msa_dcp.CandidateKeys` (None for given candidates).
+    cand_keys = None
     # A cache small enough for XLA to prefetch into alternate memory for the
     # start alone is freed under the start's in-flight copies (the HBM
     # specs below are not honoured for it): such caches exchange
@@ -2176,7 +2206,7 @@ def _head_parallel_attend(
                 future = xla_metadata.set_xla_metadata(
                     future, _scheduling_group_id=group
                 )
-            candidates = fn(*args, scheduling_group_id=group)
+            candidates, cand_keys = fn(*args, scheduling_group_id=group)
         if between is not None:
             extra = between(q, candidates)
     elif asynchronous:
@@ -2204,7 +2234,7 @@ def _head_parallel_attend(
         # The overlapped work starts after the copies.
         if indexer is not None:
             future, q, args = jax.lax.optimization_barrier((future, q, indexer[1]))
-            candidates = indexer[0](*args, scheduling_group_id=None)
+            candidates, cand_keys = indexer[0](*args, scheduling_group_id=None)
         else:
             future, q, candidates = jax.lax.optimization_barrier(
                 (future, q, candidates)
@@ -2213,10 +2243,10 @@ def _head_parallel_attend(
             extra = between(q, candidates)
     else:
         if indexer is not None:
-            candidates = indexer[0](*indexer[1], scheduling_group_id=None)
+            candidates, cand_keys = indexer[0](*indexer[1], scheduling_group_id=None)
         if between is not None:
             extra = between(q, candidates)
-    words = None
+    words = own = None
     block_q = hp_prefill_kernel_kwargs()["block_q"]
     if (
         replicas > 1
@@ -2230,27 +2260,49 @@ def _head_parallel_attend(
         # need no all-gather of the selections (only further rounds, which
         # attend every row, gather them).
         run = _row_split_run(block_q, num_tokens, replicas)
-        own = _run_split_words(
-            candidates, replicas=replicas, topk=topk, axis=axis, interpret=interpret,
-            run=run,
-        )  # fmt: skip
-        if own is not None:
-            words = (own, run)
+        key_bits = 0
+        if cand_keys is not None:
+            key_bits = msa_dcp.candidate_key_bits(cand_keys.score_bits, width * dcp)
+        if key_bits and msa_dcp.send_run_block(num_tokens, replicas, run) is not None:
+            # Further rounds (rare) gather the selections of the words
+            # exchange: the keys exchange holds no all-gatherable picks.
+            words = (
+                functools.partial(
+                    _run_split_keys, candidates, cand_keys.exact, key_bits=key_bits,
+                    replicas=replicas, topk=topk, axis=axis, interpret=interpret,
+                    run=run,
+                ),
+                run,
+            )  # fmt: skip
+        else:
+            own = _run_split_words(
+                candidates, replicas=replicas, topk=topk, axis=axis,
+                interpret=interpret, run=run,
+            )  # fmt: skip
+            if own is not None:
+                merge = functools.partial(
+                    msa_dcp.merge_candidate_words, own, topk, interpret
+                )
+                words = (merge, run)
+    own_selection = functools.partial(
+        _own_selection,
+        candidates,
+        dcp=dcp,
+        replicas=replicas,
+        topk=topk,
+        axis=axis,
+        interpret=interpret,
+        max_blocks=width * dcp,
+    )
     if words is None:
-        selected = _own_selection(
-            candidates,
-            dcp=dcp,
-            replicas=replicas,
-            topk=topk,
-            axis=axis,
-            interpret=interpret,
-            max_blocks=width * dcp,
-        )
+        selected = own_selection()
         selection = lambda: selected  # noqa: E731
+    elif own is None:  # keys exchange
+        selected, selection = None, own_selection
     else:
         selected = None
         selection = functools.partial(
-            _run_split_selection, words[0], dcp=dcp, replicas=replicas, topk=topk,
+            _run_split_selection, own, dcp=dcp, replicas=replicas, topk=topk,
             axis=axis, interpret=interpret, run=words[1],
         )  # fmt: skip
     acc = attend_round(
@@ -2303,7 +2355,7 @@ def attend_and_merge(
     Runs inside a ``shard_map`` over `axis` (the DCP group).
 
     `indexer` (``(fn, args, group)``, `attend_and_merge_indexed`):
-    ``candidates`` is None and is ``fn(*args, scheduling_group_id=...)``; on
+    ``candidates`` is None and is ``fn(*args, scheduling_group_id=...)[0]``; on
     a head-parallel step it runs under the page exchange.
 
     `queries_prerotated`: the layer's queries come rotated on steps that
@@ -2332,7 +2384,7 @@ def attend_and_merge(
     if q_sent and small:
         raise ValueError(f"exchanged queries on a {num_tokens}-token DCP step")
     if indexer is not None and small:
-        candidates = indexer[0](*indexer[1], scheduling_group_id=None)
+        candidates, _ = indexer[0](*indexer[1], scheduling_group_id=None)
         indexer = None
     fold = small and heads_fold_applies(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
@@ -2550,6 +2602,7 @@ def attend_and_merge_indexed(
             or msa_fp4.queries_prerotated(
                 kwargs.get("queries_prerotated", False), index_q.shape[0]
             ),
+            with_keys=True,
         )
 
     return attend_and_merge(
