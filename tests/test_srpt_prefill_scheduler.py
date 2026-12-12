@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -695,3 +696,57 @@ def test_long_prefill_threshold_needs_chunked_prefill(chunked_prefill, expected)
         adaptive_long_prefill_threshold=True,
     )
     assert SrptPrefillScheduler._long_prefill_threshold(scheduler, 3) == expected
+
+
+def test_prefix_aware_skip_full_keeps_the_schedule(shared_model_config, monkeypatch):
+    """Real scheduler, every seat taken: with ``paw_skip_full`` (read in
+    ``__init__``) the warmth scoring makes no prefix-cache lookup; without it
+    every waiting request is scored and the warm one moves to the front.
+    Neither admits a request, so both schedule the same."""
+
+    shared = list(range(48))
+    outputs, lookups, waiting = {}, {}, {}
+    for on in (False, True):
+        turn_on(monkeypatch, paw_skip_full=on)
+        scheduler, hasher = _build_real_scheduler(
+            shared_model_config,
+            scheduler_cls=PrefixAwareScheduler,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+        )
+        assert scheduler._paw_skip_full is on
+        # Cache the 48-token shared prefix: a primer scheduled once, then
+        # aborted, leaves its blocks in the prefix cache.
+        scheduler.add_request(
+            _make_real_request("primer", 48, hasher, shared_prefix=shared)
+        )
+        scheduler.schedule()
+        scheduler.finish_requests("primer", RequestStatus.FINISHED_ABORTED)
+        scheduler.add_request(_make_real_request("a", 16, hasher, seed=1))
+        scheduler.add_request(_make_real_request("b", 16, hasher, seed=2))
+        assert set(scheduler.schedule().num_scheduled_tokens) == {"a", "b"}
+        scheduler.add_request(_make_real_request("cold", 64, hasher, seed=3))
+        scheduler.add_request(
+            _make_real_request("warm", 64, hasher, seed=4, shared_prefix=shared)
+        )
+        coordinator = scheduler.kv_cache_manager.coordinator
+        find = coordinator.find_longest_cache_hit
+        calls, hits = [], []
+
+        def counted(*args, find=find, calls=calls, hits=hits):
+            calls.append(args)
+            out = find(*args)
+            hits.append(out[1])
+            return out
+
+        monkeypatch.setattr(coordinator, "find_longest_cache_hit", counted)
+        outputs[on] = dict(scheduler.schedule().num_scheduled_tokens)
+        lookups[on] = len(calls)
+        waiting[on] = [r.request_id for r in scheduler.waiting]
+        # Off, `warm` hits the cached prefix and `cold` does not.
+        assert sorted(hits) == ([] if on else [0, 48])
+    assert outputs[True] == outputs[False]
+    assert not {"cold", "warm"} & set(outputs[True])
+    assert lookups == {False: 2, True: 0}
+    # Off, the warmth scoring moved `warm` ahead; on, nothing was scored.
+    assert waiting == {False: ["warm", "cold"], True: ["cold", "warm"]}

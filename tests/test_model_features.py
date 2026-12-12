@@ -191,6 +191,31 @@ def test_non_default_lists_only_the_features_turned_on(monkeypatch):
     assert model_features.non_default() == {"a": True, "t": 2}
 
 
+def test_compile_key_features_leave_out_graph_neutral_fields(monkeypatch):
+    @dataclasses.dataclass(frozen=True)
+    class Features(model_features.SharedFeatures):
+        graph: bool = False
+        neutral: float = dataclasses.field(
+            default=0.0, metadata=model_features.GRAPH_NEUTRAL
+        )
+
+    monkeypatch.setattr(model_features, "SharedFeatures", Features)
+    monkeypatch.setattr(model_features, "_current", Features(neutral=0.5))
+    assert model_features.non_default() == {"neutral": 0.5}
+    assert model_features.compile_key_features() == {}
+    monkeypatch.setattr(model_features, "_current", Features(graph=True, neutral=0.5))
+    assert model_features.compile_key_features() == {"graph": True}
+
+
+def test_paw_skip_full_stays_out_of_the_compile_cache_key(monkeypatch):
+    # The real field is declared GRAPH_NEUTRAL, so turning it on keeps the
+    # TPU compile cache key.
+    monkeypatch.setattr(model_features, "SharedFeatures", _REAL_FEATURES)
+    monkeypatch.setattr(model_features, "_current", _REAL_FEATURES(paw_skip_full=True))
+    assert model_features.non_default() == {"paw_skip_full": True}
+    assert model_features.compile_key_features() == {}
+
+
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):
     from model_features_test_utils import TEST_ARCHITECTURE, turn_on
 
