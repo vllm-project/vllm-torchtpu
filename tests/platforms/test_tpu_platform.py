@@ -1388,7 +1388,7 @@ class TestTpuPlatform:
         assert get_tpu_multihost_topology(64, device_name="TPU v7x") == "2,4,4,2"
         assert get_tpu_multihost_topology(512, device_name="TPU v7") == "4,8,8,2"
 
-        # Test TPU v8i / BoardFly lookup.
+        # Test TPU v8i lookup.
         assert get_tpu_multihost_topology(4, device_name="TPU v8i") == "4,1,1"
         assert get_tpu_multihost_topology(8, device_name="TPU8i") == "4,2,1"
         assert get_tpu_multihost_topology(16, device_name="TPU v8i") == "4,4,1"
@@ -1409,7 +1409,7 @@ class TestTpuPlatform:
             for world_size, topo in topo_map.items():
                 dims = [int(d) for d in topo.split(",")]
                 # For 4D torus topologies, the trailing T dimension is cores per chip,
-                # never devices. For 3D topologies (2D Torus X,Y,T and TPU 8i C,B,G),
+                # never devices. For 3-tuple topologies (2D Torus X,Y,T and TPU v8i),
                 # total chips is the full product.
                 chips = math.prod(dims[:-1]) if len(dims) == 4 else math.prod(dims)
                 assert chips * devices_per_chip == world_size
