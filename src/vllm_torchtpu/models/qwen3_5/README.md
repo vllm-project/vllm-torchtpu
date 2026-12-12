@@ -60,6 +60,7 @@ runner-side code that runs before the first compile, such as the runner's
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
+| `fused_gdn_norm_quant` | bool or null | null: on on the validation entries' legs, off elsewhere and with LoRA | `true` computes the GDN layers' gated norm and the out_proj's FP8 quantization in one kernel, and out_proj's FP8 linear contracts its rows, on any Qwen3.5 engine (refused at engine start with LoRA; loading raises on a GDN layer the kernel cannot serve); `false` keeps `RMSNormGated` and the FP8 linear. See [Fused kernels](#fused-kernels). |
 | `fused_qk_norm_rope` | bool or null | null: on on the validation entries' legs, off elsewhere | `true` runs the attention layers' gated q split, q/k norms and rope as one kernel on any Qwen3.5 engine; `false` keeps vLLM's eager path. See [Fused kernels](#fused-kernels). |
 
 Each change that adds a setting adds its row here.
@@ -72,10 +73,11 @@ setting. Unset, a kernel runs exactly on the validation entries' legs
 (`kv_producer`) at TP1 without context parallelism, or as a decode leg
 (`kv_consumer`) at TP2 without decode context parallelism or at TP8 with
 DCP4. Every other engine, including C1 and both legs of C3 below, keeps
-vLLM's path unless the setting is `true`. Each layer decides when it is
-built, so the decisions enter the compile cache key as `model:qwen3_5`
-(`hooks.fused_kernel_cache_factors`), which the patch registers with
-`register_compile_cache_key`.
+vLLM's path unless the setting is `true`. Each attention layer decides when
+it is built and the GDN layers when the model is loaded, so the decisions
+enter the compile cache key as `model:qwen3_5`
+(`hooks.fused_kernel_cache_factors`), which both kernels' patches register
+with `register_compile_cache_key`.
 
 ### q/k norm + rope + gate (`fused_qk_norm_rope`)
 
@@ -103,6 +105,37 @@ built, so the decisions enter the compile cache key as `model:qwen3_5`
   heads per device run the fused q/k norm + rope + gate kernel.` when it
   runs; `Qwen3.5 fused q/k norm + rope off: ...` on a Qwen3.5 engine where
   the default leaves it off.
+
+### GDN gated norm + FP8 output projection (`fused_gdn_norm_quant`)
+
+- **What it fuses:** each GDN layer's `RMSNormGated` (`rmsnorm(o) * w *
+  silu(z)`) and its out_proj's per-token FP8 quantization, in one Pallas call
+  (`kernels/gated_norm_quant/`, bridge `ops/gated_norm_quant_op.py`). The
+  bridge sets the fused gated norm hook the GDN layer inherits from vLLM
+  (`_fused_gdn_gated_rms_norm`) after the weights load; the layer hands the
+  kernel's rows to `out_proj`, whose FP8 linear contracts them with its
+  weight, and `out_proj` all-reduces as usual.
+- **Numerics:** the normed rows are rounded to bf16, as `RMSNormGated`
+  returns them, and quantized by `quantize_block`, the fp8 linear's own
+  quantization, so on the host the rows, scales and outputs equal the
+  unfused path's bit for bit.
+- **When the model keeps `RMSNormGated` + the FP8 linear:** an engine with
+  LoRA (a LoRA adapter on `out_proj` needs the unquantized rows, not the
+  kernel's FP8 rows), a model without GDN layers, or, with the setting unset, a GDN
+  layer the kernel cannot serve (a non-silu or gate-first norm, a grouped
+  norm, an out_proj that is not per-channel FP8 in the (k, n) layout, has a
+  bias, or runs W8A16 under `TPU_FP8_LINEAR_W8A16_MAX_ROWS`). One log line
+  names the layer and the reason. Steps of fewer than 16 rows compute the
+  same values with the JAX reference inside the op.
+- **An explicit `true` does not fall back:** with LoRA it is refused at
+  engine start, and a GDN layer the kernel cannot serve raises
+  `NotImplementedError` at load, naming the layer and the reason. A model
+  without GDN layers is left alone.
+- **Log lines:** `[GDN] <n> layers run the gated norm and out_proj fp8
+  quantization as one kernel` when it runs; `[GDN] Fused gated norm + FP8
+  quantization not used: <layer>: <reason>.` when a layer keeps the unfused
+  path; `Qwen3.5 fused GDN gated norm + FP8 output projection off: ...` on a
+  Qwen3.5 engine where the default leaves it off.
 
 ## Production Configs
 

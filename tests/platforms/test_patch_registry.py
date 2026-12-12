@@ -283,6 +283,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_patch_gemma4_dense_sequence_parallel",
         "maybe_install_fused_qk_norm_rope",
+        "maybe_install_fused_gdn_norm_quant",
     ]
     gemma4_patch_entry = next(
         p

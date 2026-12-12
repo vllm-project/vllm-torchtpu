@@ -44,6 +44,7 @@ def _engine(
     pcp=1,
     dcp=1,
     pp=1,
+    lora=False,
     section=None,
 ):
     """An engine config as the rule reads it; by default the 397B as one
@@ -64,6 +65,7 @@ def _engine(
         kv_transfer_config=None
         if kv_role is None
         else SimpleNamespace(kv_role=kv_role),
+        lora_config=SimpleNamespace(max_loras=1) if lora else None,
         additional_config={} if section is None else {"qwen3_5": section},
     )
 
@@ -142,10 +144,30 @@ def test_main_ci_model_never_queries_the_device(monkeypatch):
         (True, "decode TP4", True),
     ],
 )
-def test_the_setting_overrides_the_rule(setting, leg, on):
-    section = {} if setting is None else {"fused_qk_norm_rope": setting}
+@pytest.mark.parametrize("name", ["fused_qk_norm_rope", "fused_gdn_norm_quant"])
+def test_the_setting_overrides_the_rule(name, setting, leg, on):
+    section = {} if setting is None else {name: setting}
     engine = _engine(**LEGS[leg][0], section=section)
-    assert hooks.fused_qk_norm_rope(engine) is on
+    assert getattr(hooks, name)(engine) is on
+
+
+def test_lora_keeps_the_gdn_kernel_off_by_default():
+    """The fused GDN gated norm hands out_proj FP8 rows, which a LoRA adapter
+    cannot read, so an engine with LoRA keeps RMSNormGated + out_proj; the
+    q/k norm + rope is unaffected."""
+    leg = LEGS["entry decode TP8 + DCP4"][0]
+    assert hooks.fused_gdn_norm_quant(_engine(**leg))
+    assert not hooks.fused_gdn_norm_quant(_engine(**leg, lora=True))
+    assert not hooks.fused_gdn_norm_quant(
+        _engine(**leg, lora=True, section={"fused_gdn_norm_quant": False})
+    )
+    assert hooks.fused_qk_norm_rope(_engine(**leg, lora=True))
+
+
+def test_the_gdn_setting_is_refused_with_lora():
+    engine = _engine(lora=True, section={"fused_gdn_norm_quant": True})
+    with pytest.raises(ValueError, match="LoRA"):
+        hooks.fused_gdn_norm_quant(engine)
 
 
 def test_the_setting_turns_the_kernel_on_for_the_35b():

@@ -14,6 +14,7 @@
 """The row tiles of the Qwen3.5 kernels that tile their token rows in VMEM
 (``kernels/row_tiles.py``)."""
 
+import functools
 import pathlib
 import re
 
@@ -25,6 +26,7 @@ import pytest
 
 from vllm_torchtpu.models.qwen3_5 import hooks
 from vllm_torchtpu.models.qwen3_5.kernels import row_tiles
+from vllm_torchtpu.models.qwen3_5.kernels.gated_norm_quant import kernel as gnq
 from vllm_torchtpu.models.qwen3_5.kernels.qk_norm_rope_gate import kernel as qk
 
 pytestmark = pytest.mark.cpu_test
@@ -198,3 +200,79 @@ def test_an_f32_step_keeps_its_blocks_within_the_vmem_budget():
         assert _grid_and_rows(
             lambda *a: qk.qk_norm_rope_gate(*a, **kw, interpret=True), *shapes
         ) == ((8,), {4096})
+
+
+def test_the_gated_norm_kernels_served_row_counts_keep_their_blocks():
+    """The gated norm + FP8 kernel's blocks and VREG steps at the 397B GDN
+    widths per device (64, 32 and 8 value heads of 128: TP1, TP2, TP8) for
+    every bucket the entries compile: never padded, and each the largest
+    multiple of 8 up to its cap that divides the rows, as before this
+    helper."""
+
+    def largest(rows, cap):
+        divisors = [t for t in range(8, min(cap, rows) + 1, 8) if rows % t == 0]
+        return max(divisors) if divisors else rows
+
+    for cols in (8192, 4096, 1024):
+        for rows in _served_row_counts():
+            cap = gnq.default_tile_cap(rows, cols)
+            block, padded = row_tiles.row_tile(rows, cap)
+            assert padded == rows and block == largest(rows, cap), (cols, rows)
+            step, step_padded = row_tiles.row_tile(block, gnq.default_vreg_step(cols))
+            assert step_padded == block
+            assert step == largest(block, gnq.default_vreg_step(cols)), (cols, rows)
+
+
+@pytest.mark.parametrize(
+    "z_2d, rows, cap, grid, padded, body",
+    [
+        (False, 37, 16, 5, 40, "_kernel"),
+        # 8-row blocks are neither a multiple of 32 rows nor the whole step,
+        # so the 2D gate is reshaped and runs the 3D kernel.
+        (True, 37, 16, 5, 40, "_kernel"),
+        (True, 60, 32, 2, 64, "_kernel_2dz"),
+    ],
+    ids=["3d_z", "2d_z_reshaped", "2d_z"],
+)
+def test_gated_norm_kernel_pads_a_row_count_without_a_multiple_of_8_divisor(
+    monkeypatch, z_2d, rows, cap, grid, padded, body
+):
+    """A row count with no multiple-of-8 divisor is padded and run in blocks
+    of at most the cap (before, all its rows were one block, above the cap),
+    with the outputs equal to the reference's. The kernel's inputs are the
+    padded rows, not a partial last block. 37 rows at a 16-row cap run as five
+    8-row blocks over 40 rows in the 3D kernel; 60 rows at a 32-row cap with a
+    2D gate run as two 32-row blocks over 64 rows in the 2D-gate kernel."""
+    traced = []
+    for name in ("_kernel", "_kernel_2dz"):
+        kernel_body = getattr(gnq, name)
+
+        def spy(*args, _name=name, _body=kernel_body, **kwargs):
+            traced.append(_name)
+            return _body(*args, **kwargs)
+
+        monkeypatch.setattr(gnq, name, functools.wraps(kernel_body)(spy))
+    rng = np.random.default_rng(1)
+    heads, dim = 2, 128
+    o = jnp.asarray(3 * rng.standard_normal((rows, heads, dim)), jnp.bfloat16)
+    z = jnp.asarray(rng.standard_normal((rows, heads, dim)), jnp.bfloat16)
+    w = jnp.asarray(1.0 + 0.1 * rng.standard_normal(dim), jnp.bfloat16)
+    z_in = z.reshape(rows, -1) if z_2d else z
+    with jax.default_device(jax.devices("cpu")[0]):
+        # The kernel gets the padded rows of o and z, in blocks of the cap or less.
+        assert _grid_and_rows(
+            lambda o, z, w: gnq.gated_norm_quant(
+                o, z, w, 1e-6, tile=cap, interpret=True
+            ),
+            o,
+            z_in,
+            w,
+        ) == ((grid,), {padded})
+        q, s = gnq.gated_norm_quant(o, z_in, w, 1e-6, tile=cap, interpret=True)
+        q_ref, s_ref = gnq.reference(o, z_in, w, 1e-6)
+    assert set(traced) == {body}
+    assert q.shape == z_in.shape and s.shape == (rows, 1)
+    np.testing.assert_array_equal(np.asarray(s), np.asarray(s_ref))
+    np.testing.assert_array_equal(
+        np.asarray(q, np.float32), np.asarray(q_ref, np.float32)
+    )
