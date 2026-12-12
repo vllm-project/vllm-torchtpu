@@ -272,10 +272,11 @@ class TestVllmGatedDeltaNetAttention:
     @pytest.mark.parametrize(
         "kv_cache_layout,seq_along_lane,pool_shape",
         [
-            # SEQ_ALONG_LANE pools put tokens on the lanes, HEAD_ALONG_SUBLANE
-            # pools put them ahead of the packed words.
+            # One shard's fp8 pool, one KV head at D=128 in 256-token pages.
+            # SEQ_ALONG_LANE (kernel blocks, Kx2, D // P, P, page).
             (KVCacheLayout.LBHNC, True, (8, 2, 32, 4, 256)),
-            (KVCacheLayout.LBNHC, False, (8, 2, 256, 4, 32)),
+            # HEAD_ALONG_SUBLANE (kernel blocks, page, Kx2 / P, P, D).
+            (KVCacheLayout.LBNHC, False, (8, 256, 1, 4, 128)),
         ],
     )
     def test_pooled_pcp_passes_its_pool_layout_to_the_kernel(
