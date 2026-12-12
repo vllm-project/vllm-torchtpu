@@ -7574,7 +7574,9 @@ class TPUModelRunner(GPUModelRunner):
         schedules (with KV tiles of 768, a query tile of 512 counts 3 pairs
         for 1,000 tokens behind 1 where one of 768 schedules 4), so
         _check_attention_schedule counts a step against each layer's own
-        plan (_attention_schedule_plans).
+        plan (_attention_schedule_plans), and the pipeline chunk scheduler
+        sizes chunks with a schedule that bounds every plan
+        (pipeline_chunk_limits).
 
         A non-causal layer among them (a DFlash or DSpark draft layer, whose
         context-KV pass runs on the target step's metadata) plans the same
@@ -8031,29 +8033,37 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def pipeline_chunk_limits(self) -> dict[str, Any]:
-        """The chunk granularity and the batched attention kernel's
-        (pairs, bq, bkv) schedule capacity the pipeline chunk scheduler
-        sizes chunks with. Refuses a full step from one request that would
-        overrun the kernel's schedule. Both count causal pairs: a pipeline
-        admits no non-causal draft (pp_validation admits prefill-only MTP
-        alone), and _check_attention_schedule counts a non-causal layer's
-        pairs in full on every step."""
-        from vllm_torchtpu.core.pp_chunks import chunk_pairs
+        """The chunk granularity and the (pairs, bq, bkv) schedule capacity
+        the pipeline chunk scheduler sizes chunks with. A prefill chunk runs
+        in the MIXED kernel, where _check_attention_schedule counts a step
+        against each batched layer's own plan, and the smallest tiles of the
+        plans can count fewer pairs than a layer schedules
+        (_attention_schedule_capacity). So the scheduler gets one schedule
+        whose count bounds every MIXED plan's (bounding_schedule), and a
+        chunk it admits passes that check. Refuses a full step from one
+        request that would overrun any plan. Both count causal pairs: a
+        pipeline admits no non-causal draft (pp_validation admits
+        prefill-only MTP alone), and _check_attention_schedule counts a
+        non-causal layer's pairs in full on every step."""
+        from vllm_torchtpu.core.pp_chunks import bounding_schedule, chunk_pairs
 
-        capacity = self._attention_schedule_capacity()
-        schedule = None if capacity is None else capacity["mixed"]
-        if schedule is not None:
-            need = chunk_pairs(schedule, self.max_num_tokens, 0)
-            if need > schedule[0]:
-                raise RuntimeError(
-                    f"A full step of {self.max_num_tokens} tokens from one "
-                    f"request needs {need} (query block, KV block) pairs "
-                    f"but the batched attention kernel's schedule holds "
-                    f"{schedule[0]}; running it would drop the steps past "
-                    "it, which give wrong attention output and skip KV "
-                    "cache writes. Use a smaller --max-num-batched-tokens, or "
-                    "fewer --max-num-seqs or a shorter --max-model-len."
-                )
+        plans = self._attention_schedule_plans()
+        schedule = None
+        if plans is not None:
+            for pairs, bq, bkv in plans["mixed"]:
+                need = chunk_pairs((pairs, bq, bkv), self.max_num_tokens, 0)
+                if need > pairs:
+                    raise RuntimeError(
+                        f"A full step of {self.max_num_tokens} tokens from one "
+                        f"request needs {need} (query block, KV block) pairs "
+                        f"but the batched attention kernel's schedule holds "
+                        f"{pairs} (tiles {bq}x{bkv}); running it would drop "
+                        "the steps past it, which give wrong attention output "
+                        "and skip KV cache writes. Use a smaller "
+                        "--max-num-batched-tokens, or fewer --max-num-seqs or "
+                        "a shorter --max-model-len."
+                    )
+            schedule = bounding_schedule(plans["mixed"])
         # A bucket counts this rank's rows; under prefill context parallelism
         # a step of that many rows per rank is pcp times as long, and the
         # scheduler sizes steps in tokens.

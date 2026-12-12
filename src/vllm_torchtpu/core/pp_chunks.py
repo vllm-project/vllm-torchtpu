@@ -56,6 +56,7 @@ a very long prompt.
 """
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import median
 
@@ -111,6 +112,25 @@ def chunk_pairs(schedule: tuple[int, int, int] | None, chunk: int, prefix: int) 
     for start in range(0, chunk, bq):
         total += -(-(prefix + min(start + bq, chunk)) // bkv)
     return total
+
+
+def bounding_schedule(
+    schedules: Sequence[tuple[int, int, int]],
+) -> tuple[int, int, int]:
+    """One (capacity, query tile, KV tile) schedule whose `chunk_pairs` count
+    is at least each of ``schedules``' for every chunk and prefix, and whose
+    capacity is the fewest of theirs, so a chunk it fits fits each of them.
+    Its query tile is the gcd of theirs: where a query block of any of them
+    ends (at a multiple of its tile, or at the chunk's end), one of its own
+    ends too, and with the smallest KV tile that block counts at least as
+    many KV blocks. Where the tiles differ it counts more pairs than any of
+    them, so a chunk can be cut shorter than each would need; one schedule
+    bounds itself."""
+    return (
+        min(pairs for pairs, _, _ in schedules),
+        math.gcd(*(bq for _, bq, _ in schedules)),
+        min(bkv for _, _, bkv in schedules),
+    )
 
 
 def schedule_pairs(q_lens, kv_lens, bq: int, bkv: int, causal: bool = True) -> int:

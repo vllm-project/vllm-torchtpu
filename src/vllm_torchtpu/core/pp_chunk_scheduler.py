@@ -42,7 +42,12 @@ from typing import Any, cast
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core.pp_chunks import StepCostModel, chunk_pairs, step_limit
+from vllm_torchtpu.core.pp_chunks import (
+    StepCostModel,
+    bounding_schedule,
+    chunk_pairs,
+    step_limit,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -279,8 +284,9 @@ class TpuPipelineChunkScheduler(Scheduler):
 
 def install_chunk_limits_from_workers(scheduler: Any, executor: Any) -> None:
     """Hand the scheduler its chunk limits from every stage: the largest
-    granule, the smallest attention schedule capacity and, with equal-cost
-    chunking, a step cost model fit to each stage's timed forwards."""
+    granule, an attention schedule capacity that bounds every stage's
+    (`bounding_schedule`) and, with equal-cost chunking, a step cost model
+    fit to each stage's timed forwards."""
     if not isinstance(scheduler, TpuPipelineChunkScheduler):
         return
     method = (
@@ -293,8 +299,14 @@ def install_chunk_limits_from_workers(scheduler: Any, executor: Any) -> None:
         for report in reports
         if report.get("schedule") is not None
     ]
-    # Each worker reports its kernel schedule as (pairs, bq, bkv).
-    schedule = cast(tuple[int, int, int], min(schedules)) if schedules else None
+    # Each worker reports one (pairs, bq, bkv) schedule whose count bounds
+    # every plan its own per-step check counts; the stages hold different
+    # layers, so the scheduler takes one that bounds every stage's.
+    schedule = (
+        bounding_schedule(cast(list[tuple[int, int, int]], schedules))
+        if schedules
+        else None
+    )
     if not scheduler._equal_cost:
         scheduler.install_chunk_limits(granularity, schedule)
         return
