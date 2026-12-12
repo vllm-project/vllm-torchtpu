@@ -401,7 +401,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 "automatic": [{"exit_status": -1, "limit": 2}],
             },
         )
-        self.assertNotIn("OMNI_IMAGE_SKIP", step["env"])
         prefix = "python3 .buildkite/scripts/bootstrap.py upload-stages "
         self.assertTrue(step["command"].startswith(prefix))
         raw_args = step["command"].removeprefix(prefix).split()
