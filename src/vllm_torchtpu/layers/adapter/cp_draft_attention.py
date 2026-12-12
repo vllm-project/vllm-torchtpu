@@ -960,18 +960,24 @@ def attend_pages(
                     )
                 return jnp.concatenate(parts, axis=0) if num_cols > 1 else parts[0]
 
-            # A query token's visible keys: lo <= position < cache_len with
-            # cache_len - lo = sliding_window - 1 - token (none past q_len), as
-            # one unsigned compare of position - lo against that span.
-            lo = cache_len + q_tok - (sliding_window - 1)
-            span = jnp.where(
-                q_tok < qlen_ref[r], jnp.maximum(sliding_window - 1 - q_tok, 0), 0
-            )
-            span = jax.lax.bitcast_convert_type(span, jnp.uint32)
+            # Token t sees positions p with cache_len + t - (window - 1) <= p
+            # < cache_len (none past q_len): with d = p - cache_len + window - 1,
+            # t <= d < window - 1. The column bound folds into d (-1 past it)
+            # and the rows that see nothing into t (window - 1), so the
+            # [rows, keys] mask is one compare.
+            first_seen = cache_len - (sliding_window - 1)
+            sees = (q_tok < qlen_ref[r]) & (q_tok < sliding_window - 1)
+            tok_bound = jnp.where(sees, q_tok, sliding_window - 1)
+
+            def visible_keys(k_pos):
+                d = k_pos - first_seen
+                d = jnp.where(d < sliding_window - 1, d, -1)
+                return d >= tok_bound
+
             scores, values = [], []
             for half in range(halves):
                 k_pos = page_key_positions(half) if "pagemask" in opt else key_positions(col, half)
-                visible = jax.lax.bitcast_convert_type(k_pos - lo, jnp.uint32) < span
+                visible = visible_keys(k_pos)
                 if "x_nobias" in opt:
                     visible = True
                 k = unpack(kv_u32, 2 * half)[:, :head_dim].astype(mxu_dtype)
