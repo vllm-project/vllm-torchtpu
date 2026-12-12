@@ -42,6 +42,11 @@ _MESH = pl.DeviceIdType.MESH
 # 128). VMEM holds ~24x this: the partials, the f32 LSEs whose 1-wide lane
 # dim pads to 128 (twice a bf16 partial each) and the f32 temporaries.
 MAX_BYTES = 256 << 10
+# Partial bytes `exchange_block` takes: draft blocks up to 320 rows (45
+# requests of 7) at 16 heads of 128. Its VMEM (`_block_vmem_limit`) grows ~linearly
+# in the rows; the block attention's [rows * H, rows] scores are a small
+# quadratic term at these sizes.
+BLOCK_MAX_BYTES = 1280 << 10
 
 
 def _merge(out_me, lse_me, out_peer, lse_peer, block, heads):
@@ -63,13 +68,26 @@ def _merge(out_me, lse_me, out_peer, lse_peer, block, heads):
     )
 
 
-def supported(out_shape, dtype) -> bool:
+def supported(out_shape, dtype, max_bytes: int = MAX_BYTES) -> bool:
     t, two_h, d = out_shape
     return (
         two_h % 16 == 0
         and d % 128 == 0
-        and t * two_h * d * jnp.dtype(dtype).itemsize <= MAX_BYTES
+        and t * two_h * d * jnp.dtype(dtype).itemsize <= max_bytes
     )
+
+
+def supported_block(out_shape, dtype) -> bool:
+    """`supported` for `exchange_block` (cap `BLOCK_MAX_BYTES`)."""
+    return supported(out_shape, dtype, BLOCK_MAX_BYTES)
+
+
+def _block_vmem_limit(partial_bytes: int) -> int:
+    """`exchange_block`'s VMEM limit: its previous fixed limit up to 64 rows,
+    then 20x the partial bytes, 4 MiB over (deviceless tpu7x compiles at 16
+    heads of 128 need under 14 / 18 / 20 / 22 MiB at 192 / 256 / 288 / 320
+    rows, against limits of 19 / 24 / 26.5 / 29 MiB)."""
+    return max(48 * MAX_BYTES, 20 * partial_bytes) + (4 << 20)
 
 
 @functools.cache
@@ -212,6 +230,7 @@ def _call_block(
     heads = two_h // 2
     rows = q_block * two_h
     valid_rows = num_reqs * q_block
+    partial_bytes = t * two_h * d * jnp.dtype(dtype).itemsize
 
     def kernel(
         meta_ref,
@@ -300,7 +319,7 @@ def _call_block(
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=48 * MAX_BYTES + (4 << 20),
+            vmem_limit_bytes=_block_vmem_limit(partial_bytes),
         ),
         interpret=interpret,
         name=f"pair_lse_merge_block-t_{t}-h_{two_h}-d_{d}",

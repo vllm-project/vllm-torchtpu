@@ -200,6 +200,48 @@ def test_supported_cap():
     assert not plm.supported((72, 16, 128), jnp.bfloat16)
     assert not plm.supported((16, 12, 128), jnp.bfloat16)
     assert not plm.supported((16, 16, 96), jnp.bfloat16)
+    assert plm.supported_block((320, 16, 128), jnp.bfloat16)  # 1.25 MiB
+    assert not plm.supported_block((336, 16, 128), jnp.bfloat16)
+    assert not plm.supported_block((128, 12, 128), jnp.bfloat16)
+
+
+@pytest.mark.parametrize("t", [64, 128, 192, 256, 288, 320])
+def test_exchange_block_compiles_for_tpu7x(t):
+    """Mosaic lowers the fused block kernel within its VMEM limit at draft
+    buckets up to the cap (deviceless tpu7x 2x2x1, 8 TensorCores)."""
+    from jax.experimental import topologies
+    from jax.sharding import NamedSharding
+
+    try:
+        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    mesh = Mesh(np.array(topo.devices), ("x",))
+    num_reqs = t // Q_BLOCK
+
+    def body(out, lse, meta, q, k, v):
+        return plm.exchange_block(
+            out, lse, meta, q, k, v, q_block=Q_BLOCK, sm_scale=128**-0.5,
+            causal=False, k_scale=0.05, v_scale=0.03, cache_dtype=jnp.float8_e4m3fn,
+        )
+
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("x"),) * 6,
+                              out_specs=P("x"), check_vma=False))
+    sh = NamedSharding(mesh, P("x"))
+
+    def s(shape, dtype):
+        return jax.ShapeDtypeStruct((8 * shape[0], *shape[1:]), dtype, sharding=sh)
+
+    args = (
+        s((t, 16, 128), jnp.bfloat16),
+        s((num_reqs, 1, Q_BLOCK * 16), jnp.float32),
+        s((2,), jnp.int32),
+        s((t, 8, 128), jnp.bfloat16),
+        s((t, 1, 128), jnp.bfloat16),
+        s((t, 1, 128), jnp.bfloat16),
+    )
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        f.lower(*args).compile()
 
 
 @pytest.mark.parametrize("t", [16, 64])
@@ -293,7 +335,7 @@ def _run_block(body, args):
 
 @pytest.mark.parametrize("scaled", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("num_reqs,t", [(2, 18), (4, 32)])
+@pytest.mark.parametrize("num_reqs,t", [(2, 18), (4, 32), (15, 128)])
 def test_exchange_block_interpret_matches_unfused(tpu7x, scaled, causal, num_reqs, t):
     """Every rank's merged block output from the fused kernel (interpret mode)
     matches the unfused ops to bf16 roundings (the self-test's tolerance):
@@ -326,39 +368,3 @@ def test_exchange_block_interpret_matches_unfused(tpu7x, scaled, causal, num_req
     err = np.abs(got[:, :live] - want[:, :live])
     # For the record: mostly equal, the rest bf16 roundings.
     assert np.mean(err == 0) > 0.5, np.mean(err == 0)
-
-
-def test_exchange_block_compiles_for_tpu7x():
-    """Mosaic lowers the fused block kernel (deviceless tpu7x 2x2x1) at a
-    64-row draft bucket of 8 requests, int8-like cache round trip off."""
-    from jax.experimental import topologies
-    from jax.sharding import NamedSharding
-
-    try:
-        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
-    except Exception as e:  # no libtpu
-        pytest.skip(f"no deviceless tpu7x topology: {e}")
-    mesh = Mesh(np.array(topo.devices), ("x",))
-    t, num_reqs = 64, 8
-
-    def body(o, ls, m, q_, k_, v_):
-        return plm.exchange_block(o, ls, m, q_, k_, v_, q_block=Q_BLOCK,
-                                  sm_scale=0.088, causal=False)
-
-    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("x"),) * 6,
-                              out_specs=P("x"), check_vma=False))
-    sh = NamedSharding(mesh, P("x"))
-
-    def s(shape, dt):
-        return jax.ShapeDtypeStruct(shape, dt, sharding=sh)
-
-    args = (
-        s((8 * t, 16, 128), jnp.bfloat16),
-        s((8 * num_reqs, 1, Q_BLOCK * 16), jnp.float32),
-        s((8, 2), jnp.int32),
-        s((8 * t, 8, 128), jnp.bfloat16),
-        s((8 * t, 1, 128), jnp.bfloat16),
-        s((8 * t, 1, 128), jnp.bfloat16),
-    )
-    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-        f.lower(*args).compile()

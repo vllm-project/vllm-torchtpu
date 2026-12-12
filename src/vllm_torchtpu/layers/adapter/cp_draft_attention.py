@@ -1870,7 +1870,7 @@ def _pair_merge_block_op(
     quantized = jnp.dtype(cache_dtype) if k_scale is not None else None
 
     def body(out, lse, meta, q, key, value, seq_lens):
-        if pair_lse_merge.supported(out.shape, out.dtype):
+        if pair_lse_merge.supported_block(out.shape, out.dtype):
             return pair_lse_merge.exchange_block(
                 out,
                 lse,
@@ -1977,12 +1977,24 @@ def _arm_pair_merge_block(layers, mesh, perm, pair_op, meta, shape, tp) -> dict:
     built, ok = {}, True
     # A wrong peer or semaphore hangs the exchange instead of failing.
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    # The smallest decode block and the kernel's largest (`BLOCK_MAX_BYTES`).
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge
+
+    max_rows = pair_lse_merge.BLOCK_MAX_BYTES // (shape[0] * shape[1] * 2)
     try:
         for key in sorted(keys, key=repr):
             try:
-                built[key], passed = _selftest_block_op(
-                    key, mesh, perm, pair_op, meta, shape, gen, device
-                )
+                passed = True
+                for rows in (2 * key[0] + 2, max_rows):
+                    built[key], ok_rows = _selftest_block_op(
+                        key, mesh, perm, pair_op, meta, shape, gen, device, rows
+                    )
+                    if not ok_rows:
+                        logger.warning(
+                            "DCP draft pair merge + block self-test failed at %d "
+                            "rows (%s).", rows, key,
+                        )
+                    passed &= ok_rows
             except Exception as e:  # noqa: BLE001 - any failure keeps it off
                 logger.warning("DCP draft pair merge + block self-test raised: %r", e)
                 passed = False
@@ -1998,24 +2010,27 @@ def _arm_pair_merge_block(layers, mesh, perm, pair_op, meta, shape, tp) -> dict:
     return built
 
 
-def _selftest_block_op(key, mesh, perm, pair_op, meta, shape, gen, device):
+def _selftest_block_op(key, mesh, perm, pair_op, meta, shape, gen, device, rows):
     """The folded op of block configuration ``key`` and whether it matches the
     unfused path (`forward_with_dcp`: the attention's token-order outputs,
     the pair merge, the cache round trip of the block's K/V, the block op) on
-    a decode block of two requests and two padding rows."""
+    a decode block of ``rows`` rows: whole requests and two or more padding
+    rows."""
     max_query_len, sm_scale, causal, k_scale, v_scale, cache_dtype = key
     block_op = _pair_merge_block_op(mesh, perm, *key)
-    rows, (two_h, d) = 2 * max_query_len + 2, shape
-    heads, valid = two_h // 2, 2 * max_query_len
+    two_h, d = shape
+    num_reqs = (rows - 2) // max_query_len
+    heads, valid = two_h // 2, num_reqs * max_query_len
 
     def t(*dims, dtype=torch.bfloat16, scale=1.0):
         return (torch.randn(dims, generator=gen) * scale).to(dtype).to(device)
 
     out = t(rows, two_h, d)
-    lse = t(2, 1, max_query_len * two_h, dtype=torch.float32, scale=3)
+    lse = t(num_reqs, 1, max_query_len * two_h, dtype=torch.float32, scale=3)
     q, key_, value = t(rows, heads, d), t(rows, 1, d), t(rows, 1, d)
-    seq_lens = torch.zeros(2, dtype=torch.int32, device=device)
-    starts = torch.arange(3, dtype=torch.int32, device=device) * max_query_len
+    seq_lens = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+    starts = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+    starts = starts * max_query_len
     got = block_op(out, lse, meta, q, key_, value, seq_lens)
     out_t = out.clone()
     out_t[valid:] = 0
