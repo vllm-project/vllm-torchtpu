@@ -53,11 +53,13 @@ class Level(NamedTuple):
 
 
 # Calibrated on one configuration only: DeepSeek-V4.1-Flash AgentX, DP8
-# lockstep on one 2x2x1 host with a base budget of 1024 tokens. There client
-# concurrency 4 and 32 stay below 8 requests, 64 crosses it ~2.5 % of the
-# time, 128-256 sit between 8 and 48 and 320 mostly above 48.
+# lockstep on one 2x2x1 host with a base budget of 1024 tokens. With the
+# AgentX client's 300 s idle-gap cap, client concurrency 32 has a smoothed
+# load of ~4 with bursts above 8 (on 13-24 % of its steps) and 128 sits at
+# ~35; a 256-token budget during those bursts costs concurrency 32 its P90
+# TTFT, so the first level starts at 16.
 BASE_TOKENS = 1024
-LEVELS = (Level(8.0, 256), Level(48.0, 512))
+LEVELS = (Level(16.0, 256), Level(48.0, 512))
 TAU_S = 20.0
 HYSTERESIS = 0.75
 
