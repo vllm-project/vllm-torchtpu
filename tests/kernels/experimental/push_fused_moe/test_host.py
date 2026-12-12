@@ -255,6 +255,7 @@ def test_to_slots_forms_agree(replicas):
 @pytest.mark.parametrize(
     "t_local,e_total,topk",
     [
+        pytest.param(16, 384, 6, id="t16_e384_k6"),
         pytest.param(64, 32, 4, id="t64_e32_k4"),
         pytest.param(288, 384, 6, id="t288_e384_k6"),
         pytest.param(513, 416, 6, id="t513_e416_k6"),
@@ -264,8 +265,8 @@ def test_to_slots_forms_agree(replicas):
 )
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 def test_local_sort_paths_agree(monkeypatch, t_local, e_total, topk, skew):
-    """The prefill argsort path and the decode count path give the same
-    q_sorted (every row, padding included) and seg_start."""
+    """The prefill argsort path, the count path and the decode rank path give
+    the same q_sorted (every row, padding included) and seg_start."""
     rng = np.random.default_rng(t_local + e_total + topk + skew)
     if skew:
         hot = rng.choice(e_total, size=max(topk, e_total // 12), replace=False)
@@ -279,19 +280,26 @@ def test_local_sort_paths_agree(monkeypatch, t_local, e_total, topk, skew):
     rows = np.arange(t_local, dtype=np.float32)[:, None, None] * np.ones((1, 1, 128))
     args = (jnp.asarray(mine.reshape(-1)), jnp.asarray(counts), jnp.asarray(rows))
     results = []
-    # count path, its bf16-count form, then the argsort path
-    for threshold, bf16 in ((t_local, False), (t_local, True), (t_local - 1, False)):
+    # count path, its bf16-count form, the argsort path, then the rank path
+    n = t_local * topk
+    for threshold, bf16, rank_max in (
+        (t_local, False, 0),
+        (t_local, True, 0),
+        (t_local - 1, False, 0),
+        (t_local, False, n),
+    ):
         monkeypatch.setattr(push_host, "ARGSORT_MIN_TOKENS", threshold)
+        monkeypatch.setattr(push_host, "RANK_MAX_PAIRS", rank_max)
         results.append(
             push_host.local_sort_activations(
                 *args, e_total=e_total, topk=topk, bf16_counts=bf16
             )
         )
-    (q_count, s_count), (q_bf16, s_bf16), (q_sort, s_sort) = results
-    np.testing.assert_array_equal(np.asarray(q_sort), np.asarray(q_count))
-    np.testing.assert_array_equal(np.asarray(s_sort), np.asarray(s_count))
-    np.testing.assert_array_equal(np.asarray(q_bf16), np.asarray(q_count))
-    np.testing.assert_array_equal(np.asarray(s_bf16), np.asarray(s_count))
+    (q_count, s_count), *others = results
+    q_sort = others[1][0]
+    for q_other, s_other in others:
+        np.testing.assert_array_equal(np.asarray(q_other), np.asarray(q_count))
+        np.testing.assert_array_equal(np.asarray(s_other), np.asarray(s_count))
     want = [t for e in range(e_total) for t in range(t_local) if e in mine[t]]
     np.testing.assert_array_equal(np.asarray(q_sort)[: len(want), 0, 0], want)
 
