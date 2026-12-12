@@ -25,10 +25,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox import gmm_v2 as gmm_v2_module
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     TileSizes,
     apply_act_fn,
+    calculate_tiling,
     gmm_v2,
     interleave_lane,
     situ_and_mul,
@@ -253,6 +256,60 @@ def test_gmm_weight_quantized_matches_reference(weight_dtype, block_size):
     ).astype(lhs.dtype)
 
     _assert_allclose(actual, expected, atol=3e-1, rtol=3e-1)
+
+
+@pytest.mark.tpu_test
+def test_gmm_fine_buckets_match_coarse_bit_for_bit():
+    """A row's result does not depend on the bucket its step runs: the default
+    tiling (8 buckets of 32 rows here) matches 4 buckets of 64 bit for bit, on
+    groups ending on and between bucket boundaries."""
+    _require_tpu()
+
+    if pltpu.get_tpu_info().generation != 7:
+        pytest.skip("the fine tiling is TPU7x-only")
+
+    in_size, out_size = 512, 256
+    group_sizes = jnp.array([32, 64, 96, 128, 7, 33, 100, 52], dtype=jnp.int32)
+    num_groups, batch_size = group_sizes.size, int(group_sizes.sum())
+    k_lhs, k_rhs, k_scale = jax.random.split(jax.random.key(0), 3)
+
+    lhs = jax.random.normal(k_lhs, (batch_size, in_size), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(k_rhs, (num_groups, in_size, out_size), jnp.float32)
+    rhs = rhs.astype(jnp.float4_e2m1fn)
+    rhs_scale = jax.random.uniform(
+        k_scale, (num_groups, 1, 1, out_size), jnp.float32, 0.5, 1.5
+    )
+
+    def run(tile_info):
+        return gmm_v2(
+            lhs,
+            rhs,
+            group_sizes,
+            rhs_scale=rhs_scale,
+            tile_info=tile_info,
+            maybe_quantize_lhs=False,
+        )
+
+    coarse = TileSizes(tile_m=256, tile_k=in_size, tile_n=out_size, bucket_base=64)
+    tiles = gmm_v2_module.make_gmm_configs(
+        lhs,
+        rhs,
+        rhs_scale,
+        None,
+        group_sizes,
+        jnp.array([0], dtype=jnp.int32),
+        tile_info=calculate_tiling,
+        vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9),
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=False,
+        zero_initialize=False,
+    ).tiles
+    assert (tiles.tile_m, tiles.bucket_base) == (256, 32)
+    fine = run(calculate_tiling)
+    np.testing.assert_array_equal(np.asarray(fine), np.asarray(run(coarse)))
+    expected = reference_gmm(lhs, rhs, group_sizes, rhs_scale=rhs_scale)
+    _assert_allclose(fine.astype(jnp.float32), expected.astype(jnp.float32), 3e-1, 3e-1)
 
 
 @pytest.mark.tpu_test

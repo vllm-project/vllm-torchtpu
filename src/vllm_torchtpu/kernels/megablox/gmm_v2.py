@@ -649,7 +649,13 @@ def inner_kernel(
     branches = []
     for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
         branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    if cfgs.dims.size_k <= cfgs.tiles.tile_k:
+        # The smallest bucket holding rows [0, m_end_local); every step has a row.
+        bucket_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
+    else:
+        # A partial bucket does not carry acc_ref across k steps (run_matmul_step),
+        # so with several k steps keep the index that rounds up past exact fits.
+        bucket_idx = m_end_local // cfgs.tiles.bucket_base
     lax.switch(bucket_idx, branches)
 
 
@@ -919,6 +925,13 @@ def kernel_main(
         zero_out_end(out_ref, semaphore_ref, zero_size, dims=cfgs.dims)
 
 
+# The largest step body (tile_k x tile_n weights, gate and up counted) the finer
+# buckets were measured on: GLM-5.2's routed gate+up at TP2 (6144 x 2 x 1024),
+# fp4 weights with bf16 rows. A measured bound, not a modelled one: its 8 bucket
+# bodies compile to ~50K bundles and run at speed; 16 (~93K) were 5-9x slower.
+_FINE_BUCKET_MAX_STEP_WEIGHTS = 6144 * 2048
+
+
 def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
@@ -1036,11 +1049,28 @@ def calculate_tiling(
             f" {final_estimate=} (limit: {vmem_limit_bytes})."
         )
 
-    # TODO(alynie, kyuyeunk): max number of bucket was choosen empiirically.
-    # Revisit the value to be based on number of instruction memory size.
+    # A step's MXU time follows its bucket's rows, padding included, so finer
+    # buckets pay off, but each bucket is a fully unrolled body, so they cost
+    # program size. The bucket count is empirical (TODO(alynie, kyuyeunk): base
+    # it on instruction memory size). Twice the buckets at half the rows (same
+    # largest tile_m) is kept to the regime it was measured in on TPU7x, where 8
+    # bodies showed no program-size cliff: 4-bit weights, unquantized rows, one
+    # k step, and at most _FINE_BUCKET_MAX_STEP_WEIGHTS weights per step.
     max_num_buckets = 4
     bucket_base = tile_m
-    for _ in range(1, max_num_buckets):
+    sublane = dims.size_lhs_sublane
+    step_weights = tile_k * tile_n * fuse_act_factor
+    if (
+        pltpu.get_tpu_info().generation == 7
+        and rhs_bits == 4
+        and not lhs_cfgs.should_quantize
+        and tile_k >= dims.size_k
+        and step_weights <= _FINE_BUCKET_MAX_STEP_WEIGHTS
+        and tile_m % (2 * sublane) == 0
+    ):
+        max_num_buckets = 8
+        bucket_base = tile_m // 2
+    for _ in range(tile_m // bucket_base, max_num_buckets):
         new_tile_m = tile_m + bucket_base
         if new_tile_m > dims.size_m:
             break
