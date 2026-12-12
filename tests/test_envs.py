@@ -96,7 +96,8 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
     vllm_config.additional_config = {key: "true"}
 
-    with pytest.raises(ValueError, match=key):
+    # The reader's error, which a section the platform refuses never reaches.
+    with pytest.raises(ValueError, match=rf"\[{key!r}\] must be a bool"):
         TpuPlatform.check_and_update_config(vllm_config)
 
 

@@ -55,7 +55,7 @@ from vllm.model_executor.models.gemma4 import (
     Gemma4MLP,
 )
 
-from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu import additional_config_flags, additional_config_sections
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.logger import init_logger
@@ -265,7 +265,7 @@ def maybe_patch_gemma4_dense_sequence_parallel(
     if vllm_config is None:
         vllm_config = get_current_vllm_config_or_none()
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+        vllm_config, additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY
     ):
         return False
     if model_config is None:

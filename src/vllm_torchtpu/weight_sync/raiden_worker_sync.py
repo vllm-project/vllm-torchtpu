@@ -39,6 +39,12 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.utils.network_utils import get_ip
 
+from vllm_torchtpu.additional_config_sections import (
+    RAIDEN_RL_AUTO_H2D_KEY,
+    RAIDEN_RL_BIND_IP_KEY,
+    RAIDEN_RL_PARALLELISM_KEY,
+    RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.weight_sync.manifest_generator import (
     ALLOWED_SYNC_DTYPES,
@@ -81,11 +87,6 @@ DOMAIN_REPLICATED = "replicated"
 
 DEFAULT_RAIDEN_PARALLELISM = 4
 RAIDEN_WEIGHT_TRANSFER_BACKEND = "raiden"
-
-RAIDEN_RL_AUTO_H2D_KEY = "tpu_raiden_rl_auto_h2d"
-RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
-RAIDEN_RL_BIND_IP_KEY = "tpu_raiden_rl_bind_ip"
-RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
 
 logger = init_logger(__name__)
 

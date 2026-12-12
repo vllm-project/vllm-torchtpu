@@ -34,6 +34,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_torchtpu import (
     additional_config_flags,
+    additional_config_sections,
     envs,
     kv_cache_dtypes,
     model_features,
@@ -1170,6 +1171,10 @@ class TpuPlatform(Platform):
             "Legacy additional_config['sharding'] is no longer supported. "
             "Use --data-parallel-size and --enable-expert-parallel instead."
         )
+        # Fails at engine start, for every model, on a tpu_* (or model
+        # folder) section that no reader in this build claims, instead of
+        # running without it.
+        additional_config_sections.check(vllm_config.additional_config)
         from vllm_torchtpu.compilation import helper_cache
 
         _validate_model_kv_cache_dtype(cls, vllm_config)
@@ -1202,9 +1207,9 @@ class TpuPlatform(Platform):
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
-            additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
-            additional_config_flags.MOE_REMOTE_SCATTER_KEY,
-            additional_config_flags.ATTN_BATCHED_RPA_KEY,
+            additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY,
+            additional_config_sections.MOE_REMOTE_SCATTER_KEY,
+            additional_config_sections.ATTN_BATCHED_RPA_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning value.
@@ -2081,7 +2086,7 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+        vllm_config, additional_config_sections.DENSE_SEQUENCE_PARALLEL_KEY
     ):
         return
     if vllm_config.model_config is None:
@@ -2136,7 +2141,7 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     """Warns when `tpu_moe_remote_scatter` is set without `TPU_USE_ROUTING_MOE`."""
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
+        vllm_config, additional_config_sections.MOE_REMOTE_SCATTER_KEY
     ):
         return
     if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
@@ -2156,7 +2161,7 @@ _QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
     """Warns when `tpu_attn_batched_rpa` is set on a model that ignores it."""
     if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.ATTN_BATCHED_RPA_KEY
+        vllm_config, additional_config_sections.ATTN_BATCHED_RPA_KEY
     ):
         return
     if vllm_config.model_config is None:

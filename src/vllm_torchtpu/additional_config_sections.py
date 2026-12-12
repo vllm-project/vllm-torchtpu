@@ -1,0 +1,173 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The top-level ``--additional-config`` sections this package reads.
+
+vLLM hands ``additional_config`` to the platform untouched, so a section whose
+reader is not in the tree is silently ignored, and a deployment that sets one
+runs without it. For the keys this package owns, every ``tpu_*`` key and the
+name of every model package under ``models/`` (such as ``qwen4_exp``), ``check``
+fails instead: each change that adds a section defines its key here, lists it
+in ``KNOWN_SECTIONS``, and imports the key where it reads the section. Other
+keys (``abort_on_preemption``, ``raiden_pd_send_completion``, ``megakernel``,
+the ``phased_profiler_*`` keys, or another plugin's) are not checked. This
+module imports only the standard library, so any module can import it.
+
+``TpuPlatform.check_and_update_config`` calls ``check`` for every engine,
+whatever its model, so a key missing from the list fails on every model.
+"""
+
+from __future__ import annotations
+
+import pathlib
+from collections.abc import Mapping
+from typing import Any
+
+# The key of each section, defined once here and imported by the modules that
+# read it. The comment on each names the module that parses the section.
+# keep-sorted start
+# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers, off by
+# default: read with additional_config_flags.additional_config_bool by
+# platforms/tpu_platform.py, models/qwen4_exp/config.py and
+# models/qwen4_exp/model.py.
+ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+# Sequence parallelism for dense tensor-parallel decoder layers (wired for dense
+# per-channel or per-tensor FP8 Gemma 4), off by default: read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
+# models/vllm/gemma4_patch.py.
+DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
+# Opt-in remote token-owner scatter in tokamax routing MoE
+# (`TPU_USE_ROUTING_MOE=1` with per-device tokens), off by default: read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
+# layers/adapter/routing_moe.py.
+# TODO: Which choice is faster depends on the TPU generation. Once each
+# generation has numbers, pick the default per generation and keep this key as
+# an override.
+MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
+# Qwen4Exp's model section, a mapping of the experimental model's options
+# (HC prefill tiles, the QSA prefill bound, engram CPU offload): read by
+# models/qwen4_exp/experimental/attention.py, model.py, mtp.py and plan.py.
+QWEN4_EXP_KEY = "qwen4_exp"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_AUTO_H2D_KEY = "tpu_raiden_rl_auto_h2d"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_BIND_IP_KEY = "tpu_raiden_rl_bind_ip"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
+# weight_sync/raiden_worker_sync.py: an RL Raiden weight-sync default
+RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
+# moe_reference_parity.py
+SILU_BF16_KEY = "tpu_moe_silu_bf16"
+# layers/adapter/attention.py
+SPARSE_MLA_SC_GATHER_RING_KEY = "tpu_sparse_mla_sc_gather_ring"
+# moe_reference_parity.py
+TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
+# compilation/tpu_compiler.py
+TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
+# model_loader_patches.py: the automatic per-rank Run:AI streamer cap, which
+# check_and_update_config sets for the load-time FileStreamer patch, so a second
+# check_and_update_config pass finds it in the config.
+TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY = "tpu_auto_runai_memory_limit"
+# compilation/compile_options.py
+TPU_COMPILE_KEY = "tpu_compile"
+# worker/cpu_pinning.py
+TPU_CPU_PINNING_KEY = "tpu_cpu_pinning"
+# layers/adapter/quantization/online_fp8.py
+TPU_ONLINE_FP8_KEY = "tpu_online_fp8"
+# rope_in_graph_flag.py
+TPU_ROPE_IN_GRAPH_KEY = "tpu_rope_in_graph"
+# runner/distributed_sampling.py
+VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
+# keep-sorted end
+
+KNOWN_SECTIONS: frozenset[str] = frozenset(
+    {
+        # keep-sorted start
+        ATTN_BATCHED_RPA_KEY,
+        DENSE_SEQUENCE_PARALLEL_KEY,
+        MOE_REMOTE_SCATTER_KEY,
+        QWEN4_EXP_KEY,
+        RAIDEN_RL_AUTO_H2D_KEY,
+        RAIDEN_RL_BIND_IP_KEY,
+        RAIDEN_RL_PARALLELISM_KEY,
+        RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        SILU_BF16_KEY,
+        SPARSE_MLA_SC_GATHER_RING_KEY,
+        TOPK_WEIGHTS_FLOAT32_KEY,
+        TPU_ARTIFACT_STORE_KEY,
+        TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
+        TPU_COMPILE_KEY,
+        TPU_CPU_PINNING_KEY,
+        TPU_ONLINE_FP8_KEY,
+        TPU_ROPE_IN_GRAPH_KEY,
+        VOCAB_PARALLEL_SAMPLING_KEY,
+        # keep-sorted end
+    }
+)
+
+OWNED_PREFIX = "tpu_"
+
+# models/vllm is the legacy package that registers vLLM's models centrally, not
+# a model directory (docs/developers_guide/model_directories.md).
+_NOT_MODEL_DIRECTORIES = frozenset({"vllm"})
+
+
+def model_directory_names(models_dir: pathlib.Path) -> frozenset[str]:
+    """The names of the model directories in `models_dir`: the packages in it
+    (directories with an `__init__.py`), but not the legacy `models/vllm` or
+    private ones. A directory that holds only a README is not counted, so a
+    source tree and a wheel built without the repository's metadata, which
+    does not ship such a directory, give the same names."""
+    return frozenset(
+        entry.name
+        for entry in models_dir.iterdir()
+        if (entry / "__init__.py").is_file()
+        and entry.name.isidentifier()
+        and not entry.name.startswith("_")
+        and entry.name not in _NOT_MODEL_DIRECTORIES
+    )
+
+
+# Each model directory owns the section named after it, whether or not it reads
+# one yet, so a model section is refused until the change that reads it lists it.
+OWNED_KEYS: frozenset[str] = model_directory_names(
+    pathlib.Path(__file__).parent / "models"
+)
+
+
+def is_owned(key: str) -> bool:
+    """Whether the key is in a namespace this package owns."""
+    return key in OWNED_KEYS or key.startswith(OWNED_PREFIX)
+
+
+def unknown_sections(additional_config: Any) -> list[str]:
+    """The owned top-level keys that no section reader in the tree claims."""
+    if not isinstance(additional_config, Mapping):
+        return []
+    return sorted(
+        key
+        for key in additional_config
+        if isinstance(key, str) and is_owned(key) and key not in KNOWN_SECTIONS
+    )
+
+
+def check(additional_config: Any) -> None:
+    """Raise ValueError naming every owned key this tree does not read."""
+    unknown = unknown_sections(additional_config)
+    if unknown:
+        raise ValueError(
+            f"Unknown --additional-config section(s) {unknown}: this build reads "
+            f"{sorted(KNOWN_SECTIONS)} of the keys it owns ({OWNED_PREFIX}* and "
+            f"the model directory names {sorted(OWNED_KEYS)}). The change that "
+            "adds a section may not be in this build."
+        )

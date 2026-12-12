@@ -65,6 +65,7 @@ import torch
 from torch.distributed.constants import default_pg_timeout
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_sections import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.distributed.tpu_mp_multihost import local_tpu_worker_count
 from vllm_torchtpu.logger import init_logger
 
@@ -84,10 +85,6 @@ logger = init_logger(__name__)
 # node-shared limit by default, matching rank_memory_limit().
 _RUNAI_HOST_MEMORY_BUDGET_BYTES = 40 << 30
 _RUNAI_STREAMER_LOAD_FORMATS = ("runai_streamer", "runai_streamer_sharded")
-# Key in VllmConfig.additional_config (listed in
-# runner.utils.HASH_IGNORED_ADDITIONAL_CONFIG_KEYS) carrying the automatic
-# per-rank cap from check_and_update_config to the load-time FileStreamer patch.
-TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY = "tpu_auto_runai_memory_limit"
 
 
 def _default_runai_memory_limit(local_ranks: int) -> int:

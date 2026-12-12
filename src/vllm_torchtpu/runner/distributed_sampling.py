@@ -29,6 +29,7 @@ import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
+from vllm_torchtpu.additional_config_sections import VOCAB_PARALLEL_SAMPLING_KEY
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     MAX_DISTRIBUTED_TOPK,
@@ -38,7 +39,6 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import token_id_logprobs
 from vllm_torchtpu.runner.greedy_top_tokens import find_passthrough_head_owner
-from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

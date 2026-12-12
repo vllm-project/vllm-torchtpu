@@ -47,6 +47,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_sections import SPARSE_MLA_SC_GATHER_RING_KEY
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -152,9 +153,6 @@ _SPARSE_MLA_DCP_OUTPUT_PARTITION_SPECS = (
 # emit_pipeline gather; outputs are bit-identical either way. A debug escape
 # hatch for the ring kernel: delete once the ring has shipped a release
 # without needing it.
-SPARSE_MLA_SC_GATHER_RING_KEY = "tpu_sparse_mla_sc_gather_ring"
-
-
 def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
     """Returns the `tpu_sparse_mla_sc_gather_ring` setting; a non-bool raises."""
     if vllm_config is None:
