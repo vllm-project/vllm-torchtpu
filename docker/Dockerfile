@@ -266,7 +266,7 @@ COPY --from=buildkite/test-engine-client /usr/local/bin/bktec /usr/local/bin/bkt
 COPY --from=buildkite/agent:3 /usr/local/bin/buildkite-agent /usr/local/bin/buildkite-agent
 
 ARG BUILD_TOOLCHAIN_PKGS
-# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, openssh-client, psmisc)
+# Install tools needed for CI and dev (build toolchain, gcloud, gcsfuse, less, lsof, nodejs, openssh-client, psmisc)
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ${BUILD_TOOLCHAIN_PKGS} \
@@ -276,6 +276,7 @@ RUN apt-get update && \
       less \
       lsof \
       lsb-release \
+      nodejs \
       openssh-client \
       psmisc && \
     curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \
