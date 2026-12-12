@@ -1131,21 +1131,43 @@ def _build_fused_ep_moe_kernel(
             copy.wait()
 
         def w1_copy(expert, slot):
-            """The gate/up weight slab of `expert`, into weight slot `slot`."""
-            return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
+            """The gate/up weight slab of `expert`, into weight slot `slot`,
+            as a tuple of copies that start and wait together."""
+            if not (rhs_packed4 and trim_gate_up_padding):
+                return (_slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot),)
+            # The contraction never reads the padded gate and up columns, so
+            # neither is streamed: the two live column ranges, not the slab.
+            return tuple(
+                pltpu.make_async_copy(
+                    w1_hbm.at[expert, :, pl.ds(c0, effective_inter)],
+                    w1_vm.at[slot, :, pl.ds(c0, effective_inter)],
+                    w1_sems.at[slot],
+                )
+                for c0 in (0, inter)
+            )
 
         def w2_copy(expert, slot):
-            """The down weight slab of `expert`, into weight slot `slot`."""
+            """The down weight slab of `expert`, into weight slot `slot`, as
+            a tuple of copies that start and wait together."""
             if rhs_packed4 and trim_gate_up_padding:
-                # C03's down contractions never read the padded K tail.
-                # Start and wait use the same shortened descriptor and bytes.
+                # The down contractions never read the padded K tail.
                 packed_active = effective_inter // PACK4
-                return pltpu.make_async_copy(
-                    w2_hbm.at[expert, pl.ds(0, packed_active), :],
-                    w2_vm.at[slot, pl.ds(0, packed_active), :],
-                    w2_sems.at[slot],
+                return (
+                    pltpu.make_async_copy(
+                        w2_hbm.at[expert, pl.ds(0, packed_active), :],
+                        w2_vm.at[slot, pl.ds(0, packed_active), :],
+                        w2_sems.at[slot],
+                    ),
                 )
-            return _slot_copy(w2_hbm.at[expert], w2_vm, w2_sems, slot)
+            return (_slot_copy(w2_hbm.at[expert], w2_vm, w2_sems, slot),)
+
+        def _start(copies):
+            for copy in copies:
+                copy.start(priority=WEIGHT_DMA_PRIORITY)
+
+        def _wait(copies):
+            for copy in copies:
+                copy.wait()
 
         def w1s_copy(expert, slot):
             assert w1s_hbm is not None
@@ -1167,8 +1189,8 @@ def _build_fused_ep_moe_kernel(
             if has_scales:
                 w1s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
                 w2s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
-            w1_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
-            w2_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
+            _start(w1_copy(expert, slot))
+            _start(w2_copy(expert, slot))
 
         def weight_waits(expert, slot):
             """Wait for what the expert's first block needs.
@@ -1179,8 +1201,8 @@ def _build_fused_ep_moe_kernel(
             takes the slab in one matmul and keeps the whole-slab head wait.
             """
             if not streams_weights:
-                w1_copy(expert, slot).wait()
-                w2_copy(expert, slot).wait()
+                _wait(w1_copy(expert, slot))
+                _wait(w2_copy(expert, slot))
             if has_scales:
                 w1s_copy(expert, slot).wait()
                 w2s_copy(expert, slot).wait()
@@ -1217,9 +1239,7 @@ def _build_fused_ep_moe_kernel(
             def start():
                 @pl.when(jnp.logical_and(last_tile, visit_i + 1 < n_visit))
                 def _():
-                    w1_copy(visit_sm[visit_i + 1], slot).start(
-                        priority=WEIGHT_DMA_PRIORITY
-                    )
+                    _start(w1_copy(visit_sm[visit_i + 1], slot))
 
             return start
 
@@ -1242,7 +1262,7 @@ def _build_fused_ep_moe_kernel(
 
                 @pl.when(first_tile)
                 def _():
-                    copy(expert, slot).wait()
+                    _wait(copy(expert, slot))
 
             return wait
 
@@ -2105,7 +2125,7 @@ def _build_fused_ep_moe_kernel(
                     if has_scales:
                         w1s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
                         w2s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
-                    w2_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                    _start(w2_copy(nxt, slot))
 
             return carry[:-1] + (next_wslot,)
 
