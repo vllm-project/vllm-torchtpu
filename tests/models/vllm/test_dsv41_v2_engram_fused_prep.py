@@ -76,10 +76,20 @@ def _inputs(device, requests, per_request, padding):
     return data
 
 
-@pytest.mark.parametrize("tiles", [True, False])
-@pytest.mark.parametrize("requests,per_request,padding", [(48, 6, 0), (5, 6, 7)])
+# The program is compiled once per case and Dynamo recompiles one function at most
+# eight times, so the prep kernel's case (28 tokens, a 128-aligned block table) is
+# added alone rather than for every combination.
+@pytest.mark.parametrize(
+    "tiles,kernel,requests,per_request,padding",
+    [
+        (tiles, False, requests, per_request, padding)
+        for requests, per_request, padding in ((48, 6, 0), (5, 6, 7))
+        for tiles in (True, False)
+    ]
+    + [(True, True, 4, 6, 4)],
+)
 def test_fused_prep_matches_separate_calls(
-    device, monkeypatch, tiles, requests, per_request, padding
+    device, monkeypatch, tiles, kernel, requests, per_request, padding
 ):
     if device.type != "tpu":
         pytest.skip("the fused prep op runs on TPU")
@@ -100,6 +110,9 @@ def test_fused_prep_matches_separate_calls(
         monkeypatch.setattr(f"vllm_torchtpu.envs.TPU_DEEPSEEK_V41_ENGRAM_{name}", True)
     monkeypatch.setattr(
         "vllm_torchtpu.envs.TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER", tiles
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.TPU_DEEPSEEK_V41_ENGRAM_PREP_KERNEL", kernel
     )
     v2_cache.initialize_cache_ops()
     separate, fused, direct = _state(device), _state(device), _state(device)
@@ -149,6 +162,7 @@ def test_fused_prep_matches_separate_calls(
             upstream.DEAD_ID,
             IMAGE_SENTINEL_BASE_ID,
             tiles,
+            kernel,
         )
         direct._cache.copy_(cache)
         assert torch.equal(hashes.cpu(), ref.cpu())

@@ -234,6 +234,7 @@ class NgramHashState(upstream.NgramHashState):
             upstream.DEAD_ID,
             IMAGE_SENTINEL_BASE_ID,
             bool(envs.TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER),
+            bool(envs.TPU_DEEPSEEK_V41_ENGRAM_PREP_KERNEL),
         )
         if torch.compiler.is_compiling():
             # Traced into a compiled stage: the stage is the program.
@@ -570,7 +571,7 @@ _FUSED_PREP_OP = None
 
 
 def _fused_prep_op():
-    """Torch op for ``engram_prep``: 10 arrays (the cache donated), 7 statics."""
+    """Torch op for ``engram_prep``: 10 arrays (the cache donated), 8 statics."""
     global _FUSED_PREP_OP
     if _FUSED_PREP_OP is None:
         from jax.sharding import PartitionSpec as P
@@ -601,6 +602,7 @@ def _fused_prep_op():
             dead_id: int,
             sentinel: int,
             tiles: bool,
+            kernel: bool,
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             prep = functools.partial(
                 engram_prep,
@@ -611,6 +613,7 @@ def _fused_prep_op():
                 dead_id=dead_id,
                 sentinel=sentinel,
                 tiles=tiles,
+                kernel=kernel,
             )
             # The tile scatter is a Pallas call: manual partitioning, one
             # replica per device.
@@ -639,7 +642,7 @@ def _fused_prep_op():
             donate_argnums=(4,),
             mesh=get_pallas_op_mesh(),
             input_partition_specs=cast(
-                tuple[tuple[str, ...], ...], (P(),) * 10 + (None,) * 7
+                tuple[tuple[str, ...], ...], (P(),) * 10 + (None,) * 8
             ),
         )
         op.register_fake(
