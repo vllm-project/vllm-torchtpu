@@ -187,21 +187,21 @@ def prepare(layer: Any) -> None:
 def makes_plan(layer: Any) -> bool:
     """Whether the layer's routing kernel can hand the fused MoE op a fold
     plan (its op then needs the plan variant, prebuilt at load)."""
-    return (
-        (_op_statics(layer) + (False, _fold_groups(layer))) in _ops
-        if (
-            _ARMED
-            and getattr(layer, "_rx_plan", None) is not None
-            and _fold_groups(layer)
-        )
-        else False
-    )
+    if not (_ARMED and getattr(layer, "_rx_plan", None) is not None):
+        return False
+    groups = _fold_groups(layer)
+    return bool(groups) and (_op_statics(layer) + (False, groups)) in _ops
 
 
 def attach_gate(layer: Any, weight: torch.Tensor) -> None:
     """Hand the routed layer its router's gate weight ``[E, H]`` (bf16), so the
     kernel can compute the router matmul itself. Kept out of the module tree
-    (``__dict__``): the weight stays the router's parameter."""
+    (``__dict__``): the weight stays the router's parameter.
+
+    Only for a model whose router reads exactly the rows its experts receive:
+    the kernel then routes from the experts' ``x`` (`_router_applies` checks
+    shapes only), and the model's own router logits go unused, left to XLA's
+    dead-code elimination."""
     if ROUTER_MAX_TOKENS and weight.dtype == torch.bfloat16:
         layer.__dict__["_route_gate"] = weight
 

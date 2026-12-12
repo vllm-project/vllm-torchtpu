@@ -105,15 +105,15 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     b_ref, pad_ref, mv_ref = next(it), next(it), next(it)
     st_ref = next(it) if groups else None
     w_ref, ids_ref = next(it), next(it)
-    if groups:
-        sz_ref, rev_ref, fw_ref, nv_ref = next(it), next(it), next(it), next(it)
+    # Fold plan outputs: group sizes, revert rows, weights, valid count.
+    plan_refs = tuple(next(it) for _ in range(4)) if groups else ()
     ld_ref = next(it)
 
     t = a_ref.shape[0]
     n = b_ref.shape[1]
     tp = pl.cdiv(t, _LANES) * _LANES
     f32 = jnp.float32
-    if router:
+    if g_ref is not None:
         logits = lax.dot_general(
             a_ref[...], g_ref[...], (((1,), (1,)), ((), ())), preferred_element_type=f32
         )
@@ -182,19 +182,9 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
         phys = jnp.where(jnp.logical_and(ids8 == moved, ids8 >= 0), p, phys)
     w_ref[...] = _to_rows(w8, t)[:, :topk].astype(w_ref.dtype)
     ids_ref[...] = _to_rows(phys, t)[:, :topk]
-    if groups:
+    if st_ref is not None:
         _fold_plan(
-            phys,
-            w8,
-            st_ref[0],
-            sz_ref,
-            rev_ref,
-            fw_ref,
-            nv_ref,
-            t=t,
-            tp=tp,
-            topk=topk,
-            groups=groups,
+            phys, w8, st_ref[0], *plan_refs, t=t, tp=tp, topk=topk, groups=groups
         )
 
 
@@ -341,6 +331,7 @@ def route_select(
     ]
     out_specs = [vmem, vmem]
     if fold:
+        assert experts_start is not None
         args.append(jnp.reshape(experts_start, (1,)).astype(jnp.int32))
         in_specs.append(smem)
         out_shape += [
