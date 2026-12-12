@@ -78,10 +78,19 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
 from vllm_torchtpu.kernels.mla.absorb_q import (
     HEAD_TAIL_LANES,
     absorb_q,
+    absorb_q_rope,
 )
 from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
+from vllm_torchtpu.kernels.mla.project_uv import (
+    can_use_fused_project_uv_quant,
+    fused_project_uv_quant,
+)
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
+from vllm_torchtpu.kernels.quantized_matmul.fp8_prequant import (
+    can_use_prequantized_matmul_pallas,
+    prequantized_matmul_pallas,
+)
 from vllm_torchtpu.layers.adapter import dcp_token_split, small_all_reduce_op
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
@@ -268,6 +277,123 @@ _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP = pallas.jax_op(
 _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
     _fake_standalone_prequant_fused_qb_absorb
 )
+
+
+def _standalone_fused_qb_absorb_rope_jax(
+    q_c: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+    rope_tab: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """`absorb_q_rope(xla_quantized_matmul(q_c, w_qb, s_qb), w_uk_t, rope_tab)`,
+    with q_b in the same kernel (fused_qb_absorb) where that kernel serves the
+    shapes: q is never written to HBM. Same bits either way."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        xla_prequantized_matmul,
+    )
+
+    q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+    w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+    if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16):
+        return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16, rope_tab=rope_tab)
+    q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, jnp.bfloat16)
+    return absorb_q_rope(q_proj, w_uk_bf16, rope_tab)
+
+
+def _fake_standalone_fused_qb_absorb_rope(
+    q_c: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+    rope_tab: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del s_qb, rope_tab
+    heads, nope, rank = w_uk_t.shape
+    rope = w_qb.shape[1] // heads - nope
+    t = q_c.shape[0]
+    return q_c.new_empty((t, heads, rank)), q_c.new_empty((t, heads, rope))
+
+
+_STANDALONE_FUSED_QB_ABSORB_ROPE_OP = pallas.jax_op(
+    "pallas::mla_standalone_fused_qb_absorb_rope",
+    _standalone_fused_qb_absorb_rope_jax,
+)
+_STANDALONE_FUSED_QB_ABSORB_ROPE_OP.register_fake(_fake_standalone_fused_qb_absorb_rope)
+
+
+def _fake_absorb_q_rope(
+    q2d: torch.Tensor, w_uk_t: torch.Tensor, rope_tab: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del rope_tab
+    heads, nope, rank = w_uk_t.shape
+    tokens = q2d.shape[0]
+    rope = q2d.shape[1] // heads - nope
+    return q2d.new_empty((tokens, heads, rank)), q2d.new_empty((tokens, heads, rope))
+
+
+# TPU_MLA_ABSORB_Q_FROM_HEAD without query replication: the q absorption and the
+# q_pe rope in one read of the q_b output.
+_ABSORB_Q_ROPE_OP = pallas.jax_op("pallas::mla_absorb_q_rope", absorb_q_rope)
+_ABSORB_Q_ROPE_OP.register_fake(_fake_absorb_q_rope)
+
+
+def _uv_quant_oproj_jax(
+    latent: jax.Array, w_uv: jax.Array, w_o: jax.Array, s_o: jax.Array
+) -> jax.Array:
+    """`o_proj(bmm(latent, W_UV))` for TPU_PREFILL_UV_QUANT_OPROJ: latent
+    `[T, H, kv_lora_rank]`, W_UV `[H, kv_lora_rank, v_head_dim]` (bf16), o_proj's
+    per-channel fp8 weight `[H * v_head_dim, N]` and scale `[N]`."""
+    x_q, x_scale = fused_project_uv_quant(latent, w_uv, w_o.dtype)
+    return prequantized_matmul_pallas(x_q, x_scale, w_o, s_o, latent.dtype)
+
+
+def _fake_uv_quant_oproj(
+    latent: torch.Tensor, w_uv: torch.Tensor, w_o: torch.Tensor, s_o: torch.Tensor
+) -> torch.Tensor:
+    del w_uv, s_o
+    return latent.new_empty((latent.shape[0], w_o.shape[1]))
+
+
+# TPU_PREFILL_UV_QUANT_OPROJ's smallest bucket.
+UV_QUANT_MIN_TOKENS = 512
+_UV_QUANT_OPROJ_OP = pallas.jax_op("pallas::mla_uv_quant_oproj", _uv_quant_oproj_jax)
+_UV_QUANT_OPROJ_OP.register_fake(_fake_uv_quant_oproj)
+
+
+def _uv_quant_oproj_fits(tokens: int, attn_layer, o_proj) -> bool:
+    """Whether a bucket of `tokens` takes TPU_PREFILL_UV_QUANT_OPROJ: a backbone
+    prefill bucket (from UV_QUANT_MIN_TOKENS), a bf16 W_UV without a scale, an
+    o_proj that is `xla_quantized_matmul` with no all-reduce after it (TP 1),
+    and shapes both kernels serve. Static at trace time, so the attention op is
+    told before it runs to return the latent."""
+    w_uv = getattr(attn_layer, "W_UV", None)
+    if (
+        vllm_compilation_backends.model_tag != "backbone"
+        or tokens <= envs.bucket_gate_edge(UV_QUANT_MIN_TOKENS)
+        or w_uv is None
+        or w_uv.dim() != 3
+        or w_uv.dtype != torch.bfloat16
+        or getattr(attn_layer, "W_UV_scale", None) is not None
+        or getattr(o_proj, "tp_size", 1) != 1
+        or not is_xla_fp8_projection(o_proj)
+    ):
+        return False
+    heads, latent_dim, v_head_dim = w_uv.shape
+    k, n = o_proj.weight.shape
+    return (
+        k == heads * v_head_dim
+        and can_use_fused_project_uv_quant(tokens, heads, latent_dim, v_head_dim)
+        and can_use_prequantized_matmul_pallas(tokens, k, n)
+    )
+
 
 _DECODE_QB_PAIRS_OPS: dict[tuple[Any, ...], Any] = {}
 
@@ -1283,6 +1409,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self.topk_op_dcp_qb = None
         self.topk_op_dcp_qb_absorb: dict[str, Any] = {}
         self.dcp_size = dcp_size
+        # TPU_INDEXER_QB_OVERLAP without DCP: the same op, also running the MLA
+        # q_b projection under the last SparseCore top-k (see `forward_oot`).
+        self.topk_op_qb = (
+            self._build_streamidx_op(qb_overlap=True)
+            if dcp_size == 1 and envs.TPU_INDEXER_QB_OVERLAP
+            else None
+        )
         if dcp_size > 1:
             if pcp_size > 1:
                 raise NotImplementedError(
@@ -1326,7 +1459,27 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                         )
                     )
 
-    def _build_streamidx_op(self):
+    def _qb_overlap_fn(self):
+        """The function this layer's q_b_proj runs. TPU_FP8_SKINNY_HBM_PIN_SITES:
+        the overlapped q_b pins its weight when that layer does."""
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            fp8_skinny_hbm_pin_selected,
+        )
+
+        layer_prefix = self.k_cache.prefix.split(".self_attn")[0]
+        if fp8_skinny_hbm_pin_selected(f"{layer_prefix}.self_attn.q_b_proj"):
+            return _fp8_linear_pallas_hbm_pinned_jax
+        return _fp8_linear_pallas_jax
+
+    def _build_streamidx_op(self, qb_overlap: bool = False):
+        """`qb_overlap` (TPU_INDEXER_QB_OVERLAP) builds the variant that also
+        takes the MLA q_b projection's input and fp8 weights `(x, w_q, w_s)`
+        and returns its output `q` as a third result, computed as the DCP
+        twin's (`_build_streamidx_dcp_op`) is: the q_b layer's own function,
+        so `q` is bit-identical, run under the last chunk's SparseCore top-k
+        (`streamindex_topk(overlap_fn=...)`). Unlike the twin, which pins
+        decode buckets only, every bucket is pinned: without DCP the last
+        top-k is the only window the TensorCore idles in."""
         topk = self.topk_tokens
         # None means unchunked. The kernel falls back to a single unpipelined
         # pass when `max_num_tokens` is not a multiple of the chunk.
@@ -1348,8 +1501,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
+        qb_overlap_fn = self._qb_overlap_fn() if qb_overlap else None
 
-        def _streamidx_topk_jax(
+        def _streamidx_topk_impl(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
             weights: jax.Array,  # [num_tokens, H]
             # uint8 [num_blocks, block_size_per_kv_packing, kv_packing, lkv_dim]
@@ -1360,7 +1514,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             page_indices: jax.Array,  # i32 [num_seqs * pages_per_seq]
             cu_q_lens: jax.Array,  # i32 [num_seqs + 1]
             distribution: jax.Array,  # i32 [3]
-        ) -> tuple[jax.Array, jax.Array]:
+            qb_args: tuple[jax.Array, ...],  # (x, w_q, w_s) with qb_overlap, or ()
+        ) -> tuple[jax.Array, ...]:
             writer, kv_layout = _resolve_indexer_kv_cache_mode(
                 cache_kv, k_packed, mode=kv_cache_mode
             )
@@ -1416,7 +1571,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 chunk_tokens,
                 mixed_bq,
             )
-            topk_indices = streamindex_topk(
+            overlap = (
+                dict(overlap_fn=qb_overlap_fn, overlap_args=qb_args) if qb_args else {}
+            )
+            out = streamindex_topk(
                 q,
                 weights,
                 cache_kv,
@@ -1436,16 +1594,76 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
+                **overlap,
             )
+            topk_indices, q_out = out if qb_args else (out, None)
+            if qb_args:
+                return cache_kv, topk_indices, q_out
             return cache_kv, topk_indices
 
-        def _fake(q_bytes, weights, cache_kv, *args, **kwargs):
-            return torch.empty_like(cache_kv), torch.empty(
-                (q_bytes.shape[0], topk), dtype=torch.int32, device=q_bytes.device
+        # Fixed arity: torch custom-op schemas take no varargs.
+        def _streamidx_topk_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _streamidx_topk_impl(  # pyrefly: ignore[bad-return]
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (),
             )
 
+        def _streamidx_topk_qb_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_x: jax.Array,  # q_b input, [num_tokens, q_lora_rank]
+            qb_w: jax.Array,  # fp8 [q_lora_rank, n] (flipped runtime layout)
+            qb_s: jax.Array,  # f32 [n] per-output-channel scale
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return _streamidx_topk_impl(  # pyrefly: ignore[bad-return]
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_x, qb_w, qb_s),
+            )
+
+        def _fake(q_bytes, weights, cache_kv, *args, **kwargs):
+            outs = (
+                torch.empty_like(cache_kv),
+                torch.empty(
+                    (q_bytes.shape[0], topk), dtype=torch.int32, device=q_bytes.device
+                ),
+            )
+            if qb_overlap:
+                qb_x, qb_w = args[5], args[6]
+                outs += (qb_x.new_empty((qb_x.shape[0], qb_w.shape[1])),)
+            return outs
+
         def build_op(op_name: str):
-            op = pallas.jax_op(op_name, _streamidx_topk_jax, donate_argnums=(2,))
+            fn = _streamidx_topk_qb_jax if qb_overlap else _streamidx_topk_jax
+            op = pallas.jax_op(op_name, fn, donate_argnums=(2,))
             op.register_fake(_fake)
             return op
 
@@ -1454,7 +1672,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # KV pages and q block); the cache geometry and token counts come
         # from the argument shapes.
         jax_op = get_shared_jax_op(
-            "streamidx_topk",
+            "streamidx_topk_qb" if qb_overlap else "streamidx_topk",
             (
                 topk,
                 chunk_tokens,
@@ -1469,16 +1687,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 kv_cache_mode,
                 envs.TPU_SC_TOPK_COOP_V2,
                 envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
+                qb_overlap_fn,
             ),
             build_op,
         )
 
         def op(*args):
-            new_cache, topk_indices = jax_op(*args)
+            new_cache, topk_indices, *rest = jax_op(*args)
             args[2].copy_(new_cache)
+            if qb_overlap:
+                return topk_indices, rest[0]
             return topk_indices
 
-        self._streamidx_op = op
         return op
 
     def _build_streamidx_dcp_op(
@@ -1562,17 +1782,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         )
         num_lanes = mesh.size // dcp_size
         k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
-        qb_overlap_fn = _fp8_linear_pallas_jax
-        if qb_overlap:
-            # TPU_FP8_SKINNY_HBM_PIN_SITES: the overlapped q_b runs what the q_b
-            # layer's own op would, so it pins its weight when that layer does.
-            from vllm_torchtpu.layers.adapter.quantization.fp8 import (
-                fp8_skinny_hbm_pin_selected,
-            )
-
-            layer_prefix = self.k_cache.prefix.split(".self_attn")[0]
-            if fp8_skinny_hbm_pin_selected(f"{layer_prefix}.self_attn.q_b_proj"):
-                qb_overlap_fn = _fp8_linear_pallas_hbm_pinned_jax
+        qb_overlap_fn = self._qb_overlap_fn() if qb_overlap else _fp8_linear_pallas_jax
 
         def _streamidx_topk_dcp_impl(
             q_bytes: jax.Array,  # replicated, uint8 view of fp8 q
@@ -2499,6 +2709,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         num_rows = hidden_states.shape[0]
         qba_ops = getattr(self, "topk_op_dcp_qb_absorb", None)
         topk_op_dcp_qb = getattr(self, "topk_op_dcp_qb", None)
+        topk_op_qb = getattr(self, "topk_op_qb", None)
         if token_split:
             assert self.topk_op_dcp is not None
             topk_indices = self.topk_op_dcp(
@@ -2553,6 +2764,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         elif qb_overlap is not None and topk_op_dcp_qb is not None:
             # Same op plus the MLA q_b projection, run under the top-k.
             topk_indices, q_b_out = topk_op_dcp_qb(
+                q_values.view(torch.uint8),
+                weights,
+                kv_cache,
+                k_quant_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                *qb_overlap,
+            )
+        elif qb_overlap is not None and topk_op_qb is not None:
+            topk_indices, q_b_out = topk_op_qb(
                 q_values.view(torch.uint8),
                 weights,
                 kv_cache,
@@ -3868,6 +4091,30 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
+    def _absorb_q_rope_w_uk(
+        self, tokens: int, llama_4_scaling: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        """TPU_MLA_ABSORB_Q_FROM_HEAD without query replication (no prologue):
+        the unscaled W_UK `absorb_q_rope` absorbs q against, or None where it
+        does not apply. The backbone's buckets from absorb_q.MIN_TOKENS; a
+        plain RotaryEmbedding, whose bf16 q rope the kernel reproduces bit for
+        bit."""
+        if not (
+            envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+            and not self.dcp_q_replicate
+            and self.is_sparse
+            and getattr(self, "_rope_neox_permuted", False)
+            and rope_half_split_leading_supported(self.rotary_emb)
+            and llama_4_scaling is None
+            and self.num_heads % 2 == 0
+            and self.qk_rope_head_dim * 2 == HEAD_TAIL_LANES
+            and self.qk_head_dim % HEAD_TAIL_LANES == 0
+            and vllm_compilation_backends.model_tag == "backbone"
+            and tokens > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+        ):
+            return None
+        return _w_uk_t_for_absorb(self.mla_attn, False)
+
     def _want_fused_qb_flat_q(self) -> bool:
         return (
             bool(getattr(self, "is_sparse", False))
@@ -4151,6 +4398,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         output_gate = None
         early_topk = None
         ql_nope_absorbed = None
+        # q_pe came roped from absorb_q_rope (or its fused q_b form).
+        q_roped = False
         used_standalone_prequant_qb = False
         # TPU_DCP_MLA_TOKEN_SPLIT; not on a sequence-parallel step, whose
         # hidden_states hold only this core's rows.
@@ -4353,6 +4602,21 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         )
                         else None
                     )
+                    w_uk_t_rope_qb = (
+                        self._absorb_q_rope_w_uk(q_c.shape[0], llama_4_scaling)
+                        if (
+                            w_uk_t_standalone is None
+                            and envs.TPU_PREFILL_FUSED_QB_ABSORB
+                            and q_c is not None
+                            and q_c_fp8 is None
+                            and q_c.device.type == "tpu"
+                            and q_c.dtype == torch.bfloat16
+                            and q_c.dim() == 2
+                            and is_xla_fp8_projection(self.q_b_proj)
+                            and getattr(self.q_b_proj, PREQUANT_ATTR, None) is None
+                        )
+                        else None
+                    )
                     if w_uk_t_standalone is not None:
                         standalone_op = (
                             _STANDALONE_FUSED_QB_ABSORB_FLAT_OP
@@ -4365,6 +4629,18 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             cast(torch.Tensor, self.q_b_proj.weight_scale),
                             w_uk_t_standalone,
                         )
+                    elif w_uk_t_rope_qb is not None:
+                        assert q_c is not None
+                        ql_nope_absorbed, q = _STANDALONE_FUSED_QB_ABSORB_ROPE_OP(
+                            q_c,
+                            cast(torch.Tensor, self.q_b_proj.weight),
+                            cast(torch.Tensor, self.q_b_proj.weight_scale),
+                            w_uk_t_rope_qb,
+                            mla_q_rope_table(self.rotary_emb, positions, q_c).flatten(
+                                1
+                            ),
+                        )
+                        q_roped = True
                     else:
                         used_standalone_prequant_qb = True
                         ql_nope_absorbed, q = self._project_standalone_prequant_q_b(
@@ -4401,10 +4677,34 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and llama_4_scaling is None
             and not lane_token_split
         )
-        fused_qb = ql_nope_absorbed is not None and (
-            q.dim() == 3 or ql_nope_absorbed.dim() == 2
+        fused_qb = (
+            not q_roped
+            and ql_nope_absorbed is not None
+            and (q.dim() == 3 or ql_nope_absorbed.dim() == 2)
         )
-        if fused_qb:
+        # TPU_MLA_ABSORB_Q_FROM_HEAD without query replication (no prologue):
+        # absorb_q_rope reads q as q_b wrote it, absorbing q_nope and roping
+        # q_pe in one pass, so nothing views q as [T, H, 256] (a relayout copy
+        # of all of q) and the separate q rope / q_pe concat go.
+        w_uk_t_rope = (
+            self._absorb_q_rope_w_uk(q.shape[0], llama_4_scaling)
+            if not (q_roped or fused_qb or fold_q_rope or lane_token_split)
+            and q.device.type == "tpu"
+            else None
+        )
+        if w_uk_t_rope is not None:
+            q = q.reshape(q.shape[0], -1)
+            ql_nope_absorbed, q = _ABSORB_Q_ROPE_OP(
+                q,
+                w_uk_t_rope.to(q.dtype),
+                mla_q_rope_table(self.rotary_emb, positions, q).flatten(1),
+            )
+            q_roped = True
+        if q_roped:
+            # q is the roped q_pe [T, H, rope]; ql_nope_absorbed holds the
+            # absorbed q. Only dtype and token count are read from q_nope.
+            q_nope = q_pe = q
+        elif fused_qb:
             # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the 128 tail lanes
             # per head ([T, H, 128] or flat [T, H * 128]) and ql_nope_absorbed
             # holds [T, H, kv_lora_rank] or flat [T, H * kv_lora_rank].
@@ -4435,6 +4735,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
             q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
+        elif q_roped:
+            # q_pe is already roped; k_pe exactly as below (its own query).
+            k_pe_dtype = k_pe.dtype
+            _, k_pe = rope_half_split(self.rotary_emb, positions, k_pe, k_pe)
+            k_pe = k_pe.to(dtype=k_pe_dtype)
         elif self.rotary_emb is not None:
             q_pe_dtype = q_pe.dtype
             k_pe_dtype = k_pe.dtype
@@ -4526,6 +4831,22 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 q.shape[0], self.mla_attn, self.o_proj
             )
         )
+        # TPU_PREFILL_UV_QUANT_OPROJ: W_UV, the o_proj input quant and o_proj
+        # on the latent the attention op returns (prefill buckets, TP 1).
+        uv_quant_oproj = (
+            envs.TPU_PREFILL_UV_QUANT_OPROJ
+            and not uv_in_oproj
+            and q_dcp_replicated is None
+            and token_split is None
+            and prefill_group is None
+            and not lane_token_split
+            and output_gate is None
+            and getattr(self, "g_proj", None) is None
+            and getattr(self.mla_attn, "W_O_dcp_qrep", None) is None
+            and not self._uv_before_merge(q.shape[0], q_dcp_replicated, topk_indices)
+            and q.device.type == "tpu"
+            and _uv_quant_oproj_fits(q.shape[0], self.mla_attn, self.o_proj)
+        )
         attn_out = self.mla_attn(
             (q_nope, q_pe),
             kv_c_normed,
@@ -4535,7 +4856,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q_dcp_replicated=q_dcp_replicated,
             ql_nope_absorbed=ql_nope_absorbed,
             token_split=lane_token_split,
-            skip_uv=uv_in_oproj,
+            skip_uv=uv_in_oproj or uv_quant_oproj,
         )
         if getattr(self, "token_split", False) and isinstance(attn_out, torch.Tensor):
             # Each branch also lifts the other's q projection, through the
@@ -4552,6 +4873,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         ):
             return small_all_reduce_op.uv_row_parallel(
                 attn_out, self.mla_attn, self.o_proj
+            )
+        if (
+            uv_quant_oproj
+            and isinstance(attn_out, torch.Tensor)
+            and attn_out.shape[-1] == self.num_heads * self.kv_lora_rank
+        ):
+            return _UV_QUANT_OPROJ_OP(
+                attn_out.view(-1, self.num_heads, self.kv_lora_rank),
+                self.mla_attn.W_UV,
+                self.o_proj.weight,
+                self.o_proj.weight_scale,
             )
 
         if output_gate is not None:

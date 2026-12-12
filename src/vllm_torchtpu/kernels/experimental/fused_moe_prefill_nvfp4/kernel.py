@@ -36,7 +36,8 @@ expert weights, matching the exact weight buffers of ``moe_tp_decode_nvfp4``:
      chunks' down projections before the BF16 pair pack. Chunk ``c`` at
      ``i_chunk = I / 4`` is exactly TP4 rank ``c``'s slice, with the same per-row
      intermediate requant (W4A8). The shared expert stays outside the kernel
-     (``shared_* = None``); invalid routes read a zero row the kernel writes.
+     (``shared_* = None``); invalid routes read, in turn, the zero rows the
+     kernel writes.
      ``axis_name=None`` sums each token's rows locally, with no cross-core
      reduction and no mesh.
 """
@@ -113,9 +114,10 @@ ONE_CORE_NVFP4: dict[str, Any] = dict(
     act_mode="w4a8",
     i_chunk=512,
 )
-# Rows of zeros the one-core build writes at slab row ``routes`` (one BF16
-# sublane tile); invalid routes point there, since NaN * 0 == NaN.
-_ZERO_ROWS = 16
+# Rows of zeros the one-core build writes at slab row ``routes`` (the smallest
+# tile); invalid routes point there, since NaN * 0 == NaN. They take the rows in
+# turn: the combine's row DMAs of a padded step's routes serialize on one row.
+_ZERO_ROWS = 128
 
 
 def _routing_plan_ids(topk_ids, route_valid, experts: int):
@@ -553,7 +555,12 @@ def build_expert_kernel_nvfp4(
     if w2_n_chunk <= 0 or w2_n_chunk % _PAIR_COLS != 0:
         raise ValueError(f"w2_n_chunk={w2_n_chunk} must be a positive multiple of 256")
     chunked = i_chunk is not None
-    if chunked and (
+    if chunked and tile_rows < _ZERO_ROWS:
+        raise ValueError(
+            f"tile_rows={tile_rows} cannot hold the {_ZERO_ROWS} zero rows "
+            "the one-core build writes from its first output tile"
+        )
+    if i_chunk is not None and (
         i_chunk <= 0
         or i % i_chunk != 0
         or i_chunk % _LANES != 0
@@ -1643,8 +1650,9 @@ def fused_moe_prefill_nvfp4(
 
     if one_core:
         # No shared slot. Invalid routes read the zero rows the kernel wrote at
-        # slab row `routes` (their own slab rows are never written).
-        slab_row = jnp.where(route_valid, slab_row, routes)
+        # slab row `routes` (their own slab rows are never written), in turn.
+        zero_row = routes + jnp.arange(routes, dtype=jnp.int32) % _ZERO_ROWS
+        slab_row = jnp.where(route_valid, slab_row, zero_row.reshape(slab_row.shape))
     else:
         if shared_gate_weight is None:
             gate = jnp.ones((tokens, 1), F32)

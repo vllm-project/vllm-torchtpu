@@ -223,8 +223,8 @@ _PHYS_PAD_FLAG = 1 << 16  # `bounds` bit: the sub-block holds a -1 slot
 
 
 def _physical_rows_kernel(
-    bounds_ref,  # SMEM i32[num_sub_blocks]: chunk count | _PHYS_PAD_FLAG
-    seq_ref,  # SMEM i32[padded_tokens]: token -> sequence
+    bounds_ref,  # SMEM i32[call_tokens // 8]: chunk count | _PHYS_PAD_FLAG
+    seq_ref,  # SMEM i32[call_tokens]: token -> sequence
     # VMEM i32[max_num_seqs * num_chunks, 1, 128]: the page table, one
     # 128-word chunk per row (a leading index loads it whole)
     table_ref,
@@ -232,7 +232,7 @@ def _physical_rows_kernel(
     out_ref,  # VMEM i32[block_tokens * topk // 128, 128]: physical rows
     win_ref,  # VMEM i32[8, 128]: one table chunk per sub-block token
     *,
-    first_block: int,
+    first_token: int,
     block_tokens: int,
     topk: int,
     page_size: int,
@@ -252,13 +252,14 @@ def _physical_rows_kernel(
     sub-blocks that hold one. Token t's slots [128 j, 128 j + 128) go to row
     `t * topk // 128 + j`: the native gather's flat index list.
     """
-    b = first_block + pl.program_id(0)
+    b = pl.program_id(0)
     groups = topk // 128
     subs = block_tokens // _PHYS_SUB_TOKENS
     for sb in range(subs):
         bound = bounds_ref[b * subs + sb]
-        t0 = b * block_tokens + sb * _PHYS_SUB_TOKENS
-        seqs = [seq_ref[t0 + i] for i in range(_PHYS_SUB_TOKENS)]
+        t = b * block_tokens + sb * _PHYS_SUB_TOKENS  # within the call
+        t0 = first_token + t
+        seqs = [seq_ref[t + i] for i in range(_PHYS_SUB_TOKENS)]
         idx = topk_ref[pl.ds(sb * _PHYS_SUB_TOKENS, _PHYS_SUB_TOKENS), :]
         seq_page, offset = _floor_divmod_const(idx, page_size)
         logical = jnp.clip(seq_page, 0, pages_per_seq - 1)
@@ -304,7 +305,11 @@ def _physical_rows_kernel(
 
 
 def linear_physical_rows_supported(
-    cache_layout: str, topk: int, has_page_table: bool, is_dcp_mode: bool
+    cache_layout: str,
+    topk: int,
+    has_page_table: bool,
+    is_dcp_mode: bool,
+    topk_cap: int | None,
 ) -> bool:
     """Whether `sparse_ragged_paged_attention`'s uncapped path translates the
     top-k with `prepare_physical_rows` (the native SparseCore gather takes its
@@ -313,6 +318,7 @@ def linear_physical_rows_supported(
         cache_layout == SPARSECORE_CACHE_LAYOUT
         and has_page_table
         and not is_dcp_mode
+        and topk_cap is None
         and topk % 128 == 0
     )
 
@@ -385,7 +391,7 @@ def prepare_physical_rows(
         out = pl.pallas_call(
             functools.partial(
                 _physical_rows_kernel,
-                first_block=start // block_tokens,
+                first_token=start,
                 block_tokens=block_tokens,
                 topk=topk,
                 page_size=page_size,
@@ -397,7 +403,11 @@ def prepare_physical_rows(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
                 in_specs=[
-                    pl.BlockSpec(table.shape, lambda t, *_: (0, 0, 0)),
+                    pl.BlockSpec(
+                        table.shape,
+                        lambda t, *_: (0, 0, 0),
+                        pipeline_mode=pl.Buffered(buffer_count=1),
+                    ),
                     pl.BlockSpec(
                         (block_tokens, topk),
                         lambda t, *_, first=start // block_tokens: (first + t, 0),
@@ -415,7 +425,12 @@ def prepare_physical_rows(
                 disable_bounds_checks=True,
             ),
             name="physical_rows",
-        )(bounds, seq_ids, table, topk_indices)
+        )(
+            bounds[start // _PHYS_SUB_TOKENS : (start + span) // _PHYS_SUB_TOKENS],
+            seq_ids[start : start + span],
+            table,
+            topk_indices,
+        )
         rows.append(out if span == tokens else out[: tokens * groups])
     return tuple(rows)
 
@@ -1902,6 +1917,11 @@ DECODE_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "quad", "fxskip", "lrows", 
 # "q128" is not among them: at 32 q heads it slowed the capped-overflow
 # fix-up path by ~5 % for a null gain on the body (t4-mla-mixed probe 05).
 MIXED_KERNEL_V2_LEVERS = ("fxskip", "pair")
+# The bitwise body levers the uncapped non-DCP body takes (`plain_body_levers`):
+# no capped fix-up ("fxskip"), no in-kernel q rope ("q128"), and no "pair",
+# which measured no gain on top of these at the 4096-token prefill bucket.
+PLAIN_BODY_LEVERS = ("tr", "zu", "pv512", "noinf")
+PLAIN_BODY_DEFAULT = PLAIN_BODY_LEVERS
 # Buckets up to this many tokens keep the plain live body: at 64 tokens the
 # levers measured within noise to +2.5 % (partly filled bucket).
 MIXED_BODY_MAX_SKIP_TOKENS = 64
@@ -2246,7 +2266,8 @@ def _attention_kernel(
     # result is the same. Steps wider than every width run the full body.
     assert not live_widths or group_tab_ref is not None
     assert not row_widths or group_tab_ref is None
-    # Body levers (`body_levers`, live-group mode only; `MIXED_BODY_LEVERS`):
+    # Body levers (`body_levers`, live-group mode, the row-widths body and the
+    # uncapped non-DCP body; `MIXED_BODY_LEVERS`):
     #   "tr"     unpack the NOPE words with four stride-4 row loads and a 4x4
     #            byte transpose on 32-bit words, then a native bitcast to fp8,
     #            instead of the u8 reshape relayout (same bytes, same layout).
@@ -2272,7 +2293,12 @@ def _attention_kernel(
     #            sublanes, PV with a transposed-LHS contraction; the lse
     #            arrives lane-dense (not bit-exact: reduction order).
     # Every stage-A lever except "xqk" is bitwise-identical.
-    assert not body_levers or group_tab_ref is not None or row_widths
+    assert (
+        not body_levers
+        or group_tab_ref is not None
+        or row_widths
+        or (sparsecore_layout and capped_windows is None and not is_dcp_mode)
+    )
     assert set(body_levers) <= set(MIXED_BODY_LEVERS) | {
         "nofill",
         "quad",
@@ -2352,7 +2378,8 @@ def _attention_kernel(
         else cache_kv_nope_hbm_ref.shape[1] // kv_cache_utils.WORD_BYTES
     )
     # Gathered keys per rope row: four padded quads, or eight in the packed
-    # gather output (TPU_SPARSE_MLA_GATHER_PACKED_ROPE; live groups only).
+    # gather output (TPU_SPARSE_MLA_GATHER_PACKED_ROPE; live groups, or the
+    # uncapped non-DCP path, whose whole-tile fetch is layout-agnostic).
     rope_keys_per_row = (
         bkv_sz // cache_kv_rope_hbm_ref.shape[1]
         if sparsecore_layout
@@ -2360,8 +2387,12 @@ def _attention_kernel(
     )
     packed_rope_rows = rope_keys_per_row == 2 * native_sc_gather.ROPE_PACKING
     assert rope_keys_per_row == native_sc_gather.ROPE_PACKING or (
-        packed_rope_rows and group_tab_ref is not None
-    ), (rope_keys_per_row, group_tab_ref)
+        packed_rope_rows
+        and (
+            group_tab_ref is not None
+            or (capped_windows is None and not is_dcp_mode and not row_widths)
+        )
+    ), (rope_keys_per_row, group_tab_ref, capped_windows, is_dcp_mode)
 
     q_dtype = q_hbm_ref.dtype
     q_packing = get_dtype_packing(q_dtype)
@@ -4262,6 +4293,7 @@ def prepare_outputs(
         "sparsecore_gather_wait_mode",
         "sparsecore_gather_pipelined",
         "sparsecore_gather_early_dma",
+        "sparsecore_gather_ring_buffers",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4284,6 +4316,7 @@ def prepare_outputs(
         "mixed_fused_prep",
         "decode_row_widths",
         "decode_body_levers",
+        "plain_body_levers",
         "send_world",
         "send_exchange",
         "out_pieces",
@@ -4321,6 +4354,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
+    sparsecore_gather_ring_buffers: int = 0,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4348,6 +4382,7 @@ def sparse_ragged_paged_attention(
     send_world: int = 0,
     out_pieces: int = 0,
     decode_body_levers: tuple[str, ...] = (),
+    plain_body_levers: tuple[str, ...] = (),
     out_pieces_fault: str | None = None,
     out_pieces_gather_first: bool = False,
     send_exchange: tuple | None = None,
@@ -4360,6 +4395,10 @@ def sparse_ragged_paged_attention(
     gather_window_cache: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
+
+    `plain_body_levers` (TPU_SPARSE_MLA_PLAIN_BODY_LEVERS; uncapped non-DCP
+    SparseCore split-q calls larger than `small_chunk_tokens`): the bitwise
+    body levers (`PLAIN_BODY_LEVERS`, see `_attention_kernel`) on the plain body.
 
     `decode_row_widths` (TPU_MLA_DECODE_ROW_WIDTHS; capped path, chunks that
     do not take the live-group prep): ascending multiples of 128 below
@@ -4397,6 +4436,10 @@ def sparse_ragged_paged_attention(
       sparsecore_gather_early_dma: Native SparseCore gather: start the
         live-vector, first index block and KV write destination DMAs before
         the `kv_write` phase (`dsa_gather_native_sc(early_dma=...)`).
+      sparsecore_gather_ring_buffers: Non-DCP native SparseCore gather of
+        chunks that do not take the small-chunk live gather: atoms in flight
+        per subcore (`dsa_gather_native_sc(ring_buffers=...)`) where the
+        resolved atoms per batch allow it; 0 = the pipelined gather. Same rows.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -4539,7 +4582,8 @@ def sparse_ragged_paged_attention(
         padded rows the attention body reads, so the scores are unchanged.
         `kv_write` then writes 16-word rope tokens.
       packed_gather: TPU_SPARSE_MLA_GATHER_PACKED_ROPE. On live-group chunks
-        (`mixed_live_gather`) the gather writes each key's 64 rope bytes
+        (`mixed_live_gather`), and on every chunk of an uncapped non-DCP
+        SparseCore call, the gather writes each key's 64 rope bytes
         without the 64-byte zero tail, eight keys per row, and the attention
         kernel restores the tail in VMEM (`native_sc_gather.expand_packed_rope`).
         Half the gathered rope bytes cross HBM; every score is unchanged.
@@ -4762,6 +4806,18 @@ def sparse_ragged_paged_attention(
         )
     if "zu" in mixed_body_small_levers and "pv512" not in mixed_body_small_levers:
         raise ValueError("mixed_body_small_levers: 'zu' needs 'pv512'")
+    # Split q only: "pv512" narrows the PV to the NOPE columns only there.
+    plain_body = (
+        sparsecore_layout and topk_cap is None and not is_dcp_mode and q_pe is not None
+    )
+    if not set(plain_body_levers) <= set(PLAIN_BODY_LEVERS):
+        raise ValueError(
+            f"plain_body_levers {plain_body_levers} not in {PLAIN_BODY_LEVERS}"
+        )
+    if "zu" in plain_body_levers and "pv512" not in plain_body_levers:
+        # As for the decode levers: only a NOPE-only PV keeps unzeroed ROPE
+        # rows out of the output.
+        raise ValueError("plain_body_levers: 'zu' needs 'pv512'")
     if not set(decode_body_levers) <= set(DECODE_BODY_LEVERS):
         raise ValueError(
             f"decode_body_levers {decode_body_levers} not in {DECODE_BODY_LEVERS}"
@@ -4975,7 +5031,7 @@ def sparse_ragged_paged_attention(
         )
     else:
         linear_rows = linear_physical_rows_supported(
-            cache_layout, topk, page_indices is not None, is_dcp_mode
+            cache_layout, topk, page_indices is not None, is_dcp_mode, topk_cap
         )
         kv_lens, physical_indices = prepare_gather_indices(
             topk_indices,
@@ -5091,6 +5147,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
             sparsecore_gather_early_dma=sparsecore_gather_early_dma,
+            sparsecore_gather_ring_buffers=sparsecore_gather_ring_buffers,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -5128,6 +5185,8 @@ def sparse_ragged_paged_attention(
             row_levers=(
                 decode_body_levers
                 if group_tab is None and fused_prep and decode_row_widths
+                else plain_body_levers
+                if plain_body and q.shape[0] > small_chunk_tokens
                 else ()
             ),
             q_rope_table=q_rope_table,
@@ -5140,7 +5199,11 @@ def sparse_ragged_paged_attention(
             send_peer=send_peer,
             send_recv_in=send_recv_in,
             packed_rope=packed_rope,
-            packed_gather=packed_gather and group_tab is not None,
+            packed_gather=packed_gather
+            and (
+                group_tab is not None
+                or (sparsecore_layout and topk_cap is None and not is_dcp_mode)
+            ),
             out_vmem=out_vmem,
             q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
@@ -5259,10 +5322,6 @@ def prepare_gather_indices(
         kv_lens = jnp.where(
             jnp.arange(num_tokens, dtype=jnp.int32) < num_valid_tokens, kv_lens, 0
         )
-    is_padding = topk_indices == -1
-    flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
-        num_tokens, topk
-    )
     if page_indices is not None:
         num_page_indices = page_indices.shape[0]
         if num_page_indices % max_num_seqs != 0:
@@ -5270,17 +5329,22 @@ def prepare_gather_indices(
                 f"page_indices size ({num_page_indices}) must be divisible by "
                 f"the sequence count ({max_num_seqs})"
             )
-        if linear_chunk_tokens:
-            physical_rows = prepare_physical_rows(
-                topk_indices,
-                live_slots,
-                page_indices,
-                cu_q_lens,
-                chunk_tokens=linear_chunk_tokens,
-                page_size=page_size,
-                total_num_pages=total_num_pages,
-            )
-            return kv_lens, physical_rows
+    if linear_chunk_tokens:
+        physical_rows = prepare_physical_rows(
+            topk_indices,
+            live_slots,
+            page_indices,
+            cu_q_lens,
+            chunk_tokens=linear_chunk_tokens,
+            page_size=page_size,
+            total_num_pages=total_num_pages,
+        )
+        return kv_lens, physical_rows
+    is_padding = topk_indices == -1
+    flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
+        num_tokens, topk
+    )
+    if page_indices is not None:
         tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
         seq_ids_segment = jnp.repeat(
             jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
@@ -5334,6 +5398,7 @@ def sparse_attention_chunk(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
+    sparsecore_gather_ring_buffers: int = 0,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -5423,9 +5488,9 @@ def sparse_attention_chunk(
     `packed_rope` (SparseCore layout only): the rope cache holds 16 words per
     token (and `kv_write` writes 16-word rope tokens); the gather returns the
     same padded rows either way.
-    `packed_gather` (with `group_tab`): the gathered rope buffer holds eight
-    keys per row without the zero tail (`dsa_gather_native_sc(packed_out=)`),
-    and so does `pre_gathered`'s.
+    `packed_gather` (with `group_tab`, or uncapped non-DCP SparseCore): the
+    gathered rope buffer holds eight keys per row without the zero tail
+    (`dsa_gather_native_sc(packed_out=)`), and so does `pre_gathered`'s.
     `gather_window_cache` (with `group_tab`): `window_indices` is the window
     prep's list (`prepare_capped_window_live_fused(window_cache=True)`),
     gathered by `dsa_gather_native_sc(window_cache=True)`.
@@ -5453,8 +5518,19 @@ def sparse_attention_chunk(
         raise ValueError("topk_cap requires the sparsecore cache layout")
     if packed_rope and not sparsecore_layout:
         raise ValueError("packed_rope requires the sparsecore cache layout")
-    if packed_gather and (group_tab is None or topk_cap is None):
-        raise ValueError("packed_gather needs the live-group capped path")
+    if packed_gather and not (
+        (group_tab is not None and topk_cap is not None)
+        or (
+            sparsecore_layout
+            and topk_cap is None
+            and not is_dcp_mode
+            and not row_widths
+        )
+    ):
+        raise ValueError(
+            "packed_gather needs the live-group capped path or the uncapped "
+            "non-DCP SparseCore path"
+        )
     if gather_window_cache and (group_tab is None or kv_write is not None):
         raise ValueError(
             "gather_window_cache needs the live-group path without kv_write"
@@ -5837,6 +5913,15 @@ def sparse_attention_chunk(
         )
         if live_views is None and row_levers and row_widths and capped_windows:
             # Decode body levers on the row-widths body.
+            kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
+        elif (
+            live_views is None
+            and row_levers
+            and capped_windows is None
+            and sparsecore_layout
+            and not is_dcp_mode
+        ):
+            # Plain body levers on the uncapped non-DCP body.
             kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
         if live_views is not None:
             group_body = functools.partial(
@@ -6235,6 +6320,20 @@ def sparse_attention_chunk(
                     num_live_indices=num_valid_indices,
                     live_multiple=kernel_batch_size * topk,
                 )
+            if (
+                sparsecore_gather_ring_buffers
+                and sparsecore_gather_pipelined
+                and not is_dcp_mode
+                and not sparsecore_gather_early_dma
+                and not (small_chunk and small_chunk_live_gather)
+                and native_sc_gather.ring_gather_supported(
+                    native_sc_gather.live_vec_geometry(chunk_size * topk, gather_atoms)[
+                        2
+                    ],
+                    sparsecore_gather_ring_buffers,
+                )
+            ):
+                live_kwargs["ring_buffers"] = sparsecore_gather_ring_buffers
             gathered_nope_buffer, gathered_rope_buffer = (
                 native_sc_gather.dsa_gather_native_sc(
                     cache_kv_nope,
@@ -6248,12 +6347,13 @@ def sparse_attention_chunk(
                     **({"is_dcp_mode": True} if is_dcp_mode else {}),
                     **({"linear_indices": True} if linear_indices else {}),
                     packed_rope=packed_rope,
+                    **({"packed_out": True} if packed_gather else {}),
                     **live_kwargs,
                 )
             )
             gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
             gathered_rope_buffer = gathered_rope_buffer.reshape(
-                chunk_size, topk // native_sc_gather.ROPE_PACKING, 128
+                chunk_size, topk // gathered_rope_keys_per_row, 128
             )
         else:
             assert indices is not None

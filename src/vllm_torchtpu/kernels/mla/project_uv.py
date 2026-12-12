@@ -24,9 +24,15 @@ transposing ``[T, H, C] -> [H, T, C]`` in HBM, multiplying, and transposing
 performing the 8-head sublane swap inside VMEM on the XLU and running native
 ``bf16 x fp8`` / ``bf16 x bf16`` MXU dots with ``f32`` accumulation and
 optional per-head channel scaling.
+
+``fused_project_uv_quant`` is the same projection fused with the per-token fp8
+quant of the o_proj input: it writes the quantized rows ``[T, H * V]`` the
+o_proj matmul reads, instead of bf16 ``[T, H, V]``.
 """
 
 from __future__ import annotations
+
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -184,3 +190,122 @@ def fused_project_uv(
         interpret=interpret,
         name=f"fused_project_uv_unscaled_t{tokens}_h{heads}_v{v_head_dim}",
     )(p_in, w_uv)
+
+
+# fused_project_uv_quant: tokens per grid step. The [T, H, C] block, its
+# head-major copy, W_UV, the bf16 rows and the fp8 output fit 56 MiB at 64 heads
+# x 512 x 256 with 128 (256 does not).
+UV_QUANT_TOKEN_BLOCK = 128
+
+
+def _uv_quant_vmem_bytes(
+    block_t: int, heads: int, latent_dim: int, v_head_dim: int, itemsize: int
+) -> int:
+    """Double-buffered input block and its head-major copy, single-buffered
+    W_UV, the bf16 row scratch and the double-buffered fp8 output."""
+    width = heads * v_head_dim
+    return (
+        3 * block_t * heads * latent_dim * itemsize
+        + heads * latent_dim * v_head_dim * itemsize
+        + block_t * width * itemsize
+        + 2 * block_t * width
+    )
+
+
+def can_use_fused_project_uv_quant(
+    tokens: int, heads: int, latent_dim: int, v_head_dim: int
+) -> bool:
+    """Whether ``fused_project_uv_quant`` serves ``[tokens, heads, latent_dim]``
+    x ``[heads, latent_dim, v_head_dim]``: whole token blocks, whole 8-head
+    sublane groups and lane-aligned latent and value widths."""
+    return (
+        tokens >= UV_QUANT_TOKEN_BLOCK
+        and tokens % UV_QUANT_TOKEN_BLOCK == 0
+        and heads % HEAD_BLOCK == 0
+        and latent_dim % LANE_ALIGN == 0
+        and v_head_dim % LANE_ALIGN == 0
+    )
+
+
+def _uv_quant_kernel(p_ref, w_ref, q_ref, s_ref, y_ref, *, q_max: float):
+    heads, _, v_head_dim = w_ref.shape
+    # Head-major in VMEM: the MXU takes one head's [block_t, C] rows at a time.
+    p_htc = pltpu.einshape("thc->htc", p_ref[...])
+    peak = None
+    for h in range(heads):
+        y = jnp.dot(p_htc[h], w_ref[h], preferred_element_type=jnp.float32).astype(
+            y_ref.dtype
+        )
+        y_ref[:, h * v_head_dim : (h + 1) * v_head_dim] = y
+        y_abs = jnp.abs(y.astype(jnp.float32))
+        peak = y_abs if peak is None else jnp.maximum(peak, y_abs)
+    assert peak is not None
+    amax = jnp.max(peak, axis=-1, keepdims=True)
+    scale = amax / jnp.float32(q_max)
+    scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+    s_ref[...] = scale
+    for h in range(heads):
+        cols = slice(h * v_head_dim, (h + 1) * v_head_dim)
+        yf = y_ref[:, cols].astype(jnp.float32)
+        q_ref[:, cols] = jnp.clip(yf / scale, -q_max, q_max).astype(q_ref.dtype)
+
+
+def fused_project_uv_quant(
+    partial: jax.Array,
+    w_uv: jax.Array,
+    q_dtype: jnp.dtype,
+    *,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> tuple[jax.Array, jax.Array]:
+    """``quantize_tensor(bmm(partial, w_uv) as [T, H * V], q_dtype)`` in one pass,
+    bit for bit: ``partial [T, H, C]`` (the attention output, read in its own
+    layout) by ``w_uv [H, C, V]`` into bf16 token-major rows, then their per-row
+    quant (amax over the bf16 row, ``scale = amax / q_max`` with 0 -> 1). The
+    bf16 rows never leave VMEM.
+
+    Returns ``x_q [T, H * V]`` in ``q_dtype`` and ``x_scale [T, 1]`` f32.
+    """
+    tokens, heads, latent_dim = partial.shape
+    v_head_dim = w_uv.shape[2]
+    if w_uv.shape[:2] != (heads, latent_dim) or not can_use_fused_project_uv_quant(
+        tokens, heads, latent_dim, v_head_dim
+    ):
+        raise ValueError(
+            f"Unsupported fused_project_uv_quant shape: partial={partial.shape}, "
+            f"w_uv={w_uv.shape}"
+        )
+    block_t = UV_QUANT_TOKEN_BLOCK
+    width = heads * v_head_dim
+    q_max = float(jnp.finfo(q_dtype).max)
+    vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
+    need = _uv_quant_vmem_bytes(
+        block_t, heads, latent_dim, v_head_dim, partial.dtype.itemsize
+    )
+    if need > vmem:
+        raise ValueError(
+            f"fused_project_uv_quant: {heads} heads x {latent_dim} x {v_head_dim} "
+            f"need {need} bytes of VMEM at {block_t} tokens, over {vmem}"
+        )
+    return pl.pallas_call(
+        functools.partial(_uv_quant_kernel, q_max=q_max),
+        grid=(tokens // block_t,),
+        in_specs=[
+            pl.BlockSpec((block_t, heads, latent_dim), lambda t: (t, 0, 0)),
+            pl.BlockSpec(w_uv.shape, lambda t: (0, 0, 0), pipeline_mode=pl.Buffered(1)),
+        ],
+        out_specs=[
+            pl.BlockSpec((block_t, width), lambda t: (t, 0)),
+            pl.BlockSpec((block_t, 1), lambda t: (t, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((tokens, width), q_dtype),
+            jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
+        ],
+        scratch_shapes=[pltpu.VMEM((block_t, width), partial.dtype)],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem,
+        ),
+        interpret=interpret,
+        name=f"fused_project_uv_quant_t{tokens}_h{heads}_v{v_head_dim}",
+    )(partial, w_uv)

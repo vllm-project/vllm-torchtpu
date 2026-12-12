@@ -1021,9 +1021,21 @@ def sparse_mla_attention(
             sm_scale=sm_scale or 1.0,
             k_scale=dequant_scale,
             cache_layout=cache_layout,
+            sparsecore_gather_ring_buffers=envs.TPU_SPARSE_MLA_GATHER_RING_BUFFERS,
+            plain_body_levers=_plain_body_levers(envs.TPU_SPARSE_MLA_PLAIN_BODY_LEVERS),
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,
+            **(
+                {"packed_gather": True}
+                if envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE
+                and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+                and topk_idx.shape[0]
+                > envs.bucket_gate_edge(
+                    envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS
+                )
+                else {}
+            ),
         )
 
         lkv_dim = ql_nope.shape[-1]
@@ -1224,6 +1236,16 @@ def _decode_body_levers(value: str) -> tuple[str, ...]:
         return ()
     if value == "1":
         return sparse_mla_kernel.DECODE_BODY_DEFAULT
+    return tuple(v.strip() for v in value.split(",") if v.strip())
+
+
+def _plain_body_levers(value: str) -> tuple[str, ...]:
+    """TPU_SPARSE_MLA_PLAIN_BODY_LEVERS -> the plain body's lever tuple ("1" =
+    `PLAIN_BODY_DEFAULT`, else a comma list; empty / "0" = off)."""
+    if not value or value == "0":
+        return ()
+    if value == "1":
+        return sparse_mla_kernel.PLAIN_BODY_DEFAULT
     return tuple(v.strip() for v in value.split(",") if v.strip())
 
 

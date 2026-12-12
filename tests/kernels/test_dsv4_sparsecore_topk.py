@@ -472,10 +472,17 @@ SAMPLED_BOUND_ROWS = [
 def _sampled_bound_case(b, n, longest, p, kind, rng):
     """`_short_rows_case` rows, plus two kinds aimed at the bound's sample (every
     FILTER_SAMPLE_STRIDE-th chunk of LANES keys): "sample_low" puts the sample far
-    below the rest, so nearly every key passes the bound (more survivors than a
-    subcore keeps); "sample_high" puts the first tenth of the sample far above
-    everything, so fewer than k keys pass. Both must take the fallback."""
-    base = {"sample_low": "random", "sample_high": "random"}.get(kind, kind)
+    below the rest of a part that starts on a sample chunk; "constant" makes every
+    key equal, so all of them pass the bound (more survivors than a subcore keeps);
+    "sample_high" puts the first tenth of the sample far above everything, so
+    fewer than k keys pass. The last two must take the fallback. "mixed" puts
+    "constant" rows on every third wave of P = 2 groups and "sample_high" on every
+    fifth row: waves that fall back sit between waves whose survivors are
+    selected while the next part lands, and single groups fall back inside
+    them."""
+    base = (
+        "random" if kind in ("sample_low", "sample_high", "constant", "mixed") else kind
+    )
     scores, row_lengths = _short_rows_case(b, n, longest, p, base, rng)
     col = np.arange(longest)
     sampled = (col // LANES) % sc_module.FILTER_SAMPLE_STRIDE == 0
@@ -483,13 +490,29 @@ def _sampled_bound_case(b, n, longest, p, kind, rng):
         scores[:, :longest][:, sampled] -= 100.0
     elif kind == "sample_high":
         scores[:, :longest][:, sampled & (col < longest // 10)] += 100.0
+    elif kind == "constant":
+        scores[:, :longest] = 1.0
+    elif kind == "mixed":
+        rows = np.arange(b)
+        high = rows % 5 == 0
+        scores[np.ix_(high, sampled & (col < longest // 10))] += 100.0
+        scores[(rows // 16) % 3 == 1, :longest] = 1.0
     return scores, row_lengths
 
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("b,n,longest,p", SAMPLED_BOUND_ROWS)
 @pytest.mark.parametrize(
-    "kind", ["random", "heavy_ties", "strict_desc", "sample_low", "sample_high"]
+    "kind",
+    [
+        "random",
+        "heavy_ties",
+        "strict_desc",
+        "sample_low",
+        "sample_high",
+        "constant",
+        "mixed",
+    ],
 )
 def test_sampled_bound_is_bitwise_the_whole_row(b, n, longest, p, kind):
     """Selecting on the keys at or above the sampled bound returns exactly what

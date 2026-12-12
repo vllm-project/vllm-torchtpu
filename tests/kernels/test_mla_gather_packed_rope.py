@@ -24,6 +24,9 @@ TPU, or on CPU in the Pallas TPU interpreter; the SparseCore gather test needs
 a TPU.
 """
 
+import os
+import sys
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -31,8 +34,15 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla
-from vllm_torchtpu.kernels.mla.sparse import native_sc_cache_layout, native_sc_gather
+sys.path.insert(0, os.path.dirname(__file__))
+import sparse_mla_cpu_interpret as cpu_interpret  # noqa: E402
+
+from vllm_torchtpu.kernels.mla import kv_cache_utils  # noqa: E402
+from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla  # noqa: E402
+from vllm_torchtpu.kernels.mla.sparse import (  # noqa: E402
+    native_sc_cache_layout,
+    native_sc_gather,
+)
 
 pytestmark = pytest.mark.tpu_test
 
@@ -308,3 +318,142 @@ def test_gather_packed_out_matches_the_padded_rows():
                 np.asarray(rope1)[: rows // 8],
                 regroup_rope(np.asarray(rope0)[: rows // 4]),
             )
+
+
+def uncapped_gathered_chunk(seed, kv_lens):
+    """One uncapped chunk's gathered buffers (token-major, padded rope rows).
+
+    Keys past a token's kv_len hold NaN bytes in NoPE and in their 64 rope
+    bytes; every rope tail is zero, as the gather writes it."""
+    rng = np.random.default_rng(seed)
+    tokens = kv_lens.shape[0]
+    nope = np.full((tokens, TOPK, 4 * 128), NAN_BYTE, np.uint8)
+    rope = np.zeros((tokens, TOPK, 128), np.uint8)
+    rope[..., :64] = NAN_BYTE
+    for t, kv in enumerate(kv_lens):
+        nope[t, :kv] = _finite_bytes(rng, (kv, 512))
+        rope[t, :kv, :64] = _finite_bytes(rng, (kv, 64))
+    nope_words = native_sc_cache_layout.pack_nope(nope.reshape(tokens, TOPK, 4, 128))
+    rope_words = native_sc_cache_layout.pack_selected_rope_for_tc(rope)
+    return nope_words, rope_words
+
+
+def attend_uncapped(nope, rope_rows, kv_lens, *, packed, seed=0):
+    """Non-DCP, uncapped `sparse_attention_chunk` over pre-gathered buffers."""
+    tokens = kv_lens.shape[0]
+    q, q_pe, _ = _queries(seed, tokens, q_rope=False)
+    rope_buf = jnp.asarray(rope_rows).reshape(tokens, -1, 128)
+    pages = jnp.zeros((1, 8, 128), jnp.uint32)
+
+    @jax.jit
+    def run(q, q_pe, nope, rope_buf, kv_lens):
+        return sparse_mla.sparse_attention_chunk(
+            q,
+            pages,
+            pages,
+            kv_lens,
+            None,
+            None,
+            start_pos=0,
+            end_pos=tokens,
+            token_end=jnp.int32(tokens),
+            sm_scale=0.0625,
+            k_scale=0.75,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            topk_override=TOPK,
+            q_pe=q_pe,
+            pre_gathered=(nope, rope_buf, None),
+            packed_gather=packed,
+        )
+
+    out = run(q, q_pe, jnp.asarray(nope), rope_buf, jnp.asarray(kv_lens))
+    return np.asarray(out.astype(jnp.float32))
+
+
+# Uncapped chunk (two kernel batches): full rows, short rows, one-key rows.
+UNCAPPED_KV_LENS = np.r_[
+    TOPK, TOPK, 1, 2, 63, 64, 65, 1023, 1024, 1025, 2047, np.arange(21) * 97 + 5
+].astype(np.int32)
+
+
+def test_packed_rope_rows_attend_bit_identically_uncapped(interpret_on_cpu):
+    nope, rope = uncapped_gathered_chunk(20261210, UNCAPPED_KV_LENS)
+    out0 = attend_uncapped(nope, rope, UNCAPPED_KV_LENS, packed=False)
+    out1 = attend_uncapped(nope, regroup_rope(rope), UNCAPPED_KV_LENS, packed=True)
+    assert np.isfinite(out0).all()
+    np.testing.assert_array_equal(out1, out0)
+
+
+def test_swapped_quads_change_the_uncapped_output(interpret_on_cpu):
+    """Positive control for the uncapped comparison: a key read from the
+    wrong quad changes the output."""
+    nope, rope = uncapped_gathered_chunk(5, UNCAPPED_KV_LENS)
+    swapped = regroup_rope(rope).reshape(-1, 2, 64)[:, ::-1].reshape(-1, 128)
+    out0 = attend_uncapped(nope, rope, UNCAPPED_KV_LENS, packed=False)
+    out1 = attend_uncapped(nope, swapped, UNCAPPED_KV_LENS, packed=True)
+    assert not np.array_equal(out0, out1)
+
+
+def test_uncapped_call_packed_gather_bit_identical_end_to_end():
+    """`sparse_ragged_paged_attention` on the non-DCP SparseCore path (two
+    chunks, packed rope cache), its gather run by the CPU stand-in on CPU:
+    `packed_gather` and the plain body levers return the same output bit for
+    bit."""
+    rng = np.random.default_rng(1210)
+    heads, page_size, pages, topk, tokens, chunk = 32, 64, 32, 512, 256, 128
+    cache_tokens = pages * page_size
+    nope_fp8 = jnp.asarray(
+        rng.standard_normal((cache_tokens, NOPE)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    rope_fp8 = jnp.asarray(
+        rng.standard_normal((cache_tokens, 64)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    cache_nope = kv_cache_utils.pack_tokens(nope_fp8, NOPE).reshape(
+        pages, page_size, 128
+    )
+    cache_rope = kv_cache_utils.pack_tokens(rope_fp8, 64).reshape(
+        pages, page_size // 8, 128
+    )
+    q = jnp.asarray(rng.standard_normal((tokens, heads, NOPE)) * 0.25, jnp.bfloat16)
+    q_pe = jnp.asarray(rng.standard_normal((tokens, heads, 64)) * 0.25, jnp.bfloat16)
+    # Two requests of 128 new tokens over 896 cached; causal top-k with
+    # short rows (kv_len < topk) near each request's start.
+    seqs, seq_pages = 2, pages // 2
+    ctx = 896
+    topk_np = np.full((tokens, topk), -1, np.int32)
+    for t in range(tokens):
+        visible = ctx + t % 128 + 1 if t % 128 > 3 else t % 128 + 1
+        kv = min(topk, visible)
+        topk_np[t, :kv] = rng.permutation(visible)[:kv]
+    page_indices = jnp.asarray(rng.permutation(pages).astype(np.int32))
+    cu_q_lens = jnp.asarray([0, 128, 256], jnp.int32)
+    distribution = jnp.asarray([0, seqs, seqs], jnp.int32)
+    assert seq_pages * page_size >= ctx + 128
+
+    def run(packed, levers=()):
+        sparse_mla.sparse_ragged_paged_attention.clear_cache()
+        with cpu_interpret.cpu_interpret_context():
+            out = sparse_mla.sparse_ragged_paged_attention(
+                q,
+                cache_nope,
+                cache_rope,
+                jnp.asarray(topk_np),
+                page_indices,
+                cu_q_lens,
+                distribution,
+                sm_scale=(NOPE + 64) ** -0.5,
+                k_scale=0.75,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                gather_and_attention_chunk_size=chunk,
+                q_pe=q_pe,
+                packed_rope=True,
+                packed_gather=packed,
+                plain_body_levers=levers,
+            )
+            return np.asarray(jax.block_until_ready(out).astype(jnp.float32))
+
+    out0 = run(False)
+    assert np.isfinite(out0).all()
+    np.testing.assert_array_equal(run(True), out0)
+    np.testing.assert_array_equal(run(True, sparse_mla.PLAIN_BODY_LEVERS), out0)
+    np.testing.assert_array_equal(run(False, sparse_mla.PLAIN_BODY_LEVERS), out0)

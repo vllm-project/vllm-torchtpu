@@ -1438,6 +1438,7 @@ def _effective_row_lengths(
         "decode_ring",
         "shared_meta",
         "dcp_axis_name",
+        "overlap_fn",
     ),
 )
 def streamindex_topk(
@@ -1475,7 +1476,9 @@ def streamindex_topk(
     decode_ring: int = 0,
     shared_meta: bool = False,
     dcp_axis_name: str | None = None,
-) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied])
+    overlap_fn=None,
+    overlap_args: tuple = (),
+) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied | overlap_out])
     """StreamIndex Top-K retrieval.
 
     Args:
@@ -1585,11 +1588,20 @@ def streamindex_topk(
         ranks), and the result is this rank's share of it, as rank-local
         positions packed into a prefix and `-1` padded. No merge is needed
         afterwards. Needs `return_scores=False`.
+      overlap_fn: optional TensorCore work, independent of the top-k, run in
+        the last chunk's SparseCore top-k window: `overlap_args[0]` goes
+        through the `final_sc_tie` barrier, so `overlap_fn(*overlap_args)`
+        cannot start before that chunk's scores exist, and its result is
+        returned last. Unlike `final_sc_tie` it works with
+        `enable_early_exit`: the barrier sits inside the branch, and the
+        short-sequence branch runs `overlap_fn` unpinned.
+      overlap_args: tuple of arrays `overlap_fn` takes.
 
     Returns:
       Top-K indices (rank-local when `cp_size > 1`, global compressed positions
       when `cp_size == 1`), or `(indices, scores)` if `return_scores`. Unfilled
-      slots are `-1` with score `-inf`.
+      slots are `-1` with score `-inf`. With `overlap_fn`, its output is
+      appended.
     """
     # Scale factors for the FP8 index cache format are packed directly inside
     # `cache_kv`, keeping HBM transactions fused.
@@ -1617,6 +1629,11 @@ def streamindex_topk(
         )
     if decode_ring < 0 or decode_ring == 1:
         raise ValueError(f"decode_ring must be 0 or at least 2, got {decode_ring}.")
+    if overlap_fn is not None and final_sc_tie:
+        raise ValueError("overlap_fn ties its own input; drop final_sc_tie.")
+    if overlap_args and overlap_fn is None:
+        raise ValueError("overlap_args needs overlap_fn")
+    sc_tie = tuple(final_sc_tie) or tuple(overlap_args[:1])
     interleave_c = interleave_size // compression_ratio if cp_size > 1 else 1
 
     if num_kv_pages_per_block is None or num_queries_per_block is None:
@@ -2136,10 +2153,8 @@ def streamindex_topk(
                     ((0, 0), (0, k - scores.shape[1])),
                     constant_values=BITS_NEG_INF,
                 )
-            if final_sc_tie and m == num_chunks - 1:
-                _, tied = lax.optimization_barrier(
-                    (scores[:1, :128], tuple(final_sc_tie))
-                )
+            if sc_tie and m == num_chunks - 1:
+                _, tied = lax.optimization_barrier((scores[:1, :128], sc_tie))
 
             if dcp_axis_name is not None:
                 # Chained: every rank must run the chunks' calls in one order.
@@ -2180,7 +2195,10 @@ def streamindex_topk(
                     )
                 )
 
-        extra = (tied,) if final_sc_tie else ()
+        if overlap_fn is not None:
+            extra = (overlap_fn(*tied, *overlap_args[1:]),)
+        else:
+            extra = (tied,) if final_sc_tie else ()
         if lane_gather_axis is not None:
             # [chunk, lane, row, k] -> every lane's rows, lane-major.
             out = jnp.stack(lane_parts).transpose(1, 0, 2, 3).reshape(-1, k)
@@ -2222,7 +2240,10 @@ def streamindex_topk(
         )
         max_valid_idx = jnp.where(token_idx < cu_q_lens[-1], max_valid_idx, -1)
         s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]
-        return jnp.where(s_idx <= max_valid_idx[:, None], s_idx, -1)
+        out = jnp.where(s_idx <= max_valid_idx[:, None], s_idx, -1)
+        if overlap_fn is not None:
+            return out, overlap_fn(*overlap_args)
+        return out
 
     if not enable_early_exit:
         return _common_path(None)

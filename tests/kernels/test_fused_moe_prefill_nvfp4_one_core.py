@@ -1376,6 +1376,39 @@ def test_nan_poisoned_padding_rows_exact_zero(
     assert _rel_l2(got[:-pad], want[:-pad]) <= 2e-3
 
 
+@pytest.mark.parametrize("tokens", [512, 1000])
+def test_padded_routes_take_the_zero_rows_in_turn(
+    replay: _Replay, monkeypatch: pytest.MonkeyPatch, tokens: int
+):
+    """Padded tokens' routes read the zero rows in turn, each row an equal share,
+    and the output is bit for bit what one shared zero row gives."""
+    cfg = SHAPE_B
+    w1, w2, s1, s2 = _weights(cfg, seed=10)
+    x, tw, ids = _routing(tokens, cfg, "nan_padding", seed=11)
+    combine = nvfp4_kernel._combine_local
+    calls = []
+
+    def spy(slab, slab_row, coeff, **kw):
+        calls.append((slab, np.asarray(slab_row), coeff, kw))
+        return combine(slab, slab_row, coeff, **kw)
+
+    monkeypatch.setattr(nvfp4_kernel, "_combine_local", spy)
+    got = _run_one_core(x, tw, ids, w1, w2, s1, s2, ic=cfg["ic"], act_mode="w4a8")
+    ((slab, slab_row, coeff, kw),) = calls
+    routes = tw.size
+    zero_rows = nvfp4_kernel._ZERO_ROWS
+    invalid = slab_row[tw == 0]
+    assert invalid.size > zero_rows
+    assert np.all((invalid >= routes) & (invalid < routes + zero_rows))
+    share = np.bincount(invalid - routes, minlength=zero_rows)
+    assert share.max() - share.min() <= 1
+    one_row = jnp.asarray(np.where(tw == 0, routes, slab_row))
+    want = np.asarray(combine(slab, one_row, coeff, **kw), F32)
+    spread = np.asarray(combine(slab, jnp.asarray(slab_row), coeff, **kw), F32)
+    np.testing.assert_array_equal(spread, want)
+    assert np.isfinite(got).all() and np.all(got[tw.sum(axis=1) == 0] == 0)
+
+
 # ==============================================================================
 # 3. TPU Mosaic lowering at abstract GLM-5.2 TP1 shapes (CPU, no allocation)
 # ==============================================================================

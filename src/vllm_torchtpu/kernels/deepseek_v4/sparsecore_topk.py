@@ -54,13 +54,14 @@ Single-stage multi-subcore selection with VMEM_SHARED global histogram:
 8. ``TPU_SC_TOPK_SAMPLED_BOUND`` (with 7, P > 1): the L0 and L1 histograms of
    a sample of each row (every FILTER_SAMPLE_STRIDE-th chunk) give a key bound
    that about max(FILTER_TARGET, 2k) of its keys reach; one pass compacts the
-   keys at or above it to the front of each subcore's part, in column order,
-   and the exact selection runs on them alone. The full-row L0 histogram, whose
-   scatter-add costs per distinct bucket in a chunk, and every later full-row
-   pass go away. The survivors hold the top k and all of its boundary ties
-   whenever there are at least k of them, which the exact L0 total checks; a
-   row with fewer, or with more than FILTER_CAP in one part, is fetched again
-   and selected whole. Bitwise identical.
+   keys at or above it into a survivor buffer, in column order, and the exact
+   selection runs on them alone while the next wave's part lands over this
+   one (a part too long to double-buffer no longer waits for the whole wave).
+   The full-row L0 histogram, whose scatter-add costs per distinct bucket in a
+   chunk, and every later full-row pass go away. The survivors hold the top k
+   and all of its boundary ties whenever there are at least k of them, which
+   the exact L0 total checks; a row with fewer, or with more than FILTER_CAP in
+   one part, is fetched again and selected whole. Bitwise identical.
 
 Output rows are the top-k column indices in unspecified order, ``-1``
 suffix-padded, matching an exact top-k over the given scores as a set (equal
@@ -92,11 +93,14 @@ MAX_SLICE_WORDS = 32 * 1024
 SCAN_UNROLL = 8
 # TPU_SC_TOPK_SAMPLED_BOUND (module docstring, 8): sample every FILTER_SAMPLE_STRIDE-th
 # chunk, aim the bound at max(FILTER_TARGET, 2k) keys a row, keep up to FILTER_CAP a
-# subcore.
+# subcore: twice a whole row's aim at k <= 2048 (at k = 4096 the aim equals the cap,
+# so a row whose survivors crowd into one part falls back more often). The survivor
+# keys and their columns take 2 * FILTER_CAP words of tile memory together; 16384
+# each no longer fits the k = 4096 calls at 1M width.
 FILTER_SAMPLE_LOG = 4
 FILTER_SAMPLE_STRIDE = 1 << FILTER_SAMPLE_LOG
 FILTER_TARGET = 4096
-FILTER_CAP = 16384
+FILTER_CAP = 8192
 FILTER_POISON = 1 << 24
 
 L0_SHIFT = 24
@@ -431,10 +435,18 @@ def _topk_body(
         merge_owner: Any = None,
         out_base: Any = 0,
         refetch: Any = None,
+        view: Any = None,
+        prefetch: Any = None,
     ):
         """One wave. The wave loop passes the wave, its row length and this
         subcore's column range; the DCP merge's emit_pipeline reads them off
-        the grid and the lengths block."""
+        the grid and the lengths block.
+
+        With the sampled bound (`refetch`), `view(True)` is the buffer the
+        survivors are compacted into and `view(False)` this wave's part
+        (`scores_vmem`); `prefetch` starts the next wave's fetch over the part,
+        once: right after the compaction when the survivors are selected, else
+        after the last read of the part."""
         if w is None:
             w = pl.program_id(0)
         row = (
@@ -459,28 +471,36 @@ def _topk_body(
             i_hi = jnp.clip(row_eff_len - lo, 0, cap)
         walk_chunks = _cdiv_dyn(i_hi)
 
-        def mask_tail(n_valid, chunks):
+        def mask_tail(n_valid, chunks, ref=None):
+            ref = scores_vmem if ref is None else ref
+
             @pl.when(n_valid > 0)
             def _():
                 tail = (chunks - 1) * LANES
-                scores_vmem[pl.ds(tail, LANES)] = jnp.where(
+                ref[pl.ds(tail, LANES)] = jnp.where(
                     tail + lane_iota < n_valid,
-                    scores_vmem[pl.ds(tail, LANES)],
+                    ref[pl.ds(tail, LANES)],
                     jnp.int32(BITS_NEG_INF),
                 )
 
-        def hist0_body(i):
-            key = monotone_key(scores_vmem[pl.ds(i * LANES, LANES)])
-            scores_vmem[pl.ds(i * LANES, LANES)] = key
-            bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
-            hist_add(bucket, key > neg_inf_key)
+        def hist0_on(ref):
+            def hist0_body(i):
+                key = monotone_key(ref[pl.ds(i * LANES, LANES)])
+                ref[pl.ds(i * LANES, LANES)] = key
+                bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
+                hist_add(bucket, key > neg_inf_key)
+
+            return hist0_body
 
         use_filter = refetch is not None
         filtered = jnp.bool_(False)
+        hist_view = scores_vmem
         if use_filter:
+            assert view is not None and prefetch is not None
             # The sampled bound (module docstring, 8): the sample's L0 and L1
-            # histograms, then the keys at or above the bound compacted in place,
-            # their columns in cand_col_vmem.
+            # histograms, then the keys at or above the bound compacted into
+            # `view(True)`, their columns in cand_col_vmem, so the next part can
+            # land over this one while the selection runs on them.
             mask_tail(i_hi, walk_chunks)
             sample_chunks = jnp.right_shift(
                 walk_chunks + (FILTER_SAMPLE_STRIDE - 1), FILTER_SAMPLE_LOG
@@ -523,11 +543,15 @@ def _topk_body(
             b1_s = find_bucket(NUM_BUCKETS // LANES, in_bucket_s - quota_s)
             gate_s, _ = key_window(jnp.left_shift(prefix_s, 8) | b1_s, jnp.int32(16))
 
+            surv_vmem = view(True)
+
             def compact_body(i, woff):
                 bits = scores_vmem[pl.ds(i * LANES, LANES)]
                 surv = monotone_key(bits) > gate_s
                 plsc.store_compressed(
-                    scores_vmem.at[pl.ds(woff, LANES)], bits, mask=surv
+                    surv_vmem.at[pl.ds(jnp.minimum(woff, FILTER_CAP), LANES)],
+                    bits,
+                    mask=surv,
                 )
                 plsc.store_compressed(
                     # pyrefly: ignore[missing-attribute]
@@ -540,15 +564,20 @@ def _topk_body(
             n_surv = plsc.parallel_loop(
                 0, jnp.where(use_rows, walk_chunks, 0), unroll=4, carry=jnp.int32(0)
             )(compact_body)  # pytype: disable=bad-argument-type
-            surv_chunks = _cdiv_dyn(n_surv)
-            mask_tail(jnp.where(use_rows, n_surv, 0), surv_chunks)
+            pl.when(use_rows)(prefetch)
+            # Past FILTER_CAP the part is poisoned below and selected whole; the
+            # walks stay inside the survivor buffer meanwhile.
+            n_kept = jnp.minimum(n_surv, FILTER_CAP)
+            surv_chunks = _cdiv_dyn(n_kept)
+            mask_tail(jnp.where(use_rows, n_kept, 0), surv_chunks, surv_vmem)
             hist_chunks = jnp.where(use_rows, surv_chunks, walk_chunks)
+            hist_view = view(use_rows)
         else:
             mask_tail(i_hi, walk_chunks)
             hist_chunks = walk_chunks
 
         zero_hist(NUM_BUCKETS // LANES)
-        plsc.parallel_loop(0, hist_chunks, unroll=SCAN_UNROLL)(hist0_body)
+        plsc.parallel_loop(0, hist_chunks, unroll=SCAN_UNROLL)(hist0_on(hist_view))
         if use_filter:
             # A part with more survivors than cand_col_vmem holds poisons the
             # group's total, so the whole group takes the fallback below.
@@ -578,13 +607,15 @@ def _topk_body(
             zero_hist(jnp.where(fallback, NUM_BUCKETS // LANES, 0))
             plsc.parallel_loop(
                 0, jnp.where(fallback, walk_chunks, 0), unroll=SCAN_UNROLL
-            )(hist0_body)
+            )(hist0_on(scores_vmem))
             sync_and_reduce_hist(2, fallback)
             total_fb = scan_glob(jnp.where(fallback, NUM_BUCKETS // LANES, 0))
             total = jnp.where(fallback, total_fb, total)
             filtered = use_rows & ~fallback
             # pyrefly: ignore[unbound-name]
             walk_chunks = jnp.where(filtered, surv_chunks, walk_chunks)
+            # The levels and the emit read the selected keys from here on.
+            scores_vmem = view(filtered)
         keep_all = total <= k
 
         b_star = find_bucket(NUM_BUCKETS // LANES, total - k)
@@ -1019,6 +1050,10 @@ def _topk_body(
                 unroll=4,
                 carry=(jnp.int32(0), prior_ties),
             )(emit_ranked)
+
+        if use_filter:
+            # pyrefly: ignore[unbound-name]
+            pl.when(~use_rows | fallback)(prefetch)
 
         if merge_coop:
             # Only the subcore holding this rank's own segment emits; it writes the
@@ -1516,6 +1551,8 @@ def _topk_body(
         lengths_vmem = meta_vmem
     stride = p * slice_len if row_stride is None else row_stride
     _, half = _slice_buffer(num_waves, slice_len)
+    # The sampled bound's survivor buffer heads the slice buffer; parts follow.
+    part_base = _survivor_words(sampled_bound)
 
     def wave_info(wave):
         """Row length, busy flag and this subcore's column range."""
@@ -1545,7 +1582,7 @@ def _topk_body(
         src = pl.multiple_of(row * stride + lo, LANES)
         return pltpu.make_async_copy(
             scores_hbm.at[pl.ds(src, words)],
-            slices_vmem.at[pl.ds(pl.multiple_of(off, LANES), words)],
+            slices_vmem.at[pl.ds(pl.multiple_of(part_base + off, LANES), words)],
             slice_sems.at[(off > 0).astype(jnp.int32)],
         )
 
@@ -1556,8 +1593,19 @@ def _topk_body(
         def _():
             slice_copy(wave, off, lo, words).start()
 
-    def refetch_part(wave, off, lo, words):
-        # Waited at once: only the sampled bound's rare fallback refetches.
+    def wait_fetch(wave, off):
+        _, _, _, lo, words = wave_info(wave)
+
+        @pl.when(words > 0)
+        def _():
+            slice_copy(wave, off, lo, words).wait()
+
+    def refetch_part(wave, off, lo, words, landing=None):
+        # Waited at once: only the sampled bound's rare fallback refetches. The
+        # next part may be landing over this one already (`landing`).
+        if landing is not None:
+            pl.when(landing[0])(functools.partial(wait_fetch, *landing[1:]))
+
         @pl.when(words > 0)
         def _():
             cp = slice_copy(wave, off, lo, words)
@@ -1580,7 +1628,9 @@ def _topk_body(
         #                        wave's selection.
         #   either part > half:  a part that long needs the whole buffer, so
         #                        the next part is fetched into 0 only after
-        #                        this wave is done, and its DMA is exposed.
+        #                        this wave is done, and its DMA is exposed --
+        #                        under the sampled bound, once this part is
+        #                        compacted (`_run_step`'s `prefetch`).
         #
         # A static double buffer would need two full-width slices, which do
         # not fit tile memory once n > MAX_SLICE_WORDS; that is what used to
@@ -1598,18 +1648,35 @@ def _topk_body(
         def _():
             slice_copy(wave, off, lo, words).wait()
 
+        part_off = pl.multiple_of(part_base + off, LANES)
+        # A part that fills the buffer: the next one is fetched once this one is
+        # read, from inside the step under the sampled bound.
+        late = has_next & ~early
+        fetch_next = functools.partial(start_fetch, wave + 1, next_off)
+        step_kw = {}
+        if sampled_bound:
+
+            def view(survivors):
+                start = pl.multiple_of(jnp.where(survivors, 0, part_off), LANES)
+                return slices_vmem.at[pl.ds(start, slice_len)]
+
+            step_kw = dict(
+                refetch=functools.partial(
+                    refetch_part, wave, off, lo, words, (late, wave + 1, next_off)
+                ),
+                view=view,
+                prefetch=lambda: pl.when(late)(fetch_next),
+            )
         pl.when(busy)(
             functools.partial(
                 _run_step,
-                slices_vmem.at[pl.ds(off, slice_len)],
+                slices_vmem.at[pl.ds(part_off, slice_len)],
                 None,
                 w=wave,
                 row_len=row_len,
                 col_lo=lo,
                 col_cap=part,
-                refetch=functools.partial(refetch_part, wave, off, lo, words)
-                if sampled_bound
-                else None,
+                **step_kw,
             )
         )
         if write_empty:
@@ -1617,7 +1684,11 @@ def _topk_body(
             pl.when(~busy & (row < b) & (s == 0))(
                 functools.partial(write_empty_row, row)
             )
-        pl.when(has_next & ~early)(functools.partial(start_fetch, wave + 1, next_off))
+        # Under the sampled bound a busy step starts the next fetch itself (after
+        # the compaction, or after its last read when unfiltered or falling back,
+        # once the refetch has waited the first start); only an idle wave does here.
+        fetch_after_step = (late & ~busy) if sampled_bound else late
+        pl.when(fetch_after_step)(fetch_next)
         return next_off
 
     if use_p1_async_out:
@@ -1855,6 +1926,12 @@ COOP_V2_TESTED_SHAPES = frozenset(
 )
 
 
+def _survivor_words(sampled_bound: bool) -> int:
+    """Words of the sampled bound's survivor buffer, at the head of the slice
+    buffer (FILTER_CAP keys and the 16-lane tail slack of the compaction)."""
+    return FILTER_CAP + 2 * LANES if sampled_bound else 0
+
+
 def _slice_buffer(num_waves: int, slice_len: int) -> tuple[int, int]:
     """(words, half) of a subcore's slice buffer on the wave loop.
 
@@ -2089,7 +2166,9 @@ def _sc_topk_direct(
         pltpu.VMEM((padded_b + LANES,), jnp.int32)
         if wave_loop and not (one_subcore_capacity or range_call)
         else None,  # meta_vmem
-        pltpu.VMEM((slice_words,), jnp.int32) if wave_loop else None,  # slices_vmem
+        pltpu.VMEM((_survivor_words(sampled_bound) + slice_words,), jnp.int32)
+        if wave_loop
+        else None,  # slices_vmem
         pltpu.SemaphoreType.DMA((2,)) if wave_loop else None,  # slice_sems
         pltpu.SemaphoreType.DMA((2 * p,)) if coop_v2 else None,  # gather_sems
         pltpu.VMEM((k + LANES,), jnp.int32) if shared_gather else None,  # oidx_vmem
