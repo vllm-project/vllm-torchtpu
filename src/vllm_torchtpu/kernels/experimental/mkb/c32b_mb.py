@@ -170,14 +170,19 @@ def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
     form = S.served_ar_form(t, g.h, g.ep)
     ar, tab = "flat", None
     if os.environ.get("MKB_C32B_AR", "served") == "served" and not cfg.interpret:
+        # MKB_C32B_FORM=<T>:<form>[,...] overrides Kernel A's form per T (e.g. 48:hier_ag, 64:rh_i8@4; MKB only)
+        over = dict(kv.split(":", 1) for kv in os.environ.get("MKB_C32B_FORM", "").split(",") if kv)
+        if str(t) in over:
+            form = over[str(t)]
         if form.startswith("hier_"):
             ar, tab = form, S._ar_args(g.ep, g.h)[5]
         elif form.startswith("rh_"):
             from vllm_torchtpu import envs
-            ar, tab = f"{form}@{max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1)}", S._ar_args(g.ep, g.h)[6]
+            ar = form if "@" in form else f"{form}@{max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1)}"
+            tab = S._ar_args(g.ep, g.h)[6]
         if form.startswith(("hier_", "rh_")) and tab is None:
             # deviceless AOT (no TPU device coords): the canonical tpu7x 2x2x1 layout table (same shapes / code)
-            tab = _canonical_tab(form, g.ep)
+            tab = _canonical_tab(form.split("@")[0], g.ep)
 
     def fn(o):
         w = {nm: o[f"{nm}_00"] for nm in S.W_NAMES}
