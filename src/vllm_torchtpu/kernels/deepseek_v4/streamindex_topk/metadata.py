@@ -77,12 +77,23 @@ def cp_rank_as_data(cp_axis_name: str, cp_size: int):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MetadataRef:
-    """Ref containers for pipeline step schedule indexing arrays."""
+    """Ref containers for pipeline step schedule indexing arrays.
+
+    Attributes:
+      num_steps: `[num_chunks]` active pipeline steps per token chunk.
+      batch_tile_idx: `[max_steps]` starting sequence index of each step's tile.
+      bq_idx: `[max_steps]` query block index within the tile.
+      bkv_idx: `[max_steps]` KV block index within the tile.
+      local_kv_lens: `[max_seq_tiles * seq_batch_size]` rank-local compressed KV
+        length per sequence, clamped to `pages_per_seq * page_size`, with `0`
+        for sequences outside `[start_seq_idx, end_seq_idx)` and padding slots.
+    """
 
     num_steps: Any
     batch_tile_idx: Any
     bq_idx: Any
     bkv_idx: Any
+    local_kv_lens: Any
 
     @classmethod
     def create(
@@ -91,12 +102,14 @@ class MetadataRef:
         batch_tile_idx: Any,
         bq_idx: Any,
         bkv_idx: Any,
+        local_kv_lens: Any,
     ):
         return cls(
             num_steps=num_steps,
             batch_tile_idx=batch_tile_idx,
             bq_idx=bq_idx,
             bkv_idx=bkv_idx,
+            local_kv_lens=local_kv_lens,
         )
 
     @property
@@ -116,7 +129,7 @@ def generate_max_steps(
 ) -> int:
     """Calculates upper bound on max_steps based on TPU SMEM capacity."""
     fixed_bytes = (
-        num_seqs  # seq_lens (int32 per seq)
+        num_seqs  # local_kv_lens (int32 per seq)
         + (num_seqs + 1)  # cu_q_lens (int32 prefix sum array)
         + (num_seqs * max_pages_per_seq)  # page_indices block table (int32 per page)
         + 11  # num_steps and other scalar inputs
@@ -316,11 +329,16 @@ def compute_batched_seq_metadata(
             seg_num_steps.reshape(num_chunks, max_seq_tiles), axis=1
         )
 
+        local_kv_lens = jnp.clip(
+            local_kv_lens_all.reshape(-1), 0, pages_per_seq * page_size
+        ).astype(jnp.int32)
+
         return MetadataRef.create(
             num_steps=chunk_num_steps,
             batch_tile_idx=batch_tile_idx,
             bq_idx=bq_idx,
             bkv_idx=bkv_idx,
+            local_kv_lens=local_kv_lens,
         )
 
     # No lax.cond: XLA never CSEs one, and every indexer layer builds this same

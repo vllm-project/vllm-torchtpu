@@ -797,6 +797,7 @@ def test_pallas_smem_oom_when_unclamped(monkeypatch):
             batch_tile_idx=jnp.zeros((100000,), dtype=jnp.int32),
             bq_idx=jnp.zeros((100000,), dtype=jnp.int32),
             bkv_idx=jnp.zeros((100000,), dtype=jnp.int32),
+            local_kv_lens=res.local_kv_lens,
         )
 
     monkeypatch.setattr(metadata, "compute_metadata", _mock_compute_metadata)
@@ -1584,3 +1585,102 @@ def test_static_verify_segment_matches_mixed_pass(
     ):
         np.testing.assert_array_equal(si, mi, err_msg=f"row {row}: positions differ")
         np.testing.assert_array_equal(ss, ms, err_msg=f"row {row}: scores differ")
+
+
+@pytest.mark.parametrize("kv_layout", [_HAS, _SAL], ids=["has", "sal"])
+@pytest.mark.parametrize(
+    "page_size, bkv_p, S_list",
+    [
+        # DSv4 decode block (>= 1 MiB/seq SAL & HAS): zero, sub-page,
+        # non-multiple, and multi-page sequences inside one oversized block.
+        (256, 32, (0, 17, 257, 1000)),
+        # DSv4 128-token page block (bkv_p=64, >= 1 MiB/seq SAL & HAS).
+        (128, 64, (0, 1, 129, 900)),
+        # Near-full tile above byte gate (31/32 pages > 37.5%): exercises the
+        # static clamped full-block fast path with a 0xFF-poisoned OOB page.
+        (1024, 8, (8192, 8192, 8192, 7100)),
+        # Multi-block above byte gate: block 0 is full (32/32 -> static fast
+        # path), block 1 is ragged (6/32 <= 37.5% -> elided with a dead peer).
+        (1024, 8, (8192, 8200, 9300, 10500)),
+        # Small block below the 1 MiB/seq byte gate (compile-time static path).
+        (256, 2, (0, 64, 256, 600)),
+    ],
+    ids=[
+        "dsv4_bkvp32_p256_ragged",
+        "dsv4_bkvp64_p128_ragged",
+        "nearfull_bkvp8_p1024_31_of_32",
+        "multiblock_bkvp8_p1024_full_then_ragged",
+        "below_gate_bkvp2_p256",
+    ],
+)
+def test_tail_dma_elision_short_odd_ragged_kv(page_size, bkv_p, S_list, kv_layout):
+    """0xFF-poisoned OOB tail pages never corrupt outputs; matches bkv_p=1 bit-exact."""
+    H_I, D, comp_ratio = 4, 128, 1
+    # Use k >= max(S_list) (aligned to 128 for SparseCore top-k's LANES=16
+    # requirement) when <= 4096 so the NumPy FP32 reference has no rank-k
+    # boundary tie flips; larger blocks use k=2048 and verify exact scores
+    # bit-for-bit against the on-device bkv_p=1 static-DMA oracle.
+    max_s = max(S_list)
+    k = align_to(max(128, max_s), 128) if max_s <= 4096 else 2048
+    T_list = (1,) * len(S_list)
+    pages_per_seq = max(1, max((s + page_size - 1) // page_size for s in S_list))
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(len(S_list), pages_per_seq), page_size, H_I, D
+    )
+    kwargs = _chunk_call_kwargs(
+        inputs,
+        T_list,
+        S_list,
+        k,
+        comp_ratio,
+        (1, 8, 8),
+        (bkv_p, bkv_p, bkv_p),
+        kv_layout,
+        None,
+        return_scores=True,
+    )
+    # Point unallocated tail logical pages at a 0xFF-poisoned physical page.
+    base_cache = np.asarray(kwargs["cache_kv"])
+    poison_page = np.full((1, *base_cache.shape[1:]), 0xFF, dtype=np.uint8)
+    poison_id = base_cache.shape[0]
+    poison_table = inputs.block_table.copy()
+    for row, s in enumerate(S_list):
+        poison_table[row, (s + page_size - 1) // page_size :] = poison_id
+    poison_kwargs = {
+        **kwargs,
+        "cache_kv": jnp.array(np.concatenate([base_cache, poison_page], axis=0)),
+        "page_indices": jnp.array(poison_table.reshape(-1)),
+    }
+    actual, actual_scores = (np.array(a) for a in streamindex_topk(**poison_kwargs))
+    base, base_scores = (
+        np.array(a)
+        for a in streamindex_topk(**{**kwargs, "num_kv_pages_per_block": (1, 1, 1)})
+    )
+    _verify_padding_at_end(actual)
+    if k >= max_s:
+        expected = streamindex_topk_ref(
+            q=inputs.q,
+            weights=inputs.weights,
+            kv=inputs.dequantized_kv,
+            block_table=inputs.block_table,
+            T_list=list(T_list),
+            S_list=list(S_list),
+            cu_q_lens=np.concatenate([[0], np.cumsum(T_list)]).astype(np.int32),
+            k=k,
+            comp_ratio=comp_ratio,
+            H_I=H_I,
+            H_KV=1,
+        )
+        np.testing.assert_array_equal(
+            np.sort(actual, axis=-1), np.sort(expected, axis=-1)
+        )
+    for row in range(len(actual)):
+        va, vb = actual[row] >= 0, base[row] >= 0
+        oa, ob = (
+            np.argsort(actual[row, va], kind="stable"),
+            np.argsort(base[row, vb], kind="stable"),
+        )
+        np.testing.assert_array_equal(actual[row, va][oa], base[row, vb][ob])
+        np.testing.assert_array_equal(
+            actual_scores[row, va][oa], base_scores[row, vb][ob]
+        )
