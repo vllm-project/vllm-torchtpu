@@ -176,6 +176,30 @@ def test_scales_are_bf16_and_pack_losslessly():
     assert rel_b < 1.05 * rel_f, (rel_b, rel_f)
 
 
+def test_quantize_rounds_half_even_like_round_clip():
+    """The one-add rounding gives round-half-even(a / s) clipped to 127, ties
+    and signed zeros included, at every magnitude."""
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((256, 1536)) * rng.choice([1e-3, 1, 30, 1e4], (1, 1536))
+    a = a.astype(np.float32)
+    a[:32, :8] = 0
+    a[0, :8] = 127.0
+    a[1, :8] = [0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 126.5, -126.5]
+    a[32:64, 8:16] = -0.0
+    a[64:96, 16] = 0.0
+    a[64:68, 16] = [-254.0, 1.0, 3.0, -5.0]
+
+    def round_clip(x):
+        b = x.reshape(-1, qrs.QROWS, x.shape[1])
+        _, s = qrs.quantize(x)
+        q = jnp.clip(jnp.round(b / s[:, None, :]), -127.0, 127.0)
+        return q.reshape(x.shape).astype(jnp.int8)
+
+    for x in (a, a * 3.7, -a):
+        q, _ = jax.jit(qrs.quantize)(jnp.asarray(x))
+        np.testing.assert_array_equal(np.asarray(q), np.asarray(jax.jit(round_clip)(x)))
+
+
 def test_parts_geometry():
     assert qrs.halves(1024, 4) == 4 and qrs.halves(1024, 2) == 2 and qrs.halves(1024, 1) == 1
     assert qrs.halves(512, 4) == 2 and qrs.halves(256, 4) == 1 and qrs.halves(768, 4) == 1

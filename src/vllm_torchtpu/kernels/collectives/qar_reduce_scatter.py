@@ -99,11 +99,16 @@ def col_block(w: int) -> int:
 
 
 _HI = np.uint32(0xFFFF0000)
+# Adding it to |y| <= 127 rounds y to an integer, ties to even (f32 addition
+# rounds to nearest even), and leaves that integer in the low mantissa bits.
+_RNE = np.float32(1.5 * 2**23)
 
 
 def quantize(a: jax.Array) -> tuple[jax.Array, jax.Array]:
     """f32 [T, W] -> int8 [T, W], scales [T / 32, W]: absmax / 127 rounded to
-    the nearest bf16 (kept in f32), so the receiver's dequantize is exact."""
+    the nearest bf16 (kept in f32), so the receiver's dequantize is exact.
+    q is round-half-even(clip(a / s)), rounded by one add (_RNE) and taken
+    from the int32 bits, not by round, truncate and convert."""
     t, w = a.shape
     b = a.reshape(t // QROWS, QROWS, w)
     s = jnp.max(jnp.abs(b), axis=1) / 127.0
@@ -111,8 +116,9 @@ def quantize(a: jax.Array) -> tuple[jax.Array, jax.Array]:
     u = lax.bitcast_convert_type(s, U32)
     u = (u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) & _HI
     s = lax.bitcast_convert_type(u, F32)
-    q = jnp.clip(jnp.round(b / s[:, None, :]), -127.0, 127.0)
-    return q.reshape(t, w).astype(I8), s
+    y = jnp.clip(b / s[:, None, :], -127.0, 127.0) + _RNE
+    q = lax.bitcast_convert_type(y, jnp.int32).astype(I8)
+    return q.reshape(t, w), s
 
 
 def _pack(s: jax.Array) -> jax.Array:
