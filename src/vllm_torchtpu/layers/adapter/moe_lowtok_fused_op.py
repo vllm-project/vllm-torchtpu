@@ -305,10 +305,15 @@ def _build_op(topk: int) -> torch.library.CustomOpDef:
     def fake(x, scores, w13, w2, s13, s2, experts_start, rank):
         return torch.empty_like(x)
 
+    # jax_op registers a torch op per name, and a second registration under a
+    # taken name replaces the first: an op built under other statics takes a
+    # free name.
     op = sharded_jax_op(
-        f"pallas::moe_lowtok_fused_k{topk}"
-        + ("_wf32" if weights_f32 else "")
-        + moe_lowtok_scores.gmm_op_name_suffix(gmm),
+        moe_lowtok_scores.free_op_name(
+            f"pallas::moe_lowtok_fused_k{topk}"
+            + ("_wf32" if weights_f32 else "")
+            + moe_lowtok_scores.gmm_op_name_suffix(gmm)
+        ),
         program(
             mesh2,
             topk,

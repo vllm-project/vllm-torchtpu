@@ -287,6 +287,18 @@ def test_float32_top_k_weights_get_their_own_op(monkeypatch, recorded_build):
     assert {(TOPK, False, statics): bf16, (TOPK, True, statics): f32} == op._OPS
 
 
+def test_the_op_registers_under_a_free_name(monkeypatch, recorded_build):
+    """The op registers under the name the scores ops' free_op_name gives:
+    an op built under other statics than an earlier op of its name takes a
+    free suffix, instead of replacing that op's program under the taken
+    name."""
+    _, names = recorded_build
+    monkeypatch.setattr(op.moe_lowtok_scores, "free_op_name", lambda name: name + "_1")
+    _set_env(monkeypatch, "TPU_MOE_TOPK_WEIGHTS_FLOAT32", False)
+    op._build_op(TOPK)
+    assert names == [f"pallas::moe_lowtok_fused_k{TOPK}_1"]
+
+
 @pytest.mark.parametrize("stream,tuned", [(True, False), (False, True), (True, True)])
 def test_the_gmm_schedule_gets_its_own_op(monkeypatch, recorded_build, stream, tuned):
     """Above the cap the program runs the served path's grouped matmuls with
