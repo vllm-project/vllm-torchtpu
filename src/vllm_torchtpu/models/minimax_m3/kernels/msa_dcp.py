@@ -181,13 +181,16 @@ def _candidates_kernel(
     block_out_ref[...] = jnp.concatenate(picked_blocks, axis=1)
 
 
-def _stream_block(widths_ref, scores_ref, s_ref, sem, *, rows, chunk, step):
+def _stream_block(
+    widths_ref, scores_ref, s_ref, sem, *, rows, chunk, step, depth=2
+):
     """Row block ``program_id(0)``'s first ``widths_ref[i]`` columns of the
     HBM ``scores_ref [columns, R]``, copied (chunks, then steps) into slot
-    ``i % 2`` of ``s_ref [2, columns, rows]`` (DMA semaphores `sem`), which
-    it returns; the next block's columns are copied into the other slot
-    meanwhile (sequential grid)."""
-    i, slot = pl.program_id(0), pl.program_id(0) % 2
+    ``i % depth`` of ``s_ref [depth, columns, rows]`` (DMA semaphores
+    `sem`), which it returns; the next ``depth - 1`` blocks' columns are
+    copied into the other slots meanwhile (sequential grid)."""
+    i, slot = pl.program_id(0), pl.program_id(0) % depth
+    num_blocks = pl.num_programs(0)
 
     def copies(block, slot, op):
         n_chunks = widths_ref[block] // chunk
@@ -213,14 +216,18 @@ def _stream_block(widths_ref, scores_ref, s_ref, sem, *, rows, chunk, step):
         jax.lax.fori_loop(0, n_chunks, chunk_copy, 0)
         jax.lax.fori_loop(0, n_steps, step_copy, 0)
 
+    def start(ahead):
+        # Block i + ahead goes to the slot block i + ahead - depth left.
+        @pl.when(i + ahead < num_blocks)
+        def _():
+            copies(i + ahead, (i + ahead) % depth, lambda c: c.start())
+
     @pl.when(i == 0)
     def _():
-        copies(i, slot, lambda c: c.start())
+        for ahead in range(depth - 1):
+            start(ahead)
 
-    @pl.when(i + 1 < pl.num_programs(0))
-    def _():
-        copies(i + 1, 1 - slot, lambda c: c.start())
-
+    start(depth - 1)
     copies(i, slot, lambda c: c.wait())
     return s_ref.at[slot]
 
@@ -392,6 +399,12 @@ _TRANSPOSED_ROWS = 128
 # `_candidates_kernel_dense`.
 _DENSE_SUBLANES, _DENSE_LANES = 8, 128
 _DENSE_ROWS = _DENSE_SUBLANES * _DENSE_LANES
+# Row blocks `_candidates_kernel_dense` keeps copying in at once (where they
+# fit half the VMEM limit, else 2): a block
+# picks its few columns faster than they arrive at short contexts (anvil
+# tpu7x, served large-class shape, 8K-token chunk: 2 -> 4 blocks 24.7 ->
+# 16.3 us at 19K context, 37.4 -> 33.0 us at 166K).
+_DENSE_STREAM_DEPTH = 4
 
 
 def candidate_key_bits(score_bits: int | None, num_ids: int) -> int:
@@ -571,8 +584,9 @@ def _candidates_kernel_dense(
     rows = score_out_ref.shape[1]
     sub, lanes = pos_ref.shape
     s = _stream_block(
-        widths_ref, scores_ref, s_ref, sem, rows=rows, chunk=chunk, step=step
-    )
+        widths_ref, scores_ref, s_ref, sem, rows=rows, chunk=chunk, step=step,
+        depth=s_ref.shape[0],
+    )  # fmt: skip
     num_visible = pos_ref[...] // block_size + 1
     first_local = num_visible - local_blocks
 
@@ -816,6 +830,15 @@ def local_candidates(
                 key_bits=candidate_key_bits(score_bits, num_cols * dcp),
                 **params,
             )
+            # As many blocks in flight as fit the budget `_pick_rows` keeps.
+            slot_bytes = num_cols * block_rows * 4
+            depth = _DENSE_STREAM_DEPTH
+            if depth * slot_bytes > msa_select._VMEM_LIMIT_BYTES // 2:
+                depth = 2
+            scratch = [
+                pltpu.VMEM((depth, num_cols, block_rows), jnp.float32),
+                pltpu.SemaphoreType.DMA((depth,)),
+            ]
             widths = jnp.concatenate([row_widths, scan_widths, clear_pairs])
             operands = (
                 rank_array(rank),
