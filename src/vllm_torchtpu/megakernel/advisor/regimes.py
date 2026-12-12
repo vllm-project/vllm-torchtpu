@@ -33,6 +33,7 @@ from .constants import (
     RECOMMEND_DEFAULT_BATCH,
     SATURATION_BATCH_CAP,
     TURBOQUANT_DEFAULT_PAGE_SIZE,
+    ExecutionMode,
 )
 from .models import (
     DeploymentPreset,
@@ -106,15 +107,26 @@ class ParallelismSearchOptions:
     phase: Phase = DEFAULT_PHASE
     tp: int | None = None
     base_workload: WorkloadSpec | None = None
+    execution: ExecutionMode | None = None
     kv_page_size: int | None = None
     measurements: MeasurementsData | Mapping[str, object] | Path | str | None = None
     policy: SearchPolicy = DEFAULT_SEARCH_POLICY
     priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS
 
     def __post_init__(self) -> None:
-        """Validate phase, axis lower bounds, and optional KV page size."""
+        """Validate phase, axis bounds, execution mode, and KV page size."""
         if self.phase not in get_args(Phase):
             msg = f"Unsupported phase {self.phase!r}; expected {get_args(Phase)}"
+            raise errors.MegakernelConfigError(msg)
+        allowed_execution_modes = get_args(ExecutionMode)
+        if self.execution is not None and (
+            type(self.execution) is not str
+            or self.execution not in allowed_execution_modes
+        ):
+            msg = (
+                "ParallelismSearchOptions.execution must be one of "
+                f"{list(allowed_execution_modes)}, got {self.execution!r}"
+            )
             raise errors.MegakernelConfigError(msg)
         checked_int(self.dp, "ParallelismSearchOptions.dp", lo=1)
         checked_int(self.pp, "ParallelismSearchOptions.pp", lo=1)
@@ -323,6 +335,7 @@ def _build_parallelism_recommendation(
         auto_selected=auto_selected,
         source=source,
         layer_groups=layout.layer_groups,
+        execution=layout.effective_execution,
         spec_tokens=layout.spec_tokens,
     )
 
@@ -513,6 +526,7 @@ def build_candidate_workload(
         kv_page_size=(
             base.kv_page_size if search.kv_page_size is None else search.kv_page_size
         ),
+        execution=(base.execution if search.execution is None else search.execution),
     )
 
 
@@ -749,8 +763,12 @@ def _layout_recommendation(
         eval_workload,
         _SearchEvalOpts(measurements_data=target.measurements, priors=priors),
     )
-    return _build_parallelism_recommendation(
+    effective_layout = replace(
         layout,
+        execution=eval_workload.effective_execution,
+    )
+    return _build_parallelism_recommendation(
+        effective_layout,
         base_report,
         _slice_topology(target.chip_spec, layout, effective_pcp(eval_workload)),
         auto_selected=False,
@@ -817,10 +835,16 @@ def _select_layouts_for_target(
             spec_tokens=explicit_layout.spec_tokens if explicit_layout else 0,
             layer_groups=explicit_layout.layer_groups if explicit_layout else (),
         )
-        eval_base = (
-            base
-            if requested.kv_page_size is None
-            else replace(base, kv_page_size=requested.kv_page_size)
+        eval_base = replace(
+            base,
+            kv_page_size=(
+                base.kv_page_size
+                if requested.kv_page_size is None
+                else requested.kv_page_size
+            ),
+            execution=(
+                base.execution if requested.execution is None else requested.execution
+            ),
         )
         return _SelectedLayouts(
             decode=_layout_recommendation(
@@ -842,6 +866,11 @@ def _select_layouts_for_target(
             options=replace(
                 requested,
                 base_workload=replace(base, batch_explicit=False),
+                execution=(
+                    requested.execution
+                    if requested.execution is not None
+                    else base.execution
+                ),
                 kv_page_size=kv_page,
                 measurements=target.measurements,
             ),

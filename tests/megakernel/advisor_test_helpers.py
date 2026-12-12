@@ -19,11 +19,19 @@ import copy
 import dataclasses
 import json
 from pathlib import Path
-from typing import Literal, TypedDict, Unpack, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal, TypedDict, Unpack, cast
 
 from vllm_torchtpu.megakernel import advisor
-from vllm_torchtpu.megakernel.advisor import constants, models, specs, verdict
-from vllm_torchtpu.megakernel.advisor.roofline import _compute_layer_parts
+from vllm_torchtpu.megakernel.advisor import constants, models, roofline, specs, verdict
+from vllm_torchtpu.megakernel.advisor.roofline import (
+    _compute_layer_parts,
+    _count_local_indexer_layers,
+    _sparse_indexer_proj_params,
+)
+
+if TYPE_CHECKING:
+    import pytest
 
 DEFAULT_MAX_CORE_RANK = max(constants.CORE_LIMITS.verified_ranks)
 DEFAULT_DECODE_REPLICA_BATCH = 16
@@ -38,15 +46,17 @@ ROUND_HALF_UNIT_US = 0.5 * 10.0 ** (-verdict.ROUND_US_DECIMALS)
 ROUND_HALF_UNIT_WEIGHT_GB = 0.00005
 # 3-decimal rounding of `ScopeEstimate.act_hbm_mb`.
 ROUND_HALF_UNIT_ACT_MB = 0.0005
+# 2-decimal rounding of `DisaggHandoffSpec.kv_wire_mb`.
+ROUND_HALF_UNIT_HANDOFF_MB = 0.005
 
 
 def minimal_valid_core_layout(
     layout: advisor.ParallelLayout, *, max_rank: int = DEFAULT_MAX_CORE_RANK
 ) -> advisor.ParallelLayout:
-    """Return a valid core-sized layout preserving EP/DP coupling."""
+    """Return a valid core-sized layout preserving EP/DP coupling and execution."""
     tp_r, ep_r = min(layout.tp, max_rank), min(layout.ep, max_rank)
     dp_r = layout.dp if tp_r % max(1, ep_r) != 0 else 1
-    return advisor.ParallelLayout(tp=tp_r, ep=ep_r, dp=dp_r)
+    return advisor.ParallelLayout(tp=tp_r, ep=ep_r, dp=dp_r, execution=layout.execution)
 
 
 def build_preset_workload(
@@ -65,6 +75,7 @@ def build_preset_workload(
         "pp",
         "pcp",
         "layer_groups",
+        "execution",
     }
     if unknown := set(overrides) - allowed:
         msg = f"Unexpected workload overrides: {sorted(unknown)}"
@@ -200,8 +211,11 @@ class WorkloadOverrides(TypedDict, total=False):
     osl: int
     context: int
     chunk_size: int
+    microbatches: int
     spec_tokens: int
     kv_page_size: int
+    vmem_budget_mib: float | None
+    execution: constants.ExecutionMode | None
     dispatch_regime: specs.DispatchRegime
     moe_mode: specs.MoEMode
     op_overhead_us: float | None
@@ -269,34 +283,320 @@ def make_hbm_chip(**overrides: object) -> specs.ChipSpec:
 
 
 def make_hf_config(
-    kind: Literal["dense", "moe"] = "moe",
-    *,
-    num_layers: int = 8,
-    hidden_size: int = 2048,
-    moe_intermediate_size: int = 2048,
-    num_experts: int = 16,
+    kind: Literal["dense", "moe", "csa"] = "moe",
+    **overrides: object,
 ) -> dict[str, object]:
-    """Build a minimal valid dense or MoE HuggingFace config mapping."""
+    """Build a minimal valid dense, MoE, or CSA HuggingFace config mapping."""
+    allowed = {
+        "num_layers",
+        "hidden_size",
+        "moe_intermediate_size",
+        "num_experts",
+        "ced_boundary",
+        "sliding_window",
+        "text_overrides",
+        "quant_overrides",
+    }
+    if unknown := set(overrides) - allowed:
+        msg = f"Unexpected HF config overrides: {sorted(unknown)}"
+        raise TypeError(msg)
+    nl = int(overrides.get("num_layers", 8))
     tc: dict[str, object] = {
         "model_type": "qwen3_5_moe_text",
         "dtype": "bfloat16",
-        "num_hidden_layers": num_layers,
-        "hidden_size": hidden_size,
+        "num_hidden_layers": nl,
+        "hidden_size": overrides.get("hidden_size", 2048),
         "num_attention_heads": 16,
         "num_key_value_heads": 4,
         "head_dim": 128,
     }
-    extra: dict[str, object] = (
-        {"intermediate_size": 4096}
-        if kind == "dense"
-        else {
-            "intermediate_size": 0,
-            "moe_intermediate_size": moe_intermediate_size,
-            "num_experts": num_experts,
-            "num_experts_per_tok": 2,
+    if kind == "dense":
+        tc["intermediate_size"] = 4096
+    elif kind == "csa":
+        half = nl // 2
+        tc.update(
+            {
+                "model_type": "glm_moe_dsa",
+                "intermediate_size": 4096,
+                "num_attention_heads": 32,
+                "head_dim": 128,
+                "vocab_size": 129280,
+                "kv_source_layer_ids": [0, half],
+                "index_source_layer_ids": [0, half],
+                "compress_ratios": [2] * half + [1] * (nl - half),
+                "index_topk": 512,
+                "index_n_heads": 8,
+                "index_head_dim": 128,
+            }
+        )
+        if (ced_b := overrides.get("ced_boundary")) is not None:
+            tc["ced_boundary"] = ced_b
+        if int(overrides.get("sliding_window", 0)) > 0:
+            tc["sliding_window"] = overrides["sliding_window"]
+    else:
+        tc.update(
+            {
+                "intermediate_size": 0,
+                "moe_intermediate_size": overrides.get("moe_intermediate_size", 2048),
+                "num_experts": overrides.get("num_experts", 16),
+                "num_experts_per_tok": 2,
+            }
+        )
+    if (text_ov := overrides.get("text_overrides")) is not None:
+        tc.update(text_ov)
+    payload: dict[str, object] = {"text_config": tc}
+    if (q_ov := overrides.get("quant_overrides")) is not None:
+        payload["quantization_config"] = copy.deepcopy(q_ov)
+    elif kind == "csa":
+        payload["quantization_config"] = {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
         }
+    return payload
+
+
+def make_cache_owner(layer: int = 0, **overrides: object) -> specs.SparseCacheOwner:
+    """Build a `SparseCacheOwner` fixture with optional field overrides."""
+    return specs.SparseCacheOwner(layer=layer, **overrides)
+
+
+def make_sparse_spec(
+    kind: constants.SparseAttnKind = "csa", **overrides: object
+) -> specs.SparseAttnSpec:
+    """Build a `SparseAttnSpec` fixture with optional field overrides."""
+    return specs.SparseAttnSpec(kind=kind, **overrides)
+
+
+def make_qsa_profile(
+    name: str = "synthetic-qsa", **overrides: object
+) -> models.ModelProfile:
+    """Build a canonical finalized QSA sparse-attention profile."""
+    defaults: dict[str, object] = {
+        "num_layers": 12,
+        "hidden_size": 2560,
+        "num_attention_heads": 24,
+        "num_kv_heads": 2,
+        "head_dim": 256,
+        "sparse_attn": make_sparse_spec(
+            "qsa",
+            window_tokens=0,
+            select_tokens=2051,
+            index_heads=4,
+            index_kv_heads=1,
+            index_dim=128,
+            index_compress_ratio=4,
+        ),
+    }
+    return make_profile(name, **{**defaults, **overrides})
+
+
+def make_csa_profile(
+    name: str = "synthetic-csa", **overrides: object
+) -> models.ModelProfile:
+    """Build a canonical finalized 40-layer CSA shared-owner profile."""
+    num_layers, cand_src = int(overrides.get("num_layers", 40)), 20
+    kv_owners = (
+        *(
+            make_cache_owner(
+                lyr,
+                record_tokens=2.0,
+                record_elems=512,
+                elem_bytes=1.0,
+                record_overhead_bytes=4.0,
+                users=tuple(range(lyr, lyr + 6)),
+            )
+            for lyr in (2, 8, 14)
+        ),
+        make_cache_owner(
+            cand_src,
+            record_tokens=1.0,
+            record_elems=512,
+            elem_bytes=1.0,
+            record_overhead_bytes=4.0,
+            users=tuple(range(cand_src, num_layers)),
+        ),
     )
-    return {"text_config": {**tc, **extra}}
+    idx_owners = (
+        *(
+            make_cache_owner(
+                lyr,
+                record_tokens=2.0,
+                record_elems=128,
+                elem_bytes=1.0,
+                record_overhead_bytes=4.0,
+                users=tuple(range(lyr, lyr + 6)),
+            )
+            for lyr in (2, 8, 14)
+        ),
+        *(
+            make_cache_owner(
+                lyr,
+                record_tokens=1.0,
+                record_elems=128,
+                elem_bytes=1.0,
+                record_overhead_bytes=4.0,
+                users=tuple(range(lyr, min(num_layers, lyr + 4))),
+                max_scan_records=16384 if lyr > cand_src else None,
+            )
+            for lyr in (20, 24, 28, 32, 36)
+        ),
+    )
+    default_sp = make_sparse_spec(
+        "csa",
+        window_tokens=128,
+        window_bytes_per_token=1024.0,
+        window_layers=tuple(range(num_layers)),
+        select_tokens=512,
+        index_heads=32,
+        index_kv_heads=1,
+        index_dim=128,
+        kv_owners=kv_owners,
+        index_owners=idx_owners,
+        shared_kv_mqa=True,
+        kv_owner_ring_bytes_per_req=12288,
+    )
+    defaults: dict[str, object] = {
+        "num_layers": num_layers,
+        "hidden_size": 5120,
+        "num_attention_heads": 64,
+        "num_kv_heads": 1,
+        "head_dim": 512,
+        "q_lora_rank": 1280,
+        "o_lora_rank": 1024,
+        "o_groups": 8,
+        "index_topk": 512,
+        "index_n_heads": 32,
+        "index_head_dim": 128,
+        "sparse_attn": default_sp,
+    }
+    return make_profile(name, **{**defaults, **overrides})
+
+
+def make_msa_profile(
+    name: str = "synthetic-msa", **overrides: object
+) -> models.ModelProfile:
+    """Build a canonical finalized MSA sparse-attention profile."""
+    defaults: dict[str, object] = {
+        "num_layers": 12,
+        "hidden_size": 4096,
+        "num_attention_heads": 32,
+        "num_kv_heads": 4,
+        "head_dim": 128,
+        "dcp_span": "tp_group",
+        "sparse_attn": make_sparse_spec(
+            "msa",
+            window_tokens=128,
+            select_tokens=2048,
+            index_heads=4,
+            index_kv_heads=1,
+            index_dim=128,
+        ),
+    }
+    return make_profile(name, **{**defaults, **overrides})
+
+
+def make_ced_profile(
+    name: str = "synthetic-ced",
+    *,
+    num_layers: int = 8,
+    ced_boundary: int = 4,
+    **overrides: object,
+) -> models.ModelProfile:
+    """Build a canonical finalized CSA+CED profile with encoder/decoder splits."""
+    kv_owners = (
+        make_cache_owner(
+            0,
+            record_tokens=1.0,
+            record_elems=512,
+            elem_bytes=1.0,
+            users=tuple(range(ced_boundary)),
+        ),
+    )
+    defaults: dict[str, object] = {
+        "num_layers": num_layers,
+        "hidden_size": 2048,
+        "num_attention_heads": 16,
+        "num_kv_heads": 4,
+        "head_dim": 128,
+        "intermediate_size": 4096,
+        "ced_boundary": ced_boundary,
+        "sparse_attn": make_sparse_spec(
+            "csa",
+            window_tokens=128,
+            window_bytes_per_token=512.0,
+            window_layers=tuple(range(num_layers)),
+            select_tokens=512,
+            kv_owners=kv_owners,
+            shared_kv_mqa=True,
+        ),
+    }
+    return make_profile(name, **{**defaults, **overrides})
+
+
+def register_synthetic_config(
+    monkeypatch: pytest.MonkeyPatch,
+    config_dir: Path,
+    model_name: str,
+    raw_config: dict[str, object],
+) -> Path:
+    """Write HF `config.json` and register its parsed profile via `monkeypatch`."""
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / "config.json"
+    config_path.write_text(json.dumps(raw_config), encoding="utf-8")
+    parsed = models.parse_hf_config_profile(raw_config, name=model_name)
+    monkeypatch.setattr(
+        models,
+        "MODEL_PRESETS",
+        MappingProxyType({**models.MODEL_PRESETS, model_name: parsed}),
+    )
+    monkeypatch.setattr(
+        models,
+        "MODEL_PRESET_DTYPE_BASIS",
+        MappingProxyType({**models.MODEL_PRESET_DTYPE_BASIS, model_name: "config"}),
+    )
+    return config_path
+
+
+def write_single_preset_json(
+    preset_dir: Path, entry_overrides: dict[str, object]
+) -> None:
+    """Write a minimal `models.json` fixture with one preset entry."""
+    preset_entry: dict[str, object] = {
+        "num_layers": 4,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_attention_heads": 4,
+        "num_kv_heads": 2,
+        "head_dim": 32,
+        "dtype_basis": "config",
+        **entry_overrides,
+    }
+    payload = {"schema": 1, "presets": {"demo-model": preset_entry}, "aliases": {}}
+    (preset_dir / "models.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def build_csa_shared_owner_profile() -> tuple[
+    models.ModelProfile, specs.SparseAttnSpec
+]:
+    """Return canonical CSA shared-owner `(profile, sparse_attn)` fixture."""
+    prof = make_csa_profile()
+    assert prof.sparse_attn is not None
+    return prof, prof.sparse_attn
+
+
+def build_saturation_test_profiles() -> tuple[tuple[models.ModelProfile, int], ...]:
+    """Build `(profile, saturation_context_cap)` fixtures for SWA, QSA, and MSA."""
+    csa_prof, csa_spec = build_csa_shared_owner_profile()
+    swa_only = models.finalize_model_profile(
+        dataclasses.replace(
+            csa_prof,
+            sparse_attn=dataclasses.replace(
+                csa_spec, select_tokens=0, kv_owners=(), index_owners=()
+            ),
+        )
+    )
+    return (swa_only, 128), (make_qsa_profile(), 2051), (make_msa_profile(), 2176)
 
 
 def measure_kv_context_delta_gb(
@@ -316,17 +616,29 @@ def measure_kv_context_delta_gb(
 def compute_decoder_param_count(profile: models.ModelProfile) -> int:
     """Return unsharded decoder-only parameter count using advisor physics math."""
     la, lm = profile.num_attention_layers, max(0, profile.num_moe_layers)
-    li = min(la, profile.num_indexer_layers) if models.has_dsa_profile(profile) else 0
+    stage = roofline.build_stage_plan(
+        profile, specs.WorkloadSpec(phase="decode", batch=1)
+    ).slowest_stage
+    sparse = profile.sparse_attn
     parts = _compute_layer_parts(profile, (1, 1, 1, 1, 1))
+    if sparse is not None:
+        li = _count_local_indexer_layers(sparse, profile, la, stage)
+        idx_q, idx_k_tot, _ = _sparse_indexer_proj_params(
+            sparse, profile, 1, li, len(sparse.index_owners)
+        )
+    else:
+        li = stage.indexer_layers
+        idx_q = parts.indexer_query_proj_params
+        idx_k_tot = li * parts.indexer_key_weight_proj_params
     total = (
         la * parts.attn_params
-        + li * parts.indexer_query_proj_params
+        + li * idx_q
         + profile.num_linear_layers * parts.linear_attn_params
         + (profile.num_layers - lm) * parts.dense_ffn_params
         + lm * (parts.shared_expert_params + parts.latent_proj_params)
         + lm * profile.num_experts * parts.routed_expert_params
         + lm * profile.hidden_size * profile.num_experts
-        + li * parts.indexer_key_weight_proj_params
+        + idx_k_tot
         + models.hyper_connection_param_count(
             profile.hyper_connection, profile.num_layers, profile.hidden_size
         )

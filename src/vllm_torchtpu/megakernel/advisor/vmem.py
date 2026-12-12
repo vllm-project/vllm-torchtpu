@@ -49,11 +49,13 @@ from .constants import (
     DcpSpan,
     canonical_kv_dtype,
 )
-from .models import has_dsa_profile
+from .models import SPARSE_ATTN_POLICIES, has_dsa_profile
 from .specs import (
     FusionScope,
     MoEMode,
     RingPlan,
+    SparseAttnSpec,
+    SparseCacheOwner,
     SupportStatus,
     WorkloadSpec,
     default_double_buffer_ring_plan,
@@ -165,6 +167,14 @@ class VmemScopeInputs(Protocol):
     @property
     def no_whole_step(self) -> bool:
         """No whole-step flag."""
+
+    @property
+    def ced_token_scale(self) -> float:
+        """CED active-token scale."""
+
+    @property
+    def vmem_active_tokens(self) -> int:
+        """Worst-case active tokens governing VMEM."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,6 +460,64 @@ def wide_dcp_kv_heads_per_rank(
     return max(1, ceil(num_kv_heads / max(1, effective_tp_ranks // kv_split_tp)))
 
 
+def local_sparse_index_heads(
+    sparse_attn: SparseAttnSpec, effective_tp_ranks: int
+) -> int:
+    """Return local sparse-indexer head count per rank for `sparse_attn`."""
+    if SPARSE_ATTN_POLICIES[sparse_attn.kind].replicates_index_heads:
+        return sparse_attn.index_heads
+    return ceil(sparse_attn.index_heads / max(1, effective_tp_ranks))
+
+
+def local_sparse_index_scoring_heads(
+    sparse_attn: SparseAttnSpec,
+    effective_tp_ranks: int,
+    effective_kv_split: int,
+) -> int:
+    """Return local sparse-indexer scoring heads per rank across KV splits."""
+    if SPARSE_ATTN_POLICIES[sparse_attn.kind].replicates_index_heads:
+        return sparse_attn.index_heads
+    return min(
+        sparse_attn.index_heads,
+        ceil(
+            sparse_attn.index_heads
+            * max(1, effective_kv_split)
+            / max(1, effective_tp_ranks)
+        ),
+    )
+
+
+def synthesize_homogeneous_owners(
+    sparse_attn: SparseAttnSpec, profile: ModelProfile, num_attn_layers: int
+) -> tuple[tuple[SparseCacheOwner, ...], tuple[SparseCacheOwner, ...]]:
+    """Return `(kv_owners, index_owners)` for explicit or homogeneous QSA/MSA specs."""
+    sa = sparse_attn
+    has_idx = sa.index_heads > 0 and sa.index_dim > 0
+    if sa.kv_owners or sa.index_owners:
+        return sa.kv_owners, (sa.index_owners if has_idx else ())
+    pol = SPARSE_ATTN_POLICIES[sa.kind]
+    if not pol.synthesize_owners:
+        return (), ()
+    kv_tok = pol.homogeneous_kv_record_tokens
+    kv_factor = 1 if sa.shared_kv_mqa else 2
+    kv_elems = round(kv_tok) * kv_factor * profile.head_dim
+    kv_o = tuple(
+        SparseCacheOwner(i, kv_tok, kv_elems, None, 0.0, "kv_head_group", (i,))
+        for i in range(num_attn_layers)
+    )
+    if not has_idx:
+        return kv_o, ()
+    ratio = (
+        float(max(1, sa.index_compress_ratio)) if pol.replicates_index_heads else 1.0
+    )
+    elem_b = float(FP32_BYTES) if pol.homogeneous_index_fp32_bytes else None
+    idx_elems = sa.index_kv_heads * sa.index_dim
+    return kv_o, tuple(
+        SparseCacheOwner(i, ratio, idx_elems, elem_b, 0.0, "per_rank", (i,))
+        for i in range(num_attn_layers)
+    )
+
+
 def dcp_divides_mesh(
     profile: ModelProfile, effective_tp_ranks: int, dcp: int, pcp: int
 ) -> bool:
@@ -492,6 +560,24 @@ def _attention_vmem_bytes(
     if profile.o_lora_rank > 0 and profile.kv_lora_rank == 0:
         local_o_rank = max(1, ceil(profile.o_groups * profile.o_lora_rank / tp_ranks))
         attn_bytes += local_o_rank * BF16_BYTES
+    if profile.sparse_attn is not None:
+        sparse_attn = profile.sparse_attn
+        kv_owners, index_owners = synthesize_homogeneous_owners(
+            sparse_attn, profile, profile.num_attention_layers
+        )
+        if index_owners:
+            local_index_heads = local_sparse_index_heads(sparse_attn, tp_ranks)
+            index_kv_elem_bytes = SPARSE_ATTN_POLICIES[
+                sparse_attn.kind
+            ].index_kv_vmem_elem_bytes
+            attn_bytes += (
+                local_index_heads * sparse_attn.index_dim * BF16_BYTES
+                + sparse_attn.index_kv_heads
+                * sparse_attn.index_dim
+                * index_kv_elem_bytes
+            )
+        if sparse_attn.select_tokens > 0 and kv_owners:
+            attn_bytes += WORD_ALIGN_BYTES * ceil(sparse_attn.select_tokens / kv_split)
     normalized_kv_dtype = canonical_kv_dtype(profile.kv_dtype)
     if normalized_kv_dtype in KV_ONLY_DTYPES:
         # Two FP32 staging vectors (K and V) per token for dequant and rotation.
@@ -666,6 +752,7 @@ def _scalar_range_issues(
             profile.o_lora_rank,
             profile.qk_rope_head_dim,
             profile.qk_nope_head_dim,
+            profile.ced_boundary,
             workload.osl,
             workload.context,
             workload.spec_tokens,
@@ -698,6 +785,26 @@ def _scalar_range_issues(
                 "q_lora_requires_mla_or_o_lora",
                 f"q_lora_rank ({profile.q_lora_rank}) requires kv_lora_rank > 0 or "
                 "o_lora_rank > 0",
+            )
+        )
+    if profile.o_lora_rank > 0 and profile.kv_lora_rank > 0:
+        issues.append(
+            _ValidationIssue(
+                "o_lora_incompatible_with_mla",
+                f"o_lora_rank ({profile.o_lora_rank}) unsupported with "
+                f"kv_lora_rank ({profile.kv_lora_rank})",
+            )
+        )
+    if (
+        profile.sparse_attn is not None
+        and not SPARSE_ATTN_POLICIES[profile.sparse_attn.kind].allows_ced
+        and profile.ced_boundary > 0
+    ):
+        issues.append(
+            _ValidationIssue(
+                "ced_incompatible_with_sparse_kind",
+                f"ced_boundary > 0 is not supported for sparse_attn "
+                f"kind={profile.sparse_attn.kind!r}",
             )
         )
     if chip_spec is not None and workload.vmem_budget_mib is not None:
@@ -812,6 +919,7 @@ def _layer_and_dtype_issues(
     layers_bad = (
         profile.num_attention_layers + profile.num_linear_layers > profile.num_layers
         or profile.num_moe_layers > profile.num_layers
+        or (profile.num_layers > 0 and profile.ced_boundary >= profile.num_layers)
         or profile.dcp_span not in get_args(DcpSpan)
         or (
             bool(workload.layer_groups)
@@ -856,6 +964,67 @@ def _layer_and_dtype_issues(
     return [_ValidationIssue(code, msg) for cond, code, msg in checks if cond]
 
 
+def ced_decoder_rows_for_layer(
+    profile: ModelProfile, layer_idx: int, uncached_isl: int
+) -> int:
+    """Return per-request prompt rows needed by post-CED layer `layer_idx`."""
+    sp = profile.sparse_attn
+    if sp is None or layer_idx < profile.ced_boundary:
+        return uncached_isl
+    pol = SPARSE_ATTN_POLICIES[sp.kind]
+    if not pol.allows_ced or (
+        pol.requires_explicit_kv_source
+        and any(o.layer == layer_idx for o in sp.kv_owners)
+    ):
+        return uncached_isl
+    if sp.window_tokens > 0 and (not sp.window_layers or layer_idx in sp.window_layers):
+        return min(sp.window_tokens, uncached_isl)
+    return 1 if pol.requires_explicit_kv_source and sp.kv_owners else uncached_isl
+
+
+def ced_has_potential_row_reduction(profile: ModelProfile) -> bool:
+    """Return whether `profile` has at least one post-CED row-reducing layer."""
+    if profile.ced_boundary <= 0:
+        return False
+    sp = profile.sparse_attn
+    if sp is not None and not SPARSE_ATTN_POLICIES[sp.kind].allows_ced:
+        return False
+    probe_isl = max(2, (sp.window_tokens + 1) if sp is not None else 2)
+    return any(
+        ced_decoder_rows_for_layer(profile, lyr, probe_isl) < probe_isl
+        for lyr in range(profile.ced_boundary, profile.num_layers)
+    )
+
+
+def _execution_issues(
+    profile: ModelProfile, workload: WorkloadSpec
+) -> list[_ValidationIssue]:
+    """Collect CED execution mode compatibility errors."""
+    if workload.effective_execution != "ced":
+        return []
+    if effective_pcp(workload) > 1:
+        return [
+            _ValidationIssue(
+                "ced_incompatible_with_pcp", "execution='ced' rejects pcp > 1"
+            )
+        ]
+    if not ced_has_potential_row_reduction(profile):
+        return [
+            _ValidationIssue(
+                "ced_without_row_reduction", f"zero CED savings on {profile.name!r}"
+            )
+        ]
+    if workload.phase in ("prefill", "mixed"):
+        uncached = max(1, round(workload.isl * (1.0 - workload.prefix_hit_rate)))
+        if not any(
+            ced_decoder_rows_for_layer(profile, lyr, uncached) < uncached
+            for lyr in range(profile.ced_boundary, profile.num_layers)
+        ):
+            msg = f"zero CED savings on {profile.name!r} at uncached_isl={uncached}"
+            return [_ValidationIssue("ced_without_row_reduction", msg)]
+    return []
+
+
 def _scalar_and_coupling_issues(
     profile: ModelProfile, workload: WorkloadSpec, chip_spec: ChipSpec | None
 ) -> list[_ValidationIssue]:
@@ -867,6 +1036,7 @@ def _scalar_and_coupling_issues(
         *issues,
         *_workload_coupling_issues(profile, workload),
         *_layer_and_dtype_issues(profile, workload),
+        *_execution_issues(profile, workload),
     ]
 
 
@@ -919,6 +1089,13 @@ def _mesh_issues(
         (
             not dcp_divides_mesh(profile, tp, mesh.eff_dcp, pcp),
             "dcp_not_dividing_tp",
+            True,
+        ),
+        (
+            profile.sparse_attn is not None
+            and not SPARSE_ATTN_POLICIES[profile.sparse_attn.kind].allows_dcp
+            and (mesh.eff_dcp > 1 or mesh.eff_kv_split > 1),
+            "csa_dcp_unsupported",
             True,
         ),
         (
@@ -1128,6 +1305,17 @@ def _explicit_ring_choice(
     return _AdaptiveRingChoice(dense_slots, expert_slots, ring_bytes, ring_bytes)
 
 
+def _vmem_active_tokens(scope_context: VmemScopeInputs) -> int:
+    """Return worst-case active token count governing VMEM scratchpad capacity."""
+    if scope_context.active_tokens <= 0:
+        return 0
+    return (
+        scope_context.vmem_active_tokens
+        if scope_context.vmem_active_tokens > 0
+        else scope_context.active_tokens
+    )
+
+
 def select_adaptive_ring(
     scope_context: VmemScopeInputs,
     workload: WorkloadSpec,
@@ -1146,7 +1334,9 @@ def select_adaptive_ring(
         if per_token_bytes is None
         else per_token_bytes
     )
-    tokens_in_pass = scope_context.active_tokens if ring_tokens is None else ring_tokens
+    tokens_in_pass = (
+        _vmem_active_tokens(scope_context) if ring_tokens is None else ring_tokens
+    )
     avail = (
         scope_context.vmem_budget
         - fixed_non_ring_bytes
@@ -1200,7 +1390,8 @@ def _per_op_vmem_budget(
     max_vmem_tokens = (
         (scope_context.vmem_budget - static_vmem_bytes) // alpha if per_op_ok else 0
     )
-    pass_tokens = min(scope_context.active_tokens, max_vmem_tokens) if per_op_ok else 0
+    vmem_tokens = _vmem_active_tokens(scope_context)
+    pass_tokens = min(vmem_tokens, max_vmem_tokens) if per_op_ok else 0
     return ScopeVmemBudget(
         static_vmem_bytes=static_vmem_bytes,
         min_static_vmem_bytes=static_vmem_bytes,
@@ -1209,6 +1400,7 @@ def _per_op_vmem_budget(
             * effective_residual_streams(profile)
             * scope_context.layers_local
             * scope_context.token_residual_bytes
+            * scope_context.ced_token_scale
         ),
         ops_per_step=SUBLAYER_BOUNDARIES_PER_LAYER * scope_context.layers_local,
         max_vmem_tokens=max_vmem_tokens,
@@ -1253,12 +1445,11 @@ def _compute_pass_token_counts(
     )
     if scope in MULTI_LAYER_FUSED_SCOPES and scope_context.single_call_rows:
         max_vmem_tokens = min(max_vmem_tokens, scope_context.single_call_rows)
+    vmem_tokens = _vmem_active_tokens(scope_context)
     num_vmem_splits = (
-        scope_context.active_tokens
-        if max_vmem_tokens == 0
-        else ceil(scope_context.active_tokens / max_vmem_tokens)
+        vmem_tokens if max_vmem_tokens == 0 else ceil(vmem_tokens / max_vmem_tokens)
     )
-    tile_tokens = ceil(scope_context.active_tokens / max(1, num_vmem_splits))
+    tile_tokens = ceil(vmem_tokens / max(1, num_vmem_splits))
     pass_tokens = 0 if max_vmem_tokens <= 0 else min(tile_tokens, max_vmem_tokens)
     return max_vmem_tokens, num_vmem_splits, pass_tokens
 
@@ -1387,6 +1578,7 @@ def scope_vmem_and_ops(
         * (scope_context.layers_local if is_single_layer else group_count)
         * scope_context.token_residual_bytes
         * effective_residual_streams(profile)
+        * scope_context.ced_token_scale
     )
     return ScopeVmemBudget(
         static_vmem_bytes=static_vmem_bytes,
