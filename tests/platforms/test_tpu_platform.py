@@ -652,8 +652,11 @@ class TestTpuPlatform:
             monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
         logged = []
+        # Format like the logger does, so a placeholder mismatch fails here.
         monkeypatch.setattr(
-            tpu_platform.logger, "info_once", lambda msg, *a, **k: logged.append(msg)
+            tpu_platform.logger,
+            "info_once",
+            lambda msg, *a, **k: logged.append(msg % a if a else msg),
         )
         vllm_config.attention_config.backend = AttentionBackendEnum[backend_name]
         vllm_config.model_config.get_head_size = lambda: 128
@@ -680,7 +683,13 @@ class TestTpuPlatform:
         # It logs only when the preference, not the env or a preset, decided.
         decided = backend_name == "CUSTOM" and method == "mtp" and not env_layout
         decided = decided and preset is None
-        assert any("verify step" in m for m in logged) is decided
+        assert (
+            any(
+                "(mtp) on PallasBatchedRPAAttentionBackend" in m and "verify step" in m
+                for m in logged
+            )
+            is decided
+        )
 
     @staticmethod
     def _spec_layout_config(**overrides):
