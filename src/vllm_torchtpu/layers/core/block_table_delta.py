@@ -1,0 +1,360 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Device-resident staged block tables with delta uploads.
+
+`stage_block_table_uploads` packs every KV cache group's block-table rows into
+one flat int32 buffer and uploads it on each metadata walk. With many groups at
+long context that buffer is large, and the host-to-device copy sits on the
+decode critical path, yet between two decode steps only a handful of entries
+change: one new block id each time a request crosses a block boundary in some
+group.
+
+A staging layout is a walk's tables with their widths, its padded request count
+and its first request index. `BlockTableDeltaStager` keeps the last uploaded
+packed buffer on device, plus a host mirror of its contents, for each staging
+layout. On the next walk with the
+same layout it diffs only the rows that may have changed against the mirror.
+It uploads the changed `(flat_index, value)` pairs as one `int32[2, n]` tensor,
+`n` padded to the first of `DELTA_BUCKETS` that holds them, and scatters them
+into the device copy. A walk with no changes uploads nothing. A walk with more
+changes than `DELTA_CAPACITY`, or with a new layout, falls back to the full
+upload.
+
+Rows that may have changed are found through per-row version counters. They
+are installed on each `BlockTable` by swapping its class for a subclass whose
+row mutators (`append_row` / `add_row` / `clear_row` / `move_row` /
+`swap_row` / `clear`) bump the counters. Those methods are the only writers of
+the host table: no `vllm_torchtpu` code writes it directly.
+
+The scatter program is functional (clone + index_put), so the previous device
+buffer is never written in place and a consumer that read it is unaffected.
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+
+from vllm_torchtpu.compilation.decorators import tpu_compile
+
+# Changed entries one delta upload carries. Larger walks take the full path.
+# 128 requests crossing a block boundary together in every one of 51 groups is
+# 6528 entries.
+DELTA_CAPACITY = 8192
+# An upload is padded only to the first of these that holds it: a steady decode
+# step changes tens of entries, and the scatter's cost follows its padded length.
+DELTA_BUCKETS = (64, 512, DELTA_CAPACITY)
+
+
+def _delta_capacity(count: int) -> int:
+    return next(size for size in DELTA_BUCKETS if size >= count)
+
+
+# Staging layouts kept on device (target walk, drafter walk, chunk offsets).
+MAX_LAYOUTS = 4
+
+_token_counter = itertools.count(1)
+_tracked_classes: dict[type, type] = {}
+
+
+def _versioned_subclass(base: type) -> type:
+    """A subclass of `base` whose row mutators record what they changed.
+
+    `_row_version[row]` bumps on every mutation. `_row_rewrite[row]` is set to
+    the new version by every mutation other than `append_row`, which only
+    writes columns `[num_blocks_per_row[row], ...)`. So if a row's version moved
+    past a snapshot and its rewrite version did not, only the columns
+    `[snapshot num_blocks_per_row, current num_blocks_per_row)` changed.
+    """
+    cls = _tracked_classes.get(base)
+    if cls is not None:
+        return cls
+
+    class _Versioned(base):  # type: ignore[valid-type, misc]
+        def _rewrote(self, rows):
+            self._bt_mutations += 1
+            self._row_version[rows] += 1
+            self._row_rewrite[rows] = self._row_version[rows]
+
+        def append_row(self, block_ids, row_idx):
+            super().append_row(block_ids, row_idx)
+            self._bt_mutations += 1
+            self._row_version[row_idx] += 1
+
+        def add_row(self, block_ids, row_idx):
+            super().add_row(block_ids, row_idx)
+            self._rewrote(row_idx)
+
+        def clear_row(self, row_idx):
+            super().clear_row(row_idx)
+            self._rewrote(row_idx)
+
+        def move_row(self, src, tgt):
+            super().move_row(src, tgt)
+            self._rewrote([src, tgt])
+
+        def swap_row(self, src, tgt):
+            super().swap_row(src, tgt)
+            self._rewrote([src, tgt])
+
+        def clear(self):
+            super().clear()
+            self._rewrote(slice(None))
+
+    _Versioned.__name__ = f"Versioned{base.__name__}"
+    _Versioned.__qualname__ = _Versioned.__name__
+    _tracked_classes[base] = _Versioned
+    return _Versioned
+
+
+def _ensure_tracked(block_table: Any) -> int:
+    """Install row-version tracking on `block_table`; return its identity token.
+
+    The token, not `id()`, keys staging layouts, so a re-created block table
+    (KV cache re-initialization) can never alias a stale device copy.
+    """
+    token = getattr(block_table, "_bt_delta_token", None)
+    if token is None:
+        num_rows = block_table.get_cpu_tensor().shape[0]
+        block_table._row_version = np.zeros(num_rows, dtype=np.int64)
+        block_table._row_rewrite = np.zeros(num_rows, dtype=np.int64)
+        block_table._bt_mutations = 0
+        block_table.__class__ = _versioned_subclass(type(block_table))
+        token = next(_token_counter)
+        block_table._bt_delta_token = token
+    return token
+
+
+def _apply_block_table_delta_eager(
+    staged: torch.Tensor, update: torch.Tensor
+) -> torch.Tensor:
+    """`staged` with `staged[update[0]] = update[1]`, as a new tensor.
+
+    Padding slots repeat a real `(index, value)` pair, so duplicate indices
+    always carry identical values and the scatter result is order-independent.
+    """
+    out = staged.clone()
+    out[update[0].to(torch.int64)] = update[1]
+    return out
+
+
+@tpu_compile
+def _apply_block_table_delta_compiled(
+    staged: torch.Tensor, update: torch.Tensor
+) -> torch.Tensor:
+    return _apply_block_table_delta_eager(staged, update)
+
+
+def _apply_block_table_delta(
+    staged: torch.Tensor, update: torch.Tensor
+) -> torch.Tensor:
+    if staged.device.type == "tpu":
+        return _apply_block_table_delta_compiled(staged, update)
+    return _apply_block_table_delta_eager(staged, update)
+
+
+@dataclass
+class _EntryState:
+    """What the device copy holds for one group's region."""
+
+    offset: int
+    active_cols: int  # columns copied from the host table; zeros beyond
+    num_reqs: int  # live rows; rows past this are zeros
+    versions: np.ndarray  # source-row versions at upload, length num_reqs
+    nblocks: np.ndarray  # source-row num_blocks_per_row at upload
+    mutations: int  # source table's total mutation count at upload
+
+
+@dataclass
+class _Layout:
+    dev: torch.Tensor
+    mirror: np.ndarray  # int32, equal to `dev` element for element
+    entries: list[_EntryState]
+
+
+def _check_walk(
+    entries: list[tuple[int, Any, int]],
+    active_cols_per_entry: list[int],
+    num_reqs: int,
+    num_reqs_padded: int,
+) -> None:
+    assert num_reqs <= num_reqs_padded, (num_reqs, num_reqs_padded)
+    for (_, _, tnb), cols in zip(entries, active_cols_per_entry, strict=True):
+        assert 0 <= cols <= tnb, (cols, tnb)
+
+
+class BlockTableDeltaStager:
+    """Per-runner cache of device-resident staged block tables."""
+
+    def __init__(self) -> None:
+        self._layouts: OrderedDict[tuple, _Layout] = OrderedDict()
+        self._zero_update: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+    @staticmethod
+    def layout_key(
+        entries: list[tuple[int, Any, int]], num_reqs_padded: int, start: int
+    ) -> tuple:
+        """The staging layout of a walk; installs row tracking on each table."""
+        return (
+            tuple((gid, _ensure_tracked(bt), tnb) for gid, bt, tnb in entries),
+            num_reqs_padded,
+            start,
+        )
+
+    def try_stage(
+        self,
+        key: tuple,
+        entries: list[tuple[int, Any, int]],
+        active_cols_per_entry: list[int],
+        start: int,
+        num_reqs: int,
+        num_reqs_padded: int,
+    ) -> torch.Tensor | None:
+        """The up-to-date device copy for `key`, or None for a full upload.
+
+        Rows `[start, start + num_reqs)` of each entry's table fill the first
+        `active_cols_per_entry[i]` columns of its region; the rest are zeros.
+        """
+        _check_walk(entries, active_cols_per_entry, num_reqs, num_reqs_padded)
+        layout = self._layouts.get(key)
+        if layout is None:
+            return None
+        end = start + num_reqs
+        idx: list[int] = []
+        vals: list[int] = []
+        for active_cols, (_, bt, tnb), st in zip(
+            active_cols_per_entry, entries, layout.entries, strict=True
+        ):
+            mutations = bt._bt_mutations
+            if (
+                mutations == st.mutations
+                and active_cols == st.active_cols
+                and num_reqs == st.num_reqs
+            ):
+                continue
+            versions = bt._row_version[start:end]
+            nblocks = bt.num_blocks_per_row[start:end]
+            region = layout.mirror[st.offset : st.offset + num_reqs_padded * tnb]
+            mirror = region.reshape(num_reqs_padded, tnb)
+            source = bt.get_cpu_tensor().numpy()[start:end]
+            span = max(num_reqs, st.num_reqs)
+            if active_cols != st.active_cols:
+                full_rows = np.arange(span)
+                app_rows: list[int] = []
+            else:
+                common = min(num_reqs, st.num_reqs)
+                changed = np.flatnonzero(versions[:common] != st.versions[:common])
+                rewritten = bt._row_rewrite[start + changed] > st.versions[changed]
+                full_rows = np.concatenate(
+                    [changed[rewritten], np.arange(common, span)]
+                )
+                app_rows = changed[~rewritten].tolist()
+            if full_rows.size:
+                # Rows rewritten in place, or entering / leaving the live range:
+                # compare their whole active width against the mirror.
+                width = max(active_cols, st.active_cols)
+                expected = np.zeros((full_rows.size, width), dtype=np.int32)
+                live = full_rows < num_reqs
+                expected[live, :active_cols] = source[full_rows[live], :active_cols]
+                r, c = np.nonzero(expected != mirror[full_rows, :width])
+                rows = full_rows[r]
+                new = expected[r, c]
+                mirror[rows, c] = new
+                idx.extend((st.offset + rows * tnb + c).tolist())
+                vals.extend(new.tolist())
+            for row in app_rows:
+                # Append-only since the snapshot: columns below the snapshot's
+                # block count, and at or past the current one, are unchanged.
+                lo = min(int(st.nblocks[row]), active_cols)
+                hi = min(int(nblocks[row]), active_cols)
+                if hi <= lo:
+                    continue
+                base = st.offset + row * tnb
+                new_row = source[row, lo:hi]
+                mirror[row, lo:hi] = new_row
+                idx.extend(range(base + lo, base + hi))
+                vals.extend(new_row.tolist())
+            if len(idx) > DELTA_CAPACITY:
+                # The mirror is partially updated; rebuild from scratch.
+                del self._layouts[key]
+                return None
+            st.active_cols = active_cols
+            st.num_reqs = num_reqs
+            st.versions = versions.copy()
+            st.nblocks = nblocks.copy()
+            st.mutations = mutations
+        self._layouts.move_to_end(key)
+        count = len(idx)
+        if count:
+            update = np.empty((2, _delta_capacity(count)), dtype=np.int32)
+            update[0, :count] = idx
+            update[1, :count] = vals
+            update[0, count:] = idx[0]
+            update[1, count:] = vals[0]
+            update_dev = torch.from_numpy(update).to(layout.dev.device)
+            layout.dev = _apply_block_table_delta(layout.dev, update_dev)
+        return layout.dev
+
+    def record_full(
+        self,
+        key: tuple,
+        entries: list[tuple[int, Any, int]],
+        active_cols_per_entry: list[int],
+        start: int,
+        num_reqs: int,
+        num_reqs_padded: int,
+        flat: torch.Tensor,
+        staged_dev: torch.Tensor,
+    ) -> None:
+        """Remember a full upload so the next walk can send a delta."""
+        _check_walk(entries, active_cols_per_entry, num_reqs, num_reqs_padded)
+        states: list[_EntryState] = []
+        offset = 0
+        for active_cols, (_, bt, tnb) in zip(
+            active_cols_per_entry, entries, strict=True
+        ):
+            states.append(
+                _EntryState(
+                    offset,
+                    active_cols,
+                    num_reqs,
+                    bt._row_version[start : start + num_reqs].copy(),
+                    bt.num_blocks_per_row[start : start + num_reqs].copy(),
+                    bt._bt_mutations,
+                )
+            )
+            offset += num_reqs_padded * tnb
+        if staged_dev.device.type == "cpu":
+            # `.to()` on a CPU device returns the shared host scratch itself,
+            # which the next full upload overwrites.
+            staged_dev = staged_dev.clone()
+        self._layouts[key] = _Layout(staged_dev, flat.numpy().copy(), states)
+        self._layouts.move_to_end(key)
+        while len(self._layouts) > MAX_LAYOUTS:
+            self._layouts.popitem(last=False)
+
+    def warm(self, staged_dev: torch.Tensor) -> None:
+        """Compile the scatter for this layout during dummy runs (no-op update)."""
+        device = staged_dev.device
+        for size in DELTA_BUCKETS:
+            zero = self._zero_update.get((device, size))
+            if zero is None:
+                zero = torch.zeros((2, size), dtype=torch.int32).to(device)
+                self._zero_update[(device, size)] = zero
+            _apply_block_table_delta(staged_dev, zero)
