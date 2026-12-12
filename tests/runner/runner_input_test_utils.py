@@ -424,8 +424,6 @@ def _make_sample_runner(
         _registered_h2d_sources=set(),
         _pre_async_results=None,
         _dp_step_other_decode=False,
-        _cached_output_req_ids_key=None,
-        _cached_req_id_to_index_snap={},
         _ZERO_PLACEHOLDERS=TPUModelRunner._ZERO_PLACEHOLDERS,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,

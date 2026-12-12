@@ -2337,15 +2337,13 @@ class TestReorderBatchForRpa:
         """vLLM applies `swap_states` swaps to its batch state in
         `refresh_metadata`, which `_update_states` ran before this reorder, so
         a step whose reorder or KV-length order swaps any request refreshes
-        once and drops the output's request-index snapshot."""
+        once."""
         runner = self._make_runner(groups_requests=True)
         self._batch(runner, req_ids, computed=computed)
-        runner._cached_output_req_ids_key = ("previous step",)
         sched = self._sched({"decode": 1, "short": 512, "long": 32})
         assert runner._reorder_batch_for_rpa(sched) == (1, 1)
         assert runner.input_batch.req_ids == ["decode", "long", "short"]
         assert runner.input_batch.refresh_metadata.call_count == refreshes
-        assert (runner._cached_output_req_ids_key is None) == bool(refreshes)
 
     @pytest.mark.parametrize("groups_requests", [False, None])
     def test_order_kept_unless_grouping_applies(self, groups_requests):

@@ -1454,10 +1454,6 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_tokens_cpu_cache: BoundedCache[tuple[int, int], torch.Tensor] = (
             BoundedCache(DP_TOKENS_CACHE_SIZE)
         )
-        # Output assembly: the req_id_to_index snapshot handed to the
-        # scheduler, reused while the batch's request order is unchanged.
-        self._cached_output_req_ids_key: tuple | None = None
-        self._cached_req_id_to_index_snap: dict[str, int] = {}
         # `attention_metadata.stage_block_table_uploads`, per upload slot (a
         # full walk, each targeted walk), both dropped when the slot uploads
         # a new table: the staged Mamba products per walk key, and the last
@@ -2367,8 +2363,7 @@ class TPUModelRunner(GPUModelRunner):
 
         `swap_states` queues each swap as a batch update that vLLM applies in
         `InputBatch.refresh_metadata`, which `_update_states` already ran this
-        step, and the output's request-index snapshot is keyed on the old
-        order.
+        step.
         """
         if (
             mla_dispatch.maybe_order_prefills_by_kv_len(
@@ -2376,7 +2371,6 @@ class TPUModelRunner(GPUModelRunner):
             )
             or swapped
         ):
-            self._cached_output_req_ids_key = None
             self.input_batch.refresh_metadata()
 
     def _build_attention_metadata(
@@ -3665,8 +3659,6 @@ class TPUModelRunner(GPUModelRunner):
             req_state = requests.get(req_id)
             if req_state is not None:
                 req_state.prev_num_draft_len = 0
-        if invalidated_req_ids or scheduler_output.scheduled_new_reqs:
-            self._cached_output_req_ids_key = None
         self._install_spec_token_room_guard()
         copies = scheduler_output.kv_cache_block_copies
         use_page_local_copy = bool(copies and self.is_unified_pool_used())

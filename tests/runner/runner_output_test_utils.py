@@ -86,8 +86,6 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         },
         num_prompt_logprobs={},
         _ZERO_PLACEHOLDERS=TPUModelRunner._ZERO_PLACEHOLDERS,
-        _cached_output_req_ids_key=None,
-        _cached_req_id_to_index_snap={},
         device=torch.device("cpu"),
         model_config=SimpleNamespace(max_logprobs=5),
         _unfenced_h2d_sources=[],
