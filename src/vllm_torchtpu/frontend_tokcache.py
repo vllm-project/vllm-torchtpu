@@ -388,11 +388,11 @@ def _build_cache_for(
     tokenizer, max_tokens: int = MAX_TOKENS
 ) -> PrefixTokenCache | None:
     """Create the cache around a private copy of the Rust tokenizer."""
-    try:
-        from tokenizers import Tokenizer
-        from transformers import PreTrainedTokenizerFast
-    except Exception:  # pragma: no cover
-        return None
+    # Both are in the pinned environment. If either import fails, the error
+    # reaches _tokenize_prompt's handler, which logs it and turns the cache off.
+    from tokenizers import Tokenizer
+    from transformers import PreTrainedTokenizerFast
+
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         logger.warning(
             "%s tokenizer %s is not a Hugging Face fast tokenizer, so it has no "
