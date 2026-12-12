@@ -159,10 +159,8 @@ def test_prequantized_matmul_on_host(monkeypatch):
     w_s = jax.random.uniform(k4, (n,), minval=1e-3, maxval=1e-2)
     got = prequantized_matmul_pallas(x_q, x_s, w_q, w_s, jnp.float32)
     want = (
-        (np.asarray(x_q, np.float64) @ np.asarray(w_q, np.float64))
-        * np.asarray(x_s)
-        * np.asarray(w_s)[None]
-    )
+        np.asarray(x_q, np.float64) @ np.asarray(w_q, np.float64)
+    ) * np.asarray(x_s) * np.asarray(w_s)[None]
     np.testing.assert_allclose(np.asarray(got), want, rtol=1e-5, atol=1e-3)
 
 
@@ -187,6 +185,8 @@ def test_uv_quant_blocks():
     assert _uv_quant_blocks(4096, 64) == (256, 16)
     assert _uv_quant_blocks(384, 64) == (128, 16)
     assert _uv_quant_blocks(512, 8) == (256, 8)
+    # A large block whose VMEM does not fit steps down rather than refusing.
+    assert _uv_quant_blocks(4096, 56, lambda b, g: b < 256) == (128, 56)
 
 
 def test_uv_quant_on_host_three_blocks_of_slices(monkeypatch):
