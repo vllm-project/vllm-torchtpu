@@ -179,6 +179,30 @@ def test_prefill_only_new_request_ignores_disjoint_prior_async_results():
     assert src_indices.tolist() == []
 
 
+def test_cached_index_arrays_are_kept_apart_by_the_source_stride():
+    """After a speculative step a request's source span starts at
+    `position * (1 + K)`, after a plain step at `position`: the same requests
+    and token counts must not reuse the other stride's cached index arrays."""
+    runner = _runner_with_async_state(["a", "b"], {"a": 0, "b": 1})
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+
+    def indices(rejected):
+        runner._pre_async_results.spec_decode_num_rejected_tokens = rejected
+        cur, src = TPUModelRunner._prepare_async_token_substitution_indices(
+            runner,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=np.array([1, 1], dtype=np.int32),
+        )
+        return cur.tolist(), src.tolist()
+
+    plain = indices(None)
+    spec = indices(torch.zeros(2, dtype=torch.int32))
+    assert (plain, spec) == (([0, 1], [0, 1]), ([0, 1], [0, 3]))
+    assert indices(None) == plain
+    assert len(runner._async_subst_prep_cache) == 2
+
+
 def test_decode_only_rank0_indices_match_pcp_local_layout_when_aligned():
     req_ids = ["decode0", "decode1", "decode2"]
     scheduled_tokens = [1, 1, 1]
