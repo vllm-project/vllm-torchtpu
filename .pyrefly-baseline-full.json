@@ -936,11 +936,6 @@
       "concise_description": "No attribute `tpu` in module `torch`"
     },
     {
-      "path": "src/vllm_torchtpu/offload/raiden_store.py",
-      "name": "missing-attribute",
-      "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
-    },
-    {
       "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `ModuleType` has no attribute `build_app`"

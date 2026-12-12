@@ -565,9 +565,8 @@ def compute_tpu_compilation_hash(
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
         # vLLM env vars that pick a different TPU program without changing
-        # vLLM's config hash. The pooled GDN op compares the raw
-        # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while
-        # vLLM resolves HND and LBHNC to one layout.
+        # vLLM's config hash (for example when VLLM_KV_CACHE_LAYOUT is read
+        # before config resolution by layout helpers).
         "vllm_env": {name: os.getenv(name) for name in _VLLM_TPU_COMPILE_ENV_VARS},
         "parallel": {
             "effective_data_parallel_size": utils.get_dp_size(

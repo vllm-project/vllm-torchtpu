@@ -239,6 +239,7 @@ def _run_reshard_prefill_then_decode(
             kernel_size=kernel_size,
             pool_block_tokens=pool_block_tokens,
             recurrent_state_dtype=ssm_dtype,
+            seq_along_lane=False,
         )
 
         # 3. Transfer: Lower spans and copy physical bytes into destination
@@ -353,6 +354,7 @@ def _run_reshard_prefill_then_decode(
         kernel_size=kernel_size,
         pool_block_tokens=pool_block_tokens,
         recurrent_state_dtype=ssm_dtype,
+        seq_along_lane=False,
     )
 
     final_ssm, final_conv = read_states(

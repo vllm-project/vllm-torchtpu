@@ -1039,13 +1039,10 @@ class TPUModelRunner(GPUModelRunner):
         self._last_sequence_layout_plan = None
 
         # Block-major KV cache (opt-in via VLLM_TPU_BLOCK_MAJOR_KV). When
-        # enabled, `_initialize_kv_cache_states` allocates a single bundled tensor
-        # `[num_blocks, num_layers, page_size, K2/p, p, head_dim]` and
-        # `_kv_cache_bundle_layer_index` maps each attention layer name to its index
-        # along dim 1 of the bundle. The attention forward path routes through
-        # the bundled RPA kernel when these are set.
+        # enabled on a uniform dense model, KVCacheManager allocates a single
+        # contiguous `[num_blocks, num_layers, *page_shape]` bundle and binds
+        # every attention layer onto the shared `block_major=True` RPA path.
         self._kv_cache_bundle: torch.Tensor | None = None
-        self._kv_cache_bundle_layer_index: dict[str, int] = {}
 
         # EP-DP lockstep state, refreshed each step by execute_model /
         # execute_dummy_batch: the coordinated (max-across-ranks) token

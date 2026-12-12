@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
     class _TpuAttentionBackend(Protocol):
         """Typing-only view of the TPU classmethods on our attention backends."""
@@ -736,6 +737,62 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+_BLOCK_MAJOR_LAYOUT_ALIASES = {
+    "NHD": "BLNHC",
+    "HND": "BLHNC",
+}
+
+
+def _resolve_tpu_kv_cache_layout(
+    vllm_config: "VllmConfig",
+    supported: list[str],
+) -> "VllmKVCacheLayout":
+    """Resolve and record `cache_config.kv_cache_layout` for TPU.
+
+    Legacy 3-letter `NHD`/`HND` aliases carry only intra-page order; when
+    `VLLM_TPU_BLOCK_MAJOR_KV=1` selects block-outermost bundles, translate them
+    to `BLNHC`/`BLHNC` at this boundary without mutating `os.environ`. When
+    `VLLM_TPU_BLOCK_MAJOR_KV=1`, any pre-set `CacheConfig.kv_cache_layout` is
+    also checked against `supported` because upstream `resolve_kv_cache_layout`
+    returns a pre-set layout without checking `supported`. When block-major is
+    disabled, upstream's pre-set behavior is preserved unchanged.
+    """
+    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+
+    cache_config = vllm_config.cache_config
+    preset = cache_config.kv_cache_layout
+    if preset is not None:
+        source = "CacheConfig.kv_cache_layout"
+        requested = preset
+    else:
+        source = "VLLM_KV_CACHE_LAYOUT"
+        requested = vllm_envs.VLLM_KV_CACHE_LAYOUT
+    block_outermost = all(name.startswith("BL") for name in supported)
+    if (
+        envs.VLLM_TPU_BLOCK_MAJOR_KV
+        and block_outermost
+        and requested in _BLOCK_MAJOR_LAYOUT_ALIASES
+    ):
+        mapped = _BLOCK_MAJOR_LAYOUT_ALIASES[requested]
+        if mapped not in supported:
+            raise ValueError(
+                f"{source}={requested} (block-major: {mapped}) is not supported "
+                f"by this attention backend; valid layouts: {supported}."
+            )
+        cache_config.kv_cache_layout = mapped
+    layout = resolve_kv_cache_layout(vllm_config, [supported])
+    if (
+        envs.VLLM_TPU_BLOCK_MAJOR_KV
+        and preset is not None
+        and layout.name not in supported
+    ):
+        raise ValueError(
+            f"{source}={requested} (resolved: {layout.name}) is not supported "
+            f"by this attention backend; valid layouts: {supported}."
+        )
+    return layout
+
+
 def _register_tpu_weight_transfer_engines() -> None:
     """Register TPU weight transfer engines in vLLM's factory registry.
 
@@ -1242,15 +1299,12 @@ class TpuPlatform(Platform):
         # explicitly here through vLLM's API and publish the same CacheConfig
         # value to workers, rather than maintaining a process-global getter.
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
-        from vllm.v1.attention.backends.utils import (
-            get_flashinfer_layout_string,
-            resolve_kv_cache_layout,
-        )
-        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+        from vllm.v1.attention.backends.utils import get_flashinfer_layout_string
 
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            is_seq_along_lane_vllm_layout,
         )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
@@ -1273,26 +1327,63 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
+        if envs.VLLM_TPU_BLOCK_MAJOR_KV:
+            from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+
+            # Hybrid unified block-major pools merge per-region pools in the
+            # materializer. A backend with fixed kernel pages (CUSTOM) must
+            # keep layer-major (`LB*`) vLLM placement there, so upstream
+            # `prepare_kernel_block_sizes` still splits oversized scheduler
+            # blocks (e.g. 2304 -> 9x256). Dense block-major bundles require
+            # block-outermost (`BL*`) placement. A backend that offers only
+            # one family (FLASH_ATTN: `BLNHC`) keeps it.
+            use_unified_bm = (
+                vllm_config.model_config is not None
+                and unified_block_major_enabled(vllm_config)
+            )
+            prefix = "LB" if use_unified_bm else "BL"
+            filtered = [name for name in supported if name.startswith(prefix)]
+            if filtered:
+                supported = filtered
         if (
             vllm_config.model_config is not None
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
-        layout = resolve_kv_cache_layout(vllm_config, [supported])
+        layout = _resolve_tpu_kv_cache_layout(vllm_config, supported)
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         # ModelConfig.get_head_size() collapses differing layers with max(), so
         # also check each layer's typed ModelArchitectureConfig view.
-        if layout is VllmKVCacheLayout.LBHNC and vllm_config.model_config is not None:
+        if (
+            is_seq_along_lane_vllm_layout(layout)
+            and vllm_config.model_config is not None
+        ):
             arch_config = vllm_config.model_config.model_arch_config
             has_hd64_layer = vllm_config.model_config.get_head_size() == 64 or any(
                 arch_config[i].head_size == 64
                 for i in range(arch_config.total_num_hidden_layers)
             )
             if has_hd64_layer:
+                from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+                nhd_target = next(
+                    (
+                        name
+                        for name in supported
+                        if not is_seq_along_lane_vllm_layout(VllmKVCacheLayout[name])
+                    ),
+                    None,
+                )
+                hint = (
+                    f"Use VLLM_KV_CACHE_LAYOUT=NHD (resolves to {nhd_target}) "
+                    "for this model."
+                    if nhd_target is not None
+                    else "Use an NHD KV cache layout for this model."
+                )
                 raise NotImplementedError(
-                    "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
-                    "layout, which the head_dim==64 RPA kernel does not "
-                    "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
+                    f"KV cache layout {layout.name} selects the SEQ_ALONG_LANE "
+                    "KV cache layout, which the head_dim==64 RPA kernel does not "
+                    f"implement. {hint}"
                 )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(

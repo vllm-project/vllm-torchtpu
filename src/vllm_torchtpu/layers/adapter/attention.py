@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Literal, cast
 
 import jax
 import torch
+import vllm.envs as vllm_envs
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
@@ -101,7 +102,6 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
-    attention_bundled,
     mla_attention,
     ragged_paged_attention,
     ragged_paged_attention_batched,
@@ -216,6 +216,38 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
     VllmKVCacheLayout.LBHNC: batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
     VllmKVCacheLayout.BLHNC: batched_rpa_configs.KVLayout.SEQ_ALONG_LANE,
 }
+
+
+def is_seq_along_lane_vllm_layout(layout: VllmKVCacheLayout) -> bool:
+    """Return whether `layout` selects the `SEQ_ALONG_LANE` KV page layout."""
+    return (
+        KV_LAYOUT_BY_VLLM_LAYOUT.get(layout)
+        is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+    )
+
+
+def is_seq_along_lane_vllm_config(vllm_config: VllmConfig | None) -> bool:
+    """Return whether `vllm_config` selects a `SEQ_ALONG_LANE` KV layout.
+
+    Reads `cache_config.get_resolved_kv_cache_layout()` whenever the layout has
+    been resolved on `vllm_config`, falling back to `VLLM_KV_CACHE_LAYOUT` only
+    when `vllm_config` or its layout is unset.
+    """
+    cache_config = vllm_config.cache_config if vllm_config is not None else None
+    if cache_config is not None and cache_config.kv_cache_layout is not None:
+        return is_seq_along_lane_vllm_layout(
+            cache_config.get_resolved_kv_cache_layout()
+        )
+    raw = vllm_envs.VLLM_KV_CACHE_LAYOUT
+    if raw is None or raw == "NHD":
+        return False
+    if raw == "HND":
+        return True
+    try:
+        layout = VllmKVCacheLayout[raw]
+    except KeyError as exc:
+        raise ValueError(f"Unknown VLLM_KV_CACHE_LAYOUT: {raw!r}") from exc
+    return is_seq_along_lane_vllm_layout(layout)
 
 
 def get_tpu_min_page_size(vllm_config: VllmConfig) -> int:
@@ -510,65 +542,6 @@ def _pallas_rpa_kernel_local(
     )
 
 
-def _pallas_rpa_kernel_default_bundled(
-    kv_cache_bundle: jax.Array,
-    layer_idx: jax.Array,
-    query: jax.Array,
-    key: jax.Array,
-    value: jax.Array,
-    seq_lens: jax.Array,
-    block_tables: jax.Array,
-    query_start_loc: jax.Array,
-    request_distribution: jax.Array,
-    sinks: jax.Array | None,
-    q_scale: float | None,
-    k_scale: float | None,
-    v_scale: float | None,
-    *,
-    mesh: jax.sharding.Mesh,
-    sliding_window: int | None,
-    sm_scale: float | None = None,
-    soft_cap: float | None = None,
-    use_causal_mask: bool = True,
-) -> tuple[jax.Array, jax.Array]:
-    """Default bundled Pallas RPA kernel entry for block-major execution.
-
-    Invoked when `VllmModelWrapperContext.kv_cache_bundle` is set. Matches the
-    standard kernel entry point interface, taking the full KV cache bundle as the
-    first argument and a dynamic int32 scalar layer_idx as the second argument.
-    """
-    if sinks is not None:
-        # Attention sinks are unsupported in the bundled block-major kernel path.
-        raise NotImplementedError(
-            "VLLM_TPU_BLOCK_MAJOR_KV=1: attention sinks are not supported "
-            "by the bundled RPA path"
-        )
-    metadata = AttentionMetadata(
-        input_positions=None,
-        block_tables=block_tables,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
-        request_distribution=request_distribution,
-    )
-    new_bundle, outputs = attention_bundled(
-        kv_cache_bundle,
-        layer_idx,
-        query,
-        key,
-        value,
-        metadata,
-        mesh,
-        q_scale=q_scale,
-        k_scale=k_scale,
-        v_scale=v_scale,
-        attention_chunk_size=sliding_window,
-        sm_scale=sm_scale,
-        soft_cap=soft_cap,
-        use_causal_mask=use_causal_mask,
-    )
-    return new_bundle, outputs
-
-
 def _pallas_rpa_kernel_batched(
     kv_cache: jax.Array,
     query: jax.Array,
@@ -854,6 +827,13 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
+        if envs.VLLM_TPU_BLOCK_MAJOR_KV:
+            return (
+                VllmKVCacheLayout.BLNHC,
+                VllmKVCacheLayout.BLHNC,
+                VllmKVCacheLayout.LBNHC,
+                VllmKVCacheLayout.LBHNC,
+            )
         return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.LBHNC)
 
     @classmethod
@@ -927,11 +907,12 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: KVCacheSpec | None = None,
     ) -> list[int | MultipleOf]:
+        vllm_config = get_current_vllm_config()
         if (
-            get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
-            is VllmKVCacheLayout.LBHNC
-            and get_current_vllm_config().parallel_config.prefill_context_parallel_size
-            > 1
+            is_seq_along_lane_vllm_layout(
+                vllm_config.cache_config.get_resolved_kv_cache_layout()
+            )
+            and vllm_config.parallel_config.prefill_context_parallel_size > 1
         ):
             return [128, 256, 512, 1024, 2048, 4096]
         return [128, 256]
@@ -961,17 +942,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
     # request (DFlash: one draft block). None leaves the stage out of the
     # kernel, and RPA v3 then skips requests routed to it.
     chunk_prefill_size: int | None = None
-
-    # Bundled (block-major) RPA kernel entry: accepts the full KV cache bundle
-    # and a dynamic scalar layer_idx. Registered under a dedicated prefix to avoid
-    # collisions with layer-major ops in the shared registry.
-    _kernel_entry_bundled: ClassVar = staticmethod(_pallas_rpa_kernel_default_bundled)
-    _kernel_op_prefix_bundled: ClassVar[str] = "pallas::rpa_kernel_bundled"
-
-    # Class-level registry of bundled kernel instances. Layers sharing identical
-    # configurations reuse a single custom op, emitting one shared OpOverload node
-    # across the FX graph rather than duplicating JAX tracing and MLIR compilation.
-    _bundled_kernel_registry: ClassVar[dict] = {}
 
     def __init__(
         self,
@@ -1054,14 +1024,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.kv_replicated_over_dcp = False
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
-        # Block-major bundled kernel and pre-allocated layer index. Initialized by
-        # setup_bundled() after bundle allocation and prior to torch.compile tracing.
-        # During profile_run, ctx.kv_cache_bundle is None and forward falls back to
-        # standard execution.
-        self.rpa_kernel_bundled = None
-        self._bundle_layer_idx_tensor: torch.Tensor | None = None
-        # `(pool_index, layout)` identifying this layer's region in the merged
-        # block-major unified pool; populated by `set_block_major_pool()`.
+        # `(pool_index, layout)` identifying this layer's region in a merged
+        # block-major pool or dense bundle; populated by `set_block_major_pool()`
+        # or `bind_block_major_bundle()`.
         self._bm_region: tuple[int, BlockMajorPoolLayout] | None = None
         # Kernel pages per manager block for this layer in a shared 4D pool.
         self._subpage_split = 1
@@ -1133,11 +1098,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if use_pcp_streaming and vllm_config is not None
             else None
         )
-        pcp_kv_layout = (
-            self.kv_layout
-            if use_pcp_streaming
-            else batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
-        )
         config_key = (
             self._kernel_op_prefix,
             self.sliding_window,
@@ -1147,7 +1107,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             use_pcp_streaming,
             cp_kv_cache_interleave_size,
             max_model_len,
-            pcp_kv_layout,
+            self.kv_layout,
             self.decode_query_size,
             block_major,
             self._subpage_split,
@@ -1198,7 +1158,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             cp_kv_cache_interleave_size,
             max_model_len,
             self.use_causal_mask,
-            pcp_kv_layout,
+            self.kv_layout,
             self.decode_query_size,
             block_major,
             self._subpage_split,
@@ -1224,7 +1184,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 v_scale=v_scale,
                 skip_kv_update=skip_kv_update,
                 cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
-                kv_layout=pcp_kv_layout,
+                kv_layout=self.kv_layout,
                 block_major=block_major,
             )
             wrapped_fn = make_pcp_streaming_rpa_kernel(**pcp_make_kwargs)
@@ -1423,110 +1383,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         pcp_mesh = get_pcp_streaming_mesh()
         return pcp_mesh, pcp_mesh, PCP_STREAMING_RPA_INPUT_PARTITION_SPECS
 
-    def _build_bundled_kernel(
-        self,
-        q_scale: float | None,
-        k_scale: float | None,
-        v_scale: float | None,
-    ):
-        """Constructs and caches the bundled RPA custom op via `pallas.jax_op`.
-
-        Uses in-place buffer donation on the full bundle (arg 0) with a dynamic
-        `layer_idx` scalar. Layers sharing identical kernel configurations reuse
-        the cached op via `_bundled_kernel_registry`.
-        """
-        # Fail closed when the layer-major kernel is overridden (e.g. subclass
-        # ClassVar like batched RPA, or per-instance rebinds like single-device
-        # local kernels) without a corresponding bundled counterpart, preventing
-        # silent fallback to default kernels. Read via `self` to detect
-        # instance overrides.
-        if (
-            self._kernel_entry is not PallasAttentionBackendImpl._kernel_entry
-            and self._kernel_entry_bundled
-            is PallasAttentionBackendImpl._kernel_entry_bundled
-        ):
-            raise NotImplementedError(
-                "VLLM_TPU_BLOCK_MAJOR_KV=1: "
-                f"{type(self).__name__} overrides the layer-major RPA "
-                "kernel but has no bundled variant; refusing to fall "
-                "back to the default bundled kernel."
-            )
-        ctx = get_vllm_model_wrapper_context()
-        mesh = ctx.mesh
-        registry_key = (
-            self._kernel_op_prefix_bundled,
-            self.sliding_window,
-            self.scale,
-            self.logits_soft_cap,
-            id(mesh),
-            q_scale,
-            k_scale,
-            v_scale,
-            self.use_causal_mask,
-        )
-        existing = self._bundled_kernel_registry.get(registry_key)
-        if existing is not None:
-            return existing
-
-        kernel_instance_id = self._allocate_kernel_instance_id()
-        op_name = f"{self._kernel_op_prefix_bundled}_{kernel_instance_id}"
-        wrapped_fn = functools.partial(
-            self._kernel_entry_bundled,
-            mesh=mesh,
-            sliding_window=self.sliding_window,
-            q_scale=q_scale,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            sm_scale=self.scale,
-            soft_cap=self.logits_soft_cap,
-            use_causal_mask=self.use_causal_mask,
-        )
-
-        # Eager kernel iteration mode runs without JAX tracing; omit donation
-        # to prevent prematurely releasing the buffer needed for copy_ writeback.
-        bundled_donate_argnums = None if envs.TPU_KERNEL_ITER_MODE else (0,)
-        rpa_kernel_op = pallas.jax_op(
-            op_name,
-            wrapped_fn,
-            donate_argnums=bundled_donate_argnums,
-        )
-
-        def _fake_rpa_op(
-            kv_cache_bundle: torch.Tensor,
-            layer_idx: torch.Tensor,
-            query: torch.Tensor,
-            *args,
-            **kwargs,
-        ):
-            return (torch.empty_like(kv_cache_bundle), torch.empty_like(query))
-
-        rpa_kernel_op.register_fake(_fake_rpa_op)
-
-        def rpa_kernel_bundled_impl(kv_cache_bundle, *args, **kwargs):
-            new_bundle, output = rpa_kernel_op(kv_cache_bundle, *args, **kwargs)
-            if new_bundle.shape != kv_cache_bundle.shape:
-                raise RuntimeError(
-                    "Bundled RPA kernel returned an incompatible bundle "
-                    f"shape: expected {tuple(kv_cache_bundle.shape)}, got "
-                    f"{tuple(new_bundle.shape)}."
-                )
-            # In-place writeback: XLA aliases the donated input buffer to the op
-            # output, compiling the copy_ operation into an in-place HBM update.
-            kv_cache_bundle.copy_(new_bundle)
-            return output
-
-        self._bundled_kernel_registry[registry_key] = rpa_kernel_bundled_impl
-        return rpa_kernel_bundled_impl
-
-    def setup_bundled(
-        self, layer_idx: int, bundle_device: torch.device, layer: "AttentionLayer"
-    ) -> None:
-        """Initializes the bundled kernel and pre-allocates the layer index tensor.
-
-        Called by the TPU runner immediately after bundle allocation and BEFORE
-        `torch.compile` traces `capture_model`. Mesh, sliding window, and scaling
-        parameters are bound into the compiled op.
-        """
+    def _resolve_kv_scales(
+        self, layer: AttentionLayer
+    ) -> tuple[float | None, float | None, float | None]:
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
@@ -1534,12 +1393,37 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if k_scale_value != 0.0 and v_scale_value != 0.0:
                 k_scale = k_scale_value
                 v_scale = v_scale_value
-        # Pre-allocate layer index tensor on device to avoid per-step
-        # Host-to-Device copies.
-        self._bundle_layer_idx_tensor = torch.tensor(
-            int(layer_idx), dtype=torch.int32, device=bundle_device
+        return q_scale, k_scale, v_scale
+
+    def bind_block_major_bundle(
+        self,
+        pool_index: int,
+        layout: BlockMajorPoolLayout,
+        layer: AttentionLayer,
+    ) -> None:
+        """Bind a dense layer to its slice in `ctx.kv_cache_bundle` and pre-build
+        the shared `block_major=True` RPA op before `torch.compile` traces."""
+        assert layout.split == 1, f"dense bundle requires split=1, got {layout.split}"
+        assert 0 <= pool_index < layout.num_pools, (pool_index, layout.num_pools)
+        if self.sinks is not None:
+            raise NotImplementedError(
+                "VLLM_TPU_BLOCK_MAJOR_KV=1: attention sinks are not supported "
+                "by the dense block-major KV bundle"
+            )
+        if self.kv_sharing_target_layer_name is not None:
+            raise NotImplementedError(
+                "VLLM_TPU_BLOCK_MAJOR_KV=1: KV-sharing layers are not supported "
+                "by the dense block-major KV bundle"
+            )
+        self._bm_region = (pool_index, layout)
+        q_scale, k_scale, v_scale = self._resolve_kv_scales(layer)
+        self.rpa_kernel = self._build_rpa_kernel(
+            q_scale,
+            k_scale,
+            v_scale,
+            skip_kv_update=False,
+            block_major=True,
         )
-        self.rpa_kernel_bundled = self._build_bundled_kernel(q_scale, k_scale, v_scale)
 
     def initialize_kernel(self, layer: AttentionLayer) -> None:
         """Pre-build the RPA kernel before torch.compile traces the model.
@@ -1548,13 +1432,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         and after the mesh is available via the model wrapper context, but
         before forward().
         """
-        q_scale = k_scale = v_scale = None
-        if self.kv_cache_quantized_dtype:
-            k_scale_value = layer._k_scale_float
-            v_scale_value = layer._v_scale_float
-            if k_scale_value != 0.0 and v_scale_value != 0.0:
-                k_scale = k_scale_value
-                v_scale = v_scale_value
+        q_scale, k_scale, v_scale = self._resolve_kv_scales(layer)
         # KV-sharing (cross-layer) layers reuse the target layer's K/V already
         # written into the shared cache, so their kernel must attend without
         # writing. See `PallasAttentionBackendImpl.__init__` and the runner's
@@ -1638,7 +1516,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             k_scale,
             v_scale,
             skip_kv_update=skip_kv_update,
-            block_major=self._bm_kernel,
+            block_major=self._bm_kernel or self._bm_region is not None,
         )
 
     def runs_batched_rpa_schedule(self) -> bool:
@@ -1814,6 +1692,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self._validate_pcp_streaming_support(skip_kv_update)
             assert parallel_config is not None
             cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        use_bundle = ctx.kv_cache_bundle is not None
+        if self._bm_region is not None and not self._bm_kernel and not use_bundle:
+            raise RuntimeError(
+                "VLLM_TPU_BLOCK_MAJOR_KV=1: dense block-major attention layer "
+                "invoked without kv_cache_bundle in vllm_model_wrapper_context"
+            )
+        if use_bundle and (sink is not None or skip_kv_update or use_pcp_streaming):
+            raise NotImplementedError(
+                "VLLM_TPU_BLOCK_MAJOR_KV=1: the dense block-major bundle does "
+                "not support attention sinks, KV sharing, or PCP streaming"
+            )
+        use_block_major = use_bundle or self._bm_kernel
         rpa_kernel = self._build_rpa_kernel(
             None,
             layer._k_scale_float if self.kv_cache_quantized_dtype else None,
@@ -1821,7 +1711,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             skip_kv_update=skip_kv_update,
             use_pcp_streaming=use_pcp_streaming,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
-            block_major=self._bm_kernel,
+            block_major=use_block_major,
         )
 
         # TODO: the support of this API is pending discussion.
@@ -1829,60 +1719,39 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # # Mark kv_cache avaliable for donation
         # pallas.set_buffer_donor_(kv_cache, True)
 
-        # Block-major execution path: when a KV cache bundle is mounted on the context,
-        # route through the bundled RPA kernel. The per-layer `kv_cache` argument
-        # passed by vLLM (a strided view) is bypassed in favor of direct, in-place
-        # updates to the full bundle. During profile_run, `ctx.kv_cache_bundle` is None;
-        # Dynamo guards on this check trigger retracing once the bundle is initialized.
-        if ctx.kv_cache_bundle is not None:
-            if use_pcp_streaming or skip_kv_update:
-                raise NotImplementedError(
-                    "VLLM_TPU_BLOCK_MAJOR_KV=1: the bundled RPA path does "
-                    "not support PCP streaming or KV sharing"
-                )
-            assert self.rpa_kernel_bundled is not None
-            outputs = self.rpa_kernel_bundled(
-                ctx.kv_cache_bundle,
-                self._bundle_layer_idx_tensor,
-                query,
-                key,
-                value,
-                attn_metadata.seq_lens,
-                attn_metadata.block_tables,
-                attn_metadata.query_start_loc,
-                attn_metadata.request_distribution,
-                sink,
+        # When a dense KV cache bundle is mounted on the context, bypass the
+        # per-layer strided view and donate the full 6D bundle through the same
+        # `block_major=True` RPA path used by unified hybrid pools.
+        target_kv_cache = ctx.kv_cache_bundle if use_bundle else kv_cache
+        block_tables = cast(torch.Tensor, attn_metadata.block_tables)
+        if use_block_major:
+            assert self._bm_region is not None
+            pool_index, layout = self._bm_region
+            # TODO(#4387): Teach batched RPA (`bref_override`) to apply the
+            # constant per-layer page stride/offset so layers share one
+            # `rpa_metadata_schedule` instead of remapping `block_tables` per
+            # layer.
+            block_tables = flat_kernel_ids(
+                block_tables, pool_index, layout.num_pools, layout.split
             )
-        else:
-            block_tables = cast(torch.Tensor, attn_metadata.block_tables)
-            if self._bm_kernel:
-                assert self._bm_region is not None
-                pool_index, layout = self._bm_region
-                block_tables = flat_kernel_ids(
-                    block_tables, pool_index, layout.num_pools, layout.split
-                )
-            # Call the operator
-            outputs = rpa_kernel(
-                kv_cache,
-                query,
-                key,
-                value,
-                attn_metadata.seq_lens,
-                block_tables,
-                attn_metadata.query_start_loc,
-                attn_metadata.request_distribution,
-                sink,
-            )
+        outputs = rpa_kernel(
+            target_kv_cache,
+            query,
+            key,
+            value,
+            attn_metadata.seq_lens,
+            block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+            sink,
+        )
 
         # Drop the padding added above so callers see the layer's own width.
         if outputs.shape[-1] > self.head_size:
             outputs = outputs[..., : self.head_size]
         # TODO: ideally we don't want this
         if not torch.compiler.is_compiling():
-            synchronize_tensors(
-                ctx.kv_cache_bundle if ctx.kv_cache_bundle is not None else kv_cache,
-                wait=False,
-            )
+            synchronize_tensors(target_kv_cache, wait=False)
 
         if query_dim == 2:
             outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
