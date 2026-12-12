@@ -34,13 +34,13 @@ import vllm_torchtpu.megakernel.adapter.agreement as agreement_mod
 import vllm_torchtpu.megakernel.adapter.driver as driver_mod
 import vllm_torchtpu.megakernel.adapter.stepping as stepping_mod
 from tests.megakernel.adapter.vllm_kv_cache_layout import kv_cache_layout
-from tests.models.qwen3_5.megakernel.test_vllm_qwen35_e2e import (
+from tests.models.qwen3_5.megakernel.test_qwen35_vllm_e2e import (
     _allocate_aliased_pools,
     _cpu_mesh,
     _tiny_exec,
     _tiny_geom,
 )
-from tests.models.qwen3_5.megakernel.test_weight_collector import (
+from tests.models.qwen3_5.megakernel.test_qwen35_weight_collector import (
     make_synthetic_qwen35_backbone,
 )
 from vllm_torchtpu.megakernel.adapter import testing

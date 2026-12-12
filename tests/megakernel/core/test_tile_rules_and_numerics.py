@@ -634,7 +634,7 @@ def test_candidate30_fused_mid_buckets_vs_split(
     `nbe=16, nkv=4` under EP) without clamping `nbe`, using the same tolerance
     and bounded-XFAIL policy as `test_candidate30_fused_profile_vs_split`.
     """
-    from tests.megakernel.core.test_m3_cache_eplb import (
+    from tests.megakernel.core.test_paged_cache_eplb import (
         WIDE_FUSED_REC_ULP_BOUND,
         _pool_page_kinds,
         _rec_pool_max_ulp,

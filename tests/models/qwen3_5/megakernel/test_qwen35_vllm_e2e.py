@@ -33,7 +33,7 @@ import vllm_torchtpu.megakernel.adapter.guards as guards_mod
 import vllm_torchtpu.megakernel.adapter.stepping as stepping_mod
 import vllm_torchtpu.megakernel.core as mk
 from tests.megakernel.conftest import reclaim_cpu_memory
-from tests.models.qwen3_5.megakernel.test_weight_collector import (
+from tests.models.qwen3_5.megakernel.test_qwen35_weight_collector import (
     _jax_to_torch,
     make_synthetic_qwen35_backbone,
 )

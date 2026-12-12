@@ -2248,8 +2248,8 @@ def test_m5_tpu_v7x8_frozen_parity_bisect(variant: str, monkeypatch):
 
 # Fused vs split pool I/O at T=4 (verify), TPU bitwise. These configs include
 # every case that deviates on CPU interpret (bounded XFAILs in
-# test_m3_cache_eplb.py); on TPU hidden output and every pool page must match
-# bytewise. First measured in job j-42e743ba-11c1-45c5-bec8 (libtpu 0.0.50).
+# test_paged_cache_eplb.py); on TPU hidden output and every pool page must match
+# bytewise.
 _FUSED_T4_TPU_CASES = [
     # (tiles, B, seed): "c30f" = qwen35-candidate30-fused exec_for tiles,
     # "test" = the CPU fused test's tiles (head-major GDN, conv_stage off).
@@ -2270,7 +2270,7 @@ def test_fused_vs_split_t4_tpu_bitwise(tiles: str, B: int, seed: int):
     """Fused pool I/O is bitwise equal to split on TPU (hidden + every pool page)."""
     if not _has_tpu_v7x8():
         pytest.skip("Requires 8 TPU TensorCores (v7x-8)")
-    from test_m3_cache_eplb import (
+    from test_paged_cache_eplb import (
         _pool_diff_summary,
         _pool_page_kinds,
         _tiny_exec,
@@ -2375,7 +2375,7 @@ def test_fused_vs_split_t4_tpu_bitwise_f32_conv(tiles: str, B: int, seed: int):
     split on TPU (hidden + every pool page)."""
     if not _has_tpu_v7x8():
         pytest.skip("Requires 8 TPU TensorCores (v7x-8)")
-    from test_m3_cache_eplb import (
+    from test_paged_cache_eplb import (
         _pool_diff_summary,
         _pool_page_kinds,
         _tiny_exec,
@@ -2484,7 +2484,7 @@ def test_gpr_vs_split_t4_tpu_bitwise_f32_conv(B: int, seed: int):
     (`GCONV_ROWS=96`, 2-DMA K+V halves) is bitwise equal to split on TPU."""
     if not _has_tpu_v7x8():
         pytest.skip("Requires 8 TPU TensorCores (v7x-8)")
-    from test_m3_cache_eplb import (
+    from test_paged_cache_eplb import (
         _pool_diff_summary,
         _pool_page_kinds,
         _tiny_exec,

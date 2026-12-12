@@ -207,7 +207,7 @@ def test_tpu_v7x8_profile_interleaved_candidates():
     if not _has_tpu_v7x8():
         pytest.skip("Requires 8 TPU TensorCores (v7x-8)")
 
-    from tests.megakernel.core.test_tpu_v7x8_bench import (
+    from tests.megakernel.core.test_tpu_v7x8_parity_bench import (
         _check_pooled_hlo_or_fail,
         _init_pooled_bucket_on_tpu,
         _init_shared_weights_on_tpu,
