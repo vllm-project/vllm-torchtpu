@@ -1613,6 +1613,12 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
     logger.info("Applied TPU patch: DCP single-group fine-grained prefix hits.")
 
 
+def _patch_vllm_qsa_dcp_fine_prefix_hits() -> None:
+    from vllm_torchtpu.core.qsa_dcp_fine_prefix import patch_qsa_dcp_fine_prefix_hits
+
+    patch_qsa_dcp_fine_prefix_hits()
+
+
 def _patch_vllm_merge_multimodal_embeddings() -> None:
     """Patch vLLM's _merge_multimodal_embeddings to use static indexing on TPU.
 

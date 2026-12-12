@@ -27,9 +27,13 @@ no directory asking, every feature keeps its default (off).
 other process state), and only the fields that every process sees the same (for
 example ``model_config.architectures``), not the ones
 ``TpuPlatform.check_and_update_config`` or a data-parallel rank changes later.
-The fields that differ from their defaults (`non_default`) are part of the TPU
-compile cache key (``compute_tpu_compilation_hash``), so a feature that changes
-a graph never reuses a program compiled without it.
+The fields that differ from their defaults (`compile_key_features`) are part
+of the TPU compile cache key (``compute_tpu_compilation_hash``), so a feature
+that changes a graph never reuses a program compiled without it. A field that
+changes no compiled program (for example one only the API server or the
+engine-core scheduler reads, or a value that only picks between equivalent
+runtime choices) is declared with ``metadata=GRAPH_NEUTRAL`` and stays out of
+the key, so turning it on does not recompile anything.
 """
 
 import dataclasses
@@ -40,6 +44,12 @@ from typing import Any
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Field metadata for a feature that changes no compiled program: it is left
+# out of the TPU compile cache key (`compile_key_features`). Declare the field
+# as ``dataclasses.field(default=..., metadata=GRAPH_NEUTRAL)`` and say in its
+# comment why no traced program reads it.
+GRAPH_NEUTRAL = {"compile_key": False}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,6 +62,29 @@ class SharedFeatures:
     the field is then removed. A value must have the field's type (an ``int``
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
+
+    # Engine core: with blocks split over ranks inside the model (main-KV
+    # DCP), prefix-cache hits at the hash unit instead of the D*B scheduler
+    # block, with copy-on-write of a partially hit block
+    # (vllm_torchtpu._patch_vllm_qsa_dcp_fine_prefix_hits). Any KV connector
+    # turns it off.
+    # Off by default: only a model with main-KV DCP inside the model (Qwen3.8 at 32
+    # and 48 clients) has blocks that span ranks this way.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): remove once vLLM's
+    # DCP hybrid coordinator hits at the hash unit.
+    # Graph-neutral: only the engine-core scheduler reads it; the runner applies
+    # the block copies it asks for with the copy path it already has.
+    qsa_dcp_fine_prefix: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
+    # With qsa_dcp_fine_prefix: at request free, also register partial entries
+    # at the hash boundaries inside the request's last block, not only at the
+    # prompt's last boundary.
+    # Off by default: same reason as qsa_dcp_fine_prefix. TODO(DRZDONG): removed
+    # with qsa_dcp_fine_prefix.
+    # Graph-neutral, like qsa_dcp_fine_prefix.
+    qsa_dcp_fine_prefix_seq_tail: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -128,13 +161,25 @@ def current() -> SharedFeatures:
 def non_default() -> dict[str, Any]:
     """This process's features that differ from their defaults, by name
     (``{}`` when no directory turned one on). The TPU compile cache key
-    includes them."""
+    includes the ones that are not graph-neutral (`compile_key_features`)."""
     default = dataclasses.asdict(SharedFeatures())
     return {
         name: value
         for name, value in dataclasses.asdict(_current).items()
         if value != default[name]
     }
+
+
+def compile_key_features() -> dict[str, Any]:
+    """The `non_default` features that can change a compiled program (every
+    field not declared with ``metadata=GRAPH_NEUTRAL``). The TPU compile cache
+    key includes exactly these."""
+    neutral = {
+        field.name
+        for field in dataclasses.fields(SharedFeatures)
+        if not field.metadata.get("compile_key", True)
+    }
+    return {name: value for name, value in non_default().items() if name not in neutral}
 
 
 def reset() -> None:
