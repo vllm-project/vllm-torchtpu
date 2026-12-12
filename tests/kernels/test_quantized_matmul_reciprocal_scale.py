@@ -30,7 +30,9 @@ quantize_array's zero guard shows in them. Its FP8 clip changes no bit here:
 each row's scale comes from the row's own abs max, as in the kernel, so no
 value passes the FP8 maximum by more than a rounding. The traced program is
 what a Pallas kernel lowers, so the tests also check that each mode traces its
-own form there, and that the kernel's jit traces each mode as its own program.
+own form there, that the kernel's jit traces each mode as its own program,
+and that the kernel lowers for TPU in each mode. The kernel's numbers in each
+mode are checked on TPU, in test_quantized_matmul_kernel.py.
 """
 
 import functools
@@ -234,6 +236,41 @@ def test_the_kernel_traces_each_mode_as_its_own_program(mode):
             assert "mul" in ops and "div" not in ops, ops
         else:
             assert "div" in ops and "mul" not in ops, ops
+
+
+# (rows, n_in, n_out, blocks): two batch blocks with the quantized rows cached
+# across two output blocks, and two input blocks accumulated (the tilings the
+# TPU test in test_quantized_matmul_kernel.py runs).
+_TILINGS = [
+    pytest.param(256, 256, 512, TunedValue(128, 256, 256, 1), id="cached_x_q"),
+    pytest.param(128, 512, 256, TunedValue(128, 256, 256, 1), id="accumulated"),
+]
+
+
+@pytest.mark.parametrize("rows,n_in,n_out,tuned", _TILINGS)
+@pytest.mark.parametrize("x_dtype", [jnp.float32, jnp.bfloat16], ids=["f32", "bf16"])
+@pytest.mark.parametrize("dtype", [FP8, INT8], ids=["fp8", "int8"])
+@pytest.mark.parametrize("reciprocal", [False, True], ids=["main", "reciprocal"])
+def test_the_kernel_lowers_for_tpu_in_each_mode(
+    reciprocal, dtype, x_dtype, rows, n_in, n_out, tuned
+):
+    """Lowering for TPU runs Pallas's Mosaic lowering and its checks on any
+    host, so a lowering or type error in either mode's kernel fails here, not
+    first in the TPU step. It does not compile or run the kernel: VMEM fit
+    and the numbers are the TPU tests' (test_quantized_matmul_kernel.py)."""
+    fn = functools.partial(
+        kernel.quantized_matmul_kernel,
+        x_q_dtype=dtype,
+        tuned_value=tuned,
+        reciprocal_scale=reciprocal,
+    )
+    args = (
+        jax.ShapeDtypeStruct((rows, n_in), x_dtype),
+        jax.ShapeDtypeStruct((n_out, n_in), dtype),
+        jax.ShapeDtypeStruct((n_out,), jnp.float32),
+    )
+    lowered = jax.jit(fn).trace(*args).lower(lowering_platforms=("tpu",))
+    assert "tpu_custom_call" in lowered.as_text()
 
 
 def test_the_default_is_mains_arithmetic():

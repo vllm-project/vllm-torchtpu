@@ -450,7 +450,8 @@ class TestTpuCompilerCache:
         custom_op_boundaries = {
             path.relative_to(source_root).as_posix()
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
-            if re.search(r"\bjax_op\s*\(", path.read_text())
+            # sharded_jax_op registers its ops as jax_op does.
+            if re.search(r"\b(?:sharded_)?jax_op\s*\(", path.read_text())
         }
         excluded_files = set(tpu_compiler._RUNTIME_CACHE_KEY_EXCLUDED_PATHS)
         excluded_dirs = tuple(

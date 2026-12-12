@@ -13,14 +13,17 @@
 # limitations under the License.
 """Register a torch custom op backed by a multi-device JAX/Pallas function.
 
-``torch_tpu``'s ``pallas.jax_op`` accepts ``mesh`` and
-``input_partition_specs`` and exports a real multi-device SPMD module, but
-``jax.export`` records ``shard_map`` results as *replicated*, so an output
-sized from ``lowered.out_avals`` is sized for the global array instead of this
-rank's shard -- for an EP MoE at 2048 tokens a rank, an output claiming 16384
-rows. ``JaxCallable`` therefore takes the outputs' ``output_partition_specs``
-and sizes each output from them; the op's fake, which the caller writes,
-sizes them from the torch operands.
+``torch.tpu.pallas.jax_op`` takes the same ``mesh``,
+``input_partition_specs`` and ``output_partition_specs``, and its
+``JaxCallable`` sizes each output from them in the same way, but it builds the
+function's ``jax.jit`` without ``out_shardings`` (in torch_tpu's
+``custom_jax_kernel``), so the program it exports leaves each result's
+sharding unannotated. This helper gives the jit the outputs' real shardings,
+so the exported program says that each result is sharded as
+``output_partition_specs`` says, and it takes the op's fake from the caller.
+It builds ``JaxCallable`` from private ``torch_tpu._internal`` helpers to do
+so; ``tests/distributed/test_sharded_jax_op.py`` names any of them that a
+torch_tpu update removes or changes.
 """
 
 import inspect
