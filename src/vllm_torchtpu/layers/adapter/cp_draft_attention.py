@@ -775,7 +775,9 @@ def attend_pages(
     # request's live arrays in a step (f32 scores and probabilities, the
     # unpacked words, K and V per half), about twice what the compiler takes,
     # instead of a fixed 48 MiB; within [16, 48] MiB (the compiler's own
-    # scratch at small geometries, today's limit at large ones).
+    # scratch at small geometries, today's limit at large ones). AOT-checked
+    # at the served draft geometry (fp8 pages [128, 2, 4, 128], 6 pages, 16
+    # heads x 7 tokens): a geometry needing more fails to compile, loudly.
     page_bytes = page_size * words * packing * width * kv_cache.dtype.itemsize
     q_bytes = q_block * num_heads * head_dim * q.dtype.itemsize
     scratch = nbuf * group * (num_cols * page_bytes + q_bytes) + 2 * group * q_bytes
