@@ -35,6 +35,7 @@ from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample import flash_nucleus as flash_nucleus_ops
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.runner import distributed_sampling, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -925,20 +926,56 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
 
 
 @pytest.mark.parametrize("preselected_hidden", [False, True])
+@pytest.mark.parametrize("use_flash_nucleus", [False, True])
 def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
-    preselected_hidden,
+    preselected_hidden, use_flash_nucleus
 ):
     """Real TPUModelRunner.execute_model + sample_tokens with an active owner:
     per-chunk modes route eligible chunks through hidden states and fallback
-    chunks through full logits."""
-    # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (MIXED); Chunk 2: req 3 (top_p-only).
-    ib, reqs = _make_batch(
-        SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
-        SamplingParams(temperature=1.0, top_k=32, top_p=0.95),
-        SamplingParams(temperature=0.8, top_k=-1, top_p=1.0),
-        SamplingParams(temperature=0.8, top_k=-1, top_p=0.95),
-        vocab_size=128,
-    )
+    chunks through full logits (for both standard distributed sampling and
+    FlashNucleus)."""
+    if use_flash_nucleus:
+        vocab_size = 1024
+        shard = _shards(torch.zeros(vocab_size, 8), 2, min_shard_rows=512)[0]
+        owner = distributed_sampling.resolve_flash_nucleus_owner(
+            _Owner(shard, vocab_size), dp_lockstep=False
+        )
+        assert owner is not None
+        fn_spec = flash_nucleus_ops.inspect_head_spec(owner)
+        # send_candidates=256, merged_candidates=512: chunk 0 uses top_k=300
+        # (> send_candidates, <= merged_candidates -> FAST), chunk 1 mixes pure
+        # temp (-> PURE_TEMP), chunk 2 uses top_k=600 (> merged_candidates -> None).
+        assert fn_spec.send_candidates < 300 <= fn_spec.merged_candidates < 600
+        params = (
+            SamplingParams(temperature=1.0, top_k=300, top_p=0.95),
+            SamplingParams(temperature=1.0, top_k=32, top_p=0.95),
+            SamplingParams(temperature=0.8, top_k=-1, top_p=1.0),
+            SamplingParams(temperature=0.8, top_k=600, top_p=0.95),
+        )
+        expected_modes = [
+            flash_nucleus_ops.FlashNucleusMode.FAST,
+            flash_nucleus_ops.FlashNucleusMode.PURE_TEMP,
+            None,
+        ]
+    else:
+        vocab_size = 128
+        shard = _shards(torch.zeros(vocab_size, 8), 2, min_shard_rows=128)[0]
+        owner = distributed_sampling.resolve_head_owner(
+            _Owner(shard, vocab_size), dp_lockstep=False
+        )
+        assert owner is not None
+        fn_spec = None
+        # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (MIXED);
+        # Chunk 2: req 3 (top_p-only).
+        params = (
+            SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
+            SamplingParams(temperature=1.0, top_k=32, top_p=0.95),
+            SamplingParams(temperature=0.8, top_k=-1, top_p=1.0),
+            SamplingParams(temperature=0.8, top_k=-1, top_p=0.95),
+        )
+        expected_modes = [Mode.TOPK_TOPP, Mode.MIXED, None]
+
+    ib, reqs = _make_batch(*params, vocab_size=vocab_size)
     ib.num_tokens_no_spec = [1, 1, 1, 1]
     ib.token_ids_cpu = np.zeros((4, 8), dtype=np.int32)
     ib.req_ids = ["r0", "r1", "r2", "r3"]
@@ -948,16 +985,10 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         st.output_token_ids = []
         _ = rid
 
-    shard = _shards(torch.zeros(128, 8), 2, min_shard_rows=128)[0]
-    owner = distributed_sampling.resolve_head_owner(
-        _Owner(shard, 128), dp_lockstep=False
-    )
-    assert owner is not None
-
     select_calls: list[int] = []
     full_selected_calls: list[int] = []
     full_from_hidden_calls: list[int] = []
-    dist_sample_calls: list[tuple[Mode, int, int]] = []
+    dist_sample_calls: list[tuple[object, int, int]] = []
     full_sample_calls: list[tuple[int, int]] = []
 
     chunk_spans = [(0, 1), (1, 3), (3, 4)]
@@ -1006,7 +1037,8 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
-        vocab_size=128,
+        _flash_nucleus_spec=fn_spec,
+        vocab_size=vocab_size,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(
@@ -1121,11 +1153,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     ):
         runner.execute_model(scheduler_output)
         assert runner.execute_model_state is not None
-        assert runner.execute_model_state.distributed_sampling_modes == [
-            Mode.TOPK_TOPP,
-            Mode.MIXED,
-            None,
-        ]
+        assert runner.execute_model_state.distributed_sampling_modes == expected_modes
         out = runner.sample_tokens(None)
 
     if preselected_hidden:
@@ -1136,7 +1164,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         assert select_calls == [1, 2]
         assert full_selected_calls == [1]
         assert full_from_hidden_calls == []
-    assert dist_sample_calls == [(Mode.TOPK_TOPP, 0, 1), (Mode.MIXED, 1, 3)]
+    assert dist_sample_calls == [(expected_modes[0], 0, 1), (expected_modes[1], 1, 3)]
     assert full_sample_calls == [(3, 4)]
     assert out.sampled_token_ids == [[7], [7], [7], [11]]
 
@@ -1181,6 +1209,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
 
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
+        _flash_nucleus_spec=None,
         get_pcp_planner=lambda: SimpleNamespace(
             uses_selected_logits_hidden_states=False
         ),

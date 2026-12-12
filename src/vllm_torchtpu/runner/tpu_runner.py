@@ -145,6 +145,9 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample import (
+    flash_nucleus as flash_nucleus_ops,
+)
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
@@ -192,6 +195,9 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
     thinking_budget_tracker,
     token_id_logprobs,
+)
+from vllm_torchtpu.runner import (
+    flash_nucleus as flash_nucleus_runner,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -300,7 +306,7 @@ class ExecuteModelState:
     # Per chunk, the distributed sampling mode when logits_list[i] holds
     # selected hidden states ([rows, hidden_size]), or None for full logits.
     distributed_sampling_modes: list[
-        distributed_sampling_ops.DistributedSamplingMode | None
+        distributed_sampling.DistributedChunkMode | None
     ] = field(default_factory=list)
     kv_save_nan_check: KVSaveNanCheck | None = None
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
@@ -1320,8 +1326,10 @@ class TPUModelRunner(GPUModelRunner):
         self._bf16_moe_skip_policy = moe_skip_policy.Bf16MoeSkipPolicy(enabled=False)
         # Set at load when TPU_GREEDY_TOP_TOKENS is on.
         self._greedy_head_owner: torch.nn.Module | None = None
-        # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
+        # Set at load when additional_config["tpu_vocab_parallel_sampling"]
+        # is "all" or "flash_nucleus".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        self._flash_nucleus_spec: flash_nucleus_ops.FlashNucleusHeadSpec | None = None
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
@@ -4784,7 +4792,7 @@ class TPUModelRunner(GPUModelRunner):
             not top_tokens and self._distributed_sampling_step_eligible()
         )
         distributed_sampling_modes: list[
-            distributed_sampling_ops.DistributedSamplingMode | None
+            distributed_sampling.DistributedChunkMode | None
         ] = []
 
         # NOTE: setup current batch's metadata for kv connector.
@@ -5036,9 +5044,7 @@ class TPUModelRunner(GPUModelRunner):
             hidden_states = cast(torch.Tensor, hidden_states)
 
             layout_plan = self._last_sequence_layout_plan
-            chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = (
-                None
-            )
+            chunk_dist_mode: distributed_sampling.DistributedChunkMode | None = None
             if self.is_pooling_model:
                 hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
                 logits = torch.empty((0,), device=self.device)
@@ -5056,9 +5062,20 @@ class TPUModelRunner(GPUModelRunner):
                 )
             else:
                 if can_use_distributed:
-                    chunk_dist_mode = distributed_sampling.select_chunk_mode(
-                        self.input_batch, start_index, end_index, self.vocab_size
-                    )
+                    if self._flash_nucleus_spec is not None:
+                        chunk_dist_mode = (
+                            distributed_sampling.select_flash_nucleus_chunk_mode(
+                                self.input_batch,
+                                start_index,
+                                end_index,
+                                self.vocab_size,
+                                max_topk=self._flash_nucleus_spec.merged_candidates,
+                            )
+                        )
+                    else:
+                        chunk_dist_mode = distributed_sampling.select_chunk_mode(
+                            self.input_batch, start_index, end_index, self.vocab_size
+                        )
                 sample_hidden_states = self._maybe_select_logits_hidden_states(
                     hidden_states, layout_plan, logits_indices
                 )
@@ -5743,9 +5760,7 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         top_tokens: bool,
-        distributed_mode: (
-            distributed_sampling_ops.DistributedSamplingMode | None
-        ) = None,
+        distributed_mode: distributed_sampling.DistributedChunkMode | None = None,
         all_greedy: bool,
         sampling_generator: torch.Generator | None,
         grammar_output: "GrammarOutput | None",
@@ -6797,6 +6812,7 @@ class TPUModelRunner(GPUModelRunner):
             elif vp_sampling in (
                 distributed_sampling.VocabParallelSamplingConfig.GREEDY,
                 distributed_sampling.VocabParallelSamplingConfig.ALL,
+                distributed_sampling.VocabParallelSamplingConfig.FLASH_NUCLEUS,
             ):
                 self._greedy_head_owner = (
                     distributed_sampling.resolve_greedy_head_owner(
@@ -6811,6 +6827,11 @@ class TPUModelRunner(GPUModelRunner):
                         speculative=self.speculative_config is not None,
                     )
                 )
+            elif (
+                vp_sampling
+                is distributed_sampling.VocabParallelSamplingConfig.FLASH_NUCLEUS
+            ):
+                flash_nucleus_runner.maybe_init_flash_nucleus(self)
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -7890,6 +7911,9 @@ class TPUModelRunner(GPUModelRunner):
                         synchronize_tensors(out)
                         if num_reqs >= min(num_tokens, self.max_num_reqs):
                             break
+        if self._flash_nucleus_spec is not None:
+            flash_nucleus_runner.precompile_flash_nucleus(self, hsize)
+            return
         tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
             self._distributed_sampling_owner
         )
@@ -10392,12 +10416,15 @@ class TPUModelRunner(GPUModelRunner):
         logits: torch.Tensor,
         *,
         temp_dtype: torch.dtype | None = None,
+        pad_temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
+        temps_cpu = torch.full(
+            (padded_num_reqs,), pad_temperature, dtype=temp_dtype or logits.dtype
+        )
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -10568,16 +10595,51 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         return torch.where(top_k > 0, topk_tokens, pure_temp_tokens)
 
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def sample_flash_nucleus_fast(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        u_all: torch.Tensor,
+    ) -> torch.Tensor:
+        return flash_nucleus_runner.run_compiled_sample(
+            self, hidden_states, temperatures, top_k, top_p, u_all, with_gumbel=False
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def sample_flash_nucleus_pure(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        u_all: torch.Tensor,
+    ) -> torch.Tensor:
+        return flash_nucleus_runner.run_compiled_sample(
+            self, hidden_states, temperatures, top_k, top_p, u_all, with_gumbel=True
+        )
+
     def _sample_distributed(
         self,
         sample_hidden_states: torch.Tensor,
-        mode: distributed_sampling_ops.DistributedSamplingMode,
+        mode: distributed_sampling.DistributedChunkMode,
         cur_start_idx: int,
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
     ) -> torch.Tensor:
         assert self._distributed_sampling_owner is not None
         distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
+        if isinstance(mode, flash_nucleus_ops.FlashNucleusMode):
+            return flash_nucleus_runner.sample_flash_nucleus_step(
+                self,
+                sample_hidden_states,
+                mode,
+                cur_start_idx,
+                cur_end_idx,
+                sampling_generator,
+            )
         temperatures, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx,
             cur_end_idx,
