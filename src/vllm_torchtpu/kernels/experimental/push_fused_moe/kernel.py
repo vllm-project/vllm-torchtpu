@@ -30,6 +30,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.experimental.push_fused_moe import plan_kernel
 from vllm_torchtpu.kernels.fused_moe.v2 import host
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     FP4,
@@ -168,6 +169,7 @@ def _build_push_moe_kernel(
     single_barrier=False,
     occupied_slots=None,
     density_rows_alloc=None,
+    pair_tables=None,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -219,6 +221,20 @@ def _build_push_moe_kernel(
     one copy into a contribution slab shaped like the expert slab, and
     pushes each visit's runs at the end of the NEXT visit, so the commits it
     waits for there have had a whole visit to land.
+
+    `pair_tables`, plan_kernel.pair_tables_values' shape keywords as
+    (name, value) pairs, builds the activation scale slab and the decode
+    combine's tables inside this kernel, from the exchanged payload and the
+    plan's base tables, instead of taking the slab as an operand from a
+    kernel of their own: the expert weight stream starts before that work,
+    which runs under the head barrier (the slab) and after the visits (the
+    combine's tables). It needs `sc_prepush == 0`: the TensorCore pushes
+    every visit position, the first window before it waits for the head
+    barrier, into a dispatch slab and onto receive semaphores the caller
+    allocated before the routing exchange's barrier (plan_kernel's
+    `dispatch_slab`), so every peer they reach already holds them. It
+    returns (arrivals, arrival scales, packed combine tables [8, 128]: rows
+    0-2 the arrival row, mirror sublane and lane of each routed pair).
 
     `single_barrier=True` opens with the first phase of the all-pairs entry
     barrier only. The second phase guards the barrier semaphore against a
@@ -488,13 +504,26 @@ def _build_push_moe_kernel(
     # A segment word packs dest << 24 | local expert << 16 | rows.
     if push_tokens >= 1 << 16 or ep > 128 or g_local > 256:
         raise ValueError("push dispatch packs token/expert/dest into one i32")
-    if not 1 <= sc_prepush <= g_local:
-        raise ValueError(f"sc_prepush {sc_prepush} must be in [1, g_local={g_local}]")
+    if not 0 <= sc_prepush <= g_local:
+        raise ValueError(f"sc_prepush {sc_prepush} must be in [0, g_local={g_local}]")
     n_segs = ep * g_local
     # Whether the TensorCore pushes any visit position at all: with
     # sc_prepush == g_local the SparseCore delivered every one.
     tc_dispatch = sc_prepush < g_local
     n_prefetch = N_PREFETCH + N_DISPATCH_TABLES
+    fused_tables = pair_tables is not None
+    if fused_tables:
+        if sc_prepush or not has_act_scale:
+            raise ValueError(
+                "in-kernel pair tables need sc_prepush 0 and quantized activations"
+            )
+        pair_tables = dict(pair_tables)
+        pt_replicas = int(pair_tables.get("replicas", 0))
+        pt_scale_rows = int(pair_tables["scale_rows"])
+        pt_rb_rows = -(-int(pair_tables["e_total"]) // 128)
+    # The dispatch slab is an operand where someone else allocated it: the
+    # SparseCore pre-push, or (pair_tables) the routing exchange's start.
+    slab_operand = sc_prepush > 0 or fused_tables
 
     def kernel(*refs):
         it = iter(refs)
@@ -566,7 +595,7 @@ def _build_push_moe_kernel(
         # weight, so it is not an operand.
         lhs_hbm = next(it)
         # The activation row scale exists only where the rows were quantized.
-        ls_hbm = next(it) if has_act_scale else None
+        ls_hbm = next(it) if has_act_scale and not fused_tables else None
         w1_hbm, w2_hbm = (next(it) for _ in range(2))
         # The weight scale tables exist only where the weights carry scales.
         w1s_hbm = next(it) if has_scales else None
@@ -595,7 +624,13 @@ def _build_push_moe_kernel(
                 )
             w1_hbm = w1_hbm.bitcast(jnp.uint32)
             w2_hbm = w2_hbm.bitcast(jnp.uint32)
-        next(it)  # slab_in, aliased to dispatch_hbm (output 4)
+        if slab_operand:
+            next(it)  # slab_in, aliased to dispatch_hbm (output 4)
+        if fused_tables:
+            # The pair tables' inputs: the exchanged payload, the plan's
+            # arrival / mirror / run bases and the copy-choice flags.
+            pt_hbm = [next(it) for _ in range(4 + bool(pt_replicas))]
+            dsems = next(it)  # [g_local] receive, one per local expert
         recv_hbm = next(it)
         rscl_hbm = next(it)
         # A `push_from_vmem` build writes neither of these: they stay operands
@@ -606,6 +641,10 @@ def _build_push_moe_kernel(
         # pushes its routed rows into; the SparseCore pre-push filled the
         # first sc_prepush visit positions before the kernel started.
         dispatch_hbm = next(it)
+        if fused_tables:
+            # The decode combine's tables (_build_combine_decode_kernel's
+            # packed form): rows 0-2 = arrival row, mirror sublane, lane.
+            ctab_o = next(it)
         # In vmem_scratch_arrays order, which is what the scratch list is
         # built from: staging, weights, scale tables where they exist, the
         # bias tables each build asked for, the activation row scale where
@@ -623,7 +662,8 @@ def _build_push_moe_kernel(
         w1s_sems = next(it) if has_scales else None
         w2s_sems = next(it) if has_scales else None
         cp_sem = next(it)
-        dsems = next(it)  # [g_local] receive, one per local expert
+        if not fused_tables:
+            dsems = next(it)  # [g_local] receive, one per local expert
         dsend_sem = next(it)  # remote dispatch sends
         # One send sem per out_vm parity: with a shared sem the other parity's
         # bytes could satisfy a wait, and order is not promised. Where the
@@ -645,6 +685,13 @@ def _build_push_moe_kernel(
             # Never cp_sem: its start+wait users must not consume these.
             mehop_sem = next(it)
             mehop_scl_sem = next(it)
+
+        if fused_tables:
+            pt_vm = [next(it) for _ in range(4 + bool(pt_replicas))]
+            slab_vm = next(it)
+            ctab_vm = next(it)
+            pt_sem = next(it)
+        ls_src = slab_vm if fused_tables else ls_hbm
 
         me = rank_sm[0, 0]
 
@@ -744,6 +791,18 @@ def _build_push_moe_kernel(
 
         prologue()
 
+        def pt_copies():
+            # Only the payload's first two rows (pairs, row-scale bits).
+            srcs = [pt_hbm[0].at[:, pl.ds(0, 2), :]] + pt_hbm[1:]
+            return [
+                pltpu.make_async_copy(src, dst, pt_sem) for src, dst in zip(srcs, pt_vm)
+            ]
+
+        if fused_tables:
+            # Behind the first weight copies on the wire.
+            for c in pt_copies():
+                c.start()
+
         def dispatch_issue(lo_v, hi_v):
             """Push the (dest, expert) segments of visit positions [lo_v,
             hi_v); never blocks. Destinations are staggered by rank (d = me +
@@ -788,7 +847,10 @@ def _build_push_moe_kernel(
 
                 return lax.fori_loop(0, ep, one_d, c_v)
 
-            lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
+            # A shard with no routed rows (a DP-idle one) has nothing to walk.
+            @pl.when(dmeta_sm[2 * g_local + 2] > 0)
+            def _():
+                lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
 
         def _start_next_gate_up(visit_i, slot, last_tile):
             """`() -> ()`: start the NEXT expert's gate/up slab, called from
@@ -929,9 +991,9 @@ def _build_push_moe_kernel(
                 # ls rides along on the same sem. The slab is the dense
                 # lane-block view of one f32 per row, so a tile's window is
                 # the sublanes its rows fall in, not a row range.
-                assert ls_hbm is not None and ls_vm is not None
+                assert ls_src is not None and ls_vm is not None
                 pltpu.make_async_copy(
-                    ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
+                    ls_src.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
                     ls_vm.at[slot],
                     lhs_sems.at[slot],
                 ).start(priority=0)
@@ -1506,19 +1568,60 @@ def _build_push_moe_kernel(
         # Visit 0 is a SparseCore-delivered position, so its first tile is
         # issued before the barrier; the TensorCore's own first pushes go out
         # right after it, once every peer is inside the kernel.
-        @pl.when(n_visit > 0)
-        def _():
-            prime_expert(visit_sm[0], jnp.int32(0), 0)
+        if sc_prepush:
 
-        if single_barrier:
+            @pl.when(n_visit > 0)
+            def _():
+                prime_expert(visit_sm[0], jnp.int32(0), 0)
+
+        def pair_args():
+            return (
+                me,
+                pt_vm[0][...],
+                pt_vm[1][...],
+                pt_vm[2][...],
+                pt_vm[3][...],
+                pt_vm[4][...] if pt_replicas else None,
+            )
+
+        if fused_tables:
+            # The peers' slabs and receive semaphores were allocated before
+            # the routing exchange's barrier, so this shard pushes before it
+            # waits for that barrier: its signals go out first, and the
+            # first window and the scale slab are built while they travel.
+            barrier_sem = pltpu.get_barrier_semaphore()
+            for i in range(ep):
+                pl.semaphore_signal(
+                    barrier_sem,
+                    inc=1,
+                    device_id=(jnp.int32(i),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            dispatch_issue(0, jnp.minimum(min(dispatch_ahead, g_local), n_pos))
+            for c in pt_copies():
+                c.wait()
+            *_, slab = plan_kernel.pair_tables_values(
+                *pair_args(), ep=ep, g=g_local, parts=("slab",), **pair_tables
+            )
+            slab_vm[...] = slab
+            pl.semaphore_wait(barrier_sem, ep)
+            if not single_barrier:
+                _all_pairs_barrier(ep)
+        elif single_barrier:
             _entry_barrier_first_phase(ep)
         else:
             _all_pairs_barrier(ep)
-        if tc_dispatch:
+        if tc_dispatch and not fused_tables:
             dispatch_issue(
                 sc_prepush,
                 jnp.minimum(min(sc_prepush + dispatch_ahead, g_local), n_pos),
             )
+        if not sc_prepush:
+            # Every row comes from this kernel's own pushes, which go out only
+            # once every peer is inside it: visit 0 waits for them here.
+            @pl.when(n_visit > 0)
+            def _():
+                prime_expert(visit_sm[0], jnp.int32(0), 0)
 
         def push_expert(e):
             """Push expert e's remote regions and hop its own-dest region."""
@@ -1680,7 +1783,30 @@ def _build_push_moe_kernel(
             def _():
                 _rows_wait(dsend_sem, dispatch_hbm, n_remote)
 
+        if fused_tables:
+            # The combine reads these only after the call: built while this
+            # shard's own results are still on the wire.
+            pos, mir, _ = plan_kernel.pair_tables_values(
+                *pair_args(), ep=ep, g=g_local, parts=("pos",), **pair_tables
+            )
+            # Clamped as layer._combine_arrivals_fs clamps them: a DMA does
+            # not clamp an out-of-range index the way a gather does.
+            scl = jnp.minimum(mir, rscl_hbm.shape[0] * rscl_hbm.shape[1] - 1)
+            row8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+            ctab_vm[...] = jnp.where(
+                row8 == 0,
+                jnp.minimum(pos, recv_hbm.shape[0] - 1),
+                jnp.where(
+                    row8 == 1, scl // tile_m, jnp.where(row8 == 2, scl % tile_m, 0)
+                ),
+            )
+            # Straight to HBM, where the combine's scalar prefetch reads it
+            # (a VMEM output is staged by XLA in a synchronous copy instead).
+            ctab_copy = pltpu.make_async_copy(ctab_vm, ctab_o, pt_sem)
+            ctab_copy.start()
         drain_transport()
+        if fused_tables:
+            ctab_copy.wait()
         if tail_barrier:
             _all_pairs_barrier(ep)
 
@@ -1725,7 +1851,9 @@ def _build_push_moe_kernel(
         )
         + [
             pltpu.SemaphoreType.DMA,  # cp_sem
-            pltpu.SemaphoreType.DMA((g_local,)),  # dsems
+        ]
+        + ([] if fused_tables else [pltpu.SemaphoreType.DMA((g_local,))])  # dsems
+        + [
             pltpu.SemaphoreType.DMA,  # dsend_sem
         ]
         + (
@@ -1748,13 +1876,26 @@ def _build_push_moe_kernel(
             ]
         )
     )
+    pt_shapes = []
+    if fused_tables:
+        # payload rows, arrival bases, mirror bases, run bases, moved flags
+        pt_shapes = [(ep, 2, 128), (pt_rb_rows, 128), (pt_rb_rows, 128), (ep, 128)]
+        pt_shapes += [(1, 128)] * bool(pt_replicas)
+        scratch += [pltpu.VMEM(shape, jnp.int32) for shape in pt_shapes]
+        scratch += [
+            pltpu.VMEM((pt_scale_rows, HIDDEN_LANE_BLOCK), jnp.float32),  # slab_vm
+            pltpu.VMEM((8, 128), jnp.int32),  # ctab_vm
+            pltpu.SemaphoreType.DMA,  # pt_sem
+        ]
     # The sorted rows, the two weight slabs and the dispatch slab are always
     # operands; the activation row scale, the two weight scale tables and the
     # two bias tables are there only where the build has them.
     n_inputs = (
-        2
+        1
+        + int(slab_operand)
         + N_WEIGHT_SLABS
-        + int(has_act_scale)
+        + int(has_act_scale and not fused_tables)
+        + len(pt_shapes)
         + N_SCALE_TABLES * int(has_scales)
         + int(has_w1_bias)
         + int(has_w2_bias)
@@ -1790,6 +1931,10 @@ def _build_push_moe_kernel(
                 (ragged_rows_alloc, lane_blocks, HIDDEN_LANE_BLOCK), form.act_dtype
             ),
         ]
+        out_specs = [hbm] * len(out_shape)
+        if fused_tables:
+            out_shape += [jax.ShapeDtypeStruct((8, 128), jnp.int32)]
+            out_specs += [hbm]
         # Each suffix appears only when its feature is on, so a kernel that
         # fuses silu on eight-bit float weights with no biases keeps the name
         # it had before any of those operands existed, and every fingerprint
@@ -1813,20 +1958,25 @@ def _build_push_moe_kernel(
             f"{'_hbmst' if hbm_staging else ''}"
             f"{'' if dispatch_ahead == 1 else f'_da{dispatch_ahead}'}"
             f"{'_1b' if single_barrier else ''}"
+            f"{'_pt' if fused_tables else ''}"
         )
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=n_prefetch,
-                in_specs=[hbm] * n_inputs,
-                out_specs=[hbm] * len(out_shape),
+                in_specs=[hbm] * n_inputs
+                + [pl.BlockSpec(memory_space=pltpu.MemorySpace.SEMAPHORE)]
+                * fused_tables,
+                out_specs=out_specs,
                 scratch_shapes=tuple(scratch),
                 grid=(),
             ),
             out_shape=out_shape,
-            # The slab operand (last input) is the dispatch slab (output 4):
-            # the SparseCore pre-push's rows stay where it wrote them.
-            input_output_aliases={n_prefetch + n_inputs - 1: 4},
+            # The slab operand (last but the pair tables' inputs) is the
+            # dispatch slab (output 4): rows pushed before the call stay put.
+            input_output_aliases=(
+                {n_prefetch + n_inputs - 1 - len(pt_shapes): 4} if slab_operand else {}
+            ),
             compiler_params=pltpu.CompilerParams(
                 collective_id=COLLECTIVE_ID,
                 vmem_limit_bytes=host.vmem_limit(),
@@ -1858,11 +2008,17 @@ def _build_push_moe_kernel(
         rank,
         dispatch,
         slab,
+        pair_inputs=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
         `dispatch` = (segment table, meta) from host.push_dispatch_segments,
         `slab` the SparseCore pre-push's output, aliased to the dispatch slab.
+        `pair_inputs` (with `pair_tables`): the payload [ep, rows, 128] and
+        the arrival / mirror / run bases (and the moved flags) as
+        plan_kernel.build_pair_tables takes them, then the dispatch receive
+        semaphores; `act_scales` is then None and `slab` the caller's
+        dispatch slab.
         """
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
@@ -1884,8 +2040,10 @@ def _build_push_moe_kernel(
         # None.astype, and a missing bias fails on the pallas_call operand
         # count.) This is also the check that catches "you named bf16 and
         # supplied scales".
+        if fused_tables != (pair_inputs is not None):
+            raise ValueError("pair_inputs come with a pair_tables build")
         for operand, present, what in (
-            (act_scales, has_act_scale, "activation row scale"),
+            (act_scales, has_act_scale and not fused_tables, "activation row scale"),
             (w1s, has_scales, "gate/up weight scale table"),
             (w2s, has_scales, "down weight scale table"),
             (w1b, has_w1_bias, "gate/up bias"),
@@ -1906,7 +2064,7 @@ def _build_push_moe_kernel(
                     host.act_scale_slab_rows(ragged_rows_alloc), HIDDEN_LANE_BLOCK
                 ),
             )
-            if has_act_scale
+            if has_act_scale and not fused_tables
             else ()
         )
         scale_args = (
@@ -1928,12 +2086,27 @@ def _build_push_moe_kernel(
             w2,
             *scale_args,
             *biases,
-            slab.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
+            *(
+                (slab.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),)
+                if slab_operand
+                else ()
+            ),
+            *(() if pair_inputs is None else _pair_operands(*pair_inputs[:-1])),
+            *(() if pair_inputs is None else (pair_inputs[-1],)),
         )
-        recv, rscl, _contrib, _contrib_scl, _slab = res
-        return recv, rscl
+        recv, rscl, _contrib, _contrib_scl, _slab, *pair_out = res
+        return (recv, rscl, *pair_out)
 
     return fn
+
+
+def _pair_operands(payload, recv_base, mirror_base, run_base, moved=None):
+    """The pair tables' operands, the bases lane-tiled as the exchange
+    tables kernel emits them for this build (plan_kernel's padded_plan)."""
+    ops = [payload, recv_base, mirror_base, run_base]
+    if moved is not None:
+        ops.append(moved.reshape(1, 128))
+    return [o.astype(jnp.int32) for o in ops]
 
 
 _BUILD_CACHE = {}
@@ -2289,8 +2462,26 @@ def decode_combine_applies(t_local):
     )
 
 
+class _TableRow:
+    """Row `r` of a 2-D SMEM table, indexed like a 1-D one."""
+
+    def __init__(self, ref, r):
+        self.ref, self.r = ref, r
+
+    def __getitem__(self, j):
+        return self.ref[self.r, j]
+
+
 def _build_combine_decode_kernel(
-    *, t_local, topk, mirror_lanes, lane_blocks, wire_dtype, out_dtype, out_scale=None
+    *,
+    t_local,
+    topk,
+    mirror_lanes,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    out_scale=None,
+    packed=False,
 ):
     """out[i] = sum_k scales[scl[i, k]] * w[i, k] * arrivals[pos[i, k]], for a
     decode step's few tokens.
@@ -2309,22 +2500,21 @@ def _build_combine_decode_kernel(
     With `out_scale`, the call also takes an addend of the output's shape and
     returns `fold_scaled_add(combine, addend, out_scale)` as the fs combine
     does, the unrouted tokens' combine being zero.
+
+    `packed`: pos, sub and lane arrive as rows 0-2 of one [8, 128] table
+    (the fused push kernel's), one scalar prefetch for the three.
     """
     n = t_local * topk
     gt = COMBINE_GROUP
     hidden = lane_blocks * HIDDEN_LANE_BLOCK
     fold = out_scale is not None
 
-    def kernel(
-        pos_sm,
-        sub_sm,
-        lane_sm,
-        tw_sm,
-        keep_sm,
-        scales_hbm,
-        arr_hbm,
-        *refs,
-    ):
+    def kernel(*refs):
+        if packed:
+            tab_sm, tw_sm, keep_sm, scales_hbm, arr_hbm, *refs = refs
+            pos_sm, sub_sm, lane_sm = (_TableRow(tab_sm, r) for r in range(3))
+        else:
+            pos_sm, sub_sm, lane_sm, tw_sm, keep_sm, scales_hbm, arr_hbm, *refs = refs
         if fold:
             add_ref, out_ref, rows_vm, scl_sm, tile_vm, kept_sm, pad_sm, sems = refs
         else:
@@ -2402,7 +2592,7 @@ def _build_combine_decode_kernel(
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
+            num_scalar_prefetch=3 if packed else 5,
             in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)] * 2
             + [pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)] * fold,
             out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
@@ -2424,19 +2614,28 @@ def _build_combine_decode_kernel(
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         ),
-        name=f"moe_combine_decode_t{t_local}_k{topk}" + ("_add" if fold else ""),
+        name=f"moe_combine_decode_t{t_local}_k{topk}"
+        + ("_add" if fold else "")
+        + ("_pk" if packed else ""),
     )
 
     # One jit around the call: the HBM pins below are only for the pallas_call
     # to read, and an eager shard_map would hand them to other primitives.
     @jax.jit
-    def pinned_call(pos, sub, lane, tw, keep, arrival_scales, arrivals, *addend):
+    def pinned_call(*args):
+        n_tab = 1 if packed else 3
+        tables, (tw, keep, arrival_scales, arrivals, *addend) = (
+            args[:n_tab],
+            args[n_tab:],
+        )
+        if packed:
+            # The push kernel leaves it in HBM: prefetched from there, not
+            # staged into VMEM by a copy of its own first.
+            tables = (pltpu.with_memory_space_constraint(tables[0], pltpu.HBM),)
         # Left in HBM: only t_local * topk rows and sublanes are read, and
         # otherwise XLA stages both whole buffers into VMEM ahead of the call.
         return call(
-            pos,
-            sub,
-            lane,
+            *tables,
             tw,
             keep,
             pltpu.with_memory_space_constraint(arrival_scales, pltpu.HBM),
@@ -2444,15 +2643,26 @@ def _build_combine_decode_kernel(
             *addend,
         )
 
-    def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep, addend=None):
+    def fn(
+        arrivals, arrival_scales, scl, topk_weights, pos, keep, addend=None, tables=None
+    ):
+        """`tables`: a packed build's [8, 128] table in place of `pos` and `scl`."""
         if fold != (addend is not None):
             raise ValueError("the addend goes with out_scale, and only with it")
-        # Token-major tables, like the fs combine.
-        scl = scl.astype(jnp.int32).reshape(-1)
+        if packed != (tables is not None):
+            raise ValueError("a packed build takes the packed tables, and only it")
+        if packed:
+            idx = (tables,)
+        else:
+            # Token-major tables, like the fs combine.
+            scl = scl.astype(jnp.int32).reshape(-1)
+            idx = (
+                pos.astype(jnp.int32).reshape(-1),
+                scl // mirror_lanes,
+                scl % mirror_lanes,
+            )
         return pinned_call(
-            pos.astype(jnp.int32).reshape(-1),
-            scl // mirror_lanes,
-            scl % mirror_lanes,
+            *idx,
             topk_weights.astype(jnp.float32).reshape(-1),
             keep.astype(jnp.int32).reshape(-1),
             arrival_scales.astype(jnp.float32),

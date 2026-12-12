@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_PAIR_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_DECODE_COMBINE: bool = True
+    MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
@@ -1191,6 +1192,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of the exchange kernel after its barrier.
     "MOE_FUSED_EP_PUSH_SHARED_ROW_COPIES": env_bool(
         "MOE_FUSED_EP_PUSH_SHARED_ROW_COPIES", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push, decode steps on the split exchange with
+    # the pair kernel: the expert kernel builds the per-pair tables and the
+    # activation scale slab itself, behind its first weight copies, and pushes
+    # every visit position (no SparseCore pre-push), its first window before
+    # its head barrier into a slab the exchange start allocates. Same outputs.
+    "MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES": env_bool(
+        "MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64

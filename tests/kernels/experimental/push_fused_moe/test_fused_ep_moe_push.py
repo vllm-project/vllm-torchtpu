@@ -511,6 +511,75 @@ def test_replica_slots_choose_copies_and_serve_the_same_tokens(replicas, split, 
     assert not np.array_equal(control.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize("busy", [3, EP], ids=["three_busy", "all_busy"])
+@pytest.mark.parametrize("replicas", [0, 2])
+def test_fused_pair_tables_are_bit_exact(replicas, busy):
+    """With fused_pair_tables the expert kernel builds the per-pair tables and
+    the scale slab itself and pushes every visit position (no SparseCore
+    pre-push), its first window before its head barrier: at a decode size
+    (16 tokens a shard, split exchange, in-op shared expert, with and
+    without replica slots) the output equals the layer that builds them in
+    the pair kernel, bit for bit."""
+    from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
+
+    mesh = _mesh()
+    primaries = FP4_SHAPE["e_total"] // EP
+    weights = _fp4_weights(mesh, 61, rhs_qb=512, **FP4_SHAPE)
+    shard = NamedSharding(mesh, P(AXIS))
+    repl = NamedSharding(mesh, P())
+    if replicas:
+        src = jnp.asarray(_replica_slot_source(primaries, replicas, EP))
+        weights = tuple(
+            jax.device_put(jnp.take(w, src, axis=0), shard) for w in weights
+        )
+    hidden, n, rows = FP4_SHAPE["hidden"], 256, 16
+    tokens = EP * rows
+    rng = np.random.default_rng(63)
+
+    def w(shape):
+        raw = np.clip(rng.normal(0, 64, shape), -_FP8_MAX, _FP8_MAX)
+        return jax.device_put(jnp.asarray(raw, jnp.float32).astype(FP8), repl)
+
+    def scl(size):
+        return jax.device_put(
+            rng.uniform(0.5, 1.5, size).astype(np.float32) * 1e-3, repl
+        )
+
+    shared = (w((hidden, 2 * n)), scl(2 * n), w((n, hidden)), scl(hidden))
+    x, _ = _inputs(
+        mesh, 65, hidden=hidden, e_logical=FP4_SHAPE["e_total"], tokens=tokens
+    )
+    # `busy` ranks route 6 rows each (the rest of every bucket routes
+    # nowhere), half of them onto rank 0's experts so its hot slots move.
+    g = np.full((tokens, FP4_SHAPE["e_total"]), -np.inf, np.float32)
+    for r in range(EP - busy, EP):
+        for i in range(6):
+            row = r * rows + i
+            g[row] = rng.normal(0, 1, FP4_SHAPE["e_total"])
+            if i % 2:
+                g[row, :primaries] += 8.0
+    gating = jax.device_put(g, shard)
+    common = dict(
+        topk=TOPK, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=2, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, pair_kernel=True, onehot_scale_slab=True,
+        split_exchange=True, shared_expert=shared, shared_limit=10.0,
+        shared_output_scale=1.5, replica_slots=replicas,
+    )  # fmt: skip
+
+    def layer(x, gating, fused):
+        return fused_ep_moe_push(x, *weights, gating, fused_pair_tables=fused, **common)
+
+    run = jax.jit(layer, static_argnums=2, compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, False))
+    got = np.asarray(run(x, gating, True))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
 @pytest.mark.parametrize("width", [384, 1029])
 def test_tc_exchange_all_gather_equals_lax_all_gather(width):
     mesh = _mesh()

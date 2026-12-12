@@ -179,6 +179,7 @@ def _combine_arrivals_fs(
     decode=True,
     fold=None,
     routes=None,
+    tables=None,
 ):
     """v2's `_combine_arrivals`, with the arrival-scale lookup done inside the
     combine kernel (see kernel._build_combine_fs_kernel) where that kernel
@@ -192,14 +193,22 @@ def _combine_arrivals_fs(
     `routes` [t_local] bool marks the tokens that route (None: all). The
     decode combine skips the rest and returns zero rows for them; the other
     paths still read them, and their rows are left for the caller to zero.
-    With `fold`, the decode combine takes fold's keep as `routes`."""
-    t_local, topk = pos.shape
+    With `fold`, the decode combine takes fold's keep as `routes`.
+    `tables`: the decode combine's packed [8, 128] table (the fused push
+    kernel's: arrival rows, sublanes, lanes), in place of `pos` and
+    `mirror_pos`."""
+    t_local, topk = topk_weights.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
-    # A DMA does not clamp an out-of-range index the way a gather does.
-    # Neither position is ever negative.
-    rows = jnp.minimum(pos, recv_rows - 1)
-    scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
+    if tables is not None:
+        if not (decode and decode_combine_applies(t_local)):
+            raise ValueError("precomputed combine tables are the decode combine's")
+        rows = scl = None
+    else:
+        # A DMA does not clamp an out-of-range index the way a gather does.
+        # Neither position is ever negative.
+        rows = jnp.minimum(pos, recv_rows - 1)
+        scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
     if decode and decode_combine_applies(t_local):
         combine = build_combine_decode_kernel(
             t_local=t_local,
@@ -209,6 +218,7 @@ def _combine_arrivals_fs(
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
             out_scale=None if fold is None else fold[2],
+            packed=tables is not None,
         )
         if fold is not None:
             # The kernel zeroes the tokens that do not route: fold's keep.
@@ -217,7 +227,14 @@ def _combine_arrivals_fs(
             routes = jnp.ones((t_local,), jnp.bool_)
         addend = None if fold is None else fold[1]
         return combine(
-            arrivals, arrival_scales, scl, topk_weights, rows, routes, addend
+            arrivals,
+            arrival_scales,
+            scl,
+            topk_weights,
+            rows,
+            routes,
+            addend,
+            tables=tables,
         )
     # v2's step rule keeps its COMBINE_MIN_TOKENS floor; the fs kernel tiles
     # by its own chunk.
@@ -416,6 +433,7 @@ def fused_ep_moe_push(
     copy_split_rows=0,
     copy_split_self=False,
     shared_row_copies=False,
+    fused_pair_tables=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -743,32 +761,6 @@ def fused_ep_moe_push(
         # drafter's tuning) keeps the build it asked for.
         height_rungs_override = DECODE_HEIGHT_RUNGS
         hbm_staging = False
-    # Every window past the last visit position issues the same program.
-    dispatch_ahead = min(int(dispatch_ahead), g_local)
-    kfn = build_push_moe_kernel(
-        g_local=g_local,
-        capacity=capacity,
-        hidden=hidden,
-        inter=inter,
-        ep=ep,
-        ragged_rows_alloc=ragged_stride,
-        weight_format=weight_format,
-        rhs_qb=rhs_qb,
-        act_fn=act_fn,
-        has_w1_bias=has_w1_bias,
-        has_w2_bias=has_w2_bias,
-        pad_scale_rows=pad_scale_rows,
-        logical_intermediate_size=logical_intermediate_size,
-        push_tokens=t_local,
-        sc_prepush=n_pre,
-        height_rungs_override=height_rungs_override,
-        tail_barrier=tail_barrier,
-        hbm_staging=hbm_staging,
-        dispatch_ahead=dispatch_ahead,
-        single_barrier=bool(single_barrier),
-        **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
-    )
-
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     # The routing payload and the exchange kernel's row order in one kernel
     # (plan_kernel.build_local_route) where the exchange copies the rows.
@@ -791,6 +783,65 @@ def fused_ep_moe_push(
         and t_local <= DECODE_PUSH_TOKENS
         else 0
     )
+
+    # The pair tables inside the expert kernel (its `pair_tables`): the
+    # decode steps build_pair_tables serves, on the split exchange (whose
+    # start allocates the dispatch slab and its semaphores), with the
+    # TensorCore pushing every visit position. Nothing then runs between the
+    # exchange tables and the expert kernel but the shared expert.
+    scale_rows = act_scale_slab_rows(ragged_stride)
+    fused_pairs = bool(
+        fused_pair_tables
+        and split_exchange
+        and kernel_plan_tables
+        and pair_kernel
+        and exchange_row_gather
+        and exchange_tables
+        and form.quantized_activations
+        and not wide_pairs
+        and pair_tables_apply(t_local, topk, layout[0], scale_rows)
+        and decode_combine
+        and decode_combine_applies(t_local)
+    )
+    # Every window past the last visit position issues the same program.
+    dispatch_ahead = min(int(dispatch_ahead), g_local)
+
+    def expert_kernel(fused):
+        return build_push_moe_kernel(
+            g_local=g_local,
+            capacity=capacity,
+            hidden=hidden,
+            inter=inter,
+            ep=ep,
+            ragged_rows_alloc=ragged_stride,
+            weight_format=weight_format,
+            rhs_qb=rhs_qb,
+            act_fn=act_fn,
+            has_w1_bias=has_w1_bias,
+            has_w2_bias=has_w2_bias,
+            pad_scale_rows=pad_scale_rows,
+            logical_intermediate_size=logical_intermediate_size,
+            push_tokens=t_local,
+            sc_prepush=0 if fused else n_pre,
+            height_rungs_override=height_rungs_override,
+            tail_barrier=tail_barrier,
+            hbm_staging=hbm_staging,
+            dispatch_ahead=dispatch_ahead,
+            single_barrier=bool(single_barrier),
+            pair_tables=(
+                (
+                    ("block", block),
+                    ("e_total", e_total),
+                    ("replicas", copy_replicas),
+                    ("scale_rows", scale_rows),
+                    ("t_local", t_local),
+                    ("topk", topk),
+                )
+                if fused
+                else None
+            ),
+            **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
+        )
 
     def exchange_all_gather(packed, rank_l):
         """The routing exchange all-gather of the flat i32 payload."""
@@ -973,14 +1024,20 @@ def fused_ep_moe_push(
         shared_fn=None,
         exchange_slab=None,
         copy_moved=None,
+        dispatch=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
         `pre_tables`, where the exchange kernel already built them, are
         build_push_tables' outputs; `shared_fn(x_l)`, the shared expert (or
         what is left of it), computed between the pre-push and the kernel;
-        `copy_moved`, the exchange kernel's copy choice flags (`copy_replicas`)."""
+        `copy_moved`, the exchange kernel's copy choice flags (`copy_replicas`);
+        `dispatch`, the (slab, receive semaphores) the exchange start
+        allocated for an expert kernel that builds the pair tables itself."""
         me = rank_l[0, 0]
+        fused = dispatch is not None
+        n_pre_l = 0 if fused else n_pre
+        kfn = expert_kernel(fused)
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
         )
@@ -1007,7 +1064,7 @@ def fused_ep_moe_push(
                     seg_start,
                     me,
                     ep=ep,
-                    n_pre=n_pre,
+                    n_pre=n_pre_l,
                     tile_m=capacity,
                     light_prepush=light_prepush,
                 )
@@ -1020,7 +1077,7 @@ def fused_ep_moe_push(
                     seg_start,
                     e_total=e_total,
                     ep=ep,
-                    n_pre=n_pre,
+                    n_pre=n_pre_l,
                 )
             else:
                 seg, dmeta, visit_all = push_dispatch_segments(
@@ -1040,14 +1097,14 @@ def fused_ep_moe_push(
                     g_local
                 )
                 # Rows landing here at each pre-pushed visit position.
-                vis_s = visit[:n_pre]
+                vis_s = visit[:n_pre_l]
                 hit_s = (
                     vis_s[:, None] == jnp.arange(g_local, dtype=jnp.int32)[None, :]
                 ) & (vis_s[:, None] >= 0)
                 rows_at_v = jnp.sum(jnp.where(hit_s, recv_by_e[None, :], 0), axis=1)
                 # The kernel waits only the remote rows IT sends: positions >= n_pre.
                 n_rem_tc = (
-                    jnp.sum(seg_n[n_pre:] * seg_remote).astype(jnp.int32).reshape(1)
+                    jnp.sum(seg_n[n_pre_l:] * seg_remote).astype(jnp.int32).reshape(1)
                 )
                 dmeta = jnp.concatenate(
                     [dmeta[: 2 * g_local + 1], n_rem_tc, dmeta[2 * g_local + 2 :]]
@@ -1055,10 +1112,10 @@ def fused_ep_moe_push(
                 # SparseCore core c pushes the positions v with v % 2 == c.
                 counts_sc = jnp.stack(
                     [
-                        jnp.sum(rows_at_v[0:n_pre:2]),
-                        jnp.sum(rows_at_v[1:n_pre:2]),
-                        jnp.sum(seg_n[0:n_pre:2] * seg_remote),
-                        jnp.sum(seg_n[1:n_pre:2] * seg_remote),
+                        jnp.sum(rows_at_v[0:n_pre_l:2]),
+                        jnp.sum(rows_at_v[1:n_pre_l:2]),
+                        jnp.sum(seg_n[0:n_pre_l:2] * seg_remote),
+                        jnp.sum(seg_n[1:n_pre_l:2] * seg_remote),
                     ]
                 ).astype(jnp.int32)
         # Compute the pre-push operands before the routing plan, so XLA
@@ -1094,17 +1151,21 @@ def fused_ep_moe_push(
             with jax.named_scope("moe_shared_expert"):
                 shared_res, q_sorted = shared_fn(*shared_x)
             shared_out = (shared_res,)
-        slab = sc_dispatch_chunk_2core(
-            q_sorted,
-            seg,
-            counts_sc,
-            ep=ep,
-            g_local=g_local,
-            v0=0,
-            v1=n_pre,
-            slab_rows=ragged_stride,
-            name=f"moe_sc_prepush_2c_s{n_pre}",
-            rank=me,
+        slab = (
+            dispatch[0]
+            if fused
+            else sc_dispatch_chunk_2core(
+                q_sorted,
+                seg,
+                counts_sc,
+                ep=ep,
+                g_local=g_local,
+                v0=0,
+                v1=n_pre_l,
+                slab_rows=ragged_stride,
+                name=f"moe_sc_prepush_2c_s{n_pre_l}",
+                rank=me,
+            )
         )
         if shared_fn is not None and not shared_out:
             with jax.named_scope("moe_shared_expert"):
@@ -1132,7 +1193,7 @@ def fused_ep_moe_push(
         routing_inputs = None
         routing = None
         pair_slab = None
-        scale_rows = act_scale_slab_rows(ragged_stride)
+        pair_inputs = None
         if wide_pairs:
             # The per-pair lookups, from the payload's ranked pairs.
             assert shard_tables is not None
@@ -1147,6 +1208,15 @@ def fused_ep_moe_push(
                 shard_stride=ragged_stride,
             )
             pair_tables = (pos_k, mirror_k)
+        elif fused:
+            # The expert kernel builds them (and the scale slab) itself.
+            assert shard_tables is not None and exchange_slab is not None
+            pair_inputs = (
+                (exchange_slab, *shard_tables[4])
+                + (() if copy_moved is None else (copy_moved,))
+                + (dispatch[1],)
+            )
+            slab_row = None
         elif (
             kernel_plan_tables
             and pair_kernel
@@ -1234,7 +1304,9 @@ def fused_ep_moe_push(
             )
         # The activation row scale, scattered onto the slab row each routed
         # pair computes on (v2's scale slab; see there).
-        if form.quantized_activations and pair_slab is not None:
+        if fused:
+            scale_slab = None
+        elif form.quantized_activations and pair_slab is not None:
             scale_slab = slab_in
         elif form.quantized_activations:
             slab_row = slab_in
@@ -1254,6 +1326,12 @@ def fused_ep_moe_push(
                 ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
         else:
             scale_slab = None
+        if fused and shared_out:
+            # The shared expert stays ahead of the expert kernel (it reads
+            # the weights XLA stages behind the shared gate_up).
+            pair_inputs, slab, *shared_out = lax.optimization_barrier(
+                (pair_inputs, slab) + tuple(shared_out)
+            )
         if early_scale_scatter and shared_out and scale_slab is not None:
             scale_slab, slab, *shared_out = lax.optimization_barrier(
                 (scale_slab, slab) + tuple(shared_out)
@@ -1286,7 +1364,7 @@ def fused_ep_moe_push(
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
-        arrivals, arrival_scales = kfn(
+        arrivals, arrival_scales, *combine_tables = kfn(
             kernel_tables,
             expert_rows,
             slab_base,
@@ -1304,10 +1382,13 @@ def fused_ep_moe_push(
             rank=rank_l,
             dispatch=(seg, dmeta),
             slab=slab,
+            pair_inputs=pair_inputs,
         )
 
         # The destination's own table: one arrival row per selection slot.
-        if pair_tables is not None:
+        if combine_tables:
+            pos = mirror_pos = None  # the kernel's combine_tables stand in
+        elif pair_tables is not None:
             pos, mirror_pos = pair_tables[0], pair_tables[1]
         elif routing_inputs is not None:
             pos, mirror_pos = routing_inputs.pos, routing_inputs.mirror_pos
@@ -1350,6 +1431,7 @@ def fused_ep_moe_push(
             decode=decode_combine,
             fold=fold,
             routes=row_routes.reshape(-1),
+            tables=combine_tables[0] if combine_tables else None,
         )
         if fold is None:
             combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
@@ -1426,6 +1508,10 @@ def fused_ep_moe_push(
                 shared_fn = functools.partial(
                     mlp, w13=w13, s13=s13, w2=w2, s2=s2, limit=shared_limit
                 )
+        # The expert kernel builds the pair tables itself on the split
+        # exchange, whose start then also allocates its dispatch slab.
+        fused = fused_pairs and split_shared
+        dispatch = None
         if exchange_row_gather:
             # The sorted rows are copied by the exchange kernel itself.
             if wide_pairs:
@@ -1448,7 +1534,7 @@ def fused_ep_moe_push(
                 n_rows=tok.shape[0],
                 count_at=layout[1],
                 e_total=e_total,
-                n_pre=n_pre,
+                n_pre=0 if fused else n_pre,
                 tile_m=capacity,
                 light_prepush=light_prepush,
                 single_barrier=bool(single_barrier),
@@ -1456,8 +1542,24 @@ def fused_ep_moe_push(
                 replicas=copy_replicas,
             )
             if split_shared:
-                start, done = build_exchange_rows_tables_split(**table_kw)
+                start, done = build_exchange_rows_tables_split(
+                    **table_kw,
+                    dispatch_slab=(
+                        (
+                            (
+                                ragged_stride,
+                                hidden // HIDDEN_LANE_BLOCK,
+                                HIDDEN_LANE_BLOCK,
+                            ),
+                            jnp.dtype(form.act_dtype).name,
+                            g_local,
+                        )
+                        if fused
+                        else None
+                    ),
+                )
                 handle = start(packed, rank_l[0, 0], q_l, tok)
+                dispatch = handle[1] if fused else None
                 # The shared expert's gate_up runs while the rows are in flight.
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 with jax.named_scope("moe_shared_expert"):
@@ -1534,6 +1636,7 @@ def fused_ep_moe_push(
             shared_fn,
             exchange_slab,
             copy_moved,
+            dispatch,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
@@ -1633,6 +1736,7 @@ def fused_ep_moe_push(
         copy_split_rows,
         bool(copy_split_self),
         bool(shared_row_copies),
+        fused_pairs,
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

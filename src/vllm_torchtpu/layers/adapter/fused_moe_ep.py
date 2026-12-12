@@ -291,6 +291,7 @@ def _build_op(
             wide_pair_kernel=envs.MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL,
             decode_combine=envs.MOE_FUSED_EP_PUSH_DECODE_COMBINE,
             shared_row_copies=envs.MOE_FUSED_EP_PUSH_SHARED_ROW_COPIES,
+            fused_pair_tables=envs.MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES,
         )
         if dspark_draft and envs.TPU_DSPARK_DRAFT_MOE_TUNING:
             impl_kw.update(sc_prepush=1, height_rungs_override=2)

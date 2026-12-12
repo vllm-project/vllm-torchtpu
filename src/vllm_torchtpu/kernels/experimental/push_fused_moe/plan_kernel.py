@@ -495,7 +495,7 @@ def _small_sizes(g):
 N_TABLE_OUTS = 1 + 5 + 5 + 1 + 3
 
 
-def _store_tables(t, outs, *, ep, g):
+def _store_tables(t, outs, *, ep, g, padded_plan=False):
     seg_o, small_o, kt_o, counts_o = outs[0], outs[1:6], outs[6:11], outs[11]
     # Flat, as its scalar-prefetch readers take it: a [3, g, ep] output costs
     # XLA a synchronous relayout to 1-D in HBM before the first reader.
@@ -508,8 +508,13 @@ def _store_tables(t, outs, *, ep, g):
     counts_o[...] = t["counts"][:8, :ep]
     pos_o, mir_o, run_o = outs[12:15]
     for o, tile in ((pos_o, t["plan"][0]), (mir_o, t["plan"][1])):
-        _store_flat(o, _flatten_rows(tile, g, ep * g), ep * g)
-    run_o[...] = t["plan"][2][:ep, :g]
+        flat = _flatten_rows(tile, g, ep * g)
+        if padded_plan:
+            for r, part in enumerate(flat):
+                o[pl.ds(r, 1), :] = part
+        else:
+            _store_flat(o, flat, ep * g)
+    run_o[...] = t["plan"][2][:ep] if padded_plan else t["plan"][2][:ep, :g]
 
 
 def _store_flat(o, flat, n):
@@ -519,16 +524,25 @@ def _store_flat(o, flat, n):
         o[pl.ds(r * LANES, w)] = part[0, :w]
 
 
-def _table_out_shapes(ep, g):
+def _table_out_shapes(ep, g, padded_plan=False):
+    """`padded_plan`: the plan's bases lane-tiled, as pair_tables_values
+    reads them ([ceil(ep * g / 128), 128] and [ep, 128])."""
     i32 = jnp.int32
+    if padded_plan:
+        flat = jax.ShapeDtypeStruct((-(-ep * g // LANES), LANES), i32)
+        plan = (flat, flat, jax.ShapeDtypeStruct((ep, LANES), i32))
+    else:
+        plan = (
+            jax.ShapeDtypeStruct((ep * g,), i32),
+            jax.ShapeDtypeStruct((ep * g,), i32),
+            jax.ShapeDtypeStruct((ep, g), i32),
+        )
     return (
         jax.ShapeDtypeStruct((3 * g * ep,), i32),
         *(jax.ShapeDtypeStruct((n,), i32) for n in _small_sizes(g)),
         *(jax.ShapeDtypeStruct((ep, g), i32) for _ in range(5)),
         jax.ShapeDtypeStruct((8, ep), i32),
-        jax.ShapeDtypeStruct((ep * g,), i32),
-        jax.ShapeDtypeStruct((ep * g,), i32),
-        jax.ShapeDtypeStruct((ep, g), i32),
+        *plan,
     )
 
 
@@ -634,7 +648,7 @@ def _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter=False):
 
 def _tables_after_exchange(
     me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g,
-    replicas=0, moved_o=None, **kw
+    replicas=0, moved_o=None, padded_plan=False, **kw
 ):  # fmt: skip
     """Every peer's row has landed in out_hbm; the row copies may still be in
     flight, and the tables are built meanwhile from the exchanged counts.
@@ -665,7 +679,7 @@ def _tables_after_exchange(
         )
         t["plan"] = (pull(rb), pull(mb), run)
         moved_o[...] = _moved_flags(moved, ep=ep, replicas=replicas)
-    _store_tables(t, outs, ep=ep, g=g)
+    _store_tables(t, outs, ep=ep, g=g, padded_plan=padded_plan)
     if dst_hbm is not None:
         pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
 
@@ -854,6 +868,7 @@ def _build_exchange_rows_tables_split(
     single_barrier=False,
     scatter_rows=False,
     replicas=0,
+    dispatch_slab=None,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = _count_rows(count_at, ep, g)[1]
@@ -868,9 +883,10 @@ def _build_exchange_rows_tables_split(
     )
     pair_rows = not scatter_rows
 
-    def start_kernel(
-        rank_sm, idx_vm, x_hbm, src_hbm, out_hbm, dst_hbm, sems, idx_sm, isem
-    ):  # fmt: skip
+    def start_kernel(rank_sm, idx_vm, x_hbm, src_hbm, out_hbm, dst_hbm, sems, *rest):
+        # The dispatch slab and its receive semaphores, if asked for, are
+        # only allocated here (see build_exchange_rows_tables_split).
+        idx_sm, isem = rest[-2:]
         # The row indices arrive in VMEM and are copied to SMEM here, not
         # scalar-prefetched: a prefetch is waited before the body starts, and
         # would hold this shard's barrier signals -- which release every peer
@@ -918,15 +934,23 @@ def _build_exchange_rows_tables_split(
             pay.start()
         _tables_after_exchange(
             me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm,
-            moved_o=moved_o, **table_kw,
+            moved_o=moved_o, padded_plan=dispatch_slab is not None, **table_kw,
         )  # fmt: skip
         if pair_rows:
             pay.wait()
 
+    dispatch_shapes = ()
+    if dispatch_slab is not None:
+        slab_shape, slab_dtype, n_dsems = dispatch_slab
+        dispatch_shapes = (
+            jax.ShapeDtypeStruct(slab_shape, jnp.dtype(slab_dtype)),
+            pltpu.SemaphoreType.DMA((n_dsems,)),
+        )
+
     def start(packed, rank, rows, idx):
         idx = idx.astype(jnp.int32).reshape(-1)
         r, slab = tx._payload(packed, rank, width)
-        out, gathered, sems = pl.pallas_call(
+        out, gathered, sems, *dispatch = pl.pallas_call(
             start_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
@@ -935,7 +959,8 @@ def _build_exchange_rows_tables_split(
                     tx._HBM,
                     tx._HBM,
                 ],
-                out_specs=(tx._HBM, tx._HBM, _SEM),
+                out_specs=(tx._HBM, tx._HBM, _SEM)
+                + ((tx._HBM, _SEM) if dispatch_shapes else ()),
                 scratch_shapes=(
                     pltpu.SMEM((n_rows,), jnp.int32),
                     pltpu.SemaphoreType.DMA,
@@ -946,7 +971,8 @@ def _build_exchange_rows_tables_split(
                 jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),
                 jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
                 pltpu.SemaphoreType.DMA((_N_SPLIT_SEMS,)),
-            ),
+            )
+            + dispatch_shapes,
             compiler_params=tx._compiler_params(),
             name=_exchange_name(
                 ep,
@@ -954,14 +980,14 @@ def _build_exchange_rows_tables_split(
                 n_rows,
                 light_prepush,
                 single_barrier,
-                "_start",
+                "_start" + ("_ds" if dispatch_shapes else ""),
                 scatter_rows,
             ),
         )(r, idx, slab, rows)
-        return r, slab, out, gathered, sems
+        return (r, slab, out, gathered, sems), tuple(dispatch)
 
     def done(handle, rows, seg_start_local):
-        r, slab, out, gathered, sems = handle
+        (r, slab, out, gathered, sems), _ = handle
         vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
         out, gathered, *tables = pl.pallas_call(
             done_kernel,
@@ -978,7 +1004,7 @@ def _build_exchange_rows_tables_split(
                 jax.ShapeDtypeStruct(out.shape, out.dtype),
                 jax.ShapeDtypeStruct(gathered.shape, gathered.dtype),
             )
-            + _table_out_shapes(ep, g)
+            + _table_out_shapes(ep, g, padded_plan=dispatch_slab is not None)
             + ((jax.ShapeDtypeStruct((ep, 2, LANES), jnp.int32),) if pair_rows else ())
             + _moved_out_shapes(replicas),
             input_output_aliases={3: 0, 4: 1},
@@ -1025,6 +1051,7 @@ def build_exchange_rows_tables_split(
     single_barrier=False,
     scatter_rows=False,
     replicas=0,
+    dispatch_slab=None,
 ):
     """build_exchange_rows_tables' kernel as two calls, so independent work
     can run while its rows are in flight: start(packed, rank, rows, idx) ->
@@ -1035,7 +1062,14 @@ def build_exchange_rows_tables_split(
     keeping it live for the copies reading it.
     The handle holds buffers peers are still writing: it is opaque, and goes
     to done once and to nothing else (a copy of it would read rows mid-flight).
-    `replicas`: as build_exchange_rows_tables, the moved flags last."""
+    `replicas`: as build_exchange_rows_tables, the moved flags last.
+    `dispatch_slab` = (shape, dtype, n): start also allocates, and returns as
+    handle[1], the expert kernel's dispatch slab and n DMA semaphores for
+    the rows landing in it, and done returns the plan's bases lane-tiled
+    (`_table_out_shapes`' padded_plan), as the expert kernel reads them.
+    Neither is touched here: allocated before the exchange barrier, they are
+    live on every shard a peer can reach after it, so the expert kernel may
+    push rows (and signal their semaphores) before its own barrier."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
@@ -1051,6 +1085,7 @@ def build_exchange_rows_tables_split(
         bool(single_barrier),
         bool(scatter_rows),
         _replicas(replicas, ep, g),
+        None if dispatch_slab is None else tuple(dispatch_slab),
     )
 
 
@@ -1184,135 +1219,173 @@ def pair_tables_apply(t_local, topk, scale_at, scale_rows):
     return n <= LANES and scale_at == LANES and t_local <= LANES and scale_rows > 0
 
 
+def pair_tables_values(
+    me, pay, rb, mb, run, moved, *, ep, g, t_local, topk, block, e_total,
+    scale_rows, replicas=0, parts=("pos", "slab"),
+):  # fmt: skip
+    """build_pair_tables' arithmetic on loaded values, for any kernel to run:
+    `pay` [ep, 2, 128] (payload rows: pairs, row-scale bits), `rb`/`mb`
+    [1, 128 * c] or [c, 128] the arrival and mirror bases, `run` [ep, 128]
+    the run bases, `moved` [1, 128] the copy-choice flags (with `replicas`, else None).
+    Returns (pos [1, 128], mirror [1, 128]) i32 and the scale slab f32
+    [scale_rows, 128]; a part left out of `parts` comes back None."""
+    n = t_local * topk
+    a_rows = -(-4 * scale_rows // 16) * 16
+    hot0, rep0 = replica_layout(g, replicas)
+    i32, bf16, f32 = jnp.int32, jnp.bfloat16, jnp.float32
+    pairs = pay[:, 0, :]  # [s, q]: source s's q-th routed pair's expert
+    sbits = pay[:, 1, :]  # [s, t]: source s's token t's row-scale bits
+    pairs_t = _transpose(pairs)  # [q, s]
+    shape = (LANES, LANES)
+    sub = lax.broadcasted_iota(i32, shape, 0)  # the pair q (rows)
+    lane = lax.broadcasted_iota(i32, shape, 1)
+    earlier = lane < sub  # [q, q']: q' before q
+    row8 = lax.broadcasted_iota(i32, (ep, LANES), 0)
+
+    def col(x, s):
+        """Column s of a [q, s] tile, as [q, 1]."""
+        return jnp.sum(_sel(lane == s, x), 1, keepdims=True)
+
+    def lookup(table_row, idx):
+        """table_row[0, idx[q]] for an [1, 128] table, [q, 1] -> [q, 1]."""
+        return jnp.sum(_sel(idx == lane, table_row), 1, keepdims=True)
+
+    def lookup_wide(table, idx):
+        """Word idx[q] of a [1, 128 * c] (or [c, 128]) table laid end to end."""
+        if table.shape[0] > 1:
+            chunks = [table[c : c + 1] for c in range(table.shape[0])]
+        else:
+            chunks = [table[:, c * LANES : (c + 1) * LANES]
+                      for c in range(table.shape[1] // LANES)]  # fmt: skip
+        return sum(lookup(t, idx - c * LANES) for c, t in enumerate(chunks))
+
+    # With replicas the payload carries primary slots. Every pair of a
+    # moved expert moved, so ranks among a source's pairs (taken on the
+    # primary ids) are unchanged; only where a moved hot expert's pairs
+    # land changes: rank (me - 1 - k)'s hot slot k onto this shard's copy
+    # slot k, this shard's own hot slot k away.
+    moves = []
+    if replicas:
+        flags = moved
+        lane1 = lax.broadcasted_iota(i32, (1, LANES), 1)
+
+        def flag(i):
+            return jnp.sum(jnp.where(lane1 == i, flags, 0), 1, keepdims=True) > 0
+
+        for k in range(replicas):
+            src = lax.rem(me + ep - 1 - k, ep)
+            moves.append(
+                (
+                    flag(src * replicas + k),
+                    src * g + hot0 + k,
+                    flag(me * replicas + k),
+                )
+            )
+
+    def local_slot(e):
+        """The slot of this shard pair id e computes on, or < 0 / >= g."""
+        loc = e - me * g
+        for k, (moved_in, e_in, moved_out) in enumerate(moves):
+            loc = jnp.where(moved_in & (e == e_in), rep0 + k, loc)
+            loc = jnp.where(moved_out & (loc == hot0 + k), -1, loc)
+        return loc
+
+    pos_rows = (None, None)
+    if "pos" in parts:
+        pos_rows = _own_pair_rows(
+            me, pairs, pairs_t, rb, mb, lookup_wide, sub=sub, lane=lane,
+            earlier=earlier, row8=row8, block=block, e_total=e_total,
+        )  # fmt: skip
+    if "slab" not in parts:
+        return (*pos_rows, None)
+
+    # The scale slab: source s's pair q on one of this shard's experts
+    # lands on run_base[s, e - first] plus its rank among the source's
+    # pairs on that expert, and carries its token's row-scale bits. Built
+    # as layer._scale_slab_onehot builds it (same exactness argument),
+    # with the operand rows ordered byte-major per source.
+    token_of = (sub >= lane * topk) & (sub < (lane + 1) * topk)  # [q, t]
+    r_a = lax.broadcasted_iota(i32, (a_rows, LANES), 0)
+    # Operand row r holds byte r // scale_rows of slab row r % scale_rows.
+    byte_of = sum((r_a >= b * scale_rows).astype(i32) for b in range(1, 4))
+    hi_of = r_a - byte_of * scale_rows
+    acc = jnp.zeros((a_rows, LANES), f32)
+    for s in range(ep):
+        e_s = col(pairs_t, s)
+        loc = local_slot(e_s)
+        mine = (loc >= 0) & (loc < g) & (sub[:, :1] < n)
+        rank = jnp.sum(
+            ((e_s == pairs[s : s + 1]) & earlier).astype(i32), 1, keepdims=True
+        )
+        row = lookup(run[s : s + 1], loc) + rank
+        row = jnp.where(mine, row, scale_rows * LANES)  # off the slab: dropped
+        bits = jnp.sum(_sel(token_of, sbits[s : s + 1]), 1, keepdims=True)
+        hi = row >> 7
+        lo = row & (LANES - 1)
+        cols = jnp.where(lane == 0, hi, 0)
+        for b in range(4):
+            cols = jnp.where(lane == 1 + b, (bits >> (8 * b)) & 255, cols)
+        rows = cols.T  # row 0: hi, rows 1-4: the bytes
+        byte = jnp.zeros((a_rows, LANES), i32)
+        for b in range(4):
+            byte = jnp.where(byte_of == b, rows[1 + b : 2 + b], byte)
+        a = _sel((hi_of == rows[0:1]) & (r_a < 4 * scale_rows), byte)
+        onehot = (lo == lane).astype(bf16)  # [q, lane]
+        acc = acc + jnp.dot(a.astype(bf16), onehot, preferred_element_type=f32)
+    words = acc.astype(i32)
+    w = words[0:scale_rows]
+    for b in range(1, 4):
+        w = w | (words[b * scale_rows : (b + 1) * scale_rows] << (8 * b))
+    return (*pos_rows, lax.bitcast_convert_type(w, f32))
+
+
+def _own_pair_rows(
+    me, pairs, pairs_t, rb, mb, lookup_wide, *, sub, lane, earlier, row8, block,
+    e_total,
+):  # fmt: skip
+    """pair_tables_values' arrival row and mirror position of this shard's
+    own pairs, [1, 128] each. A pair routed nowhere keeps the plan's rank
+    within its routing block."""
+    i32 = jnp.int32
+    e_me = jnp.sum(_sel(lane == me, pairs_t), 1, keepdims=True)
+    me_pairs = jnp.sum(_sel(row8 == me, pairs), 0, keepdims=True)
+    same_me = (e_me == me_pairs) & earlier
+    before = jnp.sum(same_me.astype(i32), 1, keepdims=True)
+    blk = pow2_shift(block, "the routing block")
+    same_block = (sub >> blk) == (lane >> blk)
+    in_block = jnp.sum((same_me & same_block).astype(i32), 1, keepdims=True)
+    # With replicas the bases are already per primary slot (the table
+    # kernel's `_pull_moved`).
+    base = lookup_wide(rb, e_me)
+    mbase = lookup_wide(mb, e_me)
+    routed = (e_me >= 0) & (e_me < e_total)
+    pos = jnp.where(routed, base + before, in_block)
+    mir = jnp.where(routed, mbase + before, in_block)
+    both = jnp.where(lane == 0, pos, jnp.where(lane == 1, mir, 0)).T
+    return both[0:1, :], both[1:2, :]
+
+
 @functools.cache
 def _build_pair_tables(
     ep, g, t_local, topk, block, e_total, scale_rows, interpret, replicas=0
 ):
-    n = t_local * topk
-    a_rows = -(-4 * scale_rows // 16) * 16
-    hot0, rep0 = replica_layout(g, replicas)
-
     def kernel(me_sm, out_hbm, rb_ref, mb_ref, run_ref, *rest):
+        moved_ref = None
         if replicas:
             moved_ref, *rest = rest
         pos_o, mir_o, slab_o, pay_vm, slab_vm, sem = rest
-        i32, bf16, f32 = jnp.int32, jnp.bfloat16, jnp.float32
-        me = me_sm[0]
         cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(0, 2), :], pay_vm, sem)
         cp.start()
         cp.wait()
-        pairs = pay_vm[:, 0, :]  # [s, q]: source s's q-th routed pair's expert
-        sbits = pay_vm[:, 1, :]  # [s, t]: source s's token t's row-scale bits
-        pairs_t = _transpose(pairs)  # [q, s]
-        shape = (LANES, LANES)
-        sub = lax.broadcasted_iota(i32, shape, 0)  # the pair q (rows)
-        lane = lax.broadcasted_iota(i32, shape, 1)
-        earlier = lane < sub  # [q, q']: q' before q
-        row8 = lax.broadcasted_iota(i32, (ep, LANES), 0)
-
-        def col(x, s):
-            """Column s of a [q, s] tile, as [q, 1]."""
-            return jnp.sum(_sel(lane == s, x), 1, keepdims=True)
-
-        def lookup(table_row, idx):
-            """table_row[0, idx[q]] for an [1, 128] table, [q, 1] -> [q, 1]."""
-            return jnp.sum(_sel(idx == lane, table_row), 1, keepdims=True)
-
-        def lookup_wide(table, idx):
-            """table[0, idx[q]] for an [1, 128 * c] table."""
-            return sum(lookup(table[:, c * LANES : (c + 1) * LANES], idx - c * LANES)
-                       for c in range(table.shape[1] // LANES))  # fmt: skip
-
-        # With replicas the payload carries primary slots. Every pair of a
-        # moved expert moved, so ranks among a source's pairs (taken on the
-        # primary ids) are unchanged; only where a moved hot expert's pairs
-        # land changes: rank (me - 1 - k)'s hot slot k onto this shard's copy
-        # slot k, this shard's own hot slot k away.
-        moves = []
-        if replicas:
-            flags = moved_ref[...]
-            lane1 = lax.broadcasted_iota(i32, (1, LANES), 1)
-
-            def flag(i):
-                return jnp.sum(jnp.where(lane1 == i, flags, 0), 1, keepdims=True) > 0
-
-            for k in range(replicas):
-                src = lax.rem(me + ep - 1 - k, ep)
-                moves.append(
-                    (
-                        flag(src * replicas + k),
-                        src * g + hot0 + k,
-                        flag(me * replicas + k),
-                    )
-                )
-
-        def local_slot(e):
-            """The slot of this shard pair id e computes on, or < 0 / >= g."""
-            loc = e - me * g
-            for k, (moved_in, e_in, moved_out) in enumerate(moves):
-                loc = jnp.where(moved_in & (e == e_in), rep0 + k, loc)
-                loc = jnp.where(moved_out & (loc == hot0 + k), -1, loc)
-            return loc
-
-        # This shard's own pairs: arrival row and mirror position. A pair
-        # routed nowhere keeps the plan's rank within its routing block.
-        e_me = col(pairs_t, me)
-        me_pairs = jnp.sum(_sel(row8 == me, pairs), 0, keepdims=True)
-        same_me = (e_me == me_pairs) & earlier
-        before = jnp.sum(same_me.astype(i32), 1, keepdims=True)
-        blk = pow2_shift(block, "the routing block")
-        same_block = (sub >> blk) == (lane >> blk)
-        in_block = jnp.sum((same_me & same_block).astype(i32), 1, keepdims=True)
-        # With replicas the bases are already per primary slot (the table
-        # kernel's `_pull_moved`).
-        base = lookup_wide(rb_ref[...], e_me)
-        mbase = lookup_wide(mb_ref[...], e_me)
-        routed = (e_me >= 0) & (e_me < e_total)
-        pos = jnp.where(routed, base + before, in_block)
-        mir = jnp.where(routed, mbase + before, in_block)
-        both = jnp.where(lane == 0, pos, jnp.where(lane == 1, mir, 0)).T
-        pos_o[...] = both[0:1, :]
-        mir_o[...] = both[1:2, :]
-
-        # The scale slab: source s's pair q on one of this shard's experts
-        # lands on run_base[s, e - first] plus its rank among the source's
-        # pairs on that expert, and carries its token's row-scale bits. Built
-        # as layer._scale_slab_onehot builds it (same exactness argument),
-        # with the operand rows ordered byte-major per source.
-        token_of = (sub >= lane * topk) & (sub < (lane + 1) * topk)  # [q, t]
-        r_a = lax.broadcasted_iota(i32, (a_rows, LANES), 0)
-        # Operand row r holds byte r // scale_rows of slab row r % scale_rows.
-        byte_of = sum((r_a >= b * scale_rows).astype(i32) for b in range(1, 4))
-        hi_of = r_a - byte_of * scale_rows
-        acc = jnp.zeros((a_rows, LANES), f32)
-        run = run_ref[...]
-        for s in range(ep):
-            e_s = col(pairs_t, s)
-            loc = local_slot(e_s)
-            mine = (loc >= 0) & (loc < g) & (sub[:, :1] < n)
-            rank = jnp.sum(
-                ((e_s == pairs[s : s + 1]) & earlier).astype(i32), 1, keepdims=True
-            )
-            row = lookup(run[s : s + 1], loc) + rank
-            row = jnp.where(mine, row, scale_rows * LANES)  # off the slab: dropped
-            bits = jnp.sum(_sel(token_of, sbits[s : s + 1]), 1, keepdims=True)
-            hi = row >> 7
-            lo = row & (LANES - 1)
-            cols = jnp.where(lane == 0, hi, 0)
-            for b in range(4):
-                cols = jnp.where(lane == 1 + b, (bits >> (8 * b)) & 255, cols)
-            rows = cols.T  # row 0: hi, rows 1-4: the bytes
-            byte = jnp.zeros((a_rows, LANES), i32)
-            for b in range(4):
-                byte = jnp.where(byte_of == b, rows[1 + b : 2 + b], byte)
-            a = _sel((hi_of == rows[0:1]) & (r_a < 4 * scale_rows), byte)
-            onehot = (lo == lane).astype(bf16)  # [q, lane]
-            acc = acc + jnp.dot(a.astype(bf16), onehot, preferred_element_type=f32)
-        words = acc.astype(i32)
-        w = words[0:scale_rows]
-        for b in range(1, 4):
-            w = w | (words[b * scale_rows : (b + 1) * scale_rows] << (8 * b))
-        slab_vm[...] = lax.bitcast_convert_type(w, f32)
+        pos, mir, slab = pair_tables_values(
+            me_sm[0], pay_vm[...], rb_ref[...], mb_ref[...], run_ref[...],
+            None if moved_ref is None else moved_ref[...], ep=ep, g=g,
+            t_local=t_local, topk=topk, block=block, e_total=e_total,
+            scale_rows=scale_rows, replicas=replicas,
+        )  # fmt: skip
+        pos_o[...] = pos
+        mir_o[...] = mir
+        slab_vm[...] = slab
         out = pltpu.make_async_copy(slab_vm, slab_o, sem)
         out.start()
         out.wait()
