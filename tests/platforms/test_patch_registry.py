@@ -270,7 +270,11 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_packed_state_group_anchor",
+        "patch_kv_page_order",
         "_patch_vllm_merge_multimodal_embeddings",
+        "install_engine_core",
+        "install_publisher_if_enabled",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

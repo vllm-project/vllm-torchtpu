@@ -2651,3 +2651,110 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+@pytest.mark.parametrize("host_counts", [False, True])
+def test_dp_forward_context_keeps_host_sizes_before_device_upload(
+    monkeypatch, host_counts
+):
+    from vllm_torchtpu import model_features
+
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(host_dp_token_counts=host_counts),
+    )
+    sizes = torch.tensor([0, 2048], dtype=torch.int32)
+    device_sizes = object()
+    metadata = SimpleNamespace(num_tokens_across_dp_cpu=sizes)
+    original_to = torch.Tensor.to
+
+    def upload(tensor, *args, **kwargs):
+        if tensor is sizes:
+            assert args == ("tpu",)
+            return device_sizes
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", upload)
+    additional = TpuPlatform.set_additional_forward_context(dp_metadata=metadata)
+    assert metadata.num_tokens_across_dp_cpu is device_sizes
+    if not host_counts:
+        assert additional == {}
+        return
+    assert additional["tpu_num_tokens_across_dp_cpu"] == (0, 2048)
+    sizes.fill_(99)
+    assert additional["tpu_num_tokens_across_dp_cpu"] == (0, 2048)
+    assert TpuPlatform.set_additional_forward_context() == {}
+
+
+class _LayoutResolved(Exception):
+    pass
+
+
+@pytest.mark.parametrize("on", [False, True])
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_kv_cache_layout_blhnc_feature_pins_the_layout(
+    mock_prepare_env, mock_apply_patches, monkeypatch, on
+):
+    """With kv_cache_layout_blhnc the platform resolves the KV cache layout
+    from BLHNC alone; off, from the backend's layouts."""
+    from vllm.v1.attention.backends import utils as backend_utils
+
+    from vllm_torchtpu import model_features
+
+    monkeypatch.setattr(model_features, "configure", lambda vllm_config: None)
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(kv_cache_layout_blhnc=on),
+    )
+    seen = []
+
+    def resolve(vllm_config, supported):
+        seen.append(supported)
+        raise _LayoutResolved
+
+    monkeypatch.setattr(backend_utils, "resolve_kv_cache_layout", resolve)
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.additional_config = {}
+    vllm_config.model_config = MagicMock(spec=ModelConfig)
+    vllm_config.model_config.architectures = ["LlamaForCausalLM"]
+    vllm_config.speculative_config = None
+    vllm_config.attention_config = SimpleNamespace(backend=None)
+    with pytest.raises(_LayoutResolved):
+        TpuPlatform.check_and_update_config(vllm_config)
+    (supported,) = seen
+    assert (supported == [["BLHNC"]]) is on
+
+
+@pytest.mark.parametrize(
+    "user_block,expected,warns",
+    [(None, 256, False), (256, 256, False), (64, 64, True)],
+)
+def test_upstream_kv_block_size_sets_the_default_block(
+    monkeypatch, caplog, user_block, expected, warns
+):
+    """upstream_kv_block_size is the default block size, a smaller
+    --block-size warns, and the backend's page sizing is skipped."""
+    from vllm_torchtpu import model_features
+
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(upstream_kv_block_size=256),
+    )
+    monkeypatch.setattr(
+        TpuPlatform,
+        "_find_non_ssm_backend",
+        classmethod(lambda cls, vllm_config: pytest.fail("backend sizing ran")),
+    )
+    cache_config = SimpleNamespace(
+        block_size=user_block or 16, user_specified_block_size=user_block is not None
+    )
+    with caplog.at_level("WARNING"):
+        TpuPlatform.update_block_size_for_backend(
+            SimpleNamespace(cache_config=cache_config)
+        )
+    assert cache_config.block_size == expected
+    assert ("pack fewer layers per block" in caplog.text) is warns

@@ -1103,17 +1103,22 @@ class TpuPlatform(Platform):
         vLLM builds ``num_tokens_across_dp_cpu`` on CPU, but TPU compiled
         forwards require tensor arguments to be on device.
         """
+        additional = {}
         dp_metadata = kwargs.get("dp_metadata")
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
+                if model_features.current().host_dp_token_counts:
+                    # Host-side model code reads the sizes without waiting on
+                    # the device stream.
+                    additional["tpu_num_tokens_across_dp_cpu"] = tuple(t.tolist())
                 tpu_t = t.to("tpu")
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
                     # Frozen dataclass fallback.
                     object.__setattr__(dp_metadata, "num_tokens_across_dp_cpu", tpu_t)
-        return {}
+        return additional
 
     @classmethod
     def external_env_var_prefixes(cls) -> tuple[str, ...]:
@@ -1276,7 +1281,7 @@ class TpuPlatform(Platform):
         if (
             vllm_config.model_config is not None
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
-        ):
+        ) or model_features.current().kv_cache_layout_blhnc:
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
@@ -1753,6 +1758,20 @@ class TpuPlatform(Platform):
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         cache_config = vllm_config.cache_config
+        upstream_block_size = model_features.current().upstream_kv_block_size
+        if upstream_block_size:
+            # The model keeps vLLM's cache geometry; its kernels take this
+            # block size rather than the TPU backend's page constraints.
+            if not cache_config.user_specified_block_size:
+                cache_config.block_size = upstream_block_size  # type: ignore[assignment]
+            elif cache_config.block_size < upstream_block_size:
+                logger.warning(
+                    "--block-size %d is below the model's block size %d: its "
+                    "KV cache groups pack fewer layers per block.",
+                    cache_config.block_size,
+                    upstream_block_size,
+                )
+            return
         backend_cls = cast(
             "type[_TpuAttentionBackend] | None", cls._find_non_ssm_backend(vllm_config)
         )
