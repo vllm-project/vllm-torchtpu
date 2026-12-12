@@ -591,3 +591,24 @@ def test_warm_key_miss_runs_nothing(env, caplog):
     assert md.draft_token_ids is None
     assert "missed its programs at warm key" in caplog.text
     torch._dynamo.reset()
+
+
+def test_whole_step_skip_reasons_are_counted_by_class():
+    from types import SimpleNamespace as NS
+
+    import numpy as np
+
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    r = NS(speculative_config=NS(num_speculative_tokens=7), input_batch=NS(all_greedy=False))
+    md_k = NS(draft_lengths_cpu=np.array([7, 7]))
+    md_short = NS(draft_lengths_cpu=np.array([7, 3]))
+    assert tr._whole_step_ineligible_reason(r, md_k, 2, 2).startswith("fused_post: chunks!=1")
+    assert tr._whole_step_ineligible_reason(r, md_short, 1, 2) == "fused_post: drafts<K"
+    assert tr._whole_step_ineligible_reason(r, md_k, 1, 2) == "fused_post: other"
+    r.input_batch.all_greedy = True
+    assert tr._whole_step_ineligible_reason(r, md_k, 1, 2) == "fused_post: all_greedy"
+    assert tr._whole_step_skip(r, md_k, "layout") is None
+    assert tr._whole_step_skip(r, None, "layout") is None  # not a spec decode step: not counted
+    tr._whole_step_skip(r, md_k, "layout")
+    assert r._whole_step_skips == {"layout": 2}

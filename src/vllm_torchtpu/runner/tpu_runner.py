@@ -886,6 +886,37 @@ _PAD_TOP_P = 2.0
 #      gather_logprobs) so _dummy_run and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
+
+def _whole_step_skip(runner: Any, md: Any, reason: str) -> None:
+    """Count a spec decode step `_whole_step_prep` refuses, by reason (for the
+    TPU_MINIMAX_M3_WHOLE_STEP tally line). Host-side logging only."""
+    if md is not None:
+        skips = runner.__dict__.setdefault("_whole_step_skips", {})
+        skips[reason] = skips.get(reason, 0) + 1
+    return None
+
+
+def _whole_step_ineligible_reason(
+    runner: Any, md: Any, num_chunks: int, num_reqs: int
+) -> str:
+    """A coarse class for a `_fused_post_eligible` refusal: mixed
+    prefill/decode (more than one verify chunk), a request below K drafts,
+    all-greedy, or any other condition."""
+    if num_chunks != 1:
+        return "fused_post: chunks!=1 (mixed prefill)"
+    spec = getattr(runner, "speculative_config", None)
+    dl = getattr(md, "draft_lengths_cpu", None)
+    if spec is not None and dl is not None:
+        dl = np.asarray(dl)[:num_reqs]
+        if dl.shape[0] != num_reqs or not bool(
+            (dl == spec.num_speculative_tokens).all()
+        ):
+            return "fused_post: drafts<K"
+    batch = getattr(runner, "input_batch", None)
+    if batch is not None and getattr(batch, "all_greedy", False):
+        return "fused_post: all_greedy"
+    return "fused_post: other"
+
 class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
@@ -6753,21 +6784,21 @@ class TPUModelRunner(GPUModelRunner):
             or not self._pp_is_last
             or self.is_pooling_model
         ):
-            return None
+            return _whole_step_skip(self, md, "inputs")
         # The ALL layout: the head reads the forward's rows as they are.
         if not isinstance(
             _get_sequence_layout_planner_for_runner(self), AllSequenceLayoutPlanner
         ):
-            return None
+            return _whole_step_skip(self, md, "layout")
         if md.fine_logits_indices is not None or top_tokens or synthetic_verify:
-            return None
+            return _whole_step_skip(self, md, "fine/top/synthetic")
         max_tokens = envs.TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS
         if max_tokens > 0 and num_tokens_padded > max_tokens:
-            return None
+            return _whole_step_skip(self, md, "max_tokens")
         if split_head and self._verify_split_head_applies(
             md, num_tokens_padded, logits_indices.shape[0]
         ):
-            return None
+            return _whole_step_skip(self, md, "split_head")
         gate_md = md
         if deferred is not None:
             # `extract_draft_token_ids` gives one draft per target index.
@@ -6780,12 +6811,14 @@ class TPUModelRunner(GPUModelRunner):
             num_reqs,
             self._attn_metadata_builder_ctx,
         ):
-            return None
+            return _whole_step_skip(
+                self, md, _whole_step_ineligible_reason(self, gate_md, num_chunks, num_reqs)
+            )
         if whole_step_lib.mode() == "all" and deferred is None:
             # "all" warms only its own program: a step whose input fix-ups
             # already ran takes today's (warm) path, not a "post" program.
             self._whole_step_refuse("input fix-ups not deferred")
-            return None
+            return _whole_step_skip(self, md, "all: fix-ups not deferred")
         self._fused_post_tally(True)
         return whole_step_lib.WholeStepPrep(
             md, num_reqs, chunk, logits_indices, deferred
@@ -7142,12 +7175,14 @@ class TPUModelRunner(GPUModelRunner):
         if slot == 0 and n[0] % self._FUSED_POST_TALLY_EVERY == 0:
             logger.info(
                 "TPU_MINIMAX_M3_WHOLE_STEP tally: whole-step %d / %d spec decode "
-                "steps (%.1f%%), warm-key misses %d, misses by key %s",
+                "steps (%.1f%%), warm-key misses %d, misses by key %s, "
+                "refused by reason %s",
                 n[1],
                 n[0],
                 100.0 * n[1] / n[0],
                 n[2],
                 dict(self.__dict__.get("_whole_step_misses", {})),
+                dict(self.__dict__.get("_whole_step_skips", {})),
             )
 
     def _whole_step_call(self, name: str, fn, key: tuple, first: bool, *args):
