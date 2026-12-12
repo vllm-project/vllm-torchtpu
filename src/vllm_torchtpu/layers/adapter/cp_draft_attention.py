@@ -814,13 +814,14 @@ def attend_pages(
             return (req < num_reqs) & (cache_ref[jnp.minimum(req, num_reqs - 1)] > 0)
 
         def copies(req, dst):
-            """(condition, copy) pairs fetching a request's pages and query
-            rows."""
+            """The copies fetching a request's pages and query rows, as a
+            tree of (condition or None, copy or subtree) pairs (`run`): one
+            branch per request in the common case."""
             live = is_live(req)
             req = jnp.minimum(req, num_reqs - 1)
             pages = [
                 (
-                    live,
+                    None,
                     pltpu.make_async_copy(
                         kv_hbm.at[pages_ref[req * num_cols + c]],
                         buf.at[dst, c],
@@ -831,19 +832,10 @@ def attend_pages(
             ]
             # A full block is one copy; a shorter request copies its rows one
             # by one (rows past its tokens stay stale and are masked).
-            full = live & (qlen_ref[req] == q_block)
+            full = qlen_ref[req] == q_block
             rows_in = [
                 (
-                    full,
-                    pltpu.make_async_copy(
-                        q_hbm.at[pl.ds(qstart_ref[req], q_block)],
-                        q_buf.at[dst],
-                        q_sem.at[dst],
-                    ),
-                )
-            ] + [
-                (
-                    live & jnp.logical_not(full) & (j < qlen_ref[req]),
+                    j < qlen_ref[req],
                     pltpu.make_async_copy(
                         q_hbm.at[pl.ds(qstart_ref[req] + j, 1)],
                         q_buf.at[dst, pl.ds(j, 1)],
@@ -852,11 +844,23 @@ def attend_pages(
                 )
                 for j in range(q_block)
             ]
-            return pages + rows_in
+            block_in = pltpu.make_async_copy(
+                q_hbm.at[pl.ds(qstart_ref[req], q_block)], q_buf.at[dst], q_sem.at[dst]
+            )
+            return [
+                (live, pages + [(full, block_in), (jnp.logical_not(full), rows_in)])
+            ]
 
-        def run(pairs, method):
-            for todo, cp in pairs:
-                pl.when(todo)(getattr(cp, method))
+        def run(tree, method):
+            for todo, item in tree:
+                if isinstance(item, list):
+                    op = functools.partial(run, item, method)
+                else:
+                    op = getattr(item, method)
+                if todo is None:
+                    op()
+                else:
+                    pl.when(todo)(op)
 
         def fetch(req):
             run(copies(req, islot(req)), "start")
@@ -877,19 +881,13 @@ def attend_pages(
         def rows_out(req, src):
             valid = req < num_reqs
             req = jnp.minimum(req, num_reqs - 1)
-            full = valid & (qlen_ref[req] == q_block)
-            return [
+            full = qlen_ref[req] == q_block
+            block_out = pltpu.make_async_copy(
+                o_buf.at[src], o_hbm.at[pl.ds(qstart_ref[req], q_block)], o_sem.at[src]
+            )
+            rows = [
                 (
-                    full,
-                    pltpu.make_async_copy(
-                        o_buf.at[src],
-                        o_hbm.at[pl.ds(qstart_ref[req], q_block)],
-                        o_sem.at[src],
-                    ),
-                )
-            ] + [
-                (
-                    valid & jnp.logical_not(full) & (j < qlen_ref[req]),
+                    j < qlen_ref[req],
                     pltpu.make_async_copy(
                         o_buf.at[src, pl.ds(j, 1)],
                         o_hbm.at[pl.ds(qstart_ref[req] + j, 1)],
@@ -898,6 +896,7 @@ def attend_pages(
                 )
                 for j in range(q_block)
             ]
+            return [(valid, [(full, block_out), (jnp.logical_not(full), rows)])]
 
         @pl.when(g > 1)
         def _():
@@ -1031,19 +1030,21 @@ def attend_pages(
         # block, so one request's vector work fills the other's MXU waits.
         every = functools.reduce(jnp.logical_and, live)
 
+        def idle(j):
+            o_buf[oslot(step_reqs[j])] = jnp.zeros(o_buf.shape[1:], o_buf.dtype)
+            lse_ref[j] = jnp.full(lse_ref.shape[1:], _NEG_INF, lse_ref.dtype)
+
         @pl.when(every)
         def _():
             for j in range(group):
                 work(j)
 
-        for j, req in enumerate(step_reqs):
-            if group > 1:
-                pl.when(live[j] & jnp.logical_not(every))(functools.partial(work, j))
-
-            @pl.when(jnp.logical_not(live[j]))
-            def _(j=j, req=req):
-                o_buf[oslot(req)] = jnp.zeros(o_buf.shape[1:], o_buf.dtype)
-                lse_ref[j] = jnp.full(lse_ref.shape[1:], _NEG_INF, lse_ref.dtype)
+        @pl.when(jnp.logical_not(every))
+        def _():
+            for j in range(group):
+                if group > 1:
+                    pl.when(live[j])(functools.partial(work, j))
+                pl.when(jnp.logical_not(live[j]))(functools.partial(idle, j))
 
         # The rows go out while the next steps compute; a slot's copies are
         # waited for before it is refilled, the last two steps' at the end.
