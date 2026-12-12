@@ -21,12 +21,13 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 logger = logging.getLogger(__name__)
@@ -541,6 +542,12 @@ async def stream_from_decode(
                 raise
             await _backoff_before_retry(attempt, "DECODE", request_id, e)
         except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            if (
+                isinstance(e, httpx.HTTPStatusError)
+                and 400 <= e.response.status_code < 500
+            ):
+                # Decode rejected the request: the client gets its status.
+                raise
             if yielded_any:
                 detail = (
                     "Stream had already emitted bytes to the client, "
@@ -548,13 +555,48 @@ async def stream_from_decode(
                 )
             else:
                 detail = (
-                    "Failed before the first byte; the client will "
-                    "still see HTTP 200 followed by an empty/short "
-                    "body because StreamingResponse has already "
-                    "flushed headers."
+                    "Failed before the first byte, so the proxy answers "
+                    "with an error status."
                 )
             _log_unsafe_transport_failure("DECODE", request_id, e, detail)
             raise
+
+
+async def _wait_for_disconnect(request: Request) -> None:
+    # The body is already read, so the next ASGI message is the disconnect.
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _first_chunk_or_disconnect(
+    request: Request, stream: AsyncIterator[bytes]
+) -> bytes | None:
+    """The stream's first chunk (b"" if empty), or None if the client left first.
+
+    Waiting here runs before StreamingResponse, whose own disconnect listener
+    is not running yet, so the wait watches for the client itself. Cancelling
+    the read closes the stream's connection, so the backend aborts the request.
+    """
+
+    async def first_chunk() -> bytes:
+        return await anext(stream, b"")
+
+    chunk_task = asyncio.create_task(first_chunk())
+    gone_task = asyncio.create_task(_wait_for_disconnect(request))
+    try:
+        await asyncio.wait({chunk_task, gone_task}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        gone_task.cancel()
+        if not chunk_task.done():
+            chunk_task.cancel()
+        await asyncio.gather(chunk_task, gone_task, return_exceptions=True)
+    if not gone_task.cancelled():
+        # The receive finished, even if the first chunk came in the same round:
+        # the client left (some servers report that only once), or it failed.
+        if error := gone_task.exception():
+            raise error
+        return None
+    return chunk_task.result()
 
 
 async def _handle_completions(api: str, request: Request):
@@ -632,38 +674,64 @@ async def _handle_completions(api: str, request: Request):
 
         logger.debug("Using %s %s", prefill_client_info, decode_client_info)
 
+        t_decode_send = time.time()
+        t_decode_send_perf = time.perf_counter()
+        print(
+            f"PERF PROXY decode_send req_id={request_id} "
+            f"decode={decode_idx} ts={t_decode_send:.6f}{kv_uuid_log}",
+            flush=True,
+        )
+        decode_stream = stream_from_decode(
+            decode_client_info, api, req_data, request_id, forwarded
+        )
+
+        async def finish_decode() -> None:
+            # Release first: under cancellation (the client went away) the
+            # close below may not finish. Closing the generator also closes its
+            # decode connection when the stream was not read to its end.
+            release_decode()
+            await decode_stream.aclose()
+
+        # Wait for decode's first chunk before answering: StreamingResponse
+        # sends HTTP 200 as soon as it starts, so a decode error (a 4xx for a
+        # request it rejects) must be raised here to reach the client with its
+        # own status.
+        try:
+            first_chunk = await _first_chunk_or_disconnect(request, decode_stream)
+        except BaseException:
+            await finish_decode()
+            raise
+        if first_chunk is None:
+            await finish_decode()
+            print(
+                f"Client disconnected before decode's first chunk req_id={request_id}",
+                flush=True,
+            )
+            return Response(status_code=499)
+        if first_chunk:
+            t_first = time.time()
+            t_first_perf = time.perf_counter()
+            decode_first_ms = (t_first_perf - t_decode_send_perf) * 1000.0
+            ttft_ms = (t_first_perf - t_request_recv_perf) * 1000.0
+            _PROXY_LATENCY.record("decode_first", decode_first_ms)
+            _PROXY_LATENCY.record("ttft", ttft_ms)
+            print(
+                f"PERF PROXY first_chunk req_id={request_id} "
+                f"ts={t_first:.6f} "
+                f"dur_from_decode_send_ms={decode_first_ms:.2f} "
+                f"ttft_ms={ttft_ms:.2f}{kv_uuid_log}",
+                flush=True,
+            )
+
         # Stream response from decode service
         async def generate_stream():
             try:
-                t_decode_send = time.time()
-                t_decode_send_perf = time.perf_counter()
-                print(
-                    f"PERF PROXY decode_send req_id={request_id} "
-                    f"decode={decode_idx} ts={t_decode_send:.6f}{kv_uuid_log}",
-                    flush=True,
-                )
-                first = True
-                async for chunk in stream_from_decode(
-                    decode_client_info, api, req_data, request_id, forwarded
-                ):
-                    if first:
-                        t_first = time.time()
-                        t_first_perf = time.perf_counter()
-                        decode_first_ms = (t_first_perf - t_decode_send_perf) * 1000.0
-                        ttft_ms = (t_first_perf - t_request_recv_perf) * 1000.0
-                        _PROXY_LATENCY.record("decode_first", decode_first_ms)
-                        _PROXY_LATENCY.record("ttft", ttft_ms)
-                        print(
-                            f"PERF PROXY first_chunk req_id={request_id} "
-                            f"ts={t_first:.6f} "
-                            f"dur_from_decode_send_ms={decode_first_ms:.2f} "
-                            f"ttft_ms={ttft_ms:.2f}{kv_uuid_log}",
-                            flush=True,
-                        )
-                        first = False
+                if first_chunk:
+                    yield first_chunk
+                async for chunk in decode_stream:
                     yield chunk
             finally:
-                release_decode()
+                await finish_decode()
 
         # text/event-stream when the caller asked for a stream, which is what
         # the decode instance is actually sending back. Declared as
@@ -677,10 +745,24 @@ async def _handle_completions(api: str, request: Request):
         return StreamingResponse(
             generate_stream(),
             media_type=media_type,
-            background=BackgroundTask(release_decode),
+            background=BackgroundTask(finish_decode),
         )
 
     except Exception as e:
+        if isinstance(e, httpx.HTTPStatusError) and 400 <= e.response.status_code < 500:
+            # A backend rejected the request itself (bad parameters, a prompt
+            # too long, ...): give the client that status and error body, not
+            # a bare HTTP 500.
+            print(
+                f"Backend rejected a request to the {api} endpoint: "
+                f"HTTP {e.response.status_code} req_id={request_id}",
+                flush=True,
+            )
+            return Response(
+                content=e.response.content,
+                status_code=e.response.status_code,
+                media_type=e.response.headers.get("content-type"),
+            )
         import sys
         import traceback
 
