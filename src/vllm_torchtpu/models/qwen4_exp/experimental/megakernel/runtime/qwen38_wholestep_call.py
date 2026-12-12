@@ -486,6 +486,11 @@ def _wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     return segment_tiles(B)
 
 
+# Largest whole-step bucket whose sublayer all-reduce takes hier=1 under
+# VLLM_TPU_MK_AR_HIER_SMALL: at 16 rows it beat E7's exact-width RS+AG (hier=5).
+AR_HIER_SMALL_ROWS = 16
+
+
 def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     """Resolve whole-step `Tiles` with active DCP, E7, RING_S1, and GDN_INK wiring."""
     t = _group_dcp_rings(_wholestep_tiles(B, max_groups), B)
@@ -494,7 +499,8 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     if envs.VLLM_TPU_MK_GDN_HM:
         t = t.with_modules({"gdn": {"gdn_head_major": True}})
     small_hiers = (2,) if HIER_EXACT_WIDTH is None else (2, HIER_EXACT_WIDTH)
-    if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier in small_hiers:
+    small = envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= AR_HIER_SMALL_ROWS
+    if small and t.hier in small_hiers:
         t = dataclasses.replace(t, hier=1)
     hier = envs.VLLM_TPU_MK_HIER
     if hier:

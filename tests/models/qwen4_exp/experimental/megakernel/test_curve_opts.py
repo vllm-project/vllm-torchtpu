@@ -515,6 +515,7 @@ def test_parse_ring_s1_and_wholestep_tiles_wiring(monkeypatch):
     t16 = wsc.wholestep_tiles(16)
     assert (t16.nbe, t16.nbd) == (7, 9)
     assert t16.rel_fetch is True
+    assert t16.hier == 1  # AR_HIER_SMALL reaches 16 rows (AR_HIER_SMALL_ROWS)
     if "dedup_vec" in compat._MOE_FIELDS:
         assert t16.module("moe", MoETunables).dedup_vec is True
     t8 = wsc.wholestep_tiles(8)

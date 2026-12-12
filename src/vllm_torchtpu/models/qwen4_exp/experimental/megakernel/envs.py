@@ -209,8 +209,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_DRAFT_FUSED_LOOP": env_bool("VLLM_TPU_MK_DRAFT_FUSED_LOOP"),
     # With VLLM_TPU_QSA_DRAFT_SHARED_SELECTION: draft loop main-KV-only writes.
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
-    # Whole-step megakernel: the sublayer all-reduce of buckets up to 8 rows runs hier=1
-    # (2 rounds, full-width pair sum) instead of hier=2 (3 rounds).
+    # Whole-step megakernel: the sublayer all-reduce of buckets up to 16 rows
+    # (`AR_HIER_SMALL_ROWS`) runs hier=1 (2 rounds, full-width pair sum) instead of
+    # hier=2 (3 rounds) or E7's exact-width hier=5.
     "VLLM_TPU_MK_AR_HIER_SMALL": env_bool("VLLM_TPU_MK_AR_HIER_SMALL"),
     # Whole-step megakernel: each GDN layer's pool state copies start before its HC mix
     # (`Qwen38PoolGDN.state_prefetch`). Exact: scheduling only.
