@@ -50,6 +50,8 @@ from .constants import (
     VECTOR_TO_BF16_RATIO_BRACKET,
 )
 from .geometry import (
+    ExecutionMode,
+    HostTableResidency,
     balanced_pp_stage_ranges,
     draft_layer_geometry,
     slice_geometry_layers,
@@ -59,8 +61,12 @@ from .modules import (
     ModuleCost,
     Parallel,
     StepShape,
+    _ced_replay_shape,
+    _is_ced_active,
     _MatmulBuckets,
+    _pp_handoff_mods,
     _route_matmul_flops,
+    _stage_handoff_shape,
     activation_wire_bytes,
     draft_kv_dtypes,
     draft_parallel_for_geometry,
@@ -75,7 +81,7 @@ if TYPE_CHECKING:
 
     from .chips import ChipSpec, SliceTopology
     from .collectives import Kind
-    from .geometry import HostTableResidency, ModelGeometry
+    from .geometry import ModelGeometry
 
 type _CollKey = tuple[str, str, float, int, float, float, int]
 type _SigItem = tuple[str, Kind, int, int, float, int]
@@ -119,6 +125,7 @@ class SpecShape:
     context: int = 0
     spec_k: int = 0
     shared_prefix_tokens: int = 0
+    execution: ExecutionMode = "full"
     host_table_residency: HostTableResidency = "auto"
 
 
@@ -1410,6 +1417,115 @@ def _draft_activation_model(
     return activation_model
 
 
+def _build_prefill_draft_modules(
+    step_ctx: tuple[ModelGeometry, ChipSpec, Parallel, StepShape, Dtypes],
+    run_fn: Callable[
+        [ModelGeometry, Parallel, StepShape, Dtypes], tuple[ModuleCost, ...]
+    ],
+    *,
+    unpadded_strict: bool,
+    zero_shape: StepShape | None = None,
+) -> tuple[list[ModuleCost], dict[str, ModuleCost]]:
+    """Build prefill-time draft modules and optional zero-weight baselines."""
+    geometry, chip, parallel, shape, dtypes = step_ctx
+    has_drafter = geometry.draft is not None or geometry.mtp_layers > 0
+    if not (shape.prefill_draft and shape.prefill_tokens > 0 and has_drafter):
+        return [], {}
+    draft_geom = _draft_geom_for_spec(geometry)
+    draft_parallel = draft_parallel_for_geometry(draft_geom, parallel)
+    draft_dtypes = draft_kv_dtypes(geometry, resolve_mtp_dtypes(dtypes))
+    eff_shape = (
+        _ced_replay_shape(geometry, shape, unpadded_linear=unpadded_strict)
+        if _is_ced_active(geometry, shape, unpadded_linear=unpadded_strict)
+        else shape
+    )
+    draft_shape = replace(
+        eff_shape,
+        batch=0,
+        rows_per_seq=0,
+        prefill_draft=False,
+        execution="full" if unpadded_strict else eff_shape.execution,
+    )
+    draft_modules = [
+        _scale_draft_module(module, 1)
+        for module in run_fn(draft_geom, draft_parallel, draft_shape, draft_dtypes)
+    ]
+    uncached = float(eff_shape.prefill_tokens) * max(
+        0.0, 1.0 - eff_shape.prefix_hit_rate
+    )
+    effective_prefill: float = (
+        uncached / float(max(1, parallel.pcp))
+        if unpadded_strict
+        else float(max(1, math.ceil(uncached / max(1, parallel.pcp))))
+    )
+    draft_modules.append(
+        _draft_fc_module(
+            geometry, draft_parallel, (effective_prefill, 1), draft_dtypes, chip=chip
+        )
+    )
+    zero_entries: dict[str, ModuleCost] = {}
+    if zero_shape is not None:
+        zero_entries = {
+            scaled.name: scaled
+            for module in run_fn(draft_geom, draft_parallel, zero_shape, draft_dtypes)
+            for scaled in (_scale_draft_module(module, 1),)
+        }
+        zero_fc = _draft_fc_module(
+            geometry, draft_parallel, (0, 1), draft_dtypes, chip=chip
+        )
+        zero_entries[zero_fc.name] = zero_fc
+    return draft_modules, zero_entries
+
+
+def _is_ced_pp_unpadded_active(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    shape: StepShape,
+) -> bool:
+    """Return True when active PP>1 CED replay differs from full execution."""
+    return (
+        parallel.pp > 1
+        and geometry.num_layers > 0
+        and _is_ced_active(geometry, shape, unpadded_linear=True)
+    )
+
+
+def _min_link_cut_load(left: LinkCutLoad, right: LinkCutLoad) -> LinkCutLoad:
+    """Return componentwise minimum LinkCutLoad across all sound cut families."""
+    right_bisect = dict(right.partition_axis_bisect)
+    min_bisect: list[tuple[str, tuple[float, float, float]]] = []
+    for key, (lx, ly, lz) in left.partition_axis_bisect:
+        rb = right_bisect.get(key)
+        if rb is None:
+            continue
+        mx, my, mz = min(lx, rb[0]), min(ly, rb[1]), min(lz, rb[2])
+        if max(mx, my, mz) > 0.0:
+            min_bisect.append((key, (mx, my, mz)))
+    return LinkCutLoad(
+        d2d_bytes=min(left.d2d_bytes, right.d2d_bytes),
+        vertex_mask_bytes=(
+            min(left.vertex_mask_bytes[0], right.vertex_mask_bytes[0]),
+            min(left.vertex_mask_bytes[1], right.vertex_mask_bytes[1]),
+            min(left.vertex_mask_bytes[2], right.vertex_mask_bytes[2]),
+            min(left.vertex_mask_bytes[3], right.vertex_mask_bytes[3]),
+            min(left.vertex_mask_bytes[4], right.vertex_mask_bytes[4]),
+            min(left.vertex_mask_bytes[5], right.vertex_mask_bytes[5]),
+            min(left.vertex_mask_bytes[6], right.vertex_mask_bytes[6]),
+        ),
+        edge_mask_bytes=(
+            min(left.edge_mask_bytes[0], right.edge_mask_bytes[0]),
+            min(left.edge_mask_bytes[1], right.edge_mask_bytes[1]),
+            min(left.edge_mask_bytes[2], right.edge_mask_bytes[2]),
+            min(left.edge_mask_bytes[3], right.edge_mask_bytes[3]),
+            min(left.edge_mask_bytes[4], right.edge_mask_bytes[4]),
+            min(left.edge_mask_bytes[5], right.edge_mask_bytes[5]),
+            min(left.edge_mask_bytes[6], right.edge_mask_bytes[6]),
+        ),
+        partition_axis_bisect=tuple(min_bisect),
+        isolated_cut_s=min(left.isolated_cut_s, right.isolated_cut_s),
+    )
+
+
 def _build_decode_draft_modules(
     step_ctx: tuple[ModelGeometry, ChipSpec, Parallel, StepShape, Dtypes],
     run_fn: Callable[
@@ -1434,6 +1550,7 @@ def _build_decode_draft_modules(
         context=shape.context,
         state_writes=1,
         shared_prefix_tokens=shape.shared_prefix_tokens,
+        execution=shape.execution,
         host_table_residency=shape.host_table_residency,
     )
     decode_mods = [
@@ -1500,9 +1617,10 @@ def _eval_unpadded_modules(
             mxu_lhs_rows_fp8=1,
             fp8_to_bf16_ratio=fp8_ratio,
             unpadded_linear=True,
+            chip=chip,
+            topology=opts.topology,
             include_embed=include_embed,
             include_lm_head=include_lm_head,
-            chip=chip,
         )
 
     zero_shape = (
@@ -1530,12 +1648,27 @@ def _eval_unpadded_modules(
     zero_keep_lm_head = opts.include_lm_head
     attach_last_stage_draft = True
     if parallel.pp > 1 and geometry.num_layers > 0:
+        stage_run_shape = (
+            shape
+            if _is_ced_active(geometry, shape, unpadded_linear=True)
+            else replace(shape, execution="full")
+        )
+        prefill_mods_for_last, _ = _build_prefill_draft_modules(
+            (geometry, chip, parallel, stage_run_shape, opts.dtypes),
+            _run,
+            unpadded_strict=True,
+            zero_shape=None,
+        )
         stages_info = _eval_balanced_pp_stages(
             geometry,
             chip,
             parallel,
-            shape,
-            FloorOptions(dtypes=opts.dtypes, topology=opts.topology),
+            stage_run_shape,
+            FloorOptions(
+                dtypes=opts.dtypes,
+                topology=opts.topology,
+                activation_model=ExpertActivationModel(),
+            ),
             unpadded_linear=True,
             run_fn=lambda sg, p1, st, inc_emb, inc_lm: _run(
                 sg,
@@ -1545,22 +1678,21 @@ def _eval_unpadded_modules(
                 include_embed=inc_emb,
                 include_lm_head=inc_lm,
             ),
-            extra_last_stage=tuple(decode_draft_mods),
+            extra_last_stage=(*prefill_mods_for_last, *decode_draft_mods),
             include_embed=opts.include_embed,
             include_lm_head=opts.include_lm_head,
         )
         best_stage_geom, best_stage_idx, best_mods, _ = max(
             stages_info,
-            key=lambda item: (item[3].hard_floor_s, item[3].serial_estimate_s),
+            key=lambda item: _rank_ced_stage(item[2], chip, opts.topology, parallel),
         )
+        num_stages = len(stages_info)
         mods = list(best_mods)
         zero_target_geom = best_stage_geom
         zero_target_parallel = replace(parallel, pp=1)
         zero_keep_embed = opts.include_embed and best_stage_idx == 0
-        zero_keep_lm_head = opts.include_lm_head and (
-            best_stage_idx == len(stages_info) - 1
-        )
-        attach_last_stage_draft = best_stage_idx == len(stages_info) - 1
+        zero_keep_lm_head = opts.include_lm_head and (best_stage_idx == num_stages - 1)
+        attach_last_stage_draft = best_stage_idx == num_stages - 1
     else:
         mods = list(_run(geometry, parallel, shape, opts.dtypes))
         if decode_draft_mods:
@@ -1580,6 +1712,16 @@ def _eval_unpadded_modules(
         }
         if attach_last_stage_draft and decode_draft_zeros:
             zero_map.update(decode_draft_zeros)
+    if attach_last_stage_draft:
+        prefill_mods, prefill_zeros = _build_prefill_draft_modules(
+            (geometry, chip, parallel, shape, opts.dtypes),
+            _run,
+            unpadded_strict=True,
+            zero_shape=zero_shape,
+        )
+        if parallel.pp <= 1 or geometry.num_layers <= 0:
+            mods.extend(prefill_mods)
+        zero_map.update(prefill_zeros)
     return mods, zero_map, zero_target_geom, zero_target_parallel
 
 
@@ -1642,17 +1784,33 @@ def unpadded_strict_resource_buckets_with_pcie(
         topology=opts.topology,
         parallel=parallel,
     )
-    return (
-        _div_peak(tot_hbm_min_b, chip.hbm_bw, precision="hbm"),
-        _precision_time_s(tot_min, chip),
-        _div_peak(
-            tot_vector_min,
-            VECTOR_MAX_ELEMENTS_PER_WORD * _strict_vector_peak(chip),
-            precision="vector",
-        ),
-        combined_floor.link_load,
-        combined_floor.pcie_s,
+    hbm_s = _div_peak(tot_hbm_min_b, chip.hbm_bw, precision="hbm")
+    mm_s = _precision_time_s(tot_min, chip)
+    vec_s = _div_peak(
+        tot_vector_min,
+        VECTOR_MAX_ELEMENTS_PER_WORD * _strict_vector_peak(chip),
+        precision="vector",
     )
+    link_load = combined_floor.link_load
+    pcie_s = combined_floor.pcie_s
+    if _is_ced_pp_unpadded_active(geometry, parallel, shape):
+        full_hbm_s, full_mm_s, full_vec_s, full_load, full_pcie_s = (
+            unpadded_strict_resource_buckets_with_pcie(
+                geometry,
+                chip,
+                parallel,
+                replace(shape, execution="full"),
+                opts,
+            )
+        )
+        return (
+            min(hbm_s, full_hbm_s),
+            min(mm_s, full_mm_s),
+            min(vec_s, full_vec_s),
+            _min_link_cut_load(link_load, full_load),
+            min(pcie_s, full_pcie_s),
+        )
+    return (hbm_s, mm_s, vec_s, link_load, pcie_s)
 
 
 @lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
@@ -1698,9 +1856,57 @@ def _chip_pass_costs(
         activation_model=options.activation_model,
         fp8_to_bf16_ratio=fp8_ratio,
         chip=chip,
+        topology=options.topology,
         include_embed=pass_opts.get("include_embed", True),
         include_lm_head=pass_opts.get("include_lm_head", True),
     )
+
+
+def prefill_draft_modules(
+    geometry: ModelGeometry,
+    chip: ChipSpec,
+    parallel: Parallel,
+    shape: StepShape,
+    options: FloorOptions,
+) -> list[ModuleCost]:
+    """Return optional prefill-time draft modules when shape.prefill_draft is set."""
+
+    def _run_padded(
+        target_geom: ModelGeometry,
+        target_parallel: Parallel,
+        target_shape: StepShape,
+        target_dtypes: Dtypes,
+    ) -> tuple[ModuleCost, ...]:
+        """Evaluate padded draft module costs for prefill-time drafting."""
+        draft_act_model = _draft_activation_model(
+            geometry, target_geom, options.activation_model
+        )
+        return _chip_pass_costs(
+            target_geom,
+            chip,
+            target_parallel,
+            target_shape,
+            replace(options, dtypes=target_dtypes, activation_model=draft_act_model),
+        )
+
+    draft_modules, _ = _build_prefill_draft_modules(
+        (geometry, chip, parallel, shape, options.dtypes),
+        _run_padded,
+        unpadded_strict=False,
+    )
+    return draft_modules
+
+
+@lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
+def _rank_ced_stage(
+    stage_mods: tuple[ModuleCost, ...],
+    chip: ChipSpec,
+    topology: SliceTopology | None,
+    parallel: Parallel,
+) -> tuple[float, float]:
+    """Score one CED PP stage by (hard_floor_s, serial_estimate_s)."""
+    floor = combine_modules(stage_mods, chip, topology=topology, parallel=parallel)
+    return (floor.hard_floor_s, floor.serial_estimate_s)
 
 
 class _BalancedStageOptions(TypedDict, total=False):
@@ -1734,16 +1940,6 @@ def _eval_balanced_pp_stages(
     include_lm_head = stage_opts.get("include_lm_head", True)
     stages = balanced_pp_stage_ranges(geometry.num_layers, parallel.pp)
     par1 = replace(parallel, pp=1)
-    eff_ranks = (
-        parallel.ranks_per_chip
-        if parallel.ranks_per_chip is not None
-        else chip.cores_per_chip
-    )
-    eff_par = (
-        parallel
-        if parallel.ranks_per_chip is not None
-        else replace(parallel, ranks_per_chip=eff_ranks)
-    )
     n_stages = len(stages)
     results: list[tuple[ModelGeometry, int, tuple[ModuleCost, ...], StepFloor]] = []
     for stage_idx, (start_layer, end_layer) in enumerate(stages):
@@ -1773,37 +1969,17 @@ def _eval_balanced_pp_stages(
         if is_last and extra_last_stage:
             filtered = (*filtered, *extra_last_stage)
         if stage_idx < n_stages - 1:
-            decode_rows = shape.batch * shape.rows_per_seq
-            raw_uncached = (
-                shape.prefill_tokens
-                * max(0.0, 1.0 - shape.prefix_hit_rate)
-                / max(1, eff_par.pcp)
-            )
-            eff_prefill = (
-                (raw_uncached if unpadded_linear else max(1, math.ceil(raw_uncached)))
-                if shape.prefill_tokens > 0
-                else 0
-            )
-            handoff_rows = decode_rows + eff_prefill
-            p2p_bytes = float(
-                handoff_rows * geometry.hidden * geometry.hc_mult
-            ) * activation_wire_bytes("a16")
-            p2p_coll = make(
-                "pp_p2p",
-                "p2p",
-                p2p_bytes,
-                eff_par.pp,
-                CollectiveConfig(eff_par.ar_algo, eff_ranks),
+            handoff = _stage_handoff_shape(
+                stage_geom, shape, unpadded_linear=unpadded_linear
             )
             filtered = (
                 *filtered,
-                ModuleCost(
-                    name="pp_p2p",
-                    hbm_bytes=0.0,
-                    fp8_flops=0.0,
-                    bf16_flops=0.0,
-                    collectives=(p2p_coll,),
-                    unique_collectives=((p2p_coll, 1),),
+                *_pp_handoff_mods(
+                    stage_geom,
+                    chip,
+                    parallel,
+                    handoff,
+                    unpadded_linear=unpadded_linear,
                 ),
             )
         stage_fl = combine_modules(
@@ -1857,10 +2033,27 @@ def step_floor(
     """Compute the floor for one decode, prefill, or mixed forward pass."""
     opts = options or FloorOptions()
     if parallel.pp > 1 and geometry.num_layers > 0:
-        stages_info = _eval_balanced_pp_stages(geometry, chip, parallel, shape, opts)
+        eval_shape = (
+            shape
+            if _is_ced_active(geometry, shape)
+            else replace(shape, execution="full")
+        )
+        extra_draft = tuple(
+            prefill_draft_modules(geometry, chip, parallel, eval_shape, opts)
+        )
+        stages_info = _eval_balanced_pp_stages(
+            geometry,
+            chip,
+            parallel,
+            eval_shape,
+            opts,
+            extra_last_stage=extra_draft,
+        )
         return _merge_balanced_pp_stage_floors([item[3] for item in stages_info])
+    mods = _chip_pass_costs(geometry, chip, parallel, shape, opts)
+    extra = prefill_draft_modules(geometry, chip, parallel, shape, opts)
     return combine_modules(
-        _chip_pass_costs(geometry, chip, parallel, shape, opts),
+        (*mods, *extra) if extra else mods,
         chip,
         collective_latency_s=opts.collective_latency_s,
         topology=opts.topology,
@@ -1896,6 +2089,7 @@ def build_spec_draft_modules(
         context=spec.context,
         state_writes=1,
         shared_prefix_tokens=spec.shared_prefix_tokens,
+        execution=spec.execution,
         host_table_residency=spec.host_table_residency,
     )
     draft_parallel = draft_parallel_for_geometry(draft_geom, parallel)
@@ -1944,6 +2138,7 @@ def spec_cycle_floor(
         context=spec.context,
         state_writes=1,
         shared_prefix_tokens=spec.shared_prefix_tokens,
+        execution=spec.execution,
         host_table_residency=spec.host_table_residency,
     )
     draft_mods = (

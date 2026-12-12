@@ -98,11 +98,10 @@ from vllm_torchtpu.roofline.memory import (
     compute_w_ffn,
     kv_capacity_and_hit_rate,
 )
-from vllm_torchtpu.roofline.modules import pass_costs
+from vllm_torchtpu.roofline.modules import _pp_handoff_mods, pass_costs
 from vllm_torchtpu.roofline.partition import (
     PpStageOptions,
     _merge_stage_floors,
-    _pp_handoff_mods,
     balanced_pp_partition,
     pp_cycle_serial,
     pp_microbatch_shape,

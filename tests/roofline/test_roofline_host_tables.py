@@ -1966,7 +1966,11 @@ def test_solve_assumptions_does_not_load_model_without_geometry_flags(
         )
 
     monkeypatch.setattr(cli, "_load_cli_geometry", _counting_load)
-    for extra in ([], ["--host-table-residency", "auto"]):
+    for extra in (
+        [],
+        ["--host-table-residency", "auto"],
+        ["--execution", "full"],
+    ):
         rc = cli.main(["solve", "--assumptions", "--config", str(cfg_path), *extra])
         assert rc == 0
         assert capsys.readouterr().out
@@ -1977,6 +1981,8 @@ def test_solve_assumptions_does_not_load_model_without_geometry_flags(
             ["--host-table-residency", "hbm"],
             ["--draft-config", str(draft_path)],
             ["--draft-kv-dtype", "fp8"],
+            ["--execution", "ced"],
+            ["--prefill-draft"],
         ),
         start=1,
     ):
