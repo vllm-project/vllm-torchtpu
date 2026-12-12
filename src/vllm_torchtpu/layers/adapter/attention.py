@@ -63,6 +63,10 @@ from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
+from vllm_torchtpu.gdn_pool_layout import (
+    GRANULE_BYTES,
+    unified_kv_layout_enabled_for_architecture,
+)
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     indexer_kv_layout,
@@ -112,9 +116,6 @@ from vllm_torchtpu.layers.core.attention_interface import (
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.layers.core.quantization import quantize_kv
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
@@ -181,7 +182,10 @@ def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
 
 
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
-    return cache_dtype_str.lower().strip() in frozenset(("fp8", "fp8_e4m3", "fp8_e5m2"))
+    """Whether the name's storage dtype is fp8, so K/V are quantized; this
+    covers a name a model directory registered with an fp8 storage dtype."""
+    dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype_str.lower().strip())
+    return dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
@@ -197,6 +201,14 @@ def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
     if dtype is None:
         raise ValueError(f"Unsupported KV cache dtype string: {cache_dtype}")
     return dtype
+
+
+def _config_kv_cache_dtype(vllm_config: VllmConfig) -> torch.dtype:
+    """The KV cache dtype, with "auto" resolved to the model dtype."""
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype == "auto":
+        cache_dtype = vllm_config.model_config.dtype
+    return _resolve_kv_cache_dtype(cache_dtype)
 
 
 def get_dtype_packing(dtype: torch.dtype, packing_bits: int = 32) -> int:
@@ -304,11 +316,9 @@ def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
     ):
         return None
 
-    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
-
     # PallasAttentionBackend.get_kv_cache_shape rounds a token's 2 * heads K/V
     # heads up to a multiple of the dtype's packing.
-    packing = get_dtype_packing(_resolve_tpu_cache_dtype(vllm_config))
+    packing = get_dtype_packing(_config_kv_cache_dtype(vllm_config))
     padded = [
         heads
         for heads, _ in _attention_layer_geometries(
@@ -324,11 +334,9 @@ def _attention_page_sizes(
 ) -> set[int]:
     """Bytes per token of each attention layer geometry's CUSTOM page under
     `layout`, at the resolved KV cache dtype."""
-    from vllm_torchtpu.platforms.tpu_block_size_utils import _resolve_tpu_cache_dtype
-
     model_config = vllm_config.model_config
     assert model_config is not None
-    cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
+    cache_dtype = _config_kv_cache_dtype(vllm_config)
     return {
         PallasBatchedRPAAttentionBackend.get_kv_cache_page_size_bytes(
             1, heads, head_size, cache_dtype, layout
@@ -343,14 +351,12 @@ def _seq_along_lane_breaks_unified_pool(vllm_config: VllmConfig) -> bool:
     """Whether the unified hybrid KV pool would reject SEQ_ALONG_LANE pages.
     It measures GDN state in rows of one token's attention page, which must
     be whole 512-byte granules (`derive_pooled_gdn_state_layout`)."""
-    from vllm_torchtpu.gdn_pool_layout import GRANULE_BYTES
-    from vllm_torchtpu.platforms.tpu_block_size_utils import (
-        unified_kv_layout_enabled,
-    )
-
     model_config = vllm_config.model_config
     assert model_config is not None
-    if not (model_config.is_hybrid and unified_kv_layout_enabled(vllm_config)):
+    if not (
+        model_config.is_hybrid
+        and unified_kv_layout_enabled_for_architecture(model_config.architecture)
+    ):
         return False
     return any(
         size % GRANULE_BYTES
@@ -381,15 +387,13 @@ def _subpage_packing_beats_seq_along_lane(vllm_config: VllmConfig) -> bool:
         subpage_packing_config_allows,
         subpage_page_sizes_packable,
     )
-    from vllm_torchtpu.platforms.tpu_block_size_utils import (
-        unified_kv_layout_enabled,
-    )
 
     model_config = vllm_config.model_config
     if model_config is None or model_config.is_hybrid:
         return False
     if not subpage_packing_config_allows(
-        vllm_config.scheduler_config, unified_kv_layout_enabled(vllm_config)
+        vllm_config.scheduler_config,
+        unified_kv_layout_enabled_for_architecture(model_config.architecture),
     ):
         return False
     lbnhc_pages = _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
@@ -1047,10 +1051,6 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         """Why to prefer SEQ_ALONG_LANE pages when no layout is set, or None:
         "verify" for a measured speculative method, "unpadded" where they grow
         the KV cache. Both need HEAD_ALONG_SUBLANE pages that pad."""
-        from vllm_torchtpu.platforms.tpu_block_size_utils import (
-            unified_kv_layout_enabled,
-        )
-
         model_config = vllm_config.model_config
         if model_config is None or model_config.use_mla:
             return None
@@ -1079,7 +1079,9 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         if cache_config.user_specified_block_size:
             if cache_config.block_size % 128:
                 return None
-        elif model_config.is_hybrid and not unified_kv_layout_enabled(vllm_config):
+        elif model_config.is_hybrid and not unified_kv_layout_enabled_for_architecture(
+            model_config.architecture
+        ):
             return None
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         if _has_head_size_64_layer(model_config):
@@ -2067,7 +2069,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 output.copy_(outputs)
             return outputs
 
-        use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+        use_pcp_streaming = attn_metadata.use_pcp_streaming
         pcp_configured = (
             parallel_config is not None
             and parallel_config.prefill_context_parallel_size > 1
@@ -2398,7 +2400,7 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
     Sizes and allocates the 4-D packed `uint8` indexer K cache in either
     `HEAD_ALONG_SUBLANE` (`(num_blocks, block_size // 4, 4, 256)`, 256 B/token)
     or `SEQ_ALONG_LANE` (`(num_blocks, 33, 4, block_size)`, 132 B/token) layout,
-    decided once via `indexer_kv_layout(block_size)`.
+    decided once via `indexer_kv_layout(block_size, pcp_enabled=...)`.
 
     The page size hooks below delegate to `PallasMLAttentionBackend`. They are
     not the indexer's own page size: `cache_config.block_size` is global across
@@ -2419,7 +2421,12 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> tuple[int, ...]:
         del num_kv_heads, cache_dtype_str
-        kv_layout = indexer_kv_layout(block_size)
+        parallel_config = getattr(
+            get_current_vllm_config_or_none(), "parallel_config", None
+        )
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        pcp_enabled = isinstance(pcp_size, int) and pcp_size > 1
+        kv_layout = indexer_kv_layout(block_size, pcp_enabled=pcp_enabled)
         return _get_indexer_kv_cache_shape(
             total_num_pages=num_blocks,
             page_size=block_size,
@@ -2532,7 +2539,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 self.dcp_size,
             )
         pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
-        self.pcp_kv_gather = envs.USE_TPU_PCP_MANAGER and self.dcp_size > 1
+        self.pcp_kv_gather = (
+            isinstance(pcp_size, int) and pcp_size > 1 and self.dcp_size > 1
+        )
         self.pcp_size = pcp_size if self.pcp_kv_gather else 1
         if self.dcp_size > 1:
             if self.dcp_interleave_size % kv_cache_utils.WORD_BYTES:
