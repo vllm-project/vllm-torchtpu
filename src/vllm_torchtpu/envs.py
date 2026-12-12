@@ -1226,6 +1226,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Body levers of the uncapped DCP sparse MLA body (prefill / mixed chunks
     # without TPU_DCP_MLA_TOPK_CAP): "1" = DCP_UNCAPPED_BODY_DEFAULT, else a
     # comma list of DCP_UNCAPPED_BODY_LEVERS; empty / "0" = the plain body.
+    # "lrows" acts only together with TPU_DCP_MLA_UNCAPPED_WIDTHS.
     "TPU_DCP_MLA_UNCAPPED_BODY": lambda: os.getenv("TPU_DCP_MLA_UNCAPPED_BODY", "1"),
     # Uncapped DCP sparse MLA prefill / mixed chunks: the native SparseCore
     # gather keeps this many 64-slot atoms of row reads in flight per subcore

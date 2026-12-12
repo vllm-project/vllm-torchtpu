@@ -298,3 +298,20 @@ def test_ring_gather_matches_the_pipelined_gather_on_live_slots(packed):
     np.testing.assert_array_equal(
         b_rope[quad_live][:, :words], a_rope[quad_live][:, :words]
     )
+
+
+def test_uncapped_dcp_live_rows_full_tiles_attend_bit_identically(interpret_on_cpu):
+    """The "lrows" lever at the full width: a step whose every token fills the
+    tile takes the one-DMA fetch, a step with one short token the live rows."""
+    kv_lens = np.r_[np.full(16, TOPK), np.full(15, TOPK), 1600].astype(np.int32)
+    chunk = gathered_chunk(seed=20261215, kv_lens=kv_lens)
+    out0, lse0 = attend(chunk, (), kv_lens=kv_lens)
+    out1, lse1 = attend(
+        chunk,
+        sparse_mla.DCP_UNCAPPED_BODY_DEFAULT,
+        kv_lens=kv_lens,
+        widths=(1280, 1536),
+        packed=True,
+    )
+    np.testing.assert_array_equal(out1, out0)
+    np.testing.assert_array_equal(lse1, lse0)
