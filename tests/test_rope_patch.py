@@ -1358,3 +1358,27 @@ def test_vllm_deepseek_scaling_forward_uses_spec_without_indexing_cache(
         torch.testing.assert_close(uut_sin, ref_sin, rtol=0, atol=0)
     finally:
         torch.set_num_threads(prev_threads)
+
+
+@pytest.mark.parametrize("num_heads", [12, 1, 3])
+def test_full_neox_rotation_is_bitexact_with_the_split_form(num_heads: int) -> None:
+    from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
+    torch.manual_seed(0)
+    tokens, head_size = 37, 128
+    x = torch.randn(tokens, num_heads * head_size, dtype=torch.bfloat16)
+    angles = torch.rand(tokens, head_size // 2) * 100
+    cos, sin = angles.cos().to(torch.bfloat16), angles.sin().to(torch.bfloat16)
+    split = ApplyRotaryEmb.forward_static(
+        x.view(tokens, num_heads, head_size), cos, sin, True, enable_fp32_compute=True
+    ).reshape(x.shape)
+    out = rope_in_graph.rotate_fp32(
+        x,
+        cos,
+        sin,
+        num_tokens=tokens,
+        head_size=head_size,
+        rotary_dim=head_size,
+        is_neox_style=True,
+    )
+    assert torch.equal(out, split)

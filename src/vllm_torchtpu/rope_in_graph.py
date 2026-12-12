@@ -546,10 +546,34 @@ def rotate_fp32(
     """
     shape = x.shape
     x = x.view(num_tokens, -1, head_size)
+    if is_neox_style and rotary_dim == head_size:
+        return _rotate_neox_full_fp32(x, cos, sin).reshape(shape)
     x_rot = ApplyRotaryEmb.forward_static(
         x[..., :rotary_dim], cos, sin, is_neox_style, enable_fp32_compute=True
     )
     return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1).reshape(shape)
+
+
+def _rotate_neox_full_fp32(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """`ApplyRotaryEmb.forward_static`'s NeoX rotation of all of `x`
+    (`[tokens, heads, head_size]`), with the same FP32 products and sums
+    (`x1 * cos + x2 * -sin` is `x1 * cos - x2 * sin` exactly), on operands as
+    wide as the head: `x * [cos | cos] + swap_halves(x) * [-sin | sin]`.
+
+    XLA lays out the half-width operands of the split form apart from the
+    head (on the 8192-token Mistral 3 bucket at TP8, ~0.4 ms of relayouts per
+    layer, mostly the rotation's); heads go in pairs, as bf16 queries do into
+    the attention kernel."""
+    tokens, heads, head_size = x.shape
+    pairs = 2 if heads % 2 == 0 else 1
+    half = head_size // 2
+    xf = x.view(tokens, heads // pairs, pairs, head_size).float()
+    cos2 = torch.cat((cos, cos), dim=-1).float()[:, None, None, :]
+    sin2 = torch.cat((-sin, sin), dim=-1).float()[:, None, None, :]
+    swapped = torch.cat((xf[..., half:], xf[..., :half]), dim=-1)
+    return (xf * cos2 + swapped * sin2).to(x.dtype).view(tokens, heads, head_size)
 
 
 def _prepare_in_graph_positions(
