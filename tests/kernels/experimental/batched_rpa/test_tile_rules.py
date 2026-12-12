@@ -312,15 +312,16 @@ _QWEN3_5 = [
     pytest.param(
         _qwen3_5("tp8-decode"), (4, 4, 4096, 8), (256, 128, 1024, 2), id="tp8-decode"
     ),
+    # A DCP pass keeps the default decode tiles.
     pytest.param(
         _qwen3_5("tp8-dcp4-cache-only"),
-        (4, 2, 2560, 8),
+        (4, 2, 3072, 8),
         (256, 64, 256, 2),
         id="tp8-dcp4-cache-only",
     ),
     pytest.param(
         _qwen3_5("tp8-dcp4-new-tokens"),
-        (4, 4, 4096, 8),
+        (4, 4, 3328, 8),
         (256, 64, 1024, 2),
         id="tp8-dcp4-new-tokens",
     ),
@@ -342,8 +343,11 @@ def test_tuned_tiles_at_the_qwen3_5_shapes(layer, decode, prefill):
 
 def _qwen3_5_call(layer):
     """The jitted wrapper's call at a _QWEN3_5 layer, and its abstract
-    arguments: bf16 queries and new K/V, the fp8 cache of every slot's pages,
-    k and v scales of 1, and a DCP pass's options on rank 0."""
+    arguments: bf16 queries, the fp8 cache of every slot's pages, new K/V in
+    the cache's dtype, k and v scales of 1, and a DCP pass's options on rank
+    0. The attention layer quantizes the new K/V to the cache's dtype before
+    it calls the kernel (quantize_kv), and the kernel copies them as they are
+    into its KV buffer, which has the cache's dtype."""
     layer = dict(layer)
     q_heads, kv_heads, head_dim = layer.pop("args")
     seqs, pages_per_seq, tokens = (
@@ -368,20 +372,21 @@ def _qwen3_5_call(layer):
             **kwargs,
         )
 
+    kv_dtype = jnp.float8_e4m3fn
     cache = wrapper.get_kv_cache_shape(
         seqs * pages_per_seq,
         128,
         kv_heads,
         head_dim,
-        jnp.float8_e4m3fn,
+        kv_dtype,
         kv_layout=layer["layout"],
     )
     spec = jax.ShapeDtypeStruct
     args = (
         spec((tokens, q_heads, head_dim), jnp.bfloat16),
-        spec((tokens, kv_heads, head_dim), jnp.bfloat16),
-        spec((tokens, kv_heads, head_dim), jnp.bfloat16),
-        spec(cache, jnp.float8_e4m3fn),
+        spec((tokens, kv_heads, head_dim), kv_dtype),
+        spec((tokens, kv_heads, head_dim), kv_dtype),
+        spec(cache, kv_dtype),
         spec((seqs,), jnp.int32),
         spec((seqs * pages_per_seq,), jnp.int32),
         spec((seqs + 1,), jnp.int32),
@@ -416,14 +421,45 @@ def test_the_wrapper_traces_the_tuned_tiles_at_the_qwen3_5_shapes(
     _check_traced_tiles(*_qwen3_5_call(layer), decode, prefill)
 
 
+@pytest.mark.parametrize("layer, decode, prefill", _QWEN3_5)
+def test_the_tuned_tiles_at_the_qwen3_5_shapes_lower_for_tpu7x(layer, decode, prefill):
+    """The same call lowers for TPU7x on any host: Pallas lowers each kernel
+    to Mosaic and runs Mosaic's verifier, which refuses, for example, a copy
+    of new K/V into a KV buffer of another dtype. It does not compile the
+    kernels; test_the_tuned_tiles_at_the_qwen3_5_shapes_compile does that on
+    TPU7x, within the chip's VMEM."""
+    call, args = _qwen3_5_call(layer)
+    lowered = jax.jit(call).trace(*args).lower(lowering_platforms=("tpu",))
+    assert "tpu_custom_call" in lowered.as_text()
+
+
+@pytest.mark.parametrize(
+    "shape", ["tp8-dcp4-cache-only", "tp8-dcp4-new-tokens", "tp8-decode"]
+)
+def test_only_the_full_scope_takes_the_tuned_decode_tiles(shape):
+    """The tuned decode VMEM model applies to the FULL scope only: at both
+    DCP passes of the Qwen3.5 TP8 + DCP4 shape the tuned tiles' decode tiles
+    are the default ones (on TPU7x the tuned ones were slower there), while
+    the TP8 decode layer without DCP still takes the tuned decode tile. The
+    prefill/mixed tiles of a DCP pass keep the tuned rules."""
+    layer = dict(_qwen3_5(shape))
+    args = layer.pop("args")
+    tuned_decode, tuned_prefill = _tiles(*args, **layer)
+    default_decode, default_prefill = _tiles(*args, **dict(layer, tuned_tiles=False))
+    if shape == "tp8-decode":
+        assert tuned_decode != default_decode
+    else:
+        assert tuned_decode == default_decode
+    if shape == "tp8-dcp4-new-tokens":
+        assert tuned_prefill != default_prefill
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("layer, decode, prefill", _QWEN3_5)
 def test_the_tuned_tiles_at_the_qwen3_5_shapes_compile(layer, decode, prefill):
     """Compile-only, on one TPU7x device: Mosaic compiles each Qwen3.5 shape's
     DECODE and MIXED kernels at their tuned tiles within the chip's VMEM, as
-    test_dcp_vmem.py does for a DCP prefill. Among them the DCP cached-token
-    pass's decode tile (4, 2, 2560, 8), whose q sub-chunk (2) is below its bq
-    (4), takes the tuned decode VMEM model's spilled-tile term."""
+    test_dcp_vmem.py does for a DCP prefill."""
     if not jtu.is_device_tpu_at_least(version=7):
         pytest.skip("The tuned tiles are TPU7x's")
     if pltpu.get_tpu_info().chip_version != pltpu.ChipVersion.TPU_7X:
