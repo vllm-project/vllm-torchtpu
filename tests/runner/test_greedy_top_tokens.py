@@ -844,10 +844,11 @@ _WARMED_PROGRAMS = {
 }
 
 
-def _serving_compiles(monkeypatch, pcp, family):
+def _serving_compiles(monkeypatch, pcp, family, drafter):
     """Compile the family's real programs on a CPU head, warm them with the
     runner's warm-up, then call them from inside execute_model at a warmed
-    shape; return what that call compiled."""
+    shape; return what that call compiled. With `drafter`, an async drafter
+    (K = 1) and a verify step's 16 logits rows, which is no request bucket."""
     selected_name, from_hidden_name, warm_name = _WARMED_PROGRAMS[family]
     torch._dynamo.reset()
     try:
@@ -871,7 +872,9 @@ def _serving_compiles(monkeypatch, pcp, family):
             num_tokens_paddings=[8, 16],
             num_reqs_paddings=[4, 8],
             max_num_reqs=8,
-            _is_async_drafter=False,
+            _is_async_drafter=drafter,
+            _mtp_prefill_only=False,
+            speculative_config=SimpleNamespace(num_speculative_tokens=1),
             _hidden_states_dtype=torch.float32,
             device=torch.device("cpu"),
             _precompile_timed=lambda _label: contextlib.nullcontext(),
@@ -889,18 +892,24 @@ def _serving_compiles(monkeypatch, pcp, family):
         runner._from_hidden_states_lengths = lambda: (
             TPUModelRunner._from_hidden_states_lengths(runner)
         )
+        runner._spec_verify_bucket_reachable = lambda n, r: (
+            TPUModelRunner._spec_verify_bucket_reachable(runner, n, r)
+        )
         monkeypatch.setattr(tpu_runner, "_packed_candidates_owner", lambda o: o)
         monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
         getattr(TPUModelRunner, warm_name)(runner)
         warmed = len(compiles)
         assert warmed, "the warm-up compiled nothing"
 
+        rows = 16 if drafter else 8
+        assert (rows in runner.num_reqs_paddings) != drafter
+
         def serve():
             getattr(runner, selected_name)(
-                torch.zeros(16, 16), torch.zeros(8, dtype=torch.int32)
+                torch.zeros(16, 16), torch.zeros(rows, dtype=torch.int32)
             )
             if pcp:
-                getattr(runner, from_hidden_name)(torch.zeros(8, 16))
+                getattr(runner, from_hidden_name)(torch.zeros(rows, 16))
 
         with pytest.raises(_StepStopped):
             TPUModelRunner.execute_model(_EntryRunner(serve), None)
@@ -909,23 +918,28 @@ def _serving_compiles(monkeypatch, pcp, family):
         torch._dynamo.reset()
 
 
+@pytest.mark.parametrize("drafter", [False, True])
 @pytest.mark.parametrize("pcp", [False, True])
 def test_the_warmed_topk_candidates_serve_execute_model_without_compiling(
-    monkeypatch, pcp
+    monkeypatch, pcp, drafter
 ):
     """execute_model computes a step's packed top-k candidates under its
     no_grad, and dynamo guards on grad mode. The real candidate programs,
     warmed by _precompile_compute_topk_candidates and then called from inside
-    execute_model at a warmed shape, do not compile again."""
-    assert _serving_compiles(monkeypatch, pcp, "topk_candidates") == []
+    execute_model at a warmed shape, do not compile again; with an async
+    drafter, that includes a verify length that is no request bucket."""
+    assert _serving_compiles(monkeypatch, pcp, "topk_candidates", drafter) == []
 
 
+@pytest.mark.parametrize("drafter", [False, True])
 @pytest.mark.parametrize("pcp", [False, True])
-def test_the_warmed_top_tokens_serve_execute_model_without_compiling(monkeypatch, pcp):
+def test_the_warmed_top_tokens_serve_execute_model_without_compiling(
+    monkeypatch, pcp, drafter
+):
     """The same for the greedy top-token programs, which execute_model also
     calls under its no_grad: warmed by _precompile_compute_top_tokens, they do
-    not compile again."""
-    assert _serving_compiles(monkeypatch, pcp, "top_tokens") == []
+    not compile again, also at an async drafter's verify length."""
+    assert _serving_compiles(monkeypatch, pcp, "top_tokens", drafter) == []
 
 
 @pytest.mark.parametrize("vocab_size", [301, 2100])
@@ -1051,25 +1065,6 @@ def test_log_topk_candidates_step_path_logs_each_path_once():
         "TPU_GREEDY_TOP_TOKENS: a non-speculative step took vocab-parallel "
         "top-32 candidates",
     ]
-
-
-def test_runner_selected_logits_lengths_includes_spec_verify_buckets():
-    runner = _runner(
-        torch.zeros(64, 8),
-        SimpleNamespace(
-            num_speculative_tokens=3,
-            use_eagle=lambda: True,
-            method="mtp",
-        ),
-    )
-    runner.max_num_reqs = 16
-    runner.num_reqs_paddings = [1, 2, 4, 8, 16]
-    runner.num_tokens_paddings = [16, 24, 32, 40, 48, 56, 64, 128]
-    runner._pp_is_last = True
-    runner._mtp_prefill_only = False
-    lengths = runner._selected_logits_lengths(64)
-    for expected_len in (16, 24, 32, 40, 48, 56, 64):
-        assert expected_len in lengths
 
 
 def test_runner_sample_from_packed_candidates_and_verify_chunk(monkeypatch):
