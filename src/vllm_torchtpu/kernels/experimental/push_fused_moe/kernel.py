@@ -132,8 +132,8 @@ def tile_height_rungs(tile_m, override=0):
     return tuple(range(step, tile_m + 1, step))
 
 
-def _entry_barrier_first_phase(ep):
-    """_all_pairs_barrier's first phase: every shard signals every shard."""
+def _entry_barrier_signal(ep):
+    """_all_pairs_barrier's first phase, sending half: signal every shard."""
     barrier_sem = pltpu.get_barrier_semaphore()
     for i in range(ep):
         pl.semaphore_signal(
@@ -142,7 +142,18 @@ def _entry_barrier_first_phase(ep):
             device_id=(jnp.int32(i),),
             device_id_type=pl.DeviceIdType.MESH,
         )
-    pl.semaphore_wait(barrier_sem, ep)
+
+
+def _entry_barrier_wait(ep):
+    """_all_pairs_barrier's first phase, receiving half: every shard has
+    entered once all `ep` signals have landed."""
+    pl.semaphore_wait(pltpu.get_barrier_semaphore(), ep)
+
+
+def _entry_barrier_first_phase(ep):
+    """_all_pairs_barrier's first phase: every shard signals every shard."""
+    _entry_barrier_signal(ep)
+    _entry_barrier_wait(ep)
 
 
 def _build_push_moe_kernel(
@@ -479,6 +490,9 @@ def _build_push_moe_kernel(
         tile_m, ragged_rows_alloc, g_local, ep, occupied_slots, density_rows_alloc
     )
     push_from_vmem = not hbm_staging and dense
+    # Where every remote write is a dispatch or a shipped tile, the entry
+    # barrier's wait moves to the first of them (see the kernel body).
+    defer_barrier = single_barrier and push_from_vmem
     ls_window_rows = host.act_scale_window_rows(tile_m)
     # A segment word packs dest << 24 | local expert << 16 | rows.
     if push_tokens >= 1 << 16 or ep > 128 or g_local > 256:
@@ -1423,6 +1437,19 @@ def _build_push_moe_kernel(
                             compute_tile(rung)
 
                 if push_from_vmem:
+                    if defer_barrier:
+                        # The call's first tile (tile_count runs across
+                        # visits from 0, and every visit has one) is the
+                        # first remote write when the dispatch did not take
+                        # the wait: ship_tile is the loop's only other one.
+                        @pl.when(
+                            jnp.logical_and(
+                                tile_count == 0, jnp.logical_not(dispatch_waits)
+                            )
+                        )
+                        def _():
+                            _entry_barrier_wait(ep)
+
                     rows_out, subs_out = ship_tile(
                         parity, t, tile_block_base, live_blocks
                     )
@@ -1494,7 +1521,21 @@ def _build_push_moe_kernel(
         def _():
             prime_expert(visit_sm[0], jnp.int32(0), 0)
 
-        if single_barrier:
+        if defer_barrier:
+            # Signal now; wait only right before this shard's first remote
+            # write: its dispatch when it sends past the pre-push, else its
+            # first shipped tile, else at exit. A shard whose first remote
+            # write is a result computes its first expert meanwhile (its rows
+            # came from the SparseCore pre-push), instead of waiting out the
+            # last peer to enter.
+            _entry_barrier_signal(ep)
+            dispatch_waits = n_dpos > sc_prepush
+
+            @pl.when(dispatch_waits)
+            def _():
+                _entry_barrier_wait(ep)
+
+        elif single_barrier:
             _entry_barrier_first_phase(ep)
         else:
             _all_pairs_barrier(ep)
@@ -1614,6 +1655,12 @@ def _build_push_moe_kernel(
 
         carry0 = tuple(jnp.int32(0) for _ in range(5 if push_from_vmem else 3))
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
+        if defer_barrier:
+            # Neither a dispatch nor a tile took the wait: take it before exit.
+            @pl.when(jnp.logical_and(n_visit == 0, jnp.logical_not(dispatch_waits)))
+            def _():
+                _entry_barrier_wait(ep)
+
         if hbm_staging:
             # The last visit's runs, deferred past the loop.
             carry_end = drain_commits(carry_end)
