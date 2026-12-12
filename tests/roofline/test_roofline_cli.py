@@ -498,7 +498,7 @@ def test_cli_chip_spec_hf_overrides_clean_error_and_dtype_label_preservation(
     unknown_arch_path.write_text(
         json.dumps(
             {
-                "model_type": "qwen4_exp",
+                "model_type": "unlisted_example_moe",
                 "hidden_size": 4096,
                 "num_hidden_layers": 4,
                 "num_attention_heads": 32,
@@ -517,7 +517,7 @@ def test_cli_chip_spec_hf_overrides_clean_error_and_dtype_label_preservation(
         cli.main(["plan", "--config", str(unknown_arch_path), "--tp", "8", "--json"])
         == expected_error_rc
     )
-    assert "qwen4_exp" in capsys.readouterr().err
+    assert "unlisted_example_moe" in capsys.readouterr().err
     assert (
         cli.main(["plan", "--config", str(tmp_path / "missing.json"), "--tp", "8"])
         == expected_error_rc
