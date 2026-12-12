@@ -656,6 +656,40 @@ def test_the_scores_ops_take_the_gmm_schedule_set_when_built(
 
 
 @pytest.mark.parametrize("copies", [False, True], ids=["plain", "copies"])
+def test_ops_built_under_other_statics_register_under_their_own_names(
+    monkeypatch, copies
+):
+    """Through torch_tpu's real jax_op, which registers a torch custom op per
+    name and lets a second registration under a taken name replace the first
+    op's program: a second build under other statics (another cap) registers
+    a second op under a new name, so the first keeps its own. The sizes are
+    used by no other test."""
+    monkeypatch.setattr(scores, "_OPS", {})
+
+    def build(cap):
+        monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", cap)
+        if copies:
+            return scores._build_copies_op(7, 4, 61)
+        return scores._build_op(7, 61)
+
+    base = (
+        "pallas::moe_lowtok_scores_copies_k7_r4_o61"
+        if copies
+        else "pallas::moe_lowtok_scores_k7_p61"
+    )
+    first_name = scores.free_op_name(base)
+    first = build(448)
+    second_name = scores.free_op_name(base)
+    second = build(256)
+    assert second is not first
+    assert second_name != first_name
+    ops = torch.ops.pallas
+    assert hasattr(ops, first_name.split("::")[1])
+    assert hasattr(ops, second_name.split("::")[1])
+    assert scores.free_op_name(base) not in (first_name, second_name)
+
+
+@pytest.mark.parametrize("copies", [False, True], ids=["plain", "copies"])
 def test_the_scores_ops_bind_their_statics_when_built(monkeypatch, copies):
     """The armed cap, the router option and fused_moe_func's SparseCore,
     padded-token and one-hot options are read when a scores op is built and
