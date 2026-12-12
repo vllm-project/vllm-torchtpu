@@ -1251,6 +1251,7 @@ class TpuPlatform(Platform):
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
+            _has_head_size_64_layer,
         )
 
         # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
@@ -1273,27 +1274,41 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
+        # An explicit VLLM_KV_CACHE_LAYOUT or a layout already on CacheConfig
+        # decides the layout; the preference only orders an open choice.
+        spec_prefers_seq_along_lane = (
+            vllm_config.cache_config.kv_cache_layout is None
+            and vllm_envs.VLLM_KV_CACHE_LAYOUT is None
+            and backend.prefers_seq_along_lane_for_spec(vllm_config)
+        )
         if (
             vllm_config.model_config is not None
             and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
         ):
             supported = ["BLHNC"]
+        elif spec_prefers_seq_along_lane:
+            supported = ["LBHNC", "LBNHC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
-        # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
-        # ModelConfig.get_head_size() collapses differing layers with max(), so
-        # also check each layer's typed ModelArchitectureConfig view.
-        if layout is VllmKVCacheLayout.LBHNC and vllm_config.model_config is not None:
-            arch_config = vllm_config.model_config.model_arch_config
-            has_hd64_layer = vllm_config.model_config.get_head_size() == 64 or any(
-                arch_config[i].head_size == 64
-                for i in range(arch_config.total_num_hidden_layers)
+        if spec_prefers_seq_along_lane and layout is VllmKVCacheLayout.LBHNC:
+            assert vllm_config.speculative_config is not None
+            logger.info_once(
+                "Speculative decoding (%s) on %s: using SEQ_ALONG_LANE (LBHNC) "
+                "KV cache pages for the verify step. Set "
+                "VLLM_KV_CACHE_LAYOUT=NHD to keep HEAD_ALONG_SUBLANE pages.",
+                vllm_config.speculative_config.method,
+                backend.__name__,
             )
-            if has_hd64_layer:
-                raise NotImplementedError(
-                    "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
-                    "layout, which the head_dim==64 RPA kernel does not "
-                    "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
-                )
+        # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
+        if (
+            layout is VllmKVCacheLayout.LBHNC
+            and vllm_config.model_config is not None
+            and _has_head_size_64_layer(vllm_config.model_config)
+        ):
+            raise NotImplementedError(
+                "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
+                "layout, which the head_dim==64 RPA kernel does not "
+                "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
+            )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(
             vllm_config,

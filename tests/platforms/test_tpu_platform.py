@@ -610,6 +610,249 @@ class TestTpuPlatform:
             with pytest.raises(TypeError, match="not a PallasAttentionBackend"):
                 TpuPlatform.check_and_update_config(vllm_config)
 
+    @pytest.mark.parametrize(
+        "backend_name,method,env_layout,preset,expected",
+        [
+            ("CUSTOM", "mtp", None, None, "LBHNC"),
+            # An explicit env layout and a layout already on CacheConfig win,
+            # and an explicit LBHNC does not log the preference.
+            ("CUSTOM", "mtp", "NHD", None, "LBNHC"),
+            ("CUSTOM", "mtp", None, "LBNHC", "LBNHC"),
+            ("CUSTOM", "mtp", "HND", None, "LBHNC"),
+            ("CUSTOM", "mtp", None, "LBHNC", "LBHNC"),
+            ("CUSTOM", "ngram", None, None, "LBNHC"),
+            ("CUSTOM", "ngram", "HND", None, "LBHNC"),
+            # FLASH_ATTN allocates only HEAD_ALONG_SUBLANE pages.
+            ("FLASH_ATTN", "mtp", None, None, "LBNHC"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_kv_layout_follows_spec_preference(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        backend_name,
+        method,
+        env_layout,
+        preset,
+        expected,
+    ):
+        """CUSTOM puts SEQ_ALONG_LANE first for a qualifying speculative
+        config; an explicit layout and other backends are left alone."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if env_layout is None:
+            monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", env_layout)
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        logged = []
+        # Format like the logger does, so a placeholder mismatch fails here.
+        monkeypatch.setattr(
+            tpu_platform.logger,
+            "info_once",
+            lambda msg, *a, **k: logged.append(msg % a if a else msg),
+        )
+        vllm_config.attention_config.backend = AttentionBackendEnum[backend_name]
+        vllm_config.model_config.get_head_size = lambda: 128
+        vllm_config.model_config.use_mla = False
+        # FP8 pads one KV head per rank on HEAD_ALONG_SUBLANE pages.
+        vllm_config.model_config.get_num_kv_heads = lambda *args: 1
+        vllm_config.cache_config.cache_dtype = "fp8"
+        vllm_config.parallel_config.tensor_parallel_size = 8
+        vllm_config.speculative_config = SimpleNamespace(
+            method=method,
+            num_speculative_tokens=3,
+            draft_tensor_parallel_size=8,
+            draft_model_config=None,
+            rejection_sample_method="standard",
+            enable_adaptive_verification=False,
+            draft_lm_head_quantization=None,
+            use_eagle=lambda: method == "mtp",
+        )
+        vllm_config.cache_config.kv_cache_layout = preset
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.cache_config.kv_cache_layout == expected
+        # It logs only when the preference, not the env or a preset, decided.
+        decided = backend_name == "CUSTOM" and method == "mtp" and not env_layout
+        decided = decided and preset is None
+        assert (
+            any(
+                "(mtp) on PallasBatchedRPAAttentionBackend" in m and "verify step" in m
+                for m in logged
+            )
+            is decided
+        )
+
+    @staticmethod
+    def _spec_layout_config(**overrides):
+        """MTP K=3 at TP8 on a dense (non-hybrid) BF16 model with hd256
+        attention, an FP8 KV cache and one KV head per rank."""
+
+        def model(
+            layer_head_sizes,
+            use_mla=False,
+            is_hybrid=False,
+            arch=None,
+            kv_heads_per_rank=1,
+            layer_kv_heads=None,
+        ):
+            # KV heads per rank for each layer; one count for all by default.
+            kv_heads = layer_kv_heads or (kv_heads_per_rank,) * len(layer_head_sizes)
+            arch_config = MagicMock(total_num_hidden_layers=len(layer_head_sizes))
+            arch_config.__getitem__.side_effect = lambda i: SimpleNamespace(
+                head_size=layer_head_sizes[i], kv_heads=kv_heads[i]
+            )
+            return SimpleNamespace(
+                use_mla=use_mla,
+                is_hybrid=is_hybrid,
+                is_attention_free=False,
+                architecture=arch,
+                model_arch_config=arch_config,
+                dtype=torch.bfloat16,
+                # ModelConfig collapses differing layers with max().
+                get_head_size=lambda: max(layer_head_sizes),
+                get_num_kv_heads=lambda parallel_config, arch_config=None: (
+                    max(kv_heads) if arch_config is None else arch_config.kv_heads
+                ),
+            )
+
+        fields = dict(
+            method="mtp",
+            tp=8,
+            draft_tp=8,
+            pcp=1,
+            dcp=1,
+            kv_transfer_config=None,
+            kv_offloading_size=None,
+            use_mla=False,
+            head_sizes=(256, 256),
+            draft_head_sizes=(256, 256),
+            user_block_size=None,
+            is_hybrid=False,
+            arch="Qwen3MoeForCausalLM",
+            cache_dtype="fp8",
+            kv_heads_per_rank=1,
+            layer_kv_heads=None,
+        )
+        fields.update(overrides)
+        return SimpleNamespace(
+            model_config=model(
+                fields["head_sizes"],
+                fields["use_mla"],
+                fields["is_hybrid"],
+                fields["arch"],
+                fields["kv_heads_per_rank"],
+                layer_kv_heads=fields["layer_kv_heads"],
+            ),
+            speculative_config=SimpleNamespace(
+                method=fields["method"],
+                draft_tensor_parallel_size=fields["draft_tp"],
+                draft_model_config=model(fields["draft_head_sizes"]),
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=fields["tp"],
+                prefill_context_parallel_size=fields["pcp"],
+                decode_context_parallel_size=fields["dcp"],
+            ),
+            kv_transfer_config=fields["kv_transfer_config"],
+            cache_config=SimpleNamespace(
+                user_specified_block_size=fields["user_block_size"] is not None,
+                block_size=fields["user_block_size"],
+                cache_dtype=fields["cache_dtype"],
+                kv_offloading_size=fields["kv_offloading_size"],
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "overrides,tpu_type,prefers",
+        [
+            ({}, "tpu7x-8", True),
+            ({"user_block_size": 256}, "tpu7x-8", True),
+            # Measured on v7x only, and an unidentified host is not assumed v7x.
+            ({}, "v6e-8", False),
+            ({}, None, False),
+            ({}, "unknown-8", False),
+            # Unmeasured chain drafters stay on HEAD_ALONG_SUBLANE.
+            ({"method": "eagle3"}, "tpu7x-8", False),
+            ({"method": "eagle"}, "tpu7x-8", False),
+            # Block drafters attend non-causally inside the draft block.
+            ({"method": "dflash"}, "tpu7x-8", False),
+            ({"method": "dspark"}, "tpu7x-8", False),
+            ({"method": "ngram"}, "tpu7x-8", False),
+            ({"use_mla": True}, "tpu7x-8", False),
+            # A tp=1 draft runs the local kernel, which takes no kv_layout.
+            ({"tp": 8, "draft_tp": 1}, "tpu7x-8", False),
+            ({"tp": 1, "draft_tp": 1}, "tpu7x-8", False),
+            ({"pcp": 2}, "tpu7x-8", False),
+            ({"dcp": 2}, "tpu7x-8", False),
+            ({"kv_transfer_config": object()}, "tpu7x-8", False),
+            # vLLM builds kv_transfer_config from this after the platform hook.
+            ({"kv_offloading_size": 4.0}, "tpu7x-8", False),
+            ({"head_sizes": (64, 64)}, "tpu7x-8", False),
+            ({"draft_head_sizes": (64, 64)}, "tpu7x-8", False),
+            # get_head_size() reports 256 here; one hd64 draft layer still counts.
+            ({"draft_head_sizes": (256, 64)}, "tpu7x-8", False),
+            # A dense model's page size is a user --block-size as given.
+            ({"user_block_size": 64}, "tpu7x-8", False),
+            # The unified pool sizes a hybrid model's blocks in multiples of 128.
+            # Off it, vLLM's default block size (64) stands.
+            (
+                {"is_hybrid": True, "arch": "Qwen3_5MoeForConditionalGeneration"},
+                "tpu7x-8",
+                True,
+            ),
+            ({"is_hybrid": True, "arch": "NemotronHForCausalLM"}, "tpu7x-8", False),
+            (
+                {
+                    "is_hybrid": True,
+                    "arch": "NemotronHForCausalLM",
+                    "user_block_size": 256,
+                },
+                "tpu7x-8",
+                True,
+            ),
+            # Only pages HEAD_ALONG_SUBLANE pads on heads qualify. FP8 packs 4
+            # values per lane, so an odd count per rank pads; BF16, which
+            # "auto" resolves to for this model, packs 2.
+            ({"kv_heads_per_rank": 3}, "tpu7x-8", True),
+            ({"kv_heads_per_rank": 2}, "tpu7x-8", False),
+            ({"cache_dtype": "bfloat16"}, "tpu7x-8", False),
+            ({"cache_dtype": "auto"}, "tpu7x-8", False),
+            # One padded layer is enough.
+            ({"layer_kv_heads": (2, 1)}, "tpu7x-8", True),
+        ],
+    )
+    def test_prefers_seq_along_lane_for_spec(
+        self, monkeypatch, overrides, tpu_type, prefers
+    ):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: tpu_type)
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        config = self._spec_layout_config(**overrides)
+        backend = PallasBatchedRPAAttentionBackend
+        assert backend.prefers_seq_along_lane_for_spec(config) is prefers
+
+    def test_prefers_seq_along_lane_needs_speculation(self):
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        config = self._spec_layout_config()
+        config.speculative_config = None
+        backend = PallasBatchedRPAAttentionBackend
+        assert backend.prefers_seq_along_lane_for_spec(config) is False
+
     @patch.dict("os.environ", {"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"})
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
