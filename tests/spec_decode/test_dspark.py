@@ -11,14 +11,27 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
+import functools
+import inspect
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 
+from tests.distributed.tpu_test_utils import run_in_isolated_process
+from vllm_torchtpu.layers.adapter.custom_ops import draft_probs_update_op
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    SpeculativeDecodingManager,
+)
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode import dflash as dflash_module
+from vllm_torchtpu.spec_decode import dspark as dspark_module
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+from vllm_torchtpu.spec_decode.utils import sample_draft_tokens
 
 
 class _FakeHFConfig:
@@ -34,9 +47,12 @@ class _FakeHFConfig:
         return out
 
 
-def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
+def _make_proposer(
+    hf_dict, num_speculative_tokens=4, tensor_parallel_size=1, **spec_fields
+):
     # The vLLM 0.29 drafting fields at their defaults; tests override them.
     fields = dict(
+        draft_tensor_parallel_size=1,
         draft_sample_method="greedy",
         enable_adaptive_verification=False,
         dspark_draft_topk=None,
@@ -44,7 +60,6 @@ def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
     fields.update(spec_fields)
     speculative_config = SimpleNamespace(
         num_speculative_tokens=num_speculative_tokens,
-        draft_tensor_parallel_size=1,
         draft_model_config=SimpleNamespace(hf_config=_FakeHFConfig(hf_dict)),
         **fields,
     )
@@ -59,7 +74,7 @@ def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
         ),
         parallel_config=SimpleNamespace(
             data_parallel_size=1,
-            tensor_parallel_size=1,
+            tensor_parallel_size=tensor_parallel_size,
             is_moe_model=False,
             use_sequence_parallel_moe=False,
         ),
@@ -104,7 +119,6 @@ def test_bonus_anchor_keeps_dflash_layout():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("draft_sample_method", "probabilistic"),
         ("dspark_draft_topk", 8),
     ],
 )
@@ -118,10 +132,606 @@ def test_warns_on_unsupported_drafting_options(field, value):
             },
             **{field: value},
         )
-    # Drafting falls back to greedy over the fixed K-token block.
+    # Drafting stays over the fixed K-token block.
     assert p.block_size == 4
     log.warning.assert_called_once()
     assert "does not support" in log.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("rejection_sample_method", ["standard", "synthetic"])
+def test_probabilistic_drafting_under_any_rejection_method(rejection_sample_method):
+    # As upstream: synthetic rejection still gets q for its recovery step.
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+        p = _make_proposer(
+            {"dspark_noise_token_id": 7, **_LAYER_IDS},
+            draft_sample_method="probabilistic",
+            rejection_sample_method=rejection_sample_method,
+        )
+    assert p.probabilistic is True
+    # Supported now: no "does not support" warning either way.
+    log.warning.assert_not_called()
+    assert p._draft_probs_buf is None  # allocated at first use, in precompile
+
+
+def test_greedy_drafting_is_the_default():
+    p = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
+    assert p.probabilistic is False
+
+
+@pytest.fixture(autouse=True)
+def _host_draft_probs_write(monkeypatch):
+    # The q buffer write is a donating TPU op; on the host, copy the rows.
+    def write(buffer, rows, start):
+        buffer[int(start[0]) : int(start[0]) + rows.shape[0]] = rows
+
+    monkeypatch.setattr(dspark_module, "write_draft_probs_rows", write)
+
+
+@pytest.fixture(autouse=True)
+def _host_draft_probs_gather(monkeypatch):
+    # The q gather is a compiled TPU program; on the host, run its body.
+    monkeypatch.setattr(
+        dspark_module,
+        "_gather_draft_probs",
+        inspect.unwrap(dspark_module._gather_draft_probs),
+    )
+
+
+def _verify_md(draft_lengths, paddings=(8, 16)):
+    """The verify chunk metadata get_spec_decode_metadata builds for
+    requests with these draft counts."""
+    runner = mock.MagicMock()
+    runner.device = torch.device("cpu")
+    runner.arange_np = np.arange(64, dtype=np.int32)
+    runner.num_tokens_paddings = list(paddings)
+    num_draft_tokens = np.asarray(draft_lengths, dtype=np.int32)
+    cu_num_scheduled = np.cumsum(num_draft_tokens + 1, dtype=np.int32)
+    runner.input_ids_cpu = torch.zeros(int(cu_num_scheduled[-1]), dtype=torch.int32)
+    return SpeculativeDecodingManager(runner).get_spec_decode_metadata(
+        num_draft_tokens, cu_num_scheduled, padded_num_reqs=len(draft_lengths)
+    )
+
+
+def _gather(p, req_ids, draft_lengths):
+    md = _verify_md(draft_lengths)
+    return p.gather_draft_probs(
+        req_ids, md.draft_lengths_cpu, md.segment_ids, md.group_indices
+    )
+
+
+def test_draft_probs_update_writes_the_rows_at_start():
+    buffer = np.arange(6 * 2 * 3, dtype=np.float32).reshape(6, 2, 3)
+    rows = -np.ones((2, 2, 3), dtype=np.float32)
+    out = np.asarray(
+        draft_probs_update_op._compute_draft_probs_update(
+            buffer, rows, np.array([3], dtype=np.int32)
+        )
+    )
+    expected = buffer.copy()
+    expected[3:5] = rows
+    np.testing.assert_array_equal(out, expected)
+
+
+def _probabilistic_proposer(num_reqs, K=3, V=5, all_greedy=False, max_num_reqs=12):
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        num_speculative_tokens=K,
+        draft_sample_method="probabilistic",
+        rejection_sample_method="standard",
+    )
+    p.vllm_config.model_config.get_vocab_size = lambda: V
+    p.vllm_config.model_config.dtype = torch.bfloat16
+    p.runner.device = torch.device("cpu")
+    p.runner.speculative_config = p.speculative_config
+    p.runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, p.runner
+    )
+    p.runner.input_batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        req_ids=[f"r{i}" for i in range(num_reqs)],
+        temperature_cpu_tensor=torch.full((num_reqs,), 0.5),
+        all_greedy=all_greedy,
+    )
+    # q buffer: max_num_reqs + 10 rows. 8 requests * 3-token blocks = 24
+    # draft tokens pad to the 32-token bucket, so a chunk's q has at most
+    # 32 // 3 = 10 rows (K = 3, dense block).
+    p.runner.num_tokens_paddings = [16, 32, 64]
+    p.runner.max_num_reqs = max_num_reqs
+    p.runner.num_reqs_max_model_len = 8
+    p.runner.num_reqs_most_model_len = None
+    # What stage_h2d_upload touches on the runner.
+    p.runner._registered_h2d_sources = set()
+    p.runner._unfenced_h2d_sources = []
+    p.runner._get_sampling_generator = lambda: None  # no device generator
+    return p
+
+
+def _recording_context(events):
+    """A forward context for `_draft_forward` that records entry and exit."""
+
+    @contextlib.contextmanager
+    def forward_context():
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    return forward_context
+
+
+def test_draft_forward_samples_and_records_q_per_chunk():
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=3, K=K, V=V)
+    # Distinct temperatures, one of them greedy, so each chunk must read
+    # its own requests'.
+    p.runner.input_batch.temperature_cpu_tensor = torch.tensor([0.5, 0.0, 1.5])
+    block_size = p.block_size  # dense layout: K
+    # Two chunks: requests [0, 2) and [2, 3); row buckets 4 and 2.
+    chunks = [
+        SimpleNamespace(start_index=0, num_reqs=2),
+        SimpleNamespace(start_index=2, num_reqs=1),
+    ]
+    rows_per_chunk = [4, 2]
+    calls = []
+    events = []
+
+    def fake_logits_graph(
+        input_ids, positions, block_size, *, return_logits=False, greedy_chain=True
+    ):
+        assert return_logits, "a sampled batch runs the logits variant"
+        assert not greedy_chain, "off EP-DP lockstep it skips the greedy chain"
+        events.append("forward")
+        return None, None, torch.zeros((input_ids.shape[0], V))
+
+    def fake_sample_graph(logits, input_ids, block_size, temperatures, uniform):
+        events.append("sample")
+        rows = logits.shape[0] // block_size
+        calls.append((rows, temperatures.squeeze(1).tolist(), tuple(uniform.shape)))
+        probs = torch.arange(rows * K * V, dtype=torch.float32).view(rows, K, V)
+        return torch.zeros((rows, K), dtype=torch.int64), probs
+
+    sampling_inputs = p._draft_sampling_inputs
+
+    def recorded_sampling_inputs(rows, chunk):
+        events.append("inputs")
+        return sampling_inputs(rows, chunk)
+
+    p._dflash_forward_and_sample = fake_logits_graph
+    p._markov_sample_probs = fake_sample_graph
+    p._draft_sampling_inputs = recorded_sampling_inputs
+    for chunk, rows in zip(chunks, rows_per_chunk):
+        ids = torch.zeros(rows * block_size, dtype=torch.int32)
+        events.clear()
+        out, _ = p._draft_forward(_recording_context(events), ids, ids, chunk)
+        assert out.shape == (rows, K)
+        # Sampling inputs are built before the forward context, and sampling
+        # runs after it.
+        assert events == ["inputs", "enter", "forward", "exit", "sample"]
+    # Each chunk's temperature upload, then its q's start row, holds its
+    # host source until the runner's next input-staging fence.
+    staged = [host.tolist() for host, _ in p.runner._unfenced_h2d_sources]
+    assert staged == [[[0.5], [0.0], [0.0], [0.0]], [0], [[1.5], [0.0]], [2]]
+
+    # Live rows carry the request temperature, padding rows draft greedily;
+    # the noise is [K, rows, V] so every Markov step reads a contiguous slice.
+    assert calls[0] == (4, [0.5, 0.0, 0.0, 0.0], (K, 4, V))
+    assert calls[1] == (2, [1.5, 0.0], (K, 2, V))
+    # Each chunk's q starts at the requests drafted before it; chunk 1
+    # overwrites chunk 0's padding rows.
+    probs = [
+        torch.arange(rows * K * V, dtype=torch.float32).view(rows, K, V)
+        for rows in rows_per_chunk
+    ]
+    buffer = p._draft_probs_buf
+    assert buffer.shape == (12 + 10, K, V)
+    assert torch.equal(buffer[0:2], probs[0][:2])
+    assert torch.equal(buffer[2:4], probs[1])
+    assert p._draft_probs_rows == {"r0": 0, "r1": 1, "r2": 2}
+
+    # Verify-time gather: request-major, the first n steps of each request,
+    # in the verify chunk's order; zero-draft requests take no slots. 2 + 0
+    # + 3 drafts and a bonus each make 8 logits, the 8-row bucket.
+    staged_before = len(p.runner._unfenced_h2d_sources)
+    q = _gather(p, ["r2", "r0", "r1"], [2, 0, 3])
+    # r2 -> buffer row 2, steps 0-1; r0 -> none; r1 -> row 1, steps 0-2.
+    rows, steps = [2, 2, 1, 1, 1], [0, 1, 0, 1, 2]
+    assert torch.equal(q[:5], buffer[rows, steps])
+    assert q.shape == (8, V)
+    # Padding slots read buffer row 0, step 0: finite.
+    assert torch.equal(q[5:], buffer[0, 0].expand(3, V))
+    # The only upload is the per-request row table, by position in the
+    # chunk; the per-token indices come from the verify metadata.
+    ((table, _),) = p.runner._unfenced_h2d_sources[staged_before:]
+    assert table.tolist() == [2, 0, 1] + [0] * 10
+    # A request this proposer did not draft disables q for the chunk.
+    assert _gather(p, ["r9"], [1]) is None
+    assert _gather(p, ["r0", "r9"], [1, 1]) is None
+    assert _gather(p, ["r0"], [0]) is None
+
+
+def test_lockstep_greedy_batch_runs_the_sampling_ranks_draft_program():
+    # Under EP-DP lockstep an all-greedy batch drafts its greedy tokens with
+    # the logits variant, the program a sampling rank runs, and keeps no q.
+    p = _probabilistic_proposer(num_reqs=2, all_greedy=True)
+    p._dp_lockstep_sharded = lambda: True
+    greedy_tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    p._dflash_forward_and_sample = mock.MagicMock(
+        return_value=(greedy_tokens, None, torch.zeros(1))
+    )
+    p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
+    p._draft_sampling_inputs = mock.MagicMock(side_effect=AssertionError)
+    chunk = SimpleNamespace(start_index=0, num_reqs=2)
+    ids = torch.zeros(2 * p.block_size, dtype=torch.int32)
+    events = []
+    out, _ = p._draft_forward(_recording_context(events), ids, ids, chunk)
+    assert out is greedy_tokens
+    assert events == ["enter", "exit"]
+    assert p._dflash_forward_and_sample.call_args.kwargs == {"return_logits": True}
+    assert p._draft_probs_rows == {}
+
+
+def test_draft_forward_stays_greedy_for_greedy_batches():
+    p = _probabilistic_proposer(num_reqs=2, all_greedy=True)
+    greedy_tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    p._dflash_forward_and_sample = mock.MagicMock(return_value=(greedy_tokens, None))
+    p._markov_sample_probs = mock.MagicMock(side_effect=AssertionError)
+    # Nothing to build for greedy drafting.
+    p._draft_sampling_inputs = mock.MagicMock(side_effect=AssertionError)
+    chunk = SimpleNamespace(start_index=0, num_reqs=2)
+    ids = torch.zeros(2 * p.block_size, dtype=torch.int32)
+    events = []
+    out, aux = p._draft_forward(_recording_context(events), ids, ids, chunk)
+    assert out is greedy_tokens
+    assert events == ["enter", "exit"]
+    assert aux is None
+    assert p._dflash_forward_and_sample.call_args.kwargs == {}  # greedy variant
+    assert p._draft_probs_rows == {}
+    assert _gather(p, ["r0"], [1]) is None
+
+
+@pytest.mark.parametrize("probabilistic", [True, False])
+@pytest.mark.parametrize(
+    "max_num_reqs,most_reqs,rows,verify_rows",
+    [
+        # A chunk's q has the largest draft bucket's rows, not its requests':
+        # 10 (see _probabilistic_proposer). Longest verify chunk:
+        # 8 * (K + 1) = 32 logits.
+        (8, None, 10, 32),
+        # Two chunks. Verify: 12 * (K + 1) = 48 logits pad to 64.
+        (12, None, 10, 64),
+        # Three chunks. Verify: 24 * (K + 1) = 96 logits, clamped to the
+        # largest bucket, 64.
+        (24, None, 10, 64),
+        # A 16-request most-model-len chunk: 48 draft tokens pad to 64, so
+        # 64 // 3 = 21 rows. The buffer still holds max_num_reqs requests
+        # plus one chunk's padding, not 21 rows for each of the two
+        # max-model-len chunks.
+        (16, 16, 21, 64),
+    ],
+)
+def test_probabilistic_hbm_reserve_counts_buffer_q_noise_logits_and_gathered_q(
+    probabilistic, max_num_reqs, most_reqs, rows, verify_rows
+):
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=1, K=K, V=V, max_num_reqs=max_num_reqs)
+    p.runner.num_reqs_most_model_len = most_reqs
+    p.probabilistic = probabilistic
+    # float32: the buffer (max_num_reqs + rows), one chunk's q and noise (rows
+    # each), one verify chunk's q. bfloat16: one chunk's draft logits, a
+    # row per query slot (K slots, dense block).
+    q_bytes = 4 * V * (K * (max_num_reqs + 3 * rows) + verify_rows)
+    logits_bytes = 2 * V * rows * K
+    expected = q_bytes + logits_bytes if probabilistic else 0
+    assert p.probabilistic_hbm_reserve_bytes() == expected
+    if probabilistic:
+        # initialize_kv_cache raising the request caps after the reserve
+        # does not grow the buffer past what the reserve counted.
+        p.runner.num_reqs_max_model_len = max_num_reqs
+        p.runner.num_reqs_most_model_len = max_num_reqs
+        assert p._draft_probs_buffer().shape == (max_num_reqs + rows, K, V)
+
+
+def test_requests_past_the_buffer_keep_no_q():
+    # The buffer holds max_num_reqs (8) + 10 rows. Chunks holding more than
+    # max_num_reqs requests leave the last one's q out; it verifies one-hot.
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=10, K=K, V=V, max_num_reqs=8)
+    with mock.patch.object(dspark_module, "logger") as log:
+        for start_index, num_reqs in ((0, 8), (8, 1), (9, 1)):
+            p._record_draft_probs(
+                SimpleNamespace(start_index=start_index, num_reqs=num_reqs),
+                torch.ones((10, K, V)),
+            )
+    log.warning_once.assert_called_once()
+    assert p._draft_probs_rows == {f"r{i}": i for i in range(9)}
+    assert _gather(p, ["r9"], [1]) is None
+    assert _gather(p, ["r8"], [1]) is not None
+
+
+@pytest.mark.parametrize(
+    "bucket,sampled",
+    [
+        # 32 // 3 = 10 rows, the most the HBM reserve counted: sampled.
+        (32, True),
+        # 64 // 3 = 21 rows > 10: greedy only.
+        (64, False),
+    ],
+)
+def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampled):
+    # initialize_kv_cache can raise the request caps after the HBM reserve
+    # counted 10-row chunks. A larger draft bucket then drafts greedily, in
+    # precompile and in a live step, so the reserve still covers what
+    # drafting holds; a bucket at the counted rows still samples.
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=24, K=K, V=V, max_num_reqs=24)
+    p.probabilistic_hbm_reserve_bytes()
+    p.runner.num_reqs_max_model_len = 24  # 72 draft tokens
+    assert max(p.draft_forward_buckets()) == 72  # 24 rows
+    p._dp_lockstep_sharded = lambda: False
+    p.runner.mesh = None
+    p.runner._dp_num_tokens_across_dp = lambda num_tokens: None
+    p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
+    monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
+    warn = mock.MagicMock()
+    monkeypatch.setattr(dspark_module.logger, "warning", warn)
+    calls = []
+
+    def forward(
+        input_ids, positions, block_size, *, return_logits=False, greedy_chain=True
+    ):
+        tokens = torch.zeros((input_ids.shape[0] // block_size, K), dtype=torch.int64)
+        if not return_logits:
+            calls.append("greedy")
+            return tokens, None
+        # "logits-only" skips the greedy chain.
+        calls.append("logits" if greedy_chain else "logits-only")
+        logits = torch.zeros((input_ids.shape[0], V))
+        return (tokens if greedy_chain else None), None, logits
+
+    def sample(logits, input_ids, block_size, temperatures, uniform):
+        calls.append("sample")
+        rows = logits.shape[0] // block_size
+        return torch.zeros((rows, K), dtype=torch.int64), torch.zeros((rows, K, V))
+
+    writes = []
+    monkeypatch.setattr(
+        dspark_module,
+        "write_draft_probs_rows",
+        lambda buffer, rows, start: writes.append((rows.shape[0], start.tolist())),
+    )
+    p._dflash_forward_and_sample = forward
+    p._markov_sample_probs = sample
+    rows = bucket // p.block_size
+    p._dummy_draft_forward(num_tokens=bucket, use_max_model_len=True, sync=True)
+    precompile = ["greedy", "logits-only", "sample"] if sampled else ["greedy"]
+    assert calls == precompile
+    assert writes == ([(rows, [0])] if sampled else [])
+    # A live chunk at that bucket: rows - 1 requests pad to it.
+    chunk = SimpleNamespace(start_index=0, num_reqs=rows - 1)
+    ids = torch.zeros(rows * p.block_size, dtype=torch.int32)
+    p._draft_forward(contextlib.nullcontext, ids, ids, chunk)
+    if sampled:
+        assert calls == precompile + ["logits-only", "sample"]
+        assert writes == [(rows, [0])] * 2
+        assert p._draft_probs_rows == {f"r{r}": r for r in range(rows - 1)}
+        warn.assert_not_called()
+    else:
+        assert calls == precompile + ["greedy"]
+        assert writes == []
+        assert p._draft_probs_rows == {}
+        # The fallback says so once, with the reserved and the largest row
+        # counts, though precompile and the live step both fell back.
+        warn.assert_called_once_with(mock.ANY, 10, 24, 10)
+
+
+def test_warmup_draft_probs_runs_the_verify_gather(monkeypatch):
+    # Precompile warms the compiled gather a verify chunk runs, at the
+    # verify length.
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
+    gathers = []
+    gather = dspark_module._gather_draft_probs
+
+    def recorded(buffer, request_rows, segment_ids, group_indices):
+        gathers.append(
+            (tuple(buffer.shape), tuple(request_rows.shape), segment_ids.shape[0])
+        )
+        return gather(buffer, request_rows, segment_ids, group_indices)
+
+    monkeypatch.setattr(dspark_module, "_gather_draft_probs", recorded)
+    q = p.warmup_draft_probs(
+        torch.zeros(16, dtype=torch.int64), torch.zeros(16, dtype=torch.int32)
+    )
+    assert q.shape == (16, V) and q.dtype == torch.float32
+    (table, _) = p.runner._unfenced_h2d_sources[-1]
+    assert table.tolist() == [0] * 13
+    p._draft_probs_rows = {"r0": 0}
+    assert _gather(p, ["r0"], [3]) is not None
+    # The same shapes but the verify length: the same compiled program.
+    assert gathers == [((12 + 10, K, V), (13,), 16), ((12 + 10, K, V), (13,), 8)]
+
+
+@pytest.mark.parametrize(
+    "sync,lockstep,graphs",
+    [
+        (True, False, ["greedy", "logits-only", "sample"]),
+        # Under lockstep no live forward runs the greedy graph, and the
+        # sampling forward keeps the greedy chain a padding replay runs.
+        (True, True, ["logits", "sample"]),
+        (False, False, ["greedy"]),
+        (False, True, ["logits"]),
+    ],
+)
+def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
+    monkeypatch, sync, lockstep, graphs
+):
+    # Precompile (sync) runs the greedy graph, its logits variant and the
+    # sampling program, or the first sampled step compiles while serving.
+    # A padding replay (not sync) runs the greedy graph, or under EP-DP
+    # lockstep the logits variant a sampling rank runs, so the ranks'
+    # programs match.
+    K, V = 3, 5
+    p = _probabilistic_proposer(num_reqs=1, K=K, V=V)
+    p._dp_lockstep_sharded = lambda: lockstep
+    p.runner.mesh = None
+    p.runner._dp_num_tokens_across_dp = lambda num_tokens: None
+    p._build_attn_metadata_for_draft = mock.MagicMock(return_value={})
+    monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
+    calls = []
+
+    def forward(
+        input_ids, positions, block_size, *, return_logits=False, greedy_chain=True
+    ):
+        tokens = torch.zeros((input_ids.shape[0] // block_size, K), dtype=torch.int64)
+        if not return_logits:
+            calls.append("greedy")
+            return tokens, None
+        # "logits-only" skips the greedy chain.
+        calls.append("logits" if greedy_chain else "logits-only")
+        logits = torch.zeros((input_ids.shape[0], V))
+        return (tokens if greedy_chain else None), None, logits
+
+    def sample(logits, input_ids, block_size, temperatures, uniform):
+        calls.append("sample")
+        rows = logits.shape[0] // block_size
+        return torch.zeros((rows, K), dtype=torch.int64), torch.zeros((rows, K, V))
+
+    writes = []
+    monkeypatch.setattr(
+        dspark_module,
+        "write_draft_probs_rows",
+        lambda buffer, rows, start: writes.append((rows.shape[0], start.tolist())),
+    )
+    p._dflash_forward_and_sample = forward
+    p._markov_sample_probs = sample
+    p._dummy_draft_forward(
+        num_tokens=2 * p.block_size, use_max_model_len=True, sync=sync
+    )
+    assert calls == graphs
+    # Precompile also writes the bucket's q to the buffer, which compiles
+    # that write; it records no q for any request.
+    assert writes == ([(2, [0])] if sync else [])
+    assert p._draft_probs_rows == {}
+
+
+# The test below runs on the chip in a spawned child, as the LoRA slot write's
+# do (test_lora_slot_update_op.py).
+
+
+def _q_buffer_compiles_per_shape_on_tpu():
+    K, V, tpu = 3, 5, "tpu"
+    host = torch.zeros((2 * 10, K, V))
+    buffer = host.to(tpu)
+
+    def write(rows, start):
+        q = torch.randn((rows, K, V))
+        host[start : start + rows] = q
+        with torch.no_grad():
+            draft_probs_update_op.write_draft_probs_rows(
+                buffer, q.to(tpu), torch.tensor([start], dtype=torch.int32).to(tpu)
+            )
+
+    def gather(request_rows, segment_ids, group_indices):
+        return dspark_module._gather_draft_probs(
+            buffer,
+            torch.tensor(request_rows, dtype=torch.int32).to(tpu),
+            torch.tensor(segment_ids, dtype=torch.int64).to(tpu),
+            torch.tensor(group_indices, dtype=torch.int32).to(tpu),
+        )
+
+    write(4, 0)
+    gather([0] * 11, [0] * 8, [0] * 8).cpu()
+    torch.accelerator.synchronize()
+    compiles = torch.tpu._get_cache_stats().num_compilations
+    # Another start row, and another verify chunk of the same length:
+    # requests at buffer rows 10 and 1 with 2 and 3 drafts, then padding
+    # slots of segment 2.
+    write(4, 10)
+    segment_ids = [0, 0, 1, 1, 1, 2, 2, 2]
+    steps = [0, 1, 0, 1, 2, 0, 0, 0]
+    q = gather([10, 1] + [0] * 9, segment_ids, steps)
+    torch.accelerator.synchronize()
+    assert torch.tpu._get_cache_stats().num_compilations == compiles
+    assert torch.equal(buffer.cpu(), host)
+    rows = [10, 10, 1, 1, 1, 0, 0, 0]
+    assert torch.equal(q.cpu(), host[rows, steps])
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_q_buffer_write_and_gather_compile_once_per_shape_on_tpu():
+    """The buffer write compiles once per chunk size and the gather once per
+    verify length, whatever the start row or the rows gathered, and both read
+    and write the caller's buffer."""
+    run_in_isolated_process(_q_buffer_compiles_per_shape_on_tpu)
+
+
+def _q_buffer_write_holds_no_second_copy_on_tpu():
+    tpu = "tpu"
+    # 128 MiB, so a second copy stands out from allocator noise.
+    buffer = torch.zeros((16, 8, 1 << 18)).to(tpu)
+    rows = torch.ones((2, 8, 1 << 18)).to(tpu)
+    starts = [torch.tensor([s], dtype=torch.int32).to(tpu) for s in (0, 8)]
+    draft_probs_update_op.write_draft_probs_rows(buffer, rows, starts[0])
+    torch.accelerator.synchronize()
+    before = torch.accelerator.memory_allocated(tpu)
+    torch.accelerator.reset_peak_memory_stats(tpu)
+    draft_probs_update_op.write_draft_probs_rows(buffer, rows, starts[1])
+    torch.accelerator.synchronize()
+    extra = torch.accelerator.max_memory_allocated(tpu) - before
+    # A temporary the size of the rows (16 MiB) is allowed; a second buffer
+    # (128 MiB) is not.
+    assert extra < buffer.nbytes // 2, extra
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_q_buffer_write_holds_no_second_copy_on_tpu():
+    """The buffer is donated, so a write updates it in place instead of
+    allocating a new one next to it."""
+    run_in_isolated_process(_q_buffer_write_holds_no_second_copy_on_tpu)
+
+
+def _q_gather_then_write_reads_the_old_rows_on_tpu():
+    tpu = "tpu"
+    K, V = 8, 1 << 15
+    old = torch.rand((32, K, V))
+    buffer = torch.zeros((64, K, V)).to(tpu)
+    start = torch.tensor([0], dtype=torch.int32).to(tpu)
+    draft_probs_update_op.write_draft_probs_rows(buffer, old.to(tpu), start)
+    new = torch.ones((32, K, V)).to(tpu)
+    rows = torch.arange(32).repeat_interleave(K)
+    steps = torch.arange(K).repeat(32)
+    request_rows = torch.arange(33, dtype=torch.int32).to(tpu)
+    segment_ids, group_indices = rows.to(tpu), steps.to(torch.int32).to(tpu)
+    torch.accelerator.synchronize()
+    # As a serving step does: the verify gathers q, then the next propose
+    # writes over the same rows, with no sync between them.
+    q = dspark_module._gather_draft_probs(
+        buffer, request_rows, segment_ids, group_indices
+    )
+    draft_probs_update_op.write_draft_probs_rows(buffer, new, start)
+    assert torch.equal(q.cpu(), old[rows, steps])
+    assert torch.equal(buffer[:32].cpu(), torch.ones((32, K, V)))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_q_gather_then_write_reads_the_old_rows_on_tpu():
+    """The donated write runs after a gather from the same buffer issued
+    before it, so the verify reads the q it was drafted with."""
+    run_in_isolated_process(_q_gather_then_write_reads_the_old_rows_on_tpu)
+
+
+def test_propose_resets_q():
+    p = _probabilistic_proposer(num_reqs=1, all_greedy=False)
+    p._draft_probs_rows = {"stale": 0}
+    p._draft_probs_next_row = 2
+    with mock.patch(
+        "vllm_torchtpu.spec_decode.dflash.DFlashProposer.propose", return_value=[]
+    ) as base:
+        p.propose(None, [], None, None)
+    base.assert_called_once()
+    assert p._draft_probs_rows == {} and p._draft_probs_next_row == 0
 
 
 @pytest.mark.parametrize(
@@ -285,6 +895,146 @@ def test_adaptive_verification_needs_a_confidence_head(
     assert log.warning.called is warns
 
 
+def test_adaptive_verification_disabled_under_probabilistic_drafting(monkeypatch):
+    # Confidence-head scoring runs inside the greedy draft graph only; the
+    # probabilistic graph never computes it, so adaptive verification is
+    # disabled rather than silently scored from the wrong tensor.
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+        p = _make_proposer(
+            {"dspark_noise_token_id": 7, **_LAYER_IDS},
+            enable_adaptive_verification=True,
+            draft_sample_method="probabilistic",
+        )
+        p.vllm_config.model_config.get_vocab_size = lambda: 16
+        draft = _FakeDraft(confidence_head=True)
+        monkeypatch.setattr(
+            DFlashProposer,
+            "load_model",
+            lambda self, target_model: setattr(self, "draft_model", draft),
+        )
+        p.load_model(None)
+    assert p.probabilistic is True
+    assert p.use_confidence_head is False
+    log.warning.assert_called_once()
+    assert "adaptive verification" in log.warning.call_args.args[0].lower()
+
+
+def test_reduced_vocab_drafter_keeps_adaptive_verification(monkeypatch):
+    # A reduced-vocab drafter falls back to greedy drafting, so it runs the
+    # greedy graph and keeps its confidence head.
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+        p = _make_proposer(
+            {"dspark_noise_token_id": 7, "draft_vocab_size": 8, **_LAYER_IDS},
+            enable_adaptive_verification=True,
+            draft_sample_method="probabilistic",
+        )
+        p.vllm_config.model_config.get_vocab_size = lambda: 16
+        draft = _FakeDraft(confidence_head=True)
+        monkeypatch.setattr(
+            DFlashProposer,
+            "load_model",
+            lambda self, target_model: setattr(self, "draft_model", draft),
+        )
+        p.load_model(None)
+    assert p.probabilistic is False
+    assert p.use_confidence_head is True
+    log.warning.assert_called_once()
+    assert "full-vocab drafter" in log.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "draft_tp,target_tp,probabilistic,warning",
+    [
+        (1, 2, False, "sharded drafter"),
+        (2, 2, True, "adaptive verification"),
+    ],
+)
+def test_replicated_drafter_under_tp_drafts_greedily(
+    monkeypatch, draft_tp, target_tp, probabilistic, warning
+):
+    # Each rank of a replicated drafter keeps its own q while the runner pins
+    # the draft tokens to rank 0's, so it drafts greedily (and then keeps
+    # adaptive verification); a sharded drafter samples.
+    with mock.patch("vllm_torchtpu.spec_decode.dspark.logger") as log:
+        p = _make_proposer(
+            {"dspark_noise_token_id": 7, **_LAYER_IDS},
+            enable_adaptive_verification=True,
+            draft_sample_method="probabilistic",
+            draft_tensor_parallel_size=draft_tp,
+            tensor_parallel_size=target_tp,
+        )
+        p.vllm_config.model_config.get_vocab_size = lambda: 16
+        draft = _FakeDraft(confidence_head=True)
+        monkeypatch.setattr(
+            DFlashProposer,
+            "load_model",
+            lambda self, target_model: setattr(self, "draft_model", draft),
+        )
+        p.load_model(None)
+    assert p.probabilistic is probabilistic
+    assert p.use_confidence_head is not probabilistic
+    log.warning.assert_called_once()
+    assert warning in log.warning.call_args.args[0]
+
+
+class _ChainDraft(_FakeDraft):
+    """A Markov bias that favors the token after the previous one, so every
+    step depends on the token sampled before it."""
+
+    def markov_bias(self, markov_embed):
+        prev = markov_embed[:, 0].long()
+        return 2.0 * torch.nn.functional.one_hot((prev + 1) % self.vocab, self.vocab)
+
+
+@pytest.mark.parametrize("sample_from_anchor", [True, False])
+def test_markov_sample_probs_samples_each_step_from_the_previous_sample(
+    sample_from_anchor,
+):
+    K, V, rows = 3, 8, 4
+    p = _make_proposer(
+        {
+            "dspark_noise_token_id": 7,
+            "sample_from_anchor": sample_from_anchor,
+            **_LAYER_IDS,
+        },
+        num_speculative_tokens=K,
+    )
+    p.draft_model = draft = _ChainDraft(vocab=V)
+    block = p.block_size
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(rows * block, V, generator=gen)
+    input_ids = torch.randint(0, V, (rows * block,), generator=gen)
+    # Rows at T 0.5, 1, 2 and 0 (greedy).
+    temperatures = torch.tensor([[0.5], [1.0], [2.0], [0.0]])
+    uniform = torch.rand(K, rows, V, generator=gen)
+
+    sample = inspect.unwrap(DSparkProposer._markov_sample_probs)
+    tokens, q = sample(p, logits, input_ids, block, temperatures, uniform)
+
+    assert tokens.shape == (rows, K) and q.shape == (rows, K, V)
+    logits_3d = logits.view(rows, block, V)
+    sample_start = 0 if sample_from_anchor else 1
+    prev = input_ids.view(rows, block)[:, 0]
+    sampled_off_argmax = False
+    for step in range(K):
+        step_logits = logits_3d[:, sample_start + step] + draft.markov_bias(
+            draft.markov_embed(prev)
+        )
+        expected_tokens, expected_q = sample_draft_tokens(
+            step_logits, temperatures, uniform[step]
+        )
+        assert torch.equal(tokens[:, step], expected_tokens), step
+        assert torch.allclose(q[:, step], expected_q), step
+        if step < K - 1:
+            sampled_off_argmax |= bool(
+                (expected_tokens != step_logits.argmax(dim=-1))[:-1].any()
+            )
+        prev = tokens[:, step]
+    # A sampled row drew a non-argmax token that a later step reads, so a
+    # chain fed its greedy token would differ.
+    assert sampled_off_argmax
+
+
 def test_draft_step_scores_each_slot_from_its_hidden_and_previous_token():
     p = _make_proposer(
         {"dspark_noise_token_id": 7, **_LAYER_IDS},
@@ -298,6 +1048,20 @@ def test_draft_step_scores_each_slot_from_its_hidden_and_previous_token():
 
     _, hidden = forward(p, input_ids, positions, 3)
     assert hidden.shape == (6, 2), "without the head the hidden states pass through"
+
+    # The probabilistic variant drafts the same greedy chain and also hands
+    # out the draft logits.
+    drafts, hidden, logits = forward(p, input_ids, positions, 3, return_logits=True)
+    assert drafts is not None
+    assert drafts.tolist() == [[1, 2, 3], [4, 5, 6]]
+    assert hidden.shape == (6, 2)
+    assert torch.equal(logits, p.draft_model.compute_draft_logits(hidden))
+    # Without the chain it hands out the same logits and no drafts.
+    drafts, _, chainless_logits = forward(
+        p, input_ids, positions, 3, return_logits=True, greedy_chain=False
+    )
+    assert drafts is None
+    assert torch.equal(chainless_logits, logits)
 
     p.use_confidence_head = True
     drafts, confidence = forward(p, input_ids, positions, 3)

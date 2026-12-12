@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import time
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -766,24 +768,14 @@ class DFlashProposer:
             # The padding mask still describes the target's last chunk; a
             # MoE draft layer would skip real draft rows past its valid count.
             token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
-
-            with (
-                # Precomputed so set_forward_context does not run its
-                # own cross-DP CPU all_reduce per draft forward; must
-                # pair exactly with the idle replay's calls.
-                set_forward_context(
-                    draft_attn_metadata,
-                    self.vllm_config,
-                    num_tokens=padded_len,
-                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(padded_len),
+            draft_tokens_chunk, draft_aux = self._draft_forward(
+                functools.partial(
+                    self._draft_forward_context, draft_attn_metadata, padded_len
                 ),
-                set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self.vllm_config
-                ),
-            ):
-                draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
-                )
+                input_ids,
+                positions,
+                chunk,
+            )
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
@@ -991,24 +983,18 @@ class DFlashProposer:
         # Every row of a dummy draft forward is padding, as in the runner's
         # warmup steps.
         token_padding.mark_padding(0, num_tokens)
-
-        with (
-            # Same contract as propose(): precomputed DP metadata, no
-            # hidden per-forward cross-DP all_reduce.
-            set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+        # Aux (hidden states, or confidence) is unused: a warmup forward never
+        # records draft confidences.
+        draft_tokens_chunk, _ = self._draft_forward(
+            functools.partial(
+                self._draft_forward_context, per_layer_attn_metadata, num_tokens
             ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=self.vllm_config
-            ),
-        ):
-            draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                input_ids, positions, block_size
-            )
-            synchronize_tensors(draft_tokens_chunk, wait=sync)
+            input_ids,
+            positions,
+            None,
+            warmup=sync,
+        )
+        synchronize_tensors(draft_tokens_chunk, wait=sync)
 
     def profile_draft_ms(self, num_tokens: int) -> float:
         """Wall time in ms of one draft forward at this draft-forward bucket,
@@ -1213,6 +1199,45 @@ class DFlashProposer:
             )
 
         return hidden_states
+
+    @contextlib.contextmanager
+    def _draft_forward_context(
+        self, attn_metadata: Any, num_tokens: int
+    ) -> Iterator[None]:
+        # DP metadata precomputed, so set_forward_context does not run its own
+        # cross-DP CPU all_reduce per draft forward; it must pair exactly with
+        # the idle replay's calls.
+        with (
+            set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+        ):
+            yield
+
+    def _draft_forward(
+        self,
+        forward_context: Callable[[], contextlib.AbstractContextManager[None]],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        chunk: DraftChunkInputs | None,
+        warmup: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One chunk's draft forward and sampling; returns the `[rows, K]`
+        draft tokens and `_dflash_forward_and_sample`'s second output (hidden
+        states, or confidence when `use_confidence_head`). The forward runs
+        inside `forward_context()`, which an override may enter late or leave
+        early to work outside it. `chunk` is None for a padding forward, where
+        `warmup` marks the precompile pass."""
+        with forward_context():
+            return self._dflash_forward_and_sample(
+                input_ids, positions, self.block_size
+            )
 
     @tpu_compile
     def _dflash_forward_and_sample(

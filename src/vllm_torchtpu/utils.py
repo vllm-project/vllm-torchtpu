@@ -236,12 +236,17 @@ class HbmReserves(NamedTuple):
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
+      draft_probs:     what probabilistic DSpark drafting holds: the buffer
+                       of draft distributions q, kept from precompile on,
+                       and while a step runs, one chunk's q, noise and draft
+                       logits and the q a verify chunk gathers.
     """
 
     kv_connector: int
     lora_slot_write: int
     pp_handoff: int
     routed_experts: int
+    draft_probs: int
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:

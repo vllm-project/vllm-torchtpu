@@ -751,6 +751,7 @@ class TPUWorker(WorkerBase):
         lora_slot_write_hbm_gb = round(reserves.lora_slot_write / utils.GBYTES, 2)
         pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
+        draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -761,6 +762,7 @@ class TPUWorker(WorkerBase):
             "lora_slot_write_hbm_gb=%rGiB | "
             "pp_handoff_hbm_reserve_gb=%rGiB | "
             "routed_experts_hbm_reserve_gb=%rGiB | "
+            "draft_probs_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -770,6 +772,7 @@ class TPUWorker(WorkerBase):
             lora_slot_write_hbm_gb,
             pp_handoff_hbm_reserve_gb,
             routed_experts_hbm_reserve_gb,
+            draft_probs_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -786,12 +789,18 @@ class TPUWorker(WorkerBase):
                     ", or lowering --max-num-batched-tokens or --max-num-seqs, "
                     "or dropping compile_sizes above --max-num-batched-tokens"
                 )
+            if reserves.draft_probs > 0:
+                fix += (
+                    ', or drafting greedily (draft_sample_method="greedy" in '
+                    "--speculative-config), or lowering --max-num-seqs"
+                )
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
                 f"{lora_slot_write_hbm_gb=}GiB, "
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
-                f"{routed_experts_hbm_reserve_gb=}GiB) exceeds "
+                f"{routed_experts_hbm_reserve_gb=}GiB, "
+                f"{draft_probs_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )

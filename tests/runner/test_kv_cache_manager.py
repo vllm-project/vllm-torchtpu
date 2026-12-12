@@ -310,6 +310,7 @@ def _build_mock_cpu_runner(
     runner.runner_only_attn_layers = set()
     runner.enforce_eager = False
     runner.speculative_config = None
+    runner.drafter = None
     runner.pcp_manager = None
     runner.lora_slot_write_hbm_bytes.return_value = 0
     runner.pp_handoff_hbm_reserve_bytes.return_value = 0

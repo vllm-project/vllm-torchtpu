@@ -24,6 +24,7 @@ from vllm import SamplingParams
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.runner import min_tokens
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
 NEG_INF = float("-inf")
 
@@ -57,6 +58,7 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
             else RejectionSampler(spec_config, torch.device("cpu"))
         ),
         _stage_timing=MagicMock(),
+        drafter=None,
         _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
         _sampler_topk_candidates=lambda *_args: 0,
         _build_padded_sampling_params=lambda _start, _end, logits: (
@@ -69,6 +71,7 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
         TPUModelRunner._sample_chunk_logits,
         TPUModelRunner._sample_plain_chunk,
         TPUModelRunner._sample_spec_verify_chunk,
+        TPUModelRunner._gather_spec_draft_probs,
         TPUModelRunner._mask_min_tokens,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
@@ -251,6 +254,127 @@ def test_spec_verify_chunk_applies_grammar_then_min_tokens(all_greedy: bool) -> 
 
     assert out[0].tolist() == [30, 31, 33]
     assert seen_by_grammar == [6.5]
+
+
+def _two_request_verify_md(drafts: tuple[int, int]):
+    """Requests with one draft each: logits rows target 0, bonus 1, target 2,
+    bonus 3; two padding draft slots belong to padding request 2."""
+    return SimpleNamespace(
+        draft_token_ids=torch.tensor([*drafts, 0, 0], dtype=torch.int32),
+        draft_lengths=torch.tensor([1, 1, 0, 0], dtype=torch.int32),
+        draft_lengths_cpu=np.array([1, 1]),
+        target_logits_indices=torch.tensor([0, 2, 0, 0], dtype=torch.int32),
+        bonus_logits_indices=torch.tensor([1, 3, 0, 0], dtype=torch.int32),
+        segment_ids=torch.tensor([0, 1, 2, 2], dtype=torch.int64),
+        group_indices=torch.tensor([0, 0, 0, 0], dtype=torch.int32),
+    )
+
+
+def _verify(runner, logits, md, start, end, *, all_greedy=False):
+    return runner._sample_spec_verify_chunk(
+        logits,
+        md,
+        None,
+        SimpleNamespace(scheduled_spec_decode_tokens={}),
+        start,
+        end,
+        all_greedy,
+        torch.Generator().manual_seed(0),
+        False,
+        {},
+    )
+
+
+def test_spec_verify_chunks_verify_against_their_own_draft_probs() -> None:
+    """Probabilistic DSpark drafting: each verify chunk hands its own
+    requests to the drafter's gather_draft_probs, and the q it returns is the
+    rejection sampler's draft_probs."""
+    runner = _runner(all_greedy=False, spec_k=1)
+    runner.input_batch.req_ids = ["r0", "r1", "r2"]
+    sampler = runner.rejection_sampler
+    runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+    runner.rejection_sampler.synthetic_mode = False
+    vocab = 128
+
+    def one_hot(token: int) -> torch.Tensor:
+        return torch.nn.functional.one_hot(torch.tensor(token), vocab).float()
+
+    # Chunk 0 (r0, r1). r0 drafted 30 from q(30) = 1e-9, below its target
+    # p(30) ~ 6e-7 (logit 0 against token 40's 10, at temperature 0.7), so
+    # min(1, p / q) accepts it; verified as one-hot it is rejected for 40.
+    # r1 drafted 31 from a one-hot q, which its target accepts.
+    q0 = torch.full((4, vocab), 1.0 / vocab)
+    q0[0] = one_hot(40) * (1 - 1e-9)
+    q0[0, 30] = 1e-9
+    q0[1] = one_hot(31)
+    logits0 = torch.full((4, vocab), -20.0)
+    logits0[0, 30], logits0[0, 40] = 0.0, 10.0
+    logits0[1, 50] = logits0[2, 31] = logits0[3, 51] = 10.0
+    # Chunk 1 (r2) drafted 32 from a one-hot q.
+    q1 = torch.full((4, vocab), 1.0 / vocab)
+    q1[0] = one_hot(32)
+    logits1 = torch.full((4, vocab), -20.0)
+    logits1[0, 32] = logits1[1, 52] = 10.0
+
+    gathers = []
+    q_by_chunk = [q0, q1]
+
+    def gather_draft_probs(req_ids, draft_lengths_cpu, segment_ids, group_indices):
+        gathers.append(
+            (req_ids, draft_lengths_cpu.tolist(), segment_ids, group_indices)
+        )
+        return q_by_chunk[len(gathers) - 1]
+
+    drafter = object.__new__(DSparkProposer)
+    drafter.probabilistic = True
+    drafter.gather_draft_probs = gather_draft_probs
+    runner.drafter = drafter
+
+    md0, md1 = _two_request_verify_md((30, 31)), _verify_md([32])
+    out0 = _verify(runner, logits0, md0, 0, 2)
+    out1 = _verify(runner, logits1, md1, 2, 3)
+
+    # Each chunk's own requests, and its metadata's device indices.
+    assert [g[:2] for g in gathers] == [(["r0", "r1"], [1, 1]), (["r2"], [1])]
+    for (*_, segment_ids, group_indices), md in zip(gathers, (md0, md1)):
+        assert segment_ids is md.segment_ids
+        assert group_indices is md.group_indices
+    calls = runner.rejection_sampler.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs["draft_probs"] is q0
+    assert calls[1].kwargs["draft_probs"] is q1
+    assert out0[:2].tolist() == [[30, 50], [31, 51]]
+    assert out1[0].tolist() == [32, 52]
+
+    # The same chunk verified as one-hot (no q) rejects r0's draft.
+    drafter.probabilistic = False
+    out0 = _verify(runner, logits0, _two_request_verify_md((30, 31)), 0, 2)
+    assert calls[-1].kwargs["draft_probs"] is None
+    assert out0[:2].tolist() == [[40, -1], [31, 51]]
+
+
+def test_all_greedy_spec_verify_chunk_gathers_no_draft_probs() -> None:
+    """A step whose batch is all greedy after a probabilistic draft step (its
+    sampled requests finished) verifies as one-hot, so it gathers no q."""
+    runner = _runner(all_greedy=True, spec_k=1)
+    runner.input_batch.req_ids = ["r0", "r1"]
+    sampler = runner.rejection_sampler
+    runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+    runner.rejection_sampler.synthetic_mode = False
+    drafter = object.__new__(DSparkProposer)
+    drafter.probabilistic = True
+    drafter.gather_draft_probs = MagicMock(return_value=torch.zeros(4, 128))
+    runner.drafter = drafter
+    logits = torch.full((4, 128), -20.0)
+    logits[0, 30] = logits[1, 50] = logits[2, 31] = logits[3, 51] = 10.0
+
+    out = _verify(
+        runner, logits, _two_request_verify_md((30, 31)), 0, 2, all_greedy=True
+    )
+
+    drafter.gather_draft_probs.assert_not_called()
+    assert runner.rejection_sampler.call_args.kwargs["draft_probs"] is None
+    assert out[:2].tolist() == [[30, 50], [31, 51]]
 
 
 # Per-chunk processor hooks (``chunk_processors``).

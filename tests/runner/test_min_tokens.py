@@ -278,6 +278,7 @@ def _runner(input_batch, requests=(), tracked=()):
     runner.requests = {r.req_id: r for r in requests}
     runner._pre_async_results = None
     runner._min_tokens = min_tokens.MinTokensTracker()
+    runner.drafter = None
     for r in requests:
         if r.req_id in tracked:
             runner._min_tokens.add(r.req_id, r.sampling_params)
@@ -828,6 +829,7 @@ def _spec_step_runner(num_output, logits_list, md_list, req_ids):
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     for name in (
         "_sample_spec_verify_chunk",
+        "_gather_spec_draft_probs",
         "spec_bonus_and_target_logits",
         "spec_gather_bonus_and_target_logits",
     ):
