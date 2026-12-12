@@ -57,7 +57,7 @@ from .schema import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from .geometry import ModelGeometry
+    from .geometry import HostTableResidency, ModelGeometry
     from .schema import (
         ParetoPoint,
         PoolMeshPlan,
@@ -337,6 +337,14 @@ def _kv_parts_for_pool(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _KvLookupOptions:
+    """Optional flags governing speculative and host-table KV lookup."""
+
+    include_mtp_kv: bool = False
+    host_table_residency: HostTableResidency = "auto"
+
+
 class _KvPartsLookup:
     """Memoized physical linear, fixed-window, and PP static HBM lookup."""
 
@@ -345,14 +353,15 @@ class _KvPartsLookup:
         geometry: ModelGeometry,
         dtypes: Dtypes,
         chip: ChipSpec,
-        *,
-        include_mtp_kv: bool = False,
+        options: _KvLookupOptions | None = None,
     ) -> None:
         """Initialize lookup context and empty per-pool KV caches."""
+        resolved = options or _KvLookupOptions()
         self._geometry = geometry
         self._dtypes = dtypes
         self._chip = chip
-        self._include_mtp_kv = include_mtp_kv
+        self._include_mtp_kv = resolved.include_mtp_kv
+        self._host_table_residency = resolved.host_table_residency
         self.cores_per_chip = chip.cores_per_chip
         self._cache: dict[
             tuple[int, int, int, int, str, tuple[int, ...] | None, int],
@@ -422,7 +431,10 @@ class _KvPartsLookup:
             par_k,
             (ctx_len, 1),
             pp_part,
-            options=PpStageOptions(include_mtp_kv=self._include_mtp_kv),
+            options=PpStageOptions(
+                include_mtp_kv=self._include_mtp_kv,
+                host_table_residency=self._host_table_residency,
+            ),
             chip=self._chip,
         )
         result = (
@@ -855,7 +867,13 @@ def prune_sweep_candidates(
         return tuple(cands)
     include_mtp_kv = resolve_spec_k(geometry, scenario) > 0
     get_b_kv_parts = _KvPartsLookup(
-        geometry, dtypes, chip, include_mtp_kv=include_mtp_kv
+        geometry,
+        dtypes,
+        chip,
+        _KvLookupOptions(
+            include_mtp_kv=include_mtp_kv,
+            host_table_residency=scenario.host_table_residency,
+        ),
     )
 
     mixed_groups: dict[
@@ -1982,6 +2000,7 @@ class _CrossoverPlanner:
             context=self.ctx_mid,
             state_writes=1,
             shared_prefix_tokens=shared_tok,
+            host_table_residency=self.scenario.host_table_residency,
         )
         verify_serial_s, _ = bridge.eval_pp_step_serial(
             self.solve_ctx,

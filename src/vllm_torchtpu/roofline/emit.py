@@ -253,6 +253,16 @@ def _build_provenance_payload(
                         "dtype",
                     )
                 )
+    if plan.scenario.host_table_residency != "auto":
+        supplied_values.append(
+            _supplied_entry(
+                "host_table_residency",
+                "--host-table-residency",
+                "constraint",
+                plan.scenario.host_table_residency,
+                "mode",
+            )
+        )
     provenance: ProvenancePayload = {
         "calibrated": bool(active_calibrations),
         "supplied_values": supplied_values,

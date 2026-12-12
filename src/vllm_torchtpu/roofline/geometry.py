@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -25,6 +26,7 @@ from .constants import (
     BLOCK_PARALLEL_ENABLED,
     CSA2_INDEX_RECORD_BYTES,
     FP8_BYTES,
+    FP8_UE8M0_BYTES,
     FP32_BYTES,
     GLU_MATMUL_COUNT,
     HF_REPO_TO_CANONICAL_ID,
@@ -41,6 +43,8 @@ from .constants import (
 )
 
 __all__ = [
+    "HostTableResidency",
+    "HostTableSpec",
     "KeyTracker",
     "LayerCounts",
     "ModelGeometry",
@@ -50,10 +54,14 @@ __all__ = [
     "balanced_pp_stage_ranges",
     "count_layer_types",
     "from_hf_config",
+    "host_table_hbm_fraction",
+    "host_table_resident_scale",
     "resolve_model_identity",
     "slice_geometry_layers",
     "supports",
 ]
+
+type HostTableResidency = Literal["auto", "hbm", "host", "first"]
 
 
 class KeyTracker(Mapping[str, object]):
@@ -316,6 +324,75 @@ class SparseAttnSpec:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class HostTableSpec:
+    """Pure-physics specification for a large host- or HBM-resident lookup table."""
+
+    name: str
+    layer_ids: tuple[int, ...]
+    elem_count: int
+    scale_ratio: float = 0.0
+    fixed_elem_bytes: float = 0.0
+    table_dtype_role: Literal["w_expert", "w_dense", "w_aux"] = "w_expert"
+    dense_proj_dtype_role: Literal["w_dense", "w_aux"] = "w_dense"
+    default_hbm_resident: bool = False
+    shard_axis: Literal["tp", "dp_local"] = "tp"
+    h2d_bytes_per_tok: float = 0.0
+    h2d_elems_per_tok: float = 0.0
+    state_bytes_per_req: float = 0.0
+    dense_proj_params: int = 0
+    resident_on_first: bool | None = None
+
+    def __post_init__(self) -> None:
+        """Validate non-negative sizes and 0-indexed layer IDs."""
+        if any(layer_id < 0 for layer_id in self.layer_ids):
+            msg = f"HostTableSpec.layer_ids must be 0-indexed, got {self.layer_ids}"
+            raise ValueError(msg)
+        _require_non_negative(
+            "HostTableSpec",
+            self.elem_count,
+            self.scale_ratio,
+            self.fixed_elem_bytes,
+            self.h2d_bytes_per_tok,
+            self.h2d_elems_per_tok,
+            self.state_bytes_per_req,
+            self.dense_proj_params,
+        )
+
+
+def host_table_hbm_fraction(
+    spec: HostTableSpec,
+    spec_index: int,
+    residency: HostTableResidency,
+    *,
+    num_layers: int = 1,
+) -> float:
+    """Return fraction of ``spec`` resident in HBM under ``residency``."""
+    if residency in ("hbm", "host"):
+        return 1.0 if residency == "hbm" else 0.0
+    if residency == "auto":
+        return 1.0 if spec.default_hbm_resident else 0.0
+    if spec.resident_on_first is not None:
+        return 1.0 if spec.resident_on_first else 0.0
+    if spec_index > 0:
+        return 0.0
+    layer_span = len(spec.layer_ids) if spec.layer_ids else num_layers
+    return 1.0 / float(max(1, layer_span))
+
+
+def host_table_resident_scale(
+    spec: HostTableSpec,
+    spec_index: int,
+    residency: HostTableResidency,
+    stage_scale: float,
+) -> float:
+    """Return PP stage scale for HBM-resident table storage and lookups."""
+    is_first_resident = (
+        residency == "first" and spec.resident_on_first is None and spec_index == 0
+    )
+    return 1.0 if is_first_resident else stage_scale
+
+
 def balanced_pp_stage_ranges(
     num_layers: int,
     pp: int,
@@ -393,10 +470,26 @@ class ModelGeometry:
     ple_layer_ids: tuple[int, ...] = ()
     max_position_embeddings: int = 0
     sparse_attn: SparseAttnSpec | None = None
+    host_tables: tuple[HostTableSpec, ...] = ()
     _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Precompute frozen ModelGeometry hash for repeated cache lookups."""
+        """Validate host tables and precompute frozen ModelGeometry hash."""
+        for spec in self.host_tables:
+            if len(set(spec.layer_ids)) != len(spec.layer_ids):
+                msg = (
+                    f"Duplicate layer_ids in HostTableSpec {spec.name!r}: "
+                    f"{spec.layer_ids}"
+                )
+                raise ValueError(msg)
+            if self.num_layers > 0:
+                for lid in spec.layer_ids:
+                    if lid >= self.num_layers:
+                        msg = (
+                            f"HostTableSpec {spec.name!r} layer_id {lid} out of range "
+                            f"[0, {self.num_layers})"
+                        )
+                        raise ValueError(msg)
         object.__setattr__(
             self,
             "_hash",
@@ -452,6 +545,7 @@ class ModelGeometry:
                     self.ple_layer_ids,
                     self.max_position_embeddings,
                     self.sparse_attn,
+                    self.host_tables,
                 )
             ),
         )
@@ -497,6 +591,54 @@ def _slice_sparse_spec(
     )
 
 
+def _slice_host_tables(
+    tables: tuple[HostTableSpec, ...],
+    start: int,
+    end: int,
+    num_layers: int,
+) -> tuple[HostTableSpec, ...]:
+    """Rebase HostTableSpec entries into ``[start, end)`` preserving residency."""
+    out: list[HostTableSpec] = []
+    for idx, spec in enumerate(tables):
+        rebased = tuple(
+            layer_id - start
+            for layer_id in sorted(spec.layer_ids)
+            if start <= layer_id < end
+        )
+        if spec.layer_ids and not rebased:
+            continue
+        layer_fraction = (
+            float(len(rebased)) / float(len(spec.layer_ids))
+            if spec.layer_ids
+            else float(max(0, end - start)) / float(max(1, num_layers))
+        )
+        resident_on_first = spec.resident_on_first
+        if resident_on_first is None:
+            if spec.layer_ids:
+                first_layer = min(spec.layer_ids)
+                if idx > 0 or not (start <= first_layer < end):
+                    resident_on_first = False
+                elif len(rebased) == 1:
+                    resident_on_first = True
+            elif idx > 0 or start > 0:
+                resident_on_first = False
+            elif (end - start) == 1:
+                resident_on_first = True
+        out.append(
+            replace(
+                spec,
+                layer_ids=rebased,
+                elem_count=round(spec.elem_count * layer_fraction),
+                h2d_bytes_per_tok=spec.h2d_bytes_per_tok * layer_fraction,
+                h2d_elems_per_tok=spec.h2d_elems_per_tok * layer_fraction,
+                state_bytes_per_req=spec.state_bytes_per_req * layer_fraction,
+                dense_proj_params=round(spec.dense_proj_params * layer_fraction),
+                resident_on_first=resident_on_first,
+            )
+        )
+    return tuple(out)
+
+
 def slice_geometry_layers(
     geometry: ModelGeometry, start: int, end: int
 ) -> ModelGeometry:
@@ -538,6 +680,9 @@ def slice_geometry_layers(
         ple_layer_ids=rebased_ple,
         ple_dim=stage_ple_dim,
         sparse_attn=_slice_sparse_spec(geometry.sparse_attn, start, end),
+        host_tables=_slice_host_tables(
+            geometry.host_tables, start, end, geometry.num_layers
+        ),
     )
 
 
@@ -718,6 +863,20 @@ def _validate_false_bool_flags(
             raise UnsupportedArchitectureError(msg)
 
 
+_ENGRAM_TRIGGER_KEYS: tuple[str, ...] = (
+    "engram_layer_ids",
+    "engram_num_embeddings",
+    "engram_head_dim",
+    "engram_n_heads",
+    "engram_max_ngram_size",
+)
+_PLE_NGRAM_TRIGGER_KEYS: tuple[str, ...] = (
+    "ngram_size",
+    "heads_per_ngram",
+    "ngram_vocab_size_base",
+)
+
+
 def _validate_allowed_primitives(
     text_config: Mapping[str, object],
     config: Mapping[str, object],
@@ -745,9 +904,15 @@ def _validate_allowed_primitives(
     has_qsa = any(
         _first_non_none(scopes, key) is not None for key in _QSA_TRIGGER_KEYS
     ) or ("indexed_attention" in layer_toks)
+    has_engram = any(text_config.get(key) is not None for key in _ENGRAM_TRIGGER_KEYS)
+    has_ple_ngram = any(
+        _first_non_none(scopes, key) is not None for key in _PLE_NGRAM_TRIGGER_KEYS
+    )
     checks: tuple[tuple[str, bool, str], ...] = (
         ("msa", has_msa, "MSA sparse_attention_config"),
         ("qsa", has_qsa, "QSA indexer_budget / indexer_compress_ratio"),
+        ("engram", has_engram, "Engram host-table keys"),
+        ("ple_ngram", has_ple_ngram, "PLE n-gram host-table keys"),
     )
     for prim_name, present, desc in checks:
         if present and prim_name not in allowed:
@@ -1272,17 +1437,217 @@ def _resolve_architectures(
     return tuple(dict.fromkeys(found))
 
 
+def _is_prime(value: int) -> bool:
+    """Return True when integer ``value`` is prime."""
+    min_prime = 2
+    if value < min_prime:
+        return False
+    if value % min_prime == 0:
+        return value == min_prime
+    return all(value % d != 0 for d in range(3, math.isqrt(value) + 1, 2))
+
+
+def _ngram_head_vocab_sizes(
+    vocab_base: int,
+    ngram_heads: int,
+    layer_count: int,
+) -> list[int]:
+    """Return prime-sized n-gram head vocabularies starting at ``vocab_base``."""
+    sizes: list[int] = []
+    candidate = max(1, vocab_base - 1)
+    for _ in range(layer_count * ngram_heads):
+        candidate += 1
+        while not _is_prime(candidate):
+            candidate += 1
+        sizes.append(candidate)
+    return sizes
+
+
+def _resolve_engram_host_tables(
+    text_config: Mapping[str, object],
+    num_layers: int,
+    hidden: int,
+    hc_mult: int,
+) -> tuple[HostTableSpec, ...]:
+    """Parse Engram host-offloadable embedding tables and dense projections."""
+    layer_ids = _parse_layer_id_tuple(
+        text_config.get("engram_layer_ids"), "engram_layer_ids", num_layers
+    )
+    if not layer_ids:
+        return ()
+    raw_counts = _as_sequence(text_config.get("engram_num_embeddings"))
+    if raw_counts is None or len(raw_counts) != len(layer_ids):
+        msg = (
+            "engram_num_embeddings length must match engram_layer_ids "
+            f"({len(layer_ids)})"
+        )
+        raise ValueError(msg)
+    engram_head_dim = _require_int_field(
+        text_config.get("engram_head_dim"), "engram_head_dim", min_value=1
+    )
+    engram_n_heads = _require_int_field(
+        text_config.get("engram_n_heads"), "engram_n_heads", min_value=1
+    )
+    max_ngram_size = _require_int_field(
+        text_config.get("engram_max_ngram_size"),
+        "engram_max_ngram_size",
+        min_value=2,
+    )
+    ngram_orders = max_ngram_size - 1
+    proj_width = ngram_orders * engram_n_heads * engram_head_dim
+    h2d_per_layer = float(proj_width) * FP8_UE8M0_BYTES
+    dense_proj_per_layer = (hc_mult + 1) * hidden * proj_width
+    tables: list[HostTableSpec] = []
+    paired = sorted(zip(layer_ids, raw_counts, strict=True), key=lambda pair: pair[0])
+    for layer_id, raw_rows in paired:
+        num_rows = _require_int_field(raw_rows, "engram_num_embeddings", min_value=1)
+        tables.append(
+            HostTableSpec(
+                name=f"engram_l{layer_id}",
+                layer_ids=(layer_id,),
+                elem_count=num_rows * engram_head_dim,
+                scale_ratio=0.0,
+                fixed_elem_bytes=FP8_UE8M0_BYTES,
+                table_dtype_role="w_dense",
+                dense_proj_dtype_role="w_dense",
+                default_hbm_resident=False,
+                shard_axis="dp_local",
+                h2d_bytes_per_tok=h2d_per_layer,
+                h2d_elems_per_tok=float(proj_width),
+                dense_proj_params=dense_proj_per_layer,
+            )
+        )
+    return tuple(tables)
+
+
+def _resolve_ple_dim(scopes: tuple[Mapping[str, object], ...]) -> int:
+    """Resolve PLE embedding dim across scopes, rejecting negative or conflicting."""
+    ple_aliases = ("per_layer_input_dim", "ple_dim", "ple_embed_dim")
+    resolved: int | None = None
+    for scope in scopes:
+        raw_val = _first_present(scope, *ple_aliases)
+        if raw_val is None:
+            continue
+        val = _require_int_field(raw_val, "ple_embed_dim", min_value=0)
+        if val > 0:
+            if resolved is not None and val != resolved:
+                msg = (
+                    f"Conflicting PLE embedding dim across config scopes: "
+                    f"{resolved} vs {val}"
+                )
+                raise ValueError(msg)
+            resolved = val
+    return resolved or 0
+
+
 def _resolve_ple_layer_ids(
     text_config: Mapping[str, object],
     config: Mapping[str, object],
+    num_layers: int,
 ) -> tuple[int, ...]:
-    """Read ``ple_layer_ids`` across text_config and root config."""
+    """Read 1-based HF ``ple_layer_ids`` and convert to 0-based layer indices."""
     scopes = (text_config, config) if text_config is not config else (text_config,)
     raw = _first_non_none(scopes, "ple_layer_ids")
+    if raw is None:
+        return ()
     seq = _as_sequence(raw)
     if seq is None:
+        msg = f"ple_layer_ids must be a sequence of 1-based layer indices, got {raw!r}"
+        raise ValueError(msg)
+    zero_based: list[int] = []
+    for item in seq:
+        one_based = _require_int_field(item, "ple_layer_ids", min_value=1)
+        if one_based > num_layers:
+            msg = f"ple_layer_ids entry {item!r} out of 1-based range [1, {num_layers}]"
+            raise ValueError(msg)
+        idx = one_based - 1
+        if idx in zero_based:
+            msg = f"Duplicate ple_layer_ids entry {item!r}"
+            raise ValueError(msg)
+        zero_based.append(idx)
+    return tuple(sorted(zero_based))
+
+
+def _resolve_ple_host_tables(
+    scopes: tuple[Mapping[str, object], ...],
+    ple_layer_ids: tuple[int, ...],
+    dims: tuple[int, int, int],
+) -> tuple[HostTableSpec, ...]:
+    """Build HostTableSpec entries when config declares n-gram PLE tables."""
+    hidden, hc_mult, ple_dim = dims
+    raw_ngram_size = _first_non_none(scopes, "ngram_size")
+    raw_heads_per_ngram = _first_non_none(scopes, "heads_per_ngram")
+    raw_vocab_base = _first_non_none(scopes, "ngram_vocab_size_base")
+    raw_row_divisor = _first_non_none(scopes, "make_ngram_vocab_size_divisible_by")
+    raw_conv_kernel = _first_non_none(scopes, "ple_conv_kernel_size")
+    raw_split_parts = _first_non_none(scopes, "split_ngram_parts")
+    if raw_split_parts is not None:
+        _require_int_field(raw_split_parts, "split_ngram_parts", min_value=1)
+    row_divisor = (
+        _require_int_field(
+            raw_row_divisor, "make_ngram_vocab_size_divisible_by", min_value=1
+        )
+        if raw_row_divisor is not None
+        else 1
+    )
+    ple_conv_kernel = (
+        _require_int_field(raw_conv_kernel, "ple_conv_kernel_size", min_value=0)
+        if raw_conv_kernel is not None
+        else 0
+    )
+    if (
+        raw_ngram_size is None
+        and raw_heads_per_ngram is None
+        and raw_vocab_base is None
+    ):
         return ()
-    return tuple(_as_int(item) for item in seq)
+    ngram_size = _require_int_field(raw_ngram_size, "ngram_size", min_value=2)
+    heads_per_ngram = _require_int_field(
+        raw_heads_per_ngram, "heads_per_ngram", min_value=1
+    )
+    vocab_base = _require_int_field(
+        raw_vocab_base, "ngram_vocab_size_base", min_value=1
+    )
+    eff_ple_dim = ple_dim if ple_dim > 0 else hidden
+    ngram_heads = (ngram_size - 1) * heads_per_ngram
+    if eff_ple_dim % ngram_heads != 0:
+        msg = (
+            f"ple_embed_dim ({eff_ple_dim}) must be divisible by "
+            f"{ngram_heads} n-gram heads"
+        )
+        raise ValueError(msg)
+    if not ple_layer_ids:
+        return ()
+    shard_dim = eff_ple_dim // ngram_heads
+    n_ple_layers = len(ple_layer_ids)
+    all_primes = _ngram_head_vocab_sizes(vocab_base, ngram_heads, n_ple_layers)
+    total_rows = 0
+    for layer_rank in range(n_ple_layers):
+        layer_sum = sum(
+            all_primes[layer_rank * ngram_heads : (layer_rank + 1) * ngram_heads]
+        )
+        total_rows += math.ceil(layer_sum / row_divisor) * row_divisor
+    hc_hidden = hidden * max(1, hc_mult)
+    conv_params = hc_hidden * ple_conv_kernel
+    dense_proj_per_layer = eff_ple_dim * (hc_hidden + hidden) + conv_params
+    state_per_layer = (
+        float(max(0, ple_conv_kernel - 1) * ngram_size * hc_hidden) * BF16_BYTES
+    )
+    return (
+        HostTableSpec(
+            name="ple",
+            layer_ids=ple_layer_ids,
+            elem_count=total_rows * shard_dim,
+            fixed_elem_bytes=FP8_BYTES,
+            dense_proj_dtype_role="w_dense",
+            default_hbm_resident=False,
+            shard_axis="tp",
+            h2d_bytes_per_tok=0.0,
+            h2d_elems_per_tok=float(n_ple_layers * eff_ple_dim),
+            state_bytes_per_req=float(n_ple_layers) * state_per_layer,
+            dense_proj_params=n_ple_layers * dense_proj_per_layer,
+        ),
+    )
 
 
 def _validate_listed_model_spec(
@@ -2051,7 +2416,7 @@ def _extract_extended_fields(
     """Parse MTP, PLE, IndexShare, HC, vocab, and block-quant dimensions."""
     scopes = (text_config, config) if text_config is not config else (text_config,)
     mtp_layers = _resolve_mtp_layers(text_config, config)
-    ple_layer_ids = _resolve_ple_layer_ids(text_config, config)
+    ple_layer_ids = _resolve_ple_layer_ids(text_config, config, num_layers)
     dedicated_mtp_emb = _first_non_none(scopes, "mtp_use_dedicated_embeddings")
     if dedicated_mtp_emb is True and mtp_layers > 0:
         msg = (
@@ -2088,7 +2453,7 @@ def _extract_extended_fields(
     return _ExtendedGeometryFields(
         mtp_layers=mtp_layers,
         ple_layer_ids=ple_layer_ids,
-        ple_dim=_as_int(_first_present(text_config, "per_layer_input_dim", "ple_dim")),
+        ple_dim=_resolve_ple_dim(scopes),
         indexer_types=_resolve_indexer_types(text_config, config, num_layers),
         index_share_for_mtp_iteration=bool(
             _first_non_none(scopes, "index_share_for_mtp_iteration") or False
@@ -2227,6 +2592,11 @@ def _extract_geometry_for_identity(
     )
     if sparse_attn is not None and sparse_attn.kind == "qsa" and index_head_dim <= 0:
         index_head_dim = head_dim
+    host_tables = _resolve_engram_host_tables(
+        text_config, num_layers, hidden, extended.hc_mult
+    ) + _resolve_ple_host_tables(
+        scopes, extended.ple_layer_ids, (hidden, extended.hc_mult, extended.ple_dim)
+    )
 
     return ModelGeometry(
         hidden=hidden,
@@ -2279,6 +2649,7 @@ def _extract_geometry_for_identity(
         ple_layer_ids=extended.ple_layer_ids,
         max_position_embeddings=extended.max_position_embeddings,
         sparse_attn=sparse_attn,
+        host_tables=host_tables,
     )
 
 
