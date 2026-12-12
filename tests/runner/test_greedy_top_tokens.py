@@ -21,13 +21,15 @@ import math
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from runner_input_test_utils import _make_sample_runner
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
 from vllm.config import LoRAConfig
+from vllm.config.reasoning import ReasoningConfig
 from vllm.lora.layers import (
     BaseLayerWithLoRA,
     LogitsProcessorWithLoRA,
@@ -37,11 +39,13 @@ from vllm.lora.layers import logits_processor as lora_lp_module
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
+from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
 from vllm_torchtpu.runner import greedy_top_tokens, min_tokens, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 
 
 @pytest.fixture(autouse=True)
@@ -1137,6 +1141,124 @@ def test_runner_sample_from_packed_candidates_and_verify_chunk(monkeypatch):
             topk_candidates_packed=True,
         )
     assert out.tolist() == [[10, 20, -1], [90, 100, -1]]
+
+
+def _packed(rows):
+    """Packed candidates, one `(candidate logits, candidate ids)` per row."""
+    return torch.tensor(
+        [list(logits) + [float(i) for i in ids] for logits, ids in rows],
+        dtype=torch.float32,
+    )
+
+
+@pytest.mark.parametrize("spec_step", [False, True])
+def test_sample_tokens_samples_plain_chunks_from_packed_candidates(spec_step):
+    """sample_tokens on a step with packed top-k candidates samples a plain
+    chunk from them through _sample_plain_chunk: request p (top_k = 1) gets
+    its top candidate and the greedy request g the tied candidate with the
+    lowest id, never a column of the packed tensor. In a speculative step
+    the plain chunk follows request v's verify chunk."""
+    req_ids = (["v"] if spec_step else []) + ["p", "g"]
+    sampled = {"v": (0.0, 0), "p": (0.6, 1), "g": (0.0, 0)}
+    requests = {
+        rid: CachedRequestState(
+            req_id=rid,
+            prompt_token_ids=[1, 2],
+            mm_features=[],
+            sampling_params=SamplingParams(temperature=sampled[rid][0]),
+            generator=None,
+            block_ids=([0],),
+            num_computed_tokens=2,
+            output_token_ids=[],
+        )
+        for rid in req_ids
+    }
+    runner = _make_sample_runner(
+        ReasoningConfig(),
+        req_ids,
+        requests,
+        all_greedy=False,
+        spec_k=1 if spec_step else None,
+    )
+    batch = runner.input_batch
+    batch.no_top_k = False
+    batch.temperature_cpu_tensor = torch.tensor([sampled[r][0] for r in req_ids])
+    batch.top_k_cpu_tensor = torch.tensor(
+        [sampled[r][1] for r in req_ids], dtype=torch.int32
+    )
+    batch.top_p_cpu_tensor = torch.ones(len(req_ids))
+    for fn in (
+        TPUModelRunner._build_padded_sampling_params,
+        TPUModelRunner.sample_from_packed_candidates,
+    ):
+        setattr(runner, fn.__name__, fn.__get__(runner))
+
+    plain = _packed(
+        [
+            ([1.0, 9.0, 3.0, 2.0], [101, 102, 103, 104]),  # p: 102
+            ([5.0, 5.0, 1.0, 0.0], [207, 203, 209, 211]),  # g: 203
+            ([0.0, 0.0, 0.0, 0.0], [1, 2, 3, 4]),  # padding rows
+            ([0.0, 0.0, 0.0, 0.0], [1, 2, 3, 4]),
+        ]
+    )
+    logits_list, num_reqs_list, md_list = [plain], [2], [None]
+    scheduled, spec_tokens = {"p": 1, "g": 1}, {}
+    if spec_step:
+        # v drafts 302, its target's top candidate, so it is accepted and
+        # followed by its bonus row's top candidate, 311.
+        verify = _packed(
+            [
+                ([2.0, 7.0, 1.0, 0.0], [301, 302, 303, 304]),
+                ([7.0, 1.0, 0.0, 0.0], [311, 312, 313, 314]),
+            ]
+        )
+        md = SimpleNamespace(
+            draft_token_ids=torch.tensor([302], dtype=torch.int32),
+            draft_lengths=torch.tensor([1], dtype=torch.int32),
+            draft_lengths_cpu=[1],
+            target_logits_indices=torch.tensor([0], dtype=torch.int32),
+            bonus_logits_indices=torch.tensor([1], dtype=torch.int32),
+            segment_ids=torch.tensor([0], dtype=torch.int64),
+            group_indices=torch.tensor([0], dtype=torch.int32),
+        )
+        logits_list, num_reqs_list, md_list = [verify, plain], [1, 2], [md, None]
+        scheduled, spec_tokens = {"v": 2, **scheduled}, {"v": [302]}
+    runner.execute_model_state = SimpleNamespace(
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens=scheduled,
+            scheduled_spec_decode_tokens=spec_tokens,
+            finished_req_ids=set(),
+            has_structured_output_requests=False,
+        ),
+        draft_chunks=[],
+        logits_list=logits_list,
+        num_reqs_list=num_reqs_list,
+        spec_decode_metadata_list=md_list,
+        mamba_state_indices_list=None,
+        mamba_boundary_plans=None,
+        pooler_output_list=[],
+        top_tokens=False,
+        topk_candidates_packed=True,
+        kv_save_nan_check=None,
+        prompt_logprobs_chunks=[],
+    )
+
+    def host_copy(chunks, lengths, **kwargs):
+        return AsyncTPUCopyState(
+            chunks_cpu=[c.detach().cpu() for c in chunks],
+            chunk_real_lens=list(lengths),
+            copy_ready_event=MagicMock(),
+            **kwargs,
+        )
+
+    with (
+        patch.object(tpu_runner, "has_kv_transfer_group", return_value=False),
+        patch.object(AsyncTPUCopyState, "from_device_chunks", side_effect=host_copy),
+        torch.compiler.set_stance("force_eager"),
+    ):
+        out = TPUModelRunner.sample_tokens(runner, None)
+    expected = ([[302, 311]] if spec_step else []) + [[102], [203]]
+    assert out.sampled_token_ids == expected
 
 
 def test_head_and_vocab_shard_buffers_are_int32():
