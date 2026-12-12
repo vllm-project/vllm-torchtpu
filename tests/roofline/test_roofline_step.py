@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 from dataclasses import replace
@@ -1282,6 +1281,202 @@ def test_hf_loader_heterogeneous_groups_block_scale_and_kv_guards() -> None:
         assert dt_fp4_kv.kv_dtype == "fp4"
 
 
+def test_compressed_tensors_int_quantized_w8a8_resolves_int8() -> None:
+    """Verify compressed-tensors 8-bit int weights resolve to int8, not fp8."""
+    cases = (
+        ("int-quantized", "int", True, "int8", "int8", "a8"),
+        ("int-quantized", "int", False, "int8", "int8", "a16"),
+        ("float-quantized", "float", True, "fp8", "fp8", "a8"),
+    )
+    for fmt, w_type, has_act8, exp_dense, exp_expert, exp_act in cases:
+        grp: dict[str, object] = {
+            "targets": ["Linear"],
+            "weights": {"num_bits": 8, "type": w_type},
+        }
+        if has_act8:
+            grp["input_activations"] = {"num_bits": 8, "type": w_type}
+        cfg: dict[str, object] = {
+            "torch_dtype": "bfloat16",
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": fmt,
+                "config_groups": {"group_0": grp},
+            },
+        }
+        dt = rf.dtypes_from_hf_config(cfg)
+        assert dt.w_dense_dtype == exp_dense
+        assert dt.w_expert_dtype == exp_expert
+        assert dt.act == exp_act
+        assert dt.w_dense == pytest.approx(rf_constants.INT8_BYTES)
+        assert dt.w_expert == pytest.approx(rf_constants.INT8_BYTES)
+
+    mixed_cfg: dict[str, object] = {
+        "torch_dtype": "bfloat16",
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "int-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 8, "type": "int"},
+                    "input_activations": {"num_bits": 8, "type": "int"},
+                },
+                "group_1": {
+                    "targets": ["MoE"],
+                    "weights": {"num_bits": 8, "type": "float"},
+                    "input_activations": {"num_bits": 8, "type": "float"},
+                },
+            },
+        },
+    }
+    mixed_dt = rf.dtypes_from_hf_config(mixed_cfg)
+    assert mixed_dt.w_dense_dtype == "int8"
+    assert mixed_dt.w_expert_dtype == "fp8"
+
+    int16_cfg: dict[str, object] = {
+        "torch_dtype": "bfloat16",
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "int-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 16, "type": "int"},
+                },
+            },
+        },
+    }
+    int16_dt = rf.dtypes_from_hf_config(int16_cfg)
+    assert int16_dt.w_dense_dtype != "int8"
+    assert int16_dt.w_expert_dtype != "int8"
+    assert int16_dt.w_dense == pytest.approx(rf_constants.BF16_BYTES)
+    assert int16_dt.w_expert == pytest.approx(rf_constants.BF16_BYTES)
+
+
+def test_compressed_tensors_int_quantized_block_size_and_invalid_bits() -> None:
+    """Verify int8 block-size pricing, fp8 precedence, and invalid group num_bits."""
+    block_size = [128, 128]
+    fp8_b = rf_constants.FP8_BYTES
+    int8_b = rf_constants.INT8_BYTES
+    for lin_type, moe_type in (("int", "int"), ("int", "float"), ("float", "int")):
+        cfg: dict[str, object] = {
+            "torch_dtype": "bfloat16",
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "int-quantized",
+                "weight_block_size": block_size,
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {"num_bits": 8, "type": lin_type},
+                    },
+                    "group_1": {
+                        "targets": ["MoE"],
+                        "weights": {"num_bits": 8, "type": moe_type},
+                    },
+                },
+            },
+        }
+        dt = rf.dtypes_from_hf_config(cfg)
+        if lin_type == "int":
+            assert dt.w_dense == pytest.approx(int8_b)
+            assert dt.w_dense_dtype == "int8"
+        else:
+            assert dt.w_dense > fp8_b
+            assert dt.w_dense_dtype == "fp8_block"
+        if moe_type == "int":
+            assert dt.w_expert == pytest.approx(int8_b)
+            assert dt.w_expert_dtype == "int8"
+        else:
+            assert dt.w_expert > fp8_b
+            assert dt.w_expert_dtype == "fp8_block"
+
+    fp8_plain = rf.dtypes_from_hf_config(
+        {
+            "torch_dtype": "bfloat16",
+            "quantization_config": {
+                "quant_method": "fp8",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {"num_bits": 8, "type": "int"},
+                    }
+                },
+            },
+        }
+    )
+    assert fp8_plain.w_dense_dtype == "fp8"
+    assert fp8_plain.w_expert_dtype == "fp8"
+    fp8_block = rf.dtypes_from_hf_config(
+        {
+            "torch_dtype": "bfloat16",
+            "quantization_config": {
+                "quant_method": "fp8",
+                "weight_block_size": block_size,
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {"num_bits": 8, "type": "int"},
+                    }
+                },
+            },
+        }
+    )
+    assert fp8_block.w_dense_dtype == "fp8_block"
+    assert fp8_block.w_expert_dtype == "fp8_block"
+    assert fp8_block.w_dense > fp8_b
+    assert fp8_block.w_expert > fp8_b
+
+    bad_qcfgs: list[dict[str, object]] = []
+    for bad_bits in (2, 3, 32):
+        bad_qcfgs.append(
+            {
+                "quant_method": "compressed-tensors",
+                "kv_cache_scheme": "fp8",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "num_bits": bad_bits,
+                            "type": "int",
+                            "group_size": 128,
+                        },
+                    }
+                },
+            }
+        )
+        bad_qcfgs.append(
+            {
+                "quant_method": "compressed-tensors",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "num_bits": bad_bits,
+                            "type": "int",
+                            "group_size": 128,
+                        },
+                    },
+                    "group_1": {
+                        "targets": ["MoE"],
+                        "weights": {"num_bits": 8, "type": "int"},
+                    },
+                },
+            }
+        )
+    for bad_qcfg in bad_qcfgs:
+        with pytest.raises(ValueError, match="num_bits"):
+            rf.dtypes_from_hf_config(
+                {"torch_dtype": "bfloat16", "quantization_config": bad_qcfg}
+            )
+        audit_cfg = load_locked_config("glm_5_2_fp8.json")
+        audit_cfg["quantization_config"] = bad_qcfg
+        audit = rf.audit_hf_config(audit_cfg)
+        assert audit.onboarding_tier == "tier1_config_needed"
+        assert audit.geometry is None
+        assert any("num_bits" in reason for reason in audit.blocking_reasons)
+
+
 def test_block_parallel_and_multilayer_mtp_draft_cost() -> None:
     """Verify block-parallel and multi-layer MTP draft module costing."""
     synth_moe_mtp_cfg = {
@@ -1671,13 +1866,19 @@ def test_dtypes_from_hf_config_tpu_serving_bound_and_hf_config_diffs() -> None:
     assert glm_no_fp8.kv_source == "default"
     assert glm_no_fp8.hf_config_diffs == ()
 
-    restored_ns = argparse.Namespace(
-        weight_dtype=None,
-        expert_weight_dtype=None,
-        aux_dtype=None,
-        kv_dtype="bf16",
-        state_dtype="fp32",
-        act=None,
+    parser = cli.build_parser()
+    restored_ns = parser.parse_args(
+        [
+            "solve",
+            "--config",
+            "unused.json",
+            "--max-chips",
+            "4",
+            "--kv-dtype",
+            "bf16",
+            "--state-dtype",
+            "fp32",
+        ]
     )
     restored = cli.resolve_dtypes_from_args(
         restored_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
@@ -1688,13 +1889,16 @@ def test_dtypes_from_hf_config_tpu_serving_bound_and_hf_config_diffs() -> None:
     assert restored.state_source == "flag"
     assert restored.hf_config_diffs == ()
 
-    int8_ns = argparse.Namespace(
-        weight_dtype=None,
-        expert_weight_dtype=None,
-        aux_dtype=None,
-        kv_dtype="int8",
-        state_dtype=None,
-        act=None,
+    int8_ns = parser.parse_args(
+        [
+            "solve",
+            "--config",
+            "unused.json",
+            "--max-chips",
+            "4",
+            "--kv-dtype",
+            "int8",
+        ]
     )
     int8_override = cli.resolve_dtypes_from_args(
         int8_ns, qwen_fp8_cfg, chip=CHIPS["tpu7x"]
