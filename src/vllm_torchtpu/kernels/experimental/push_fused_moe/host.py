@@ -230,9 +230,12 @@ def push_dispatch_segments(
     run_start_aligned[d * g_local + e, me] onward), so it moves as ONE DMA.
     Segment entry v * ep + d is d's v-th visited expert:
     seg = [dest << 24 | expert << 16 | rows (S), source row (S),
-    destination slab row (S)], S = ep * g_local. meta = [g_local + 1 unused,
-    receive pair count per local expert (g_local), remote rows sent (1),
-    rows sent (1)]. visit [ep, g_local] is every shard's visit list.
+    destination slab row (S)], S = ep * g_local. meta = [dispatch positions
+    (1), g_local unused, receive pair count per local expert (g_local),
+    remote rows sent (1), rows sent (1)]; dispatch positions is one past the
+    last visit position at which this shard sends any row, so the kernel's
+    dispatch scans stop there. visit [ep, g_local] is every shard's visit
+    list.
     """
     g_local = e_total // ep
     seg, visit, _, cnt, recv, d_grid = _segment_grids(
@@ -246,16 +249,26 @@ def push_dispatch_segments(
     )
     n_remote = jnp.sum(jnp.where(d_grid != me, cnt, 0)).astype(jnp.int32).reshape(1)
     n_sent = jnp.sum(cnt).astype(jnp.int32).reshape(1)
-    # Words [0, g_local] are not read by anyone: they are padding that puts
+    # Words [1, g_local] are not read by anyone: they are padding that puts
     # `recv` at g_local + 1 and the two counts at 2 * g_local + 1 / + 2, the
     # fixed offsets the kernel reads its scalar-prefetched `dmeta_sm` at (and
-    # layer.py slices). Dropping them would mean shifting those offsets in
-    # the kernel, which this table's consumers were compiled and measured
-    # with, so the layout stays as is.
+    # layer.py slices).
     meta = jnp.concatenate(
-        [jnp.zeros((g_local + 1,), jnp.int32), recv, n_remote, n_sent]
+        [
+            _dispatch_positions(cnt),
+            jnp.zeros((g_local,), jnp.int32),
+            recv,
+            n_remote,
+            n_sent,
+        ]
     )
     return seg, meta, visit
+
+
+def _dispatch_positions(cnt):
+    """i32[1]: one past the last visit position v with a row in cnt [v, d]."""
+    v = jnp.arange(cnt.shape[0], dtype=jnp.int32)[:, None] + 1
+    return jnp.max(jnp.where(cnt > 0, v, 0)).astype(jnp.int32).reshape(1)
 
 
 def _segment_grids(
@@ -365,7 +378,9 @@ def push_dispatch_tables(
     ).sum(axis=1, dtype=jnp.int32)
     counts_sc = jnp.concatenate([counts[:4], jnp.zeros((4,), jnp.int32)])
     # meta as push_dispatch_segments lays it out (see there).
-    meta = jnp.concatenate([jnp.zeros((g_local + 1,), jnp.int32), recv, counts[4:6]])
+    meta = jnp.concatenate(
+        [_dispatch_positions(cnt), jnp.zeros((g_local,), jnp.int32), recv, counts[4:6]]
+    )
     return seg, meta, visit, my_visit, counts_sc
 
 

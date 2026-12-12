@@ -181,7 +181,7 @@ def test_segments_land_on_the_plans_slab_rows(ep, t_local, g_local, topk, skew):
         seg, meta = np.asarray(seg), np.asarray(meta)
         np.testing.assert_array_equal(np.asarray(visit_all), visit)
         S = ep * g_local
-        sent = remote = 0
+        sent = remote = n_dpos = 0
         for v in range(g_local):
             for d in range(ep):
                 p = v * ep + d
@@ -191,6 +191,7 @@ def test_segments_land_on_the_plans_slab_rows(ep, t_local, g_local, topk, skew):
                 e = visit[d, v]
                 if e < 0 or n == 0:
                     continue
+                n_dpos = v + 1
                 ge = d * g_local + e
                 assert (a >> 16) & 255 == e
                 assert n == counts[ge]
@@ -205,6 +206,8 @@ def test_segments_land_on_the_plans_slab_rows(ep, t_local, g_local, topk, skew):
         np.testing.assert_array_equal(meta[g_local + 1 : 2 * g_local + 1], recv)
         assert meta[2 * g_local + 1] == remote
         assert meta[2 * g_local + 2] == sent == counts.sum()
+        # The kernel's dispatch scans stop at this position: none past it sends.
+        assert meta[0] == n_dpos
 
 
 def test_to_slots_splits_rows_over_replicas():

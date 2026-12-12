@@ -528,8 +528,9 @@ def _build_push_moe_kernel(
         # expert: [dest << 24 | local expert << 16 | rows (S), source row in
         # lhs (S), destination slab row (S)], S = ep * g_local.
         dpairs_sm = next(it)
-        # [unused (g_local + 1), receive rows by local expert (g_local),
-        #  remote rows this TensorCore pushes (1), rows sent (1)].
+        # [dispatch positions (1), unused (g_local), receive rows by local
+        #  expert (g_local), remote rows this TensorCore pushes (1), rows
+        #  sent (1)]; see host.push_dispatch_segments.
         dmeta_sm = next(it)
 
         def count(row):
@@ -729,6 +730,10 @@ def _build_push_moe_kernel(
 
         prologue()
 
+        # Every segment at or past this visit position is empty, so the
+        # dispatch scans stop there instead of walking all g_local of them.
+        n_dpos = dmeta_sm[0]
+
         def dispatch_issue(lo_v, hi_v):
             """Push the (dest, expert) segments of visit positions [lo_v,
             hi_v); never blocks. Destinations are staggered by rank (d = me +
@@ -767,13 +772,11 @@ def _build_push_moe_kernel(
 
             def one_v(v, c_v):
                 base_p = v * ep
+                for d in range(ep):
+                    c_v = one(base_p + lax.rem(me + (d + 1), ep), c_v)
+                return c_v
 
-                def one_d(d, c_d):
-                    return one(base_p + lax.rem(d + me + 1, ep), c_d)
-
-                return lax.fori_loop(0, ep, one_d, c_v)
-
-            lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
+            lax.fori_loop(lo_v, jnp.minimum(hi_v, n_dpos), one_v, jnp.int32(0))
 
         def _start_next_gate_up(visit_i, slot, last_tile):
             """`() -> ()`: start the NEXT expert's gate/up slab, called from
