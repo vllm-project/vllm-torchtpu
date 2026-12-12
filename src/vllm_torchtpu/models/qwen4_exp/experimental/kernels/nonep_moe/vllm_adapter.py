@@ -78,9 +78,11 @@ class NonepMoEConfig:
             )
         if self.dispatch_chunks < 1:
             raise ValueError(f"dispatch_chunks={self.dispatch_chunks}: must be >= 1")
-        if self.chunk0_experts < 0 or self.chunk0_experts % 2:
+        visit = max(2, self.gmm_experts_per_visit)
+        if self.chunk0_experts < 0 or self.chunk0_experts % visit:
             raise ValueError(
-                f"chunk0_experts={self.chunk0_experts}: must be even and >= 0"
+                f"chunk0_experts={self.chunk0_experts}: must be a multiple of "
+                f"{visit} and >= 0"
             )
         if self.gmm_bucket < 0:
             raise ValueError(f"gmm_bucket={self.gmm_bucket}: must be >= 0")

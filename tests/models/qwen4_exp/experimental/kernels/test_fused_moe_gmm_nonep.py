@@ -737,6 +737,28 @@ def test_nonep_chunk_bounds_and_route_bounds():
         )
 
 
+def test_gmm_mlp_v2_rejects_wide_visits_that_overflow_vmem(monkeypatch):
+    _pin_tpu_7x(monkeypatch)
+    x = jax.ShapeDtypeStruct((6400, 4096), jnp.bfloat16)
+    w1 = jax.ShapeDtypeStruct((512, 4096, 2048), jnp.float8_e4m3fn)
+    w2 = jax.ShapeDtypeStruct((512, 1024, 4096), jnp.float8_e4m3fn)
+    s1 = jax.ShapeDtypeStruct((512, 1, 1, 2048), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((512, 1, 1, 4096), jnp.float32)
+    gs = jax.ShapeDtypeStruct((512,), jnp.int32)
+    with pytest.raises(ValueError, match="VMEM"):
+        jax.eval_shape(
+            lambda a, b, c, d, e, f: gmm_v2.gmm_mlp_v2(
+                a, b, c, d, e, f, fuse_act="silu", experts_per_visit=4
+            ),
+            x,
+            w1,
+            w2,
+            gs,
+            s1,
+            s2,
+        )
+
+
 def test_unfused_gmm_visits_at_most_two_experts(monkeypatch):
     seen = []
     monkeypatch.setattr(
@@ -1729,6 +1751,7 @@ def test_nonep_moe_config_hashable_enabled_and_validation():
         dict(dispatch_chunks=0),
         dict(gmm_bucket=-1),
         dict(gmm_experts_per_visit=3),
+        dict(gmm_experts_per_visit=4, chunk0_experts=66),
         dict(sc_combine_dense="addupdate"),
         dict(dense_expert_threshold=-1),
     ):

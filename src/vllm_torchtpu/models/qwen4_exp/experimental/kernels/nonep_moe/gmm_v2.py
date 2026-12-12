@@ -2022,6 +2022,18 @@ def gmm_mlp_v2(
             f"gmm_mlp_v2 requires w1.shape[2] == 2 * w2_k, "
             f"got w1.shape[2]={w1.shape[2]} vs 2 * {w2_k}"
         )
+    if experts_per_visit > 2:
+        # Wide visits double-buffer whole w1 + w2 blocks (generate_block_specs);
+        # leave a quarter of VMEM for the activation tiles.
+        block_bytes = experts_per_visit * (
+            w1.shape[1] * w1.shape[2] * w1.dtype.itemsize
+            + w2.shape[1] * w2.shape[2] * w2.dtype.itemsize
+        )
+        if 2 * block_bytes > 0.75 * vmem_limit_bytes:
+            raise ValueError(
+                f"experts_per_visit={experts_per_visit}: two weight blocks of "
+                f"{block_bytes} B exceed 3/4 of {vmem_limit_bytes} B VMEM"
+            )
     ce_kw = {"chunk_epilogue": True} if chunk_epilogue > 0 else {}
     cfgs1 = make_gmm_configs(
         lhs_desc,
