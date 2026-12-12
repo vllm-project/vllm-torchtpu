@@ -16,7 +16,9 @@
 all-to-all + `_o_proj_e4m3_rotated` math, for row blocks of one and of
 several row tiles, in the default and another block order, with all sends in
 flight and with a window of 2. Only the f32 accumulation order differs, so
-the outputs agree to a few bf16 roundings."""
+the outputs agree to a few bf16 roundings. Given the bf16 rows and their
+scales (TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT), the kernel's own
+quantization gives the bits of the "2k" pass followed by the kernel."""
 
 import os
 import subprocess
@@ -95,6 +97,75 @@ _E2E = textwrap.dedent(
 def test_exchange_o_proj_matches_all_to_all(rows, order, window):
     r = subprocess.run(
         [sys.executable, "-c", _E2E, str(rows), order, window],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ),
+        timeout=1800,
+    )
+    assert r.returncode == 0 and "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
+
+
+_QUANT = textwrap.dedent(
+    """
+    import os, sys
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    import numpy as np, jax, jax.numpy as jnp
+    from jax.sharding import PartitionSpec as P, NamedSharding
+    from vllm_torchtpu.models.minimax_m3.kernels import sp_o_exchange as X
+    from vllm_torchtpu.models.minimax_m3.kernels import sp_quant_rows as Q
+    rows, order, window = int(sys.argv[1]), eval(sys.argv[2]), eval(sys.argv[3])
+    E, K, N = 8, 256, 2048
+    mesh = jax.make_mesh((E,), ("x",), devices=jax.devices()[:E])
+    put = lambda a: jax.device_put(jnp.asarray(a), NamedSharding(mesh, P("x")))
+    rng = np.random.default_rng(0)
+    spread = np.exp(rng.standard_normal((E * E * rows, 1)))
+    a = rng.standard_normal((E * E * rows, K)) * spread
+    attn = put(jnp.asarray(a, jnp.bfloat16))
+    w = np.asarray(jnp.asarray(rng.standard_normal((E, K, N)) * 50, jnp.float8_e4m3fn))
+    wrot = np.stack([w[[(m + j) % E for j in range(E)]] for m in range(E)])
+    wrot = put(wrot.reshape(-1, K, N))
+    s = put(jnp.asarray(np.tile(rng.uniform(0.5, 2, N), E), jnp.float32))
+    ranks = put(np.arange(E, dtype=np.int32))
+    kw = dict(axis="x", order=order, window=window, interpret=True)
+
+    def two_pass(rank, x, w, s):
+        q, r = Q.quantize_rows_pow2(x, mode="2k", interpret=True)
+        r = jax.lax.all_to_all(r.reshape(E, rows, 1), "x", 0, 0)
+        return X.exchange_o_proj(q.reshape(E, rows, K), r, rank[0], w, s, **kw)
+
+    def in_kernel(rank, x, w, s):
+        scale = Q.row_scales_pow2(x, interpret=True)
+        r = jax.lax.all_to_all(scale.reshape(E, rows, 1), "x", 0, 0)
+        return X.exchange_o_proj(x.reshape(E, rows, K), r, rank[0], w, s,
+                                 q_scale=scale.reshape(E, rows, 1), **kw)
+
+    def sm(f):
+        return jax.jit(jax.shard_map(f, mesh=mesh, in_specs=(P("x"),) * 4,
+                                     out_specs=P("x"), check_vma=False))
+
+    want = np.asarray(sm(two_pass)(ranks, attn, wrot, s))
+    got = np.asarray(sm(in_kernel)(ranks, attn, wrot, s))
+    assert np.abs(want.astype(np.float32)).max() > 0
+    bad = int((want.view(np.uint16) != got.view(np.uint16)).sum())
+    assert bad == 0, bad
+    print("OK")
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "rows,order,window",
+    [
+        (128, "None", "None"),  # one chunk a block
+        (384, "None", "2"),  # 128-row chunks, sends held for later steps
+        (256, "None", "1"),  # every send but the first from a later step
+        (512, "(0, 1, 2, 3, 4, 5, 6, 7)", "None"),  # 256-row chunks
+    ],
+)
+def test_exchange_quantizes_rows_as_two_pass(rows, order, window):
+    r = subprocess.run(
+        [sys.executable, "-c", _QUANT, str(rows), order, window],
         capture_output=True,
         text=True,
         env=dict(os.environ),

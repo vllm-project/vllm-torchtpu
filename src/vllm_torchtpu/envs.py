@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
     TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS: int = 4096
+    TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT: bool = True
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_QRS_PARTS: int = 2
@@ -1263,6 +1264,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # another order (tolerance-level change to o_proj's output).
     "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS", 4096
+    ),
+    # With the exchange kernel and TPU_MINIMAX_M3_SP_QUANT_PALLAS=2k: the
+    # kernel takes the bf16 heads and their row scales and quantizes each
+    # block to e4m3 itself as it sends it (same bits as the "2k" pass), so the
+    # quantization runs under the transfer. Off: the "2k" pass runs first.
+    "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT": env_bool(
+        "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT", default=True
     ),
     # Sequence-parallel row reduce-scatters (TPU_MINIMAX_M3_SP_MODE) of at
     # least TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS rows run qar_reduce_scatter (int8

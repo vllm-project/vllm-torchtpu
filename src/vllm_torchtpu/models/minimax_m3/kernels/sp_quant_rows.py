@@ -116,6 +116,32 @@ def block_rows(rows: int) -> int | None:
     return None
 
 
+def _params() -> pltpu.CompilerParams:
+    return pltpu.CompilerParams(
+        dimension_semantics=("parallel",), vmem_limit_bytes=32 << 20
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def row_scales_pow2(x: jax.Array, *, interpret: bool = False) -> jax.Array:
+    """The power-of-two f32 scales ``[T, 1]`` of bf16 rows ``x [T, K]``, as
+    "2k" computes them: an amax pass, then XLA's scale expression."""
+    rows, k = x.shape
+    tm = block_rows(rows)
+    assert tm is not None, rows
+    amax = pl.pallas_call(
+        _amax_kernel,
+        grid=(rows // tm,),
+        in_specs=[pl.BlockSpec((tm, k), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((tm, 1), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        compiler_params=_params(),
+        interpret=interpret,
+        name="minimax_m3_sp_rows_amax",
+    )(x)
+    return _xla_scale(amax)
+
+
 @functools.partial(jax.jit, static_argnames=("mode", "interpret"))
 def quantize_rows_pow2(
     x: jax.Array, *, mode: str = "2k", interpret: bool = False
@@ -131,23 +157,11 @@ def quantize_rows_pow2(
     assert tm is not None, rows
     row = pl.BlockSpec((tm, k), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
-    params = pltpu.CompilerParams(
-        dimension_semantics=("parallel",), vmem_limit_bytes=32 << 20
-    )
+    params = _params()
     if mode in ("2k", "2ki", "jnp"):
         assert x.ndim == 2, x.shape
     if mode in ("2k", "2ki"):
-        amax = pl.pallas_call(
-            _amax_kernel,
-            grid=(rows // tm,),
-            in_specs=[row],
-            out_specs=col,
-            out_shape=jax.ShapeDtypeStruct((rows, 1), jnp.float32),
-            compiler_params=params,
-            interpret=interpret,
-            name="minimax_m3_sp_rows_amax",
-        )(x)
-        scale = _xla_scale(amax)
+        scale = row_scales_pow2(x, interpret=interpret)
         q = pl.pallas_call(
             _div_kernel if mode == "2k" else _mul_kernel,
             grid=(rows // tm,),

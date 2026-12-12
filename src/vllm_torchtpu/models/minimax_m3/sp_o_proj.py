@@ -364,10 +364,20 @@ def arm_exchange() -> bool:
 
     def body(attn, rank, w, s):
         rows = attn.shape[0] // tp
-        q, r = _quantize_rows_pow2(attn)
+        if _exchange_quantizes(attn.shape[0], w.shape[1], w.shape[2], tp):
+            # The kernel quantizes the rows as it sends them ("2k" bits).
+            msa_fp4.k29_route("sp_quant_in_exchange", True, attn.shape)
+            r = sp_quant_rows.row_scales_pow2(attn)
+            q_scale = r.reshape(tp, rows, 1)
+            q = attn.reshape(tp, rows, attn.shape[1])
+        else:
+            q, r = _quantize_rows_pow2(attn)
+            q_scale = None
+            q = q.reshape(tp, rows, attn.shape[1])
         r = jax.lax.all_to_all(r.reshape(tp, rows, 1), axis, 0, 0)
-        q = q.reshape(tp, rows, attn.shape[1])
-        return sp_o_exchange.exchange_o_proj(q, r, rank, w, s, axis=axis)
+        return sp_o_exchange.exchange_o_proj(
+            q, r, rank, w, s, axis=axis, q_scale=q_scale
+        )
 
     specs = (P(axis),) * 4
     sharded = jax.shard_map(
@@ -403,6 +413,18 @@ def arm_exchange() -> bool:
         envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS,
     )
     return True
+
+
+def _exchange_quantizes(rows: int, k: int, n: int, tp: int) -> bool:
+    """Whether the exchange kernel quantizes a step's ``rows`` bf16 rows
+    itself (TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT): only for the "2k" row
+    quantization, whose bits it reproduces, and where its VMEM fits."""
+    return (
+        envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT
+        and envs.TPU_MINIMAX_M3_SP_QUANT_PALLAS == "2k"
+        and sp_quant_rows.block_rows(rows) is not None
+        and sp_o_exchange.supported(rows // tp, k, n, tp, quantize=True)
+    )
 
 
 def _exchange_takes(rows: int, w: torch.Tensor, tp: int) -> bool:
