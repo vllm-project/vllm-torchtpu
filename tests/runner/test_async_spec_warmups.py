@@ -198,11 +198,9 @@ def test_the_separate_draft_extract_is_warmed_at_every_reachable_shape(
     "num_draft_tokens, num_scheduled_tokens",
     [
         # Three requests verify one draft each before a 40-token prefill
-        # chunk: every draft lies below the logits length, so the input is
-        # cut to it.
+        # chunk; the extract reads the step's padded tokens.
         ([1, 1, 1, 0], [2, 2, 2, 40]),
-        # The prefill chunk comes first: the drafts lie past the logits
-        # length, so the extract reads the step's padded tokens.
+        # The prefill chunk comes first.
         ([0, 1, 1, 1], [40, 2, 2, 2]),
     ],
 )
@@ -261,7 +259,7 @@ def test_the_warmed_draft_extract_serves_a_spec_step_without_compiling(
     input_ids = torch.zeros(64, dtype=torch.int32)
     with torch.no_grad():
         compiled(
-            runner_mod._draft_extract_input_ids(input_ids, metadata),
+            input_ids,
             metadata.final_logits_indices,
             metadata.target_logits_indices,
         )
@@ -420,3 +418,47 @@ def test_the_async_drafter_warmup_pads_draft_free_chunks(monkeypatch):
     assert "_precompile_rejection_sampler" in calls
     assert "_precompile_non_spec_chunk_padding" in calls
     assert "_precompile_rejected_token_subtraction" in calls
+
+
+def _lengths_runner(async_drafter=True, prefill_only=False):
+    """The runner state the LM-head warm-up lengths read: request buckets
+    8, 16, 32 and token buckets 16 to 256, K = 3."""
+    runner = SimpleNamespace(
+        num_reqs_paddings=[8, 16, 32],
+        num_tokens_paddings=[16, 32, 64, 128, 256],
+        max_num_reqs=32,
+        _is_async_drafter=async_drafter,
+        _mtp_prefill_only=prefill_only,
+        speculative_config=SimpleNamespace(num_speculative_tokens=K),
+    )
+    runner._spec_verify_bucket_reachable = lambda n, r: (
+        TPUModelRunner._spec_verify_bucket_reachable(runner, n, r)
+    )
+    return runner
+
+
+@pytest.mark.parametrize(
+    "num_tokens,expected",
+    [(16, [8, 16]), (64, [8, 16, 32, 64]), (256, [8, 16, 32, 64, 128])],
+)
+def test_selected_logits_lengths_add_the_reachable_verify_lengths(num_tokens, expected):
+    """Request buckets up to `num_tokens`, then the verify lengths up to it
+    that a verify chunk can reach: at most 32 * (K + 1) = 128 positions, so
+    256 never; 16 is already a request bucket."""
+    runner = _lengths_runner()
+    assert TPUModelRunner._selected_logits_lengths(runner, num_tokens) == expected
+
+
+def test_from_hidden_states_lengths_add_every_reachable_verify_length():
+    runner = _lengths_runner()
+    assert TPUModelRunner._from_hidden_states_lengths(runner) == [8, 16, 32, 64, 128]
+
+
+@pytest.mark.parametrize("async_drafter,prefill_only", [(False, False), (True, True)])
+def test_no_verify_lengths_without_an_async_verify_step(async_drafter, prefill_only):
+    """Without an async drafter, and under prefill-only MTP (which never
+    verifies), both warm-ups cover the request buckets only."""
+    runner = _lengths_runner(async_drafter, prefill_only)
+    assert TPUModelRunner._selected_logits_lengths(runner, 256) == [8, 16, 32]
+    assert TPUModelRunner._from_hidden_states_lengths(runner) == [8, 16, 32]
+    assert runner_mod._async_verify_logits_lengths(runner) == []

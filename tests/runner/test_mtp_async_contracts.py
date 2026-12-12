@@ -30,8 +30,9 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker import gpu_model_runner
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import SUBST_INDEX_CACHE_SIZE, TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
     AsyncTPUCopyState,
@@ -345,8 +346,8 @@ def substitution_runner(device, k):
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
-    runner._async_subst_prep_cache = {}
-    runner._async_subst_dev_cache = {}
+    runner._async_subst_prep_cache = BoundedCache(SUBST_INDEX_CACHE_SIZE)
+    runner._async_subst_dev_cache = BoundedCache(SUBST_INDEX_CACHE_SIZE)
     runner._cached_subst_key = None
     runner._cached_substitution_indices = None
     return runner

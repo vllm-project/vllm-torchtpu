@@ -40,6 +40,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.platforms.tpu_platform import (
     TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP,
@@ -468,6 +469,26 @@ class TestTpuPlatform:
         vllm_config.model_config.is_moe = is_moe
         vllm_config.parallel_config.tensor_parallel_size = 8
         with pytest.raises(error, match="small_all_reduce"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({"stage_timeing": False}, "stage_timeing"),
+            ({"stage_timing": 0}, "stage_timing"),
+            ("off", "tpu_runner"),
+        ],
+        ids=["unknown_key", "wrong_type", "not_a_mapping"],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_check_and_update_config_refuses_a_bad_runner_section(
+        self, mock_apply_patches, vllm_config, section, match
+    ):
+        """The tpu_runner section is parsed at the config check, before any
+        worker starts, as the tpu_collectives section is."""
+        vllm_config.additional_config = {"tpu_runner": section}
+        with pytest.raises(ValueError, match=match):
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
 
@@ -1712,7 +1733,7 @@ def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
 def test_set_additional_forward_context_caches_dp_num_tokens_tpu_tensor(monkeypatch):
     """Repeated calls with the same num_tokens_across_dp tuple reuse the cached
     device tensor instead of calling .to('tpu') on every forward context."""
-    monkeypatch.setattr(TpuPlatform, "_dp_tokens_tpu_cache", {})
+    monkeypatch.setattr(TpuPlatform, "_dp_tokens_tpu_cache", BoundedCache(512))
     to_calls = []
 
     class FakeCpuTensor:

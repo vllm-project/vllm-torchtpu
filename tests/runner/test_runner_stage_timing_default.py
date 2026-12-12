@@ -44,13 +44,6 @@ def test_stage_timing_is_on_by_default():
     assert TPUModelRunner._stage_timing_enabled(options, False) is False
 
 
-def test_the_former_environment_switches_have_no_effect(monkeypatch):
-    monkeypatch.setenv("TPU_RUNNER_STAGE_TIMING_MODE", "off")
-    monkeypatch.setenv("TPU_RUNNER_STAGE_TIMING", "0")
-    options = runner_options.get(SimpleNamespace(additional_config={}))
-    assert TPUModelRunner._stage_timing_enabled(options, True) is True
-
-
 def test_options_come_from_the_tpu_runner_section():
     assert runner_options.SECTION == RUNNER_OPTIONS_SECTION == "tpu_runner"
     off = SimpleNamespace(additional_config={"tpu_runner": {"stage_timing": False}})

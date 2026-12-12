@@ -22,14 +22,17 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.layers.core import attention_metadata
 from vllm_torchtpu.layers.core.attention_metadata import (
+    STAGED_PRODUCTS_CACHE_SIZE,
     AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
     _gather_prefill_ckpt_ids,
     stage_block_table_uploads,
     stage_h2d_upload,
+    upload_unless_unchanged,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
     PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
@@ -58,6 +61,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._h2d_reuse = {}
         runner._stage_products_cache = {}
         runner._staged_block_table_views = {}
+        runner._dp_lockstep_enabled = lambda: False
         runner.attn_groups = []
         runner._unified_kv_layout = False
         runner.pcp_manager = None
@@ -924,6 +928,18 @@ class TestPrefillCheckpointIds:
         assert meta.mamba_prefill_ckpt_indices.tolist() == [-1] * 6
         assert meta.mamba_prefill_ckpt_offsets is ctx.mamba_prefill_ckpt_offsets
 
+    def test_all_zero_offsets_gather_no_checkpoint_whatever_the_table(self):
+        # The staged-products cache reuses products of all-zero offsets; that
+        # holds because the gathered ids are then -1 for any table and length.
+        gen = torch.Generator().manual_seed(0)
+        for _ in range(5):
+            table = torch.randint(0, 50, (4, 6), generator=gen, dtype=torch.int32)
+            cols = torch.randint(0, 6, (4,), generator=gen, dtype=torch.int64)
+            ids = _gather_prefill_ckpt_ids(
+                table, cols, torch.zeros(4, dtype=torch.int32), 2
+            )
+            assert ids.tolist() == [-1] * 4
+
     def test_a_block_moved_to_the_state_or_a_speculative_column_is_no_checkpoint(
         self,
     ):
@@ -1164,6 +1180,28 @@ class TestBlockTableUploadSkip:
         for gid in (1, 2):
             assert torch.equal(targeted[gid], self._expected(tables[gid], 3))
 
+    @pytest.mark.parametrize("lockstep", [False, True])
+    def test_under_dp_lockstep_the_walk_splits_every_step(self, monkeypatch, lockstep):
+        # Without DP lockstep an unchanged upload reuses its table views, so
+        # the split program runs once; under lockstep it runs on every walk,
+        # because a hit depends on this rank's own tables.
+        runner, tables = self._setup(num_groups=2)
+        runner._dp_lockstep_enabled = lambda: lockstep
+        splits = []
+        split = attention_metadata._staged_walk_products
+
+        def counting_split(*args, **kwargs):
+            splits.append(len(args[2]))
+            return split(*args, **kwargs)
+
+        monkeypatch.setattr(attention_metadata, "_staged_walk_products", counting_split)
+        for _ in range(3):
+            views, uploaded = self._stage(runner, 3)
+        assert len(splits) == (3 if lockstep else 1)
+        assert not uploaded
+        for gid, table in enumerate(tables):
+            assert torch.equal(views[gid], self._expected(table, 3))
+
     def test_changed_upload_is_fenced(self):
         # A changed upload goes through stage_h2d_upload, so its host buffer
         # stays alive until the input-staging fence; a reused one adds none.
@@ -1217,7 +1255,6 @@ class TestBlockTableUploadSkip:
         )
         key = attention_metadata._stage_products_key(
             ctx,
-            torch.zeros(48, dtype=torch.int32),
             4,
             [(0, 4, 6), (24, 4, 6)],
             [(0, None, 6), (1, None, 6)],
@@ -1303,19 +1340,125 @@ class TestBlockTableUploadSkip:
             ctx3.staged_mamba_products[1][0], ctx1.staged_mamba_products[1][0]
         )
 
-        # Prefill checkpoint offsets always recompute (main's #2169 products).
-        seq_np = np.array([8, 23, 39], dtype=np.int32)
-        ctx4 = AttentionMetadataBuilderContext(
+        # All-zero prefill checkpoint offsets (every decode step) gather
+        # constant checkpoint ids, so their products are reused under their
+        # own key; a nonzero offset recomputes.
+        def stage_with_offsets(offsets):
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=3,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([8, 23, 39, 0], dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+                mamba_ckpt_window=3,
+                unified_mamba_state_indices=[],
+                mamba_seq_lens_bounds=(np.array([8, 23, 39], dtype=np.int32), 3),
+                mamba_prefill_ckpt_offsets=torch.tensor(offsets + [0]),
+                mamba_prefill_ckpt_offsets_zero=not any(offsets),
+            )
+            stage_block_table_uploads(runner, ctx, 4)
+
+        stage_with_offsets([0, 0, 0])
+        assert len(programs) == 3
+        stage_with_offsets([0, 0, 0])
+        assert len(programs) == 3
+        stage_with_offsets([0, 16, 0])
+        assert len(programs) == 4
+
+        # Entries live per upload slot, at most STAGED_PRODUCTS_CACHE_SIZE of
+        # them: steps 1 and the zero-offset step stored one each (step 3 and
+        # the nonzero offsets had no key). A changed table re-uploads, which
+        # drops the slot's entries (all derived from the old upload); only the
+        # new step's entry stays.
+        slot_products = runner._stage_products_cache["staged_block_tables"]
+        assert isinstance(slot_products, BoundedCache)
+        assert slot_products.capacity == STAGED_PRODUCTS_CACHE_SIZE
+        assert len(slot_products) == 2
+        runner.input_batch.block_table[1].get_cpu_tensor.return_value[0, 0] += 1
+        stage_step([8, 23, 39], max_rejected=3)
+        assert len(programs) == 5
+        assert len(runner._stage_products_cache["staged_block_tables"]) == 1
+
+        # Under DP lockstep the walk program runs on every step, even where
+        # the products key above hit.
+        runner._dp_lockstep_enabled = lambda: True
+        stage_step([8, 23, 39], max_rejected=3)
+        stage_step([8, 23, 39], max_rejected=3)
+        assert len(programs) == 7
+
+
+def test_upload_unless_unchanged_reuses_only_identical_values():
+    """The same values reuse the slot's upload; new values, dtype or shape
+    upload again, and slots never share an entry. The entry keeps the host
+    tensor with its upload."""
+    reuse: dict = {}
+    uploads = []
+
+    def upload(host):
+        uploads.append(host)
+        return host.clone()
+
+    def call(slot, host):
+        return upload_unless_unchanged(reuse, slot, host, upload)
+
+    a, sent = call("s", torch.tensor([0, 4, 8], dtype=torch.int32))
+    assert sent and reuse["s"][1] is a and reuse["s"][2] is uploads[0]
+    again, sent = call("s", torch.tensor([0, 4, 8], dtype=torch.int32))
+    assert again is a and not sent and len(uploads) == 1
+    b, sent = call("s", torch.tensor([0, 4, 9], dtype=torch.int32))
+    assert sent and b.tolist() == [0, 4, 9]
+    assert call("t", torch.tensor([0, 4, 9], dtype=torch.int32))[1]
+    # The same bytes in another dtype or shape: not a match.
+    z, _ = call("z", torch.zeros(4, dtype=torch.int32))
+    zf, sent = call("z", torch.zeros(4, dtype=torch.float32))
+    assert sent and zf is not z and zf.dtype == torch.float32
+    z22, sent = call("z", torch.zeros(2, 2, dtype=torch.float32))
+    assert sent and z22 is not zf and tuple(z22.shape) == (2, 2)
+    assert len(uploads) == 6
+
+
+def test_the_runner_and_the_walk_reuse_through_one_helper(monkeypatch):
+    """`TPUModelRunner._upload_unless_unchanged` and the staged block-table
+    walk both call `upload_unless_unchanged` on the runner's `_h2d_reuse`;
+    they differ only in the upload function (a plain copy, or a staged one)
+    and in the walk returning an unsent per-walk buffer to its pool."""
+    from vllm_torchtpu.runner import tpu_runner
+
+    calls = []
+    real = attention_metadata.upload_unless_unchanged
+
+    def spy(reuse, slot, host, upload):
+        calls.append((reuse, slot))
+        return real(reuse, slot, host, upload)
+
+    monkeypatch.setattr(attention_metadata, "upload_unless_unchanged", spy)
+    monkeypatch.setattr(tpu_runner, "upload_unless_unchanged", spy)
+
+    plumbing = TestAttentionMetadataBuilderPlumbing()
+    runner = plumbing._make_runner_mock(num_groups=2)
+    plumbing._make_attn_groups(
+        runner,
+        [plumbing._make_builder(runner, kv_cache_group_id=g) for g in (0, 1)],
+    )
+    host = torch.tensor([1, 2, 3], dtype=torch.int32)
+    dev = tpu_runner.TPUModelRunner._upload_unless_unchanged(runner, "qsl", host)
+    assert torch.equal(dev, host)
+    for _ in range(2):
+        ctx = AttentionMetadataBuilderContext(
             num_reqs=3,
             start_index=0,
             use_max_model_len=True,
-            seq_lens=torch.tensor([8, 23, 39, 0], dtype=torch.int32),
+            seq_lens=torch.ones((4,), dtype=torch.int32),
             query_start_loc=torch.arange(5, dtype=torch.int32),
             request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
-            mamba_ckpt_window=3,
-            unified_mamba_state_indices=[],
-            mamba_seq_lens_bounds=(seq_np, 3),
-            mamba_prefill_ckpt_offsets=torch.zeros((4,), dtype=torch.int32),
         )
-        stage_block_table_uploads(runner, ctx4, 4)
-        assert len(programs) == 3
+        stage_block_table_uploads(runner, ctx, 4)
+    assert (
+        calls
+        == [(runner._h2d_reuse, "qsl")]
+        + [(runner._h2d_reuse, "staged_block_tables")] * 2
+    )
+    # The walk's second, unchanged upload sent nothing and freed its buffer.
+    assert len(runner._unfenced_h2d_sources) == 1
+    assert sum(len(v) for v in runner._free_h2d_sources.values()) == 1

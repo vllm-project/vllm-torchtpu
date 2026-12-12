@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order,
 )
@@ -30,6 +31,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 )
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import (
+    SUBST_INDEX_CACHE_SIZE,
     TPUModelRunner,
     _padded_substitution_indices,
 )
@@ -51,7 +53,7 @@ def _runner_with_async_state(
         speculative_config=None,
         _last_sequence_layout_plan=sequence_layout_plan,
         pcp_manager=None,
-        _async_subst_prep_cache={},
+        _async_subst_prep_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
     )
 
 
@@ -388,7 +390,7 @@ def _substitution_runner(fast):
         ),
         _registered_h2d_sources=set(),
         _unfenced_h2d_sources=[],
-        _async_subst_dev_cache={},
+        _async_subst_dev_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
         _cached_subst_key=None,
         _cached_substitution_indices=None,
     )
@@ -414,6 +416,32 @@ def test_async_substitution_uploads_one_index_tensor(fast):
     # The uncached path stages each temporary host source until the next
     # input-staging fence; the cached path uploads synchronously.
     assert len(runner._unfenced_h2d_sources) == (0 if fast else 2)
+
+
+def test_without_the_flag_a_tpu_engine_stages_each_index_upload(monkeypatch):
+    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION alone turns the index cache on, as on
+    main: without it a TPU engine stages a fresh upload every step and caches
+    nothing. (The device below is only a stand-in for a TPU device; the cached
+    path's synchronous `.to(device)` would reject it.)"""
+    num_tokens, (cur_indices, src_indices) = _substitution_case("mixed_prefill_decode")
+    runner = _substitution_runner(fast=False)
+    runner.device = SimpleNamespace(type="tpu")
+    staged = []
+
+    def stage(runner_, host):
+        staged.append(host)
+        return host
+
+    monkeypatch.setattr(tpu_runner, "stage_h2d_upload", stage)
+    input_ids = torch.zeros(num_tokens, dtype=torch.int32)
+    with patch.object(tpu_runner, "_substitute_placeholder_token") as kernel:
+        for _ in range(2):
+            TPUModelRunner._apply_async_token_substitution(
+                runner, input_ids, cur_indices, src_indices
+            )
+    assert kernel.call_count == 2 and len(staged) == 2
+    assert len(runner._async_subst_dev_cache) == 0
+    assert runner._cached_substitution_indices is None
 
 
 def test_async_substitution_cache_hits_each_layout_and_evicts_in_insertion_order():

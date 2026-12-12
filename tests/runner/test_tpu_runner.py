@@ -53,6 +53,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.distributed.kv_transfer.connector_names import MULTI_CONNECTORS
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
@@ -78,12 +79,15 @@ from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import (
+    DP_TOKENS_CACHE_SIZE,
+    SUBST_INDEX_CACHE_SIZE,
+    TPUModelRunner,
+)
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
     AsyncPreResults,
     AsyncTPUModelRunnerOutput,
-    extract_draft_token_ids,
 )
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
@@ -909,7 +913,7 @@ def _sub_indices(req_id_to_index_copy, req_ids, num_scheduled, spec_k=None):
         _last_sequence_layout_plan=None,
         pcp_manager=None,
         input_batch=SimpleNamespace(req_ids=req_ids),
-        _async_subst_prep_cache={},
+        _async_subst_prep_cache=BoundedCache(SUBST_INDEX_CACHE_SIZE),
     )
     cur, src = TPUModelRunner._prepare_async_token_substitution_indices(
         fake,
@@ -2844,18 +2848,18 @@ def test_spec_token_room_guard_caps_writes_at_context_limit():
     request's query, so a trimmed count slides the verify window forward and
     the sampler validates the wrong drafts.
     """
-    from vllm.v1.worker.gpu_input_batch import InputBatch
-
-    ib = object.__new__(InputBatch)
-    ib.token_ids_cpu = np.zeros((4, 2048), dtype=np.int32)
-    ib.is_token_ids = np.zeros((4, 2048), dtype=bool)
-    ib.num_tokens_no_spec = np.array([10, 2038, 2048, 0], dtype=np.int32)
-    ib.req_id_to_index = {"roomy": 0, "edge": 1, "full": 2}
-    ib.spec_token_ids = [[] for _ in range(4)]
-    runner = SimpleNamespace(input_batch=ib, requests={})
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            token_ids_cpu=np.zeros((4, 2048), dtype=np.int32),
+            num_tokens_no_spec=np.array([10, 2038, 2048, 0], dtype=np.int32),
+            req_id_to_index={"roomy": 0, "edge": 1, "full": 2},
+            spec_token_ids=[[] for _ in range(4)],
+        ),
+        requests={},
+    )
     calls = []
-    ib.update_req_spec_token_ids = lambda request, scheduled: calls.append(
-        (request.req_id, list(scheduled[request.req_id]))
+    runner.input_batch.update_req_spec_token_ids = lambda request, scheduled: (
+        calls.append((request.req_id, list(scheduled[request.req_id])))
     )
     TPUModelRunner._install_spec_token_room_guard(runner)
 
@@ -2865,34 +2869,35 @@ def test_spec_token_room_guard_caps_writes_at_context_limit():
         for rid in ("roomy", "edge", "full")
     }
     for rid in ("roomy", "edge", "full"):
-        ib.update_req_spec_token_ids(requests[rid], scheduled)
+        runner.input_batch.update_req_spec_token_ids(requests[rid], scheduled)
 
-    # "roomy" fits and is staged by the guard itself; the others go through
-    # the wrapped method with only what fits.
-    assert ib.token_ids_cpu[0, 10:25].tolist() == [1] * 15
-    assert ib.is_token_ids[0, 10:25].all() and not ib.is_token_ids[0, 25:].any()
-    assert [(r, len(ids)) for r, ids in calls] == [("edge", 10), ("full", 0)]
+    # Only what fits is staged into token_ids_cpu.
+    assert [(r, len(ids)) for r, ids in calls] == [
+        ("roomy", 15),
+        ("edge", 10),
+        ("full", 0),
+    ]
     # ...and the clamped write keeps the first drafts, not the last.
-    assert calls[0][1] == [2] * 10
+    assert calls[1][1] == [2] * 10
     # The scheduler's counts are restored, so the verify window stays aligned
     # with num_scheduled_tokens.
     assert [len(scheduled[r]) for r in ("roomy", "edge", "full")] == [15, 15, 15]
     assert [requests[r].prev_num_draft_len for r in ("roomy", "edge", "full")] == [
-        15,
+        0,
         15,
         15,
     ]
-    assert [len(ib.spec_token_ids[i]) for i in (0, 1, 2)] == [15, 15, 15]
+    assert [len(runner.input_batch.spec_token_ids[i]) for i in (1, 2)] == [15, 15]
 
 
 @pytest.mark.parametrize(
     "drafts", [None, [], [7], [7, 8], [7, 8, 9], [7, 8, 9, 10, 11]]
 )
-def test_spec_token_room_guard_fast_path_matches_upstream(drafts):
-    """With room for every draft, the guard stages the drafts itself instead of
-    calling vLLM's InputBatch.update_req_spec_token_ids. It must leave the
-    batch, the request and the scheduled dict exactly as the pinned upstream
-    method does (which writes no per-request token count)."""
+def test_spec_token_room_guard_calls_upstream_when_the_drafts_fit(drafts):
+    """With room for every draft (or no drafts), the guard calls vLLM's
+    InputBatch.update_req_spec_token_ids unchanged, once, so the batch, the
+    request and the scheduled dict end as the pinned upstream method leaves
+    them."""
     from vllm.v1.worker.gpu_input_batch import InputBatch
 
     def batch():
@@ -2929,8 +2934,8 @@ def test_spec_token_room_guard_fast_path_matches_upstream(drafts):
     assert ib.spec_token_ids == ref.spec_token_ids
     assert req.prev_num_draft_len == ref_req.prev_num_draft_len
     assert sched == ref_scheduled
-    # Every case here took the guard's own path, not upstream's.
-    assert upstream_calls == []
+    assert len(upstream_calls) == 1
+    assert upstream_calls[0][0] is req and upstream_calls[0][1] is sched
 
 
 class TestBuildAttentionMetadataForLayers:
@@ -4577,7 +4582,7 @@ def test_stage_timing_disabled_skips_thread_and_events():
 
 def test_dp_num_tokens_across_dp_caches_cpu_tensors():
     runner = TPUModelRunner.__new__(TPUModelRunner)
-    runner._dp_tokens_cpu_cache = {}
+    runner._dp_tokens_cpu_cache = BoundedCache(DP_TOKENS_CACHE_SIZE)
     runner._dp_lockstep_enabled = lambda: False
     runner.parallel_config = SimpleNamespace(
         data_parallel_size=1,
@@ -4652,6 +4657,31 @@ def test_kv_transfer_stage_timing_reads_every_multi_connector(multi, children, w
     assert TPUModelRunner._kv_transfer_uses_stage_timing(cfg) is want
 
 
+def test_upstream_batch_reorder_still_runs(monkeypatch):
+    """The runner keeps vLLM's _may_reorder_batch, as main does: upstream's
+    decode/prefill split runs inside _update_states, at the runner's
+    reorder_batch_threshold, before the runner's own reorder, so a step's
+    batch order (and with it each row's sampling noise) is main's."""
+    import vllm.v1.worker.gpu_model_runner as gpu_model_runner
+
+    calls = []
+    monkeypatch.setattr(
+        gpu_model_runner,
+        "reorder_batch_to_split_decodes_and_prefills",
+        lambda batch, output, decode_threshold: calls.append(
+            (batch, output, decode_threshold)
+        ),
+    )
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[object()]),
+        reorder_batch_threshold=4,
+        input_batch=object(),
+    )
+    output = object()
+    TPUModelRunner._may_reorder_batch(runner, output)
+    assert calls == [(runner.input_batch, output, 4)]
+
+
 def test_update_states_clears_prev_draft_len_of_scheduled_cached_requests():
     """The base runner's async draft correction reads prev_num_draft_len of
     every scheduled cached request; one scheduled without drafts after
@@ -4687,50 +4717,3 @@ def test_update_states_clears_prev_draft_len_of_scheduled_cached_requests():
         runner._update_states(output)
 
     assert seen == {"drafting": 0, "budget_cut": 0, "unscheduled": 3}
-
-
-@pytest.mark.parametrize(
-    "num_draft_tokens,cu_num_scheduled_tokens,num_input,trimmed",
-    [
-        ([3, 2], [4, 7], 16, True),  # every draft input lies below 8 rows
-        ([3, 2], [4, 7], 8, False),  # nothing to cut
-        ([0, 2], [10, 13], 16, False),  # a draft input at row 12 >= 8
-    ],
-    ids=["padded_decode", "unpadded_decode", "prefill_first"],
-)
-def test_draft_extract_reads_the_same_drafts_from_the_cut_input(
-    num_draft_tokens, cu_num_scheduled_tokens, num_input, trimmed
-):
-    """The draft extract takes `input_ids` cut to the logits length only when
-    the metadata's largest draft input index lies below it, as a copy, and
-    reads the same drafts as from the whole input. Both build paths set the
-    index: the second build of the same layout comes from the cache."""
-    runner = MagicMock()
-    runner.device = torch.device("cpu")
-    runner.arange_np = np.arange(100, dtype=np.int32)
-    runner.num_tokens_paddings = [8, 16, 32, 64]
-    input_ids = torch.arange(1, num_input + 1, dtype=torch.int32)
-    runner.input_ids_cpu = input_ids
-    manager = SpeculativeDecodingManager(runner)
-    layout = (
-        np.array(num_draft_tokens, dtype=np.int32),
-        np.array(cu_num_scheduled_tokens, dtype=np.int32),
-        4,
-    )
-    fresh = manager.get_spec_decode_metadata(*layout)
-    cached = manager.get_spec_decode_metadata(*layout)
-    assert cached.final_logits_indices is fresh.final_logits_indices  # a cache hit
-    for metadata in (fresh, cached):
-        cut = tpu_runner._draft_extract_input_ids(input_ids, metadata)
-        length = metadata.final_logits_indices.shape[0]
-        assert cut.shape[0] == (length if trimmed else num_input)
-        if trimmed:
-            # A copy, not a view of the input.
-            assert cut.untyped_storage().data_ptr() != (
-                input_ids.untyped_storage().data_ptr()
-            )
-        args = (metadata.final_logits_indices, metadata.target_logits_indices)
-        assert torch.equal(
-            extract_draft_token_ids(cut, *args),
-            extract_draft_token_ids(input_ids, *args),
-        )
