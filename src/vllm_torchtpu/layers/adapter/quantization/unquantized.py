@@ -58,6 +58,7 @@ from vllm_torchtpu.layers.adapter import moe_routing, moe_skip_policy, token_pad
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
+    pad_gate_up,
     prebuild_fused_moe_kernel,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
@@ -312,16 +313,10 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # Pad each w13 half (gate, up) to a multiple of 128 so the fused GMM
         # kernel's sub-view of the up half lands on a tile boundary.
         half = w13_weight.shape[-1] // 2
-        aligned_half = (half + 127) // 128 * 128
-        if aligned_half != half:
-            pad = w13_weight.new_zeros((*w13_weight.shape[:-1], aligned_half - half))
-            w13_weight = torch.cat(
-                [w13_weight[..., :half], pad, w13_weight[..., half:], pad], dim=-1
-            ).contiguous()
-            pad2 = w2_weight.new_zeros(
-                (w2_weight.shape[0], aligned_half - half, w2_weight.shape[2])
-            )
-            w2_weight = torch.cat([w2_weight, pad2], dim=1).contiguous()
+        pad_half = (-half) % 128
+        if pad_half:
+            w13_weight = pad_gate_up(w13_weight, half, pad_half)
+            w2_weight = torch.nn.functional.pad(w2_weight, (0, 0, 0, pad_half))
 
         layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
@@ -339,11 +334,8 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
                 w3_bias = w13_bias[:, 1::2]
                 w13_bias = torch.cat([w1_bias, w3_bias], dim=1)
 
-            if aligned_half != half:
-                bpad = w13_bias.new_zeros((*w13_bias.shape[:-1], aligned_half - half))
-                w13_bias = torch.cat(
-                    [w13_bias[..., :half], bpad, w13_bias[..., half:], bpad], dim=-1
-                ).contiguous()
+            if pad_half:
+                w13_bias = pad_gate_up(w13_bias, half, pad_half)
 
             layer.w13_bias = torch.nn.Parameter(
                 w13_bias.unsqueeze(1).to(torch.float32),

@@ -44,7 +44,10 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.layers.adapter.quantization.modelopt_mixed import (
     VllmModelOptMixedConfig,
 )
-from vllm_torchtpu.layers.adapter.quantization.mxfp4 import VllmMxfp4Config
+from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+    VllmGptOssMxfp4Config,
+    VllmMxfp4Config,
+)
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4Config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import attach_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
@@ -58,6 +61,7 @@ _BUILTIN_QUANT_CONFIGS: dict[str | None, type[VllmQuantConfig]] = {
     None: VllmUnquantizedConfig,
     quant_methods.FP8: VllmFp8Config,
     quant_methods.MXFP4: VllmMxfp4Config,
+    quant_methods.GPT_OSS_MXFP4: VllmGptOssMxfp4Config,
     quant_methods.NVFP4: VllmNvfp4Config,
     quant_methods.MODELOPT_MIXED: VllmModelOptMixedConfig,
     quant_methods.COMPRESSED_TENSORS: VllmCompressedTensorsConfig,

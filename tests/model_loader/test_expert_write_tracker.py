@@ -104,6 +104,41 @@ def test_stand_in_keeps_the_parameter_attributes():
     assert host.shape == w13.shape and host.device.type == "cpu"
 
 
+def test_rows_the_loader_never_writes_stay_zero_in_a_reused_buffer():
+    """Rounded-up padding rows are never loaded; a pooled stand-in must not
+    carry the previous parameter's values into them."""
+    stager = ExpertParamStager()
+    first = _param(2, 4, 4)
+    stager.host_param(first).fill_(float("nan"))
+    stager.written(first, 0, "w2")
+    assert stager.written(first, 1, "w2")
+    assert stager._pool
+
+    second = _param(2, 4, 4)
+    host = stager.host_param(second)
+    host[:, :3] = 1
+    stager.written(second, 0, "w2")
+    assert stager.written(second, 1, "w2")
+    assert torch.equal(second.data[:, :3], torch.ones(2, 3, 4))
+    assert torch.equal(second.data[:, 3], torch.zeros(2, 4))
+
+
+def test_rows_the_loader_never_writes_stay_zero_in_a_fresh_buffer(monkeypatch):
+    """A new stand-in must start zeroed, not with whatever memory held."""
+
+    def nan_empty(*args, **kwargs):
+        return torch.full(args[0] if len(args) == 1 else args, float("nan"), **kwargs)
+
+    monkeypatch.setattr(torch, "empty", nan_empty)
+    stager = ExpertParamStager()
+    w2 = _param(2, 4, 4)
+    host = stager.host_param(w2)
+    host[:, :3] = 1
+    stager.written(w2, 0, "w2")
+    assert stager.written(w2, 1, "w2")
+    assert torch.equal(w2.data[:, 3], torch.zeros(2, 4))
+
+
 def test_flush_all_writes_incomplete_parameters():
     stager = ExpertParamStager()
     w13 = _param(3, 8, 4)

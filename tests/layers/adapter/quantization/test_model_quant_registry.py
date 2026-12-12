@@ -24,6 +24,10 @@ from vllm.platforms import current_platform
 
 from vllm_torchtpu.layers.adapter import quantization
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
+from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+    VllmGptOssMxfp4Config,
+    VllmMxfp4Config,
+)
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
 )
@@ -72,14 +76,14 @@ def test_registration_adds_supported_method_once(registry) -> None:
     assert vllm_quantization.get_quantization_config("tpu-model_fmt") is _ConfigA
 
 
-def _verify_quantization(quant_method: str) -> str:
+def _verify_quantization(quant_method: str, model_type: str | None = None) -> str:
     """Run vLLM's own checkpoint name check on a config declaring the method."""
     model_config = SimpleNamespace(
         quantization=None,
         model_arch_config=SimpleNamespace(
             quantization_config={"quant_method": quant_method}
         ),
-        hf_config=SimpleNamespace(),
+        hf_config=SimpleNamespace(model_type=model_type),
         allow_deprecated_quantization=False,
     )
     ModelConfig._verify_quantization(model_config)  # pyrefly: ignore[bad-argument-type]
@@ -168,3 +172,31 @@ def test_builtin_method_conflict_is_rejected(registry) -> None:
 def test_name_mismatch_is_rejected(registry) -> None:
     with pytest.raises(ValueError, match="get_name"):
         quantization.register_tpu_quant_config("other_fmt", _ConfigA)
+
+
+def test_gpt_oss_mxfp4_is_served_by_tpu_mxfp4(monkeypatch) -> None:
+    """A gpt-oss MXFP4 checkpoint resolves to a TPU MXFP4 config."""
+    # set_configs stores the stand-in config on the class; keep it out of
+    # later tests.
+    monkeypatch.setattr(VllmGptOssMxfp4Config, "vllm_config", None)
+    # Take the name from vLLM's own resolution, so a rename upstream (#3895)
+    # fails here instead of at server start.
+    name = _verify_quantization("mxfp4", model_type="gpt_oss")
+    current_platform.verify_quantization(name)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            quantization=name,
+            quantization_config=None,
+            hf_config=SimpleNamespace(quantization_config={"quant_method": "mxfp4"}),
+            dtype=torch.bfloat16,
+            model="unused",
+            revision=None,
+        ),
+        load_config=None,
+        additional_config={},
+    )
+
+    config = quantization.get_tpu_quantization_config(vllm_config)
+
+    assert isinstance(config, VllmMxfp4Config)
+    assert config.get_name() == "gpt_oss_mxfp4"

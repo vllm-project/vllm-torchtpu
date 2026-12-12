@@ -139,6 +139,22 @@ class TpuMoEActivationMixin:
         return resolved
 
 
+def pad_gate_up(
+    w13: torch.Tensor, intermediate: int, pad: int, dim: int = -1
+) -> torch.Tensor:
+    """Zero-pads the gate and up halves of ``dim`` separately.
+
+    The GMM kernel's fused activation splits the w13 intermediate dim in half
+    on lane boundaries, so each half must be lane-aligned.
+    """
+    gate = w13.narrow(dim, 0, intermediate)
+    up = w13.narrow(dim, intermediate, w13.shape[dim] - intermediate)
+    zeros_shape = list(w13.shape)
+    zeros_shape[dim] = pad
+    zeros = w13.new_zeros(zeros_shape)
+    return torch.cat([gate, zeros, up, zeros], dim=dim)
+
+
 def load_kmajor_fp4(w_u8: torch.Tensor) -> torch.Tensor:
     """One-time load transform: packed uint8 ``[..., N, K//2]`` -> native
     fp4 ``torch.float4_e2m1fn_x2`` ``[..., K, N]`` (K-major).
