@@ -120,8 +120,11 @@ from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
     ragged_a2a_supported,
     resolve_owner_combine_facts,
     resolve_prebuild_spec,
+    supports_replica_balance,
 )
 from vllm_torchtpu.layers.core.ragged_a2a import (
+    DP_AXIS,
+    TP_AXIS,
     RaggedA2AConfig,
     RaggedA2AMesh,
     exchange_capacity,
@@ -742,6 +745,26 @@ def _assert_mesh_layout_rejections() -> None:
 def _assert_op_spec_cache_and_replica_validation() -> None:
     """Verify op-spec cache keys, monotonic op naming, prebuild resolution, replicas."""
     validate_replica = ragged_a2a_module.__dict__["_validate_replica_spec"]
+    with pytest.raises(ValueError, match="non-negative"):
+        validate_replica(
+            RaggedA2AOpSpec(
+                topk=2,
+                activation="silu",
+                scaled=True,
+                replicas=True,
+                copies_per_rank=-1,
+            )
+        )
+    with pytest.raises(ValueError, match="copies_per_rank > 0 requires replicas"):
+        validate_replica(
+            RaggedA2AOpSpec(
+                topk=2,
+                activation="silu",
+                scaled=True,
+                replicas=False,
+                copies_per_rank=1,
+            )
+        )
     with pytest.raises(ValueError, match="scaled"):
         validate_replica(
             RaggedA2AOpSpec(topk=2, activation="silu", scaled=False, replicas=True)
@@ -819,6 +842,18 @@ def test_ragged_a2a_fused_moe_gmm_validation_and_prebuilt_lookup(
             RaggedA2ABatch(hidden, weights, ids, start, replica_plan=ids),
             RaggedA2AWeightTensors(w1, w2),
             unscaled_spec,
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        ragged_a2a_fused_moe_gmm(
+            RaggedA2ABatch(hidden, weights, ids, start),
+            RaggedA2AWeightTensors(w1, w2),
+            dataclasses.replace(unscaled_spec, copies_per_rank=-1),
+        )
+    with pytest.raises(ValueError, match="copies_per_rank > 0 requires replicas"):
+        ragged_a2a_fused_moe_gmm(
+            RaggedA2ABatch(hidden, weights, ids, start),
+            RaggedA2AWeightTensors(w1, w2),
+            dataclasses.replace(unscaled_spec, copies_per_rank=1),
         )
     with pytest.raises(ValueError, match="scaled mismatch"):
         ragged_a2a_fused_moe_gmm(
@@ -1144,6 +1179,46 @@ def test_ragged_a2a_supported_rejects_magic_mock() -> None:
         build_ragged_a2a_call(plain_mock, layer, step)
     with pytest.raises(RuntimeError, match="arming an op spec"):
         build_ragged_a2a_call(nvfp4_mock, layer, step)
+
+
+_REPLICA_BALANCE_CASES: tuple[tuple[int, int, int, int, bool], ...] = (
+    # Columns: dp_size, tp_size, topk, slots_per_rank, expected.
+    (2, 2, 2, 6, True),
+    # exchange_plan caps topk at 15 (4-bit route counter), below MAX_RAGGED_A2A_TOPK=16.
+    (4, 2, 15, 16, True),
+    (4, 2, 16, 16, False),
+    # Non-power-of-two tp_size is outside exchange_plan.
+    (4, 3, 2, 4, False),
+    # exchange_plan caps dp_size * topk at 255.
+    (16, 1, 8, 16, True),
+    (32, 1, 8, 8, False),
+    # replica_plan_table caps total physical slots at 1024; exchange_plan caps
+    # EP ranks (dp_size * tp_size) at 64.
+    (16, 4, 2, 16, True),
+    (16, 4, 2, 17, False),
+    (16, 4, 2, 32, False),
+    (32, 4, 2, 4, False),
+    (64, 4, 2, 4, False),
+)
+
+
+@pytest.mark.parametrize("case", _REPLICA_BALANCE_CASES)
+def test_supports_replica_balance_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[int, int, int, int, bool],
+) -> None:
+    """Verify ``supports_replica_balance`` checks both exchange and replica plan caps.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture for mesh stubbing.
+        case: Tuple ``(dp_size, tp_size, topk, slots_per_rank, expected)``.
+    """
+    dp_size, tp_size, topk, slots_per_rank, expected = case
+    fake_mesh = SimpleNamespace(shape={DP_AXIS: dp_size, TP_AXIS: tp_size})
+    monkeypatch.setattr(ragged_a2a_module, "get_dp_tp_mesh", lambda: fake_mesh)
+    assert (
+        supports_replica_balance(topk=topk, slots_per_rank=slots_per_rank) is expected
+    )
 
 
 class _SharedLinearPartial(torch.nn.Module):
