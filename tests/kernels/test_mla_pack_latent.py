@@ -102,6 +102,7 @@ def _differing(a, b):
     return [int(jnp.sum(x != y)) for x, y in zip(a, b)]
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [512, 1024, 2048, 2560, 3072, 3584, 4096])
 def test_bitwise_served_graph_glm52(tpu, tokens):
     operands = _operands(tokens, seed=tokens)
@@ -110,6 +111,7 @@ def test_bitwise_served_graph_glm52(tpu, tokens):
     assert _differing(got, want) == [0, 0]
 
 
+@pytest.mark.tpu_test
 def test_one_ulp_off_is_caught(tpu):
     qkv, w, cos_sin = _operands(1024)
     want = _served_jit(_served_words, qkv, w, cos_sin)

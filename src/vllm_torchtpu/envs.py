@@ -290,7 +290,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_MLA_TC_KV_WRITER: bool = False
-    TPU_MLA_PACK_LATENT: bool = False
+    TPU_MLA_PACK_LATENT: bool = True
     TPU_MLA_DECODE_PROLOGUE: bool = False
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
     TPU_PREFILL_UV_QUANT_OPROJ: bool = False
@@ -1315,7 +1315,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Sparse MLA: build the step's latent and RoPE key cache words straight from
     # the q/kv_a projection output in one kernel (kernels/mla/pack_latent.py)
     # instead of XLA's norm, rope, fp8 and byte-pack fusions. Bit-identical.
-    "TPU_MLA_PACK_LATENT": env_bool("TPU_MLA_PACK_LATENT", default=False),
+    "TPU_MLA_PACK_LATENT": env_bool("TPU_MLA_PACK_LATENT", default=True),
     # DCP sparse MLA with query replication: rope q_pe inside the attention
     # kernel from the raw q head (no torch-side q rope / q_pe concat), and on
     # decode buckets let the kernel lay down the lse sentinel itself (no
