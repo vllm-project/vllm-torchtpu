@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 import torch
+from vllm.forward_context import get_forward_context, is_forward_context_available
 
 _padding_state: "TokenPaddingState | _RowSubsetPadding | None" = None
 
@@ -185,6 +186,20 @@ def local_valid_count(num_tokens: int) -> torch.Tensor:
     state = require_prefix_padding_state("local_valid_count")
     padding = state.get_local_padding_mask(num_tokens)
     return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
+
+
+def local_padding_rows(num_rows: int) -> torch.Tensor | None:
+    """This rank's `[num_rows]` padding mask: the stage's own mask where the
+    model supplies one (forward-context key "token_padding_mask"), else the
+    runner's mask; None when neither describes `num_rows` rows."""
+    mask = None
+    if is_forward_context_available():
+        mask = get_forward_context().additional_kwargs.get("token_padding_mask")
+    if mask is None and _padding_state is not None:
+        mask = _padding_state.get_local_padding_mask(num_rows)
+    if mask is None or mask.shape[0] != num_rows:
+        return None
+    return mask
 
 
 def _local_padding_mask(
