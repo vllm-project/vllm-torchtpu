@@ -138,6 +138,22 @@ def align_to(x, a):
     return pl.cdiv(x, a) * a
 
 
+def _row_div(x: jax.Array, sub: int) -> jax.Array:
+    """x // sub for a row offset x >= 0: a logical shift when sub is a power of
+    two (signed // and % by a constant compile to a sign-fixup sequence, and the
+    index maps evaluate them on every grid step)."""
+    if sub & (sub - 1) == 0:
+        return lax.shift_right_logical(x, jnp.int32(sub.bit_length() - 1))
+    return x // sub
+
+
+def _row_mod(x: jax.Array, sub: int) -> jax.Array:
+    """x % sub for a row offset x >= 0 (see _row_div)."""
+    if sub & (sub - 1) == 0:
+        return x & jnp.int32(sub - 1)
+    return x % sub
+
+
 def _get_lhs_sublane_size(dtype: jnp.dtype, size_m: int) -> int:
     """Sublane block size the kernel processes lhs rows in."""
     size_lhs_sublane = pltpu.get_tpu_info().get_sublane_tiling(dtype)
@@ -559,8 +575,9 @@ class IndexMaps:
         m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
         m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
 
-        row_start = m_start // self.cfgs.dims.size_lhs_sublane
-        row_end = pl.cdiv(m_end, self.cfgs.dims.size_lhs_sublane)
+        sub = self.cfgs.dims.size_lhs_sublane
+        row_start = _row_div(m_start, sub)
+        row_end = _row_div(m_end + (sub - 1), sub)
         row_size = row_end - row_start
 
         return (pl.ds(row_start, row_size), 0, k_id)
@@ -591,9 +608,10 @@ class IndexMaps:
         m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
         m_end = self.metadata_ref.gm_id_to_m_offset[gm_id + 1]
 
-        row_start = m_start // self.cfgs.dims.size_lhs_sublane
-        capped_row_end = m_end // self.cfgs.dims.size_lhs_sublane
-        last_row_end = pl.cdiv(m_end, self.cfgs.dims.size_lhs_sublane)
+        sub = self.cfgs.dims.size_lhs_sublane
+        row_start = _row_div(m_start, sub)
+        capped_row_end = _row_div(m_end, sub)
+        last_row_end = _row_div(m_end + (sub - 1), sub)
         row_end = jnp.where(is_last_gm, last_row_end, capped_row_end)
         row_size = row_end - row_start
 
@@ -731,7 +749,7 @@ def inner_kernel(
     gm_id = pl.program_id(1)
     m_start = metadata_ref.gm_id_to_m_offset[gm_id]
     m_end = metadata_ref.gm_id_to_m_offset[gm_id + 1]
-    m_offset = m_start - m_start % cfgs.dims.size_lhs_sublane
+    m_offset = m_start - _row_mod(m_start, cfgs.dims.size_lhs_sublane)
 
     m_start_local = m_start - m_offset
     m_end_local = m_end - m_offset
@@ -951,9 +969,9 @@ def inner_kernel(
         tiled_out_ref[0] += jnp.where(
             gm_id == 0, partial_out_zeros, partial_out_ref[...]
         )
-        last_row = m_end_local // cfgs.dims.size_lhs_sublane
+        last_row = _row_div(m_end_local, cfgs.dims.size_lhs_sublane)
         partial_out_ref[...] = jnp.where(
-            m_end_local % cfgs.dims.size_lhs_sublane == 0,
+            _row_mod(m_end_local, cfgs.dims.size_lhs_sublane) == 0,
             partial_out_zeros,
             tiled_out_ref[last_row],
         )
@@ -1193,9 +1211,9 @@ def inner_kernel(
             # read them and accumulate to them.  Additionally, for group id of 2,
             # since it completely fills the size_lhs_sublane rows, we need to zero out
             # partial_out_ref to avoid numeric error for group 3.
-            last_row = m_end_local // cfgs.dims.size_lhs_sublane
+            last_row = _row_div(m_end_local, cfgs.dims.size_lhs_sublane)
             partial_out_ref[...] = jnp.where(
-                m_end_local % cfgs.dims.size_lhs_sublane == 0,
+                _row_mod(m_end_local, cfgs.dims.size_lhs_sublane) == 0,
                 partial_out_zeros,
                 tiled_out_ref[last_row],
             )
