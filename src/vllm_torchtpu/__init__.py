@@ -1722,15 +1722,14 @@ def _patch_vllm_compile_prefix_isolation() -> None:
     breaks that, and one layer's executable can be reused by another (XLA
     e0102). Keying on self.prefix is a no-op for shape-uniform models.
     """
-    import itertools
-
     from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 
     original_init = TorchCompileWithNoGuardsWrapper.__init__
     if getattr(original_init, "_tpu_compile_prefix_isolation_patch", False):
         return
 
-    counter = itertools.count()
+    # Instances built so far in this process, per class without self.prefix.
+    instances_per_class: dict[str, int] = {}
 
     def patched_init(self, compile_prefix: str = "", is_encoder: bool = False) -> None:
         if not compile_prefix and not is_encoder:
@@ -1738,23 +1737,38 @@ def _patch_vllm_compile_prefix_isolation() -> None:
             if prefix:
                 compile_prefix = prefix
             else:
-                # No self.prefix: fall back to a counter. Stable within a
-                # process but not across restarts, so the cache won't persist.
-                compile_prefix = f"_tpu_instance_{next(counter)}"
-                logger.warning(
-                    "compile_prefix isolation: %s has no self.prefix; using "
-                    "non-deterministic fallback %s (its on-disk compile "
-                    "cache will not persist across restarts).",
-                    type(self).__name__,
-                    compile_prefix,
-                )
+                # The class name plus the instance's index within its class.
+                # A restart gets the same names, and reads the same cache
+                # dirs, only if it builds this class's instances in the same
+                # order; nothing here enforces that order.
+                cls_name = f"{type(self).__module__}.{type(self).__qualname__}"
+                index = instances_per_class.get(cls_name, 0)
+                instances_per_class[cls_name] = index + 1
+                compile_prefix = f"{cls_name}_{index}"
+                if index == 0:
+                    logger.info(
+                        "compile_prefix isolation: no self.prefix; caching "
+                        "under %s (class name and instance index).",
+                        compile_prefix,
+                    )
+                else:
+                    logger.warning(
+                        "compile_prefix isolation: %s has no self.prefix and is "
+                        "not the first instance of its class, so it caches "
+                        "under %s. A restart that builds this class's instances "
+                        "in another order makes an instance replay another "
+                        "one's artifact, with no error when their inputs match. "
+                        "Set self.prefix on the module for a stable cache name.",
+                        type(self).__qualname__,
+                        compile_prefix,
+                    )
         original_init(self, compile_prefix=compile_prefix, is_encoder=is_encoder)
 
     patched_init._tpu_compile_prefix_isolation_patch = True
     TorchCompileWithNoGuardsWrapper.__init__ = patched_init
     logger.info(
         "Applied TPU patch: per-instance compile-artifact cache isolation "
-        "(compile_prefix keyed off self.prefix)."
+        "(compile_prefix keyed off self.prefix, else class name and index)."
     )
 
 

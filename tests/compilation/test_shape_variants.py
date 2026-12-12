@@ -687,6 +687,53 @@ def test_real_split_graph_input_moves_past_an_intermediate(tmp_path):
     in_child(partial(_real_split_input_moves_past_an_intermediate, str(tmp_path)))
 
 
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class UnprefixedModel(nn.Module):
+    """`waves` opaque calls, and no self.prefix, so the compile-prefix patch
+    names each instance after its class and its index within the class."""
+
+    def __init__(
+        self, *, vllm_config: VllmConfig, prefix: str = "", waves: int = 1
+    ) -> None:
+        super().__init__()
+        self.waves = waves
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for _ in range(self.waves):
+            x = WAVE(x)
+        return x
+
+
+def _unprefixed_instances_start(cache_root, first_start):
+    # vLLM's own compile cache, not the AOT artifact: an AOT artifact records
+    # the compile prefix itself, so a restart would not read it from the patch.
+    config, backend = prepare(cache_root, aot=False)
+    vllm_torchtpu._patch_vllm_compile_prefix_isolation()
+    with set_current_vllm_config(config):
+        models = [UnprefixedModel(vllm_config=config, waves=w) for w in (1, 2)]
+    for model in models:
+        warm(model, config)
+    compiled = [(n, model.waves) for model in models for n in BUCKETS]
+    assert backend.compiled == (compiled if first_start else [])
+
+    # Each instance runs the executable built from its own graph.
+    CALLS.clear()
+    for model in models:
+        run(model, config, 16)
+    assert CALLS == [(16, 1), (16, 2)]
+    name = f"{UnprefixedModel.__module__}.{UnprefixedModel.__qualname__}"
+    rank_dir = os.path.dirname(config.compilation_config.local_cache_dir)
+    assert {f"{name}_0", f"{name}_1"} <= set(os.listdir(rank_dir))
+
+
+def test_unprefixed_instances_reload_their_own_cache_after_a_restart(tmp_path):
+    """Two instances of a class without self.prefix, in two processes on one
+    cache root: the second start compiles nothing, and each instance gets its
+    own artifacts back under its class name and index."""
+    in_child(partial(_unprefixed_instances_start, str(tmp_path), True))
+    in_child(partial(_unprefixed_instances_start, str(tmp_path), False))
+
+
 def _warm_start_reuses_the_cache(cache_root):
     config, backend = prepare(cache_root)
     starts = count_starts()
