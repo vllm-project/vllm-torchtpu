@@ -262,7 +262,7 @@ def _encode_video_item(
         pixel_key: Keyword argument name for the video pixel values tensor.
         grid_key: Keyword argument name for the video grid shape tensor.
         item_kwargs: Multimodal keyword arguments for a single video item
-            (with grid shaped `[1, 3]`).
+            (with a `[1, 3]` grid tensor or a one-row list grid).
         max_patches: Maximum number of patches allowed per vision forward pass.
 
     Returns:
@@ -305,8 +305,13 @@ def _encode_video_item(
         row_start = t_start * rows_per_t
         row_end = (t_start + chunk_len) * rows_per_t
 
-        chunk_grid = grid[:1].clone()
-        chunk_grid[0, 0] = chunk_len
+        if isinstance(grid, torch.Tensor):
+            chunk_grid = grid[:1].clone()
+            chunk_grid[0, 0] = chunk_len
+        else:
+            # A batch split into groups gets its grid from the model's
+            # `select_encoder_cudagraph_items`, which Qwen-VL returns as a list.
+            chunk_grid = [[chunk_len, h, w]]
 
         chunk_kwargs = dict(item_kwargs)
         chunk_kwargs[pixel_key] = pixels[row_start:row_end]
