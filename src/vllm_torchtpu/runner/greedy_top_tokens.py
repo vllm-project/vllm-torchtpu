@@ -972,9 +972,7 @@ def find_passthrough_head_owner(
     from ``runner/distributed_sampling.py``, so ``TPU_GREEDY_TOP_TOKENS`` and
     ``tpu_vocab_parallel_sampling`` admit the same models.
     """
-    # A draft model or owner proxy without ``modules()`` is its own owner.
-    modules_fn = getattr(model, "modules", None)
-    for module in modules_fn() if callable(modules_fn) else (model,):
+    for module in model.modules():
         processor = getattr(module, "logits_processor", None)
         head = getattr(module, "lm_head", None)
         # vLLM's LoRA wrappers forward attribute lookups to the layer they
