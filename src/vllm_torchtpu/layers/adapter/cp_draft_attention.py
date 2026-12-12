@@ -771,6 +771,16 @@ def attend_pages(
     nbuf = 4 if "pf4" in opt else 3 if "pf3" in opt else 2
     group = max(min(_ATTEND_GROUP, num_reqs), 1)
     num_steps = -(-num_reqs // group)
+    # The call reserves its VMEM limit: size it to the buffers plus each
+    # request's live arrays in a step (f32 scores and probabilities, the
+    # unpacked words, K and V per half), about twice what the compiler takes,
+    # instead of a fixed 48 MiB; within [16, 48] MiB (the compiler's own
+    # scratch at small geometries, today's limit at large ones).
+    page_bytes = page_size * words * packing * width * kv_cache.dtype.itemsize
+    q_bytes = q_block * num_heads * head_dim * q.dtype.itemsize
+    scratch = nbuf * group * (num_cols * page_bytes + q_bytes) + 2 * group * q_bytes
+    live = keys * (2 * halves * rows * 4 + width * 4 + halves * head_dim * (2 + 4))
+    vmem_limit = min(max(-(-(scratch + group * live) // (1 << 20)), 16), 48) * (1 << 20)
     k_mult = sm_scale * (1.0 if k_scale is None else k_scale)
     v_mult = 1.0 if v_scale is None else v_scale
 
@@ -1109,7 +1119,7 @@ def attend_pages(
         # row ranges from a well-formed cu_q_lens, which the kernel trusts.
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=48 * 1024 * 1024,
+            vmem_limit_bytes=vmem_limit,
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         ),
