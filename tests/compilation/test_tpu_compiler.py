@@ -465,6 +465,7 @@ class TestTpuCompilerCache:
         }
         assert custom_op_boundaries <= hashed
         assert {
+            "vllm_torchtpu/distributed/dp_tp_mesh.py",
             "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
