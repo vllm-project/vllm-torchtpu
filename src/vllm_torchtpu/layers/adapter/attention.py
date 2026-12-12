@@ -1113,8 +1113,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
         if not self.tuned_tiles:
             return
         parallel_config = vllm_config.parallel_config
-        dcp = getattr(parallel_config, "decode_context_parallel_size", 1) > 1
-        pcp = getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
+        dcp = parallel_config.decode_context_parallel_size > 1
+        pcp = parallel_config.prefill_context_parallel_size > 1
         batched = (
             self._kernel_entry is _pallas_rpa_kernel_batched and self.head_size != 64
         )
