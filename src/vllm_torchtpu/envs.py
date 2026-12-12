@@ -179,6 +179,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_DECODE_K21: str = ""
     TPU_MINIMAX_M3_INDEXER_K20: str = ""
+    TPU_MINIMAX_M3_INDEXER_BSL: str = ""
+    TPU_MINIMAX_M3_INDEXER_FUSED_PICKS: bool = False
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
@@ -1659,6 +1661,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ahead group start its page copies unpredicated. Use "ds+fb" ("fb"
     # alone multiplies the bodies and measured ~5x slower). Empty = off.
     "TPU_MINIMAX_M3_INDEXER_K20": env_str("TPU_MINIMAX_M3_INDEXER_K20", ""),
+    # MSA indexer prefill super-tiles for the unpaired prefill tiles (needs
+    # TPU_MINIMAX_M3_INDEXER_PREFILL_OPT "unpair"): "st<N>" (2..8) = a page
+    # group fetched once per run of up to N tiles of one request and scored
+    # per tile, bitwise, same output layout. "probe_*" = bench timing probes
+    # (wrong scores). Empty = off.
+    "TPU_MINIMAX_M3_INDEXER_BSL": env_str("TPU_MINIMAX_M3_INDEXER_BSL", ""),
+    # With TPU_MINIMAX_M3_INDEXER_BSL "st<N>" and
+    # TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS > 0: the large (prefill) class's
+    # super-tile kernel also runs the slot lists' first pass over the scores
+    # it writes (in the VALU slots its MXU-bound dots leave idle) and emits
+    # the picks; `msa_dcp.prefill_fused_fallback` re-picks only the 128-row
+    # blocks a slot ran out for (a grid sized by them, no conditional). Same
+    # candidates bit for bit. False (default): the separate slot kernel.
+    "TPU_MINIMAX_M3_INDEXER_FUSED_PICKS": env_bool(
+        "TPU_MINIMAX_M3_INDEXER_FUSED_PICKS", False
+    ),
     # TPU_MOE_SKIP_PADDED_TOKENS drops padded rows from the grouped matmul only
     # in batches of at least this many routes (T * top_k); smaller batches run
     # them as with the skip off (bitwise for real rows). 0 = every size.
