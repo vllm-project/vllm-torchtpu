@@ -536,6 +536,9 @@ class TestTpuCompilerCache:
             "TPU_VISIBLE_DEVICE_PATHS",
             "LWS_WORKER_INDEX",
             "LWS_LEADER_ADDRESS",
+            "VLLM_TPU_AGENTIC_TELEMETRY",
+            "VLLM_TPU_REPLICA_ID",
+            "VLLM_TPU_AGENTIC_SERVER_TOKEN",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
@@ -1404,7 +1407,7 @@ class TestTpuCompilerCache:
         monkeypatch.setattr(
             tpu_compiler,
             "_tpu_backend",
-            lambda graph, inputs: (lambda *args: backend(graph, inputs)(*args)),
+            lambda graph, inputs: lambda *args: backend(graph, inputs)(*args),
         )
         compile(a)
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))

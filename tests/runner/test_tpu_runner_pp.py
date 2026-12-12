@@ -283,6 +283,7 @@ class TestHandOffConstruction:
             vllm_config=None,
             device=torch.device("cpu"),
             enforce_eager=True,
+            _enable_agentic_padding_telemetry=lambda: None,
         )
 
         def intermediate_tensors(num_tokens, zeros):
