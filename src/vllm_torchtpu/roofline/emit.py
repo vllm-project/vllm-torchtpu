@@ -143,15 +143,29 @@ def _supplied_entry(
 def _append_execution_and_draft_provenance(
     plan: ServingPlan, supplied_values: list[dict[str, object]]
 ) -> None:
-    """Append non-default host-table and draft CLI provenance entries."""
+    """Append non-default execution, host-table, and draft CLI provenance entries."""
     scenario = plan.scenario
     entries: tuple[tuple[bool, str, str, object, str], ...] = (
+        (
+            scenario.execution != "full",
+            "execution",
+            "--execution",
+            scenario.execution,
+            "mode",
+        ),
         (
             scenario.host_table_residency != "auto",
             "host_table_residency",
             "--host-table-residency",
             scenario.host_table_residency,
             "mode",
+        ),
+        (
+            scenario.prefill_draft,
+            "prefill_draft",
+            "--prefill-draft",
+            True,
+            "flag",
         ),
         (
             plan.draft_config_source is not None,
