@@ -149,16 +149,25 @@ def produce(
         )
     key, value = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
     index_heads = index_qk.shape[1] // index_dim - 1
-    iq = index_rope(
-        gemma_norm(
-            index_qk[:, :-index_dim].reshape(len(index_qk), index_heads, index_dim),
-            niq,
-            norm_eps,
-        ),
-        positions,
-        trig,
-        rotary_dim,
-    )
+    iq = None
+    if envs.VLLM_TPU_QSA_PREFILL_IQPREP_FUSED:
+        from . import qsa_qprep_fused as qpf
+
+        if qpf.index_applies(len(index_qk), index_heads, index_dim, rotary_dim):
+            iq = qpf.fused_index_qprep(
+                index_qk, niq, positions, trig, norm_eps, rotary_dim
+            )
+    if iq is None:
+        iq = index_rope(
+            gemma_norm(
+                index_qk[:, :-index_dim].reshape(len(index_qk), index_heads, index_dim),
+                niq,
+                norm_eps,
+            ),
+            positions,
+            trig,
+            rotary_dim,
+        )
     gate = qgate[..., head_dim:] if gate is None else gate
     return q, key, value, gate, iq, index_qk[:, -index_dim:]
 

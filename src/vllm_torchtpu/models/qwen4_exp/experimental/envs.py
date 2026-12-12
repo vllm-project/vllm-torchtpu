@@ -809,6 +809,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_INDEXER_SMALL_CHUNK", 0
     ),
+    "VLLM_TPU_QSA_PREFILL_IQPREP_FUSED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_IQPREP_FUSED", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_LANE_SUM": env_str("VLLM_TPU_QSA_PREFILL_LANE_SUM", ""),
     "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX": env_str(
         "VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX", ""

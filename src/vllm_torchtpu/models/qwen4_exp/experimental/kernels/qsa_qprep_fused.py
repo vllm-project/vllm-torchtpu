@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused QSA prefill query prep (VLLM_TPU_QSA_PREFILL_QPREP_FUSED, default off).
+"""Fused QSA prefill query prep (VLLM_TPU_QSA_PREFILL_QPREP_FUSED, default off),
+and the indexer's query prep (``fused_index_qprep``, VLLM_TPU_QSA_PREFILL_IQPREP_FUSED).
 
 Computes the prefill walk query
 ``main_rope(gemma_norm(qgate[..., :D], nq, eps), positions, trig, rotary_dim)``
@@ -209,3 +210,125 @@ def fused_qprep(
         interpret=interpret,
         name="qsa_qprep_fused",
     )(qgate, w, c, s, p)
+
+
+def _fma_bf16(a, b, c):
+    """``qsa._fma(a, b, c)`` bit for bit, in f32 (no optimization barriers needed:
+    Mosaic neither reassociates nor contracts the two-sum)."""
+    product = a * b
+    high = product + c
+    z = high - product
+    residual = (product - (high - z)) + (c - z)
+    bits = jax.lax.bitcast_convert_type(high, jnp.uint32)
+    tie = (bits & jnp.uint32(0xFFFF)) == jnp.uint32(0x8000)
+    # A tie has nonzero low bits, so `high` is finite and nonzero: nextafter is
+    # one step of the magnitude bits, up or down by the sign.
+    up = jnp.where(high > 0, bits + jnp.uint32(1), bits - jnp.uint32(1))
+    down = jnp.where(high > 0, bits - jnp.uint32(1), bits + jnp.uint32(1))
+    stepped = jnp.where(
+        tie & (residual > 0), up, jnp.where(tie & (residual < 0), down, bits)
+    )
+    return _rne(jax.lax.bitcast_convert_type(stepped, jnp.float32))
+
+
+def _index_kernel(
+    qk_ref, w_ref, c_ref, s_ref, p_ref, iq_ref, *, heads, head_dim, rotary_dim, eps
+):
+    lane = jax.lax.broadcasted_iota(jnp.int32, (qk_ref.shape[0], head_dim), 1)
+    low = lane < rotary_dim // 2
+    c = c_ref[:, 0, :]
+    s = s_ref[:, 0, :]
+    for head in range(heads):
+        x = qk_ref[:, head * head_dim : (head + 1) * head_dim].astype(jnp.float32)
+        mean = jnp.mean(x * x, axis=-1, keepdims=True)
+        y = _rne(x * jax.lax.rsqrt(mean + eps) * w_ref[...])
+        partner = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
+        # index_rope: lanes d < h: B(y[d] c - B(y[d + h] s)); h <= d < 2h:
+        # B(y[d - h] s + B(y[d] c)), with c, s of lane d mod h (h = rotary_dim / 2).
+        a = jnp.where(low, y, partner)
+        b = jnp.where(low, c, s)
+        addend = jnp.where(low, -_rne(partner * s), _rne(y * c))
+        out = jnp.where(lane < rotary_dim, _fma_bf16(a, b, addend), y)
+        iq_ref[:, head, :] = out.astype(iq_ref.dtype)
+
+
+def index_applies(rows: int, heads: int, head_dim: int, rotary_dim: int) -> bool:
+    """Return True when the fused index-query prep serves this step."""
+    return (
+        rows >= MIN_ROWS
+        and rows % TOKEN_BLOCK == 0
+        and heads >= 1
+        and head_dim == _LANES
+        and 0 < rotary_dim <= _LANES
+        and rotary_dim % 2 == 0
+    )
+
+
+def fused_index_qprep(
+    index_qk,
+    niq,
+    positions,
+    trig,
+    norm_eps,
+    rotary_dim,
+    *,
+    token_block=TOKEN_BLOCK,
+    interpret=False,
+):
+    """``qsa.index_rope(qsa.gemma_norm(index_qk[:, :-D] as [T, H, D]))`` bit for
+    bit (VLLM_TPU_QSA_PREFILL_IQPREP_FUSED).
+
+    ``index_qk`` bf16 ``[T, (H + 1) * D]`` (H index-query heads then the index
+    key) -> bf16 ``[T, H, D]``. Reads the projection in its 2-D token-major form
+    and keeps every head's D = 128 dims on lanes, where the XLA form runs the
+    RoPE halves as [T, H, rotary_dim / 2] fusions on 32 of 128 lanes. Despite the
+    flag's name it serves any ``qsa.produce`` step ``index_applies`` accepts
+    (bit-exact either way).
+    """
+    rows, width = index_qk.shape
+    head_dim = niq.shape[0]
+    heads = width // head_dim - 1
+    if width != (heads + 1) * head_dim or not index_applies(
+        rows, heads, head_dim, rotary_dim
+    ):
+        raise ValueError(
+            f"fused_index_qprep: unsupported shape {index_qk.shape} / "
+            f"head_dim {head_dim} / rotary_dim {rotary_dim}"
+        )
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(
+        "QSA IQPREP-FUSED ENGAGED: %d rows, %d index heads, rotary %d "
+        "(VLLM_TPU_QSA_PREFILL_IQPREP_FUSED)",
+        rows,
+        heads,
+        int(rotary_dim),
+    )
+    w = (1 + niq.astype(jnp.float32)).reshape(1, head_dim)
+    c, s = rope_tables(positions, trig, rotary_dim)
+    p = jnp.asarray(_partner_matrix(rotary_dim), jnp.float32)
+    tb = int(token_block)
+    return pl.pallas_call(
+        functools.partial(
+            _index_kernel,
+            heads=heads,
+            head_dim=head_dim,
+            rotary_dim=int(rotary_dim),
+            eps=float(norm_eps),
+        ),
+        grid=(rows // tb,),
+        in_specs=[
+            pl.BlockSpec((tb, width), lambda i: (i, 0)),
+            pl.BlockSpec((1, head_dim), lambda i: (0, 0)),
+            pl.BlockSpec((tb, 1, _LANES), lambda i: (i, 0, 0)),
+            pl.BlockSpec((tb, 1, _LANES), lambda i: (i, 0, 0)),
+            pl.BlockSpec((_LANES, _LANES), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((tb, heads, head_dim), lambda i: (i, 0, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, heads, head_dim), index_qk.dtype),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",), vmem_limit_bytes=VMEM_LIMIT
+        ),
+        interpret=interpret,
+        name="qsa_iqprep_fused",
+    )(index_qk, w, c, s, p)
