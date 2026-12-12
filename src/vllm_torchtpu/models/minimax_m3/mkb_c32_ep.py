@@ -1,0 +1,544 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: the c32 EP MoE block as one MKB op (mkb.ep_layer.ep_moe) per EP layer.
+
+With TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn + ATTN_KIND=c32split, every attention layer runs the c32 split MKB op up to
+o_proj; the served MoE then consumes the o_proj output (AR1 + residual add + post-attention norm + router + shared +
+EP routed + AR2). On the decode buckets listed in TPU_MINIMAX_M3_MK_BACKBONE_C32_EP (e.g. "48,64,96"), each EP
+layer instead takes the o_proj PARTIAL (no AR) and runs ONE op right after its attention op: ep_moe(xa, residual) ->
+(moe_out after AR2, new residual). The served MoE module of that layer is skipped; the layer returns exactly what the
+served layer returns (moe_out, residual = xa_sum + residual), so the next layer's input norm reads the same stream.
+
+Per-bucket form (TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM): "<T>=<ar>[:s<slots>][:ovl=<knobs>];..." e.g.
+"48=hier_full:ovl=a+b;64=rh_i8@4:s3:ovl=a+b2+d;96=rh_bf16@4:s3:ovl=a+b2+d". <ar> is Kernel A's in-kernel AR form
+(ep_layer.ep_moe ar=): flat | hier_full | hier_ag | rh_bf16 | rh_i8 | rh_i8rs (rh: "@parts"); s<slots>: the routed
+weight stream's slots (a DMA depth: same bits); ovl: ep_routed.overlap_knobs (a, b, b2, d; "+" or "," joined; same
+bits). "T:<ar>" entries and "," between entries (62's MKB_C32B_FORM, e.g. "48:hier_ag,64:rh_i8@4") parse too.
+Every listed bucket needs a form entry. The bucket selection is static (a shape guard, as SKIP_TOKENS), never an
+in-graph cond.
+
+Served semantics kept (how each is matched; c32_ep_op.md):
+  - router: the layer's own gate weight (mega_moe.router_weight: the f32 GateLinear weight, or the bf16 copy both
+    paths read under gate_bf16) and correction bias, Kernel A's bf16-pass router dot (the served f32 GateLinear at
+    default precision), sigmoid + bias top-4 (rowmax, lowest-id ties), renorm, x routed_scaling_factor, bf16;
+  - expert permutation: router rows and expert weights are loaded in slot order (moe_permutation / moe_permute
+    permute_router): the stored tensors already route in physical ids; a layer whose router is NOT permuted
+    (per-step _perm_table gather) is refused;
+  - redundant experts: the layer's own replica-moves buffer (moe_redundant.served_table = _rx_moves, static per
+    layer: registered once at load, never refreshed), TPU_MOE_REPLICA_MOVES_REFINE rounds, experts_start = rank *
+    slots (checked against the layer's _experts_start at arm);
+  - skip padded: the step's padding mask (token_padding, as mega_moe._padding) zeroes padded rows' router weights;
+    with TPU_MOE_SKIP_PADDED_TOKENS their routes take id -1 before the moves (no load, no slot);
+  - expert weights / scales: the layer's w13 / w2 and their scales as stored (bf16 pairs in i32 words under
+    MOE_REQUANTIZE_SCALE_DTYPE=bfloat16, else f32);
+  - shared expert: this rank's e4m3 gate_up / down slices + per-channel scales (Kernel A's bf16 dot, not the served
+    split-e4m3 bits: the EP segment runs behind its own flag + GSM, DESIGN.md);
+  - post-attention norm: the hoisted f32 1 + w (its NORM_STACK row when stacked).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+from collections.abc import Mapping
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import torch
+from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+I32 = jnp.int32
+AR_FORMS = ("flat", "hier_full", "hier_ag", "rh_bf16", "rh_i8", "rh_i8rs")
+DEFAULT_SLOTS = 3
+# the op's operands, in order (every one is this rank's tensor; is_padding the step's whole mask buffer)
+OP_ARGS = ("xa", "res", "norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "w13", "s13", "w2", "s2",
+           "moves", "is_padding")
+# the 6144 swiglu-oai constants Kernel A / gmm_decode_stream hard-code (limit, alpha, beta)
+SWIGLU = (7.0, 1.702, 1.0)
+
+
+@dataclasses.dataclass(frozen=True)
+class EpForm:
+    ar: str = "flat"
+    slots: int = DEFAULT_SLOTS
+    ovl: tuple = ()  # sorted overlap knobs
+
+
+def parse_buckets(spec: str | None) -> tuple[int, ...]:
+    """TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: "48,64,96" (or "+" joined) -> (48, 64, 96); empty -> () (off)."""
+    spec = (envs.TPU_MINIMAX_M3_MK_BACKBONE_C32_EP if spec is None else spec) or ""
+    out = []
+    for tok in re.split(r"[,+\s]+", spec.strip()):
+        if not tok:
+            continue
+        if not tok.isdigit() or int(tok) <= 0:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP={spec!r}: {tok!r} is not a positive bucket size")
+        out.append(int(tok))
+    return tuple(sorted(set(out)))
+
+
+def _check_ar(ar: str, where: str) -> None:
+    base, _, parts = ar.partition("@")
+    if base not in AR_FORMS:
+        raise ValueError(f"{where}: AR form {ar!r} not in {AR_FORMS} (rh_*: optional @parts)")
+    if parts and (not base.startswith("rh_") or not parts.isdigit() or int(parts) < 1):
+        raise ValueError(f"{where}: AR form {ar!r}: '@parts' only on rh_* forms, a positive integer")
+
+
+def parse_forms(spec: str | None) -> dict[int, EpForm]:
+    """TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM -> {T: EpForm} (module docstring)."""
+    from vllm_torchtpu.kernels.experimental.mkb import ep_routed
+
+    spec = (envs.TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM if spec is None else spec) or ""
+    where = f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM={spec!r}"
+    out: dict[int, EpForm] = {}
+    for entry in re.split(r";|,(?=\s*\d+\s*[=:])", spec.strip()):
+        entry = entry.strip()
+        if not entry:
+            continue
+        m = re.fullmatch(r"(\d+)\s*[=:]\s*(.+)", entry)
+        if m is None:
+            raise ValueError(f"{where}: entry {entry!r} is not '<T>=<ar>[:s<slots>][:ovl=<knobs>]'")
+        t, items = int(m.group(1)), m.group(2).split(":")
+        ar = items[0].strip()
+        _check_ar(ar, where)
+        slots, ovl = DEFAULT_SLOTS, frozenset()
+        for it in items[1:]:
+            it = it.strip()
+            if re.fullmatch(r"s\d+", it) and int(it[1:]) >= 1:
+                slots = int(it[1:])
+            elif it.startswith("ovl="):
+                try:
+                    ovl = ep_routed.overlap_knobs(it[4:])
+                except AssertionError as e:
+                    raise ValueError(f"{where}: {it!r}: {e}") from None
+            else:
+                raise ValueError(f"{where}: unknown item {it!r} in {entry!r} (s<slots> | ovl=<knobs>)")
+        if t in out:
+            raise ValueError(f"{where}: T={t} given twice")
+        out[t] = EpForm(ar=ar, slots=slots, ovl=tuple(sorted(ovl)))
+    return out
+
+
+def env_refusals(env: Mapping[str, str]) -> list[str]:
+    """The C32_EP items of mkb_backbone.env_refusals (MK_BACKBONE on, mode not layout)."""
+    def _on(name):
+        return str(env.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
+
+    raw = env.get("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP", "") or ""
+    form_raw = env.get("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM", "") or ""
+    try:
+        buckets = parse_buckets(raw)
+    except ValueError as e:
+        return [str(e)]
+    if not buckets:
+        return [] if not form_raw.strip() else [
+            "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM is set but TPU_MINIMAX_M3_MK_BACKBONE_C32_EP is empty (off)"]
+    out = []
+    mode_ = env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") or "full"
+    kind = env.get("TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16") or "c16"
+    if mode_ != "attn" or kind != "c32split":
+        out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP needs TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn and ATTN_KIND=c32split "
+                   f"(got mode {mode_!r}, kind {kind!r})")
+    try:
+        forms = parse_forms(form_raw)
+    except ValueError as e:
+        return out + [str(e)]
+    if missing := [t for t in buckets if t not in forms]:
+        out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP buckets {missing} have no TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM "
+                   "entry ('<T>=<ar>[:s<slots>][:ovl=<knobs>]')")
+    if extra := sorted(set(forms) - set(buckets)):
+        out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM has entries {extra} outside TPU_MINIMAX_M3_MK_BACKBONE_C32_EP")
+    try:
+        lo = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS", "0") or 0)
+        hi = int(env.get("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS", "32") or 32)
+    except ValueError:
+        lo, hi = 0, 32
+    skip = {int(s) for s in re.split(r"[,\s]+", env.get("TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", "") or "")
+            if s.isdigit()}
+    for t in buckets:
+        if not max(lo, 1) <= t <= hi or t in skip:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket {t} is not an MKB bucket (MIN..MAX_TOKENS = {lo}..{hi}, "
+                       f"SKIP_TOKENS {sorted(skip) or '-'})")
+        if t % 16:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket {t}: not a multiple of 16 (the decode buckets / the "
+                       "routed stream's row tiling)")
+        if t * 4 > 512:
+            out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket {t}: T x top-4 > 512 routes (served route_prep / "
+                       "one-hot path; T128+ serves the fold path, not mirrored)")
+    for t, f in forms.items():
+        if f.ar.startswith("hier_") and int(env.get("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", "0") or 0) <= 0:
+            out.append(f"C32_EP_FORM T={t} {f.ar} needs TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0 (the two-level layout "
+                       "table)")
+        if f.ar.startswith("rh_") and int(env.get("TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", "0") or 0) <= 0:
+            out.append(f"C32_EP_FORM T={t} {f.ar} needs TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS > 0 (the RH layout table)")
+    if not (_on("TPU_MOE_NVFP4_SKIP_PADDED") and _on("TPU_MOE_SKIP_PADDED_TOKENS")):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP mirrors the c32 served skip-padded routing: needs "
+                   "TPU_MOE_NVFP4_SKIP_PADDED=1 and TPU_MOE_SKIP_PADDED_TOKENS=1")
+    try:
+        red = int(env.get("VLLM_TPU_MOE_REDUNDANT_EXPERTS", "0") or 0)
+    except ValueError:
+        red = 0
+    if red > 0 and not _on("TPU_MOE_REPLICA_ASSIGN_MOVES"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP with VLLM_TPU_MOE_REDUNDANT_EXPERTS needs "
+                   "TPU_MOE_REPLICA_ASSIGN_MOVES=1 (the moves table ep_routed walks)")
+    if not _on("TPU_MOE_ROUTE_PREP") or not (env.get("TPU_GMM_V2_DECODE_STREAM", "") or "").strip():
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP mirrors the served route_prep + gmm_decode_stream EP path: needs "
+                   "TPU_MOE_ROUTE_PREP=1 and TPU_GMM_V2_DECODE_STREAM")
+    if _on("TPU_MOE_TOPK_WEIGHTS_FLOAT32") or (env.get("TPU_MOE_ROUTER_TOPK", "rowmax") or "rowmax") != "rowmax":
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP needs bf16 rowmax top-k routing weights (TPU_MOE_ROUTER_TOPK=rowmax, "
+                   "TPU_MOE_TOPK_WEIGHTS_FLOAT32 off)")
+    if (env.get("TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", "0") or "0").strip() not in ("", "0"):
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP needs TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=0 (c32: every MoE layer EP)")
+    return out
+
+
+# --------------------------------------------------------------------------------------------- the op
+@dataclasses.dataclass(frozen=True)
+class EpCfg:
+    """The statics of the C32_EP op (shared by every EP layer; the rest comes from the operands' shapes)."""
+
+    axis: str
+    n: int
+    num_experts: int
+    local: int
+    groups: int
+    topk: int
+    routed_scale: float
+    eps: float
+    refine: int
+    skip_padded: bool
+    chunk: int
+    forms: tuple  # ((T, EpForm), ...)
+    interpret: bool = False
+
+
+def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None):
+    """The per-rank body: OP_ARGS -> (moe_out [T, H] bf16 after AR2, new residual [T, H] bf16). The bucket's form is
+    a static lookup on T (the op is traced per bucket). tabs: {"hier": tp_all_reduce_hier table, "rh":
+    tp_all_reduce_rh table} (numpy; constants of the trace)."""
+    from vllm_torchtpu.kernels import stacked as stacked_ops
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+
+    forms = dict(cfg.forms)
+    tabs = dict(tabs or {})
+
+    def body(xa, res, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, is_padding):
+        t = int(xa.shape[0])
+        if t not in forms:
+            raise ValueError(f"mkb c32 EP op traced at T={t}, outside TPU_MINIMAX_M3_MK_BACKBONE_C32_EP {sorted(forms)}")
+        f = forms[t]
+        tab = None
+        if f.ar != "flat":
+            tab = tabs.get("hier" if f.ar.startswith("hier_") else "rh")
+            if tab is None:
+                raise ValueError(f"mkb c32 EP op T={t}: AR form {f.ar} has no layout table (not armed)")
+        # padded rows: token_padding marks the suffix [valid, T) (TokenPaddingState.update); the step's whole mask
+        # buffer comes in unsliced (mega_moe._padding), its first T rows are this step's
+        valid = jnp.sum(jnp.logical_not(is_padding.reshape(-1)[:t]).astype(I32))
+        w13, w2 = stacked_ops.as_fp4(w13), stacked_ops.as_fp4(w2)
+        return ep_layer.ep_moe(
+            xa, res, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13[None], s13[None], w2[None], s2[None],
+            moves.reshape(-1), jnp.zeros((), I32), n=cfg.n, rank_axis=cfg.axis, num_experts=cfg.num_experts,
+            local=cfg.local, groups=cfg.groups, topk=cfg.topk, routed_scale=cfg.routed_scale, eps=cfg.eps,
+            chunk=cfg.chunk, slots=f.slots, refine=cfg.refine, skip_padded=cfg.skip_padded, valid=valid,
+            ar=f.ar, ar_tab=tab, interpret=cfg.interpret, overlap=",".join(f.ovl))
+
+    return body
+
+
+def build_op(mesh, cfg: EpCfg, tabs: Mapping[str, Any], name: str):
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    def fake(xa, res, *rest):
+        return torch.empty_like(xa), torch.empty_like(res)
+
+    return mb._jax_op(name, mesh, op_body(cfg, tabs), OP_ARGS, tuple(P(cfg.axis) for _ in OP_ARGS),
+                      (P(cfg.axis), P(cfg.axis)), fake, over={})
+
+
+# ------------------------------------------------------------------------------------------- arming
+def layer_refusal(layer: Any, n: int) -> str | None:
+    """Why this decoder layer's MoE cannot run as the C32_EP op (None: it can). Checked the same on every rank."""
+    from vllm_torchtpu.layers.adapter import moe_redundant, moe_routing, moe_tp_dense
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
+
+    if not getattr(layer, "is_moe_layer", False):
+        return "dense layer"
+    if mega_moe.OP_ATTR in layer.__dict__:
+        return "Kernel A layer (TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS)"
+    moe = layer.block_sparse_moe
+    runner = moe.experts
+    routed = runner.routed_experts
+    if moe_tp_dense.active(routed):
+        return "TP-dense copy (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)"
+    if envs.TPU_MOE_TOPK_WEIGHTS_FLOAT32 or moe_routing._ROUTER_TOPK != "rowmax":
+        return "routing weights in f32 or sort top-k"
+    if moe_routing._SIMULATION_STRATEGY is not None or routed.custom_routing_function is not None:
+        return "custom or simulated routing"
+    if routed.scoring_func != "sigmoid" or not routed.renormalize or routed.use_grouped_topk:
+        return "router is not sigmoid + renormalize"
+    if runner.routed_scaling_factor != 1.0:
+        return "runner-side routed scale"
+    if moe.e_score_correction_bias is None:
+        return "no correction bias"
+    if getattr(routed, "_perm_table", None) is not None and not getattr(routed, "_perm_router", False):
+        return "expert permutation by a per-step gather (router rows not permuted at load)"
+    sw = []
+    for a, d in (("swiglu_limit", SWIGLU[0]), ("swiglu_alpha", SWIGLU[1]), ("swiglu_beta", SWIGLU[2])):
+        v = next((getattr(m, a) for m in (routed, runner) if getattr(m, a, None) is not None), d)
+        sw.append(float(v))
+    sw = tuple(sw)
+    if sw != SWIGLU:
+        return f"swiglu {sw} != {SWIGLU} (Kernel A / the stream hard-code it)"
+    gu, dn = moe.shared_experts.gate_up_proj, moe.shared_experts.down_proj
+    for lin in (gu, dn):
+        w, s = lin.weight, getattr(lin, "weight_scale", None)
+        if w.dtype != torch.float8_e4m3fn or s is None or s.dim() != 1 or getattr(lin, "bias", None) is not None:
+            return "shared expert linears are not e4m3 per-channel"
+    if envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS:
+        return "shared expert W8A8 at small rows"
+    g = mega_moe.router_weight(moe)
+    if g.dtype not in (torch.float32, torch.bfloat16) or g.dim() != 2:
+        return f"router weight {g.dtype} {tuple(g.shape)}"
+    if norm_hoist.hoisted_weight(layer.post_attention_layernorm) is None:
+        return "post-attention norm not hoisted (TPU_MINIMAX_M3_NORM_WEIGHT_HOIST)"
+    if moe_redundant.native_experts(routed) is None or moe_redundant.served_table(routed) is None \
+            or not moe_redundant.MOVES:
+        # ep_routed walks a replica-moves table (the c32 served rx2 + MOVES)
+        return "no replica moves table (VLLM_TPU_MOE_REDUNDANT_EXPERTS + TPU_MOE_REPLICA_ASSIGN_MOVES)"
+    e = int(g.shape[0])
+    if e % n:
+        return f"{e} experts over {n} ranks"
+    s13 = routed.w13_weight_scale
+    if s13.dim() != 4 or s13.dtype not in (torch.int32, torch.float32):
+        return f"w13 scale {s13.dtype} {tuple(s13.shape)} (not [G, K/128, 1, N] f32 / bf16 pairs)"
+    return None
+
+
+def layer_geom(layer: Any, n: int) -> tuple[int, int, int]:
+    """(num_experts, native experts per rank, slots per rank) of an EP layer."""
+    from vllm_torchtpu.layers.adapter import moe_redundant
+
+    routed = layer.block_sparse_moe.experts.routed_experts
+    e = int(layer.block_sparse_moe.gate.weight.shape[0])
+    local = moe_redundant.native_experts(routed) or e // n
+    return e, int(local), int(routed.w13_weight.shape[0])
+
+
+def cfg_for(layer: Any, axis: str, n: int, forms: Mapping[int, EpForm]) -> EpCfg:
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream as gds
+    from vllm_torchtpu.layers.adapter import moe_redundant
+
+    routed = layer.block_sparse_moe.experts.routed_experts
+    e, local, groups = layer_geom(layer, n)
+    spec = gds.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
+    chunk = int(spec[0]) if spec else 1536
+    return EpCfg(axis=axis, n=n, num_experts=e, local=local, groups=groups,
+                 topk=int(routed.top_k if hasattr(routed, "top_k") else 4),
+                 routed_scale=float(routed.routed_scaling_factor),
+                 eps=float(layer.post_attention_layernorm.variance_epsilon),
+                 refine=int(moe_redundant.MOVES_REFINE),
+                 skip_padded=bool(envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS),
+                 chunk=chunk, forms=tuple(sorted(forms.items())))
+
+
+def arm(plan: Any, layers: list, armed: Any, n: int) -> int:
+    """mkb_backbone._arm_attn_c32's C32_EP step: one op for every EP layer (keyed on EpCfg), plan.ep_by_attn =
+    {attention layer_id: op key}, plan.ep_buckets. Raises when a listed bucket or any MoE layer cannot be served
+    (every MoE layer takes the op on a C32_EP bucket; the dense layers keep their served MLP)."""
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    buckets = parse_buckets(None)
+    if not buckets:
+        return 0
+    name = "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP"
+    forms = parse_forms(None)
+    if missing := [t for t in buckets if t not in forms]:
+        raise RuntimeError(f"{name}: buckets {missing} have no TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM entry")
+    forms = {t: forms[t] for t in buckets}
+    tabs = {}
+    if any(f.ar.startswith("hier_") for f in forms.values()):
+        tabs["hier"] = pallas_all_reduce._hier_table(armed.mesh, n, 0)
+    if any(f.ar.startswith("rh_") for f in forms.values()):
+        tabs["rh"] = pallas_all_reduce._rh_table(armed.mesh, n)
+    if none := [k for k, v in tabs.items() if v is None]:
+        raise RuntimeError(f"{name}: no {none} all-reduce layout table on this mesh (forms {forms})")
+    tp_rank = int(get_tp_group().rank_in_group)
+    site_idx = {s.idx for s in plan.sites}
+    reasons, eps = {}, []
+    for i, ly in enumerate(layers):
+        if not getattr(ly, "is_moe_layer", False):
+            continue
+        if i not in site_idx:
+            reasons["attention not on the c32 MKB op"] = reasons.get("attention not on the c32 MKB op", 0) + 1
+            continue
+        why = layer_refusal(ly, n)
+        if why is not None:
+            reasons[why] = reasons.get(why, 0) + 1
+            continue
+        eps.append(i)
+    if reasons or not eps:
+        raise RuntimeError(f"{name}: MoE layers not armable: {reasons or 'none found'}")
+    for i in eps:
+        ly = layers[i]
+        c = cfg_for(ly, plan.axis, n, forms)
+        h = int(ly.post_attention_layernorm.weight.shape[0])
+        for t, f in forms.items():
+            _check_form(t, f, h, n, c)
+        start = getattr(ly.block_sparse_moe.experts.routed_experts, "_experts_start", None)
+        if start is not None and int(start) != tp_rank * c.groups:
+            raise RuntimeError(f"{name}: layer {i} experts_start {int(start)} != rank {tp_rank} x {c.groups} slots (the "
+                               "op takes rank x slots from its mesh index)")
+        key = ("c32ep", c)
+        if key not in plan.ops:
+            plan.ops[key] = build_op(plan.mesh, c, tabs, f"pallas::minimax_m3_mkb_c32ep_{len(plan.ops)}")
+        plan.ep_by_attn[ly.self_attn.layer_id] = key
+    plan.ep_buckets = buckets
+    plan.ep_windows = windows(buckets, _paddings())
+    logger.warning("[mkb] %s: the MoE block of layers %d..%d (%d EP layers) as the c32 EP op at T %s (forms %s, "
+                   "guard windows %s); other buckets keep the served MoE", name, eps[0], eps[-1], len(eps), list(buckets),
+                   {t: (f.ar, f.slots, "+".join(f.ovl) or "-") for t, f in forms.items()}, plan.ep_windows)
+    return len(eps)
+
+
+def _check_form(t: int, f: EpForm, h: int, n: int, c: EpCfg) -> None:
+    """Static checks of one bucket's form (raise at arm, not at the first trace)."""
+    from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+
+    if mk.padded_rows(t) != t:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: T={t} is not a multiple of {mk.ROW_ALIGN}")
+    if t * c.topk > 512:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: T={t} x top-{c.topk} > 512 routes")
+    if mk.rh_form(f.ar) is not None:
+        try:
+            mk.rh_normalize(f.ar, t, h, n)
+        except ValueError as e:
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: T={t} {f.ar}: {e}") from None
+
+
+# ------------------------------------------------------------------------------------------ the call site
+def windows(buckets, paddings=None) -> tuple:
+    """Each C32_EP bucket b as an open interval (lo, hi) holding no other compile bucket (lo / hi: the buckets next
+    to b; none known: b -/+ 8, the decode tile). on_step tests lo < T < hi, never b <= T <= b: on the trace at hint
+    T = b two closed bounds pin the marked-dynamic token dim to b, a specialization Dynamo refuses ("Constraints
+    violated (L['input_ids'].size()[0])", the SKIP_TOKENS boot failure, c32a/ab_dyn_boot.md). The open interval's
+    range [lo + 1, hi - 1] does not collapse and holds b alone, so shape_variants hands that trace exactly b."""
+    pads = sorted(set(paddings or ()))
+    out = []
+    for b in sorted(buckets):
+        lo = max((p for p in pads if p < b), default=b - 8)
+        hi = min((p for p in pads if p > b), default=b + 8)
+        out.append((lo, hi))
+    return tuple(out)
+
+
+def _paddings() -> tuple:
+    """The runner's compile buckets: mkb_backbone._PADDINGS (recorded by arm_route_large, when that exists), else the
+    current vLLM config's compile_sizes (the TPU runner pads every step to one of them); () when neither is known."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    rec = getattr(mb, "_PADDINGS", None)
+    if isinstance(rec, dict) and rec.get("p"):
+        return tuple(int(p) for p in rec["p"])
+    try:
+        from vllm.config import get_current_vllm_config
+
+        sizes = get_current_vllm_config().compilation_config.compile_sizes or ()
+        return tuple(int(p) for p in sizes if isinstance(p, int))
+    except Exception:  # no current config (tests)
+        return ()
+
+
+def on_step(plan: Any, num_tokens) -> bool:
+    """begin_step's static bucket test (a shape guard): whether this step's T is a C32_EP bucket. Off (no buckets):
+    False with no guard."""
+    if not plan.ep_buckets:
+        return False
+    return any(lo < num_tokens < hi for lo, hi in (plan.ep_windows or windows(plan.ep_buckets)))
+
+
+def applies(layer: Any, step: dict | None) -> bool:
+    """Whether this decoder layer's MoE runs as the C32_EP op on this step (step["c32ep"]: the static bucket test of
+    begin_step)."""
+    if not step or not step.get("c32ep"):
+        return False
+    return getattr(layer.self_attn, "layer_id", None) in step["plan"].ep_by_attn
+
+
+def forward(layer: Any, step: dict, xa: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The layer's MoE block on the o_proj partial xa: (moe_out, new residual), the served layer's return."""
+    from vllm_torchtpu.layers.adapter import moe_redundant
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
+
+    plan = step["plan"]
+    moe = layer.block_sparse_moe
+    routed = moe.experts.routed_experts
+    shared = moe.shared_experts
+    gu, dn = shared.gate_up_proj, shared.down_proj
+    op = plan.ops[plan.ep_by_attn[layer.self_attn.layer_id]]
+    return op(xa, residual, norm_hoist.hoisted_weight(layer.post_attention_layernorm), mega_moe.router_weight(moe),
+              moe.e_score_correction_bias, gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
+              routed.w13_weight, routed.w13_weight_scale, routed.w2_weight, routed.w2_weight_scale,
+              moe_redundant.served_table(routed), mega_moe._padding(xa.shape[0], xa.device))
+
+
+def operands_of(layer: Any) -> list[torch.Tensor]:
+    """The module-state tensors forward reads (for the anchor-coverage check)."""
+    from vllm_torchtpu.layers.adapter import moe_redundant
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
+
+    moe = layer.block_sparse_moe
+    routed = moe.experts.routed_experts
+    sh = moe.shared_experts
+    out = [norm_hoist.hoisted_weight(layer.post_attention_layernorm), mega_moe.router_weight(moe),
+           moe.e_score_correction_bias, sh.gate_up_proj.weight, sh.gate_up_proj.weight_scale, sh.down_proj.weight,
+           sh.down_proj.weight_scale, routed.w13_weight, routed.w13_weight_scale, routed.w2_weight,
+           routed.w2_weight_scale]
+    mv = moe_redundant.served_table(routed)
+    return out + ([mv] if mv is not None else [])
+
+
+def unanchored(inner: Any, plan: Any, anchored: list) -> list[str]:
+    """The C32_EP op's module-state operands missing from the anchor list (mkb_backbone._anchor_operands): each must be
+    first read there in every trace, else the MKB bucket trace and a served one differ in input order and the bucket
+    hand-over is refused at boot. A NORM_STACK row is a view of its stack: the stack must be anchored."""
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    ids = {id(t) for t in anchored}
+    by_attn = {s.layer.self_attn.layer_id: s.layer for s in plan.sites}
+    miss = []
+    for lid in sorted(plan.ep_by_attn):
+        ly = by_attn[lid]
+        norm = ly.post_attention_layernorm
+        row = norm.__dict__.get(norm_hoist._ROW, {}).get(norm_hoist._WEIGHT)
+        ops = operands_of(ly)
+        if row is not None:
+            ops = [norm_hoist._STACKS[row[0]]] + ops[1:]
+        names = ("norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "w13", "s13", "w2", "s2", "moves")
+        miss += [f"layer {lid} {nm}" for nm, t in zip(names, ops) if id(t) not in ids]
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    st = token_padding._padding_state
+    if isinstance(st, token_padding.TokenPaddingState) and id(st.local_padding_mask) not in ids:
+        miss.append("token padding mask")
+    return miss
