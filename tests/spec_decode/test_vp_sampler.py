@@ -159,6 +159,21 @@ class TestLocalCandidatesAndTopkCutoff:
         for g, r in zip(got, ref):
             assert torch.equal(g, r)
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64])
+    def test_take_rows_bitwise_matches_gather(self, dtype):
+        torch.manual_seed(8)
+        x = (torch.randn((5, 40)) * 100).to(dtype)
+        if dtype.is_floating_point:
+            x[0, 3] = -0.0
+        if dtype == torch.float32:
+            x[1, 7] = float("nan")
+        index = torch.randint(0, 40, (5, 9), dtype=torch.int64)
+        index[0, 0], index[1, 1] = 3, 7
+        got = vp_sampler._take_rows(x, index)
+        ref = torch.gather(x, 1, index)
+        assert got.dtype == ref.dtype and got.shape == ref.shape
+        assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
+
     def test_local_candidates_ext_matches_kc_plus_one(self):
         torch.manual_seed(1)
         logits = torch.randn((3, 64), dtype=torch.bfloat16)

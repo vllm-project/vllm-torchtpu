@@ -32,6 +32,7 @@ full-vocab ``torch.rand`` allocations.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from typing import Any
 
@@ -202,13 +203,25 @@ def local_candidates(
         pos = _first_kc_desc(cand, kc, cand_bits)
     else:
         pos = torch.sort(cand, dim=-1, descending=True, stable=True).indices[:, :kc]
-    vals = torch.gather(cand, 1, pos)
+    take = _take_rows if use_keys else functools.partial(torch.gather, dim=1)
+    vals = take(cand, index=pos)
     ids = (
-        torch.gather(bid, 1, torch.div(pos, block, rounding_mode="floor")) * block
+        take(bid, index=torch.div(pos, block, rounding_mode="floor")) * block
         + pos % block
         + shard_offset
     )
     return vals, ids.to(torch.int32)
+
+
+def _take_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """``torch.gather(x, 1, index)`` for short rows as one compare-select-sum
+    over the bits (exact: one term per sum is nonzero). A data-dependent
+    gather of a few dozen elements per row costs ~5 us on TPU."""
+    bits, (dtype, _, mode) = _pack_i32(x)
+    cols = torch.arange(x.shape[1], device=x.device, dtype=index.dtype)
+    hit = index.unsqueeze(-1) == cols
+    picked = torch.where(hit, bits.unsqueeze(1), 0).sum(dim=-1, dtype=torch.int32)
+    return _unpack_i32(picked, (dtype, tuple(index.shape), mode), index.shape[0])
 
 
 def merge_candidates(
