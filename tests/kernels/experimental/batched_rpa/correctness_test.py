@@ -225,6 +225,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         nan_new_seq_idx: int | None = None,
         mask_invalid_v: bool | None = None,
         use_causal_mask: bool = True,
+        fp8_mode: str | None = None,
     ):
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -419,6 +420,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
             mask_invalid_v=mask_invalid_v,
+            fp8_mode=fp8_mode,
         )
         output = output[: cu_q_lens[distribution[-1]]]
 
@@ -610,6 +612,36 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+        )
+
+    @parameterized.product(
+        kv_dtype=[jnp.float8_e5m2, jnp.float8_e4m3fn],
+        kv_scales=[(0.5, 0.5), (None, None)],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+    )
+    def test_ragged_paged_attention_fp8_compute(self, kv_dtype, kv_scales, kv_layout):
+        if not jtu.is_device_tpu_at_least(version=5):
+            self.skipTest("Expect TPUv5+")
+        # Two decode sequences (stay BF16 under fp8_mode="prefill") plus three
+        # mixed/prefill sequences.
+        seq_lens = [(1, 200), (1, 77), (192, 328), (128, 180), (64, 255)]
+        k_scale, v_scale = kv_scales
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            kv_dtype,
+            1000,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            kv_layout=kv_layout,
+            distribution=jnp.array([2, 2, len(seq_lens)], dtype=jnp.int32),
+            fp8_mode="prefill",
         )
 
     @parameterized.product(

@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_BATCHED_RPA_FP8_MODE: str = "off"
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -522,6 +523,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # Opt-in FP8xFP8 QK/PV compute inside batched_rpa when the KV cache is FP8
+    # with per-tensor scales: "off" (default BF16 LHS), "prefill" (FP8 only in
+    # RpaCase.MIXED), or "all" (FP8 in both DECODE and MIXED).
+    "TPU_BATCHED_RPA_FP8_MODE": env_with_choices(
+        "TPU_BATCHED_RPA_FP8_MODE",
+        "off",
+        ["off", "prefill", "all"],
+        case_sensitive=False,
+    ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.

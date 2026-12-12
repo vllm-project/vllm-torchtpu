@@ -115,7 +115,7 @@ def calculate_and_store_out(
 
     def _stage_lse(b_idx: int, batch_m: jax.Array, batch_l: jax.Array):
         assert lse_o_vref is not None
-        lse_val = batch_m + jnp.log(jnp.maximum(batch_l, 1e-9))
+        lse_val = flash_attention.compute_lse(batch_m, batch_l, cfgs)
         lse_u32 = lse_o_vref.at[b_idx].bitcast(jnp.uint32)
         lse_ref = lse_u32.reshape(-1, lse_o_vref.shape[-1])
         lse_val = pltpu.bitcast(
