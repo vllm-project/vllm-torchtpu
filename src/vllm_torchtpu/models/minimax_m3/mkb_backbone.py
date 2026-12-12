@@ -157,8 +157,9 @@ class Plan:
     groups: list = dataclasses.field(default_factory=list)  # full mode: (sites, qkvn) per MKB call
     norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
     last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
-    # dense sites / MK_MOE_HIER: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
+    # dense sites / MK_MOE_AR full|ag: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
     ar_tab: tuple = ()
+    rh_tab: tuple = ()  # MK_MOE_AR rh: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -391,7 +392,9 @@ def arm(model: Any) -> int:
                        envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS, sites[0].idx, sites[-1].idx)
     plan = Plan(first=sites[0].idx, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
-                norm_keys=norm_keys, last=last, ar_tab=_ar_tab(armed) if dense_on or moe_hier_mode() else ())
+                norm_keys=norm_keys, last=last,
+                ar_tab=_ar_tab(armed) if dense_on or set(moe_ar_map().values()) - {"rh"} else (),
+                rh_tab=_ar_tab(armed, 6) if "rh" in moe_ar_map().values() else ())
     plan.prologue_op = _build_prologue_op(plan)
     plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
     for g in plan.groups:
@@ -446,32 +449,36 @@ def _dense_sites(layers: list, first: int, norm_keys: dict) -> list:
     return out
 
 
-def moe_hier_mode() -> str:
-    """TPU_MINIMAX_M3_MK_MOE_HIER: "" (flat) | "full" | "ag"."""
-    mode = str(envs.TPU_MINIMAX_M3_MK_MOE_HIER or "")
-    if mode not in ("", "full", "ag"):
-        raise ValueError(f"TPU_MINIMAX_M3_MK_MOE_HIER={mode!r}: '' | full | ag")
-    return mode
+def moe_ar_map() -> dict:
+    """TPU_MINIMAX_M3_MK_MOE_AR "T:mode,..." -> {padded T: mode}, mode full | ag (two-level) | rh (recursive
+    halving, bf16); unlisted T: flat (the served Kernel A form)."""
+    out = {}
+    for item in str(envs.TPU_MINIMAX_M3_MK_MOE_AR or "").split(","):
+        if not item.strip():
+            continue
+        t, _, mode = item.partition(":")
+        if mode not in ("full", "ag", "rh"):
+            raise ValueError(f"TPU_MINIMAX_M3_MK_MOE_AR={envs.TPU_MINIMAX_M3_MK_MOE_AR!r}: T:full|ag|rh,...")
+        out[int(t)] = mode
+    return out
 
 
-def moe_hier_at(t: int, ar_tab: tuple) -> str | None:
-    """The Kernel A / EP all-reduce protocol of a padded step of t rows: the hier mode when TPU_MINIMAX_M3_MK_MOE_HIER
-    is set, t is listed in TPU_MINIMAX_M3_MK_MOE_HIER_TOKENS and the layout table exists; else None (flat)."""
-    mode = moe_hier_mode()
-    if not mode:
-        return None
-    toks = {int(x) for x in str(envs.TPU_MINIMAX_M3_MK_MOE_HIER_TOKENS or "").replace(":", ",").split(",") if x.strip()}
-    if t not in toks:
-        return None
-    if not ar_tab:
-        raise RuntimeError("TPU_MINIMAX_M3_MK_MOE_HIER: no hier layout table (the served hier all-reduce is not armed)")
-    return mode
+def moe_ar_at(t: int, c: Any) -> tuple:
+    """(mode, layout table) of a Kernel A / EP call's all-reduces at padded T, or (None, ()) for flat."""
+    mode = moe_ar_map().get(int(t))
+    if mode is None:
+        return None, ()
+    tab = c.rh_tab if mode == "rh" else c.ar_tab
+    if not tab:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_MOE_AR {t}:{mode}: the served {mode} all-reduce is not armed "
+                           "(no layout table)")
+    return mode, tab
 
 
-def _ar_tab(armed: Any) -> tuple:
+def _ar_tab(armed: Any, at: int = 5) -> tuple:
     """The served Pallas all-reduce's two-level layout table (pallas_all_reduce._hier_table), as nested tuples, or
     () when the hier kernel is not armed (the dense calls then take the flat protocol only)."""
-    tab = armed.op_args[5] if len(armed.op_args) > 5 else None
+    tab = armed.op_args[at] if len(armed.op_args) > at else None
     return () if tab is None else tuple(tuple(int(x) for x in row) for row in tab)
 
 
@@ -623,7 +630,7 @@ def _site_key(plan: Plan, s: LayerSite, moe_offset: int) -> tuple:
     statics = s.layer.__dict__.get("_mega_moe_statics")
     return (s.kind, plan.mode, s.row0, s.offsets, s.layer is s.nxt, float(nxt_norm.variance_epsilon),
             statics if s.kind == "ka" else None, moe_offset if s.kind == "ep" else 0,
-            tuple(mega_moe.options()), moe_hier_mode(), str(envs.TPU_MINIMAX_M3_MK_MOE_HIER_TOKENS or ""))
+            tuple(mega_moe.options()), tuple(sorted(moe_ar_map().items())))
 
 
 # --------------------------------------------------------------------------------------------- the anchor op
@@ -863,7 +870,8 @@ class SiteCfg:
     unstack: tuple = ()  # STACKED / EP_STACKED names passed per layer (RESTACK=0)
     qkvn: bool = True  # False: the call returns (MoE output, residual) for a served front / the final norm
     swiglu: tuple = ()  # dense: the MLP's SwiGLU-OAI (limit, alpha, beta)
-    ar_tab: tuple = ()  # dense / MK_MOE_HIER: Plan.ar_tab (the served hier all-reduce layout table), () = flat only
+    ar_tab: tuple = ()  # dense / MK_MOE_AR full|ag: Plan.ar_tab (the served hier all-reduce layout table), () = flat only
+    rh_tab: tuple = ()  # MK_MOE_AR rh: Plan.rh_tab
 
 
 def _nl(c: SiteCfg) -> int:
@@ -905,7 +913,7 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
         plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None,
         moe_offset=int(moe_offset), decode_rows=int(attn.decode_rows),
         unstack=tuple(x for x in per_names if x in ("tw", "ts") or x.startswith("ep_")),
-        ar_tab=plan.ar_tab if moe_hier_mode() and s.kind in ("ka", "ep") else ())
+        ar_tab=plan.ar_tab if s.kind in ("ka", "ep") else (), rh_tab=plan.rh_tab if s.kind in ("ka", "ep") else ())
 
 
 LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
@@ -1031,11 +1039,11 @@ def layer_body(c: SiteCfg):
         def grp(nm):  # a STACKED / EP_STACKED group's one-layer view (stacked: drop the leading L)
             return per[nm] if nm in per else stk[nm][0]
         moe, kp, dkw, extra_smem = None, None, {}, []
-        # Kernel A / EP: both in-kernel all-reduces flat (the served Kernel A form) or two-level (MK_MOE_HIER)
-        mhier = None if c.moe_kind in (ly.ATTN, ly.DENSE) else moe_hier_at(t, c.ar_tab)
+        # Kernel A / EP: both in-kernel all-reduces flat (the served Kernel A form) , two-level or RH (MK_MOE_AR)
+        mhier, mtab = (None, ()) if c.moe_kind in (ly.ATTN, ly.DENSE) else moe_ar_at(t, c)
         if mhier:
             dkw = dict(moe_hier=mhier)
-            extra_smem = [jnp.asarray(c.ar_tab, I32)]
+            extra_smem = [jnp.asarray(mtab, I32)]
         if c.moe_kind == ly.ATTN:
             moe = ly.ATTN
         elif c.moe_kind == ly.DENSE:

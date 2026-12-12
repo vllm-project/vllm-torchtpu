@@ -86,7 +86,7 @@ class Cfg:
     front: str = ""         # ep_chain: "xla" = the served XLA front (add+norm + split-e4m3 qkv) at the KA -> EP boundary
     oproj_at: str = "idx"   # MKB o_proj weight DMA start (layer.LayerGeom.oproj_at: entry | idx | late)
     nl: int = 1             # ep_chain: layers per layers_call (groups aligned to the 4-layer scale-row cycle)
-    moe_hier: str = ""      # ep_chain mkb_c16: Kernel A / EP all-reduces two-level ("full" | "ag"; LayerGeom.moe_hier)
+    moe_hier: str = ""      # ep_chain mkb_c16: Kernel A / EP all-reduces two-level ("full" | "ag" | "rh"; LayerGeom.moe_hier)
     oproj_ntile: int = 1    # MKB o_proj dot as N column tiles (LayerGeom.oproj_ntile)
     oproj_mode: str = "value"  # MKB o_proj form (LayerGeom.oproj_mode: value | ref | stage)
     q_rows: str = ""        # mixed / ragged step: query rows per request, "+"-joined, summing to <= T (padded) (e.g. "24+8": a prefill tail

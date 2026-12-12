@@ -222,6 +222,26 @@ def test_matches_s5_rh_all_reduce():
     assert _report(got_f, want_f)["residual"]["ndiff"] == 0
 
 
+@pytest.mark.parametrize("t", [8, 32])
+def test_rh_all_reduce_matches_served(t):
+    """hier mode "rh" (MK c32 T64/T96 protocol): both in-kernel all-reduces run tp_all_reduce_rh's bf16
+    recursive-halving tree in RH_PARTS parts; the residual is bitwise with the served composition on the RH kernel
+    (bf16 mode, 2 parts) and every rank holds the same output."""
+    spec = _rh_spec()
+    got, want = _run(t, _weights(seed=6), rh_spec=spec, mk_kw=dict(hier=(spec[0], "rh", 1, 64)))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] == 0
+    assert all(np.array_equal(got[0][r], got[0][0]) for r in range(N))
+    assert rec["out"]["rel_l2"] < 2e-2
+
+
+def test_rh_vs_flat_served_is_caught():
+    """Fault control: Kernel A's rh protocol against the flat served composition must not be bitwise."""
+    spec = _rh_spec()
+    got, want = _run(8, _weights(seed=6), mk_kw=dict(hier=(spec[0], "rh", 1, 64)))
+    assert _report(got, want)["residual"]["ndiff"] > 0
+
+
 def _hier_spec(mode="full"):
     devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
     return (hier.layout_table(devs), mode, 32, 64)

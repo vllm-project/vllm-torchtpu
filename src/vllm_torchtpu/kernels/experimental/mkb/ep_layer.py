@@ -57,7 +57,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     p0_ep_numerics.md: logits within ~1e-7, 0 top-k flips in 98K rows). "f32" (HIGHEST) is more exact than served
     and flips near-tie picks (0.6-0.8% of tokens per layer)."""
     assert router_prec in ("bf16", "f32"), router_prec
-    assert hier in (None, "full", "ag"), hier  # the in-kernel all-reduces' protocol (the parent passes ar_tab)
+    assert hier in (None, "full", "ag", "rh"), hier  # the in-kernel all-reduces' protocol (the parent passes ar_tab)
     mp = mk.padded_rows(t)
     assert mp == t, "EP MoE stage: T a multiple of the row alignment"
     geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,

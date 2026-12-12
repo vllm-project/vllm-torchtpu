@@ -79,9 +79,11 @@ def _seg_jit(cfg, rows, interpret, qkvn, stack, ep):
     nl = len(rows)
     hier = str(getattr(cfg, "moe_hier", "") or "") or None
     tab = None
-    if hier:  # the served two-level all-reduce's layout table of this mesh (TPU device coords)
+    if hier:  # the served two-level (or RH) all-reduce's layout table of this mesh (TPU device coords)
         from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
-        tab = np.asarray(hier_ar.layout_table(jax.devices()[:cfg.n]), np.int32)
+        from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh_ar
+        mod = rh_ar if hier == "rh" else hier_ar
+        tab = np.asarray(mod.layout_table(jax.devices()[:cfg.n]), np.int32)
 
     def f(smem, shared, pers, stacked, meta):
         idx = pers[0]["idx"]
@@ -312,7 +314,7 @@ def _mkb_c16_cast(ops, cfg):
 
 def mkb_c16_hier(t, cfg):
     """mkb_c16 with the Kernel A / EP all-reduces on the two-level protocol (cfg.moe_hier, default "full") and the
-    qkvn epilogue on its chunk landing order (TPU_MINIMAX_M3_MK_MOE_HIER)."""
+    qkvn epilogue on its chunk landing order (TPU_MINIMAX_M3_MK_MOE_AR); moe_hier=rh: the RH protocol."""
     import dataclasses
 
     case = mkb_c16(t, dataclasses.replace(cfg, moe_hier=str(getattr(cfg, "moe_hier", "") or "full")))

@@ -99,7 +99,7 @@ class LayerGeom:
     dense_tnq: int = 512
     dense_w_at: str = "late"
     dense_wq: str = "own"
-    # Kernel A / EP segments: "" (flat) or the two-level protocol ("full" | "ag") of both in-kernel all-reduces
+    # Kernel A / EP segments: "" (flat), the two-level protocol ("full" | "ag") or "rh" of both in-kernel all-reduces
     # (mega_moe kernel hier; the qkvn epilogue then consumes the chunks in the hier landing order). Non-empty: the
     # call takes the SMEM ar_tab operand after l0, as the dense segment does.
     moe_hier: str = ""
@@ -357,7 +357,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     attn = moe == ATTN
     dense = moe == DENSE
     moe_hier = bool(geom.moe_hier) and not attn and not dense
-    assert geom.moe_hier in ("", "full", "ag"), geom.moe_hier
+    assert geom.moe_hier in ("", "full", "ag", "rh"), geom.moe_hier
     has_tab = dense or moe_hier
     assert not dense or (qkvn and ka_parts is None), "dense: qkvn (the next layer's front) and no Kernel A"
     assert not attn or nl == 1, "attention-only: one layer per call (the served MoE runs between calls)"

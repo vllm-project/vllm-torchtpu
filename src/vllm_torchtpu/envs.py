@@ -449,8 +449,7 @@ if TYPE_CHECKING:
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
     TPU_MINIMAX_M3_MK_HEAD: bool = False
     TPU_MINIMAX_M3_MK_HEAD_MAX_TOKENS: int = 24
-    TPU_MINIMAX_M3_MK_MOE_HIER: str = ""
-    TPU_MINIMAX_M3_MK_MOE_HIER_TOKENS: str = "16,24,32"
+    TPU_MINIMAX_M3_MK_MOE_AR: str = ""
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3531,12 +3530,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MK_HEAD_MAX_TOKENS": lambda: int(
         os.getenv("TPU_MINIMAX_M3_MK_HEAD_MAX_TOKENS", "24") or "24"
     ),
-    # MK backbone Kernel A / EP layers: both in-kernel all-reduces on the two-level protocol ("full" | "ag"; "" =
-    # flat, the served Kernel A form) at the padded step sizes in TPU_MINIMAX_M3_MK_MOE_HIER_TOKENS (comma list).
-    # The qkvn epilogue then consumes the all-gather chunks in the hier landing order (qkv f32 accumulation order
-    # differs from flat: GSM-gated). Needs the served hier all-reduce armed (its layout table).
-    "TPU_MINIMAX_M3_MK_MOE_HIER": lambda: os.getenv("TPU_MINIMAX_M3_MK_MOE_HIER", ""),
-    "TPU_MINIMAX_M3_MK_MOE_HIER_TOKENS": lambda: os.getenv("TPU_MINIMAX_M3_MK_MOE_HIER_TOKENS", "16,24,32"),
+    # MK backbone Kernel A / EP layers: the in-kernel all-reduce protocol per padded step size, "T:mode,..." with mode
+    # full | ag (two-level, the served hier kernel's bits) or rh (recursive halving bf16, the served RH kernel's bits);
+    # unlisted T keep the flat protocol (served Kernel A). The qkvn epilogue consumes the all-gather chunks in the
+    # protocol's landing order (qkv f32 accumulation order differs from flat: GSM-gated). c16: "16:full,24:full,32:full"
+    # (T8 stays flat: hier loses there). Needs the served hier / RH all-reduce armed (their layout tables).
+    "TPU_MINIMAX_M3_MK_MOE_AR": lambda: os.getenv("TPU_MINIMAX_M3_MK_MOE_AR", ""),
 }
 
 

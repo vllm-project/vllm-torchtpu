@@ -84,7 +84,7 @@ def test_layer_caches_pinned_hbm():
     assert hbm == want, (hbm, want)
 
 
-@pytest.mark.parametrize("mode", ["full", "ag"])
+@pytest.mark.parametrize("mode", ["full", "ag", "rh"])
 def test_ka_layer_moe_hier_traces(mode):
     """LayerGeom.moe_hier (TPU_MINIMAX_M3_MK_MOE_HIER): the KA layer call takes the layout table as one more SMEM
     operand, runs Kernel A's two-level all-reduces (8 semaphore rows) with the qkvn epilogue, and keeps the caches
@@ -103,7 +103,7 @@ def test_ka_layer_moe_hier_traces(mode):
     shp, max_tiles, mr = b.shapes(T, NB=64)
     jx = {}
     for hier in ("", mode):
-        s = dict(shp, ar_tab=((7, b.N), np.int32)) if hier else shp
+        s = dict(shp, ar_tab=((13 if hier == "rh" else 7, b.N), np.int32)) if hier else shp
         names = list(s)
         mesh = Mesh(np.array(jax.devices()[:b.N]), ("x",))
         f = jax.shard_map(b.body_fn(T, names, max_tiles, mr, moe_hier=hier), mesh=mesh,
@@ -117,5 +117,6 @@ def test_ka_layer_moe_hier_traces(mode):
     assert len(hier.invars) == len(flat.invars) + 1
     n_pre = lambda e: e.params["grid_mapping"].num_index_operands  # noqa: E731
     assert n_pre(hier) == n_pre(flat) + 1
-    # the two-level protocol's 8 semaphore rows (flat: 4) in the Kernel A scratch
-    assert str(flat).count("(8, 8)") < str(hier).count("(8, 8)")
+    # the two-level protocol's 8 semaphore rows (flat: 4; rh: 8 x 8 chunks x RH_PARTS) in the Kernel A scratch
+    pat = "(8, 16)" if mode == "rh" else "(8, 8)"
+    assert str(flat).count(pat) < str(hier).count(pat)

@@ -73,6 +73,7 @@ def _barrier_semaphore():
 
 
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh_ar
 from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4.kernel import QB, _act
 
 BF16, F32 = jnp.bfloat16, jnp.float32
@@ -92,6 +93,10 @@ _CHIPS, _PEERS = hier_ar._CHIPS, hier_ar._PEERS
 # id layout, mesh index = 2 * chip + core: ^6 / ^7 the diagonal chip's cores, two ICI hops, first; then the x and y
 # neighbours' cores; the sibling, over the on-package link, last). Another layout only reorders the sends.
 _AR2L_ORDER = (6, 7, 2, 3, 4, 5, 1)
+# hier "rh": tp_all_reduce_rh's recursive-halving protocol, mode bf16 (partials rounded to bf16 after stages 1 and
+# 2, the served RH bits), each chunk in RH_PARTS column parts; its layout table (rh_ar.layout_table) is tab_ref.
+RH_PARTS = 2
+HIER_MODES = ("ag", "full", "rh")
 
 
 def _ar2l_split(ar2l, cw):
@@ -183,8 +188,8 @@ def vmem_bytes(mp, h, e, n, is2, rows, srows, f2, slots, bd2, gate_dtype=F32, w_
     b += slots * (_nbytes((rows, f2), w_dtype) + _nbytes((srows, f2), F32))
     if bd2:
         b += _nbytes((h // QB // 2, 2 * mp, 2 * QB), BF16) + _nbytes((2 * mp, 2 * QB), BF16)
-    if hier:
-        b += 2 * _nbytes((4, mp, cw), BF16)  # sibling halves of the two-level all-reduces
+    if hier:  # sibling halves of the two-level all-reduces; rh: its stage-2 / 3 send and keep slots
+        b += 2 * _nbytes((6 if hier == "rh" else 4, mp, cw), BF16)
     return b
 
 
@@ -298,6 +303,111 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     def chunk(ref, t):
         return ref.at[:, pl.ds(pl.multiple_of(t * cw, cw), cw)]
 
+    def rh_all_reduce(src, recv, red, dst, sems, slots, under, on_chunk):
+        """tp_all_reduce_rh's protocol (mode bf16, RH_PARTS parts; same bits as the served RH kernel) on this
+        layout. recv [n, mp, cw]: rows 0-3 the stage-1 receive slots, 4-5 stage 2's, 6 stage 3's; slots [6, mp, cw]:
+        stage-2 send (0-1) / keep (2-3), stage-3 send (4) / keep (5); sems [8, 8 * RH_PARTS]: rows s1 send / recv,
+        s2 send / recv, s3 send / recv, ag send / recv, column i * parts + p. on_chunk(t) per chunk as it lands:
+        the owned one, the stage-3 partner's, the stage-2 partner's two, the sibling's four."""
+        w = cw
+        parts = rh_ar.parts_for(w, RH_PARTS)
+        wp = w // parts
+        s1s, s1r, s2s, s2r, s3s, s3r, ags, agr = (sems.at[i] for i in range(8))
+        sib = tab_ref[rh_ar.SIB, me]
+        p2 = tab_ref[rh_ar.P2, me]
+        p3 = tab_ref[rh_ar.P3, me]
+        own = tab_ref[rh_ar.OWN, me]
+        p3own = tab_ref[rh_ar.P3OWN, me]
+
+        def sem(row, i, p):
+            return row.at[i * parts + p]
+
+        def col(ref, kk, p):  # chunk kk, column part p of an [mp, h] ref
+            return ref.at[:, pl.ds(pl.multiple_of(kk * w + p * wp, wp), wp)]
+
+        def part_of(ref, p):  # column part p of an [mp, w] ref
+            return ref.at[:, pl.ds(p * wp, wp)]
+
+        def remote(s_, d_, ssem, rsem, dev):
+            c = pltpu.make_async_remote_copy(s_, d_, ssem, rsem, device_id=(dev,), device_id_type=_MESH)
+            c.start()
+            return c
+
+        def wait(ref, sm):
+            pltpu.make_async_copy(ref, ref, sm).wait_recv()
+
+        def add(a, b):  # the served RH bf16 mode: f32 add, rounded to bf16
+            return (a[...].astype(F32) + b[...].astype(F32)).astype(BF16)
+
+        out = []
+        # 1. d2d reduce-scatter: the sibling's 4 chunks in its order.
+        for i in range(4):
+            kk = tab_ref[rh_ar.SIBORDER + i, me]
+            j = lax.rem(kk, 4)
+            for p in range(parts):
+                out.append(remote(col(src, kk, p), part_of(recv.at[j], p), sem(s1s, i, p), sem(s1r, j, p), sib))
+        if under is not None:
+            under()
+        # stage-1 sums in this core's order: the first 2 go to p2, the other 2 stay
+        for i in range(4):
+            kk = tab_ref[rh_ar.ORDER + i, me]
+            j = lax.rem(kk, 4)
+            for p in range(parts):
+                wait(part_of(recv.at[j], p), sem(s1r, j, p))
+                v = add(col(src, kk, p), part_of(recv.at[j], p))
+                if i < 2:
+                    part_of(slots.at[i], p)[...] = v
+                    out.append(remote(part_of(slots.at[i], p), part_of(recv.at[4 + lax.rem(kk, 2)], p),
+                                      sem(s2s, i, p), sem(s2r, lax.rem(kk, 2), p), p2))
+                else:
+                    part_of(slots.at[2 + lax.rem(kk, 2)], p)[...] = v
+        # 2. p2's partials of the 2 kept chunks; p3's goes on
+        for idx, kk in enumerate((p3own, own)):
+            sl_ = lax.rem(kk, 2)
+            for p in range(parts):
+                wait(part_of(recv.at[4 + sl_], p), sem(s2r, sl_, p))
+                v = add(part_of(slots.at[2 + sl_], p), part_of(recv.at[4 + sl_], p))
+                if idx == 0:
+                    part_of(slots.at[4], p)[...] = v
+                    out.append(remote(part_of(slots.at[4], p), part_of(recv.at[6], p), sem(s3s, 0, p),
+                                      sem(s3r, 0, p), p3))
+                else:
+                    part_of(slots.at[5], p)[...] = v
+        # 3. the owned chunk's total; the all-gather starts per part
+        for p in range(parts):
+            wait(part_of(recv.at[6], p), sem(s3r, 0, p))
+            v = add(part_of(slots.at[5], p), part_of(recv.at[6], p))
+            part_of(red, p)[...] = v
+            col(dst, own, p)[...] = v
+            for a, dev in enumerate((p3, p2, sib)):
+                out.append(remote(part_of(red, p), col(dst, own, p), sem(ags, a, p), sem(agr, own, p), dev))
+        if on_chunk is not None:
+            on_chunk(own)
+        # 4-6. forward what arrives: p3's chunk to p2 and the sibling, p2's two to the sibling
+        for p in range(parts):
+            got = col(dst, p3own, p)
+            wait(got, sem(agr, p3own, p))
+            out.append(remote(got, got, sem(ags, 3, p), sem(agr, p3own, p), p2))
+            out.append(remote(got, got, sem(ags, 4, p), sem(agr, p3own, p), sib))
+        if on_chunk is not None:
+            on_chunk(p3own)
+        for i in range(2):
+            kk = tab_ref[rh_ar.ORDER + i, me]
+            for p in range(parts):
+                got = col(dst, kk, p)
+                wait(got, sem(agr, kk, p))
+                out.append(remote(got, got, sem(ags, 5 + i, p), sem(agr, kk, p), sib))
+            if on_chunk is not None:
+                on_chunk(kk)
+        for i in range(4):
+            kk = tab_ref[rh_ar.SIBORDER + i, me]
+            for p in range(parts):
+                got = col(dst, kk, p)
+                wait(got, sem(agr, kk, p))
+            if on_chunk is not None:
+                on_chunk(kk)
+        return out
+
     def all_reduce(src, recv, red, dst, sems, sib_in, local=False, shot=None, under=None, on_chunk=None):
         """src [mp, h] (a VMEM ref) summed over the n ranks into dst; returns the sends to wait. Flat
         (hier None): tp_all_reduce's protocol, f32 sum in rank order, one rounding. hier "ag" / "full":
@@ -311,6 +421,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         all-gather (this rank's own chunk first, right after the reduce-scatter; under hier then the 3 chunks from
         the same-index cores, then the sibling's 4), so vector work on it overlaps the remaining receives."""
         assert on_chunk is None or (shot is None and not local), "on_chunk: flat or hier protocol, no shot / local"
+        assert hier != "rh" or (shot is None and ar2l is None), "rh: no one-shot / ar2l"
         if hier is None:  # the flat protocol's 4 semaphore rows only (no hier rows allocated)
             rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
         else:
@@ -398,6 +509,9 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 pltpu.make_async_copy(chunk(dst, t), chunk(dst, t), ag_recv.at[t]).wait_recv()
                 on_chunk(t)
             return sends
+
+        if hier == "rh":
+            return rh_all_reduce(src, recv, red, dst, sems, sib_in, under, on_chunk)
 
         full = hier == "full"
         sib = tab_ref[_SIB, me]
@@ -891,8 +1005,9 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         ]
     if bd2:
         scratch += [pltpu.VMEM((k // QB // 2, 2 * mp, 2 * QB), BF16), pltpu.VMEM((2 * mp, 2 * QB), BF16)]
-    if hier:
-        scratch += [pltpu.VMEM((_CHIPS, mp, cw), BF16), pltpu.VMEM((_CHIPS, mp, cw), BF16)]  # sibling halves
+    if hier:  # sibling halves (rh: stage-2 / 3 send and keep slots), one per all-reduce
+        nsl = 6 if hier == "rh" else _CHIPS
+        scratch += [pltpu.VMEM((nsl, mp, cw), BF16), pltpu.VMEM((nsl, mp, cw), BF16)]
     if gate_pre:
         scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), BF16)]
     scratch += [pltpu.VMEM((n, mp, h), BF16)] * ((ar_shot & 1) + (ar_shot >> 1 & 1))
@@ -900,14 +1015,16 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
                     pltpu.VMEM((is2 // 2, h), sw_dtype)]
     nsem = 8 if hier else 4  # the two-level protocol's rows only when it can run
-    scratch += [pltpu.SemaphoreType.DMA((nsem, n)), pltpu.SemaphoreType.DMA((nsem, n)),
+    # rh: 8 rows (s1 / s2 / s3 / ag send + recv) of 8 chunk indices x RH_PARTS parts
+    ncol = n * RH_PARTS if hier == "rh" else n
+    scratch += [pltpu.SemaphoreType.DMA((nsem, ncol)), pltpu.SemaphoreType.DMA((nsem, ncol)),
                 pltpu.SemaphoreType.DMA((1,)), pltpu.SemaphoreType.DMA((slots, 2))]
     if wdma:
         scratch += [pltpu.SemaphoreType.DMA((3,))]
     # The scoped limit covers blocks and scratch only: a limit that also counted the 9.75 MiB of weight operands
     # left XLA no room to prefetch the next layer's weights under this call (chain HLO: serialized copies).
     used = vmem_bytes(mp, h, e, n, is2, rows, srows, f2, slots, bd2, gate_dtype, w_dtype, sw_dtype, weights=wdma,
-                      hier=bool(hier))
+                      hier=hier or False)
     if routed is not None:
         used -= (_nbytes((slots, mp, 128), F32) + _nbytes((mp, h), F32) + _nbytes((slots, rows, f2), w_dtype)
                  + _nbytes((slots, srows, f2), F32))
@@ -998,7 +1115,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     hier = (layout table, mode, min_rows, max_rows) (tp_all_reduce_hier.layout_table, "ag" | "full";
     TPU_TP_PALLAS_ALL_REDUCE_HIER_{MODE,MIN_ROWS,ROWS}) or None: when the padded rows are in [min_rows, max_rows]
     and n == 8, both all-reduces run the two-level protocol in-kernel, with the bits of the served two-level
-    kernel (full: not the flat kernel's); otherwise the flat protocol.
+    kernel (full: not the flat kernel's); otherwise the flat protocol. Mode "rh" (table: tp_all_reduce_rh.layout_table):
+    the served RH kernel's bf16 recursive-halving tree in RH_PARTS parts, its bits. qkv_next composes with every mode.
 
     second (timing probe, M1): a second layer's (x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     tw, ts, row_mask) run in the same call after this one (_kernel_x2); returns that layer's two outputs only.
@@ -1063,7 +1181,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     tab = None
     if hier is not None:
         h_tab, h_mode, h_min, h_max = hier
-        if h_mode not in hier_ar.MODES:
+        if h_mode not in HIER_MODES:
             raise ValueError(h_mode)
         if n == hier_ar._N and h_min <= mp <= h_max and h % (n * 128) == 0:
             hier_mode, tab = h_mode, jnp.asarray(h_tab, jnp.int32)

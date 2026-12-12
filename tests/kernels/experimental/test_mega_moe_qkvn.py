@@ -33,6 +33,7 @@ from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar  # noqa: E402
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh_ar  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul  # noqa: E402
 
@@ -125,10 +126,12 @@ def test_qkvn_matches_served_chain(t):
 
 def _hier_spec(mode, lo=8):
     devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
-    return (hier_ar.layout_table(devs), mode, lo, 64)
+    tab = rh_ar.layout_table(devs) if mode == "rh" else hier_ar.layout_table(devs)
+    return (tab, mode, lo, 64)
 
 
-@pytest.mark.parametrize("t,mode", [(8, "full"), (16, "full"), (24, "full"), (32, "full"), (16, "ag")])
+@pytest.mark.parametrize("t,mode", [(8, "full"), (16, "full"), (24, "full"), (32, "full"), (16, "ag"), (8, "rh"),
+                                    (32, "rh")])
 def test_qkvn_hier_matches_served_chain(t, mode):
     """qkvn over the two-level second all-reduce (hier): the default call with the same hier spec is the served
     composition's MoE output; the epilogue consumes the 8 chunks in the hier landing order."""
