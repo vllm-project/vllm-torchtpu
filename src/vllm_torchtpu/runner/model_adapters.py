@@ -22,7 +22,8 @@ and named for where it runs, never for a model: `on_load`,
 `profile_in_warmup`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`skip_verify_precompile`, `precompile` and `get_model_all_reduce`. A factory may
+`skip_verify_precompile`, `precompile`, `get_model_all_reduce`,
+`materialize_kv_cache` and `available_kv_cache_memory`. A factory may
 return a bare `ModelHooks` (the runner keeps its own inputs and cache; only
 the hooks apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -208,6 +209,24 @@ class ModelHooks:
         answer on every rank: a rank that gets None skips the install's
         agreement all-gather, which the other ranks then wait in."""
         return None
+
+    def materialize_kv_cache(self, runner: Any, kv_cache_config: Any) -> Any | None:
+        """`KVCacheManager.initialize_kv_cache` when every KV cache layer is
+        marked ``tpu_native_kv``: allocate the cache the model's layers bind
+        themselves and return it, an object with ``kv_caches`` (layer name ->
+        bound entry), ``raw_tensors`` (every allocated buffer),
+        ``native_raw_cache``, ``native_cache_layouts`` and ``scale_pools``
+        (see `utils.tpu_bind_kv_cache`). None (the default) for a model
+        without native layers; the runner then raises."""
+        return None
+
+    def available_kv_cache_memory(
+        self, runner: Any, available: int, *, auto: bool
+    ) -> int:
+        """`TPUWorker.determine_available_memory`'s result, from the HBM bytes
+        it found for the KV cache (`auto`: measured, not
+        ``--kv-cache-memory-bytes``). The default returns `available`."""
+        return available
 
 
 class ModelAdapter(ModelHooks, abc.ABC):
