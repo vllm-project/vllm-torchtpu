@@ -55,6 +55,15 @@ TUNED = {  # (k, n) -> (split, tile, nbuf)
     (1536, 6144): ("n", 2048, 3),  # dense down_proj (TP8)
     (6144, 1536): ("k", 1536, 3),  # dense gate_up (TP16)
     (6144, 3072): ("k", 1024, 3),  # dense gate_up (TP8)
+    # GLM-4.7-FP8 on tpu7x, cold stacked weight, M=16 speedup over XLA.
+    (5120, 14336): ("k", 128, 4),  # qkv_proj (TP1, 1.18x)
+    (12288, 5120): ("k", 384, 4),  # o_proj / dense_down (TP1, 1.17x)
+    (5120, 24576): ("k", 128, 3),  # dense_gate_up (TP1, 1.14x)
+    (5120, 3072): ("k", 1024, 4),  # shared_gate_up (TP1, 1.25x)
+    (1536, 5120): ("k", 384, 4),  # shared_down (TP1, 1.22x)
+    (5120, 3584): ("k", 1024, 4),  # qkv_proj (TP4, 1.18x)
+    (3072, 5120): ("k", 256, 4),  # o_proj / dense_down (TP4, 1.14x)
+    (5120, 6144): ("n", 512, 4),  # dense_gate_up (TP4, 1.20x)
 }
 
 

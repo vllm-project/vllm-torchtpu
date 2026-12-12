@@ -185,6 +185,14 @@ def test_supports():
     assert not fp8_skinny.supports(16, wq.astype(jnp.bfloat16), ws)
 
 
+def test_tuned_tilings_divide_evenly():
+    for (k, n), (split, tile, nbuf) in fp8_skinny.TUNED.items():
+        dim = k if split == "k" else n
+        assert split in ("k", "n")
+        assert n % fp8_skinny.LANE == 0 and tile % fp8_skinny.LANE == 0
+        assert dim % tile == 0 and dim // tile >= nbuf >= 1
+
+
 # --------------------------------------------------------------------------------
 # scale_dma (TPU_FP8_SKINNY_SCALE_DMA): the scale passed in HBM, DMA'd in-kernel.
 # --------------------------------------------------------------------------------
