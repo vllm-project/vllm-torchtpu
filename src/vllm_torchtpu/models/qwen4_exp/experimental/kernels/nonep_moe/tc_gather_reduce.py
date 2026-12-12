@@ -38,6 +38,19 @@ def max_routes() -> int:
     return min(MAX_ROUTES, pltpu.get_tpu_info().smem_capacity_bytes // 16)
 
 
+def supports(hidden: int, topk: int) -> bool:
+    """Whether the kernel lowers for this row width and top-k: lane-aligned halves
+    and a double-buffered route-row scratch within a quarter of VMEM."""
+    info = pltpu.get_tpu_info()
+    half = hidden // 2
+    scratch = 2 * topk * TOKEN_BLOCK * half * 4
+    return (
+        hidden % 2 == 0
+        and half % info.num_lanes == 0
+        and scratch <= info.vmem_capacity_bytes // 4
+    )
+
+
 def _kernel(idx_ref, x_hbm, w_ref, valid_ref, out_ref, buf, sem, *, topk):
     i = pl.program_id(0)
     half = x_hbm.shape[1]

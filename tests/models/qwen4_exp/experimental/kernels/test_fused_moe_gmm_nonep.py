@@ -760,6 +760,8 @@ def test_tc_share_tokens_leave_the_sparsecore_an_aligned_tail(monkeypatch):
     assert fused_moe_gmm.tc_share_tokens(6400, HIDDEN, TOPK, 0.0) == 0
     # Past MAX_ROUTES the SparseCore keeps every token.
     assert fused_moe_gmm.tc_share_tokens(1 << 16, HIDDEN, TOPK, 0.45) == 0
+    # A row width the TensorCore kernel cannot tile stays on the SparseCore.
+    assert fused_moe_gmm.tc_share_tokens(6400, HIDDEN + 64, TOPK, 0.45) == 0
 
 
 def test_chunk_row_align_and_padded_gather_rows_derive_from_tpu_info(monkeypatch):

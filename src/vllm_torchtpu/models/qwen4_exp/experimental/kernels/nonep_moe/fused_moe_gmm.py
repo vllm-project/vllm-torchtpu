@@ -942,6 +942,8 @@ def tc_share_tokens(num_tokens: int, hidden: int, topk: int, share: float) -> in
     """Tokens [0, n) of a packed non-EP combine that TPU_MOE_NONEP_COMBINE_TC_SHARE
     gives the TensorCore; 0 = all on the SparseCore. The SparseCore keeps the rest
     rounded up to its token block alignment, so its output needs no trim."""
+    if not tc_combine.supports(hidden, topk):
+        return 0
     align = token_block_alignment(hidden, pltpu.get_tpu_info(), packed=True)
     sc_tokens = int(num_tokens * (1.0 - share))
     n = num_tokens - -(-sc_tokens // align) * align
@@ -1568,6 +1570,7 @@ def fused_moe_func(
     if lhs_packed_dtype is None and x is not None:
         x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     chunk_route_bounds = None
+    # Unused (dead code for XLA) when moe_gmm falls back from the chunked MLP.
     if chunk_bounds is not None and nonep_route_bounds:
         chunk_route_bounds = nonep_chunk_route_bounds(
             topk_ids.reshape(-1), valid_mask, chunk_bounds
