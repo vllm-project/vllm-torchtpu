@@ -158,7 +158,7 @@ a GPU Pareto curve at its P90 interactivity.
   output throughput by total serving GPUs across both pools (not decode GPUs
   only, unlike `bench_metrics.derived_metrics`).
 - Checked-in GPU reference curve files and CI wiring are tracked as follow-up
-  work under [#3494](https://github.com/vllm-project/vllm-torchtpu/issues/3494).
+  work under [#4509](https://github.com/vllm-project/vllm-torchtpu/issues/4509).
 - P90 interactivity is read from `request_metrics.latency.intvty.p90`,
   `p90_interactivity`, `1000.0 / p90_tpot_ms`, or `inter_token_latency.p90` via
   `bench_metrics.agentx_derived_metrics` (which accepts only `"unit": "ms"`).
