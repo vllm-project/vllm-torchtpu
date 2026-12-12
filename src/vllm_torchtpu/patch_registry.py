@@ -82,6 +82,10 @@ PATCHES = (
         _ACTIVE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
+    # TODO(https://github.com/google-pytorch/torch_tpu/issues/4892): Remove this
+    # patch once the pinned TorchTPU stops saving AOTAutogradCache entries under
+    # keys nothing looks up.
+    Patch("vllm_torchtpu:_patch_skip_unread_aot_autograd_save", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
     # After compile_all_ranges: wraps the compile_all_ranges it installs under
     # TPU_PARALLEL_PRECOMPILE.
