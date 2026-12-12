@@ -425,7 +425,7 @@ class PagedCacheRows:
                 raise NotImplementedError(
                     "CSA2 SWA publication does not accept deferred-write dependencies"
                 )
-            from .csa2_adapter import publish_swa  # pyrefly: ignore[missing-import]
+            from .csa2_adapter import publish_swa
 
             publish_swa(self, records, values.to(torch.bfloat16).reshape(-1, 512))
             return
@@ -526,7 +526,7 @@ class PagedCacheRows:
                 scale.index_copy_(0, rows, scales[valid])
                 base += raw.shape[0]
             return
-        from .csa2_adapter import publish_main  # pyrefly: ignore[missing-import]
+        from .csa2_adapter import publish_main
 
         assert _encode_csa2_op is not None
         words, scales = _encode_csa2_op(latent)
@@ -814,7 +814,7 @@ def gather_cache_values(
 
 
 def initialize_cache_ops():
-    from .csa2_adapter import initialize_csa2_ops  # pyrefly: ignore[missing-import]
+    from .csa2_adapter import initialize_csa2_ops
 
     initialize_csa2_ops()
     global _read_values_op, _read_values_2bank_op, _write_op, _write_values_op
