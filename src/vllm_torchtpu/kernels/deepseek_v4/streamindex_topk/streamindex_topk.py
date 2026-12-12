@@ -1676,7 +1676,8 @@ def streamindex_topk(
         (decode, prefill, mixed) cases or a single integer. Defaults to (4, 3, 3).
       vmem_limit_bytes: the vmem limit for the pallas kernel.
       enable_early_exit: whether to enable early exit using jax.lax.cond when k >=
-        kv_len for all sequences in the batch. Defaults to False.
+        kv_len for all sequences in the batch. The step schedule is built before
+        the cond either way (once per step across layers). Defaults to False.
       decode_req_batch_size: maximum decode batch size per iteration.
       kv_layout: memory layout of `cache_kv`. `SEQ_ALONG_LANE` removes the lane
         padding that per-token quantization forces on `HEAD_ALONG_SUBLANE` and is
@@ -1739,10 +1740,11 @@ def streamindex_topk(
         per layer: the MIXED pass's schedule without its empty-pass cond
         (`compute_metadata(branchless=True)`), and its `[start, end,
         chunk_start]` scalar operand outside the skip-empty conditional.
-        Under `skip_empty_decode` (unchunked) the DECODE passes' schedules are
-        built inside the branch that runs them, so a step with no q_len-1
-        sequence (every step under MTP) builds none. Same operands bit for
-        bit, so the same result.
+        Where the DECODE passes run only inside the skip-empty branch
+        (`skip_empty_decode` unchunked, or `skip_empty_decode_chunked` with
+        every decode row in chunk 0), their schedules are built inside it, so
+        a step with no q_len-1 sequence (every step under MTP) builds none.
+        Same operands bit for bit, so the same result.
       chunk_tables: with `chunk_tokens`, each chunk's single-sequence-tile
         scoring call copies only its own rows of the page table and schedule
         into SMEM (`chunk_tables_kernel`) instead of taking both whole as
@@ -2225,53 +2227,116 @@ def streamindex_topk(
         assert scores is not None
         return scores
 
+    # Everything below up to `_common_path` depends only on the step's metadata,
+    # never on this layer's q, weights or cache. It is built here, outside the
+    # early-exit cond, because a cond's branches are never CSE'd: inside it,
+    # every indexer layer would pay for its own copy of the same schedules.
+    max_num_tokens = q.shape[0]
+
+    # TODO: we shall sort the sequences by length, so that multiple decode
+    # sequences in one batch have similar lengths to reduce waste of compute.
+    # With the same batch size, the longest sequence will determine number of
+    # blocks to run computation for.
+    decode_batch_end = (
+        jnp.array(0)
+        if max_num_seqs < decode_req_batch_size
+        else distribution[0] // decode_req_batch_size * decode_req_batch_size
+    )
+
+    num_positions = max(num_sublanes_total * 128, k)
+    eff_row_lengths = _effective_row_lengths(
+        seq_lens=seq_lens,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution,
+        num_tokens=max_num_tokens,
+        num_positions=num_positions,
+        compression_ratio=compression_ratio,
+        cp_rank=cp_rank,
+        cp_size=cp_size,
+        interleave_c=interleave_c,
+    )
+    # Rank 0 owns the first interleave block of every row, so its row
+    # lengths bound every rank's, and every rank computes the same (only
+    # `dcp_axis_name` reads them).
+    row_bounds = _effective_row_lengths(
+        seq_lens=seq_lens,
+        cu_q_lens=cu_q_lens,
+        distribution=distribution,
+        num_tokens=max_num_tokens,
+        num_positions=num_positions,
+        compression_ratio=compression_ratio,
+        cp_rank=0,
+        cp_size=cp_size,
+        interleave_c=interleave_c,
+    )
+
+    if chunk_tokens is None or max_num_tokens % chunk_tokens:
+        num_chunks, chunk_len = 1, max_num_tokens
+    else:
+        num_chunks, chunk_len = max_num_tokens // chunk_tokens, chunk_tokens
+
+    chunk_starts = (
+        (None,) if num_chunks == 1 else tuple(m * chunk_len for m in range(num_chunks))
+    )
+    # skip_empty_decode_chunked: the DECODE passes run only in the chunks
+    # starting before `max_num_seqs`, so their schedules hold only those.
+    if skip_empty_decode_chunked and num_chunks > 1:
+        decode_chunk_starts = chunk_starts[: cdiv(max_num_seqs, chunk_len)]
+    else:
+        decode_chunk_starts = chunk_starts
+    # shared_meta: when the DECODE passes run only behind the skip-empty cond
+    # (unchunked, or chunked with every decode row in chunk 0), their
+    # schedules are built inside it, lazily.
+    lazy_decode_meta = shared_meta and (
+        (skip_empty_decode and num_chunks == 1)
+        or (
+            skip_empty_decode_chunked
+            and num_chunks > 1
+            and len(decode_chunk_starts) == 1
+        )
+    )
+
+    def _meta(spec):
+        if spec["case"] == MlaCase.MIXED:
+            return _pass_metadata(spec, chunk_starts, chunk_len)
+        if lazy_decode_meta:
+            return functools.partial(
+                _pass_metadata, spec, decode_chunk_starts, chunk_len
+            )
+        return _pass_metadata(spec, decode_chunk_starts, chunk_len)
+
+    passes = tuple((spec, _meta(spec)) for spec in _pass_specs(decode_batch_end))
+    # shared_meta: every eagerly built pass gets its scalar operand here too; a
+    # lazy (DECODE) pass builds its own inside the branch.
+    start_ends = [
+        [
+            _start_end(spec["start_seq_idx"], spec["end_seq_idx"], chunk_starts[m])
+            if shared_meta and not callable(meta)
+            else None
+            for spec, meta in passes
+        ]
+        for m in range(num_chunks)
+    ]
+    if enable_early_exit:
+        # Pins the schedule outside the cond: XLA would otherwise sink its
+        # tail into every layer's branch, one copy per layer again.
+        metas = [None if callable(meta) else meta for _, meta in passes]
+        eff_row_lengths, row_bounds, metas, start_ends = lax.optimization_barrier(
+            (eff_row_lengths, row_bounds, metas, start_ends)
+        )
+        passes = tuple(
+            (spec, meta if barred is None else barred)
+            for (spec, meta), barred in zip(passes, metas)
+        )
+    chunk_passes_list = [
+        tuple((spec, meta, se) for (spec, meta), se in zip(passes, chunk_start_ends))
+        for chunk_start_ends in start_ends
+    ]
+
     def _common_path(_):
         # Raw f32 bits, not f32. The SparseCore top-k compares bits, and this is
         # the dtype it wants to read, so nothing has to reformat HBM scores.
         out_dtype = jnp.int32
-        max_num_tokens = q.shape[0]
-
-        # TODO: we shall sort the sequences by length, so that multiple decode
-        # sequences in one batch have similar lengths to reduce waste of compute.
-        # With the same batch size, the longest sequence will determine number of
-        # blocks to run computation for.
-        decode_batch_end = (
-            jnp.array(0)
-            if max_num_seqs < decode_req_batch_size
-            else distribution[0] // decode_req_batch_size * decode_req_batch_size
-        )
-
-        num_positions = max(num_sublanes_total * 128, k)
-        eff_row_lengths = _effective_row_lengths(
-            seq_lens=seq_lens,
-            cu_q_lens=cu_q_lens,
-            distribution=distribution,
-            num_tokens=max_num_tokens,
-            num_positions=num_positions,
-            compression_ratio=compression_ratio,
-            cp_rank=cp_rank,
-            cp_size=cp_size,
-            interleave_c=interleave_c,
-        )
-        # Rank 0 owns the first interleave block of every row, so its row
-        # lengths bound every rank's, and every rank computes the same (only
-        # `dcp_axis_name` reads them).
-        row_bounds = _effective_row_lengths(
-            seq_lens=seq_lens,
-            cu_q_lens=cu_q_lens,
-            distribution=distribution,
-            num_tokens=max_num_tokens,
-            num_positions=num_positions,
-            compression_ratio=compression_ratio,
-            cp_rank=0,
-            cp_size=cp_size,
-            interleave_c=interleave_c,
-        )
-
-        if chunk_tokens is None or max_num_tokens % chunk_tokens:
-            num_chunks, chunk_len = 1, max_num_tokens
-        else:
-            num_chunks, chunk_len = max_num_tokens // chunk_tokens, chunk_tokens
 
         # Ids count from 1, so the 0 is never a real group: a single chunk has no
         # pair to annotate and takes the `None` branch below both times.
@@ -2279,21 +2344,6 @@ def streamindex_topk(
         if num_chunks > 1:
             group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
-        chunk_starts = (
-            (None,)
-            if num_chunks == 1
-            else tuple(m * chunk_len for m in range(num_chunks))
-        )
-        # shared_meta: with the DECODE passes behind the skip-empty cond (the
-        # unchunked case), their schedules are built inside it, lazily.
-        lazy_decode_meta = shared_meta and skip_empty_decode and num_chunks == 1
-
-        def _meta(spec):
-            if lazy_decode_meta and spec["case"] != MlaCase.MIXED:
-                return functools.partial(_pass_metadata, spec, chunk_starts, chunk_len)
-            return _pass_metadata(spec, chunk_starts, chunk_len)
-
-        passes = tuple((spec, _meta(spec)) for spec in _pass_specs(decode_batch_end))
         # Each chunk's top-k writes its rows of one shared output in place (the
         # first chunk's call allocates it) instead of a concatenation copying
         # every chunk's rows; the rows must not be padded (`_sc_topk_direct`).
@@ -2315,21 +2365,7 @@ def streamindex_topk(
             sc_group = None if m == num_chunks - 1 else group_base + m
 
             start = m * chunk_len
-            # shared_meta: every eagerly built pass gets its scalar operand
-            # here, outside the skip-empty cond, where it is CSE-able across
-            # layers; a lazy (DECODE) pass builds its own inside the branch.
-            chunk_passes = tuple(
-                (
-                    spec,
-                    meta,
-                    _start_end(
-                        spec["start_seq_idx"], spec["end_seq_idx"], chunk_starts[m]
-                    )
-                    if shared_meta and not callable(meta)
-                    else None,
-                )
-                for spec, meta in passes
-            )
+            chunk_passes = chunk_passes_list[m]
             scores_for = functools.partial(
                 _scores_for_chunk,
                 chunk_idx=m,
