@@ -16,15 +16,12 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
-from vllm_torchtpu.megakernel.core import errors
-
-from . import models
 from .assets import load_report_css, load_workbench_css, load_workbench_js
 from .constants import (
     BYTES_PER_MIB,
@@ -33,68 +30,91 @@ from .constants import (
     DEFAULT_PREFILL_ISL,
     DEFAULT_PREFILL_OSL,
     DEFAULT_SPEC_TOKENS,
+    HBM_UTILIZATION_CAP,
     MIN_VMEM_MIB,
     RECOMMEND_DEFAULT_BATCH,
     TP_CANDIDATE_DEGREES,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    TURBOQUANT_SUPPORTED_PAGE_SIZES,
+    ExecutionMode,
 )
 from .models import canonicalize_model_name
+from .regimes import (
+    MIN_MIXED_PHASE_TOKENS,
+    PHASE_CONTEXT_GRID,
+    PHASE_MIXED_TOKEN_GRID,
+    PHASE_PREFILL_TOKEN_GRID,
+    PHASE_TOKEN_GRID,
+    PhaseMapOptions,
+    build_bucket_schedule,
+    build_phase_map_payload,
+    mesh_tuple,
+    resolve_unoverridden_phase_layout,
+    sweep_reference_workload,
+)
 from .report import (
     HIDDEN_TABLE_FLAGS,
     MEGA_ONLY_FLAGS,
-    build_bucket_schedule,
+    SCOPE_MARKS,
     render_advisor_html,
 )
 from .specs import (
-    ALLOWED_WORKLOAD_MAPPING_KEYS,
+    WORKLOAD_MESH_AXES,
     EfficiencySpec,
     Phase,
     WorkloadSpec,
-    align_batch_to_dp,
     as_mapping,
     as_scalar_number,
     as_sequence,
+    find_reference_regime,
     format_measurements_source,
     is_invalid_config_verdict,
     measurements_for_workload,
+    parse_host_table_hbm_overrides,
+    workload_control_schema,
     workload_spec_from_mapping,
+    workload_spec_from_serialized,
 )
-from .text_format import (
-    escape_html,
-    find_reference_regime,
-    format_step_floor_suffix,
-)
-from .verdict import ROUND_US_DECIMALS, advise
-from .vmem import effective_pcp
+from .text_format import e2e_step_floor_info, escape_html
+from .verdict import WaterfallBars, advise, compute_waterfall_bars
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from .chips import ChipSpec
     from .models import ModelProfile
     from .specs import (
-        AdvisorReport,
         AdvisorSweepReport,
-        FusionScope,
+        HostTableBreakSpec,
         MeasurementsData,
-        ScopeEstimate,
+        ParallelismRecommendation,
         StepFloorKind,
     )
 
 __all__ = [
+    "CONFIDENCE_PROV_TAG",
     "MIN_MIXED_PHASE_TOKENS",
     "PHASE_CONTEXT_GRID",
     "PHASE_MIXED_TOKEN_GRID",
+    "PHASE_POLICIES",
     "PHASE_PREFILL_TOKEN_GRID",
     "PHASE_TOKEN_GRID",
     "WORKBENCH_PHASE_DEFAULTS",
     "PhaseMapOptions",
+    "PhasePolicy",
     "WaterfallBars",
     "build_phase_map_payload",
+    "build_regime_evals",
     "build_workbench_seed",
+    "calibrated_source_label",
     "compute_waterfall_bars",
     "evaluate_workbench_payload",
     "extract_advisor_body_html",
+    "find_reference_regime",
+    "mesh_tuple",
     "render_workbench_html",
+    "resolve_unoverridden_phase_layout",
+    "serialize_workbench_regimes",
     "sweep_reference_workload",
     "write_workbench_html",
 ]
@@ -108,83 +128,94 @@ CONFIDENCE_PROV_TAG: Mapping[str, str] = MappingProxyType(
     }
 )
 VMEM_SLIDER_STEP_MIB = 0.5
-MIN_MIXED_PHASE_TOKENS = 2
-PHASE_TOKEN_GRID: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
-PHASE_MIXED_TOKEN_GRID: tuple[int, ...] = tuple(
-    tok for tok in PHASE_TOKEN_GRID if tok >= MIN_MIXED_PHASE_TOKENS
+
+
+@dataclass(frozen=True, slots=True)
+class PhasePolicy:
+    """Declarative workbench phase defaults for UI sliders and inputs."""
+
+    batch: int
+    seq_tokens: int
+    min_seq_tokens: int
+    isl: int
+    osl: int
+    spec_tokens: int = 0
+
+
+PHASE_POLICIES: Mapping[Phase, PhasePolicy] = MappingProxyType(
+    {
+        "decode": PhasePolicy(
+            RECOMMEND_DEFAULT_BATCH, 1, 1, DEFAULT_PREFILL_ISL, DEFAULT_DECODE_OSL
+        ),
+        "verify": PhasePolicy(
+            RECOMMEND_DEFAULT_BATCH,
+            DEFAULT_SPEC_TOKENS + 1,
+            2,
+            DEFAULT_PREFILL_ISL,
+            DEFAULT_DECODE_OSL,
+            DEFAULT_SPEC_TOKENS,
+        ),
+        "prefill": PhasePolicy(1, 2048, 1, 2048, DEFAULT_PREFILL_OSL),
+        "mixed": PhasePolicy(
+            RECOMMEND_DEFAULT_BATCH, 256, 1, DEFAULT_PREFILL_ISL, DEFAULT_DECODE_OSL
+        ),
+    }
 )
-PHASE_PREFILL_TOKEN_GRID: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384)
-PHASE_CONTEXT_GRID: tuple[int, ...] = (1024, 4096, 16384, 65536, 262144)
-WORKBENCH_PHASE_DEFAULTS: dict[str, dict[str, int]] = {
-    "decode": {
-        "batch": RECOMMEND_DEFAULT_BATCH,
-        "seq_tokens": 1,
-        "min_seq_tokens": 1,
-        "isl": DEFAULT_PREFILL_ISL,
-        "osl": DEFAULT_DECODE_OSL,
-        "spec_tokens": 0,
-    },
-    "verify": {
-        "batch": RECOMMEND_DEFAULT_BATCH,
-        "seq_tokens": DEFAULT_SPEC_TOKENS + 1,
-        "min_seq_tokens": 2,
-        "isl": DEFAULT_PREFILL_ISL,
-        "osl": DEFAULT_DECODE_OSL,
-        "spec_tokens": DEFAULT_SPEC_TOKENS,
-    },
-    "prefill": {
-        "batch": 1,
-        "seq_tokens": 2048,
-        "min_seq_tokens": 1,
-        "isl": 2048,
-        "osl": DEFAULT_PREFILL_OSL,
-        "spec_tokens": 0,
-    },
-    "mixed": {
-        "batch": RECOMMEND_DEFAULT_BATCH,
-        "seq_tokens": 256,
-        "min_seq_tokens": 1,
-        "isl": DEFAULT_PREFILL_ISL,
-        "osl": DEFAULT_DECODE_OSL,
-        "spec_tokens": 0,
-    },
-}
-
-
-@dataclass(frozen=True)
-class PhaseMapOptions:
-    """Optional overrides for 2D phase-map evaluation."""
-
-    phase: Phase = DEFAULT_PHASE
-    base_workload: WorkloadSpec | None = None
-    measurements: MeasurementsData | None = None
-    include_bucket_schedule: bool = True
-
-
-@dataclass(frozen=True)
-class WaterfallBars:
-    """5-bar signed attribution decomposition matching the UI waterfall."""
-
-    target_scope: FusionScope
-    baseline_scope: FusionScope
-    compute_delta: float
-    hbm_delta: float
-    comm_delta: float
-    host_head_delta: float
-    overlap_delta: float
-    net_delta: float
+WORKBENCH_PHASE_DEFAULTS: Mapping[str, Mapping[str, int]] = MappingProxyType(
+    {k: MappingProxyType(asdict(v)) for k, v in PHASE_POLICIES.items()}
+)
 
 
 def _range_knob(
-    key: str, title: str, init_label: str, bounds: tuple[float, float, float, float]
+    key: str,
+    title: str,
+    init_label: str,
+    bounds: tuple[float, float, float, float],
+    *,
+    tooltip: str = "",
 ) -> str:
     """Render one range slider control row bound to `wbOnControl()`."""
     low, high, step, initial = bounds
+    tip = f' title="{escape_html(tooltip)}"' if tooltip else ""
     return (
-        f'<div class="wb-knob-row"><div class="wb-knob-head"><span>{title}</span>'
+        f'<div class="wb-knob-row"{tip}><div class="wb-knob-head"><span>{title}</span>'
         f'<span class="tabular" id="lbl-{key}">{init_label}</span></div>'
         f'<input id="ctl-{key}" type="range" min="{low}" max="{high}" '
         f'step="{step}" value="{initial}" oninput="wbOnControl()"/></div>'
+    )
+
+
+def _wb_btn(
+    label: str,
+    onclick: str,
+    cls: str = "wb-mini-btn",
+    btn_id: str = "",
+    attrs: str = "",
+) -> str:
+    """Render one workbench action or tab button."""
+    bid = f' id="{btn_id}"' if btn_id else ""
+    extra = f" {attrs}" if attrs else ""
+    return (
+        f'<button class="{cls}"{bid}{extra} type="button" '
+        f'onclick="{onclick}">{label}</button>'
+    )
+
+
+def _html_block(raw: str) -> str:
+    """Collapse formatted multi-line HTML into compact single-line markup."""
+    return "".join(
+        s if s.endswith(">") else f"{s} "
+        for line in raw.splitlines()
+        if (s := line.strip())
+    )
+
+
+def _wb_panel(title: str, body: str, extra: str = "", tid: str = "") -> str:
+    """Render one workbench stage card with a header and body."""
+    id_attr = f' id="{tid}"' if tid else ""
+    return (
+        f'<div class="wb-panel"><div class="wb-panel-head">'
+        f"<h2{id_attr}>{title}</h2>{extra}</div>{body}</div>"
     )
 
 
@@ -195,107 +226,18 @@ def _select_knob(
     options: tuple[tuple[str, str], ...],
     *,
     onchange: str = "wbOnControl()",
+    tooltip: str = "",
 ) -> str:
     """Render one select dropdown control row bound to `onchange`."""
+    tip = f' title="{escape_html(tooltip)}"' if tooltip else ""
     options_html = "".join(
         f'<option value="{option_value}">{option_label}</option>'
         for option_value, option_label in options
     )
     return (
-        f'<div class="wb-knob-row"><div class="wb-knob-head"><span>{title}</span>'
+        f'<div class="wb-knob-row"{tip}><div class="wb-knob-head"><span>{title}</span>'
         f'<span class="tabular" id="lbl-{key}">{init_label}</span></div>'
         f'<select id="ctl-{key}" onchange="{onchange}">{options_html}</select></div>'
-    )
-
-
-def _coerce_workload(workload: WorkloadSpec | Mapping[str, object]) -> WorkloadSpec:
-    """Convert a serialized `RegimeEntry.workload` mapping into `WorkloadSpec`."""
-    if type(workload) is WorkloadSpec:
-        return workload
-    workload_map = as_mapping(workload)
-    if workload_map is None:
-        msg = f"Expected WorkloadSpec or Mapping, got {type(workload).__name__}"
-        raise TypeError(msg)
-    return workload_spec_from_mapping(workload_map)
-
-
-def _find_scope_estimate(
-    report: AdvisorReport, scope_name: FusionScope
-) -> ScopeEstimate:
-    """Return the `ScopeEstimate` matching `scope_name`, failing closed if absent."""
-    for scope_est in report.scopes:
-        if scope_est.scope == scope_name:
-            return scope_est
-    msg = f"Scope {scope_name!r} missing from AdvisorReport.scopes"
-    raise errors.MegakernelConfigError(msg)
-
-
-def _layout_pp(layout: str) -> int:
-    """Return pipeline-parallel stage count parsed from `layout`, defaulting to 1."""
-    match = re.search(r"\bPP(\d+)\b", layout)
-    return int(match.group(1)) if match is not None else 1
-
-
-def _report_unit_key(report: AdvisorReport) -> tuple[StepFloorKind, int, int]:
-    """Return `(step_floor_kind, pp, microbatches)` matching JS unit checks."""
-    microbatches = (
-        1 if report.step_floor_kind == "single" else max(1, report.microbatches)
-    )
-    return (report.step_floor_kind, _layout_pp(report.layout), microbatches)
-
-
-def compute_waterfall_bars(
-    report: AdvisorReport,
-    baseline_report: AdvisorReport | None = None,
-) -> WaterfallBars:
-    """Compute 5-bar signed attribution deltas matching the UI waterfall.
-
-    Compares `report.recommended_scope` against `per_op` within `report`, or
-    against `baseline_report.recommended_scope` when comparing two runs.
-    """
-    if baseline_report is not None:
-        target_unit = _report_unit_key(report)
-        baseline_unit = _report_unit_key(baseline_report)
-        if target_unit != baseline_unit:
-            msg = (
-                "Cannot compare reports with incompatible step-floor units: "
-                f"{target_unit!r} vs {baseline_unit!r}"
-            )
-            raise errors.MegakernelConfigError(msg)
-    target_est = _find_scope_estimate(report, report.recommended_scope)
-    baseline_est = (
-        _find_scope_estimate(report, "per_op")
-        if baseline_report is None
-        else _find_scope_estimate(baseline_report, baseline_report.recommended_scope)
-    )
-    compute_delta = round(
-        target_est.compute_us - baseline_est.compute_us, ROUND_US_DECIMALS
-    )
-    hbm_delta = round(target_est.hbm_us - baseline_est.hbm_us, ROUND_US_DECIMALS)
-    comm_delta = round(target_est.comm_us - baseline_est.comm_us, ROUND_US_DECIMALS)
-    host_head_delta = round(
-        (target_est.launch_us + target_est.fill_drain_us + target_est.host_head_us)
-        - (
-            baseline_est.launch_us
-            + baseline_est.fill_drain_us
-            + baseline_est.host_head_us
-        ),
-        ROUND_US_DECIMALS,
-    )
-    net_delta = round(
-        target_est.step_bound_us - baseline_est.step_bound_us, ROUND_US_DECIMALS
-    )
-    raw_sum = compute_delta + hbm_delta + comm_delta + host_head_delta
-    overlap_delta = round(net_delta - raw_sum, ROUND_US_DECIMALS)
-    return WaterfallBars(
-        target_scope=target_est.scope,
-        baseline_scope=baseline_est.scope,
-        compute_delta=compute_delta,
-        hbm_delta=hbm_delta,
-        comm_delta=comm_delta,
-        host_head_delta=host_head_delta,
-        overlap_delta=overlap_delta,
-        net_delta=net_delta,
     )
 
 
@@ -307,7 +249,14 @@ def evaluate_workbench_payload(
     measurements: MeasurementsData | None = None,
 ) -> dict[str, object]:
     """Evaluate `advise()` in Python and return serialized report and waterfall."""
-    resolved_workload = _coerce_workload(workload)
+    workload_map = as_mapping(workload)
+    if workload_map is not None:
+        resolved_workload = workload_spec_from_mapping(workload_map)
+    elif type(workload) is WorkloadSpec:
+        resolved_workload = workload
+    else:
+        msg = f"Expected WorkloadSpec or Mapping, got {type(workload).__name__}"
+        raise TypeError(msg)
     scoped_measurements = measurements_for_workload(
         measurements,
         resolved_workload,
@@ -326,171 +275,7 @@ def evaluate_workbench_payload(
     }
 
 
-def sweep_reference_workload(
-    sweep: AdvisorSweepReport, *, phase: Phase = DEFAULT_PHASE
-) -> WorkloadSpec:
-    """Derive a default workload preserving sweep tuning flags and phase mesh."""
-    ref_entry = find_reference_regime(sweep.regimes)
-    ref_spec = (
-        _coerce_workload(ref_entry.workload)
-        if ref_entry is not None
-        else WorkloadSpec(phase=phase, vmem_budget_mib=sweep.vmem_budget_mib)
-    )
-    layout = (
-        sweep.prefill_parallelism
-        if phase == "prefill" and sweep.prefill_parallelism is not None
-        else sweep.parallelism
-    )
-    default_batch = 1 if phase == "prefill" else RECOMMEND_DEFAULT_BATCH
-    aligned_batch = align_batch_to_dp(default_batch, layout.dp)
-    verify_spec_tokens = 0
-    if phase == "verify":
-        verify_entry = next(
-            (entry for entry in sweep.regimes if entry.phase == "verify"), None
-        )
-        if verify_entry is not None:
-            verify_spec_tokens = _coerce_workload(verify_entry.workload).spec_tokens
-        if verify_spec_tokens <= 0 and ref_spec.spec_tokens > 0:
-            verify_spec_tokens = ref_spec.spec_tokens
-        if verify_spec_tokens <= 0 and sweep.parallelism.source == "deployment preset":
-            preset = models.get_deployment_preset(sweep.model)
-            if preset is not None and preset.decode.spec_tokens > 0:
-                verify_spec_tokens = preset.decode.spec_tokens
-        if verify_spec_tokens <= 0:
-            verify_spec_tokens = DEFAULT_SPEC_TOKENS
-    return replace(
-        ref_spec,
-        phase=phase,
-        batch=aligned_batch,
-        isl=DEFAULT_PREFILL_ISL,
-        osl=DEFAULT_PREFILL_OSL if phase == "prefill" else DEFAULT_DECODE_OSL,
-        context=0,
-        chunk_size=0,
-        spec_tokens=verify_spec_tokens,
-        batch_explicit=phase != "prefill",
-    ).with_layout(layout, override_layer_groups=True)
-
-
-def _phase_map_token_grid(phase: Phase) -> tuple[int, ...]:
-    """Return the 2D phase-map token grid axis matching `phase`."""
-    if phase == "prefill":
-        return PHASE_PREFILL_TOKEN_GRID
-    if phase == "mixed":
-        return PHASE_MIXED_TOKEN_GRID
-    return PHASE_TOKEN_GRID
-
-
-def _phase_map_cell_workload(
-    phase_ref: WorkloadSpec,
-    context_tokens: int,
-    token_count: int,
-    eff_pcp: int,
-) -> WorkloadSpec:
-    """Build the `WorkloadSpec` for one `(context_tokens, token_count)` grid cell."""
-    phase = phase_ref.phase
-    dp_size = max(1, phase_ref.dp)
-    if phase == "prefill":
-        cell_batch = dp_size
-        cell_chunk = token_count * eff_pcp
-        cell_isl = max(cell_chunk, context_tokens)
-        cell_spec = 0
-    elif phase == "verify":
-        cell_spec = max(1, phase_ref.spec_tokens)
-        group_width = cell_spec + 1
-        seqs_per_dp = max(1, (token_count + group_width - 1) // group_width)
-        cell_batch = seqs_per_dp * dp_size
-        cell_isl = DEFAULT_PREFILL_ISL
-        cell_chunk = 0
-    elif phase == "mixed":
-        cell_spec = max(0, phase_ref.spec_tokens)
-        decode_per_req = cell_spec + 1 if cell_spec > 0 else 1
-        decode_seqs_per_dp = max(
-            1,
-            (max(1, token_count // 2) + decode_per_req - 1) // decode_per_req,
-        )
-        cell_batch = decode_seqs_per_dp * dp_size
-        cell_chunk = max(1, token_count - decode_seqs_per_dp * decode_per_req) * eff_pcp
-        cell_isl = max(DEFAULT_PREFILL_ISL, context_tokens, cell_chunk)
-    else:
-        cell_batch = token_count * dp_size
-        cell_isl = DEFAULT_PREFILL_ISL
-        cell_chunk = 0
-        cell_spec = 0
-    return replace(
-        phase_ref,
-        batch=cell_batch,
-        isl=cell_isl,
-        context=context_tokens,
-        chunk_size=cell_chunk,
-        spec_tokens=cell_spec,
-    )
-
-
-def build_phase_map_payload(
-    profile: ModelProfile,
-    chip_spec: ChipSpec,
-    sweep: AdvisorSweepReport,
-    *,
-    options: PhaseMapOptions | None = None,
-) -> dict[str, object]:
-    """Evaluate the 2D (tokens x context) winning-scope grid and schedule."""
-    map_options = options or PhaseMapOptions()
-    phase = map_options.phase
-    reference_workload = map_options.base_workload or sweep_reference_workload(
-        sweep, phase=phase
-    )
-    phase_ref = replace(reference_workload, phase=phase)
-    eff_pcp = effective_pcp(phase_ref)
-    token_grid = _phase_map_token_grid(phase)
-    cells: list[dict[str, object]] = []
-    for context_tokens in PHASE_CONTEXT_GRID:
-        for token_count in token_grid:
-            cell_workload = _phase_map_cell_workload(
-                phase_ref, context_tokens, token_count, eff_pcp
-            )
-            cell_measurements = measurements_for_workload(
-                map_options.measurements,
-                cell_workload,
-                require_source_dims=True,
-                profile=profile,
-                chip_name=chip_spec.name,
-                model_canonicalizer=canonicalize_model_name,
-            )
-            report = advise(
-                profile,
-                cell_workload,
-                chip_spec,
-                measurements=cell_measurements,
-            )
-            cells.append(
-                {
-                    "tokens": token_count,
-                    "context": context_tokens,
-                    "active_tokens": report.active_tokens,
-                    "batch": cell_workload.batch,
-                    "isl": cell_workload.isl,
-                    "chunk_size": cell_workload.chunk_size,
-                    "spec_tokens": cell_workload.spec_tokens,
-                    "recommended_scope": report.recommended_scope,
-                    "core_ready_scope": report.core_ready_scope,
-                    "core_support": report.core_support,
-                    "core_blockers": list(report.core_blockers),
-                    "hbm_fits": report.hbm_fits,
-                    "verdict": report.verdict,
-                }
-            )
-    payload: dict[str, object] = {
-        "phase": phase,
-        "token_grid": list(token_grid),
-        "context_grid": list(PHASE_CONTEXT_GRID),
-        "cells": cells,
-    }
-    if map_options.include_bucket_schedule:
-        payload["bucket_schedule"] = build_bucket_schedule(sweep).to_dict()
-    return payload
-
-
-def _calibrated_source_label(
+def calibrated_source_label(
     measurements: MeasurementsData | None,
 ) -> str | None:
     """Return formatted trace calibration label, or `None` for priors."""
@@ -500,7 +285,7 @@ def _calibrated_source_label(
     return label or None
 
 
-def _build_regime_evals(
+def build_regime_evals(
     profile: ModelProfile,
     chip_spec: ChipSpec,
     sweep: AdvisorSweepReport,
@@ -515,6 +300,109 @@ def _build_regime_evals(
     ]
 
 
+def _extract_explicit_base_overrides(
+    sweep: AdvisorSweepReport,
+    un_dec: ParallelismRecommendation,
+    un_pre: ParallelismRecommendation,
+) -> tuple[str | None, dict[str, bool] | None]:
+    """Read explicit base execution and host-table overrides or tombstones."""
+    pairs = ((sweep.parallelism, un_dec),) + (
+        ((sweep.prefill_parallelism, un_pre),)
+        if not sweep.regimes and sweep.prefill_parallelism is not None
+        else ()
+    )
+    ex = sweep.base_execution or next(
+        (v for e in sweep.regimes if type(v := e.workload.get("execution")) is str),
+        next((lay.execution for lay, b in pairs if lay.execution != b.execution), None),
+    )
+    t_map: dict[str, bool] | None = None
+    if sweep.base_host_table_hbm_overrides is not None:
+        t_map = dict(sorted(sweep.base_host_table_hbm_overrides))
+    elif (
+        rt := next(
+            (
+                v
+                for e in sweep.regimes
+                if (v := e.workload.get("host_table_hbm_overrides")) is not None
+            ),
+            None,
+        )
+    ) is not None:
+        t_map = dict(sorted(parse_host_table_hbm_overrides(rt)))
+    elif ov := next(
+        (
+            lay.host_table_hbm_overrides
+            for lay, b in pairs
+            if sorted(lay.host_table_hbm_overrides)
+            != sorted(b.host_table_hbm_overrides)
+        ),
+        None,
+    ):
+        t_map = dict(sorted(ov))
+    return ex, t_map
+
+
+def _extract_base_moe_mode(sweep: AdvisorSweepReport) -> tuple[str | None, bool]:
+    """Return sweep-level explicit MoE override, ignoring preset-only pins."""
+    ref_entry = find_reference_regime(sweep.regimes)
+    if ref_entry is None or ref_entry.label.startswith(
+        ("Preset Prefill Window", "Spec Verify Saturated")
+    ):
+        return None, False
+    if any(not bool(e.workload.get("moe_mode_explicit")) for e in sweep.regimes):
+        return None, False
+    ref_wl = workload_spec_from_serialized(ref_entry.workload)
+    return ref_wl.moe_mode, True
+
+
+def serialize_workbench_regimes(
+    profile: ModelProfile,
+    sweep: AdvisorSweepReport,
+    un_dec: ParallelismRecommendation,
+    un_pre: ParallelismRecommendation,
+) -> list[dict[str, object]]:
+    """Serialize sweep regimes with un-overridden phase layout defaults."""
+    sat = sweep.saturation_parallelism
+    un_sat = dict(sweep.unoverridden_phase_layouts).get("saturation")
+    if un_sat is None and sat is not None:
+        un_sat = (
+            resolve_unoverridden_phase_layout(
+                replace(sweep, parallelism=sat, prefill_parallelism=None, regimes=()),
+                DEFAULT_PHASE,
+                profile=profile,
+            )
+            if sat.source == "deployment preset"
+            else replace(
+                sat,
+                execution=un_dec.execution,
+                host_table_hbm_overrides=un_dec.host_table_hbm_overrides,
+            )
+        )
+    sat_mesh = mesh_tuple(un_sat) if un_sat is not None else None
+    serialized: list[dict[str, object]] = []
+    for entry in sweep.regimes:
+        ed = entry.to_dict()
+        if (wm := as_mapping(ed.get("workload"))) is not None:
+            is_sat = (
+                sat_mesh is not None
+                and mesh_tuple(workload_spec_from_serialized(wm)) == sat_mesh
+            )
+            lay = (
+                un_pre
+                if entry.phase == "prefill"
+                else (un_sat if is_sat and un_sat is not None else un_dec)
+            )
+            ed["workload"] = {
+                **wm,
+                "layout_execution": lay.execution,
+                "layout_host_table_hbm_overrides": [
+                    list(p) for p in sorted(lay.host_table_hbm_overrides)
+                ],
+            }
+        serialized.append(ed)
+    return serialized
+
+
 def build_workbench_seed(
     profile: ModelProfile,
     chip_spec: ChipSpec,
@@ -524,15 +412,22 @@ def build_workbench_seed(
     measurements: MeasurementsData | None = None,
 ) -> dict[str, object]:
     """Assemble serialized JSON seed embedded inside `advisor-data`."""
-    parallelism = sweep.parallelism
-    regime_evals = _build_regime_evals(profile, chip_spec, sweep, measurements)
-    if regime_evals:
-        default_eval = regime_evals[0]
-    else:
-        fallback_workload = sweep_reference_workload(sweep, phase=DEFAULT_PHASE)
-        default_eval = evaluate_workbench_payload(
-            profile, fallback_workload, chip_spec, measurements=measurements
+    par = sweep.parallelism
+    un_dec = resolve_unoverridden_phase_layout(sweep, DEFAULT_PHASE, profile=profile)
+    un_pre = resolve_unoverridden_phase_layout(sweep, "prefill", profile=profile)
+    base_exec, base_tbl = _extract_explicit_base_overrides(sweep, un_dec, un_pre)
+    base_moe_mode, base_moe_explicit = _extract_base_moe_mode(sweep)
+    regime_evals = build_regime_evals(profile, chip_spec, sweep, measurements)
+    default_eval = (
+        regime_evals[0]
+        if regime_evals
+        else evaluate_workbench_payload(
+            profile,
+            sweep_reference_workload(sweep, phase=DEFAULT_PHASE),
+            chip_spec,
+            measurements=measurements,
         )
+    )
     phase_map = build_phase_map_payload(
         profile,
         chip_spec,
@@ -541,25 +436,57 @@ def build_workbench_seed(
             measurements=measurements, include_bucket_schedule=False
         ),
     )
+    schema = workload_control_schema()
     return {
         "mode": mode,
         "model": sweep.model,
         "chip": sweep.chip,
-        "layout": parallelism.label(),
+        "layout": par.label(),
+        "base_moe_mode": base_moe_mode,
+        "base_moe_mode_explicit": base_moe_explicit,
+        "layout_axes": {
+            **{ax: getattr(par, ax) for ax in WORKLOAD_MESH_AXES},
+            "execution": par.execution,
+            "host_table_hbm_overrides": (
+                dict(sorted(par.host_table_hbm_overrides))
+                if par.host_table_hbm_overrides
+                else None
+            ),
+            "layout_execution": un_dec.execution,
+            "layout_host_table_hbm_overrides": (
+                dict(sorted(un_dec.host_table_hbm_overrides))
+                if un_dec.host_table_hbm_overrides
+                else None
+            ),
+            "base_execution": base_exec,
+            "base_host_table_hbm_overrides": base_tbl,
+        },
+        "host_tables": [
+            {"name": t.name, "hbm_resident": t.hbm_resident}
+            for t in profile.host_tables
+        ],
+        "kv_page_sizes": list(TURBOQUANT_SUPPORTED_PAGE_SIZES),
+        "default_kv_page_size": TURBOQUANT_DEFAULT_PAGE_SIZE,
+        "hbm_utilization_cap": HBM_UTILIZATION_CAP,
+        "colors": {s: pair[0] for s, pair in SCOPE_MARKS.items()},
         "vmem_budget_mib": sweep.vmem_budget_mib,
-        "measurements_source": _calibrated_source_label(measurements),
+        "vmem_usable_mib": round(chip_spec.vmem_usable_bytes / BYTES_PER_MIB, 1),
+        "vmem_fit_budget_mib": round(
+            max(0, chip_spec.vmem_usable_bytes - chip_spec.vmem_fit_headroom_bytes)
+            / BYTES_PER_MIB,
+            1,
+        ),
+        "measurements_source": calibrated_source_label(measurements),
         "default_efficiency": asdict(EfficiencySpec()),
         "workload_defaults": asdict(WorkloadSpec()),
-        "workload_fields": sorted(ALLOWED_WORKLOAD_MAPPING_KEYS),
+        "control_schema": schema,
+        "workload_fields": schema["fields"],
         "hidden_table_flags": sorted(HIDDEN_TABLE_FLAGS),
         "mega_only_flags": sorted(MEGA_ONLY_FLAGS),
         "confidence_prov_tags": dict(CONFIDENCE_PROV_TAG),
-        "phase_defaults": WORKBENCH_PHASE_DEFAULTS,
-        "phase_layouts": {
-            "decode": asdict(parallelism),
-            "prefill": asdict(sweep.prefill_parallelism or parallelism),
-        },
-        "regimes": [entry.to_dict() for entry in sweep.regimes],
+        "phase_defaults": {k: dict(v) for k, v in WORKBENCH_PHASE_DEFAULTS.items()},
+        "phase_layouts": {"decode": asdict(un_dec), "prefill": asdict(un_pre)},
+        "regimes": serialize_workbench_regimes(profile, sweep, un_dec, un_pre),
         "regime_evals": regime_evals,
         "default_eval": default_eval,
         "phase_map": phase_map,
@@ -567,123 +494,178 @@ def build_workbench_seed(
     }
 
 
+def _render_host_table_controls(host_tables: Sequence[HostTableBreakSpec]) -> str:
+    """Render per-table HBM residency override dropdown controls."""
+    if not host_tables:
+        return ""
+    opts = (
+        '<option value="">auto (layout)</option>'
+        '<option value="true">hbm</option><option value="false">cpu</option>'
+    )
+    rows = "".join(
+        f'<div class="wb-knob-row"><div class="wb-knob-head"><span>{te}</span>'
+        f'<span class="tabular" data-host-table-lbl="{te}">default ({pl})</span></div>'
+        f'<select id="ctl-host-table-{te}" data-host-table="{te}" '
+        f'class="wb-host-table-sel" onchange="wbOnControl()">{opts}</select></div>'
+        for t in host_tables
+        for te, pl in ((escape_html(t.name), "hbm" if t.hbm_resident else "cpu"),)
+    )
+    return (
+        '<details class="wb-eta-details" open>'
+        '<summary title="Host lookup table HBM vs CPU residency overrides '
+        '(e.g., Per-Layer Embeddings PLE)">Host Tables (HBM)</summary>'
+        f"{rows}</details>"
+    )
+
+
+@lru_cache(maxsize=1)
+def _mesh_axis_titles() -> Mapping[str, str]:
+    """Return tooltip descriptions for each 6-axis parallelism selector."""
+    return MappingProxyType(
+        {
+            "tp": "Tensor Parallelism (TP)",
+            "ep": "Expert Parallelism (EP)",
+            "dp": "Data Parallelism (DP)",
+            "pp": "Pipeline Parallelism (PP)",
+            "dcp": "Decode Context Parallelism (DCP)",
+            "pcp": "Prefill Context Parallelism (PCP)",
+        }
+    )
+
+
 def _render_sidebar_controls(
     sweep: AdvisorSweepReport,
     vmem_max_mib: float,
     *,
     calibrated_source: str | None = None,
+    host_tables: Sequence[HostTableBreakSpec] = (),
 ) -> str:
     """Render sidebar scratchpad, efficiency, workload, mesh, and upload controls."""
-    mesh_options = tuple((str(val), str(val)) for val in TP_CANDIDATE_DEGREES)
+    mesh_opts = tuple((str(v), str(v)) for v in TP_CANDIDATE_DEGREES)
+    mesh_titles = _mesh_axis_titles()
     mesh_grid = "".join(
-        _select_knob(axis_name, axis_name.upper(), "1", mesh_options)
-        for axis_name in ("tp", "ep", "dp", "pp", "dcp", "pcp")
+        _select_knob(ax, ax.upper(), "1", mesh_opts, tooltip=mesh_titles[ax])
+        for ax in ("tp", "ep", "dp", "pp", "dcp", "pcp")
     )
-    default_efficiency = EfficiencySpec()
+    kv_opts = tuple((str(s), f"{s} tok") for s in TURBOQUANT_SUPPORTED_PAGE_SIZES)
+    eff = EfficiencySpec()
     eta_rows = "".join(
+        _range_knob(k, lbl, f"{val:.2f}", (0.10, 1.0, 0.02, val))
+        for k, lbl, val in (
+            ("eta-dense", "Dense eta", eff.eta_dense),
+            ("eta-moe", "MoE eta", eff.eta_moe_grouped),
+            ("eta-hbm", "HBM eta", eff.eta_hbm),
+            ("eta-ici", "ICI eta", eff.eta_ici),
+        )
+    )
+    dr_btns = "".join(
+        _wb_btn(
+            lbl,
+            f"wbSetDispatchRegime('{k}')",
+            f"wb-mini-btn{' active-a' if k == 'auto' else ''}",
+            attrs=f'data-regime="{k}"',
+        )
+        for k, lbl in (
+            ("auto", "Auto"),
+            ("zero_floor", "Zero-Gap"),
+            ("compiled_xla", "Compiled XLA"),
+            ("unfused_eager", "Exposed"),
+        )
+    )
+    exec_opts = (
+        ("", "auto (layout)"),
+        *(
+            (m, "ced (Chunked Encoder-Decoder)" if m == "ced" else m)
+            for m in get_args(ExecutionMode)
+        ),
+    )
+    phase_opts = tuple((p, p) for p in ("decode", "verify", "prefill", "mixed"))
+    vmem_knob = _range_knob(
+        "vmem",
+        "Scratchpad Budget",
+        f"{sweep.vmem_budget_mib:.1f} MiB",
+        (
+            float(MIN_VMEM_MIB),
+            vmem_max_mib,
+            VMEM_SLIDER_STEP_MIB,
+            sweep.vmem_budget_mib,
+        ),
+    )
+    dma_alias = _select_knob(
+        "dma", "DMA Buffers", "2 buffers", (("2", "2 buffers"), ("3", "3 buffers"))
+    ) + _select_knob("alias", "Scratch Alias", "on", (("1", "on"), ("0", "off")))
+    exec_kv = _select_knob(
+        "execution",
+        "Execution Mode",
+        "auto",
+        exec_opts,
+        tooltip="full decoder or Chunked Encoder-Decoder (CED)",
+    ) + _select_knob(
+        "kv-page-size", "KV Page Size", f"{TURBOQUANT_DEFAULT_PAGE_SIZE} tok", kv_opts
+    )
+    phase_batch = _select_knob(
+        "phase", "Phase", DEFAULT_PHASE, phase_opts, onchange="wbOnPhaseChange()"
+    ) + _range_knob(
+        "batch",
+        "Decoding Seqs (B)",
+        str(RECOMMEND_DEFAULT_BATCH),
+        (1, 1024, 1, RECOMMEND_DEFAULT_BATCH),
+    )
+    seq_ctx = _range_knob("seq-tokens", "Tokens/Seq", "1", (1, 16384, 1, 1)) + (
         _range_knob(
-            knob_key,
-            knob_label,
-            f"{initial_value:.2f}",
-            (0.10, 1.0, 0.02, initial_value),
-        )
-        for knob_key, knob_label, initial_value in (
-            ("eta-dense", "Dense eta", default_efficiency.eta_dense),
-            ("eta-moe", "MoE eta", default_efficiency.eta_moe_grouped),
-            ("eta-hbm", "HBM eta", default_efficiency.eta_hbm),
-            ("eta-ici", "ICI eta", default_efficiency.eta_ici),
+            "context",
+            "Context (S)",
+            "4K",
+            (512, 1048576, 1, 4096),
+            tooltip="Full KV cache context length S in tokens",
         )
     )
-    hardware_knobs_html = (
-        '<div class="wb-knob-head"><span>Dispatch Regime</span>'
-        '<span class="tabular" id="lbl-dispatch-regime">auto</span></div>'
-        '<div class="wb-dr-group">'
-        '<button class="wb-mini-btn active-a" type="button" data-regime="auto" '
-        "onclick=\"wbSetDispatchRegime('auto')\">Auto</button>"
-        '<button class="wb-mini-btn" type="button" data-regime="zero_floor" '
-        "onclick=\"wbSetDispatchRegime('zero_floor')\">Zero-Gap</button>"
-        '<button class="wb-mini-btn" type="button" '
-        'data-regime="compiled_xla" '
-        "onclick=\"wbSetDispatchRegime('compiled_xla')\">Compiled XLA</button>"
-        '<button class="wb-mini-btn" type="button" data-regime="unfused_eager" '
-        "onclick=\"wbSetDispatchRegime('unfused_eager')\">Exposed</button></div>"
-        + _range_knob(
-            "vmem",
-            "Scratchpad Budget",
-            f"{sweep.vmem_budget_mib:.1f} MiB",
-            (
-                float(MIN_VMEM_MIB),
-                vmem_max_mib,
-                VMEM_SLIDER_STEP_MIB,
-                sweep.vmem_budget_mib,
-            ),
-        )
-        + '<div class="wb-knob-pair">'
-        + _select_knob(
-            "dma",
-            "DMA Buffers",
-            "2 buffers",
-            (("2", "2 buffers"), ("3", "3 buffers")),
-        )
-        + _select_knob("alias", "Scratch Alias", "on", (("1", "on"), ("0", "off")))
-        + "</div>"
-        f'<details class="wb-eta-details"><summary>Efficiency (&eta;)</summary>'
-        f"{eta_rows}</details>"
-    )
-    workload_knobs_html = (
-        _select_knob(
-            "phase",
-            "Phase",
-            DEFAULT_PHASE,
-            (
-                ("decode", "decode"),
-                ("verify", "verify"),
-                ("prefill", "prefill"),
-                ("mixed", "mixed"),
-            ),
-            onchange="wbOnPhaseChange()",
-        )
-        + _range_knob(
-            "batch",
-            "Decoding Seqs (B)",
-            str(RECOMMEND_DEFAULT_BATCH),
-            (1, 1024, 1, RECOMMEND_DEFAULT_BATCH),
-        )
-        + '<details class="wb-eta-details"><summary>Little\'s Law</summary>'
-        '<div class="wb-knob-pair">'
-        '<input id="ctl-out-tps" type="number" min="0.1" step="1" '
-        'placeholder="Out tok/s"/>'
-        '<input id="ctl-mean-tpot" type="number" min="0.1" step="0.1" '
-        'placeholder="TPOT ms"/></div>'
-        '<button class="wb-mini-btn" type="button" '
-        'onclick="wbApplyLittlesLaw()">Apply</button></details>'
-        + _range_knob("seq-tokens", "Tokens/Seq", "1", (1, 8192, 1, 1))
-        + _range_knob("context", "Context (S)", "4K", (512, 1048576, 1, 4096))
-        + '<details class="wb-eta-details"><summary>6-Axis Mesh</summary>'
-        f'<div class="wb-mesh-grid">{mesh_grid}</div></details>'
-    )
-    cal_status_html = (
+    cal_status = (
         f"Status: calibrated ({escape_html(calibrated_source)})"
         if calibrated_source
         else "Status: hardware priors"
     )
-    return (
-        '<div class="wb-sec-title">2. Scratchpad &amp; Runtime Priors</div>'
-        f'<div class="wb-knob-group">{hardware_knobs_html}</div>'
-        '<div class="wb-sec-title">3. Workload &amp; Mesh</div>'
-        f'<div class="wb-knob-group">{workload_knobs_html}</div>'
-        '<div class="wb-sec-title">4. Trace Calibration (.xplane.pb / .json)</div>'
-        '<div class="wb-knob-group" id="wb-cal-dropzone" '
-        'ondragover="event.preventDefault()" ondrop="wbOnDropCalibration(event)">'
-        '<input id="cal-file-input" type="file" accept=".json,.gz,.pb" '
-        'onchange="wbOnPickCalibration(event)"/>'
-        '<label class="wb-cal-stamp-row">'
-        '<input id="ctl-cal-stamp-workload" type="checkbox" checked '
-        'onchange="wbOnCalStampChange()"/>'
-        "<span>Tag raw trace with active workload</span></label>"
-        '<div id="wb-cal-source-preview" class="wb-sub"></div>'
-        f'<div id="wb-cal-status" class="wb-sub">{cal_status_html}</div></div>'
-    )
+    return _html_block(f"""
+        <div class="wb-sec-title">2. Scratchpad &amp; Runtime Priors</div>
+        <div class="wb-knob-group">
+          <div class="wb-knob-head"><span>Dispatch Regime</span>
+          <span class="tabular" id="lbl-dispatch-regime">auto</span></div>
+          <div class="wb-dr-group">{dr_btns}</div>{vmem_knob}
+          <div class="wb-knob-pair">{dma_alias}</div>
+          <div class="wb-knob-pair">{exec_kv}</div>
+          {_render_host_table_controls(host_tables)}
+          <details class="wb-eta-details"><summary>Efficiency (&eta;)</summary>
+          {eta_rows}</details>
+        </div>
+        <div class="wb-sec-title">3. Workload &amp; Mesh</div>
+        <div class="wb-knob-group">{phase_batch}
+          <details class="wb-eta-details"><summary
+            title="Derive active decoding sequences B = output_tok_s * (TPOT ms / 1000)"
+            >Little's Law</summary>
+          <div class="wb-knob-pair">
+            <input id="ctl-out-tps" type="number" min="0.1" step="1"
+              title="Output throughput (tok/s)" placeholder="Out tok/s"/>
+            <input id="ctl-mean-tpot" type="number" min="0.1" step="0.1"
+              title="Mean Time Per Output Token (TPOT, ms)"
+              placeholder="Time/tok (TPOT ms)"/>
+          </div>{_wb_btn("Apply", "wbApplyLittlesLaw()")}</details>{seq_ctx}
+          <details class="wb-eta-details"><summary
+            title="TP=Tensor, EP=Expert, DP=Data, PP=Pipeline, DCP=Decode, PCP=Prefill"
+            >6-Axis Mesh</summary>
+          <div class="wb-mesh-grid">{mesh_grid}</div></details>
+        </div>
+        <div class="wb-sec-title">4. Trace Calibration (.xplane.pb / .json)</div>
+        <div class="wb-knob-group" id="wb-cal-dropzone"
+          ondragover="event.preventDefault()" ondrop="wbOnDropCalibration(event)">
+          <input id="cal-file-input" type="file" accept=".json,.gz,.pb"
+            onchange="wbOnPickCalibration(event)"/>
+          <label class="wb-cal-stamp-row"><input id="ctl-cal-stamp-workload"
+            type="checkbox" checked onchange="wbOnCalStampChange()"/>
+          <span>Tag raw trace with active workload</span></label>
+          <div id="wb-cal-source-preview" class="wb-sub"></div>
+          <div id="wb-cal-status" class="wb-sub">{cal_status}</div>
+        </div>
+    """)
 
 
 def _confidence_badge_html(confidence: str) -> str:
@@ -724,93 +706,104 @@ def _initial_shell_fields(
 ) -> tuple[dict[str, str], str, str]:
     """Build initial top-bar KPIs, pill text, and summary HTML from `init_report`."""
     if init_report is None:
-        empty_kpis = {
-            "scope": "-",
-            "core": "-",
-            "floor": "-",
-            "tmax": "-",
-            "tps": "-",
-            "bind": "-",
-        }
-        return empty_kpis, "-", "-"
+        return (
+            dict.fromkeys(("scope", "core", "floor", "tmax", "tps", "bind"), "-"),
+            "-",
+            "-",
+        )
     rec_scope = str(init_report.get("recommended_scope") or "-")
-    verdict_text = str(init_report.get("verdict") or "")
+    verdict = str(init_report.get("verdict") or "")
     pill_text = (
         "INVALID CONFIG"
-        if is_invalid_config_verdict(verdict_text)
-        else escape_html(rec_scope.upper())
+        if is_invalid_config_verdict(verdict)
+        else ("HBM OOM" if verdict == "hbm_oom" else escape_html(rec_scope.upper()))
     )
-    scope_dicts = [
-        item
-        for raw in (as_sequence(init_report.get("scopes")) or ())
-        if (item := as_mapping(raw)) is not None
+    scopes = [
+        m
+        for r in (as_sequence(init_report.get("scopes")) or ())
+        if (m := as_mapping(r)) is not None
     ]
-    rec_dict = next(
-        (item for item in scope_dicts if item.get("scope") == rec_scope),
-        scope_dicts[0] if scope_dicts else None,
+    rec = next(
+        (s for s in scopes if s.get("scope") == rec_scope),
+        scopes[0] if scopes else None,
     )
-    floor_val = (
-        as_scalar_number(rec_dict.get("step_bound_us"))
-        if rec_dict is not None
-        else as_scalar_number(init_report.get("step_bound_us"))
+    src = rec if rec is not None else init_report
+    floor_val = as_scalar_number(src.get("step_bound_us"))
+    tmax_val = as_scalar_number(src.get("max_vmem_tokens"))
+    metrics = {
+        k: m
+        for k, v in (as_mapping(init_report.get("metrics")) or {}).items()
+        if (m := as_mapping(v)) is not None
+    }
+    raw_kind = str(init_report.get("step_floor_kind") or "single")
+    kind: StepFloorKind = (
+        "pipeline"
+        if raw_kind == "pipeline"
+        else ("microbatch" if raw_kind == "microbatch" else "single")
     )
-    tmax_val = (
-        as_scalar_number(rec_dict.get("max_vmem_tokens"))
-        if rec_dict is not None
-        else as_scalar_number(init_report.get("max_vmem_tokens"))
-    )
-    metrics_map = as_mapping(init_report.get("metrics")) or {}
-    step_floor_map = as_mapping(metrics_map.get("step_floor_us"))
-    step_floor_val = (
-        as_scalar_number(step_floor_map.get("value"))
-        if step_floor_map is not None
-        else None
-    )
-    step_floor_kind = str(init_report.get("step_floor_kind") or "single")
-    floor_suffix = (
-        format_step_floor_suffix(step_floor_kind)
+    suffix = (
+        e2e_step_floor_info(floor_val, kind, metrics)[3]
         if floor_val is not None
-        and step_floor_val is not None
-        and step_floor_val > floor_val + 0.01
         else ""
     )
-    floor_label = f"{floor_val:.1f} us{floor_suffix}" if floor_val is not None else "-"
-    tps_map = as_mapping(metrics_map.get("throughput_tok_s_per_chip"))
+    tps_map = as_mapping(metrics.get("throughput_tok_s_per_chip"))
     tps_val = as_scalar_number(tps_map.get("value")) if tps_map is not None else None
     bind_raw = init_report.get("binding_unit") or (
-        rec_dict.get("binding_unit") if rec_dict is not None else ""
+        rec.get("binding_unit") if rec is not None else ""
     )
-    core_support = str(
+    core_sup = str(
         init_report.get("core_support")
-        or (rec_dict.get("support") if rec_dict is not None else "")
+        or (rec.get("support") if rec else "")
         or "baseline"
     )
-    core_ready_scope = str(init_report.get("core_ready_scope") or "per_op")
-    blocker_items = [
-        str(item)
-        for item in (as_sequence(init_report.get("core_blockers")) or ())
-        if str(item)
+    core_ready = str(init_report.get("core_ready_scope") or "per_op")
+    blockers = [
+        str(x) for x in (as_sequence(init_report.get("core_blockers")) or ()) if str(x)
     ]
     blk_html = (
-        f" &middot; Blocked: <code>{escape_html(', '.join(blocker_items))}</code>"
-        if blocker_items
+        f" &middot; Blocked: <code>{escape_html(', '.join(blockers))}</code>"
+        if blockers
         else ""
     )
-    confidence = str(init_report.get("confidence") or "prior_only")
-    init_summary = (
-        f"Core: <code>{escape_html(core_support)}</code> "
-        f"(ready: <code>{escape_html(core_ready_scope)}</code>)"
-        f"{blk_html} &middot; Confidence: {_confidence_badge_html(confidence)}"
+    conf = str(init_report.get("confidence") or "prior_only")
+    summary = (
+        f"Core: <code>{escape_html(core_sup)}</code> "
+        f"(ready: <code>{escape_html(core_ready)}</code>)"
+        f"{blk_html} &middot; Confidence: {_confidence_badge_html(conf)}"
     )
-    init_kpis = {
+    kpis = {
         "scope": escape_html(rec_scope),
-        "core": escape_html(core_support),
-        "floor": floor_label,
+        "core": escape_html(core_sup),
+        "floor": f"{floor_val:.1f} us{suffix}" if floor_val is not None else "-",
         "tmax": f"{int(tmax_val)} tok" if tmax_val is not None else "-",
         "tps": f"{tps_val:.1f}" if tps_val is not None else "-",
         "bind": escape_html(str(bind_raw or "-")),
     }
-    return init_kpis, pill_text, init_summary
+    return kpis, pill_text, summary
+
+
+def _render_kpi_pill_row(init_kpis: Mapping[str, str]) -> str:
+    """Render top-bar SSR KPI pills with special styling for `pcie` bind unit."""
+    pills = (
+        ("scope", "SCOPE"),
+        ("core", "CORE"),
+        ("floor", "FLOOR"),
+        ("tmax", "MAX TOKENS"),
+        ("tps", "TOKENS/S/CHIP"),
+        ("bind", "BIND"),
+    )
+    return "".join(
+        f'<div class="wb-pill-kpi">{lbl}: <strong class="'
+        f'{"tabular badge badge-bind-pcie" if pcie else "tabular"}" '
+        f'id="wb-kpi-{k}"{attr}>{init_kpis[k]}</strong></div>'
+        for k, lbl in pills
+        for pcie in (k == "bind" and init_kpis[k] == "pcie",)
+        for attr in (
+            ' data-binding-unit="pcie" title="PCIe Host-to-Device (pcie)"'
+            if pcie
+            else "",
+        )
+    )
 
 
 def _render_workbench_shell(
@@ -819,110 +812,106 @@ def _render_workbench_shell(
     *,
     default_eval: Mapping[str, object] | None = None,
     calibrated_source: str | None = None,
+    host_tables: Sequence[HostTableBreakSpec] = (),
 ) -> str:
     """Render the 3-pane Fusion Workbench HTML layout shell."""
-    model_esc = escape_html(sweep.model)
-    chip_esc = escape_html(sweep.chip)
-    layout_esc = escape_html(sweep.parallelism.label())
+    model_esc, chip_esc, layout_esc = (
+        escape_html(sweep.model),
+        escape_html(sweep.chip),
+        escape_html(sweep.parallelism.label()),
+    )
     controls_html = _render_sidebar_controls(
-        sweep, vmem_max_mib, calibrated_source=calibrated_source
+        sweep,
+        vmem_max_mib,
+        calibrated_source=calibrated_source,
+        host_tables=host_tables,
     )
-    init_report = as_mapping((default_eval or {}).get("report"))
-    if init_report is None and sweep.regimes:
-        init_report = sweep.regimes[0].to_dict()
-    init_kpis, init_pill, init_summary = _initial_shell_fields(init_report)
-    init_warn_text = _initial_warn_banner_text(init_report)
-    warn_banner_cls = (
-        "wb-warn-banner" if init_warn_text else "wb-warn-banner view-hidden"
+    init_rep = as_mapping((default_eval or {}).get("report")) or (
+        sweep.regimes[0].to_dict() if sweep.regimes else None
     )
-    kpis = "".join(
-        f'<div class="wb-pill-kpi">{kpi_label}: '
-        f'<strong class="tabular" id="wb-kpi-{kpi_key}">'
-        f"{init_kpis[kpi_key]}</strong></div>"
-        for kpi_key, kpi_label in (
-            ("scope", "SCOPE"),
-            ("core", "CORE"),
-            ("floor", "FLOOR"),
-            ("tmax", "MAX TOKENS"),
-            ("tps", "TOKENS/S/CHIP"),
-            ("bind", "BIND"),
-        )
+    init_kpis, init_pill, init_summary = _initial_shell_fields(init_rep)
+    warn_txt = _initial_warn_banner_text(init_rep)
+    warn_cls = "wb-warn-banner" if warn_txt else "wb-warn-banner view-hidden"
+    scope_opts = "".join(
+        f'<option value="{s}">{s}</option>'
+        for s in ("whole_step", "layer_group", "single_layer", "per_op")
     )
-    scope_options_html = "".join(
-        f'<option value="{scope_name}">{scope_name}</option>'
-        for scope_name in ("whole_step", "layer_group", "single_layer", "per_op")
-    )
-    return (
-        f'<header class="wb-topbar"><div class="wb-brand">'
-        f"<h1>Megakernel Fusion Workbench &middot; {model_esc}</h1>"
-        f'<div class="wb-sub">Chip: <strong>{chip_esc}</strong> &middot; '
-        f"Mesh: <strong>{layout_esc}</strong></div></div>"
-        '<div class="wb-verdict-wrap">'
-        f'<span class="wb-verdict-pill" id="wb-verdict-pill">{init_pill}</span>'
-        f'<div class="wb-verdict-meta tabular" id="wb-verdict-summary">'
-        f"{init_summary}</div></div>"
-        f'<div class="wb-top-kpis">{kpis}</div><div class="wb-actions">'
-        '<button class="wb-tab-btn active" id="btn-view-workbench" type="button" '
-        "onclick=\"wbSetView('workbench')\">Workbench</button>"
-        '<button class="wb-tab-btn" id="btn-view-audit" type="button" '
-        "onclick=\"wbSetView('audit')\">Audit Report</button>"
-        '<button class="wb-tab-btn" type="button" '
-        'onclick="toggleTheme()">Theme</button></div></header>'
-        '<div id="wb-static-banner" class="wb-static-banner view-hidden"></div>'
-        '<div id="wb-invalid-banner" class="wb-invalid-banner view-hidden" '
-        'role="alert"></div>'
-        f'<div id="wb-warn-banner" class="{warn_banner_cls}" '
-        f'role="status">{escape_html(init_warn_text)}</div>'
-        '<main class="wb-grid" id="view-workbench"><aside class="wb-rail">'
-        '<div class="wb-sec-title">1. Request Regimes ([A] vs [B])</div>'
-        '<div style="display:flex;gap:5px;margin-bottom:4px;">'
-        '<button class="wb-mini-btn" type="button" '
-        'onclick="wbSwapAB()">Swap</button>'
-        '<button class="wb-mini-btn" type="button" '
-        'onclick="wbClearB()">vs per_op</button>'
-        '<button class="wb-mini-btn" type="button" '
-        'onclick="wbResetSliders()">Reset</button></div>'
-        f'<div class="wb-regime-list" id="wb-regime-list"></div>'
-        f"{controls_html}</aside>"
-        '<section class="wb-stage"><div style="display:flex;gap:8px;flex-wrap:wrap;">'
-        '<button class="wb-tab-btn active" id="btn-stage-arena" type="button" '
-        "onclick=\"wbSetStageTab('arena')\">"
-        "Scratchpad Floorplan &amp; Waterfall</button>"
-        '<button class="wb-tab-btn" id="btn-stage-phase" type="button" '
-        "onclick=\"wbSetStageTab('phase')\">2D Phase Map &amp; Buckets</button></div>"
-        '<div id="wb-stage-arena" '
-        'style="display:flex;flex-direction:column;gap:12px;">'
-        '<div class="wb-panel"><div class="wb-panel-head">'
-        "<h2>On-Chip Scratchpad Floorplan</h2>"
+    arena_sel = (
         '<select class="wb-inline-sel" id="ctl-arena-scope" '
-        f'onchange="wbOnArenaScope()">{scope_options_html}</select></div>'
-        '<div id="wb-vmem-arena-svg"></div></div>'
-        '<div class="wb-panel"><div class="wb-panel-head">'
-        "<h2>4-Scope Step Timeline</h2></div>"
-        '<div id="wb-scope-timeline-svg"></div></div>'
-        '<div class="wb-panel"><div class="wb-panel-head">'
-        '<h2 id="wb-waterfall-title">Attribution</h2>'
-        '<span class="kpi-sub" id="wb-waterfall-summary"></span></div>'
-        '<div id="wb-waterfall-svg"></div></div></div>'
-        '<div id="wb-stage-phase" '
-        'style="display:none;flex-direction:column;gap:12px;">'
-        '<div class="wb-panel"><div class="wb-panel-head">'
-        "<h2>2D Winning-Scope Phase Map</h2>"
+        f'onchange="wbOnArenaScope()">{scope_opts}</select>'
+    )
+    phase_sel = (
         '<select class="wb-inline-sel" id="wb-phase-map-mode" '
         'onchange="wbSetPhaseMapMode(this.value)">'
         '<option value="recommended">Physics Winner</option>'
-        '<option value="core_ready">Core-Ready Today</option></select></div>'
-        '<div id="wb-phase-map-svg"></div></div>'
-        '<div class="wb-panel"><div class="wb-panel-head">'
-        "<h2>Bucket Schedule JSON</h2>"
-        '<button class="wb-mini-btn" type="button" '
-        'onclick="wbCopyBucketSchedule()">Copy JSON</button></div>'
-        '<pre class="wb-formula" id="wb-bucket-schedule-pre"></pre>'
-        "</div></div></section>"
-        '<aside class="wb-inspector">'
-        '<div class="wb-sec-title">Provenance Inspector</div>'
-        '<div id="wb-deriv-drawer"></div></aside></main>'
+        '<option value="core_ready">Core-Ready Today</option></select>'
     )
+    col_css = "display:flex;flex-direction:column;gap:12px;"
+    arena = (
+        _wb_panel(
+            "On-Chip Scratchpad Floorplan",
+            '<div id="wb-vmem-arena-svg"></div>',
+            arena_sel,
+        )
+        + _wb_panel("4-Scope Step Timeline", '<div id="wb-scope-timeline-svg"></div>')
+        + _wb_panel(
+            "Attribution",
+            '<div id="wb-waterfall-svg"></div>',
+            '<span class="kpi-sub" id="wb-waterfall-summary"></span>',
+            "wb-waterfall-title",
+        )
+    )
+    phase = _wb_panel(
+        "2D Winning-Scope Phase Map", '<div id="wb-phase-map-svg"></div>', phase_sel
+    ) + _wb_panel(
+        "Bucket Schedule JSON",
+        '<pre class="wb-formula" id="wb-bucket-schedule-pre"></pre>',
+        _wb_btn("Copy JSON", "wbCopyBucketSchedule()"),
+    )
+    return _html_block(f"""
+        <header class="wb-topbar"><div class="wb-brand">
+        <h1>Megakernel Fusion Workbench &middot; {model_esc}</h1>
+        <div class="wb-sub">Chip: <strong>{chip_esc}</strong> &middot;
+        Mesh: <strong>{layout_esc}</strong></div></div>
+        <div class="wb-verdict-wrap">
+        <span class="wb-verdict-pill" id="wb-verdict-pill">{init_pill}</span>
+        <div class="wb-verdict-meta tabular" id="wb-verdict-summary">
+        {init_summary}</div></div>
+        <div class="wb-top-kpis">{_render_kpi_pill_row(init_kpis)}</div>
+        <div class="wb-actions">
+        <button class="wb-tab-btn active" id="btn-view-workbench" type="button"
+          onclick="wbSetView('workbench')">Workbench</button>
+        <button class="wb-tab-btn" id="btn-view-audit" type="button"
+          onclick="wbSetView('audit')">Audit Report</button>
+        <button class="wb-tab-btn" type="button" onclick="toggleTheme()">Theme</button>
+        </div></header>
+        <div id="wb-static-banner" class="wb-static-banner view-hidden"></div>
+        <div id="wb-invalid-banner" class="wb-invalid-banner view-hidden" role="alert">
+        </div><div id="wb-warn-banner" class="{warn_cls}" role="status">
+        {escape_html(warn_txt)}</div>
+        <main class="wb-grid" id="view-workbench"><aside class="wb-rail">
+        <div class="wb-sec-title">1. Request Regimes ([A] vs [B])</div>
+        <div style="display:flex;gap:5px;margin-bottom:4px;">
+        <button class="wb-mini-btn" type="button" onclick="wbSwapAB()">Swap</button>
+        <button class="wb-mini-btn" type="button"
+          onclick="wbClearB()">vs per_op</button>
+        <button class="wb-mini-btn" type="button"
+          onclick="wbResetSliders()">Reset</button>
+        </div><div class="wb-regime-list"
+          id="wb-regime-list"></div>{controls_html}</aside>
+        <section class="wb-stage">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="wb-tab-btn active" id="btn-stage-arena" type="button"
+          onclick="wbSetStageTab('arena')">
+          Scratchpad Floorplan &amp; Waterfall</button>
+        <button class="wb-tab-btn" id="btn-stage-phase" type="button"
+          onclick="wbSetStageTab('phase')">2D Phase Map &amp; Buckets</button>
+        </div><div id="wb-stage-arena" style="{col_css}">{arena}</div>
+        <div id="wb-stage-phase" style="display:none;{col_css}">{phase}</div>
+        </section><aside class="wb-inspector">
+        <div class="wb-sec-title">Provenance Inspector</div>
+        <div id="wb-deriv-drawer"></div></aside></main>
+    """)
 
 
 def extract_advisor_body_html(sweep: AdvisorSweepReport) -> str:
@@ -949,7 +938,7 @@ def render_workbench_html(
         profile, chip_spec, sweep, mode=mode, measurements=measurements
     )
     safe_seed_json = (
-        json.dumps(seed, allow_nan=False)
+        json.dumps(seed, sort_keys=True, allow_nan=False)
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -960,7 +949,8 @@ def render_workbench_html(
         sweep,
         max(vmem_max_mib, sweep.vmem_budget_mib),
         default_eval=as_mapping(seed.get("default_eval")),
-        calibrated_source=_calibrated_source_label(measurements),
+        calibrated_source=calibrated_source_label(measurements),
+        host_tables=profile.host_tables,
     )
     title = escape_html(f"Megakernel Fusion Workbench - {sweep.model} ({sweep.chip})")
     return (

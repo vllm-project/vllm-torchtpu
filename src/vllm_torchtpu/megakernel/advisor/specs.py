@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import (
     MISSING,
     Field,
@@ -225,6 +225,7 @@ __all__ = [
     "SparseCacheReplication",
     "StepFloorKind",
     "SupportStatus",
+    "VmemTickBar",
     "WorkloadGeometryView",
     "WorkloadMeshView",
     "WorkloadPriorsView",
@@ -241,6 +242,7 @@ __all__ = [
     "effective_dcp",
     "effective_pcp",
     "effective_tp",
+    "find_reference_regime",
     "format_measurements_source",
     "format_parallel_layout_label",
     "int_tuple",
@@ -254,17 +256,22 @@ __all__ = [
     "optional_mapping",
     "parse_host_table_hbm_overrides",
     "public_calibration_path",
+    "recommended_scope_dict",
     "reject_unknown_keys",
     "resolve_scoped_measurements",
     "scalar_bool",
     "scalar_float",
     "scalar_int",
     "scalar_str",
+    "scope_dict_by_name",
     "scope_ui_status",
     "to_plain_dict",
     "validate_table_overrides_tuple",
+    "workload_control_schema",
     "workload_dim_mismatches",
+    "workload_server_field_groups",
     "workload_spec_from_mapping",
+    "workload_spec_from_serialized",
 ]
 
 FieldParser = Callable[[Mapping[str, object], str, object], object]
@@ -1980,6 +1987,74 @@ class WorkloadPriorsView:
     step_coverage: float | None
 
 
+WORKLOAD_MESH_AXES: tuple[str, ...] = ("tp", "ep", "dp", "pp", "dcp", "pcp")
+WORKLOAD_SERVER_RESET_FIELDS: tuple[str, ...] = (
+    "tiles",
+    "op_overhead_us",
+    "vmem_budget_mib",
+    "ring_plan",
+    "per_op_step_us",
+    "step_coverage",
+    "execution",
+)
+WORKLOAD_SERVER_INHERIT_FIELDS: tuple[str, ...] = (
+    "kv_split",
+    "segment_layers",
+    "moe_mode",
+    "moe_mode_explicit",
+    "vmem_alias",
+    "vmem_fit_headroom",
+    "dma_buffers",
+    "objective",
+    "hbm_utilization_cap",
+    "dispatch_regime",
+    "max_rows_per_call",
+    "host_head_per_op_us",
+    "host_head_fused_us",
+    "host_head_explicit",
+    "latent_proj_tp",
+    "kv_page_size",
+)
+WORKLOAD_PINNED_FALLBACKS: Mapping[str, str] = MappingProxyType(
+    {
+        **dict.fromkeys(
+            ("tiles", "op_overhead_us", "ring_plan", "per_op_step_us", "step_coverage"),
+            "nullable",
+        ),
+        **dict.fromkeys(
+            ("microbatches", "segment_layers", "max_rows_per_call", "latent_proj_tp"),
+            "zero_int",
+        ),
+        **dict.fromkeys(
+            ("vmem_fit_headroom", "host_head_explicit", "moe_mode_explicit"),
+            "false_bool",
+        ),
+        **dict.fromkeys(
+            ("prefix_hit_rate", "host_head_per_op_us", "host_head_fused_us"),
+            "zero_float",
+        ),
+        "kv_split": "one_int",
+        "layer_groups": "empty_list",
+        "moe_mode": "moe_mode",
+        "objective": "objective",
+        "hbm_utilization_cap": "hbm_cap",
+        "batch_explicit": "true_bool",
+    }
+)
+WORKLOAD_CONTROL_IDS: Mapping[str, str] = MappingProxyType(
+    {
+        **{ax: f"ctl-{ax}" for ax in WORKLOAD_MESH_AXES},
+        **{
+            k: f"ctl-{k.replace('_', '-')}"
+            for k in ("phase", "batch", "context", "execution", "kv_page_size")
+        },
+        "vmem_alias": "ctl-alias",
+        "vmem_budget_mib": "ctl-vmem",
+        "dma_buffers": "ctl-dma",
+    }
+)
+
+
 @dataclass(frozen=True)
 class WorkloadSpec:
     """Serving request geometry, VMEM budget, and multi-buffering configuration."""
@@ -2015,8 +2090,7 @@ class WorkloadSpec:
     dispatch_regime: DispatchRegime = "auto"
     efficiency: EfficiencySpec = EfficiencySpec()
     # Most rows a multi-layer fused decode or verify call executes before tiling.
-    # 0 applies no per-call row cap (limited by VMEM; core legality still checks
-    # CORE_LIMITS.max_batch_rows and default bucket tops).
+    # 0 applies no per-call row cap (limited by VMEM).
     max_rows_per_call: int = 0
     host_head_per_op_us: float = 0.0
     host_head_fused_us: float = 0.0
@@ -2029,12 +2103,9 @@ class WorkloadSpec:
     latent_proj_tp: int = 0
     # Optional explicit step execution override (`None` inherits `layout_execution`).
     execution: ExecutionMode | None = None
-    # Optional explicit per-table HBM overrides (`None` inherits layout overrides;
-    # `()` explicitly clears layout overrides).
+    # Optional per-table HBM overrides (`None` inherits layout; `()` clears).
     host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None = None
-    # Layout-level execution default set by `with_layout`.
     layout_execution: ExecutionMode = "full"
-    # Layout-level host-table HBM defaults set by `with_layout`.
     layout_host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
     kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
 
@@ -2056,14 +2127,14 @@ class WorkloadSpec:
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
-        exec_modes = get_args(ExecutionMode)
+        ex_m = get_args(ExecutionMode)
         for name, allowed, allow_none in (
             ("phase", get_args(Phase), False),
             ("moe_mode", get_args(MoEMode), False),
             ("objective", get_args(ObjectiveMode), False),
             ("dispatch_regime", get_args(DispatchRegime), False),
-            ("layout_execution", exec_modes, False),
-            ("execution", exec_modes, True),
+            ("layout_execution", ex_m, False),
+            ("execution", ex_m, True),
         ):
             val = getattr(self, name)
             if (val is not None or not allow_none) and (
@@ -2079,19 +2150,14 @@ class WorkloadSpec:
             "moe_mode_explicit",
         ):
             scalar_bool(getattr(self, name), f"WorkloadSpec.{name}")
-        if self.host_table_hbm_overrides is not None:
-            validate_table_overrides_tuple(
-                self.host_table_hbm_overrides, "WorkloadSpec.host_table_hbm_overrides"
-            )
-        validate_table_overrides_tuple(
-            self.layout_host_table_hbm_overrides,
-            "WorkloadSpec.layout_host_table_hbm_overrides",
-        )
+        for attr in ("host_table_hbm_overrides", "layout_host_table_hbm_overrides"):
+            if (ovr := getattr(self, attr)) is not None:
+                validate_table_overrides_tuple(ovr, f"WorkloadSpec.{attr}")
 
     def __post_init__(self) -> None:
         """Enforce single-field literal, bool, integer, and finite float invariants."""
         self._validate_literals_and_bools()
-        pos_ints = (
+        pos = (
             "batch",
             "tp",
             "pp",
@@ -2102,7 +2168,7 @@ class WorkloadSpec:
             "pcp",
             "kv_page_size",
         )
-        nonneg_ints = (
+        nonneg = (
             "isl",
             "osl",
             "context",
@@ -2113,7 +2179,7 @@ class WorkloadSpec:
             "max_rows_per_call",
             "latent_proj_tp",
         )
-        for lo, names in ((1, pos_ints), (0, nonneg_ints)):
+        for lo, names in ((1, pos), (0, nonneg)):
             for name in names:
                 checked_int(
                     getattr(self, name), f"WorkloadSpec.{name}", lo=lo, hi=10**9
@@ -2364,15 +2430,19 @@ class AdvisorReport:
     pp: int = 1
     execution: ExecutionMode = "full"
     host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
+    kv_page_size: int | None = None
     host_table_summary: tuple[str, ...] = field(default=(), repr=False)
     measurements_source: str = field(default="", repr=False)
     eval_moe_mode: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize `AdvisorReport` to a JSON-compatible dictionary."""
-        return _to_plain_report(
+        payload = _to_plain_report(
             self, "measurements_source", "eval_moe_mode", "host_table_summary"
         )
+        if payload.get("kv_page_size") is None:
+            payload.pop("kv_page_size", None)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -2528,6 +2598,17 @@ class RegimeEntry:
         return _to_plain_report(self)
 
 
+@dataclass(frozen=True, slots=True)
+class VmemTickBar:
+    """Per-token-tick adaptive static VMEM and ring slot sizing for Chart 1."""
+
+    token_count: int
+    static_mib: float
+    dense_slots: int
+    expert_slots: int
+    raw_max_vmem_tokens: int
+
+
 @dataclass(frozen=True)
 class AdvisorSweepReport:
     """Multi-regime physics crossover report across canonical request regimes."""
@@ -2557,10 +2638,30 @@ class AdvisorSweepReport:
     submodule_labels: Mapping[str, str] = field(default_factory=dict)
     vmem_min_static_mib: float | None = field(default=None, repr=False)
     measurements_source: str = field(default="", repr=False)
+    vmem_tick_bars: tuple[VmemTickBar, ...] = field(default=(), repr=False)
+    vmem_reference_moe_mode: MoEMode | None = field(default=None, repr=False)
+    host_table_residency: tuple[tuple[str, bool], ...] = field(default=(), repr=False)
+    base_execution: ExecutionMode | None = field(default=None, repr=False)
+    base_host_table_hbm_overrides: tuple[tuple[str, bool], ...] | None = field(
+        default=None, repr=False
+    )
+    unoverridden_phase_layouts: tuple[tuple[str, ParallelismRecommendation], ...] = (
+        field(default=(), repr=False)
+    )
 
     def to_dict(self) -> dict[str, object]:
         """Serialize `AdvisorSweepReport` to a JSON-compatible dictionary."""
-        payload = _to_plain_report(self, "measurements_source", "vmem_min_static_mib")
+        payload = _to_plain_report(
+            self,
+            "measurements_source",
+            "vmem_min_static_mib",
+            "vmem_tick_bars",
+            "vmem_reference_moe_mode",
+            "host_table_residency",
+            "base_execution",
+            "base_host_table_hbm_overrides",
+            "unoverridden_phase_layouts",
+        )
         if self.layer_group_search is not None:
             payload["layer_group_search"] = self.layer_group_search.to_dict()
         payload["regimes"] = [entry.to_dict() for entry in self.regimes]
@@ -2709,6 +2810,16 @@ def _parse_workload_efficiency(
     return _efficiency_from_mapping(payload)
 
 
+def _parse_host_overrides_field(
+    payload: Mapping[str, object], key: str, default: object
+) -> tuple[tuple[str, bool], ...] | None:
+    """Parse optional host-table HBM override entries or return `default`."""
+    raw = payload.get(key)
+    if raw is None:
+        return cast("tuple[tuple[str, bool], ...] | None", default)
+    return parse_host_table_hbm_overrides(raw, key)
+
+
 def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
     """Construct a validated `WorkloadSpec` from a JSON or serialized mapping."""
     if not isinstance(payload, Mapping):
@@ -2725,12 +2836,60 @@ def workload_spec_from_mapping(payload: Mapping[str, object]) -> WorkloadSpec:
             "tiles": _parse_tiles_field,
             "ring_plan": _parse_ring_plan_field,
             "efficiency": _parse_workload_efficiency,
-            "host_table_hbm_overrides": lambda p, k, d: (
-                d if p.get(k) is None else parse_host_table_hbm_overrides(p.get(k), k)
-            ),
-            "layout_host_table_hbm_overrides": lambda p, k, d: (
-                d if p.get(k) is None else parse_host_table_hbm_overrides(p.get(k), k)
-            ),
+            "host_table_hbm_overrides": _parse_host_overrides_field,
+            "layout_host_table_hbm_overrides": _parse_host_overrides_field,
         },
         defaults={"phase": phase},
     )
+
+
+def workload_spec_from_serialized(payload: Mapping[str, object]) -> WorkloadSpec:
+    """Parse a serialized regime workload mapping into a `WorkloadSpec`."""
+    return workload_spec_from_mapping(payload)
+
+
+def workload_server_field_groups() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return `(nullable_reset_fields, inherit_if_none_fields)` from `WorkloadSpec`."""
+    return WORKLOAD_SERVER_RESET_FIELDS, WORKLOAD_SERVER_INHERIT_FIELDS
+
+
+def workload_control_schema() -> dict[str, object]:
+    """Build declarative UI control and fallback metadata from `WorkloadSpec`."""
+    return {
+        "fields": sorted(ALLOWED_WORKLOAD_MAPPING_KEYS),
+        "mesh_axes": list(WORKLOAD_MESH_AXES),
+        "pinned_fields": [list(item) for item in WORKLOAD_PINNED_FALLBACKS.items()],
+        "control_ids": dict(WORKLOAD_CONTROL_IDS),
+        "nullable_reset_fields": list(WORKLOAD_SERVER_RESET_FIELDS),
+    }
+
+
+def scope_dict_by_name(
+    regime_entry: RegimeEntry, scope_name: str
+) -> Mapping[str, object]:
+    """Return the serialized scope mapping matching `scope_name`."""
+    return next(
+        (s for s in regime_entry.scopes if s.get("scope") == scope_name),
+        regime_entry.scopes[0] if regime_entry.scopes else {},
+    )
+
+
+def recommended_scope_dict(regime_entry: RegimeEntry) -> Mapping[str, object]:
+    """Return serialized scope dict matching `regime_entry.recommended_scope`."""
+    return scope_dict_by_name(regime_entry, regime_entry.recommended_scope)
+
+
+def find_reference_regime(
+    regimes: Sequence[RegimeEntry],
+    *,
+    preferred_prefixes: Sequence[str] = ("Decode Med",),
+) -> RegimeEntry | None:
+    """Return first regime matching `preferred_prefixes`, a decode row, or row 0."""
+    if not regimes:
+        return None
+    for prefix in preferred_prefixes:
+        if (
+            m := next((e for e in regimes if e.label.startswith(prefix)), None)
+        ) is not None:
+            return m
+    return next((e for e in regimes if e.phase == "decode"), regimes[0])
