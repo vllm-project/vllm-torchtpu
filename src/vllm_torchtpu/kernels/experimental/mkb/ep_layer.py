@@ -46,24 +46,43 @@ class EpMoe:
     # MoE-stack row of EP-layer row 0 (the [57, ...] expert stacks vs the [n_ep, ...] EP copies); from the layout
     # (WS6 mkb_layout.stats()["ep_moe_offset"]: depends on TPU_MOE_TP_DENSE_FP4_LAYERS), never hard-coded.
     moe_offset: int = 0
+    # Kernel A's all-reduces: None = the flat protocol; "full" / "ag" = tp_all_reduce_hier's two-level protocol (the
+    # served form at c32 T32 / T48); "rh_bf16@p" / "rh_i8@p" = tp_all_reduce_rh's (c32 T96 / T64, p column parts);
+    # its layout table is then the body's tab_ref (lead).
+    hier: object = None
 
 
 def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
-             sw_dtype=jnp.float8_e4m3fn, moe_offset=0, interpret=False):
-    """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn)."""
+             sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
+             hier=None, interpret=False, router_prec="bf16"):
+    """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
+    router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
+    served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
+    p0_ep_numerics.md: logits within ~1e-7, 0 top-k flips in 98K rows). "f32" (HIGHEST) is more exact than served
+    and flips near-tie picks (0.6-0.8% of tokens per layer).
+    hier: Kernel A's AR form (EpMoe.hier): None (flat), "full" / "ag" (two-level), "rh_bf16" / "rh_i8" / "rh_i8rs"
+    with an optional "@parts" (default 2; tp_all_reduce_rh; int8 modes on T % 64 != 0 run bf16, as served)."""
+    assert router_prec in ("bf16", "f32"), router_prec
     mp = mk.padded_rows(t)
     assert mp == t, "EP MoE stage: T a multiple of the row alignment"
+    if mk.rh_form(hier) is not None:
+        if nq:
+            raise ValueError("ep_stage: the rh all-reduce does not support qkvn (nq > 0); use the flat form")
+        hier = mk.rh_normalize(hier, mp, h, n)
     geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
-                      num_moves=num_moves, chunk=chunk, slots=slots)
+                      num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
+                      refine=int(refine), skip_padded=bool(skip_padded))
     sparts = epr.stream_parts(geom, interpret)
+    # MKB_KA_PROBE: localization only, Kernel A's timing probes (mega_moe.kernel.PROBES, e.g. ar_local / shared_off_t)
     # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.
     fs = h // 2
     parts = mk._build(n, mp, h, e, topk, int(is2), h + fs, 8, 2 * fs, 2, float(eps), float(routed_scale), True,
-                      "f32", False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
-                      jnp.dtype(sw_dtype), bool(interpret), None, None, 1, True, 0, False, None, 1, rank_axis,
+                      router_prec, False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
+                      jnp.dtype(sw_dtype), bool(interpret), os.environ.get("MKB_KA_PROBE") or None, hier, 1, True, 0, False, None, 1, rank_axis,
                       frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder)
-    return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset))
+    return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset),
+                 hier=hier)
 
 
 def hook_scratch_shapes(ep: EpMoe):
@@ -75,19 +94,36 @@ def hook_scratch_shapes(ep: EpMoe):
             pltpu.VMEM((g.t, g.h), BF16), *epr.scratch_shapes(g, ep.sparts), *ep.sparts["scratch"]]
 
 
-def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None):
+# index of the routed experts' gathered-rows buffer (stream lhs, ep_routed.scratch_shapes[13]) in the hook region
+_X_AT = 6 + 13
+
+
+def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, ovl=None):
     """The routed= callable for Kernel A's step 5, on this layer's EP weights (HBM refs, e.g. stack.at[l]) and its
-    replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM)."""
+    replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM). x_buf: a parent VMEM ref (bf16
+    [rows16, H]) dead by then, used as the gathered-rows buffer instead of a scoped one (c32 Tier B at T96: the
+    attention's o_proj weight buffer). ovl: ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP)."""
     g = ep.geom
     t = g.t
     own = epr.scratch_shapes(g, ep.sparts)
     n_own = len(own)
 
     probe = os.environ.get("MKB_EP_PROBE", "")  # localization only: "routed_off" skips the routed experts
+    ovl = epr.overlap_knobs(ovl)
 
-    def hook(ids_col, w_col, xn_v, part):
+    def hook(ids_col, w_col, xn_v, part, shared=None):
         if probe == "routed_off":
+            if shared is not None:
+                shared()
             return
+        pre, under = None, ()
+        if shared is not None:  # Kernel A hands the shared expert over (hook.takes_shared)
+            if "b" in ovl:
+                under = (shared,)
+            elif "b2" in ovl:
+                under = (functools.partial(shared, "gu"), functools.partial(shared, "down"))
+            else:  # a: under the stream's first weight DMAs
+                pre = shared
 
         def region(ids_v, w_v, start_s, mv_s, msem, rout_v, *scr):
             c = pltpu.make_async_copy(mv_hbm, mv_s, msem.at[0])
@@ -96,39 +132,68 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None):
             w_v[...] = w_col[:g.rows]
             start_s[0] = lax.axis_index(ep.rank_axis) * g.groups
             c.wait()
+            # served: shared_output + routed, one bf16 add (vLLM moe_runner); knob d adds in the combine itself
+            add_to = part.at[pl.ds(0, t)] if "d" in ovl else None
             epr.routed(ids_v, w_v, xn_v.at[pl.ds(0, t)], mv_s, start_s, w13, s13, w2, s2, rout_v, scr[:n_own],
-                       scr[n_own:], g=g, skern=ep.sparts["kern"])
-            # served: shared_output + routed, one bf16 add (vLLM moe_runner)
-            part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
+                       scr[n_own:], g=g, skern=ep.sparts["kern"], ovl=ovl, pre=pre, under=under, add_to=add_to)
+            if add_to is None:
+                part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
         if scratch is not None:  # the parent's (persistent) buffers
             region(*scratch)
+        elif x_buf is not None:
+            shapes = hook_scratch_shapes(ep)
+            want = shapes.pop(_X_AT)
+            assert tuple(x_buf.shape) == tuple(want.shape) and x_buf.dtype == want.dtype, (x_buf.shape, want.shape)
+            pl.run_scoped(lambda *r: region(*r[:_X_AT], x_buf, *r[_X_AT:]), *shapes)
         else:
             pl.run_scoped(region, *hook_scratch_shapes(ep))
+    hook.takes_shared = bool(ovl & {"a", "b", "b2"})
     return hook
 
 
-def _parent(l0_s, *refs, ep, qkvn):
+def _parent(l0_s, *refs, ep, qkvn, ovl=frozenset()):
+    tab_s = None
+    if ep.hier:
+        tab_s, *refs = refs
     (xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, w13, s13, w2, s2e, mv), refs = refs[:15], refs[15:]
     nxt, (out, resout) = (refs[:3], refs[3:]) if qkvn else ((), refs)
     parts = ep.ka_parts
     hbm_kind = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in parts.in_specs]
     l0 = l0_s[0]
-    hook = routed_hook(ep, w13.at[l0], s13.at[l0], w2.at[l0], s2e.at[l0], mv.at[l0])
+    hook = routed_hook(ep, w13.at[l0], s13.at[l0], w2.at[l0], s2e.at[l0], mv.at[l0], ovl=ovl)
     kern = functools.partial(parts.kern, routed=hook)
     ops = [xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, None, None, *nxt]
     ops = [o if (o is None or hbm_kind[i]) else stage.ToVmem(o) for i, o in enumerate(ops)]
-    stage.run(kern, ops, [stage.ToVmem(out), stage.ToVmem(resout)], parts.scratch, lead=(None, None))
+    stage.run(kern, ops, [stage.ToVmem(out), stage.ToVmem(resout)], parts.scratch, lead=(None, tab_s))
 
 
 def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, layer, *,
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
-           chunk=1536, slots=3, qkv_next=None, interpret=False):
+           chunk=1536, slots=3, qkv_next=None, refine=0, skip_padded=False, valid=None, hier_tab=None,
+           hier_mode="full", ar=None, ar_tab=None, interpret=False, overlap=None):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
     w2 [L, G, F, H] fp4, s2 [L, G, F/128, 1, H] f32; moves [L, 2 * num_moves] i32 (or [2 * num_moves]: one layer);
     layer i32 (traced ok). Returns (all-reduced bf16(shared + routed) [T, H], new residual [T, H]); with
-    qkv_next = (nw2 [H], wq [H, Nq] e4m3, sq [Nq]) Kernel A's qkvn: (next layer's qkv [T, Nq], next residual)."""
+    qkv_next = (nw2 [H], wq [H, Nq] e4m3, sq [Nq]) Kernel A's qkvn: (next layer's qkv [T, Nq], next residual).
+    overlap: the routed region's schedule knobs (ep_routed.overlap_knobs spec; None = MKB_EP_OVERLAP), same bits.
+    AR form of both in-kernel all-reduces: hier_tab (tp_all_reduce_hier.layout_table) + hier_mode, or ar = "flat" |
+    "hier_full" | "hier_ag" | "rh_bf16" | "rh_i8" | "rh_i8rs" (rh: optional "@parts", default 2) with ar_tab its layout
+    table (tp_all_reduce_hier / tp_all_reduce_rh.layout_table). Default: flat."""
+    if ar is not None:
+        if hier_tab is not None:
+            raise ValueError("ep_moe: pass either ar / ar_tab or hier_tab")
+        if ar == "flat":
+            ar_tab = None
+        elif ar_tab is None:
+            raise ValueError(f"ep_moe: ar={ar!r} needs ar_tab")
+        elif ar.startswith("hier_"):
+            hier_tab, hier_mode, ar_tab = ar_tab, ar[5:], None
+        elif mk.rh_form(ar) is None:
+            raise ValueError(f"ep_moe: unknown ar form {ar!r}")
+    form = ar if ar_tab is not None else (hier_mode if hier_tab is not None else None)
+    tab = ar_tab if ar_tab is not None else hier_tab
     t, h = xa.shape
     e = gate_w.shape[0]
     if moves.ndim == 1:
@@ -137,8 +202,10 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
                   groups=groups, num_moves=moves.shape[1] // 2, rank_axis=rank_axis, topk=topk,
                   routed_scale=routed_scale, eps=eps, act=act, chunk=chunk, slots=slots,
                   gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1],
-                  interpret=interpret)
-    mask = jnp.ones((t, 1), F32)
+                  scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
+                  hier=form, interpret=interpret)
+    # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)
+    mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
     ops = (xa, residual, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
            sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, w13, s13, w2, s2,
            moves.astype(I32))
@@ -151,11 +218,12 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     vmem = ep.ka_parts.vmem_used + ep.sparts["vmem_bytes"] + (16 << 20)
     return pl.pallas_call(
-        functools.partial(_parent, ep=ep, qkvn=qkv_next is not None), **extra,
+        functools.partial(_parent, ep=ep, qkvn=qkv_next is not None, ovl=epr.overlap_knobs(overlap)), **extra,
         out_shape=(jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1, grid=(1,), in_specs=[anyspec] * len(ops), out_specs=(anyspec, anyspec)),
+            num_scalar_prefetch=1 + (tab is not None), grid=(1,), in_specs=[anyspec] * len(ops),
+            out_specs=(anyspec, anyspec)),
         compiler_params=pltpu.CompilerParams(collective_id=ep.ka_parts.collective_id,
-                                             vmem_limit_bytes=min(max(vmem, 32 << 20), 60 << 20)),
+                                             vmem_limit_bytes=min(max(vmem, 32 << 20), 63 << 20)),
         name=f"mkb_ep_moe-t{t}-h{h}-e{e}",
-    )(jnp.reshape(layer, (1,)).astype(I32), *ops)
+    )(jnp.reshape(layer, (1,)).astype(I32), *(() if tab is None else (jnp.asarray(tab, I32),)), *ops)
