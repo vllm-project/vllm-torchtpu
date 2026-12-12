@@ -292,6 +292,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert gemma4_patch_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
+    assert "patch_draft_indexed_shard_loading" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():

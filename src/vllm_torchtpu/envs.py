@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS: bool = False
 
 
 def env_with_choices(
@@ -1377,6 +1378,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Load only safetensors shards whose keys belong to the draft model when an
+    # index file is present (model_loader_patches.py).
+    "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS": env_bool(
+        "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", default=False
     ),
 }
 
