@@ -91,6 +91,13 @@ class LoadMeta:
     report_completion: bool = False
     # The scheduler rejected this load after allocation.
     fail_only: bool = False
+    # Producer's published prefix hit Hp (F2 option (a)): a staged decode
+    # zero-fills MTP draft rows the producer never computed. 0 when absent.
+    src_cached_tokens: int = 0
+    # Producer's published draft end Dp <= src_cached_tokens (Fix E,
+    # QWEN4_EXP_PD_DRAFT_CACHE): draft rows below it are the producer's
+    # cached draft KV and land; 0 when absent or flag off.
+    src_draft_tokens: int = 0
 
 
 @dataclass
