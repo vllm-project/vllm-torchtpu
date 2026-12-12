@@ -19,7 +19,7 @@ two sides of the row fork in tests/compilation/test_shape_variants.py.
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -385,16 +385,21 @@ MESH_INDEX = 3
 @pytest.fixture
 def prebuild_layout(monkeypatch):
     """prebuild's collaborators on an 8-core EP mesh, with the kernels'
-    builders and the pairs check (a collective) as mocks. Call the returned
-    function with the TP group's ranks; the DP group is the cores with the
-    same TP index."""
+    builders and the pairs check (a collective) as mocks: the check agrees
+    when ``builders.groups_ok`` and this worker's chip verdict are True, as
+    the real one does over every worker. Call the returned function with the
+    TP group's ranks; the DP group is the cores with the same TP index."""
     import vllm.distributed.parallel_state as ps
 
     builders = SimpleNamespace(
         ar=Mock(name="_build_all_reduce"),
         rs=Mock(name="_build_reduce_scatter"),
         tp=Mock(name="_build_tp_all_reduce"),
-        pairs=Mock(name="groups_match_mesh", return_value=True),
+        groups_ok=True,
+    )
+    builders.pairs = Mock(
+        name="groups_match_mesh",
+        side_effect=lambda index, tp, dp=0, *, chips=True: builders.groups_ok and chips,
     )
     mesh = _mesh()
     monkeypatch.setattr(op, "build_ep_mesh", lambda: mesh)
@@ -448,7 +453,7 @@ def test_prebuild_arms_the_tp_pair_on_dp4_tp2(prebuild_layout):
     assert op._TP_RANKS == (2, 3)
     assert op._TP_RANK.tolist() == [1]  # MESH_INDEX 3 is TP rank 1
     builders.tp.assert_called_once_with(mesh, 2)
-    builders.pairs.assert_called_once_with(MESH_INDEX, 2)
+    builders.pairs.assert_called_once_with(MESH_INDEX, 2, 0, chips=True)
 
 
 @pytest.mark.parametrize(
@@ -457,20 +462,23 @@ def test_prebuild_arms_the_tp_pair_on_dp4_tp2(prebuild_layout):
 def test_prebuild_leaves_other_tp_groups_to_the_mesh_kernel_or_xla(
     prebuild_layout, tp_ranks
 ):
-    """TP8 (the mesh) takes the mesh kernel; TP4 was never measured with the
-    TP-pair kernel, so it keeps XLA's all-reduce. Neither runs the pairs
-    collective."""
+    """TP8 (the mesh) takes the mesh kernel and runs no pairs collective; TP4
+    was never measured with the TP-pair kernel and its blocks of four cores
+    are not one chip, so it keeps XLA's all-reduce, after joining the pairs
+    collective with its chip verdict False as every worker of it does."""
     builders, _ = prebuild_layout(tp_ranks)
     op.prebuild(ON)
     assert op._AR_OP is builders.ar.return_value
     assert op._AR_TP_OP is None
     builders.tp.assert_not_called()
-    builders.pairs.assert_not_called()
+    assert builders.pairs.call_args_list == (
+        [] if tp_ranks == MESH else [call(MESH_INDEX, 4, 0, chips=False)]
+    )
 
 
 def test_prebuild_refuses_tp_pairs_that_are_not_mesh_blocks(prebuild_layout):
     builders, _ = prebuild_layout((2, 3))
-    builders.pairs.return_value = False
+    builders.groups_ok = False
     op.prebuild(ON)
     assert op._AR_TP_OP is None
     builders.tp.assert_not_called()
@@ -527,15 +535,16 @@ def test_prebuild_builds_no_tp_pair_across_chips_and_says_so(
     holds the two devices of one chip: not with one device per chip, not when
     the mesh pairs devices of two chips (in its first block or only in later
     ones), and not without a topology. The
-    measured DP x TP2 layout then keeps XLA's all-reduce, runs no collective,
-    and warns once with the topology."""
+    measured DP x TP2 layout then keeps XLA's all-reduce and warns once with
+    the topology; it still joins the pairs collective, with its chip verdict
+    False, so no other worker waits on it there."""
     builders, _ = prebuild_layout((2, 3))
     monkeypatch.setattr(op, "build_ep_mesh", lambda: _mesh(device_order))
     logger = _chips(monkeypatch, topology)
     op.prebuild(ON)
     assert op._AR_TP_OP is None
     builders.tp.assert_not_called()
-    builders.pairs.assert_not_called()
+    builders.pairs.assert_called_once_with(MESH_INDEX, 2, 0, chips=False)
     logger.warning_once.assert_called_once()
     message, what, described, tp, _ = logger.warning_once.call_args.args
     assert "chip topology" in message
@@ -673,3 +682,69 @@ def test_groups_match_mesh_reads_the_ep_order_as_global_ranks(
         monkeypatch.setattr(parallel_state, "get_dp_group", lambda g=dp_group: g)
         verdicts.append(op.groups_match_mesh(mesh_index, 2, dp))
     assert verdicts == [want] * CORES
+
+
+@pytest.mark.parametrize(
+    "sees_chips,armed",
+    [
+        ((True,) * CORES, True),
+        ((True,) * 4 + (False,) * 4, False),
+        ((False,) + (True,) * 7, False),
+    ],
+    ids=["every_worker_sees_the_chips", "half_see_no_coords", "one_sees_no_coords"],
+)
+def test_workers_that_disagree_on_the_chips_all_join_one_agreement(
+    monkeypatch, sees_chips, armed
+):
+    """The workers of an 8-core DP4 x TP2 EP group, one thread each, read
+    their own device lists, which workers need not share: some see every EP
+    device with coords, some see none. Every worker enters the one
+    collective (a gather that waits, with a timeout, for all eight), none is
+    left waiting on a collective another skipped, and all reach one verdict:
+    the pairs only where every worker sees the chips."""
+    import threading
+
+    from vllm.distributed import parallel_state
+
+    local = threading.local()
+    barrier = threading.Barrier(CORES, timeout=10)
+    sent = [None] * CORES
+
+    def all_gather_object(verdicts, mine, group):
+        sent[local.index] = mine
+        barrier.wait()
+        verdicts[:] = list(sent)
+
+    monkeypatch.setattr(
+        op, "dist", SimpleNamespace(all_gather_object=all_gather_object)
+    )
+    group = SimpleNamespace(ranks=list(MESH), world_size=CORES, cpu_group=None)
+    monkeypatch.setattr(op, "get_ep_group", lambda: group)
+    monkeypatch.setattr(op, "ep_rank_order", lambda: MESH)
+    monkeypatch.setattr(op, "get_chip_topology", lambda: local.topology)
+    monkeypatch.setattr(op, "logger", Mock(name="logger"))
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: local.tp_group)
+    monkeypatch.setattr(parallel_state, "get_dp_group", lambda: local.dp_group)
+    mesh = _mesh()
+    got, errors = {}, {}
+
+    def worker(index):
+        local.index = index
+        local.topology = _topology(TPU7X_CHIPS) if sees_chips[index] else None
+        first = index - index % 2
+        local.tp_group = SimpleNamespace(ranks=[first, first + 1], world_size=2)
+        local.dp_group = SimpleNamespace(
+            ranks=[r for r in MESH if r % 2 == index % 2], world_size=4
+        )
+        try:
+            got[index] = op.tp_pairs_agreed(mesh, index, 2, "The TP-pair op", 4)
+        except Exception as error:  # noqa: BLE001 - every worker's outcome is checked
+            errors[index] = repr(error)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(CORES)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors, errors
+    assert got == dict.fromkeys(range(CORES), armed)

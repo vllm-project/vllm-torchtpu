@@ -218,10 +218,15 @@ def _groups_on_mesh_blocks(
     }
 
 
-def groups_match_mesh(mesh_index: int, tp: int, dp: int = 0) -> bool:
+def groups_match_mesh(
+    mesh_index: int, tp: int, dp: int = 0, *, chips: bool = True
+) -> bool:
     """Whether every core's TP group is the block of ``tp`` consecutive mesh
     indices it sits in and, when ``dp`` is given, every core's DP group is the
     ``dp`` cores with its TP index; agreed over the EP group (a collective).
+    ``chips`` is this worker's own verdict on a check it makes alone (the
+    chip topology, ``tp_pairs_agreed``); a False anywhere makes it False
+    everywhere.
 
     ``ep_rank_order`` gives the EP rank at each mesh index, an index into the
     EP group's ranks, while the TP and DP groups hold global ranks. The two
@@ -244,8 +249,21 @@ def groups_match_mesh(mesh_index: int, tp: int, dp: int = 0) -> bool:
         dp,
     )
     verdicts = [None] * group.world_size
-    dist.all_gather_object(verdicts, bool(mine), group=group.cpu_group)
+    dist.all_gather_object(verdicts, bool(chips and mine), group=group.cpu_group)
     return all(verdicts)
+
+
+def tp_pairs_agreed(
+    mesh: Any, mesh_index: int, tp: int, what: str, dp: int = 0
+) -> bool:
+    """Whether every TP group of the EP ``mesh`` is one chip's cores
+    (``tp_blocks_are_chips``) and every core's groups sit on the mesh's blocks
+    (``groups_match_mesh``), agreed over the EP group. Each worker checks the
+    chips on its own device list, which workers need not share, so it hands
+    that verdict to the one collective instead of skipping it: every worker
+    enters the collective and all take the same branch."""
+    chips = tp_blocks_are_chips(mesh, tp, what)
+    return groups_match_mesh(mesh_index, tp, dp, chips=chips)
 
 
 def _build_reduce_scatter(mesh, block_order):
@@ -318,8 +336,7 @@ def prebuild(vllm_config: Any) -> None:
         not tp_all_reduce
         and 1 < tp < _CORES
         and _CORES % tp == 0
-        and tp_blocks_are_chips(mesh, tp, "The TP-pair small all-reduce")
-        and groups_match_mesh(index, tp)
+        and tp_pairs_agreed(mesh, index, tp, "The TP-pair small all-reduce")
     ):
         _TP_RANKS = tuple(int(r) for r in get_tp_group().ranks)
         _TP_RANK = torch.tensor([index % tp], dtype=torch.int32, device="tpu")

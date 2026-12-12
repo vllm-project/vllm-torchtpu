@@ -142,17 +142,17 @@ def prebuild() -> None:
             cores,
         )
         return
-    # Each check below logs once when it keeps the op off a DP x TP2 layout.
-    if not small_all_reduce_op.tp_blocks_are_chips(
-        mesh, tp, "The moe_lowtok fused collectives"
+    # Every worker of a DP x TP2 layout gets here, so each enters the one
+    # agreement (a collective), whatever its own chip check found.
+    if not small_all_reduce_op.tp_pairs_agreed(
+        mesh, index, tp, "The moe_lowtok fused collectives", dp
     ):
-        return
-    if not small_all_reduce_op.groups_match_mesh(index, tp, dp):
         logger.warning_once(
             "moe_lowtok fused collectives not armed: on this dp=%d x tp=%d "
             "layout the TP groups are not the EP mesh's blocks of %d "
             "consecutive cores, or the DP groups not the cores with one TP "
-            "index; the layer keeps the XLA collectives",
+            "index, or some worker's chip topology does not put each TP pair "
+            "on one chip; the layer keeps the XLA collectives",
             dp,
             tp,
             tp,

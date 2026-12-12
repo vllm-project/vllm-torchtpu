@@ -94,7 +94,9 @@ def _layout(
 ):
     """The model-parallel groups, the EP mesh (devices 0..cores-1 in mesh
     order) and the chip topology prebuild reads (TPU7x: chips of two
-    devices); the groups check (a collective over the EP group) as a mock."""
+    devices); the groups check (a collective over the EP group) as a mock
+    that agrees when ``groups_match`` and this worker's chip verdict are
+    True, as the real one does over every worker."""
     monkeypatch.setattr(
         small_all_reduce_op,
         "get_chip_topology",
@@ -108,7 +110,10 @@ def _layout(
     monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=tp))
     monkeypatch.setattr(ps, "get_dp_group", lambda: SimpleNamespace(world_size=dp))
     monkeypatch.setattr(op, "ep_mesh_index", lambda: index)
-    check = Mock(name="groups_match_mesh", return_value=groups_match)
+    check = Mock(
+        name="groups_match_mesh",
+        side_effect=lambda index, tp, dp=0, *, chips=True: groups_match and chips,
+    )
     monkeypatch.setattr(small_all_reduce_op, "groups_match_mesh", check)
     return check
 
@@ -120,7 +125,7 @@ def test_dp4_tp2_arms_the_op(monkeypatch, fresh):
     assert (op._DP, op._TP) == (4, 2)
     # The scores op's statics, read once here, outside any trace.
     assert op.moe_lowtok_scores.op_statics() == op._STATICS
-    check.assert_called_once_with(5, 2, 4)
+    check.assert_called_once_with(5, 2, 4, chips=True)
 
 
 @pytest.mark.parametrize(
@@ -131,25 +136,17 @@ def test_dp4_tp2_arms_the_op(monkeypatch, fresh):
         dict(dp=2, tp=4),
         dict(dp=4, tp=2, cores=16),
         dict(dp=1, tp=2, cores=2),
-        dict(dp=4, tp=2, chip_devices=1),
     ],
-    ids=[
-        "tp8",
-        "dp8_tp1",
-        "dp2_tp4",
-        "not_the_mesh",
-        "one_engine_tp2",
-        "tp2_on_two_chips",
-    ],
+    ids=["tp8", "dp8_tp1", "dp2_tp4", "not_the_mesh", "one_engine_tp2"],
 )
 def test_other_layouts_leave_it_unarmed_without_the_groups_collective(
     monkeypatch, fresh, layout
 ):
     """TP8 (the other measured decode layout), TP other than a chip's pair, a DP x TP
-    that is not the EP mesh, one engine on a chip's pair (nothing to
-    dispatch over DP), or a TP pair across two single-device chips: the
-    default MoE path, and no collective. None of these is a misconfigured
-    DP x TP2 layout, so the op itself does not warn."""
+    that is not the EP mesh, or one engine on a chip's pair (nothing to
+    dispatch over DP): the default MoE path, and no collective. Every worker
+    of such a layout sees the same group sizes, so all skip it. None of these
+    is a misconfigured DP x TP2 layout, so the op itself does not warn."""
     check = _layout(monkeypatch, **layout)
     logger = Mock(name="logger")
     monkeypatch.setattr(op, "logger", logger)
@@ -180,6 +177,16 @@ def test_the_chip_topology_decides_and_a_disarmed_tp_pair_is_logged(
         _, what, described, tp, _ = logger.warning_once.call_args.args
         assert (what, tp) == ("The moe_lowtok fused collectives", 2)
         assert described == _chip_topology(8, 1).describe()
+
+
+def test_a_tp_pair_across_chips_still_joins_the_groups_collective(monkeypatch, fresh):
+    """A DP4 x TP2 layout on single-device chips: this worker's chip check
+    fails, and it still enters the groups collective with that verdict, so a
+    worker whose check passed is not left waiting there; the op stays off."""
+    check = _layout(monkeypatch, dp=4, tp=2, chip_devices=1, index=5)
+    op.prebuild()
+    assert op._ARMED is False
+    check.assert_called_once_with(5, 2, 4, chips=False)
 
 
 def test_tp_groups_off_the_mesh_blocks_leave_it_unarmed(monkeypatch, fresh):
