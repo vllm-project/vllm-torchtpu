@@ -26,6 +26,7 @@ import torch
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.layers.linear import LinearBase
 
+from vllm_torchtpu import env_override
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
@@ -37,6 +38,29 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 # (`1024` at TP=8) matches the 128-row TPU tile / streaming-RS block size while
 # keeping smaller decode/chunk steps on all-reduce (or single-shot VMEM RS+AG).
 MIN_TOKENS_PER_RANK = 128
+
+_SC_ALL_GATHER_MIN_BYTES_FLAG = (
+    "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes"
+)
+_SC_ALL_GATHER_OFFLOAD_FLAG = (
+    "--xla_tpu_enable_sparse_core_collective_offload_all_gather"
+)
+
+
+def _gathers_fp8_as_pairs(num_tokens: int | torch.SymInt, hidden: int) -> bool:
+    """Whether to all-gather FP8 rows as bfloat16 byte pairs: libtpu runs a
+    1-byte all-gather on the TensorCore, synchronously, but offloads a 16-bit
+    one to the SparseCore when its output reaches the threshold libtpu gets
+    (`env_override.py` sets it per chip family), unless that offload is off."""
+    min_bytes = env_override.libtpu_flag_value(_SC_ALL_GATHER_MIN_BYTES_FLAG)
+    offload = env_override.libtpu_flag_value(_SC_ALL_GATHER_OFFLOAD_FLAG)
+    return (
+        min_bytes is not None
+        and (offload is None or offload.lower() not in ("false", "0"))
+        and int(min_bytes) > 0
+        and hidden % 256 == 0
+        and num_tokens * hidden >= int(min_bytes)
+    )
 
 
 def validate_fp8_linear_for_sp(
@@ -112,9 +136,12 @@ def apply_prequantized_fp8_linear(
 def quantize_all_gather(
     x_shard: torch.Tensor, num_tokens: int | torch.SymInt
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantizes `x_shard` to FP8 and all-gathers the rows and their scales
-    across TP, for `apply_prequantized_fp8_linear`."""
-    x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(x_shard)
+    """Quantizes `x_shard` to FP8 and all-gathers the rows (as byte pairs when
+    `_gathers_fp8_as_pairs`) and their scales across TP, for
+    `apply_prequantized_fp8_linear`."""
+    x_q_shard, x_scale_shard = fp8_linear_op.quantize_fp8_activations(
+        x_shard, packed=_gathers_fp8_as_pairs(num_tokens, x_shard.shape[-1])
+    )
     return (
         all_gather_tokens(x_q_shard, num_tokens),
         all_gather_tokens(x_scale_shard, num_tokens),

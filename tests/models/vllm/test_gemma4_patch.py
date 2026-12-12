@@ -544,7 +544,10 @@ def _patch_collectives(monkeypatch: pytest.MonkeyPatch, **fakes: object) -> None
 
 
 def _patch_fp8_ops_with_float_stand_ins(monkeypatch: pytest.MonkeyPatch) -> None:
-    def quantize_activations(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def quantize_activations(
+        x: torch.Tensor, *, packed: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert not packed
         scale = x.abs().amax(-1, keepdim=True)
         return x / scale, scale
 
