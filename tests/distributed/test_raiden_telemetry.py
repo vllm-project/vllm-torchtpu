@@ -388,6 +388,15 @@ class TestTpuKVConnectorPromMetricsDynamicMetrics:
             )
         assert metrics.dynamic_metrics == {}
 
+    def test_queue_length_gauges_use_mostrecent_multiprocess_mode(self):
+        metrics = self._setup_prom_metrics([])
+        assert (
+            metrics.gauge_tpu_prefill_queue_length[0]._multiprocess_mode == "mostrecent"
+        )
+        assert (
+            metrics.gauge_tpu_decode_queue_length[0]._multiprocess_mode == "mostrecent"
+        )
+
     def test_prometheus_only_mode_skips_dynamic_collector_registration(self):
         registry = CollectorRegistry()
         metric_types = {
