@@ -59,7 +59,7 @@ from .memory import (
     kv_bytes_per_core_parts,
     kv_capacity_and_hit_rate,
 )
-from .modules import Dtypes, Parallel, StepShape
+from .modules import Dtypes, Parallel, StepShape, kv_group_for_tp
 from .occupancy import ExpertActivationModel
 from .partition import (
     PpStageOptions,
@@ -426,14 +426,14 @@ def is_valid_gdn_degree(geometry: ModelGeometry, deg: int) -> bool:
 
 def valid_kv_splits_for_tp(geometry: ModelGeometry, tp: int) -> tuple[int, ...]:
     """Return all physical intra-KV-head-group context split degrees."""
-    has_kv = geometry.num_kv_heads > 0 or geometry.kv_lora_rank > 0
+    has_kv = (
+        geometry.num_kv_heads > 0
+        or geometry.kv_lora_rank > 0
+        or geometry.sparse_attn is not None
+    )
     if not has_kv:
         return (1,)
-    kv_group = (
-        max(1, tp // geometry.num_kv_heads)
-        if geometry.num_kv_heads > 0 and geometry.kv_lora_rank == 0
-        else tp
-    )
+    kv_group = kv_group_for_tp(geometry, tp)
     return _divisors(kv_group) if kv_group > 1 else (1,)
 
 

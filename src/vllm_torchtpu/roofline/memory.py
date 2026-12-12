@@ -28,10 +28,13 @@ from .geometry import (
 from .modules import (
     Dtypes,
     Parallel,
+    _validate_mla_geom,
+    csa2_layer_weight_elems,
     dsa_indexer_layer_weight_elems,
     ffn_dense_weight_bytes,
     kv_bytes_per_token_per_layer,
     resolve_mtp_dtypes,
+    sparse_gqa_index_layer_weight_elems,
 )
 
 if TYPE_CHECKING:
@@ -110,16 +113,22 @@ def _compute_mla_w_attn(
     pp: int,
     counts: LayerCounts,
 ) -> float:
-    """Compute per-core weight bytes for MLA and DSA attention layers."""
-    if geometry.kv_lora_rank <= 0:
-        msg = "MLA layer requires config field 'kv_lora_rank'"
-        raise ValueError(msg)
-    if geometry.qk_nope_head_dim <= 0:
-        msg = "MLA layer requires config field 'qk_nope_head_dim'"
-        raise ValueError(msg)
-    if geometry.qk_rope_head_dim < 0:
-        msg = "MLA layer requires config field 'qk_rope_head_dim'"
-        raise ValueError(msg)
+    """Compute per-core weight bytes for MLA, DSA, and CSA2 attention layers."""
+    _validate_mla_geom("mla", geometry)
+    sparse = geometry.sparse_attn
+    if sparse is not None and sparse.kind == "csa2":
+        scale = pp_stage_layer_scale(geometry.num_layers, pp) * dtypes.w_dense
+        w_attn = float(counts.mla) * csa2_layer_weight_elems(geometry, tp) * scale
+        n_idx = len(sparse.index_source_layer_ids)
+        if (
+            n_idx > 0
+            and not sparse.swa_only_csa2
+            and geometry.index_topk > 0
+            and geometry.index_n_heads > 0
+            and geometry.index_head_dim > 0
+        ):
+            w_attn += float(n_idx) * dsa_indexer_layer_weight_elems(geometry) * scale
+        return w_attn
     kv_lora = geometry.kv_lora_rank
     nope_d = geometry.qk_nope_head_dim
     rope_d = geometry.qk_rope_head_dim
@@ -207,6 +216,15 @@ def compute_w_attn(
             * stage_scale
         )
         w_attn += w_q_o + w_kv
+    sparse = geometry.sparse_attn
+    if counts.gqa > 0 and sparse is not None and sparse.kind in ("msa", "qsa"):
+        n_idx = len(sparse.index_source_layer_ids)
+        w_attn += (
+            float(n_idx)
+            * sparse_gqa_index_layer_weight_elems(geometry, tp)
+            * dtypes.w_dense
+            * stage_scale
+        )
     if counts.mla > 0:
         w_attn += _compute_mla_w_attn(geometry, dtypes, tp, pp, counts)
     return w_attn
@@ -442,6 +460,7 @@ def _compute_w_mtp(
             if (draft_layer_type == "dsa" and geometry.index_share_for_mtp_iteration)
             else ()
         ),
+        sparse_attn=None,
     )
     draft_counts = count_layer_types(draft_attn_geom)
     mtp_att = compute_w_attn(
@@ -450,7 +469,9 @@ def _compute_w_mtp(
     mtp_ffn = _compute_mtp_ffn_bytes(
         geometry, dtypes, mtp_dtypes, parallel, w_ffn_terms
     )
-    return float(geometry.mtp_layers) * (mtp_fc + mtp_att + mtp_ffn)
+    mtp_hc_geom = replace(draft_attn_geom, num_layers=geometry.mtp_layers)
+    mtp_hc = _compute_w_hc(mtp_hc_geom, mtp_dtypes, tp, 1, include_mixer=False)
+    return float(geometry.mtp_layers) * (mtp_fc + mtp_att + mtp_ffn) + mtp_hc
 
 
 def _effective_dsa_kv_layers(
@@ -466,6 +487,16 @@ def _effective_dsa_kv_layers(
     return plain_eff_mla, counts.eff_dsa
 
 
+def _fixed_state_ring_bytes_per_core(geometry: ModelGeometry, tp: int) -> float:
+    """Return per-core fixed QSA raw index-key ring bytes with pure TP sharding."""
+    sparse = geometry.sparse_attn
+    if sparse is None or sparse.fixed_state_page_bytes <= 0.0:
+        return 0.0
+    idx_h = max(1, sparse.indexer_kv_heads)
+    head_scale = float(max(1, idx_h // max(1, tp))) / float(idx_h)
+    return sparse.fixed_state_page_bytes * head_scale
+
+
 def _compute_kv_and_state(
     geometry: ModelGeometry,
     dtypes: Dtypes,
@@ -478,6 +509,14 @@ def _compute_kv_and_state(
     tp = max(1, parallel.tp)
     pp = max(1, parallel.pp)
     stage_scale = pp_stage_layer_scale(geometry.num_layers, pp)
+    sparse = geometry.sparse_attn
+    if counts.mla > 0 and not (sparse is not None and sparse.kind == "csa2"):
+        if geometry.kv_lora_rank <= 0:
+            msg = "MLA layer requires config field 'kv_lora_rank'"
+            raise ValueError(msg)
+        if geometry.qk_rope_head_dim < 0:
+            msg = "MLA layer requires config field 'qk_rope_head_dim'"
+            raise ValueError(msg)
     full_kv_per_tok, fixed_kv_per_seq = _kv_bytes_per_core_parts_cached(
         geometry,
         dtypes,
@@ -516,6 +555,12 @@ def _compute_kv_and_state(
             * dtypes.state
             * stage_scale
         )
+    if sparse is not None and sparse.fixed_state_page_bytes > 0.0 and counts.gqa > 0:
+        st_bytes += (
+            float(layout.seqs_per_dp * len(sparse.kv_source_layer_ids))
+            * _fixed_state_ring_bytes_per_core(geometry, tp)
+            * stage_scale
+        )
     return kv_bytes, st_bytes
 
 
@@ -530,24 +575,56 @@ def _compute_w_head(
     return emb, lm_head
 
 
-def _compute_w_hc(geometry: ModelGeometry, dtypes: Dtypes, tp: int, pp: int) -> float:
+def _compute_w_hc_mixer(geometry: ModelGeometry, dtypes: Dtypes, tp: int) -> float:
+    """Compute per-core final hyper-connection mixer weight bytes."""
+    if geometry.hc_mult <= 1 or geometry.hc_lowrank <= 0:
+        return 0.0
+    return (
+        float(
+            _HC_LOWRANK_DIRECTIONS
+            * geometry.hidden
+            * geometry.hc_lowrank
+            * geometry.hc_mult
+        )
+        * dtypes.w_dense
+        / float(tp)
+    )
+
+
+def _compute_w_hc(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    tp: int,
+    pp: int,
+    *,
+    include_mixer: bool = True,
+) -> float:
     """Compute per-core hyper-connection weight bytes."""
-    if geometry.hc_mult <= 1:
+    if geometry.hc_mult <= 1 or geometry.num_layers <= 0:
         return 0.0
     stage_scale = pp_stage_layer_scale(geometry.num_layers, pp)
     if geometry.hc_lowrank > 0:
-        return (
+        hc_sublayers_per_layer = 2
+        layer_bytes = (
             float(
                 geometry.num_layers
-                * _HC_LOWRANK_DIRECTIONS
-                * geometry.hidden
-                * geometry.hc_lowrank
-                * geometry.hc_mult
+                * (
+                    _HC_LOWRANK_DIRECTIONS
+                    * hc_sublayers_per_layer
+                    * geometry.hidden
+                    * geometry.hc_lowrank
+                    * geometry.hc_mult
+                    + hc_sublayers_per_layer * (geometry.hc_mult**2) * geometry.hidden
+                )
             )
             * dtypes.w_dense
             * stage_scale
             / float(tp)
         )
+        mixer_bytes = (
+            _compute_w_hc_mixer(geometry, dtypes, tp) if include_mixer else 0.0
+        )
+        return layer_bytes + mixer_bytes
     return (
         float(geometry.num_layers * (geometry.hc_mult**2) * geometry.hidden)
         * dtypes.w_dense
@@ -661,12 +738,15 @@ def hbm_breakdown_per_core_bytes(
         parallel,
         (w_ffn, w_dense_ffn),
     )
-    # Stage 0 holds embeddings whole; last stage holds lm_head (tied or untied) + MTP.
+    # Stage 0 holds embeddings whole; last stage holds lm_head + MTP + HC mixer.
     last_stage_head = w_emb if geometry.tie_word_embeddings else w_lm_head
+    w_hc_mixer = _compute_w_hc_mixer(geometry, dtypes, tp)
     w_head_mtp = (
-        w_emb + w_lm_head + w_mtp if pp == 1 else max(w_emb, last_stage_head + w_mtp)
+        w_emb + w_lm_head + w_mtp + w_hc_mixer
+        if pp == 1
+        else max(w_emb, last_stage_head + w_mtp + w_hc_mixer)
     )
-    w_hc = _compute_w_hc(geometry, dtypes, tp, pp)
+    w_hc = _compute_w_hc(geometry, dtypes, tp, pp, include_mixer=False)
     weights = w_attn + w_rec + w_ffn + w_head_mtp + w_hc
     kv, state = _compute_kv_and_state(geometry, dtypes, parallel, layout, chip=chip)
     return HbmBreakdown(
@@ -709,7 +789,9 @@ def _kv_bytes_per_core_parts_cached(
     """Cached implementation of kv_bytes_per_core_parts over frozen value keys."""
     ctx_tokens, physical, include_mtp_kv = ctx_spec
     counts = count_layer_types(geometry)
-    if counts.mla > 0:
+    sparse = geometry.sparse_attn
+    is_csa2 = sparse is not None and sparse.kind == "csa2"
+    if counts.mla > 0 and not is_csa2:
         if geometry.kv_lora_rank <= 0:
             msg = "MLA layer requires config field 'kv_lora_rank'"
             raise ValueError(msg)
@@ -719,6 +801,7 @@ def _kv_bytes_per_core_parts_cached(
     pp = max(1, parallel.pp)
     stage_scale = pp_stage_layer_scale(geometry.num_layers, pp)
     kv_div = float(parallel.kv_split * parallel.pcp) / stage_scale
+    is_sparse_gqa = sparse is not None and sparse.kind in ("msa", "qsa")
     gqa_kv_b = kv_bytes_per_token_per_layer(
         geometry, dtypes, parallel, "gqa", physical=physical, chip=chip
     )
@@ -731,29 +814,76 @@ def _kv_bytes_per_core_parts_cached(
     dsa_kv_b = kv_bytes_per_token_per_layer(
         geometry, dtypes, parallel, "dsa", physical=physical, chip=chip
     )
+    main_only_bytes = (
+        kv_bytes_per_token_per_layer(
+            replace(geometry, sparse_attn=replace(sparse, index_source_layer_ids=())),
+            dtypes,
+            parallel,
+            "gqa",
+            physical=physical,
+            chip=chip,
+        )
+        if is_sparse_gqa and sparse is not None
+        else gqa_kv_b
+    )
     mtp_kv_per_tok = 0.0
     if include_mtp_kv and geometry.mtp_layers > 0:
         if geometry.kv_lora_rank > 0 and geometry.index_topk > 0:
             mtp_layer_kv_b = (
                 mla_kv_b if geometry.index_share_for_mtp_iteration else dsa_kv_b
             )
-        elif geometry.kv_lora_rank > 0:
+        elif geometry.kv_lora_rank > 0 or is_csa2:
             mtp_layer_kv_b = mla_kv_b
         else:
-            mtp_layer_kv_b = gqa_kv_b
+            mtp_layer_kv_b = main_only_bytes
         mtp_kv_per_tok = (float(geometry.mtp_layers) * mtp_layer_kv_b) / float(
             max(1, parallel.kv_split) * max(1, parallel.pcp)
         )
-    mla_only_layers, full_dsa_layers = _effective_dsa_kv_layers(geometry, counts)
-    linear_part = (
-        counts.eff_gqa * gqa_kv_b
-        + mla_only_layers * mla_kv_b
-        + full_dsa_layers * dsa_kv_b
+    eff_swa_ctx = (
+        min(max(0, ctx_tokens), geometry.sliding_window)
+        if geometry.sliding_window > 0
+        else max(0, ctx_tokens)
     )
+    if is_csa2 and sparse is not None:
+        num_kv_sources = float(len(sparse.kv_source_layer_ids))
+        num_index_sources = (
+            0.0 if sparse.swa_only_csa2 else float(len(sparse.index_source_layer_ids))
+        )
+        index_bytes = sparse.index_record_bytes or max(0.0, dsa_kv_b - mla_kv_b)
+        linear_part = (
+            counts.eff_gqa * gqa_kv_b
+            + num_kv_sources * mla_kv_b
+            + num_index_sources * index_bytes
+        )
+        extra_fixed = (
+            float(eff_swa_ctx * counts.mla) * sparse.swa_bytes_per_tok
+            if (sparse.swa_bytes_per_tok > 0.0 and geometry.sliding_window > 0)
+            else 0.0
+        )
+    elif is_sparse_gqa and sparse is not None:
+        mla_only_layers, full_dsa_layers = _effective_dsa_kv_layers(geometry, counts)
+        index_bytes = max(0.0, gqa_kv_b - main_only_bytes)
+        num_index_sources = float(len(sparse.index_source_layer_ids))
+        linear_part = (
+            counts.eff_gqa * main_only_bytes
+            + num_index_sources * index_bytes
+            + mla_only_layers * mla_kv_b
+            + full_dsa_layers * dsa_kv_b
+        )
+        extra_fixed = 0.0
+    else:
+        mla_only_layers, full_dsa_layers = _effective_dsa_kv_layers(geometry, counts)
+        linear_part = (
+            counts.eff_gqa * gqa_kv_b
+            + mla_only_layers * mla_kv_b
+            + full_dsa_layers * dsa_kv_b
+        )
+        extra_fixed = 0.0
     if geometry.sliding_window > 0:
         full_kv_per_tok = linear_part / kv_div + mtp_kv_per_tok
-        eff_swa_ctx = min(max(0, ctx_tokens), geometry.sliding_window)
-        fixed_kv_per_seq = (float(eff_swa_ctx) * counts.eff_swa * swa_kv_b) / kv_div
+        fixed_kv_per_seq = (
+            float(eff_swa_ctx) * counts.eff_swa * swa_kv_b + extra_fixed
+        ) / kv_div
         return full_kv_per_tok, fixed_kv_per_seq
     full_kv_per_tok = (
         linear_part + counts.eff_swa * swa_kv_b

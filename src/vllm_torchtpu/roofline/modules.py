@@ -27,12 +27,16 @@ from .constants import (
     BF16_BYTES,
     CAUSAL_MIDPOINT_HALF,
     DEFAULT_CORES_PER_CHIP,
+    FP4_BYTES,
     FP8_BYTES,
     FP32_BYTES,
     GLU_MATMUL_COUNT,
     HBM_MIN_PACKING_DIVISOR,
     HBM_PACKING_NUMERATOR,
     HEAD_DIM_PACKING_THRESHOLD,
+    INT4_INDEX_SCALE_BYTES,
+    INT4_PER_TOKEN_HEAD_KV_DTYPE,
+    INT4_PER_TOKEN_HEAD_SCALE_BYTES_PER_HEAD,
     MATMUL_FLOP_PER_MAC,
     NON_GATED_MATMUL_COUNT,
     SPARSE_MLA_SCALE_BYTES,
@@ -44,6 +48,7 @@ from .constants import (
 from .geometry import (
     LayerCounts,
     ModelGeometry,
+    SparseAttnSpec,
     count_layer_types,
     layer_ffn_kinds,
 )
@@ -60,6 +65,9 @@ _TWO_DIRECTIONS = 2
 _GQA_SCORE_WIDTH_MULT = 4
 # Distributed sampling gathers one (float32 value, int32 index) scalar pair per row.
 _DIST_SAMPLING_SCALAR_BYTES: float = 2.0 * FP32_BYTES
+_DCP_MERGE_COLL_NAMES: frozenset[str] = frozenset(
+    {"dcp_q_ag", "dcp_lse_ag", "dcp_out_rs"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +128,7 @@ class Dtypes:
     # Roles the checkpoint quantizes exactly as the dense weights, so a dense
     # weight flag moves them too.
     tied_to_dense: tuple[Literal["lm_head", "router", "conv"], ...] = ()
+    lm_head_dtype: str = ""
 
 
 def ffn_dense_weight_bytes(dtypes: Dtypes) -> float:
@@ -311,6 +320,94 @@ def resolve_mtp_dtypes(dtypes: Dtypes) -> Dtypes:
         w_ffn_dense_dtype=eff_ffn_dense_dtype,
         act=mtp_act,
     )
+
+
+def _is_unit_dtypes(dtypes: Dtypes) -> bool:
+    """Return True when every tensor role byte width equals 1.0 (element mode)."""
+    return (
+        dtypes.w_dense == 1.0
+        and dtypes.w_expert == 1.0
+        and dtypes.w_aux == 1.0
+        and dtypes.kv == 1.0
+        and dtypes.state == 1.0
+        and dtypes.conv == 1.0
+        and dtypes.router == 1.0
+        and dtypes.lm_head == 1.0
+    )
+
+
+def _is_tp_dcp_span(geometry: ModelGeometry) -> bool:
+    """Return True when sparse attention spans DCP across all TP ranks."""
+    return geometry.sparse_attn is not None and geometry.sparse_attn.dcp_span == "tp"
+
+
+def kv_group_for_tp(geometry: ModelGeometry, tp: int) -> int:
+    """Return KV-split divisor group size for tensor parallel degree ``tp``."""
+    eff_tp = max(1, tp)
+    if (
+        geometry.num_kv_heads > 0
+        and geometry.kv_lora_rank == 0
+        and not _is_tp_dcp_span(geometry)
+    ):
+        return max(1, eff_tp // geometry.num_kv_heads)
+    return eff_tp
+
+
+def kv_heads_on_rank(geometry: ModelGeometry, parallel: Parallel) -> int:
+    """Return KV heads stored on one rank, honoring TP-spanning DCP."""
+    if geometry.num_kv_heads <= 0:
+        return 0
+    tp = max(1, parallel.tp)
+    if _is_tp_dcp_span(geometry):
+        return min(
+            geometry.num_kv_heads,
+            (geometry.num_kv_heads * max(1, parallel.kv_split) + tp - 1) // tp,
+        )
+    return max(1, geometry.num_kv_heads // tp)
+
+
+def csa2_layer_weight_elems(geometry: ModelGeometry, tp: int) -> float:
+    """Return per-core attention weight elements for one CSA2 layer."""
+    eff_tp = max(1, tp)
+    heads_per_rank = (
+        0 if geometry.num_heads <= 0 else max(1, geometry.num_heads // eff_tp)
+    )
+    hidden = geometry.hidden
+    head_dim = geometry.head_dim
+    eff_v_hd = geometry.v_head_dim or head_dim
+    q_lora_rank = geometry.q_lora_rank
+    q_weight_elems = float(
+        hidden * q_lora_rank + q_lora_rank * heads_per_rank * head_dim
+        if q_lora_rank > 0
+        else hidden * heads_per_rank * head_dim
+    )
+    sparse = geometry.sparse_attn
+    o_lora_rank = sparse.o_lora_rank if sparse is not None else 0
+    o_groups = sparse.o_groups if sparse is not None else 1
+    o_weight_elems = (
+        float(heads_per_rank * eff_v_hd * o_lora_rank)
+        + float(o_groups * o_lora_rank * hidden) / float(eff_tp)
+        if o_lora_rank > 0
+        else float(heads_per_rank * eff_v_hd * hidden)
+    )
+    return q_weight_elems + float(hidden * head_dim) + o_weight_elems
+
+
+def sparse_gqa_index_layer_weight_elems(
+    geometry: ModelGeometry, tp: int, *, strict: bool = False
+) -> float:
+    """Return per-core sparse GQA/MSA/QSA indexer weight elements per layer."""
+    if geometry.index_n_heads <= 0 or geometry.index_head_dim <= 0:
+        return 0.0
+    heads = (
+        max(1, geometry.index_n_heads // max(1, tp))
+        if strict
+        else geometry.index_n_heads
+    )
+    idx_kv_heads = (
+        geometry.sparse_attn.indexer_kv_heads if geometry.sparse_attn is not None else 1
+    )
+    return float(geometry.hidden * (heads + idx_kv_heads) * geometry.index_head_dim)
 
 
 def activation_wire_bytes(act: str) -> float:
@@ -655,6 +752,24 @@ def _route_matmul_flops(
     return _bucket_from_name(bucket, flops)
 
 
+def _dense_needs_unpack(eval_context: _StepContext, dtypes: Dtypes) -> bool:
+    """Return True when dense weights require sub-byte unpack before matmul."""
+    _, _, needs_unpack = eval_context.chip.matmul_peak_kind(
+        dtypes.w_dense, dtypes.act, weight_dtype=dtypes.w_dense_dtype
+    )
+    return needs_unpack
+
+
+def _ffn_dense_needs_unpack(eval_context: _StepContext, dtypes: Dtypes) -> bool:
+    """Return True when dense FFN or shared-expert weights require sub-byte unpack."""
+    _, _, needs_unpack = eval_context.chip.matmul_peak_kind(
+        ffn_dense_weight_bytes(dtypes),
+        dtypes.act,
+        weight_dtype=ffn_dense_weight_dtype(dtypes),
+    )
+    return needs_unpack
+
+
 def _subchannel_scale_vector_flops(
     rows: float,
     weight_elems: float,
@@ -662,9 +777,10 @@ def _subchannel_scale_vector_flops(
     weight_block_size: tuple[int, int] = (1, 1),
     *,
     block_k_floor: int = SUBCHANNEL_BLOCK_K_FLOOR,
+    needs_unpack: bool = False,
 ) -> float:
     """Return vector partial-sum scale multiplication FLOPs below block_k_floor."""
-    if weight_bytes >= BF16_BYTES or rows <= 0 or weight_elems <= 0.0:
+    if needs_unpack or weight_bytes >= BF16_BYTES or rows <= 0 or weight_elems <= 0.0:
         return 0.0
     block_k = (
         weight_block_size[1]
@@ -802,6 +918,7 @@ class _AttnCollSpec:
     extra_rows: int | float = 0
     block_parallel: int = 1
     kv_bytes_per_tok: float = 0.0
+    pcp_kv_bytes_per_tok: float = 0.0
     act_bytes: float = ACTIVATION_BYTES_BF16
     q_head_dim: int = 0
     cached_prefix: int = 0
@@ -896,11 +1013,47 @@ def _dcp_collectives(
     return out
 
 
-def _attn_layer_collectives(
+def _kv_prefix_collectives(
     spec: _AttnCollSpec,
     parallel: Parallel,
+    kv_payload_per_tok: float,
+    *,
+    skip_dcp: bool = False,
 ) -> tuple[Collective, ...]:
-    """Return physics-minimum communication collectives for one attention layer."""
+    """Return cached DCP and PCP KV-gather collectives for one KV-tier payload."""
+    if not spec.is_full_attention or spec.extra_rows <= 0:
+        return ()
+    colls: list[Collective] = []
+    if parallel.kv_split > 1 and not skip_dcp:
+        colls.extend(
+            _dcp_collectives(replace(spec, batch=0), parallel, kv_payload_per_tok)
+        )
+    if parallel.pcp > 1:
+        total_kv_toks = float(spec.cached_prefix + spec.extra_rows * parallel.pcp)
+        eff_pcp_toks = (
+            min(total_kv_toks, float(spec.sliding_window))
+            if spec.sliding_window > 0
+            else total_kv_toks
+        )
+        colls.append(
+            _make_coll(
+                "pcp_kv_ag",
+                "ag",
+                eff_pcp_toks * kv_payload_per_tok,
+                parallel.pcp,
+                parallel,
+            )
+        )
+    return tuple(colls)
+
+
+def _attn_base_collectives(
+    spec: _AttnCollSpec,
+    parallel: Parallel,
+    *,
+    include_prefix_kv: bool = True,
+) -> tuple[Collective, ...]:
+    """Return TP, DCP decode merge, and optional prefix KV collectives for one layer."""
     rows = spec.batch * spec.rows_per_seq + spec.extra_rows
     s_res_bytes = float(rows * spec.hidden) * ACTIVATION_BYTES_BF16
     s_act_bytes = float(rows * spec.hidden) * spec.act_bytes
@@ -922,24 +1075,164 @@ def _attn_layer_collectives(
         else float(max(1, spec.num_q_heads) * spec.head_dim) * ACTIVATION_BYTES_BF16
     )
     if spec.is_full_attention and parallel.kv_split > 1:
-        colls.extend(_dcp_collectives(spec, parallel, kv_payload_per_tok))
-    if spec.is_full_attention and parallel.pcp > 1 and spec.extra_rows > 0:
+        dcp_spec = spec if include_prefix_kv else replace(spec, extra_rows=0)
+        colls.extend(_dcp_collectives(dcp_spec, parallel, kv_payload_per_tok))
+    if (
+        include_prefix_kv
+        and spec.is_full_attention
+        and parallel.pcp > 1
+        and spec.extra_rows > 0
+    ):
         total_kv_toks = float(spec.cached_prefix + spec.extra_rows * parallel.pcp)
         eff_pcp_toks = (
             min(total_kv_toks, float(spec.sliding_window))
             if spec.sliding_window > 0
             else total_kv_toks
         )
+        pcp_payload_per_tok = (
+            spec.pcp_kv_bytes_per_tok
+            if spec.pcp_kv_bytes_per_tok > 0.0
+            else kv_payload_per_tok
+        )
         colls.append(
             _make_coll(
                 "pcp_kv_ag",
                 "ag",
-                eff_pcp_toks * kv_payload_per_tok,
+                eff_pcp_toks * pcp_payload_per_tok,
                 parallel.pcp,
                 parallel,
             )
         )
     return tuple(colls)
+
+
+def _csa2_pcp_prefix_groups(
+    coll_spec: _AttnCollSpec,
+    parallel: Parallel,
+    tier_counts: tuple[int, int],
+    tier_bytes: tuple[float, float],
+) -> list[tuple[tuple[Collective, ...], int]]:
+    """Return PCP KV all-gather groups for CSA2 latent and indexer tiers."""
+    if parallel.pcp <= 1:
+        return []
+    n_kv_layers, n_idx_layers = tier_counts
+    b_latent_min, b_idx_min = tier_bytes
+    total_kv_toks = float(coll_spec.cached_prefix + coll_spec.extra_rows * parallel.pcp)
+    groups: list[tuple[tuple[Collective, ...], int]] = []
+    for n_layers, bytes_per_tok in (
+        (n_kv_layers, b_latent_min),
+        (n_idx_layers, b_idx_min),
+    ):
+        if n_layers > 0 and bytes_per_tok > 0.0:
+            coll = _make_coll(
+                "pcp_kv_ag", "ag", total_kv_toks * bytes_per_tok, parallel.pcp, parallel
+            )
+            groups.append(((coll,), n_layers))
+    return groups
+
+
+def _csa2_dcp_prefix_groups(
+    coll_spec: _AttnCollSpec,
+    parallel: Parallel,
+    layer_counts: tuple[int, int, int],
+    tier_bytes: tuple[float, float],
+) -> list[tuple[tuple[Collective, ...], int]]:
+    """Return DCP cached-prefill groups comparing full-prefix KV vs main-attn merge."""
+    if parallel.kv_split <= 1 or coll_spec.cached_prefix <= 0:
+        return []
+    n_total_layers, n_kv_layers, n_idx_layers = layer_counts
+    b_latent_min, b_idx_min = tier_bytes
+    g = parallel.kv_split
+    eff_cached_full = float(coll_spec.cached_prefix) / float(max(1, parallel.pcp))
+    latent_gather = eff_cached_full * b_latent_min
+    idx_gather = eff_cached_full * b_idx_min
+    full_kv_gather_total = (
+        float(n_kv_layers) * latent_gather + float(n_idx_layers) * idx_gather
+    )
+    q_hd = coll_spec.q_head_dim if coll_spec.q_head_dim > 0 else coll_spec.head_dim
+    merge_q = (
+        float(coll_spec.extra_rows * g * coll_spec.num_q_heads * q_hd)
+        * ACTIVATION_BYTES_BF16
+    )
+    merge_out = (
+        float(coll_spec.extra_rows * g * coll_spec.num_q_heads * coll_spec.head_dim)
+        * ACTIVATION_BYTES_BF16
+    )
+    merge_lse = float(g * coll_spec.extra_rows * coll_spec.num_q_heads) * FP32_BYTES
+    if full_kv_gather_total <= float(n_total_layers) * (
+        merge_q + merge_out + merge_lse
+    ):
+        groups: list[tuple[tuple[Collective, ...], int]] = []
+        for n_layers, payload in (
+            (n_kv_layers, latent_gather),
+            (n_idx_layers, idx_gather),
+        ):
+            if n_layers > 0 and payload > 0.0:
+                groups.append(
+                    ((_make_coll("dcp_kv_ag", "ag", payload, g, parallel),), n_layers)
+                )
+        return groups
+    merge_colls = (
+        _make_coll("dcp_q_ag", "ag", merge_q, g, parallel),
+        _make_coll("dcp_lse_ag", "ag", merge_lse, g, parallel),
+        _make_coll("dcp_out_rs", "rs", merge_out, g, parallel),
+    )
+    return [(merge_colls, n_total_layers)]
+
+
+def _csa2_prefix_collectives(
+    coll_spec: _AttnCollSpec,
+    parallel: Parallel,
+    layer_counts: tuple[int, int, int],
+    kv_bytes: tuple[float, float, float],
+    *,
+    sliding_window: int,
+) -> tuple[tuple[Collective, ...], tuple[tuple[Collective, int], ...]]:
+    """Return CSA2 base, PCP, DCP full-prefix, and SWA cached-prefill collectives."""
+    n_total_layers, n_kv_layers, n_idx_layers = layer_counts
+    b_latent_min, b_idx_min, swa_bytes_per_tok = kv_bytes
+    base_layer_colls = _attn_base_collectives(
+        coll_spec, parallel, include_prefix_kv=False
+    )
+    groups: list[tuple[tuple[Collective, ...], int]] = [
+        (base_layer_colls, n_total_layers)
+    ]
+    if coll_spec.extra_rows > 0:
+        groups.extend(
+            _csa2_pcp_prefix_groups(
+                coll_spec,
+                parallel,
+                (n_kv_layers, n_idx_layers),
+                (b_latent_min, b_idx_min),
+            )
+        )
+        dcp_groups = _csa2_dcp_prefix_groups(
+            coll_spec, parallel, layer_counts, (b_latent_min, b_idx_min)
+        )
+        groups.extend(dcp_groups)
+        if swa_bytes_per_tok > 0.0 and sliding_window > 0:
+            has_dcp_merge = any(
+                coll.name in _DCP_MERGE_COLL_NAMES
+                for colls, _ in dcp_groups
+                for coll in colls
+            )
+            swa_prefix_colls = _kv_prefix_collectives(
+                replace(coll_spec, sliding_window=sliding_window),
+                parallel,
+                swa_bytes_per_tok,
+                skip_dcp=has_dcp_merge,
+            )
+            if swa_prefix_colls:
+                groups.append((swa_prefix_colls, n_total_layers))
+    return _merge_repeated_colls(tuple(groups))
+
+
+def _attn_layer_collectives(
+    spec: _AttnCollSpec,
+    parallel: Parallel,
+) -> tuple[Collective, ...]:
+    """Return physics-minimum communication collectives for one attention layer."""
+    return _attn_base_collectives(spec, parallel, include_prefix_kv=True)
 
 
 def _ep_local_dims(parallel: Parallel, ep_ranks: int) -> tuple[int, int]:
@@ -1186,11 +1479,7 @@ def _validate_pass_costs_config(geometry: ModelGeometry, parallel: Parallel) -> 
     if geometry.num_heads > 0 and tp > geometry.num_heads:
         msg = f"Parallel.tp={tp} exceeds geometry.num_heads={geometry.num_heads}"
         raise ValueError(msg)
-    kv_group = (
-        max(1, tp // geometry.num_kv_heads)
-        if geometry.num_kv_heads > 0 and geometry.kv_lora_rank == 0
-        else max(1, tp)
-    )
+    kv_group = kv_group_for_tp(geometry, tp)
     if parallel.kv_split < 1 or kv_group % parallel.kv_split != 0:
         msg = (
             f"Parallel.kv_split={parallel.kv_split} must be >= 1 and divide "
@@ -1225,9 +1514,8 @@ def _gqa_swa_kv_bytes_per_tok(
     physical_align: int = 0,
 ) -> float:
     """Compute per-token per-layer KV bytes for GQA or SWA head geometry."""
-    tp = max(1, parallel.tp)
     num_kv_heads = (
-        max(1, geometry.num_kv_heads // tp) if geometry.num_kv_heads > 0 else 0
+        kv_heads_on_rank(geometry, parallel) if geometry.num_kv_heads > 0 else 0
     )
     if physical_align <= 0:
         return float(2 * num_kv_heads * head_dim) * dtypes.kv
@@ -1249,6 +1537,123 @@ def _gqa_swa_kv_bytes_per_tok(
     return float(padded_kv_rows * padded_hd) * dtypes.kv
 
 
+def _int4_pth_kv(head_dim: int, kv_heads_per_rank: int) -> float:
+    """Return per-token 4-bit per-token-head KV bytes including per-head scales.
+
+    Unlike standard packed-row ``int4``/``fp4`` GQA KV, ``int4_per_token_head``
+    packs each token's K/V heads contiguously with fused FP32 per-head scales
+    and incurs no ``physical_align`` / ``kv_packing`` row expansion, so both
+    ``physical=True`` and ``physical=False`` share this exact layout size.
+    """
+    return (
+        float(_TWO_DIRECTIONS * head_dim * kv_heads_per_rank) * FP4_BYTES
+        + float(kv_heads_per_rank) * INT4_PER_TOKEN_HEAD_SCALE_BYTES_PER_HEAD
+    )
+
+
+def _mla_latent_kv_bytes(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    align: int,
+    *,
+    physical: bool,
+) -> float:
+    """Return per-token latent KV cache bytes for MLA/DSA or CSA2."""
+    sparse = geometry.sparse_attn
+    is_csa2 = sparse is not None and sparse.kind == "csa2"
+    is_int4_pth = dtypes.kv_dtype == INT4_PER_TOKEN_HEAD_KV_DTYPE
+    scale_b = FP32_BYTES if is_int4_pth else 0.0
+    if is_csa2 and geometry.kv_lora_rank == 0:
+        # CSA2 packs nope + rope inside head_dim (e.g. 512 = 448 + 64); sub-BF16
+        # storage retains BF16 RoPE keys alongside quantized NoPE entries.
+        rope_d = max(0, min(geometry.head_dim, geometry.qk_rope_head_dim))
+        if dtypes.kv < BF16_BYTES and rope_d > 0 and not _is_unit_dtypes(dtypes):
+            nope_d = geometry.head_dim - rope_d
+            raw_b = float(nope_d) * dtypes.kv + float(rope_d) * BF16_BYTES + scale_b
+            if not physical or align <= 0:
+                return raw_b
+            row_align_b = float(align) * FP8_BYTES
+            return float(math.ceil(raw_b / row_align_b) * row_align_b)
+        raw_elems = geometry.head_dim
+        phys_elems = (
+            math.ceil(raw_elems / align) * align
+            if (physical and align > 0 and raw_elems > 0)
+            else raw_elems
+        )
+        return float(phys_elems) * dtypes.kv + scale_b
+    latent_dim = geometry.kv_lora_rank
+    raw_latent_w = latent_dim + geometry.qk_rope_head_dim
+    latent_w = (
+        math.ceil(raw_latent_w / align) * align
+        if (physical and align > 0 and raw_latent_w > 0)
+        else raw_latent_w
+    )
+    return float(latent_w) * dtypes.kv + scale_b
+
+
+def _dsa_index_kv_bytes(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    *,
+    physical: bool,
+) -> float:
+    """Return per-token DSA/CSA2 indexer KV cache bytes (0.0 when inactive)."""
+    sparse = geometry.sparse_attn
+    is_csa2 = sparse is not None and sparse.kind == "csa2"
+    if (
+        is_csa2
+        and sparse is not None
+        and (sparse.swa_only_csa2 or not sparse.index_source_layer_ids)
+    ):
+        return 0.0
+    has_idx = geometry.index_topk > 0 and (
+        geometry.index_head_dim > 0
+        or (is_csa2 and sparse is not None and sparse.index_record_bytes > 0.0)
+    )
+    if not has_idx:
+        return 0.0
+    if is_csa2 and sparse is not None and sparse.index_record_bytes > 0.0:
+        return sparse.index_record_bytes
+    is_int4_pth = dtypes.kv_dtype == INT4_PER_TOKEN_HEAD_KV_DTYPE
+    if is_int4_pth:
+        idx_scale = INT4_INDEX_SCALE_BYTES
+    elif physical and dtypes.kv <= FP8_BYTES:
+        idx_scale = SPARSE_MLA_SCALE_BYTES
+    else:
+        idx_scale = 0.0
+    return float(geometry.index_head_dim) * dtypes.kv + idx_scale
+
+
+def _msa_kv_bytes_per_tok(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
+    head_dim: int,
+    sparse_phys: tuple[SparseAttnSpec, int],
+) -> tuple[float, float]:
+    """Return (main_kv_bytes, index_bytes) per token per layer for MSA."""
+    sparse_attn, physical_align = sparse_phys
+    kv_heads_per_rank = kv_heads_on_rank(geometry, parallel)
+    is_int4_pth = dtypes.kv_dtype == INT4_PER_TOKEN_HEAD_KV_DTYPE
+    main_bytes = (
+        _int4_pth_kv(head_dim, kv_heads_per_rank)
+        if is_int4_pth
+        else _gqa_swa_kv_bytes_per_tok(
+            geometry, dtypes, parallel, head_dim, physical_align=physical_align
+        )
+    )
+    if geometry.index_head_dim <= 0:
+        return main_bytes, 0.0
+    raw_index_bytes = (
+        float(geometry.index_head_dim) * FP4_BYTES + INT4_INDEX_SCALE_BYTES
+        if is_int4_pth
+        else float(geometry.index_head_dim) * dtypes.kv
+    )
+    return main_bytes, raw_index_bytes / (
+        float(max(1, parallel.tp)) if sparse_attn.index_cache_sharded else 1.0
+    )
+
+
 @lru_cache(maxsize=4096)
 def _kv_bytes_per_token_per_layer_cached(
     geometry: ModelGeometry,
@@ -1259,25 +1664,49 @@ def _kv_bytes_per_token_per_layer_cached(
     align: int,
 ) -> float:
     """Cached implementation of kv_bytes_per_token_per_layer over value tuples."""
+    sparse = geometry.sparse_attn
+    is_csa2 = sparse is not None and sparse.kind == "csa2"
     resolved = layer_type
-    if resolved in ("full_attention", "attention"):
-        if geometry.kv_lora_rank > 0 and geometry.index_topk > 0:
+    if resolved in ("sparse_gqa", "indexed_attention"):
+        resolved = "gqa"
+    elif resolved == "csa2":
+        resolved = "dsa"
+    elif resolved in ("full_attention", "attention"):
+        if is_csa2 or (geometry.kv_lora_rank > 0 and geometry.index_topk > 0):
             resolved = "dsa"
         elif geometry.kv_lora_rank > 0:
             resolved = "mla"
         else:
             resolved = "gqa"
-
     if resolved == "gqa":
-        gqa_hd = (
-            geometry.global_head_dim
-            if geometry.global_head_dim > 0
-            else geometry.head_dim
+        gqa_hd = geometry.global_head_dim or geometry.head_dim
+        if sparse is not None and sparse.kind == "msa":
+            main_bytes, index_bytes = _msa_kv_bytes_per_tok(
+                geometry,
+                dtypes,
+                parallel,
+                gqa_hd,
+                (sparse, align if physical else 0),
+            )
+            return main_bytes + (index_bytes if sparse.index_source_layer_ids else 0.0)
+        extra = (
+            sparse.compressed_key_bytes_per_tok
+            if (
+                sparse is not None
+                and sparse.kind == "qsa"
+                and sparse.index_source_layer_ids
+            )
+            else 0.0
         )
-        return _gqa_swa_kv_bytes_per_tok(
+        if dtypes.kv_dtype == INT4_PER_TOKEN_HEAD_KV_DTYPE:
+            return _int4_pth_kv(gqa_hd, kv_heads_on_rank(geometry, parallel)) + extra
+        main_bytes = _gqa_swa_kv_bytes_per_tok(
             geometry, dtypes, parallel, gqa_hd, physical_align=align if physical else 0
         )
+        return main_bytes + extra
     if resolved == "swa":
+        if dtypes.kv_dtype == INT4_PER_TOKEN_HEAD_KV_DTYPE:
+            return _int4_pth_kv(geometry.head_dim, kv_heads_on_rank(geometry, parallel))
         return _gqa_swa_kv_bytes_per_tok(
             geometry,
             dtypes,
@@ -1286,20 +1715,10 @@ def _kv_bytes_per_token_per_layer_cached(
             physical_align=align if physical else 0,
         )
     if resolved in ("mla", "dsa"):
-        raw_latent_w = geometry.kv_lora_rank + geometry.qk_rope_head_dim
-        latent_w = math.ceil(raw_latent_w / align) * align if physical else raw_latent_w
-        mla_latent_b = float(latent_w) * dtypes.kv
-        has_sparse = (
-            resolved == "dsa"
-            and geometry.index_topk > 0
-            and geometry.index_head_dim > 0
-        )
-        idx_scale = (
-            SPARSE_MLA_SCALE_BYTES if (physical and dtypes.kv <= FP8_BYTES) else 0.0
-        )
+        mla_latent_b = _mla_latent_kv_bytes(geometry, dtypes, align, physical=physical)
         dsa_idx_b = (
-            float(geometry.index_head_dim) * dtypes.kv + idx_scale
-            if has_sparse
+            _dsa_index_kv_bytes(geometry, dtypes, physical=physical)
+            if resolved == "dsa"
             else 0.0
         )
         return mla_latent_b + dsa_idx_b
@@ -1334,6 +1753,195 @@ def _align_mxu(dim: int, eval_context: _StepContext) -> int:
         return dim
     align = eval_context.chip.physical_alignment_elems
     return math.ceil(dim / align) * align
+
+
+def _shared_dec_toks(
+    eval_context: _StepContext, ctx: int, kv_div: float
+) -> tuple[float, float]:
+    """Return (nominal_decode_tokens, shared_prefix_min_decode_tokens)."""
+    nominal_tokens = float(eval_context.batch * ctx) / kv_div
+    clamped_shared = min(ctx, max(0, eval_context.shared_prefix_tokens))
+    min_tokens = (
+        float(clamped_shared + eval_context.batch * max(0, ctx - clamped_shared))
+        / kv_div
+        if (eval_context.batch > 0 and clamped_shared > 0)
+        else nominal_tokens
+    )
+    return nominal_tokens, min_tokens
+
+
+def _sparse_gqa_index_flops(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    eval_context: _StepContext,
+    sparse: SparseAttnSpec,
+    scan_bounds: tuple[int, int, float, float, bool, bool],
+) -> tuple[_MatmulBuckets, _MatmulBuckets]:
+    """Compute indexer score matmul FLOPs (est, strict) for MSA/QSA sparse layers."""
+    zero = _MatmulBuckets()
+    if geometry.index_n_heads <= 0 or geometry.index_head_dim <= 0:
+        return zero, zero
+    scan_ctx, cap, prefill_global_tokens, indexer_layers, idx_dec, idx_pre = scan_bounds
+    if indexer_layers <= 0.0:
+        return zero, zero
+    kv_split_div = float(max(1, parallel.kv_split))
+    pairs = (
+        float(eval_context.decode_rows * scan_ctx) / kv_split_div if idx_dec else 0.0
+    ) + (
+        _capped_causal_pairs(eval_context.cached_prefix, prefill_global_tokens, cap)
+        / float(max(1, parallel.pcp * parallel.kv_split))
+        if idx_pre
+        else 0.0
+    )
+    if sparse.kind == "qsa":
+        pairs /= float(max(1, sparse.sparse_block_size))
+    if pairs <= 0.0:
+        return zero, zero
+    bucket_name = "fp8" if eval_context.chip.fp8_flops > 0.0 else "bf16"
+    unit = pairs * MATMUL_FLOP_PER_MAC * float(geometry.index_head_dim) * indexer_layers
+    strict_heads = float(geometry.index_n_heads) / float(max(1, parallel.tp))
+    return (
+        _bucket_from_name(bucket_name, unit * float(geometry.index_n_heads)),
+        _bucket_from_name(bucket_name, unit * strict_heads),
+    )
+
+
+def _sparse_gqa_budget(geometry: ModelGeometry, sparse: SparseAttnSpec) -> int:
+    """Return attended token budget for MSA or QSA sparse GQA layers."""
+    if sparse.kind == "msa":
+        return (
+            sparse.sparse_topk_blocks + sparse.sparse_local_block
+        ) * sparse.sparse_block_size
+    block_budget = sparse.sparse_topk_blocks * sparse.sparse_block_size
+    return block_budget if block_budget > 0 else geometry.qsa_budget
+
+
+def _sparse_gqa_extras(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    dtypes: Dtypes,
+    eval_context: _StepContext,
+    gqa_info: tuple[int, float, float, float, float],
+) -> tuple[float, float, float, float, float, float, _MatmulBuckets, _MatmulBuckets]:
+    """Compute weighted context, KV bytes, indexer weights, and FLOPs for MSA/QSA."""
+    gqa_hd, n_eff, kv_div, pre_toks, gqa_kv_scale = gqa_info
+    sparse, zero = geometry.sparse_attn, _MatmulBuckets()
+    if sparse is None or sparse.kind not in ("msa", "qsa"):
+        return (
+            n_eff * float(eval_context.context),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            zero,
+            zero,
+        )
+    budget = _sparse_gqa_budget(geometry, sparse)
+    ctx, cap = eval_context.context, sparse.candidate_scan_cap
+    att_ctx = min(ctx, budget) if (budget > 0 and ctx > 0) else ctx
+    scan_ctx = min(ctx, cap) if (cap > 0 and ctx > 0) else ctx
+    if sparse.kind == "msa":
+        main_phys_bytes, index_kv_bytes = _msa_kv_bytes_per_tok(
+            geometry,
+            dtypes,
+            parallel,
+            gqa_hd,
+            (sparse, eval_context.chip.physical_alignment_elems),
+        )
+        main_min_bytes, _ = _msa_kv_bytes_per_tok(
+            geometry, dtypes, parallel, gqa_hd, (sparse, 0)
+        )
+    else:
+        if dtypes.kv_dtype == INT4_PER_TOKEN_HEAD_KV_DTYPE:
+            main_phys_bytes = main_min_bytes = _int4_pth_kv(
+                gqa_hd, kv_heads_on_rank(geometry, parallel)
+            )
+        else:
+            align_elems = eval_context.chip.physical_alignment_elems
+            main_phys_bytes = _gqa_swa_kv_bytes_per_tok(
+                geometry, dtypes, parallel, gqa_hd, physical_align=align_elems
+            )
+            main_min_bytes = _gqa_swa_kv_bytes_per_tok(
+                geometry, dtypes, parallel, gqa_hd, physical_align=0
+            )
+        index_kv_bytes = sparse.compressed_key_bytes_per_tok
+    sparse_layers = min(
+        n_eff, float(len(sparse.kv_source_layer_ids)) * eval_context.pp_scale
+    )
+    dense_layers = max(0.0, n_eff - sparse_layers)
+    indexer_layers = float(len(sparse.index_source_layer_ids)) * eval_context.pp_scale
+    index_est_weights = indexer_layers * sparse_gqa_index_layer_weight_elems(
+        geometry, parallel.tp
+    )
+    index_strict_weights = indexer_layers * sparse_gqa_index_layer_weight_elems(
+        geometry, parallel.tp, strict=True
+    )
+    cp_div = float(max(1, parallel.pcp * parallel.kv_split))
+    prefill_global_tokens = eval_context.eff_prefill * parallel.pcp
+    sparse_pre_toks_min = (
+        float(min(eval_context.cached_prefix, budget)) / cp_div
+        + float(eval_context.eff_prefill) / kv_div
+        if (eval_context.eff_prefill > 0 and budget > 0)
+        else pre_toks
+    )
+    dec_sparse_toks, dec_sparse_min = _shared_dec_toks(eval_context, att_ctx, kv_div)
+    dec_full_toks, dec_full_min = _shared_dec_toks(eval_context, ctx, kv_div)
+    kv_phys_bytes = (
+        (sparse_layers * dec_sparse_toks + dense_layers * dec_full_toks) * gqa_kv_scale
+        + n_eff * pre_toks
+    ) * main_phys_bytes
+    kv_min_bytes = (
+        (sparse_layers * dec_sparse_min + dense_layers * dec_full_min) * gqa_kv_scale
+        + sparse_layers * sparse_pre_toks_min
+        + dense_layers * pre_toks
+    ) * main_min_bytes
+    idx_dec = eval_context.batch > 0 and ctx > budget > 0
+    idx_pre = (
+        eval_context.eff_prefill > 0
+        and budget > 0
+        and (eval_context.cached_prefix + prefill_global_tokens) > budget
+    )
+    if idx_dec and index_kv_bytes > 0.0 and indexer_layers > 0.0:
+        scan_tokens, scan_min_tokens = _shared_dec_toks(eval_context, scan_ctx, kv_div)
+        kv_phys_bytes += indexer_layers * scan_tokens * index_kv_bytes
+        kv_min_bytes += indexer_layers * scan_min_tokens * index_kv_bytes
+    if eval_context.eff_prefill > 0 and index_kv_bytes > 0.0 and indexer_layers > 0.0:
+        idx_pre_toks = pre_toks if idx_pre else float(eval_context.eff_prefill) / kv_div
+        idx_pre_toks_min = (
+            float(min(eval_context.cached_prefix, cap)) / cp_div
+            + float(eval_context.eff_prefill) / kv_div
+            if (idx_pre and cap > 0)
+            else idx_pre_toks
+        )
+        kv_phys_bytes += indexer_layers * idx_pre_toks * index_kv_bytes
+        kv_min_bytes += indexer_layers * idx_pre_toks_min * index_kv_bytes
+    index_est_flops, index_strict_flops = _sparse_gqa_index_flops(
+        geometry,
+        parallel,
+        eval_context,
+        sparse,
+        (scan_ctx, cap, prefill_global_tokens, indexer_layers, idx_dec, idx_pre),
+    )
+    full_pre_pairs = float(eval_context.eff_prefill) * (
+        eval_context.cached_prefix + 0.5 * prefill_global_tokens
+    )
+    sp_pre_pairs = (
+        _capped_causal_pairs(eval_context.cached_prefix, prefill_global_tokens, budget)
+        / float(max(1, parallel.pcp))
+        if budget > 0
+        else full_pre_pairs
+    )
+    return (
+        sparse_layers * float(att_ctx) + dense_layers * float(ctx),
+        sparse_layers * sp_pre_pairs + dense_layers * full_pre_pairs,
+        kv_phys_bytes,
+        kv_min_bytes,
+        index_est_weights,
+        index_strict_weights,
+        index_est_flops,
+        index_strict_flops,
+    )
 
 
 def _compute_gqa_cost(
@@ -1403,6 +2011,25 @@ def _compute_gqa_cost(
     b_kv_min = kv_bytes_per_token_per_layer(
         geometry, dtypes, parallel, "gqa", physical=False, chip=eval_context.chip
     )
+    is_sparse_gqa = geometry.sparse_attn is not None and geometry.sparse_attn.kind in (
+        "msa",
+        "qsa",
+    )
+    dec_ctx_layers, sp_pre_pairs, sp_kv_p, sp_kv_m, idx_we, idx_ws, idx_fe, idx_fs = (
+        _sparse_gqa_extras(
+            geometry,
+            parallel,
+            dtypes,
+            eval_context,
+            (gqa_hd, n_eff, kv_split_div, kv_pre_tokens, gqa_kv_scale),
+        )
+    )
+    att_w_elems_strict = att_w_elems + idx_ws
+    att_w_elems += idx_we
+    att_mxu_elems += idx_we
+    gqa_kv_phys_bytes = sp_kv_p if is_sparse_gqa else kv_tokens_total * b_kv_phys
+    gqa_kv_min_bytes = sp_kv_m if is_sparse_gqa else kv_tokens_min_total * b_kv_min
+    idx_est_flops, idx_strict_flops = idx_fe, idx_fs
     att_flops = _route_matmul_flops(
         eval_context.rows,
         att_mxu_elems,
@@ -1413,7 +2040,7 @@ def _compute_gqa_cost(
     )
     att_min_flops = _route_matmul_flops(
         eval_context.rows,
-        att_w_elems,
+        att_w_elems_strict,
         dtypes.w_dense,
         dtypes.act,
         chip=eval_context.chip,
@@ -1422,82 +2049,156 @@ def _compute_gqa_cost(
     dec_scores = float(
         eval_context.decode_rows
         * 4
-        * eval_context.context
         * gqa_hd
         * (geometry.num_heads // tp)
-        * n_eff
+        * dec_ctx_layers
     )
     pre_ctx_eff = (
         eval_context.cached_prefix + 0.5 * eval_context.eff_prefill * parallel.pcp
     )
-    pre_scores = float(
-        eval_context.eff_prefill
-        * 4
-        * pre_ctx_eff
-        * gqa_hd
-        * (geometry.num_heads // tp)
-        * n_eff
+    pre_scores = (
+        float(sp_pre_pairs * 4 * gqa_hd * (geometry.num_heads // tp))
+        if is_sparse_gqa
+        else float(
+            eval_context.eff_prefill
+            * 4
+            * pre_ctx_eff
+            * gqa_hd
+            * (geometry.num_heads // tp)
+            * n_eff
+        )
     )
     n_colls_layers = max(1, round(n_eff))
-    att_colls, att_ucolls = _repeat_colls(
-        _attn_layer_collectives(
-            _AttnCollSpec(
-                batch=eval_context.batch,
-                rows_per_seq=eval_context.rows_per_seq,
-                hidden=geometry.hidden,
-                num_q_heads=geometry.num_heads // tp,
-                head_dim=gqa_hd,
-                is_full_attention=True,
-                extra_rows=eval_context.eff_prefill,
-                block_parallel=geometry.block_parallel,
-                kv_bytes_per_tok=float(_TWO_DIRECTIONS * num_kv_heads * gqa_hd)
-                * dtypes.kv,
-                act_bytes=activation_wire_bytes(dtypes.act),
-                cached_prefix=eval_context.cached_prefix,
-            ),
+    pcp_par = (
+        replace(parallel, kv_split=1)
+        if (_is_tp_dcp_span(geometry) and parallel.pcp > 1 and parallel.kv_split > 1)
+        else None
+    )
+    b_kv_pcp_min = (
+        kv_bytes_per_token_per_layer(
+            geometry, dtypes, pcp_par, "gqa", physical=False, chip=eval_context.chip
+        )
+        if pcp_par is not None
+        else 0.0
+    )
+    base_coll_spec = _AttnCollSpec(
+        batch=eval_context.batch,
+        rows_per_seq=eval_context.rows_per_seq,
+        hidden=geometry.hidden,
+        num_q_heads=geometry.num_heads // tp,
+        head_dim=gqa_hd,
+        is_full_attention=True,
+        extra_rows=eval_context.eff_prefill,
+        block_parallel=geometry.block_parallel,
+        kv_bytes_per_tok=b_kv_min,
+        pcp_kv_bytes_per_tok=b_kv_pcp_min,
+        act_bytes=activation_wire_bytes(dtypes.act),
+        cached_prefix=eval_context.cached_prefix,
+    )
+    sparse_gqa = geometry.sparse_attn if is_sparse_gqa else None
+    n_idx_gqa = (
+        float(len(sparse_gqa.index_source_layer_ids)) * eval_context.pp_scale
+        if sparse_gqa is not None
+        else n_eff
+    )
+    if (
+        sparse_gqa is not None
+        and n_idx_gqa < n_eff
+        and (parallel.kv_split > 1 or parallel.pcp > 1)
+    ):
+        n_with_idx = min(n_colls_layers, max(0, round(n_idx_gqa)))
+        n_main_only = n_colls_layers - n_with_idx
+        main_geom = replace(
+            geometry, sparse_attn=replace(sparse_gqa, index_source_layer_ids=())
+        )
+        b_kv_main_min = kv_bytes_per_token_per_layer(
+            main_geom,
+            dtypes,
             parallel,
-        ),
-        n_colls_layers,
-    )
-    dense_unpack = _sub_byte_unpack_vector_flops(
-        att_w_elems,
-        dtypes.w_dense,
-        chip=eval_context.chip,
-        weight_dtype=dtypes.w_dense_dtype,
-        act=dtypes.act,
-    )
-    vector_flops = (
-        float(
-            n_eff
-            * (
-                4.0 * eval_context.rows * geometry.hidden
-                + 2.0 * eval_context.rows * (q_sharded + 2 * kv_sharded)
-                + 2.0 * eval_context.rows * geometry.hidden * geometry.hc_mult
+            "gqa",
+            physical=False,
+            chip=eval_context.chip,
+        )
+        b_kv_main_pcp_min = (
+            kv_bytes_per_token_per_layer(
+                main_geom,
+                dtypes,
+                pcp_par,
+                "gqa",
+                physical=False,
+                chip=eval_context.chip,
+            )
+            if pcp_par is not None
+            else 0.0
+        )
+        main_spec = replace(
+            base_coll_spec,
+            kv_bytes_per_tok=b_kv_main_min,
+            pcp_kv_bytes_per_tok=b_kv_main_pcp_min,
+        )
+        att_colls, att_ucolls = _merge_repeated_colls(
+            (
+                (_attn_layer_collectives(base_coll_spec, parallel), n_with_idx),
+                (_attn_layer_collectives(main_spec, parallel), n_main_only),
             )
         )
-        + _subchannel_scale_vector_flops(
-            eval_context.rows,
-            att_w_elems,
-            dtypes.w_dense,
-            geometry.weight_block_size,
-            block_k_floor=eval_context.chip.subchannel_block_k_floor,
+    else:
+        att_colls, att_ucolls = _repeat_colls(
+            _attn_layer_collectives(base_coll_spec, parallel),
+            n_colls_layers,
         )
-        + dense_unpack
+    base_vector_flops = float(
+        n_eff
+        * (
+            4.0 * eval_context.rows * geometry.hidden
+            + 2.0 * eval_context.rows * (q_sharded + 2 * kv_sharded)
+            + 2.0 * eval_context.rows * geometry.hidden * geometry.hc_mult
+        )
     )
-    strict_vector_flops = (
-        vector_flops - dense_unpack + _strict_sub_byte_unpack_vector_flops(dense_unpack)
+    needs_unpack = _dense_needs_unpack(eval_context, dtypes)
+    nom_scale = _subchannel_scale_vector_flops(
+        eval_context.rows,
+        att_w_elems,
+        dtypes.w_dense,
+        geometry.weight_block_size,
+        block_k_floor=eval_context.chip.subchannel_block_k_floor,
+        needs_unpack=needs_unpack,
+    )
+    strict_scale = _subchannel_scale_vector_flops(
+        eval_context.rows,
+        att_w_elems_strict,
+        dtypes.w_dense,
+        geometry.weight_block_size,
+        block_k_floor=eval_context.chip.subchannel_block_k_floor,
+        needs_unpack=needs_unpack,
+    )
+    vector_flops, strict_vector_flops = _mla_unpack_vector_flops(
+        base_vector_flops + nom_scale,
+        att_w_elems,
+        dtypes,
+        eval_context.chip,
+        strict_base_vector_flops=base_vector_flops + strict_scale,
+        mla_w_elems_strict=att_w_elems_strict,
     )
     strict_attn_fp8 = dtypes.kv <= FP8_BYTES and eval_context.fp8_to_bf16_ratio > 0.0
     score_tot = dec_scores + pre_scores
     return ModuleCost(
         name="gqa",
-        hbm_bytes=att_w_elems * dtypes.w_dense + kv_tokens_total * b_kv_phys,
-        fp8_flops=att_flops.fp8,
-        bf16_flops=att_flops.bf16 + score_tot,
+        hbm_bytes=att_w_elems * dtypes.w_dense + gqa_kv_phys_bytes,
+        fp8_flops=att_flops.fp8 + idx_est_flops.fp8,
+        bf16_flops=att_flops.bf16 + score_tot + idx_est_flops.bf16,
         collectives=att_colls,
-        hbm_bytes_min=att_w_elems * dtypes.w_dense + kv_tokens_min_total * b_kv_min,
-        fp8_flops_min=att_min_flops.fp8 + (score_tot if strict_attn_fp8 else 0.0),
-        bf16_flops_min=att_min_flops.bf16 + (0.0 if strict_attn_fp8 else score_tot),
+        hbm_bytes_min=att_w_elems_strict * dtypes.w_dense + gqa_kv_min_bytes,
+        fp8_flops_min=(
+            att_min_flops.fp8
+            + idx_strict_flops.fp8
+            + (score_tot if strict_attn_fp8 else 0.0)
+        ),
+        bf16_flops_min=(
+            att_min_flops.bf16
+            + idx_strict_flops.bf16
+            + (0.0 if strict_attn_fp8 else score_tot)
+        ),
         unique_collectives=att_ucolls,
         vector_flops=vector_flops,
         strict_vector_flops=strict_vector_flops,
@@ -1618,10 +2319,23 @@ def _compute_swa_cost(
                 is_full_attention=True,
                 extra_rows=eval_context.eff_prefill,
                 block_parallel=geometry.block_parallel,
-                kv_bytes_per_tok=float(
-                    _TWO_DIRECTIONS * num_kv_heads * geometry.head_dim
-                )
-                * dtypes.kv,
+                kv_bytes_per_tok=b_kv_min,
+                pcp_kv_bytes_per_tok=(
+                    kv_bytes_per_token_per_layer(
+                        geometry,
+                        dtypes,
+                        replace(parallel, kv_split=1),
+                        "swa",
+                        physical=False,
+                        chip=eval_context.chip,
+                    )
+                    if (
+                        _is_tp_dcp_span(geometry)
+                        and parallel.pcp > 1
+                        and parallel.kv_split > 1
+                    )
+                    else 0.0
+                ),
                 act_bytes=activation_wire_bytes(dtypes.act),
                 cached_prefix=eval_context.cached_prefix,
                 sliding_window=geometry.sliding_window,
@@ -1652,6 +2366,7 @@ def _compute_swa_cost(
             dtypes.w_dense,
             geometry.weight_block_size,
             block_k_floor=eval_context.chip.subchannel_block_k_floor,
+            needs_unpack=_dense_needs_unpack(eval_context, dtypes),
         )
         + dense_unpack
     )
@@ -1681,7 +2396,17 @@ def _compute_swa_cost(
 
 
 def _validate_mla_geom(fam_name: str, geometry: ModelGeometry) -> None:
-    """Validate model geometry fields required for MLA or DSA."""
+    """Validate model geometry fields required for MLA, DSA, or CSA2."""
+    is_csa2 = geometry.sparse_attn is not None and geometry.sparse_attn.kind == "csa2"
+    if is_csa2 or "csa2" in geometry.layer_types:
+        counts = count_layer_types(geometry)
+        if counts.dsa > 0 and (
+            counts.mla > counts.dsa or "csa2" in geometry.layer_types
+        ):
+            msg = "Mixed CSA2 and DSA layer tokens are not supported"
+            raise ValueError(msg)
+    if is_csa2 and geometry.head_dim > 0 and geometry.qk_rope_head_dim >= 0:
+        return
     if geometry.kv_lora_rank <= 0:
         msg = f"{fam_name.upper()} layer requires config field 'kv_lora_rank'"
         raise ValueError(msg)
@@ -1698,6 +2423,9 @@ def _mla_unpack_vector_flops(
     mla_w_elems: float,
     dtypes: Dtypes,
     chip: ChipSpec,
+    *,
+    strict_base_vector_flops: float | None = None,
+    mla_w_elems_strict: float | None = None,
 ) -> tuple[float, float]:
     """Return nominal and strict vector FLOPs including capability-gated unpack."""
     dense_unpack = _sub_byte_unpack_vector_flops(
@@ -1707,9 +2435,22 @@ def _mla_unpack_vector_flops(
         weight_dtype=dtypes.w_dense_dtype,
         act=dtypes.act,
     )
+    strict_elems = mla_w_elems if mla_w_elems_strict is None else mla_w_elems_strict
+    strict_unpack = _sub_byte_unpack_vector_flops(
+        strict_elems,
+        dtypes.w_dense,
+        chip=chip,
+        weight_dtype=dtypes.w_dense_dtype,
+        act=dtypes.act,
+    )
+    strict_base = (
+        base_vector_flops
+        if strict_base_vector_flops is None
+        else strict_base_vector_flops
+    )
     vector_flops = base_vector_flops + dense_unpack
-    strict_vector_flops = (
-        vector_flops - dense_unpack + _strict_sub_byte_unpack_vector_flops(dense_unpack)
+    strict_vector_flops = strict_base + _strict_sub_byte_unpack_vector_flops(
+        strict_unpack
     )
     return vector_flops, strict_vector_flops
 
@@ -1815,7 +2556,12 @@ def _dsa_indexer_score_buckets(
     n_idx_eff: float,
 ) -> tuple[_MatmulBuckets, _MatmulBuckets]:
     """Compute estimate and strict lower-bound FLOP buckets for DSA indexer q*k."""
-    if n_idx_eff <= 0.0 or geometry.index_n_heads <= 0 or geometry.index_head_dim <= 0:
+    if (
+        n_idx_eff <= 0.0
+        or geometry.index_topk <= 0
+        or geometry.index_n_heads <= 0
+        or geometry.index_head_dim <= 0
+    ):
         return _MatmulBuckets(), _MatmulBuckets()
     dec_active = (
         eval_context.context > geometry.index_topk and eval_context.decode_rows > 0
@@ -1826,16 +2572,24 @@ def _dsa_indexer_score_buckets(
         else eval_context.decode_rows
     )
     kv_split_div = float(max(1, parallel.kv_split))
-    dec_pairs = (
-        float(dec_rows * eval_context.context) / kv_split_div if dec_active else 0.0
+    scan_cap = (
+        geometry.sparse_attn.candidate_scan_cap
+        if geometry.sparse_attn is not None
+        else 0
     )
+    scan_ctx = (
+        min(eval_context.context, scan_cap)
+        if scan_cap > 0 and eval_context.context > 0
+        else eval_context.context
+    )
+    dec_pairs = float(dec_rows * scan_ctx) / kv_split_div if dec_active else 0.0
     pre_global = eval_context.eff_prefill * parallel.pcp
     pre_active = (
         eval_context.eff_prefill > 0
         and (eval_context.cached_prefix + pre_global) > geometry.index_topk
     )
     pre_pairs = (
-        _capped_causal_pairs(eval_context.cached_prefix, pre_global, 0)
+        _capped_causal_pairs(eval_context.cached_prefix, pre_global, scan_cap)
         / float(max(1, parallel.pcp * parallel.kv_split))
         if pre_active
         else 0.0
@@ -1893,12 +2647,31 @@ def _mla_weights_and_kv(
     dtypes: Dtypes,
     eval_context: _StepContext,
     fam_info: tuple[int, float, bool, int],
-) -> tuple[float, float, float, float, float, float, float, int]:
+) -> tuple[
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    int,
+    float,
+    float,
+    bool,
+]:
     """Return MLA/DSA weight, strict weight, KV, effective layer counts, and context."""
     n_fam, kv_n_fam, is_sparse, num_q_heads = fam_info
     n_eff = n_fam * eval_context.pp_scale
-    kv_lora = geometry.kv_lora_rank
-    nope_d = geometry.qk_nope_head_dim
+    sparse = geometry.sparse_attn
+    is_csa2 = sparse is not None and sparse.kind == "csa2"
+    kv_lora = (
+        geometry.kv_lora_rank
+        if geometry.kv_lora_rank > 0
+        else (geometry.head_dim if is_csa2 else 0)
+    )
+    nope_d = geometry.qk_nope_head_dim or geometry.head_dim
     rope_d = geometry.qk_rope_head_dim
     v_head_dim = geometry.v_head_dim or nope_d
     nq_raw = num_q_heads * (nope_d + rope_d)
@@ -1908,11 +2681,15 @@ def _mla_weights_and_kv(
         else float(geometry.hidden * nq_raw)
     )
     mla_w_layer = (
-        q_w
-        + float(geometry.hidden * (kv_lora + rope_d))
-        + float(
-            kv_lora * num_q_heads * (nope_d + v_head_dim)
-            + (num_q_heads * v_head_dim) * geometry.hidden
+        csa2_layer_weight_elems(geometry, parallel.tp)
+        if is_csa2
+        else (
+            q_w
+            + float(geometry.hidden * (kv_lora + rope_d))
+            + float(
+                kv_lora * num_q_heads * (nope_d + v_head_dim)
+                + (num_q_heads * v_head_dim) * geometry.hidden
+            )
         )
     )
     idx_scale = (
@@ -1920,7 +2697,15 @@ def _mla_weights_and_kv(
         if (is_sparse and geometry.indexer_types)
         else (1.0 if is_sparse else 0.0)
     )
-    n_idx_eff = n_eff * idx_scale
+    n_idx_eff = (
+        (
+            float(len(sparse.index_source_layer_ids)) * eval_context.pp_scale
+            if (is_sparse and geometry.index_topk > 0 and not sparse.swa_only_csa2)
+            else 0.0
+        )
+        if (is_csa2 and sparse is not None)
+        else n_eff * idx_scale
+    )
     idx_w_elems = (
         n_idx_eff * dsa_indexer_layer_weight_elems(geometry)
         if (is_sparse and n_idx_eff > 0.0)
@@ -1933,25 +2718,36 @@ def _mla_weights_and_kv(
     )
     mla_w_elems = n_eff * mla_w_layer + idx_w_elems
     mla_w_elems_strict = n_eff * mla_w_layer + idx_w_elems_strict
-    ukv_w_elems = n_eff * float(kv_lora * num_q_heads * (nope_d + v_head_dim))
-    att_ctx = (
-        min(eval_context.context, geometry.index_topk)
-        if (is_sparse and geometry.index_topk > 0 and eval_context.context > 0)
-        else eval_context.context
+    ukv_w_elems = (
+        0.0 if is_csa2 else n_eff * float(kv_lora * num_q_heads * (nope_d + v_head_dim))
     )
-    raw_latent_w = kv_lora + rope_d
+    swa_only_csa2 = is_csa2 and sparse is not None and sparse.swa_only_csa2
+    if swa_only_csa2 and geometry.sliding_window > 0 and eval_context.context > 0:
+        att_ctx = min(eval_context.context, geometry.sliding_window)
+    elif (
+        is_sparse
+        and not swa_only_csa2
+        and geometry.index_topk > 0
+        and eval_context.context > 0
+    ):
+        att_ctx = min(eval_context.context, geometry.index_topk)
+    else:
+        att_ctx = eval_context.context
     align = eval_context.chip.physical_alignment_elems
-    b_latent_phys = float(math.ceil(raw_latent_w / align) * align) * dtypes.kv
-    b_latent_min = float(raw_latent_w) * dtypes.kv
-    has_idx = is_sparse and geometry.index_topk > 0 and geometry.index_head_dim > 0
+    b_latent_phys = _mla_latent_kv_bytes(geometry, dtypes, align, physical=True)
+    b_latent_min = _mla_latent_kv_bytes(geometry, dtypes, align, physical=False)
     b_idx_phys = (
-        float(geometry.index_head_dim) * dtypes.kv
-        + (SPARSE_MLA_SCALE_BYTES if dtypes.kv <= FP8_BYTES else 0.0)
-        if has_idx
-        else 0.0
+        _dsa_index_kv_bytes(geometry, dtypes, physical=True) if is_sparse else 0.0
     )
-    b_idx_min = float(geometry.index_head_dim) * dtypes.kv if has_idx else 0.0
-    fam_kv_scale = (kv_n_fam / float(n_fam)) if geometry.compress_ratios else 1.0
+    b_idx_min = (
+        _dsa_index_kv_bytes(geometry, dtypes, physical=False) if is_sparse else 0.0
+    )
+    has_idx = b_idx_phys > 0.0 or b_idx_min > 0.0
+    fam_kv_scale = (
+        1.0
+        if is_csa2
+        else ((kv_n_fam / float(n_fam)) if geometry.compress_ratios else 1.0)
+    )
     kv_split_div = float(max(1, parallel.kv_split))
     cp_div = float(max(1, parallel.pcp * parallel.kv_split))
     pre_kv_tokens = (
@@ -1961,8 +2757,19 @@ def _mla_weights_and_kv(
         else 0.0
     )
     pre_global = eval_context.eff_prefill * parallel.pcp
-    if is_sparse and geometry.index_topk > 0 and eval_context.eff_prefill > 0:
-        sparse_pre_cached_min = min(eval_context.cached_prefix, geometry.index_topk)
+    if swa_only_csa2 and geometry.sliding_window > 0 and eval_context.eff_prefill > 0:
+        sparse_pre_cap = geometry.sliding_window
+    elif (
+        is_sparse
+        and not swa_only_csa2
+        and geometry.index_topk > 0
+        and eval_context.eff_prefill > 0
+    ):
+        sparse_pre_cap = geometry.index_topk
+    else:
+        sparse_pre_cap = 0
+    if sparse_pre_cap > 0:
+        sparse_pre_cached_min = min(eval_context.cached_prefix, sparse_pre_cap)
         pre_kv_tokens_min = (
             float(sparse_pre_cached_min) / cp_div
             + float(eval_context.eff_prefill) / kv_split_div
@@ -1980,24 +2787,49 @@ def _mla_weights_and_kv(
     )
     kv_tokens = dec_kv_tokens + pre_kv_tokens
     kv_tokens_min = dec_kv_tokens_min + pre_kv_tokens_min
-    mla_kv_bytes = n_eff * kv_tokens * b_latent_phys
-    mla_kv_bytes_min = n_eff * kv_tokens_min * b_latent_min
-    if is_sparse and geometry.index_head_dim > 0 and n_idx_eff > 0.0:
+    n_kv_eff = (
+        float(len(sparse.kv_source_layer_ids)) * eval_context.pp_scale
+        if (is_csa2 and sparse is not None)
+        else n_eff
+    )
+    mla_kv_bytes = n_kv_eff * kv_tokens * b_latent_phys
+    mla_kv_bytes_min = n_kv_eff * kv_tokens_min * b_latent_min
+    has_csa_swa = (
+        is_csa2
+        and sparse is not None
+        and sparse.swa_bytes_per_tok > 0.0
+        and geometry.sliding_window > 0
+    )
+    if has_csa_swa and sparse is not None:
+        swa_ctx = min(eval_context.context, geometry.sliding_window)
+        swa_dec, swa_dec_min = _shared_dec_toks(eval_context, swa_ctx, kv_split_div)
+        swa_pre = (
+            float(min(eval_context.cached_prefix, geometry.sliding_window)) / cp_div
+            + float(eval_context.eff_prefill) / kv_split_div
+            if eval_context.eff_prefill > 0
+            else 0.0
+        )
+        mla_kv_bytes += n_eff * (swa_dec + swa_pre) * sparse.swa_bytes_per_tok
+        mla_kv_bytes_min += n_eff * (swa_dec_min + swa_pre) * sparse.swa_bytes_per_tok
+    if is_sparse and has_idx and n_idx_eff > 0.0 and not swa_only_csa2:
+        scan_cap = sparse.candidate_scan_cap if sparse is not None else 0
+        scan_ctx = (
+            min(eval_context.context, scan_cap)
+            if scan_cap > 0 and eval_context.context > 0
+            else eval_context.context
+        )
         if eval_context.batch > 0 and eval_context.context > geometry.index_topk:
             idx_tokens = (
                 n_idx_eff
-                * float(eval_context.batch * eval_context.context)
+                * float(eval_context.batch * scan_ctx)
                 * fam_kv_scale
                 / kv_split_div
             )
-            c_shared_idx = min(
-                eval_context.context, max(0, eval_context.shared_prefix_tokens)
-            )
+            c_shared_idx = min(scan_ctx, max(0, eval_context.shared_prefix_tokens))
             idx_tokens_min = (
                 n_idx_eff
                 * float(
-                    c_shared_idx
-                    + eval_context.batch * max(0, eval_context.context - c_shared_idx)
+                    c_shared_idx + eval_context.batch * max(0, scan_ctx - c_shared_idx)
                 )
                 * fam_kv_scale
                 / kv_split_div
@@ -2010,8 +2842,17 @@ def _mla_weights_and_kv(
             eval_context.eff_prefill > 0
             and (eval_context.cached_prefix + pre_global) > geometry.index_topk
         ):
+            idx_pre_cached_min = (
+                min(eval_context.cached_prefix, scan_cap)
+                if scan_cap > 0
+                else eval_context.cached_prefix
+            )
+            idx_pre_toks_min = (
+                float(idx_pre_cached_min) / cp_div
+                + float(eval_context.eff_prefill) / kv_split_div
+            )
             mla_kv_bytes += n_idx_eff * pre_kv_tokens * b_idx_phys
-            mla_kv_bytes_min += n_idx_eff * pre_kv_tokens * b_idx_min
+            mla_kv_bytes_min += n_idx_eff * idx_pre_toks_min * b_idx_min
     return (
         mla_w_elems,
         mla_w_elems_strict,
@@ -2019,8 +2860,12 @@ def _mla_weights_and_kv(
         mla_kv_bytes,
         mla_kv_bytes_min,
         n_eff,
+        n_kv_eff,
         n_idx_eff,
         att_ctx,
+        b_latent_min,
+        b_idx_min if has_idx else 0.0,
+        has_csa_swa,
     )
 
 
@@ -2035,17 +2880,26 @@ def _compute_mla_dsa_costs(
     tp = parallel.tp
     num_q_heads = max(1, geometry.num_heads // tp) if geometry.num_heads > 0 else 0
     out: list[ModuleCost] = []
+    is_csa2 = geometry.sparse_attn is not None and geometry.sparse_attn.kind == "csa2"
     plain_mla = max(0, counts.mla - counts.dsa)
     plain_eff_mla = max(0.0, counts.eff_mla - counts.eff_dsa)
     for fam_name, n_fam, kv_n_fam, is_sparse in (
-        ("mla", plain_mla, plain_eff_mla, False),
+        ("mla", plain_mla, plain_eff_mla, is_csa2 and geometry.index_topk > 0),
         ("dsa", counts.dsa, counts.eff_dsa, True),
     ):
         if n_fam <= 0:
             continue
         _validate_mla_geom(fam_name, geometry)
-        kv_lora = geometry.kv_lora_rank
-        nope_d = geometry.qk_nope_head_dim
+        kv_lora = (
+            geometry.kv_lora_rank
+            if geometry.kv_lora_rank > 0
+            else (geometry.head_dim if is_csa2 else 0)
+        )
+        nope_d = (
+            geometry.qk_nope_head_dim
+            if geometry.qk_nope_head_dim > 0
+            else geometry.head_dim
+        )
         rope_d = geometry.qk_rope_head_dim
         v_head_dim = geometry.v_head_dim or nope_d
         (
@@ -2055,8 +2909,12 @@ def _compute_mla_dsa_costs(
             mla_kv_bytes,
             mla_kv_bytes_min,
             n_eff,
+            n_kv_eff,
             n_idx_eff,
             att_ctx,
+            b_latent_min,
+            b_idx_min,
+            has_csa_swa,
         ) = _mla_weights_and_kv(
             geometry,
             parallel,
@@ -2073,38 +2931,61 @@ def _compute_mla_dsa_costs(
             chip=eval_context.chip,
             weight_dtype=dtypes.w_dense_dtype,
         )
-        prefill_cap = (
-            geometry.index_topk if (is_sparse and geometry.index_topk > 0) else 0
-        )
+        sparse = geometry.sparse_attn
+        swa_only_csa2 = is_csa2 and sparse is not None and sparse.swa_only_csa2
+        if swa_only_csa2 and geometry.sliding_window > 0:
+            prefill_cap = geometry.sliding_window
+        elif is_sparse and not swa_only_csa2 and geometry.index_topk > 0:
+            prefill_cap = geometry.index_topk
+        else:
+            prefill_cap = 0
         prefill_pairs = _capped_causal_pairs(
             eval_context.cached_prefix,
             eval_context.eff_prefill * parallel.pcp,
             prefill_cap,
         ) / float(max(1, parallel.pcp))
+        score_att_ctx = att_ctx
+        score_prefill_pairs = prefill_pairs
+        if has_csa_swa and sparse is not None and not sparse.swa_only_csa2:
+            score_att_ctx += min(eval_context.context, geometry.sliding_window)
+            score_prefill_pairs += _capped_causal_pairs(
+                eval_context.cached_prefix,
+                eval_context.eff_prefill * parallel.pcp,
+                geometry.sliding_window,
+            ) / float(max(1, parallel.pcp))
+        csa2_packed_dims = is_csa2 and geometry.kv_lora_rank == 0
+        score_dim = (
+            geometry.head_dim + v_head_dim
+            if csa2_packed_dims
+            else _TWO_DIRECTIONS * kv_lora + rope_d
+        )
+        mha_score_dim = (
+            geometry.head_dim + v_head_dim
+            if csa2_packed_dims
+            else nope_d + rope_d + v_head_dim
+        )
         dec_abs_scores = float(
             eval_context.decode_rows
-            * att_ctx
+            * score_att_ctx
             * MATMUL_FLOP_PER_MAC
             * num_q_heads
-            * (_TWO_DIRECTIONS * kv_lora + rope_d)
+            * score_dim
             * n_eff
         )
         pre_abs_scores = float(
-            prefill_pairs
-            * MATMUL_FLOP_PER_MAC
-            * num_q_heads
-            * (_TWO_DIRECTIONS * kv_lora + rope_d)
-            * n_eff
+            score_prefill_pairs * MATMUL_FLOP_PER_MAC * num_q_heads * score_dim * n_eff
         )
         pre_mha_scores = float(
-            prefill_pairs
+            score_prefill_pairs
             * MATMUL_FLOP_PER_MAC
             * num_q_heads
-            * (nope_d + rope_d + v_head_dim)
+            * mha_score_dim
             * n_eff
         )
-        idx_est_buckets, idx_strict_buckets = _dsa_indexer_score_buckets(
-            geometry, parallel, eval_context, n_idx_eff
+        idx_est_buckets, idx_strict_buckets = (
+            (_MatmulBuckets(), _MatmulBuckets())
+            if swa_only_csa2
+            else _dsa_indexer_score_buckets(geometry, parallel, eval_context, n_idx_eff)
         )
         mla_scores = dec_abs_scores + pre_abs_scores
         strict_buckets = _mla_strict_flops(
@@ -2119,36 +3000,47 @@ def _compute_mla_dsa_costs(
                 pre_mha_scores=pre_mha_scores,
             ),
         )
-        b_latent_prefix = float(kv_lora + rope_d) * dtypes.kv
-        b_idx_prefix = (
-            float(geometry.index_head_dim) * dtypes.kv
-            if (is_sparse and geometry.index_topk > 0 and geometry.index_head_dim > 0)
-            else 0.0
-        )
         n_total_layers = max(1, round(n_eff))
+        eff_csa2_v_hd = geometry.v_head_dim or geometry.head_dim
         base_coll_spec = _AttnCollSpec(
             batch=eval_context.batch,
             rows_per_seq=eval_context.rows_per_seq,
             hidden=geometry.hidden,
             num_q_heads=num_q_heads,
-            head_dim=kv_lora,
+            head_dim=eff_csa2_v_hd if is_csa2 else kv_lora,
             is_full_attention=True,
             extra_rows=eval_context.eff_prefill,
             block_parallel=geometry.block_parallel,
-            kv_bytes_per_tok=b_latent_prefix,
+            kv_bytes_per_tok=b_latent_min,
             act_bytes=activation_wire_bytes(dtypes.act),
-            q_head_dim=kv_lora + rope_d,
+            q_head_dim=kv_lora if csa2_packed_dims else kv_lora + rope_d,
             cached_prefix=eval_context.cached_prefix,
         )
-        if (
-            b_idx_prefix > 0.0
+        if is_csa2 and geometry.sparse_attn is not None:
+            sparse_spec = geometry.sparse_attn
+            n_kv_layers = (
+                min(n_total_layers, math.ceil(n_kv_eff)) if n_kv_eff > 0.0 else 0
+            )
+            n_idx_layers = (
+                min(n_total_layers, math.ceil(n_idx_eff)) if n_idx_eff > 0.0 else 0
+            )
+            swa_bytes = sparse_spec.swa_bytes_per_tok if has_csa_swa else 0.0
+            mla_colls, mla_ucolls = _csa2_prefix_collectives(
+                base_coll_spec,
+                parallel,
+                (n_total_layers, n_kv_layers, n_idx_layers),
+                (b_latent_min, b_idx_min, swa_bytes),
+                sliding_window=geometry.sliding_window,
+            )
+        elif (
+            b_idx_min > 0.0
             and n_idx_eff < n_eff
             and (parallel.kv_split > 1 or parallel.pcp > 1)
         ):
             n_with_idx = min(n_total_layers, max(0, round(n_idx_eff)))
             n_latent_only = n_total_layers - n_with_idx
             idx_spec = replace(
-                base_coll_spec, kv_bytes_per_tok=b_latent_prefix + b_idx_prefix
+                base_coll_spec, kv_bytes_per_tok=b_latent_min + b_idx_min
             )
             mla_colls, mla_ucolls = _merge_repeated_colls(
                 (
@@ -2158,30 +3050,46 @@ def _compute_mla_dsa_costs(
             )
         else:
             full_spec = (
-                replace(base_coll_spec, kv_bytes_per_tok=b_latent_prefix + b_idx_prefix)
-                if b_idx_prefix > 0.0
+                replace(base_coll_spec, kv_bytes_per_tok=b_latent_min + b_idx_min)
+                if b_idx_min > 0.0
                 else base_coll_spec
             )
             mla_colls, mla_ucolls = _repeat_colls(
                 _attn_layer_collectives(full_spec, parallel),
                 n_total_layers,
             )
-        base_vector_flops = float(
+        raw_base_vector_flops = float(
             n_eff
             * (
                 4.0 * eval_context.rows * geometry.hidden
                 + 2.0 * eval_context.rows * num_q_heads * rope_d
                 + 2.0 * eval_context.rows * geometry.hidden * geometry.hc_mult
             )
-        ) + _subchannel_scale_vector_flops(
+        )
+        needs_unpack = _dense_needs_unpack(eval_context, dtypes)
+        nom_scale = _subchannel_scale_vector_flops(
             eval_context.rows,
             mla_w_elems,
             dtypes.w_dense,
             geometry.weight_block_size,
             block_k_floor=eval_context.chip.subchannel_block_k_floor,
+            needs_unpack=needs_unpack,
+        )
+        strict_scale = _subchannel_scale_vector_flops(
+            eval_context.rows,
+            mla_w_elems_strict,
+            dtypes.w_dense,
+            geometry.weight_block_size,
+            block_k_floor=eval_context.chip.subchannel_block_k_floor,
+            needs_unpack=needs_unpack,
         )
         vector_flops, strict_vector_flops = _mla_unpack_vector_flops(
-            base_vector_flops, mla_w_elems, dtypes, eval_context.chip
+            raw_base_vector_flops + nom_scale,
+            mla_w_elems,
+            dtypes,
+            eval_context.chip,
+            strict_base_vector_flops=raw_base_vector_flops + strict_scale,
+            mla_w_elems_strict=mla_w_elems_strict,
         )
         out.append(
             ModuleCost(
@@ -2315,6 +3223,7 @@ def _compute_gdn_cost(
             dtypes.w_dense,
             geometry.weight_block_size,
             block_k_floor=eval_context.chip.subchannel_block_k_floor,
+            needs_unpack=_dense_needs_unpack(eval_context, dtypes),
         )
         + dense_unpack
     )
@@ -2421,6 +3330,7 @@ def _compute_kda_cost(
             dtypes.w_dense,
             geometry.weight_block_size,
             block_k_floor=eval_context.chip.subchannel_block_k_floor,
+            needs_unpack=_dense_needs_unpack(eval_context, dtypes),
         )
         + dense_unpack
     )
@@ -2821,18 +3731,21 @@ def _routed_moe_vector_flops(
             + 2.0 * eval_context.rows * geometry.hidden * geometry.hc_mult
         )
     )
+    shared_unpack_needed = _ffn_dense_needs_unpack(eval_context, dtypes)
     sub_vector = _subchannel_scale_vector_flops(
         layout.routed_rows,
         layout.routed_act_elems,
         dtypes.w_expert,
         geometry.weight_block_size,
         block_k_floor=eval_context.chip.subchannel_block_k_floor,
+        needs_unpack=routed_unpack,
     ) + _subchannel_scale_vector_flops(
         layout.sh_rows,
         layout.shared_elems,
         ffn_dense_weight_bytes(dtypes),
         geometry.weight_block_size,
         block_k_floor=eval_context.chip.subchannel_block_k_floor,
+        needs_unpack=shared_unpack_needed,
     )
     sub_vector_min = _subchannel_scale_vector_flops(
         layout.routed_rows,
@@ -2840,12 +3753,14 @@ def _routed_moe_vector_flops(
         dtypes.w_expert,
         geometry.weight_block_size,
         block_k_floor=eval_context.chip.subchannel_block_k_floor,
+        needs_unpack=routed_unpack,
     ) + _subchannel_scale_vector_flops(
         layout.sh_rows,
         layout.shared_elems,
         ffn_dense_weight_bytes(dtypes),
         geometry.weight_block_size,
         block_k_floor=eval_context.chip.subchannel_block_k_floor,
+        needs_unpack=shared_unpack_needed,
     )
     shared_unpack = _sub_byte_unpack_vector_flops(
         layout.shared_elems + layout.latent_proj_sharded,
@@ -3169,6 +4084,7 @@ def _compute_moe_mlp_costs(
                 ffn_dense_weight_bytes(dtypes),
                 geometry.weight_block_size,
                 block_k_floor=eval_context.chip.subchannel_block_k_floor,
+                needs_unpack=_ffn_dense_needs_unpack(eval_context, dtypes),
             )
             + dense_unpack
         )
@@ -3256,19 +4172,36 @@ def _compute_hc_lowrank_cost(
     parallel: Parallel,
     dtypes: Dtypes,
     eval_context: _StepContext,
+    *,
+    include_mixer: bool = True,
 ) -> ModuleCost | None:
     """Compute ModuleCost for low-rank hyper-connection stream projections."""
     if geometry.hc_mult <= 1 or geometry.hc_lowrank <= 0 or geometry.num_layers <= 0:
         return None
     tp = max(1, parallel.tp)
     n_eff = float(geometry.num_layers) * eval_context.pp_scale
-    hc_elems = (
+    hc_sublayers_per_layer = 2
+    layer_elems = (
         n_eff
         * float(
-            _TWO_DIRECTIONS * geometry.hidden * geometry.hc_lowrank * geometry.hc_mult
+            _TWO_DIRECTIONS
+            * hc_sublayers_per_layer
+            * geometry.hidden
+            * geometry.hc_lowrank
+            * geometry.hc_mult
+            + hc_sublayers_per_layer * (geometry.hc_mult**2) * geometry.hidden
         )
         / float(tp)
     )
+    mixer_elems = (
+        float(
+            _TWO_DIRECTIONS * geometry.hidden * geometry.hc_lowrank * geometry.hc_mult
+        )
+        / float(tp)
+        if include_mixer
+        else 0.0
+    )
+    hc_elems = layer_elems + mixer_elems
     hc_buckets = _route_matmul_flops(
         eval_context.rows,
         hc_elems,
@@ -3290,6 +4223,22 @@ def _compute_hc_lowrank_cost(
     )
 
 
+def _pp_p2p_collective(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    eval_context: _StepContext,
+) -> Collective:
+    """Return the pipeline-parallel point-to-point handoff collective."""
+    return _make_coll(
+        "pp_p2p",
+        "p2p",
+        float(eval_context.rows * geometry.hidden * geometry.hc_mult)
+        * ACTIVATION_BYTES_BF16,
+        parallel.pp,
+        parallel,
+    )
+
+
 def _compute_lm_head_cost(
     geometry: ModelGeometry,
     parallel: Parallel,
@@ -3299,16 +4248,7 @@ def _compute_lm_head_cost(
     """Compute ModuleCost for LM head and PP handoff collectives."""
     tp = parallel.tp
     pp_colls = (
-        (
-            _make_coll(
-                "pp_p2p",
-                "p2p",
-                float(eval_context.rows * geometry.hidden * geometry.hc_mult)
-                * ACTIVATION_BYTES_BF16,
-                parallel.pp,
-                parallel,
-            ),
-        )
+        (_pp_p2p_collective(geometry, parallel, eval_context),)
         if parallel.pp > 1
         else ()
     )
@@ -3321,12 +4261,20 @@ def _compute_lm_head_cost(
     )
     # Last pipeline stage holds lm_head whole (sharded only across TP).
     lm_elems = float(geometry.vocab * geometry.hidden // tp)
+    lm_weight_dtype = (
+        dtypes.w_dense_dtype
+        if "lm_head" in dtypes.tied_to_dense
+        else (
+            dtypes.lm_head_dtype or ("bfloat16" if dtypes.lm_head >= BF16_BYTES else "")
+        )
+    )
     lm_buckets = _route_matmul_flops(
         sampled_rows,
         lm_elems,
         dtypes.lm_head,
         dtypes.act,
         chip=eval_context.chip,
+        weight_dtype=lm_weight_dtype,
     )
     lm_act_bytes = activation_wire_bytes(dtypes.act)
     lm_all_colls = (
@@ -3366,6 +4314,8 @@ class PassCostOptions(TypedDict, total=False):
     activation_model: ExpertActivationModel
     unpadded_linear: bool
     chip: ChipSpec | None
+    include_embed: bool
+    include_lm_head: bool
 
 
 _COMPONENT_CACHE_MAXSIZE = 65536
@@ -3525,10 +4475,10 @@ def _tail_non_attn_cached(
     geometry: ModelGeometry,
     eff_parallel: Parallel,
     dtypes: Dtypes,
-    step_key: tuple[float, float, int, int, ChipSpec],
+    step_key: tuple[float, float, int, int, ChipSpec, bool],
 ) -> tuple[ModuleCost, ...]:
     """Compute and cache PLE, HC low-rank, and LM-head ModuleCosts."""
-    pp_scale, rows, decode_rows, batch, eff_chip = step_key
+    pp_scale, rows, decode_rows, batch, eff_chip, include_lm_head = step_key
     eval_context = _StepContext(
         rows=rows,
         decode_rows=decode_rows,
@@ -3546,10 +4496,29 @@ def _tail_non_attn_cached(
     ple = _compute_ple_cost(geometry, eff_parallel, dtypes, eval_context)
     if ple is not None:
         tail.append(ple)
-    hc_cost = _compute_hc_lowrank_cost(geometry, eff_parallel, dtypes, eval_context)
+    hc_cost = _compute_hc_lowrank_cost(
+        geometry, eff_parallel, dtypes, eval_context, include_mixer=include_lm_head
+    )
     if hc_cost is not None:
         tail.append(hc_cost)
-    tail.append(_compute_lm_head_cost(geometry, eff_parallel, dtypes, eval_context))
+    if include_lm_head:
+        tail.append(_compute_lm_head_cost(geometry, eff_parallel, dtypes, eval_context))
+    elif eff_parallel.pp > 1:
+        p2p_colls, p2p_ucolls = _repeat_colls(
+            (_pp_p2p_collective(geometry, eff_parallel, eval_context),), 1
+        )
+        tail.append(
+            ModuleCost(
+                name="pp_p2p",
+                hbm_bytes=0.0,
+                fp8_flops=0.0,
+                bf16_flops=0.0,
+                collectives=p2p_colls,
+                unique_collectives=p2p_ucolls,
+                vector_flops=0.0,
+                strict_vector_flops=0.0,
+            )
+        )
     return tuple(tail)
 
 
@@ -3559,7 +4528,9 @@ def _pass_costs_cached(
     parallel: Parallel,
     shape: StepShape,
     dtypes: Dtypes,
-    resolved_opts: tuple[int, int, int, float, ExpertActivationModel, bool, ChipSpec],
+    resolved_opts: tuple[
+        int, int, int, float, ExpertActivationModel, bool, ChipSpec, bool, bool
+    ],
 ) -> tuple[ModuleCost, ...]:
     """Cached implementation of pass_costs over resolved scalar/chip option tuples."""
     (
@@ -3570,6 +4541,8 @@ def _pass_costs_cached(
         activation_model,
         unpadded_linear,
         eff_chip,
+        include_embed,
+        include_lm_head,
     ) = resolved_opts
     eff_ranks = (
         parallel.ranks_per_chip
@@ -3628,7 +4601,11 @@ def _pass_costs_cached(
     )
 
     counts = count_layer_types(geometry)
-    out: list[ModuleCost] = [_embed_mod_cached(rows, geometry.hidden, eff_parallel)]
+    out: list[ModuleCost] = (
+        [_embed_mod_cached(rows, geometry.hidden, eff_parallel)]
+        if include_embed
+        else []
+    )
     if counts.gqa > 0:
         out.append(
             _compute_gqa_cost(geometry, eff_parallel, dtypes, eval_context, counts)
@@ -3707,7 +4684,7 @@ def _pass_costs_cached(
             geometry,
             eff_parallel,
             dtypes,
-            (pp_scale, rows, decode_rows, shape.batch, eff_chip),
+            (pp_scale, rows, decode_rows, shape.batch, eff_chip, include_lm_head),
         )
     )
     return tuple(out)
@@ -3739,6 +4716,8 @@ def pass_costs(
     fp8_to_bf16_ratio = default_fp8_ratio if raw_fp8_ratio is None else raw_fp8_ratio
     activation_model = options.get("activation_model", _DEFAULT_ACTIVATION_MODEL)
     unpadded_linear = options.get("unpadded_linear", False)
+    include_embed = options.get("include_embed", True)
+    include_lm_head = options.get("include_lm_head", True)
     return _pass_costs_cached(
         geometry,
         parallel,
@@ -3752,6 +4731,8 @@ def pass_costs(
             activation_model,
             unpadded_linear,
             eff_chip,
+            include_embed,
+            include_lm_head,
         ),
     )
 

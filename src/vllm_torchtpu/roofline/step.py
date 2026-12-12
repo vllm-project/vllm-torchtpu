@@ -56,6 +56,7 @@ from .modules import (
     _MatmulBuckets,
     _route_matmul_flops,
     activation_wire_bytes,
+    kv_group_for_tp,
     pass_costs,
     resolve_mtp_dtypes,
     routed_moe_min_unpack_vector_flops,
@@ -97,6 +98,8 @@ class UnpaddedFloorOptions:
     topology: SliceTopology | None = None
     spec_k: int = 0
     zero_weights: bool = False
+    include_embed: bool = True
+    include_lm_head: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1217,7 +1220,9 @@ def _strip_moe_routed_unpack(
     """Remove per-step routed expert unpack vector FLOPs when stripping weights."""
     geometry, parallel, dtypes, chip, spec_k, active_rows = step_ctx
     target_geom = _draft_geom_for_spec(geometry) if is_draft else geometry
-    target_parallel = replace(parallel, pp=1) if is_draft else parallel
+    target_parallel = (
+        _draft_parallel_for_spec(target_geom, parallel) if is_draft else parallel
+    )
     scale = float(max(1, spec_k)) if is_draft else 1.0
     target_dtypes = resolve_mtp_dtypes(dtypes) if is_draft else dtypes
     unpack_min = scale * routed_moe_min_unpack_vector_flops(
@@ -1266,6 +1271,9 @@ def _eval_unpadded_modules(
         target_parallel: Parallel,
         target_shape: StepShape,
         target_dtypes: Dtypes,
+        *,
+        include_embed: bool = opts.include_embed,
+        include_lm_head: bool = opts.include_lm_head,
     ) -> tuple[ModuleCost, ...]:
         """Evaluate unpadded module costs for one geometry, parallel, and shape."""
         return pass_costs(
@@ -1278,15 +1286,21 @@ def _eval_unpadded_modules(
             mxu_lhs_rows_fp8=1,
             fp8_to_bf16_ratio=fp8_ratio,
             unpadded_linear=True,
+            include_embed=include_embed,
+            include_lm_head=include_lm_head,
             chip=chip,
         )
 
-    mods: list[ModuleCost] = list(_run(geometry, parallel, shape, opts.dtypes))
+    mods = list(_run(geometry, parallel, shape, opts.dtypes))
     has_draft = opts.spec_k > 0 and shape.batch > 0 and shape.prefill_tokens == 0
     draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
-    draft_parallel = replace(parallel, pp=1)
+    draft_geom = _draft_geom_for_spec(geometry) if has_draft else geometry
+    draft_parallel = (
+        _draft_parallel_for_spec(draft_geom, parallel)
+        if has_draft
+        else replace(parallel, pp=1)
+    )
     if has_draft:
-        draft_geom = _draft_geom_for_spec(geometry)
         draft_shape = StepShape(
             batch=shape.batch,
             rows_per_seq=1,
@@ -1296,7 +1310,14 @@ def _eval_unpadded_modules(
         )
         mods.extend(
             _scale_draft_module(module, opts.spec_k)
-            for module in _run(draft_geom, draft_parallel, draft_shape, draft_dtypes)
+            for module in _run(
+                draft_geom,
+                draft_parallel,
+                draft_shape,
+                draft_dtypes,
+                include_embed=True,
+                include_lm_head=True,
+            )
         )
         mods.append(
             _draft_fc_module(
@@ -1315,10 +1336,12 @@ def _eval_unpadded_modules(
                 {
                     scaled.name: scaled
                     for module in _run(
-                        _draft_geom_for_spec(geometry),
+                        draft_geom,
                         draft_parallel,
                         zero_shape,
                         draft_dtypes,
+                        include_embed=True,
+                        include_lm_head=True,
                     )
                     for scaled in (_scale_draft_module(module, opts.spec_k),)
                 }
@@ -1460,7 +1483,18 @@ def _draft_geom_for_spec(geometry: ModelGeometry) -> ModelGeometry:
         mtp_layers=0,
         ple_dim=0,
         ple_layer_ids=(),
+        sparse_attn=None,
     )
+
+
+def _draft_parallel_for_spec(
+    draft_geom: ModelGeometry,
+    parallel: Parallel,
+) -> Parallel:
+    """Return single-stage draft Parallel with kv_split clamped to draft kv_group."""
+    draft_kv_group = kv_group_for_tp(draft_geom, parallel.tp)
+    draft_kv_split = max(1, math.gcd(max(1, parallel.kv_split), draft_kv_group))
+    return replace(parallel, pp=1, kv_split=draft_kv_split)
 
 
 def build_spec_draft_modules(
@@ -1483,7 +1517,7 @@ def build_spec_draft_modules(
         state_writes=1,
         shared_prefix_tokens=spec.shared_prefix_tokens,
     )
-    draft_parallel = replace(parallel, pp=1)
+    draft_parallel = _draft_parallel_for_spec(draft_geom, parallel)
     draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
     one_draft = pass_costs(
         draft_geom,
