@@ -1122,6 +1122,37 @@ def test_guard_filter_logs_the_dropped_guards(caplog):
     assert "attn_metadata['n'] CONSTANT_MATCH=7" in caplog.text
 
 
+def test_guard_filter_log_survives_an_unreprable_value(caplog):
+    """A guard can hold the target AttentionMetadata itself; its dataclass
+    repr raises on the unset init=False fields. The log must not (the served
+    perf run died in Dynamo's guard build on it)."""
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+
+    md = AttentionMetadata(input_positions=None)
+    with pytest.raises(AttributeError):
+        repr(md)
+    src = W.TARGET_CONTEXT_SOURCE
+    entries = [
+        SimpleNamespace(
+            name=src + "attn_metadata['layer.0']",
+            guard_type="ID_MATCH",
+            has_value=True,
+            value=md,
+        ),
+        SimpleNamespace(
+            name=src + "attn_metadata['k']",
+            guard_type="CONSTANT_MATCH",
+            has_value=True,
+            value=(1, 2),
+        ),
+        SimpleNamespace(name="L['x']", guard_type="TENSOR_MATCH", has_value=False),
+    ]
+    with caplog.at_level("INFO"):
+        assert W.guard_filter(entries) == [False, False, True]
+    assert "ID_MATCH=<AttentionMetadata>" in caplog.text
+    assert "attn_metadata['k'] CONSTANT_MATCH=(1, 2)" in caplog.text
+
+
 def test_whole_step_tally_logs_the_split(caplog):
     r = SimpleNamespace(_FUSED_POST_TALLY_EVERY=4, _whole_step_misses={("k",): 1})
     tally = TPUModelRunner._whole_step_tally.__get__(r)
