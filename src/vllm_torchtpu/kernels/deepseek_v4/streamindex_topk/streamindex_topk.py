@@ -2294,6 +2294,16 @@ def streamindex_topk(
             return _pass_metadata(spec, chunk_starts, chunk_len)
 
         passes = tuple((spec, _meta(spec)) for spec in _pass_specs(decode_batch_end))
+        # Each chunk's top-k writes its rows of one shared output in place (the
+        # first chunk's call allocates it) instead of a concatenation copying
+        # every chunk's rows; the rows must not be padded (`_sc_topk_direct`).
+        in_place = (
+            num_chunks > 1
+            and dcp_axis_name is None
+            and not return_scores
+            and chunk_len % 32 == 0
+            and k % 128 == 0
+        )
         topk_idxs = []
         topk_scores_list = []
         tied = ()
@@ -2390,10 +2400,16 @@ def streamindex_topk(
                     write_empty_rows=True,
                     scheduling_group_id=sc_group,
                     return_scores=False,
+                    out_rows=max_num_tokens if in_place else 0,
+                    row_offset=start,
+                    out=topk_idxs[-1] if in_place and topk_idxs else None,
                 )
             topk_idxs.append(chunk_topk_idxs)
 
-        out = topk_idxs[0] if len(topk_idxs) == 1 else jnp.concatenate(topk_idxs)
+        if in_place:
+            out = topk_idxs[-1]
+        else:
+            out = topk_idxs[0] if len(topk_idxs) == 1 else jnp.concatenate(topk_idxs)
         out = out[:max_num_tokens, :k]
 
         if overlap_fn is not None:
