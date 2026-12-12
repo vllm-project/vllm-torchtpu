@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import parameterized
 
+from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     SKIP_ROW,
     WORD_BYTES,
@@ -598,6 +599,83 @@ class UpdateSparseMLAKvCacheDcpTest(parameterized.TestCase):
             for n, _ in shards
         )
         self.assertEqual(written, inputs["num_valid"])
+
+    @parameterized.named_parameters(
+        dict(testcase_name="d2_i4", dcp_size=2, interleave_size=4, num_tokens=512),
+        dict(testcase_name="d4_i32", dcp_size=4, interleave_size=32, num_tokens=1024),
+        dict(testcase_name="d8_i8", dcp_size=8, interleave_size=8, num_tokens=768),
+        # Not a multiple of the search block: takes the flat search.
+        dict(testcase_name="d16_i4", dcp_size=16, interleave_size=4, num_tokens=300),
+    )
+    def test_compaction_keeps_each_ranks_rows_in_order(
+        self, dcp_size, interleave_size, num_tokens
+    ):
+        """The compacted step is the rows a rank owns, in order, then skips.
+
+        Every sequence starts halfway into a chunk of rank 0, so a rank's
+        rows open with a partial chunk, which the bound has to allow for.
+        """
+        num_seqs = 3
+        cycle = dcp_size * interleave_size
+        q_lens = np.asarray([cycle + interleave_size, 5, num_tokens // 2], np.int32)
+        seq_lens = interleave_size // 2 + q_lens
+        query_start_loc = np.concatenate([[0], np.cumsum(q_lens)]).astype(np.int32)
+        self.assertLess(int(query_start_loc[-1]), num_tokens)  # a padded tail
+        pages_per_seq = int(seq_lens.max()) // (PAGE_SIZE * dcp_size) + 1
+        spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.NOPE,
+            KVCacheLayout.SPARSECORE,
+            num_seqs * pages_per_seq,
+            PAGE_SIZE,
+            LKV_DIM,
+            KV_PACKING,
+        )
+        kv_c = jnp.arange(num_tokens * 3, dtype=jnp.int32).reshape(num_tokens, 3)
+        k_pe = -jnp.arange(num_tokens * 2, dtype=jnp.int32).reshape(num_tokens, 2)
+        layout = dict(
+            num_seqs=num_seqs, dcp_size=dcp_size, interleave_size=interleave_size
+        )
+        cap = kv_cache_utils._dcp_owned_rows_bound(num_tokens, **layout)
+        self.assertLess(cap, num_tokens)
+        total_owned = 0
+        for rank in range(dcp_size):
+            page, slot = kv_cache_utils._get_dcp_page_and_slot(
+                num_tokens,
+                jnp.asarray(seq_lens),
+                jnp.arange(num_seqs * pages_per_seq, dtype=jnp.int32),
+                jnp.asarray(query_start_loc),
+                jnp.int32(rank),
+                nope_spec=spec,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+            )
+            owned = np.asarray(page) < kv_cache_utils.OOB_PAGE
+            num_owned = int(owned.sum())
+            self.assertLessEqual(num_owned, cap)
+            total_owned += num_owned
+            got_kv, got_pe, got_page, got_slot = (
+                np.asarray(a)
+                for a in kv_cache_utils._compact_dcp_rows(
+                    kv_c, k_pe, page, slot, **layout
+                )
+            )
+            self.assertEqual(got_kv.shape[0], cap)
+            np.testing.assert_array_equal(got_kv[:num_owned], np.asarray(kv_c)[owned])
+            np.testing.assert_array_equal(got_pe[:num_owned], np.asarray(k_pe)[owned])
+            np.testing.assert_array_equal(got_page[:num_owned], np.asarray(page)[owned])
+            np.testing.assert_array_equal(got_slot[:num_owned], np.asarray(slot)[owned])
+            np.testing.assert_array_equal(got_page[num_owned:], kv_cache_utils.OOB_PAGE)
+        self.assertEqual(total_owned, int(query_start_loc[-1]))
+
+    def test_compaction_leaves_a_step_its_bound_does_not_shorten(self):
+        """Many sequence slots on a small step: the bound exceeds the rows."""
+        rows = jnp.zeros((64, 4), jnp.int32)
+        page = jnp.zeros((64,), jnp.int32)
+        got = kv_cache_utils._compact_dcp_rows(
+            rows, rows, page, page, num_seqs=8, dcp_size=4, interleave_size=8
+        )
+        for g, w in zip(got, (rows, rows, page, page)):
+            self.assertIs(g, w)
 
     def test_an_interleave_that_splits_a_rope_tile_is_rejected(self):
         """A rope tile is `WORD_BYTES` tokens; it cannot span two ranks."""
