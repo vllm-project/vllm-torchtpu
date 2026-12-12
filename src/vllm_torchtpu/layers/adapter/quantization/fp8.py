@@ -818,6 +818,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         weight_scale_name: Literal["weight_scale", "weight_scale_inv"] | None = None,
     ):
         FusedMoEMethodBase.__init__(self, moe_config)
+        self._reject_non_gated_moe()
         self.quant_config = quant_config
         self.weight_block_size = quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None

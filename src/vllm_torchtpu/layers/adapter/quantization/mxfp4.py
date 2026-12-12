@@ -224,6 +224,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
     def __init__(self, moe: FusedMoEConfig):
         # Skip Mxfp4MoEMethod.__init__ (GPU backend assertion)
         FusedMoEMethodBase.__init__(self, moe)
+        self._reject_non_gated_moe()
         self.mxfp4_backend = Mxfp4Backend.TRITON
         self.apply_monolithic = self._select_monolithic()
 

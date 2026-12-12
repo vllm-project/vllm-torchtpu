@@ -712,6 +712,70 @@ def _patch_vllm_compile_all_ranges() -> None:
         logger.info("Applied TPU patch: compile_all_ranges.")
 
 
+def _patch_fused_moe_config_non_gated() -> None:
+    """Allow non-gated MoE (is_act_and_mul=False) on TPU.
+
+    Upstream vLLM's FusedMoEConfig.__post_init__ restricts is_act_and_mul=False
+    to CUDA/ROCm/XPU via ``current_platform.is_cuda_alike() or
+    current_platform.is_xpu()``. Replace only ``fused_moe.config.current_platform``
+    with a thread-local delegating proxy whose ``is_xpu()`` returns True during
+    non-gated TPU construction (including OOT TpuPlatform, where ``is_tpu()``
+    is False and ``device_type == "tpu"``), leaving the global platform
+    singleton untouched and reentrant/thread-safe.
+
+    TODO(https://github.com/vllm-project/vllm-torchtpu/issues/3912): Remove
+    once upstream vLLM (vllm-project/vllm#70802) admits TPU directly in
+    FusedMoEConfig.__post_init__.
+    """
+    import functools
+    import threading
+
+    import vllm.model_executor.layers.fused_moe.config as fused_moe_config_mod
+    import vllm.platforms as vllm_platforms
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+
+    if getattr(FusedMoEConfig, "_tpu_non_gated_patch", False):
+        return
+
+    # Pre-import vllm._aiter_ops outside the proxy window so upstream's
+    # function-local import in __post_init__ never observes the proxy.
+    import vllm._aiter_ops  # noqa: F401
+
+    class _NonGatedTpuPlatformProxy:
+        def __init__(self) -> None:
+            self._local = threading.local()
+
+        def is_xpu(self) -> bool:
+            if getattr(self._local, "allow_non_gated", False):
+                return True
+            return vllm_platforms.current_platform.is_xpu()
+
+        def __getattr__(self, name: str):
+            return getattr(vllm_platforms.current_platform, name)
+
+    proxy = _NonGatedTpuPlatformProxy()
+    fused_moe_config_mod.current_platform = proxy
+    orig_post_init = FusedMoEConfig.__post_init__
+
+    @functools.wraps(orig_post_init)
+    def _patched_post_init(self) -> None:
+        plat = vllm_platforms.current_platform
+        is_tpu_plat = plat.is_tpu() or plat.device_type == "tpu"
+        if not self.is_act_and_mul and is_tpu_plat:
+            prev = getattr(proxy._local, "allow_non_gated", False)
+            proxy._local.allow_non_gated = True
+            try:
+                orig_post_init(self)
+            finally:
+                proxy._local.allow_non_gated = prev
+            return
+        orig_post_init(self)
+
+    FusedMoEConfig.__post_init__ = _patched_post_init
+    FusedMoEConfig._tpu_non_gated_patch = True
+    logger.info("Applied TPU patch: FusedMoEConfig allows is_act_and_mul=False on TPU.")
+
+
 def _patch_sequence_parallel_moe_admission() -> None:
     """Gate vLLM's sequence-parallel MoE on TPU.
 
