@@ -456,6 +456,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND: str = "c16"
     TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
@@ -3308,6 +3310,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shape guard, e.g. "48" where the MKB loses).
     "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn + ATTN_KIND=c32split: comma (or
+    # "+") list of decode buckets (e.g. "48,64,96") on which every EP layer's
+    # MoE block (AR1 + add/norm + router + shared + routed + AR2) runs as the
+    # MKB EP op (mkb.ep_layer.ep_moe) right after its attention op; empty = off
+    # (models/minimax_m3/mkb_c32_ep.py). A static shape guard per bucket.
+    "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP", ""
+    ),
+    # The C32_EP op's per-bucket form: "<T>=<ar>[:s<slots>][:ovl=<knobs>];..."
+    # e.g. "48=hier_full:ovl=a+b;64=rh_i8@4:s3:ovl=a+b2+d" (mkb_c32_ep.py).
+    "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM", ""
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn, ATTN_KIND c32split / c32ns:
     # a decode step whose bucket is in the MKB window and holds a request in

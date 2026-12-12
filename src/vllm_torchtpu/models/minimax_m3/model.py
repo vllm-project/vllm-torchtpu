@@ -50,6 +50,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import (
     mega_moe,
     mkb_backbone,
+    mkb_c32_ep,
     norm_hoist,
     quant,
     residual_ar,
@@ -176,6 +177,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         if mkb_step is not None:
             # TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: the attention chain as one MKB call.
+            if mkb_step.get("c32ep") and mkb_c32_ep.applies(self, mkb_step):
+                # TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket: the o_proj partial into the MKB EP op (AR1 .. AR2),
+                # which returns the served layer's (MoE output, residual).
+                with mega_moe._o_proj_partial(self):
+                    partial = self.self_attn(positions, hidden_states, mkb_step=mkb_step)
+                return mkb_c32_ep.forward(self, mkb_step, partial, residual)
             hidden_states = self.self_attn(positions, hidden_states, mkb_step=mkb_step)
         elif index_reuse is None:
             hidden_states = self.self_attn(positions, hidden_states)

@@ -53,6 +53,12 @@ class EpGeom:
     num_moves: int    # (logical, physical) pairs in the moves table
     chunk: int = 1536
     slots: int = 3
+    # c32 served deltas (served_ep_moe_map_c32.md): expert scales as bf16 pairs (MOE_REQUANTIZE_SCALE_DTYPE=bfloat16,
+    # [G, K/128, 1, N/2] i32 words), TPU_MOE_REPLICA_MOVES_REFINE rounds, TPU_MOE_SKIP_PADDED_TOKENS (weight-0
+    # routes -> id -1 before the replica moves: no load, no slot).
+    scale_pairs: bool = False
+    refine: int = 0
+    skip_padded: bool = False
 
     @property
     def rows(self):
@@ -67,9 +73,16 @@ def stream_parts(g: EpGeom, interpret=False):
     fp4 = jnp.float4_e2m1fn
     return gds.gmm_decode_stream_mlp(
         sd((m, g.h), BF16), sd((g.groups, g.h, 2 * g.f), fp4), sd((g.groups, g.f, g.h), fp4),
-        sd((g.groups,), I32), sd((g.groups, g.h // 128, 1, 2 * g.f), F32), sd((g.groups, g.f // 128, 1, g.h), F32),
+        sd((g.groups,), I32), scale_shape(g, g.h, 2 * g.f), scale_shape(g, g.f, g.h),
         sd((1,), I32), fuse_act="swigluoai", out_dtype=BF16, chunk_rows=g.chunk, slots=g.slots,
         max_group_size=g.t, row_mask=True, parts=True, interpret=interpret)
+
+
+def scale_shape(g: EpGeom, k, n):
+    """An expert scale operand [G, K/128, 1, N]: f32, or bf16 pairs packed in i32 words (scale_pairs.pack)."""
+    if g.scale_pairs:
+        return jax.ShapeDtypeStruct((g.groups, k // 128, 1, n // 2), I32)
+    return jax.ShapeDtypeStruct((g.groups, k // 128, 1, n), F32)
 
 
 def scratch_shapes(g: EpGeom, sparts):
@@ -94,17 +107,45 @@ def scratch_shapes(g: EpGeom, sparts):
         pltpu.VMEM((m + PAD_ROWS, g.h), BF16),  # stream out (+ rows its slab DMAs may write past m)
         pltpu.VMEM((m, 1), I32),               # row mask
         pltpu.SemaphoreType.DMA((3,)),
-    ]
+    ] + ([pltpu.SMEM((g.num_moves,), I32), pltpu.SMEM((g.ep,), I32), pltpu.SMEM((g.ep,), I32)]  # moves refine
+         if g.refine else [])
 
 
-def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern):
+def overlap_knobs(spec=None):
+    """MKB_EP_OVERLAP: comma / "+"-joined knobs of the routed region's schedule (same bits for every set; default
+    none = the original order). Knobs:
+      a   the stream's first slots - 1 weight-chunk DMAs start right after route prep (group sizes), before the
+          one-hot gather (and before the shared expert unless b / b2 moves it): the gather (+ shared) run under
+          them.
+      b   the shared expert runs inside the stream, in step 0 after its DMA issue (all slots chunks in flight).
+      b2  as b, split: gate_up + act in step 0, down in step 1.
+      d   no row-mask pass before the combine: the stream out buffer is zeroed in the stream prologue (under the
+          weight DMAs, needs a; else ahead of the stream) so rows past the prefix are 0 as the mask would make them;
+          the combine adds into the shared part directly (bf16(shared + bf16(comb @ out)), no routed buffer pass).
+    """
+    raw = os.environ.get("MKB_EP_OVERLAP", "") if spec is None else spec
+    if not isinstance(raw, str):  # already a knob set
+        raw = ",".join(sorted(raw))
+    knobs = frozenset(k.strip() for k in raw.replace("+", ",").split(",") if k.strip())
+    bad = knobs - {"a", "b", "b2", "d"}
+    assert not bad and not {"b", "b2"} <= knobs, f"MKB_EP_OVERLAP={raw!r}"
+    return knobs
+
+
+def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern,
+           ovl=frozenset(), pre=None, under=(), add_to=None):
     """ids_v VMEM [rows, 1] i32 logical ids (token-major, -1 = none); w_v VMEM [rows, 1] f32 (bf16 values);
     h_v VMEM [T, H] bf16; mv_s SMEM [2 * num_moves] i32; start_s SMEM [1] i32 (rank * groups); w1 / s1 / w2 / s2
     this layer's expert weights (HBM refs, e.g. stack.at[l]); out_v VMEM [T, H] bf16 <- routed rows.
-    scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs."""
+    scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs.
+    ovl: overlap_knobs(); pre: a parent callable run under the stream's first weight DMAs (knob a; else ahead of
+    the stream); under: parent callables for the stream's steps (gmm_decode_stream._stream); add_to (knob d): a
+    VMEM [T, H] bf16 ref that gets bf16(add_to + routed) instead of out_v <- routed."""
     (hit_v, hit_s, load_v, load_s, ld_s, phys_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc, x_v, o_v, mask_v,
-     sem) = scr
+     sem), refine_scr = scr[:17], tuple(scr[17:])
     e, rows = g.num_experts, g.rows
+    if g.skip_padded:  # served moe_redundant: torch.where(topk_weights != 0, topk_ids, -1)
+        ids_v[...] = jnp.where(w_v[...] != 0, ids_v[...], -1)
     # 1. hit / load counts (served: one XLA fusion), to SMEM.
     ids = ids_v[...]
     lane_e = lax.broadcasted_iota(I32, (rows, e), 1)
@@ -119,31 +160,74 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     c1 = pltpu.make_async_copy(load_v, load_s, sem.at[1])
     c0.start(); c1.start(); c0.wait(); c1.wait()
     # 2. replica moves (served body).
-    rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, num_experts=e, ep=g.ep,
-                      local=g.local, slots=g.groups, k=g.num_moves, refine=0)
+    rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, *refine_scr, num_experts=e, ep=g.ep,
+                      local=g.local, slots=g.groups, k=g.num_moves, refine=g.refine)
     # 3. route prep (served body).
     mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
     c2 = pltpu.make_async_copy(sz_v, sz_s, sem.at[2])
     c2.start()
     go_s[0] = 0
-    # 4. one-hot gather (served: einsum("tm,th->mh", perm, zero_non_finite(h)); one nonzero product per row).
-    hv = h_v[...]
-    hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
-    x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
     m = x_v.shape[0]
     if m > rows:
         x_v[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, g.h), BF16)
-    x_v[pl.ds(0, rows), :] = x
-    c2.wait()
+
+    def gather():
+        # 4. one-hot gather (served: einsum("tm,th->mh", perm, zero_non_finite(h)); one nonzero product per row).
+        hv = h_v[...]
+        hv = jnp.where(jnp.isfinite(hv.astype(F32)), hv, jnp.zeros_like(hv))  # Mosaic: isfinite on f32
+        x = lax.dot_general(perm_v[...], hv, (((0,), (0,)), ((), ())), preferred_element_type=F32).astype(BF16)
+        x_v[pl.ds(0, rows), :] = x
+
+    def zero_out():  # knob d: rows past the stream's prefix read as 0 (what the row mask gives)
+        o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
+
+    def prologue():  # knob a: under the stream's first weight DMAs
+        if pre is not None:
+            pre()
+        gather()
+        if "d" in ovl:
+            zero_out()
+
+    probe_ns = os.environ.get("MKB_EP_PROBE") == "no_stream"
+    if "a" in ovl and not probe_ns:
+        c2.wait()
+        # With no local route the stream skips its prologue: o_v stays unwritten (masked / zeroed below).
+        if "d" in ovl:
+            ns = jnp.sum(sz_v[...])
+            pl.when(ns == 0)(zero_out)
+        if pre is not None:
+            pl.when(jnp.sum(sz_v[...]) == 0)(pre)
+        stream_pre = prologue
+    else:
+        if pre is not None:
+            pre()
+        gather()
+        if "d" in ovl:
+            zero_out()
+        c2.wait()
+        stream_pre = None
     # 5. expert MLP (served body): gs, go, lhs, w1, s1, w2, s2, out, mask, *scratch.
-    if os.environ.get("MKB_EP_PROBE") == "no_stream":  # localization only: out = the gathered rows
+    if probe_ns:  # localization only: out = the gathered rows
         o_v[...] = x_v[...]
         mask_v[...] = jnp.ones(mask_v.shape, I32)
+        for fn in under:
+            fn()
     else:
-        skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *sscr)
+        hooks = {}
+        if stream_pre is not None:
+            hooks["pre"] = stream_pre
+        if under:
+            hooks["under"] = tuple(under)
+        skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *sscr, **hooks)
     # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
     o = o_v[pl.ds(0, rows), :]
-    o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
+    if "d" not in ovl or probe_ns:
+        o = jnp.where(mask_v[pl.ds(0, rows), :] != 0, o, jnp.zeros_like(o))
+    if add_to is not None:
+        assert COMBINE != "seq", "add_to: dot combine only"
+        r = jnp.dot(comb_v[...], o, preferred_element_type=F32).astype(BF16)
+        add_to[...] = (add_to[...].astype(F32) + r.astype(F32)).astype(BF16)
+        return
     if COMBINE == "seq":
         # Fixed-order combine: acc += comb[:, m] * out[m] for m ascending, f32 (bf16 x bf16 products are exact),
         # so the sum order does not depend on how the MXU dot is lowered in a given parent kernel.
@@ -165,7 +249,7 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
 
 
 def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False,
-                debug=False):
+                debug=False, ovl=frozenset()):
     """routed() as its own pallas_call: ids [T, K] i32 logical, weights [T, K] bf16, h [T, H] bf16, moves
     [2 * num_moves] i32, experts_start i32 scalar, per-layer expert weights. Returns routed [T, H] bf16."""
     sp = stream_parts(g, interpret)
@@ -176,7 +260,7 @@ def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpG
         if debug:  # localization: also the gathered rows, the stream out, its row mask, perm / comb
             dx, do, dm, dp, dc, *scr = scr
         routed(ids_v, w_v, h_v, mv_s, start_s, w1r, s1r, w2r, s2r, out_v, scr[:n_own], scr[n_own:], g=g,
-               skern=sp["kern"])
+               skern=sp["kern"], ovl=overlap_knobs(ovl))
         if debug:
             own_refs = scr[:n_own]
             dx[...] = own_refs[13][...]
@@ -208,8 +292,10 @@ def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpG
 def served_reference(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpGeom, interpret=False,
                      debug=False):
     """The served composition (the Pallas calls + XLA glue as fused_moe_gmm runs them at decode)."""
+    if g.skip_padded:
+        ids = jnp.where(weights != 0, ids, -1)
     phys = rxa.replica_moves(ids, moves, num_experts=g.num_experts, ep=g.ep, local=g.local, slots=g.groups,
-                             interpret=interpret)
+                             interpret=interpret, refine=g.refine)
     perm, comb, sizes = mrp.route_prep(phys, weights, experts_start, num_groups=g.groups, interpret=interpret)
     hz = jnp.where(jnp.isfinite(h), h, jnp.zeros_like(h))
     x = jnp.einsum("tm,th->mh", perm, hz)

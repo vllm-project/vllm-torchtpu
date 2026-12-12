@@ -279,6 +279,11 @@ class Plan:
     norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
     attn_kind: str = "c16"  # mode attn: ATTN_KINDS
     tp_rank: Any = None  # c32ns: the armed Pallas all-reduce's rank tensor (i32 [1, 1], rank-ordered mesh)
+    # TPU_MINIMAX_M3_MK_BACKBONE_C32_EP (mkb_c32_ep): the buckets whose EP layers run the MKB EP op, and per EP layer
+    # (attention layer_id) its op key in ops
+    ep_buckets: tuple = ()
+    ep_by_attn: dict = dataclasses.field(default_factory=dict)
+    ep_windows: tuple = ()  # (lo, hi) open interval per C32_EP bucket (mkb_c32_ep.windows), set at arm
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -508,6 +513,9 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
             skip_tokens(env.get("TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS", ""))
         except ValueError as e:
             out.append(str(e))
+    from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
+
+    out += mkb_c32_ep.env_refusals(env)
     return out
 
 
@@ -809,6 +817,11 @@ def prebuild_anchor(inner: Any) -> None:
         del args
         return jnp.zeros((1,), I32)
 
+    if plan.ep_by_attn:
+        from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
+
+        if miss := mkb_c32_ep.unanchored(inner, plan, _anchor_operands(inner, plan)):
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: operands not in the anchor: {miss}")
     for chunk in _anchor_chunks(_anchor_operands(inner, plan)):
         key = _anchor_key(chunk)
         if key in plan.ops:
@@ -1730,6 +1743,10 @@ def _arm_attn_c32(inner: Any, layers: list, armed: Any, n: int, t0: float) -> in
         if key not in plan.ops:
             plan.ops[key] = build(plan.mesh, c, f"pallas::minimax_m3_mkb_{tag}_{len(plan.ops)}")
     plan.by_layer = {s.layer.self_attn.layer_id: s for s in sites}
+    if kind == "c32split":
+        from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
+
+        mkb_c32_ep.arm(plan, layers, armed, n)  # TPU_MINIMAX_M3_MK_BACKBONE_C32_EP (no-op when empty)
     inner.__dict__[PLAN_ATTR] = plan
     logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE=1 mode attn kind %s: attention of layers %d..%d as c32 MKB "
                    "calls (%d layer ops), decode T %d..%d skip %s; armed in %.1f s", kind, sites[0].idx,
@@ -1754,7 +1771,12 @@ def _c32_begin_step(plan: Plan, positions: torch.Tensor, like: torch.Tensor) -> 
                           attn0.dcp_rank, attn0.dcp_lane, attn0.rotary_emb._match_cos_sin_cache_dtype(like),
                           attn0.hadamard, attn0.kv_cache.kv_cache, attn0.index_cache.kv_cache,
                           attn0.scale_cache.kv_cache)
-    return {"plan": plan, "p": dict(zip(C32_PLAN_OUT, po))}
+    # TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: a static shape guard per bucket (an open interval around it, never an
+    # in-graph cond)
+    from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
+
+    c32ep = mkb_c32_ep.on_step(plan, positions.shape[0])
+    return {"plan": plan, "p": dict(zip(C32_PLAN_OUT, po)), "c32ep": c32ep}
 
 
 def _c32_attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
