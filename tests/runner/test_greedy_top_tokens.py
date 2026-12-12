@@ -1280,24 +1280,54 @@ def test_w8a8_topk_candidates_are_each_shards_top32(monkeypatch, vocab_size, tp_
             )
 
 
-@pytest.mark.tpu_test
-@pytest.mark.parametrize("num_pad", [0, 3])
-def test_w8a8_head_pallas_ops_on_tpu(num_pad):
-    """The registered jax_op bridges of the W8A8 head (fused max and fused
-    top-32, each with and without vocab padding) run on TPU and pick each
-    row's clear winner, as the host path does."""
-    import torch_tpu  # noqa: F401
-
+def _w8a8_head_case(num_pad):
+    """A [256, 128] head shard and 8 hidden states, each with one clear
+    winner; with `num_pad`, padding rows that would win unmasked. Each row
+    of the hidden states is FP8 values times 2**-7 with its largest at 3.5,
+    so every W8A8 activation quantizer gives those FP8 values back."""
     gen = torch.Generator().manual_seed(11)
-    vocab_shard, hidden = 256, 128
-    weight = torch.randn(vocab_shard, hidden, generator=gen) * 0.01
-    hidden_states = torch.randn(8, hidden, generator=gen)
+    weight = torch.randn(256, 128, generator=gen) * 0.01
+    hidden_states = torch.randn(8, 128, generator=gen)
+    row_max = hidden_states.abs().amax(dim=-1, keepdim=True)
+    fp8 = (hidden_states / row_max * 448).to(torch.float8_e4m3fn)
+    hidden_states = fp8.float() / 128
     winners = (5, 17, 40, 63, 100, 128, 200, 250 - num_pad)
     for row, token in enumerate(winners):
         weight[token] = hidden_states[row] * 4.0
     if num_pad:
-        # Padding rows that would win if the mask were missing.
         weight[-num_pad:] = hidden_states.sum(0) * 100.0
+    return weight, hidden_states, winners
+
+
+def _assert_host_topk32(head, hidden_states, vals, ids):
+    """`(vals, ids)` are the host path's W8A8 top-32 of `head`, up to FP32
+    rounding: each sum of the 128 exact FP8 products is within
+    127 * 2**-24 of its terms' absolute sum, whatever the order, and the
+    two scales multiply in another order (a few units in the last place)."""
+    want_vals, want_ids = greedy_top_tokens._quantized_head_local_topk(
+        head, hidden_states
+    )
+    got_order, want_order = ids.argsort(dim=-1), want_ids.argsort(dim=-1)
+    got_ids = ids.to(torch.int64).gather(1, got_order)
+    want_ids = want_ids.to(torch.int64).gather(1, want_order)
+    assert torch.equal(got_ids, want_ids)
+    got, want = vals.gather(1, got_order), want_vals.gather(1, want_order)
+    weight = head._w8a8_weight_kn.float() * head._w8a8_scale
+    abs_sums = (hidden_states.abs() @ weight.abs()).gather(1, want_ids)
+    tol = 2 * 127 * 2**-24 * abs_sums + 8 * 2**-24 * want.abs()
+    assert bool(((got - want).abs() <= tol).all())
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_pad", [0, 3])
+def test_w8a8_head_pallas_ops_on_tpu(num_pad):
+    """The registered jax_op bridges of the W8A8 head (fused max and fused
+    top-32, each with and without vocab padding) run on TPU, pick each row's
+    clear winner, and give the host path's top-32 values and ids."""
+    import torch_tpu  # noqa: F401
+
+    vocab_shard = 256
+    weight, hidden_states, winners = _w8a8_head_case(num_pad)
     tpu = torch.device("tpu")
     heads = {
         dev: greedy_top_tokens.quantize_lm_head(
@@ -1326,6 +1356,7 @@ def test_w8a8_head_pallas_ops_on_tpu(num_pad):
     assert torch.equal(ids.gather(1, top).squeeze(1), want.to(torch.int64))
     assert bool((ids < vocab_shard - num_pad).all())
     assert all(len(set(r.tolist())) == k for r in ids)
+    _assert_host_topk32(heads["cpu"], hidden_states, vals, ids)
 
 
 def test_quantize_lm_head_is_w8a8_fp8_or_bf16_only():
