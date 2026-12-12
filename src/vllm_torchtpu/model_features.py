@@ -27,9 +27,13 @@ no directory asking, every feature keeps its default (off).
 other process state), and only the fields that every process sees the same (for
 example ``model_config.architectures``), not the ones
 ``TpuPlatform.check_and_update_config`` or a data-parallel rank changes later.
-The fields that differ from their defaults (`non_default`) are part of the TPU
-compile cache key (``compute_tpu_compilation_hash``), so a feature that changes
-a graph never reuses a program compiled without it.
+The fields that differ from their defaults (`compile_key_features`) are part
+of the TPU compile cache key (``compute_tpu_compilation_hash``), so a feature
+that changes a graph never reuses a program compiled without it. A field that
+changes no compiled program (for example one only the API server or the
+engine-core scheduler reads, or a value that only picks between equivalent
+runtime choices) is declared with ``metadata=GRAPH_NEUTRAL`` and stays out of
+the key, so turning it on does not recompile anything.
 """
 
 import dataclasses
@@ -40,6 +44,12 @@ from typing import Any
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Field metadata for a feature that changes no compiled program: it is left
+# out of the TPU compile cache key (`compile_key_features`). Declare the field
+# as ``dataclasses.field(default=..., metadata=GRAPH_NEUTRAL)`` and say in its
+# comment why no traced program reads it.
+GRAPH_NEUTRAL = {"compile_key": False}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,6 +62,28 @@ class SharedFeatures:
     the field is then removed. A value must have the field's type (an ``int``
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
+
+    # Engine core: count a Mamba prefix hit's evictable blocks from its tail
+    # instead of scanning every entry (core/kv_coord_replay.py). Exact; host-
+    # only.
+    # Off by default: it re-implements a vLLM coordinator method (source-hash
+    # checked), and only Qwen3.8's many Mamba align groups need it.
+    # TODO(https://github.com/vllm-project/vllm/issues/71726): remove once the
+    # pinned vLLM counts evictable blocks from the tail.
+    # Graph-neutral: only the engine-core KV coordinator reads it.
+    kv_coord_tail_scan: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
+    # Engine core: in the hybrid KV cache coordinator, run one Mamba align
+    # group of each same-spec set and skip the others for a request when that
+    # call changed nothing and their per-request state is verified identical.
+    # Exact; host-only.
+    # Off by default: same reason as kv_coord_tail_scan.
+    # TODO(https://github.com/vllm-project/vllm/issues/71726): remove once the
+    # pinned vLLM coordinates same-spec Mamba groups once.
+    # Graph-neutral: only the engine-core KV coordinator reads it.
+    kv_coord_group_replay: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -128,13 +160,25 @@ def current() -> SharedFeatures:
 def non_default() -> dict[str, Any]:
     """This process's features that differ from their defaults, by name
     (``{}`` when no directory turned one on). The TPU compile cache key
-    includes them."""
+    includes the ones that are not graph-neutral (`compile_key_features`)."""
     default = dataclasses.asdict(SharedFeatures())
     return {
         name: value
         for name, value in dataclasses.asdict(_current).items()
         if value != default[name]
     }
+
+
+def compile_key_features() -> dict[str, Any]:
+    """The `non_default` features that can change a compiled program (every
+    field not declared with ``metadata=GRAPH_NEUTRAL``). The TPU compile cache
+    key includes exactly these."""
+    neutral = {
+        field.name
+        for field in dataclasses.fields(SharedFeatures)
+        if not field.metadata.get("compile_key", True)
+    }
+    return {name: value for name, value in non_default().items() if name not in neutral}
 
 
 def reset() -> None:
