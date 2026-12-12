@@ -922,7 +922,12 @@ def test_solve_hbm_utilization_flag_and_mutual_exclusion(
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", topologies=(topo,), hbm_utilization=util),
+        SolveOptions(
+            mode="mixed",
+            topologies=(topo,),
+            hbm_utilization=util,
+            compute_crossovers=False,
+        ),
     )
     assert api_plan.hbm_utilization == pytest.approx(util)
     assert api_plan.hbm_reserve_gb == pytest.approx(expected_reserve_gb, rel=1e-6)
@@ -934,6 +939,7 @@ def test_solve_hbm_utilization_flag_and_mutual_exclusion(
     rc = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -966,7 +972,12 @@ def test_solve_hbm_utilization_flag_and_mutual_exclusion(
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", topologies=(topo,), hbm_reserve_gb=reserve_gb),
+        SolveOptions(
+            mode="mixed",
+            topologies=(topo,),
+            hbm_reserve_gb=reserve_gb,
+            compute_crossovers=False,
+        ),
     )
     assert reserve_plan.hbm_reserve_gb == pytest.approx(reserve_gb)
     assert reserve_plan.hbm_utilization == pytest.approx(
@@ -975,6 +986,7 @@ def test_solve_hbm_utilization_flag_and_mutual_exclusion(
     rc_reserve = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1008,6 +1020,7 @@ def test_solve_hbm_utilization_flag_and_mutual_exclusion(
                     mode="mixed",
                     topologies=(topo,),
                     hbm_utilization=bad_util,
+                    compute_crossovers=False,
                 ),
             )
         rc_bad = cli.main(
@@ -1041,6 +1054,7 @@ def test_solve_hbm_utilization_flag_and_mutual_exclusion(
                 topologies=(topo,),
                 hbm_reserve_gb=5.0,
                 hbm_utilization=0.9,
+                compute_crossovers=False,
             ),
         )
     rc_conflict = cli.main(
@@ -1291,6 +1305,7 @@ def test_disagg_max_instances_one_rejected_and_underbudget_warns(
             include_pairs=True,
             max_chips=topo_4chip.num_chips,
             topologies=(topo_4chip,),
+            compute_crossovers=False,
         ),
     )
     assert under_budget_plan.prefill_pools
@@ -1313,6 +1328,7 @@ def test_disagg_max_instances_one_rejected_and_underbudget_warns(
             max_chips=None,
             max_instances=max_total_instances,
             topologies=(topo_4chip,),
+            compute_crossovers=False,
         ),
     )
     assert capped_plan.candidates
@@ -1400,7 +1416,7 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
         "8",
         "--json",
     ]
-    solve_argv = ["solve", *common_flags]
+    solve_argv = ["solve", "--no-crossover", *common_flags]
     if mode in ("disagg", "auto"):
         solve_argv.append("--pairs")
     payload = run_cli_json(capsys, solve_argv)
@@ -1502,6 +1518,7 @@ def test_cli_moe_activation_and_ruled_out_reference_text(
     rc_pig = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1549,6 +1566,7 @@ def test_cli_moe_activation_and_ruled_out_reference_text(
     rc_ruled = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1583,6 +1601,7 @@ def test_default_output_unchanged_without_supplied_values(
     rc_bare = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1602,6 +1621,7 @@ def test_default_output_unchanged_without_supplied_values(
     rc_zero = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1641,7 +1661,7 @@ def test_default_output_unchanged_without_supplied_values(
         dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=8),
+        SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
     )
     direct_payload = build_solve_payload(
         direct_plan, chip=chip, dtypes=dtypes, model=str(cfg_path)
@@ -1664,6 +1684,7 @@ def test_cli_collective_latency_us_sets_calibrated_provenance(
     rc = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1706,6 +1727,7 @@ def test_cli_collective_latency_us_sets_calibrated_provenance(
             mode="mixed",
             max_chips=8,
             collective_latency_s=_COLLECTIVE_LATENCY_US * UNIT_MICRO,
+            compute_crossovers=False,
         ),
     )
     assert calibrated_plan.collective_latency_s > 0.0
@@ -1750,6 +1772,7 @@ def test_solve_json_and_html_report_active_solver_assumptions(
     rc = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1808,6 +1831,7 @@ def test_assumptions_catalog_and_solver_rows_agree_on_ici_kind_and_bound_semanti
     rc = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -1845,3 +1869,196 @@ def test_assumptions_catalog_and_solver_rows_agree_on_ici_kind_and_bound_semanti
     assert "(1 - h) * isl" in rounding_text
     assert "pcp" in rounding_text
     assert "ceil" in rounding_text
+
+
+def _mixed_base_args(
+    config_path: Path,
+    *,
+    isl_osl: tuple[int, int] = (4096, 512),
+    conc: int = 32,
+    mode: str | None = "mixed",
+    extra: tuple[str, ...] = (),
+) -> list[str]:
+    """Build baseline solve CLI argument list for compact multi-instance tests."""
+    isl, osl = isl_osl
+    flags = (
+        f"--isl {isl} --osl {osl} --prefix-hit-rate 0.5 "
+        f"--accept-len 1.0 --think-time-s 0.0 --concurrency {conc}"
+    ).split()
+    mode_flags = ["--mode", mode] if mode is not None else []
+    return ["solve", "--config", str(config_path), *flags, *mode_flags, *extra]
+
+
+def test_cli_solve_mixed_instances_text_and_reference_top_k(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify mixed text prints decode instances and reference honors --top-k."""
+    qwen35_path = locked_config_path("qwen3_5_397b_fp8.json")
+    base_argv = _mixed_base_args(
+        qwen35_path,
+        extra=("--no-crossover", "--decode-topology", "2x2x1", "--max-chips", "8"),
+    )
+    assert cli.main([*base_argv, "--top-k", "50"]) == 0
+    table_text = capsys.readouterr().out
+    assert "1x2x2x1(" in table_text
+    assert "2x2x2x1(" in table_text
+
+    top_candidates = run_cli_json(capsys, [*base_argv, "--top-k", "10"])["candidates"]
+    min_candidates = 2
+    assert len(top_candidates) >= min_candidates
+
+    def _sig(pool: dict[str, int]) -> tuple[int, ...]:
+        """Extract single-pool axis signature for uniqueness lookup."""
+        return (
+            pool["instances"],
+            pool["tp"],
+            pool["dp"],
+            pool["ep"],
+            pool["pp"],
+            pool["pcp"],
+        )
+
+    first_sig = _sig(top_candidates[0]["decode_pool"])
+    second_pool = next(
+        c["decode_pool"]
+        for c in top_candidates[1:]
+        if _sig(c["decode_pool"]) != first_sig
+    )
+    prefix = f"{second_pool['instances']}x " if second_pool["instances"] > 1 else ""
+    ref_spec = f"{prefix}{format_parallelism(second_pool)}"
+
+    for top_k, expected_in_top in (("1", False), ("10", True)):
+        ref_rep = run_cli_json(
+            capsys, [*base_argv, "--top-k", top_k, "--reference-layout", ref_spec]
+        )["reference"]
+        assert ref_rep["found"] is True
+        assert ref_rep["family_in_ordered_top_k"] is expected_in_top
+
+    conc1_ref = run_cli_json(
+        capsys,
+        _mixed_base_args(
+            qwen35_path,
+            conc=1,
+            extra=(
+                "--no-crossover",
+                "--max-chips",
+                "8",
+                "--reference-layout",
+                "2x TP8 x EP8",
+            ),
+        ),
+    )["reference"]
+    assert conc1_ref["found"] is False
+    assert "exceeds max concurrency 1" in conc1_ref["rejected_by"]
+
+
+_CLI_EXIT_ERROR = 2
+_EXPECTED_MAX_INSTANCES = 2
+
+
+def test_cli_max_instances_mode_rules(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --max-instances mixed/auto allowances and disagg/pairs guards."""
+    base = _mixed_base_args(
+        locked_config_path("qwen3_5_397b_fp8.json"),
+        isl_osl=(2048, 256),
+        conc=8,
+        mode=None,
+        extra=("--decode-topology", "2x2x1", "--max-chips", "16"),
+    )
+    mixed_payload = run_cli_json(
+        capsys, [*base, "--mode", "mixed", "--max-instances", "2", "--no-crossover"]
+    )
+    assert mixed_payload["max_instances"] == _EXPECTED_MAX_INSTANCES
+    assert mixed_payload["candidates"]
+    assert all(
+        c["decode_pool"]["instances"] <= _EXPECTED_MAX_INSTANCES
+        for c in mixed_payload["candidates"]
+    )
+    uncapped = run_cli_json(capsys, [*base, "--mode", "mixed", "--no-crossover"])
+    assert any(
+        c["decode_pool"]["instances"] > _EXPECTED_MAX_INSTANCES
+        for c in uncapped["candidates"]
+    )
+
+    auto_payload = run_cli_json(
+        capsys, [*base, "--mode", "auto", "--max-instances", "1", "--no-crossover"]
+    )
+    assert auto_payload["max_instances"] == 1
+    assert auto_payload["candidates"]
+    assert all(c["mode"] == "mixed" for c in auto_payload["candidates"])
+    assert all(c["decode_pool"]["instances"] == 1 for c in auto_payload["candidates"])
+
+    for bad_flags in (
+        ["--mode", "auto", "--pairs", "--max-instances", "1"],
+        ["--mode", "disagg", "--max-instances", "2"],
+        ["--mode", "disagg", "--max-num-batched-tokens", "1024"],
+        ["--mode", "mixed", "--pairs"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main([*base, *bad_flags])
+        assert exc_info.value.code == _CLI_EXIT_ERROR
+        capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("max_chips", "ref_layout", "expected_tokens"),
+    [
+        ("4", "2x2x2 TP2 x DP4 x EP8", ("2x2x2", "4")),
+        ("8", "2x2x2 TP2 x DP4 x EP8", ("2x2x2", "16")),
+        ("4", "9x9x9 TP8 x EP8", ("9x9x9", "not in the chip topologies")),
+    ],
+)
+def test_cli_reference_layout_reports_unsearched_or_unknown_topology(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+    max_chips: str,
+    ref_layout: str,
+    expected_tokens: tuple[str, str],
+) -> None:
+    """Verify --reference-layout reports budget, core, or unknown topology first."""
+    qwen35_path = locked_config_path("qwen3_5_397b_fp8.json")
+    ref = run_cli_json(
+        capsys,
+        [
+            "solve",
+            "--config",
+            str(qwen35_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--concurrency",
+            "16",
+            "--no-crossover",
+            "--max-chips",
+            max_chips,
+            "--reference-layout",
+            ref_layout,
+        ],
+    )["reference"]
+    assert ref["found"] is False
+    assert expected_tokens[0] in ref["rejected_by"]
+    assert expected_tokens[1] in ref["rejected_by"]
+
+
+def test_cli_solve_no_crossover_flag(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify solve --no-crossover skips sweep while default solve populates it."""
+    base = _mixed_base_args(
+        locked_config_path("qwen3_5_397b_fp8.json"),
+        conc=16,
+        extra=("--max-chips", "8"),
+    )
+    skipped = run_cli_json(capsys, [*base, "--no-crossover"])
+    assert skipped["winner_prefix_hit_range"] is None
+    assert skipped["prefix_hit_crossover_rate"] is None
+
+    full = run_cli_json(capsys, base)
+    assert full["winner_prefix_hit_range"] is not None
+    assert full["prefix_hit_crossover_rate"] is not None

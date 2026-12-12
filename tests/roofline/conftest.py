@@ -37,6 +37,7 @@ from vllm_torchtpu.roofline import (
     ServingPlan,
     SliceTopology,
     SolveOptions,
+    SortBy,
     StepShape,
     TrafficScenario,
     apply_hf_overrides,
@@ -297,6 +298,20 @@ class _DisaggOptsKwargs(TypedDict, total=False):
     prefill_topology: str | None
     decode_topology: str | None
     hbm_reserve_gb: float
+    hbm_utilization: float
+    sort_by: SortBy
+    compute_crossovers: bool
+
+
+class _MixedOptsKwargs(TypedDict, total=False):
+    """Optional keyword fields accepted by :func:`mixed_opts`."""
+
+    max_chips: int | None
+    max_instances: int | None
+    hbm_reserve_gb: float
+    hbm_utilization: float
+    sort_by: SortBy
+    compute_crossovers: bool
 
 
 class _TinyQwenKwargs(TypedDict, total=False):
@@ -328,11 +343,38 @@ def disagg_opts(
         max_chips=overrides.get("max_chips"),
         max_instances=overrides.get("max_instances"),
         hbm_reserve_gb=overrides.get("hbm_reserve_gb", 0.0),
+        hbm_utilization=overrides.get("hbm_utilization", 1.0),
         topologies=resolved_topos,
         include_pairs=overrides.get("include_pairs", True),
         prefill_topology=overrides.get("prefill_topology"),
         decode_topology=overrides.get("decode_topology"),
         pd_ratio=overrides.get("pd_ratio"),
+        sort_by=overrides.get("sort_by", "throughput"),
+        compute_crossovers=overrides.get("compute_crossovers", True),
+    )
+
+
+def mixed_opts(
+    topologies: SliceTopology | Sequence[SliceTopology] | None = None,
+    **overrides: Unpack[_MixedOptsKwargs],
+) -> SolveOptions:
+    """Build SolveOptions preconfigured for mixed-mode solver tests."""
+    resolved_topos: tuple[SliceTopology, ...] | None
+    if topologies is None:
+        resolved_topos = None
+    elif isinstance(topologies, SliceTopology):
+        resolved_topos = (topologies,)
+    else:
+        resolved_topos = tuple(topologies)
+    return SolveOptions(
+        mode="mixed",
+        max_chips=overrides.get("max_chips"),
+        max_instances=overrides.get("max_instances"),
+        hbm_reserve_gb=overrides.get("hbm_reserve_gb", 0.0),
+        hbm_utilization=overrides.get("hbm_utilization", 1.0),
+        topologies=resolved_topos,
+        sort_by=overrides.get("sort_by", "throughput"),
+        compute_crossovers=overrides.get("compute_crossovers", True),
     )
 
 
@@ -342,6 +384,7 @@ def pair_opts(
     *,
     pd_ratio: tuple[int, int] = (1, 1),
     hbm_reserve_gb: float = 0.0,
+    compute_crossovers: bool = True,
 ) -> SolveOptions:
     """Build symmetric 1-topology disagg-pair SolveOptions on one concise line."""
     resolved_topo = TOPOLOGIES[topo] if isinstance(topo, str) else topo
@@ -352,6 +395,7 @@ def pair_opts(
         decode_topology=resolved_topo.name,
         pd_ratio=pd_ratio,
         hbm_reserve_gb=hbm_reserve_gb,
+        compute_crossovers=compute_crossovers,
     )
 
 

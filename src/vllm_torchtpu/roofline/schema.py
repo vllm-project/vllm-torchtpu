@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from .chips import ChipSpec, SliceTopology
+    from .geometry import ModelGeometry
 
 type SortBy = Literal["throughput", "interactivity"]
 
@@ -302,6 +303,9 @@ class ServingPlan:
         default_factory=ExpertActivationModel
     )
     ruled_out_candidates: tuple[ParetoPoint, ...] = ()
+    sweep_candidates: tuple[ParetoPoint, ...] = ()
+    winner_prefix_hit_range: tuple[float, float] | None = None
+    prefix_hit_crossover_rate: float | None = None
 
 
 class HfConfigDiffPayload(TypedDict):
@@ -379,7 +383,15 @@ class ReferenceLayoutReport(TypedDict):
     rank_by_tpot_bound: int | None
     rank_by_estimated_throughput: int | None
     point: Mapping[str, object] | None
+    family_in_ordered_top_k: bool
+    ordered_family_peer: str | None
     rejected_by: str
+    slo_verdict: SloVerdict | None
+    bound_tpot_ms: float | None
+    bound_ttft_ms: float | None
+    floor_throughput_per_chip: float | None
+    hbm_used_gb: float | None
+    min_decode_seqs: float | None
 
 
 class SolvePayload(TypedDict):
@@ -418,6 +430,8 @@ class SolvePayload(TypedDict):
     concurrency_top_k: NotRequired[dict[str, list[TopKEntry]]]
     bound_families_by_concurrency: NotRequired[dict[str, list[BoundFamilyEntry]]]
     solver_assumptions: NotRequired[list[dict[str, object]]]
+    winner_prefix_hit_range: NotRequired[tuple[float, float] | None]
+    prefix_hit_crossover_rate: NotRequired[float | None]
     reference: NotRequired[ReferenceLayoutReport | Mapping[str, object]]
     activation_regime: NotRequired[str]
     spec_tokens: NotRequired[int]
@@ -560,41 +574,56 @@ def format_submodule_parallelism(
 
 
 _PRIMITIVE_DC_TYPES: frozenset[type] = frozenset((int, float, str, bool, type(None)))
-_DC_FIELDS_CACHE: dict[type, tuple[str, ...] | None] = {}
+_DC_META_CACHE: dict[type, tuple[tuple[str, ...], bool] | None] = {}
 
 
-def _dc_field_names(cls: type) -> tuple[str, ...] | None:
-    """Return cached public dataclass field names for ``cls`` or None."""
-    names = _DC_FIELDS_CACHE.get(cls)
-    if names is None and cls not in _DC_FIELDS_CACHE:
+def _dc_meta(cls: type) -> tuple[tuple[str, ...], bool] | None:
+    """Return cached ``(public_field_names, is_frozen)`` for ``cls`` or None."""
+    meta = _DC_META_CACHE.get(cls)
+    if meta is None and cls not in _DC_META_CACHE:
         raw = getattr(cls, "__dataclass_fields__", None)
-        names = (
-            tuple(name for name in raw if not name.startswith("_"))
-            if raw is not None
-            else None
-        )
-        _DC_FIELDS_CACHE[cls] = names
-    return names
+        if raw is None:
+            meta = None
+        else:
+            names = tuple(name for name in raw if not name.startswith("_"))
+            params = getattr(cls, "__dataclass_params__", None)
+            is_frozen = bool(params is not None and getattr(params, "frozen", False))
+            meta = (names, is_frozen)
+        _DC_META_CACHE[cls] = meta
+    return meta
 
 
 def _serialize_dc_instance(
     value: object,
     names: tuple[str, ...],
     cache: dict[int, dict[str, object]] | None,
+    *,
+    is_frozen: bool,
 ) -> dict[str, object]:
-    """Serialize one dataclass instance with optional copy-on-hit leaf caching."""
-    if cache is not None:
+    """Serialize one dataclass instance with copy-on-hit frozen leaf caching."""
+    if cache is not None and is_frozen:
         cached = cache.get(id(value))
         if cached is not None:
             return dict(cached)
     serialized: dict[str, object] = {}
-    all_leaf = True
+    all_leaf = is_frozen
     for name in names:
         field_val = getattr(value, name)
-        if type(field_val) in _PRIMITIVE_DC_TYPES:
+        field_type = type(field_val)
+        if field_type in _PRIMITIVE_DC_TYPES or (
+            field_type is tuple
+            and all(type(item) in _PRIMITIVE_DC_TYPES for item in field_val)
+        ):
             serialized[name] = field_val
         else:
             all_leaf = False
+            if cache is not None:
+                field_meta = _dc_meta(field_type)
+                if field_meta is not None and field_meta[1]:
+                    cached_field = cache.get(id(field_val))
+                    if cached_field is not None:
+                        serialized[name] = dict(cached_field)
+                        continue
             serialized[name] = _serialize_dc_value(field_val, cache)
     if cache is not None and all_leaf:
         cache[id(value)] = serialized
@@ -610,11 +639,16 @@ def _serialize_dc_value(
     val_type = type(value)
     if val_type in _PRIMITIVE_DC_TYPES:
         return value
-    names = _dc_field_names(val_type)
-    if names is not None:
-        return _serialize_dc_instance(value, names, cache)
     if isinstance(value, tuple):
+        if val_type is tuple and all(
+            type(item) in _PRIMITIVE_DC_TYPES for item in value
+        ):
+            return value
         return tuple(_serialize_dc_value(item, cache) for item in value)
+    meta = _dc_meta(val_type)
+    if meta is not None:
+        names, is_frozen = meta
+        return _serialize_dc_instance(value, names, cache, is_frozen=is_frozen)
     if isinstance(value, list):
         return [_serialize_dc_value(item, cache) for item in value]
     if isinstance(value, dict):
@@ -628,19 +662,13 @@ def dataclass_to_dict(
     cache: dict[int, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Convert a dataclass instance to a plain dict matching ``dataclasses.asdict``."""
-    names = _dc_field_names(type(obj))
-    if names is None:
-        msg = f"Expected dataclass instance, got {type(obj).__name__}"
+    obj_type = type(obj)
+    meta = _dc_meta(obj_type)
+    if meta is None:
+        msg = f"Expected dataclass instance, got {obj_type.__name__}"
         raise TypeError(msg)
-    result: dict[str, object] = {}
-    for name in names:
-        field_val = getattr(obj, name)
-        result[name] = (
-            field_val
-            if type(field_val) in _PRIMITIVE_DC_TYPES
-            else _serialize_dc_value(field_val, cache)
-        )
-    return result
+    names, is_frozen = meta
+    return _serialize_dc_instance(obj, names, cache, is_frozen=is_frozen)
 
 
 def decode_tokens(osl: int) -> int:
@@ -777,6 +805,27 @@ def _point_struct_key(
 ) -> tuple[str, PoolStructKey | None, PoolStructKey | None]:
     """Build composite structural identity key across mixed or prefill/decode pools."""
     return (point.mode, _pool_key(point.prefill_pool), _pool_key(point.decode_pool))
+
+
+def shared_prefix_tokens(scenario: TrafficScenario) -> int:
+    """Return rounded shared-prefix token count for one traffic scenario."""
+    return round(scenario.prefix_hit_rate * scenario.isl)
+
+
+def resolve_spec_k(
+    geometry: ModelGeometry,
+    scenario: TrafficScenario,
+    spec_k: int | None = None,
+) -> int:
+    """Resolve effective speculative draft step count for a scenario."""
+    if spec_k is not None:
+        return spec_k
+    if scenario.spec_tokens is not None:
+        return scenario.spec_tokens
+    effective_accept_len = max(1.0, scenario.accept_len)
+    if effective_accept_len > 1.0:
+        return max(geometry.mtp_layers, math.ceil(effective_accept_len) - 1)
+    return 0
 
 
 def candidate_sort_key(

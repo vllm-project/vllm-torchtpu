@@ -19,7 +19,7 @@ import ast
 import inspect
 import json
 import math
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar
 
@@ -33,6 +33,7 @@ from tests.roofline.conftest import (
     load_locked_bundle,
     load_locked_config,
     make_scenario,
+    mixed_opts,
     pair_opts,
     pool_to_parallel,
 )
@@ -56,6 +57,7 @@ from vllm_torchtpu.roofline import (
     envelope_ttft_ms,
     eval_link_subset_bound_s,
     floor_throughput_per_chip,
+    format_parallelism,
     format_solve_json,
     from_hf_config,
     is_valid_expert_parallel,
@@ -79,6 +81,7 @@ from vllm_torchtpu.roofline.constants import (
     UNIT_MILLIS_PER_SECOND,
     UNKNOWN_THINK_TIME_WARNING,
 )
+from vllm_torchtpu.roofline.families import reference_layout_report
 from vllm_torchtpu.roofline.memory import (
     SeqKvLayout,
     hbm_breakdown_per_core_bytes,
@@ -230,7 +233,7 @@ def test_no_legal_layout_dropped_by_estimate() -> None:
         dtypes,
         chip,
         long_scenario,
-        SolveOptions(mode="mixed", max_chips=4, hbm_reserve_gb=0.0),
+        mixed_opts(max_chips=4, hbm_reserve_gb=0.0, compute_crossovers=False),
     )
     assert long_plan.hbm_reserve_gb == 0.0
     assert long_plan.candidates
@@ -261,7 +264,7 @@ def test_no_legal_layout_dropped_by_estimate() -> None:
         dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=4, sort_by="throughput"),
+        mixed_opts(max_chips=4, sort_by="throughput", compute_crossovers=False),
     )
     expected_fitting = {
         (
@@ -352,22 +355,14 @@ def test_basis_models_physics_legality_and_ordering_invariants(
         dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="mixed",
-            topologies=(topology,),
-            sort_by="throughput",
-        ),
+        mixed_opts(topology, sort_by="throughput", compute_crossovers=False),
     )
     splan_inter = solve_serving_plan(
         geometry,
         dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="mixed",
-            topologies=(topology,),
-            sort_by="interactivity",
-        ),
+        mixed_opts(topology, sort_by="interactivity", compute_crossovers=False),
     )
     for point in splan_tput.candidates:
         assert point.decode_pool.hbm_used_gb <= point.decode_pool.hbm_limit_gb + 1e-6
@@ -412,7 +407,7 @@ def test_basis_models_physics_legality_and_ordering_invariants(
         dtypes,
         chip,
         scenario,
-        SolveOptions(mode="disagg", topologies=(topology,)),
+        SolveOptions(mode="disagg", topologies=(topology,), compute_crossovers=False),
     )
     assert disagg_default.candidates == ()
     if splan_tput.candidates:
@@ -441,7 +436,7 @@ def test_pp_decode_cycle_concurrencies_preserve_pp_ordering(
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", topologies=(topology,)),
+        SolveOptions(mode="mixed", topologies=(topology,), compute_crossovers=False),
     )
     pp_points = [pt for pt in serving_plan.candidates if pt.decode_pool.pp > 1]
     assert pp_points
@@ -717,7 +712,11 @@ def test_capacity_ceiling_uses_shared_prefix_batch() -> None:
         kv_working_set_turns=1.0,
     )
     p90 = solve_serving_plan(
-        geometry, dtypes, chip, scen_h90, SolveOptions(mode="mixed", max_chips=4)
+        geometry,
+        dtypes,
+        chip,
+        scen_h90,
+        mixed_opts(max_chips=4, compute_crossovers=False),
     )
     pt90 = next(
         point
@@ -1021,15 +1020,15 @@ def test_physics_invariants_hold_for_every_candidate(
         dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", topologies=(topology,)),
+        SolveOptions(mode="mixed", topologies=(topology,), compute_crossovers=False),
     )
-    disagg_opts = SolveOptions(
-        mode="disagg",
+    disagg_cfg = disagg_opts(
+        topology,
         max_chips=topology.num_chips * 2,
-        topologies=(topology,),
         include_pairs=topo_name == "2x2x1",
+        compute_crossovers=False,
     )
-    disagg_plan = solve_serving_plan(geometry, dtypes, chip, scenario, disagg_opts)
+    disagg_plan = solve_serving_plan(geometry, dtypes, chip, scenario, disagg_cfg)
     for serving_plan in (mixed_plan, disagg_plan):
         if (
             serving_plan.search
@@ -1144,7 +1143,7 @@ def test_physics_min_step_pruning_and_invariants_across_all_4_basis_fixtures(
         dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=max_chips),
+        SolveOptions(mode="mixed", max_chips=max_chips, compute_crossovers=False),
     )
     assert serving_plan.candidates, fixture_label
     for point in serving_plan.candidates:
@@ -1170,7 +1169,7 @@ def test_physics_min_step_pruning_and_invariants_across_all_4_basis_fixtures(
         dtypes,
         chip,
         impossible_scen,
-        SolveOptions(mode="mixed", max_chips=max_chips),
+        SolveOptions(mode="mixed", max_chips=max_chips, compute_crossovers=False),
     )
     assert ruled_out_plan.candidates
     assert ruled_out_plan.recommended is None
@@ -1194,7 +1193,11 @@ def _check_disagg_pp_part_invariants(
         prefix_hit_rate=0.5,
         concurrencies=(8, 64),
     )
-    opts = disagg_opts((TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]), max_chips=16)
+    opts = disagg_opts(
+        (TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]),
+        max_chips=16,
+        compute_crossovers=False,
+    )
     pp_candidates_checked = 0
     for geometry, dtypes in models:
         plan = solve_serving_plan(geometry, dtypes, chip_base, scen, opts)
@@ -1378,6 +1381,7 @@ def test_bound_is_continuous_at_zero_think_time(
         prefill_topology="2x2x1" if mode == "disagg" else None,
         decode_topology="2x2x1" if mode == "disagg" else None,
         pd_ratio=(1, 1) if mode == "disagg" else None,
+        compute_crossovers=False,
     )
     plan_zero = solve_serving_plan(geometry, dtypes, chip, scen_zero, opts)
     plan_eps = solve_serving_plan(geometry, dtypes, chip, scen_eps, opts)
@@ -1447,14 +1451,14 @@ def test_bound_is_continuous_at_full_hit_rate() -> None:
         dtypes,
         chip,
         scen_full,
-        SolveOptions(mode="mixed", max_chips=_DEFAULT_MAX_CHIPS),
+        mixed_opts(max_chips=_DEFAULT_MAX_CHIPS, compute_crossovers=False),
     )
     plan_near = solve_serving_plan(
         geometry,
         dtypes,
         chip,
         scen_near,
-        SolveOptions(mode="mixed", max_chips=_DEFAULT_MAX_CHIPS),
+        mixed_opts(max_chips=_DEFAULT_MAX_CHIPS, compute_crossovers=False),
     )
     full_by_key = {_point_key(p): p for p in plan_full.candidates}
     near_by_key = {_point_key(p): p for p in plan_near.candidates}
@@ -1472,7 +1476,7 @@ def test_bound_is_continuous_at_full_hit_rate() -> None:
 def test_supplied_constraint_never_lowers_a_bound() -> None:
     """Reject negative reserve constraints and ensure valid constraints raise bounds."""
     with pytest.raises(ValueError, match="hbm_reserve_gb"):
-        SolveOptions(hbm_reserve_gb=-_ONE_GB)
+        SolveOptions(hbm_reserve_gb=-_ONE_GB, compute_crossovers=False)
 
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     geometry, dtypes = bundle.geometry, bundle.dtypes
@@ -1492,15 +1496,19 @@ def test_supplied_constraint_never_lowers_a_bound() -> None:
         dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_DEFAULT_MAX_CHIPS, hbm_reserve_gb=0.0),
+        mixed_opts(
+            max_chips=_DEFAULT_MAX_CHIPS, hbm_reserve_gb=0.0, compute_crossovers=False
+        ),
     )
     res_plan = solve_serving_plan(
         geometry,
         dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="mixed", max_chips=_DEFAULT_MAX_CHIPS, hbm_reserve_gb=_TEST_RESERVE_GB
+        mixed_opts(
+            max_chips=_DEFAULT_MAX_CHIPS,
+            hbm_reserve_gb=_TEST_RESERVE_GB,
+            compute_crossovers=False,
         ),
     )
     base_map = {_point_key(p): p for p in base_plan.candidates}
@@ -1523,6 +1531,7 @@ def test_supplied_constraint_never_lowers_a_bound() -> None:
         mode="mixed",
         max_chips=_DEFAULT_MAX_CHIPS,
         activation_model=ExpertActivationModel(regime="pigeonhole"),
+        compute_crossovers=False,
     )
     hull_opts = SolveOptions(
         mode="mixed",
@@ -1534,6 +1543,7 @@ def test_supplied_constraint_never_lowers_a_bound() -> None:
             prefill_token_grid=_HULL_GRID,
             prefill_active_experts=_HULL_EXPERTS,
         ),
+        compute_crossovers=False,
     )
     pigeon_plan = solve_serving_plan(geometry, dtypes, chip, scenario, pigeon_opts)
     hull_plan = solve_serving_plan(geometry, dtypes, chip, scenario, hull_opts)
@@ -1657,7 +1667,7 @@ def test_unpadded_capacity_bounds_stay_finite_for_short_isl_and_full_hit() -> No
         bundle.dtypes,
         chip,
         scenario_full_hit,
-        SolveOptions(mode="mixed", topologies=(topo_small,)),
+        SolveOptions(mode="mixed", topologies=(topo_small,), compute_crossovers=False),
     )
     assert mixed_full.candidates
     for pt in mixed_full.candidates:
@@ -1718,7 +1728,7 @@ def test_unpadded_capacity_bounds_stay_finite_for_short_isl_and_full_hit() -> No
         bundle.dtypes,
         chip,
         scenario_short_pcp8,
-        SolveOptions(mode="mixed", topologies=(topo_pcp8,)),
+        SolveOptions(mode="mixed", topologies=(topo_pcp8,), compute_crossovers=False),
     )
     assert mixed_pcp8.candidates
     for pt in mixed_pcp8.candidates:
@@ -1732,11 +1742,8 @@ def test_unpadded_capacity_bounds_stay_finite_for_short_isl_and_full_hit() -> No
         bundle.dtypes,
         chip,
         scenario_short_pcp8,
-        SolveOptions(
-            mode="disagg",
-            include_pairs=True,
-            max_chips=topo_pcp8.num_chips * 2,
-            topologies=(topo_pcp8,),
+        disagg_opts(
+            topo_pcp8, max_chips=topo_pcp8.num_chips * 2, compute_crossovers=False
         ),
     )
     assert disagg_pcp8.candidates
@@ -1758,8 +1765,10 @@ def test_osl_one_verdict_ignores_tpot_slo_across_mixed_and_disagg() -> None:
         ttft_slo_ms=60_000.0,
         tpot_slo_ms=0.001,
     )
-    mixed_opt = SolveOptions(mode="mixed", topologies=(topo,))
-    disagg_opt = disagg_opts(topo, max_chips=topo.num_chips * 2)
+    mixed_opt = mixed_opts(topo, compute_crossovers=False)
+    disagg_opt = disagg_opts(
+        topo, max_chips=topo.num_chips * 2, compute_crossovers=False
+    )
     for opts in (mixed_opt, disagg_opt):
         plan_res = solve_serving_plan(
             bundle.geometry, bundle.dtypes, chip, scenario, opts
@@ -1807,6 +1816,23 @@ def test_osl_one_verdict_ignores_tpot_slo_across_mixed_and_disagg() -> None:
         )
         assert UNKNOWN_THINK_TIME_WARNING not in plan_nt.warnings
         assert not any("tpot_slo_ms" in w for w in plan_nt.warnings)
+
+    scenario_ttft_ruled = replace(scenario, ttft_slo_ms=0.001)
+    plan_ttft_ruled = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario_ttft_ruled,
+        SolveOptions(mode="mixed", topologies=(topo,), compute_crossovers=False),
+    )
+    assert plan_ttft_ruled.ruled_out_candidates
+    sample_ruled = plan_ttft_ruled.ruled_out_candidates[0]
+    ruled_spec = format_parallelism(asdict(sample_ruled.decode_pool))
+    ref_rep = reference_layout_report(plan_ttft_ruled, ruled_spec, "")
+    assert ref_rep["found"] is True
+    assert ref_rep["ruled_out"] is True
+    assert "TTFT lower bound" in ref_rep["rejected_by"]
+    assert "TPOT" not in ref_rep["rejected_by"]
 
 
 def test_disagg_ttft_bound_and_rate_ceiling_include_dcn_transfer() -> None:
@@ -1886,7 +1912,7 @@ def test_disagg_ttft_bound_and_rate_ceiling_include_dcn_transfer() -> None:
     assert rate_b == pytest.approx(closed_qps, rel=1e-6)
     assert rate_b < 1.0 / (xfer_ms / UNIT_MILLIS_PER_SECOND)
 
-    opts = pair_opts(topo)
+    opts = pair_opts(topo, compute_crossovers=False)
     for hit_rate in (0.0, 1.0):
         scen_case = replace(
             scen, name=f"dcn-floor-hit-{hit_rate:.1f}", prefix_hit_rate=hit_rate
@@ -1945,13 +1971,7 @@ def _setup_compact_qwen_slow_dcn_case() -> tuple[
         dtypes,
         slow_dcn,
         scen,
-        disagg_opts(
-            topo,
-            max_chips=8,
-            prefill_topology="2x2x1",
-            decode_topology="2x2x1",
-            pd_ratio=(1, 1),
-        ),
+        pair_opts(topo, 8, compute_crossovers=False),
     )
     wire_bd = hbm_breakdown_per_core_bytes(
         geometry,
@@ -1996,13 +2016,7 @@ def test_disagg_est_dcn_latency_uses_replica_chips_and_slice_bound() -> None:
         dtypes,
         replace(slow_dcn, dcn_bw=1.0e15),
         scen,
-        disagg_opts(
-            topo,
-            max_chips=8,
-            prefill_topology="2x2x1",
-            decode_topology="2x2x1",
-            pd_ratio=(1, 1),
-        ),
+        pair_opts(topo, 8, compute_crossovers=False),
     )
     for dp in (8, 2, 1):
         pt = pts[dp]

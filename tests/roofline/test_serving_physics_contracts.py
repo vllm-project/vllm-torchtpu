@@ -80,7 +80,7 @@ def test_dtypes_tpu_serving_bound_vs_hf_raw_and_flag_provenance() -> None:
         flag_dtypes,
         rf.CHIPS["tpu7x"],
         scenario,
-        rf.SolveOptions(mode="mixed", max_chips=4),
+        rf.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     payload = rf.build_solve_payload(plan, chip=rf.CHIPS["tpu7x"], dtypes=flag_dtypes)
     supplied = {
@@ -110,6 +110,7 @@ def _solve_hf_vs_tpu_plans(
         max_chips=max_chips,
         hbm_reserve_gb=hbm_reserve_gb,
         topologies=(rf.TOPOLOGIES[topology_name],),
+        compute_crossovers=False,
     )
     plan_hf = rf.solve_serving_plan(
         geometry, dtypes_hf, rf.CHIPS["tpu7x"], scenario, opts

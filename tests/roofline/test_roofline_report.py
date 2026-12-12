@@ -29,8 +29,10 @@ import pytest
 import vllm_torchtpu.roofline as rf
 from tests.roofline.conftest import (
     LOCKED_FIXTURE_FILES,
+    disagg_opts,
     load_locked_bundle,
     make_scenario,
+    mixed_opts,
 )
 from vllm_torchtpu.roofline import (
     CHIPS,
@@ -307,7 +309,7 @@ def sample_payload() -> SolvePayload:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="auto", max_chips=4),
+        SolveOptions(mode="auto", max_chips=4, compute_crossovers=False),
     )
     return build_solve_payload(
         plan,
@@ -350,12 +352,11 @@ def disagg_payload() -> SolvePayload:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="disagg",
-            include_pairs=True,
+        disagg_opts(
             prefill_topology="2x2x1",
             decode_topology="2x2x1",
             pd_ratio=(1, 1),
+            compute_crossovers=False,
         ),
     )
     return build_solve_payload(
@@ -1403,7 +1404,7 @@ def test_report_bounds_limits_bars_and_accept_len_across_locked_fixtures(
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=4),
+        SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     payload = build_solve_payload(
         plan,
@@ -1644,6 +1645,7 @@ def test_html_report_calls_out_tpu_serving_bound_hf_diffs(
     default_html_path = tmp_path / "default_bound.html"
     base_argv = [
         "solve",
+        "--no-crossover",
         "--config",
         str(cfg_path),
         "--example-scenario",
@@ -1876,7 +1878,7 @@ def test_pools_only_disagg_shows_no_hbm_oom_or_infeasible_badge() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="disagg", include_pairs=False, max_chips=4),
+        disagg_opts(include_pairs=False, max_chips=4, compute_crossovers=False),
     )
     payload = build_solve_payload(
         plan,
@@ -1940,7 +1942,7 @@ def test_html_assumptions_renders_hbm_reserve_gb_not_utilization_when_reserve_su
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=4, hbm_reserve_gb=reserve_gb),
+        mixed_opts(max_chips=4, hbm_reserve_gb=reserve_gb, compute_crossovers=False),
     )
     payload = build_solve_payload(plan, chip=chip, model="qwen3_5")
     provenance = _dict_val(payload["provenance"])
@@ -2001,6 +2003,29 @@ def test_report_renders_unidir_ici_dense_pool_chip_and_output_qps_headlines(
     )
     assert "2 hosts" in dense_lbl
     assert "16 cores" in dense_lbl
+
+
+def test_report_renders_crossover_banner_when_populated(
+    sample_payload: SolvePayload,
+) -> None:
+    """Envelope card renders Prefix-Hit Regime stat box only when range is populated."""
+    absent_payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
+    absent_payload["winner_prefix_hit_range"] = None
+    absent_payload["prefix_hit_crossover_rate"] = None
+    assert "Prefix-Hit Regime [est]" not in _section(
+        render_html(absent_payload), "physical-envelope"
+    )
+    for hit_range, rate, expected_tag in (
+        ([0.25, 0.9], 0.6, "(crossover=0.60)"),
+        ([0.0, 1.0], None, "(stable)"),
+    ):
+        payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
+        payload["winner_prefix_hit_range"] = hit_range
+        payload["prefix_hit_crossover_rate"] = rate
+        env = _section(render_html(payload), "physical-envelope")
+        assert "Prefix-Hit Regime [est]" in env
+        assert f"[{hit_range[0]:.2f}, {hit_range[1]:.2f}]" in env
+        assert expected_tag in env
 
 
 def test_report_escapes_html_comment_script_breakout_and_parses_json(
@@ -2071,7 +2096,7 @@ def test_disagg_pairs_budget_failure_renders_infeasible_not_pools_only_or_hbm_oo
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="disagg", include_pairs=True, max_chips=4),
+        disagg_opts(include_pairs=True, max_chips=4, compute_crossovers=False),
     )
     payload = build_solve_payload(
         plan,
@@ -2128,7 +2153,7 @@ def test_pools_only_disagg_renders_concurrency_pills_active_pool_tab_and_card2_s
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="disagg", include_pairs=False, max_chips=4),
+        disagg_opts(include_pairs=False, max_chips=4, compute_crossovers=False),
     )
     payload = build_solve_payload(
         plan,
@@ -2419,7 +2444,9 @@ def test_hbm_utilization_uses_consistent_usable_limit_across_cards(
         bundle.dtypes,
         chip,
         util_scenario,
-        SolveOptions(mode="mixed", max_chips=4, hbm_utilization=_TEST_HBM_UTILIZATION),
+        mixed_opts(
+            max_chips=4, hbm_utilization=_TEST_HBM_UTILIZATION, compute_crossovers=False
+        ),
     )
     solved_payload = build_solve_payload(solved_plan, chip=chip, dtypes=bundle.dtypes)
     solved_html = render_html(solved_payload)
@@ -2539,7 +2566,7 @@ def test_pool_not_ruled_out_stats_match_html_verdicts_at_multi_concurrency() -> 
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+        disagg_opts(topo, include_pairs=False, compute_crossovers=False),
     )
     assert plan.search is not None
     all_records = (*plan.prefill_pools, *plan.decode_pools)
@@ -2639,7 +2666,7 @@ def test_top_k_preserves_frontier_roles_and_html_bounds() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        rf.SolveOptions(mode="mixed", max_chips=4),
+        rf.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     html_full = render_html(
         build_solve_payload(plan, chip=chip, dtypes=bundle.dtypes, top_k=None)
@@ -2673,7 +2700,7 @@ def test_pools_only_html_invariant_to_top_k_and_osl1_consistent() -> None:
         bundle_q.dtypes,
         chip,
         sc_tight,
-        rf.SolveOptions(mode="disagg", max_chips=8, include_pairs=False),
+        disagg_opts(max_chips=8, include_pairs=False, compute_crossovers=False),
     )
     for k_lim in (None, 1, 5, 10):
         html_p = render_html(
@@ -2693,7 +2720,7 @@ def test_pools_only_html_invariant_to_top_k_and_osl1_consistent() -> None:
         bundle_g.dtypes,
         chip,
         sc_g,
-        rf.SolveOptions(mode="disagg", max_chips=4, include_pairs=False),
+        disagg_opts(max_chips=4, include_pairs=False, compute_crossovers=False),
     )
     h_p_full = render_html(
         build_solve_payload(plan_g, chip=chip, dtypes=bundle_g.dtypes, top_k=None)
@@ -2714,7 +2741,7 @@ def test_pools_only_html_invariant_to_top_k_and_osl1_consistent() -> None:
         bundle_q.dtypes,
         chip,
         sc_osl1,
-        rf.SolveOptions(mode="disagg", max_chips=8, include_pairs=False),
+        disagg_opts(max_chips=8, include_pairs=False, compute_crossovers=False),
     )
     h_osl1 = render_html(
         build_solve_payload(plan_osl1, chip=chip, dtypes=bundle_q.dtypes)
@@ -2728,7 +2755,7 @@ def test_pools_only_undecided_and_zero_decode_oom() -> None:
     """Check pools-only disagg with 0 decode pools renders INFEASIBLE without SLO."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     chip = rf.CHIPS["tpu7x"]
-    scenario = make_scenario("d12-zero-dec", isl=8192, osl=1024, concurrencies=(1,))
+    scenario = make_scenario("zero-dec-pools", isl=8192, osl=1024, concurrencies=(1,))
     plan = rf.solve_serving_plan(
         bundle.geometry,
         bundle.dtypes,
@@ -2741,6 +2768,7 @@ def test_pools_only_undecided_and_zero_decode_oom() -> None:
             hbm_utilization=0.40,
             prefill_topology="2x2x2",
             decode_topology="2x2x1",
+            compute_crossovers=False,
         ),
     )
     assert plan.prefill_pools
@@ -2756,14 +2784,14 @@ def test_html_osl1_tpot_exemption_and_draft_kv_header() -> None:
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     chip = rf.CHIPS["tpu7x"]
     scenario = make_scenario(
-        "d16-osl1", isl=1024, osl=1, concurrencies=(16,), tpot_slo_ms=0.001
+        "osl1-draft-kv", isl=1024, osl=1, concurrencies=(16,), tpot_slo_ms=0.001
     )
     plan = rf.solve_serving_plan(
         bundle.geometry,
         bundle.dtypes,
         chip,
         scenario,
-        rf.SolveOptions(mode="mixed", max_chips=4),
+        rf.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     html = render_html(build_solve_payload(plan, chip=chip, dtypes=bundle.dtypes))
     assert 'v-meets">Est. Meets' not in html

@@ -721,7 +721,7 @@ def build_solve_payload(
         "scenario": dataclass_to_dict(plan.scenario),
         "mode": plan.mode,
         "recommended": (
-            dataclass_to_dict(plan.recommended)
+            dataclass_to_dict(plan.recommended, cache=dc_cache)
             if plan.recommended is not None
             else None
         ),
@@ -837,11 +837,15 @@ def build_solve_payload(
             for point, role, margin in visible_rows
         ]
     payload["concurrency_top_k"] = concurrency_top_k
-    payload["bound_families_by_concurrency"] = build_bound_families_by_concurrency(plan)
+    payload["bound_families_by_concurrency"] = build_bound_families_by_concurrency(
+        plan, dc_cache=dc_cache
+    )
     payload["solver_assumptions"] = _build_solver_assumptions(plan, chip)
     payload["activation_regime"] = plan.activation_model.regime
     payload["spec_tokens"] = plan.spec_tokens
     payload["mtp_layers"] = plan.mtp_layers
+    payload["winner_prefix_hit_range"] = plan.winner_prefix_hit_range
+    payload["prefix_hit_crossover_rate"] = plan.prefix_hit_crossover_rate
     if dtypes is not None:
         dtypes_dict: dict[str, object] = dict(dataclass_to_dict(dtypes).items())
         dtypes_dict["hf_config_diffs"] = diff_entries
@@ -861,6 +865,7 @@ def emit_ceiling_rows(
 ) -> list[CeilingRow]:
     """Export ordered candidate rows covering legal candidates in ``plan``."""
     visible = slice_per_concurrency(plan.candidates, top_k)
+    dc_cache: dict[int, dict[str, object]] = {}
     return [
         {
             "est_interactivity_tok_s": point.est_interactivity_tok_s,
@@ -892,7 +897,7 @@ def emit_ceiling_rows(
             "is_pareto": point.is_pareto,
             "decode_topology": point.decode_pool.topology,
             "decode_parallelism": format_parallelism(
-                dataclass_to_dict(point.decode_pool)
+                dataclass_to_dict(point.decode_pool, cache=dc_cache)
             ),
             "decode_residual": point.decode_pool.residual,
             "decode_moe_dispatch": point.decode_pool.moe_dispatch,
@@ -901,7 +906,9 @@ def emit_ceiling_rows(
                 point.prefill_pool.topology if point.prefill_pool is not None else None
             ),
             "prefill_parallelism": (
-                format_parallelism(dataclass_to_dict(point.prefill_pool))
+                format_parallelism(
+                    dataclass_to_dict(point.prefill_pool, cache=dc_cache)
+                )
                 if point.prefill_pool is not None
                 else None
             ),

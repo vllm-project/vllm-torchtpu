@@ -19,7 +19,7 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -29,8 +29,11 @@ import vllm_torchtpu.roofline as rf_pkg
 from tests.roofline import render_docs_tables
 from tests.roofline.conftest import (
     LOCKED_FIXTURE_FILES,
+    disagg_opts,
+    eval_locked_plan,
     load_locked_bundle,
     make_scenario,
+    mixed_opts,
     run_cli_json,
 )
 from vllm_torchtpu.roofline import (
@@ -41,7 +44,6 @@ from vllm_torchtpu.roofline import (
     ParetoPoint,
     SolveOptions,
     StepShape,
-    TrafficScenario,
     build_solve_payload,
     cli,
     emit_ceiling_rows,
@@ -65,6 +67,7 @@ from vllm_torchtpu.roofline.constants import (
     UNKNOWN_THINK_TIME_WARNING,
 )
 from vllm_torchtpu.roofline.schema import (
+    PoolMeshPlan,
     _point_struct_key,
     _pool_key,
     dataclass_to_dict,
@@ -185,6 +188,7 @@ def test_solve_and_ceiling_output_have_no_launch_commands(
         capsys,
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -277,6 +281,7 @@ def test_emit_ceiling_rows_covers_every_candidate(
             mode=mode,
             max_chips=8,
             include_pairs=mode in ("disagg", "auto"),
+            compute_crossovers=False,
         ),
     )
     rows: list[CeilingRow] = emit_ceiling_rows(serving_plan)
@@ -336,11 +341,11 @@ def test_ceiling_cli_infeasible_slo_and_pool_only(
         bundle.dtypes,
         CHIPS["tpu7x"],
         make_scenario("disagg-pool-only", tpot_slo_ms=0.001),
-        SolveOptions(
-            mode="disagg",
+        disagg_opts(
+            TOPOLOGIES["2x2x1"],
             max_chips=8,
             include_pairs=False,
-            topologies=(TOPOLOGIES["2x2x1"],),
+            compute_crossovers=False,
         ),
     )
     assert emit_ceiling_rows(pool_only_plan) == []
@@ -571,6 +576,7 @@ def test_solve_default_returns_all_layouts_ordered_per_concurrency(
     rc = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -613,22 +619,20 @@ def test_sort_by_roles_margins_floor_bounds_and_residual(
     """Verify sort_by roles/margins, FloorTimes 4-bound max, and residual payload."""
     bundle = load_locked_bundle(fixture_name)
     chip = CHIPS["tpu7x"]
-    scenario = TrafficScenario(
-        name="sort-roles-check",
+    scenario = make_scenario(
+        "sort-roles-check",
         isl=_SORT_SCENARIO_ISL,
         osl=_SORT_SCENARIO_OSL,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
-        think_time_s=0.0,
         concurrencies=_DEFAULT_CONCURRENCIES,
-        kv_working_set_turns=1.0,
     )
     serving_plan = solve_serving_plan(
         bundle.geometry,
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_NUM_CHIPS_FOUR, sort_by=sort_by),
+        mixed_opts(
+            max_chips=_NUM_CHIPS_FOUR, sort_by=sort_by, compute_crossovers=False
+        ),
     )
     payload = build_solve_payload(
         serving_plan, chip=chip, dtypes=bundle.dtypes, top_k=_TOP_K_THREE
@@ -695,22 +699,22 @@ def test_top_k_preserves_frontier_and_single_host_fit_while_slicing_payload(
     """Verify top_k slices payload lists per concurrency without truncating plan."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     chip = CHIPS["tpu7x"]
-    scenario = TrafficScenario(
-        name="top-k-presentation-check",
+    scenario = make_scenario(
+        "top-k-presentation-check",
         isl=_SORT_SCENARIO_ISL,
         osl=_SORT_SCENARIO_OSL,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
-        think_time_s=0.0,
         concurrencies=_DEFAULT_CONCURRENCIES,
-        kv_working_set_turns=1.0,
     )
     serving_plan = solve_serving_plan(
         bundle.geometry,
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="auto", max_chips=_BUDGET_EIGHT_CHIPS),
+        SolveOptions(
+            mode="auto",
+            max_chips=_BUDGET_EIGHT_CHIPS,
+            compute_crossovers=False,
+        ),
     )
     full_payload = build_solve_payload(serving_plan, chip=chip, top_k=None)
     k_payload = build_solve_payload(serving_plan, chip=chip, top_k=top_k)
@@ -745,6 +749,7 @@ def test_solve_cli_pins_symmetric_and_asymmetric_budgets(
         capsys,
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--isl",
@@ -786,6 +791,7 @@ def test_solve_cli_pins_symmetric_and_asymmetric_budgets(
         capsys,
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--isl",
@@ -827,22 +833,19 @@ def test_solve_max_instances_budget_and_cli_guard(
 ) -> None:
     """Verify max_instances library budget, CLI mixed rejection, and disagg pair."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
-    lib_scen = TrafficScenario(
-        name="lib-max-inst",
+    lib_scen = make_scenario(
+        "lib-max-inst",
         isl=_PINNED_ISL,
         osl=_PINNED_OSL,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
         think_time_s=None,
         concurrencies=(_CONCURRENCY_FOUR,),
-        kv_working_set_turns=1.0,
     )
     lib_plan = solve_serving_plan(
         bundle.geometry,
         bundle.dtypes,
         CHIPS["tpu7x"],
         lib_scen,
-        SolveOptions(mode="mixed", max_instances=_MAX_INSTANCES_TWO),
+        mixed_opts(max_instances=_MAX_INSTANCES_TWO, compute_crossovers=False),
     )
     assert lib_plan.budget_source == "max_instances"
     lib_payload = build_solve_payload(lib_plan, chip=CHIPS["tpu7x"])
@@ -880,6 +883,7 @@ def test_solve_max_instances_budget_and_cli_guard(
         capsys,
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--chip-spec",
@@ -904,15 +908,12 @@ def test_solve_max_instances_budget_and_cli_guard(
 def test_solve_validation_rejects_invalid_pins_and_warns_unknown_think_time() -> None:
     """Verify invalid pin failures and UNKNOWN_THINK_TIME_WARNING on omitted pause."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
-    base_scen = TrafficScenario(
-        name="pin-err",
+    base_scen = make_scenario(
+        "pin-err",
         isl=_PINNED_ISL,
         osl=_PINNED_OSL,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
         think_time_s=None,
         concurrencies=(_CONCURRENCY_FOUR,),
-        kv_working_set_turns=1.0,
         tpot_slo_ms=_PINNED_TPOT_SLO_MS,
     )
     with pytest.raises(ValueError, match="Unknown decode_topology"):
@@ -925,6 +926,7 @@ def test_solve_validation_rejects_invalid_pins_and_warns_unknown_think_time() ->
                 mode="mixed",
                 max_chips=_NUM_CHIPS_FOUR,
                 decode_topology="9x9x9",
+                compute_crossovers=False,
             ),
         )
     with pytest.raises(ValueError, match="mode='mixed'"):
@@ -937,6 +939,7 @@ def test_solve_validation_rejects_invalid_pins_and_warns_unknown_think_time() ->
                 mode="mixed",
                 max_chips=_BUDGET_EIGHT_CHIPS,
                 pd_ratio=(1, 1),
+                compute_crossovers=False,
             ),
         )
     single_slo_plan = solve_serving_plan(
@@ -944,20 +947,16 @@ def test_solve_validation_rejects_invalid_pins_and_warns_unknown_think_time() ->
         bundle.dtypes,
         CHIPS["tpu7x"],
         base_scen,
-        SolveOptions(mode="mixed", max_chips=_NUM_CHIPS_FOUR),
+        SolveOptions(mode="mixed", max_chips=_NUM_CHIPS_FOUR, compute_crossovers=False),
     )
     assert UNKNOWN_THINK_TIME_WARNING in single_slo_plan.warnings
 
-    osl_one_tpot_only = TrafficScenario(
-        name="osl1-tpot-only-no-think",
+    osl_one_tpot_only = make_scenario(
+        "osl1-tpot-only-no-think",
         isl=_PINNED_ISL,
         osl=1,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
         think_time_s=None,
         concurrencies=(1,),
-        kv_working_set_turns=1.0,
-        ttft_slo_ms=None,
         tpot_slo_ms=10.0,
     )
     osl_one_plan = solve_serving_plan(
@@ -965,7 +964,7 @@ def test_solve_validation_rejects_invalid_pins_and_warns_unknown_think_time() ->
         bundle.dtypes,
         CHIPS["tpu7x"],
         osl_one_tpot_only,
-        SolveOptions(mode="mixed", max_chips=_NUM_CHIPS_FOUR),
+        SolveOptions(mode="mixed", max_chips=_NUM_CHIPS_FOUR, compute_crossovers=False),
     )
     assert UNKNOWN_THINK_TIME_WARNING not in osl_one_plan.warnings
 
@@ -1059,6 +1058,7 @@ def test_cli_num_chips_alias_and_json_hf_config_diffs(
     cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
     base_argv = [
         "solve",
+        "--no-crossover",
         "--config",
         str(cfg_path),
         "--example-scenario",
@@ -1128,7 +1128,7 @@ def test_top_layouts_and_roles_preserve_rank0_opposite_anchor() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", topologies=(TOPOLOGIES["2x2x1"],)),
+        mixed_opts(TOPOLOGIES["2x2x1"], compute_crossovers=False),
     )
     slo_pts = [pt for pt in base_plan.candidates if pt.slo_met]
     assert len(slo_pts) >= top_k_limit
@@ -1222,10 +1222,8 @@ def test_hbm_reserve_gb_not_shadowed_by_derived_utilization() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="mixed",
-            topologies=(TOPOLOGIES["2x2x1"],),
-            hbm_reserve_gb=reserve_gb,
+        mixed_opts(
+            TOPOLOGIES["2x2x1"], hbm_reserve_gb=reserve_gb, compute_crossovers=False
         ),
     )
     assert plan_reserve.hbm_reserve_gb == pytest.approx(reserve_gb)
@@ -1240,10 +1238,8 @@ def test_hbm_reserve_gb_not_shadowed_by_derived_utilization() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="mixed",
-            topologies=(TOPOLOGIES["2x2x1"],),
-            hbm_utilization=target_util,
+        mixed_opts(
+            TOPOLOGIES["2x2x1"], hbm_utilization=target_util, compute_crossovers=False
         ),
     )
     assert plan_util.hbm_limit_source == "utilization"
@@ -1267,11 +1263,11 @@ def test_build_solve_payload_includes_hbm_utilization_and_provenance() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="mixed",
-            topologies=(TOPOLOGIES["2x2x1"],),
+        mixed_opts(
+            TOPOLOGIES["2x2x1"],
             hbm_reserve_gb=0.0,
             hbm_utilization=1.0,
+            compute_crossovers=False,
         ),
     )
     payload_full = build_solve_payload(plan_full, chip=chip, model="qwen3_5")
@@ -1283,10 +1279,8 @@ def test_build_solve_payload_includes_hbm_utilization_and_provenance() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="mixed",
-            topologies=(TOPOLOGIES["2x2x1"],),
-            hbm_utilization=target_util,
+        mixed_opts(
+            TOPOLOGIES["2x2x1"], hbm_utilization=target_util, compute_crossovers=False
         ),
     )
     payload_cap = build_solve_payload(plan_cap, chip=chip, model="qwen3_5")
@@ -1478,28 +1472,24 @@ def test_ordered_candidates_distinguish_prefill_mesh_families() -> None:
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     geometry, dtypes = bundle.geometry, bundle.dtypes
     target_concurrency = 16
-    scenario = rf_pkg.TrafficScenario(
-        name="disagg-prefill-diversity",
+    scenario = make_scenario(
+        "disagg-prefill-diversity",
         isl=4096,
         osl=512,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
         think_time_s=None,
         concurrencies=(target_concurrency,),
-        kv_working_set_turns=1.0,
     )
     serving_plan = rf_pkg.solve_serving_plan(
         geometry,
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         scenario,
-        rf_pkg.SolveOptions(
-            mode="disagg",
+        disagg_opts(
             max_chips=8,
             prefill_topology="2x2x1",
             decode_topology="2x2x1",
             pd_ratio=(1, 1),
-            include_pairs=True,
+            compute_crossovers=False,
         ),
     )
     ordered = rf_pkg.ordered_candidates_by_concurrency(serving_plan)
@@ -1524,22 +1514,15 @@ def test_reference_layout_rank_compares_same_concurrency_peers() -> None:
     """Reference layout ranking compares strictly against same-concurrency peers."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     geometry, dtypes = bundle.geometry, bundle.dtypes
-    scenario = rf_pkg.TrafficScenario(
-        name="ref-rank-same-conc",
-        isl=2048,
-        osl=256,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
-        think_time_s=None,
-        concurrencies=(1, 64),
-        kv_working_set_turns=1.0,
+    scenario = make_scenario(
+        "ref-rank-same-conc", think_time_s=None, concurrencies=(1, 64)
     )
     serving_plan = rf_pkg.solve_serving_plan(
         geometry,
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         scenario,
-        rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     conc_one_points = [
         point for point in serving_plan.candidates if point.concurrency == 1
@@ -1561,125 +1544,122 @@ def test_reference_layout_rank_compares_same_concurrency_peers() -> None:
     [
         (
             "P: PP4 / D: TP8 x EP8",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "disaggregated mode",
         ),
         (
             "TP8 x EP8",
-            rf_pkg.SolveOptions(mode="disagg", max_chips=8),
+            rf_pkg.SolveOptions(mode="disagg", max_chips=8, compute_crossovers=False),
             "none",
             "single-pool layout",
         ),
         (
             "TP3",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "does not divide the attention heads",
         ),
         (
             "TP16 x EP16",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
             "gdn",
             "not a valid linear-attention shard degree",
         ),
         (
             "PP999",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "exceeds model layers",
         ),
         (
             "TP2 x DCP4",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "is not physically valid for TP2",
         ),
         (
             "TP8 x EP3",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "is not physically divisible",
         ),
         (
             "TP4 x DP3 x EP6",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
             "ep_gt_tp",
             "is not physically divisible",
         ),
         (
             "TP4 x PCP2 x EP8",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "mixed layout requires PCP1",
         ),
         (
             "P: TP8 x EP8 / D: TP4 x PCP2 x EP8",
-            rf_pkg.SolveOptions(mode="disagg", max_chips=8, include_pairs=True),
+            disagg_opts(max_chips=8, include_pairs=True, compute_crossovers=False),
             "none",
             "decode pool requires PCP1",
         ),
         (
             "TP16 x EP16",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=8, decode_topology="2x2x1"),
+            rf_pkg.SolveOptions(
+                mode="mixed",
+                max_chips=8,
+                decode_topology="2x2x1",
+                compute_crossovers=False,
+            ),
             "none",
             "pinned decode topology 2x2x1",
         ),
         (
             "TP2 x DP3",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "no searched slice has that many",
         ),
         (
             "TP16 x EP16",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "exceeding max_chips=4",
         ),
         (
             "P: TP8 x EP8 / D: TP8 x EP8",
-            rf_pkg.SolveOptions(
-                mode="disagg", max_chips=8, pd_ratio=(2, 2), include_pairs=True
-            ),
+            disagg_opts(max_chips=8, pd_ratio=(2, 2), compute_crossovers=False),
             "none",
             "exceeding max_chips=8",
         ),
         (
             "P: TP8 x EP8 / D: TP8 x EP8",
-            rf_pkg.SolveOptions(mode="disagg", max_chips=4, include_pairs=True),
+            disagg_opts(max_chips=4, include_pairs=True, compute_crossovers=False),
             "none",
             "1P+1D",
         ),
         (
             "P: TP8 x EP8 / D: TP8 x EP8",
-            rf_pkg.SolveOptions(
-                mode="disagg",
-                max_chips=32,
-                pd_ratio=(2, 2),
-                max_instances=3,
-                include_pairs=True,
+            disagg_opts(
+                max_chips=32, pd_ratio=(2, 2), max_instances=3, compute_crossovers=False
             ),
             "none",
             "exceeding max_instances=3",
         ),
         (
             "P: TP8 x EP8 / D: TP8 x EP8",
-            rf_pkg.SolveOptions(
-                mode="disagg", max_chips=32, max_instances=1, include_pairs=True
-            ),
+            disagg_opts(max_chips=32, max_instances=1, compute_crossovers=False),
             "none",
             "exceeding max_instances=1",
         ),
         (
             "P: TP8 x EP8 / D: TP8 x EP8",
-            rf_pkg.SolveOptions(mode="disagg", max_chips=8, include_pairs=False),
+            disagg_opts(max_chips=8, include_pairs=False, compute_crossovers=False),
             "none",
             "pair candidates are off",
         ),
         (
             "TP8 x EP8",
-            rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+            rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
             "none",
             "enumerated, but no searched point",
         ),
@@ -1799,6 +1779,7 @@ def test_parse_layout_valid_and_cli_reference_rejection(
 
     base_argv = [
         "solve",
+        "--no-crossover",
         "--config",
         str(cfg_path),
         "--example-scenario",
@@ -1827,22 +1808,15 @@ def test_concurrency_top_k_never_crowns_slo_failing_points() -> None:
     """concurrency_top_k labels SLO-failing candidates as ruled_out, never frontier."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     geometry, dtypes = bundle.geometry, bundle.dtypes
-    base_scenario = rf_pkg.TrafficScenario(
-        name="slo-split-probe",
-        isl=2048,
-        osl=256,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
-        think_time_s=None,
-        concurrencies=(16,),
-        kv_working_set_turns=1.0,
+    base_scenario = make_scenario(
+        "slo-split-probe", think_time_s=None, concurrencies=(16,)
     )
     base_plan = rf_pkg.solve_serving_plan(
         geometry,
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         base_scenario,
-        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
     )
     tpots = sorted(point.est_tpot_ms for point in base_plan.candidates)
     assert len(tpots) >= _MIN_SYNTH_CANDIDATES
@@ -1853,7 +1827,7 @@ def test_concurrency_top_k_never_crowns_slo_failing_points() -> None:
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         replace(base_scenario, name="slo-split-mixed", tpot_slo_ms=mid_tpot),
-        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
     )
     mixed_payload = build_solve_payload(
         mixed_plan, chip=rf_pkg.CHIPS["tpu7x"], dtypes=dtypes
@@ -1873,7 +1847,7 @@ def test_concurrency_top_k_never_crowns_slo_failing_points() -> None:
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         replace(base_scenario, name="slo-split-none", tpot_slo_ms=0.001),
-        rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     impossible_payload = build_solve_payload(
         impossible_plan, chip=rf_pkg.CHIPS["tpu7x"], dtypes=dtypes
@@ -1888,22 +1862,19 @@ def test_bound_families_apply_speculative_accept_len(fixture_name: str) -> None:
     """Speculative decode bound families divide TPOT lower bound by accept_len."""
     bundle = load_locked_bundle(fixture_name)
     geometry, dtypes = bundle.geometry, bundle.dtypes
-    scenario = rf_pkg.TrafficScenario(
-        name="spec-decode-bound-family",
-        isl=2048,
-        osl=256,
+    scenario = make_scenario(
+        "spec-decode-bound-family",
         prefix_hit_rate=0.5,
         accept_len=3.0,
         think_time_s=None,
         concurrencies=(1, 16),
-        kv_working_set_turns=1.0,
     )
     serving_plan = rf_pkg.solve_serving_plan(
         geometry,
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         scenario,
-        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
     )
     families_by_conc = rf_pkg.build_bound_families_by_concurrency(serving_plan)
     assert families_by_conc
@@ -1934,22 +1905,13 @@ def test_pool_only_disagg_families_rank_roles_separately_and_render_clean_html(
     """Pool-only disagg ranks decode and prefill separately with clean HTML members."""
     bundle = load_locked_bundle(fixture_name)
     geometry, dtypes = bundle.geometry, bundle.dtypes
-    scenario = rf_pkg.TrafficScenario(
-        name="pool-only-disagg",
-        isl=2048,
-        osl=256,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
-        think_time_s=None,
-        concurrencies=(4,),
-        kv_working_set_turns=1.0,
-    )
+    scenario = make_scenario("pool-only-disagg", think_time_s=None, concurrencies=(4,))
     serving_plan = rf_pkg.solve_serving_plan(
         geometry,
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         scenario,
-        rf_pkg.SolveOptions(mode="disagg", max_chips=8, include_pairs=False),
+        disagg_opts(max_chips=8, include_pairs=False, compute_crossovers=False),
     )
     payload = build_solve_payload(
         serving_plan, chip=rf_pkg.CHIPS["tpu7x"], dtypes=dtypes
@@ -1987,27 +1949,16 @@ def test_reference_layout_multi_ratio_disagg_and_sort_by(
     bundle = load_locked_bundle(fixture_name)
     geometry, dtypes = bundle.geometry, bundle.dtypes
     topo_2x2x2 = rf_pkg.TOPOLOGIES["2x2x2"]
-    scenario = rf_pkg.TrafficScenario(
-        name="disagg-multi-ratio",
-        isl=2048,
-        osl=256,
-        prefix_hit_rate=0.0,
-        accept_len=1.0,
-        think_time_s=None,
-        concurrencies=(_CONCURRENCY_FOUR,),
-        kv_working_set_turns=1.0,
+    scenario = make_scenario(
+        "disagg-multi-ratio", think_time_s=None, concurrencies=(_CONCURRENCY_FOUR,)
     )
     serving_plan = rf_pkg.solve_serving_plan(
         geometry,
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         scenario,
-        rf_pkg.SolveOptions(
-            mode="disagg",
-            max_chips=24,
-            topologies=(topo_2x2x2,),
-            sort_by=sort_by,
-            include_pairs=True,
+        disagg_opts(
+            topo_2x2x2, max_chips=24, sort_by=sort_by, compute_crossovers=False
         ),
     )
     assert serving_plan.candidates
@@ -2049,7 +2000,7 @@ def test_top_k_one_preserves_reference_and_interactivity_roles(
         dtypes,
         rf_pkg.CHIPS["tpu7x"],
         scenario,
-        rf_pkg.SolveOptions(mode="mixed", max_chips=8, sort_by="interactivity"),
+        mixed_opts(max_chips=8, sort_by="interactivity", compute_crossovers=False),
     )
     full_families = rf_pkg.build_bound_families_by_concurrency(full_plan)
     ref_candidate = full_plan.candidates[-1]
@@ -2058,6 +2009,7 @@ def test_top_k_one_preserves_reference_and_interactivity_roles(
         capsys,
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -2089,6 +2041,7 @@ def test_top_k_one_preserves_reference_and_interactivity_roles(
     text_exit_code = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -2122,7 +2075,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     points_by_concurrency: dict[int, list[rf_pkg.ParetoPoint]] = {}
     for point in base_plan.candidates:
@@ -2199,7 +2152,7 @@ def test_bound_family_binding_matches_members_zero_on_tpot_floor_ties() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", topologies=(TOPOLOGIES["2x2x1"],)),
+        mixed_opts(TOPOLOGIES["2x2x1"], compute_crossovers=False),
     )
     sample = next(pt for pt in base_plan.candidates if pt.decode_floor is not None)
     assert sample.decode_floor is not None
@@ -2246,17 +2199,8 @@ def test_top_layouts_bounded_top_k_preserves_fastest_and_min_bound_anchors() -> 
         bundle.geometry,
         bundle.dtypes,
         rf_pkg.CHIPS["tpu7x"],
-        rf_pkg.TrafficScenario(
-            name="anchor-collision",
-            isl=2048,
-            osl=256,
-            prefix_hit_rate=0.0,
-            accept_len=1.0,
-            think_time_s=0.0,
-            concurrencies=(16,),
-            kv_working_set_turns=1.0,
-        ),
-        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+        make_scenario("anchor-collision", concurrencies=(16,)),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
     )
     assert len(base_plan.candidates) >= _TOP_K_FIVE
     base_pts = list(base_plan.candidates[:_TOP_K_FIVE])
@@ -2357,17 +2301,8 @@ def test_bound_family_tie_breaks_best_point_on_ttft_floor() -> None:
         bundle.geometry,
         bundle.dtypes,
         rf_pkg.CHIPS["tpu7x"],
-        rf_pkg.TrafficScenario(
-            name="ttft-tie-break",
-            isl=2048,
-            osl=256,
-            prefix_hit_rate=0.0,
-            accept_len=1.0,
-            think_time_s=0.0,
-            concurrencies=(16,),
-            kv_working_set_turns=1.0,
-        ),
-        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+        make_scenario("ttft-tie-break", concurrencies=(16,)),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8, compute_crossovers=False),
     )
     assert base_plan.candidates
     base_pt = base_plan.candidates[0]
@@ -2492,12 +2427,7 @@ def test_ceiling_rows_distinguish_asymmetric_disagg_pd_ratios() -> None:
         bundle.dtypes,
         CHIPS["tpu7x"],
         scenario,
-        SolveOptions(
-            mode="disagg",
-            include_pairs=True,
-            max_chips=12,
-            topologies=(TOPOLOGIES["2x2x1"],),
-        ),
+        disagg_opts(TOPOLOGIES["2x2x1"], max_chips=12, compute_crossovers=False),
     )
     disagg_rows = emit_ceiling_rows(disagg_plan)
     assert disagg_rows
@@ -2518,11 +2448,7 @@ def test_ceiling_rows_distinguish_asymmetric_disagg_pd_ratios() -> None:
         bundle.dtypes,
         CHIPS["tpu7x"],
         scenario,
-        SolveOptions(
-            mode="mixed",
-            max_chips=4,
-            topologies=(TOPOLOGIES["2x2x1"],),
-        ),
+        mixed_opts(TOPOLOGIES["2x2x1"], max_chips=4, compute_crossovers=False),
     )
     mixed_rows = emit_ceiling_rows(mixed_plan)
     assert mixed_rows
@@ -2580,12 +2506,11 @@ def test_solve_max_instances_budget_is_zero_not_single_slice() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="disagg",
+        disagg_opts(
+            TOPOLOGIES["2x2x1"],
             max_chips=None,
             max_instances=expected_instances,
-            include_pairs=True,
-            topologies=(TOPOLOGIES["2x2x1"],),
+            compute_crossovers=False,
         ),
     )
     assert serving_plan.budget_source == "max_instances"
@@ -2607,7 +2532,7 @@ def test_search_stats_tracks_pools_only_disagg_funnel_and_pairs_flag() -> None:
         bundle.dtypes,
         chip,
         base_scen,
-        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+        disagg_opts(topo, include_pairs=False, compute_crossovers=False),
     )
     tpot_vals = sorted(
         rec.tpot_ms for rec in baseline_plan.decode_pools if rec.tpot_ms is not None
@@ -2623,7 +2548,7 @@ def test_search_stats_tracks_pools_only_disagg_funnel_and_pairs_flag() -> None:
         bundle.dtypes,
         chip,
         slo_scen,
-        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+        disagg_opts(topo, include_pairs=False, compute_crossovers=False),
     )
     pools_only_payload = build_solve_payload(pools_only_plan, chip=chip)
     pools_search = pools_only_payload["search"]
@@ -2644,12 +2569,7 @@ def test_search_stats_tracks_pools_only_disagg_funnel_and_pairs_flag() -> None:
         bundle.dtypes,
         chip,
         slo_scen,
-        SolveOptions(
-            mode="disagg",
-            include_pairs=True,
-            max_chips=topo.num_chips * 2,
-            topologies=(topo,),
-        ),
+        disagg_opts(topo, max_chips=topo.num_chips * 2, compute_crossovers=False),
     )
     paired_payload = build_solve_payload(paired_plan, chip=chip)
     paired_search = paired_payload["search"]
@@ -2662,7 +2582,12 @@ def test_search_stats_tracks_pools_only_disagg_funnel_and_pairs_flag() -> None:
         bundle.dtypes,
         chip,
         slo_scen,
-        SolveOptions(mode="auto", include_pairs=False, topologies=(topo,)),
+        SolveOptions(
+            mode="auto",
+            include_pairs=False,
+            topologies=(topo,),
+            compute_crossovers=False,
+        ),
     )
     auto_payload = build_solve_payload(auto_mixed_plan, chip=chip)
     auto_search = auto_payload["search"]
@@ -2692,7 +2617,7 @@ def test_top_layouts_unbounded_preserves_opposite_frontier_anchor_and_chip_tiebr
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", topologies=(TOPOLOGIES["2x2x1"],)),
+        mixed_opts(TOPOLOGIES["2x2x1"], compute_crossovers=False),
     )
     slo_pts = [pt for pt in base_plan.candidates if pt.slo_met]
     assert len(slo_pts) >= _TOP_K_THREE
@@ -2851,10 +2776,10 @@ def test_sort_by_invariance_on_candidates_frontier_and_funnel(
             prefix_hit_rate=_RESIDUAL_PREFIX_HIT_RATE,
             concurrencies=_RESIDUAL_CONCURRENCIES,
         )
-        opts_base = SolveOptions(
-            mode="mixed",
+        opts_base = mixed_opts(
+            (TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]),
             max_chips=_BUDGET_EIGHT_CHIPS,
-            topologies=(TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]),
+            compute_crossovers=False,
         )
     else:
         scenario = make_scenario(
@@ -2870,6 +2795,7 @@ def test_sort_by_invariance_on_candidates_frontier_and_funnel(
             max_chips=_RESIDUAL_DISAGG_CHIPS,
             max_instances=_POOL_TWO_INSTANCES,
             topologies=(TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]),
+            compute_crossovers=False,
         )
 
     plan_tput = solve_serving_plan(
@@ -2965,6 +2891,7 @@ def test_top_layouts_is_exact_deduped_prefix_across_modes(
             max_instances=_POOL_TWO_INSTANCES if mode == "disagg" else None,
             topologies=(TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]),
             sort_by=sort_by,
+            compute_crossovers=False,
         ),
     )
     assert plan.candidates
@@ -2991,7 +2918,7 @@ def test_bound_family_ranks_are_order_and_sort_by_invariant_and_prefer_pareto() 
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     distinct_families: dict[tuple[object, ...], ParetoPoint] = {}
     for pt in base_plan.candidates:
@@ -3112,11 +3039,11 @@ def test_bound_family_ranks_are_order_and_sort_by_invariant_and_prefer_pareto() 
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="disagg",
+        disagg_opts(
+            TOPOLOGIES["2x2x1"],
             include_pairs=False,
             max_chips=_BUDGET_EIGHT_CHIPS,
-            topologies=(TOPOLOGIES["2x2x1"],),
+            compute_crossovers=False,
         ),
     )
     dec_fams: dict[tuple[object, ...], rf_pkg.PoolFloorRecord] = {}
@@ -3183,12 +3110,7 @@ def test_reference_layout_distinguishes_pd_ratios_and_instance_counts() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="disagg",
-            include_pairs=True,
-            max_chips=12,
-            topologies=(TOPOLOGIES["2x2x1"],),
-        ),
+        disagg_opts(TOPOLOGIES["2x2x1"], max_chips=12, compute_crossovers=False),
     )
     by_axes: dict[tuple[str, str], list[ParetoPoint]] = {}
     for pt in disagg_plan.candidates:
@@ -3239,7 +3161,7 @@ def test_reference_layout_distinguishes_pd_ratios_and_instance_counts() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     cands = [pt for pt in mixed_plan.candidates if pt.decode_floor is not None]
     assert len(cands) >= _MIN_ENTRIES_FOR_OPPOSITE_ROLE
@@ -3310,7 +3232,7 @@ def test_feasible_reference_layout_ranks_only_against_non_ruled_out_peers() -> N
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     by_label: dict[str, ParetoPoint] = {}
     for pt in base_plan.candidates:
@@ -3391,6 +3313,7 @@ def test_provenance_records_aux_dtype_override(
     rc = cli.main(
         [
             "solve",
+            "--no-crossover",
             "--config",
             str(cfg_path),
             "--example-scenario",
@@ -3436,7 +3359,7 @@ def test_concurrency_top_k_assigns_frontier_roles_when_all_surviving_are_undecid
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     by_layout: dict[tuple[object, ...], ParetoPoint] = {}
     for pt in base_plan.candidates:
@@ -3488,7 +3411,7 @@ def test_ceiling_rows_include_bound_ttft_and_slo_verdict() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     assert len(plan.candidates) >= _MIN_SYNTH_CANDIDATES
     sample = plan.candidates[:_MIN_SYNTH_CANDIDATES]
@@ -3525,14 +3448,14 @@ def test_disagg_payload_omits_prefill_chunk_assumption() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="disagg", include_pairs=True, max_chips=_BUDGET_EIGHT_CHIPS),
+        disagg_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     mixed_plan = solve_serving_plan(
         bundle.geometry,
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=_BUDGET_EIGHT_CHIPS),
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
     )
     disagg_names = {
         item["name"]
@@ -3559,7 +3482,7 @@ def test_top_k_preserves_frontier_roles_and_html_bounds() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     pay_full = rf_pkg.build_solve_payload(
         plan, chip=chip, dtypes=bundle.dtypes, top_k=None
@@ -3593,7 +3516,7 @@ def test_pools_only_undecided_and_zero_decode_oom() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        rf_pkg.SolveOptions(mode="disagg", max_chips=4, include_pairs=False),
+        disagg_opts(max_chips=4, include_pairs=False, compute_crossovers=False),
     )
     payload = rf_pkg.build_solve_payload(plan, chip=chip, dtypes=bundle.dtypes)
     fams = payload["bound_families_by_concurrency"].get("128", [])
@@ -3619,6 +3542,7 @@ def test_pools_only_undecided_and_zero_decode_oom() -> None:
             hbm_utilization=0.40,
             prefill_topology="2x2x2",
             decode_topology="2x2x1",
+            compute_crossovers=False,
         ),
     )
     assert oom_plan.prefill_pools
@@ -3641,7 +3565,7 @@ def test_concurrency_top_k_undecided_margin_vs_rank1() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        rf_pkg.SolveOptions(mode="mixed", max_chips=4),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     assert any(
         rf_pkg.schema.effective_slo_verdict(pt) == SLO_VERDICT_UNDECIDED
@@ -3680,7 +3604,7 @@ def test_ceiling_row_and_pool_label_include_residual_and_moe_dispatch() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=4),
+        SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     rows = emit_ceiling_rows(mixed_plan)
     assert rows
@@ -3704,12 +3628,7 @@ def test_ceiling_row_and_pool_label_include_residual_and_moe_dispatch() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(
-            mode="disagg",
-            max_chips=8,
-            include_pairs=True,
-            topologies=(TOPOLOGIES["2x2x1"],),
-        ),
+        disagg_opts(TOPOLOGIES["2x2x1"], max_chips=8, compute_crossovers=False),
     )
     disagg_rows = emit_ceiling_rows(disagg_plan)
     assert disagg_rows
@@ -3752,7 +3671,7 @@ def test_cached_hash_absent_from_serialized_payloads(
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=4),
+        SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     payload = build_solve_payload(solved, chip=chip, dtypes=bundle.dtypes, top_k=2)
     assert "_hash" not in payload["chip_spec"]
@@ -3792,7 +3711,8 @@ def test_cached_hash_absent_from_serialized_payloads(
                     "c = CHIPS['tpu7x']; "
                     "sc = build_example_scenario('chat-8k1k'); "
                     "p = solve_serving_plan(b.geometry, b.dtypes, c, sc, "
-                    "SolveOptions(mode='mixed', max_chips=4)); "
+                    "SolveOptions(mode='mixed', max_chips=4, "
+                    "compute_crossovers=False)); "
                     "print(format_solve_json(build_solve_payload("
                     "p, chip=c, dtypes=b.dtypes, top_k=2)))"
                 ),
@@ -3827,7 +3747,7 @@ def test_ceiling_row_and_pool_label_include_uneven_pp_layer_partition() -> None:
         bundle.dtypes,
         chip,
         scenario,
-        SolveOptions(mode="mixed", max_chips=4),
+        SolveOptions(mode="mixed", max_chips=4, compute_crossovers=False),
     )
     pp2_pt = next(pt for pt in plan.candidates if pt.decode_pool.pp == _PP_TWO)
     uneven_part = (32, 28)
@@ -3846,3 +3766,112 @@ def test_ceiling_row_and_pool_label_include_uneven_pp_layer_partition() -> None:
     assert rows[0]["prefill_pp_layer_partition"] is None
     assert "32+28" in _format_pool_label(uneven_pt)
     assert "30+30" not in _format_pool_label(even_pt)
+
+
+def test_reference_layout_report_exposes_ordered_family_peer() -> None:
+    """Verify reference_layout_report sets family_in_ordered_top_k and peer."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = make_scenario("ordered-peer-report", concurrencies=(_CONCURRENCY_FOUR,))
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        mixed_opts(max_chips=_BUDGET_EIGHT_CHIPS, compute_crossovers=False),
+    )
+    assert plan.recommended is not None
+    assert plan.recommended.decode_pool.instances == 1
+    rec_label = format_parallelism(asdict(plan.recommended.decode_pool))
+    report = rf_pkg.reference_layout_report(plan, rec_label, "", top_k=_TOP_K_THREE)
+    assert report["found"] is True
+    assert report["family_in_ordered_top_k"] is True
+    assert isinstance(report["ordered_family_peer"], str)
+    assert rec_label in report["ordered_family_peer"]
+
+
+def test_emit_payload_includes_crossover_fields() -> None:
+    """Verify build_solve_payload preserves winner range and crossover hit rate."""
+    chip = CHIPS["tpu7x"]
+    scen = make_scenario(
+        "emit-crossover-fields",
+        isl=4096,
+        osl=512,
+        prefix_hit_rate=0.5,
+        concurrencies=(16,),
+        kv_working_set_turns=4.0,
+    )
+    bundle, plan = eval_locked_plan(
+        "qwen3_5_397b_fp8.json",
+        scen,
+        mixed_opts((TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]), max_chips=8),
+    )
+    assert plan.winner_prefix_hit_range is not None
+    payload = build_solve_payload(plan, chip=chip, dtypes=bundle.dtypes)
+    expected_range = [float(x) for x in plan.winner_prefix_hit_range]
+    assert list(payload["winner_prefix_hit_range"]) == expected_range
+    assert payload["prefix_hit_crossover_rate"] == plan.prefix_hit_crossover_rate
+    json_payload = json.loads(format_solve_json(payload))
+    assert json_payload["winner_prefix_hit_range"] == expected_range
+    assert json_payload["prefix_hit_crossover_rate"] == plan.prefix_hit_crossover_rate
+
+
+def test_dataclass_to_dict_caches_frozen_primitive_tuples_and_skips_mutable() -> None:
+    """Leaf tuple caching speeds up frozen pools while keeping mutable safety."""
+    pool = PoolMeshPlan(
+        role="decode",
+        instances=1,
+        topology="2x2x1",
+        chips_per_instance=4,
+        tp=4,
+        dp=1,
+        ep=1,
+        pp=2,
+        pcp=1,
+        kv_split=1,
+        mesh_axes=(2, 2, 1, 1),
+        hbm_used_gb=32.0,
+        hbm_limit_gb=128.0,
+        pp_layer_partition=(16, 16),
+    )
+    dc_cache: dict[int, dict[str, object]] = {}
+    first = dataclass_to_dict(pool, cache=dc_cache)
+    assert id(pool) in dc_cache
+    assert first == asdict(pool)
+    mutated_tp = 999
+    first["tp"] = mutated_tp
+    second = dataclass_to_dict(pool, cache=dc_cache)
+    assert second == asdict(pool)
+    assert second["tp"] == pool.tp
+
+    @dataclass
+    class _MutableBox:
+        """Mutable dataclass used to verify non-frozen cache bypass."""
+
+        value: int
+        items: tuple[int, ...]
+
+    initial_val, updated_val, pair_items = 3, 7, (1, 2)
+    box = _MutableBox(value=initial_val, items=pair_items)
+    assert dataclass_to_dict(box, cache=dc_cache) == {
+        "value": initial_val,
+        "items": pair_items,
+    }
+    assert id(box) not in dc_cache
+    box.value = updated_val
+    assert dataclass_to_dict(box, cache=dc_cache) == {
+        "value": updated_val,
+        "items": pair_items,
+    }
+
+    bundle, solved = eval_locked_plan(
+        "qwen3_5_397b_fp8.json",
+        make_scenario("dc-cache-parity", concurrencies=(1, 16)),
+        mixed_opts(max_chips=8, compute_crossovers=False),
+    )
+    payload = build_solve_payload(
+        solved, chip=CHIPS["tpu7x"], dtypes=bundle.dtypes, top_k=2
+    )
+    assert payload[
+        "bound_families_by_concurrency"
+    ] == rf_pkg.build_bound_families_by_concurrency(solved)
