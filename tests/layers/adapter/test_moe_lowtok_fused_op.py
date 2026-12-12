@@ -420,6 +420,54 @@ def test_the_program_runs_the_kernel_only_where_its_vmem_plan_fits(monkeypatch, 
     )
 
 
+@pytest.mark.parametrize(
+    "rows, path", [(4, "kernel"), (5, "grouped")], ids=["under_the_cap", "above_it"]
+)
+def test_a_step_past_the_vmem_plan_runs_the_scores_entrys_own_path(
+    monkeypatch, rows, path
+):
+    """A step whose VMEM plan does not fit runs XLA's collectives around the
+    scores entry's path on the gathered rows, so under the cap it still takes
+    the few-token kernel, unfused, and above the cap the grouped matmul (a
+    one-core mesh, the op's cap and the scores entry's both 4)."""
+    ran = []
+
+    def path_of(name):
+        def run(x, *args, **kwargs):
+            ran.append((name, x.shape[0]))
+            return x
+
+        return run
+
+    monkeypatch.setattr(op.fused_collectives, "fits_vmem", lambda *args: False)
+    monkeypatch.setattr(
+        op.fused_collectives, "moe_lowtok_fused", Mock(side_effect=AssertionError)
+    )
+    monkeypatch.setattr(op.moe_lowtok_scores, "moe_lowtok", path_of("kernel"))
+    monkeypatch.setattr(op.moe_lowtok_scores, "fused_moe_func", path_of("grouped"))
+    mesh = Mesh(
+        np.asarray(jax.devices()[:1]).reshape(1, 1),
+        axis_names=(DP_AXIS_NAME, TP_AXIS_NAME),
+    )
+    statics = op.moe_lowtok_scores.op_statics()._replace(max_tokens=4, router="sort")
+    fn = op.program(
+        mesh, TOPK, 4, topk_weights_dtype=jnp.dtype(jnp.bfloat16), statics=statics
+    )
+    hidden, inter, experts = 256, 512, 8
+    jax.eval_shape(
+        fn,
+        jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, 2 * experts), jnp.bfloat16),
+        jax.ShapeDtypeStruct((experts, hidden, 2 * inter), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((experts, inter, hidden), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((experts, 1, 1, 2 * inter), jnp.float32),
+        jax.ShapeDtypeStruct((experts, 1, 1, hidden), jnp.float32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((1, 1), jnp.int32),
+    )
+    assert ran == [(path, rows)]
+
+
 def test_serves_a_replicated_step_of_a_layer_with_its_op(monkeypatch, replicated):
     monkeypatch.setattr(op, "_ARMED", True)
     assert op.serves(_layer(object()), is_sequence_parallel=True) is True

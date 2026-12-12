@@ -1200,7 +1200,9 @@ def test_compiled_op_program_at_the_qwen3_5_decode_shapes_on_tpu(
 ):
     """The torch op's program at the Qwen3.5-397B MoE layer's shapes and the
     served cap: the fused kernel up to the largest row count whose VMEM plan
-    fits, the grouped matmul path above it."""
+    fits; above it, XLA's collectives around the scores entry's path, which
+    is the unfused few-token kernel under the cap (96 rows per engine) and the
+    grouped matmul above it (128)."""
     rows = Q35_OP_CASES[name][0]
     run = _op_runner(tpu_mesh, Q35_OP_CAP, Q35_GEOMETRY)
     case = _op_summary(*run(rows), rows)
