@@ -424,7 +424,10 @@ def generate_mask(
         #   offset = causal_offset - bq_start
         offset = step_meta.causal_offset[b_idx] - bq_start
         if cfgs.model.causal:
-            mask_b = q_kv_diff >= offset
+            n_valid = (
+                stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
+            )
+            mask_b = jnp.logical_and(q_kv_diff >= offset, kv_iota < n_valid)
         else:
             mask_b = kv_iota < _tile_kv_len(stitch_meta, b_idx)
 
