@@ -347,9 +347,9 @@ def substitution_runner(device, k):
     runner.pcp_manager = None
     runner._fast_token_substitution = False
     runner._async_subst_prep_cache = BoundedCache(SUBST_INDEX_CACHE_SIZE)
-    runner._async_subst_dev_cache = BoundedCache(SUBST_INDEX_CACHE_SIZE)
-    runner._cached_subst_key = None
-    runner._cached_substitution_indices = None
+    # Without the flag, each step stages its index upload (stage_h2d_upload).
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
     return runner
 
 
