@@ -13,6 +13,17 @@
 # limitations under the License.
 """Mistral 3 checkpoints (`Mistral3ForConditionalGeneration`) on TPU (see README.md).
 
-Not listed in `MODEL_DIRECTORIES`: vLLM registers the architecture itself, and
-this directory adds no registration or config hook.
+vLLM registers the architecture itself; this directory adds only its config
+hook (`config`). Kept import-free: ``register()`` runs at plugin load in every
+process.
 """
+
+
+def register() -> None:
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.models.mistral3 import config
+
+    MODELS_CONFIG_MAP["Mistral3ForConditionalGeneration"] = (
+        config.TPUMistral3ForConditionalGenerationConfig
+    )

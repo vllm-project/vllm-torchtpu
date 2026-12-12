@@ -34,8 +34,9 @@ pass `chat_template_kwargs={"reasoning_effort": "high"}` to reason.
 ## What the code covers
 
 vLLM's own `Mistral3ForConditionalGeneration` (text model `MistralForCausalLM`)
-serves the checkpoint: nothing here is registered, and `model.py` only names
-that class. On TPU the FP8 linears load through the TPU `fp8`
+serves the checkpoint: the directory registers only a config hook
+(`config.py`, which turns on worker CPU pinning by default), and `model.py`
+only names that class. On TPU the FP8 linears load through the TPU `fp8`
 quantization config (`layers/adapter/quantization/fp8.py`), which dequantizes
 the per-tensor weights and requantizes them per output channel; activations
 are quantized dynamically, so the checkpoint's static activation scales are
