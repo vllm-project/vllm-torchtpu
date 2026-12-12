@@ -26,7 +26,7 @@ import torch  # noqa: E402
 from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
-# TODO(DRZDONG): drop this guard once #2608, #4212 are on main. Until then the shared
+# TODO: drop this guard once #2608, #4212 are on main. Until then the shared
 # code this module needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.compilation.graph_fingerprint import (

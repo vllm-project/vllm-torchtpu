@@ -230,6 +230,10 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "the routed experts have biases"
+    if layer.w13_weight.dtype != torch.float8_e4m3fn:
+        # MOE_REQUANTIZE_WEIGHT_DTYPE can leave this method holding int8 or
+        # fp4 experts; the kernel fuses FP8 only.
+        return f"the routed experts are {layer.w13_weight.dtype}, not FP8"
     grouped = (
         layer.use_grouped_topk
         and layer.num_expert_group > 1
