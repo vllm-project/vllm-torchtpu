@@ -8941,8 +8941,7 @@ class TPUModelRunner(GPUModelRunner):
                     * (1 + self.speculative_config.num_speculative_tokens),
                 )
             )
-        # execute_model runs under no_grad, and dynamo guards on grad mode.
-        with self._precompile_timed("substitute_placeholder_token"), torch.no_grad():
+        with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
                 # Row 0 destinations, row 1 sources; the -1 sentinel marks
@@ -9796,8 +9795,7 @@ class TPUModelRunner(GPUModelRunner):
         With a checkpoint window and an unsplit pool, a crossing takes the
         fused spec-seed gather and rollback reset instead
         (`_collect_mamba_state_seed_copies`), so that program is warmed too:
-        same bucket lengths, a `[n, window]` checkpoint table, and
-        execute_model's no_grad, since dynamo guards on grad mode.
+        same bucket lengths and a `[n, window]` checkpoint table.
         """
         offsets = self.mamba_slot_read_offsets
         if offsets is None:
@@ -9823,10 +9821,7 @@ class TPUModelRunner(GPUModelRunner):
                     ckpt = torch.zeros((n, window), dtype=torch.int32).to(
                         offsets.device
                     )
-                    with torch.no_grad():
-                        seed_src = _spec_seed_and_rollback_compiled(
-                            offsets, src, ckpt, dst
-                        )
+                    seed_src = _spec_seed_and_rollback_compiled(offsets, src, ckpt, dst)
                     synchronize_tensors(seed_src)
                 n *= 4
 
