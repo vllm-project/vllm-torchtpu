@@ -73,9 +73,11 @@ def sum_slots(slots, n):
 
 
 def xor_tree_sum(own, arrivals, n):
-    """Float32 sum of ``own`` and ``arrivals[k - 1]`` (core ``me ^ k``'s block) as
-    a balanced tree over k: every node adds the same two sets of cores on every
-    core, so all cores round to the same bits. ``n`` is a power of two."""
+    """Float32 sum of ``own`` and ``arrivals[k]`` for k in range(n - 1), slot k
+    holding the block of the peer at XOR offset k + 1 (core ``me ^ (k + 1)`` in
+    the one-shot form), as a balanced tree: every node adds the same two sets of
+    peers on every core, so all cores round to the same bits. ``n`` is a power
+    of two."""
     assert n > 0 and n & (n - 1) == 0, n
     terms = [own.astype(jnp.float32)]
     terms += [arrivals[k].astype(jnp.float32) for k in range(n - 1)]

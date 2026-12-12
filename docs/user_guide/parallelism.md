@@ -72,7 +72,7 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 ## 3. Hierarchical Expert Parallelism & MoE Kernel Tuning
 
-### Small TP collectives (`tpu_collectives.small_all_reduce`)
+### Small ICI collectives (`tpu_collectives.small_all_reduce`)
 
 ```bash
 --additional-config '{"tpu_collectives": {"small_all_reduce": true}}'
