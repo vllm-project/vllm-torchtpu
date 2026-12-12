@@ -525,6 +525,24 @@ class TestTpuPlatform:
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "section,match",
+        [
+            ({}, "needs a speculative config"),
+            ("on", "must be a dict"),
+            ({"unknown": 1}, "Unknown additional_config"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_gaad_config_is_refused_at_startup(
+        self, _mock_apply_patches, vllm_config, section, match
+    ):
+        """GaaD config validation runs in check_and_update_config at startup."""
+        vllm_config.speculative_config = None
+        vllm_config.additional_config = {"gaad": section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize("layout", ["HND", "NHD"])
     @pytest.mark.parametrize(
         "swa_head_dim,global_head_dim,refused_under_hnd",

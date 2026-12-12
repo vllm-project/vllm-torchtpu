@@ -153,6 +153,7 @@ def test_non_tpu_validate_model_runner_skips_the_tpu_runner_check():
     [
         ("ngram", False),
         ("draft_model", False),
+        ("gaad", False),
         ("pp", False),
         ("dflash", None),
         ("plain", None),
@@ -175,9 +176,17 @@ def test_tpu_post_init_disables_default_async_scheduling_where_unsupported(
     )
     plugin._patch_vllm_tpu_runner_validation()
 
-    method = mode if mode in ("ngram", "draft_model", "dflash") else None
+    method = (
+        "mtp"
+        if mode == "gaad"
+        else mode
+        if mode in ("ngram", "draft_model", "dflash")
+        else None
+    )
     config = _config(method=method)
-    if mode == "pp":
+    if mode == "gaad":
+        config.additional_config = {"gaad": {"draft_tokens": 3}}
+    elif mode == "pp":
         config.parallel_config.pipeline_parallel_size = 2
 
     config.__post_init__()
