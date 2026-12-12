@@ -157,7 +157,9 @@ def test_the_hook_sets_no_kv_cache_size(monkeypatch):
     """The record tree's hook set a KV cache size on its TP8 + DCP4 decode
     legs (expert parallelism, fused EP MoE v3, TPU7x); this one sets none, so
     such a leg sizes its KV cache by --gpu-memory-utilization unless it passes
-    --kv-cache-memory-bytes, as the entries' decode legs do."""
+    --kv-cache-memory-bytes, as the entries' decode legs do. This hook reads
+    neither fused EP variable: they are set as on those legs, where the old
+    size applied, only so that a size keyed on them again would show here."""
     _set_moe_env(
         monkeypatch, {"USE_MOE_FUSED_EP_KERNEL": "1", "MOE_FUSED_EP_KERNEL_IMPL": "v3"}
     )
