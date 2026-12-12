@@ -847,6 +847,52 @@ class StreamIndexLoweringTest(parameterized.TestCase):
             cp_size=cp_size,
         )
 
+    @parameterized.named_parameters(
+        (
+            "dsv4_verify_q7_h64_fp8_sal",
+            "seq_along_lane",
+            128,
+            64,
+            (2, 64, 2),
+            (1, 7, 128),
+            7,
+            jnp.float8_e4m3fn,
+        ),
+        (
+            "glm52_bq4_bkvp8_p1024_h32_sal",
+            "seq_along_lane",
+            1024,
+            32,
+            (2, 8, 2),
+            (1, 4, 128),
+            4,
+            jnp.bfloat16,
+        ),
+        (
+            "dsv4_verify_q7_p256_h64_has",
+            "head_along_sublane",
+            256,
+            64,
+            (32, 32, 32),
+            (1, 7, 128),
+            7,
+            jnp.bfloat16,
+        ),
+    )
+    def test_tail_compute_elision_lowers_on_tpu7x(
+        self, kv_layout, page_size, num_heads, bkv_p, bq_sz, uniform_q_len, q_dtype
+    ):
+        """Deviceless TPU7x lowering covers work-gated tail-compute elision."""
+        self._assert_lowers_on_tpu7x(
+            kv_layout=kv_layout,
+            page_size=page_size,
+            num_heads=num_heads,
+            bkv_p=bkv_p,
+            bq_sz=bq_sz,
+            uniform_q_len=uniform_q_len,
+            q_dtype=q_dtype,
+        )
+
 
 if __name__ == "__main__":
     absltest.main()

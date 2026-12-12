@@ -1684,3 +1684,101 @@ def test_tail_dma_elision_short_odd_ragged_kv(page_size, bkv_p, S_list, kv_layou
         np.testing.assert_array_equal(
             actual_scores[row, va][oa], base_scores[row, vb][ob]
         )
+
+
+@pytest.mark.parametrize("kv_layout", [_HAS, _SAL], ids=["has", "sal"])
+@pytest.mark.parametrize(
+    "H_I, page_size, bkv_p, T_list, S_list, uniform_q_len",
+    [
+        # DSv4 batched decode (bkv_sz=8192, 8 groups): 5/32 (15.6% <= 25%) ->
+        # tail loop with zero, sub-page, non-multiple, and multi-group peers.
+        (64, 256, 32, (1, 1, 1, 1), (0, 33, 257, 2100), None),
+        # Multi-block batched decode (bkv_sz=8192, 2 blocks): block 0 takes
+        # straight-line (32/32), block 1 takes tail loop (2/32 <= 25%) with
+        # 3 dead peers (exercises bkv_idx > 0 subtraction).
+        (64, 1024, 8, (1, 1, 1, 1), (8192, 8192, 8192, 9300), None),
+        # DSv4 Static-Verify (bkv_sz=8192, 8 groups): 1/8 and exact 4/8 (50%)
+        # boundary -> tail loop.
+        (64, 128, 64, (7, 7), (200, 3500), 7),
+        # Multi-block GLM-5.2 SMALL_BUCKET_BQ=4 (bkv_sz=8192, 2 blocks): seq 0
+        # takes tail loop (3/8); seq 1 block 0 straight-line (8/8), block 1
+        # tail loop (2/8, bkv_idx > 0).
+        (32, 1024, 8, (4, 4), (2500, 9300), 4),
+        # Below the 8192-key floor (bkv_sz=2048 -> straight-line path).
+        (32, 256, 8, (4, 4), (300, 2300), 4),
+    ],
+    ids=[
+        "dsv4_decode_b4_p256_h64",
+        "multiblock_decode_b4_p1024_h64",
+        "dsv4_verify_q7_p128_h64",
+        "multiblock_glm52_bq4_p1024_h32",
+        "below_floor_glm52_bq4_p256_h32",
+    ],
+)
+def test_tail_compute_elision_matches_reference(
+    H_I, page_size, bkv_p, T_list, S_list, uniform_q_len, kv_layout
+):
+    """Work-gated tail-compute elision matches ref and bkv_p=1 oracle bit-exact."""
+    D, comp_ratio = 128, 1
+    # Select every visible position (aligned to 128 for SparseCore top-k's
+    # LANES=16 requirement) when <= 4096 so the NumPy FP32 reference has no
+    # rank-k boundary tie flips; larger multi-block cases use k=2048 and verify
+    # exact scores bit-for-bit against the bkv_p=1 straight-line oracle below.
+    max_s = max(S_list)
+    k = align_to(max(128, max_s), 128) if max_s <= 4096 else 2048
+    pages_per_seq = max(1, max((s + page_size - 1) // page_size for s in S_list))
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(len(S_list), pages_per_seq), page_size, H_I, D
+    )
+    bq_cfg = (1, uniform_q_len or 8, 128)
+    kwargs = _chunk_call_kwargs(
+        inputs,
+        T_list,
+        S_list,
+        k,
+        comp_ratio,
+        bq_cfg,
+        (bkv_p, bkv_p, bkv_p),
+        kv_layout,
+        None,
+        return_scores=True,
+    )
+    if uniform_q_len is not None:
+        kwargs["distribution"] = (0, len(T_list), len(T_list))
+        kwargs["uniform_q_len"] = uniform_q_len
+    actual, actual_scores = (np.array(a) for a in streamindex_topk(**kwargs))
+    _verify_padding_at_end(actual)
+    if k >= max_s:
+        expected = streamindex_topk_ref(
+            q=inputs.q,
+            weights=inputs.weights,
+            kv=inputs.dequantized_kv,
+            block_table=inputs.block_table,
+            T_list=list(T_list),
+            S_list=list(S_list),
+            cu_q_lens=np.concatenate([[0], np.cumsum(T_list)]).astype(np.int32),
+            k=k,
+            comp_ratio=comp_ratio,
+            H_I=H_I,
+            H_KV=1,
+        )
+        np.testing.assert_array_equal(
+            np.sort(actual, axis=-1), np.sort(expected, axis=-1)
+        )
+
+    # bkv_p=1 forces `num_sublanes_bkv <= 8 < 64` (`can_elide_tail=False`) in
+    # the same `step_body` reduction order, giving a bit-exact on-device oracle.
+    oracle, oracle_scores = (
+        np.array(a)
+        for a in streamindex_topk(**{**kwargs, "num_kv_pages_per_block": (1, 1, 1)})
+    )
+    for row in range(len(actual)):
+        va, vo = actual[row] >= 0, oracle[row] >= 0
+        oa, oo = (
+            np.argsort(actual[row, va], kind="stable"),
+            np.argsort(oracle[row, vo], kind="stable"),
+        )
+        np.testing.assert_array_equal(actual[row, va][oa], oracle[row, vo][oo])
+        np.testing.assert_array_equal(
+            actual_scores[row, va][oa], oracle_scores[row, vo][oo]
+        )
