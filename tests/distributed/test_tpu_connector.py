@@ -5161,6 +5161,89 @@ class TestTPURaidenConnectorWorker:
         expected_errors = {41, 43} if terminal_result == "failure" else set()
         assert worker.get_block_ids_with_load_errors() == expected_errors
 
+    def test_stage3_uncertain_outcome_under_fail_policy_reports_no_bare_block_errors(
+        self, monkeypatch
+    ):
+        """An uncertain Stage-3 outcome must not surface bare invalid_block_ids.
+
+        Under the fail load policy the early failure is recorded as a failed
+        receive, so the scheduler sees failed_recving for the request and no
+        block level load errors. The request stays pending a native terminal
+        record until the controller failure deadline or a terminal poll.
+        """
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
+        scheduler = _make_raiden_scheduler(is_producer=False, block_size=1024)
+        req = MagicMock()
+        req.request_id = "uncertain-load"
+        req.num_prompt_tokens = 1537
+        req.kv_transfer_params = {
+            "req_id": "uncertain-load",
+            "uuid": 910,
+            "num_tokens": 1536,
+            "src_controller_address": "source-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "source-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 8,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([41, 43],)
+        scheduler.update_state_after_alloc(req, blocks, 1536)
+        meta = scheduler.build_connector_meta()
+
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=False,
+            dp_size=8,
+            pcp_size=1,
+            load_failure_policy="fail",
+        )
+        assert worker._stage3_fail_uncertain_loads_early
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], [])]
+        facade = _FakeRaidenControllerFacade()
+        facade.start_transfer = MagicMock(
+            side_effect=RuntimeError("sender dispatch failed after arm")
+        )
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "dest-controller.test:28000"
+        worker._new_raiden_controller_facade = MagicMock(return_value=facade)
+        worker._raiden_work_unit = SimpleNamespace(job_name="decode")
+        worker._raiden_manifest = SimpleNamespace(
+            tag_counts=lambda: {
+                "fa": 15,
+                "gdn.conv": 45,
+                "gdn.ssm": 45,
+            }
+        )
+        worker._new_raiden_id = MagicMock(
+            side_effect=lambda fields: SimpleNamespace(**fields)
+        )
+        worker._raiden_hbm_memory_type = MagicMock(return_value="HBM")
+
+        connector = TPURaidenConnector.__new__(TPURaidenConnector)
+        connector.connector_worker = worker
+
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
+        ):
+            worker.process_send_load(meta)
+            _flush_stage3_submits(worker)
+            results = connector.get_transfer_results(set())
+            invalid_block_ids = connector.get_block_ids_with_load_errors()
+
+        assert results.failed_recving == {"uncertain-load"}
+        assert results.finished_recving == {"uncertain-load"}
+        assert invalid_block_ids == set(), (
+            f"block-level load errors {invalid_block_ids} without failed_recving"
+        )
+        assert "uncertain-load" in worker._stage3_pending_controller_failures
+
     def test_v4_stage3_uncertain_rpc_times_out_before_recompute(self):
         # Exercise the no-native-terminal fallback without duplicating the
         # full scheduler setup used above.
