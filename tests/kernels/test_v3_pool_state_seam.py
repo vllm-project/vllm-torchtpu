@@ -18,6 +18,7 @@ Pallas kernels and run on TPU (same gating as test_pool_adapters.py).
 """
 
 import functools
+import importlib
 import pathlib
 
 import jax
@@ -36,8 +37,7 @@ from kernels.gdn.v3.gdn_pool_state_utils import (
     words_to_pool,
     write_states,
 )
-
-from vllm_torchtpu.kernels.gdn.v3 import wrapper
+from kernels.gdn.v3.kernel_package import V3
 
 # 35B-like slice: manager block = 3 kernel blocks; ssm = 2 whole kernel
 # blocks (one contiguous 512 KB DMA per slot); the fp32 conv state starts
@@ -59,14 +59,18 @@ CONV_GRANULES = (KERNEL_SIZE - 1) * DIM * 4 // GRANULE  # 36
 CONV_END_TOK = CONV_GRANULES * GRANULE // TOK_BYTES  # 18
 
 
-def test_v3_kernel_package_stays_pool_agnostic():
-    """The V3 kernel package addresses state by granule offset only and
-    never imports the pool adapters (pool knowledge lives in the pooled
-    caller)."""
-    import vllm_torchtpu.kernels.gdn.v3 as v3_pkg
+class TestKernelPackageStaysPoolAgnostic:
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
 
-    for path in pathlib.Path(list(v3_pkg.__path__)[0]).glob("*.py"):
-        assert "pool_adapters" not in path.read_text(), path
+    def test_v3_kernel_package_stays_pool_agnostic(self):
+        """The kernel package under test addresses state by granule offset only
+        and never imports the pool adapters (pool knowledge lives in the pooled
+        caller)."""
+        package = importlib.import_module(self.kernel.package)
+
+        for path in pathlib.Path(list(package.__path__)[0]).glob("*.py"):
+            assert "pool_adapters" not in path.read_text(), path
 
 
 # --------------------------------------------------------------------
@@ -113,11 +117,11 @@ def _rand_inputs(seed, num_tokens):
     )
 
 
-def _run_roundtrip(pool, idx, kwargs):
+def _run_roundtrip(pool, idx, kwargs, *, kernel):
     """The pre-seam pooled V3 path."""
     ssm, conv = _read_states(pool, idx)
     identity = jnp.arange(idx.shape[0], dtype=jnp.int32)
-    (new_conv, new_ssm), out = wrapper.fused_conv1d_gdn(
+    (new_conv, new_ssm), out = kernel.wrapper.fused_conv1d_gdn(
         states=(conv, ssm), state_indices=identity, **kwargs
     )
     return _write_states(pool, new_ssm, new_conv, idx), out
@@ -132,8 +136,8 @@ def _split(pool, shape):
     return pool.reshape(shape)
 
 
-def _run_seam(pool, idx, kwargs, split=SPLIT):
-    out_pool, out = wrapper.fused_conv1d_gdn(
+def _run_seam(pool, idx, kwargs, split=SPLIT, *, kernel):
+    out_pool, out = kernel.wrapper.fused_conv1d_gdn(
         states=_merge(pool, split),
         state_indices=idx,
         conv_dtype=jnp.float32,
@@ -145,9 +149,14 @@ def _run_seam(pool, idx, kwargs, split=SPLIT):
 
 @pytest.mark.tpu_test
 class TestSeamMatchesRoundTrip:
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     def _compare(self, pool, idx, kwargs):
-        pool_rt, out_rt = _run_roundtrip(jnp.copy(pool), idx, kwargs)
-        pool_seam, out_seam = _run_seam(jnp.copy(pool), idx, kwargs)
+        pool_rt, out_rt = _run_roundtrip(
+            jnp.copy(pool), idx, kwargs, kernel=self.kernel
+        )
+        pool_seam, out_seam = _run_seam(jnp.copy(pool), idx, kwargs, kernel=self.kernel)
 
         # The two paths lay the state out differently in VMEM, so the
         # f32 accumulations reassociate: outputs and states agree to a
@@ -235,7 +244,7 @@ class TestSeamMatchesRoundTrip:
         )
 
         def _run(src, read_ckpt):
-            return wrapper.fused_conv1d_gdn(
+            return self.kernel.wrapper.fused_conv1d_gdn(
                 states=_merge(jnp.copy(src)),
                 state_indices=jnp.zeros((n,), dtype=jnp.int32),
                 conv_dtype=jnp.float32,
@@ -274,7 +283,7 @@ class TestSeamMatchesRoundTrip:
             seq_lens=jnp.full((n,), 9, dtype=jnp.int32),
         )
         before = np.asarray(pool.view(jnp.int16))
-        out_pool, _ = wrapper.fused_conv1d_gdn(
+        out_pool, _ = self.kernel.wrapper.fused_conv1d_gdn(
             states=_merge(jnp.copy(pool)),
             state_indices=jnp.zeros((n,), dtype=jnp.int32),
             conv_dtype=jnp.float32,
@@ -346,6 +355,9 @@ class TestSeamMatchesRoundTrip:
 
 @pytest.mark.tpu_test
 class TestSeamSkipsInvalidSlots:
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     def test_padded_slots_and_null_block_untouched(self):
         # 2 active decodes on manager blocks 2 and 4; rows 2..3 padded to
         # the null block. Only the active windows' state regions may move.
@@ -365,7 +377,7 @@ class TestSeamSkipsInvalidSlots:
             distribution=jnp.array([2, 2, 2], dtype=jnp.int32),
             seq_lens=jnp.array([5, 5, 0, 0], dtype=jnp.int32),
         )
-        after, _ = _run_seam(pool, idx, kwargs)
+        after, _ = _run_seam(pool, idx, kwargs, kernel=self.kernel)
 
         def b16(x):
             return x.view(jnp.int16)
@@ -398,6 +410,9 @@ class TestPooledSpecWindows:
     Runs with fp32 and bf16 SSM state; bf16 SSM with verify windows is the
     MTP serving configuration.
     """
+
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
 
     NUM_SPEC = 1
     WINDOW = NUM_SPEC + 1
@@ -490,11 +505,11 @@ class TestPooledSpecWindows:
                 num_spec_tokens=self.NUM_SPEC,
                 read_offsets=step["read_offsets"],
             )
-            (dense_conv, dense_rec), out_dense = wrapper.fused_conv1d_gdn(
+            (dense_conv, dense_rec), out_dense = self.kernel.wrapper.fused_conv1d_gdn(
                 states=(dense_conv, dense_rec), state_indices=dense_base, **kwargs
             )
             pool_shape = pool.shape
-            pool, out_pooled = wrapper.fused_conv1d_gdn(
+            pool, out_pooled = self.kernel.wrapper.fused_conv1d_gdn(
                 states=_merge(pool, split),
                 state_indices=pool_idx,
                 ckpt_indices=ckpt_indices,
@@ -530,6 +545,9 @@ class TestPooledBf16Recurrent:
     bf16 ULPs, and conv state and output stay within standard float tolerance.
     """
 
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     def _states(self, seed, n):
         keys = iter(jax.random.split(jax.random.key(seed), 2))
         ssm = jax.random.normal(next(keys), (n, N_V, D_K, D_V)).astype(jnp.bfloat16)
@@ -538,14 +556,14 @@ class TestPooledBf16Recurrent:
 
     def _tuple(self, ssm, conv, kwargs):
         ident = jnp.arange(ssm.shape[0], dtype=jnp.int32)
-        (new_conv, new_ssm), out = wrapper.fused_conv1d_gdn(
+        (new_conv, new_ssm), out = self.kernel.wrapper.fused_conv1d_gdn(
             states=(conv, ssm), state_indices=ident, **kwargs
         )
         return new_ssm, new_conv, out
 
     def _pooled(self, ssm, conv, idx, kwargs, write=_write_states_bf16):
         pool = write(_garbage_pool(0), ssm, conv, idx)
-        out_pool, out = wrapper.fused_conv1d_gdn(
+        out_pool, out = self.kernel.wrapper.fused_conv1d_gdn(
             states=_merge(pool),
             state_indices=idx,
             conv_dtype=jnp.float32,
@@ -633,10 +651,10 @@ class TestPooledBf16Recurrent:
                 num_spec_tokens=spec.NUM_SPEC,
                 read_offsets=step["read_offsets"],
             )
-            (conv16, rec16), out16 = wrapper.fused_conv1d_gdn(
+            (conv16, rec16), out16 = self.kernel.wrapper.fused_conv1d_gdn(
                 states=(conv16, rec16), state_indices=base, **kwargs
             )
-            (conv32, rec32), out32 = wrapper.fused_conv1d_gdn(
+            (conv32, rec32), out32 = self.kernel.wrapper.fused_conv1d_gdn(
                 states=(conv32, rec32), state_indices=base, **kwargs
             )
             rec32 = rec32.astype(jnp.bfloat16)
@@ -693,10 +711,14 @@ def _rows(inputs, start, end):
 class TestPooledPrefillCheckpoint:
     """Internal prefill checkpoints match a standalone prefix prefill."""
 
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     NUM_MGR = 12
 
-    @staticmethod
+    @classmethod
     def _run(
+        cls,
         pool,
         inputs,
         qsl,
@@ -713,7 +735,7 @@ class TestPooledPrefillCheckpoint:
                 prefill_ckpt_offsets=jnp.asarray(ckpt[0], dtype=jnp.int32),
                 prefill_ckpt_indices=jnp.asarray(ckpt[1], dtype=jnp.int32),
             )
-        out_pool, out = wrapper.fused_conv1d_gdn(
+        out_pool, out = cls.kernel.wrapper.fused_conv1d_gdn(
             states=_merge(jnp.copy(pool)),
             conv_dtype=jnp.float32,
             recurrent_dtype=ssm_dtype,
@@ -801,7 +823,7 @@ class TestPooledPrefillCheckpoint:
                     prefill_ckpt_offsets=jnp.asarray([ckpt[0]], dtype=jnp.int32),
                     prefill_ckpt_indices=jnp.asarray([ckpt[1]], dtype=jnp.int32),
                 )
-            return wrapper.fused_conv1d_gdn(
+            return self.kernel.wrapper.fused_conv1d_gdn(
                 states=jax.tree.map(jnp.copy, states),
                 query_start_loc=jnp.asarray([0, rows], dtype=jnp.int32),
                 seq_lens=jnp.asarray([rows], dtype=jnp.int32),
@@ -981,6 +1003,9 @@ class TestPooledPrefillCheckpoint:
 
 @pytest.mark.tpu_test
 class TestPooledCallerV3:
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     def test_fp32_ssm_round_trips_through_fp8_pool(self):
         """The pool's own element type is irrelevant: the DMA moves bytes."""
         gdn_attention = pytest.importorskip("vllm_torchtpu.layers.core.gdn_attention")
@@ -1005,11 +1030,12 @@ class TestPooledCallerV3:
         )
 
         conv_init, recurrent_init = conv.copy(), recurrent.copy()
-        (_, dense_ssm), dense_out = wrapper.fused_conv1d_gdn(
+        (_, dense_ssm), dense_out = self.kernel.wrapper.fused_conv1d_gdn(
             states=(conv, recurrent), state_indices=dense_idx, **kwargs
         )
         pooled = functools.partial(
             gdn_attention.run_jax_gdn_attention_pooled_local,
+            kernel_module=self.kernel.wrapper_module,
             mixed_qkv=kwargs["qkv"],
             b=kwargs["b"],
             a=kwargs["a"],
@@ -1059,7 +1085,7 @@ class TestPooledCallerV3:
             return unpack_bf16_rows(words.reshape(n, N_V, D_K // 2, D_V))
 
         pool16 = on_cpu(_seed16, jnp.zeros_like(pool), recurrent16, pool_idx)
-        (_, dense_ssm16), dense_out16 = wrapper.fused_conv1d_gdn(
+        (_, dense_ssm16), dense_out16 = self.kernel.wrapper.fused_conv1d_gdn(
             states=(conv_init, recurrent16), state_indices=dense_idx, **kwargs
         )
         new_pool16, pooled_out16 = pooled(
@@ -1098,9 +1124,12 @@ class TestPooledCallerV3:
             distribution=jnp.array([n, n, n], dtype=jnp.int32),
             seq_lens=jnp.full((n,), 9, dtype=jnp.int32),
         )
-        pool_rt, out_rt = _run_roundtrip(jnp.copy(pool), idx, kwargs)
+        pool_rt, out_rt = _run_roundtrip(
+            jnp.copy(pool), idx, kwargs, kernel=self.kernel
+        )
 
         new_pool, out = gdn_attention.run_jax_gdn_attention_pooled_local(
+            kernel_module=self.kernel.wrapper_module,
             mixed_qkv=kwargs["qkv"],
             b=kwargs["b"],
             a=kwargs["a"],
@@ -1167,13 +1196,14 @@ class TestPooledCallerV3:
             distribution=jnp.array([n, n, n], dtype=jnp.int32),
             seq_lens=jnp.full((n,), 9, dtype=jnp.int32),
         )
-        (dense_conv, dense_ssm), dense_out = wrapper.fused_conv1d_gdn(
+        (dense_conv, dense_ssm), dense_out = self.kernel.wrapper.fused_conv1d_gdn(
             states=(conv, recurrent_f32),
             state_indices=dense_idx,
             **kwargs,
         )
 
         new_pool, pooled_out = gdn_attention.run_jax_gdn_attention_pooled_local(
+            kernel_module=self.kernel.wrapper_module,
             mixed_qkv=kwargs["qkv"],
             b=kwargs["b"],
             a=kwargs["a"],
@@ -1206,13 +1236,14 @@ class TestPooledCallerV3:
             a=jax.random.normal(jax.random.key(20), (n, N_V)),
             seq_lens=jnp.full((n,), 10, dtype=jnp.int32),
         )
-        (_, _), dense_out2 = wrapper.fused_conv1d_gdn(
+        (_, _), dense_out2 = self.kernel.wrapper.fused_conv1d_gdn(
             states=(dense_conv, dense_ssm),
             state_indices=dense_idx,
             **kwargs2,
         )
 
         new_pool2, pooled_out2 = gdn_attention.run_jax_gdn_attention_pooled_local(
+            kernel_module=self.kernel.wrapper_module,
             mixed_qkv=kwargs2["qkv"],
             b=kwargs2["b"],
             a=kwargs2["a"],

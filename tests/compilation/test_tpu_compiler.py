@@ -29,7 +29,6 @@ from tests.compilation.test_graph_fingerprint import (
     install_group_stand_ins,
 )
 from vllm_torchtpu.compilation import tpu_compiler as tpu_compiler_module
-from vllm_torchtpu.compilation.tpu_compiler import _iter_runtime_cache_key_files
 from vllm_torchtpu.env_override import _TPU_VMEM_BYTES_PER_TENSOR_CORE
 
 
@@ -83,6 +82,19 @@ def _install_fake_backend(monkeypatch):
 @pytest.fixture
 def fake_backend(monkeypatch):
     return _install_fake_backend(monkeypatch)
+
+
+def _runtime_hashed_files() -> tuple[Path, set[str]]:
+    """The source root and the files under it that the runtime cache key
+    hashes, relative to that root."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    source_root = Path(tpu_compiler.__file__).resolve().parents[2]
+    hashed = {
+        path.relative_to(source_root).as_posix()
+        for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
+    }
+    return source_root, hashed
 
 
 class TestTpuCompilerCache:
@@ -451,13 +463,7 @@ class TestTpuCompilerCache:
             assert placed("") == placed("/tmp/placement.json")
 
     def test_runtime_hash_covers_custom_op_boundaries(self):
-        from vllm_torchtpu.compilation import tpu_compiler
-
-        source_root = Path(tpu_compiler.__file__).resolve().parents[2]
-        hashed = {
-            path.relative_to(source_root).as_posix()
-            for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
-        }
+        source_root, hashed = _runtime_hashed_files()
         custom_op_boundaries = {
             path.relative_to(source_root).as_posix()
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
@@ -476,11 +482,7 @@ class TestTpuCompilerCache:
 
     def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
         """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""
-        source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
-        hashed = {
-            path.relative_to(source_root).as_posix()
-            for path in _iter_runtime_cache_key_files(source_root)
-        }
+        _, hashed = _runtime_hashed_files()
         assert {
             "vllm_torchtpu/distributed/collectives.py",
             "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
@@ -2443,3 +2445,16 @@ class TestModelDirectoryCacheKey:
         (tree / "vllm_torchtpu/models/foo/layout/blocks.py").write_text("# y\n")
         edited = self._key()
         assert len({unregistered, registered, edited}) == 3
+
+
+def test_runtime_cache_key_covers_the_qwen3_5_kernel_copies():
+    """The Qwen3.5 kernel copies run behind custom-op boundaries like the
+    shared kernels, so their source must be part of the runtime cache key.
+    `_model_cache_key_relpaths` finds their directory, as it finds every
+    `kernels/` directory under `vllm_torchtpu/models`. Every module of the GDN
+    copy is checked, so a copied module left out of the key fails too."""
+    source_root, hashed = _runtime_hashed_files()
+    copy = source_root / "vllm_torchtpu/models/qwen3_5/kernels/gdn"
+    modules = {path.relative_to(source_root).as_posix() for path in copy.rglob("*.py")}
+    assert "vllm_torchtpu/models/qwen3_5/kernels/gdn/wrapper.py" in modules
+    assert modules <= hashed, sorted(modules - hashed)

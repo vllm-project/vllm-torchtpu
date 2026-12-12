@@ -1,0 +1,308 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The GDN kernel dispatch: the dense and pooled GDN ops run the kernel module
+named by the process's shared feature `gdn_kernel_module` (the shared kernel in
+kernels/gdn/v3 by default, a model directory's copy when it turns one on), and
+nothing in the GDN layer calls a kernel except through `gdn_kernel_wrapper`,
+apart from the PCP prefill (`run_jax_gdn_attention_pcp_tp_prefill`), which
+calls the shared kernel directly. Which configurations turn the Qwen3.5 copy on
+is tested in tests/models/qwen3_5/test_qwen3_5_shared_features.py."""
+
+import ast
+import inspect
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import Mesh
+from model_features_test_utils import turn_on
+
+from vllm_torchtpu import model_features
+from vllm_torchtpu.kernels.gdn.v3 import wrapper as main_gdn_wrapper
+from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
+from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
+    VllmGatedDeltaNetAttention,
+)
+from vllm_torchtpu.layers.core import gdn_attention
+from vllm_torchtpu.models.qwen3_5 import GDN_KERNEL_COPY
+from vllm_torchtpu.models.qwen3_5.kernels.gdn import wrapper as qwen3_5_gdn_wrapper
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    set_vllm_model_wrapper_context,
+)
+
+SHARED = main_gdn_wrapper.__name__
+
+N_KQ, N_V, D_K, D_V, KERNEL_SIZE = 2, 4, 8, 8, 4
+DIM = 2 * N_KQ * D_K + N_V * D_V
+NUM_TOKENS, NUM_SEQS = 6, 2
+
+
+def test_the_default_feature_names_the_shared_kernel():
+    assert model_features.SharedFeatures().gdn_kernel_module == SHARED
+    assert SHARED == "vllm_torchtpu.kernels.gdn.v3.wrapper"
+
+
+@pytest.mark.parametrize(
+    ("kernel_module", "expected"),
+    [(None, main_gdn_wrapper), (SHARED, main_gdn_wrapper), (GDN_KERNEL_COPY, None)],
+    ids=["none", "shared", "qwen3_5-copy"],
+)
+def test_the_named_module_runs(kernel_module, expected):
+    expected = expected or qwen3_5_gdn_wrapper
+    assert gdn_attention.gdn_kernel_wrapper(kernel_module) is expected
+
+
+# The PCP prefill keeps the shared kernel whatever the feature says: none of the
+# Qwen3.5-397B serving configurations the copy was validated with ran prefill
+# context parallelism.
+_SHARED_KERNEL_CALLERS = ("gdn_kernel_wrapper", "run_jax_gdn_attention_pcp_tp_prefill")
+
+
+def test_the_layer_calls_a_kernel_only_through_the_dispatch():
+    """`gdn_v3_wrapper` is named only inside `gdn_kernel_wrapper` and the PCP
+    prefill, so no other call site can bypass the feature's choice."""
+    tree = ast.parse(inspect.getsource(gdn_attention))
+    allowed = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in _SHARED_KERNEL_CALLERS:
+            allowed |= {id(n) for n in ast.walk(node)}
+    assert allowed
+    uses = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and n.id == "gdn_v3_wrapper" and id(n) not in allowed
+    ]
+    assert uses == []
+
+
+def test_the_pooled_pcp_prefill_runs_the_shared_kernel():
+    """`run_jax_gdn_attention_pooled_pcp_prefill` takes no kernel module and calls
+    `run_jax_gdn_attention_pooled_local` without one, so it runs kernels/gdn/v3
+    whatever the process's shared feature names."""
+    fn = gdn_attention.run_jax_gdn_attention_pooled_pcp_prefill
+    assert "kernel_module" not in inspect.signature(fn).parameters
+    tree = ast.parse(inspect.getsource(fn))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_jax_gdn_attention_pooled_local"
+    ]
+    assert len(calls) == 1
+    assert [kw.arg for kw in calls[0].keywords if kw.arg == "kernel_module"] == []
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    assert names.isdisjoint({"model_features", "gdn_kernel_wrapper"})
+
+
+class _Spy:
+    """Stands in for one module's fused_conv1d_gdn and records its calls."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, qkv, b, a, states, *args, n_v, d_v, **kwargs):
+        self.calls += 1
+        return states, jnp.zeros((qkv.shape[0], n_v * d_v), qkv.dtype)
+
+
+@pytest.fixture
+def spies(monkeypatch):
+    main_spy, copy_spy = _Spy(), _Spy()
+    monkeypatch.setattr(main_gdn_wrapper, "fused_conv1d_gdn", main_spy)
+    monkeypatch.setattr(qwen3_5_gdn_wrapper, "fused_conv1d_gdn", copy_spy)
+    return SimpleNamespace(main=main_spy, copy=copy_spy)
+
+
+def _operands():
+    return dict(
+        b=jnp.zeros((NUM_TOKENS, N_V), jnp.float32),
+        a=jnp.zeros((NUM_TOKENS, N_V), jnp.float32),
+        conv_weight=jnp.zeros((DIM, 1, KERNEL_SIZE), jnp.float32),
+        A_log=jnp.zeros((N_V,), jnp.float32),
+        dt_bias=jnp.zeros((N_V,), jnp.float32),
+        query_start_loc=jnp.array([0, 3, 6], jnp.int32),
+        state_indices=jnp.array([1, 2], jnp.int32),
+        distribution=jnp.array([0, 2, 2], jnp.int32),
+        seq_lens=jnp.array([3, 3], jnp.int32),
+    )
+
+
+def _run_pooled_local(kernel_module):
+    o = _operands()
+    pool = jnp.zeros((4, 16, 2, 128), jnp.float32)
+    return gdn_attention.run_jax_gdn_attention_pooled_local(
+        jnp.zeros((NUM_TOKENS, DIM), jnp.float32),
+        o["b"],
+        o["a"],
+        pool,
+        o["conv_weight"],
+        None,
+        o["A_log"],
+        o["dt_bias"],
+        o["query_start_loc"],
+        o["state_indices"],
+        o["distribution"],
+        o["seq_lens"],
+        n_kq=N_KQ,
+        n_v=N_V,
+        d_k=D_K,
+        d_v=D_V,
+        kernel_size=KERNEL_SIZE,
+        pool_block_tokens=16,
+        kernel_module=kernel_module,
+    )
+
+
+def _run_dense(kernel_module):
+    o = _operands()
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
+    return gdn_attention.run_jax_gdn_attention(
+        jnp.zeros((NUM_TOKENS, DIM), jnp.float32),
+        o["b"],
+        o["a"],
+        jnp.zeros((4, KERNEL_SIZE - 1, DIM), jnp.float32),
+        jnp.zeros((4, N_V, D_K, D_V), jnp.float32),
+        o["conv_weight"],
+        None,
+        o["A_log"],
+        o["dt_bias"],
+        o["state_indices"],
+        o["query_start_loc"],
+        o["distribution"],
+        o["seq_lens"],
+        n_kq=N_KQ,
+        n_v=N_V,
+        d_k=D_K,
+        d_v=D_V,
+        kernel_size=KERNEL_SIZE,
+        mesh=mesh,
+        kernel_module=kernel_module,
+    )
+
+
+def _run_pooled_sharded(kernel_module):
+    o = _operands()
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
+    return gdn_attention.run_jax_gdn_attention_pooled(
+        jnp.zeros((NUM_TOKENS, DIM), jnp.float32),
+        o["b"],
+        o["a"],
+        jnp.zeros((4, 16, 2, 128), jnp.float32),
+        o["conv_weight"],
+        None,
+        o["A_log"],
+        o["dt_bias"],
+        o["state_indices"],
+        o["query_start_loc"],
+        o["distribution"],
+        o["seq_lens"],
+        n_kq=N_KQ,
+        n_v=N_V,
+        d_k=D_K,
+        d_v=D_V,
+        kernel_size=KERNEL_SIZE,
+        pool_block_tokens=16,
+        mesh=mesh,
+        kernel_module=kernel_module,
+    )
+
+
+@pytest.mark.parametrize(
+    "run",
+    [_run_pooled_local, _run_dense, _run_pooled_sharded],
+    ids=lambda f: f.__name__,
+)
+@pytest.mark.parametrize(
+    ("kernel_module", "expect_copy"),
+    [(GDN_KERNEL_COPY, True), (SHARED, False), (None, False)],
+    ids=["qwen3_5-copy", "shared", "none"],
+)
+def test_each_call_path_runs_the_named_kernel(spies, run, kernel_module, expect_copy):
+    _, out = run(kernel_module)
+    assert np.asarray(out).shape == (NUM_TOKENS, N_V * D_V)
+    assert (spies.copy.calls, spies.main.calls) == ((1, 0) if expect_copy else (0, 1))
+
+
+def _attn():
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    attn.prefix = "model.layers.0.linear_attn"
+    attn.num_k_heads = N_KQ
+    attn.gqa_interleaved_layout = False
+    attn.num_v_heads = N_V
+    attn.tp_size = 1
+    attn.head_k_dim = D_K
+    attn.head_v_dim = D_V
+    attn.conv_kernel_size = KERNEL_SIZE
+    attn.num_spec = 0
+    attn.conv1d = SimpleNamespace(bias=None)
+    attn.model_config = SimpleNamespace(dtype=None)
+    attn.cache_config = SimpleNamespace(
+        mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32"
+    )
+    return attn
+
+
+def _vllm_config():
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            tensor_parallel_size=1,
+            cp_kv_cache_interleave_size=16,
+            data_parallel_size=1,
+        ),
+        cache_config=SimpleNamespace(block_size=16, mamba_cache_mode=None),
+    )
+
+
+@pytest.mark.parametrize("copy_on", [False, True], ids=["default", "qwen3_5-copy"])
+def test_the_layer_hands_the_process_kernel_module_to_both_ops(monkeypatch, copy_on):
+    """The dense op and the pooled op of a GDN layer pass the kernel module
+    this process's model directories turned on down to the dispatch."""
+    expected = SHARED
+    if copy_on:
+        turn_on(monkeypatch, gdn_kernel_module=GDN_KERNEL_COPY)
+        expected = GDN_KERNEL_COPY
+    attn = _attn()
+    built = {}
+
+    def fake_jax_op(name, wrapped_fn, **_kwargs):
+        built[name] = wrapped_fn
+        return MagicMock()
+
+    with (
+        set_vllm_model_wrapper_context(mesh=None, vllm_config=_vllm_config()),
+        patch.object(gdn_attention_op.pallas, "jax_op", side_effect=fake_jax_op),
+        patch.object(gdn_attention_op, "gdn_attention_pooled_core_tpu") as core,
+    ):
+        attn._build_gdn_op()
+        attn._build_pooled_gdn_op()
+        (pooled_fn,) = [
+            fn
+            for name, fn in built.items()
+            if name.startswith("pallas::gdn_attention_pooled_")
+        ]
+        pooled_fn(*([None] * 12))
+
+    (dense_fn,) = [
+        fn
+        for name, fn in built.items()
+        if not name.startswith("pallas::gdn_attention_pooled_")
+    ]
+    assert dense_fn.keywords["kernel_module"] == expected
+    assert core.call_args.kwargs["kernel_module"] == expected

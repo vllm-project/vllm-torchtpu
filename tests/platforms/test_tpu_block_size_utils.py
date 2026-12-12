@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.model_executor.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
 
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     _hybrid_mamba_state_layout,
@@ -64,6 +65,20 @@ class FakeNonLinearPageBackend(FakeBatchedRPAAttentionBackend):
     def get_kv_cache_page_size_bytes(block_size, *_args, **_kwargs):
         tail_bytes = 16 if block_size > 1 else 0
         return block_size * 1024 + tail_bytes
+
+
+class FakeQwen3_5Fp8RPABackend(FakeBatchedRPAAttentionBackend):
+    """The batched RPA backend's sizing at Qwen3.5-397B's fp8 KV shape. One fp8
+    token row of a full-attention layer (2 KV heads, 1 per rank padded to the
+    fp8 packing of 4, x head_dim 256) is 1024 bytes at TP1, TP2 and TP8."""
+
+    @staticmethod
+    def get_min_page_size(_vllm_config):
+        return 64
+
+    @staticmethod
+    def get_supported_kernel_block_sizes():
+        return [128, 256]
 
 
 class FakeMisalignedSlotBackend(FakePlainAttentionBackend):
@@ -336,6 +351,99 @@ def test_qwen3_5_27b_tp2_startup_fit(vllm_config):
     assert vllm_config.cache_config.block_size == 1792
     assert vllm_config.cache_config.mamba_block_size == 1792
     assert vllm_config.cache_config.mamba_page_size_padded == 1792 * 1024
+
+
+def _configure_qwen3_5_397b(vllm_config, *, tp, num_spec, ssm_dtype, block_size):
+    """Qwen3.5-397B-A17B's GDN geometry at one of its prefill/decode-disaggregated
+    serving legs, with a user `--block-size`. The pool keeps the GDN conv state
+    in float32 and the SSM state in the dtype the layer declares, which follows
+    `--mamba-ssm-cache-dtype` (the checkpoints declare float32; bfloat16 is an
+    explicit opt-in); MTP widens the conv state by `num_spec` taps."""
+    _configure_hybrid(
+        vllm_config, block_size=block_size, user_specified=True, tp_size=tp
+    )
+    vllm_config.model_config.architecture = "Qwen3_5MoeForConditionalGeneration"
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_num_value_heads=64,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        mamba_ssm_dtype="float32",
+    )
+    vllm_config.model_config.get_num_kv_heads.return_value = max(1, 2 // tp)
+    vllm_config.cache_config.mamba_page_size_padded = None
+    vllm_config.cache_config.mamba_cache_dtype = "auto"
+    vllm_config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
+    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=num_spec)
+    vllm_config.parallel_config.decode_context_parallel_size = 1
+
+
+@pytest.mark.parametrize(
+    ("tp", "num_spec", "ssm_dtype", "ssm_tokens", "conv_tokens"),
+    [
+        # Prefill legs: TP1, MTP K = 1 widens the conv state to 4 taps.
+        (1, 1, "bfloat16", 2048, 256),
+        (1, 1, "float32", 4096, 256),
+        # Decode legs at DP4 x TP2 and at TP8: MTP K = 3.
+        (2, 3, "bfloat16", 1024, 256),
+        (2, 3, "float32", 2048, 256),
+        (8, 3, "bfloat16", 256, 64),
+        (8, 3, "float32", 512, 64),
+    ],
+)
+def test_qwen3_5_397b_ssm_region_follows_the_declared_ssm_dtype(
+    vllm_config, tp, num_spec, ssm_dtype, ssm_tokens, conv_tokens
+):
+    """vLLM's real Qwen3.5 MoE class gives the state shapes and dtypes."""
+    _configure_qwen3_5_397b(
+        vllm_config, tp=tp, num_spec=num_spec, ssm_dtype=ssm_dtype, block_size=16
+    )
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(Qwen3_5MoeForConditionalGeneration, None),
+    ):
+        layout = _hybrid_mamba_state_layout(vllm_config, 1024)
+    assert layout is not None
+    assert (layout.ssm_tokens, layout.conv_tokens) == (ssm_tokens, conv_tokens)
+
+
+@pytest.mark.parametrize(
+    ("tp", "num_spec", "ssm_dtype", "user_block", "final_block"),
+    [
+        # The --block-size values the Qwen3.5-397B serving configurations used,
+        # under the fp32 conv state.
+        (1, 1, "bfloat16", 2176, 2304),
+        (2, 3, "bfloat16", 640, 1280),
+        (8, 3, "bfloat16", 640, 640),
+        # The values its validation entries pass.
+        (1, 1, "bfloat16", 2304, 2304),
+        (2, 3, "bfloat16", 1280, 1280),
+        # Without the bf16 opt-in (the default float32 SSM state).
+        (1, 1, "float32", 2304, 4352),
+        (2, 3, "float32", 1280, 2304),
+        (8, 3, "float32", 640, 640),
+    ],
+)
+def test_qwen3_5_397b_block_holds_the_whole_gdn_state(
+    vllm_config, tp, num_spec, ssm_dtype, user_block, final_block
+):
+    """One manager block holds a request's whole GDN state, so the block is no
+    smaller than `ssm tokens + conv tokens`, and a smaller user `--block-size`
+    is raised."""
+    _configure_qwen3_5_397b(
+        vllm_config,
+        tp=tp,
+        num_spec=num_spec,
+        ssm_dtype=ssm_dtype,
+        block_size=user_block,
+    )
+    _update(
+        vllm_config,
+        backend_cls=FakeQwen3_5Fp8RPABackend,
+        model_cls=Qwen3_5MoeForConditionalGeneration,
+    )
+    assert vllm_config.cache_config.block_size == final_block
 
 
 def test_fit_has_no_fixed_16_token_alignment(vllm_config):
