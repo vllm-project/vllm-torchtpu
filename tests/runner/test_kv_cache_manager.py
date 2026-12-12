@@ -2214,6 +2214,68 @@ class TestKVCacheManager:
         assert "attn.0" in created_caches
         assert created_caches["attn.0"].shape == (1, 16, 2, 1, 128)
 
+    def test_initialize_kv_cache_takes_a_model_owned_native_cache(self):
+        """When every layer is marked tpu_native_kv, the cache comes from
+        `ModelHooks.materialize_kv_cache`: the runner shares no attention
+        region and allocates none of `kv_cache_tensors`."""
+        from vllm_torchtpu.runner.model_adapters import ModelHooks
+
+        spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=16384,
+        )
+        names = ["attn.0", "attn.1"]
+        kv_cache_config = KVCacheConfig(
+            num_blocks=1,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=16384, layers=names, layer_stride=0, block_stride=16384
+                ),
+            ],
+            kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+        )
+        native = {name: torch.zeros(4) for name in names}
+
+        class Hooks(ModelHooks):
+            def materialize_kv_cache(self, runner, config):
+                return SimpleNamespace(
+                    kv_caches=dict(native),
+                    raw_tensors=list(native.values()),
+                    native_raw_cache=None,
+                    native_cache_layouts=None,
+                    scale_pools=None,
+                )
+
+        self.runner.vllm_config.compilation_config.static_forward_context = {
+            name: SimpleNamespace(tpu_native_kv=True) for name in names
+        }
+        self.runner.model_hooks = Hooks()
+        self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+        self.runner.kv_caches = []
+        mock_bt = MagicMock()
+        mock_bt.max_num_blocks_per_req = 4
+        mock_bt.get_cpu_tensor.return_value = torch.zeros((1, 1), dtype=torch.int32)
+        self.runner.input_batch = MagicMock(block_table=[mock_bt])
+
+        with (
+            patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+            patch(
+                "vllm_torchtpu.runner.kv_cache_manager.can_share_attention_cache"
+            ) as mock_share,
+            patch(
+                "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+                return_value=False,
+            ),
+        ):
+            self.runner.initialize_kv_cache(kv_cache_config)
+
+        mock_share.assert_not_called()
+        bound = mock_bind.call_args[0][0]
+        assert all(bound[name] is native[name] for name in names)
+
     @pytest.mark.parametrize("allocated_blocks", [9, 10, 11])
     def test_initialize_kv_cache_num_blocks_override(self, allocated_blocks):
         """Validate the scheduler's explicit block count before binding."""

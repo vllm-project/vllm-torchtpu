@@ -22,7 +22,7 @@ import copy
 import dataclasses
 import math
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
@@ -101,7 +101,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
-from vllm_torchtpu.runner.model_adapters import ModelAdapter
+from vllm_torchtpu.runner.model_adapters import ModelAdapter, model_hooks
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -190,8 +190,11 @@ def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
     """Whether this module owns one of DeepSeek-V4's custom KV caches.
 
     These build their own specs in the TPU's packed layout, so the specs must
-    reach vLLM verbatim rather than through `_normalize_one_spec`.
+    reach vLLM verbatim rather than through `_normalize_one_spec`. A module
+    marked ``tpu_native_kv`` binds a cache its model materializes instead.
     """
+    if getattr(attn_module, "tpu_native_kv", False) is True:
+        return False
     return isinstance(
         attn_module,
         (
@@ -458,7 +461,10 @@ class KVCacheManager:
                     )
             # DSv4's attention, SWA, compressor and indexer caches all build
             # their own specs, as the reference does.
-            elif is_cache_for_ds_v4(attn_module):
+            elif (
+                is_cache_for_ds_v4(attn_module)
+                or getattr(attn_module, "tpu_native_kv", False) is True
+            ):
                 ds_v4_layers.add(layer_name)
                 spec = attn_module.get_kv_cache_spec(self.runner.vllm_config)
                 if spec is not None:
@@ -1869,6 +1875,60 @@ class KVCacheManager:
             for gid in range(len(kv_cache_config.kv_cache_groups))
         }
 
+    def _materialize_native_kv_cache(
+        self, kv_cache_config: KVCacheConfig, layer_names: Iterable[str]
+    ) -> Any | None:
+        """The model's own cache when every KV layer is marked ``tpu_native_kv``
+        (`ModelHooks.materialize_kv_cache`), else None for the runner's
+        allocation."""
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        names = list(layer_names)
+        if not names or not all(
+            getattr(forward_context.get(name), "tpu_native_kv", False) is True
+            for name in names
+        ):
+            return None
+        materialized = model_hooks(self.runner).materialize_kv_cache(
+            self.runner, kv_cache_config
+        )
+        if materialized is None:
+            raise ValueError(
+                "Every KV cache layer is marked tpu_native_kv, but the "
+                "model's hooks do not materialize its cache"
+            )
+        # Match the shared pool path: donation must start only after
+        # allocation/view initialization has finished on the device.
+        synchronize_tensors(materialized.raw_tensors)
+        logger.info(
+            "Native KV materialization: %d layer views, %d physical "
+            "TPU buffers, %d total bytes, layout=%s",
+            len(materialized.kv_caches),
+            len(materialized.raw_tensors),
+            sum(raw.nbytes for raw in materialized.raw_tensors),
+            self.runner.cache_config.get_resolved_kv_cache_layout().name,
+        )
+        return materialized
+
+    def _bind_compressor_layouts(self) -> None:
+        """Let modules that specialize on their bound page geometry, which
+        block-outer groups make layer-specific, bind it after the caches."""
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        bound_layouts = [
+            module
+            for module in forward_context.values()
+            if callable(getattr(module, "bind_compressor_layout", None))
+        ]
+        if bound_layouts:
+            with set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.runner.vllm_config
+            ):
+                for module in bound_layouts:
+                    module.bind_compressor_layout()
+
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -2012,7 +2072,13 @@ class KVCacheManager:
                 else:
                     layer_name_to_spec[layer_name] = group.kv_cache_spec
 
-        kv_caches: dict[str, torch.Tensor] = {}
+        materialized = self._materialize_native_kv_cache(
+            kv_cache_config, layer_name_to_spec
+        )
+        use_native_allocator = materialized is not None
+        kv_caches: dict[str, torch.Tensor] = (
+            materialized.kv_caches if materialized is not None else {}
+        )
         # Actual leading-dim block count used for mamba state arrays, captured
         # at allocation time so the slot pool below is sized to exactly what
         # was allocated (compact `_mamba_num_blocks`, or uniform `num_blocks`).
@@ -2191,7 +2257,12 @@ class KVCacheManager:
             return caches
 
         shared_attention_caches: dict[tuple[int, int], torch.Tensor] = {}
-        if share_attention_regions and not use_block_major and not _is_ds_v4:
+        if (
+            share_attention_regions
+            and not use_block_major
+            and not _is_ds_v4
+            and not use_native_allocator
+        ):
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
                 for index, name in enumerate(tensor.layers):
@@ -2249,7 +2320,11 @@ class KVCacheManager:
                 )
             device_caches.extend(shared_attention_caches.values())
 
-        for kv_cache_tensor in [] if _is_ds_v4 else kv_cache_config.kv_cache_tensors:
+        for kv_cache_tensor in (
+            []
+            if _is_ds_v4 or use_native_allocator
+            else kv_cache_config.kv_cache_tensors
+        ):
             # Each descriptor names layers within the whole backing allocation;
             # its size is not a per-layer budget. TPU's separate typed caches
             # use the scheduler's block count and the normalized page geometry.
@@ -2426,7 +2501,11 @@ class KVCacheManager:
             kv_caches,
             self.runner.vllm_config.compilation_config.static_forward_context,
             self.runner.kv_caches,
+            native_raw_cache=getattr(materialized, "native_raw_cache", None),
+            native_cache_layouts=getattr(materialized, "native_cache_layouts", None),
+            native_scale_pools=getattr(materialized, "scale_pools", None),
         )
+        self._bind_compressor_layouts()
 
         # Pre-build and cache bundled RPA kernels across all attention layers before
         # torch.compile tracing.
