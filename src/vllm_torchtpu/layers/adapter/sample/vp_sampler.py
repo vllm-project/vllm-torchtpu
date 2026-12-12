@@ -32,7 +32,6 @@ full-vocab ``torch.rand`` allocations.
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Callable
 from typing import Any
 
@@ -53,7 +52,7 @@ VP_KC = 32
 # Preselection block: the kc blocks with the largest maxima hold the exact
 # top-kc, so a smaller block shrinks the second top-k (kc * block candidates)
 # at the price of a longer first one (shard / block maxima); 32 keeps both
-# near 1k on a 31,040-wide shard instead of 194 and 5,120 at 160.
+# near 1k on a 31,040-wide shard instead of 194 and 5,280 at 160.
 VP_BLOCK = 32
 _F32_MAX = 3.4028234663852886e38  # torch.finfo(torch.float32).max
 
@@ -203,20 +202,20 @@ def local_candidates(
         pos = _first_kc_desc(cand, kc, cand_bits)
     else:
         pos = torch.sort(cand, dim=-1, descending=True, stable=True).indices[:, :kc]
-    take = _take_rows if use_keys else functools.partial(torch.gather, dim=1)
-    vals = take(cand, index=pos)
-    ids = (
-        take(bid, index=torch.div(pos, block, rounding_mode="floor")) * block
-        + pos % block
-        + shard_offset
-    )
+    pos_bid = torch.div(pos, block, rounding_mode="floor")
+    if use_keys:
+        vals, cand_bid = _take_rows(cand, pos), _take_rows(bid, pos_bid)
+    else:
+        vals, cand_bid = torch.gather(cand, 1, pos), torch.gather(bid, 1, pos_bid)
+    ids = cand_bid * block + pos % block + shard_offset
     return vals, ids.to(torch.int32)
 
 
 def _take_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-    """``torch.gather(x, 1, index)`` for short rows as one compare-select-sum
-    over the bits (exact: one term per sum is nonzero). A data-dependent
-    gather of a few dozen elements per row costs ~5 us on TPU."""
+    """``torch.gather(x, 1, index)`` for short rows (any dtype ``_pack_i32``
+    takes) as one compare-select-sum over the bits (exact: one term per sum
+    is nonzero). A data-dependent gather of a few dozen elements per row costs
+    ~5 us on TPU; the [rows, k, cols] select stays small at verify widths."""
     bits, (dtype, _, mode) = _pack_i32(x)
     cols = torch.arange(x.shape[1], device=x.device, dtype=index.dtype)
     hit = index.unsqueeze(-1) == cols
