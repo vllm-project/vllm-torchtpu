@@ -955,12 +955,12 @@ def _build_push_moe_kernel(
             )
             return _mirror_base(e) + lo, dst, hi - lo + 1
 
-        def wait_commits(parity, live_blocks):
-            """Wait one tile's commits on `parity`: data rows, then scales."""
+        def wait_commits(parity, blocks, subs):
+            """Wait one tile's commits on `parity`: `blocks` row blocks of
+            data, then `subs` mirror sublanes (see commit_tile)."""
             assert commit_sems is not None and commit_scl_sems is not None
-            _rows_wait(commit_sems.at[parity], contrib_hbm, live_blocks * ROWBLK)
-            # One tile committed one mirror sublane, whatever its row count.
-            _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
+            _rows_wait(commit_sems.at[parity], contrib_hbm, blocks * ROWBLK)
+            _rows_wait(commit_scl_sems.at[parity], cscl_hbm, subs)
 
         def wait_shipped(parity, rows, subs):
             """Wait until the wire has read `parity`'s staging slot.
@@ -1049,7 +1049,11 @@ def _build_push_moe_kernel(
             n_tiles = -(-rows // tile_m)
 
             def commit_tile(parity, t, tile_block_base, live_blocks):
-                """Commit the tile's intersection with each (expert, dest) run."""
+                """Commit the tile's intersection with each (expert, dest) run.
+
+                Returns the row blocks and mirror sublanes committed on
+                `parity`'s semaphores, which the slot's reuse guard waits.
+                """
                 assert commit_sems is not None and commit_scl_sems is not None
                 if hbm_staging:
                     # A staged build lays the contribution slab out like the
@@ -1067,7 +1071,47 @@ def _build_push_moe_kernel(
                         cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
                         commit_scl_sems.at[parity],
                     ).start()
-                    return
+                    # The own-destination run goes straight from out_vm to
+                    # its arrival rows, as ship_tile sends it, instead of a
+                    # second HBM->HBM pass out of the contribution slab: on a
+                    # shard whose own tokens fill its own experts (a lone
+                    # prefilling shard) that pass held up the whole layer.
+                    run_start = commit_start_sm[e, me]
+                    lo = jnp.maximum(run_start, tile_block_base)
+                    hi = jnp.minimum(
+                        run_start + commit_len_sm[e, me], tile_block_base + live_blocks
+                    )
+                    own = jnp.maximum(hi - lo, 0)
+                    lo = jnp.minimum(lo, hi)
+
+                    @pl.when(own > 0)
+                    def _():
+                        pltpu.make_async_copy(
+                            out_vm.at[
+                                parity,
+                                pl.ds((lo - tile_block_base) * ROWBLK, own * ROWBLK),
+                            ],
+                            recv_hbm.at[
+                                pl.ds(
+                                    (push_dst_sm[e, me] + lo - run_start) * ROWBLK,
+                                    own * ROWBLK,
+                                )
+                            ],
+                            commit_sems.at[parity],
+                        ).start()
+                        own_sub = (
+                            jnp.right_shift(push_dst_sm[e, me], tile_block_shift)
+                            + 2 * (me * g_local + e)
+                            + t
+                            - jnp.right_shift(run_start, tile_block_shift)
+                        )
+                        pltpu.make_async_copy(
+                            oscl_vm.at[parity],
+                            rscl_hbm.at[pl.ds(own_sub, 1)],
+                            commit_scl_sems.at[parity],
+                        ).start()
+
+                    return live_blocks + own, 1 + jnp.where(own > 0, 1, 0)
                 # The runs tile the expert slab contiguously, so the
                 # per-dest lengths sum to exactly live_blocks. Rows go per
                 # run; the scales go once, below, because a tile's are one
@@ -1109,6 +1153,7 @@ def _build_push_moe_kernel(
                     cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
                     commit_scl_sems.at[parity],
                 ).start()
+                return live_blocks, jnp.int32(1)
 
             def ship_tile(parity, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
@@ -1231,10 +1276,11 @@ def _build_push_moe_kernel(
                     )
                 else:
                     pending = jnp.where(parity == 0, carried[1], carried[2])
+                    pending_subs = jnp.where(parity == 0, carried[3], carried[4])
 
                     @pl.when(pending > 0)
                     def _():
-                        wait_commits(parity, pending)
+                        wait_commits(parity, pending, pending_subs)
 
                 # Wait this tile's stream, then issue tile t+1's into the other
                 # slot before compute, so the fetch runs under the MXU window.
@@ -1427,12 +1473,14 @@ def _build_push_moe_kernel(
                         jnp.where(parity == 1, subs_out, carried[4]),
                     )
 
-                commit_tile(parity, t, tile_block_base, live_blocks)
+                blocks, subs = commit_tile(parity, t, tile_block_base, live_blocks)
 
                 return (
                     tile_count + 1,
-                    jnp.where(parity == 0, live_blocks, carried[1]),
-                    jnp.where(parity == 1, live_blocks, carried[2]),
+                    jnp.where(parity == 0, blocks, carried[1]),
+                    jnp.where(parity == 1, blocks, carried[2]),
+                    jnp.where(parity == 0, subs, carried[3]),
+                    jnp.where(parity == 1, subs, carried[4]),
                 )
 
             carry = lax.fori_loop(0, n_tiles, tile_body, carry)
@@ -1458,17 +1506,18 @@ def _build_push_moe_kernel(
         def drain_commits(carried):
             """Drain both parities' pending commits, then zero the counts."""
             # The tile reuse guards test pending > 0, so nothing double-waits.
-            tile_count, pending0, pending1 = carried
+            tile_count, pending0, pending1, subs0, subs1 = carried
 
             @pl.when(pending0 > 0)
             def _():
-                wait_commits(0, pending0)
+                wait_commits(0, pending0, subs0)
 
             @pl.when(pending1 > 0)
             def _():
-                wait_commits(1, pending1)
+                wait_commits(1, pending1, subs1)
 
-            return (tile_count, jnp.int32(0), jnp.int32(0))
+            zero = jnp.int32(0)
+            return (tile_count, zero, zero, zero, zero)
 
         def drain_shipped(carried):
             """Wait out whatever the last tile on each parity put on the wire.
@@ -1544,20 +1593,26 @@ def _build_push_moe_kernel(
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
-                # Safe to defer: recv is read only after the drain.
-                @pl.when(_and_nonempty(is_me, region_blocks))
-                def _():
-                    pltpu.make_async_copy(
-                        contrib_hbm.at[pl.ds(src_row, region_blocks * ROWBLK)],
-                        recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
-                        mehop_sem,
-                    ).start()
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_copy(
-                        cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        mehop_scl_sem,
-                    ).start()
+                # A staged build committed its own-destination runs straight to
+                # recv (commit_tile). Elsewhere: safe to defer, recv is read
+                # only after the drain.
+                if not hbm_staging:
+
+                    @pl.when(_and_nonempty(is_me, region_blocks))
+                    def _():
+                        pltpu.make_async_copy(
+                            contrib_hbm.at[pl.ds(src_row, region_blocks * ROWBLK)],
+                            recv_hbm.at[
+                                pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)
+                            ],
+                            mehop_sem,
+                        ).start()
+                        src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                        pltpu.make_async_copy(
+                            cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                            rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                            mehop_scl_sem,
+                        ).start()
 
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push."""
@@ -1588,15 +1643,18 @@ def _build_push_moe_kernel(
             other = jnp.int32(1) - lax.rem(carry[0] - 1, jnp.int32(OUT_PARITIES))
             for q in range(OUT_PARITIES):
                 pend_q = carry[1 + q]
+                subs_q = carry[3 + q]
 
                 @pl.when(jnp.logical_and(other == q, pend_q > 0))
-                def _(q=q, pend_q=pend_q):
-                    wait_commits(q, pend_q)
+                def _(q=q, pend_q=pend_q, subs_q=subs_q):
+                    wait_commits(q, pend_q, subs_q)
 
             carry = (
                 carry[0],
                 jnp.where(other == 0, 0, carry[1]),
                 jnp.where(other == 1, 0, carry[2]),
+                jnp.where(other == 0, 0, carry[3]),
+                jnp.where(other == 1, 0, carry[4]),
             )
 
             @pl.when(visit_i > 0)
@@ -1605,7 +1663,7 @@ def _build_push_moe_kernel(
 
             return carry
 
-        carry0 = tuple(jnp.int32(0) for _ in range(5 if push_from_vmem else 3))
+        carry0 = tuple(jnp.int32(0) for _ in range(5))
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
         if hbm_staging:
             # The last visit's runs, deferred past the loop.
@@ -1634,6 +1692,10 @@ def _build_push_moe_kernel(
             # than a division of the row counts.
             _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
             _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
+            if hbm_staging:
+                # Own-destination runs rode the commit semaphores, which
+                # drain_commits has emptied.
+                return
             # Deferred own-destination drain: the total sums my own-dest
             # region lengths, and a skipped pair owes exactly zero rows.
             self_blocks = commit_len_sm[0, me]
