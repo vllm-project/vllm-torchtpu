@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """A hand-written fake keeps the caller's dynamic batch dimension, the op has
-no other fake, and it hands JaxCallable the output partition specs that size
-a sharded output for this rank's shard."""
+no other fake, it hands JaxCallable the output partition specs that size a
+sharded output for this rank's shard, and the private torch_tpu helpers it
+builds JaxCallable from still take the arguments it passes."""
 
+import ast
+import inspect
 import types
+from pathlib import Path
 
 import jax
 import numpy as np
@@ -109,3 +113,53 @@ def test_the_callable_gets_the_output_specs(monkeypatch):
         axis_names=("d",), devices=np.empty((8,)), shape={"d": 8}
     )
     assert sjo.pallas_impl.get_local_shape((8 * 48, 4096), mesh8, spec) == (48, 4096)
+
+
+def _private_calls():
+    """(name, line, positional count, keywords) for each call of a private
+    torch_tpu helper, ``pallas_impl.<name>(...)``, in sharded_jax_op.py."""
+    tree = ast.parse(Path(sjo.__file__).read_text())
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "pallas_impl"
+        ):
+            keywords = [k.arg for k in node.keywords]
+            yield node.func.attr, node.lineno, len(node.args), keywords
+
+
+def test_the_private_torch_tpu_helpers_still_take_its_arguments():
+    """sharded_jax_op builds JaxCallable from private torch_tpu helpers
+    (torch_tpu._internal.pallas.pallas). A torch_tpu update that removes one
+    or changes the arguments it takes fails here, by name, instead of deep in
+    an op build."""
+    calls = list(_private_calls())
+    names = {name for name, *_ in calls}
+    assert {
+        "_verify_signature",
+        "_infer_static_argnums",
+        "_get_kernel_invocation_key",
+        "JaxCallable",
+    } <= names, names
+    problems = []
+    for name, line, positional, keywords in calls:
+        where = f"sharded_jax_op.py:{line} calls torch_tpu's private pallas.{name}"
+        target = getattr(sjo.pallas_impl, name, None)
+        if target is None:
+            problems.append(f"{where}, which the installed torch_tpu does not have")
+            continue
+        try:
+            inspect.signature(target).bind(
+                *[None] * positional, **dict.fromkeys(keywords)
+            )
+        except TypeError as exc:
+            problems.append(
+                f"{where} with {positional} positional arguments and the "
+                f"keywords {keywords}, which it does not take: {exc}"
+            )
+    assert not problems, "\n".join(
+        problems
+        + ["Update the call, or build the op with the public torch.tpu.pallas.jax_op."]
+    )
