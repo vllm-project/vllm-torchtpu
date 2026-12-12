@@ -36,8 +36,11 @@ Anti-starvation: a running prefill chunk that goes
 ``VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS`` steps in a row without getting at least
 one KV block of tokens in a step, whether it was held or crowded out by shorter
 prefills, is stalled: it moves ahead of the other prefill chunks and is not
-held until it gets a block. Decodes still go first, so a stalled chunk can
-still wait while decodes fill the budget.
+held until it gets a block, or a step's leftover budget to itself. A step
+counts only when the chunk was held or another prefill ran in it: a chunk
+that got all the budget the decodes left is not starved, however small that
+budget. Decodes still go first, so a
+stalled chunk can still wait while decodes fill the budget.
 
 Under KV pressure upstream preempts ``running[-1]``, which is the longest
 non-stalled prefill chunk, so a long prompt can be preempted repeatedly.
@@ -212,10 +215,12 @@ class SrptPrefillScheduler(AsyncScheduler):
         held: list[Request] = []
         target = None
         prefilling: list[Request] = []
+        decoding: set[str] = set()
         if not throttle_prefills and self.policy == SchedulingPolicy.FCFS:
             self._prune_hold_state()
             self._order_running()
             prefilling = [r for r in self.running if r.is_prefill_chunk]
+            decoding = {r.request_id for r in self.running if not r.is_prefill_chunk}
             held, target = self._select_chunks_to_hold()
 
         held_ids = {r.request_id for r in held}
@@ -233,10 +238,13 @@ class SrptPrefillScheduler(AsyncScheduler):
         # which for hybrid models is the LCM of all group block sizes and can
         # exceed a whole chunk.
         progress_tokens = self.cache_config.block_size
+        prefill_ids = output.num_scheduled_tokens.keys() - decoding
         for r in prefilling:
+            crowded = r.request_id in held_ids or bool(prefill_ids - {r.request_id})
             if (
                 output.num_scheduled_tokens.get(r.request_id, 0) >= progress_tokens
                 or not r.is_prefill_chunk
+                or not crowded
             ):
                 self._stalled_steps.pop(r.request_id, None)
             else:

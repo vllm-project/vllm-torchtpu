@@ -509,6 +509,27 @@ def test_prefill_crowded_out_by_shorter_running_prefill_is_promoted(
     assert scheduler.schedule().num_scheduled_tokens == {"mid": 8, "long": 8}
 
 
+def test_chunk_given_the_whole_budget_left_by_decodes_is_not_stalled(
+    shared_model_config,
+):
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config, max_num_batched_tokens=16, num_blocks=64
+    )
+    scheduler.max_consecutive_holds = 2
+    params = SamplingParams(max_tokens=100, ignore_eos=True)
+    params.update_from_generation_config({}, 2)
+    scheduler.add_request(Request("d", [7] * 4, params, None, block_hasher=hasher))
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 4}
+    req_long = _make_real_request("long", 200, hasher, seed=1)
+    scheduler.add_request(req_long)
+    # The decode leaves 15 tokens, less than a KV block, every step.
+    for _ in range(4):
+        assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "long": 15}
+    # Not starved by any prefill, so `long` is still held for a shorter prompt.
+    scheduler.add_request(_make_real_request("short", 16, hasher, seed=3))
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "short": 15}
+
+
 def test_max_consecutive_holds_env_var_and_compile_cache(
     shared_model_config, monkeypatch
 ):
