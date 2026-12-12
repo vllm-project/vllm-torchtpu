@@ -109,10 +109,16 @@ def fused_project_uv(
             f"w_uv={w_uv.shape}"
         )
 
-    p_in = partial if partial.dtype == jnp.bfloat16 else partial.astype(jnp.bfloat16)
+    p_in = (
+        partial
+        if partial.dtype == jnp.bfloat16
+        else partial.astype(jnp.bfloat16)
+    )
     try:
         vmem_limit = (
-            None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+            None
+            if interpret
+            else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
         )
     except ValueError:
         vmem_limit = None
@@ -140,10 +146,14 @@ def fused_project_uv(
 
         return pl.pallas_call(
             _scaled_kernel,
-            out_shape=jax.ShapeDtypeStruct((tokens, heads, v_head_dim), out_dtype),
+            out_shape=jax.ShapeDtypeStruct(
+                (tokens, heads, v_head_dim), out_dtype
+            ),
             grid=grid,
             in_specs=[
-                pl.BlockSpec((block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)),
+                pl.BlockSpec(
+                    (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
+                ),
                 pl.BlockSpec(
                     (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
                 ),
@@ -177,8 +187,12 @@ def fused_project_uv(
         out_shape=jax.ShapeDtypeStruct((tokens, heads, v_head_dim), out_dtype),
         grid=grid,
         in_specs=[
-            pl.BlockSpec((block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)),
-            pl.BlockSpec((HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)),
+            pl.BlockSpec(
+                (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
+            ),
+            pl.BlockSpec(
+                (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
+            ),
         ],
         out_specs=pl.BlockSpec(
             (block_t, HEAD_BLOCK, v_head_dim), lambda h, t: (t, h, 0)
@@ -206,15 +220,17 @@ UV_QUANT_HEAD_GROUP = 16
 UV_QUANT_SLOTS = 3
 
 
-def _uv_quant_blocks(tokens: int, heads: int) -> tuple[int, int]:
-    """(token block, heads per input slice)."""
-    block_t = (
-        UV_QUANT_TOKEN_BLOCK_LARGE
-        if tokens % UV_QUANT_TOKEN_BLOCK_LARGE == 0
-        else UV_QUANT_TOKEN_BLOCK
-    )
+def _uv_quant_blocks(
+    tokens: int, heads: int, fits=lambda block_t, group: True
+) -> tuple[int, int]:
+    """(token block, heads per input slice): the large block where the bucket
+    divides it and ``fits(block_t, group)`` holds, else the small one."""
     group = UV_QUANT_HEAD_GROUP if heads % UV_QUANT_HEAD_GROUP == 0 else heads
-    return block_t, group
+    if tokens % UV_QUANT_TOKEN_BLOCK_LARGE == 0 and fits(
+        UV_QUANT_TOKEN_BLOCK_LARGE, group
+    ):
+        return UV_QUANT_TOKEN_BLOCK_LARGE, group
+    return UV_QUANT_TOKEN_BLOCK, group
 
 
 def _uv_quant_vmem_bytes(
@@ -226,13 +242,14 @@ def _uv_quant_vmem_bytes(
     itemsize: int,
 ) -> int:
     """The input slice ring and one slice's head-major copy, single-buffered
-    W_UV, the bf16 row scratch and the double-buffered fp8 output."""
+    W_UV, the bf16 row scratch and the double-buffered fp8 rows and (lane-padded
+    f32) scales."""
     width = heads * v_head_dim
     return (
         (UV_QUANT_SLOTS + 1) * block_t * group * latent_dim * itemsize
         + heads * latent_dim * v_head_dim * itemsize
         + block_t * width * itemsize
-        + 2 * block_t * width
+        + 2 * block_t * (width + LANE_ALIGN * 4)
     )
 
 
@@ -329,13 +346,19 @@ def fused_project_uv_quant(
             f"Unsupported fused_project_uv_quant shape: partial={partial.shape}, "
             f"w_uv={w_uv.shape}"
         )
-    block_t, group = _uv_quant_blocks(tokens, heads)
     width = heads * v_head_dim
     q_max = float(jnp.finfo(q_dtype).max)
     vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
-    need = _uv_quant_vmem_bytes(
-        block_t, group, heads, latent_dim, v_head_dim, partial.dtype.itemsize
+
+    def need_bytes(block_t: int, group: int) -> int:
+        return _uv_quant_vmem_bytes(
+            block_t, group, heads, latent_dim, v_head_dim, partial.dtype.itemsize
+        )
+
+    block_t, group = _uv_quant_blocks(
+        tokens, heads, lambda b, g: need_bytes(b, g) <= vmem
     )
+    need = need_bytes(block_t, group)
     if need > vmem:
         raise ValueError(
             f"fused_project_uv_quant: {heads} heads x {latent_dim} x {v_head_dim} "
