@@ -36,14 +36,18 @@ MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 # The batched RPA kernel's tuned tile rules and tuned decode lanes
 # (`calculate_block_sizes` in kernels/experimental/batched_rpa/wrapper.py) for
 # every batched RPA attention layer and both DCP passes. They need an fp8
-# SEQ_ALONG_LANE KV cache. Off by default; a model's config hook turns them on
-# with `setdefault`.
+# SEQ_ALONG_LANE KV cache, and a layer whose batched RPA or DCP kernels would
+# get any other cache refuses the key when it is built. Off by default; a
+# model's config hook turns them on with `setdefault`, for such a cache only.
 BATCHED_RPA_TUNED_TILES_KEY = "tpu_batched_rpa_tuned_tiles"
 
 # Skip a batched RPA MIXED call whose schedule is empty (the wrapper's
 # `skip_empty_mixed`), in every batched RPA attention layer and both DCP
 # passes. Off by default; a model's config hook turns it on with `setdefault`.
 BATCHED_RPA_SKIP_EMPTY_MIXED_KEY = "tpu_batched_rpa_skip_empty_mixed"
+
+# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
+ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
 
 def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:

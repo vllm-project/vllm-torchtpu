@@ -3625,7 +3625,7 @@ class TPUModelRunner(GPUModelRunner):
             num_draft_per_req,
         )
 
-    # TODO(weiyulin): unify sequence_plan and pcp_manager so that
+    # TODO: unify sequence_plan and pcp_manager so that
     # pcp manager own both pcp sharding plan.
     def get_pcp_planner(self) -> PcpManager | SequenceLayoutPlanner:
         if self.pcp_manager is not None:
@@ -7589,7 +7589,9 @@ class TPUModelRunner(GPUModelRunner):
         schedules (with KV tiles of 768, a query tile of 512 counts 3 pairs
         for 1,000 tokens behind 1 where one of 768 schedules 4), so
         _check_attention_schedule counts a step against each layer's own
-        plan (_attention_schedule_plans).
+        plan (_attention_schedule_plans), and the pipeline chunk scheduler
+        sizes chunks with a schedule that bounds every plan
+        (pipeline_chunk_limits).
 
         A non-causal layer among them (a DFlash or DSpark draft layer, whose
         context-KV pass runs on the target step's metadata) plans the same
@@ -7859,9 +7861,10 @@ class TPUModelRunner(GPUModelRunner):
                 )
         causal = all(impl.use_causal_mask for impl in batched)
         # A chunk holds at most min(bucket_seqs, max_num_tokens) requests,
-        # each ending within the block table; a capped row attends to at
-        # most the whole table, an uncapped one to at most its extra tokens
-        # past it.
+        # each ending within the block table. A row attends to at most its
+        # extra tokens past the table, and a capped row to no more than
+        # max_model_len: the drafter clamps there, not at the table, which in
+        # the most-model-len bucket ends before max_model_len.
         rows = min(bucket_seqs, self.max_num_tokens)
         table = pages_per_seq * page_size
         for what, mode, q, extra, capped, seqs in planned:
@@ -7877,7 +7880,8 @@ class TPUModelRunner(GPUModelRunner):
                 min(c[1] for c in sized),
                 min(c[2] for c in sized),
             )
-            most = rows * cdiv(q, bq) * cdiv(table + (0 if capped else extra), bkv)
+            kv = min(table + extra, self.max_model_len) if capped else table + extra
+            most = rows * cdiv(q, bq) * cdiv(kv, bkv)
             logger.info(
                 "Batched attention schedule capacity of the %s: %s %s "
                 "(pairs, query tile, KV tile) for %d-query rows at %d "
@@ -8046,29 +8050,37 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def pipeline_chunk_limits(self) -> dict[str, Any]:
-        """The chunk granularity and the batched attention kernel's
-        (pairs, bq, bkv) schedule capacity the pipeline chunk scheduler
-        sizes chunks with. Refuses a full step from one request that would
-        overrun the kernel's schedule. Both count causal pairs: a pipeline
-        admits no non-causal draft (pp_validation admits prefill-only MTP
-        alone), and _check_attention_schedule counts a non-causal layer's
-        pairs in full on every step."""
-        from vllm_torchtpu.core.pp_chunks import chunk_pairs
+        """The chunk granularity and the (pairs, bq, bkv) schedule capacity
+        the pipeline chunk scheduler sizes chunks with. A prefill chunk runs
+        in the MIXED kernel, where _check_attention_schedule counts a step
+        against each batched layer's own plan, and the smallest tiles of the
+        plans can count fewer pairs than a layer schedules
+        (_attention_schedule_capacity). So the scheduler gets one schedule
+        whose count bounds every MIXED plan's (bounding_schedule), and a
+        chunk it admits passes that check. Refuses a full step from one
+        request that would overrun any plan. Both count causal pairs: a
+        pipeline admits no non-causal draft (pp_validation admits
+        prefill-only MTP alone), and _check_attention_schedule counts a
+        non-causal layer's pairs in full on every step."""
+        from vllm_torchtpu.core.pp_chunks import bounding_schedule, chunk_pairs
 
-        capacity = self._attention_schedule_capacity()
-        schedule = None if capacity is None else capacity["mixed"]
-        if schedule is not None:
-            need = chunk_pairs(schedule, self.max_num_tokens, 0)
-            if need > schedule[0]:
-                raise RuntimeError(
-                    f"A full step of {self.max_num_tokens} tokens from one "
-                    f"request needs {need} (query block, KV block) pairs "
-                    f"but the batched attention kernel's schedule holds "
-                    f"{schedule[0]}; running it would drop the steps past "
-                    "it, which give wrong attention output and skip KV "
-                    "cache writes. Use a smaller --max-num-batched-tokens, or "
-                    "fewer --max-num-seqs or a shorter --max-model-len."
-                )
+        plans = self._attention_schedule_plans()
+        schedule = None
+        if plans is not None:
+            for pairs, bq, bkv in plans["mixed"]:
+                need = chunk_pairs((pairs, bq, bkv), self.max_num_tokens, 0)
+                if need > pairs:
+                    raise RuntimeError(
+                        f"A full step of {self.max_num_tokens} tokens from one "
+                        f"request needs {need} (query block, KV block) pairs "
+                        f"but the batched attention kernel's schedule holds "
+                        f"{pairs} (tiles {bq}x{bkv}); running it would drop "
+                        "the steps past it, which give wrong attention output "
+                        "and skip KV cache writes. Use a smaller "
+                        "--max-num-batched-tokens, or fewer --max-num-seqs or "
+                        "a shorter --max-model-len."
+                    )
+            schedule = bounding_schedule(plans["mixed"])
         # A bucket counts this rank's rows; under prefill context parallelism
         # a step of that many rows per rank is pcp times as long, and the
         # scheduler sizes steps in tokens.

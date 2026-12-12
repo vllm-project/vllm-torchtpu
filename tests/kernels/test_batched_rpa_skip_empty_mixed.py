@@ -20,11 +20,14 @@ every attention layer changes how XLA compiles the whole step. With
 ``skip_empty_mixed`` a call of at most ``decode_query_size`` tokens runs
 DECODE alone, and any other call puts the MIXED schedule and kernel inside a
 ``lax.cond`` whose other branch passes the output and the KV cache through.
-The tuned tiles only pick tiles; they leave the call structure alone.
+The cond's own predicate, evaluated without running a kernel, runs MIXED
+whenever the distribution gives it a sequence. The tuned tiles only pick
+tiles; they leave the call structure alone.
 """
 
 import jax
 import jax.experimental.pallas.tpu as pltpu
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -84,11 +87,23 @@ def _kernel_calls(jaxpr):
     return outside, conds
 
 
-def _trace(
-    tokens, *, decode_query_size=1, kv_layout=_LAYOUT, dtype_kv=jnp.bfloat16, **kwargs
-):
+def _trace(tokens, **kwargs):
     """The wrapper's jaxpr for one new sequence of `tokens` tokens (a 10-token
     cache) in a `tokens`-token bucket."""
+    return _traced(tokens, **kwargs)[0].jaxpr
+
+
+def _traced(
+    tokens,
+    *,
+    decode_query_size=1,
+    kv_layout=_LAYOUT,
+    dtype_kv=jnp.bfloat16,
+    distribution=(0, 1, 1),
+    **kwargs,
+):
+    """(The wrapper's closed jaxpr, the arguments it was traced with) for
+    _trace's call, whose sequence `distribution` places."""
     rng = np.random.default_rng(0)
     q = jnp.asarray(rng.standard_normal((tokens, _Q_HEADS, _HEAD_DIM)), jnp.bfloat16)
     k = jnp.asarray(rng.standard_normal((tokens, _KV_HEADS, _HEAD_DIM)), jnp.bfloat16)
@@ -109,7 +124,7 @@ def _trace(
     cu_q_lens = np.zeros(_SEQS + 1, np.int32)
     cu_q_lens[1:] = tokens
     page_indices = np.zeros(_SEQS * _PAGES_PER_SEQ, np.int32)
-    distribution = np.array([0, 1, 1], np.int32)
+    distribution = np.array(distribution, np.int32)
 
     def call(*args):
         return wrapper.ragged_paged_attention(
@@ -120,7 +135,7 @@ def _trace(
             **kwargs,
         )
 
-    return jax.make_jaxpr(call)(
+    args = (
         q,
         k,
         v,
@@ -129,7 +144,8 @@ def _trace(
         jnp.asarray(page_indices),
         jnp.asarray(cu_q_lens),
         jnp.asarray(distribution),
-    ).jaxpr
+    )
+    return jax.make_jaxpr(call)(*args), args
 
 
 # (tokens, decode_query_size): a 16-token prefill bucket, and a call no larger
@@ -173,3 +189,86 @@ def test_skip_empty_mixed_puts_mixed_under_a_cond(return_lse):
 def test_skip_empty_mixed_runs_decode_alone_on_a_call_of_decode_size():
     jaxpr = _trace(4, decode_query_size=4, skip_empty_mixed=True)
     assert _kernel_calls(jaxpr) == (2, [])
+
+
+def _has_cond(jaxpr):
+    """Whether `jaxpr` holds a cond outside any kernel body."""
+    return any(
+        eqn.primitive.name == "cond"
+        or (
+            eqn.primitive.name != "pallas_call"
+            and any(_has_cond(sub) for sub in _sub_jaxprs(eqn.params))
+        )
+        for eqn in jaxpr.eqns
+    )
+
+
+def _evaluate(jaxpr, known, atom):
+    """`atom`'s value in `jaxpr`, running only the equations it depends on;
+    `known` maps variables to values and gains the ones computed."""
+    if isinstance(atom, jax.extend.core.Literal):
+        return atom.val
+    if atom not in known:
+        eqn = next(e for e in jaxpr.eqns if atom in e.outvars)
+        args = [_evaluate(jaxpr, known, a) for a in eqn.invars]
+        out = eqn.primitive.bind(*args, **eqn.params)
+        known.update(zip(eqn.outvars, out if eqn.primitive.multiple_results else [out]))
+    return known[atom]
+
+
+def _cond_branch(closed, args):
+    """The branch the traced call's cond takes for `args`, and the kernel
+    calls in each of its branches. Only the equations its predicate depends
+    on are run, so no kernel runs: the branch comes from the call's own
+    predicate, not a copy of it."""
+    jaxpr = closed.jaxpr
+    known = dict(zip(jaxpr.constvars, closed.consts))
+    known.update(zip(jaxpr.invars, args))
+    while True:
+        conds = [eqn for eqn in jaxpr.eqns if eqn.primitive.name == "cond"]
+        if conds:
+            (cond,) = conds
+            kernels = [_kernel_calls(b.jaxpr)[0] for b in cond.params["branches"]]
+            return int(_evaluate(jaxpr, known, cond.invars[0])), kernels
+        # Enter the equation (the wrapper's jit) whose body holds the cond.
+        ((eqn, body),) = [
+            (eqn, body)
+            for eqn in jaxpr.eqns
+            if eqn.primitive.name != "pallas_call"
+            for body in eqn.params.values()
+            if hasattr(body, "consts") and _has_cond(body.jaxpr)
+        ]
+        values = [_evaluate(jaxpr, known, a) for a in eqn.invars]
+        jaxpr = body.jaxpr
+        known = dict(zip(jaxpr.constvars, body.consts))
+        known.update(zip(jaxpr.invars, values))
+
+
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize(
+    ("distribution", "mixed_runs"),
+    [
+        # [decode end, prefill-only end, mixed end] for the call's one sequence.
+        # MIXED runs the prefill-only segment, where the runner puts static
+        # speculative verify windows,
+        ((0, 1, 1), True),
+        # and the mixed one;
+        ((0, 0, 1), True),
+        # its range is empty when the sequence decodes, or with no sequence.
+        ((1, 1, 1), False),
+        ((0, 0, 0), False),
+    ],
+)
+def test_skip_empty_mixed_runs_mixed_whenever_its_range_holds_a_sequence(
+    distribution, mixed_runs, return_lse
+):
+    """The cond around MIXED takes the branch that runs it exactly when
+    [distribution[0], distribution[2]) holds a sequence, in either segment.
+    The TPU tests check the outputs (correctness_test.py's
+    test_ragged_paged_attention_skip_empty_mixed_cond)."""
+    closed, args = _traced(
+        16, skip_empty_mixed=True, return_lse=return_lse, distribution=distribution
+    )
+    branch, kernels = _cond_branch(closed, args)
+    assert kernels == [0, 2]
+    assert kernels[branch] == (2 if mixed_runs else 0)

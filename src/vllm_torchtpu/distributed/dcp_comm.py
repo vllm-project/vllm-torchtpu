@@ -33,7 +33,7 @@ def weight_by_lse(
       The weighted partial [T, H * group, D] and the merged LSE [T, H * group],
       both f32. Summing the weighted partials over `group` gives the merge.
     """
-    # TODO(weiyulin): Evaluate if we need LSE and reduce to be fp32.
+    # TODO: Evaluate if we need LSE and reduce to be fp32.
     lse = lse.to(torch.float32)
     lses = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
     merged_lse = torch.logsumexp(lses, dim=0)

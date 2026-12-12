@@ -1182,7 +1182,14 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         self.assertTrue(_assert_cache_equal(actual_kvc, expected_kvc).item())
 
     @parameterized.product(
-        case=["mixed_runs", "mixed_empty", "decode_alone"],
+        case=[
+            "mixed_runs",
+            "mixed_empty",
+            "decode_alone",
+            "verify_only",
+            "decode_and_verify",
+            "all_segments",
+        ],
         return_lse=[False, True],
         skip_empty_mixed=[False, True],
     )
@@ -1193,13 +1200,18 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         decode_query_size, runs MIXED under its lax.cond: "mixed_runs" has two
         4-token decodes and an 8-token chunk in MIXED (the true branch);
         "mixed_empty" has four 4-token decodes and an empty MIXED range (the
-        false branch, which passes o and the KV cache through). "decode_alone"
-        is a 4-token call, so DECODE runs alone over every sequence, including
-        the 3-token chunk the distribution puts in MIXED. Outputs and the
-        cache match the reference, and with the skip the LSE matches the call
-        without it: bit for bit where both run the same kernels, and within
-        bf16 rounding in "decode_alone", where DECODE computes the chunk that
-        MIXED computes without the skip."""
+        false branch, which passes o and the KV cache through). MIXED also
+        runs the [distribution[0], distribution[1]) segment, where the runner
+        puts static speculative verify windows: "verify_only" has only four
+        4-token windows there, "decode_and_verify" two decodes and two such
+        windows, and "all_segments" a decode, a window and an 8-token chunk;
+        all three take the true branch. "decode_alone" is a 4-token call, so
+        DECODE runs alone over every sequence, including the 3-token chunk the
+        distribution puts in MIXED. Outputs and the cache match the reference,
+        and with the skip the LSE matches the call without it: bit for bit
+        where both run the same kernels, and within bf16 rounding in
+        "decode_alone", where DECODE computes the chunk that MIXED computes
+        without the skip."""
         if not jtu.is_device_tpu_at_least(version=4):
             self.skipTest("Expect TPUv4+")
         rng = np.random.default_rng(1234)
@@ -1210,10 +1222,17 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         num_pages = 32
         max_num_seq = 8
         pages_per_seq = 4
+        four_windows = [(4, 260), (4, 100), (4, 300), (4, 37)]
         if case == "mixed_runs":
             seqs, dist = [(4, 260), (4, 100), (8, 300)], (2, 2, 3)
         elif case == "mixed_empty":
-            seqs, dist = [(4, 260), (4, 100), (4, 300), (4, 37)], (4, 4, 4)
+            seqs, dist = four_windows, (4, 4, 4)
+        elif case == "verify_only":
+            seqs, dist = four_windows, (0, 4, 4)
+        elif case == "decode_and_verify":
+            seqs, dist = four_windows, (2, 4, 4)
+        elif case == "all_segments":
+            seqs, dist = [(4, 260), (4, 100), (8, 300)], (1, 2, 3)
         else:
             seqs, dist = [(1, 260), (3, 100)], (1, 1, 2)
         tokens = sum(q for q, _ in seqs)

@@ -35,21 +35,36 @@ TUNED = additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
 SKIP = additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY
 
 
-def _layer_under(additional_config):
-    """A batched RPA layer built under a config with this --additional-config."""
+def _layer_under(
+    additional_config,
+    *,
+    layout="LBHNC",
+    kv_cache_dtype="fp8",
+    head_size=256,
+    cls=attention.PallasBatchedRPAAttentionBackendImpl,
+    dcp=1,
+    pcp=1,
+):
+    """A layer (batched RPA unless ``cls``) built under a config with this
+    --additional-config, KV cache layout and dtype, and DCP and PCP sizes;
+    by default an fp8 HND (SEQ_ALONG_LANE) cache, the one the tuned tiles
+    take."""
     config = VllmConfig(
         device_config=DeviceConfig(device="cpu"), additional_config=additional_config
     )
+    config.cache_config.kv_cache_layout = layout
     resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.parallel_config.prefill_context_parallel_size = pcp
     with set_current_vllm_config(config):
-        return attention.PallasBatchedRPAAttentionBackendImpl(
+        return cls(
             num_heads=16,
-            head_size=256,
+            head_size=head_size,
             scale=1.0,
             num_kv_heads=1,
             alibi_slopes=None,
             sliding_window=None,
-            kv_cache_dtype="fp8",
+            kv_cache_dtype=kv_cache_dtype,
         )
 
 
@@ -76,6 +91,72 @@ def test_a_layer_reads_its_batched_rpa_options_from_additional_config(
 def test_a_layer_refuses_a_batched_rpa_option_that_is_not_a_bool(key):
     with pytest.raises(ValueError, match=key):
         _layer_under({key: "true"})
+
+
+@pytest.mark.parametrize(
+    "layout, kv_cache_dtype, cls, dcp",
+    [
+        # A batched RPA layer (--attention-backend CUSTOM): an NHD cache, a
+        # bf16 one, and both.
+        ("LBNHC", "fp8", attention.PallasBatchedRPAAttentionBackendImpl, 1),
+        ("LBHNC", "bfloat16", attention.PallasBatchedRPAAttentionBackendImpl, 1),
+        ("LBNHC", "auto", attention.PallasBatchedRPAAttentionBackendImpl, 1),
+        # A layer of the default backend runs the two DCP passes on the
+        # batched RPA kernel when DCP is on.
+        ("LBNHC", "fp8", attention.PallasAttentionBackendImpl, 2),
+    ],
+    ids=["batched-nhd-fp8", "batched-hnd-bf16", "batched-nhd-auto", "dcp-nhd-fp8"],
+)
+def test_a_layer_refuses_the_tuned_tiles_on_a_cache_they_do_not_take(
+    layout, kv_cache_dtype, cls, dcp
+):
+    """The tuned tiles take only an fp8 HND (SEQ_ALONG_LANE) cache
+    (calculate_block_sizes). A layer whose batched RPA or DCP kernels would
+    run them on another cache refuses the key, set by a model's config hook
+    or a user, when it is built, before the weights load. The skip takes any
+    cache."""
+    with pytest.raises(ValueError, match=f"{TUNED}=true needs an fp8 KV cache"):
+        _layer_under(
+            {TUNED: True},
+            layout=layout,
+            kv_cache_dtype=kv_cache_dtype,
+            cls=cls,
+            dcp=dcp,
+        )
+    impl = _layer_under(
+        {SKIP: True}, layout=layout, kv_cache_dtype=kv_cache_dtype, cls=cls, dcp=dcp
+    )
+    assert (impl.tuned_tiles, impl.skip_empty_mixed) == (False, True)
+
+
+@pytest.mark.parametrize(
+    "cls, head_size, dcp, pcp",
+    [
+        # The default backend's kernel takes no tile options.
+        (attention.PallasAttentionBackendImpl, 256, 1, 1),
+        # Head size 64 runs the hd64 kernel.
+        (attention.PallasBatchedRPAAttentionBackendImpl, 64, 1, 1),
+        # Prefill context parallelism runs the streaming kernel, also with DCP.
+        (attention.PallasBatchedRPAAttentionBackendImpl, 256, 1, 2),
+        (attention.PallasAttentionBackendImpl, 256, 2, 2),
+    ],
+    ids=["default-backend", "head-size-64", "pcp", "pcp-and-dcp"],
+)
+def test_a_layer_that_runs_neither_kernel_ignores_the_tuned_tiles(
+    cls, head_size, dcp, pcp
+):
+    """Layers whose kernels take no tile options keep the key on any cache:
+    it changes nothing they run."""
+    impl = _layer_under(
+        {TUNED: True},
+        layout="LBNHC",
+        kv_cache_dtype="bfloat16",
+        head_size=head_size,
+        cls=cls,
+        dcp=dcp,
+        pcp=pcp,
+    )
+    assert impl.tuned_tiles
 
 
 def _entry_rpa_func(

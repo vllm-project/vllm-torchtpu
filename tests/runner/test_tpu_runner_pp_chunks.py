@@ -26,7 +26,8 @@ import torch
 from vllm.config import CacheConfig
 from vllm.sequence import IntermediateTensors
 
-from vllm_torchtpu.core.pp_chunks import schedule_pairs
+from vllm_torchtpu.core.pp_chunk_scheduler import TpuPipelineChunkScheduler
+from vllm_torchtpu.core.pp_chunks import StepCostModel, schedule_pairs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
@@ -344,6 +345,7 @@ def test_profile_pipeline_chunks_times_every_point_twice_and_keeps_faster():
 
     runner._dummy_run = dummy_run
     runner._attention_schedule_capacity = lambda: None
+    runner._attention_schedule_plans = lambda: None
     runner.pipeline_chunk_limits = lambda: TPUModelRunner.pipeline_chunk_limits(runner)
     report = TPUModelRunner.profile_pipeline_chunks(runner)
 
@@ -380,6 +382,9 @@ def _profile_runner(paddings, max_tokens, capacity, pcp=1):
     runner._pp_chunk_granularity = max_tokens // 8
     runner._dummy_run = lambda *args, **kwargs: 1.0
     runner._attention_schedule_capacity = lambda: capacity
+    runner._attention_schedule_plans = lambda: (
+        None if capacity is None else {mode: [c] for mode, c in capacity.items()}
+    )
     runner.pipeline_chunk_limits = lambda: TPUModelRunner.pipeline_chunk_limits(runner)
     return runner
 
@@ -916,7 +921,10 @@ def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
 
     monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
     runner = _capacity_runner()
-    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    capacity = runner._attention_schedule_capacity()
     assert sorted(sized) == [
         ("DECODE", False, 1, 4096),
         ("DECODE", True, 4, 4096),
@@ -976,6 +984,117 @@ def test_a_step_is_counted_against_each_layers_own_plan(monkeypatch):
     ):
         TPUModelRunner._check_attention_schedule(runner, 2, q_lens, 0)
     TPUModelRunner._check_attention_schedule(runner, 1, q_lens[:1], 0)
+
+
+def _two_mixed_plans(monkeypatch, pairs, kv_tile):
+    """Two batched layers of one shape whose MIXED plans hold ``pairs``
+    pairs each, with query tiles of 512 (the tuned one) and 768 and KV tiles
+    of ``kv_tile``, on the DP8 runner. Returns the runner."""
+    impls = {}
+    for i, tuned in enumerate([True, False]):
+        impl = MagicMock(spec=PallasAttentionBackendImpl)
+        impl.runs_batched_rpa_schedule.return_value = True
+        impl.decode_query_size = 1
+        impl.num_heads, impl.num_kv_heads, impl.head_size = 6, 1, 256
+        impl.use_causal_mask = True
+        impl.tuned_tiles = tuned
+        impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: impls,
+    )
+
+    def schedule_capacity(
+        *, mode, tile_options=rpa_batched.configs.DEFAULT_TILE_OPTIONS, **kwargs
+    ):
+        if mode.name == "DECODE":
+            return (100, 1, kv_tile)
+        return (pairs, 512 if tile_options.tuned_tiles else 768, kv_tile)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    runner.parallel_config = SimpleNamespace(prefill_context_parallel_size=1)
+    return runner
+
+
+def test_the_chunk_scheduler_gets_a_schedule_that_bounds_every_plan(monkeypatch):
+    """Two layers plan MIXED tiles of 512 x 768 and 768 x 768, each holding
+    7 pairs. The pipeline chunk scheduler gets (7, 256, 768): its query tile
+    divides both, so its count bounds both plans'. For a request 1,792
+    tokens in, chunks cut in granules of 512 and a step of 1,536 tokens, the
+    scheduler (lone-prompt and equal-cost) admits a chunk of 512, whose step
+    the runner's per-step check passes. The smallest tiles of the plans
+    (7, 512, 768), which the scheduler got before, admit 1,024 tokens: 7
+    pairs at 512 x 768, but the 768 x 768 layer schedules 8, and the check
+    refuses that step."""
+    runner = _two_mixed_plans(monkeypatch, 7, 768)
+    runner.max_num_tokens = 1536
+    runner._pp_chunk_granularity = 512
+    assert runner._attention_schedule_plans()["mixed"] == [
+        (7, 512, 768),
+        (7, 768, 768),
+    ]
+    limits = TPUModelRunner.pipeline_chunk_limits(runner)
+    assert limits == {"granularity": 512, "schedule": (7, 256, 768)}
+    smallest = runner._attention_schedule_capacity()["mixed"]
+    assert smallest == (7, 512, 768)
+
+    def scheduled_chunk(schedule):
+        lone = TpuPipelineChunkScheduler._chunk_cap(
+            SimpleNamespace(
+                _cost=None,
+                _step_limit=None,
+                _step_tokens=0,
+                _schedule=schedule,
+                _step_schedule=0,
+            ),
+            1792,
+            1536,
+            512,
+        )
+        model = StepCostModel(
+            buckets=[512, 1024, 1536],
+            linear_ms={512: 1.0, 1024: 1.0, 1536: 1.0},
+            attn_ms_per_token_pair=0.0,
+            target_ms=10.0,
+            granularity=512,
+            schedule=schedule,
+        )
+        assert model.chunk(1792, 4096, 0, 0.0, 0.0) == lone
+        return lone
+
+    def check(chunk):
+        runner.seq_lens_np = np.array([1792 + chunk], dtype=np.int32)
+        TPUModelRunner._check_attention_schedule(
+            runner, 1, np.array([chunk], dtype=np.int32), 0
+        )
+
+    assert scheduled_chunk(limits["schedule"]) == 512
+    check(512)
+    assert scheduled_chunk(smallest) == 1024
+    with pytest.raises(
+        RuntimeError, match=r"mixed attention needs 8 .* holds 7 \(tiles 768x768\)"
+    ):
+        check(1024)
+
+
+def test_the_chunk_limits_refuse_a_full_step_that_overruns_any_plan(monkeypatch):
+    """A full step of 1,024 tokens from one request counts 3 pairs at the
+    smallest tiles of two layers' MIXED plans (512 x 512), which their
+    schedules of 3 pairs hold, but the 768 x 512 layer schedules 4: the
+    limits refuse the step, naming that layer's tiles."""
+    runner = _two_mixed_plans(monkeypatch, 3, 512)
+    runner.max_num_tokens = 1024
+    runner._pp_chunk_granularity = 128
+    assert runner._attention_schedule_capacity()["mixed"] == (3, 512, 512)
+    with pytest.raises(
+        RuntimeError,
+        match=r"1024 tokens from one request needs 4 .* holds 3 \(tiles 768x512\)",
+    ):
+        TPUModelRunner.pipeline_chunk_limits(runner)
 
 
 def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
@@ -1381,3 +1500,44 @@ def test_a_drafter_call_is_counted_where_no_target_step_can_overflow(monkeypatch
         TPUModelRunner._check_attention_schedule(runner, rows, q_lens, rows)
     runner.seq_lens_np = runner.seq_lens_np[1:]
     TPUModelRunner._check_attention_schedule(runner, rows - 1, q_lens[1:], rows - 1)
+
+
+def test_a_draft_forward_in_the_most_model_len_bucket_reaches_past_its_table(
+    monkeypatch,
+):
+    """In the most-model-len bucket (65,536 of a 262,144-token max_model_len,
+    a 512-page table) a DFlash draft forward's rows still end a block past
+    the request's tokens: the drafter clamps them at max_model_len, not at
+    the bucket's table. With 64 rows of 4 queries and a schedule of 16,384
+    pairs, the rows of 64 requests at the end of the table reach a 257th KV
+    tile of 256 and need 16,448 pairs, so the draft forward is counted, and
+    the step is refused although the target step fits; 63 rows run."""
+    _attention_layers(monkeypatch, [True, True])
+    _per_seqs_capacity(monkeypatch, lambda num_seqs: 16384)
+    runner = _capacity_runner()
+    runner.most_model_len = 65536
+    runner.num_reqs_most_model_len = 64
+    runner.kv_cache_config = None
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    runner.drafter = _dflash_drafter("decode", block=4, max_rows=64)
+    assert runner._attention_kernel_shapes(False) == (64, 512, 128)
+    assert runner._draft_attention_calls(False) == [
+        ("draft forward", "decode", 4, 4, True, True, (16384, 8, 256))
+    ]
+    rows = 64
+    q_lens = np.full(rows, 4, dtype=np.int32)
+    runner.seq_lens_np = np.full(rows, runner.most_model_len, dtype=np.int32)
+    assert schedule_pairs(q_lens, runner.seq_lens_np, 8, 256) == 16384
+    with pytest.raises(
+        RuntimeError,
+        match=r"decode attention in its draft forward needs 16448 .* holds 16384 ",
+    ):
+        TPUModelRunner._check_attention_schedule(
+            runner, rows, q_lens, rows, use_max_model_len=False
+        )
+    runner.seq_lens_np = runner.seq_lens_np[1:]
+    TPUModelRunner._check_attention_schedule(
+        runner, rows - 1, q_lens[1:], rows - 1, use_max_model_len=False
+    )
