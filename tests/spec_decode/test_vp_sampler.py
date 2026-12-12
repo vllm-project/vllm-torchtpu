@@ -676,6 +676,37 @@ class TestVerifyFuse:
             assert g.dtype == ref.dtype and g.shape == ref.shape
             assert torch.equal(g.view(torch.uint8), ref.view(torch.uint8))
 
+    def test_all_gather_packed_matches_separate_all_gathers(self):
+        torch.manual_seed(6)
+        tp, rows = 4, 5
+        ranks = [
+            (
+                torch.randn((rows, 3), dtype=torch.bfloat16),
+                torch.randint(-(2**31), 2**31 - 1, (rows, 3), dtype=torch.int32),
+                torch.randn((rows, 1), dtype=torch.bfloat16),
+            )
+            for _ in range(tp)
+        ]
+        ranks[1][0][2, 1] = -0.0
+
+        def all_gather(x: torch.Tensor) -> torch.Tensor:
+            # Rank 0's call: every rank's same-position tensor, rank-major.
+            if x.dtype == torch.int32 and x.shape[-1] == 7:
+                return torch.cat(
+                    [
+                        torch.cat([vp_sampler._pack_i32(t)[0] for t in r], dim=1)
+                        for r in ranks
+                    ],
+                    dim=-1,
+                )
+            raise AssertionError("expected one packed all-gather")
+
+        got = vp_sampler._all_gather_packed(ranks[0], all_gather)
+        for i, g in enumerate(got):
+            ref = torch.cat([r[i] for r in ranks], dim=-1)
+            assert g.dtype == ref.dtype and g.shape == ref.shape
+            assert torch.equal(g.view(torch.uint8), ref.view(torch.uint8))
+
     def test_pack_refuses_unsupported_dtype(self):
         with pytest.raises(TypeError, match="VLLM_TPU_HXS_VERIFY_FUSE"):
             vp_sampler._pack_i32(torch.zeros((2, 2), dtype=torch.float64))
@@ -747,6 +778,14 @@ class TestVerifyFuse:
                 return full_logits[
                     [int(torch.where((shards[0] == r).all(dim=-1))[0][0]) for r in x]
                 ]
+            if x.shape[-1] == 2 * kc + 1:  # the fused path's one packed gather
+                return torch.cat(
+                    [
+                        torch.cat([vp_sampler._pack_i32(t)[0] for t in p], dim=1)
+                        for p in parts
+                    ],
+                    dim=-1,
+                )
             col = {kc: 0 if x.dtype == torch.bfloat16 else 1, 1: 2}[x.shape[-1]]
             return torch.cat([p[col] for p in parts], dim=-1)
 

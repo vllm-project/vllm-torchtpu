@@ -674,7 +674,9 @@ def _full_target(
 
 
 # VLLM_TPU_HXS_VERIFY_FUSE: `vp_verify_fb`'s glue in fewer gathers, every value
-# bit for bit. The six candidate-row index_selects become one index_select of
+# bit for bit. The three candidate all-gathers (values, ids, sentinels) become
+# one all-gather of them packed as int32 columns, the six candidate-row
+# index_selects become one index_select of
 # the three tensors packed as int32 columns (a row gather copies bits), the
 # per-row parameter gathers become one packed gather per index vector, and the
 # flag arithmetic runs in int32 (row counts, slots and draft lengths < 2**31).
@@ -714,6 +716,27 @@ def _gather_packed(
     for p, how in packs:
         w = p.shape[1]
         out.append(_unpack_i32(g[:, lo : lo + w], how, g.shape[0]))
+        lo += w
+    return out
+
+
+def _all_gather_packed(
+    tensors: tuple[torch.Tensor, ...],
+    all_gather: Callable[[torch.Tensor], torch.Tensor],
+) -> list[torch.Tensor]:
+    """``[all_gather(t) for t in tensors]`` (concatenation along the last
+    dimension, rank-major) from one all-gather of the packed ``[rows, cols]``
+    tensors: one collective's latency instead of one per tensor."""
+    packs = [_pack_i32(t) for t in tensors]
+    packed = torch.cat([p for p, _ in packs], dim=1)
+    rows, width = packed.shape
+    g = all_gather(packed)
+    g = g.reshape(rows, g.shape[-1] // width, width)
+    out, lo = [], 0
+    for p, (dtype, shape, mode) in packs:
+        w = p.shape[1]
+        part = g[:, :, lo : lo + w].reshape(rows, -1)
+        out.append(_unpack_i32(part, (dtype, (rows, part.shape[1]), mode), rows))
         lo += w
     return out
 
@@ -825,8 +848,11 @@ def vp_verify_fb(
     vals, ids, sent = local_candidates_ext(
         local_logits, shard_offset, kc, block, topk_keys=topk_keys
     )
-    cv, ci = merge_candidates(vals, ids, all_gather)
-    cs = all_gather(sent)
+    if verify_fuse:
+        cv, ci, cs = _all_gather_packed((vals, ids, sent), all_gather)
+    else:
+        cv, ci = merge_candidates(vals, ids, all_gather)
+        cs = all_gather(sent)
     num_bonus = bonus_logits_indices.shape[0]
     num_target = target_logits_indices.shape[0]
     device = local_logits.device

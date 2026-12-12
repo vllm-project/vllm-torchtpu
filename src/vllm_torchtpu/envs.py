@@ -2135,9 +2135,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use tie-free int32 key top-k in VPS local candidate preselection for bf16
     # logits (exact match to stable descending sort).
     "VLLM_TPU_VPS_TOPK_KEYS": env_bool("VLLM_TPU_VPS_TOPK_KEYS", default=False),
-    # "1": the VPS fallback verify's glue gathers run packed (one candidate-row
-    # gather, one parameter gather per index vector, int32 flag math and
-    # accept-length sums); bitwise identical.
+    # "1": the VPS fallback verify's glue gathers run packed (one candidate
+    # all-gather, one candidate-row gather, one parameter gather per index
+    # vector, int32 flag math and accept-length sums); bitwise identical.
     "VLLM_TPU_HXS_VERIFY_FUSE": env_with_choices(
         "VLLM_TPU_HXS_VERIFY_FUSE", "0", ["0", "1"]
     ),
