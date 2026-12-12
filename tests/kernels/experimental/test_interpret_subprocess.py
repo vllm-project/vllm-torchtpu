@@ -31,7 +31,7 @@ print("RESULT " + json.dumps({
 """
 
 
-def test_the_child_runs_on_cpu_devices_with_bf16_rounded_after_every_op(
+def test_the_child_gets_the_cpu_device_flags_and_the_result_comes_back(
     tmp_path, monkeypatch
 ):
     """The child gets the device count and excess precision off, as on the

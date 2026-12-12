@@ -68,9 +68,10 @@ _AR_TP_OP = None
 _TP_RANK = None
 _TP_RANKS: tuple[int, ...] = ()
 # The TP-pair all-reduce serves a TP group of one chip's cores
-# (tp_blocks_are_chips) inside a larger mesh (so DP > 1), the only layout
-# it was measured on (DP4 x TP2 decode). Its form: every such decode leg ran
-# "oneshot". It runs over the (dp, tp) view of the EP mesh (ep_mesh.dp_tp_view).
+# (tp_blocks_are_chips) inside a larger mesh: prebuild asks only that TP be
+# smaller than the mesh. It was measured on DP4 x TP2 decode alone. Its form:
+# every such decode leg ran "oneshot". It runs over the (dp, tp) view of the
+# EP mesh (ep_mesh.dp_tp_view).
 TP_PAIR_FORM = "oneshot"
 # The TP size of those measured layouts. Arming reads the chip topology; this
 # only decides when a TP group that is not one chip is worth a warning

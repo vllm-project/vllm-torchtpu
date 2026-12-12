@@ -230,7 +230,8 @@ def dp4_tp2_leg(monkeypatch):
         ("_TP_SIZE", 2),
         ("_EP_SIZE", 8),
         ("_SKIP_PADDED_TOKENS", True),
-        ("_RANK_BUFFER", torch.tensor([5], dtype=torch.int32)),
+        # prebuild_fused_moe_ep's shape: [[mesh index]].
+        ("_RANK_BUFFER", torch.tensor([[5]], dtype=torch.int32)),
         ("_EXPERT_ORDER", torch.tensor([1, 0, 3, 2, 5, 4, 7, 6])),
     ):
         monkeypatch.setattr(fused_moe_ep_v3, name, value)

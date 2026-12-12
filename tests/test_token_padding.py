@@ -279,6 +279,33 @@ def test_mask_padded_router_logits():
     assert token_padding.mask_padded_router_logits(logits) is logits
 
 
+def test_mask_padded_router_logits_gathers_the_mask_over_dp(monkeypatch):
+    """The default, DP-gathered mask, which the scores entry's apply() uses:
+    rank-local mask [F, T] on a fake DP group of 2 whose all_gather stacks
+    rank 0's then rank 1's [T, F], so rows 1 and 2 are padded."""
+    provider = TokenPaddingState(local_padding_mask=torch.tensor([False, True]))
+    token_padding.set_padding_state(provider)
+
+    class _FakeGroup:
+        world_size = 2
+
+        @staticmethod
+        def all_gather(t, dim=0):
+            other = torch.tensor([1, 0], dtype=t.dtype)
+            return torch.cat([t, other], dim=dim)
+
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeGroup()
+    )
+    try:
+        logits = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+        masked = token_padding.mask_padded_router_logits(logits)
+        assert torch.equal(masked[[0, 3]], logits[[0, 3]])
+        assert torch.isneginf(masked[[1, 2]]).all()
+    finally:
+        token_padding.set_padding_state(None)
+
+
 def test_mask_router_logits_for_padding():
     provider = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
     token_padding.set_padding_state(provider)

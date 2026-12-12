@@ -90,7 +90,7 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 With `--additional-config '{"tpu_collectives": {"small_all_reduce": true}}'` (off by default), small bf16 blocks inside the compiled warmup buckets take Pallas ICI collectives over the expert-parallel mesh instead of XLA's; larger blocks keep XLA's. It needs an expert-parallel group.
 
 - **Mesh all-reduce.** A TP all-reduce of at most 128 rows when the TP group is the whole mesh.
-- **TP-pair all-reduce.** On a DP x TP layout (DP > 1) whose TP groups are one chip's cores (each block of TP consecutive mesh cores is one chip in the chip topology, and every TP group is such a block), a TP all-reduce of at most 128 rows over the `tp` axis of the (dp, tp) view of the mesh. The startup log line `Small collectives armed` says `tp_pair_all_reduce=True` when it is built.
+- **TP-pair all-reduce.** When the TP groups are smaller than the expert-parallel mesh and are one chip's cores (each block of TP consecutive mesh cores is one chip in the chip topology, and every TP group is such a block), a TP all-reduce of at most 128 rows over the `tp` axis of the (dp, tp) view of the mesh. The startup log line `Small collectives armed` says `tp_pair_all_reduce=True` when it is built.
 - **DP MoE combine.** The DP combine of the MoE layer's partial sums, at most 40 rows per engine, when the DP group is the mesh.
 
 ### Fused few-token MoE step (`MOE_FUSED_EP_KERNEL_IMPL=v3`)

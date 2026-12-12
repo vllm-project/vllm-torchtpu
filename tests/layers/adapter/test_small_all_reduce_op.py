@@ -510,16 +510,23 @@ def _chips(monkeypatch, topology):
     [
         (_topology([[d] for d in MESH]), MESH),
         (_topology(TPU7X_CHIPS), (0, 2, 1, 3, 4, 6, 5, 7)),
+        (_topology(TPU7X_CHIPS), (0, 1, 2, 4, 3, 5, 6, 7)),
         (None, MESH),
     ],
-    ids=["one_device_per_chip", "pairs_across_chips_on_the_mesh", "no_topology"],
+    ids=[
+        "one_device_per_chip",
+        "pairs_across_chips_on_the_mesh",
+        "only_later_pairs_across_chips",
+        "no_topology",
+    ],
 )
 def test_prebuild_builds_no_tp_pair_across_chips_and_says_so(
     prebuild_layout, monkeypatch, topology, device_order
 ):
     """A TP2 group is one chip's cores only where each block of two mesh cores
     holds the two devices of one chip: not with one device per chip, not when
-    the mesh pairs devices of two chips, and not without a topology. The
+    the mesh pairs devices of two chips (in its first block or only in later
+    ones), and not without a topology. The
     measured DP x TP2 layout then keeps XLA's all-reduce, runs no collective,
     and warns once with the topology."""
     builders, _ = prebuild_layout((2, 3))

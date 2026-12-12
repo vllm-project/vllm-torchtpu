@@ -158,10 +158,13 @@ def stream_experts(
     """Stream the weights of every expert some row routes to through the
     slots of `weight_ring_scratch`, one unit ahead of the compute.
 
-    `setup()` runs once the ring is primed and returns `compute(expert,
-    part)`, which runs on each unit in turn: the `w13_parts` gate|up units
-    of an expert, then its down unit. `choice(n_hit)` adds experts to
-    `ids` after the collection and returns their new count.
+    The collection checks experts 0 to `n_collect - 1` in order and puts in
+    `ids` each expert `e` whose `hits_s[0, gid_of(e)]` is 1 (`gid_of` maps a
+    collected expert to its column of `hits_s`). `setup()` runs once the ring
+    is primed and returns `compute(expert, part)`, which runs on each unit in
+    turn: the `w13_parts` gate|up units of an expert, then its down unit.
+    `choice(n_hit)` adds experts to `ids` after the collection and returns
+    their new count.
     """
     units = w13_parts + 1
 

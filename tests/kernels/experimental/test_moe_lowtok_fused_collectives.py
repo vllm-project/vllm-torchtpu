@@ -901,7 +901,8 @@ def test_build_op_registers_the_program_on_the_mesh_view_with_the_armed_cap(
 ):
     """_build_op, which serves, hands sharded_jax_op the program on the
     (dp, tp) view of the EP mesh, the mesh's cores in order row by row (the
-    order prebuild's rank operand, index // tp and index % tp, assumes), and
+    order program() assumes when it computes index // tp and index % tp from
+    the mesh index), and
     with the armed cap: the fused kernel at the cap, the all-gather path one
     row per engine above it."""
     built = on_8_devices["built_op"]
@@ -1019,7 +1020,8 @@ def test_the_vmem_plan_fits_up_to_80_rows_per_engine_at_the_qwen3_5_shapes(
 ):
     """At the 397B shapes over 4 engines the plan (declared scratch and VMEM
     operands plus the compiler margin) fits TPU7x's limit up to 80 rows per
-    engine and not above, whatever the dispatch form."""
+    engine and not above, in the dispatch form fp8_dispatch_fits picks for
+    each row count."""
     import jax.numpy as jnp
 
     from vllm_torchtpu.kernels.experimental.moe_lowtok import fused_collectives as fc
