@@ -1300,6 +1300,27 @@ def test_window_rows_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
     assert seen == [(expected != 0, expected), (False, 0)]
 
 
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_lookahead_env_reaches_gmm_mlp_v2(monkeypatch, value, expected):
+    """mlp_wrapper passes TPU_MOE_NONEP_GMM_LOOKAHEAD to gmm_mlp_v2 as
+    rhs_lookahead (omitted when off), and an explicit argument wins."""
+    if value is None:
+        monkeypatch.delenv("TPU_MOE_NONEP_GMM_LOOKAHEAD", raising=False)
+    else:
+        monkeypatch.setenv("TPU_MOE_NONEP_GMM_LOOKAHEAD", value)
+    seen = []
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "gmm_mlp_v2",
+        lambda *a, **kw: seen.append(kw.get("rhs_lookahead", False)),
+    )
+    fused_moe_gmm.mlp_wrapper(None, None, None, None, None, None, fuse_act="silu")
+    fused_moe_gmm.mlp_wrapper(
+        None, None, None, None, None, None, fuse_act="silu", rhs_lookahead=False
+    )
+    assert seen == [expected, False]
+
+
 def test_chunk_epilogue_applies_to_the_served_fused_stages_only(monkeypatch):
     """GmmConfigs.chunk_epilogue is set on both served stages (gmm1 fused SiLU
     on packed fp8 rows, gmm2 packed output) with two experts a visit, and left

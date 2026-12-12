@@ -384,6 +384,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT": env_with_choices(
         "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "1", ["1", "2"]
     ),
+    # Fused expert MLP: fetch the next expert block's weights as soon as a
+    # buffer frees (Pallas pipeline lookahead). Same output bits.
+    "TPU_MOE_NONEP_GMM_LOOKAHEAD": env_bool("TPU_MOE_NONEP_GMM_LOOKAHEAD"),
     "TPU_MOE_NONEP_GMM_WINDOW_ROWS": env_with_choices(
         "TPU_MOE_NONEP_GMM_WINDOW_ROWS", "0", ["0", "128", "256"]
     ),

@@ -385,6 +385,9 @@ class GmmConfigs:
     # two chunks whose columns share output words) and store it before the
     # next, with each lhs block quantized once per sub-expert.
     chunk_epilogue: bool = False
+    # The weight blocks' pipeline fetches the next changed block as soon as a
+    # buffer frees (pl.Buffered use_lookahead), not one grid step ahead.
+    rhs_lookahead: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -504,7 +507,7 @@ def generate_block_specs(
     rhs_weight_spec = pl.BlockSpec(
         (lead, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=3, use_lookahead=cfgs.rhs_lookahead),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -1982,9 +1985,12 @@ def gmm_mlp_v2(
     out_row_offset: jax.Array | int | None = None,
     chunk_epilogue: int = 0,
     window_rows: int = 0,
+    rhs_lookahead: bool = False,
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, w1, fuse_act), w2) as one fused expert-MLP kernel
     (experts_per_visit in (1, 2), non-EP group offset 0).
+
+    rhs_lookahead: see GmmConfigs.rhs_lookahead (same output bits).
 
     out_buffer / out_row_offset (both or neither): write result rows into
     aliased out_buffer in place starting at out_row_offset (a multiple of the
@@ -2048,6 +2054,9 @@ def gmm_mlp_v2(
         pack_out=pack_out,
         **ce_kw,
     )
+    if rhs_lookahead:
+        cfgs1 = dataclasses.replace(cfgs1, rhs_lookahead=True)
+        cfgs2 = dataclasses.replace(cfgs2, rhs_lookahead=True)
     if cfgs1.rhs_cfgs.has_compact_scale or cfgs2.rhs_cfgs.has_compact_scale:
         raise ValueError("gmm_mlp_v2 does not support compact uint8 scales")
     if cfgs1.rhs_cfgs.should_unpack or cfgs2.rhs_cfgs.should_unpack:
@@ -2425,6 +2434,7 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
     suffix += "-po" if cfgs.pack_out else ""
     suffix += "-lp" if cfgs.lhs_cfgs.packed_fp8 else ""
     suffix += "-ce" if cfgs.chunk_epilogue else ""
+    suffix += "-la" if cfgs.rhs_lookahead else ""
     return (
         f"gmm_v2-g_{dims.size_group}-m_{dims.size_m}-k_{dims.size_k}-act_{cfgs.fuse_act}"
         f"-n_{dims.size_n}{suffix}-tm_{tiles.tile_m}-tk_{tiles.tile_k}-tn_{tiles.tile_n}"

@@ -327,6 +327,7 @@ def mlp_wrapper(
     out_row_offset: jax.Array | int | None = None,
     chunk_epilogue: int | str | None = None,
     window_rows: int | str | None = None,
+    rhs_lookahead: bool | None = None,
 ) -> jax.Array:
     """Both non-EP GMMs as one fused expert-MLP kernel (``gmm_v2.gmm_mlp_v2``,
     ``nonep_fused_mlp``): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
@@ -335,12 +336,15 @@ def mlp_wrapper(
 
     ``chunk_epilogue``: ``gmm_mlp_v2`` mode (0 to 3); None reads
     ``TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE``. ``window_rows``: ``gmm_mlp_v2`` row
-    window; None reads ``TPU_MOE_NONEP_GMM_WINDOW_ROWS``.
+    window; None reads ``TPU_MOE_NONEP_GMM_WINDOW_ROWS``. ``rhs_lookahead``:
+    ``gmm_mlp_v2``'s; None reads ``TPU_MOE_NONEP_GMM_LOOKAHEAD``.
     """
     if chunk_epilogue is None:
         chunk_epilogue = envs.TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE
     if window_rows is None:
         window_rows = envs.TPU_MOE_NONEP_GMM_WINDOW_ROWS
+    if rhs_lookahead is None:
+        rhs_lookahead = envs.TPU_MOE_NONEP_GMM_LOOKAHEAD
     chunk_epilogue_int = int(chunk_epilogue)
     window_rows_int = int(window_rows)
     if chunk_epilogue_int:
@@ -355,6 +359,8 @@ def mlp_wrapper(
         extra["chunk_epilogue"] = chunk_epilogue_int
     if window_rows_int:
         extra["window_rows"] = window_rows_int
+    if rhs_lookahead:
+        extra["rhs_lookahead"] = True
     return gmm_mlp_v2(
         x,
         w1,
