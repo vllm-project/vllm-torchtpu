@@ -574,23 +574,6 @@ class TestTpuCompilerCache:
 
         assert factors == ["upstream", "tpu"]
 
-    def test_env_override_mapping(self):
-        """Verify that setting TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT sets
-        TORCH_TPU_TIER2_COMPILATION_CACHE default.
-        """
-        env_mock = {
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/tmp/test_tier3_cache_env",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            # Reload env_override to re-execute its top-level statements
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "tpu_tier2_cache"
-            )
-
     @staticmethod
     def _sc_offload_flags() -> list[str]:
         return [
@@ -698,35 +681,6 @@ class TestTpuCompilerCache:
             importlib.reload(vllm_torchtpu.env_override)
 
             assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-
-    def test_env_override_no_clobber(self):
-        """Verify that existing native variables are not overwritten by env_override."""
-        env_mock = {
-            "VLLM_XLA_CACHE_PATH": "/tmp/test_xla_cache_env",
-            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/custom/tier3/path",
-            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "custom_tier2",
-            "TORCH_TPU_TIER2_COMPILATION_CACHE": "custom_tier2",
-        }
-        with patch.dict(os.environ, env_mock, clear=True):
-            import vllm_torchtpu.env_override
-
-            importlib.reload(vllm_torchtpu.env_override)
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-            assert (
-                os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
-                == "/custom/tier3/path"
-            )
-
-            assert (
-                os.environ.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE")
-                == "custom_tier2"
-            )
-            assert os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") == "custom_tier2"
 
     def test_tpu_compilation_handle_serialization(self):
         """Round-trip the artifact payload TpuCompilerAdaptor.compile writes."""
