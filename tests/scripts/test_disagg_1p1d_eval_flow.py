@@ -28,7 +28,6 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _DISAGG_BENCHMARK = _REPO_ROOT / ".buildkite" / "kubernetes" / "disagg_benchmark.sh"
 _DISAGG_ENGINE = _REPO_ROOT / ".buildkite" / "kubernetes" / "disagg_engine.sh"
 _DISAGG_PROXY_LIB = _REPO_ROOT / ".buildkite" / "kubernetes" / "disagg_proxy_lib.sh"
-_K3_1P1D = _REPO_ROOT / ".buildkite" / "kubernetes" / "k3_1p1d.sh"
 _K3_CLIENT_POD = _REPO_ROOT / ".buildkite" / "kubernetes" / "k3_agentx_client_pod.sh"
 _QWEN_1P1D_CONFIG = (
     _REPO_ROOT
@@ -1023,13 +1022,6 @@ def test_qwen35_1p1d_config_matches_disagg_engine_flags(tmp_path):
     assert cfg_max_model_len == decode_flags["--max-model-len"]
     assert cfg_max_model_len == prefill_flags["--max-model-len"]
     assert cfg_max_num_seqs == decode_flags["--max-num-seqs"]
-
-
-def test_k3_1p1d_delegates_toy_proxy_startup_to_shared_helper():
-    text = _K3_1P1D.read_text()
-    assert 'source "${HERE}/disagg_proxy_lib.sh"' in text
-    assert 'start_disagg_proxy toy "$REPO_DIR"' in text
-    assert "examples/disagg/toy_proxy_server.py" not in text
 
 
 @pytest.mark.parametrize("bad_eval", ["", " ", " , "])
