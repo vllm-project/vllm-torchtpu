@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     metadata,
     tiling,
     vmem_ldst,
+    window_tile,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -86,6 +87,11 @@ def inner_kernel(
     if p_id is None:
         p_id = pl.program_id(0)
 
+    use_window = cfg.use_window_tile
+    if use_window and carry_recurrent_scratch_ref is not None:
+        msg = "window_tile requires carry_recurrent_scratch_ref to be None"
+        raise ValueError(msg)
+
     # Prepare states.
     real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
         metadata_ref=metadata_ref,
@@ -95,6 +101,7 @@ def inner_kernel(
         carry_conv_scratch_ref=carry_conv_scratch_ref,
         carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
         cfg=cfg,
+        load_recurrent=not use_window,
     )
 
     # Step 1: Conv1D.
@@ -141,6 +148,30 @@ def inner_kernel(
         padding_size = cfg.aligned_num_v_heads - cfg.num_v_heads
         a_log = jnp.pad(weights_ref.gdn.a_log[...], ((0, padding_size)))
         dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], ((0, padding_size)))
+
+    if use_window:
+        # Matches vmem_ldst.load_activation_as_compact rounding qkv_vreg into
+        # qkv_slot_ref.dtype.
+        qkv_slot_ref[...] = qkv_out_compact.astype(qkv_slot_ref.dtype)
+        window_tile.run(
+            window_tile.WindowSlotRefs(
+                qkv=qkv_slot_ref,
+                b=b_slot_ref,
+                a=a_slot_ref,
+                rec_in=recurrent_in_slot_ref,
+                out=out_slot_ref,
+                rec_out=recurrent_out_slot_ref,
+                metadata=metadata_ref,
+            ),
+            window_tile.WindowWeightArgs(a_log=a_log, dt_bias=dt_bias),
+            cfg=cfg,
+            p_id=p_id,
+        )
+        return
+
+    if prev_recurrent is None:
+        msg = "prev_recurrent must be loaded when window_tile is off."
+        raise ValueError(msg)
 
     # NOTE: Ideally, we want to move this branching logic into gdn.py. However,
     # load_activation_as_compact and load_activation_as_large leverages vmem ldst.

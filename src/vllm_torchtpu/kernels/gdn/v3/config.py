@@ -192,6 +192,17 @@ class GDNConfig:
         return self.chunk_size == 1 or self.window_size > 1
 
     @property
+    def use_window_tile(self) -> bool:
+        """Whether BATCHED verify windows run per-head window_tile recurrence."""
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        return (
+            self.mode == GDNMode.BATCHED
+            and self.window_size > 1
+            and self.kq_head_dim == num_lanes
+            and self.v_head_dim == num_lanes
+        )
+
+    @property
     def v_dim_size(self) -> int:
         return self.num_v_heads * self.v_head_dim
 
