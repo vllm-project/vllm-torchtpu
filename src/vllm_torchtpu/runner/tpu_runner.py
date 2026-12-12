@@ -443,8 +443,11 @@ _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
 
 def _stack_mamba_groups_compiled(*groups: torch.Tensor) -> torch.Tensor:
     """`_stack_mamba_groups_tuple_compiled` under its earlier name, with the
-    groups as separate arguments. Later PRs in this stack still call it so;
-    remove it once they call the tuple program."""
+    groups as separate arguments.
+
+    TODO: remove once #3481, a later PR of this stack whose read-offset
+    warm-up calls this name with the groups as separate arguments, calls
+    the tuple program instead."""
     return _stack_mamba_groups_tuple_compiled(groups)
 
 
