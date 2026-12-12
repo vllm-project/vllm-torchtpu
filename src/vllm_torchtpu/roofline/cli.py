@@ -675,8 +675,8 @@ def _resolve_scenario(
 
 
 def _format_pool_axes(pool: PoolMeshPlan) -> str:
-    """Format non-trivial parallelism axes for a pool summary label."""
-    return format_layout_label(
+    """Format non-trivial parallelism axes and residual mode for a pool label."""
+    axes = format_layout_label(
         LayoutAxes(
             tp=pool.tp,
             dp=pool.dp,
@@ -686,6 +686,9 @@ def _format_pool_axes(pool: PoolMeshPlan) -> str:
             kv_split=pool.kv_split,
         )
     )
+    if pool.residual == "sp":
+        return f"{axes} SP"
+    return axes
 
 
 def _write_warnings(warnings: Sequence[str]) -> None:

@@ -248,14 +248,16 @@ def torus_collective_s(
     submesh_axes: tuple[int, int, int, int],
     chip: ChipSpec,
     topology: SliceTopology | None = None,
+    concurrent_groups_per_chip: int = 1,
 ) -> float:
     """Analytical torus floor across `(intra_chip_cores, chip_x, chip_y, chip_z)`.
 
-    Models one isolated collective group: when `intra_chip < chip.cores_per_chip`,
-    `cap_bw` scales to full chip ICI ingress (`chip.ici_bw * cores_per_chip`)
-    assuming sibling cores on the chip are idle rather than running a
-    concurrent collective. For `a2a`, enforces `lat_1p + collective_cut_bound_s`
-    so torus latency never falls below the physical bisection cut bound.
+    Models ``concurrent_groups_per_chip`` simultaneous off-chip collective groups
+    sharing one chip's ICI links (default ``1`` for an isolated group). When
+    ``intra_chip * concurrent_groups_per_chip < chip.cores_per_chip``, ``cap_bw``
+    scales to full chip ICI ingress divided by contention. For ``a2a`` and
+    ``push``, enforces ``lat_1p + conc * collective_cut_bound_s`` so torus
+    latency never falls below the physical bisection cut bound.
     """
     intra_chip, axis_x, axis_y, axis_z = submesh_axes
     group = intra_chip * axis_x * axis_y * axis_z
@@ -294,12 +296,9 @@ def torus_collective_s(
             ici_hops += extent - 1
             lanes_sum += 1
 
-    contention = float(max(1, intra_chip))
-    cap_bw = (
-        chip.ici_bw
-        if intra_chip >= chip.cores_per_chip
-        else chip.ici_bw * float(chip.cores_per_chip) / contention
-    )
+    conc = max(1, concurrent_groups_per_chip)
+    contention = float(max(1, intra_chip * conc))
+    cap_bw = chip.ici_bw * float(chip.cores_per_chip) / contention
     raw_bw = lanes_sum * chip.ici_link_bw / contention
     eff_bw = min(raw_bw, cap_bw) if math.isfinite(cap_bw) and cap_bw > 0.0 else raw_bw
 
@@ -319,7 +318,8 @@ def torus_collective_s(
         return max(
             phase_s,
             lat_1p
-            + collective_cut_bound_s(kind, payload_bytes, submesh_axes, chip, topology),
+            + float(conc)
+            * collective_cut_bound_s(kind, payload_bytes, submesh_axes, chip, topology),
         )
     return float(AR_PHASES) * phase_s if kind == "ar" else phase_s
 
@@ -672,6 +672,11 @@ def min_collective_cut_bound_s(
     eff_ranks = (
         opts.ranks_per_chip if opts.ranks_per_chip is not None else chip.cores_per_chip
     )
+    max_intra = (
+        min(opts.topology.cores_per_chip, max(1, eff_ranks))
+        if opts.topology is not None
+        else max(1, eff_ranks)
+    )
     if opts.mesh_axes is not None:
         capacity = (
             opts.mesh_axes[0]
@@ -679,14 +684,18 @@ def min_collective_cut_bound_s(
             * opts.mesh_axes[2]
             * opts.mesh_axes[3]
         )
-        if group <= capacity and capacity % group == 0:
+        if (
+            group <= capacity
+            and capacity % group == 0
+            and opts.mesh_axes[0] <= max_intra
+        ):
             bounds = opts.mesh_axes
         elif opts.topology is not None:
-            bounds = (opts.topology.cores_per_chip, *opts.topology.chip_axes)
+            bounds = (max_intra, *opts.topology.chip_axes)
         else:
             bounds = opts.mesh_axes
     elif opts.topology is not None:
-        bounds = (opts.topology.cores_per_chip, *opts.topology.chip_axes)
+        bounds = (max_intra, *opts.topology.chip_axes)
     else:
         submesh = submesh_for_group(group, None, eff_ranks, None)
         return (_scaled_cut_bound_s(kind, payload_bytes, submesh, chip, opts), submesh)

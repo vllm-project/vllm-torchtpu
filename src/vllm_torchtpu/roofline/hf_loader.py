@@ -516,6 +516,7 @@ _LAYER_WHOLE_RE = re.compile(r"(?:.*\.)?layers\.(\d+)(?:\.\*|\*)?$")
 _MTP_MLP_WHOLE_RE = re.compile(r"(?:.*\.)?mtp(?:\.layers(?:\.\d+)?)?\.mlp\.?\*?$")
 _LAYER_MLP_WHOLE_RE = re.compile(r"(?:.*\.)?layers\.(\d+)\.mlp(?:\.\*|\*)?$")
 _LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|\*|$)")
+_MTP_PATH_RE = re.compile(r"(?:^|\.)mtp(?:\.|$|\*)")
 _ROUTER_GATE_RE = re.compile(r"(?:^|\.)(?:shared_expert_)?gate(?:\.|$|\*)")
 
 
@@ -565,6 +566,18 @@ def _is_mtp_ignored_entry(entry: str, num_layers: int) -> bool:
     return _mtp_ignore_scope(entry, num_layers) != "none"
 
 
+def _is_mtp_path(entry: str, num_layers: int) -> bool:
+    """Return whether an ignore pattern targets any MTP module or layer index."""
+    norm = entry.strip().lower()
+    if _MTP_PATH_RE.search(norm) is not None:
+        return True
+    if num_layers > 0:
+        idx_match = _LAYER_INDEX_RE.search(norm)
+        if idx_match is not None and int(idx_match.group(1)) >= num_layers:
+            return True
+    return False
+
+
 def _extract_ignored_modules(
     qcfg: Mapping[str, object],
     *,
@@ -583,7 +596,8 @@ def _extract_ignored_modules(
         s for s in raw_ignored if not any(v in s for v in ("visual", "vision", "audio"))
     )
     attn_ignored = any(
-        "indexer" not in x
+        not _is_mtp_path(x, num_layers)
+        and "indexer" not in x
         and "layernorm" not in x
         and "norm" not in x
         and (

@@ -379,8 +379,13 @@ def _ref_mla_or_dsa(
         if (is_sparse and geometry.index_topk > 0 and shape.context > 0)
         else shape.context
     )
+    pre_cached = (
+        min(cached_prefix, geometry.index_topk)
+        if (is_sparse and geometry.index_topk > 0 and eff_prefill > 0)
+        else cached_prefix
+    )
     kv_tokens = float(shape.batch * att_ctx) / parallel.kv_split + float(
-        float(cached_prefix) / float(max(1, parallel.pcp)) + float(eff_prefill)
+        float(pre_cached) / float(max(1, parallel.pcp)) + float(eff_prefill)
     )
     kv_bytes = n_layers * kv_tokens * float(kv_lora + rope_d) * dtypes.kv
     if is_sparse and geometry.index_head_dim > 0:
@@ -775,7 +780,16 @@ def test_reference_calculator_matches_per_layer_family() -> None:
         ),
     )
     for label, mod_name, geometry, parallel, shape, dtypes, exp in cases:
-        mods = {m.name: m for m in pass_costs(geometry, parallel, shape, dtypes)}
+        mods = {
+            m.name: m
+            for m in pass_costs(
+                geometry,
+                parallel,
+                shape,
+                dtypes,
+                mxu_m_tile=CHIPS["tpu7x"].mxu_m_tile,
+            )
+        }
         module = mods[mod_name]
         assert module.strict_hbm_bytes == pytest.approx(exp.hbm_bytes, rel=_REL_TOL), (
             label

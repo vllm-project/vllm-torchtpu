@@ -449,8 +449,12 @@ class CeilingRow(TypedDict):
     is_pareto: bool
     decode_topology: str
     decode_parallelism: str
+    decode_residual: str
+    decode_moe_dispatch: str
     prefill_topology: str | None
     prefill_parallelism: str | None
+    prefill_residual: str | None
+    prefill_moe_dispatch: str | None
 
 
 type PoolStructKey = tuple[str, int, int, int, int, int, int, int, str]

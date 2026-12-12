@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 
 import vllm_torchtpu.roofline as rf_pkg
+from tests.roofline import render_docs_tables
 from tests.roofline.conftest import (
     LOCKED_FIXTURE_FILES,
     load_locked_bundle,
@@ -46,6 +47,7 @@ from vllm_torchtpu.roofline import (
     top_layout_roles,
     top_layouts,
 )
+from vllm_torchtpu.roofline.cli import _format_pool_label
 from vllm_torchtpu.roofline.constants import (
     CHIP_SPEC_SCHEMA,
     DEFAULT_TOP_K,
@@ -91,8 +93,12 @@ _CEILING_KEYS: tuple[str, ...] = (
     "is_pareto",
     "decode_topology",
     "decode_parallelism",
+    "decode_residual",
+    "decode_moe_dispatch",
     "prefill_topology",
     "prefill_parallelism",
+    "prefill_residual",
+    "prefill_moe_dispatch",
 )
 _USAGE_EXIT_CODE: int = 2
 _MIN_ENTRIES_FOR_OPPOSITE_ROLE: int = 2
@@ -3564,7 +3570,7 @@ def test_top_k_preserves_frontier_roles_and_html_bounds() -> None:
 
 
 def test_pools_only_undecided_and_zero_decode_oom() -> None:
-    """Check pools-only bound_families sets any_not_ruled_out from pool verdicts."""
+    """Check pools-only bound_families verdicts and real zero-decode OOM handling."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     chip = rf_pkg.CHIPS["tpu7x"]
     scenario = rf_pkg.build_example_scenario(
@@ -3587,14 +3593,37 @@ def test_pools_only_undecided_and_zero_decode_oom() -> None:
     ]
     assert dec_not_ruled
 
+    oom_scenario = make_scenario(
+        "emit-zero-dec", isl=8192, osl=1024, concurrencies=(1,)
+    )
+    oom_plan = rf_pkg.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        oom_scenario,
+        rf_pkg.SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            include_pairs=False,
+            hbm_utilization=0.40,
+            prefill_topology="2x2x2",
+            decode_topology="2x2x1",
+        ),
+    )
+    assert oom_plan.prefill_pools
+    assert not oom_plan.decode_pools
+    oom_payload = rf_pkg.build_solve_payload(oom_plan, chip=chip, dtypes=bundle.dtypes)
+    assert oom_payload["decode_pools"] == ()
+    assert oom_payload["recommended"] is None
+
 
 def test_concurrency_top_k_undecided_margin_vs_rank1() -> None:
-    """Check concurrency_top_k computes real margin_vs_rank1_pct for undecided rows."""
+    """Check concurrency_top_k margin_vs_rank1_pct on genuine undecided rows."""
     bundle = load_locked_bundle("glm_5_2_fp8.json")
     chip = rf_pkg.CHIPS["tpu7x"]
     scenario = rf_pkg.build_example_scenario(
         "coding-agent",
-        overrides=rf_pkg.ScenarioOverrides(concurrencies=(1, 16, 128), tpot_slo_ms=5.0),
+        overrides=rf_pkg.ScenarioOverrides(concurrencies=(1, 16, 128), tpot_slo_ms=2.5),
     )
     plan = rf_pkg.solve_serving_plan(
         bundle.geometry,
@@ -3603,17 +3632,10 @@ def test_concurrency_top_k_undecided_margin_vs_rank1() -> None:
         scenario,
         rf_pkg.SolveOptions(mode="mixed", max_chips=4),
     )
-    if not any(
-        rf_pkg.schema.effective_slo_verdict(pt) == rf_pkg.SLO_VERDICT_UNDECIDED
+    assert any(
+        rf_pkg.schema.effective_slo_verdict(pt) == SLO_VERDICT_UNDECIDED
         for pt in plan.candidates
-    ):
-        updated = [
-            replace(pt, slo_verdict=rf_pkg.SLO_VERDICT_UNDECIDED)
-            if not pt.slo_met
-            else pt
-            for pt in plan.candidates
-        ]
-        plan = replace(plan, candidates=tuple(updated))
+    )
     payload = rf_pkg.build_solve_payload(
         plan, chip=chip, dtypes=bundle.dtypes, top_k=None
     )
@@ -3633,3 +3655,40 @@ def test_concurrency_top_k_undecided_margin_vs_rank1() -> None:
                 )
                 checked_undecided += 1
     assert checked_undecided > 0
+
+
+def test_ceiling_row_and_pool_label_include_residual_and_moe_dispatch() -> None:
+    """Verify CeilingRow and CLI pool labels expose residual mode and moe_dispatch."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = CHIPS["tpu7x"]
+    scenario = rf_pkg.build_example_scenario(
+        "chat-8k1k", overrides=rf_pkg.ScenarioOverrides(concurrencies=(16,))
+    )
+    plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4),
+    )
+    rows = emit_ceiling_rows(plan)
+    assert rows
+    assert "decode_residual" in rows[0]
+    assert "decode_moe_dispatch" in rows[0]
+    assert "prefill_residual" in rows[0]
+    assert "prefill_moe_dispatch" in rows[0]
+    sp_points = [pt for pt in plan.candidates if pt.decode_pool.residual == "sp"]
+    rep_points = [
+        pt for pt in plan.candidates if pt.decode_pool.residual == "replicated"
+    ]
+    assert sp_points
+    assert rep_points
+    assert _format_pool_label(sp_points[0]).endswith(" SP)")
+    assert not _format_pool_label(rep_points[0]).endswith(" SP)")
+
+
+def test_render_docs_tables_spaces_instance_prefix() -> None:
+    """Verify rendered docs table separates instance multiplier from topology name."""
+    rendered = render_docs_tables.render_doc_tables()
+    assert "`1x 2x2x1 (" in rendered
+    assert "`1x2x2x1 (" not in rendered
