@@ -33,6 +33,8 @@ from tests.megakernel.advisor_test_helpers import (
     ROUND_HALF_UNIT_US,
     ROUND_HALF_UNIT_WEIGHT_GB,
     UNBOUNDED_RATE,
+    build_csa_shared_owner_profile,
+    build_saturation_test_profiles,
     compute_decoder_param_count,
     load_hf_snapshot,
     minimal_valid_core_layout,
@@ -667,14 +669,10 @@ def _expected_dcp_kv_ratio(prof: advisor.ModelProfile, tp: int, dcp: int) -> flo
     return (dcp_kv / base_kv) / dcp
 
 
-@pytest.mark.parametrize("model_slug", sorted(advisor.MODEL_PRESETS))
-def test_attention_flops_conserved_under_dcp_while_kv_bytes_shrink(
-    model_slug: str,
+def _assert_dcp_conservation_for_profile(
+    prof: advisor.ModelProfile, tp_deg: int, ep_deg: int
 ) -> None:
-    """Verify DCP conserves global attention FLOPs while shrinking KV HBM reads."""
-    prof = advisor.resolve_model_profile(model_slug)
-    lay = advisor.DEPLOYMENT_PRESETS[model_slug].decode
-    tp_deg, ep_deg = max(lay.tp, 8), max(1, lay.ep)
+    """Assert DCP conserves global FLOPs while scaling KV HBM, or rejects CSA."""
     chip = advisor.resolve_chip_spec("tpu7x")
     fast_io = dataclasses.replace(
         chip, hbm_bw_bytes_per_s=UNBOUNDED_RATE, vector_f32_ops_per_s=UNBOUNDED_RATE
@@ -689,22 +687,63 @@ def test_attention_flops_conserved_under_dcp_while_kv_bytes_shrink(
         dispatch_regime="zero_floor",
         efficiency=advisor.EfficiencySpec(1.0, 1.0, 1.0, 1.0),
     )
-    cap_opt = (prof.index_topk if models.has_dsa_profile(prof) else 0, False)
+    sp = prof.sparse_attn
+    if sp is not None and sp.kind == "csa":
+        bad_ctx = 32768
+        for dcp in (4, 8):
+            with pytest.raises(MegakernelConfigError, match="csa_dcp_unsupported"):
+                _eval_verify_per_op(prof, base_wl, chip, dcp, bad_ctx)
+        return
+    cap_tok = (
+        (sp.window_tokens + sp.select_tokens) if sp is not None else prof.index_topk
+    )
+    has_idx = models.has_dsa_profile(prof) or (sp is not None and sp.index_dim > 0)
+    has_sp_idx = sp is not None and sp.index_dim > 0
+    cmp_opt, hbm_opt = (
+        (cap_tok if has_idx else 0, False),
+        (
+            cap_tok if has_sp_idx else 0,
+            has_sp_idx,
+        ),
+    )
     d1_wl, tol = dataclasses.replace(base_wl, dcp=1), 4.0 * _REPORT_ROUND_TOL_US
     base_cmp = _measure_dcp_context_delta(
-        prof, d1_wl, fast_io, lambda e: e.compute_us, cap_options=cap_opt
+        prof, d1_wl, fast_io, lambda e: e.compute_us, cap_options=cmp_opt
     )
-    base_hbm = _measure_dcp_context_delta(prof, d1_wl, chip, lambda e: e.hbm_us)
+    base_hbm = _measure_dcp_context_delta(
+        prof, d1_wl, chip, lambda e: e.hbm_us, cap_options=hbm_opt
+    )
     for dcp in (4, 8):
         dwl = dataclasses.replace(base_wl, dcp=dcp)
         assert _measure_dcp_context_delta(
-            prof, dwl, fast_io, lambda e: e.compute_us, cap_options=cap_opt
+            prof, dwl, fast_io, lambda e: e.compute_us, cap_options=cmp_opt
         ) == pytest.approx(base_cmp, abs=tol)
         assert _measure_dcp_context_delta(
-            prof, dwl, chip, lambda e: e.hbm_us
+            prof, dwl, chip, lambda e: e.hbm_us, cap_options=hbm_opt
         ) == pytest.approx(
             base_hbm * _expected_dcp_kv_ratio(prof, tp_deg, dcp), abs=tol
         )
+
+
+@pytest.mark.parametrize("model_slug", sorted(advisor.MODEL_PRESETS))
+def test_attention_flops_conserved_under_dcp_while_kv_bytes_shrink(
+    model_slug: str,
+) -> None:
+    """Verify DCP conserves global attention FLOPs while shrinking KV HBM reads."""
+    prof = advisor.resolve_model_profile(model_slug)
+    lay = advisor.DEPLOYMENT_PRESETS[model_slug].decode
+    _assert_dcp_conservation_for_profile(prof, max(lay.tp, 8), max(1, lay.ep))
+
+
+@pytest.mark.parametrize("sparse_kind", ["csa", "qsa", "msa"])
+def test_sparse_attention_dcp_conservation_and_csa_rejection(
+    sparse_kind: str,
+) -> None:
+    """Verify DCP conservation across QSA and wide-DCP MSA and CSA rejection."""
+    csa_p, _ = build_csa_shared_owner_profile()
+    _, (qsa_p, _), (msa_p, _) = build_saturation_test_profiles()
+    profiles = {"csa": csa_p, "qsa": qsa_p, "msa": msa_p}
+    _assert_dcp_conservation_for_profile(profiles[sparse_kind], tp_deg=8, ep_deg=1)
 
 
 def test_tp_scales_weights_and_prefill_compute() -> None:
@@ -3780,7 +3819,23 @@ def _strip_non_homogeneous_primitives(
         if profile.hyper_connection is not None
         else None
     )
-    return dataclasses.replace(profile, hyper_connection=hyper_connection)
+    sparse_attn = (
+        dataclasses.replace(
+            profile.sparse_attn,
+            kv_owners=(),
+            index_owners=(),
+            window_layers=(),
+            kv_owner_ring_bytes_per_req=0,
+        )
+        if profile.sparse_attn is not None
+        else None
+    )
+    return dataclasses.replace(
+        profile,
+        ced_boundary=0,
+        hyper_connection=hyper_connection,
+        sparse_attn=sparse_attn,
+    )
 
 
 def _check_gcd_scaling_for_preset(
@@ -3912,33 +3967,45 @@ def test_homogeneous_stack_scales_with_layer_count() -> None:
     )
 
 
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
-def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
-    phase: specs.Phase,
-) -> None:
-    """Verify stripping hyper-connection mixer restores linear layer scaling."""
-    chip, nl = advisor.resolve_chip_spec("tpu7x"), 12
-    raw = models.finalize_model_profile(
-        advisor.ModelProfile(
+def _synthetic_primitive_profile(profile_key: str) -> models.ModelProfile:
+    """Return one synthetic non-homogeneous profile for primitive-stripping tests."""
+    csa_p, _ = build_csa_shared_owner_profile()
+    _, (qsa_p, _), (msa_p, _) = build_saturation_test_profiles()
+    hc_p = models.finalize_model_profile(
+        dataclasses.replace(
+            qsa_p,
             name="synthetic-hc-scaling",
-            num_layers=nl,
-            hidden_size=4096,
-            num_attention_heads=32,
-            num_kv_heads=8,
-            head_dim=128,
-            intermediate_size=8192,
-            num_moe_layers=0,
-            num_attention_layers=nl,
-            weight_dtype="fp8",
-            kv_dtype="fp8",
+            sparse_attn=None,
+            layer_families=(),
             hyper_connection=specs.HyperConnectionSpec(
                 "lowrank", 4, lowrank_dim=320, has_final_mixer=True
             ),
         )
     )
+    return {"csa": csa_p, "qsa": qsa_p, "msa": msa_p, "hyper_conn": hc_p}[profile_key]
+
+
+@pytest.mark.parametrize("profile_key", ["csa", "qsa", "msa", "hyper_conn"])
+@pytest.mark.parametrize("phase", ["decode", "prefill"])
+def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
+    profile_key: str,
+    phase: specs.Phase,
+) -> None:
+    """Verify stripping non-homogeneous primitives restores linear layer scaling."""
+    chip = advisor.resolve_chip_spec("tpu7x")
+    raw = _synthetic_primitive_profile(profile_key)
     st = _strip_non_homogeneous_primitives(raw)
-    assert st.hyper_connection is not None
-    assert not st.hyper_connection.has_final_mixer
+    assert st.ced_boundary == 0
+    if raw.hyper_connection is not None:
+        assert st.hyper_connection is not None
+        assert not st.hyper_connection.has_final_mixer
+    if raw.sparse_attn is not None:
+        assert st.sparse_attn is not None
+        assert st.sparse_attn.kv_owners == ()
+        assert st.sparse_attn.index_owners == ()
+        assert st.sparse_attn.window_layers == ()
+        assert st.sparse_attn.kv_owner_ring_bytes_per_req == 0
+    nl = st.num_layers
     bkw = {"num_linear_layers": 0, "num_indexer_layers": 0, "num_moe_layers": 0}
     up = models.finalize_model_profile(
         dataclasses.replace(st, num_layers=1, num_attention_layers=1, **bkw)

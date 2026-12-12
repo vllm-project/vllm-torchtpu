@@ -199,6 +199,7 @@ MULTIMODAL_KEYS: tuple[str, ...] = ("vision_config",)
 VALID_LAYER_TOKENS: frozenset[str] = frozenset(
     {
         "attention",
+        "csa",
         "dense_mlp",
         "dsa",
         "dsa_attention",
@@ -206,6 +207,7 @@ VALID_LAYER_TOKENS: frozenset[str] = frozenset(
         "gated_deltanet",
         "gdn",
         "gqa",
+        "indexed_attention",
         "kda",
         "kda_attention",
         "linear_attention",
@@ -213,6 +215,8 @@ VALID_LAYER_TOKENS: frozenset[str] = frozenset(
         "mla_attention",
         "mlp",
         "moe",
+        "msa",
+        "qsa",
     }
 )
 KDA_MODEL_TYPES: frozenset[str] = frozenset({"kimi_linear"})
@@ -222,11 +226,17 @@ KDA_MODEL_TYPES: frozenset[str] = frozenset({"kimi_linear"})
 FP32_RECURRENT_STATE_MODEL_TYPES: frozenset[str] = KDA_MODEL_TYPES | frozenset(
     {"qwen4_exp"}
 )
+# Model types whose Chunked Encoder-Decoder (CED) boundary defaults to half
+# depth (num_hidden_layers // 2) when HuggingFace config omits ced_boundary.
+CED_HALF_DEPTH_MODEL_TYPES: frozenset[str] = frozenset({"deepseek_v41"})
 SUPPORTED_ONCHIP_FAMILIES: frozenset[str] = frozenset(
     {
         "gqa",
         "mla",
         "dsa",
+        "qsa",
+        "csa",
+        "msa",
         "gdn",
         "kda",
         "dense_mlp",
@@ -242,9 +252,17 @@ CORE_SUPPORTED_DTYPES: frozenset[str] = frozenset({"fp8", "bf16"})
 # Entries of `ModelProfile.layer_families` that describe stack structure.
 STRUCTURAL_LAYER_TAGS: frozenset[str] = frozenset({"dense_prefix_moe"})
 
+# Sparse attention variants:
+# - qsa: Query-Selected Sparse Attention
+# - csa: Compressed Sparse Attention
+# - msa: Multi-Scale Sparse Attention
+SparseAttnKind = Literal["qsa", "csa", "msa"]
+SparseCacheReplication = Literal["kv_head_group", "per_rank", "tp_sharded"]
 # Hyper-connection variants: lowrank or Manifold-Constrained Hyper-Connections (mhc).
 HyperConnectionKind = Literal["lowrank", "mhc"]
 DcpSpan = Literal["kv_heads", "tp_group"]
+# Execution modes: full decoder pass (`full`) or Chunked Encoder-Decoder (`ced`).
+ExecutionMode = Literal["full", "ced"]
 FusionScope = Literal["per_op", "single_layer", "layer_group", "whole_step"]
 
 
@@ -326,6 +344,8 @@ DOUBLE_BUFFER_SLOTS = 2
 GROUPED_MOE_MODES: frozenset[str] = frozenset({"grouped_on_chip"})
 ARENA_ALIGN_RESERVE_BYTES = 2 << 20
 ATTN_TILE_TOKENS = 128
+# Speculative verify rows per sparse-KV gather block (8-row TPU sublane height).
+MSA_VERIFY_BLOCK_TOKENS = 8
 GDN_STREAMED_HEADS_CAP = 8
 DENSE_FFN_TILE_CAP = 1024
 BF16_BYTES = 2
@@ -528,6 +548,8 @@ CANONICAL_WEIGHT_BLOCK_K: Mapping[str, int] = MappingProxyType(
     }
 )
 
+# One FP32 scale word per token of the 4-bit index record (4 B per token).
+INT4_INDEX_SCALE_OVERHEAD_BYTES: int = 4
 # 8 FP32 scale rows * 128 lanes / 128 tokens per page -> 32 B/stored token.
 # Each local KV head uses 2 FP32 scale rows (K and V), fitting up to 4 heads.
 INT4_SCALE_PAGE_BYTES_PER_TOK: int = 32

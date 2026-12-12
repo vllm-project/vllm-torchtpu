@@ -83,9 +83,12 @@ from .constants import (
     VALID_COLLECTIVE_PATHS,
     VALID_DMA_BUFFERS,
     DcpSpan,
+    ExecutionMode,
     FusionScope,
     GainBasis,
     HyperConnectionKind,
+    SparseAttnKind,
+    SparseCacheReplication,
 )
 
 if TYPE_CHECKING:
@@ -192,6 +195,7 @@ __all__ = [
     "DisaggHandoffSpec",
     "DispatchRegime",
     "EfficiencySpec",
+    "ExecutionMode",
     "FusionScope",
     "GainBasis",
     "HyperConnectionKind",
@@ -212,6 +216,10 @@ __all__ = [
     "ScopeEstimate",
     "ScopeUiStatus",
     "SearchPolicy",
+    "SparseAttnKind",
+    "SparseAttnSpec",
+    "SparseCacheOwner",
+    "SparseCacheReplication",
     "StepFloorKind",
     "SupportStatus",
     "WorkloadGeometryView",
@@ -372,6 +380,135 @@ def _reject_nonfinite_json_constant(constant: str) -> object:
 def load_strict_json(raw_text: str) -> object:
     """Parse JSON strictly, rejecting `NaN`, `Infinity`, and `-Infinity`."""
     return json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
+
+
+def _checked_nonneg_int_tuple(val: object, field_name: str) -> tuple[int, ...]:
+    """Validate that `val` is a strict tuple of non-negative integers."""
+    if type(val) is not tuple:
+        msg = f"{field_name} must be a tuple of non-negative ints, got {val!r}"
+        raise errors.MegakernelConfigError(msg)
+    for index, item in enumerate(val):
+        checked_int(item, f"{field_name}[{index}]", lo=0)
+    return val
+
+
+@dataclass(frozen=True, slots=True)
+class SparseCacheOwner:
+    """Shared or per-layer sparse KV or indexer cache owner geometry."""
+
+    layer: int
+    record_tokens: float = 1.0
+    record_elems: int = 0
+    elem_bytes: float | None = None
+    record_overhead_bytes: float = 0.0
+    replication: SparseCacheReplication = "per_rank"
+    users: tuple[int, ...] = ()
+    max_scan_records: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate owner geometry, element byte sizes, and replication mode."""
+        checked_int(self.layer, "SparseCacheOwner.layer", lo=0)
+        checked_int(self.record_elems, "SparseCacheOwner.record_elems", lo=0)
+        if self.max_scan_records is not None:
+            checked_int(
+                self.max_scan_records, "SparseCacheOwner.max_scan_records", lo=1
+            )
+        for val, fname, strict in (
+            (self.record_tokens, "record_tokens", True),
+            (self.record_overhead_bytes, "record_overhead_bytes", False),
+        ):
+            _checked_float(val, f"SparseCacheOwner.{fname}", lo=0.0, strict_lo=strict)
+        if self.elem_bytes is not None:
+            _checked_float(
+                self.elem_bytes, "SparseCacheOwner.elem_bytes", lo=0.0, strict_lo=True
+            )
+        allowed_rep = get_args(SparseCacheReplication)
+        if type(self.replication) is not str or self.replication not in allowed_rep:
+            msg = (
+                f"SparseCacheOwner.replication must be one of "
+                f"{list(allowed_rep)}, got {self.replication!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_nonneg_int_tuple(self.users, "SparseCacheOwner.users")
+
+
+def _checked_owner_tuple(val: object, field_name: str) -> tuple[SparseCacheOwner, ...]:
+    """Validate that `val` is a strict tuple of `SparseCacheOwner` records."""
+    if type(val) is not tuple or any(type(o) is not SparseCacheOwner for o in val):
+        msg = f"{field_name} must be a tuple of SparseCacheOwner"
+        raise errors.MegakernelConfigError(msg)
+    return val
+
+
+@dataclass(frozen=True, slots=True)
+class SparseAttnSpec:
+    """Unified sparse-attention specification across QSA, CSA, and MSA."""
+
+    kind: SparseAttnKind
+    window_tokens: int = 0
+    window_bytes_per_token: float = 0.0
+    window_layers: tuple[int, ...] = ()
+    select_tokens: int = 0
+    index_heads: int = 0
+    index_kv_heads: int = 1
+    index_dim: int = 0
+    index_compress_ratio: int = 1
+    kv_owners: tuple[SparseCacheOwner, ...] = ()
+    index_owners: tuple[SparseCacheOwner, ...] = ()
+    # Multi-Query Attention (MQA): single shared KV projection/cache tensor.
+    shared_kv_mqa: bool = False
+    kv_owner_ring_bytes_per_req: int = 0
+
+    def __post_init__(self) -> None:
+        """Validate sparse attention kind, window, indexer geometry, and owners."""
+        allowed = get_args(SparseAttnKind)
+        if type(self.kind) is not str or self.kind not in allowed:
+            msg = (
+                f"SparseAttnSpec.kind must be one of {list(allowed)}, got {self.kind!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        _checked_float(
+            self.window_bytes_per_token, "SparseAttnSpec.window_bytes_per_token", lo=0.0
+        )
+        _checked_nonneg_int_tuple(self.window_layers, "SparseAttnSpec.window_layers")
+        for fname, lo in (
+            ("window_tokens", 0),
+            ("select_tokens", 0),
+            ("index_heads", 0),
+            ("index_kv_heads", 1),
+            ("index_dim", 0),
+            ("index_compress_ratio", 1),
+            ("kv_owner_ring_bytes_per_req", 0),
+        ):
+            checked_int(getattr(self, fname), f"SparseAttnSpec.{fname}", lo=lo)
+        if self.index_heads > 0 and (
+            self.index_kv_heads > self.index_heads
+            or self.index_heads % self.index_kv_heads != 0
+        ):
+            msg = (
+                f"SparseAttnSpec.index_kv_heads ({self.index_kv_heads}) must be "
+                f"<= index_heads ({self.index_heads}) and divide it evenly"
+            )
+            raise errors.MegakernelConfigError(msg)
+        scalar_bool(self.shared_kv_mqa, "SparseAttnSpec.shared_kv_mqa")
+        _checked_owner_tuple(self.kv_owners, "SparseAttnSpec.kv_owners")
+        _checked_owner_tuple(self.index_owners, "SparseAttnSpec.index_owners")
+        if self.kind == "csa" and not self.has_csa_kv_source:
+            msg = (
+                "SparseAttnSpec(kind='csa') requires non-empty kv_owners "
+                "or a separate sliding window"
+            )
+            raise errors.MegakernelConfigError(msg)
+
+    @property
+    def has_separate_window(self) -> bool:
+        """Return whether the sliding window is stored and priced separately."""
+        return self.window_tokens > 0 and self.window_bytes_per_token > 0
+
+    @property
+    def has_csa_kv_source(self) -> bool:
+        """Return whether CSA has at least one backing KV store."""
+        return bool(self.kv_owners or self.has_separate_window)
 
 
 def as_mapping(val: object) -> Mapping[str, object] | None:
@@ -1750,7 +1887,16 @@ class WorkloadSpec:
     # True when the caller explicitly fixed moe_mode rather than leaving it unpinned.
     moe_mode_explicit: bool = False
     latent_proj_tp: int = 0
+    # Optional explicit step execution override (`None` inherits `layout_execution`).
+    execution: ExecutionMode | None = None
+    # Layout-level execution default set by `with_layout`.
+    layout_execution: ExecutionMode = "full"
     kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
+
+    @property
+    def effective_execution(self) -> ExecutionMode:
+        """Return explicit user execution override if set, else layout default."""
+        return self.execution if self.execution is not None else self.layout_execution
 
     def _validate_literals_and_bools(self) -> None:
         """Enforce exact string literals and strict boolean flags."""
@@ -1759,12 +1905,23 @@ class WorkloadSpec:
             ("moe_mode", get_args(MoEMode)),
             ("objective", get_args(ObjectiveMode)),
             ("dispatch_regime", get_args(DispatchRegime)),
+            ("layout_execution", get_args(ExecutionMode)),
         )
         for name, allowed in literal_checks:
             val = getattr(self, name)
             if type(val) is not str or val not in allowed:
                 msg = f"WorkloadSpec.{name} must be one of {list(allowed)}, got {val!r}"
                 raise errors.MegakernelConfigError(msg)
+        allowed_execution_modes = get_args(ExecutionMode)
+        if self.execution is not None and (
+            type(self.execution) is not str
+            or self.execution not in allowed_execution_modes
+        ):
+            msg = (
+                "WorkloadSpec.execution must be one of "
+                f"{list(allowed_execution_modes)}, got {self.execution!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
         for name in (
             "vmem_alias",
             "vmem_fit_headroom",
@@ -1914,6 +2071,7 @@ class WorkloadSpec:
             pcp=layout.pcp,
             kv_split=kv_split,
             layer_groups=layer_groups,
+            layout_execution=layout.execution,
         )
 
 
@@ -2137,6 +2295,7 @@ class ParallelismRecommendation:
     pcp: int = 1
     source: str = ""
     layer_groups: tuple[int, ...] = ()
+    execution: ExecutionMode = "full"
     spec_tokens: int = 0
 
     def label(self) -> str:
