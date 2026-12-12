@@ -521,9 +521,11 @@ def _window_pages(
     holder = rank % head_ranks
     first_page = (first + (holder - first) % head_ranks) // dcp
     logical = first_page[:, None] + jnp.arange(num_pages)[None, :]
-    pages = tables[
-        jnp.arange(max_seqs)[:, None], jnp.minimum(logical, tables.shape[1] - 1)
-    ]
+    # tables[r, min(logical, last)] as a masked row sum: XLA's gather of these
+    # few ids is a separate ~1.8 us op per call, the sum one small fusion.
+    col = jnp.minimum(logical, tables.shape[1] - 1)[:, :, None]
+    hit = col == jnp.arange(tables.shape[1])[None, None, :]
+    pages = jnp.sum(jnp.where(hit, tables[:, None, :], 0), axis=-1, dtype=tables.dtype)
     return q_lens, cache_lens, logical * dcp + holder, pages
 
 
