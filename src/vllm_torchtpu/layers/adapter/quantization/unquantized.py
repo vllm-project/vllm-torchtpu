@@ -376,7 +376,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
             skip_padded_tokens=self._skip_padded_tokens,
-            # Skipping filters by the valid-row count, passed as row_info.
+            # Skipping filters by the boolean padding mask, passed as row_info.
             has_row_info=self._skip_padded_tokens,
         )
 
@@ -404,12 +404,27 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
 
+        use_pipelined = enable_pipelined_collective_and_compute()
         row_info = None
         if self._skip_padded_tokens:
-            # Rows at index >= the local valid-token count are padding. The
-            # runner allocates the count whenever it turns skipping on.
-            row_info = token_padding.get_local_valid_tokens()
-            assert row_info is not None, "TokenPaddingState tracks no valid tokens"
+            par = layer.moe_config.moe_parallel_config
+            assert not (use_pipelined and par.is_sequence_parallel), (
+                "BF16 MoE padded-token skipping does not support "
+                "TPU_MOE_SEQUENCE_PARALLEL=1 with TPU_MOE_COLLECTION_CHUNK_SIZE"
+            )
+            # 1-D boolean padding mask (True = padded) aligned with `x`:
+            # pipelined mode receives local rows and gathers the mask inside
+            # pipelined_fused_moe_gmm; non-pipelined mode gathers the mask
+            # across DP when DP > 1 to match the DP-gathered token buffer.
+            row_info = token_padding.get_padding_mask_for_tokens(
+                x.shape[0],
+                is_local_tensor=use_pipelined,
+                is_sequence_parallel=par.is_sequence_parallel,
+            )
+            assert row_info is not None, "TokenPaddingState is not initialized"
+            assert row_info.shape == (x.shape[0],), (
+                f"row_info shape ({tuple(row_info.shape)}) != expected ({x.shape[0]},)"
+            )
         kwargs: dict[str, Any] = {
             "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
@@ -427,7 +442,7 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             "skip_padded_tokens": self._skip_padded_tokens,
             "row_info": row_info,
         }
-        if enable_pipelined_collective_and_compute():
+        if use_pipelined:
             return pipelined_fused_moe_gmm(
                 **kwargs,
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,

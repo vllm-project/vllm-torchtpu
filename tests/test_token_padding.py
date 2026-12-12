@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
+
 import pytest
 import torch
 
@@ -214,32 +216,81 @@ def test_mask_router_logits_for_padding():
     assert token_padding.mask_router_logits_for_padding(logits) is logits
 
 
-def test_valid_tokens_allocation_is_gated_by_track_valid_tokens():
-    state_off = TokenPaddingState.create(8, "cpu")
-    assert state_off.local_valid_tokens is None
-    token_padding.set_padding_state(state_off)
+@contextlib.contextmanager
+def _padding_state(
+    max_tokens: int = 8,
+    *,
+    valid: int | None = None,
+    padded: int = 8,
+):
+    state = TokenPaddingState.create(max_tokens, "cpu")
+    if valid is not None:
+        state.update(valid, padded)
+    token_padding.set_padding_state(state)
     try:
-        state_off.update(3, 8)
-        assert state_off.local_valid_tokens is None
-        assert token_padding.get_local_valid_tokens() is None
+        yield state
     finally:
         token_padding.set_padding_state(None)
 
-    state_on = TokenPaddingState.create(8, "cpu", track_valid_tokens=True)
-    assert state_on.local_valid_tokens is not None
-    assert state_on.local_valid_tokens.shape == (1,)
-    assert state_on.local_valid_tokens.dtype == torch.int32
-    token_padding.set_padding_state(state_on)
-    try:
-        state_on.update(5, 8)
-        count = token_padding.get_local_valid_tokens()
-        assert count is state_on.local_valid_tokens
-        assert count is not None and count.tolist() == [5]
-        state_on.update(0, 8)
-        assert count.tolist() == [0]
-    finally:
-        token_padding.set_padding_state(None)
-    assert token_padding.get_local_valid_tokens() is None
+
+def test_get_padding_mask_for_tokens_none_when_unset():
+    token_padding.set_padding_state(None)
+    assert token_padding.get_padding_mask_for_tokens(8, is_local_tensor=True) is None
+    assert token_padding.get_padding_mask_for_tokens(8, is_local_tensor=False) is None
+
+
+def test_get_padding_mask_for_tokens_local_and_dp_gather(monkeypatch):
+    class _FakeDpGroup:
+        def __init__(self, world_size: int, peer_masks: list[list[bool]] | None = None):
+            self.world_size = world_size
+            self._peer_masks = peer_masks
+
+        def all_gather(self, t, dim=0):
+            if self._peer_masks is None:
+                raise AssertionError(
+                    f"all_gather must not be called for world_size={self.world_size}"
+                )
+            assert t.dtype == torch.int8
+            peers = [torch.tensor(m, dtype=t.dtype) for m in self._peer_masks]
+            return torch.cat([t, *peers], dim=dim)
+
+    pcp_single = _FakeDpGroup(1)
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: pcp_single
+    )
+
+    with _padding_state(max_tokens=8, valid=3, padded=4):
+        dp2_no_call = _FakeDpGroup(2)
+        monkeypatch.setattr(
+            "vllm.distributed.parallel_state.get_dp_group", lambda: dp2_no_call
+        )
+        local = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
+        assert local is not None
+        assert local.dtype == torch.bool
+        assert local.tolist() == [False, False, False, True]
+
+        dp1 = _FakeDpGroup(1)
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: dp1)
+        single = token_padding.get_padding_mask_for_tokens(4, is_local_tensor=False)
+        assert single is not None
+        assert single.dtype == torch.bool
+        assert single.tolist() == [False, False, False, True]
+
+        dp2 = _FakeDpGroup(2, [[True, True, True, True]])
+        monkeypatch.setattr("vllm.distributed.parallel_state.get_dp_group", lambda: dp2)
+        gathered = token_padding.get_padding_mask_for_tokens(8, is_local_tensor=False)
+        assert gathered is not None
+        assert gathered.dtype == torch.bool
+        assert gathered.tolist() == [
+            False,
+            False,
+            False,
+            True,
+            True,
+            True,
+            True,
+            True,
+        ]
 
 
 def _sequence_parallel_state(rank: int) -> TokenPaddingState:

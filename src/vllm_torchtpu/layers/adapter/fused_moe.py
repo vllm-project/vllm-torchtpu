@@ -271,7 +271,7 @@ def _get_fused_moe_custom_op(
     return_rows: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
-    # takes ``row_info`` (the BF16 row-count filter) is a separate op.
+    # takes ``row_info`` (the BF16 row padding mask) is a separate op.
     cache_key = (
         topk,
         activation,
@@ -348,9 +348,10 @@ def fused_moe_gmm(
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
-    With ``skip_padded_tokens`` and a ``row_info`` tensor (1-element int32,
-    the valid prefix row count), the kernel excludes padded rows by row index;
-    without ``row_info`` it drops routes whose routing weight is zero.
+    With ``skip_padded_tokens`` and a ``row_info`` tensor (1-D bool padding
+    mask of length ``hidden_states.shape[0]``, ``True`` = padded), the kernel
+    excludes padded rows by mask; without ``row_info`` it drops routes whose
+    routing weight is zero.
 
     ``experts_start`` is the first global expert id owned by this shard under
     linear EP placement (or ``None`` for non-EP) -- see
