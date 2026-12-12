@@ -187,3 +187,36 @@ def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
     g = sampling.gumbel_noise_from_uniform(u)
     assert torch.isfinite(g).all()
     assert float(g[0]) < float(g[1]) < float(g[2])
+
+
+def test_top_p_only_matches_full_when_no_row_sets_top_k():
+    """`apply_top_k=False` drops the top-k bisection: bit-exact when every row
+    has top_k 0 (no request sets top-k), with or without top-p; it would
+    change rows that set top-k (negative control)."""
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(8, 4096, generator=gen) * 4
+    no_top_k = torch.zeros((8, 1), dtype=torch.int32)
+    top_p = torch.tensor([[0.9], [1.0], [0.5], [0.99]] * 2)
+    full = sampling.apply_top_k_top_p(logits, no_top_k, top_p)
+    top_p_only = sampling.apply_top_k_top_p(logits, no_top_k, top_p, apply_top_k=False)
+    assert torch.equal(full, top_p_only)
+    assert not torch.equal(full, logits)  # top-p masked something
+
+    top_5 = torch.full((8, 1), 5, dtype=torch.int32)
+    assert not torch.equal(
+        sampling.apply_top_k_top_p(logits, top_5, top_p),
+        sampling.apply_top_k_top_p(logits, top_5, top_p, apply_top_k=False),
+    )
+
+
+@pytest.mark.parametrize(
+    ("top_p_only", "no_top_k", "expected"),
+    [
+        (False, False, True),
+        (False, True, True),
+        (True, False, True),
+        (True, True, False),
+    ],
+)
+def test_should_apply_top_k(top_p_only, no_top_k, expected):
+    assert sampling.should_apply_top_k(top_p_only, no_top_k) is expected
