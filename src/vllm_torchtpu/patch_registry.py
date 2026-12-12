@@ -124,6 +124,12 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
+    # TODO(https://github.com/vllm-project/vllm/pull/67171): Remove this patch
+    # once the pinned vLLM rounds the packed state-group cap.
+    Patch(
+        "vllm_torchtpu.kv_cache_group_patches:patch_packed_state_group_anchor", _ENGINE
+    ),
+    Patch("vllm_torchtpu.kv_cache_group_patches:patch_kv_page_order", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
@@ -162,6 +168,10 @@ PATCHES = (
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
+    # The serving gc policy also owns the engine core's heap (gc_policy.py);
+    # the worker arms the runner's at the end of warmup. Declared for _ENGINE
+    # like every engine-core patch; in a worker it wraps a loop that never runs.
+    Patch("vllm_torchtpu.gc_policy:install_engine_core", _ENGINE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),
@@ -174,6 +184,16 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    # Shared-feature libtpu flags, before the process creates its PjRt client.
+    Patch("vllm_torchtpu.env_override:apply_feature_libtpu_flags", _ACTIVE),
+    # API server: segment-cached prompt tokenization (model_features
+    # segment_tokenize, off by default); before the renderer is built.
+    Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
+    # Data-parallel engine choice: engine cores publish, the front end routes.
+    # Prefix affinity second, so it falls back to the backlog choice.
+    Patch("vllm_torchtpu.core.dp_prompt_backlog:install_publisher_if_enabled", _ENGINE),
+    Patch("vllm_torchtpu.core.dp_prompt_backlog:install_router_if_enabled", _ACTIVE),
+    Patch("vllm_torchtpu.core.dp_prefix_affinity:install_if_enabled", _ACTIVE),
     # vLLM config validation, before any VllmConfig is built (the API server
     # validates the parallel config before platform activation).
     # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the

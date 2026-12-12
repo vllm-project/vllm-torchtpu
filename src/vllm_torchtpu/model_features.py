@@ -53,6 +53,15 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # API server: tokenize chat prompts piecewise between added tokens and
+    # reuse cached pieces across turns (segment_tokenize.py), with a cache of
+    # `segment_tokenize_cache_tokens` tokens and prefix reuse over the last
+    # `segment_tokenize_prefix_prompts` prompts. Exact. Off by default: only
+    # DeepSeek-V4.1's served tokenizer was measured. TODO(deepseek-v41):
+    # default once a second model's serving run shows equal prompts.
+    segment_tokenize: bool = False
+    segment_tokenize_cache_tokens: int = 33554432
+    segment_tokenize_prefix_prompts: int = 0
     # API server: prime each request's first-token detokenizer with a short
     # prompt suffix instead of the whole prompt (detok_prime_suffix.py).
     # Off by default: it changes vLLM's detokenizer priming, checked for the MiniMax
@@ -60,6 +69,136 @@ class SharedFeatures:
     # remove once the pinned vLLM FastIncrementalDetokenizer primes with a prompt
     # suffix.
     detok_prime_suffix: bool = False
+    # Data-parallel front end: move a request off vLLM's engine choice when that
+    # engine's pending prompt tokens exceed the least backlogged engine's by
+    # more than `dp_prompt_backlog_margin` times the prompt
+    # (core/dp_prompt_backlog.py). Off by default: changes vLLM's DP load
+    # balancing; measured on DeepSeek-V4.1 DP8 only. TODO(deepseek-v41):
+    # default once measured on a second DP model (upstream: vLLM DP load
+    # balancing has no prompt-token signal).
+    dp_prompt_backlog: bool = False
+    dp_prompt_backlog_margin: float = 1.0
+    # Data-parallel front end: send a request to the least loaded engine that
+    # took its longest remembered prompt prefix, unless it is more than
+    # `dp_prefix_affinity_load_margin` requests busier (core/dp_prefix_affinity.py).
+    # Off by default: changes vLLM's DP load balancing; measured on
+    # DeepSeek-V4.1 DP8 only. TODO(deepseek-v41): default once measured on a
+    # second DP model (upstream: vLLM DP load balancing ignores prefix caches).
+    dp_prefix_affinity: bool = False
+    dp_prefix_affinity_chunk_tokens: int = 4096
+    dp_prefix_affinity_load_margin: int = 2
+    dp_prefix_affinity_table_size: int = 65536
+    # How the cyclic garbage collector runs while serving (gc_policy.py):
+    # "freeze" freezes the post-warmup heap and collects every
+    # `gc_collect_every` DP-coordinated steps (0: never); "default" keeps
+    # CPython's cadence. Off by default: measured on DeepSeek-V4.1 DP8 only.
+    # TODO(deepseek-v41): default once a second model's run shows no regression.
+    gc_policy: str = "default"
+    gc_collect_every: int = 500
+    # Look up short per-request tables by token as a one-hot sum instead of a
+    # gather or bucketize (layers/core/table_lookup.py). Integer-exact. Off by
+    # default: changes graphs; measured on DeepSeek-V4.1 only.
+    # TODO(deepseek-v41): default once a second model's run shows no regression.
+    onehot_table_lookup: bool = False
+    # Keep the staged block tables on device between steps and upload only the
+    # changed entries (layers/core/block_table_delta.py), copying only the
+    # active columns of each row. Same tables. Off by default: measured on
+    # DeepSeek-V4.1 only. TODO(deepseek-v41): default once a second
+    # multi-group model's run shows no regression.
+    incremental_block_table_upload: bool = False
+    # Async spec decode: build the next step's substitution source and rejected
+    # counts, and correct seq_lens/positions, each as one compiled program
+    # (runner/tpu_runner_async_output.py). Integer-exact. Off by default:
+    # changes graphs; measured with DSpark on DeepSeek-V4.1 only.
+    # TODO(deepseek-v41): default once an MTP/EAGLE model's run shows no regression.
+    fused_spec_next_inputs: bool = False
+    # Compile with --xla_tpu_enable_deduplicated_calls=false unless
+    # LIBTPU_INIT_ARGS sets it (env_override.apply_feature_libtpu_flags). Code
+    # layout only. Off by default: measured on DeepSeek-V4.1 only.
+    # TODO(deepseek-v41): default once a second model's run shows no regression.
+    inline_deduplicated_calls: bool = False
+    # Also hand the DP token counts to the forward context as a host tuple
+    # ("tpu_num_tokens_across_dp_cpu"), for host-side model code. Off by
+    # default: no other model reads it. TODO(deepseek-v41): default (and drop
+    # the field) once a second model reads it.
+    host_dp_token_counts: bool = False
+    # DFlash/DSpark: skip the draft proposal (and its DP pairing) in steps where
+    # no request finishes its prompt; only the context KV is updated. Off by
+    # default: measured with DeepSeek-V4.1 DSpark only. TODO(deepseek-v41):
+    # default once a DFlash model's run shows no regression.
+    skip_prefill_draft_proposals: bool = False
+    # Skip the logprobs assembly and the sampled-token copies of a step whose
+    # every request discards its token (partial prefill chunks). Same outputs.
+    # Off by default: measured on DeepSeek-V4.1 only. TODO(deepseek-v41):
+    # default once a second model's run shows no regression.
+    skip_empty_output_copies: bool = False
+    # Fill a one-request prefill chunk's input ids and positions as one slice
+    # copy (runner._prepare_inputs). Same inputs. Off by default: measured on
+    # DeepSeek-V4.1 only. TODO(deepseek-v41): default once a second model's run
+    # shows no regression.
+    single_request_prefill_fast_path: bool = False
+    # Size requests per forward without the RPA SMEM page-table caps, for a
+    # model whose attention kernels stage no page table in SMEM but whose
+    # backends do not declare `uses_rpa_smem_page_table`. Off by default: the
+    # caps protect every RPA model. TODO(deepseek-v41): remove once the
+    # DeepSeek-V4.1 backends declare `uses_rpa_smem_page_table = False`.
+    uncapped_num_reqs: bool = False
+    # Resolve the KV cache layout as BLHNC (block-outer cache groups). Off by
+    # default: other models keep their backend's layouts. TODO(deepseek-v41):
+    # remove once the model's backend lists only BLHNC itself.
+    kv_cache_layout_blhnc: bool = False
+    # When > 0: keep vLLM's cache geometry, with this block size unless the
+    # user set one, instead of the TPU backend's page sizing
+    # (TpuPlatform.update_block_size_for_backend). Off by default (0): other
+    # models use the backend's page size. TODO(deepseek-v41): remove once the
+    # model's backend reports this block size itself.
+    upstream_kv_block_size: int = 0
+    # Place each KV cache group's pages largest first within a block-outer
+    # block (kv_cache_group_patches.patch_kv_page_order). Off by default: changes
+    # other models' cache layout. TODO(deepseek-v41): upstream the ordering
+    # (vLLM orders pages by registration) and remove the field.
+    kv_pages_largest_first: bool = False
+    # Size packed state groups by the stride-aligned block
+    # (kv_cache_group_patches.patch_packed_state_group_anchor). Off by default:
+    # changes the cache layout of every packed-group model.
+    # TODO(deepseek-v41): remove once the pinned vLLM has
+    # https://github.com/vllm-project/vllm/pull/67171.
+    packed_state_group_anchor: bool = False
+    # DFlash/DSpark draft load: the draft's vLLM config carries the draft's
+    # model config, and its compile sizes are the draft row buckets. Off by
+    # default: other drafts load under the target's model config.
+    # TODO(deepseek-v41): default once a DFlash model's run shows no regression.
+    draft_own_model_config: bool = False
+    # DFlash/DSpark draft-forward rows follow the request buckets
+    # (padded requests x block size) instead of the target's token buckets.
+    # Off by default: changes draft graphs. TODO(deepseek-v41): default once a
+    # DFlash model's run shows no regression.
+    draft_request_row_buckets: bool = False
+    # DSpark on a deepseek_v41 draft conditions on target layer inputs
+    # (`eagle_aux_hidden_state_layer_ids`, else the target layer ids) instead
+    # of layer outputs. Off by default: other drafts keep the outputs.
+    # TODO(deepseek-v41): remove once the draft config names its aux layers.
+    dspark_aux_from_layer_inputs: bool = False
+    # Also keep each model-owned 64-wide RoPE table (`_tpu_rope_cache`) packed
+    # two rows per 128-lane row (`_tpu_rope_pairs`,
+    # runner.utils.relayout_rope_tables), for a full-lane gather. Costs one
+    # more copy of the compact table in HBM. Off by default: only
+    # DeepSeek-V4.1 owns such tables. TODO(deepseek-v41): remove once the
+    # model builds the paired table itself.
+    rope_paired_rows: bool = False
+    # Keep the EP mesh in EP-rank order instead of ascending device id
+    # (distributed/ep_mesh._ep_mesh_order). Off by default: the device-id order
+    # is faster for the fused MoE all-gathers measured on DeepSeek-V4.
+    # TODO(deepseek-v41): remove once DeepSeek-V4.1 is measured on the
+    # device-id order.
+    ep_mesh_rank_order: bool = False
+    # "module:Class" of the quantization config `get_tpu_quantization_config`
+    # builds for this model's checkpoint instead of the quant-method table
+    # (layers/adapter/quantization). Off by default (""): the table, since a
+    # model directory cannot register a config under a method name a built-in
+    # TPU config already serves. TODO(deepseek-v41): remove once the
+    # DeepSeek-V4.1 config graduates into the built-in DeepSeek-V4 config.
+    quant_config_class: str = ""
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):

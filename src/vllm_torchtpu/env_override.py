@@ -180,6 +180,24 @@ def set_libtpu_flag_default(flag_name: str, value: str) -> None:
     logger.info("Appended default flag to LIBTPU_INIT_ARGS: %s", new_args)
 
 
+def apply_feature_libtpu_flags() -> bool | None:
+    """Add the libtpu flags of the shared features this process serves.
+
+    A platform-activation and worker-init patch (patch_registry):
+    `model_features` is configured by then, the process has not created its
+    PjRt client yet, and processes it spawns inherit the flags.
+    """
+    from vllm_torchtpu import model_features
+
+    if model_features.current().inline_deduplicated_calls:
+        # A program of many identical layers calls shared functions from every
+        # layer; when one layer's functions exceed the instruction region, each
+        # layer reloads its code. Code layout only.
+        set_libtpu_flag_default("--xla_tpu_enable_deduplicated_calls", "false")
+        return None
+    return False
+
+
 def experimental_libtpu_init_args() -> list[str]:
     """The flags libtpu will read from ``LIBTPU_INIT_ARGS``, one per token.
 
