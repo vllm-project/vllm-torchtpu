@@ -267,7 +267,9 @@ def _operands(monkeypatch, row_pairs, merge, rows, roll=False):
     lses = torch.randn(D, rows, H, generator=g) * 3 + 4
     lses[torch.rand(D, rows, H, generator=g) < 0.08] = float("-inf")
     outputs = torch.randn(D, rows, H, C, generator=g).to(torch.bfloat16)
-    vspace = (torch.randn(H, C, V, generator=g).to(torch.bfloat16), None)
+    vspace = cp_mla.VSpaceMerge(
+        torch.randn(H, C, V, generator=g).to(torch.bfloat16), None
+    )
     shards: dict = {}
     for rank in range(D):
         merge(
@@ -465,3 +467,61 @@ def test_lse_reduce_scatter_gets_each_attention_chunk_as_an_operand(
     assert args[-2].dtype == torch.float32 and torch.equal(args[-2], lse)
     assert got.dtype == output.dtype
     assert torch.equal(got, op().transpose(0, 1).to(output.dtype))
+
+
+class _EchoGroup:
+    """A deterministic stand-in group for comparing two merges of the same
+    partial: all_gather repeats this rank's rows, reduce_scatter keeps the
+    first head block."""
+
+    world_size, rank_in_group = 2, 0
+
+    def all_gather(self, tensor, dim=0):
+        return torch.cat([tensor] * self.world_size, dim=dim)
+
+    def reduce_scatter(self, tensor, dim=0):
+        assert dim == 0
+        return tensor[: tensor.shape[0] // self.world_size].clone()
+
+
+@pytest.mark.parametrize("tokens,chunks", [(512, 2), (1024, 4), (384, 2)])
+def test_vspace_merge_quant_is_quantize_tensor_of_the_rows(
+    monkeypatch, tokens, chunks
+):
+    """TPU_DCP_MERGE_VSPACE_QUANT: the merge's per-token quant is
+    `quantize_tensor` of the rows the merge returns without it, bit for bit;
+    chunks that are not 128-row blocks (384 / 2) keep returning the rows."""
+    rng = np.random.default_rng(tokens + chunks)
+    heads, latent, vdim = 4, 32, 128
+    output = torch.from_numpy(
+        rng.standard_normal((tokens, heads, latent)).astype(np.float32)
+    ).to(torch.bfloat16)
+    lse = torch.from_numpy(rng.standard_normal((tokens, heads)).astype(np.float32))
+    w_uv = torch.from_numpy(
+        (rng.standard_normal((heads, latent, vdim)) * 0.1).astype(np.float32)
+    ).to(torch.bfloat16)
+    for k, val in {
+        "TPU_DCP_MERGE_VSPACE_FUSED": True,
+        "TPU_DCP_LSE_MERGE_A2A": False,
+        "TPU_DCP_MERGE_LSE_RS": False,
+        "TPU_DCP_MERGE_CHUNKED": chunks,
+        "TPU_DCP_MERGE_CHUNKED_MIN_TOKENS": 0,
+        "TPU_DCP_MERGE_CHUNKED_SMALL": 0,
+        "TPU_DCP_MERGE_CHUNKED_LSE_AG": False,
+        "TPU_DCP_MLA_MERGE_PIECES": 0,
+        "TPU_DCP_MERGE_RS_BF16": 1,
+        "TPU_DCP_RS_OUT_PRECISION": True,
+    }.items():
+        monkeypatch.setattr(cp_mla.envs, k, val, raising=False)
+    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: _EchoGroup())
+    rows = cp_mla.merge_lse_partials_scatter_heads_vspace(output, lse, w_uv, None)
+    got = cp_mla.merge_lse_partials_scatter_heads_vspace(
+        output, lse, w_uv, None, quant_dtype=torch.float8_e4m3fn
+    )
+    if tokens // chunks % 128:
+        assert torch.equal(got.view(torch.int16), rows.view(torch.int16))
+        return
+    want_q, want_s = cp_mla.quantize_tensor(rows.flatten(1), torch.float8_e4m3fn)
+    x_q, x_scale = got
+    assert torch.equal(x_q.view(torch.uint8), want_q.view(torch.uint8))
+    assert torch.equal(x_scale, want_s)

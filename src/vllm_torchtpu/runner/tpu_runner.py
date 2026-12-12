@@ -6274,6 +6274,16 @@ class TPUModelRunner(GPUModelRunner):
                 "TPU_FUSED_ADD_RMSNORM_QUANT: %d norm -> fp8 linear pairs", n_pairs
             )
 
+        if envs.TPU_DCP_MERGE_VSPACE_FUSED and envs.TPU_DCP_MERGE_VSPACE_QUANT:
+            from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+                arm_vspace_quant,
+            )
+
+            n_vq = arm_vspace_quant(self.model)
+            logger.info(
+                "TPU_DCP_MERGE_VSPACE_QUANT: %d o_proj take the merge's quant", n_vq
+            )
+
         if envs.TPU_FUSED_ADD_RMSNORM and envs.TPU_FUSED_NORM_QKVA:
             from vllm_torchtpu.layers.adapter.rmsnorm import arm_norm_qkva
 

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_OPROJ_ALL_REDUCE: bool = False
     TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS: int = 512
     TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED: bool = False
+    TPU_DCP_MERGE_VSPACE_QUANT: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool = True
     TPU_DCP_LSE_MERGE_A2A_PACK: bool = False
     TPU_DCP_LSE_MERGE_A2A_REAL_ROWS: bool = False
@@ -1114,6 +1115,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # [H,T,V] -> [T,H,V] transpose and the heads-major lse_rescale pass.
     "TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED": env_bool(
         "TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED"
+    ),
+    # With TPU_DCP_MERGE_VSPACE_FUSED: the reduce-scatter merges quantize each
+    # chunk's rows per token for o_proj straight from the heads-major
+    # reduce-scatter output, and o_proj takes them prequantized. Off, the
+    # chunks are assembled tokens-major in bf16 and o_proj quantizes them,
+    # which XLA lays out as a DUS per chunk plus a transposing f32 copy of
+    # the whole output. Same per-token quant either way (bit for bit), so
+    # only where the quant reads from changes. Only an o_proj that is a plain
+    # per-channel FP8 projection (is_xla_fp8_projection) takes it.
+    "TPU_DCP_MERGE_VSPACE_QUANT": env_bool(
+        "TPU_DCP_MERGE_VSPACE_QUANT", default=True
     ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins

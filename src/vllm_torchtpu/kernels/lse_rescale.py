@@ -27,6 +27,11 @@ token-major in FP8, quantized per token for o_proj's matmul over (head, dim):
 each head's tile is a column block of the token's row, so no relayout. Left
 to XLA, the weighting fuses into that batched matmul, which then stores
 token-minor at twice the cost, and the quantization is another pass.
+
+`quantize_head_major_rows` is that store without the weighting: o_proj's
+per-token quant of head-major rows (the V-space merge's reduce-scatter
+outputs, TPU_DCP_MERGE_VSPACE_QUANT), written token-major chunk by chunk
+into one buffer.
 """
 
 import jax
@@ -172,3 +177,89 @@ def lse_rescale_quantize(
             vmem_limit_bytes=4 * block_bytes + (4 << 20),
         ),
     )(lse, merged_lse, output)
+
+
+def _quantize_rows_kernel(x_ref, *refs):
+    q_ref, s_ref = refs[-2:]
+    heads, _, dim = x_ref.shape
+    head_max = jnp.concatenate(
+        [
+            jnp.max(jnp.abs(x_ref[head].astype(jnp.float32)), axis=1, keepdims=True)
+            for head in range(heads)
+        ],
+        axis=1,
+    )
+    q_max = jnp.finfo(q_ref.dtype).max.astype(jnp.float32)
+    # `quantize_block` op for op, so the quant is XLA's quantized matmul's.
+    scale = jnp.max(head_max, axis=1, keepdims=True) / q_max
+    scale = jnp.where(scale == 0, 1.0, scale)
+    for head in range(heads):
+        x = x_ref[head].astype(jnp.float32) / scale
+        q_ref[:, head * dim : (head + 1) * dim] = jnp.clip(x, -q_max, q_max).astype(
+            q_ref.dtype
+        )
+    s_ref[...] = scale
+
+
+def quantize_head_major_rows(
+    x: jax.Array,
+    start: int,
+    total: int,
+    out_dtype: str,
+    q: jax.Array | None = None,
+    scale: jax.Array | None = None,
+    *,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Rows `start : start + R` of a `[total, H * D]` per-token quant of
+    head-major `x` `[H, R, D]`: `quantize_tensor` of `x`'s token-major rows,
+    bit for bit, written token-major in one pass (no relayout copy).
+
+    `q` `[total, H * D]` and `scale` `[total, 1]`, when given, are updated in
+    place (aliased) and returned; else new buffers whose other rows are left
+    unwritten, for the next call to fill.
+
+    Args:
+      x: `[H, R, D]` head-major rows; `R` a multiple of 128.
+      start: the first row; a multiple of 128.
+      total: the rows of the whole quant.
+      out_dtype: dtype name of the quantized rows (a float8 type).
+
+    Returns:
+      `q` `[total, H * D]` in `out_dtype` and `scale` `[total, 1]` f32.
+    """
+    heads, rows, dim = x.shape
+    block = 128
+    if start % block or rows % block or start + rows > total:
+        raise ValueError(f"rows {start} + {rows} of {total} are not 128-row blocks")
+    offset = start // block
+    dtype = jnp.dtype(out_dtype)
+    in_specs = [pl.BlockSpec((heads, block, dim), lambda i: (0, i, 0))]
+    operands = [x]
+    aliases = {}
+    if q is not None:
+        assert scale is not None
+        in_specs += [pl.BlockSpec(memory_space=pl.ANY)] * 2
+        operands += [q, scale]
+        aliases = {1: 0, 2: 1}
+    block_bytes = block * heads * dim * (x.dtype.itemsize + dtype.itemsize)
+    return pl.pallas_call(
+        _quantize_rows_kernel,
+        grid=(rows // block,),
+        in_specs=in_specs,
+        out_specs=[
+            pl.BlockSpec((block, heads * dim), lambda i: (offset + i, 0)),
+            pl.BlockSpec((block, 1), lambda i: (offset + i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((total, heads * dim), dtype),
+            jax.ShapeDtypeStruct((total, 1), jnp.float32),
+        ],
+        input_output_aliases=aliases,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=4 * block_bytes + (4 << 20),
+        ),
+        interpret=interpret,
+        name=f"quantize_head_major_rows_h{heads}_d{dim}",
+    )(*operands)

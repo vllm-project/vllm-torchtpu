@@ -3017,11 +3017,18 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> torch.Tensor | list[tuple[torch.Tensor, torch.Tensor]]:
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | list[tuple[torch.Tensor, torch.Tensor]]
+    ):
         """Executes complete TPU multi-head latent attention evaluation.
 
         A large qrep step under TPU_DCP_MLA_OPROJ_ALL_REDUCE returns the
-        unmerged, quantized `weight_lse_partials` instead of the output."""
+        unmerged, quantized `weight_lse_partials` instead of the output. With
+        `prequant_oproj` (TPU_DCP_MERGE_VSPACE_QUANT), a step whose V-space
+        merge reduce-scatters returns the output's per-token fp8 quant for
+        o_proj, `(x_q, x_scale)`."""
         assert isinstance(q, tuple) and len(q) == 2, (
             "q must be a tuple of (q_nope, q_pe)"
         )
@@ -3343,6 +3350,12 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         # Experimental TPU_DCP_MERGE_VSPACE_FUSED: the chunked
                         # merge builds its operand in V space (no pre-merge
                         # projection); same W_UV buffers as uv_first.
+                        prequant = (
+                            kwargs.get("prequant_oproj")
+                            and envs.TPU_DCP_MERGE_VSPACE_QUANT
+                            and partial.dtype == input_dtype
+                            and output is None
+                        )
                         outputs = (
                             _cp_mla_attention.merge_lse_partials_scatter_heads_vspace(
                                 partial,
@@ -3350,8 +3363,20 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 layer.W_UV_dcp_qrep,
                                 layer.W_UV_dcp_qrep_scale,
                                 wire_dtype=wire_dtype,
+                                quant_dtype=torch.float8_e4m3fn if prequant else None,
                             )
                         )
+                        if isinstance(outputs, tuple):
+                            # o_proj's quant of the merged output; the scale
+                            # lifts the latent-merge buckets' W_UV, as below.
+                            x_q, x_scale = outputs
+                            if envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS > 0:
+                                x_scale = _retain_buffers(
+                                    x_scale,
+                                    layer.W_UV,
+                                    getattr(layer, "W_UV_scale", None),
+                                )
+                            return x_q, x_scale
                     else:
                         if uv_first:
                             # A narrowed merge rounds to the wire dtype anyway.

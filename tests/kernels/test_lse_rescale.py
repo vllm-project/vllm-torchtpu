@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pallas `lse_rescale_head_major` and `lse_rescale_quantize` vs the XLA
-expressions they replace."""
+"""Pallas `lse_rescale_head_major`, `lse_rescale_quantize` and
+`quantize_head_major_rows` vs the XLA expressions they replace."""
 
 import jax
 import jax.numpy as jnp
@@ -22,8 +22,12 @@ import pytest
 from vllm_torchtpu.kernels.lse_rescale import (
     lse_rescale_head_major,
     lse_rescale_quantize,
+    quantize_head_major_rows,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    quantize_tensor,
+    xla_prequantized_matmul,
+)
 
 
 def _reference(output, lse, merged_lse, out_dtype):
@@ -93,3 +97,85 @@ def test_quantized_matches_reference(tokens, heads, dim):
     np.testing.assert_array_less(
         np.abs(got - want), np.abs(want) / 8 + np.asarray(scale) / 256
     )
+
+
+def _merged_chunks(chunks, heads, rows, dim):
+    """Head-major reduce-scatter outputs of a c4k merge, one chunk scaled up
+    per chunk; one token all zero (scale 1)."""
+    rng = np.random.default_rng(chunks * rows + heads)
+    parts = [
+        jnp.asarray(rng.standard_normal((heads, rows, dim)) * (0.01 + c), jnp.bfloat16)
+        for c in range(chunks)
+    ]
+    parts[1] = parts[1].at[:, 7, :].set(0)
+    return parts
+
+
+def _quantize_chunks(parts, **kw):
+    total = sum(p.shape[1] for p in parts)
+    q = scale = None
+    start = 0
+    for p in parts:
+        q, scale = quantize_head_major_rows(
+            p, start, total, "float8_e4m3fn", q, scale, **kw
+        )
+        start += p.shape[1]
+    return q, scale
+
+
+def _assert_quant_bit_exact(parts, q, scale):
+    rows = jnp.concatenate([jnp.swapaxes(p, 0, 1) for p in parts])
+    want_q, want_s = quantize_tensor(rows.reshape(rows.shape[0], -1), jnp.float8_e4m3fn)
+    np.testing.assert_array_equal(
+        np.asarray(q).view(np.uint8), np.asarray(want_q).view(np.uint8)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(scale).view(np.uint32), np.asarray(want_s).view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize("chunks,rows", [(8, 512), (2, 256)])
+def test_quantize_head_major_rows_interpret_is_quantize_tensor(chunks, rows):
+    parts = _merged_chunks(chunks, 32, rows, 256)
+    _assert_quant_bit_exact(parts, *_quantize_chunks(parts, interpret=True))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("chunks,rows", [(8, 512), (2, 1024)])
+def test_quantize_head_major_rows_is_quantize_tensor(chunks, rows):
+    parts = _merged_chunks(chunks, 32, rows, 256)
+    _assert_quant_bit_exact(parts, *jax.jit(_quantize_chunks)(parts))
+
+
+def test_quantize_head_major_rows_feeds_the_matmul_without_a_copy(monkeypatch):
+    """Eight c4k chunks quantized into one buffer feed o_proj's fp8 matmul
+    directly: the only temporaries are that fp8 buffer and its lane-padded
+    scales (no assembled bf16 rows, no relayout copy: 129 MiB left to XLA)."""
+    from jax._src import tpu_custom_call
+    from jax.experimental import topologies
+
+    monkeypatch.setattr(tpu_custom_call, "ir_version_override", lambda: 16)
+    topo = topologies.get_topology_desc(
+        platform="tpu",
+        topology_name="tpu7x:2x2x1",
+        chip_config_name="megachip",
+        num_slices=1,
+    )
+    heads, rows, dim, chunks, n_out = 32, 512, 256, 8, 6144
+
+    def project(parts, w, w_s):
+        q, scale = _quantize_chunks(parts)
+        return xla_prequantized_matmul(q, scale, w, w_s)
+
+    with jax.default_device(topo.devices[0]):
+        comp = (
+            jax.jit(project)
+            .lower(
+                [jax.ShapeDtypeStruct((heads, rows, dim), jnp.bfloat16)] * chunks,
+                jax.ShapeDtypeStruct((heads * dim, n_out), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((n_out,), jnp.float32),
+            )
+            .compile()
+        )
+    fp8_rows = chunks * rows * heads * dim
+    assert comp.memory_analysis().temp_size_in_bytes < fp8_rows + (4 << 20)
