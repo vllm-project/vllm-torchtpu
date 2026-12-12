@@ -27,12 +27,16 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 
 from vllm_torchtpu.kernels.deepseek_v4 import csa_cache_layout
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     config as compressor_config,
+)
+from vllm_torchtpu.kv_cache_compat import (
+    KVCacheGroupEntry,
+    SlidingWindowMLASpec,
+    is_sliding_window_entry,
 )
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
@@ -82,12 +86,20 @@ class DsV4KVCacheAllocator:
         return base + ".k_cache" if base.endswith(".indexer") else base
 
     @staticmethod
-    def _is_ds_v4_swa_layer(layer_name: str, spec: KVCacheSpec) -> bool:
+    def _is_ds_v4_swa_layer(
+        layer_name: str, spec: KVCacheSpec, group: KVCacheGroupEntry | None = None
+    ) -> bool:
         """A DSv4 sliding-window cache (not a compressor state cache).
 
-        Both declare `SlidingWindowMLASpec`, so the name separates them.
+        Both use sliding-window MLA specs, so the name separates them.
         """
-        return isinstance(spec, SlidingWindowMLASpec) and "swa_cache" in layer_name
+        if "swa_cache" not in layer_name:
+            return False
+        if group is not None and is_sliding_window_entry(group):
+            return True
+        return SlidingWindowMLASpec is not None and isinstance(
+            spec, SlidingWindowMLASpec
+        )
 
     def _classify_ds_v4_layers(
         self,
@@ -113,28 +125,29 @@ class DsV4KVCacheAllocator:
             # be prefix-cached wrongly. Layers keep their own spec only in the
             # packed layout DSv4 uses; a merged group spec maps every layer
             # to one spec, so this check cannot see a mix there.
-            run_local = {
-                isinstance(per_layer_spec(layer_name), RunLocalStateSpec)
-                for layer_name in group.layer_names
-                if layer_name not in self.runner.shared_kv_cache_layers
-            }
-            if len(run_local) > 1:
-                raise ValueError(
-                    "DeepSeek-V4 cache group mixes RunLocalStateSpec layers, "
-                    "which are not prefix-cacheable, with prefix-cacheable "
-                    f"layers: layers={group.layer_names}"
-                )
+            if RunLocalStateSpec is not None:
+                run_local = {
+                    isinstance(per_layer_spec(layer_name), RunLocalStateSpec)
+                    for layer_name in group.layer_names
+                    if layer_name not in self.runner.shared_kv_cache_layers
+                }
+                if len(run_local) > 1:
+                    raise ValueError(
+                        "DeepSeek-V4 cache group mixes RunLocalStateSpec layers, "
+                        "which are not prefix-cacheable, with prefix-cacheable "
+                        f"layers: layers={group.layer_names}"
+                    )
             swa_in_group: list[str] = []
             for layer_name in group.layer_names:
                 if layer_name in self.runner.shared_kv_cache_layers:
                     continue
                 spec = per_layer_spec(layer_name)
-                if isinstance(spec, MLAAttentionSpec):
-                    mla_layer_names.append(layer_name)
-                elif layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
+                if layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
                     state_layer_names.append(layer_name)
-                elif self._is_ds_v4_swa_layer(layer_name, spec):
+                elif self._is_ds_v4_swa_layer(layer_name, spec, group):
                     swa_in_group.append(layer_name)
+                elif isinstance(spec, MLAAttentionSpec):
+                    mla_layer_names.append(layer_name)
                 else:
                     raise ValueError(
                         "DeepSeek-V4 layer has no known role (expected an "
@@ -382,7 +395,7 @@ class DsV4KVCacheAllocator:
             return max(
                 attention_block_table_width(
                     runner.input_batch.block_table[gid],
-                    groups[gid].kv_cache_spec,
+                    groups[gid],
                     runner.vllm_config,
                     model_len,
                 )

@@ -32,8 +32,10 @@ from typing import Any
 import numpy as np
 import torch
 from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kv_cache_compat import iter_leaf_specs
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.logger import init_logger
@@ -49,19 +51,13 @@ logger = init_logger(__name__)
 
 def mla_kv_page_size(kv_cache_config: Any) -> int:
     """The single block size of the MLA KV cache groups (the sparse-MLA
-    cache's page size), looking inside `UniformTypeKVCacheSpecs`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
-
+    cache's page size)."""
     sizes: set[int] = set()
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        specs = (
-            spec.kv_cache_specs.values()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else (spec,)
-        )
         sizes.update(
-            int(s.block_size) for s in specs if isinstance(s, MLAAttentionSpec)
+            int(s.block_size)
+            for s in iter_leaf_specs(group)
+            if isinstance(s, MLAAttentionSpec)
         )
     if len(sizes) != 1:
         raise ValueError(

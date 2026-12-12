@@ -12,29 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Any
 
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionType, MultipleOf
-from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.gdn_pool_layout import pooled_gdn_state_dtypes
+from vllm_torchtpu.kv_cache_compat import (
+    KVCacheLayerEntry,
+    can_layers_share_block_table,
+    is_sliding_window_entry,
+    make_full_attention_entry,
+    make_sliding_window_entry,
+    replace_layer_spec,
+    unify_layer_entry_page_sizes,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.kv_cache_materializer import (
     can_share_attention_cache,
     compresses_rows,
@@ -51,15 +56,15 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
-def normalize_kv_cache_specs_for_tpu(
-    kv_cache_specs: dict[str, KVCacheSpec],
+def normalize_kv_cache_specs_for_tpu[T: KVCacheLayerEntry](
+    kv_cache_specs: Mapping[str, T],
     kv_cache_dtype: torch.dtype,
     *,
     enable_unified_kv_layout: bool = False,
     exempt_layers: set[str] | None = None,
     attention_backend: type[PallasAttentionBackend] | None,
     pin_page_size: bool = True,
-) -> dict[str, KVCacheSpec]:
+) -> dict[str, T]:
     """Normalize KV cache specs to the TPU's real page geometry.
 
     `pin_page_size=False` leaves `page_size_padded` unset on specs that came
@@ -77,13 +82,17 @@ def normalize_kv_cache_specs_for_tpu(
     exempt = exempt_layers or set()
     row_compressing = sorted(
         name
-        for name, spec in kv_cache_specs.items()
-        if name not in exempt and compresses_rows(spec)
+        for name, entry in kv_cache_specs.items()
+        if name not in exempt and compresses_rows(unwrap_layer_spec(entry))
     )
     if row_compressing and not (
         enable_unified_kv_layout
         and _has_hybrid_attention_and_mamba(
-            {k: v for k, v in kv_cache_specs.items() if k not in exempt}
+            {
+                k: unwrap_layer_spec(v)
+                for k, v in kv_cache_specs.items()
+                if k not in exempt
+            }
         )
     ):
         # Only the unified attention+mamba pool allocates the stored rows
@@ -94,19 +103,23 @@ def normalize_kv_cache_specs_for_tpu(
             "rows are supported only in the unified attention+mamba KV pool: "
             f"{row_compressing}"
         )
-    normalized: dict[str, KVCacheSpec] = {}
-    for layer_name, spec in kv_cache_specs.items():
+    normalized: dict[str, T] = {}
+    for layer_name, entry in kv_cache_specs.items():
         if layer_name in exempt:
-            normalized[layer_name] = spec
+            normalized[layer_name] = entry
             continue
-        normalized[layer_name] = _normalize_one_spec(
-            spec,
+        norm_spec = _normalize_one_spec(
+            unwrap_layer_spec(entry),
             kv_cache_dtype,
             attention_backend=attention_backend,
             pin_page_size=pin_page_size,
         )
+        normalized[layer_name] = replace_layer_spec(entry, norm_spec)
     if enable_unified_kv_layout:
-        non_exempt_specs = {k: v for k, v in normalized.items() if k not in exempt}
+        non_exempt_entries = {k: v for k, v in normalized.items() if k not in exempt}
+        non_exempt_specs = {
+            k: unwrap_layer_spec(v) for k, v in non_exempt_entries.items()
+        }
         if _has_hybrid_attention_and_mamba(non_exempt_specs):
             # The pool stores the mamba state regions in its fixed physical
             # dtypes (bf16 conv -- see gdn_pool_layout), not the layer's
@@ -120,44 +133,53 @@ def normalize_kv_cache_specs_for_tpu(
                 name: _pooled_physical_mamba_spec(spec)
                 for name, spec in non_exempt_specs.items()
             }
-            normalized.update(non_exempt_specs)
+            for name, spec in non_exempt_specs.items():
+                normalized[name] = replace_layer_spec(normalized[name], spec)
             page_size = max(
                 _required_page_size_bytes(spec) for spec in non_exempt_specs.values()
             )
             normalized = {
                 layer_name: (
-                    spec if layer_name in exempt else _pad_page_size(spec, page_size)
+                    entry
+                    if layer_name in exempt
+                    else replace_layer_spec(
+                        entry, _pad_page_size(unwrap_layer_spec(entry), page_size)
+                    )
                 )
-                for layer_name, spec in normalized.items()
+                for layer_name, entry in normalized.items()
             }
     return normalized
 
 
 def packed_attention_block_sizes(
-    specs: Sequence[AttentionSpec],
+    specs: Sequence[KVCacheLayerEntry],
     attention_backend: type[PallasAttentionBackend],
 ) -> dict[int, int] | None:
     """Return `{page_size_bytes: block_size}` after vLLM unifies `specs`.
 
-    `specs` are unpinned non-MLA attention specs (one per layer geometry) at
+    `specs` are unpinned non-MLA attention entries (one per layer geometry) at
     the kernel block size with integer-multiple page sizes. Returns None when
-    vLLM groups `specs` as `UniformTypeKVCacheSpecs` (skipping `unify`), or
-    when the scaled specs do not match TPU page bytes or cannot share one pool.
+    vLLM groups `specs` into one uniform group (skipping `unify`), or when the
+    scaled specs do not match TPU page bytes or cannot share one pool.
     """
-    named: dict[str, KVCacheSpec] = {str(i): s for i, s in enumerate(specs)}
-    if UniformTypeKVCacheSpecs.is_uniform_type(named):
+    named: dict[str, KVCacheLayerEntry] = {str(i): s for i, s in enumerate(specs)}
+    if can_layers_share_block_table(named):
         return None
-    unified = unify_kv_cache_spec_page_size(named)
+    unified = unify_layer_entry_page_sizes(named)
     block_sizes: dict[int, int] = {}
-    for original, spec in zip(specs, unified.values()):
+    unified_specs: list[KVCacheSpec] = []
+    for original_entry, unified_entry in zip(specs, unified.values()):
+        original = unwrap_layer_spec(original_entry)
+        spec = unwrap_layer_spec(unified_entry)
         assert isinstance(spec, AttentionSpec)
         if spec.page_size_bytes != attention_backend.get_kv_cache_page_size_bytes(
             spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
         ):
             return None
         block_sizes[original.page_size_bytes] = spec.block_size
+        unified_specs.append(spec)
     if not can_share_attention_cache(
-        list(unified.values()), attention_backend, min(block_sizes.values())
+        unified_specs, attention_backend, min(block_sizes.values())
     ):
         return None
     return block_sizes
@@ -203,7 +225,7 @@ def _is_supported_kernel_block_size(
 
 
 def _subpage_base_block_size(
-    specs: Sequence[AttentionSpec],
+    specs: Sequence[KVCacheLayerEntry],
     vllm_config: VllmConfig,
     attention_backend: type[PallasAttentionBackend],
     block_size: int,
@@ -212,7 +234,7 @@ def _subpage_base_block_size(
 
     vLLM only scales smaller-page specs up. With an auto-selected `block_size`
     (e.g. 256 at `2048 < max_model_len <= 8192`) whose oversized layers are all
-    `SlidingWindowSpec`, scaling the smaller group up would coarsen
+    sliding-window layers, scaling the smaller group up would coarsen
     `scheduler_block_size` without relieving per-request KV reservation. Start
     from the smaller block instead, so the scaled groups land back on
     `block_size`. The smaller kernel page must be supported and fit the SMEM
@@ -220,12 +242,14 @@ def _subpage_base_block_size(
     """
     if vllm_config.cache_config.user_specified_block_size:
         return block_size
-    min_page = min(s.page_size_bytes for s in specs)
+    min_page = min(unwrap_layer_spec(s).page_size_bytes for s in specs)
     if not all(
-        isinstance(s, SlidingWindowSpec) for s in specs if s.page_size_bytes > min_page
+        is_sliding_window_entry(s)
+        for s in specs
+        if unwrap_layer_spec(s).page_size_bytes > min_page
     ):
         return block_size
-    ratio = max(s.page_size_bytes for s in specs) // min_page
+    ratio = max(unwrap_layer_spec(s).page_size_bytes for s in specs) // min_page
     if block_size % ratio:
         return block_size
     base = block_size // ratio
@@ -241,10 +265,9 @@ def _unpinned_attention_spec(
     kv_cache_dtype: torch.dtype,
     attention_backend: type[PallasAttentionBackend],
     block_size: int,
-) -> AttentionSpec:
-    spec: AttentionSpec
+) -> KVCacheLayerEntry:
     if module.sliding_window is not None:
-        spec = SlidingWindowSpec(
+        entry = make_sliding_window_entry(
             block_size=block_size,
             num_kv_heads=module.num_kv_heads,
             head_size=module.head_size,
@@ -252,13 +275,15 @@ def _unpinned_attention_spec(
             sliding_window=module.sliding_window,
         )
     else:
-        spec = FullAttentionSpec(
+        entry = make_full_attention_entry(
             block_size=block_size,
             num_kv_heads=module.num_kv_heads,
             head_size=module.head_size,
             dtype=kv_cache_dtype,
         )
-    return attention_backend.customize_spec(spec)
+    spec = unwrap_layer_spec(entry)
+    assert isinstance(spec, AttentionSpec)
+    return replace_layer_spec(entry, attention_backend.customize_spec(spec))
 
 
 def resolve_subpage_packing_block_size(
@@ -289,7 +314,7 @@ def _resolve_subpage_packing_block_size(
     attention_backend: type[PallasAttentionBackend],
     block_size: int,
 ) -> int | None:
-    geometries: dict[tuple[int, int, int | None], AttentionSpec] = {}
+    geometries: dict[tuple[int, int, int | None], KVCacheLayerEntry] = {}
     for module in layers.values():
         if not isinstance(module, Attention):
             return None
@@ -302,28 +327,37 @@ def _resolve_subpage_packing_block_size(
         geometries[key] = _unpinned_attention_spec(
             module, kv_cache_dtype, attention_backend, block_size
         )
-    if len({s.page_size_bytes for s in geometries.values()}) <= 1:
+    if len({unwrap_layer_spec(s).page_size_bytes for s in geometries.values()}) <= 1:
         return None
 
     specs = list(geometries.values())
     reason = _subpage_packing_blocker(vllm_config, attention_backend)
-    if reason is None and UniformTypeKVCacheSpecs.is_uniform_type(
+    if reason is None and can_layers_share_block_table(
         {str(i): s for i, s in enumerate(specs)}
     ):
         reason = "uniform-type attention layers"
     if reason is None:
-        max_page = max(s.page_size_bytes for s in specs)
-        if any(max_page % s.page_size_bytes for s in specs):
+        max_page = max(unwrap_layer_spec(s).page_size_bytes for s in specs)
+        if any(max_page % unwrap_layer_spec(s).page_size_bytes for s in specs):
             reason = "page sizes that are not integer multiples"
     if reason is None:
         base = _subpage_base_block_size(
             specs, vllm_config, attention_backend, block_size
         )
         if base != block_size:
-            specs = [
-                attention_backend.customize_spec(replace(s, block_size=base))
-                for s in specs
-            ]
+            resized: list[KVCacheLayerEntry] = []
+            for s in specs:
+                spec = unwrap_layer_spec(s)
+                assert isinstance(spec, AttentionSpec)
+                resized.append(
+                    replace_layer_spec(
+                        s,
+                        attention_backend.customize_spec(
+                            replace(spec, block_size=base)
+                        ),
+                    )
+                )
+            specs = resized
         block_sizes = packed_attention_block_sizes(specs, attention_backend)
         if block_sizes is not None:
             logger.info_once(
@@ -394,7 +428,11 @@ def _normalize_one_spec(
         kv_cache_dtype = spec.dtype
 
     if _is_deepseek_v32_indexer_spec(spec):
-        backend: type[Any] = VllmTPUDeepseekV32IndexerBackend
+        backend: type[
+            PallasAttentionBackend
+            | PallasMLAttentionBackend
+            | VllmTPUDeepseekV32IndexerBackend
+        ] = VllmTPUDeepseekV32IndexerBackend
     elif isinstance(spec, MLAAttentionSpec):
         backend = PallasMLAttentionBackend
     else:

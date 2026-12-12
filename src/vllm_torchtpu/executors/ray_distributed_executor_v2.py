@@ -50,6 +50,10 @@ from vllm_torchtpu.distributed.slicebuilder_hosts import (
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.kv_cache_compat import (
+    ExecutorWithLayerConfigs,
+    KVCacheLayerEntry,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
 from vllm_torchtpu.tpu_info import get_num_chips
@@ -932,6 +936,12 @@ class RayDistributedExecutorV2(RayExecutorV2):
         # (6456..6459 at TP=32) when this path demanded exact agreement.
         adopt_worker_num_gpu_blocks_override(self)
         return specs
+
+    def get_kv_cache_layer_configs(self) -> list[dict[str, KVCacheLayerEntry]]:
+        assert isinstance(RayExecutorV2, ExecutorWithLayerConfigs)
+        configs = RayExecutorV2.get_kv_cache_layer_configs(self)
+        adopt_worker_num_gpu_blocks_override(self)
+        return configs
 
     def determine_available_memory(self) -> list[int]:
         available = super().determine_available_memory()

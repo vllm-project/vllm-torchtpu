@@ -36,6 +36,12 @@ from vllm_torchtpu.experimental.export import (
     weight_mapper,
 )
 from vllm_torchtpu.experimental.export.trace import trace
+from vllm_torchtpu.kv_cache_compat import (
+    get_layer_kv_cache_entry,
+    get_sliding_window,
+    is_full_attention_entry,
+    is_sliding_window_entry,
+)
 from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
@@ -1323,7 +1329,6 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         from vllm.model_executor.layers.attention import Attention
         from vllm.v1.attention.backend import AttentionType
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
         from vllm_torchtpu.kv_cache_spec_normalizer import (
             normalize_kv_cache_specs_for_tpu,
@@ -1351,9 +1356,10 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             != 1
         ):
             return []
-        # The runner's specs: each layer's own `get_kv_cache_spec`, normalized to
-        # the TPU page geometry (`KVCacheManager.get_kv_cache_spec`), so the export
-        # groups the layers exactly as serving does.
+        # The runner's specs: each layer's own `get_kv_cache_spec` (or
+        # `get_kv_cache_config` on newer vLLM), normalized to the TPU page
+        # geometry (`KVCacheManager.get_kv_cache_spec`), so the export groups
+        # the layers exactly as serving does.
         from vllm.config import set_current_vllm_config
 
         specs: dict[str, Any] = {}
@@ -1361,8 +1367,8 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         # in the runner.
         with set_current_vllm_config(self._vllm_config):
             for name, layer in named_layers:
-                spec = layer.get_kv_cache_spec(self._vllm_config)
-                if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+                spec = get_layer_kv_cache_entry(layer, self._vllm_config)
+                if not (is_full_attention_entry(spec) or is_sliding_window_entry(spec)):
                     return []
                 specs[name] = spec
             specs = normalize_kv_cache_specs_for_tpu(
@@ -1377,14 +1383,13 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             return []
         result = []
         for i, group in enumerate(groups):
-            spec = group.kv_cache_spec
-            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+            if not (is_full_attention_entry(group) or is_sliding_window_entry(group)):
                 raise NotImplementedError(
-                    f"KV cache group {i} has a {type(spec).__name__}; export supports "
+                    f"KV cache group {i} has a {type(group).__name__}; export supports "
                     "full-attention and sliding-window groups"
                 )
             window = (
-                spec.sliding_window if isinstance(spec, SlidingWindowSpec) else None
+                get_sliding_window(group) if is_sliding_window_entry(group) else None
             )
             result.append(
                 api.KvCacheGroup(
