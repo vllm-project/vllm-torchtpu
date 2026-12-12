@@ -74,11 +74,12 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
                       num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
                       refine=int(refine), skip_padded=bool(skip_padded))
     sparts = epr.stream_parts(geom, interpret)
+    # MKB_KA_PROBE: localization only, Kernel A's timing probes (mega_moe.kernel.PROBES, e.g. ar_local / shared_off_t)
     # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.
     fs = h // 2
     parts = mk._build(n, mp, h, e, topk, int(is2), h + fs, 8, 2 * fs, 2, float(eps), float(routed_scale), True,
                       router_prec, False, False, None, act, jnp.dtype(gate_dtype), jnp.dtype(jnp.float4_e2m1fn),
-                      jnp.dtype(sw_dtype), bool(interpret), None, hier, 1, True, 0, False, None, 1, rank_axis,
+                      jnp.dtype(sw_dtype), bool(interpret), os.environ.get("MKB_KA_PROBE") or None, hier, 1, True, 0, False, None, 1, rank_axis,
                       frozenset(), False, "entry", int(nq), float(qkvn_eps), parts=True, routed=_routed_placeholder)
     return EpMoe(ka_parts=parts, geom=geom, sparts=sparts, rank_axis=rank_axis, moe_offset=int(moe_offset),
                  hier=hier)
