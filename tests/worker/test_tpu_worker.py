@@ -1901,6 +1901,89 @@ class TestRaidenRLWeightSync:
         worker.finish_weight_update()
         assert not worker.has_incomplete_weight_update()
 
+    def test_delta_layers_forwarded_and_round_metrics_ride_with_checksums(self):
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
+
+        _, worker = self._make_raiden_worker(tp_size=1)
+        fake_sync = MagicMock()
+        fake_sync.auto_h2d = False
+        fake_sync.delta_enabled = False
+        fake_sync.matches_binding.return_value = True
+        fake_sync.checksums.return_value = {"__grand_total__": 1.0}
+        fake_sync.round_metrics.return_value = {"h2d_tail_ms": 2.5}
+        fake_sync.resolve_delta_layers.side_effect = ValueError("bad delta_layers")
+        delta = {"model.norm.weight": {"capacity": 8, "trainer_shards": [1]}}
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=1,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=0,
+            ),
+            patch(
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
+                return_value=fake_sync,
+            ) as mock_cls,
+        ):
+            # Delta OFF: no delta_layers kwarg reaches RaidenWorkerSync.
+            worker.init_weight_transfer_engine({"job_name": "rollout"})
+            assert "delta_layers" not in mock_cls.call_args.kwargs
+            # Delta ON: forwarded verbatim; a bad spec fails before binding.
+            worker.weight_transfer_engine._sync = None
+            worker.init_weight_transfer_engine(
+                {"job_name": "rollout", "delta_layers": delta}
+            )
+            assert mock_cls.call_args.kwargs["delta_layers"] == delta
+            # A re-init spec is validated against the live binding before any
+            # teardown.
+            bad = {"x": {"capacity": 1}}
+            with pytest.raises(ValueError, match="delta_layers"):
+                worker.init_weight_transfer_engine(
+                    {"job_name": "rollout", "delta_layers": bad}
+                )
+            fake_sync.resolve_delta_layers.assert_called_once_with(bad)
+            fake_sync.shutdown.assert_not_called()
+
+        # Metrics ride along with (and without) verification checksums.
+        worker.start_weight_update()
+        worker.update_weights({"uuid": 1})
+        assert worker.get_weight_transfer_checksums() == {
+            raiden_worker_sync.RAIDEN_METRICS_KEY: {"h2d_tail_ms": 2.5}
+        }
+        worker.update_weights({"uuid": 2, "verify_weights": True})
+        assert worker.get_weight_transfer_checksums() == {
+            "__grand_total__": 1.0,
+            raiden_worker_sync.RAIDEN_METRICS_KEY: {"h2d_tail_ms": 2.5},
+        }
+        worker.finish_weight_update()
+
+    def test_get_weight_mesh_shapes_is_read_only(self):
+        from tests.weight_sync._fakes import Qwen2ForCausalLM
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
+
+        cfg, worker = self._make_raiden_worker(tp_size=2, with_engine=False)
+        model = Qwen2ForCausalLM(tp_size=2)
+        worker.model_runner.get_model.return_value = model
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=2,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=1,
+            ),
+            patch.object(raiden_worker_sync, "_get_ws_lib") as mock_ws_lib,
+        ):
+            shapes = worker.get_weight_mesh_shapes()
+        # Works without a configured engine and never touches tpu_sync.
+        mock_ws_lib.assert_not_called()
+        assert shapes["model.embed_tokens.weight"] == [2, 1]
+        assert shapes["model.layers.0.self_attn.qkv_proj.weight"] == [1, 2]
+        assert shapes["model.layers.0.input_layernorm.weight"] == [1]
+
 
 def _run_spawn_probes():
     patch_registry.apply("platform_activation")
