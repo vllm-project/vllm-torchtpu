@@ -218,9 +218,16 @@ def _dequantize_fp8_linear(
 
 def _get_moe_quant_config(
     log_prefix: str,
+    default_dtype: str | None = None,
 ) -> tuple[str, torch.dtype, int | None]:
-    """Parse MoE quantization env vars and return (dtype_name, dtype, block_size)."""
-    if desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
+    """Parse MoE quantization env vars and return (dtype_name, dtype, block_size).
+
+    `default_dtype` replaces the env default when MOE_REQUANTIZE_WEIGHT_DTYPE is
+    not set.
+    """
+    if default_dtype is not None and not envs.is_moe_requantize_weight_dtype_explicit():
+        desired_quant_dtype = default_dtype
+    elif desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
         desired_quant_dtype = desired_quant_dtype_from_env
     else:
         desired_quant_dtype = "float8_e4m3fn"
@@ -249,12 +256,15 @@ def _get_moe_quant_config(
 
 def _get_linear_quant_config(
     linear_config: VllmQuantLinearConfig | None,
+    default_dtype: str | None = None,
 ) -> LinearQuantConfig:
     """Parse dense-linear quantization settings from env-gated overrides.
 
     Reads ENABLE_QUANTIZED_MATMUL_KERNEL, REQUANTIZE_BLOCK_SIZE, and
     REQUANTIZE_WEIGHT_DTYPE (either from `linear_config` or `envs`) and
     validates that the kernel-gate / block-size combination is coherent.
+    `default_dtype` replaces the env default when REQUANTIZE_WEIGHT_DTYPE is
+    not set.
     """
     enable_quantized_matmul_kernel = (
         linear_config.enable_quantized_matmul_kernel
@@ -271,6 +281,8 @@ def _get_linear_quant_config(
         if linear_config is not None
         else envs.REQUANTIZE_WEIGHT_DTYPE
     )
+    if default_dtype is not None and not envs.is_requantize_weight_dtype_explicit():
+        desired_quant_dtype = default_dtype
 
     if enable_quantized_matmul_kernel and not requant_block_size:
         raise ValueError(
@@ -328,6 +340,23 @@ def _format_linear_scale_for_runtime(
     return weight_scale
 
 
+def _is_runtime_int8_channel(
+    checkpoint_dtype: torch.dtype,
+    runtime_dtype: torch.dtype,
+    runtime_block_size: int | None,
+) -> bool:
+    """True when an INT8 checkpoint weight is already in the runtime format.
+
+    INT8 checkpoint weights are only dispatched with one scale per output
+    channel, so a per-channel INT8 runtime format needs no requantization.
+    """
+    return (
+        checkpoint_dtype == torch.int8
+        and runtime_dtype == torch.int8
+        and runtime_block_size is None
+    )
+
+
 def _process_fp8_linear_weights(
     layer: TpuLinear,
     *,
@@ -353,6 +382,15 @@ def _process_fp8_linear_weights(
     weight_scale_inv = (
         layer.weight_scale_inv.data if hasattr(layer, "weight_scale_inv") else None
     )
+    if _is_runtime_int8_channel(layer.weight.dtype, requant_dtype, requant_block_size):
+        # A channel-wise INT8 checkpoint is already in the runtime format: keep
+        # its values and scales instead of a float32 round trip.
+        assert weight_scale is not None
+        assert weight_scale.shape == (layer.weight.shape[0], 1)
+        weight_scale = _format_linear_scale_for_runtime(
+            weight_scale, blockwise_kernel=False
+        )
+        return layer.weight.data.contiguous(), weight_scale, desired_quant_dtype, None
 
     weight_f = _dequantize_fp8_linear(
         layer.weight.data,
@@ -382,19 +420,20 @@ def _process_fp8_linear_weights(
     return weight.contiguous(), weight_scale, desired_quant_dtype, requant_block_size
 
 
-def _quantize_and_format_single_moe_weight(
-    w: torch.Tensor,
-    *,
-    name: str,
-    quant_dtype: torch.dtype,
-    block_size: int | None,
-    activation: str = "",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
+def _pad_moe_weight_layout(
+    w: torch.Tensor, *, name: Literal["w13", "w2"], activation: str = ""
+) -> torch.Tensor:
+    """Lay out a `[E, out, in]` MoE weight for GMM; returns `[E, out', in']`.
 
-    Handles swigluoai deinterleaving (for w13), 128-alignment padding,
-    block alignment validation, quantization, transpose, and scale reshaping.
+    Deinterleaves swigluoai w13 and zero-pads the intermediate dimension to a
+    multiple of 128: w13 rows (`out`) or w2 columns (`in`). Both act on whole
+    rows or columns, so with per-channel scales they apply to float and
+    already-quantized weights alike. A w13 per-channel scale `[E, out, 1]` can
+    take the same layout; a w2 per-channel scale needs none (its `in` dimension
+    is 1) and must not be passed, since w2 padding would widen it.
     """
+    if name not in ("w13", "w2"):
+        raise ValueError(f"Unknown MoE weight name {name!r}; expected 'w13' or 'w2'.")
     if activation == "swigluoai" and name == "w13":
         w1 = w[:, ::2, :]
         w3 = w[:, 1::2, :]
@@ -414,6 +453,43 @@ def _quantize_and_format_single_moe_weight(
         if aligned_inter != inter:
             pad_w = w.new_zeros(w.shape[0], w.shape[1], aligned_inter - inter)
             w = torch.cat([w, pad_w], dim=2).contiguous()
+    return w
+
+
+def _format_moe_weight_for_gmm(
+    w: torch.Tensor, w_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose a quantized MoE weight and reshape its scale for GMM.
+
+    Takes `w` as `[E, out, in]` and `w_scale` as `[E, out, n_blocks]`
+    (`n_blocks` is 1 for per-channel scales). Returns `w` as `[E, in, out]`
+    and the scale as a float32 `[E, n_blocks, 1, out]`.
+    """
+    w = w.transpose(1, 2).contiguous()
+
+    # Reshape scales for GMM kernel.
+    # The `unsqueeze(2)` view is backed by the 3-D scale buffer, which
+    # torch_tpu would re-materialize as a per-step `tt_jit_as_strided`
+    # program at the GMM `pallas.jax_op` boundary. `fresh_buffer` gives the
+    # persistent parameter a plain 4-D buffer of its own.
+    s = w_scale.transpose(1, 2).contiguous().to(torch.float32)
+    return w, fresh_buffer(s.unsqueeze(2))
+
+
+def _quantize_and_format_single_moe_weight(
+    w: torch.Tensor,
+    *,
+    name: Literal["w13", "w2"],
+    quant_dtype: torch.dtype,
+    block_size: int | None,
+    activation: str = "",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
+
+    Handles swigluoai deinterleaving (for w13), 128-alignment padding,
+    block alignment validation, quantization, transpose, and scale reshaping.
+    """
+    w = _pad_moe_weight_layout(w, name=name, activation=activation)
 
     if block_size is not None and w.shape[-1] % block_size != 0:
         raise ValueError(
@@ -425,19 +501,39 @@ def _quantize_and_format_single_moe_weight(
     w, w_scale = quantize_tensor(
         w, quant_dtype=quant_dtype, axis=-1, block_size=block_size
     )
+    return _format_moe_weight_for_gmm(w, w_scale)
 
-    w = w.transpose(1, 2).contiguous()
 
-    # Reshape scales for GMM kernel.
-    # The `unsqueeze(2)` view is backed by the 3-D scale buffer, which
-    # torch_tpu would re-materialize as a per-step `tt_jit_as_strided`
-    # program at the GMM `pallas.jax_op` boundary. `fresh_buffer` gives the
-    # persistent parameter a plain 4-D buffer of its own.
-    if w_scale is not None:
-        s = w_scale.transpose(1, 2).contiguous().to(torch.float32)
-        w_scale = fresh_buffer(s.unsqueeze(2))
+def _format_int8_expert_weights(
+    weight: torch.Tensor,
+    scale: torch.Tensor | None,
+    dequantize: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
+    zero_padding: Callable[[torch.Tensor], None] | None,
+    *,
+    name: Literal["w13", "w2"],
+    activation: str = "",
+    **_requant_kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Lay out channel-wise INT8 expert weights for GMM without requantizing.
 
-    return w, w_scale
+    Takes the arguments of `_requantize_expert_chunks` and returns the same
+    layout, keeping the checkpoint values and scales as they are.
+    """
+    del dequantize
+    assert scale is not None and scale.shape == (*weight.shape[:2], 1)
+    scale = scale.to(torch.float32)
+    if zero_padding is not None:
+        weight = weight.clone()
+        zero_padding(weight)
+        if name == "w13":
+            # Padded rows get scale 0, as the requantized layout gives them.
+            scale = scale.clone()
+            zero_padding(scale)
+    weight = _pad_moe_weight_layout(weight, name=name, activation=activation)
+    if name == "w13":
+        # w2 pads its input dimension, which has no per-channel scale.
+        scale = _pad_moe_weight_layout(scale, name=name, activation=activation)
+    return _format_moe_weight_for_gmm(weight, scale)
 
 
 def _requantize_expert_chunks(
@@ -446,7 +542,7 @@ def _requantize_expert_chunks(
     dequantize: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
     zero_padding: Callable[[torch.Tensor], None] | None,
     **format_kwargs,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Dequantize, requantize and format ``weight`` a few experts at a time.
 
     The float32 copy of a whole expert tensor can be several times the
@@ -472,14 +568,12 @@ def _requantize_expert_chunks(
         w, w_scale = _quantize_and_format_single_moe_weight(fp32, **format_kwargs)
         del fp32
         if per_chunk < num_experts and w.device.type == "tpu":
-            synchronize_tensors([w] if w_scale is None else [w, w_scale])
+            synchronize_tensors([w, w_scale])
         weights.append(w)
         scales.append(w_scale)
     if len(weights) == 1:
         return weights[0], scales[0]
-    w = torch.cat(weights, dim=0)
-    w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
-    return w, w_scale
+    return torch.cat(weights, dim=0), torch.cat(scales, dim=0)
 
 
 def _quantize_and_format_moe_weights(
@@ -517,14 +611,32 @@ def _process_fp8_moe_weights(
     *,
     weight_block_size: tuple[int, int] | None = None,
     activation: str,
+    default_dtype: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Dequantize and requantize FP8 MoE weights for the TPU GMM kernel.
+
+    A channel-wise INT8 checkpoint with a per-channel INT8 runtime format is
+    only laid out for GMM, without the float32 round trip.
 
     Returns (w13_weight, w13_scale, w2_weight, w2_scale,
              requant_dtype_name, requant_block_size).
     """
+    # An INT8 checkpoint that runs as per-channel int8 keeps its weights, so do
+    # not log it as a requantization.
+    log_prefix = (
+        "[MoE requantization]: INT8 checkpoint MoE runtime weights set"
+        if layer.w13_weight.dtype == torch.int8
+        else "[MoE requantization]: re-quantizing MoE weights"
+    )
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE requantization]: re-quantizing MoE weights"
+        log_prefix, default_dtype
+    )
+    convert = (
+        _format_int8_expert_weights
+        if _is_runtime_int8_channel(
+            layer.w13_weight.dtype, requant_dtype, requant_block_size
+        )
+        else _requantize_expert_chunks
     )
 
     # Dequantize from checkpoint FP8 to float32
@@ -614,7 +726,7 @@ def _process_fp8_moe_weights(
                 s2 = s2.view(-1, 1, 1)
             return w_q * s2
 
-    w13, w13_scale = _requantize_expert_chunks(
+    w13, w13_scale = convert(
         layer.w13_weight.data,
         w13_scale_param.data,
         dequantize_w13,
@@ -631,7 +743,7 @@ def _process_fp8_moe_weights(
         synchronize_tensors([w13] if w13_scale is None else [w13, w13_scale])
         layer.w13_weight.data = w13
         w13_scale_param.data = w13_scale
-    w2, w2_scale = _requantize_expert_chunks(
+    w2, w2_scale = convert(
         layer.w2_weight.data,
         w2_scale_param.data,
         dequantize_w2,
@@ -810,6 +922,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    # Runtime weight dtype when MOE_REQUANTIZE_WEIGHT_DTYPE is not set; None
+    # keeps the env default.
+    default_runtime_dtype: str | None = None
 
     def __init__(
         self,
@@ -1066,6 +1181,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     layer,
                     weight_block_size=weight_block_size,
                     activation=activation_str,
+                    default_dtype=self.default_runtime_dtype,
                 )
             )
         else:
@@ -1450,6 +1566,10 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     sets attributes needed by create_weights().
     """
 
+    # Runtime weight dtype when REQUANTIZE_WEIGHT_DTYPE is not set; None keeps
+    # the env default.
+    default_runtime_dtype: str | None = None
+
     def __init__(
         self,
         quant_config: Fp8Config,
@@ -1488,7 +1608,9 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         )
 
         if quant_config.is_checkpoint_fp8_serialized:
-            self._linear_quant_config = _get_linear_quant_config(self.linear_config)
+            self._linear_quant_config = _get_linear_quant_config(
+                self.linear_config, self.default_runtime_dtype
+            )
         else:
             # Load-time quantization has its own fixed per-channel contract.
             self._linear_quant_config = (
