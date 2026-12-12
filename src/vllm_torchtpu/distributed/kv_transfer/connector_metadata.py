@@ -91,6 +91,9 @@ class LoadMeta:
     report_completion: bool = False
     # The scheduler rejected this load after allocation.
     fail_only: bool = False
+    # Unix nanoseconds captured at consumer scheduler admission when tracing.
+    admitted_ns: int | None = None
+    trace_headers: dict[str, str] | None = None
 
 
 @dataclass

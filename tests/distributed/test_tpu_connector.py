@@ -239,6 +239,7 @@ def _make_vllm_config(
     pp_size: int = 1,
 ):
     cfg = MagicMock()
+    cfg.observability_config.otlp_traces_endpoint = None
     cfg.speculative_config = None
     cfg.additional_config = {}
     cfg.kv_transfer_config.kv_role = "kv_producer" if is_producer else "kv_consumer"
@@ -331,6 +332,7 @@ def _make_raiden_worker(
     pp_size: int = 1,
     send_completion: bool = False,
     load_failure_policy: str = "recompute",
+    tracing_endpoint: str | None = None,
 ) -> TPURaidenConnectorWorker:
     cfg = _make_vllm_config(
         is_producer=is_producer,
@@ -346,6 +348,7 @@ def _make_raiden_worker(
     cfg.additional_config = {"raiden_pd_send_completion": send_completion}
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
     cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
+    cfg.observability_config.otlp_traces_endpoint = tracing_endpoint
     with (
         patch(f"{_MOD}.get_tensor_model_parallel_rank", return_value=tp_rank),
         patch(f"{_MOD}.get_tensor_model_parallel_world_size", return_value=tp_size),
@@ -7894,3 +7897,126 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_stage3_trace_from_admission_to_native_terminal(monkeypatch, failed):
+    import pickle
+
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from vllm.tracing import otel
+
+    cfg = _make_vllm_config(is_producer=False, block_size=1024)
+    cfg.observability_config.otlp_traces_endpoint = "http://collector.test:4317"
+    scheduler = TPURaidenConnectorScheduler(cfg)
+    request = TestTPURaidenConnectorScheduler._stage3_request()
+    request.trace_headers = {
+        "traceparent": "00-1234567890abcdef1234567890abcdef-1234567890abcdef-01",
+        "authorization": "not-trace-context",
+    }
+    before = time.time_ns()
+    scheduler.on_new_request(request)
+    after = time.time_ns()
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([7, 8],)
+    scheduler.update_state_after_alloc(request, blocks, 2047)
+    metadata = pickle.loads(pickle.dumps(scheduler.build_connector_meta()))
+    assert scheduler._trace_admissions == {}
+    assert metadata.reqs_to_load["wire-dst"].trace_headers == {
+        "traceparent": request.trace_headers["traceparent"]
+    }
+
+    # A fresh Ray actor enters WorkerProc.__init__ directly, bypassing the
+    # multiprocessing entry point that normally installs the OTLP provider.
+    exporter = InMemorySpanExporter()
+    monkeypatch.setattr(trace, "get_tracer_provider", trace.ProxyTracerProvider)
+
+    def install_provider(provider):
+        monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+
+    monkeypatch.setattr(otel, "set_tracer_provider", install_provider)
+    monkeypatch.setattr(otel, "get_span_exporter", lambda endpoint: exporter)
+    monkeypatch.setattr(otel, "BatchSpanProcessor", SimpleSpanProcessor)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+    worker = _make_raiden_worker(
+        is_producer=False,
+        block_size=1024,
+        tp_rank=0,
+        tp_size=1,
+        tracing_endpoint=cfg.observability_config.otlp_traces_endpoint,
+    )
+    worker._raiden_work_unit = MagicMock()
+    engine = _FakeRaidenEngine()
+    worker._raiden_transfer_engine = engine
+    facade = MagicMock()
+    submitting = threading.Event()
+    release = threading.Event()
+
+    def start_transfer(**kwargs):
+        if facade.start_transfer.call_count == 1:
+            raise RuntimeError("Missing producer block registration")
+        submitting.set()
+        return release.wait(10)
+
+    facade.start_transfer.side_effect = start_transfer
+    worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+    monkeypatch.setattr(
+        worker, "_require_stage3_controller", lambda: (facade, "decode")
+    )
+    monkeypatch.setattr(worker, "_stage3_source_work_units", lambda _: [MagicMock()])
+    monkeypatch.setattr(worker, "_raiden_hbm_memory_type", lambda: 3)
+    monkeypatch.setattr(
+        f"{_MOD}.dist_utils.get_stage3_deferred_submit_enabled", lambda: False
+    )
+    worker._submit_stage3_loads(metadata, engine)
+    try:
+        assert submitting.wait(10)
+        engine.poll_results = [
+            ([], [], ["wire-src"]) if failed else ([], ["wire-src"], [])
+        ]
+        assert worker.get_finished() == (set(), set())
+        # Only the failed first RPC has ended. The native terminal is parked.
+        assert [s.name for s in exporter.get_finished_spans()] == [
+            "raiden.stage3.submit"
+        ]
+    finally:
+        release.set()
+    _flush_stage3_submits(worker)
+    assert worker.get_finished() == (set(), {"wire-dst"})
+    worker.get_finished({"wire-dst"})
+    assert worker._stage3_handoffs == {}
+    attempts_and_transfer = exporter.get_finished_spans()
+    assert len(attempts_and_transfer) == 3
+    transfer = attempts_and_transfer[-1]
+    assert transfer.name == "raiden.stage3.handoff"
+    assert transfer.attributes["raiden.transport"] == "raiden"
+    assert before <= transfer.start_time <= after
+    assert transfer.parent.span_id == int("1234567890abcdef", 16)
+    assert (
+        attempts_and_transfer[1].start_time
+        <= transfer.events[0].timestamp
+        <= attempts_and_transfer[1].end_time
+        <= transfer.end_time
+    )
+    assert transfer.events[0].name == "raiden.stage3.receive"
+    assert transfer.attributes["raiden.outcome"] == (
+        "receive_failed" if failed else "received"
+    )
+    assert (transfer.status.status_code == trace.StatusCode.ERROR) == failed
+
+
+def test_stage3_without_tracing_keeps_headers_local():
+    scheduler = _make_raiden_scheduler(is_producer=False, block_size=1024)
+    request = TestTPURaidenConnectorScheduler._stage3_request()
+    request.trace_headers = {"traceparent": "incoming"}
+    scheduler.on_new_request(request)
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([7, 8],)
+    scheduler.update_state_after_alloc(request, blocks, 2047)
+    meta = scheduler.build_connector_meta().reqs_to_load["wire-dst"]
+    assert meta.admitted_ns is None
+    assert meta.trace_headers is None
