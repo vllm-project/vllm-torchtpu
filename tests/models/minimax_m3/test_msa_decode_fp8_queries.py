@@ -134,3 +134,18 @@ def test_q_gather_fp8_bad_spec(monkeypatch):
     monkeypatch.setenv(msa_dcp_heads.Q_GATHER_FP8_ENV, "128")
     with pytest.raises(ValueError):
         msa_dcp_heads.q_gather_fp8(128)
+
+
+@pytest.mark.parametrize(
+    "fence,fp8,tokens,want",
+    [
+        ("1", "128-512", [96, 128, 512], [0, 1, 1]),
+        ("0", "128-512", [128], [0]),
+        ("1", "", [192], [0]),
+    ],
+)
+def test_q_after_kv_gate(monkeypatch, fence, fp8, tokens, want):
+    monkeypatch.setenv(msa_dcp_heads.Q_AFTER_KV_ENV, fence)
+    monkeypatch.setenv(msa_dcp_heads.Q_GATHER_FP8_ENV, fp8)
+    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS", "16")
+    assert [int(msa_dcp_heads.q_after_kv(t)) for t in tokens] == want

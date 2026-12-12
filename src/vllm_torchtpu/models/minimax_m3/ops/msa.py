@@ -1692,6 +1692,19 @@ def _get_msa_dcp_fp4_op(
             min(fused_max, msa_dcp_fused.MAX_TOKENS),
         )
 
+    q_fence = None
+    if kv_heads > 1 and msa_dcp_heads.q_after_kv_enabled():
+        from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+            optimization_barrier_pair_op,
+        )
+
+        q_fence = optimization_barrier_pair_op()
+        logger.info_once(
+            "%s=1: a Full layer's e4m3 MSA DCP query all-gather starts after its "
+            "K/V all-gather.",
+            msa_dcp_heads.Q_AFTER_KV_ENV,
+        )
+
     def _fused_reuse(unfused, fused, num_tokens):
         """The fused reuse op for a step of `num_tokens` rows when eligible."""
         if fused is not None and msa_dcp_fused.eligible(
@@ -2023,6 +2036,12 @@ def _get_msa_dcp_fp4_op(
                         rows_gather_op,
                     )
                 score, score_in = score_op, (k, v, index_q)
+            if q_fence is not None and msa_dcp_heads.q_after_kv(q.shape[0]):
+                # The query gather (in the heads op) has slack until the scoring
+                # op ends: issue it once the K/V gather has landed, so the two
+                # do not share the links.
+                q, gathered = q_fence(q.contiguous(), score_in[0])
+                score_in = (gathered, *score_in[1:])
             new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
                 *score_in,
                 index_k,

@@ -415,6 +415,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=1-512,shared=1-512,cand=1-512,q=1-48"
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "128-512"
+    TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE: bool = True
@@ -3025,6 +3026,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SparseCore all-gather offload size of the decode leg. "" = off.
     "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8": env_str(
         "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8", "128-512"
+    ),
+    # MiniMax M3 DCP over several KV heads: a Full layer's step that gathers
+    # its query heads as e4m3 (TPU_MINIMAX_M3_DCP_Q_GATHER_FP8) issues that
+    # gather only once its K/V all-gather has landed (an optimization
+    # barrier), so the two do not run over the same links at once; the query
+    # gather has until the end of the scoring op (c128 decode twin: index-layer
+    # K/V gather 13.8 -> ~9 us at 192 tokens).
+    "TPU_MINIMAX_M3_DCP_Q_AFTER_KV": env_bool(
+        "TPU_MINIMAX_M3_DCP_Q_AFTER_KV", default=True
     ),
     # MiniMax M3 DCP attention over several KV heads at DCP 8 on a 2x2x1 (4
     # chips x 2 cores): DCP-attention steps of at most this many rows merge the

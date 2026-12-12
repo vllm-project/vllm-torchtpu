@@ -669,6 +669,23 @@ def q_gather_fp8(num_tokens: int) -> bool:
     )
 
 
+Q_AFTER_KV_ENV = "TPU_MINIMAX_M3_DCP_Q_AFTER_KV"
+
+
+def q_after_kv_enabled() -> bool:
+    """TPU_MINIMAX_M3_DCP_Q_AFTER_KV (fixed per process)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_DCP_Q_AFTER_KV
+
+
+def q_after_kv(num_tokens: int) -> bool:
+    """Whether a Full layer's DCP-attention step of `num_tokens` rows issues its
+    e4m3 query all-gather (`q_gather_fp8`) only after its K/V all-gather has
+    landed (TPU_MINIMAX_M3_DCP_Q_AFTER_KV)."""
+    return q_after_kv_enabled() and q_gather_fp8(num_tokens)
+
+
 def _per_token(seq_id: jax.Array, table: jax.Array) -> jax.Array:
     """``table[seq_id]`` for a per-request table, by a one-hot over the
     requests: a gather of 8K tokens from a 64-entry table cost ~70 us."""
