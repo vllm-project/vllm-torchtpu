@@ -337,8 +337,11 @@ def test_tuned_tiles_at_the_qwen3_5_shapes(layer, decode, prefill):
 
 def _qwen3_5_call(layer):
     """The jitted wrapper's call at a _QWEN3_5 layer, and its abstract
-    arguments: bf16 queries and new K/V, the fp8 cache of every slot's pages,
-    k and v scales of 1, and a DCP pass's options on rank 0."""
+    arguments: bf16 queries, the fp8 cache of every slot's pages, new K/V in
+    the cache's dtype, k and v scales of 1, and a DCP pass's options on rank
+    0. The attention layer quantizes the new K/V to the cache's dtype before
+    it calls the kernel (quantize_kv), and the kernel copies them as they are
+    into its KV buffer, which has the cache's dtype."""
     layer = dict(layer)
     q_heads, kv_heads, head_dim = layer.pop("args")
     seqs, pages_per_seq, tokens = (
@@ -363,20 +366,21 @@ def _qwen3_5_call(layer):
             **kwargs,
         )
 
+    kv_dtype = jnp.float8_e4m3fn
     cache = wrapper.get_kv_cache_shape(
         seqs * pages_per_seq,
         128,
         kv_heads,
         head_dim,
-        jnp.float8_e4m3fn,
+        kv_dtype,
         kv_layout=layer["layout"],
     )
     spec = jax.ShapeDtypeStruct
     args = (
         spec((tokens, q_heads, head_dim), jnp.bfloat16),
-        spec((tokens, kv_heads, head_dim), jnp.bfloat16),
-        spec((tokens, kv_heads, head_dim), jnp.bfloat16),
-        spec(cache, jnp.float8_e4m3fn),
+        spec((tokens, kv_heads, head_dim), kv_dtype),
+        spec((tokens, kv_heads, head_dim), kv_dtype),
+        spec(cache, kv_dtype),
         spec((seqs,), jnp.int32),
         spec((seqs * pages_per_seq,), jnp.int32),
         spec((seqs + 1,), jnp.int32),
@@ -409,6 +413,18 @@ def test_the_wrapper_traces_the_tuned_tiles_at_the_qwen3_5_shapes(
     and MIXED kernels with the tiles above: the call that
     test_the_tuned_tiles_at_the_qwen3_5_shapes_compile compiles on TPU7x."""
     _check_traced_tiles(*_qwen3_5_call(layer), decode, prefill)
+
+
+@pytest.mark.parametrize("layer, decode, prefill", _QWEN3_5)
+def test_the_tuned_tiles_at_the_qwen3_5_shapes_lower_for_tpu7x(layer, decode, prefill):
+    """The same call lowers for TPU7x on any host: Pallas lowers each kernel
+    to Mosaic and runs Mosaic's verifier, which refuses, for example, a copy
+    of new K/V into a KV buffer of another dtype. It does not compile the
+    kernels; test_the_tuned_tiles_at_the_qwen3_5_shapes_compile does that on
+    TPU7x, within the chip's VMEM."""
+    call, args = _qwen3_5_call(layer)
+    lowered = jax.jit(call).trace(*args).lower(lowering_platforms=("tpu",))
+    assert "tpu_custom_call" in lowered.as_text()
 
 
 @pytest.mark.tpu_test
