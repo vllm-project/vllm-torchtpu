@@ -106,13 +106,20 @@ def lm_head_logits(x: jax.Array, w: jax.Array, bv: int, interpret=False) -> jax.
 
 def _slots_kernel(x_ref, w_ref, o_ref, acc_ref, *, k: int, rows: int, vs: int):
     bv = w_ref.shape[0]
-    acc_ref[...] = _dot(x_ref[...], w_ref[...])
-    col = pl.program_id(0) * bv + jax.lax.broadcasted_iota(jnp.int32, (rows, bv), 1)
+    acc = _dot(x_ref[...], w_ref[...])
+    # 128-column chunks, so a slot's rows (request r's slot s is row r * k + s
+    # of the request-major x) are one strided load from a 128-wide buffer.
+    lanes = acc_ref.shape[2]
+    for c in range(bv // lanes):
+        acc_ref[c] = acc[:, c * lanes : (c + 1) * lanes]
+    col = pl.program_id(0) * bv + jax.lax.broadcasted_iota(jnp.int32, (rows, lanes), 1)
     rp = o_ref.shape[1]
     for s in range(k):
-        # x rows are slot-major: request r's slot s is row s * rows + r.
-        v = acc_ref[pl.ds(s * rows, rows), :]
-        o_ref[s, :rows, :] = jnp.where(col < vs, v, -jnp.inf).astype(o_ref.dtype)
+        for c in range(bv // lanes):
+            v = acc_ref[c, pl.ds(s, rows, stride=k), :]
+            o_ref[s, :rows, c * lanes : (c + 1) * lanes] = jnp.where(
+                col + c * lanes < vs, v, -jnp.inf
+            ).astype(o_ref.dtype)
         if rp > rows:
             o_ref[s, rows:, :] = jnp.zeros((rp - rows, bv), o_ref.dtype)
 
@@ -133,8 +140,6 @@ def lm_head_logits_slots(
     vs = w.shape[0]
     rows = m // k
     assert rows * k == m and rp >= rows and vp >= vs, (m, k, rp, vs, vp)
-    # Slot-major rows, so each slot's rows are one contiguous block.
-    x = x.reshape(rows, k, hidden).transpose(1, 0, 2).reshape(m, hidden)
     bv = min(bv, vp)
     assert vp % bv == 0, (vp, bv)
     last_w = pl.cdiv(vs, bv) - 1
@@ -149,7 +154,7 @@ def lm_head_logits_slots(
         ],
         out_specs=pl.BlockSpec((k, rp, bv), lambda j: (0, 0, j)),
         out_shape=jax.ShapeDtypeStruct((k, rp, vp), x.dtype),
-        scratch_shapes=[pltpu.VMEM((m, bv), jnp.float32)],
+        scratch_shapes=[pltpu.VMEM((bv // 128, m, 128), jnp.float32)],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_vmem_bytes(m, hidden, bv, k * rp) + VMEM_HEADROOM,
