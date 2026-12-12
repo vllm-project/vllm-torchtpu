@@ -41,6 +41,7 @@ from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
 )
 
 from vllm_torchtpu import rope_in_graph_flag
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -546,12 +547,25 @@ def rotate_fp32(
     """
     shape = x.shape
     x = x.view(num_tokens, -1, head_size)
-    if is_neox_style and rotary_dim == head_size:
+    if is_neox_style and rotary_dim == head_size and _rotates_head_wide(num_tokens):
         return _rotate_neox_full_fp32(x, cos, sin).reshape(shape)
     x_rot = ApplyRotaryEmb.forward_static(
         x[..., :rotary_dim], cos, sin, is_neox_style, enable_fp32_compute=True
     )
     return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1).reshape(shape)
+
+
+# Head-wide rotation measured on tpu7x, Mistral 3 at TP8 (88 layers): the
+# 8192-token step 347.2 -> 341.2 ms, but the 32-row decode step +67 us (more
+# relayout glue around the attention kernel than the split form's).
+_HEAD_WIDE_MIN_TOKENS = 1024
+
+
+def _rotates_head_wide(num_tokens: int | torch.SymInt) -> bool:
+    return (
+        shape_variants.can_branch_on_token_count()
+        and num_tokens >= _HEAD_WIDE_MIN_TOKENS
+    )
 
 
 def _rotate_neox_full_fp32(
@@ -562,10 +576,8 @@ def _rotate_neox_full_fp32(
     (`x1 * cos + x2 * -sin` is `x1 * cos - x2 * sin` exactly), on operands as
     wide as the head: `x * [cos | cos] + swap_halves(x) * [-sin | sin]`.
 
-    XLA lays out the half-width operands of the split form apart from the
-    head (on the 8192-token Mistral 3 bucket at TP8, ~0.4 ms of relayouts per
-    layer, mostly the rotation's); heads go in pairs, as bf16 queries do into
-    the attention kernel."""
+    XLA may lay out the half-width operands of the split form apart from the
+    head; heads go in pairs, as bf16 queries do into the attention kernel."""
     tokens, heads, head_size = x.shape
     pairs = 2 if heads % 2 == 0 else 1
     half = head_size // 2
