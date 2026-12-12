@@ -1078,15 +1078,17 @@ def _serving_compiles(monkeypatch, pcp, family, drafter):
             speculative_config=SimpleNamespace(num_speculative_tokens=1),
             _hidden_states_dtype=torch.float32,
             device=torch.device("cpu"),
-            _precompile_timed=lambda _label: contextlib.nullcontext(),
             get_pcp_planner=lambda: SimpleNamespace(
                 uses_selected_logits_hidden_states=pcp
             ),
+            _update_num_xla_graphs=lambda _name: None,
             # The top-token warm-up warms the candidates first; not under test.
             _precompile_compute_topk_candidates=lambda: None,
             # Main's distributed sampling off, as by default.
             _distributed_sampling_owner=None,
         )
+        # The real pass timer, which runs each warm-up under no_grad.
+        runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
         setattr(runner, selected_name, lambda h, i: selected(runner, h, i))
         setattr(runner, from_hidden_name, lambda h: from_hidden(runner, h))
         runner._selected_logits_lengths = lambda n: (
