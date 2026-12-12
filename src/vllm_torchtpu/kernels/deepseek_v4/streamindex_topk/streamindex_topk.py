@@ -327,7 +327,6 @@ def kernel(
             buffer_count=buffer_cnt,
             use_lookahead=True,
             bkv_p=bkv_p,
-            page_size=page_size,
             pages_per_seq=pages_per_seq,
             seq_batch_size=seq_batch_size,
             chunk_idx=chunk_idx,
@@ -374,13 +373,13 @@ def kernel(
     num_lane_tiles_page = page_size // 128
 
     def seq_along_lane_block_rows(bkv_vmem):
-        assert kv_sublane_groups is not None
         return bkv_vmem.bitcast(jnp.uint32).reshape(
             seq_batch_size, bkv_p, kv_sublane_groups * num_lane_tiles_page, 128
         )
 
-    def _sal_key_tile(rows, batch_idx, page, tile):
-        """[head_dim, 128] FP8 keys at `(page, tile)` of a SAL block."""
+    def seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx):
+        """[head_dim, 128] FP8 keys of lane tile `lane_tile_idx`."""
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
         words = rows[
             batch_idx,
             page,
@@ -389,9 +388,9 @@ def kernel(
         ]
         return pltpu.bitcast(words, jnp.float8_e4m3fn)
 
-    def _sal_scale_tile(rows, batch_idx, page, tile):
-        """[1, 128] f32 dequantization scales at `(page, tile)` of a SAL block."""
-        assert kv_head_dim_groups is not None
+    def seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx):
+        """[1, 128] f32 dequantization scales of lane tile `lane_tile_idx`."""
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
         row = kv_head_dim_groups * num_lane_tiles_page + tile
         words = rows[batch_idx, page, pl.ds(row, 1), :]
         # UE8M0 holds a bare biased exponent, which is where f32 keeps its own:
@@ -400,16 +399,6 @@ def kernel(
         # 0xFF, decode to 0 and +inf instead of e8m0's 2^-127 and NaN; selecting
         # those out is ~4% of SAL decode at batch 32.
         return pltpu.bitcast((words & 0xFF) << 23, jnp.float32)
-
-    def seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx):
-        """[head_dim, 128] FP8 keys of lane tile `lane_tile_idx`."""
-        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
-        return _sal_key_tile(rows, batch_idx, page, tile)
-
-    def seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx):
-        """[1, 128] f32 dequantization scales of lane tile `lane_tile_idx`."""
-        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
-        return _sal_scale_tile(rows, batch_idx, page, tile)
 
     def transpose_to_head_major(bq_rows, n_tok):
         """[n_tok*H, D] head-minor rows -> [H*n_tok, D] head-major rows."""

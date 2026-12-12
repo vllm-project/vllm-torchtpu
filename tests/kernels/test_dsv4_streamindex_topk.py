@@ -1060,9 +1060,10 @@ def _verify_padding_at_end(actual_topk_np):
 CHUNK_DECODE_REQ_BATCH_SIZE = 4
 
 _HAS = KVLayout.HEAD_ALONG_SUBLANE
-# SEQ_ALONG_LANE has its own `copy_in`, which gathers a page into a lane window
-# instead of a sublane window and reads the schedule independently, so it needs
-# its own coverage rather than sharing HEAD_ALONG_SUBLANE's.
+# SEQ_ALONG_LANE has its own `copy_in`, which copies each page into its own
+# slab of a page-major block instead of a sublane window and reads the schedule
+# independently, so it needs its own coverage rather than sharing
+# HEAD_ALONG_SUBLANE's.
 _SAL = KVLayout.SEQ_ALONG_LANE
 
 
@@ -1339,8 +1340,8 @@ class TestChunkedPipelining:
                 _fragmented_pages(2), 32, _SAL,
                 id="seq_along_lane_bq16_bkv4",
             ),
-            # 12. SEQ_ALONG_LANE over 256-token pages, so a page spans two
-            # lane windows instead of one.
+            # 12. SEQ_ALONG_LANE over 256-token pages, so a page holds two
+            # 128-lane tiles instead of one.
             pytest.param(
                 2, (64, 64), (512, 512), 256, 4, 128, 128, 1, 8, 1,
                 _fragmented_pages(2, pages_per_seq=2), 32, _SAL,
@@ -1502,13 +1503,19 @@ if __name__ == "__main__":
 
 @pytest.mark.parametrize("kv_layout", [_HAS, _SAL], ids=["has", "sal"])
 @pytest.mark.parametrize(
-    "bq_sz, bkv_p",
-    [((1, 128, 128), (32, 32, 16)), (8, 2)],
-    ids=["serving_blocks", "small_blocks"],
+    "page_size, bq_sz, bkv_p",
+    [
+        (128, (1, 128, 128), (32, 32, 16)),
+        (128, 8, 2),
+        # Two 256-token pages per KV block: SEQ_ALONG_LANE addresses a lane tile
+        # by (page, tile within the page), and both are non-zero only here.
+        (256, 8, 2),
+    ],
+    ids=["serving_blocks", "small_blocks", "small_blocks_page256"],
 )
 @pytest.mark.parametrize("verify_q_len", [6, 7])
 def test_static_verify_segment_matches_mixed_pass(
-    verify_q_len, bq_sz, bkv_p, kv_layout
+    verify_q_len, page_size, bq_sz, bkv_p, kv_layout
 ):
     """Verify windows of a fixed length (1 + K) in the distribution's middle
     segment run the static query-length pass (`uniform_q_len`). They must
@@ -1517,7 +1524,7 @@ def test_static_verify_segment_matches_mixed_pass(
     and 7-row query blocks (padded to 8 rows per head) that only this pass
     runs, in both cache layouts and with the serving block sizes.
     """
-    page_size, H_I, D, comp_ratio = 128, 4, 128, 1
+    H_I, D, comp_ratio = 4, 128, 1
     T_list = (1, 1, verify_q_len, verify_q_len, verify_q_len, 3, 12)
     B = len(T_list)
     S = 2 * page_size
