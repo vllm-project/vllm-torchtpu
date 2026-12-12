@@ -270,16 +270,22 @@ class TestVllmGatedDeltaNetAttention:
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_or_create_pcp_mesh"
     )
     @pytest.mark.parametrize(
-        "kv_cache_layout,seq_along_lane",
-        [(KVCacheLayout.LBHNC, True), (KVCacheLayout.LBNHC, False)],
+        "kv_cache_layout,seq_along_lane,pool_shape",
+        [
+            # SEQ_ALONG_LANE pools put tokens on the lanes, HEAD_ALONG_SUBLANE
+            # pools put them ahead of the packed words.
+            (KVCacheLayout.LBHNC, True, (8, 2, 32, 4, 256)),
+            (KVCacheLayout.LBNHC, False, (8, 2, 256, 4, 32)),
+        ],
     )
-    def test_pooled_pcp_seq_on_lane_uses_native_pool_layout(
+    def test_pooled_pcp_passes_its_pool_layout_to_the_kernel(
         self,
         mock_get_pcp_mesh,
         _mock_get_pcp_world_size,
         monkeypatch,
         kv_cache_layout,
         seq_along_lane,
+        pool_shape,
     ):
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         attn = _qwen35_397b_gdn_attn("seq_on_lane_test_layer")
@@ -293,7 +299,7 @@ class TestVllmGatedDeltaNetAttention:
             captured["wrapped_fn"] = wrapped_fn
             return MagicMock()
 
-        raw_pool = jnp.zeros((8, 2, 32, 4, 256), dtype=jnp.float8_e4m3fn)
+        raw_pool = jnp.zeros(pool_shape, dtype=jnp.float8_e4m3fn)
 
         def fake_run(*args, **kwargs):
             captured["pooled_state"] = args[5]
