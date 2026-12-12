@@ -170,7 +170,8 @@ def _plan(
     out_rows = (width + _COPY_WORDS) // _TILE
     out = jax.ShapeDtypeStruct((n, out_rows, _TILE), jnp.int32)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    info, page_keys, blocks, meta = pl.pallas_call(
+    limit_words, limit_width = _limit_rows(local_limit, heads)
+    info, page_keys, blocks, meta, limits = pl.pallas_call(
         functools.partial(
             _plan_kernel,
             chunk=c,
@@ -179,30 +180,32 @@ def _plan(
             heads=heads,
             tiles=tiles,
         ),
-        in_specs=[vmem, vmem],
-        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
-        out_shape=[out, out, out, jax.ShapeDtypeStruct((_META * n,), jnp.int32)],
+        in_specs=[vmem, vmem, vmem],
+        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM), vmem],
+        out_shape=[
+            out,
+            out,
+            out,
+            jax.ShapeDtypeStruct((_META * n,), jnp.int32),
+            jax.ShapeDtypeStruct((n, limit_width), jnp.int32),
+        ],
         scratch_shapes=[pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.int32)],
         interpret=interpret,
         name="minimax_m3_msa_prefill_plan",
-    )(keys.transpose(0, 2, 1), local_page[:, None])
+    )(keys, local_page[:, None], limit_words)
     # [N, rows, 128] in (8, 128) tiles is the flat order: the reshapes are free.
-    return (
-        info.reshape(-1),
-        page_keys.reshape(-1),
-        blocks.reshape(-1),
-        meta,
-        _limit_rows(local_limit, heads),
-    )
+    return info.reshape(-1), page_keys.reshape(-1), blocks.reshape(-1), meta, limits
 
 
 def _plan_kernel(
-    keys_ref,  # [N, K, C] page keys (-1 none), K a multiple of 8, C of 128
+    keys_ref,  # [N, C, K] page keys (-1 none), K a multiple of 8, C of 128
     local_ref,  # [N, 1, C] each token's own page
+    limit_ref,  # [N, C * heads / 8] visible slots by row, unpadded (`_limit_rows`)
     info_ref,  # [N, C * K / 128 + 8, 128] (`_plan`)
     page_keys_ref,
     blocks_ref,
     meta_ref,  # [N * _META]
+    limits_ref,  # [N, C'] the same, padded with zeros
     scratch,  # [N, G, 128, 128]
     *,
     chunk: int,
@@ -216,13 +219,21 @@ def _plan_kernel(
     of a tile's word is ``lane * 128 + row`` (layout A) or, transposed, ``row
     * 128 + lane`` (layout B, the outputs' order), so that every compare and
     every move is between sublanes or between vregs, never across lanes."""
-    n, k, c = keys_ref.shape
+    n, c, k = keys_ref.shape
     bits = _tok_bits(chunk)
     lanes = jax.lax.broadcasted_iota(jnp.int32, (8, _TILE), 1)
+    limits_ref[...] = jnp.zeros_like(limits_ref)
+    limits_ref[:, : limit_ref.shape[1]] = limit_ref[...]
+    # Each 128 tokens' keys transposed here (slots on sublanes, tokens on
+    # lanes): an XLA transpose of the token-major keys took 6 us a call.
+    keys_t = [
+        jnp.stack([keys_ref[i, _TILE * t : _TILE * (t + 1), :].T for i in range(n)])
+        for t in range(c // _TILE)
+    ]
     words = []
     for g in range(k // 8):
         for t in range(c // _TILE):
-            key = keys_ref[:, 8 * g : 8 * g + 8, _TILE * t : _TILE * (t + 1)]
+            key = keys_t[t][:, 8 * g : 8 * g + 8]
             local = key == local_ref[:, :, _TILE * t : _TILE * (t + 1)]
             word = (local.astype(jnp.int32) << key_bits | key) << bits | (
                 _TILE * t + lanes
@@ -288,12 +299,23 @@ def _plan_kernel(
         meta_ref[_META * i + 2] = num_local
         page = index[0] < num_pages
         seg_first = jnp.where(page, index[0] + (shift[i] & (_MOVES - 1)), num_pairs)
-        block_words, full_blocks, end = _plan_blocks(
-            seg_first, num_pairs, num_pages, num_pages - num_local
+        block_list = functools.partial(
+            _plan_block_list,
+            blocks_ref.at[i],
+            meta_ref,
+            _META * i + 3,
+            num_pairs=num_pairs,
+            num_pages=num_pages,
+            full_pages=num_pages - num_local,
         )
-        meta_ref[_META * i + 3] = full_blocks
-        meta_ref[_META * i + 4] = end
-        blocks_ref[i] = block_words.reshape(-1, _TILE)[: blocks_ref.shape[1]]
+        # A list that fits _LIST_ROWS rows (its blocks, at most one a segment
+        # more than the pairs fill, and its padding) is built on those rows
+        # alone: the kernel reads no word past it. Served lists hold 1.7K-3.4K
+        # words a chunk, against room for the 2 x 16K pairs on 3 tiles.
+        bound = num_pairs // PAIR_BLOCK + num_pages + (_AHEAD + 2) * _TURN + 1
+        small = bound <= _LIST_ROWS * _TILE
+        pl.when(small)(functools.partial(block_list, seg_first[:1, :_LIST_ROWS]))
+        pl.when(jnp.logical_not(small))(functools.partial(block_list, seg_first))
         for ref, value, past in (
             (info_ref, info[i], chunk * heads),
             (page_keys_ref, jnp.where(page, page_key[i], (1 << key_bits) - 1), 0),
@@ -302,7 +324,26 @@ def _plan_kernel(
             ref[i, out_rows:] = jnp.full(tail, past, jnp.int32)
 
 
-def _plan_blocks(first, num_pairs, num_pages, full_pages):
+# Rows of a block list built on its own rows when they hold it (`_plan_kernel`).
+_LIST_ROWS = 64
+
+
+def _plan_block_list(
+    blocks_ref, meta_ref, at, first, *, num_pairs, num_pages, full_pages
+):
+    """`_plan_blocks` of ``first`` (a chunk's tiles, or the rows that hold its
+    list) into ``blocks_ref [rows, 128]``, its full blocks and end to
+    ``meta_ref[at]`` and ``meta_ref[at + 1]``."""
+    words, full_blocks, end = _plan_blocks(
+        first, num_pairs, num_pages, full_pages, room=first.shape[1] == _TILE
+    )
+    meta_ref[at] = full_blocks
+    meta_ref[at + 1] = end
+    rows = min(words.shape[0] * words.shape[1], blocks_ref.shape[0])
+    blocks_ref[:rows] = words.reshape(-1, _TILE)[:rows]
+
+
+def _plan_blocks(first, num_pairs, num_pages, full_pages, room=True):
     """The kernel's block list from each page segment's first pair ``first
     [G, 128, 128]`` (layout B, ``num_pairs`` past the segments): a block
     word (its first pair | its segment << _PAIR_BITS) for each PAIR_BLOCK
@@ -313,13 +354,14 @@ def _plan_blocks(first, num_pairs, num_pages, full_pages):
     blocks, padded end of the local blocks). Each segment's first block word
     moves to its place (the blocks before it), then fills the places up to
     the next one's (a running maximum)."""
-    tiles = first.shape[0] + 1  # room for the padding past every pair
-    first = jnp.concatenate(
-        [first, jnp.full((1, _TILE, _TILE), num_pairs, jnp.int32)], axis=0
-    )
-    shape = (tiles, _TILE, _TILE)
+    if room:  # for the padding past every pair
+        first = jnp.concatenate(
+            [first, jnp.full((1,) + first.shape[1:], num_pairs, jnp.int32)], axis=0
+        )
+    shape = first.shape
+    tiles, list_rows = shape[:2]
     index = (
-        jax.lax.broadcasted_iota(jnp.int32, shape, 0) * _TILE
+        jax.lax.broadcasted_iota(jnp.int32, shape, 0) * list_rows
         + jax.lax.broadcasted_iota(jnp.int32, shape, 1)
     ) * _TILE + jax.lax.broadcasted_iota(jnp.int32, shape, 2)
     real = index < num_pages
@@ -342,7 +384,8 @@ def _plan_blocks(first, num_pairs, num_pages, full_pages):
     none = jnp.iinfo(jnp.int32).min
     key = jnp.where(real, (first | index << _PAIR_BITS) - PAIR_BLOCK * place, none)
     dist = jnp.where(real, place - index, 0)
-    for b in reversed(range((tiles * _TILE_PAIRS - 1).bit_length())):
+    size = tiles * list_rows * _TILE
+    for b in reversed(range((size - 1).bit_length())):
         d = 1 << b
         k_in = _plan_b_down(key, d, none)
         d_in = _plan_b_down(dist, d, 0)
@@ -350,7 +393,7 @@ def _plan_blocks(first, num_pairs, num_pages, full_pages):
         stay = (dist & d) == 0
         key = jnp.where(come, k_in, jnp.where(stay, key, none))
         dist = jnp.where(come, d_in, jnp.where(stay, dist, 0))
-    for b in range((tiles * _TILE_PAIRS - 1).bit_length()):
+    for b in range((size - 1).bit_length()):
         key = jnp.maximum(key, _plan_b_down(key, 1 << b, none))
     words = key + PAIR_BLOCK * index
     pad_full = (
@@ -371,31 +414,40 @@ def _plan_b_rows_down(x, m, fill):
     """x [G, 128, 128] at layout B's flat index i - 128 m (m < 128): row r -
     m, before row 0 the previous tile's (`fill` before the first)."""
     y = pltpu.roll(x, m, 1)
-    prev = jnp.concatenate([jnp.full((1,) + x.shape[1:], fill, x.dtype), y[:-1]], 0)
-    rows = jax.lax.broadcasted_iota(jnp.int32, (1, _TILE, _TILE), 1)
+    prev = _plan_b_tiles_down(y, fill)
+    rows = jax.lax.broadcasted_iota(jnp.int32, (1,) + x.shape[1:], 1)
     return jnp.where(rows < m, prev, y)
+
+
+def _plan_b_tiles_down(x, fill):
+    """The previous tile's x (`fill` before the first)."""
+    head = jnp.full((1,) + x.shape[1:], fill, x.dtype)
+    return jnp.concatenate([head, x[:-1]], 0) if x.shape[0] > 1 else head
 
 
 def _plan_b_down(x, d, fill):
     """x [G, 128, 128] at layout B's flat index i - d (`fill` before 0)."""
-    if d >= _TILE_PAIRS:
-        m = d // _TILE_PAIRS
+    tile_words = x.shape[1] * _TILE
+    if d >= tile_words:
+        m = d // tile_words
         return jnp.concatenate([jnp.full((m,) + x.shape[1:], fill, x.dtype), x[:-m]], 0)
     if d >= _TILE:
         return _plan_b_rows_down(x, d // _TILE, fill)
     y = pltpu.roll(x, d, 2)
-    lanes = jax.lax.broadcasted_iota(jnp.int32, (1, _TILE, _TILE), 2)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (1,) + x.shape[1:], 2)
     return jnp.where(lanes < d, _plan_b_rows_down(y, 1, fill), y)
 
 
 def _plan_b_up1(x, fill):
     """x [G, 128, 128] at layout B's flat index i + 1 (`fill` past the end)."""
     y = pltpu.roll(x, _TILE - 1, 2)
-    up = pltpu.roll(y, _TILE - 1, 1)
-    nxt = jnp.concatenate([up[1:], jnp.full((1,) + x.shape[1:], fill, x.dtype)], 0)
-    rows = jax.lax.broadcasted_iota(jnp.int32, (1, _TILE, _TILE), 1)
-    up = jnp.where(rows == _TILE - 1, nxt, up)
-    lanes = jax.lax.broadcasted_iota(jnp.int32, (1, _TILE, _TILE), 2)
+    up = pltpu.roll(y, x.shape[1] - 1, 1)
+    nxt = jnp.full(x.shape, fill, x.dtype)
+    if x.shape[0] > 1:
+        nxt = jnp.concatenate([up[1:], nxt[:1]], 0)
+    rows = jax.lax.broadcasted_iota(jnp.int32, (1,) + x.shape[1:], 1)
+    up = jnp.where(rows == x.shape[1] - 1, nxt, up)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (1,) + x.shape[1:], 2)
     return jnp.where(lanes == _TILE - 1, up, y)
 
 
@@ -407,6 +459,9 @@ def _plan_b_exclusive_sums(x):
     r = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _TILE), 0)
     c = jax.lax.broadcasted_iota(jnp.int32, (_TILE, _TILE), 1)
     upto = (r <= c).astype(jnp.bfloat16)  # lanes l' <= l
+    n_rows = x.shape[1]
+    r = jax.lax.broadcasted_iota(jnp.int32, (n_rows, n_rows), 0)
+    c = jax.lax.broadcasted_iota(jnp.int32, (n_rows, n_rows), 1)
     rows_before = (c < r).astype(jnp.bfloat16)  # rows r' < r
     out = []
     before = jnp.zeros((), jnp.int32)
@@ -414,7 +469,7 @@ def _plan_b_exclusive_sums(x):
         in_row = jax.lax.dot(
             x[g].astype(jnp.bfloat16), upto, preferred_element_type=jnp.float32
         ).astype(jnp.int32)
-        total = jnp.broadcast_to(in_row[:, _TILE - 1 :], (_TILE, _TILE))
+        total = jnp.broadcast_to(in_row[:, _TILE - 1 :], (n_rows, _TILE))
         rows = [
             jax.lax.dot(
                 rows_before,
@@ -603,14 +658,14 @@ def _plan_rows_in_order(x, scratch):
 
 
 def _limit_rows(local_limit, heads: int):
-    """``local_limit [N, C]`` -> each token's visible slots at word ``row >>
+    """``local_limit [N, C]`` -> (each token's visible slots at word ``row >>
     _ROW_SHIFT`` of a token's first row (``t * heads``, heads a multiple of
-    _HEAD_ALIGN), whole copies of _COPY_WORDS; the dummy token's (row ``C *
-    heads``) are 0."""
+    _HEAD_ALIGN), the padded width: whole copies of _COPY_WORDS, the dummy
+    token's (row ``C * heads``) and the rest 0, `_plan_kernel` pads)."""
     n, c = local_limit.shape
     words = jnp.repeat(local_limit, heads // _HEAD_ALIGN, axis=1)
     width = pl.cdiv((c + 1) * heads // _HEAD_ALIGN, _COPY_WORDS) * _COPY_WORDS
-    return jnp.pad(words, ((0, 0), (0, width - words.shape[1])))
+    return words, width
 
 
 def _dot(a, b, b_contract: int, interpret: bool, precision=None):
