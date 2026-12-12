@@ -1,0 +1,36 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Qwen3.5-35B-A3B on TorchTitan's TPU trainer, bf16 parameters, FSDP over the
+# 8 TPU cores of one tpu7x-8 host. The model is built exactly as the TPU
+# training recipe builds it; only the fused linear+CE loss is swapped for a
+# plain lm_head so the scorer can read logits (the lm_head output is upcast
+# to fp32 for the softmax, as the RL loss does).
+backend: torchtitan
+nproc_per_node: 8
+weights:
+  path: /path/to/Qwen3.5-35B-A3B  # local HF snapshot (safetensors)
+module: torchtitan.experiments.tpu.qwen3_5
+config: qwen35_moe_35b
+# GatedDeltaNet runs the recipe's default kernel. The Tokamax KDA override
+# (config_fns: [_use_tokamax_gated_delta]) gave near-uniform predictions in
+# this forward-only setup (next-token top-1 0.008 vs 0.716 at 2048 tokens).
+overrides:
+  - --training.dtype=bfloat16
+  - --parallelism.data_parallel_shard_degree=-1
+  - --parallelism.expert_parallel_degree=1
+scoring:
+  top_k: 20
+  logits_chunk: 4096
+  routed_experts: true
