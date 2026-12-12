@@ -91,6 +91,9 @@ _PACK4 = 8
 _H_ALIGN = 512
 _PAIR_COLS = 2 * _LANES
 _DEFAULT_W2_N_CHUNK = 2048
+# Gate/up columns the one-core build sums over the K-blocks at a time: one
+# MXU-wide block, so one block's F32 accumulator is live, not all 2 * i_chunk.
+_GATE_UP_N_BLOCK = 256
 _STATIC_MAX_TILE_ROWS = 256
 _VMEM_ADMISSION_FRACTION = 0.875
 _REF_BITCAST_JAX_VERSION = "0.9.1"
@@ -1089,21 +1092,32 @@ def build_expert_kernel_nvfp4(
                         act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
                     else:
                         act_scale = None
-                acc1 = None
-                for b in range(b13):
-                    wb1 = pltpu.bitcast(
-                        w1_ring[wslot, pl.ds(b * rows1_u32, rows1_u32), :], FP4
-                    ).astype(act_dtype)
-                    part = lax.dot_general(
-                        # pyrefly: ignore[bad-argument-type]
-                        act[:, b * qb1 : (b + 1) * qb1],
-                        wb1,
-                        DN,
-                        preferred_element_type=F32,
-                    )
-                    scaled = part * w1_scale_ring[wslot, b, :, :]
-                    acc1 = scaled if acc1 is None else acc1 + scaled
-                assert acc1 is not None
+                # Each column block is summed over every K-block before the next.
+                n_blk = _GATE_UP_N_BLOCK if chunked else 2 * inter
+                assert (2 * inter) % n_blk == 0, (inter, n_blk)
+                blocks = []
+                for n0 in range(0, 2 * inter, n_blk):
+                    acc_n = None
+                    for b in range(b13):
+                        wb1 = pltpu.bitcast(
+                            w1_ring[
+                                wslot,
+                                pl.ds(b * rows1_u32, rows1_u32),
+                                pl.ds(n0, n_blk),
+                            ],
+                            FP4,
+                        ).astype(act_dtype)
+                        part = lax.dot_general(
+                            # pyrefly: ignore[bad-argument-type]
+                            act[:, b * qb1 : (b + 1) * qb1],
+                            wb1,
+                            DN,
+                            preferred_element_type=F32,
+                        )
+                        scaled = part * w1_scale_ring[wslot, b, :, n0 : n0 + n_blk]
+                        acc_n = scaled if acc_n is None else acc_n + scaled
+                    blocks.append(acc_n)
+                acc1 = blocks[0] if len(blocks) == 1 else jnp.concatenate(blocks, 1)
                 return _intermediate_rows(
                     acc1,
                     act_scale,
