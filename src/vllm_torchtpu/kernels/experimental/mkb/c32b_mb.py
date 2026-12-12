@@ -208,10 +208,10 @@ def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
 
 
 # ---- EP block + the next layer's front (residual add + RMSNorm + qkv), c32 (M1(b) of C32_FULL_SCOPE.md) -------
-# Kernel A's qkvn epilogue refuses the hier / RH all-reduce: the multi-layer chain either runs flat + qkvn or the
-# served AR form + the front outside the kernel. Arms: served_ep_c32_front (served block + served front),
-# mkb_ep_c32_flat_qkvn, mkb_ep_c32_form_front (served AR form per T + XLA front). Overlap / slots: MKB_EP_OVERLAP /
-# MKB_C32B_SLOTS (SLOTS), as mkb_ep_block.
+# Kernel A's qkvn epilogue runs over every AR form (flat, hier, RH: it consumes the second all-reduce's chunks in the
+# protocol's landing order). Arms: served_ep_c32_front (served block + served front), mkb_ep_c32_flat_qkvn,
+# mkb_ep_c32_form_front (served AR form per T + XLA front), mkb_ep_c32_form_qkvn (ka_form per T, i.e. the served form
+# or MKB_C32B_FORM, + qkvn in-kernel). Overlap / slots: MKB_EP_OVERLAP / MKB_C32B_SLOTS (SLOTS), as mkb_ep_block.
 
 NQ32 = (8 + 4) * 128  # per-rank qkv width (HQ 8 + 4 index / kv heads, D 128), as cases.served_layer
 
@@ -246,7 +246,9 @@ def _front32(name, t, cfg, body):
 def _mkb32(o, g, S, cfg, t, ar_sel, qkvn):
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer
     ar, tab = "flat", None
-    if ar_sel == "served" and not cfg.interpret:
+    if ar_sel == "form":  # ka_form: the served form per T, MKB_C32B_FORM overrides, flat in interpret
+        ar, tab = ka_form(t, cfg)
+    elif ar_sel == "served" and not cfg.interpret:
         form = S.served_ar_form(t, g.h, g.ep)
         if form.startswith("hier_"):
             ar, tab = form, S._ar_args(g.ep, g.h)[5]
@@ -281,6 +283,12 @@ def mkb_ep_c32_form_front(t, cfg):
         out, res = _mkb32(o, g, S, cfg, t, "served", False)
         return front_xla(out, res, o["nw2_00"], o["wq_00"], o["sq_00"])
     return _front32("mkb_ep_c32_form_front", t, cfg, body)
+
+
+def mkb_ep_c32_form_qkvn(t, cfg):
+    """mkb_ep_c32_flat_qkvn on Kernel A's AR form per T (ka_form: served form or MKB_C32B_FORM): the next layer's
+    front (add + norm + qkv) in-kernel over the hier / RH second all-reduce. Outputs (qkv, residual)."""
+    return _front32("mkb_ep_c32_form_qkvn", t, cfg, lambda o, g, S: _mkb32(o, g, S, cfg, t, "form", True))
 
 
 # A/B arms of the routed region's overlap knobs in one mb job (same bits as mkb_ep_block; ep_routed.overlap_knobs):
