@@ -3037,11 +3037,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MiniMax M3 DCP over several KV heads: DCP-attention steps whose token
     # count falls in one of these comma-separated `<lo>-<hi>` intervals merge
-    # the ranks' candidate lists by an all-to-all of each KV head's lists to
-    # its ranks, a merge there and an all-gather of the merged selections
-    # (`msa_dcp_heads.exchange_selection`), instead of all-gathering every
-    # rank's lists to every rank and merging every head on each: the same
-    # selection, ~1/6 of the bytes, one collective more. "" = off.
+    # the ranks' candidate lists in one Pallas call that sends each KV head's
+    # lists to its ranks, merges them there and sends the merged selections to
+    # every rank (`msa_dcp_heads.exchange_selection`), instead of all-gathering
+    # every rank's lists to every rank and merging every head on each: the
+    # same selection, ~1/6 of the bytes. Those steps take it whatever the
+    # `cand` route of TPU_MINIMAX_M3_DCP_PALLAS_GATHER says. "" = off.
     "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE": env_str(
         "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE", "128-512"
     ),

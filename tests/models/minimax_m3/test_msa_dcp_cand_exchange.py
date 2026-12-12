@@ -11,10 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""(CPU, interpret, 8 host devices in a subprocess) `msa_dcp_gather.all_to_all`
-returns `jax.lax.all_to_all`'s bits, and `msa_dcp_heads.exchange_selection`
-the selection of all-gathering every rank's candidate lists and merging them
-(`msa_dcp.merge_head_candidates`), with score ties and missing candidates."""
+"""(CPU, interpret, 8 host devices in a subprocess) `msa_dcp_heads.exchange_selection`
+returns the selection of all-gathering every rank's candidate lists and merging
+them (`msa_dcp.merge_head_candidates`), with score ties and missing candidates."""
 
 import os
 import subprocess
@@ -30,25 +29,15 @@ _WORKER = r"""
 import sys
 import jax, jax.numpy as jnp, numpy as np
 from jax.sharding import Mesh, PartitionSpec as P
-from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_gather
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
 
 rows, ties, missing = int(sys.argv[1]), sys.argv[2] == "1", float(sys.argv[3])
-dcp, heads, topk, max_blocks = 8, 4, 16, 8192
+dcp, heads = (int(x) for x in sys.argv[4].split("x"))
+topk, max_blocks = 16, 8192
 mesh = Mesh(np.array(jax.devices()[:dcp]), ("dcp",))
 spec = P("dcp")
 rank = jnp.arange(dcp, dtype=jnp.int32)
-
-x = jax.random.normal(jax.random.key(0), (dcp * dcp, 3, 256), jnp.float32)
-f = jax.shard_map(
-    lambda x, r: (
-        msa_dcp_gather.all_to_all(x, r[0], axis="dcp", dcp=dcp, interpret=True),
-        jax.lax.all_to_all(x, "dcp", 0, 0, tiled=True),
-    ),
-    mesh=mesh, in_specs=(spec, spec), out_specs=(spec, spec), check_vma=False,
-)
-got, ref = jax.jit(f)(x, rank)
-assert np.array_equal(np.asarray(got), np.asarray(ref))
 
 # Rank r's local top-k per head: blocks r mod dcp, scores with ties / -inf.
 rng = np.random.default_rng(rows + 10 * int(ties) + int(100 * missing))
@@ -91,7 +80,8 @@ print("OK")
 
 @pytest.mark.parametrize("rows", [128, 136])  # 136: no send-words block tiles a share
 @pytest.mark.parametrize("ties,missing", [(False, 0.0), (True, 0.3), (False, 1.0)])
-def test_exchange_selection_matches_gather_merge(rows, ties, missing):
+@pytest.mark.parametrize("layout", ["8x4", "2x2"])  # DCP ranks x KV heads
+def test_exchange_selection_matches_gather_merge(rows, ties, missing, layout):
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
@@ -99,7 +89,15 @@ def test_exchange_selection_matches_gather_merge(rows, ties, missing):
         PYTHONPATH=os.path.join(ROOT, "src"),
     )
     res = subprocess.run(
-        [sys.executable, "-c", _WORKER, str(rows), str(int(ties)), str(missing)],
+        [
+            sys.executable,
+            "-c",
+            _WORKER,
+            str(rows),
+            str(int(ties)),
+            str(missing),
+            layout,
+        ],
         cwd=ROOT,
         env=env,
         capture_output=True,

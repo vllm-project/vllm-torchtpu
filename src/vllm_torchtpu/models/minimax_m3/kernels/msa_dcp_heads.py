@@ -40,6 +40,7 @@ import re
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
@@ -682,6 +683,97 @@ def cand_exchange_applies(
     )
 
 
+@functools.cache
+def _exchange_merge_call(
+    dcp: int, width: int, lanes: int, topk: int, axis: str, interpret: bool
+):
+    """One call of `exchange_selection`'s collectives and merge: ``words
+    [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
+    ``[dcp, topk, lanes]`` int32 (rank ``s``'s merged selection at ``s``),
+    and the received words (an HBM landing buffer, as every remote copy in
+    the tree targets HBM)."""
+
+    def device(d):
+        # The CPU interpreter's discharge of a remote DMA takes a bare index
+        # on a 1-D mesh; TPU takes the named axis.
+        return d if interpret else {axis: d}
+
+    def kernel(rank_ref, words_ref, out_ref, landed, own, mine, sems, local):
+        me = rank_ref[0]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(dcp):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=device(jnp.int32(d)),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        # Every rank has entered the call: its scratch and output are live
+        # until it has received every rank's copies of both stages.
+        pl.semaphore_wait(barrier, dcp)
+
+        def stage(src_of, dst_ref, send, recv, local):
+            copies = []
+            for step in range(1, dcp):
+                dst = lax.rem(me + step, dcp)
+                copy = pltpu.make_async_remote_copy(
+                    src_of(dst),
+                    dst_ref.at[me],
+                    send.at[step],
+                    recv.at[me],
+                    device_id=device(dst),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                copy.start()
+                copies.append(copy)
+            own_copy = pltpu.make_async_copy(src_of(me), dst_ref.at[me], local)
+            own_copy.start()
+            own_copy.wait()
+            for step in range(1, dcp):
+                src = lax.rem(me + dcp - step, dcp)
+                pltpu.make_async_copy(
+                    dst_ref.at[src], dst_ref.at[src], recv.at[src]
+                ).wait_recv()
+            return copies
+
+        # Stage 1: every rank's words for this rank's (head, share).
+        sent = stage(
+            lambda d: words_ref.at[d], landed, sems.at[0], sems.at[1], local.at[0]
+        )
+        load = pltpu.make_async_copy(landed, own, local.at[2])
+        load.start()
+        load.wait()
+        mine[...] = msa_dcp.merge_words_t(own, topk)
+        # Stage 2: the merged selection to every rank.
+        sent += stage(lambda d: mine, out_ref, sems.at[2], sems.at[3], local.at[1])
+        for copy in sent:
+            copy.wait_send()
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * 2,
+            scratch_shapes=[
+                pltpu.VMEM((dcp, width, lanes), jnp.int32),
+                pltpu.VMEM((topk, lanes), jnp.int32),
+                pltpu.SemaphoreType.DMA((4, dcp)),
+                pltpu.SemaphoreType.DMA((3,)),
+            ],
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32),
+            jax.ShapeDtypeStruct((dcp, width, lanes), jnp.int32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            collective_id=msa_dcp_gather.COLLECTIVE_ID
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_exchange_selection",
+    )
+
+
 def exchange_selection(
     candidates: jax.Array,
     rank: jax.Array,
@@ -693,15 +785,15 @@ def exchange_selection(
 ) -> jax.Array:
     """`msa_dcp.merge_head_candidates` of every rank's packed ``candidates
     [T, G * 2 * topk]`` (``[T, G, topk]``, the same bits) without gathering
-    every rank's lists to every rank: rank ``d = h * replicas + j`` gets
-    share ``j`` of the tokens of KV head ``h`` from every rank, as candidate
-    words (3/4 of the lists' bytes), by one all-to-all, merges them, and the
-    merged selections (1/8 the lists' bytes) are all-gathered. An all-gather
-    of the lists moves every head's to every rank: ``dcp - 1`` blocks of
-    ``T * G * 2 * topk`` f32 into each rank, where this moves ``dcp - 1``
-    blocks of ``T / replicas * 1.5 * topk`` words and then of ``T /
-    replicas * topk`` ids. Inside a ``shard_map`` over `axis`; the
-    `cand_exchange_applies` steps."""
+    every rank's lists to every rank: in one call, rank ``d = h * replicas +
+    j`` gets share ``j`` of the tokens of KV head ``h`` from every rank, as
+    candidate words (3/4 of the lists' bytes), merges them, and sends its
+    merged selection (1/8 the lists' bytes) to every rank. An all-gather of
+    the lists moves every head's to every rank: ``dcp - 1`` blocks of ``T *
+    G * 2 * topk`` f32 into each rank, where this moves ``dcp - 1`` blocks of
+    ``T / replicas * 1.5 * topk`` words and then of ``T / replicas * topk``
+    ids. Inside a ``shard_map`` over `axis`; the `cand_exchange_applies`
+    steps."""
     num_tokens, width = candidates.shape
     heads = width // (2 * topk)
     replicas = dcp // heads
@@ -715,15 +807,16 @@ def exchange_selection(
             .transpose(2, 0, 3, 1)
             .reshape(dcp, -1, part)
         )
-    own = msa_dcp_gather.all_to_all(send, rank, axis=axis, dcp=dcp, interpret=interpret)
-    mine = msa_dcp.merge_candidate_words(own, topk, interpret)  # [T / replicas, topk]
-    parts = msa_dcp_gather.all_gather(
-        mine, rank, axis=axis, dcp=dcp, interpret=interpret
-    )  # [dcp, T / replicas, topk]; rank h * replicas + j holds head h, share j
+    # Tokens on whole lane tiles; the padded lanes merge to picks sliced off.
+    lanes = -(-part // 128) * 128
+    send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - part)))
+    call = _exchange_merge_call(dcp, send.shape[1], lanes, topk, axis, interpret)
+    rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    picks = call(rank, send)[0][:, :, :part]  # rank h * replicas + j: head h, share j
     return (
-        parts.reshape(heads, replicas, part, topk)
-        .reshape(heads, num_tokens, topk)
-        .transpose(1, 0, 2)
+        picks.reshape(heads, replicas, topk, part)
+        .transpose(1, 3, 0, 2)
+        .reshape(num_tokens, heads, topk)
     )
 
 

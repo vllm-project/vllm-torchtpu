@@ -1163,11 +1163,11 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int):
         b = jnp.concatenate(
             [c[base + topk : base + 2 * topk] for c in ranks], axis=0
         ).astype(jnp.int32)
-        out.append(_merge_lists_t(s, b, topk))
+        out.append(merge_lists_t(s, b, topk))
     o_ref[...] = jnp.concatenate(out, axis=0).T
 
 
-def _merge_lists_t(s: jax.Array, b: jax.Array, topk: int) -> jax.Array:
+def merge_lists_t(s: jax.Array, b: jax.Array, topk: int) -> jax.Array:
     """The `topk` picks ``[topk, Bt]`` of candidate slots ``s, b [n, Bt]``
     (scores, block ids; tokens on lanes): best score, lowest block among its
     ties, then that block dropped."""
@@ -1247,19 +1247,24 @@ def send_candidate_words(
     return out.reshape(num_heads * split, width, part)
 
 
-def _merge_words_kernel(c_ref, o_ref, *, topk: int):
-    """`_merge_kernel_t` of one head's candidate words, slot-major: ``c_ref
-    [dcp, 3 * topk // 2, Bt]`` (tokens on lanes, the candidates all-to-all's
-    own layout, so no block is transposed), ``o_ref [Bt, topk]``."""
-    dcp = c_ref.shape[0]
+def merge_words_t(c_ref, topk: int) -> jax.Array:
+    """The picks ``[topk, Bt]`` of one head's candidate words from every rank,
+    slot-major ``c_ref [dcp, 3 * topk // 2, Bt]`` (tokens on lanes; in a
+    kernel)."""
     s, b = [], []
-    for r in range(dcp):
+    for r in range(c_ref.shape[0]):
         s.append(jax.lax.bitcast_convert_type(c_ref[r, :topk], jnp.float32))
         pairs = c_ref[r, topk:]
         b += [jax.lax.shift_right_arithmetic(pairs << 16, 16)]
         b += [jax.lax.shift_right_arithmetic(pairs, 16)]
-    s, b = jnp.concatenate(s, axis=0), jnp.concatenate(b, axis=0)
-    o_ref[...] = _merge_lists_t(s, b, topk).T
+    return merge_lists_t(jnp.concatenate(s, axis=0), jnp.concatenate(b, axis=0), topk)
+
+
+def _merge_words_kernel(c_ref, o_ref, *, topk: int):
+    """`_merge_kernel_t` of one head's candidate words, slot-major: ``c_ref
+    [dcp, 3 * topk // 2, Bt]`` (tokens on lanes, the candidates all-to-all's
+    own layout, so no block is transposed), ``o_ref [Bt, topk]``."""
+    o_ref[...] = merge_words_t(c_ref, topk).T
 
 
 def merge_candidate_words(
