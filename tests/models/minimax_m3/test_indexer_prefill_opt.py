@@ -139,3 +139,27 @@ def test_fp8_queries_tiles_bitwise(dcp, g, tiles, monkeypatch):
     for r in range(dcp):
         for a, b in zip(caches[r], ref_caches[r]):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("dcp,g", [(2, 1), (4, 2)], ids=["dcp2", "dcp4"])
+def test_fp8_queries_tiles_full_groups_bitwise(dcp, g, monkeypatch):
+    """`test_fp8_queries_tiles_bitwise` over a context of 36 pages per rank:
+    the request's last lead tile (5 tiles of 128 rows) has no follower and a
+    full page group, which it scores with its own rows only."""
+    monkeypatch.setattr(t, "Q_LENS", [600, 1, 4])
+    monkeypatch.setattr(t, "PAGES", 128)
+    monkeypatch.setattr(t, "CTX_LENS", [36 * t.PAGE * dcp - 600, 40, 300])
+    rng, num_tokens, meta = t._setup(70 + g, dcp)
+    layer = t._layer(rng, num_tokens, dcp, g, "fp4")
+    monkeypatch.setenv(BQ, "128")
+    monkeypatch.setenv(msa_indexer.INDEXER_V2_ENV, "1")
+    monkeypatch.setenv(K20, "ds+fb")
+    monkeypatch.setenv(ENV, "unpair+chunk16+tiles1")
+    ref_caches, ref = t._full(layer, meta, dcp)
+    monkeypatch.setenv(ENV, "unpair+chunk16+tiles2")
+    caches, cands = t._full(layer, meta, dcp)
+    assert np.isfinite(np.asarray(ref)).any()
+    np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))
+    for r in range(dcp):
+        for a, b in zip(caches[r], ref_caches[r]):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))

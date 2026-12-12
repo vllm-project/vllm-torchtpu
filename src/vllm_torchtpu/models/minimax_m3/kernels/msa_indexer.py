@@ -900,6 +900,8 @@ def _kernel_v3(
     max_num_seqs=0,
     prologue=None,
     row_scale_ref=None,
+    lead_only=None,
+    lead_only_rows=0,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -923,7 +925,9 @@ def _kernel_v3(
 
     `row_scale_ref` (fp8 queries): `q_ref` already holds `_fp8_query`'s split
     rows ``[Bq, 2 D]`` and this ref their scales ``[1, Bq]``. `prologue` runs
-    in every step after step 0 issues its first page copies.
+    in every step after step 0 issues its first page copies. `lead_only`
+    (with `row_scale_ref` and `dyn_slot`, a traced bool): a full group's
+    scores are needed for the first `lead_only_rows` query rows only.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -1091,11 +1095,13 @@ def _kernel_v3(
         pair_off=0,
         deferred=False,
         acc=None,
+        lead_rows=0,
     ):
         """Score pages ``[first, first + size)`` (default a chunk), issuing
         the ahead group's descriptors `share` among the first page pairs of
         the chunk (`start`); `pair_off` is the first page pair's index in
-        the chunk when a chunk runs as several smaller dots."""
+        the chunk when a chunk runs as several smaller dots. `lead_rows`
+        (split query rows in `q_ref`): score only the first rows."""
         size = chunk if size is None else size
 
         def issue(j):
@@ -1188,20 +1194,21 @@ def _kernel_v3(
             maxima = _chunk_maxima_split
         else:
             maxima = _chunk_maxima_unpaired if unpaired else _chunk_maxima
+        cols = pl.ds(0, lead_rows or block_q)
         m = maxima(
-            q_ref[...] if row_scale_ref is not None else q_pair,
+            q_ref[cols] if row_scale_ref is not None else q_pair,
             page_keys,
             chunk,
             scale_cols if folded and (fp8_q or token_scores) else None,
         )
         if row_scale_ref is not None:
-            m = m * row_scale_ref[...]
+            m = m * row_scale_ref[:, cols]
         elif row_scale is not None:
             m = m * row_scale.T
         if transposed:
             o_ref[:, pl.ds(first, chunk)] = m.T
         else:
-            o_ref[pl.ds(first, chunk), :] = m
+            o_ref[pl.ds(first, chunk), cols] = m
 
     def flush_pending():
         """Write the pending chunk's maxima into its 128-lane group block
@@ -1238,10 +1245,11 @@ def _kernel_v3(
         and _scores_transposed(block_q, rows, cache_ref.dtype)
     )
 
-    def body(slot, scored, next_full=False):
+    def body(slot, scored, next_full=False, lead_rows=0):
         """Score the group's first `scored` chunks; the rest are past the
         request's last page (their scores are never read) and only issue
-        their share of the ahead group's descriptors."""
+        their share of the ahead group's descriptors. `lead_rows`: score
+        only the first query rows (`score_chunk`)."""
         wait_pages(live, slot)
         done = []
         acc = jnp.zeros((block_q, pages_per_step), jnp.float32) if lane_maxima else None
@@ -1256,7 +1264,9 @@ def _kernel_v3(
             if defer and c == scored - 1 and c > 0:
                 score_chunk(slot, c * chunk, pages, next_full, deferred=True)
             elif c < scored - 1 or (c == scored - 1 and not tail_split):
-                m = score_chunk(slot, c * chunk, pages, next_full, acc=acc)
+                m = score_chunk(
+                    slot, c * chunk, pages, next_full, acc=acc, lead_rows=lead_rows
+                )
                 if lane_maxima:
                     acc = m
                 elif defer:
@@ -1309,6 +1319,13 @@ def _kernel_v3(
         for i, n in enumerate(counts):
             lo = counts[i - 1] if i else 0
             cond = (live_chunks > lo) & (live_chunks <= n)
+            if lead_only is not None and n == num_chunks:
+                # Full groups of a lead tile with no follower tile score
+                # only its rows (one extra body, for the most common count).
+                pl.when(cond & lead_only)(
+                    functools.partial(body, slot, n, lead_rows=lead_only_rows)
+                )
+                cond = cond & jnp.logical_not(lead_only)
             if not full_bodies:
                 pl.when(cond)(functools.partial(body, slot, n))
                 continue
@@ -1378,7 +1395,8 @@ def _kernel_v3_tiles(
     ``tiles * Bq`` rows instead, and the step's rows start inside it; the
     rows past the last one read the buffers' zero second halves. The rows
     are split into fp8 terms once per lead tile, at its first step, for all
-    of its page groups' steps."""
+    of its page groups' steps. A lead tile without followers (the request's
+    last, of an odd count) scores its full page groups with its rows only."""
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_step = buf.shape[1]
     rows = q_buf.shape[1] // 2
@@ -1458,6 +1476,8 @@ def _kernel_v3_tiles(
         sems,
         row_scale_ref=q_scale,
         prologue=split_rows,
+        lead_only=tile_count_ref[work_ref[step] >> _TILE_SHIFT] == 1,
+        lead_only_rows=tile_q,
         **options,
     )
     count, cps = copies(step, parity)
