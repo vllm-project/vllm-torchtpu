@@ -96,6 +96,7 @@ def test_tile_picks_match_gathered(
     outs = []
     for min_tokens in (1 << 30, 1):
         monkeypatch.setattr(msa_dcp, "_TILE_PICKS_MIN_TOKENS", min_tokens)
+        monkeypatch.setattr(msa_dcp, "_TILE_PICKS_ONE_CLASS_MIN_TOKENS", min_tokens)
         for rank in (0, 5):
             out = msa_dcp.msa_write_and_candidates_dcp(
                 k, k, iq, ik, kv, idx, *meta, topk=topk, init_blocks=0,

@@ -590,8 +590,11 @@ _SLOTS = 32
 # Decode-sized steps (`msa_indexer.is_prefill_step` false: up to 512 tokens
 # at 64 requests of 8 rows) of at least this many tokens pick in the
 # indexer's tile rows (`_tile_candidates`, with slot candidates on); smaller
-# ones gather their few score rows first.
+# ones gather their few score rows first, unless `DecodeOpt.one_class` puts
+# their picks in token order already (`_token_rows`): those skip the score-row
+# gather and move only the picks.
 _TILE_PICKS_MIN_TOKENS = 128
+_TILE_PICKS_ONE_CLASS_MIN_TOKENS = 1
 # Rows of `_tile_candidates`' slot picks run as straight-line code; the
 # blocks past them run in the kernel's loop. Each straight-line pair of
 # blocks (at `pair` 2) adds ~5.6k bundles, and the in-model kernel's time
@@ -2033,7 +2036,12 @@ def candidates_dcp(
             scale_row,
         )
     else:
-        if num_tokens >= _TILE_PICKS_MIN_TOKENS:
+        min_tokens = (
+            _TILE_PICKS_ONE_CLASS_MIN_TOKENS
+            if msa_indexer.decode_opt().one_class
+            else _TILE_PICKS_MIN_TOKENS
+        )
+        if num_tokens >= min_tokens:
             packed = _tile_candidates(
                 index_q,
                 index_cache,
