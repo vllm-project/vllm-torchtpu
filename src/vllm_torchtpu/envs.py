@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
     TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: bool | None = None
+    TPU_ALLOW_PADDED_FA_SLOTS: bool = False
     TPU_SKIP_MAMBA_SCHEDULER_BLOCKS: bool = True
     TPU_USE_RAIDEN_KV_CACHE_MANAGER: bool = False
     TPU_RAIDEN_QWEN35_ADMISSION: bool = False
@@ -649,6 +650,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": env_optional_bool(
         "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL"
     ),
+    # Unified-pool hybrid GDN models: honor a user block_size below the GDN
+    # state fit by tail-padding each pool slot instead of raising block_size.
+    # The logical block (attention pages, prefix hashing) keeps the user value;
+    # each slot spans enough kernel pages to hold one GDN state. Read once by
+    # platforms.tpu_block_size_utils in check_and_update_config, which passes
+    # the physical slot size on through VllmConfig.additional_config.
+    "TPU_ALLOW_PADDED_FA_SLOTS": env_bool("TPU_ALLOW_PADDED_FA_SLOTS"),
     # Debug escape hatch; 0 opts out. On the compact-mamba layout
     # (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix caching off, the
     # scheduler stops charging GDN and KDA layers one block per group per

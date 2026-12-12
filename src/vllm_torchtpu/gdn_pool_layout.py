@@ -113,6 +113,45 @@ def unified_kv_layout_enabled_for_architecture(architecture: str | None) -> bool
     return architecture in POOLED_GDN_ARCHITECTURES
 
 
+# Key in `VllmConfig.additional_config` carrying the physical (tail-padded)
+# unified-pool slot size, in tokens, from
+# `platforms.tpu_block_size_utils.update_tpu_block_size_and_slot_config`
+# to the runner and the pooled GDN/KDA ops. Set only while
+# TPU_ALLOW_PADDED_FA_SLOTS is in effect; it is part of the config hash on
+# purpose, since it changes the pool geometry every compiled program sees.
+TPU_PHYSICAL_BLOCK_SIZE_KEY = "tpu_physical_block_size"
+
+
+def tpu_physical_block_size(vllm_config: VllmConfig) -> int | None:
+    """Physical unified-pool slot size in tokens when FA slots are
+    tail-padded (see TPU_ALLOW_PADDED_FA_SLOTS), else None.
+
+    With tail padding, manager block `b` spans `physical // kernel_block`
+    kernel pages starting at `b * physical // kernel_block`. Attention reads
+    the first `block_size // kernel_block` of them, a pooled recurrent state
+    can span all of them.
+    """
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if not isinstance(additional_config, dict):
+        return None
+    value = additional_config.get(TPU_PHYSICAL_BLOCK_SIZE_KEY)
+    return None if value is None else int(value)
+
+
+def tpu_pool_block_tokens(vllm_config: VllmConfig) -> int:
+    """Tokens one manager block spans in the unified pool.
+
+    Equal to `cache_config.block_size` unless FA slots are tail-padded, in
+    which case it is the physical slot size the pooled state ops index by.
+    Lives here rather than in `platforms` so the pooled ops can import it
+    (see `unified_kv_layout_enabled_for_architecture`).
+    """
+    physical = tpu_physical_block_size(vllm_config)
+    if physical is not None:
+        return physical
+    return int(vllm_config.cache_config.block_size)
+
+
 def pooled_gdn_conv_state_bytes(*, kernel_size: int, conv_dim: int) -> int:
     """Live bytes of one slot's conv region: (kernel_size - 1) dense bf16
     rows of conv_dim channels. The kernel keeps no spec-decode widening in
