@@ -16,6 +16,8 @@
 import importlib.util
 import pathlib
 
+import pytest
+
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
     / "tools"
@@ -50,16 +52,38 @@ def test_unique_basenames_and_non_test_helpers_pass(tmp_path: pathlib.Path):
     assert stale == []
 
 
-def test_new_duplicate_basename_is_reported(tmp_path: pathlib.Path):
-    _touch(tmp_path, "tests/a/test_gqa.py")
-    _touch(tmp_path, "tests/b/test_gqa.py")
+@pytest.mark.parametrize("filename", ["test_gqa.py", "mla_test.py"])
+def test_new_duplicate_basename_is_reported(
+    tmp_path: pathlib.Path, filename: str
+):
+    _touch(tmp_path, f"tests/a/{filename}")
+    _touch(tmp_path, f"tests/b/{filename}")
     baseline = tmp_path / "baseline.txt"
 
     added, stale = check_pytest_basenames.check(
         tmp_path / "tests", tmp_path, baseline
     )
-    assert added == ["tests/a/test_gqa.py", "tests/b/test_gqa.py"]
+    assert added == [f"tests/a/{filename}", f"tests/b/{filename}"]
     assert stale == []
+
+
+def test_main_exit_codes_and_update(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    _touch(tmp_path, "tests/a/test_unique.py")
+    baseline = tmp_path / "baseline.txt"
+    monkeypatch.setattr(check_pytest_basenames, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(check_pytest_basenames, "TESTS_DIR", tmp_path / "tests")
+    monkeypatch.setattr(check_pytest_basenames, "BASELINE_PATH", baseline)
+
+    assert check_pytest_basenames.main([]) == 0
+
+    _touch(tmp_path, "tests/a/dup_test.py")
+    _touch(tmp_path, "tests/b/dup_test.py")
+    assert check_pytest_basenames.main([]) == 1
+
+    assert check_pytest_basenames.main(["--update"]) == 0
+    assert check_pytest_basenames.main([]) == 0
 
 
 def test_baselined_duplicate_passes_and_resolved_entry_flags_stale(

@@ -17,6 +17,9 @@
 Pytest imports test modules by basename when directories lack ``__init__.py``,
 so two files with the same name (such as ``test_gqa.py`` in two directories)
 trigger ``import file mismatch`` collection errors in multi-directory CI runs.
+To keep the check simple and resilient to directory refactors, this script
+enforces unique test basenames across all of ``tests/`` regardless of
+``__init__.py``.
 
 This is a ratchet, not a wall: ``tools/pytest_basenames_baseline.txt`` lists
 pre-existing duplicate paths so new collisions fail immediately while existing
@@ -118,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         write_baseline(BASELINE_PATH, find_duplicate_test_paths(TESTS_DIR, REPO_ROOT))
         return 0
 
-    added, stale = check()
+    added, stale = check(TESTS_DIR, REPO_ROOT, BASELINE_PATH)
     if added:
         print(
             "Duplicate pytest basenames detected under tests/ "
